@@ -463,6 +463,14 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       return Promise.reject(abortedReason(opts.signal, 'the check was aborted before it was sent'));
     }
 
+    ensureServerDefaultSynced();
+    if (disposed) {
+      return Promise.reject(new ActionError('closed', 'the launch draft was disposed', 'refused'));
+    }
+    if (opts.signal?.aborted) {
+      return Promise.reject(abortedReason(opts.signal, 'the check was aborted before it was sent'));
+    }
+
     const snap = buildSnapshot();
     const req = snap.checkRequest;
     if (req === null) {
@@ -1085,8 +1093,23 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     );
   };
 
+  const ensureServerDefaultSynced = (): void => {
+    if (
+      !disposed &&
+      mode === 'server-default' &&
+      coreState.selection.file.kind === 'unset' &&
+      currentStatusFile() !== lastObservedConfirmedFile
+    ) {
+      syncConfirmedFileAndCommit(false);
+    }
+  };
+
   const applyAction = (action: LaunchDraftAction): boolean => {
     if (disposed) return false;
+    if (action.type !== 'set-file' && action.type !== 'clear-file') {
+      ensureServerDefaultSynced();
+      if (disposed) return false;
+    }
     const context =
       checkResult !== null && checkResultScenario === coreState.selection.scenario
         ? { checkScenario: checkResult.scenario }
@@ -1368,6 +1391,12 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           new ActionError('closed', 'the launch draft was disposed', 'refused'),
         );
       }
+      ensureServerDefaultSynced();
+      if (disposed) {
+        return Promise.reject(
+          new ActionError('closed', 'the launch draft was disposed', 'refused'),
+        );
+      }
       const snap = buildSnapshot();
       if (snap.file === null) {
         const refusal = snap.startRefusal ?? {
@@ -1393,6 +1422,23 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       }),
 
     start: (startOptions?: LaunchDraftStartOptions): Promise<RunHandle> => {
+      if (disposed) {
+        return Promise.reject(
+          new ActionError('closed', 'the launch draft was disposed', 'refused'),
+        );
+      }
+      if (preStartInFlight || startInFlight) {
+        return Promise.reject(
+          new ActionError('busy', 'a launch start is already in progress on this draft', 'refused'),
+        );
+      }
+      if (startOptions?.signal?.aborted) {
+        return Promise.reject(
+          abortedReason(startOptions.signal, 'start was aborted before it was sent'),
+        );
+      }
+
+      ensureServerDefaultSynced();
       if (disposed) {
         return Promise.reject(
           new ActionError('closed', 'the launch draft was disposed', 'refused'),
@@ -1475,6 +1521,21 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           'options.monitorTimeoutMs must be a finite number > 0',
           'refused',
         );
+      }
+
+      ensureServerDefaultSynced();
+      if (disposed) {
+        throw new ActionError('closed', 'the launch draft was disposed', 'refused');
+      }
+      if (preStartInFlight || startInFlight) {
+        throw new ActionError(
+          'busy',
+          'a launch start is already in progress on this draft',
+          'refused',
+        );
+      }
+      if (disconnectOptions?.signal?.aborted) {
+        throw abortedReason(disconnectOptions.signal, 'start was aborted before it was sent');
       }
 
       const initialSnap = buildSnapshot();

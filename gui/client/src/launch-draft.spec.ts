@@ -1659,4 +1659,137 @@ describe('createLaunchDraft', () => {
     expect((await freshStart).run_id).toBe('8');
     draft.dispose();
   });
+
+  it('syncs server-default A -> B before start() or update() called from a front.status listener registered BEFORE createLaunchDraft()', async () => {
+    const rig = await harness.open({ ...(harness.app() as object), initial_file: 'a.yaml' });
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const scenario = 'scenarios/modes.yaml';
+    let draftRef: ReturnType<typeof createLaunchDraft> | null = null;
+    let startedEarly = false;
+    let updatedEarly = false;
+    let earlyStartP: Promise<unknown> | null = null;
+
+    // Register a front.status listener BEFORE createLaunchDraft() so it runs ahead of draft's onExternalUpdate
+    const stopEarlyStatus = rig.front.status.subscribe((st) => {
+      if (draftRef && st.file === 'b.yaml' && !startedEarly) {
+        startedEarly = true;
+        earlyStartP = draftRef.start();
+      } else if (draftRef && st.file === 'c.yaml' && !updatedEarly) {
+        updatedEarly = true;
+        draftRef.update({ variant: 'v2-for-c' });
+      }
+    });
+
+    const draft = createLaunchDraft(rig.front, { mode: 'server-default' });
+    draftRef = draft;
+    rig.http
+      .expectOne('api/scenarios?file=a.yaml')
+      .flush(makeScenariosResponse('a.yaml', [scenario]));
+    await rig.turn();
+
+    draft.update({
+      variant: 'v1',
+      scenario,
+      case: 'old',
+      params: { gain: 42 },
+      connect: { CAN1: 'vcan0' },
+      strict: true,
+    });
+    draft.stageParameters([{ peer: 'ecu.a', name: 'gain', value: 5 }]);
+
+    // Shift effective file A -> B: pre-registered listener calls draft.start() synchronously BEFORE draft's listener runs
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary(
+          {
+            file: 'b.yaml',
+            state: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              scenario: null,
+            },
+          },
+          '7',
+        ),
+      },
+      { type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) },
+    );
+
+    const runReq = rig.http.expectOne('api/run');
+    const body = runReq.request.body as Record<string, unknown>;
+    expect(body['file']).toBe('b.yaml');
+    expect(body['strict']).toBe(true);
+    for (const leaked of ['variant', 'scenario', 'case', 'params', 'connect']) {
+      expect(body[leaked]).toBeUndefined();
+    }
+    expect(draft.get().selection.parameters).toEqual([]);
+    runReq.flush({ instance: 'x', run_id: '8' });
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary({ file: 'b.yaml' }, '8'),
+      },
+      { type: 'allowed', run_id: '8', allowed: serverAllowed(3, alreadyRunning) },
+    );
+    await expect(earlyStartP).resolves.toMatchObject({ run_id: '8' });
+
+    // Adjacent path: pre-registered listener calls draft.update({ variant: 'v2-for-c' }) on B -> C:
+    // B's FILE_SCOPED_FIELDS are cleared first and only C's new variant survives.
+    rig.http
+      .expectOne('api/scenarios?file=b.yaml')
+      .flush(makeScenariosResponse('b.yaml', [scenario]));
+    await rig.turn();
+    draft.update({ scenario, connect: { CAN2: 'vcan1' } });
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary(
+          {
+            file: 'c.yaml',
+            state: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              scenario: null,
+            },
+          },
+          '9',
+        ),
+      },
+      { type: 'allowed', run_id: null, allowed: serverAllowed(4, startOk) },
+    );
+    expect(updatedEarly).toBe(true);
+    expect(draft.get().file).toBe('c.yaml');
+    expect(draft.get().selection.variant).toBe('v2-for-c');
+    expect(draft.get().selection.scenario).toBeNull();
+    expect(draft.get().selection.connect).toEqual({});
+
+    stopEarlyStatus();
+    draft.dispose();
+  });
 });

@@ -1114,7 +1114,23 @@ export function buildCanonicalLaunchRequest(
     ctx.statusFile,
     ctx.fixedFile,
   );
-  const scenarioEval = evaluateScenarioStatus(selection.freeRun, ctx.scenarios, selection.scenario);
+  const scenariosForFile: ScenariosListState =
+    fileEval.file !== null &&
+    ctx.scenarios.status !== 'idle' &&
+    ctx.scenarios.file !== fileEval.file
+      ? Object.freeze({
+          status: 'idle',
+          file: null,
+          items: Object.freeze([]),
+          truncated: false,
+          error: null,
+        })
+      : ctx.scenarios;
+  const scenarioEval = evaluateScenarioStatus(
+    selection.freeRun,
+    scenariosForFile,
+    selection.scenario,
+  );
   const effectiveScenario = scenarioEval.scenario;
   const hasStaticCheckScenario =
     !selection.freeRun &&

@@ -764,5 +764,25 @@ describe('launch-draft-rules (pure core)', () => {
         {},
       ),
     ).toEqual({ locked: false, because: ['CanBridge', 'CAN1'] });
+
+    // Stale scenarios list belonging to sim-a.yaml must NEVER confirm a scenario for sim-b.yaml
+    const bWithScenario = reduceLaunchDraft(
+      createInitialLaunchDraftState(undefined, 'sim-b.yaml'),
+      {
+        type: 'update',
+        patch: { scenario: 'scenarios/brake.yaml' },
+      },
+    ).state;
+    const crossFileBuilt = buildCanonicalLaunchRequest(
+      bWithScenario,
+      baseCtx({
+        scenarios: loadedScenarios('sim-a.yaml', ['scenarios/brake.yaml']),
+      }),
+    );
+    expect(crossFileBuilt.file).toBe('sim-b.yaml');
+    expect(crossFileBuilt.scenario).toBeNull();
+    expect(crossFileBuilt.scenarioStatus).toBe('idle');
+    expect(crossFileBuilt.startRefusal?.code).toBe('scenarios-not-loaded');
+    expect(crossFileBuilt.startRequest).toBeNull();
   });
 });
