@@ -451,6 +451,7 @@ export function createMomentary(
   let unknownOnActive = false;
   let releaseUnconfirmed = false;
   let runGeneration = 0;
+  let operationSeq = 0;
   let problem: Reason | null = null;
 
   const readTarget = (): RunTarget | null => {
@@ -609,6 +610,8 @@ export function createMomentary(
     }
 
     const gen = runGeneration;
+    operationSeq += 1;
+    const opSeq = operationSeq;
     const targetCopy: RunTarget = { instance: pinned.instance, run_id: pinned.run_id };
     inFlightTarget = 'off';
     if (!closed) {
@@ -624,7 +627,7 @@ export function createMomentary(
 
     void requestPromise.then(
       () => {
-        if (gen !== runGeneration) return;
+        if (gen !== runGeneration || opSeq !== operationSeq) return;
         inFlightTarget = null;
         heldOnConfirmed = false;
         unknownOnActive = false;
@@ -636,7 +639,7 @@ export function createMomentary(
         publish();
       },
       (error: unknown) => {
-        if (gen !== runGeneration) return;
+        if (gen !== runGeneration || opSeq !== operationSeq) return;
         const settledTarget = readTarget();
         if (!sameRunTarget(targetCopy, settledTarget)) {
           inFlightTarget = null;
@@ -684,6 +687,8 @@ export function createMomentary(
     }
 
     const gen = runGeneration;
+    operationSeq += 1;
+    const opSeq = operationSeq;
     const targetCopy: RunTarget = { instance: pinned.instance, run_id: pinned.run_id };
     const hadUnknownOn = unknownOnActive;
     inFlightTarget = 'on';
@@ -698,7 +703,7 @@ export function createMomentary(
 
     void requestPromise.then(
       () => {
-        if (gen !== runGeneration) return;
+        if (gen !== runGeneration || opSeq !== operationSeq) return;
         const settledTarget = readTarget();
         if (!sameRunTarget(targetCopy, settledTarget)) {
           inFlightTarget = null;
@@ -722,7 +727,7 @@ export function createMomentary(
         publish();
       },
       (error: unknown) => {
-        if (gen !== runGeneration) return;
+        if (gen !== runGeneration || opSeq !== operationSeq) return;
         const settledTarget = readTarget();
         if (!sameRunTarget(targetCopy, settledTarget)) {
           inFlightTarget = null;
@@ -777,6 +782,7 @@ export function createMomentary(
       (activeTarget !== null && !sameRunTarget(activeTarget, nextTarget));
     if (targetChanged) {
       runGeneration += 1;
+      operationSeq += 1;
       inFlightTarget = null;
       pendingOff = false;
       heldOnConfirmed = false;
@@ -796,6 +802,7 @@ export function createMomentary(
         runGeneration += 1;
         inFlightTarget = null;
       }
+      operationSeq += 1;
       sources.clear();
       pendingOff = false;
       heldOnConfirmed = false;
@@ -875,12 +882,14 @@ export function createMomentary(
       (varsSession === null || varsSession === pinned.run_id);
 
     runGeneration += 1;
+    operationSeq += 1;
     inFlightTarget = null;
     heldOnConfirmed = false;
     activeTarget = null;
 
     if (canKeepalive && hadActiveOn && !hadUnknownOn) {
       const keepaliveGen = runGeneration;
+      const keepaliveOpSeq = operationSeq;
       // U2: keepalive fetch is best-effort and never treated as a delivery guarantee until accepted.
       releaseUnconfirmed = true;
       try {
@@ -894,6 +903,7 @@ export function createMomentary(
               if (
                 !closed &&
                 keepaliveGen === runGeneration &&
+                keepaliveOpSeq === operationSeq &&
                 inFlightTarget === null &&
                 !heldOnConfirmed &&
                 sources.size === 0 &&

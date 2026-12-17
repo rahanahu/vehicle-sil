@@ -469,6 +469,15 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
 
       scenGate.release();
       await scenContinued.promise;
+      // #812/#809 contract: static scenario + start_paused is explicitly refused (never silently dropped).
+      await expect(startBtn).toHaveAttribute('aria-disabled', 'true');
+      await expect(startBtn).toHaveAttribute('data-reason', 'start-paused-with-scenario');
+      await startBtn.click({ force: true });
+      expect(runPosts).toHaveLength(1);
+      expect(readSeenServeRequests(seenRequestsDir).slice(baselineSeen)).toHaveLength(1);
+
+      // User explicitly clears start-paused -> Start unlocks and launches the preserved scenario + case.
+      await page.locator('#rc input[data-option="start-paused"]').uncheck();
       await expect(startBtn).toHaveAttribute('aria-disabled', 'false');
       await startBtn.click();
       await expect(page.locator('#st')).toHaveAttribute('data-run', 'ended', {
@@ -634,6 +643,12 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
     await scenSelect.selectOption('scenarios/modes.yaml');
     await expect(page.locator('#caseSel select option[value="eco"]')).toHaveCount(1);
     await page.locator('#caseSel select').selectOption('eco');
+    // #812/#809 contract: static scenario + start_paused refuses Start until user explicitly turns off start-paused.
+    await expect(startBtn).toHaveAttribute('aria-disabled', 'true');
+    await expect(startBtn).toHaveAttribute('data-reason', 'start-paused-with-scenario');
+    await startBtn.click({ force: true });
+    expect(runPosts).toHaveLength(2);
+    await page.locator('#rc input[data-option="start-paused"]').uncheck();
     await expect(startBtn).toHaveAttribute('aria-disabled', 'false', { timeout: RUN_TIMEOUT });
     await startBtn.click();
     await expect(status).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
@@ -800,10 +815,16 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
       expect(seenFreeRun.request).not.toHaveProperty(stripped);
     }
 
-    // D6 restore: stop, uncheck Free-Run -> previously preserved scenario + case + params are sent cleanly!
+    // D6 restore: stop, uncheck Free-Run -> preserved scenario conflicts with start_paused (refused with explicit reason,
+    // 0 POST), then unchecking start-paused launches with previously preserved scenario + case + params!
     await fixedStop.click();
     await expect(fixedStatus).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
     await freeRunCheckbox.uncheck();
+    await expect(fixedStart).toHaveAttribute('aria-disabled', 'true');
+    await expect(fixedStart).toHaveAttribute('data-reason', 'start-paused-with-scenario');
+    await fixedStart.click({ force: true });
+    expect(runPosts).toHaveLength(1);
+    await page.locator('#fixed-rc input[data-option="start-paused"]').uncheck();
     await expect(fixedStart).toHaveAttribute('aria-disabled', 'false');
     await fixedStart.click();
     await expect(fixedStatus).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });

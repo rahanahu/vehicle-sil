@@ -1,6 +1,7 @@
 // Real-Front + real Chromium browser verification of PR 5b U1 (6 write elements + <vsil-bus-gates>)
 // and U2 (<vsil-momentary> release guarantee & release_unconfirmed).
 // Zero fakeFront() mocks for write lifecycle: all write state derives from real createFront + VariableBinder + bindRange + createMomentary.
+import { userEvent } from 'vitest/browser';
 import { settle } from '../testing/elements-harness';
 import { ActionError, createFront } from '../index';
 import type { Front } from '../index';
@@ -1446,5 +1447,243 @@ describe('PR 5b U2 momentary', () => {
     });
     req.flush({ run_id: '2', operation: 1 });
     await settle();
+  });
+
+  it('<vsil-select> pins Enter-to-open popups across run swap, instance change, and reconnect while keeping Escape and fresh operations working', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+    const part = await mountPart('vsil-select', rig.front, { variable: 'Engine.e.mode' });
+    await rig.pushValues({ Engine: { 'e.mode': 0 } });
+    const select = part.querySelector('select')!;
+
+    // 1. Run swap (Run 1 -> Run 2): Enter opens native popup on Run 1 -> swap -> ArrowDown + Enter sends 0 writes and restores.
+    select.focus();
+    await userEvent.keyboard('{Enter}');
+    await rig.switchRun(2, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.mode': 0 } }, 20, 2);
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    rig.http.expectNone('api/write');
+    expect(select.value).toBe('0');
+
+    // 2. Fresh Enter -> ArrowDown -> Enter on Run 2 sends 1 write to Run 2.
+    await userEvent.keyboard('{Enter}');
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    const freshReq = rig.http.expectOne('api/write');
+    expect(freshReq.request.body).toMatchObject({
+      run_id: '2',
+      instance: 'inst-a',
+      writes: { Engine: { 'e.mode': 1 } },
+    });
+    freshReq.flush({ run_id: '2', operation: 1 });
+    await rig.pushValues({ Engine: { 'e.mode': 1 } }, 30, 2);
+
+    // 3. Same run_id, different instance (inst-a -> inst-b): Enter popup blocked (0 writes).
+    await userEvent.keyboard('{Enter}');
+    await rig.switchRun(2, 'inst-b');
+    await rig.pushValues({ Engine: { 'e.mode': 0 } }, 40, 2);
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    rig.http.expectNone('api/write');
+    expect(select.value).toBe('0');
+
+    // 4. Disconnect + reconnect (link generation change): Enter popup blocked (0 writes).
+    await userEvent.keyboard('{Enter}');
+    rig.sockets.last().close();
+    await vi.advanceTimersByTimeAsync(1500);
+    rig.sockets.last().open();
+    await rig.deliver(
+      makeVarHello(
+        makeVarSession(2, {
+          launcher_state: RUNNING_STATE,
+          result: null,
+          variables: makeVariablesSummary(DEFAULT_PEERS),
+        }),
+        { instance: 'inst-c' },
+      ),
+      makeSynced(2),
+    );
+    await rig.pushValues({ Engine: { 'e.mode': 0 } }, 50, 2);
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    rig.http.expectNone('api/write');
+    expect(select.value).toBe('0');
+
+    // 5. Adjacent path: Enter -> Escape -> Run swap -> fresh Enter -> ArrowDown -> Enter writes cleanly.
+    await userEvent.keyboard('{Enter}');
+    await userEvent.keyboard('{Escape}');
+    await rig.switchRun(3, 'inst-c');
+    await rig.pushValues({ Engine: { 'e.mode': 0 } }, 60, 3);
+    await userEvent.keyboard('{Enter}');
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await settle();
+    const afterEscapeReq = rig.http.expectOne('api/write');
+    expect(afterEscapeReq.request.body).toMatchObject({
+      run_id: '3',
+      instance: 'inst-c',
+      writes: { Engine: { 'e.mode': 1 } },
+    });
+    afterEscapeReq.flush({ run_id: '3', operation: 1 });
+    await settle();
+  });
+
+  it('pins label-associated <vsil-switch> and <vsil-write> presses across run swap, instance change, and reconnect while keeping standalone AT and keyboard clicks working', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+
+    // 1. Wrapping <label> around <vsil-switch>: label-text press across Run 1 -> Run 2 sends 0 writes.
+    const wrapLabel = document.createElement('label');
+    wrapLabel.append('Enable switch ');
+    document.body.append(wrapLabel);
+    const sw = await mountPart(
+      'vsil-switch',
+      rig.front,
+      { variable: 'Engine.e.enable' },
+      wrapLabel,
+    );
+    await rig.pushValues({ Engine: { 'e.enable': false } });
+    const swBtn = sw.querySelector('button')!;
+
+    const labelBox = wrapLabel.getBoundingClientRect();
+    const labelPoint = { x: labelBox.left + 5, y: labelBox.top + labelBox.height / 2 };
+    await userEvent.pointer([{ coords: labelPoint, keys: '[MouseLeft>]' }]);
+    await rig.switchRun(2, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.enable': false } }, 20, 2);
+    await userEvent.pointer([{ coords: labelPoint, keys: '[/MouseLeft]' }]);
+    rig.http.expectNone('api/write');
+
+    // Fresh label click on Run 2 succeeds (1 write).
+    await userEvent.pointer([{ coords: labelPoint, keys: '[MouseLeft]' }]);
+    const freshLabelReq = rig.http.expectOne('api/write');
+    expect(freshLabelReq.request.body).toMatchObject({
+      run_id: '2',
+      instance: 'inst-a',
+      writes: { Engine: { 'e.enable': true } },
+    });
+    freshLabelReq.flush({ run_id: '2', operation: 1 });
+    await rig.deliver(makeOperationMsg(1, 'applied', true, { applied_at_ms: 30 }, '2', 'Engine'));
+    await rig.pushValues({ Engine: { 'e.enable': false } }, 30, 2);
+
+    // Same run_id, different instance (inst-a -> inst-b) during label press sends 0 writes.
+    await userEvent.pointer([{ coords: labelPoint, keys: '[MouseLeft>]' }]);
+    await rig.switchRun(2, 'inst-b');
+    await rig.pushValues({ Engine: { 'e.enable': false } }, 40, 2);
+    await userEvent.pointer([{ coords: labelPoint, keys: '[/MouseLeft]' }]);
+    rig.http.expectNone('api/write');
+
+    // Standalone assistive-technology click (no prior pointerdown/keydown) succeeds (1 write).
+    swBtn.click();
+    const atReq = rig.http.expectOne('api/write');
+    expect(atReq.request.body).toMatchObject({
+      run_id: '2',
+      instance: 'inst-b',
+      writes: { Engine: { 'e.enable': true } },
+    });
+    atReq.flush({ run_id: '2', operation: 2 });
+    await rig.deliver(makeOperationMsg(2, 'applied', true, { applied_at_ms: 50 }, '2', 'Engine'));
+    await rig.pushValues({ Engine: { 'e.enable': false } }, 50, 2);
+
+    // Keyboard activation (Space) on the switch button still works (1 write).
+    swBtn.focus();
+    await userEvent.keyboard('{Space}');
+    const keyReq = rig.http.expectOne('api/write');
+    expect(keyReq.request.body).toMatchObject({
+      run_id: '2',
+      instance: 'inst-b',
+      writes: { Engine: { 'e.enable': true } },
+    });
+    keyReq.flush({ run_id: '2', operation: 3 });
+    await rig.deliver(makeOperationMsg(3, 'applied', true, { applied_at_ms: 60 }, '2', 'Engine'));
+    await rig.pushValues({ Engine: { 'e.enable': false } }, 60, 2);
+
+    // 2. Explicit <label for="..."> associated with <vsil-write>'s button across reconnect sends 0 writes, then direct click writes.
+    const forLabel = document.createElement('label');
+    forLabel.htmlFor = 'write-enable-btn';
+    forLabel.textContent = 'Force enable';
+    document.body.append(forLabel);
+    const wr = await mountPart('vsil-write', rig.front, {
+      variable: 'Engine.e.enable',
+      value: 'true',
+    });
+    const wrBtn = wr.querySelector('button')!;
+    wrBtn.id = 'write-enable-btn';
+
+    const forBox = forLabel.getBoundingClientRect();
+    const forPoint = { x: forBox.left + 5, y: forBox.top + forBox.height / 2 };
+    await userEvent.pointer([{ coords: forPoint, keys: '[MouseLeft>]' }]);
+    rig.sockets.last().close();
+    await vi.advanceTimersByTimeAsync(1500);
+    rig.sockets.last().open();
+    await rig.deliver(
+      makeVarHello(
+        makeVarSession(2, {
+          launcher_state: RUNNING_STATE,
+          result: null,
+          variables: makeVariablesSummary(DEFAULT_PEERS),
+        }),
+        { instance: 'inst-c' },
+      ),
+      makeSynced(2),
+    );
+    await rig.pushValues({ Engine: { 'e.enable': false } }, 70, 2);
+    await userEvent.pointer([{ coords: forPoint, keys: '[/MouseLeft]' }]);
+    rig.http.expectNone('api/write');
+
+    // Fresh direct button click on new instance succeeds (1 write).
+    await userEvent.click(wrBtn);
+    const directReq = rig.http.expectOne('api/write');
+    expect(directReq.request.body).toMatchObject({
+      run_id: '2',
+      instance: 'inst-c',
+      writes: { Engine: { 'e.enable': true } },
+    });
+    directReq.flush({ run_id: '2', operation: 1 });
+    await settle();
+  });
+
+  it('<vsil-momentary> does not let a stale pagehide keepalive OFF clear a newer same-run release_unconfirmed warning', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+    const part = await mountPart('vsil-momentary', rig.front, { variable: 'Engine.e.horn' });
+    await rig.pushValues({ Engine: { 'e.horn': false } });
+    const btn = part.querySelector('button')!;
+    const ptr = (type: string, pointerId: number) =>
+      btn.dispatchEvent(new PointerEvent(type, { pointerId, pointerType: 'mouse', button: 0 }));
+
+    // Press #1 ON succeeds, then pagehide fires a keepalive OFF that stays pending.
+    ptr('pointerdown', 1);
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await settle();
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    const oldOff = rig.http.expectOne('api/write');
+    expect(oldOff.request.keepalive).toBe(true);
+    expect(part.dataset['releaseUnconfirmed']).toBe('true');
+
+    // Same Run resumes (pageshow): Press #2 ON succeeds, Release #2 OFF fails 409.
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    ptr('pointerdown', 2);
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
+    await settle();
+    ptr('pointerup', 2);
+    rig.http
+      .expectOne('api/write')
+      .flush({ error: 'rejected' }, { status: 409, statusText: 'Conflict' });
+    await settle();
+    expect(part.dataset['releaseUnconfirmed']).toBe('true');
+
+    // Stale keepalive OFF #1 finally resolves 200: must NOT clear Press #2's release_unconfirmed.
+    oldOff.flush({ run_id: '1', operation: 2 });
+    await settle();
+    expect(part.dataset['releaseUnconfirmed']).toBe('true');
+
+    // Next valid operation: Press #3 ON + Release #3 OFF 200 recovers cleanly.
+    ptr('pointerdown', 3);
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 4 });
+    await settle();
+    ptr('pointerup', 3);
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 5 });
+    await settle();
+    expect(part.dataset['releaseUnconfirmed']).toBeUndefined();
   });
 });
