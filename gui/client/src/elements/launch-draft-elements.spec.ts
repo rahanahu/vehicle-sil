@@ -25,6 +25,38 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it.each(['draft', 'intent'] as const)(
+  'discards held Start after the %s changes and launches with the next press',
+  async (source) => {
+    const front = fakeFront();
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    const run = document.createElement('vsil-run-controls');
+    session.append(run);
+    document.body.append(session);
+    await settle();
+
+    const start = run.querySelector<HTMLButtonElement>('[data-action="start"]')!;
+    expect(start.getAttribute('aria-disabled')).toBe('false');
+    await userEvent.pointer({ target: start, keys: '[MouseLeft>]' });
+    if (source === 'draft') {
+      session.draft.update({ record_can: true });
+    } else {
+      run.intent = { record_can: true };
+    }
+    await settle();
+    await userEvent.pointer({ target: start, keys: '[/MouseLeft]' });
+    expect(front.spies.start).not.toHaveBeenCalled();
+
+    await userEvent.click(start);
+    await settle();
+    expect(front.spies.start).toHaveBeenCalledExactlyOnceWith(
+      { record_can: true },
+      { file: 'simulation.yaml' },
+    );
+  },
+);
+
 describe('D1: DOM mount order & subscriber registration order', () => {
   it('enables selector mode synchronously even when <vsil-run-controls> is mounted BEFORE <vsil-config-select>', async () => {
     const front = fakeFront();
@@ -1287,6 +1319,12 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(valueEl.querySelector('.vsil')).toBe(valueRootBefore);
     expect(sliderEl.querySelector('input')).toBe(sliderInputBefore);
     expect(timeEl.querySelector('select')).toBe(timeSelectBefore);
+    // Standalone activation now follows the same idle-only rule as a physical press.
+    runEl.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
+    await settle();
+    expect(front.spies.start).not.toHaveBeenCalled();
+    front.cells.status.patch({ run: 'ended' });
+    await settle();
     runEl.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
     await settle();
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'sim-a.yaml' });
