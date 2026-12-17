@@ -753,9 +753,9 @@ export class RunCommands {
   }
 
   /** 順に止める（participant の終わりを待つ）。 */
-  stop(): void {
+  stop(target?: RunTarget): void {
     this.localStartErrorState.set(null);
-    this.send('stop', () => this.front.run.stop());
+    this.send('stop', () => this.front.run.stop(target ? { target } : undefined));
   }
 
   /** 強制停止（participant の終わりを待たずに強制終了する）。 */

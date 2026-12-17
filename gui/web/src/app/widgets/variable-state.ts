@@ -4,11 +4,9 @@ import {
   VariableInfo,
   VariableValue,
   parseVariableNumber,
-  sameEditableSchema,
 } from '@vehicle-sil/gui-client';
 import { formatMeasure } from '../core/format/measure-pipe';
-import { EcuVariables } from '../core/session/ecu-variables';
-import { ServerConnection } from '../core/session/server-connection';
+import { RunInputLifetime, type RunInputPin } from '../core/session/run-input-lifetime';
 import type { VariableBinding } from './variable-binding';
 
 // 値を文字にする、入力を数にする（画面の側の決まり）。値の状態（ValueCondition）、書けない理由（WriteBlock）、
@@ -52,70 +50,58 @@ export function parseNumber(
   return parseVariableNumber(info, text);
 }
 
-interface DraftResetKey {
-  readonly blocked: boolean;
-  readonly key: string;
-  readonly info: VariableInfo | undefined;
-  readonly session: string | null;
+type EditContext = ReturnType<VariableBinding['editContext']>;
+
+export interface VariableInputPin {
+  readonly run: RunInputPin;
+  readonly context: EditContext;
 }
 
-/**
- * 数値入力の未確定の下書き（draft）。書けなくなったとき（実行終了・シナリオ実行中・切断など）、
- * または対象の変数・定義・実行（instance + session）が替わったときに初期値へ戻す。
- */
+export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
+  const lifetime = inject(RunInputLifetime);
+  const capture = () => ({ run: lifetime.capture(), context: variable.editContext() });
+  const isCurrent = (pin: VariableInputPin) => {
+    const context = variable.editContext();
+    return !context.blocked && pin.context === context && lifetime.isCurrent(pin.run);
+  };
+  // Key controls with native drag or popup state to this scope; callbacks recheck it before render.
+  const scope = computed(capture, {
+    equal: (old, next) => old.context === next.context && lifetime.isCurrent(old.run),
+  });
+  return { isCurrent, scope };
+}
+
+/** Reset a draft when its variable, configuration or Run lifetime changes. */
 export function variableDraft(
-  variable: Pick<VariableBinding, 'ref' | 'info' | 'block'>,
+  variable: Pick<VariableBinding, 'editContext'>,
   initial: string,
 ): WritableSignal<string>;
 export function variableDraft(
-  variable: Pick<VariableBinding, 'ref' | 'info' | 'block'>,
+  variable: Pick<VariableBinding, 'editContext'>,
   initial: null,
 ): WritableSignal<string | null>;
 export function variableDraft(
-  variable: Pick<VariableBinding, 'ref' | 'info' | 'block'>,
+  variable: Pick<VariableBinding, 'editContext'>,
   initial: string | null,
 ): WritableSignal<string | null> {
-  const server = inject(ServerConnection);
-  const variables = inject(EcuVariables);
-
-  const source = computed<DraftResetKey>(
-    () => {
-      const ref = variable.ref();
-      const sessionId = variables.session();
-      // ServerConnection.currentTarget() is a plain method; read server.session() (which updates
-      // with a fresh SessionView on every hello) so server restarts reusing the same run_id still
-      // re-evaluate and observe the new instance.
-      server.session();
-      const session =
-        sessionId === null ? null : `${server.currentTarget()?.instance ?? ''}:${sessionId}`;
-      return {
-        blocked: variable.block() !== null,
-        key: `${ref.peer}\u0000${ref.name}`,
-        info: variable.info(),
-        session,
-      };
-    },
-    {
-      equal: (a, b) =>
-        a.blocked === b.blocked &&
-        a.key === b.key &&
-        sameEditableSchema(a.info, b.info) &&
-        a.session === b.session,
-    },
-  );
-
-  return linkedSignal<DraftResetKey, string | null>({
-    source,
-    computation: (next, previous) => {
-      if (next.blocked || !previous) return initial;
+  return linkedSignal<VariableInputPin, string | null>({
+    source: variableInput(variable).scope,
+    computation: ({ run, context }, previous) => {
+      // A failed retry changes transport epoch but not the local Step-0 editor.
+      // Only its text survives. Button presses and live writes still require the original epoch.
+      const old = previous?.source;
       if (
-        next.key !== previous.source.key ||
-        !sameEditableSchema(next.info, previous.source.info) ||
-        next.session !== previous.source.session
+        previous &&
+        old?.context === context &&
+        context.staging &&
+        !old.run.ready &&
+        !run.ready &&
+        old.run.instance === run.instance &&
+        old.run.runSequence === run.runSequence
       ) {
-        return initial;
+        return previous.value;
       }
-      return previous.value;
+      return initial;
     },
   });
 }

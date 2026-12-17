@@ -10,6 +10,7 @@ import {
   normalizeProvenance,
 } from '@vehicle-sil/gui-client';
 import { MeasurePipe } from '../core/format/measure-pipe';
+import { RunAction } from '../core/session/run-action';
 import { FindingsList } from '../widgets/findings-list';
 import {
   TONE_MARKS,
@@ -27,7 +28,7 @@ import { formatCallFrame } from './scenario-panel';
 /** 実行の結果: 結果と、どう終わったか、時間の進み方、シナリオ出典・パラメータ、理由（所見）。 */
 @Component({
   selector: 'app-result-panel',
-  imports: [MatButtonModule, FindingsList, MeasurePipe],
+  imports: [MatButtonModule, FindingsList, MeasurePipe, RunAction],
   template: `
     <!-- ランチャーの英語の値（result、simulation、interrupted_by）は、日本語の横に並べず title に置く -->
     <div class="outcome-row">
@@ -42,6 +43,7 @@ import { formatCallFrame } from './scenario-panel';
           class="rerun"
           data-testid="result-rerun"
           [disabled]="!rerunAllowed()"
+          appRunAction
           (click)="rerun.emit()"
           i18n
         >

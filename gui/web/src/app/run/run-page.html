@@ -90,6 +90,8 @@
         data-testid="run-disconnect-monitor-and-start"
         [disabled]="disconnectingAndStarting()"
         [attr.aria-busy]="disconnectingAndStarting() || null"
+        appRunAction
+        [appRunActionContext]="launchRevision"
         (click)="disconnectMonitorAndStart()"
       >
         @if (disconnectingAndStarting()) {

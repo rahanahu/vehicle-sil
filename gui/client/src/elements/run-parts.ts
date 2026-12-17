@@ -1,35 +1,17 @@
 // The parts of the run: status, the run buttons and the time controls.
-import {
-  ActionError,
-  buildCanonicalLaunchRequest,
-  isSpeedWithinLimits,
-  onUiTextChange,
-  reduceLaunchDraft,
-  uiText,
-  watch,
-} from '../index';
+import { ActionError, isSpeedWithinLimits, onUiTextChange, uiText, watch } from '../index';
 import type {
-  CanonicalStartRequest,
   DraftSpeed,
   Front,
   FrontStatus,
   Intent,
   LaunchDraft,
-  LaunchDraftPatch,
   Reason,
   RunTarget,
   SpeedPreference,
 } from '../index';
-import { copyIntent, buttonOverride } from './intent-override';
-import {
-  Part,
-  DraftPart,
-  canonicalHandle,
-  h,
-  isQuietReason,
-  setData,
-  syncDraftServerDefault,
-} from './part';
+import { copyIntent } from './intent-override';
+import { Part, DraftPart, canonicalHandle, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
   bindPinnedRunButton,
@@ -114,73 +96,6 @@ const RUN_OPTION_KEY: Record<RunOptionAttr, RunOptionKey> = {
   'record-events': 'record_events',
   'free-run': 'freeRun',
 };
-
-/**
- * Evaluates an explicit `.intent` override on `<vsil-run-controls>` strictly through `reduceLaunchDraft` and
- * `buildCanonicalLaunchRequest` so it NEVER bypasses file/scenario confirmation, free-run stripping, or mutual
- * exclusion rules.
- */
-function evaluateStartWithIntentOverride(
-  client: Front,
-  draft: LaunchDraft,
-  overrideIntent: Intent,
-): { readonly startRequest: CanonicalStartRequest | null; readonly refusal: Reason | null } {
-  syncDraftServerDefault(draft);
-  const snap = draft.get();
-  if (snap.disposed) {
-    return {
-      startRequest: null,
-      refusal: { code: 'closed', message: 'the launch draft was disposed' },
-    };
-  }
-  const rawStatusFile = client.status.get().file ?? client.low.app.get()?.initial_file ?? null;
-  const liveStatusFile =
-    typeof rawStatusFile === 'string' && rawStatusFile.length > 0 ? rawStatusFile : null;
-  if (
-    snap.mode === 'server-default' &&
-    snap.selection.file.kind === 'unset' &&
-    snap.file !== liveStatusFile
-  ) {
-    return {
-      startRequest: null,
-      refusal: { code: 'file-unselected', message: 'configuration file is still updating' },
-    };
-  }
-  const { draftPatch, hasSpeed, speed } = buttonOverride(overrideIntent);
-  if (!hasSpeed) {
-    const invalidSpeed = snap.blockingReasons.find((r) => r.code === 'invalid-speed');
-    if (invalidSpeed) {
-      return { startRequest: null, refusal: invalidSpeed };
-    }
-  }
-  const baseState = { selection: snap.selection, validation: snap.validation };
-  const merged = reduceLaunchDraft(baseState, { type: 'update', patch: draftPatch }).state;
-
-  const lowLimits = client.low.limits.get();
-  const statusFile = snap.mode === 'server-default' ? snap.file : liveStatusFile;
-  const preferredSpeed: DraftSpeed | null = hasSpeed
-    ? speed
-    : (snap.checkRequest?.intent.speed ?? snap.startRequest?.intent.speed ?? null);
-
-  const built = buildCanonicalLaunchRequest(merged, {
-    mode: snap.mode,
-    fixedFile: snap.mode === 'fixed' ? snap.file : null,
-    configs: snap.configs,
-    scenarios: snap.scenarios,
-    statusFile,
-    preferredSpeed,
-    speedLimits: {
-      min: lowLimits.speed_min,
-      max: lowLimits.speed_max,
-      defaultSpeed: lowLimits.speed_default,
-      fastest: lowLimits.speed_min !== lowLimits.speed_max,
-    },
-    checkResult: snap.check.result,
-    checkResultScenario: snap.scenario,
-    lastCheckedConnect: snap.selection.connect,
-  });
-  return { startRequest: built.startRequest, refusal: built.startRefusal };
-}
 
 /**
  * `<vsil-run-controls>`: Start (via `LaunchDraft.start()`, refusing unconfirmed drafts with 0 `POST /api/run`),
@@ -366,7 +281,6 @@ export class VsilRunControlsElement extends DraftPart {
     startBtn.setAttribute('aria-describedby', startWhy.id);
     setData(startBtn, 'action', 'start');
 
-    let intentStartInFlight = false;
     const syncStart = () => {
       if (!alive()) return;
       if (frontMismatch) {
@@ -375,42 +289,32 @@ export class VsilRunControlsElement extends DraftPart {
         startWhy.textContent = reasonText(mismatchReason);
         return;
       }
-      syncDraftServerDefault(draft);
-      if (!alive()) return;
-      const snap = draft.get();
+      // Updating the server-default file can synchronously replace the
+      // override and repaint this button from its setter.
+      const intent = this.#intent;
+      const snap = draft.previewStart(intent);
+      if (!alive() || this.#intent !== intent) return;
       if (
         !snap.disposed &&
         snap.file !== null &&
         snap.scenarios.status === 'idle' &&
         !snap.selection.freeRun &&
-        (snap.selection.scenario !== null || Boolean(this.#intent?.scenario))
+        snap.selection.scenario !== null
       ) {
         void draft.reloadScenarios().catch(() => undefined);
         // reloadScenarios() synchronously commits 'loading' and re-enters syncStart(); bail out if superseded.
-        if (!alive() || draft.get() !== snap) return;
+        return;
       }
       const ctrl = client.controls.get().start;
-      let draftRefusal: Reason | null = snap.disposed
-        ? { code: 'closed', message: 'the launch draft was disposed' }
-        : snap.startRefusal;
-      let effectiveRequest: CanonicalStartRequest | null = snap.startRequest;
-      if (this.#intent !== null) {
-        const evaluated = evaluateStartWithIntentOverride(client, draft, this.#intent);
-        draftRefusal = evaluated.refusal;
-        effectiveRequest = evaluated.startRequest;
-      }
-      const busyReason: Reason | null = intentStartInFlight
-        ? { code: 'busy', message: 'a launch start is already in progress on this draft' }
-        : null;
-      const effectiveReason = !ctrl.ok ? ctrl.reason : (draftRefusal ?? busyReason);
-      const ok =
-        ctrl.ok &&
-        draftRefusal === null &&
-        effectiveRequest !== null &&
-        !snap.disposed &&
-        !snap.disconnectingMonitor &&
-        !intentStartInFlight &&
-        (this.#intent !== null || snap.canStart);
+      const ok = snap.canStart;
+      const effectiveReason: Reason | null = !ctrl.ok
+        ? ctrl.reason
+        : snap.disposed
+          ? { code: 'closed', message: 'the launch draft was disposed' }
+          : (snap.startRefusal ??
+            (ok
+              ? null
+              : { code: 'busy', message: 'a launch start is already in progress on this draft' }));
       const caution = ok ? ctrl.caution : null;
 
       startBtn.setAttribute('aria-disabled', String(!ok));
@@ -442,63 +346,7 @@ export class VsilRunControlsElement extends DraftPart {
               new ActionError(mismatchReason.code, mismatchReason.message, 'refused'),
             );
           }
-          if (this.#intent === null) {
-            return draft.start().then(() => undefined);
-          }
-          if (intentStartInFlight) {
-            return Promise.reject(
-              new ActionError(
-                'busy',
-                'a launch start is already in progress on this draft',
-                'refused',
-              ),
-            );
-          }
-          const evaluated = evaluateStartWithIntentOverride(client, draft, this.#intent);
-          if (evaluated.refusal !== null || evaluated.startRequest === null) {
-            const refusal = evaluated.refusal ?? {
-              code: 'file-unselected',
-              message: 'select a configuration file before starting',
-            };
-            return Promise.reject(new ActionError(refusal.code, refusal.message, 'refused'));
-          }
-          const startCtrl = client.controls.get().start;
-          if (!startCtrl.ok) {
-            return Promise.reject(
-              new ActionError(
-                startCtrl.reason?.code ?? 'refused',
-                startCtrl.reason?.message ?? 'start is not available right now',
-                'refused',
-              ),
-            );
-          }
-          const req = evaluated.startRequest;
-          intentStartInFlight = true;
-          syncStart();
-          let startPromise: Promise<unknown>;
-          try {
-            startPromise = client.run.start(req.intent, {
-              file: req.file,
-              ...(req.parameters && req.parameters.length > 0
-                ? { parameters: req.parameters }
-                : {}),
-            });
-          } catch (error) {
-            intentStartInFlight = false;
-            syncStart();
-            return Promise.reject(error);
-          }
-          return startPromise
-            .then(
-              () => undefined,
-              (error) => {
-                throw error;
-              },
-            )
-            .finally(() => {
-              intentStartInFlight = false;
-              syncStart();
-            });
+          return draft.start({ override: this.#intent ?? undefined }).then(() => undefined);
         },
       }),
     );
@@ -556,8 +404,10 @@ export class VsilRunControlsElement extends DraftPart {
       }
     }
 
-    const optionOverrides = (): LaunchDraftPatch =>
-      this.#intent === null ? {} : buttonOverride(this.#intent).draftPatch;
+    const overridden = (key: RunOptionKey) =>
+      key !== 'freeRun' && this.#intent && key in this.#intent
+        ? this.#intent[key] === true
+        : undefined;
 
     const makeOption = (attr: RunOptionAttr, key: RunOptionKey) => {
       const input = h('input', { type: 'checkbox', 'data-option': attr });
@@ -569,7 +419,7 @@ export class VsilRunControlsElement extends DraftPart {
       const label = h('label', { class: 'vsil-run-option' }, input, text);
       input.addEventListener('change', () => {
         if (!alive() || frontMismatch) return;
-        if (optionOverrides()[key] !== undefined) {
+        if (overridden(key) !== undefined) {
           syncOptionsFromDraft();
           return;
         }
@@ -600,11 +450,10 @@ export class VsilRunControlsElement extends DraftPart {
     const syncOptionsFromDraft = () => {
       if (!alive() || frontMismatch) return;
       const sel = draft.get().selection;
-      const overrides = optionOverrides();
       this.#syncingAttr = true;
       try {
         for (const opt of allOptions) {
-          const override = overrides[opt.key];
+          const override = overridden(opt.key);
           const locked = override !== undefined;
           const on = override ?? sel[opt.key];
           opt.input.checked = on;

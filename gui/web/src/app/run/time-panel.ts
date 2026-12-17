@@ -4,6 +4,7 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { RunTarget, Speed, normalizeNumberText } from '@vehicle-sil/gui-client';
 import { MeasurePipe } from '../core/format/measure-pipe';
+import { RunAction } from '../core/session/run-action';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { controlLine, reasonLine } from '../widgets/control-labels';
 import { failureLine, latenessText, speedLabel } from './labels';
@@ -29,7 +30,14 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
  */
 @Component({
   selector: 'app-time-panel',
-  imports: [MatButtonModule, MatFormFieldModule, MatInputModule, MeasurePipe, SpeedPicker],
+  imports: [
+    RunAction,
+    MatButtonModule,
+    MatFormFieldModule,
+    MatInputModule,
+    MeasurePipe,
+    SpeedPicker,
+  ],
   template: `
     @let target = time.target();
     <dl class="facts">
@@ -100,7 +108,7 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
       </p>
     }
     <!-- Enter は form の暗黙の送信で送る: 日本語入力の変換を確定する Enter では、ブラウザーは送らない -->
-    <form class="row" (submit)="sendStep($event, target)">
+    <form class="row" appRunAction (submit)="sendStep($event, target)">
       <mat-form-field class="ms" subscriptSizing="dynamic">
         <mat-label i18n>ステップ送りの量（ms）</mat-label>
         <input
@@ -165,6 +173,7 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
         [disabled]="!canSetSpeed()"
         disabledInteractive
         [attr.aria-describedby]="speedWhy() ? 'time-speed-why' : null"
+        appRunAction
         (click)="setSpeed(target)"
         i18n
       >

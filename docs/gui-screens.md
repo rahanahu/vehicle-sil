@@ -8,6 +8,10 @@ An Angular app in `gui/web`. It is built only on the client library and its Angu
 
 For starting and configuring the GUI server, time control, scenarios, and ECU variables, see [gui.md](gui.md). For building your own screen with `--web`, see [gui-custom-screen.md](gui-custom-screen.md).
 
+Use a mouse, a keyboard or both. Touch, multitouch, pen and combinations involving them are unsupported. These inputs can still issue commands, even to a replacement run.
+
+If the run or server changes during a press, release the button or key and start a new action. Check the current run before trying again. A change can close an open list or confirmation dialog and cancel a drag or numeric edit. Focus the replacement slider or list again before using the keyboard. If the next run's settings change while you hold Start, review them and press Start again.
+
 ## Features
 
 | Feature | Details |

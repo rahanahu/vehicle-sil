@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { VariableRef } from '@vehicle-sil/gui-client';
+import { RunAction } from '../core/session/run-action';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
 
@@ -11,12 +12,14 @@ import { VariableFrame } from './variable-frame';
 @Component({
   selector: 'app-switch-widget',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatSlideToggleModule, VariableFrame],
+  imports: [RunAction, MatSlideToggleModule, VariableFrame],
   template: `
     <app-variable-frame [variable]="variable" [label]="label()" [writable]="true">
       <mat-slide-toggle
         data-testid="widget-control"
         [checked]="checked()"
+        appRunAction
+        [appRunActionContext]="variable.editContext"
         [disabled]="variable.block() !== null"
         disabledInteractive
         [aria-labelledby]="variable.id + '-name'"

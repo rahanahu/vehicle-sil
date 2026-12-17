@@ -260,7 +260,7 @@ describe('the buttons', () => {
     expect(buttons(part).map((b) => b.dataset['action'])).toEqual(['start', 'stop', 'force-stop']);
   });
 
-  it('starts with the page selection, and the intent property wins via canonical LaunchDraft rules', async () => {
+  it('serializes normal and overridden starts on one draft and applies the next intent', async () => {
     front.spies.scenarios.mockResolvedValue([
       { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
       { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
@@ -275,6 +275,11 @@ describe('the buttons', () => {
     );
     part.intent = { scenario: 'scenarios/b.yaml' };
     button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    await settle();
+    button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    expect(scope(front).draft.get().selection.scenario).toBe('scenarios/a.yaml');
     expect(front.spies.start).toHaveBeenLastCalledWith(
       { scenario: 'scenarios/b.yaml', variant: 'v1' },
       { file: 'simulation.yaml' },
@@ -286,6 +291,46 @@ describe('the buttons', () => {
     expect(button(part, 'Start').dataset['reason']).toBe('scenario-not-listed');
     button(part, 'Start').click();
     expect(front.spies.start).toHaveBeenCalledTimes(beforeRefused);
+  });
+
+  it('agrees with direct starts for cleared keys, invalid speeds and temporary unlocks', async () => {
+    const part = await mount('vsil-run-controls', front);
+    const { draft, speedPreference } = scope(front);
+    const start = button(part, 'Start');
+    draft.setConnect('CAN1', 'tap');
+    draft.update({ record_can: true });
+    speedPreference.setPreferred(1e20);
+    const locked = draft.get();
+    // JavaScript callers can explicitly clear a field using undefined.
+    part.intent = { record_can: undefined, connect: undefined } as unknown as typeof part.intent;
+    expect(start.dataset['reason']).toBe('invalid-speed');
+    speedPreference.setPreferred(2);
+    expect(draft.get().revision).toBe(locked.revision);
+    expect(start.getAttribute('aria-disabled')).toBe('false');
+    expect(draft.previewStart(part.intent).startRequest?.intent).toEqual({ speed: 2 });
+    start.click();
+    await settle();
+    await draft.start({ override: part.intent! });
+    expect(front.spies.start.mock.calls).toEqual([
+      [{ speed: 2 }, { file: 'simulation.yaml' }],
+      [{ speed: 2 }, { file: 'simulation.yaml' }],
+    ]);
+    for (const speed of [0, -1, NaN, Infinity]) {
+      part.intent = { connect: {}, speed };
+      expect(start.dataset['reason']).toBe('invalid-speed');
+      start.click();
+      await expect(draft.start({ override: part.intent })).rejects.toMatchObject({
+        code: 'invalid-speed',
+      });
+    }
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    part.intent = null;
+    start.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { record_can: true, connect: { CAN1: 'tap' } },
+      { file: 'simulation.yaml' },
+    );
   });
 
   it('uses the assigned intent for both the locked checkbox and Start until reassigned', async () => {

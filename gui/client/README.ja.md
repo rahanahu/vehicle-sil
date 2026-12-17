@@ -599,6 +599,8 @@ if (controls) {
 
 SPA で編集を維持するには、画面切替で破棄されない位置に親を置きます。同じ `Front` や同名ファイルを使う別の親とは編集を共有しません。固定ファイルの部品は選択中のファイルと名前が一致しても自動で合流しません。別の DOM へは `run.client = owner.front` と `run.draft = owner.draft` を指定します。時間部品には `time.client = owner.front` と `time.speedPreference = owner.speedPreference` を指定します。ファイル変更後も `record_after_fail_ms` の値は残ります。シナリオが無効な間は送信されません。
 
+`draft.previewStart(intent)` でボタンの上書きを適用した起動条件と拒否理由を確認できます。`draft.start({ override: intent })` は送信直前に同じ規則で再評価します。どちらも下書きや希望速度を上書きしません。同じ下書きの起動処理が進行中なら、別のボタンからの起動も `busy` で拒否します。 省略した項目は下書きの値を使います。JavaScript で明示的に `undefined` を渡すと、その項目を解除します。
+
 `controls.intent` は代入時に配列・辞書を含めて値をコピーします。読み出した値もコピーです。変更するときは `controls.intent = { ...controls.intent, start_paused: false }` のように再代入してください。`controls.intent = null` で上書きを解除し、ドラフトの値に戻せます。
 
 希望速度は `owner.speedPreference.setPreferred(2)` で指定します。実時間固定中は実効値が1になり、希望値は保持します。実行中の速度変更には対象を確認する時間操作部品を使います。

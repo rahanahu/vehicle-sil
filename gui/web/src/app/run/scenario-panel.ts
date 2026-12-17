@@ -12,6 +12,7 @@ import {
 } from '@vehicle-sil/gui-client';
 import { normalizeTimelineApiPath } from '../can/can-replay';
 import { LanguageChoice } from '../core/i18n/language-choice';
+import { RunAction } from '../core/session/run-action';
 import { paramProvenanceLabel, scenarioOutcomeLabel, stepStateLabel } from './labels';
 import { TimelineView } from './timeline-view';
 
@@ -67,7 +68,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
  */
 @Component({
   selector: 'app-scenario-panel',
-  imports: [MatButtonModule, MatMenuModule, TimelineView],
+  imports: [MatButtonModule, MatMenuModule, RunAction, TimelineView],
   template: `
     @let s = scenario();
     <div class="top-row">
@@ -144,6 +145,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
               class="rerun-tail"
               data-testid="rerun-with-tail"
               [disabled]="rerunAllowed() === false"
+              appRunAction
               (click)="rerunWithTail.emit(tailMs)"
               i18n
             >
@@ -158,6 +160,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
             class="rerun"
             data-testid="scenario-rerun"
             [disabled]="!rerunAllowed()"
+            appRunAction
             (click)="rerun.emit()"
             i18n
           >

@@ -3,6 +3,7 @@ import { MatSelect, MatSelectModule } from '@angular/material/select';
 import { VariableRef } from '@vehicle-sil/gui-client';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
+import { variableInput, type VariableInputPin } from './variable-state';
 
 /**
  * 選択肢: 列挙の変数の項目を選んで書く。一覧を開いて選んだときだけ書く（閉じたまま矢印キーや文字を押しても
@@ -14,20 +15,22 @@ import { VariableFrame } from './variable-frame';
   imports: [MatSelectModule, VariableFrame],
   template: `
     <app-variable-frame [variable]="variable" [label]="label()" [writable]="true">
-      <mat-select
-        class="select"
-        data-testid="widget-control"
-        [value]="selected()"
-        [placeholder]="text()"
-        [disabled]="variable.block() !== null"
-        [aria-labelledby]="variable.id + '-name'"
-        [attr.aria-describedby]="variable.id + '-why'"
-        (selectionChange)="choose($event.value)"
-      >
-        @for (item of items(); track item.value) {
-          <mat-option [value]="item.value">{{ item.name }}</mat-option>
-        }
-      </mat-select>
+      @for (scope of [selectionInput.scope()]; track scope.run) {
+        <mat-select
+          class="select"
+          data-testid="widget-control"
+          [value]="selected()"
+          [placeholder]="text()"
+          [disabled]="variable.block() !== null"
+          [aria-labelledby]="variable.id + '-name'"
+          [attr.aria-describedby]="variable.id + '-why'"
+          (selectionChange)="choose(scope, $event.value)"
+        >
+          @for (item of items(); track item.value) {
+            <mat-option [value]="item.value">{{ item.name }}</mat-option>
+          }
+        </mat-select>
+      }
     </app-variable-frame>
   `,
   styles: `
@@ -42,6 +45,7 @@ export class SelectWidget {
   readonly label = input<string | null | undefined>(null);
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
   protected readonly variable = bindVariable(this.ref);
+  protected readonly selectionInput = variableInput(this.variable);
   private readonly select = viewChild.required(MatSelect);
   protected readonly items = computed(() => this.variable.info()?.enum ?? []);
   private readonly shown = computed(
@@ -54,9 +58,9 @@ export class SelectWidget {
   });
   protected readonly text = computed(() => this.variable.text(this.shown()));
 
-  protected choose(value: number): void {
+  protected choose(scope: VariableInputPin, value: number): void {
     // 一覧から選んだときは、閉じる前にここへ来る（MatSelect は選んでから閉じる）
-    if (this.select().panelOpen) {
+    if (this.select().panelOpen && this.selectionInput.isCurrent(scope)) {
       this.variable.write(value);
       return;
     }

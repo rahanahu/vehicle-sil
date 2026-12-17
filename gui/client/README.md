@@ -599,6 +599,8 @@ Within `<vsil-session>` (or with an explicit `.draft` / `.speedPreference` prop)
 
 For SPA navigation, keep the session mounted above the changing view. Separate sessions keep separate edits even on the same Front or file. A fixed-file part never joins a selector just because the file names match. Across DOM trees, set `run.client = owner.front` and `run.draft = owner.draft`. For time controls, set `time.client = owner.front` and `time.speedPreference = owner.speedPreference`. File changes retain `record_after_fail_ms`. It is omitted while the scenario is inactive.
 
+Use `draft.previewStart(intent)` to inspect the effective request and refusal for a button override. `draft.start({ override: intent })` evaluates the same rules again at dispatch. Both preserve the draft and preferred speed. A pending start on the same draft blocks other buttons with `busy`. Omitted keys inherit their draft values. JavaScript callers can clear a key by explicitly passing `undefined`.
+
 Assigning `controls.intent` takes a snapshot, including lists and dictionaries. Reading it returns a copy. To change an override, reassign it (for example, `controls.intent = { ...controls.intent, start_paused: false }`). Set `controls.intent = null` to return to the draft values.
 
 Use `owner.speedPreference.setPreferred(2)` for the next run. A real-time lock forces effective speed 1 without overwriting the preference. Use the time control to change a live run.

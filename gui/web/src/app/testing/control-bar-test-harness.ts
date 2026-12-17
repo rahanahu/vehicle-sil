@@ -21,6 +21,7 @@ import { RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { ACTION_GUARD } from '../run/run-outcome';
+import { mockRunInputLifetime } from './run-input-lifetime-mock';
 
 type ControlReason = { code: string; message: string } | null;
 export interface FakeControl {
@@ -310,6 +311,7 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
     onRunPage,
     otherSelection,
     draft: {
+      get: draftSnapshot,
       setFreeRun: (enabled: boolean) => {
         calls.setFreeRun.push(enabled);
         draftSnapshot.update((snap) => ({
@@ -394,6 +396,7 @@ export type ControlBarMocks = ReturnType<typeof createControlBarMocks>;
 export function controlBarProviders(mocks: ControlBarMocks, actionGuard = 0): Provider[] {
   return [
     { provide: ACTION_GUARD, useValue: actionGuard },
+    mockRunInputLifetime(mocks.target),
     { provide: ServerConnection, useValue: mocks.server },
     { provide: SimulationTime, useValue: mocks.time },
     { provide: RunCommands, useValue: mocks.runCommands },

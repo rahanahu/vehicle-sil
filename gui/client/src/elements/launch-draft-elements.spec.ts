@@ -1881,6 +1881,27 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     );
   });
 
+  it('uses the latest override if a file change replaces it inside the click', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'a.yaml' });
+    const run = document.createElement('vsil-run-controls');
+    run.intent = { speed: 1e9 };
+    const off = front.status.subscribe((s) => {
+      if (s.file === 'b.yaml') run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    });
+    const session = scope(front);
+    session.append(run);
+    await settle();
+    session.draft.subscribe((s) => {
+      if (s.file === 'b.yaml' && run.intent?.speed !== 2) run.intent = { speed: 2 };
+    });
+    session.draft.update({ variant: 'old', connect: { CAN1: 'vcan0' } });
+    front.cells.status.patch({ file: 'b.yaml' });
+    off();
+    await settle();
+    expect(front.spies.start.mock.calls).toEqual([[{ speed: 2 }, { file: 'b.yaml' }]]);
+  });
+
   it('syncs server-default file shifts before .intent-override Start during early status notifications', async () => {
     const front = fakeFront();
     front.cells.status.patch({ link: 'online', run: 'none', file: 'a.yaml' });

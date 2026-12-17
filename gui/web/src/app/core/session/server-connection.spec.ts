@@ -9,6 +9,7 @@ import {
 import { AuthToken } from '../auth/auth-token';
 import { SOCKET_FACTORY } from './gui-client';
 import { ServerConnection } from './server-connection';
+import { RunInputLifetime } from './run-input-lifetime';
 
 // 包みの試験: ライブラリの状態が signal に写ること、トークンの扱い、寿命。要約と事象の当て方は gui/client の試験。
 describe('ServerConnection', () => {
@@ -52,6 +53,28 @@ describe('ServerConnection', () => {
     expect(run.ready()).toBe(true);
     expect(run.session()?.result?.result).toBe('passed');
     expect(run.lastEventAt()).toBeGreaterThan(0);
+  });
+
+  it('expires a desktop input after an A → B → A transition in one WS batch', () => {
+    const connection = TestBed.inject(ServerConnection);
+    const lifetime = TestBed.inject(RunInputLifetime);
+    const socket = fake.last();
+    socket.open();
+    play('ws-pass');
+    const previous = lifetime.capture();
+    expect(previous.target).not.toBeNull();
+    const sessions = examples.get('ws-pass')!.server as readonly {
+      type: string;
+      session: Readonly<Record<string, unknown>>;
+    }[];
+    const initial = sessions.filter((message) => message.type === 'session').at(-1)!.session;
+    socket.send({ type: 'session', stream_seq: 100, session: { ...initial, id: 'replacement' } });
+    socket.send({ type: 'session', stream_seq: 101, session: initial });
+    vi.advanceTimersByTime(BATCH_MS);
+    expect(connection.ready()).toBe(true);
+    expect(lifetime.capture().target).toEqual(previous.target);
+    expect(lifetime.isCurrent(previous)).toBe(false);
+    expect(lifetime.isCurrent(lifetime.capture())).toBe(true);
   });
 
   it('hands the batches it read to whoever subscribes', () => {
