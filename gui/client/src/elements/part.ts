@@ -1,5 +1,5 @@
 // The base of the parts: a light-DOM element that binds to its explicit `.client`, an ancestor `<vsil-session>`, or
-// the page's shared connection (`connect()`) while it is in the document.
+// (only for parts that need no launch settings) the page's shared connection.
 import { connect, watch } from '../index';
 import type { Front, FrontControls, LaunchDraft, OperationName, SpeedPreference } from '../index';
 import { onReasonTextChange, reasonText } from './reasons';
@@ -195,8 +195,8 @@ export function parseQuietAttr(raw: string | null): ((code: string) => boolean) 
  * callbacks with `own()`.
  *
  * - Draws into one `<span class="vsil">` that it appends; children the page put in the element stay.
- * - Resolves its `Front` in strict priority order: explicit `.client`, nearest ancestor `<vsil-session>`, else shared
- *   `connect()`. Never calls `close()` on a borrowed or injected `Front`.
+ * - Resolves its `Front` in strict priority order: explicit `.client`, nearest ancestor `<vsil-session>`, then shared
+ *   `connect()` only for parts that need no session. Never calls `close()` on a borrowed or injected `Front`.
  * - Binds when entering the document, unbinds when leaving, and rebinds when an observed attribute, `.client`, or
  *   ancestor `<vsil-session>` changes.
  */

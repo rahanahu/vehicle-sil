@@ -470,13 +470,20 @@ it('round trips effective request files and atomically clears file fields before
   draft.update({ record_events: true });
   const { vehicle_sil_run_request, speed, ...patch } = JSON.parse(request);
   expect(vehicle_sil_run_request).toBe(1);
-  const current = draft.get().selection.file;
-  draft.reset();
-  if (current.kind === 'explicit') draft.setFile(current.file);
-  draft.update(patch);
-  expect(draft.get().startRequest?.file).toBe('selected.yaml');
-  speedPreference.setPreferred(speed ?? null);
-  expect(draft.get().startRequest!.intent).toEqual({ variant: 'eco', record_can: true, speed: 2 });
+  const replacement = document.createElement('vsil-session');
+  replacement.client = front;
+  replacement.file = draft.get().file!;
+  replacement.speedPreference.setPreferred(speed ?? null);
+  replacement.draft.update(patch);
+  expect(replacement.draft.get().startRequest?.file).toBe('selected.yaml');
+  expect(replacement.draft.get().startRequest!.intent).toEqual({
+    variant: 'eco',
+    record_can: true,
+    speed: 2,
+  });
+  expect(draft.get().selection.record_events).toBe(true);
+  document.body.append(replacement);
+  replacement.remove();
   draft.update({ record_after_fail_ms: 5000, connect: { CAN1: 'vcan0' } });
   const abort = new AbortController();
   const snapshots: unknown[] = [];

@@ -259,7 +259,11 @@ it('keeps the next client preference installed during previous draft disposal', 
   host.append(run);
   document.body.append(host);
   await settle();
+  const previous = host.speedPreference;
   old.subscribe((s) => {
+    if (s.disposed) void host.speedPreference;
+  });
+  previous.subscribe((s) => {
     if (s.disposed) {
       const next = host.speedPreference;
       next.setPreferred(2);
@@ -282,5 +286,31 @@ it('keeps the next client preference installed during previous draft disposal', 
   host.remove();
   other.dispose();
   await settle();
+  expect(a.subscriptions() + b.subscriptions()).toBe(0);
+});
+
+it('never exposes a new preference to a retiring draft', async () => {
+  const a = fakeFront(),
+    b = fakeFront();
+  const host = document.createElement('vsil-session');
+  host.client = a;
+  host.file = 'a.yaml';
+  document.body.append(host);
+  const old = host.draft;
+  const pref = createSpeedPreference(b, { initialPreferred: 5 });
+  host.speedPreference = pref;
+  const observations: boolean[] = [];
+  old.subscribe((s) => {
+    observations.push(s.disposed);
+    if (s.canStart) void old.start();
+  });
+  host.client = b;
+  await settle();
+  expect(a.spies.start).not.toHaveBeenCalled();
+  expect(observations).toEqual([true]);
+  expect(host.draft.get().startRequest?.intent.speed).toBe(5);
+  host.remove();
+  await settle();
+  pref.dispose();
   expect(a.subscriptions() + b.subscriptions()).toBe(0);
 });

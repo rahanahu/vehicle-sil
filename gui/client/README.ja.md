@@ -327,10 +327,11 @@ try {
 既定の 100 ms ポーリング・100 ms バッチはバックグラウンド負荷を抑えます。`batchMs` を省略した接続（`--web` 画面での `await connect()` を含む）では、より短い周期（`{ periodMs: 20 }`）の watch を開くと WebSocket バッチ間隔も自動で短縮し、watch を閉じると 100 ms に戻ります。複数変数を 1 フレーム 1 スナップショットでティアリングなく受け取りつつ、変数スナップショットが変わる前の Run 状態遷移（`ended` -> 次の Run の `starting` 等）でも即座に表示を切り替えるには、**`client.variables(...)` と `client.status.subscribe()` の両方**を購読して、**初回サンプル待ち**・**実行中（live）**・**一時停止中（paused）**・**古い値（stale: ECU 切断時などのキャッシュ値）**・**終了済み Run の最終値**・**サンプルなし終了**・**次の Run** を区別します（`status.run_id` は内部形式を仮定しない不透明な文字列として扱い、連続する Run で先頭部分が一致し得るため先頭だけを切り詰めずフル ID で比較・表示してください）:
 
 ```ts
-import { connect, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
+import '@vehicle-sil/gui-client/elements';
+import type { VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // batchMs を省略すると、下の watch が有効な間だけ自動で 20 ms バッチへ短縮される
-const client = document.querySelector('vsil-session')?.front ?? (await connect());
+const client = document.querySelector('vsil-session')!.front;
 
 const SIGNALS = {
   speed: 'Engine.engine.speed',

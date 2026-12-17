@@ -327,10 +327,11 @@ try {
 The default 100 ms polling and 100 ms batching keep background overhead low. When `batchMs` is omitted (including `await connect()` in `--web` screens), opening a shorter watch (`{ periodMs: 20 }`) automatically shrinks WebSocket batching to match and restores 100 ms when the watch closes. Subscribe to **both** `client.variables(...)` and `client.status.subscribe()` so the display updates on variable snapshots as well as run-status transitions that occur before the variable snapshot changes (such as `ended` -> next run `starting`), while clearly distinguishing **waiting for first sample**, **live**, **paused**, **stale** (e.g., ECU disconnected with a cached value), **final value of ended run**, **ended (no sample)**, and **next run** (treat `status.run_id` as an opaque string and compare/display it in full rather than truncating to a leading prefix, since consecutive runs can share the same prefix):
 
 ```ts
-import { connect, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
+import '@vehicle-sil/gui-client/elements';
+import type { VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // Omitting batchMs automatically shrinks batching to 20 ms while the watch below is active
-const client = document.querySelector('vsil-session')?.front ?? (await connect());
+const client = document.querySelector('vsil-session')!.front;
 
 const SIGNALS = {
   speed: 'Engine.engine.speed',

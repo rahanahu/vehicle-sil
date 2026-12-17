@@ -1535,3 +1535,58 @@ it('keeps the remounted session alive when draft disposal reconnects it', async 
   await settle();
   expect(speed.get().disposed).toBe(true);
 });
+
+for (const resource of ['draft', 'speedPreference'] as const) {
+  it(`retires old fixed files before a synchronous DOM move from ${resource} disposal`, async () => {
+    const a = fakeFront(),
+      b = fakeFront();
+    const host = scope(a);
+    const run = document.createElement('vsil-run-controls');
+    run.file = 'fixed.yaml';
+    host.append(run);
+    await settle();
+    run.querySelector<HTMLInputElement>('[data-option=start-paused]')!.click();
+    host[resource].subscribe((s) => {
+      if (s.disposed) document.body.append(host);
+    });
+    host.client = b;
+    await settle();
+    expect(a.subscriptions()).toBe(0);
+    for (const intent of [null, {}]) {
+      run.intent = intent;
+      run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+      await settle();
+    }
+    expect(a.spies.start).not.toHaveBeenCalled();
+    expect(b.spies.start.mock.calls).toEqual([
+      [{}, { file: 'fixed.yaml' }],
+      [{}, { file: 'fixed.yaml' }],
+    ]);
+    host.remove();
+    await settle();
+    expect(b.subscriptions()).toBe(0);
+  });
+}
+
+it('reading a detached session during disposal does not subscribe again', async () => {
+  const front = fakeFront();
+  const host = scope(front);
+  const draft = host.draft,
+    speed = host.speedPreference;
+  const reads: unknown[] = [];
+  draft.subscribe((s) => {
+    if (s.disposed) reads.push(host.draft);
+  });
+  speed.subscribe((s) => {
+    if (s.disposed) reads.push(host.speedPreference);
+  });
+  host.remove();
+  await settle();
+  expect(reads).toEqual([draft, speed]);
+  expect(front.subscriptions()).toBe(0);
+  document.body.append(host);
+  expect(host.draft).not.toBe(draft);
+  host.remove();
+  await settle();
+  expect(front.subscriptions()).toBe(0);
+});

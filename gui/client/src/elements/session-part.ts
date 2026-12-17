@@ -128,7 +128,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #statusGen = 0;
   #frontGen = 0;
   #clientGen = 0;
-  #closeGen = 0;
+  // A disposal listener can inspect the departing values without accidentally
+  // opening a second set of subscriptions on a detached host.
+  #closing: { draft: LaunchDraft | null; speed: SpeedPreference | null } | null = null;
 
   #injectedDraft: LaunchDraft | null = null;
   #ownedDraft: LaunchDraft | null = null;
@@ -144,7 +146,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   /** Persists across `.client` swaps and attribute updates once enabled by `<vsil-config-select>` or `file-mode="selector"`. */
   #selectorModeEnabled = false;
 
-  readonly #preferredSpeedProxy = new PreferredSpeedProxy();
+  #preferredSpeedProxy = new PreferredSpeedProxy();
   readonly #fixedDrafts = new Map<string, FixedDraftEntry>();
   readonly #borrowers = new Set<VsilPartElement>();
 
@@ -168,7 +170,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
    */
   get draft(): LaunchDraft {
     if (this.#injectedDraft !== null) return this.#injectedDraft;
-    return this.#ensureOwnedDraft(this.front);
+    return this.#closing?.draft ?? this.#ensureOwnedDraft(this.front);
   }
   set draft(value: LaunchDraft | null) {
     const next = canonicalHandle(value);
@@ -188,7 +190,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
    */
   get speedPreference(): SpeedPreference {
     if (this.#injectedSpeedPref !== null) return this.#injectedSpeedPref;
-    return this.#ensureOwnedSpeedPref(this.front);
+    return this.#closing?.speed ?? this.#ensureOwnedSpeedPref(this.front);
   }
   set speedPreference(value: SpeedPreference | null) {
     const next = canonicalHandle(value);
@@ -212,7 +214,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (next === this.#injectedClient) return;
     const clientGen = ++this.#clientGen;
     if (next !== null) {
-      this.#closeGen++;
+      this.#closing = null;
       this.#frontGen++;
       this.#stopOwnedAutoConnect();
       this.#injectedClient = next;
@@ -228,7 +230,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         return;
       }
       if (!this.isConnected) {
-        this.#closeGen++;
+        this.#closing = null;
         this.#frontGen++;
         this.#stopOwnedAutoConnect();
         this.#injectedClient = null;
@@ -236,7 +238,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         created.close();
         return;
       }
-      this.#closeGen++;
+      this.#closing = null;
       this.#frontGen++;
       this.#stopOwnedAutoConnect();
       this.#injectedClient = null;
@@ -244,7 +246,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       this.#ownedStarted = true;
       this.#switchActiveFront(created);
     } else {
-      this.#closeGen++;
+      this.#closing = null;
       this.#frontGen++;
       this.#injectedClient = null;
       this.#switchActiveFront(null);
@@ -439,7 +441,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   }
 
   connectedCallback(): void {
-    this.#closeGen++;
+    this.#closing = null;
     if (this.getAttribute('file-mode') === 'selector' || this.#hasDirectConfigSelect()) {
       this.#selectorModeEnabled = true;
     }
@@ -488,27 +490,32 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#frontGen++;
     this.#stopStatus();
     this.#invalidateBorrowers();
-    const gen = ++this.#closeGen;
     const candidateFront = this.#ownedFront;
     const candidateDraft = this.#ownedDraft;
     const candidateSpeed = this.#ownedSpeedPref;
-    const detached = () => this.#closeGen === gen && !this.isConnected;
+    const closing = { draft: candidateDraft, speed: candidateSpeed };
+    this.#closing = closing;
+    const detached = () => this.#closing === closing && !this.isConnected;
     queueMicrotask(() => {
       // Disposing a resource may synchronously remount this session.
       if (!detached()) return;
-      if (this.#ownedDraft === candidateDraft) this.#disposeOwnedDraft();
-      if (!detached()) return;
-      if (this.#ownedSpeedPref === candidateSpeed) this.#disposeOwnedSpeedPref();
-      if (!detached()) return;
-      this.#disposeAllFixedDrafts();
-      if (!detached()) return;
-      this.#unbindIdleCheck();
-      if (candidateFront !== null && this.#ownedFront === candidateFront) {
-        this.#stopOwnedAutoConnect();
-        this.#ownedFront = null;
-        this.#ownedStarted = false;
-        if (this.#activeFront === candidateFront) this.#activeFront = null;
-        candidateFront.close();
+      try {
+        if (this.#ownedDraft === candidateDraft) this.#disposeOwnedDraft();
+        if (!detached()) return;
+        if (this.#ownedSpeedPref === candidateSpeed) this.#disposeOwnedSpeedPref();
+        if (!detached()) return;
+        this.#disposeAllFixedDrafts();
+        if (!detached()) return;
+        this.#unbindIdleCheck();
+        if (candidateFront !== null && this.#ownedFront === candidateFront) {
+          this.#stopOwnedAutoConnect();
+          this.#ownedFront = null;
+          this.#ownedStarted = false;
+          if (this.#activeFront === candidateFront) this.#activeFront = null;
+          candidateFront.close();
+        }
+      } finally {
+        if (this.#closing === closing) this.#closing = null;
       }
     });
   }
@@ -530,7 +537,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     if (this.#injectedClient !== null) return;
     if (!this.isConnected) {
       if (this.#ownedFront === null) return;
-      this.#closeGen++;
+      this.#closing = null;
       this.#frontGen++;
       this.#stopOwnedAutoConnect();
       const oldOwned = this.#ownedFront;
@@ -548,7 +555,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       nextOwned.close();
       return;
     }
-    this.#closeGen++;
+    this.#closing = null;
     this.#stopOwnedAutoConnect();
     const oldOwned = this.#ownedFront;
     this.#ownedFront = nextOwned;
@@ -719,15 +726,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #startOwnedFront(front: Front): void {
     this.#stopOwnedAutoConnect();
     this.#ownedStarted = true;
-    const low = front.low as
-      | {
-          connect?: () => void;
-          loadApp?: () => Promise<unknown>;
-          app?: { get: () => unknown };
-          connection?: { state: { subscribe: (fn: (s: string) => void) => () => void } };
-        }
-      | undefined;
-    if (typeof low?.connect !== 'function') return;
+    const low = front.low;
     let appLoading = false;
     let stopped = false;
     const ensureAppLoaded = () => {
@@ -736,11 +735,10 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         appLoading ||
         !this.isConnected ||
         this.#ownedFront !== front ||
-        low.app?.get() !== null
+        low.app.get() !== null
       ) {
         return;
       }
-      if (typeof low.loadApp !== 'function') return;
       appLoading = true;
       void low.loadApp().then(
         () => {
@@ -751,15 +749,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         },
       );
     };
-    const unsub =
-      typeof low.connection?.state?.subscribe === 'function'
-        ? low.connection.state.subscribe((connState) => {
-            if (connState === 'open') ensureAppLoaded();
-          })
-        : undefined;
+    const unsub = low.connection.state.subscribe((state) => {
+      if (state === 'open') ensureAppLoaded();
+    });
     this.#ownedAutoConnectStop = () => {
       stopped = true;
-      unsub?.();
+      unsub();
     };
     low.connect();
     ensureAppLoaded();
@@ -804,15 +799,22 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     const gen = this.#frontGen;
     this.#stopStatus();
     this.#activeFront = next;
-    this.#disposeOwnedDraft();
-    if (this.#frontGen !== gen) return;
-    // A draft disposal listener can already have created the new Front's preference.
-    if (next === null || this.#ownedSpeedPrefFront !== next) this.#disposeOwnedSpeedPref();
-    if (this.#frontGen !== gen) return;
-    this.#disposeAllFixedDrafts();
-    if (this.#frontGen !== gen) return;
-    // Synchronously invalidate all borrowing children before exposing the new Front or closing the old one.
+    // Detach the whole previous scope before disposal can synchronously move
+    // the host or create a replacement. No old callback owns the new scope.
+    const draft = this.#ownedDraft;
+    const speed = this.#ownedSpeedPref;
+    const fixed = [...this.#fixedDrafts.values()];
+    this.#ownedDraft = null;
+    this.#ownedDraftFront = null;
+    this.#ownedSpeedPref = null;
+    this.#ownedSpeedPrefFront = null;
+    this.#fixedDrafts.clear();
+    this.#preferredSpeedProxy = new PreferredSpeedProxy();
+    this.#unbindIdleCheck();
     this.#invalidateBorrowers();
+    draft?.dispose();
+    speed?.dispose();
+    for (const entry of fixed) entry.draft.dispose();
     if (this.#frontGen === gen && this.isConnected && next !== null && this.#activeFront === next) {
       this.#bindStatus(next);
     }

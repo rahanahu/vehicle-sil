@@ -315,38 +315,57 @@ A run connected outside keeps real time, so pause and step cannot be used. To us
 
 A test bench can keep its choices in a [request file](../simulation-run.md#request-files---request). A script can read one into the choice of the next run, and save the choice as one; the GUI server writes no file:
 
-```js
-const owner = document.querySelector('vsil-session');
+Use trusted version 1 requests for the same configuration. Place an empty `<div id="bench">` inside a persistent `<vsil-session id="connection">`, with the file input and save button outside the div. Choose a configuration relative to the GUI root. Prepare a complete replacement before displaying it. Save the effective request only. This excludes unfinished edits and staged step-0 writes.
 
-// <input type="file" id="request">: read the request file that the user picks
+```js
+const connection = document.querySelector('#connection');
+const bench = document.querySelector('#bench');
+const config = 'bench/simulation.yaml';
+const directory = config.slice(0, config.lastIndexOf('/') + 1);
+
+function panel({ speed, ...patch }) {
+  const next = document.createElement('vsil-session');
+  next.client = connection.front;
+  next.file = config;
+  next.speedPreference.setPreferred(speed ?? null);
+  next.draft.update(patch);
+  for (const name of ['vsil-scenario-select', 'vsil-run-controls', 'vsil-time-controls']) {
+    next.append(document.createElement(name));
+  }
+  return next;
+}
+bench.replaceChildren(panel({}));
+
 document.querySelector('#request').addEventListener('change', async (event) => {
+  const input = event.target;
+  const file = input.files[0];
+  if (!file) return;
+  const owner = bench.firstElementChild;
   const draft = owner.draft;
   const before = draft.get();
   const preference = owner.speedPreference;
   const preferred = preference.get().preferred;
-  if (!before.file) throw new Error('Select a configuration file first');
-  const file = event.target.files[0];
-  if (!file) return;
-  const request = JSON.parse(await file.text());
-  if (preference !== owner.speedPreference || preference.get().preferred !== preferred ||
-      draft !== owner.draft || draft.get().revision !== before.revision || draft.get().file !== before.file) {
+  const { vehicle_sil_run_request, $schema, ...patch } = JSON.parse(await file.text());
+  if (file !== input.files[0] || owner !== bench.firstElementChild || !owner.isConnected ||
+      owner.front !== connection.front || preference !== owner.speedPreference ||
+      preference.get().preferred !== preferred || draft !== owner.draft ||
+      draft.get().revision !== before.revision || before.file !== config) {
     throw new Error('Launch settings changed during import');
   }
-  delete request.$schema; // for an editor only
-  // Example for trusted version-1 files matching this configuration only.
-  const { vehicle_sil_run_request, speed, ...patch } = request;
   if (vehicle_sil_run_request !== 1) throw new Error('Unsupported request version');
-  draft.reset();
-  if (before.selection.file.kind === 'explicit') draft.setFile(before.selection.file.file);
-  draft.update(patch);
-  preference.setPreferred(speed ?? null);
+  if (patch.scenario) patch.scenario = directory + patch.scenario;
+  bench.replaceChildren(panel(patch));
 });
-// <button type="button" id="save">: save the choice of the next run as a request file
+
 document.querySelector('#save').addEventListener('click', () => {
-  // Export the currently valid effective launch request. Hidden choices are omitted.
-  const plan = owner.draft.get().startRequest;
-  if (!plan) throw new Error('Check launch choices first');
-  const text = JSON.stringify({ vehicle_sil_run_request: 1, ...plan.intent }, null, 2);
+  const plan = bench.firstElementChild.draft.get().startRequest;
+  if (!plan || plan.file !== config) throw new Error('Check launch choices first');
+  const request = { vehicle_sil_run_request: 1, ...plan.intent };
+  if (request.scenario) {
+    if (!request.scenario.startsWith(directory)) throw new Error('Unexpected scenario directory');
+    request.scenario = request.scenario.slice(directory.length);
+  }
+  const text = JSON.stringify(request, null, 2);
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
   link.download = 'request.json';

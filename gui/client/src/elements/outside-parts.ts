@@ -391,6 +391,7 @@ export class VsilConnectElement extends DraftPart {
     };
 
     const open = () => {
+      if (!alive()) return;
       opened = true;
       void list();
     };
