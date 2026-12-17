@@ -730,6 +730,69 @@ describe('PR 5b U1 write elements', () => {
     rig.http.expectNone('api/write');
   });
 
+  it('releases write IDs before unmount and emits one result on reentrant retry', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+    const attrs = { variable: 'Engine.e.enable' };
+    // B renders its enabled state before A's result handler re-enters it.
+    const b = await mountPart('vsil-switch', rig.front, attrs);
+    const a = await mountPart('vsil-switch', rig.front, attrs);
+    await rig.pushValues({ Engine: { 'e.enable': false } });
+    const events: string[] = [];
+    for (const [part, id] of [
+      [a, 'a'],
+      [b, 'b'],
+    ] as const) {
+      part.addEventListener('vsil-write-queued', () => events.push(id + ' queued'));
+      part.addEventListener('vsil-write-result', (e) => {
+        events.push(id + (e.detail.ok ? ' applied' : ' refused'));
+        if (!e.detail.ok && part === a) b.querySelector('button')!.click();
+      });
+    }
+    // Observe the real per-binding sets without exposing any production diagnostics.
+    const registries = new Set<Set<unknown>>();
+    const original = Set.prototype.add;
+    const spy = vi.spyOn(Set.prototype, 'add').mockImplementation(function (
+      this: Set<unknown>,
+      id: unknown,
+    ) {
+      if (typeof id === 'symbol' && id.description === 'write-call')
+        original.call(registries, this);
+      return original.call(this, id);
+    });
+    try {
+      a.querySelector('button')!.click();
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await settle();
+      await rig.deliver(
+        makeOperationMsg(1, 'applied', true, { applied_at_ms: 140, late: false }, '1', 'Engine'),
+      );
+      a.querySelector('button')!.click();
+      rig.http
+        .expectOne('api/write')
+        .flush({ error: 'refused' }, { status: 409, statusText: 'Conflict' });
+      await settle();
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+      await settle();
+      await rig.deliver(
+        makeOperationMsg(2, 'applied', true, { applied_at_ms: 180, late: false }, '1', 'Engine'),
+      );
+      expect(events).toEqual(['a queued', 'a applied', 'a refused', 'b queued', 'b applied']);
+      expect([...registries].map((set) => set.size)).toEqual([0, 0]);
+      a.querySelector('button')!.click();
+      const held = rig.http.expectOne('api/write');
+      expect([...registries].map((set) => set.size)).toEqual([1, 0]);
+      a.remove();
+      await settle();
+      expect([...registries].map((set) => set.size)).toEqual([0, 0]);
+      held.flush({ error: 'refused' }, { status: 409, statusText: 'Conflict' });
+      await settle();
+      expect(events).toHaveLength(5);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('syncs data-write-status on same key while emitting events only on initiator', async () => {
     vi.useFakeTimers();
     const rig = await openRig();
