@@ -51,17 +51,38 @@ const BOOL_KEYS: readonly BoolIntentKey[] = [
 ];
 const FILE_SCOPED_SET = new Set<string>(FILE_SCOPED_FIELDS);
 
-// Intent contains scalars, lists of strings and two dictionaries of scalars.
-// Copy the containers without freezing the caller or requiring cloneable framework proxies.
+const STRING_KEYS = ['variant', 'scenario', 'case', 'time_policy'] as const;
+const NUMBER_KEYS = [
+  'record_after_fail_ms',
+  'can_max_bytes',
+  'stop_at_ms',
+  'late_tolerance_ms',
+] as const;
+const INTENT_KEYS = [
+  ...ARRAY_KEYS,
+  ...BOOL_KEYS,
+  ...STRING_KEYS,
+  ...NUMBER_KEYS,
+  'params',
+  'connect',
+  'speed',
+  'after_scenario',
+  'vehicle_sil_run_request',
+] as const;
+
+// Read each supported property once, including inherited accessors. Intent lists
+// and dictionaries have scalar entries, and may be reactive framework proxies.
 export function copyIntent(value: Intent | null): Intent | null {
   if (value == null) return null;
-  const copy = { ...value };
-  for (const key of ARRAY_KEYS) {
-    if (Array.isArray(copy[key])) copy[key] = [...copy[key]];
+  const copy: Record<string, unknown> = {};
+  for (const key of INTENT_KEYS) {
+    if (!(key in value)) continue;
+    const item = value[key];
+    if (Array.isArray(item)) copy[key] = [...item];
+    else if (item && typeof item === 'object') copy[key] = { ...item };
+    else copy[key] = item;
   }
-  if (copy.params) copy.params = { ...copy.params };
-  if (copy.connect) copy.connect = { ...copy.connect };
-  return copy;
+  return copy as Intent;
 }
 
 function normalizeFile(raw: string | null | undefined): string | null {
@@ -91,17 +112,17 @@ export function intentPatchToLaunchDraftPatch(patch: IntentPatch): {
     const val = raw['speed'];
     speed = isValidDraftSpeed(val) ? val : null;
   }
-  if ('variant' in raw) {
-    const val = raw['variant'];
-    out['variant'] = typeof val === 'string' && val !== '' ? val : null;
+  for (const key of STRING_KEYS) {
+    if (key in raw) {
+      const val = raw[key];
+      out[key] = typeof val === 'string' && val !== '' ? val : null;
+    }
   }
-  if ('scenario' in raw) {
-    const val = raw['scenario'];
-    out['scenario'] = typeof val === 'string' && val !== '' ? val : null;
-  }
-  if ('case' in raw) {
-    const val = raw['case'];
-    out['case'] = typeof val === 'string' && val !== '' ? val : null;
+  for (const key of NUMBER_KEYS) {
+    if (key in raw) {
+      const val = raw[key];
+      out[key] = typeof val === 'number' && Number.isFinite(val) ? val : null;
+    }
   }
   if ('params' in raw) {
     const val = raw['params'];
@@ -110,10 +131,6 @@ export function intentPatchToLaunchDraftPatch(patch: IntentPatch): {
   if ('after_scenario' in raw) {
     const val = raw['after_scenario'];
     out['after_scenario'] = val === 'pause' ? 'pause' : 'stop';
-  }
-  if ('record_after_fail_ms' in raw) {
-    const val = raw['record_after_fail_ms'];
-    out['record_after_fail_ms'] = typeof val === 'number' && Number.isFinite(val) ? val : null;
   }
   for (const key of ARRAY_KEYS) {
     if (key in raw) {
@@ -126,25 +143,9 @@ export function intentPatchToLaunchDraftPatch(patch: IntentPatch): {
       out[key] = raw[key] === true;
     }
   }
-  if ('can_max_bytes' in raw) {
-    const val = raw['can_max_bytes'];
-    out['can_max_bytes'] = typeof val === 'number' && Number.isFinite(val) ? val : null;
-  }
-  if ('stop_at_ms' in raw) {
-    const val = raw['stop_at_ms'];
-    out['stop_at_ms'] = typeof val === 'number' && Number.isFinite(val) ? val : null;
-  }
-  if ('late_tolerance_ms' in raw) {
-    const val = raw['late_tolerance_ms'];
-    out['late_tolerance_ms'] = typeof val === 'number' && Number.isFinite(val) ? val : null;
-  }
   if ('connect' in raw) {
     const val = raw['connect'];
     out['connect'] = val && typeof val === 'object' ? val : {};
-  }
-  if ('time_policy' in raw) {
-    const val = raw['time_policy'];
-    out['time_policy'] = typeof val === 'string' && val !== '' ? val : null;
   }
 
   return { draftPatch: out as LaunchDraftPatch, hasSpeed, speed };

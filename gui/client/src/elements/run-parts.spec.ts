@@ -296,10 +296,19 @@ describe('the buttons', () => {
     const part = await mount('vsil-run-controls', front);
     const paused = part.querySelector<HTMLInputElement>('[data-option="start-paused"]')!;
     const start = button(part, 'Start');
-    const options = { start_paused: true, record: ['ECU.speed'], connect: { CAN: 'vcan0' } };
+    // Frameworks can supply accessors on the prototype. Read once on assignment.
+    let pausedOption = true;
+    class Options {
+      get start_paused() {
+        return pausedOption;
+      }
+      record = ['ECU.speed'];
+      connect = { CAN: 'vcan0' };
+    }
+    const options = new Options();
     part.intent = options;
     const copy = part.intent!;
-    options.start_paused = false;
+    pausedOption = false;
     options.record.push('ECU.mode');
     options.connect.CAN = 'vcan1';
     copy.start_paused = false;
