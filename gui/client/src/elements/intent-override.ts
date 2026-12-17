@@ -1,4 +1,4 @@
-import type { DraftSpeed, Intent, LaunchDraftPatch } from '../index';
+import type { DraftSpeed, Intent, LaunchDraftStartOptions } from '../index';
 
 type ArrayIntentKey = 'disable' | 'enable' | 'manual' | 'record';
 type BoolIntentKey = 'record_events' | 'record_can' | 'start_paused' | 'strict';
@@ -49,24 +49,14 @@ function isValidDraftSpeed(value: unknown): value is DraftSpeed {
   return value === 'max' || (typeof value === 'number' && Number.isFinite(value) && value > 0);
 }
 
-/**
- * Converts a button override into a `LaunchDraftPatch` (excluding `speed`, which belongs to `SpeedPreference`).
- * Empty strings and `undefined` clear the corresponding field cleanly.
- */
-export function buttonOverride(patch: Intent): {
-  readonly draftPatch: LaunchDraftPatch;
-  readonly hasSpeed: boolean;
-  readonly speed: DraftSpeed | null;
-} {
+/** Preserve an omitted speed and clear an explicitly unset one. */
+export function buttonOverride(patch: Intent | null): LaunchDraftStartOptions['override'] {
+  if (!patch) return undefined;
   const out: Record<string, unknown> = {};
   const raw = patch as Record<string, unknown>;
-  let hasSpeed = false;
-  let speed: DraftSpeed | null = null;
-
   if ('speed' in raw) {
-    hasSpeed = true;
     const val = raw['speed'];
-    speed = isValidDraftSpeed(val) ? val : null;
+    out['speed'] = isValidDraftSpeed(val) ? val : null;
   }
   for (const key of STRING_KEYS) {
     if (key in raw) {
@@ -104,5 +94,5 @@ export function buttonOverride(patch: Intent): {
     out['connect'] = val && typeof val === 'object' ? val : {};
   }
 
-  return { draftPatch: out as LaunchDraftPatch, hasSpeed, speed };
+  return out as LaunchDraftStartOptions['override'];
 }

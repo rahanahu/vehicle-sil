@@ -246,7 +246,7 @@ describe('the buttons', () => {
     expect(buttons(part).map((b) => b.dataset['action'])).toEqual(['start', 'stop', 'force-stop']);
   });
 
-  it('starts with the page selection, and the intent property wins via canonical LaunchDraft rules', async () => {
+  it('serializes normal and overridden starts on one draft and applies the next intent', async () => {
     front.spies.scenarios.mockResolvedValue([
       { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
       { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
@@ -261,6 +261,11 @@ describe('the buttons', () => {
     );
     part.intent = { scenario: 'scenarios/b.yaml' };
     button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    await settle();
+    button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    expect(scope(front).draft.get().selection.scenario).toBe('scenarios/a.yaml');
     expect(front.spies.start).toHaveBeenLastCalledWith(
       { scenario: 'scenarios/b.yaml', variant: 'v1' },
       { file: 'simulation.yaml' },

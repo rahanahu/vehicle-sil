@@ -112,11 +112,16 @@ export interface LaunchDraftOptions {
 
 /** Options for `LaunchDraft.start()`. */
 export interface LaunchDraftStartOptions extends Omit<RunStartOptions, 'file' | 'parameters'> {
+  /** Apply only to this start. Does not edit the draft or its preferred speed. */
+  readonly override?: (LaunchDraftPatch & { readonly speed?: DraftSpeed | null }) | undefined;
   readonly requirePassingCheck?: boolean | undefined;
 }
 
 /** Options for `LaunchDraft.disconnectMonitorAndStart()`. */
-export interface LaunchDraftDisconnectStartOptions extends LaunchDraftStartOptions {
+export interface LaunchDraftDisconnectStartOptions extends Omit<
+  LaunchDraftStartOptions,
+  'override'
+> {
   readonly monitorTimeoutMs?: number | undefined;
 }
 
@@ -146,6 +151,8 @@ export interface LaunchDraft extends Readable<LaunchDraftSnapshot> {
     readonly fresh?: boolean | undefined;
     readonly signal?: AbortSignalLike | undefined;
   }): Promise<CheckResult>;
+  /** Evaluate the same conditions as start without sending or committing the override. */
+  previewStart(override?: LaunchDraftStartOptions['override']): LaunchDraftSnapshot;
   start(options?: LaunchDraftStartOptions): Promise<RunHandle>;
   disconnectMonitorAndStart(options?: LaunchDraftDisconnectStartOptions): Promise<RunHandle>;
 
@@ -229,8 +236,6 @@ function validateCheckGate(
   }
   return null;
 }
-
-const LAUNCH_DRAFT_SYNC_SYMBOL = Symbol.for('vehicle-sil.launch-draft.sync');
 
 /** Creates an independent `LaunchDraft` instance bound to `front` (never closes `front` on `dispose()`). */
 export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): LaunchDraft {
@@ -357,14 +362,24 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     return typeof raw === 'string' && raw.length > 0 ? raw : null;
   };
 
-  const buildSnapshot = (): LaunchDraftSnapshot => {
+  const reduce = (action: LaunchDraftAction) => {
+    const context =
+      checkResult !== null && checkResultScenario === coreState.selection.scenario
+        ? { checkScenario: checkResult.scenario }
+        : undefined;
+    return reduceLaunchDraft(coreState, action, context);
+  };
+
+  const buildSnapshot = (override?: LaunchDraftStartOptions['override']): LaunchDraftSnapshot => {
+    const state = override ? reduce({ type: 'update', patch: override }).state : coreState;
     // Always read front.status and front.controls fresh together inside one recompute.
     const status = front.status.get();
     const controls = front.controls.get();
     const statusFile = status.file ?? front.low.app.get()?.initial_file ?? null;
-    const preferredSpeed = preferredSpeedSource ? preferredSpeedSource.get() : null;
+    const speed = override?.speed;
+    const preferredSpeed = speed !== undefined ? speed : (preferredSpeedSource?.get() ?? null);
 
-    const built = buildCanonicalLaunchRequest(coreState, {
+    const built = buildCanonicalLaunchRequest(state, {
       mode,
       fixedFile,
       configs: configsState,
@@ -421,8 +436,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       revision,
       mode,
       checkMode,
-      selection: coreState.selection,
-      validation: coreState.validation,
+      selection: state.selection,
+      validation: state.validation,
       file: built.file,
       fileStatus: built.fileStatus,
       configs: configsState,
@@ -1123,11 +1138,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       ensureServerDefaultSynced();
       if (disposed) return false;
     }
-    const context =
-      checkResult !== null && checkResultScenario === coreState.selection.scenario
-        ? { checkScenario: checkResult.scenario }
-        : undefined;
-    const reduced = reduceLaunchDraft(coreState, action, context);
+    const reduced = reduce(action);
     if (!reduced.changed) return false;
 
     coreState = reduced.state;
@@ -1313,6 +1324,17 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     return front.run.start(req.intent, forward);
   };
 
+  const startBlock = (signal?: AbortSignalLike) => {
+    if (disposed) return new ActionError('closed', 'the launch draft was disposed', 'refused');
+    if (preStartInFlight || startInFlight)
+      return new ActionError(
+        'busy',
+        'a launch start is already in progress on this draft',
+        'refused',
+      );
+    return signal?.aborted ? abortedReason(signal, 'start was aborted before it was sent') : null;
+  };
+
   const readonlySnap = snapshotWritable.readonly();
 
   const draft: LaunchDraft = {
@@ -1434,41 +1456,33 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         signal: checkOptions?.signal,
       }),
 
-    start: (startOptions?: LaunchDraftStartOptions): Promise<RunHandle> => {
-      if (disposed) {
-        return Promise.reject(
-          new ActionError('closed', 'the launch draft was disposed', 'refused'),
-        );
-      }
-      if (preStartInFlight || startInFlight) {
-        return Promise.reject(
-          new ActionError('busy', 'a launch start is already in progress on this draft', 'refused'),
-        );
-      }
-      if (startOptions?.signal?.aborted) {
-        return Promise.reject(
-          abortedReason(startOptions.signal, 'start was aborted before it was sent'),
-        );
-      }
-
+    previewStart: (override) => {
       ensureServerDefaultSynced();
-      if (disposed) {
-        return Promise.reject(
-          new ActionError('closed', 'the launch draft was disposed', 'refused'),
-        );
-      }
-      if (preStartInFlight || startInFlight) {
-        return Promise.reject(
-          new ActionError('busy', 'a launch start is already in progress on this draft', 'refused'),
-        );
-      }
-      if (startOptions?.signal?.aborted) {
-        return Promise.reject(
-          abortedReason(startOptions.signal, 'start was aborted before it was sent'),
-        );
-      }
+      return buildSnapshot(override);
+    },
 
-      const snap = buildSnapshot();
+    start: (startOptions?: LaunchDraftStartOptions): Promise<RunHandle> => {
+      const signal = startOptions?.signal;
+      const blocked = startBlock(signal);
+      if (blocked) return Promise.reject(blocked);
+      ensureServerDefaultSynced();
+      // An override may contain framework accessors. Never dispatch a plan
+      // computed across a synchronous edit, disposal or nested start.
+      const before = snapshotWritable.get();
+      let snap: LaunchDraftSnapshot;
+      try {
+        snap = buildSnapshot(startOptions?.override);
+      } catch (error) {
+        return Promise.reject(actionError(error));
+      }
+      const gate = validateCheckGate(snap, startOptions?.requirePassingCheck);
+      const currentBlock = startBlock(signal);
+      if (currentBlock) return Promise.reject(currentBlock);
+      if (before !== snapshotWritable.get()) {
+        return Promise.reject(
+          new ActionError('draft-changed', 'launch draft changed before start', 'refused'),
+        );
+      }
       if (snap.startRefusal !== null || snap.startRequest === null) {
         const refusal = snap.startRefusal ?? {
           code: 'file-unselected',
@@ -1476,10 +1490,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         };
         return Promise.reject(new ActionError(refusal.code, refusal.message, 'refused'));
       }
-      const checkGateError = validateCheckGate(snap, startOptions?.requirePassingCheck);
-      if (checkGateError !== null) {
-        return Promise.reject(checkGateError);
-      }
+      if (gate) return Promise.reject(gate);
       const startCtrl = front.controls.get().start;
       if (!startCtrl.ok) {
         return Promise.reject(
@@ -1837,8 +1848,5 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       commit();
     },
   };
-  Object.defineProperty(draft, LAUNCH_DRAFT_SYNC_SYMBOL, {
-    value: ensureServerDefaultSynced,
-  });
   return bindLaunchOwner(draft, front);
 }

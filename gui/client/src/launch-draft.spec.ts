@@ -663,6 +663,14 @@ describe('createLaunchDraft', () => {
     expect(draft.get().check.matchesCurrent).toBe(true);
     expect(http.requests.filter((p) => p.request.path === 'api/run')).toHaveLength(0);
 
+    // Only the effective request may use the existing successful check.
+    expect(draft.previewStart({}).check.matchesCurrent).toBe(true);
+    await expect(
+      draft.start({ override: { start_paused: true }, requirePassingCheck: true }),
+    ).rejects.toMatchObject({ code: 'check-stale' });
+    http.expectNone('api/run');
+    expect(draft.get().check.matchesCurrent).toBe(true);
+
     // Same-file edit retains check.result with matchesCurrent: false; requirePassingCheck refuses stale start
     draft.update({ start_paused: true });
     expect(draft.get().check.result).not.toBeNull();
@@ -693,6 +701,56 @@ describe('createLaunchDraft', () => {
 
     draft.dispose();
     front.close();
+  });
+
+  it('derives temporary requests from preferred speed and checked connections, without editing the draft', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+    const pref = createSpeedPreference(rig.front, { initialPreferred: 2 });
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'fixed',
+      file: 'sim.yaml',
+      loadScenarios: 'on-demand',
+      preferredSpeed: pref.preferred,
+    });
+    draft.setConnect('CAN1', 'vcan0');
+    const check = draft.check();
+    rig.http
+      .expectOne('api/check')
+      .flush(makeCheckResponse('sim.yaml', { time_lock: { locked: true, because: ['CAN1'] } }));
+    await check;
+    const locked = draft.get();
+    expect(draft.previewStart({ record_can: true }).startRequest?.intent.speed).toBeUndefined();
+    expect(draft.previewStart({ connect: {} }).startRequest?.intent.speed).toBe(2);
+    expect(draft.get()).toBe(locked);
+    draft.setConnect('CAN1', 'none');
+    await expect(
+      draft.start({
+        override: {
+          get speed() {
+            draft.update({ variant: 'new' });
+            return 3;
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'draft-changed' });
+    rig.http.expectNone('api/run');
+    draft.update({ variant: null });
+    const unlocked = draft.get();
+    expect(draft.previewStart({}).startRequest).toEqual(unlocked.startRequest);
+    expect(draft.previewStart({ speed: 3 }).startRequest?.intent.speed).toBe(3);
+    const start = draft.start({ override: { record_can: true } });
+    const sent = rig.http.expectOne('api/run');
+    expect(sent.request.body).toMatchObject({ file: 'sim.yaml', speed: 2, record_can: true });
+    await expect(draft.start()).rejects.toMatchObject({ code: 'busy' });
+    rig.http.expectNone('api/run');
+    expect(draft.get().selection).toEqual(unlocked.selection);
+    expect(pref.get().preferred).toBe(2);
+    sent.flush(refusal('busy', 'already running'), { status: 409, statusText: 'Conflict' });
+    await expect(start).rejects.toBeDefined();
+    expect(draft.previewStart().canStart).toBe(true);
+    draft.dispose();
+    pref.dispose();
   });
 
   it('converges role: bridge time_lock with preferredSpeed without oscillation or hard-fail', async () => {
@@ -770,6 +828,10 @@ describe('createLaunchDraft', () => {
     // 1. Pre-send mutation during stopCanMonitor() aborts with draft-changed/refused and 0 POST /api/run
     const p1 = draft.disconnectMonitorAndStart();
     expect(draft.get().disconnectingMonitor).toBe(true);
+    expect(draft.previewStart({ record_can: true }).canStart).toBe(false);
+    await expect(draft.start({ override: { record_can: true } })).rejects.toMatchObject({
+      code: 'busy',
+    });
     // Single-flight guard refuses concurrent start / disconnectMonitorAndStart
     await expect(draft.start()).rejects.toMatchObject({ code: 'busy', outcome: 'refused' });
     await expect(draft.disconnectMonitorAndStart()).rejects.toMatchObject({
