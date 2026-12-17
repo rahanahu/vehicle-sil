@@ -1024,28 +1024,32 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
       const front = fakeFront();
       front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
       front.cells.controls.patch({ pause: ok() });
-      const part = await mount('vsil-time-controls', front);
-      const original = button(part, 'Pause');
+      const part = document.createElement('vsil-time-controls');
       const label = document.createElement('label');
       const link = document.createElement('a');
       link.href = '#help';
       link.textContent = 'Help';
       label.textContent = 'Pause';
       label.append(link, part);
-      document.body.append(label);
+      scope(front).append(label);
       await settle();
+      const original = button(part, 'Pause');
+      expect(label.control).toBe(original);
 
       vi.useFakeTimers();
       try {
         const surface = path === 'direct' ? original : label;
         touch(path === 'link to label' ? link : surface, 'pointerdown', 42);
         front.cells.status.patch({ target: TARGET_A_OTHER_INST });
-        if (path === 'recreated label control') {
+        const recreated = path === 'recreated label control';
+        if (recreated) {
           part.setAttribute('label-pause', 'Halt');
           await Promise.resolve();
-          expect(label.control).not.toBe(original);
         }
-        const live = label.control as HTMLButtonElement;
+        const live = button(part, recreated ? 'Halt' : 'Pause');
+        expect(label.control).toBe(live);
+        if (recreated) expect(live).not.toBe(original);
+        else expect(live).toBe(original);
         touch(surface, 'pointerup', 42);
         vi.runOnlyPendingTimers();
 
