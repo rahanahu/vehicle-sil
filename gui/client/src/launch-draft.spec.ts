@@ -1414,13 +1414,11 @@ describe('createLaunchDraft', () => {
       loadScenarios: 'on-demand',
     });
     const checked = draft.check();
-    rig.http
-      .expectOne('api/check')
-      .flush(
-        makeCheckResponse('a.yaml', {
-          scenario: { file: 'scenarios/embedded.yaml', name: 'Embedded', steps: 2, end_ms: null },
-        }),
-      );
+    rig.http.expectOne('api/check').flush(
+      makeCheckResponse('a.yaml', {
+        scenario: { file: 'scenarios/embedded.yaml', name: 'Embedded', steps: 2, end_ms: null },
+      }),
+    );
     await checked;
     const override = { start_paused: true };
     expect(draft.previewStart(override).startRefusal?.code).toBe('start-paused-with-scenario');
