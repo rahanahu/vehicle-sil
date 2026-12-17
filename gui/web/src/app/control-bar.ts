@@ -24,7 +24,9 @@ import {
 } from '@vehicle-sil/gui-client';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
+import { RunAction } from './core/session/run-action';
 import { RunCommands } from './core/session/run-commands';
+import { RunInputLifetime, RunInputPin } from './core/session/run-input-lifetime';
 import { ServerConnection } from './core/session/server-connection';
 import { SimulationTime } from './core/session/simulation-time';
 import { settledAfter } from './core/streams/stream-signals';
@@ -345,7 +347,7 @@ class ControlBarAlerts {
 
 @Component({
   selector: 'app-control-bar',
-  imports: [MeasurePipe, ControlBarAlerts],
+  imports: [MeasurePipe, ControlBarAlerts, RunAction],
   template: `
     <div
       class="control-bar"
@@ -370,6 +372,8 @@ class ControlBarAlerts {
             [attr.aria-disabled]="startArmed() ? null : 'true'"
             [attr.aria-describedby]="startDescribedBy()"
             [attr.title]="startBlocked() ?? startLabel"
+            appRunAction
+            [appRunActionContext]="launchRevision"
             (click)="pressStart()"
           >
             <span class="btn-mark" aria-hidden="true">▶</span>
@@ -384,6 +388,8 @@ class ControlBarAlerts {
               [disabled]="disconnectingAndStarting()"
               [attr.aria-busy]="disconnectingAndStarting() || null"
               [attr.title]="disconnectMonitorAndStartLabel"
+              appRunAction
+              [appRunActionContext]="launchRevision"
               (click)="pressDisconnectMonitorAndStart()"
             >
               <span class="btn-mark" aria-hidden="true">⇄</span>
@@ -403,7 +409,8 @@ class ControlBarAlerts {
             [attr.aria-disabled]="stopArmed() ? null : 'true'"
             [attr.aria-describedby]="stopBlocked() === null ? null : 'run-outcome'"
             [attr.title]="stopBlocked() ?? (stopInProgress() ? stoppingLabel : stopLabel)"
-            (click)="pressStop()"
+            appRunAction
+            (click)="pressStop(target)"
           >
             <span class="btn-mark" aria-hidden="true">■</span>
             <span>{{ stopLabel }}</span>
@@ -430,6 +437,7 @@ class ControlBarAlerts {
             [attr.aria-describedby]="pauseWhy() ? 'header-pause-why' : null"
             [attr.aria-label]="pauseLabel"
             [attr.title]="pauseWhy()?.text ?? pauseLabel"
+            appRunAction
             (click)="pause(target)"
           >
             <span class="btn-mark" aria-hidden="true">‖</span>
@@ -444,6 +452,7 @@ class ControlBarAlerts {
             [attr.aria-describedby]="resumeWhy() ? 'header-resume-why' : null"
             [attr.aria-label]="resumeLabel"
             [attr.title]="resumeWhy()?.text ?? resumeLabel"
+            appRunAction
             (click)="resume(target)"
           >
             <span class="btn-mark" aria-hidden="true">▶</span>
@@ -460,6 +469,7 @@ class ControlBarAlerts {
               [attr.title]="forceStopLabel"
               (focus)="forceFocus(true)"
               (blur)="forceFocus(false, $event)"
+              appRunAction
               (click)="askForceStop()"
             >
               <span class="btn-mark" aria-hidden="true">✕</span>
@@ -476,6 +486,7 @@ class ControlBarAlerts {
                 class="handover-speed-btn"
                 data-testid="header-handover-speed-1x"
                 [attr.aria-label]="switchTo1xLabel"
+                appRunAction
                 (click)="selectSpeed(1, target)"
                 i18n="@@headerHandoverSpeed1x"
               >
@@ -484,7 +495,7 @@ class ControlBarAlerts {
             </span>
           }
 
-          <form class="step-form" (submit)="sendStep($event, target)">
+          <form class="step-form" appRunAction (submit)="sendStep($event, target)">
             <span class="step-field" [attr.data-invalid]="stepMs() === null">
               <input
                 #stepInput
@@ -576,6 +587,7 @@ class ControlBarAlerts {
                 [attr.data-testid]="'header-speed-' + preset.id"
                 [attr.aria-pressed]="isSpeedSelected(preset.value)"
                 [disabled]="!isSpeedEnabled(preset.value)"
+                appRunAction
                 (click)="selectSpeed(preset.value, target)"
               >
                 {{ preset.label }}
@@ -1140,6 +1152,7 @@ export class ControlBar {
   protected readonly runCommands = inject(RunCommands);
   private readonly server = inject(ServerConnection);
   private readonly guardMs = inject(ACTION_GUARD);
+  private readonly inputLifetime = inject(RunInputLifetime);
 
   private forceDialog: MatDialogRef<ForceStopDialog, boolean> | null = null;
   private forceHadFocus = false;
@@ -1473,9 +1486,14 @@ export class ControlBar {
     computation: () => false,
   });
 
+  private forcePin: RunInputPin | null = null;
+  protected readonly launchRevision = () => this.runCommands.draft.get().revision;
+
   constructor() {
     effect(() => {
-      if (!this.canForce()) this.forceDialog?.close(false);
+      const canForce = this.canForce();
+      const current = this.inputLifetime.isCurrent(this.forcePin);
+      if (!canForce || !current) this.forceDialog?.close(false);
     });
     afterRenderEffect(() => {
       if (this.canForce() || !this.forceHadFocus) return;
@@ -1486,10 +1504,6 @@ export class ControlBar {
     this.destroyRef.onDestroy(() => {
       this.forceDialog?.close(false);
     });
-  }
-
-  private currentRunTarget(): RunTarget | null {
-    return this.server.currentTarget?.() ?? this.time.target();
   }
 
   private focusOutcome(): void {
@@ -1526,10 +1540,14 @@ export class ControlBar {
     void this.runCommands.disconnectMonitorAndStart?.();
   }
 
-  protected pressStop(): void {
-    if (this.stopBlocked() === null && this.stopArmed()) {
+  protected pressStop(target: RunTarget | null): void {
+    if (
+      (target || this.runCommands.starting()) &&
+      this.stopBlocked() === null &&
+      this.stopArmed()
+    ) {
       this.dismissedActionErrorKey.set(null);
-      this.runCommands.stop();
+      this.runCommands.stop(target ?? undefined);
     }
   }
 
@@ -1540,19 +1558,15 @@ export class ControlBar {
 
   protected askForceStop(): void {
     if (!this.forceEnabled() || !this.forceArmed() || this.forceDialog) return;
-    const target = this.currentRunTarget();
-    if (!target) return;
+    const pin = this.inputLifetime.capture();
+    if (!pin.target) return;
+    this.forcePin = pin;
     this.forceDialog = this.dialog.open<ForceStopDialog, void, boolean>(ForceStopDialog);
     this.forceDialog.afterClosed().subscribe((confirmed) => {
       this.forceDialog = null;
-      const current = this.currentRunTarget();
-      if (
-        confirmed &&
-        this.forceEnabled() &&
-        current?.run_id === target.run_id &&
-        current.instance === target.instance
-      ) {
-        this.runCommands.forceStop?.(target);
+      this.forcePin = null;
+      if (confirmed && this.forceEnabled() && pin.target && this.inputLifetime.isCurrent(pin)) {
+        this.runCommands.forceStop?.(pin.target);
       }
       if (!this.canForce()) this.focusOutcome();
     });

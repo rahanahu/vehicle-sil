@@ -3,6 +3,7 @@ import { Control, FrontControls, RunTarget } from '@vehicle-sil/gui-client';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { OperationFailure } from '../core/session/gui-client';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
+import { mockRunInputLifetime } from '../testing/run-input-lifetime-mock';
 import { DEFAULT_STEP_MS as REEXPORTED_DEFAULT_STEP_MS, TimePanel } from './time-panel';
 
 const yes: Control = { ok: true, reason: null, caution: null };
@@ -63,7 +64,7 @@ describe('TimePanel: the step field', () => {
       },
     });
     TestBed.configureTestingModule({
-      providers: [{ provide: SimulationTime, useValue: time }],
+      providers: [mockRunInputLifetime(), { provide: SimulationTime, useValue: time }],
     });
     fixture = TestBed.createComponent(TimePanel);
     await fixture.whenStable();
@@ -192,7 +193,9 @@ describe('TimePanel: why an operation cannot be used', () => {
       setSpeed: (value: number | 'max') =>
         Promise.resolve(speeds.push(value)).then(() => undefined),
     });
-    TestBed.configureTestingModule({ providers: [{ provide: SimulationTime, useValue: time }] });
+    TestBed.configureTestingModule({
+      providers: [mockRunInputLifetime(), { provide: SimulationTime, useValue: time }],
+    });
     fixture = TestBed.createComponent(TimePanel);
     await fixture.whenStable();
   });

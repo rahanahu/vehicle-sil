@@ -43,6 +43,7 @@ import { parseFiniteNonNegativeMs } from '../can/can-replay';
 import { shortPath } from '../core/format/short-path';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { CanMonitor } from '../core/session/can-monitor';
+import { RunAction } from '../core/session/run-action';
 import { CHECK_DELAY_MS, RunCommands, formatDraftRefusal } from '../core/session/run-commands';
 import { ServerInfo } from '../core/session/server-info';
 import { SimulationTime } from '../core/session/simulation-time';
@@ -117,6 +118,7 @@ const ANCHOR_TABS: Readonly<Record<string, RunSubTab>> = {
 @Component({
   selector: 'app-run-page',
   imports: [
+    RunAction,
     MatButtonModule,
     MatCardModule,
     MatCheckboxModule,
@@ -169,6 +171,7 @@ export class RunPage {
   /** Authoritative `LaunchDraft` and reactive snapshot owned by `RunCommands`. */
   protected readonly draft = this.runCommands.draft;
   protected readonly draftSnapshot = this.runCommands.draftSnapshot;
+  protected readonly launchRevision = () => this.runCommands.draft.get().revision;
   protected readonly draftSelection = computed(() => this.draftSnapshot().selection);
   protected readonly speedView = this.runCommands.speedView;
 

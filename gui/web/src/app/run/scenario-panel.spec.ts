@@ -2,6 +2,7 @@ import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { FrontResult, RunResult, ScenarioStep, ScenarioView } from '@vehicle-sil/gui-client';
+import { mockRunInputLifetime } from '../testing/run-input-lifetime-mock';
 import { ResultPanel } from './result-panel';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';
 
@@ -105,6 +106,7 @@ describe('ScenarioPanel', () => {
   const handover = () => tid('scenario-handover');
 
   beforeEach(async () => {
+    TestBed.configureTestingModule({ providers: [mockRunInputLifetime()] });
     fixture = TestBed.createComponent(Host);
     await fixture.whenStable();
   });

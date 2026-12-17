@@ -1,6 +1,7 @@
 import { Component, computed, inject } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import type { RunTarget } from '@vehicle-sil/gui-client';
+import { RunAction } from '../core/session/run-action';
 import { SimulationTime } from '../core/session/simulation-time';
 import { WAITING_TEXT, controlLine } from '../widgets/control-labels';
 import { failureLine } from './labels';
@@ -12,7 +13,7 @@ import { failureLine } from './labels';
  */
 @Component({
   selector: 'app-time-buttons',
-  imports: [MatButtonModule],
+  imports: [MatButtonModule, RunAction],
   template: `
     @let target = time.target();
     <button
@@ -22,6 +23,7 @@ import { failureLine } from './labels';
       [disabled]="!controls().pause.ok"
       disabledInteractive
       [attr.aria-describedby]="pauseWhy() ? 'time-pause-why' : null"
+      appRunAction
       (click)="pause(target)"
     >
       <span class="mark" aria-hidden="true">‖</span>
@@ -34,6 +36,7 @@ import { failureLine } from './labels';
       [disabled]="!controls().resume.ok"
       disabledInteractive
       [attr.aria-describedby]="resumeWhy() ? 'time-resume-why' : null"
+      appRunAction
       (click)="resume(target)"
     >
       <span class="mark" aria-hidden="true">▶</span>
