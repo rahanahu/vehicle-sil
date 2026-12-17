@@ -242,22 +242,25 @@ export function fetchFrontDashboard(
 export function fetchFrontConnections(
   deps: FrontArtifactDeps,
   request: { network: string },
-  listOptions: { file?: string } = {},
+  listOptions: { file?: string; readonly signal?: AbortSignal | undefined } = {},
 ): Promise<ConnectEntry[]> {
   const file = listOptions.file ?? deps.initialFile();
   if (file === null) {
     return Promise.reject(noFileError());
   }
-  return deps.low
-    .connections({ file, network: request.network })
-    .then(entriesOf, (error: unknown) => {
-      throw actionError(error);
-    });
+  const req = { file, network: request.network };
+  return (
+    listOptions.signal !== undefined
+      ? deps.low.connections(req, { signal: listOptions.signal })
+      : deps.low.connections(req)
+  ).then(entriesOf, (error: unknown) => {
+    throw actionError(error);
+  });
 }
 
 export function fetchFrontScenarios(
   deps: FrontArtifactDeps,
-  listOptions: { file?: string } = {},
+  listOptions: { file?: string; readonly signal?: AbortSignal | undefined } = {},
 ): Promise<ScenarioFile[]> {
   const file = listOptions.file ?? deps.initialFile();
   if (file === null) {
@@ -269,7 +272,11 @@ export function fetchFrontScenarios(
       ),
     );
   }
-  return deps.low.scenarios(file).then(
+  return (
+    listOptions.signal !== undefined
+      ? deps.low.scenarios(file, { signal: listOptions.signal })
+      : deps.low.scenarios(file)
+  ).then(
     (list) => list.scenarios,
     (error: unknown) => {
       throw actionError(error);
