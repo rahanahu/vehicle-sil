@@ -7,6 +7,7 @@ import {
   ActionError,
   type AbortSignalLike,
   type Front,
+  type Intent,
   type Reason,
   type RunHandle,
   type RunStartOptions,
@@ -15,6 +16,7 @@ import {
 } from './front-types';
 import {
   buildCanonicalLaunchRequest,
+  DEFAULT_LAUNCH_DRAFT_SELECTION,
   createInitialLaunchDraftState,
   reduceLaunchDraft,
   resolveDefaultFileSelection,
@@ -113,7 +115,7 @@ export interface LaunchDraftOptions {
 /** Options for `LaunchDraft.start()`. */
 export interface LaunchDraftStartOptions extends Omit<RunStartOptions, 'file' | 'parameters'> {
   /** Apply only to this start. Does not edit the draft or its preferred speed. */
-  readonly override?: (LaunchDraftPatch & { readonly speed?: DraftSpeed | null }) | undefined;
+  readonly override?: Intent | undefined;
   readonly requirePassingCheck?: boolean | undefined;
 }
 
@@ -152,7 +154,7 @@ export interface LaunchDraft extends Readable<LaunchDraftSnapshot> {
     readonly signal?: AbortSignalLike | undefined;
   }): Promise<CheckResult>;
   /** Evaluate the same conditions as start without sending or committing the override. */
-  previewStart(override?: LaunchDraftStartOptions['override']): LaunchDraftSnapshot;
+  previewStart(override?: Intent | null): LaunchDraftSnapshot;
   start(options?: LaunchDraftStartOptions): Promise<RunHandle>;
   disconnectMonitorAndStart(options?: LaunchDraftDisconnectStartOptions): Promise<RunHandle>;
 
@@ -235,6 +237,20 @@ function validateCheckGate(
     );
   }
   return null;
+}
+
+// A missing key inherits the draft. An explicitly cleared key uses its
+// default. File, staged parameters and Free-Run always belong to the draft.
+const overrideKeys = Object.keys(DEFAULT_LAUNCH_DRAFT_SELECTION).filter(
+  (key) => key !== 'file' && key !== 'parameters' && key !== 'freeRun',
+) as (keyof Intent & keyof LaunchDraftPatch)[];
+
+function startPatch(intent: Intent): LaunchDraftPatch {
+  const patch: Record<string, unknown> = {};
+  for (const key of overrideKeys) {
+    if (key in intent) patch[key] = intent[key] ?? DEFAULT_LAUNCH_DRAFT_SELECTION[key];
+  }
+  return patch as LaunchDraftPatch;
 }
 
 /** Creates an independent `LaunchDraft` instance bound to `front` (never closes `front` on `dispose()`). */
@@ -370,14 +386,18 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     return reduceLaunchDraft(coreState, action, context);
   };
 
-  const buildSnapshot = (override?: LaunchDraftStartOptions['override']): LaunchDraftSnapshot => {
-    const state = override ? reduce({ type: 'update', patch: override }).state : coreState;
+  const buildSnapshot = (override?: Intent | null): LaunchDraftSnapshot => {
+    const state = override
+      ? reduce({ type: 'update', patch: startPatch(override) }).state
+      : coreState;
     // Always read front.status and front.controls fresh together inside one recompute.
     const status = front.status.get();
     const controls = front.controls.get();
     const statusFile = status.file ?? front.low.app.get()?.initial_file ?? null;
-    const speed = override?.speed;
-    const preferredSpeed = speed !== undefined ? speed : (preferredSpeedSource?.get() ?? null);
+    const preferredSpeed =
+      override && 'speed' in override
+        ? (override.speed ?? null)
+        : (preferredSpeedSource?.get() ?? null);
 
     const built = buildCanonicalLaunchRequest(state, {
       mode,
@@ -1201,6 +1221,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           beforeStartKey === afterStartKey &&
           beforeRefusal === afterRefusal
         ) {
+          // A button can temporarily remove the last real-time connection.
+          // Its availability can change even while the base request stays locked.
+          snapshotWritable.set(nextSnap);
           return;
         }
         revision += 1;
@@ -1470,12 +1493,19 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       // computed across a synchronous edit, disposal or nested start.
       const before = snapshotWritable.get();
       let snap: LaunchDraftSnapshot;
+      let options: LaunchDraftStartOptions;
       try {
+        options = {
+          signal,
+          waitUntil: startOptions?.waitUntil,
+          timeoutMs: startOptions?.timeoutMs,
+          requirePassingCheck: startOptions?.requirePassingCheck,
+        };
         snap = buildSnapshot(startOptions?.override);
       } catch (error) {
         return Promise.reject(actionError(error));
       }
-      const gate = validateCheckGate(snap, startOptions?.requirePassingCheck);
+      const gate = validateCheckGate(snap, options.requirePassingCheck);
       const currentBlock = startBlock(signal);
       if (currentBlock) return Promise.reject(currentBlock);
       if (before !== snapshotWritable.get()) {
@@ -1509,7 +1539,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       const notifyStarted = snapshotWritable.setDeferred(buildSnapshot());
       let startPromise: Promise<RunHandle>;
       try {
-        startPromise = dispatchFrontStart(snap.startRequest, startOptions);
+        startPromise = dispatchFrontStart(snap.startRequest, options);
       } catch (error) {
         startInFlight = false;
         if (!disposed) commit();

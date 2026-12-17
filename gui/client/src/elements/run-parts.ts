@@ -6,12 +6,11 @@ import type {
   FrontStatus,
   Intent,
   LaunchDraft,
-  LaunchDraftPatch,
   Reason,
   RunTarget,
   SpeedPreference,
 } from '../index';
-import { copyIntent, buttonOverride } from './intent-override';
+import { copyIntent } from './intent-override';
 import { Part, DraftPart, canonicalHandle, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
@@ -287,8 +286,11 @@ export class VsilRunControlsElement extends DraftPart {
         startWhy.textContent = reasonText(mismatchReason);
         return;
       }
-      const snap = draft.previewStart(buttonOverride(this.#intent));
-      if (!alive()) return;
+      // Updating the server-default file can synchronously replace the
+      // override and repaint this button from its setter.
+      const intent = this.#intent;
+      const snap = draft.previewStart(intent);
+      if (!alive() || this.#intent !== intent) return;
       if (
         !snap.disposed &&
         snap.file !== null &&
@@ -339,7 +341,7 @@ export class VsilRunControlsElement extends DraftPart {
               new ActionError(mismatchReason.code, mismatchReason.message, 'refused'),
             );
           }
-          return draft.start({ override: buttonOverride(this.#intent) }).then(() => undefined);
+          return draft.start({ override: this.#intent ?? undefined }).then(() => undefined);
         },
       }),
     );
@@ -399,7 +401,10 @@ export class VsilRunControlsElement extends DraftPart {
       }
     }
 
-    const optionOverrides = (): LaunchDraftPatch => buttonOverride(this.#intent) ?? {};
+    const overridden = (key: RunOptionKey) =>
+      key !== 'freeRun' && this.#intent && key in this.#intent
+        ? this.#intent[key] === true
+        : undefined;
 
     const makeOption = (attr: RunOptionAttr, key: RunOptionKey) => {
       const input = h('input', { type: 'checkbox', 'data-option': attr });
@@ -411,7 +416,7 @@ export class VsilRunControlsElement extends DraftPart {
       const label = h('label', { class: 'vsil-run-option' }, input, text);
       input.addEventListener('change', () => {
         if (!alive() || frontMismatch) return;
-        if (optionOverrides()[key] !== undefined) {
+        if (overridden(key) !== undefined) {
           syncOptionsFromDraft();
           return;
         }
@@ -442,11 +447,10 @@ export class VsilRunControlsElement extends DraftPart {
     const syncOptionsFromDraft = () => {
       if (!alive() || frontMismatch) return;
       const sel = draft.get().selection;
-      const overrides = optionOverrides();
       this.#syncingAttr = true;
       try {
         for (const opt of allOptions) {
-          const override = overrides[opt.key];
+          const override = overridden(opt.key);
           const locked = override !== undefined;
           const on = override ?? sel[opt.key];
           opt.input.checked = on;

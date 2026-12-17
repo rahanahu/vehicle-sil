@@ -1,28 +1,22 @@
-import type { DraftSpeed, Intent, LaunchDraftStartOptions } from '../index';
+import type { Intent } from '../index';
 
-type ArrayIntentKey = 'disable' | 'enable' | 'manual' | 'record';
-type BoolIntentKey = 'record_events' | 'record_can' | 'start_paused' | 'strict';
-
-const ARRAY_KEYS: readonly ArrayIntentKey[] = ['disable', 'enable', 'manual', 'record'];
-const BOOL_KEYS: readonly BoolIntentKey[] = [
+const INTENT_KEYS = [
+  'disable',
+  'enable',
+  'manual',
+  'record',
   'record_events',
   'record_can',
   'start_paused',
   'strict',
-];
-
-const STRING_KEYS = ['variant', 'scenario', 'case', 'time_policy'] as const;
-const NUMBER_KEYS = [
+  'variant',
+  'scenario',
+  'case',
+  'time_policy',
   'record_after_fail_ms',
   'can_max_bytes',
   'stop_at_ms',
   'late_tolerance_ms',
-] as const;
-const INTENT_KEYS = [
-  ...ARRAY_KEYS,
-  ...BOOL_KEYS,
-  ...STRING_KEYS,
-  ...NUMBER_KEYS,
   'params',
   'connect',
   'speed',
@@ -43,56 +37,4 @@ export function copyIntent(value: Intent | null): Intent | null {
     else copy[key] = item;
   }
   return copy as Intent;
-}
-
-function isValidDraftSpeed(value: unknown): value is DraftSpeed {
-  return value === 'max' || (typeof value === 'number' && Number.isFinite(value) && value > 0);
-}
-
-/** Preserve an omitted speed and clear an explicitly unset one. */
-export function buttonOverride(patch: Intent | null): LaunchDraftStartOptions['override'] {
-  if (!patch) return undefined;
-  const out: Record<string, unknown> = {};
-  const raw = patch as Record<string, unknown>;
-  if ('speed' in raw) {
-    const val = raw['speed'];
-    out['speed'] = isValidDraftSpeed(val) ? val : null;
-  }
-  for (const key of STRING_KEYS) {
-    if (key in raw) {
-      const val = raw[key];
-      out[key] = typeof val === 'string' && val !== '' ? val : null;
-    }
-  }
-  for (const key of NUMBER_KEYS) {
-    if (key in raw) {
-      const val = raw[key];
-      out[key] = typeof val === 'number' && Number.isFinite(val) ? val : null;
-    }
-  }
-  if ('params' in raw) {
-    const val = raw['params'];
-    out['params'] = val && typeof val === 'object' ? val : {};
-  }
-  if ('after_scenario' in raw) {
-    const val = raw['after_scenario'];
-    out['after_scenario'] = val === 'pause' ? 'pause' : 'stop';
-  }
-  for (const key of ARRAY_KEYS) {
-    if (key in raw) {
-      const val = raw[key];
-      out[key] = Array.isArray(val) ? val : [];
-    }
-  }
-  for (const key of BOOL_KEYS) {
-    if (key in raw) {
-      out[key] = raw[key] === true;
-    }
-  }
-  if ('connect' in raw) {
-    const val = raw['connect'];
-    out['connect'] = val && typeof val === 'object' ? val : {};
-  }
-
-  return out as LaunchDraftStartOptions['override'];
 }

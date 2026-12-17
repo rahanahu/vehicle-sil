@@ -749,7 +749,16 @@ describe('createLaunchDraft', () => {
     sent.flush(refusal('busy', 'already running'), { status: 409, statusText: 'Conflict' });
     await expect(start).rejects.toBeDefined();
     expect(draft.previewStart().canStart).toBe(true);
-    draft.dispose();
+    await expect(
+      draft.start({
+        override: { record_can: true },
+        get waitUntil() {
+          draft.dispose();
+          return undefined;
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'closed' });
+    rig.http.expectNone('api/run');
     pref.dispose();
   });
 
@@ -1393,6 +1402,38 @@ describe('createLaunchDraft', () => {
     // Next valid start() works immediately
     shouldThrow = false;
     await expect(draft.start()).resolves.toMatchObject({ run_id: '55' });
+    draft.dispose();
+  });
+
+  it('rejects a paused override after discovering an embedded scenario, then allows Free-Run', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'fixed',
+      file: 'a.yaml',
+      loadScenarios: 'on-demand',
+    });
+    const checked = draft.check();
+    rig.http
+      .expectOne('api/check')
+      .flush(
+        makeCheckResponse('a.yaml', {
+          scenario: { file: 'scenarios/embedded.yaml', name: 'Embedded', steps: 2, end_ms: null },
+        }),
+      );
+    await checked;
+    const override = { start_paused: true };
+    expect(draft.previewStart(override).startRefusal?.code).toBe('start-paused-with-scenario');
+    await expect(draft.start({ override })).rejects.toMatchObject({
+      code: 'start-paused-with-scenario',
+    });
+    rig.http.expectNone('api/run');
+    draft.setFreeRun(true);
+    const started = draft.start({ override });
+    const post = rig.http.expectOne('api/run');
+    expect(post.request.body).toMatchObject({ file: 'a.yaml', start_paused: true });
+    post.flush(refusal('busy', 'already running'), { status: 409, statusText: 'Conflict' });
+    await expect(started).rejects.toBeDefined();
     draft.dispose();
   });
 
