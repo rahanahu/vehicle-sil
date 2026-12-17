@@ -600,7 +600,7 @@ class ControlBarAlerts {
                 [attr.aria-pressed]="isSpeedSelected(preset.value)"
                 [disabled]="!isSpeedEnabled(preset.value)"
                 appRunAction
-                [appRunActionContext]="speedActionContext"
+                [appRunActionContext]="isRunActiveOrStarting"
                 (click)="selectSpeed(preset.value, target)"
               >
                 {{ preset.label }}
@@ -614,7 +614,7 @@ class ControlBarAlerts {
           <form
             class="speed-custom"
             appRunAction
-            [appRunActionContext]="speedActionContext"
+            [appRunActionContext]="isRunActiveOrStarting"
             (submit)="setCustomSpeed($event, customSpeed)"
           >
             <label for="header-custom-speed" i18n>倍率</label>
@@ -1263,7 +1263,7 @@ export class ControlBar {
       : this.freeRunNoScenarioTitle;
   });
 
-  protected readonly timeButtonsShown = computed(() => {
+  protected readonly isRunActiveOrStarting = computed(() => {
     if (this.runCommands.starting()) return true;
     const session = this.server.session();
     if (session) return isRunActive(session) && !session.result;
@@ -1276,10 +1276,6 @@ export class ControlBar {
       run === 'stopping'
     );
   });
-
-  protected readonly isRunActiveOrStarting = computed(
-    () => this.timeButtonsShown() || this.runCommands.starting(),
-  );
 
   private readonly stopRequestCount = computed(() =>
     stopRequestsOf(this.server.session(), this.runCommands.controls(), this.runCommands.starting()),
@@ -1545,7 +1541,7 @@ export class ControlBar {
       if (
         edit &&
         edit !== 'invalid' &&
-        (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.timeButtonsShown())
+        (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.isRunActiveOrStarting())
       ) {
         this.customSpeedPin.set('invalid');
         edit.input.value = '';
@@ -1657,7 +1653,7 @@ export class ControlBar {
   }
 
   protected readonly speedWhy = computed(() =>
-    this.timeButtonsShown() ? controlLine('speed', this.time.controls().speed) : null,
+    this.isRunActiveOrStarting() ? controlLine('speed', this.time.controls().speed) : null,
   );
   protected readonly speedLimitsText = computed(() => {
     const limits = this.speedLimits();
@@ -1671,19 +1667,17 @@ export class ControlBar {
     return speed === null ? '—' : speed === 'max' ? 'Max' : `${speed}x`;
   });
 
-  protected readonly speedActionContext = () => this.timeButtonsShown();
-
   protected isSpeedSelected(value: DraftSpeed): boolean {
     return this.speedView().effective === value;
   }
 
   private readonly speedLimits = computed(() =>
-    this.timeButtonsShown() ? this.time.controls().speed : this.speedView().limits,
+    this.isRunActiveOrStarting() ? this.time.controls().speed : this.speedView().limits,
   );
   private readonly canChangeSpeed = computed(() =>
-    this.timeButtonsShown()
+    this.isRunActiveOrStarting()
       ? this.time.controls().speed.ok
-      : this.runCommands.status().link === 'online' && !this.runCommands.starting(),
+      : this.runCommands.status().link === 'online',
   );
   protected readonly canEnterSpeed = computed(
     () => this.canChangeSpeed() && this.speedLimits().min !== this.speedLimits().max,
@@ -1706,13 +1700,13 @@ export class ControlBar {
     if (!edit) {
       this.customSpeedPin.set({
         pin: this.inputLifetime.capture(),
-        active: this.timeButtonsShown(),
+        active: this.isRunActiveOrStarting(),
         input,
       });
     } else if (
       edit === 'invalid' ||
       !this.inputLifetime.isCurrent(edit.pin) ||
-      edit.active !== this.timeButtonsShown()
+      edit.active !== this.isRunActiveOrStarting()
     ) {
       input.value = '';
       this.customSpeedPin.set('invalid');
@@ -1726,7 +1720,8 @@ export class ControlBar {
     input.value = '';
     if (!edit || edit === 'invalid') return;
     this.customSpeedPin.set(null);
-    if (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.timeButtonsShown()) return;
+    if (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.isRunActiveOrStarting())
+      return;
     const value = Number(raw);
     if (raw.trim() && Number.isFinite(value) && value > 0 && this.isSpeedEnabled(value)) {
       void this.runCommands.setSpeed(value, edit.active ? edit.pin.target : undefined);
@@ -1735,7 +1730,7 @@ export class ControlBar {
 
   protected selectSpeed(value: DraftSpeed, target: RunTarget | null = this.time.target()): void {
     if (!this.isSpeedEnabled(value)) return;
-    void this.runCommands.setSpeed(value, this.timeButtonsShown() ? target : undefined);
+    void this.runCommands.setSpeed(value, this.isRunActiveOrStarting() ? target : undefined);
   }
 
   protected pause(target: RunTarget | null): void {
