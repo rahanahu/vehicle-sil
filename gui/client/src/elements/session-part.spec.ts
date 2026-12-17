@@ -1590,3 +1590,28 @@ it('reading a detached session during disposal does not subscribe again', async 
   await settle();
   expect(front.subscriptions()).toBe(0);
 });
+
+it('honors detached edits on moves and releases first-time reads during teardown', async () => {
+  const front = fakeFront();
+  const host = scope(front);
+  host.file = 'a.yaml';
+  host.draft.update({ variant: 'old' });
+  host.remove();
+  host.file = 'b.yaml';
+  host.draft.update({ variant: 'new' });
+  document.body.append(host);
+  await settle();
+  expect(host.draft.get().startRequest).toMatchObject({
+    file: 'b.yaml',
+    intent: { variant: 'new' },
+  });
+  host.remove();
+  await settle();
+  const another = scope(front);
+  another.speedPreference.subscribe((s) => {
+    if (s.disposed) void another.draft.get();
+  });
+  another.remove();
+  await settle();
+  expect(front.subscriptions()).toBe(0);
+});

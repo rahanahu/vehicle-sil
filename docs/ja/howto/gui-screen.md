@@ -315,7 +315,7 @@ rm token.header
 
 試験台は、選択を[要求ファイル](../simulation-run.md#要求ファイル--request)に持てます。スクリプトで、要求ファイルを次の実行の選択に読み込み、選択を要求ファイルとして保存できます。GUI サーバーはファイルを書きません。
 
-この例では、同じ構成用の信頼できるバージョン 1 のファイルを使います。接続を維持する親の `<vsil-session id="connection">` に空の `<div id="bench">` を置き、ファイル入力と保存ボタンは div の外に置きます。構成ファイルは GUI ルートからの相対パスで指定します。読込み時は新しいパネルの設定を完成させてから表示を切り替えます。保存対象は有効な起動要求です。編集中の値やステップ 0 の変数書込みは含みません。
+この例では、同じ構成用の信頼できるバージョン 1 のファイルを使います。GUI 対応項目のみを含み、シナリオは構成ファイルのディレクトリ配下にあるものとします。接続を維持する親の `<vsil-session id="connection">` に空の `<div id="bench">` を置き、ファイル入力と保存ボタンは div の外に置きます。構成ファイルは GUI ルートからの相対パスで指定します。読込み時は新しいパネルの設定を完成させてから表示を切り替えます。保存対象は有効な起動要求です。編集中の値やステップ 0 の変数書込みは含みません。
 
 ```js
 const connection = document.querySelector('#connection');
@@ -329,6 +329,11 @@ function panel({ speed, ...patch }) {
   next.file = config;
   next.speedPreference.setPreferred(speed ?? null);
   next.draft.update(patch);
+  for (const network of Object.keys(patch.connect ?? {})) {
+    const choice = document.createElement('vsil-connect');
+    choice.setAttribute('network', network);
+    next.append(choice);
+  }
   for (const name of ['vsil-scenario-select', 'vsil-run-controls', 'vsil-time-controls']) {
     next.append(document.createElement(name));
   }

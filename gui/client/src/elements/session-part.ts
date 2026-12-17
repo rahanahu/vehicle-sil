@@ -23,6 +23,11 @@ import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts'
 import { DraftPart, canonicalHandle, launchOwner, findSessionHost, h, setData } from './part';
 import type { SessionHost, SessionInvalidationScope, VsilPartElement } from './part';
 
+interface ClosingSession {
+  draft: LaunchDraft | null;
+  speed: SpeedPreference | null;
+}
+
 interface FixedDraftEntry {
   readonly draft: LaunchDraft;
   refs: number;
@@ -130,7 +135,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #clientGen = 0;
   // A disposal listener can inspect the departing values without accidentally
   // opening a second set of subscriptions on a detached host.
-  #closing: { draft: LaunchDraft | null; speed: SpeedPreference | null } | null = null;
+  #closing: ClosingSession | null = null;
 
   #injectedDraft: LaunchDraft | null = null;
   #ownedDraft: LaunchDraft | null = null;
@@ -490,21 +495,26 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#frontGen++;
     this.#stopStatus();
     this.#invalidateBorrowers();
-    const candidateFront = this.#ownedFront;
-    const candidateDraft = this.#ownedDraft;
-    const candidateSpeed = this.#ownedSpeedPref;
-    const closing = { draft: candidateDraft, speed: candidateSpeed };
+    const closing: ClosingSession = { draft: null, speed: null };
     this.#closing = closing;
     const detached = () => this.#closing === closing && !this.isConnected;
     queueMicrotask(() => {
-      // Disposing a resource may synchronously remount this session.
       if (!detached()) return;
+      const candidateFront = this.#ownedFront;
       try {
-        if (this.#ownedDraft === candidateDraft) this.#disposeOwnedDraft();
-        if (!detached()) return;
-        if (this.#ownedSpeedPref === candidateSpeed) this.#disposeOwnedSpeedPref();
-        if (!detached()) return;
         this.#disposeAllFixedDrafts();
+        // Reads during disposal see the retiring value. A listener can also
+        // request the other resource for the first time. Retire that one too.
+        while (detached() && (this.#ownedDraft || this.#ownedSpeedPref)) {
+          if (this.#ownedDraft) {
+            closing.draft = this.#ownedDraft;
+            this.#disposeOwnedDraft();
+          }
+          if (detached() && this.#ownedSpeedPref) {
+            closing.speed = this.#ownedSpeedPref;
+            this.#disposeOwnedSpeedPref();
+          }
+        }
         if (!detached()) return;
         this.#unbindIdleCheck();
         if (candidateFront !== null && this.#ownedFront === candidateFront) {
@@ -623,7 +633,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       return this.#ownedDraft;
     }
     this.#disposeOwnedDraft();
-    this.#ensureOwnedSpeedPref(front);
+    if (!this.#closing?.speed) this.#ensureOwnedSpeedPref(front);
     const fixedFile = this.getAttribute('file') || null;
     const wantsSelector =
       this.#selectorModeEnabled ||

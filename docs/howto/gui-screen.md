@@ -315,7 +315,7 @@ A run connected outside keeps real time, so pause and step cannot be used. To us
 
 A test bench can keep its choices in a [request file](../simulation-run.md#request-files---request). A script can read one into the choice of the next run, and save the choice as one; the GUI server writes no file:
 
-Use trusted version 1 requests for the same configuration. Place an empty `<div id="bench">` inside a persistent `<vsil-session id="connection">`, with the file input and save button outside the div. Choose a configuration relative to the GUI root. Prepare a complete replacement before displaying it. Save the effective request only. This excludes unfinished edits and staged step-0 writes.
+Use trusted version 1 requests for the same configuration, with GUI-supported fields and scenarios under its directory. Place an empty `<div id="bench">` inside a persistent `<vsil-session id="connection">`, with the file input and save button outside the div. Choose a configuration relative to the GUI root. Prepare a complete replacement before displaying it. Save the effective request only. This excludes unfinished edits and staged step-0 writes.
 
 ```js
 const connection = document.querySelector('#connection');
@@ -329,6 +329,11 @@ function panel({ speed, ...patch }) {
   next.file = config;
   next.speedPreference.setPreferred(speed ?? null);
   next.draft.update(patch);
+  for (const network of Object.keys(patch.connect ?? {})) {
+    const choice = document.createElement('vsil-connect');
+    choice.setAttribute('network', network);
+    next.append(choice);
+  }
   for (const name of ['vsil-scenario-select', 'vsil-run-controls', 'vsil-time-controls']) {
     next.append(document.createElement(name));
   }
