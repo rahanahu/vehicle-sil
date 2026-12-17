@@ -535,6 +535,16 @@ class ServeRuntime:
             await self._reset_resident(self._resident, None)
 
     @staticmethod
+    def _shutting_down_for_run_start(outcome: _RunStartResult) -> Refused:
+        mutated = outcome.status not in (_RunStartStatus.NOT_SENT, _RunStartStatus.REFUSED)
+        return Refused(
+            503,
+            "shutting-down",
+            "the GUI server is stopping",
+            {"mutated": mutated, "command": "run", "reason": "shutting-down"},
+        )
+
+    @staticmethod
     def _refusal_for_run_start(outcome: _RunStartResult) -> Refused:
         if outcome.status is _RunStartStatus.TIMEOUT:
             return Refused(
@@ -619,7 +629,13 @@ class ServeRuntime:
             if resident.pending_run is handle:
                 resident.pending_run = None
             await self._close_resident_shielded(resident)
-            raise Refused(503, "shutting-down", "the GUI server is stopping")
+            mutated = handle._run_id is not None or not handle._startup_refused
+            raise Refused(
+                503,
+                "shutting-down",
+                "the GUI server is stopping",
+                {"mutated": mutated, "command": "run", "reason": "shutting-down"},
+            )
 
         if handle._run_id is not None:
             return _RunStartResult(_RunStartStatus.STARTED, handle=handle)
@@ -674,7 +690,7 @@ class ServeRuntime:
                 to_close, resident = resident, None
                 await self._close_resident_shielded(to_close)
                 if self._closing:
-                    raise Refused(503, "shutting-down", "the GUI server is stopping")
+                    raise self._shutting_down_for_run_start(outcome)
                 raise self._refusal_for_run_start(outcome)
             assert outcome.handle is not None
             return outcome.handle
@@ -730,7 +746,7 @@ class ServeRuntime:
             if outcome.status is not _RunStartStatus.STARTED:
                 await self._close_resident_shielded(resident)
                 if self._closing:
-                    raise Refused(503, "shutting-down", "the GUI server is stopping")
+                    raise self._shutting_down_for_run_start(outcome)
                 self._sync_status()
                 raise self._refusal_for_run_start(outcome)
 

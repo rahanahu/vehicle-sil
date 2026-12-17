@@ -310,7 +310,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 | 422 | `export-format-error` | `POST api/runs/<run_id>/can/exports`: `on_unsupported: "error"` 時に出力形式で表現できないフレーム（負のタイムスタンプや CAN FD RTR 等）を検出した。一時ファイルは即時削除され、途中ファイルはダウンロードできない（`detail` に `{run_id, format}`） |
 | 500 | `internal` | サーバーの不具合（例はない。起きたら標準エラーを見る） |
 | 502 | `launcher-start` | ランチャーを起動できない |
-| 502 | `launcher-output` | `check --json` が照合の結果を書かなかった、`connections --json` が一覧を書かなかった、または `api/run` でランチャーが `run` コマンドを明示拒否した（`detail` に `{mutated: false, command: "run", reason}`）か送信試行後に `run_start` 未確認のまま異常終了・送信失敗した（`detail` に `{mutated: true, command: "run", reason}`。成否不明のためサーバーは `run` を自動再送しない） |
+| 502 | `launcher-output` | `check --json` が照合の結果を書かなかった、`connections --json` が一覧を書かなかった、または `api/run` で `run_start` を確認できなかった: ランチャーによる `run` コマンドの明示拒否または単発 `serve --once` の送信前終了（`detail` に `{mutated: false, command: "run", reason}`、`reason` 例 `"not-sent"`）、あるいは送信試行後に `run_start` 未確認のまま異常終了・送信失敗（`detail` に `{mutated: true, command: "run", reason}`。成否不明のためサーバーは `run` を自動再送しない） |
 | 502 | `write-failed` | `api/write`: 書き込みが Control Server に届かなかった、または全対象 ECU のキュー投入前に切断された（操作番号の確定後は `detail` に `{operation, state: "sent"}`） |
 | 502 | `snapshot-failed` | `GET api/runs/<run_id>/snapshot`、`POST api/runs/<run_id>/step-and-read`: Control Server が権威スナップショット読取りを返せなかった（接続不可・拒否・単一 peer サイズ超過）、または宣言あり変数の Availability を射影できなかった（`step-and-read` では `detail` に `mutated`・採番済み `operation`・ステップ確定後の区間情報を持つ `StepAndReadErrorDetail` が入る） |
 | 503 | `launcher-unusable` | ランチャーが使えない（`api/app` の `launcher.problems` に理由） |

@@ -235,7 +235,12 @@ def test_prepare_fallback_close_resident_survives_cancellation(
 
 @pytest.mark.parametrize(
     "status",
-    [_RunStartStatus.NOT_SENT, _RunStartStatus.UNKNOWN_OUTCOME, _RunStartStatus.REFUSED],
+    [
+        _RunStartStatus.NOT_SENT,
+        _RunStartStatus.UNKNOWN_OUTCOME,
+        _RunStartStatus.REFUSED,
+        _RunStartStatus.TIMEOUT,
+    ],
 )
 def test_start_run_fallback_close_resident_survives_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: _RunStartStatus,
@@ -344,5 +349,114 @@ def test_await_resident_ready_hot_failure_cancel_does_not_double_close_or_block(
         assert rt._resident is None
         assert rt._active_resident is None
         assert resident not in rt._residents
+
+    asyncio.run(main())
+
+
+def test_post_write_shutting_down_carries_structured_mutated_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """503 shutting-down raised after `run` dispatch carries `detail.mutated` matching execution uncertainty."""
+    req = tmp_path / "req.json"
+    req.write_text('{"vehicle_sil_run_request":1}\n', encoding="utf-8")
+
+    async def main() -> None:
+        # 1. `_start_run_on_resident` closing after `stdin.write`: unrefused -> mutated=True; refused -> mutated=False.
+        for refused, expected_mutated in ((False, True), (True, False)):
+            rt = ServeRuntime(Launcher(Path("vehicle_sil_launch")), cwd=tmp_path, escalate_wait_s=0.1)
+            proc = await process.start(_sleep_proc_argv(), cwd=tmp_path)
+            resident = _Resident(config="a.yaml", want_control=False, proc=proc, credentials=None, token=None)
+            rt._residents.add(resident)
+            rt._resident = resident
+
+            async def _wake_while_closing(res: _Resident = resident, is_refused: bool = refused) -> None:
+                while res.pending_run is None:
+                    await asyncio.sleep(0)
+                pending = res.pending_run
+                if is_refused:
+                    pending._startup_refused = True
+                    pending._startup_refusal_reason = "contaminated"
+                rt._closing = True
+                pending._started_event.set()
+
+            waker = asyncio.create_task(_wake_while_closing())
+            with pytest.raises(Refused) as exc_info:
+                await rt._start_run_on_resident(resident, RunSpec(config="a.yaml", request=req))
+            await waker
+            assert exc_info.value.status == 503
+            assert exc_info.value.code == "shutting-down"
+            assert exc_info.value.detail == {
+                "mutated": expected_mutated,
+                "command": "run",
+                "reason": "shutting-down",
+            }
+            assert proc.returncode is not None
+            assert resident not in rt._residents
+
+        # 2. `start_run` and `_start_once` closing during post-outcome cleanup preserve `mutated` per status.
+        for entry, cases in (
+            ("start_run", (
+                (_RunStartStatus.TIMEOUT, True),
+                (_RunStartStatus.UNKNOWN_OUTCOME, True),
+                (_RunStartStatus.REFUSED, False),
+            )),
+            ("_start_once", (
+                (_RunStartStatus.TIMEOUT, True),
+                (_RunStartStatus.UNKNOWN_OUTCOME, True),
+                (_RunStartStatus.REFUSED, False),
+                (_RunStartStatus.NOT_SENT, False),
+            )),
+        ):
+            for status, expected_mutated in cases:
+                rt = ServeRuntime(Launcher(Path("vehicle_sil_launch")), cwd=tmp_path, escalate_wait_s=0.1)
+                proc = await process.start(_sleep_proc_argv(), cwd=tmp_path)
+                resident = _Resident(
+                    config="a.yaml",
+                    want_control=False,
+                    proc=proc,
+                    credentials=None,
+                    token=None,
+                    once=(entry == "_start_once"),
+                )
+                rt._residents.add(resident)
+                if entry == "start_run":
+                    rt._resident = resident
+
+                async def fake_ensure(*_a, _r=resident, **_kw):
+                    return _r
+
+                async def fake_spawn(*_a, _r=resident, **_kw):
+                    return _r
+
+                async def fake_start_on_resident(*_a, _st=status, **_kw):
+                    return _RunStartResult(_st, message="failed")
+
+                orig_close = rt._close_resident_shielded
+
+                async def close_and_mark_closing(r, _orig=orig_close, _rt=rt):
+                    await _orig(r)
+                    _rt._closing = True
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(rt, "_ensure_resident", fake_ensure)
+                    mp.setattr(rt, "_spawn_process", fake_spawn)
+                    mp.setattr(rt, "_start_run_on_resident", fake_start_on_resident)
+                    mp.setattr(rt, "_close_resident_shielded", close_and_mark_closing)
+                    spec = RunSpec(config="a.yaml", request=req, hot_decision=HotDecision(True))
+                    with pytest.raises(Refused) as exc_info:
+                        if entry == "start_run":
+                            await rt.start_run(spec)
+                        else:
+                            await rt._start_once(spec)
+
+                assert exc_info.value.status == 503
+                assert exc_info.value.code == "shutting-down"
+                assert exc_info.value.detail == {
+                    "mutated": expected_mutated,
+                    "command": "run",
+                    "reason": "shutting-down",
+                }
+                assert proc.returncode is not None
+                assert resident not in rt._residents
 
     asyncio.run(main())

@@ -312,14 +312,19 @@ def _track_seq(resident: _Resident, current: ServeRunHandle | None, ev: dict) ->
         current.enqueue(problem)
 
 
+def _is_matching_cmd_id(ev_id: object, expected: int) -> bool:
+    return type(ev_id) is int and ev_id == expected
+
+
 def _on_run_start(resident: _Resident, ev: dict, size: int) -> StdoutOutcome:
     run_id = ev.get("run")
     pending = resident.pending_run
+    ev_id = ev.get("id")
     if (
         pending is None
         or not isinstance(run_id, str)
         or not run_id
-        or ev.get("id") not in (None, pending._command_id)
+        or (ev_id is not None and not _is_matching_cmd_id(ev_id, pending._command_id))
     ):
         return _NO_OUTCOME
     resident.pending_run = None
@@ -341,7 +346,7 @@ def _on_prepare(resident: _Resident, ev: dict) -> StdoutOutcome:
         sync_status = True
     if (prep := resident.pending_prepare) is not None:
         req_id, fut = prep
-        if req_id is None or ev.get("id") == req_id:
+        if req_id is None or _is_matching_cmd_id(ev.get("id"), req_id):
             resident.pending_prepare = None
             if not fut.done():
                 fut.set_result(ev)
@@ -383,7 +388,9 @@ def _on_unscoped_command(
         current.enqueue(("event", ev, size))
     elif (
         (pending := resident.pending_run) is not None
-        and ev.get("id") == pending._command_id
+        and _is_matching_cmd_id(ev.get("id"), pending._command_id)
+        and ev.get("command") == "run"
+        and ev.get("asked_run") is None
         and ev.get("accepted") is False
     ):
         resident.pending_run = None
