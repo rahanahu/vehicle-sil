@@ -212,7 +212,7 @@ export interface QueuedOperation {
 }
 
 /** Internal flag for clients which will advance time after confirming queue admission. */
-export const REQUIRE_ALL_QUEUED = Symbol('requireAllQueued');
+export const REQUIRE_ALL_QUEUED = Symbol.for('vehicle-sil.require-all-queued');
 
 /** Options of a write. */
 export interface WriteOptions {

@@ -1530,6 +1530,10 @@
       "source": "シミュレーション制御",
       "target": "Simulation controls"
     },
+    "resetRun": {
+      "source": " リセット ",
+      "target": "Reset"
+    },
     "headerFreeRun": {
       "source": "フリーラン",
       "target": "FreeRun"
@@ -1553,6 +1557,18 @@
     "3733201445584599627": {
       "source": "目標速度",
       "target": "Target speed"
+    },
+    "confirmedTargetSpeed": {
+      "source": "確定",
+      "target": "Confirmed"
+    },
+    "1254075052970929264": {
+      "source": "倍率",
+      "target": "Factor"
+    },
+    "applyCustomSpeed": {
+      "source": " 適用 ",
+      "target": "Apply"
     },
     "72022720000230524": {
       "source": "実速度",
@@ -1669,6 +1685,14 @@
     "5129112349886741575": {
       "source": "時刻の補足欄の一部を省いています",
       "target": "Some time detail fields were omitted"
+    },
+    "7805721528807153167": {
+      "source": "倍率は {$min} から {$max}、または Max",
+      "target": "Enter a factor from {$min} to {$max}, or Max"
+    },
+    "5394054298040687440": {
+      "source": "倍率は {$min} から {$max}",
+      "target": "Enter a factor from {$min} to {$max}"
     },
     "194409840720021302": {
       "source": "構成ファイルの一覧を取得しています。",
@@ -3418,30 +3442,6 @@
       "source": "数値を入力してください。",
       "target": "Enter a number."
     },
-    "1254075052970929264": {
-      "source": "倍率",
-      "target": "Factor"
-    },
-    "321849708477886124": {
-      "source": "この実行で選べる速さは等速だけです。",
-      "target": "This run can go at real time only."
-    },
-    "7087154939401273390": {
-      "source": "この実行で選べる速さは {$speed} 倍だけです。",
-      "target": "This run can go at {$speed}× only."
-    },
-    "2228114195225246597": {
-      "source": "この実行で選べる速さは {$min} 倍から {$max} 倍までです。",
-      "target": "This run can go from {$min}× to {$max}×."
-    },
-    "7879828296201044095": {
-      "source": "最速は選べません。",
-      "target": "Fastest cannot be chosen."
-    },
-    "8021742515226990447": {
-      "source": "倍率は {$min} から {$max} の数にしてください。",
-      "target": "Enter a factor from {$min} to {$max}."
-    },
     "3774189797169423796": {
       "source": "いまの遅れ",
       "target": "Lateness now"
@@ -3454,17 +3454,9 @@
       "source": " ステップ送り ",
       "target": " Step "
     },
-    "1611428417583539924": {
-      "source": " 速度を変える ",
-      "target": " Change speed "
-    },
     "7722760895092270928": {
       "source": "命令を受け付けられませんでした:",
       "target": "The command was refused:"
-    },
-    "4351321709489989090": {
-      "source": "新しい速度",
-      "target": "New speed"
     },
     "6313800702032544939": {
       "source": "動いている",
@@ -4358,10 +4350,6 @@
       "source": "時刻を進める処理中は書けません",
       "target": "Cannot write while advancing time"
     },
-    "unsentInputObserved": {
-      "source": "未送信（受信値 {$observed}）",
-      "target": "Unsent (observed value {$observed})"
-    },
     "9099861318126985288": {
       "source": "範囲（最小と最大）のない変数なので、スライダーは使えません（数値の入力を使ってください）",
       "target": "No slider: the variable has no range (minimum and maximum). Use a number input"
@@ -4377,6 +4365,10 @@
     "345950103004168810": {
       "source": "シナリオの実行中は書けません（見るだけです）",
       "target": "Cannot write while a scenario runs (view only)"
+    },
+    "unsentInputObserved": {
+      "source": "未送信（受信値 {$observed}）",
+      "target": "Unsent (observed value {$observed})"
     },
     "6522580056644969795": {
       "source": "ランチャーがいまは書き込みを受け付けません",
@@ -4569,18 +4561,6 @@
     "widgetStagingHint": {
       "source": "実行開始時の Step 0 に適用するパラメーター値を予約できます",
       "target": "Edit to stage a Step-0 parameter value for the next run"
-    },
-    "resetRun": {
-      "source": " リセット ",
-      "target": "Reset"
-    },
-    "applyCustomSpeed": {
-      "source": " 適用 ",
-      "target": "Apply"
-    },
-    "confirmedTargetSpeed": {
-      "source": "確定",
-      "target": "Confirmed"
     }
   }
 }

@@ -450,7 +450,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     const reset = vi.spyOn(runCommands, 'resetRun').mockResolvedValue(undefined);
     button(fixture, 'reset-run').click();
     expect(reset).toHaveBeenCalledWith({ instance: '0123456789abcdef', run_id: '42' });
-    expect(runCommands.preferredSpeed()).toBe(2);
+    expect(runCommands.speedView().preferred).toBe(2);
   });
 
   it('clears parameter overrides and invalid drafts on case switch, variant case invalidation, and external session sync', async () => {
@@ -1225,7 +1225,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       harness.createFixture();
       await settle();
       expect(commands.status().run).toBe('paused');
-      expect(commands.preferredSpeed()).toBe('max');
+      expect(commands.speedView().preferred).toBe('max');
       expect(harness.http.match('api/time')).toHaveLength(0);
     });
   });

@@ -589,6 +589,7 @@ class ControlBarAlerts {
             role="group"
             data-testid="header-speed-group"
             [attr.aria-label]="targetSpeedLabel"
+            [attr.aria-describedby]="'header-speed-limits header-speed-reason'"
           >
             <span class="bar-label speed-label" i18n>目標速度</span>
             @for (preset of speedPresets; track preset.id) {
@@ -623,15 +624,29 @@ class ControlBarAlerts {
               type="number"
               [attr.step]="'any'"
               data-testid="header-custom-speed"
-              [value]="customSpeedText()"
+              [attr.aria-describedby]="'header-speed-limits header-speed-reason'"
               (input)="editCustomSpeed(customSpeed)"
-              (keydown)="beginCustomSpeedKey($event)"
-              (pointerdown)="beginCustomSpeedPointer()"
+              (focus)="beginCustomSpeedFocus()"
+              (pointerdown)="beginCustomSpeedFocus()"
             />
             <button type="submit" data-testid="header-custom-speed-apply" i18n="@@applyCustomSpeed">
               適用
             </button>
           </form>
+          <span
+            class="bar-label speed-explanation"
+            id="header-speed-limits"
+            data-testid="header-speed-limits"
+            >{{ speedLimitsText() }}</span
+          >
+          <span
+            class="bar-label speed-explanation"
+            id="header-speed-reason"
+            data-testid="header-speed-reason"
+            role="status"
+            [attr.lang]="speedWhy()?.english ? 'en' : null"
+            >{{ speedWhy()?.text }}</span
+          >
           @if (realTimeLock(); as lock) {
             <span
               class="realtime-lock-badge"
@@ -985,6 +1000,11 @@ class ControlBarAlerts {
       border-radius: 6px;
       background: var(--pw-surface-2);
       max-inline-size: 100%;
+    }
+
+    .speed-explanation {
+      max-inline-size: 100%;
+      overflow-wrap: anywhere;
     }
 
     .speed-label {
@@ -1503,20 +1523,26 @@ export class ControlBar {
   private forcePin: RunInputPin | null = null;
   protected readonly launchRevision = () => this.runCommands.draft.get().revision;
 
-  private readonly customSpeedPin = signal<{ pin: RunInputPin; active: boolean } | null>(null);
-  protected readonly customSpeedText = signal('');
-  private customSpeedInvalidated = false;
+  private readonly customSpeedPin = signal<
+    | {
+        pin: RunInputPin;
+        active: boolean;
+        input: HTMLInputElement;
+      }
+    | 'invalid'
+    | null
+  >(null);
 
   constructor() {
     effect(() => {
       const edit = this.customSpeedPin();
       if (
         edit &&
+        edit !== 'invalid' &&
         (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.timeButtonsShown())
       ) {
-        this.customSpeedPin.set(null);
-        this.customSpeedText.set('');
-        this.customSpeedInvalidated = true;
+        this.customSpeedPin.set('invalid');
+        edit.input.value = '';
       }
     });
     effect(() => {
@@ -1624,6 +1650,16 @@ export class ControlBar {
     void this.router?.navigate(['/'], { fragment });
   }
 
+  protected readonly speedWhy = computed(() =>
+    this.timeButtonsShown() ? controlLine('speed', this.time.controls().speed) : null,
+  );
+  protected readonly speedLimitsText = computed(() => {
+    const limits = this.timeButtonsShown() ? this.time.controls().speed : this.speedView().limits;
+    return limits.fastest
+      ? $localize`倍率は ${limits.min}:min: から ${limits.max}:max:、または Max`
+      : $localize`倍率は ${limits.min}:min: から ${limits.max}:max:`;
+  });
+
   protected readonly confirmedSpeedText = computed(() => {
     const speed = this.speedView().effective;
     return speed === null ? '—' : speed === 'max' ? 'Max' : `${speed}x`;
@@ -1648,26 +1684,26 @@ export class ControlBar {
     return value >= control.min && value <= control.max;
   }
 
-  protected beginCustomSpeedKey(event: KeyboardEvent): void {
-    if (!event.repeat) this.customSpeedInvalidated = false;
-  }
-
-  protected beginCustomSpeedPointer(): void {
-    this.customSpeedInvalidated = false;
+  protected beginCustomSpeedFocus(): void {
+    if (this.customSpeedPin() === 'invalid') this.customSpeedPin.set(null);
   }
 
   protected editCustomSpeed(input: HTMLInputElement): void {
-    if (this.customSpeedInvalidated) {
-      input.value = '';
-      return;
-    }
-    if (!this.customSpeedPin()) {
+    const edit = this.customSpeedPin();
+    if (!edit) {
       this.customSpeedPin.set({
         pin: this.inputLifetime.capture(),
         active: this.timeButtonsShown(),
+        input,
       });
+    } else if (
+      edit === 'invalid' ||
+      !this.inputLifetime.isCurrent(edit.pin) ||
+      edit.active !== this.timeButtonsShown()
+    ) {
+      input.value = '';
+      this.customSpeedPin.set('invalid');
     }
-    this.customSpeedText.set(input.value);
   }
 
   protected setCustomSpeed(event: Event, input: HTMLInputElement): void {
@@ -1675,10 +1711,9 @@ export class ControlBar {
     const edit = this.customSpeedPin();
     const raw = input.value;
     input.value = '';
-    this.customSpeedText.set('');
+    if (!edit || edit === 'invalid') return;
     this.customSpeedPin.set(null);
-    if (!edit || !this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.timeButtonsShown())
-      return;
+    if (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.timeButtonsShown()) return;
     const value = Number(raw);
     if (raw.trim() && Number.isFinite(value) && value > 0 && this.isSpeedEnabled(value)) {
       void this.runCommands.setSpeed(value, edit.active ? edit.pin.target : undefined);

@@ -283,6 +283,74 @@ test.describe('Angular desktop run actions', () => {
       ]);
   });
 
+  test('custom active speed preserves decimal typing across renders', async ({ page }) => {
+    server = new MockGuiServer({ initialRun: { runId: '1' } });
+    await server.start();
+    await openMockAngular(page, server);
+    const input = page.getByTestId('header-custom-speed');
+    await input.click();
+    await input.pressSequentially('5.');
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    await input.press('6');
+    await page.getByTestId('header-custom-speed-apply').click();
+    await expect
+      .poll(() => server.recordedTimes)
+      .toEqual([expect.objectContaining({ command: 'speed', value: 5.6 })]);
+    await expect(input).toHaveValue('');
+  });
+
+  test('custom speed cannot move to a replacement run before the edit renders', async ({
+    page,
+  }) => {
+    server = new MockGuiServer({ initialRun: { runId: '1' } });
+    await server.start();
+    await openMockAngular(page, server);
+    const input = page.getByTestId('header-custom-speed');
+    await input.click();
+    await input.press('3');
+    server.switchTarget({ runId: '2', simMs: 321 });
+    await expect(page.getByTestId('control-bar')).toContainText('0.321');
+    await input.press('6');
+    await page.getByTestId('header-custom-speed-apply').click();
+    expect(server.recordedTimes).toEqual([]);
+    await input.click();
+    await input.press('4');
+    await page.getByTestId('header-custom-speed-apply').click();
+    await expect
+      .poll(() => server.recordedTimes)
+      .toEqual([expect.objectContaining({ command: 'speed', value: 4, run_id: '2' })]);
+  });
+
+  test('custom idle speed preserves exponent typing across renders', async ({ page }) => {
+    server = new MockGuiServer();
+    checkPasses(server);
+    await server.start();
+    await openMockAngular(page, server);
+    const input = page.getByTestId('header-custom-speed');
+    await input.click();
+    for (const key of ['1', 'e', '-', '4']) {
+      await input.press(key);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+    }
+    await page.getByTestId('header-custom-speed-apply').click();
+    await expect(page.getByTestId('header-confirmed-speed')).toContainText('0.0001x');
+    await expect(input).toHaveValue('');
+    await page.getByTestId('start').click();
+    await expect
+      .poll(() => server.recordedRuns)
+      .toEqual([expect.objectContaining({ speed: 0.0001 })]);
+  });
+
   for (const instance of ['inst-a', 'inst-b']) {
     test(`Start discards held Space when the idle connection reopens on ${instance}`, async ({
       page,

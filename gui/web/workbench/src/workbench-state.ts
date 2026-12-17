@@ -168,7 +168,7 @@ export function buildWorkbenchIntent(input: WorkbenchIntentInput): Intent {
     ...(input.handoverSelected ? { after_scenario: 'pause' as const } : {}),
     ...(stopAt ? { stop_at_ms: Number(stopAt) } : {}),
     ...(input.speed ? { speed: input.speed === 'max' ? input.speed : Number(input.speed) } : {}),
-    ...(!input.scenario && input.startPaused ? { start_paused: true } : {}),
+    ...(input.startPaused ? { start_paused: true } : {}),
   };
 }
 

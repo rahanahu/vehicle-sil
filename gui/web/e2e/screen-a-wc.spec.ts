@@ -82,7 +82,7 @@ test.describe('Unmodified approved Screen A (screen-a-wc.html + screen-a-wc.ts)'
     await server.stop();
   });
 
-  test('runs full Screen A flow: config select, start-paused, slider commit-on="input" coalesced queued->step->applied, multi-ECU meters & disconnect stale, WS reconnect, stop, and session cleanup', async ({
+  test('runs full Screen A flow: config select, start-paused, slider commit-on="input" unsent->admitted->step->applied, multi-ECU meters & disconnect stale, WS reconnect, stop, and session cleanup', async ({
     page,
   }) => {
     const errors: string[] = [];
@@ -124,36 +124,33 @@ test.describe('Unmodified approved Screen A (screen-a-wc.html + screen-a-wc.ts)'
     await expect(engineMeter).toHaveAttribute('data-stale', 'false');
     await expect(dashMeter).toHaveAttribute('data-stale', 'false');
 
-    // 2. Real mouse drag on commit-on="input" slider while paused: coalesces in-flight writes and enters 'queued' (never 'run-paused' error).
+    // 2. Paused drag samples stay local until Step.
     server.holdWrites = true;
     const box = (await sliderInput.boundingBox())!;
     const y = box.y + box.height / 2;
     await page.mouse.move(box.x + box.width * 0.2, y);
     await page.mouse.down();
     await page.mouse.move(box.x + box.width * 0.45, y);
-    const firstHeld = await server.waitForHeldWrite();
-    // Move through intermediate positions while first write is in flight -> must coalesce into latest only!
     await page.mouse.move(box.x + box.width * 0.65, y);
     await page.mouse.move(box.x + box.width * 0.85, y);
     await page.mouse.up();
 
-    await expect(sliderEl).toHaveAttribute('data-write-status', 'sending');
-    firstHeld.accept(1, false);
-    const secondHeld = await server.waitForHeldWrite();
-    server.holdWrites = false;
-    secondHeld.accept(2, false);
+    await expect(sliderEl).toHaveAttribute('data-unsent', 'true');
+    expect(server.recordedWrites).toHaveLength(0);
 
-    // Only 2 HTTP writes (first + coalesced latest), and while paused status is 'queued' (not failed/not-applied).
-    expect(server.recordedWrites).toHaveLength(2);
-    await expect(sliderEl).toHaveAttribute('data-write-status', 'queued');
-    const finalThrottle = Number(secondHeld.record.body.writes['Engine']?.['engine.throttle'] ?? 0);
-    expect(finalThrottle).toBeGreaterThan(60);
-
-    // 3. Step 10 ms via <vsil-time-controls> applies queued writes and updates both <vsil-meter>s.
+    // 3. Wait for admission, then apply on Step and observe the two meters.
     const stepBtn = timeControls.getByRole('button', { name: 'Step', exact: true });
     await expect(stepBtn).toHaveAttribute('aria-disabled', 'false');
     await stepBtn.click();
-    await expect.poll(() => server.recordedTimes.length).toBeGreaterThanOrEqual(1);
+    const held = await server.waitForHeldWrite();
+    expect(server.recordedWrites).toHaveLength(1);
+    expect(server.recordedTimes).toHaveLength(0);
+    const finalThrottle = Number(held.record.body.writes['Engine']?.['engine.throttle'] ?? 0);
+    expect(finalThrottle).toBeGreaterThan(60);
+    server.holdWrites = false;
+    held.accept(1, false);
+    await expect.poll(() => server.recordedTimes.length).toBe(1);
+    await expect(sliderEl).not.toHaveAttribute('data-unsent', 'true');
     await expect(sliderEl).toHaveAttribute('data-write-status', 'applied');
     const expectedSpeed = Math.round(600 + finalThrottle * 30);
     await expect(engineMeter.locator('output')).toHaveText(`${expectedSpeed} rpm`);

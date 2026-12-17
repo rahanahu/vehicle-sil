@@ -1366,8 +1366,14 @@ test.describe('workbench replay UI (forever.yaml)', () => {
     await expect(page.getByRole('textbox', { name: 'Scenario YAML' })).toHaveValue(
       /engine\.demand.*70/,
     );
+    // A custom idle speed becomes the next launch target.
+    await page.getByRole('spinbutton', { name: 'Custom speed multiplier' }).fill('3');
+    await page.getByRole('button', { name: 'Set speed' }).click();
+    const speed = page.getByRole('combobox', { name: 'Speed', exact: true });
+    await expect(speed).toHaveValue('3');
+
     // Starting a second, unrecorded run must not attribute the first run's recording to it.
-    await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('1');
+    await speed.selectOption('1');
     await page.getByRole('button', { name: 'Start', exact: true }).click();
     await expect(page.getByText('Running', { exact: true }).first()).toBeVisible({
       timeout: RUN_TIMEOUT,
@@ -1383,16 +1389,26 @@ test.describe('workbench replay UI (forever.yaml)', () => {
     await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeEnabled({
       timeout: RUN_TIMEOUT,
     });
+    const writes: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/write')) writes.push(request.postDataJSON());
+    });
     const pausedDemand = page.getByRole('spinbutton', { name: 'engine.demand', exact: true });
-    await pausedDemand.fill('40');
-    await pausedDemand.press('Enter');
+    for (const value of ['20', '50', '40']) {
+      await pausedDemand.fill(value);
+      await pausedDemand.press('Enter');
+    }
     const row = page.locator('app-io-row').filter({ hasText: 'engine.demand' });
-    await expect(row.getByText('Write pending')).toBeVisible();
+    const unsent = row.getByText('Unsent edit', { exact: false });
+    await expect(unsent).toBeVisible();
     await page.clock.fastForward(11_000);
-    await expect(row.getByText('Write pending')).toBeVisible();
+    await expect(unsent).toBeVisible();
     await expect(row.getByText('Write failed')).toHaveCount(0);
+    expect(writes).toHaveLength(0);
     await page.getByRole('button', { name: 'Resume', exact: true }).click();
-    await expect(row.getByText('Write pending')).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    await expect.poll(() => writes.length).toBe(1);
+    expect(JSON.stringify(writes[0])).toContain('"engine.demand":40');
+    await expect(unsent).toHaveCount(0, { timeout: RUN_TIMEOUT });
     await page.getByRole('button', { name: 'Stop', exact: true }).click();
     await expect(page.getByText('Run ended', { exact: false }).first()).toBeVisible({
       timeout: RUN_TIMEOUT,
@@ -1497,7 +1513,14 @@ test.describe('workbench handover (simulation.yaml)', () => {
     await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('max');
     await page.getByRole('combobox', { name: 'After scenario', exact: true }).selectOption('pause');
 
-    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    const startPaused = page.getByRole('checkbox', { name: 'Start paused' });
+    const start = page.getByRole('button', { name: 'Start', exact: true });
+    await startPaused.check();
+    await expect(start).toBeDisabled();
+    await expect(page.getByRole('alert')).toContainText('Clear Start paused');
+    await startPaused.uncheck();
+
+    await start.click();
     await expect(page.getByTestId('handover-notice')).toContainText('1000 ms', {
       timeout: RUN_TIMEOUT,
     });
@@ -1506,16 +1529,46 @@ test.describe('workbench handover (simulation.yaml)', () => {
     await expectHandoverPausedSession(page, server.url, server.token);
     await expect(page.getByText('Sim 1.000 s')).toBeVisible();
 
+    const [ecu] = await Promise.all([
+      page.context().waitForEvent('page'),
+      page.getByRole('button', { name: 'Open ECU in new tab' }).click(),
+    ]);
+    await ecu.bringToFront();
+    const detachedDemand = ecu.getByRole('spinbutton', { name: 'engine.demand', exact: true });
+    const detachedStep = ecu.getByRole('button', { name: '1 step', exact: true });
+    await expect(detachedStep).toBeEnabled();
+    await detachedDemand.fill('65');
+    await detachedDemand.press('Enter');
+    const detachedEdit = ecu.getByText('Unsent edit', { exact: false });
+    await expect(detachedEdit).toBeVisible();
+    await page.bringToFront();
+
     const demand = page.getByRole('spinbutton', { name: 'engine.demand', exact: true });
     await expect(demand).toBeEnabled();
     await demand.fill('70');
     await demand.press('Enter');
     const row = page.locator('app-io-row').filter({ hasText: 'engine.demand' });
-    await expect(row.getByText('Write pending')).toBeVisible();
-
+    const unsent = row.getByText('Unsent edit', { exact: false });
+    await expect(unsent).toBeVisible();
+    const accepted = page.waitForResponse(
+      (response) => response.url().endsWith('/api/write') && response.ok(),
+    );
     await page.getByRole('button', { name: '1 step', exact: true }).click();
-    await expect(row.getByText('Write pending')).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    expect(await (await accepted).json()).toMatchObject({ all_queued: true });
+    await expect(unsent).toHaveCount(0, { timeout: RUN_TIMEOUT });
     await expect(page.getByText('Sim 1.000 s')).toHaveCount(0);
+    await expect(detachedEdit).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    await ecu.bringToFront();
+    await detachedDemand.fill('75');
+    await detachedDemand.press('Enter');
+    await expect(detachedEdit).toBeVisible();
+    const detachedAdmission = ecu.waitForResponse(
+      (response) => response.url().endsWith('/api/write') && response.ok(),
+    );
+    await detachedStep.click();
+    expect(await (await detachedAdmission).json()).toMatchObject({ all_queued: true });
+    await ecu.close();
+    await page.bringToFront();
 
     await page.getByRole('button', { name: 'Stop', exact: true }).click();
     await expect(page.getByTestId('handover-notice')).toHaveCount(0);

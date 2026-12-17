@@ -47,7 +47,7 @@ class FakeRunStatusBackend {
   readonly preferredSpeed = signal<DraftSpeed | null>(null);
   readonly speedView = computed(() => ({
     preferred: this.preferredSpeed(),
-    effective: this.preferredSpeed() ?? 1,
+    effective: isRunActive(this.session()) ? this.clock().speed : (this.preferredSpeed() ?? 1),
     limits: { min: 0.01, max: 1000, defaultSpeed: 1 as DraftSpeed, fastest: true },
     realTimeLock: null,
     disposed: false,
@@ -239,6 +239,7 @@ describe('RunStatus', () => {
             status: b.status,
             controls: b.controls,
             starting: b.starting,
+            resetting: signal(false),
             stopping: b.stopping,
             stopWhileStarting: b.stopWhileStarting,
             preferredSpeed: b.preferredSpeed,

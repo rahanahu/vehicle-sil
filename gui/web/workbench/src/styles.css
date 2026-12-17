@@ -85,6 +85,13 @@ input[type='search'] {
   font-size: 12px;
   font-weight: 500;
 }
+.custom-speed {
+  display: flex;
+  gap: 4px;
+}
+.custom-speed input {
+  width: 5.5rem;
+}
 .bar label {
   display: flex;
   gap: 5px;

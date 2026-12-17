@@ -158,7 +158,11 @@ export function createSpeedPreference(
   const currentSpeed = () => validTarget(front.clock.get().speed);
   // The retained value alone cannot tell whether an unknown sample is from
   // the same run or from a new one. Keep the source pin, never a second value.
-  let confirmed = currentSpeed() === null ? null : lifetime.capture();
+  const observation = (speed: DraftSpeed | null) =>
+    isRunBusy(front.status.get().run)
+      ? { pin: lifetime.capture(), confirmed: speed !== null }
+      : null;
+  let observed = observation(currentSpeed());
   const preferredWritable = new Writable<DraftSpeed | null>(
     currentSpeed() ?? initialPreferred,
     Object.is,
@@ -255,7 +259,8 @@ export function createSpeedPreference(
 
     const preferredValue = preferredWritable.get();
     const effective: Speed = active
-      ? (currentSpeed() ?? (lifetime.isCurrent(confirmed) ? preferredValue : null))
+      ? (currentSpeed() ??
+        (observed?.confirmed && lifetime.isCurrent(observed.pin) ? preferredValue : null))
       : realTimeLock?.locked
         ? 1
         : (preferredValue ?? limits.defaultSpeed);
@@ -285,20 +290,20 @@ export function createSpeedPreference(
   const onClockOrSessionChange = (): void => {
     if (disposed) return;
     const sample = currentSpeed();
-    if (sample !== null) {
-      confirmed = lifetime.capture();
-      commitTarget(sample);
+    const same = observed && lifetime.isCurrent(observed.pin);
+    if (isRunBusy(front.status.get().run)) {
+      if (!same) observed = observation(sample);
+      else if (sample !== null && observed) observed.confirmed = true;
+      commitTarget(sample ?? preferredWritable.get());
       return;
     }
-    // A single WS batch can contain both a newer state and the end of this
-    // run. The session reducer keeps the highest rev even once the clock stops.
-    const status = front.status.get();
-    const session = front.low.session.session.get();
+    // A WS batch can contain the first target report and the end of this
+    // run. Only consume the final state once, never from a replay.
     const final =
-      status.link === 'online' && !isRunBusy(status.run) && lifetime.isCurrent(confirmed)
-        ? validTarget(session?.launcherState?.speed)
+      same && front.status.get().link === 'online'
+        ? validTarget(front.low.session.session.get()?.launcherState?.speed)
         : null;
-    if (!isRunBusy(status.run) || !lifetime.isCurrent(confirmed)) confirmed = null;
+    observed = null;
     commitTarget(final ?? preferredWritable.get());
   };
 

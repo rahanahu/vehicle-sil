@@ -16,6 +16,8 @@ import {
   checkSelectionGuidance,
   coerceSelectParamValue,
   connect,
+  createManualInputs,
+  createSpeedPreference,
   createWaveforms,
   formatParamValue,
   isRunActive,
@@ -32,12 +34,15 @@ import {
   type FrontScenario,
   type FrontStatus,
   type Intent,
+  type ManualInputs,
   type ParamProvenance,
   type ParamRow,
   type RunTarget,
   type ScenarioFile,
   type ScenarioParamValue,
   type SessionView,
+  type SpeedPreference,
+  type SpeedPreferenceView,
   type VariableInfo,
   type VariablesState,
   type Waveforms,
@@ -146,7 +151,23 @@ export class Workbench {
   readonly handoverSelected = computed(() =>
     Boolean(this.selectedScenario() && this.afterScenario() === 'pause'),
   );
-  readonly speed = signal('1');
+  private speedPreference: SpeedPreference | null = null;
+  readonly speedView = signal<SpeedPreferenceView | null>(null);
+  readonly speed = computed(() => String(this.speedView()?.preferred ?? ''));
+  readonly speedChoices = computed(() => {
+    const view = this.speedView();
+    if (!view) return [];
+    const factors = [0.1, 0.5, 1, 2, 5].filter(
+      (factor) => factor >= view.limits.min && factor <= view.limits.max,
+    );
+    if (typeof view.effective === 'number' && !factors.includes(view.effective))
+      factors.push(view.effective);
+    const choices = factors.sort((a, b) => a - b).map(String);
+    if (view.limits.fastest || view.effective === 'max') choices.push('max');
+    return choices;
+  });
+  readonly manual = signal<ManualInputs | null>(null);
+  readonly advancing = signal(false);
   readonly stopAt = signal('');
   readonly activeStopAt = computed(() => formatActiveStopAt(this.session()));
   readonly validStopAt = computed(() =>
@@ -417,9 +438,19 @@ export class Workbench {
       const front = pageToken
         ? await connect({ baseUrl: new URL('/', location.href).href, token: pageToken })
         : await connect();
+      const speedPreference = createSpeedPreference(front);
+      const manual = createManualInputs(front);
+      this.speedPreference = speedPreference;
+      this.manual.set(manual);
       this.front.set(front);
-      this.destroy.onDestroy(() => front.close());
+      this.destroy.onDestroy(() => {
+        manual.close();
+        speedPreference.dispose();
+        front.close();
+      });
       const releases = [
+        watch(speedPreference, (value) => this.speedView.set(value)),
+        watch(manual.changes, () => this.advancing.set(manual.busy)),
         watch(front.status, (value) => this.status.set(value)),
         watch(front.clock, (value) => this.clock.set(value)),
         watch(front.controls, (value) => this.controls.set(value)),
@@ -702,12 +733,22 @@ export class Workbench {
     }
   }
 
+  chooseSpeed(select: HTMLSelectElement, target: RunTarget | null) {
+    const value = select.value;
+    select.value = String(this.speedView()?.effective ?? '');
+    void this.action(() => this.setSpeed(value, target));
+  }
+
   async setSpeed(value: string, target: RunTarget | null) {
-    this.cancelInspect();
-    if (this.live() && value)
-      await this.front()!.time.setSpeed(value === 'max' ? value : Number(value), { target });
-    this.speed.set(value);
-    this.check.set(null);
+    const previous = this.speed();
+    await this.speedPreference?.set(
+      value === 'max' ? value : Number(value),
+      this.live() ? { target } : undefined,
+    );
+    if (previous !== this.speed()) {
+      this.cancelInspect();
+      this.check.set(null);
+    }
   }
 
   async assess() {

@@ -205,7 +205,7 @@ describe('RunCommands', () => {
     expect(startSpy).toHaveBeenCalledTimes(1);
     expect(startSpy).toHaveBeenCalledWith({ speed: 2 }, { file: 'sim.yaml' });
     // Preferred speed is preserved after start (D7)
-    expect(commands.preferredSpeed()).toBe(2);
+    expect(commands.speedView().preferred).toBe(2);
   });
 
   it('aborts disconnectMonitorAndStart with 0 POST /api/run if the draft mutates while awaiting stopCanMonitor', async () => {
@@ -420,24 +420,24 @@ describe('RunCommands', () => {
 
   it('preserves preferred speed across draft edits, starts, reruns, and active run speed changes (D7)', async () => {
     await commands.setSpeed(5);
-    expect(commands.preferredSpeed()).toBe(5);
+    expect(commands.speedView().preferred).toBe(5);
 
     // Draft file edit does NOT clear preferred speed
     commands.draft.setFile('forever.yaml');
     await Promise.resolve();
     await Promise.resolve();
-    expect(commands.preferredSpeed()).toBe(5);
+    expect(commands.speedView().preferred).toBe(5);
 
     // A confirmed target speed received from another screen becomes the preference
     status.set({ ...status.get(), run: 'running', run_id: 'other-1' });
     clock.set({ sim_ms: 100, speed: 0.5, actual_speed: 0.5 });
-    expect(commands.preferredSpeed()).toBe(0.5);
+    expect(commands.speedView().preferred).toBe(0.5);
     expect(commands.speedView().effective).toBe(0.5);
 
-    // Active operator speed change updates preferred AND forwards to front.time.setSpeed with target
+    // Active edits only send a pinned request. The confirmed speed stays unchanged until observed.
     const target = { instance: 'inst-1', run_id: 'other-1' };
     await commands.setSpeed(2, target);
-    expect(commands.preferredSpeed()).toBe(0.5);
+    expect(commands.speedView().preferred).toBe(0.5);
     expect(setSpeedSpy).toHaveBeenCalledWith(2, { target });
 
     // A reset with a stale target is refused before dispatch.
@@ -549,19 +549,19 @@ describe('RunCommands', () => {
     expect(commands.failure()?.problem.code).not.toBe('staged-parameters-with-scenario');
   });
 
-  it('setPreferredSpeed restores preferred speed with 0 live setSpeed calls even while a run is active', async () => {
+  it('setPreferredSpeed ignores a live edit without sending a time command', async () => {
     status.set({ ...status.get(), run: 'running', run_id: 'active-1' });
     clock.set({ sim_ms: 50, speed: 1, actual_speed: 1 });
 
     commands.setPreferredSpeed(5);
-    expect(commands.preferredSpeed()).toBe(1);
+    expect(commands.speedView().preferred).toBe(1);
     expect(commands.speedView().effective).toBe(1);
     expect(setSpeedSpy).not.toHaveBeenCalled();
 
     // Explicit live setSpeed still forwards to front.time.setSpeed
     const target = { instance: 'inst-1', run_id: 'active-1' };
     await commands.setSpeed(2, target);
-    expect(commands.preferredSpeed()).toBe(1);
+    expect(commands.speedView().preferred).toBe(1);
     expect(setSpeedSpy).toHaveBeenCalledTimes(1);
     expect(setSpeedSpy).toHaveBeenCalledWith(2, { target });
   });

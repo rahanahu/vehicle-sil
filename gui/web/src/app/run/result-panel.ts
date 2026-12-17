@@ -300,8 +300,6 @@ export class ResultPanel {
   readonly outcome = input.required<FrontResult>();
   /** 実行に使われたバリアント（なければ null）。 */
   readonly variant = input<string | null>(null);
-  /** 同条件での再実行ボタンの可否（null のときはボタンを出さない）。 */
-  /** 「同じ条件で再実行」が押された。 */
 
   private readonly cut = computed(() => cutShort(this.outcome(), this.result().result));
   /** 成功は ✓、止めた実行と中断は ■ で色を付けない（失敗ではない）、ほかは ✕。 */

@@ -103,7 +103,8 @@ export interface LaunchDraftOptions {
   readonly file?: string | undefined;
   /**
    * `'none'` (default): stay unselected until explicit `setFile()` or `resetToDefault()`.
-   * `'default'`: apply default selection once on first loaded configs while `selection.file.kind === 'unset'`.
+   * `'default'`: select once when configs load. If the first sync is still pending, its session
+   * file supersedes the provisional default unless the draft was edited.
    */
   readonly initialFilePolicy?: 'none' | 'default' | undefined;
   readonly checkMode?: LaunchCheckMode | undefined;
@@ -257,8 +258,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     );
   }
 
-  let initialFilePolicy: 'none' | 'default' = options?.initialFilePolicy ?? 'none';
-  let initialDefaultApplied = false;
+  let initialFilePolicy: 'none' | 'default' | 'first-online' = options?.initialFilePolicy ?? 'none';
   const checkMode: LaunchCheckMode = options?.checkMode ?? 'on-demand';
   const checkDelayMs = options?.checkDelayMs ?? 250;
   if (!Number.isFinite(checkDelayMs) || checkDelayMs < 0) {
@@ -273,7 +273,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   const preferredSpeedSource = options?.preferredSpeed ?? null;
   const lifetime = createRunInputLifetime(front.low);
 
-  let coreState: LaunchDraftCoreState = createInitialLaunchDraftState(options?.initial, fixedFile);
+  const initial = options?.initial;
+  let coreState: LaunchDraftCoreState = createInitialLaunchDraftState(initial, fixedFile);
+  const untouched = initial ? null : coreState;
   let revision = 0;
   let disposed = false;
 
@@ -1056,12 +1058,16 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         if (
           mode === 'selector' &&
           initialFilePolicy === 'default' &&
-          !initialDefaultApplied &&
           coreState.selection.file.kind === 'unset'
         ) {
           const previousFile = priorServerDefaultFile ?? lastObservedConfirmedFile;
           priorServerDefaultFile = null;
-          initialDefaultApplied = true;
+          // Configs and the first session can arrive in either order. A speed notification
+          // changes the request revision but is not an edit to the file or its parameters.
+          initialFilePolicy =
+            coreState === untouched && front.status.get().link !== 'online'
+              ? 'first-online'
+              : 'none';
           const resolved = resolveDefaultFileSelection(configsState, currentStatusFile());
           if (resolved !== null && resolved.selection.kind === 'explicit') {
             if (previousFile !== null && previousFile !== resolved.selection.file) {
@@ -1134,6 +1140,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       if (disposed) return false;
     }
     const reduced = reduce(action);
+    if (initialFilePolicy === 'first-online' && (reduced.changed || action.type === 'set-file')) {
+      initialFilePolicy = 'none';
+    }
     if (!reduced.changed) return false;
 
     coreState = reduced.state;
@@ -1163,13 +1172,19 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   const onExternalUpdate = (): void => {
     if (disposed) return;
     const beforeStartKey = currentSnapshot().startRequest?.key ?? null;
-    const nextLink = front.status.get().link;
+    const { link: nextLink, file } = front.status.get();
     if (lastObservedLink !== 'online' && nextLink === 'online') {
       // Link came back online: clear transient check errors so auto-check can proceed.
       checkError = null;
       checkErrorKey = null;
     }
     lastObservedLink = nextLink;
+    if (initialFilePolicy === 'first-online' && nextLink === 'online') {
+      initialFilePolicy = 'none';
+      if (file && configsState.files.includes(file) && applyAction({ type: 'set-file', file })) {
+        return;
+      }
+    }
     syncConfirmedFileAndCommit(false, beforeStartKey);
   };
 
@@ -1457,7 +1472,6 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       if (enableOptions?.initialFilePolicy !== undefined) {
         initialFilePolicy = enableOptions.initialFilePolicy;
       }
-      initialDefaultApplied = false;
       revision += 1;
       notifyInternalAbort('draft-changed');
       cancelAutoCheckTimer();

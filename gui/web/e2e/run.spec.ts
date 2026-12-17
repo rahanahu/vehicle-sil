@@ -174,10 +174,7 @@ test.describe('run screen', () => {
     await expect(page.getByTestId('outcome')).toContainText('一時停止中');
     expect(await resumeButton(page).boundingBox()).toEqual(place);
 
-    const card = page.getByTestId('time-card');
-    await card.getByRole('radio', { name: '倍率' }).click();
-    await card.getByTestId('speed-factor').fill('2');
-    await command(page, page.getByTestId('set-speed'), { command: 'speed', value: 2 });
+    await command(page, page.getByTestId('header-speed-2'), { command: 'speed', value: 2 });
     await expect(page.getByTestId('time-speed')).toHaveText('2 倍');
     await expect(page.getByTestId('header-speed-2')).toHaveAttribute('aria-pressed', 'true');
 

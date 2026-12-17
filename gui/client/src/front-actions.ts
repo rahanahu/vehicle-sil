@@ -411,14 +411,14 @@ function validateTimeActionOptions(rawOptions: unknown): TimeActionOptions | Act
   return candidate as TimeActionOptions;
 }
 
-const timeSendGates = new WeakMap<TimeActionOptions, () => ActionError | null>();
+const timeSendGate = Symbol.for('vehicle-sil.time-send-gate');
 
 /** Internal send guard for a screen action that has already crossed an asynchronous write boundary. */
 export function guardedTimeOptions(
   options: TimeActionOptions,
   check: () => ActionError | null,
 ): TimeActionOptions {
-  timeSendGates.set(options, check);
+  Object.defineProperty(options, timeSendGate, { value: check });
   return options;
 }
 
@@ -2436,8 +2436,9 @@ export class FrontActions {
 
       // FINAL SYNCHRONOUS PRE-SEND CHECK: zero user callbacks remain between here and src.http().
       const finalPreSendFailure =
-        timeSendGates.get(options)?.() ??
-        this.preSendTimeCheck(op, T, L, signal, deadline, fromNs, startEpoch);
+        (options as TimeActionOptions & { [timeSendGate]?: () => ActionError | null })[
+          timeSendGate
+        ]?.() ?? this.preSendTimeCheck(op, T, L, signal, deadline, fromNs, startEpoch);
       if (finalPreSendFailure) {
         settled = true;
         try {

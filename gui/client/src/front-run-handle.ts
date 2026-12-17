@@ -2686,7 +2686,7 @@ export class RunHandleRegistry {
             'refused',
           );
         }
-        if (s.run === 'stopping') {
+        if (s.run === 'stopping' || this.deps.low.run.currentStopping.get() !== null) {
           return new ActionError(
             'stopping',
             'the run is stopping before Step-0 parameters were sent',
@@ -3286,7 +3286,7 @@ export class RunHandleRegistry {
           );
           return;
         }
-        if (s.run === 'stopping') {
+        if (s.run === 'stopping' || this.deps.low.run.currentStopping.get() !== null) {
           finish(() =>
             reject(
               failWith('stopping', 'the run is stopping before Step-0 parameters could be staged'),
@@ -3360,6 +3360,7 @@ export class RunHandleRegistry {
         this.deps.low.session.session,
         this.deps.low.variables.state,
         this.deps.connectionEpoch,
+        this.deps.low.run.currentStopping,
       ]) {
         cleanups.push(src.subscribe(evaluate));
       }

@@ -74,40 +74,43 @@ describe('createSpeedPreference', () => {
     pref.dispose();
   });
 
-  it('retains the last valid report even if the same batch ends the run, without replaying it later', async () => {
-    const rig = await harness.running(stateEvent(1, { speed: 2 }));
-    const pref = createSpeedPreference(rig.front);
-    await rig.deliver(harness.event(stateEvent(2, { speed: 1e9 })));
-    expect(pref.get()).toMatchObject({ preferred: 2, effective: 2 });
-    await rig.deliver(harness.event(stateEvent(3, { speed: 3 })), {
-      type: 'session',
-      session: summary({
-        state: 'ended',
-        launcher: {
-          pid: 1,
-          running: false,
-          mode: 'cold',
-          process_alive: false,
-          exit_code: 0,
-          signal: null,
-          silent_s: null,
-        },
-        result: {
-          result: 'stopped',
-          end: 'stopped',
-          ok: true,
-          message: 'stopped',
-          scenario: null,
-        },
-      }),
-      allowed: serverAllowed(3, startOk),
-    });
-    expect(pref.get()).toMatchObject({ preferred: 3, effective: 3, actual: null });
-    await pref.set(5);
-    await rig.deliver(harness.event(stateEvent(4, { speed: 9 })));
-    expect(pref.get().preferred).toBe(5);
-    pref.dispose();
-  });
+  it.each([null, 2])(
+    'retains the final target in an end batch (previous speed %s) without replaying it',
+    async (speed) => {
+      const rig = await harness.running(stateEvent(1, { speed }));
+      const pref = createSpeedPreference(rig.front, { initialPreferred: 2 });
+      await rig.deliver(harness.event(stateEvent(2, { speed: 1e9 })));
+      expect(pref.get()).toMatchObject({ preferred: 2, effective: speed });
+      await rig.deliver(harness.event(stateEvent(3, { speed: 3 })), {
+        type: 'session',
+        session: summary({
+          state: 'ended',
+          launcher: {
+            pid: 1,
+            running: false,
+            mode: 'cold',
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
+          result: {
+            result: 'stopped',
+            end: 'stopped',
+            ok: true,
+            message: 'stopped',
+            scenario: null,
+          },
+        }),
+        allowed: serverAllowed(3, startOk),
+      });
+      expect(pref.get()).toMatchObject({ preferred: 3, effective: 3, actual: null });
+      await pref.set(5);
+      await rig.deliver(harness.event(stateEvent(4, { speed: 9 })));
+      expect(pref.get().preferred).toBe(5);
+      pref.dispose();
+    },
+  );
 
   it('validates speed against limits before sending and forwards setSpeed when active', async () => {
     const rig = await harness.running(stateEvent(1, { speed: 1 }));

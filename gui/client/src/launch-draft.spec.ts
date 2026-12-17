@@ -469,6 +469,45 @@ describe('createLaunchDraft', () => {
     draft.dispose();
   });
 
+  it.each(['untouched', 'staged', 'selected'])(
+    'resolves a provisional file on first sync even when a speed arrives (%s)',
+    async (action) => {
+      const rig = await harness.open({ ...(harness.app() as object), initial_file: null });
+      const speed = createSpeedPreference(rig.front);
+      const draft = createLaunchDraft(rig.front, {
+        mode: 'selector',
+        initialFilePolicy: 'default',
+        loadScenarios: 'on-demand',
+        preferredSpeed: speed.preferred,
+      });
+      rig.http.expectOne('api/configs').flush(makeConfigsResponse(['a.yaml', 'b.yaml']));
+      await rig.turn();
+      expect(draft.get().file).toBe('a.yaml');
+      if (action === 'staged') draft.stageParameters({ 'Engine.gain': 2 });
+      if (action === 'selected') draft.setFile('a.yaml');
+      await rig.deliver(
+        helloMsg({
+          session: summary({ file: 'b.yaml', launcher_state: stateEvent(1, { speed: 3 }) }),
+        }),
+        { type: 'synced', run_id: '1', last_seq: 11 },
+      );
+      expect(speed.preferred.get()).toBe(3);
+      await rig.deliver({ type: 'session', session: endedSession('1', 'b.yaml') });
+      const expectedFile = action === 'untouched' ? 'b.yaml' : 'a.yaml';
+      expect(draft.get().file).toBe(expectedFile);
+      expect(draft.get().selection.parameters).toHaveLength(action === 'staged' ? 1 : 0);
+      draft.stageParameters({ 'Engine.gain': 4 });
+      expect(draft.get().startRequest).toMatchObject({
+        file: expectedFile,
+        parameters: [{ peer: 'Engine', name: 'gain', value: 4 }],
+      });
+      rig.http.expectNone('api/run');
+      rig.http.expectNone('api/write');
+      draft.dispose();
+      speed.dispose();
+    },
+  );
+
   it('handles truncated config lists with initialFilePolicy default without ever falling back to files[0]', async () => {
     // Case A: status.file/initial_file is non-null and absent from truncated list -> explicit(candidate) + unconfirmed
     const appWithInitial = {

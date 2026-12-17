@@ -113,16 +113,34 @@
       >Speed
       <select
         #pace
-        [value]="live() && clock()?.speed != null ? clock()?.speed : speed()"
-        [disabled]="live() && !controls()?.speed?.ok"
+        [disabled]="!speedView() || (live() && !controls()?.speed?.ok)"
         [title]="live() ? (controls()?.speed?.reason?.message ?? '') : ''"
-        (change)="action(() => setSpeed(pace.value, target))"
+        (change)="chooseSpeed(pace, target)"
       >
-        @for (factor of ['0.1', '0.5', '1', '2', '5', 'max']; track factor) {
-          <option [value]="factor">{{ factor === 'max' ? 'Fastest' : factor + '×' }}</option>
+        <option value="" disabled [selected]="speedView()?.effective == null">—</option>
+        @for (factor of speedChoices(); track factor) {
+          <option [value]="factor" [selected]="factor === '' + speedView()?.effective">
+            {{ factor === 'max' ? 'Fastest' : factor + '×' }}
+          </option>
         }
       </select>
     </label>
+    <form
+      class="custom-speed"
+      (submit)="$event.preventDefault(); action(() => setSpeed(customPace.value, target))"
+    >
+      <input
+        #customPace
+        type="number"
+        aria-label="Custom speed multiplier"
+        required
+        step="any"
+        [min]="speedView()?.limits?.min"
+        [max]="speedView()?.limits?.max"
+        [disabled]="!speedView() || (live() && !controls()?.speed?.ok)"
+      />
+      <button [disabled]="!speedView() || (live() && !controls()?.speed?.ok)">Set speed</button>
+    </form>
     @if (live()) {
       <span>Stop at (ms): {{ activeStopAt() }}</span>
     } @else {
@@ -148,15 +166,16 @@
       }
     }
     @if (!live()) {
-      @if (!selectedScenario()) {
-        <label
-          ><input
-            type="checkbox"
-            [checked]="startPaused()"
-            (change)="onStartPausedChange($any($event.target).checked)"
-          />
-          Start paused</label
-        >
+      <label
+        ><input
+          type="checkbox"
+          [checked]="startPaused()"
+          (change)="onStartPausedChange($any($event.target).checked)"
+        />
+        Start paused</label
+      >
+      @if (selectedScenario() && startPaused()) {
+        <span role="alert">Clear Start paused to run a static scenario.</span>
       }
       <button
         class="primary"
@@ -164,6 +183,7 @@
           !controls()?.start?.ok ||
           !selectedFile() ||
           !validStopAt() ||
+          (selectedScenario() && startPaused()) ||
           !validParams() ||
           selectionGuidance() !== null
         "
@@ -187,46 +207,51 @@
           <span class="record-dot" aria-hidden="true"></span> Record &amp; start
         </button>
       }
-    } @else {
-      @if (paused()) {
-        <button
-          [disabled]="!controls()?.resume?.ok"
-          (click)="action(() => front()!.time.resume({ target }))"
-        >
-          Resume
-        </button>
-        <button
-          [disabled]="!controls()?.step?.ok"
-          [title]="controls()?.step?.reason?.message ?? ''"
-          (click)="action(() => front()!.time.step(controls()!.step.min_ms, { target }))"
-        >
-          1 step
-        </button>
-      } @else if (run() === 'running') {
-        <button
-          [disabled]="!controls()?.pause?.ok"
-          [title]="controls()?.pause?.reason?.message ?? ''"
-          (click)="action(() => front()!.time.pause({ target }))"
-        >
-          Pause
-        </button>
-      }
-      <button [disabled]="!controls()?.stop?.ok" (click)="action(() => front()!.run.stop())">
-        Stop
+    }
+  }
+  @if (!detachedWave && paused()) {
+    <button
+      [disabled]="!controls()?.resume?.ok || advancing()"
+      (click)="action(() => manual()!.resume())"
+    >
+      Resume
+    </button>
+    <button
+      [disabled]="!controls()?.step?.ok || advancing()"
+      [title]="controls()?.step?.reason?.message ?? ''"
+      (click)="action(() => manual()!.step(controls()!.step.min_ms))"
+    >
+      1 step
+    </button>
+  }
+  @if (!fixedPeer && !detachedWave && live()) {
+    @if (run() === 'running') {
+      <button
+        [disabled]="!controls()?.pause?.ok"
+        [title]="controls()?.pause?.reason?.message ?? ''"
+        (click)="action(() => front()!.time.pause({ target }))"
+      >
+        Pause
       </button>
-      @if (!pending() && recordedRun() !== null && recordedRun() === session()?.id) {
-        <span id="recording"><span class="record-dot" aria-hidden="true"></span> Recording</span>
-      } @else if (recordNext()) {
-        <span>Starting recording…</span>
-      }
+    }
+    <button [disabled]="!controls()?.stop?.ok" (click)="action(() => front()!.run.stop())">
+      Stop
+    </button>
+    @if (!pending() && recordedRun() !== null && recordedRun() === session()?.id) {
+      <span id="recording"><span class="record-dot" aria-hidden="true"></span> Recording</span>
+    } @else if (recordNext()) {
+      <span>Starting recording…</span>
     }
   }
   <aside id="clock">
     @if (clock()?.sim_ms != null) {
       Sim {{ clock()!.sim_ms! / 1000 | number: '1.3-3' }} s
     }
-    @if (clock()?.actual_speed != null) {
-      · Actual {{ clock()!.actual_speed | number: '1.2-2' }}×
+    · Actual
+    @if (speedView()?.actual != null) {
+      {{ speedView()!.actual | number: '1.2-2' }}×
+    } @else {
+      —
     }
     @if (late() != null) {
       · <span [class.late]="clock()?.pacing === 'late'">Late {{ late() }} ms</span>
@@ -322,6 +347,7 @@
                       @for (item of lane; track item.name) {
                         <app-io-row
                           [front]="front()!"
+                          [manual]="manual()!"
                           [peer]="ecu.name"
                           [info]="item"
                           [pinned]="isPinned(ecu.name, item)"

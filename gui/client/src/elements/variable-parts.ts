@@ -304,7 +304,12 @@ export abstract class VsilVariablePartElement extends Part {
         if (result !== 'running') return;
       }
       const callId = Symbol('write-call');
-      const opts: FrontWriteOptions = pinnedTarget !== null ? { target: pinnedTarget } : {};
+      const opts: FrontWriteOptions = {
+        ...(pinnedTarget !== null ? { target: pinnedTarget } : {}),
+        ...(borrowed && variable.get().info?.role !== 'parameter'
+          ? { signal: borrowed.manual.signal }
+          : {}),
+      };
       attachWriteInitiator(opts, initiator, callId);
       // A refusal can be published synchronously inside enqueue, before it returns.
       pendingFallbacks.add(callId);

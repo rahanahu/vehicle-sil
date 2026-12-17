@@ -289,10 +289,13 @@ import { connect } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  const run = await client.run.start({ start_paused: true }, {
-    waitUntil: 'ready',
-    timeoutMs: 30_000,
-  });
+  const run = await client.run.start(
+    { start_paused: true },
+    {
+      waitUntil: 'ready',
+      timeoutMs: 30_000,
+    },
+  );
   console.log(run.run_id, run.status.get().state);
   await run.stop();
 } finally {
@@ -309,10 +312,13 @@ import { connect } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  const run = await client.run.start({ start_paused: true }, {
-    waitUntil: 'ready',
-    timeoutMs: 30_000,
-  });
+  const run = await client.run.start(
+    { start_paused: true },
+    {
+      waitUntil: 'ready',
+      timeoutMs: 30_000,
+    },
+  );
   try {
     const throttle = run.variable('Engine.engine.throttle');
 
@@ -618,6 +624,7 @@ Inject the original `draft` or `speedPreference` for the active `Front`. A shall
 - **Per-element polling period (`period-ms` / `periodMs`) and `file` override**: all 7 variable parts (`<vsil-value>`, `<vsil-meter>`, `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`), `<vsil-momentary>`, and `<vsil-bus-gates>` accept `period-ms` / `periodMs` (`20..60_000` ms) to request a faster polling cadence while mounted. `<vsil-bus-gates>` also accepts optional `peer` and `network` filters to narrow which ECU/network rows appear. `<vsil-run-controls>`, `<vsil-scenario-select>`, `<vsil-variant-select>`, `<vsil-case-select>`, and `<vsil-connect>` accept `file` (attribute and property) to target a specific configuration file instead of the server's start-up/current file. `<vsil-slider>` and `<vsil-number>` accept `step`, `min`, and `max` attributes and properties to override the variable's declared metadata (`<vsil-number>` renders `<input type="text" inputmode="decimal" autocomplete="off">`). `<vsil-switch>` sets `data-on="true"` or `data-on="false"` on its host element whenever the boolean value is known (and removes `data-on` when `null`).
 - **Light DOM and `data-*` styling hooks**: parts draw inside a `<span class="vsil">` with no shadow DOM. Style them via `[aria-disabled="true"]`, `[data-link]`, `[data-run]`, `[data-pacing]`, `[data-stale="true"]`, `[data-can-write]`, `[data-availability="inactive"]`, `[data-on]` (`<vsil-switch>` `'true'`/`'false'`), `[data-pressed]` (`<vsil-momentary>` `'true'`/`'false'`), `[data-error]`, `[data-variants]` (`<vsil-variant-select>`: `none` or `available`), `[data-cases]` (`<vsil-case-select>`: `none` or `available`), `[data-timeline]` (`<vsil-timeline>`: `none`, `shown`, or `missing-element`), `[data-status]` and `[data-case]` (`<vsil-scenario-result>`, plus `data-status` on its steps), `[data-reason]`, `[data-caution]`, and `[data-write-status]`. On `<vsil-bus-gates>`, the host carries `data-empty`, `data-can-write`, and `data-write-status`, while each `li.vsil-bus-row` carries `data-peer`, `data-network`, `data-mode`, `data-effective-tx`, `data-effective-rx`, `data-ecu-disconnected`, `data-can-write`, `data-reason`, and `data-write-status`.
 - **Write lifecycle events (`vsil-write-queued` & `vsil-write-result`) and 6-phase `data-write-status`**: `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` expose `data-write-status` (`idle | sending | queued | applied | not-applied | unknown`, synchronized across all elements bound to the same variable key and reset automatically across run boundaries) and dispatch two bubbling, composed (`bubbles: true, composed: true`) lowercase custom events solely from the initiating element (never fired after disconnect or rebind):
+  - At a confirmed pause, ordinary edits use `data-unsent` and show the measured value separately. Step and Resume submit a screen batch. No single element initiated that batch, so it emits neither per-element event.
   - `vsil-write-queued`: `CustomEvent<WriteQueuedInfo>` (`{ run_id, seq, peer, name, value }`) when the write reaches the ECU queue (`<vsil-bus-gates>` sets `name: "ecu.bus.<network>"` and `value` to the target `BusGateTargetMode`).
   - `vsil-write-result`: `CustomEvent<WriteOutcome>` — either `WriteSuccess` (`{ ok: true, run_id, seq, peer, name, value, applied_at_ms, late }`) or `WriteFailure` (`{ ok: false, phase: 'not-applied' | 'unknown', peer, name, value, error: ActionError, seq? }`).
   - Note: `<vsil-momentary>` wraps `createMomentary` / `bindMomentary` directly and does **not** dispatch `vsil-write-queued` or `vsil-write-result`; observe its state via `data-pressed`, `data-can-write`, `data-reason`, `data-release-unconfirmed`, and `data-write-status` (`idle | sending | queued | applied | not-applied | unknown`).

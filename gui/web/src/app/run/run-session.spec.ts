@@ -108,7 +108,7 @@ describe('RunSession', () => {
   it('starts from LaunchDraft, and shows the new session from the answer at once', async () => {
     await confirmDraft('a.yaml');
     run.draft.update({ disable: ['B'], start_paused: false });
-    await run.speedPref.set('max');
+    await TestBed.inject(RunCommands).setSpeed('max');
     const started = run.startDraft({ requirePassingCheck: false });
     expect(run.starting()).toBe(true);
     const request = http.expectOne('api/run');
@@ -124,7 +124,7 @@ describe('RunSession', () => {
     expect(run.status().run).toBe('starting');
     expect(run.status().result).toBeNull();
     // Preferred speed is preserved across start (D7)
-    expect(run.speedPref.preferred.get()).toBe('max');
+    expect(run.speedView().preferred).toBe('max');
     await deliverSession('1', 1);
     await started;
     expect(run.launcherRunning()).toBe(true);
@@ -180,7 +180,7 @@ describe('RunSession', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(run.failure()?.op).toBe('stop');
     const time = TestBed.inject(SimulationTime);
-    const sent = time.setSpeed(2);
+    const sent = time.pause();
     expect(run.failure()).toBeNull();
     http
       .expectOne('api/time')
@@ -189,7 +189,7 @@ describe('RunSession', () => {
         { status: 409, statusText: 'Conflict' },
       );
     await sent;
-    expect(time.failure()).toMatchObject({ op: 'speed', problem: { code: 'not-running' } });
+    expect(time.failure()).toMatchObject({ op: 'pause', problem: { code: 'not-running' } });
     expect(run.failure()).toBeNull();
   });
 

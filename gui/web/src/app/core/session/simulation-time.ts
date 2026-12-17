@@ -141,13 +141,6 @@ export class SimulationTime {
     return pin ? this.send('step', () => this.manual.inputs.step(ms, pin), pin) : Promise.resolve();
   }
 
-  /** 速さを変える（一時停止はそのまま）。 */
-  setSpeed(value: number | 'max', target?: RunTarget | null): Promise<void> {
-    return this.send('speed', () =>
-      this.front.time.setSpeed(value, target !== undefined ? { target } : undefined),
-    );
-  }
-
   private capture(target: RunTarget | null | undefined): RunInputPin | null {
     const pin = this.inputLifetime.capture();
     if (target === undefined) return pin;

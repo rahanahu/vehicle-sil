@@ -481,7 +481,9 @@ function createBatchCoordinator(onError: ErrorSink): BatchCoordinator {
 const clientErrorSinks = new WeakMap<GuiClient, ErrorSink>();
 const clientStaleChecks = new WeakMap<GuiClient, (ref: VariableRef) => boolean>();
 const clientBatches = new WeakMap<GuiClient, BatchCoordinator>();
-const clientBinders = new WeakMap<GuiClient, VariableBinder>();
+// A host and its elements can load separate copies of the package. Both
+// must enqueue through the coordinator that owns the client's write slots.
+const binderKey = Symbol.for('vehicle-sil.variable-binder');
 const clientPartsMap = new WeakMap<GuiClient, ClientParts>();
 
 /** Internal lookup of the `ClientParts` backing a `GuiClient` (for sharing one underlying client across `Front`s). */
@@ -506,7 +508,7 @@ export function clientBatchCoordinator(client: GuiClient): BatchCoordinator | un
 
 /** Internal accessor for the single GuiClient-owned VariableBinder coordinator. */
 export function clientVariableBinder(client: GuiClient): VariableBinder | undefined {
-  return clientBinders.get(client);
+  return Object.getOwnPropertyDescriptor(client, binderKey)?.value as VariableBinder | undefined;
 }
 
 export const CLIENT_OPTION_FIELDS = new Set([
@@ -1403,7 +1405,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   clientErrorSinks.set(client, onError);
   clientStaleChecks.set(client, (ref) => variables.isStale(ref));
   clientBatches.set(client, batch);
-  clientBinders.set(client, binder);
+  Object.defineProperty(client, binderKey, { value: binder });
   registerSessionSyncedTarget(
     client.session,
     () => session.syncedTarget(),

@@ -289,10 +289,13 @@ import { connect } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  const run = await client.run.start({ start_paused: true }, {
-    waitUntil: 'ready',
-    timeoutMs: 30_000,
-  });
+  const run = await client.run.start(
+    { start_paused: true },
+    {
+      waitUntil: 'ready',
+      timeoutMs: 30_000,
+    },
+  );
   console.log(run.run_id, run.status.get().state);
   await run.stop();
 } finally {
@@ -309,10 +312,13 @@ import { connect } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  const run = await client.run.start({ start_paused: true }, {
-    waitUntil: 'ready',
-    timeoutMs: 30_000,
-  });
+  const run = await client.run.start(
+    { start_paused: true },
+    {
+      waitUntil: 'ready',
+      timeoutMs: 30_000,
+    },
+  );
   try {
     const throttle = run.variable('Engine.engine.throttle');
 
@@ -618,6 +624,7 @@ if (controls) {
 - **要素単位のポーリング周期（`period-ms` / `periodMs`）と `file` 指定**: 変数部品 7 種（`<vsil-value>`、`<vsil-meter>`、`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`）、`<vsil-momentary>`、および `<vsil-bus-gates>` は `period-ms` / `periodMs`（`20..60_000` ms）を受け取り、マウント中だけポーリング周期を短縮できます。`<vsil-bus-gates>` は表示対象を絞り込む任意の `peer` / `network` 属性・プロパティも受け付けます。`<vsil-run-controls>`、`<vsil-scenario-select>`、`<vsil-variant-select>`、`<vsil-case-select>`、`<vsil-connect>` は属性・プロパティの `file` で起動時・現在ファイル以外の構成ファイルを指定できます。`<vsil-slider>` と `<vsil-number>` は `step`・`min`・`max` の属性とプロパティで変数のメタデータを上書きできます（`<vsil-number>` は内部に `<input type="text" inputmode="decimal" autocomplete="off">` を描画します）。`<vsil-switch>` は boolean 値が確定している間ホスト要素に `data-on="true"` または `data-on="false"` を設定します（`null` の間は除去されます）。
 - **ライト DOM と `data-*` スタイル属性**: shadow DOM は使わず `<span class="vsil">` 内に描画します。`[aria-disabled="true"]`、`[data-link]`、`[data-run]`、`[data-pacing]`、`[data-stale="true"]`、`[data-can-write]`、`[data-availability="inactive"]`、`[data-on]`（`<vsil-switch>` の `'true'`/`'false'`）、`[data-pressed]`（`<vsil-momentary>` の `'true'`/`'false'`）、`[data-error]`、`[data-variants]`（`<vsil-variant-select>`: `none` または `available`）、`[data-cases]`（`<vsil-case-select>`: `none` または `available`）、`[data-timeline]`（`<vsil-timeline>`: `none`、`shown`、または `missing-element`）、`[data-status]` と `[data-case]`（`<vsil-scenario-result>`、手順は `data-status`）、`[data-reason]`、`[data-caution]`、`[data-write-status]` で見た目を付けられます。`<vsil-bus-gates>` ではホスト要素に `data-empty`、`data-can-write`、`data-write-status` が付き、各行 `li.vsil-bus-row` には `data-peer`、`data-network`、`data-mode`、`data-effective-tx`、`data-effective-rx`、`data-ecu-disconnected`、`data-can-write`、`data-reason`、`data-write-status` が付きます。
 - **書き込みライフサイクルイベント（`vsil-write-queued` と `vsil-write-result`）と 6 区分 `data-write-status`**: `<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`、`<vsil-bus-gates>` は 6 区分の `data-write-status`（`idle | sending | queued | applied | not-applied | unknown`、同一変数キーの全要素で共有同期し実行の切り替わりで自動リセット）を持ち、バブリング・composed（`bubbles: true, composed: true`）の小文字カスタムイベントを 2 つ、起動元要素のみから発火します（切断・再バインド後は発火しません）。
+  - 一時停止中の通常編集は `data-unsent` で識別し、実測値を併記します。Step・再開時は画面単位で一括送信するため、個別の要素を起点とする下記のイベントは発生しません。
   - `vsil-write-queued`: `CustomEvent<WriteQueuedInfo>`（`{ run_id, seq, peer, name, value }`）— 書き込みが ECU キューへ到達したとき（`<vsil-bus-gates>` では `name: "ecu.bus.<network>"`、`value` に目標 `BusGateTargetMode` が入ります）。
   - `vsil-write-result`: `CustomEvent<WriteOutcome>` — 成功時は `WriteSuccess`（`{ ok: true, run_id, seq, peer, name, value, applied_at_ms, late }`）、失敗時は `WriteFailure`（`{ ok: false, phase: 'not-applied' | 'unknown', peer, name, value, error: ActionError, seq? }`）。
   - 注意: `<vsil-momentary>` は `createMomentary` / `bindMomentary` を直接ラップするため、`vsil-write-queued` および `vsil-write-result` を**発火しません**。状態は `data-pressed`、`data-can-write`、`data-reason`、`data-release-unconfirmed`、`data-write-status`（`idle | sending | queued | applied | not-applied | unknown`）で参照してください。

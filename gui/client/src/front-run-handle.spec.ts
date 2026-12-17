@@ -1084,6 +1084,45 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       front.close();
     });
 
+    it.each(['wait-holding', 'stage'])(
+      'blocks Step-0 writes while stop is pending at %s',
+      async (stage) => {
+        const rig = await open();
+        await syncIdle(rig);
+        const start = rig.front.run
+          .start(
+            { start_paused: true },
+            { file: 'sim.yaml', waitUntil: 'ready', parameters: { 'Engine.k_p': 2.5 } },
+          )
+          .catch((error: unknown) => error);
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r1' });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'starting' }, 'r1') },
+          event(pausedAt(1, 0, 1, { phase: 'waiting', holding: false }), 'r1'),
+        );
+        let stop: Promise<void> | undefined;
+        const off = rig.front.variable('Engine.k_p').subscribe((v) => {
+          if (stage === 'stage' && v.write_status.kind === 'sending') stop ??= rig.front.run.stop();
+        });
+        if (stage === 'wait-holding') stop = rig.front.run.stop();
+        await rig.deliver(
+          event(pausedAt(2, 0, 1, { phase: 'waiting', holding: true }), 'r1'),
+          varsMsg('r1'),
+        );
+        off();
+        const req = rig.http.expectOne('api/stop-session');
+        rig.http.expectNone('api/write');
+        rig.http.expectNone('api/time');
+        expect(await start).toMatchObject({
+          code: 'stopping',
+          outcome: 'unknown',
+          detail: { stage },
+        });
+        req.flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await stop;
+      },
+    );
+
     it('waits through pre-hold starting/waiting (paused=true, holding=false) until holding=true before staging Step-0 parameters', async () => {
       const rig = await open();
       await syncIdle(rig, 'inst-1');

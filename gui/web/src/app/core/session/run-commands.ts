@@ -204,7 +204,7 @@ export class RunCommands {
   private readonly session = readableSignal(this.front.low.session.session);
 
   /** Preferred playback speed controller (kept outside `LaunchDraft`). */
-  readonly speedPref: SpeedPreference = createSpeedPreference(this.front);
+  private readonly speedPref: SpeedPreference = createSpeedPreference(this.front);
   /** Authoritative launch draft for the Angular GUI (selector mode, auto check, deferred while running). */
   readonly draft: LaunchDraft = createLaunchDraft(this.front, {
     mode: 'selector',
@@ -220,8 +220,6 @@ export class RunCommands {
   readonly draftSnapshot = readableSignal<LaunchDraftSnapshot>(this.draft);
   /** Reactive snapshot of the app-level `SpeedPreference`. */
   readonly speedView = readableSignal<SpeedPreferenceView>(this.speedPref);
-  /** One-way preferred playback speed signal (`null` when unset). */
-  readonly preferredSpeed = computed(() => this.speedView().preferred);
 
   /** 各操作を押せるか、押せない理由（正面の口が言う）。 */
   readonly controls = readableSignal(this.front.controls);
@@ -294,7 +292,6 @@ export class RunCommands {
   readonly selfRunStartedSeq = this.selfRunStartedSeqState.asReadonly();
 
   private readonly last = lastOperation(this.status, ['start', 'stop', 'force_stop']);
-  private readonly speedLast = lastOperation(this.status, ['speed']);
 
   /**
    * 最後の操作がこのアプリの開始か停止なら、それと正面の口の `status.problem`、または UI 側の開始拒否理由
@@ -341,25 +338,6 @@ export class RunCommands {
   });
 
   constructor() {
-    // If api/configs finishes before the initial WebSocket hello delivers the active/last session file,
-    // align the untouched initial default (revision === 0) once when the link first comes online.
-    let initialOnlineSynced = this.front.status.get().link === 'online';
-    const unsubInitialSync = this.front.status.subscribe((st) => {
-      if (initialOnlineSynced || st.link !== 'online') return;
-      initialOnlineSynced = true;
-      const snap = this.draft.get();
-      const serverFile = st.file;
-      if (
-        snap.revision === 0 &&
-        snap.configs.status === 'loaded' &&
-        serverFile !== null &&
-        snap.file !== serverFile &&
-        snap.configs.files.includes(serverFile)
-      ) {
-        this.draft.resetToDefault();
-      }
-    });
-
     // Keep raw numeric editing text aligned with LaunchDraft validation and selection resets
     // across file/scenario/case switches and external draft updates (even while RunPage is unmounted).
     let lastTextSyncFile: string | null = this.draft.get().file;
@@ -406,7 +384,6 @@ export class RunCommands {
 
     inject(DestroyRef).onDestroy(() => {
       unsubTextSync();
-      unsubInitialSync();
       this.unbindIdleCheck();
       this.draft.dispose();
       this.speedPref.dispose();
@@ -524,7 +501,7 @@ export class RunCommands {
    */
   async setSpeed(value: DraftSpeed, target?: RunTarget | null): Promise<void> {
     if (isRunActive(this.session())) {
-      this.speedLast.sending('speed');
+      this.last.sending('speed');
     }
     try {
       await this.speedPref.set(value, target !== undefined ? { target } : undefined);

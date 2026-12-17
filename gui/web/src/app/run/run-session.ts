@@ -54,7 +54,6 @@ export class RunSession {
   readonly draft = this.commands.draft;
   readonly draftSnapshot = this.commands.draftSnapshot;
   /** アプリ全体の `SpeedPreference` と、その reactive snapshot。 */
-  readonly speedPref = this.commands.speedPref;
   readonly speedView = this.commands.speedView;
   /** 前の終了済み実行と、現在のドラフトの正規対象が異なるか。 */
   readonly otherSelection = this.commands.otherSelection;
