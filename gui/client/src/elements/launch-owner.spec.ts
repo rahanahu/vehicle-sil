@@ -200,3 +200,74 @@ it('never edits the previous draft when selector promotion re-enters value assig
   old.dispose();
   next.dispose();
 });
+
+it('rejects a stale adapter before reading its state, including pending config edits', async () => {
+  const front = fakeFront();
+  const host = document.createElement('vsil-session');
+  host.client = front;
+  const run = document.createElement('vsil-run-controls');
+  host.append(run);
+  document.body.append(host);
+  await settle();
+  const own = createLaunchDraft(front, { mode: 'fixed', file: 'own.yaml' });
+  const stale = {
+    ...own,
+    get() {
+      throw new Error('read rejected adapter');
+    },
+  };
+  host.draft = stale;
+  const cfg = document.createElement('vsil-config-select');
+  cfg.value = 'simulation.yaml';
+  host.append(cfg);
+  await settle();
+  expect(cfg.dataset['reason']).toBe('client-mismatch');
+  const start = () => run.querySelector<HTMLButtonElement>('[data-action=start]')!;
+  expect(start().dataset['reason']).toBe('client-mismatch');
+  start().click();
+  expect(front.spies.start).not.toHaveBeenCalled();
+  host.draft = null;
+  await settle();
+  expect(cfg.dataset['reason']).not.toBe('client-mismatch');
+  cfg.remove();
+  host.draft = own;
+  await settle();
+  start().click();
+  await settle();
+  expect(front.spies.start.mock.calls).toEqual([[{}, { file: 'own.yaml' }]]);
+  host.remove();
+  own.dispose();
+});
+
+it('keeps the next client preference installed during previous draft disposal', async () => {
+  const a = fakeFront(),
+    b = fakeFront();
+  const host = document.createElement('vsil-session');
+  host.client = a;
+  host.file = 'own.yaml';
+  const old = host.draft;
+  const run = document.createElement('vsil-run-controls');
+  host.append(run);
+  document.body.append(host);
+  await settle();
+  old.subscribe((s) => {
+    if (s.disposed) host.speedPreference.setPreferred(2);
+  });
+  host.client = b;
+  await settle();
+  const other = createSpeedPreference(a, { initialPreferred: 5 });
+  const copy = { ...host.speedPreference };
+  expect(Reflect.set(copy.preferred, 'get', other.preferred.get)).toBe(false);
+  host.draft.update({ record_can: true });
+  run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+  await settle();
+  expect(host.speedPreference.get().preferred).toBe(2);
+  expect(b.spies.start.mock.calls).toEqual([
+    [{ record_can: true, speed: 2 }, { file: 'own.yaml' }],
+  ]);
+  expect(a.spies.start).not.toHaveBeenCalled();
+  host.remove();
+  other.dispose();
+  await settle();
+  expect(a.subscriptions() + b.subscriptions()).toBe(0);
+});

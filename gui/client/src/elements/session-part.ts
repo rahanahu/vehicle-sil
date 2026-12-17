@@ -644,9 +644,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       ownedPref &&
       !ownedPref.get().disposed &&
       activeDraft &&
-      !activeDraft.get().disposed &&
       this.#ownedSpeedPrefFront !== null &&
-      launchOwner(activeDraft) === this.#ownedSpeedPrefFront
+      launchOwner(activeDraft) === this.#ownedSpeedPrefFront &&
+      !activeDraft.get().disposed
     ) {
       this.#idleCheckUnbind = ownedPref.bindIdleCheck(activeDraft);
     }
@@ -797,7 +797,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#activeFront = next;
     this.#disposeOwnedDraft();
     if (this.#frontGen !== gen) return;
-    this.#disposeOwnedSpeedPref();
+    // A draft disposal listener can already have created the new Front's preference.
+    if (next === null || this.#ownedSpeedPrefFront !== next) this.#disposeOwnedSpeedPref();
     if (this.#frontGen !== gen) return;
     this.#disposeAllFixedDrafts();
     if (this.#frontGen !== gen) return;
@@ -828,9 +829,10 @@ export class VsilConfigSelectElement extends Part {
   #applyValueAttr: ((file: string | null) => boolean) | null = null;
 
   #peekTargetDraft(): LaunchDraft | null {
-    if (this.#draft !== null) return this.#draft;
-    if (this.client !== null) return null;
-    return findSessionHost(this)?._peekDraft() ?? null;
+    const host = this.client === null ? findSessionHost(this) : null;
+    const front = this.client ?? host?._peekFront();
+    const draft = this.#draft ?? host?._peekDraft();
+    return front && draft && launchOwner(draft) === front ? draft : null;
   }
 
   #recordPendingValue(next: string | null): void {
@@ -883,13 +885,7 @@ export class VsilConfigSelectElement extends Part {
 
   #notifySelectorModeSync(): void {
     if (this.#draft !== null) {
-      const host = this.client === null ? findSessionHost(this) : null;
-      const targetFront = this.client ?? host?._peekFront() ?? null;
-      const draftOwner = launchOwner(this.#draft);
-      if (targetFront === null || draftOwner !== targetFront) {
-        return;
-      }
-      this.#draft.enableSelectorMode({ initialFilePolicy: 'default' });
+      this.#peekTargetDraft()?.enableSelectorMode({ initialFilePolicy: 'default' });
       return;
     }
     if (this.client !== null) return;

@@ -296,7 +296,7 @@ export function createSpeedPreference(
   ];
 
   const readonlyView = viewWritable.readonly();
-  const readonlyPreferred = preferredWritable.readonly();
+  const readonlyPreferred = Object.freeze(preferredWritable.readonly());
 
   const pref: SpeedPreference = {
     get: readonlyView.get,
