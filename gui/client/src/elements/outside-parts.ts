@@ -13,7 +13,7 @@ import type {
   Outside,
 } from '../index';
 import { applyPageIntentAction, pageIntent } from './page-intent';
-import { Part, h, setData } from './part';
+import { Part, canonicalHandle, h, setData } from './part';
 
 let ids = 0;
 
@@ -99,7 +99,7 @@ export class VsilConnectElement extends Part {
     return this.#draft;
   }
   set draft(value: LaunchDraft | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#draft) return;
     this.#draft = next;
     this.requestRebind();

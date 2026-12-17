@@ -8,7 +8,7 @@ import type {
   ScenarioFile,
   ScenarioParamValue,
 } from '../index';
-import { Part, h, setData } from './part';
+import { Part, canonicalHandle, h, setData } from './part';
 
 function formatParamValue(value: ScenarioParamValue): string {
   return typeof value === 'string' ? value : String(value);
@@ -25,7 +25,7 @@ export class VsilScenarioSelectElement extends Part {
     return this.#draft;
   }
   set draft(value: LaunchDraft | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#draft) return;
     this.#draft = next;
     this.requestRebind();
@@ -151,7 +151,7 @@ export class VsilVariantSelectElement extends Part {
     return this.#draft;
   }
   set draft(value: LaunchDraft | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#draft) return;
     this.#draft = next;
     this.requestRebind();
@@ -337,7 +337,7 @@ export class VsilCaseSelectElement extends Part {
     return this.#draft;
   }
   set draft(value: LaunchDraft | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#draft) return;
     this.#draft = next;
     this.requestRebind();

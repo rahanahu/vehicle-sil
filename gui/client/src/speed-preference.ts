@@ -1,6 +1,7 @@
 // Preferred playback speed controller outside LaunchDraft.
 // Separates operator preference (`preferred`) from live/effective speed (`effective`) and real-time lock (`realTimeLock`).
 // Never reads `front.clock.speed` while idle, and exposes a one-way `preferred` Readable to avoid feedback cycles with LaunchDraft.
+import { bindLaunchOwner } from './launch-owner';
 import {
   ActionError,
   type Front,
@@ -139,8 +140,6 @@ function sameView(a: SpeedPreferenceView, b: SpeedPreferenceView): boolean {
     sameLock(a.realTimeLock, b.realTimeLock)
   );
 }
-
-const SPEED_PREFERENCE_FRONT_SYMBOL = Symbol.for('vehicle-sil.speed-preference.front');
 
 /** Creates a `SpeedPreference` controller bound to `front` (never closes `front` on `dispose()`). */
 export function createSpeedPreference(
@@ -297,7 +296,7 @@ export function createSpeedPreference(
   ];
 
   const readonlyView = viewWritable.readonly();
-  const readonlyPreferred = preferredWritable.readonly();
+  const readonlyPreferred = Object.freeze(preferredWritable.readonly());
 
   const pref: SpeedPreference = {
     get: readonlyView.get,
@@ -424,6 +423,5 @@ export function createSpeedPreference(
       viewWritable.set(computeView());
     },
   };
-  Object.defineProperty(pref, SPEED_PREFERENCE_FRONT_SYMBOL, { value: front });
-  return pref;
+  return bindLaunchOwner(pref, front);
 }

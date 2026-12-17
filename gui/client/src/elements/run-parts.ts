@@ -21,7 +21,7 @@ import type {
   SpeedPreference,
 } from '../index';
 import { copyIntent, intentPatchToLaunchDraftPatch } from './page-intent';
-import { Part, h, isQuietReason, setData, syncDraftServerDefault } from './part';
+import { Part, canonicalHandle, h, isQuietReason, setData, syncDraftServerDefault } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
   bindPinnedRunButton,
@@ -207,7 +207,7 @@ export class VsilRunControlsElement extends Part {
     return this.#draft;
   }
   set draft(value: LaunchDraft | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#draft) return;
     this.#draft = next;
     this.requestRebind();
@@ -373,13 +373,16 @@ export class VsilRunControlsElement extends Part {
     let intentStartInFlight = false;
     const syncStart = () => {
       if (!alive()) return;
-      if (!frontMismatch) {
-        syncDraftServerDefault(draft);
-        if (!alive()) return;
+      if (frontMismatch) {
+        startBtn.setAttribute('aria-disabled', 'true');
+        setData(startBtn, 'reason', mismatchReason.code);
+        startWhy.textContent = reasonText(mismatchReason);
+        return;
       }
+      syncDraftServerDefault(draft);
+      if (!alive()) return;
       const snap = draft.get();
       if (
-        !frontMismatch &&
         !snap.disposed &&
         snap.file !== null &&
         snap.scenarios.status === 'idle' &&
@@ -391,13 +394,11 @@ export class VsilRunControlsElement extends Part {
         if (!alive() || draft.get() !== snap) return;
       }
       const ctrl = client.controls.get().start;
-      let draftRefusal: Reason | null = frontMismatch
-        ? mismatchReason
-        : snap.disposed
-          ? { code: 'closed', message: 'the launch draft was disposed' }
-          : snap.startRefusal;
-      let effectiveRequest: CanonicalStartRequest | null = frontMismatch ? null : snap.startRequest;
-      if (!frontMismatch && this.#intent !== null) {
+      let draftRefusal: Reason | null = snap.disposed
+        ? { code: 'closed', message: 'the launch draft was disposed' }
+        : snap.startRefusal;
+      let effectiveRequest: CanonicalStartRequest | null = snap.startRequest;
+      if (this.#intent !== null) {
         const evaluated = evaluateStartWithIntentOverride(client, draft, this.#intent);
         draftRefusal = evaluated.refusal;
         effectiveRequest = evaluated.startRequest;
@@ -408,7 +409,6 @@ export class VsilRunControlsElement extends Part {
       const effectiveReason = !ctrl.ok ? ctrl.reason : (draftRefusal ?? busyReason);
       const ok =
         ctrl.ok &&
-        !frontMismatch &&
         draftRefusal === null &&
         effectiveRequest !== null &&
         !snap.disposed &&
@@ -708,7 +708,7 @@ export class VsilTimeControlsElement extends Part {
     return this.#speedPreference;
   }
   set speedPreference(value: SpeedPreference | null) {
-    const next = value ?? null;
+    const next = canonicalHandle(value);
     if (next === this.#speedPreference) return;
     this.#speedPreference = next;
     this.requestRebind();
