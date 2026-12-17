@@ -199,7 +199,8 @@ export abstract class VsilVariablePartElement extends Part {
 
     let lastView: VariableView | null = null;
     let lastSeenTransitionSeq = readElementViewMeta(variable.get())?.transitionSeq ?? 0;
-    const handledCallIds = new Set<symbol>();
+    // Only an unresolved enqueue without a coordinator event can need a fallback.
+    const pendingFallbacks = new Set<symbol>();
 
     const dispatchWriteEvent = <K extends keyof VsilWriteEventMap>(
       type: K,
@@ -221,8 +222,8 @@ export abstract class VsilVariablePartElement extends Part {
       for (const t of [...meta.transitions]) {
         if (t.transitionSeq <= lastSeenTransitionSeq) continue;
         lastSeenTransitionSeq = t.transitionSeq;
-        if (t.callId !== null) handledCallIds.add(t.callId);
         if (t.initiator !== initiator) continue;
+        if (t.callId !== null) pendingFallbacks.delete(t.callId);
         if (!alive() || !this.isConnected) return;
         if (t.kind === 'queued') {
           if (t.seq === null) continue;
@@ -282,13 +283,13 @@ export abstract class VsilVariablePartElement extends Part {
       const callId = Symbol('write-call');
       const opts: FrontWriteOptions = pinnedTarget !== null ? { target: pinnedTarget } : {};
       attachWriteInitiator(opts, initiator, callId);
-      void variable.enqueue(value, opts).then(
-        () => {
-          handledCallIds.delete(callId);
-        },
-        (error: unknown) => {
-          const alreadyHandled = handledCallIds.delete(callId);
-          if (alreadyHandled || !alive() || !this.isConnected) return;
+      // A refusal can be published synchronously inside enqueue, before it returns.
+      pendingFallbacks.add(callId);
+      const submit = async () => {
+        try {
+          await variable.enqueue(value, opts);
+        } catch (error) {
+          if (!pendingFallbacks.has(callId) || !alive() || !this.isConnected) return;
           const actionErr = toActionError(error);
           if (
             actionErr.code === 'closed' ||
@@ -309,8 +310,11 @@ export abstract class VsilVariablePartElement extends Part {
             ...(actionErr.operation ? { seq: actionErr.operation.seq } : {}),
           };
           dispatchWriteEvent('vsil-write-result', detail);
-        },
-      );
+        } finally {
+          pendingFallbacks.delete(callId);
+        }
+      };
+      void submit();
     };
 
     const rejectInput = (message: string, value: WriteValue): void => {
@@ -353,7 +357,7 @@ export abstract class VsilVariablePartElement extends Part {
     });
     root.append(' ', note);
     this.own(() => {
-      handledCallIds.clear();
+      pendingFallbacks.clear();
       setData(this, 'stale', null);
       setData(this, 'condition', null);
       setData(this, 'canWrite', null);
