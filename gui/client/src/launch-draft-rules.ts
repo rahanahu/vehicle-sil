@@ -1021,6 +1021,17 @@ export function isSpeedWithinLimits(
   );
 }
 
+export function preferredSpeedRefusal(speed: DraftSpeed, limits: SpeedLimitsInfo): Reason | null {
+  if (isSpeedWithinLimits(speed, limits)) return null;
+  return {
+    code: 'invalid-speed',
+    message:
+      speed === 'max'
+        ? 'fastest speed ("max") is not permitted by current speed limits'
+        : `preferred speed ${speed} is outside [${limits.min}, ${limits.max}]`,
+  };
+}
+
 function fileStatusRefusal(
   status: DraftFileStatus,
   selection: FileSelection,
@@ -1225,17 +1236,9 @@ export function buildCanonicalLaunchRequest(
   const preferredSpeed = ctx.preferredSpeed;
   let speedForIntent: DraftSpeed | undefined = undefined;
   if (preferredSpeed !== null && !timeLocked) {
-    if (isSpeedWithinLimits(preferredSpeed, ctx.speedLimits)) {
-      speedForIntent = preferredSpeed;
-    } else {
-      blockingReasons.push({
-        code: 'invalid-speed',
-        message:
-          preferredSpeed === 'max'
-            ? 'fastest speed ("max") is not permitted by current speed limits'
-            : `preferred speed ${preferredSpeed} is outside [${ctx.speedLimits.min}, ${ctx.speedLimits.max}]`,
-      });
-    }
+    const refusal = preferredSpeedRefusal(preferredSpeed, ctx.speedLimits);
+    if (refusal) blockingReasons.push(refusal);
+    else speedForIntent = preferredSpeed;
   }
 
   // Build canonical Intent (always omits `if_current` and Step-0 `parameters`)

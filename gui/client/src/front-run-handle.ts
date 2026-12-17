@@ -19,6 +19,11 @@ import {
 } from './front-run-ops';
 import type { HttpTransport } from './http';
 import {
+  launchStartGuard,
+  type GuardedLaunchStartOptions,
+  type LaunchStartGuard,
+} from './launch-owner';
+import {
   CheckMetadataCache,
   assertParameterMeta,
   isActiveRunState,
@@ -2268,6 +2273,7 @@ export class RunHandleRegistry {
           deadline,
           requireRealPausedStopPoint: false,
           requireWritable: false,
+          launchGuard: (options as GuardedLaunchStartOptions)[launchStartGuard],
         }),
     );
   }
@@ -2467,10 +2473,14 @@ export class RunHandleRegistry {
         ),
       );
     }
-    const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
-    return body(intent, options, deadline).finally(() => {
-      this.deps.lifecycleGate.release(token);
-    });
+    const release = () => this.deps.lifecycleGate.release(token);
+    try {
+      const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
+      return body(intent, options, deadline).finally(release);
+    } catch (error) {
+      release();
+      return Promise.reject(error);
+    }
   }
 
   private remainingMs(deadline: number | undefined): number | undefined {
@@ -2845,6 +2855,7 @@ export class RunHandleRegistry {
       readonly deadline: number | undefined;
       readonly requireRealPausedStopPoint: boolean;
       readonly requireWritable: boolean;
+      readonly launchGuard?: LaunchStartGuard | undefined;
     },
   ): Promise<RunHandle> {
     const signal = options.signal;
@@ -2918,6 +2929,7 @@ export class RunHandleRegistry {
       readonly deadline: number | undefined;
       readonly requireRealPausedStopPoint: boolean;
       readonly requireWritable: boolean;
+      readonly launchGuard?: LaunchStartGuard | undefined;
     },
     waitUntil: 'accepted' | 'ready',
     parsedParams: ReturnType<typeof parseStagedParameters>,
@@ -3032,6 +3044,7 @@ export class RunHandleRegistry {
       ack = await this.deps.actions.dispatchStart(requestWithCondition, {
         ...(signal !== undefined ? { signal } : {}),
         ...(rem !== undefined ? { timeoutMs: rem } : {}),
+        ...(cfg.launchGuard !== undefined ? { launchGuard: cfg.launchGuard } : {}),
         onAck: (received) => {
           pending.ack = copyTarget(received);
           this.updateAwaitingNewRun();

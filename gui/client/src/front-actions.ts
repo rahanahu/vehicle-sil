@@ -5,6 +5,7 @@
 // same target `T = (instance, run_id)` and WebSocket connection epoch `L`.
 import { clientVariableBinder, type GuiClient } from './client';
 import { HttpError, HttpTransport, errorMessage } from './http';
+import type { LaunchStartGuard } from './launch-owner';
 import type {
   AbortSignalLike,
   FrontControls,
@@ -505,6 +506,7 @@ export class FrontActions {
     options: {
       signal?: AbortSignalLike;
       timeoutMs?: number;
+      launchGuard?: LaunchStartGuard;
       onAck?: (ack: RunAck) => void;
     } = {},
   ): Promise<RunAck> {
@@ -632,23 +634,40 @@ export class FrontActions {
           );
         }
       }
-      return null;
+      return options.launchGuard?.(snap.limits) ?? null;
+    };
+
+    const canSend = (): boolean => {
+      if (finished) return false;
+      let refusal: ActionError | null;
+      try {
+        refusal = checkStartPreSend();
+      } catch (error) {
+        const failure = actionError(error);
+        refusal = new ActionError(failure.code, failure.message, 'refused');
+      }
+      if (refusal) {
+        finishErr(
+          refusal,
+          refusal.code !== 'closed' &&
+            refusal.code !== 'aborted' &&
+            refusal.code !== 'draft-changed',
+        );
+      }
+      return !finished;
     };
 
     try {
       signal?.addEventListener('abort', onAbort, { once: true });
     } catch (err) {
-      return Promise.reject(err);
-    }
-    if (finished) return promise;
-    const postAttachRefusal = checkStartPreSend();
-    if (postAttachRefusal) {
-      finishErr(
-        postAttachRefusal,
-        postAttachRefusal.code !== 'closed' && postAttachRefusal.code !== 'aborted',
-      );
+      if (!finished) {
+        finished = true;
+        cleanup();
+        rejectStart(err);
+      }
       return promise;
     }
+    if (!canSend()) return promise;
 
     this.activeStart = entry;
     const priorFailure = this.failureValue.get();
@@ -682,15 +701,7 @@ export class FrontActions {
     }
 
     const startOpts = {
-      canSend: () => {
-        if (finished) return false;
-        const refusal = checkStartPreSend();
-        if (refusal) {
-          finishErr(refusal, refusal.code !== 'closed' && refusal.code !== 'aborted');
-          return false;
-        }
-        return true;
-      },
+      canSend,
       onSend: () => {
         handedOff = true;
       },
