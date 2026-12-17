@@ -22,6 +22,7 @@ import {
   Finding,
   errorMessage,
   isRunActive,
+  resolveDefaultFileSelection,
   severityRank,
 } from '@vehicle-sil/gui-client';
 import { AuthToken } from '../core/auth/auth-token';
@@ -32,11 +33,6 @@ import { ServerInfo } from '../core/session/server-info';
 import { checkOutcomeLabel, checkStatusLabel } from '../widgets/check-labels';
 import { controlLine } from '../widgets/control-labels';
 import { FindingsList } from '../widgets/findings-list';
-import {
-  resolvePreferredFile,
-  selectableConfigPaths,
-  simulationConfigPaths,
-} from '../run/run-choices';
 import {
   ChannelView,
   DesignerModel,
@@ -114,33 +110,38 @@ export class DesignPage {
     () => this.info.app.hasValue() && !this.connection.incompatible(),
   );
 
-  protected readonly configs = resource({
-    params: () => (this.auth.rejected() ? undefined : true),
-    loader: () => this.info.configs(),
-  });
+  protected readonly configs = computed(() => this.commands.draftSnapshot().configs);
 
-  protected readonly simulationConfigs = computed(() =>
-    this.configs.hasValue() ? simulationConfigPaths(this.configs.value().files) : [],
-  );
+  protected readonly simulationConfigs = computed(() => this.configs().files);
   /** Run 側で選択・実行中のアクティブな構成ファイル。 */
   private readonly syncedFile = computed(() => {
-    const listed = this.simulationConfigs();
+    const cfg = this.configs();
+    const listed = cfg.files;
     const session = this.connection.session();
     const runningFile = session && isRunActive(session) ? session.file : null;
     const active = runningFile ?? this.commands.activeFile();
-    if (active !== null && (!this.configs.hasValue() || listed.includes(active))) {
+    if (active !== null && (cfg.status !== 'loaded' || listed.includes(active))) {
       return active;
     }
-    return resolvePreferredFile(listed, session?.file ?? null, this.info.initialFile());
+    const candidate = session?.file ?? this.info.initialFile();
+    const resolved = resolveDefaultFileSelection(cfg, candidate);
+    return resolved?.confirmed && resolved.selection.kind === 'explicit'
+      ? resolved.selection.file
+      : null;
   });
   /**
    * 選んでいる構成ファイル: Run 側で選択・実行中のファイルに自動追従するが、
    * 未保存の編集（`changed()`）があるときは上書きしない。
    */
   protected readonly file = signal<string | null>(null);
-  protected readonly configOptions = computed(() =>
-    this.configs.hasValue() ? selectableConfigPaths(this.configs.value().files, this.file()) : [],
-  );
+  protected readonly configOptions = computed(() => {
+    const cfg = this.configs();
+    if (cfg.status !== 'loaded') return [];
+    const active = this.file();
+    return active !== null && active !== '' && !cfg.files.includes(active)
+      ? [...cfg.files, active]
+      : [...cfg.files];
+  });
 
   private readonly reloads = signal(0);
   /** 保存してあるファイルの文。 */

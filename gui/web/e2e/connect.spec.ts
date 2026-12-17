@@ -75,7 +75,7 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     await expect.poll(() => findLayoutProblems(page)).toEqual([]);
     await page.setViewportSize({ width: 1200, height: 800 });
 
-    // Start run: verifies connect payload, active outside row, real-time lock badge, and hidden selector
+    // Start run: verifies connect payload, active outside row, real-time lock badge, and next-run draft stays visible (D7)
     await start(page);
     expect(posted.filter((p) => p.path === '/api/run')).toEqual([
       { path: '/api/run', body: expect.objectContaining({ connect: { ETH_EXT: 'fake0' } }) },
@@ -91,7 +91,9 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
       await expect(card.getByRole('radio', { name })).toHaveAttribute('aria-disabled', 'true');
     await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true');
     await selectRunTab(page, 'overview');
-    await expect(page.getByTestId('connect-ETH_EXT')).toBeHidden();
+    // Under D7 running-edit, next-run draft connect selector remains visible & preserves selection without mutating active run
+    await expect(page.getByTestId('connect-ETH_EXT')).toBeVisible();
+    await expect(select).toHaveValue('fake0');
     await shoot('running');
 
     // Stop run deterministically: outside row clears, selection remains without re-listing, single shared WebSocket

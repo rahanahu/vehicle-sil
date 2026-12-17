@@ -253,6 +253,14 @@ export function failureLine(
       english: false,
     };
   }
+  if (problem.code === 'start-paused-with-scenario') {
+    return {
+      text: failure.localized
+        ? problem.message
+        : $localize`:@@startRefusedPausedWithScenario:シナリオ実行では「止めた状態で始める」を併用できません。チェックを外すか、フリーランに切り替えてから開始してください。`,
+      english: false,
+    };
+  }
   if (problem.code === 'staged-parameters-with-scenario') {
     return {
       text: failure.localized

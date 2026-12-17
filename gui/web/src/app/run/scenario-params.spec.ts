@@ -7,6 +7,9 @@ import { ScenarioParamsPanel } from './scenario-params';
   imports: [ScenarioParamsPanel],
   template: `<app-scenario-params
     [scenario]="scenario()"
+    [configFile]="configFile()"
+    [scenarioFile]="scenarioFile()"
+    [selectedCase]="selectedCase()"
     [(overrides)]="overrides"
     [locked]="locked()"
     (invalidChange)="invalid.set($event)"
@@ -14,6 +17,9 @@ import { ScenarioParamsPanel } from './scenario-params';
 })
 class Host {
   readonly scenario = signal<CheckScenario | null>(null);
+  readonly configFile = signal<string | null | undefined>(undefined);
+  readonly scenarioFile = signal<string | null | undefined>(undefined);
+  readonly selectedCase = signal<string | null | undefined>(undefined);
   readonly overrides = signal<Readonly<Record<string, ScenarioParamValue>>>({});
   readonly locked = signal(false);
   readonly invalid = signal(false);
@@ -135,5 +141,57 @@ describe('ScenarioParamsPanel', () => {
     fixture.componentInstance.overrides.set({ throttle: 77 });
     await fixture.whenStable();
     expect(thrInput().value).toBe('77');
+  });
+
+  it('binds draft lifetime to user-selected config/scenario/case when provided so lagging check arrival keeps 0x', async () => {
+    const host = fixture.componentInstance;
+    const baseScenario: CheckScenario = {
+      file: 'scenarios/cases.yaml',
+      name: 'cases',
+      case: null,
+      steps: 1,
+      params: [{ name: 'throttle', value: 40, from: 'scenario' }],
+      param_meta: [{ name: 'throttle', type: 'integer' }],
+    };
+    host.configFile.set('simulation.yaml');
+    host.scenarioFile.set('scenarios/cases.yaml');
+    host.selectedCase.set('normal');
+    host.scenario.set(baseScenario);
+    await fixture.whenStable();
+
+    const root = fixture.nativeElement as HTMLElement;
+    const thrInput = () =>
+      root.querySelector<HTMLInputElement>('[data-testid="param-input-throttle"]')!;
+
+    // User types '0' then 'x' while check response still has case: null
+    thrInput().value = '0';
+    thrInput().dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    thrInput().value = '0x';
+    thrInput().dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    expect(host.invalid()).toBe(true);
+
+    // Check response arrives with case: 'normal' and throttle: 0 -> MUST NOT wipe '0x'
+    host.scenario.set({
+      ...baseScenario,
+      case: 'normal',
+      params: [{ name: 'throttle', value: 0, from: 'request' }],
+    });
+    await fixture.whenStable();
+    expect(thrInput().value).toBe('0x');
+    expect(host.invalid()).toBe(true);
+
+    // Genuine switch of configFile (same scenario path & case) clears draft cleanly
+    host.configFile.set('other.yaml');
+    host.overrides.set({});
+    host.scenario.set({
+      ...baseScenario,
+      case: 'normal',
+      params: [{ name: 'throttle', value: 55, from: 'case' }],
+    });
+    await fixture.whenStable();
+    expect(thrInput().value).toBe('55');
+    expect(host.invalid()).toBe(false);
   });
 });

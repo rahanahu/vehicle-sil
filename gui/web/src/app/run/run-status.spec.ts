@@ -15,6 +15,7 @@ import {
 import { sessionViewFrom } from '@vehicle-sil/gui-client/testing';
 import { ControlBar } from '../control-bar';
 import { DraftSpeed, RunCommands } from '../core/session/run-commands';
+import { makeDraftSnapshot } from '../testing/control-bar-test-harness';
 import { ServerConnection } from '../core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { StopAction } from './run-session';
@@ -40,7 +41,15 @@ class FakeRunStatusBackend {
   readonly statusGiven = signal<FrontStatus | null>(null);
   readonly connectionState = signal<ConnectionState>('open');
   readonly stepText = signal(String(DEFAULT_STEP_MS));
-  readonly draftSpeed = signal<DraftSpeed | undefined>(undefined);
+  readonly preferredSpeed = signal<DraftSpeed | null>(null);
+  readonly speedView = computed(() => ({
+    preferred: this.preferredSpeed(),
+    effective: this.preferredSpeed() ?? 1,
+    limits: { min: 0.01, max: 1000, defaultSpeed: 1 as DraftSpeed, fastest: true },
+    realTimeLock: null,
+    disposed: false,
+  }));
+  readonly draftSnapshot = signal(makeDraftSnapshot({ file: 'sim.yaml' }));
   starts = 0;
   stops = 0;
 
@@ -223,17 +232,25 @@ describe('RunStatus', () => {
             starting: b.starting,
             stopping: b.stopping,
             stopWhileStarting: b.stopWhileStarting,
-            draftSpeed: b.draftSpeed,
-            setDraftSpeed: (s: DraftSpeed | undefined) => b.draftSpeed.set(s),
-            launchDraft: computed(() => ({
-              file: 'sim.yaml',
-              intent: {},
-              pageBlocked: false,
-              otherSelection: b.otherSelection(),
-              onRunPage: true,
-            })),
-            start: () => {
+            preferredSpeed: b.preferredSpeed,
+            speedView: b.speedView,
+            draftSnapshot: b.draftSnapshot,
+            onRunPage: signal(true),
+            otherSelection: b.otherSelection,
+            draft: {
+              setFreeRun: (enabled: boolean) =>
+                b.draftSnapshot.update((s) => ({
+                  ...s,
+                  selection: { ...s.selection, freeRun: enabled },
+                })),
+            },
+            setSpeed: (s: DraftSpeed) => {
+              b.preferredSpeed.set(s);
+              return Promise.resolve();
+            },
+            startDraft: () => {
               b.starts += 1;
+              return Promise.resolve(true);
             },
             stop: () => {
               b.stops += 1;
@@ -818,21 +835,22 @@ describe('RunStatus', () => {
     expect(query('outcome')?.textContent).not.toContain('引き継ぎ');
   });
 
-  it('highlights the effective idle launch speed matching draftSpeed and same-file fallback', async () => {
+  it('highlights the effective idle launch speed from SpeedPreference without leaking ended session speed', async () => {
     // Ended session on a different config file does not leak its speed into sim.yaml
     await show(sessionViewFrom(summary({ ...ENDED, file: 'other.yaml', speed: 5 })));
     expect(query('header-speed-1')?.getAttribute('aria-pressed')).toBe('true');
     expect(query('header-speed-5')?.getAttribute('aria-pressed')).toBe('false');
 
-    // Ended session on the same config file falls back to its speed when draftSpeed is unset
+    // Ended session on the same config file also does not overwrite preferred idle speed (D7)
     await show(sessionViewFrom(summary({ ...ENDED, file: 'sim.yaml', speed: 5 })));
-    expect(query('header-speed-5')?.getAttribute('aria-pressed')).toBe('true');
+    expect(query('header-speed-1')?.getAttribute('aria-pressed')).toBe('true');
+    expect(query('header-speed-5')?.getAttribute('aria-pressed')).toBe('false');
 
-    // Selecting a Tier 2 idle speed overrides the highlighted speed
+    // Selecting a Tier 2 idle speed updates SpeedPreference and highlights the chosen speed
     (query('header-speed-2') as HTMLButtonElement).click();
     await settle();
-    expect(backend.draftSpeed()).toBe(2);
+    expect(backend.preferredSpeed()).toBe(2);
     expect(query('header-speed-2')?.getAttribute('aria-pressed')).toBe('true');
-    expect(query('header-speed-5')?.getAttribute('aria-pressed')).toBe('false');
+    expect(query('header-speed-1')?.getAttribute('aria-pressed')).toBe('false');
   });
 });

@@ -1,40 +1,21 @@
-import { CheckResult, SessionView } from '@vehicle-sil/gui-client';
+import {
+  ActionError,
+  CheckResult,
+  LaunchDraftSnapshot,
+  SessionView,
+} from '@vehicle-sil/gui-client';
+import { makeDraftSnapshot } from '../testing/control-bar-test-harness';
 import {
   LAUNCHER_SOURCE,
   MANUAL_STAYS,
-  blockedByReasons,
+  blockedByDraft,
   caseDisabledReasonText,
   connectionBannerText,
+  deferredCheckText,
   findManualStays,
   groupSessionProblems,
   runtimeNoteText,
 } from './run-guidance';
-
-function baseBlockedInput() {
-  return {
-    selected: 'sim.yaml',
-    speedInvalid: false,
-    pauseAfterScenario: false,
-    stopAtInvalid: false,
-    chosenScenario: null,
-    recordAfterFailInvalid: false,
-    paramInvalid: false,
-    scenarioChoice: null,
-    scenariosError: undefined,
-    scenariosHasValue: true,
-    scenariosIsLoading: false,
-    checkIsLoading: false,
-    checkError: undefined,
-    shownCheck: {
-      result: 'passed',
-      errors: 0,
-      warnings: 0,
-      findings: [],
-      participants: [],
-      networks: [],
-    } as unknown as CheckResult,
-  };
-}
 
 describe('run-guidance', () => {
   it('groups session problems, skips launcher-stderr, and separates explained codes', () => {
@@ -106,16 +87,62 @@ describe('run-guidance', () => {
     ).toBeNull();
   });
 
-  it('evaluates blockedByReasons priority and connectionBannerText', () => {
-    expect(blockedByReasons(baseBlockedInput())).toEqual([]);
-    expect(blockedByReasons({ ...baseBlockedInput(), selected: null }).length).toBe(1);
+  it('formats blockedByDraft strictly from LaunchDraftSnapshot startRefusal and check states', () => {
+    const readySnap = makeDraftSnapshot();
+    expect(blockedByDraft(readySnap)).toEqual([]);
+
+    const unselected = makeDraftSnapshot({ file: null });
+    expect(blockedByDraft(unselected)).toEqual(['構成ファイルを選んでください。']);
+
+    const unconfirmed = makeDraftSnapshot({
+      file: null,
+      startRefusal: { code: 'file-unconfirmed', message: 'truncated' },
+    });
+    expect(blockedByDraft(unconfirmed)[0]).toContain('打ち切られた');
+
+    const deferred: LaunchDraftSnapshot = {
+      ...readySnap,
+      check: {
+        ...readySnap.check,
+        status: 'deferred',
+        matchesCurrent: false,
+        reason: { code: 'check-deferred-while-running', message: 'deferred' },
+      },
+    };
+    expect(blockedByDraft(deferred)[0]).toContain('実行中のため照合を保留');
     expect(
-      blockedByReasons({
-        ...baseBlockedInput(),
-        pauseAfterScenario: true,
-        stopAtInvalid: true,
-      }),
-    ).toEqual([]);
+      deferredCheckText({ code: 'check-deferred-while-running', message: 'deferred' }),
+    ).toContain('自動照合');
+
+    const failedCheck: LaunchDraftSnapshot = {
+      ...readySnap,
+      check: {
+        ...readySnap.check,
+        status: 'ready',
+        matchesCurrent: true,
+        result: {
+          result: 'failed',
+          errors: 2,
+          warnings: 0,
+          findings: [],
+          participants: [],
+          networks: [],
+        } as unknown as CheckResult,
+      },
+    };
+    expect(blockedByDraft(failedCheck)[0]).toContain('2');
+
+    const erroredCheck: LaunchDraftSnapshot = {
+      ...readySnap,
+      check: {
+        ...readySnap.check,
+        status: 'error',
+        matchesCurrent: false,
+        error: new ActionError('failed', 'boom', 'unknown'),
+      },
+    };
+    expect(blockedByDraft(erroredCheck)[0]).toContain('boom');
+
     expect(
       connectionBannerText({
         incompatible: 'v1 != v4',

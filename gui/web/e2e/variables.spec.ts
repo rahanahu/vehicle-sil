@@ -268,11 +268,12 @@ test('started paused with a control server: Run page waits before step 0 and res
   await page.getByTestId('start-paused').getByRole('checkbox').check();
   const request = page.waitForRequest((r) => r.url().endsWith('/api/run') && r.method() === 'POST');
   const session = await start(page);
-  expect((await request).postDataJSON()).toMatchObject({
-    speed: 1,
+  const runBody = (await request).postDataJSON() as Record<string, unknown>;
+  expect(runBody).toMatchObject({
     stop_at_ms: 100,
     start_paused: true,
   });
+  expect(runBody['speed']).toBeUndefined();
 
   await expect
     .poll(

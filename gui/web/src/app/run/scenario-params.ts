@@ -13,6 +13,17 @@ import {
 } from '@vehicle-sil/gui-client';
 import { paramProvenanceLabel } from './labels';
 
+function sameParamOverrides(
+  a: Readonly<Record<string, ScenarioParamValue>>,
+  b: Readonly<Record<string, ScenarioParamValue>>,
+): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => Object.hasOwn(b, k) && Object.is(a[k], b[k]));
+}
+
 /**
  * シナリオのパラメータ確認・上書き表:
  * `check.scenario.params`・`param_meta`・`missing_params` を組み合わせて、実効値・由来バッジ・
@@ -268,6 +279,12 @@ import { paramProvenanceLabel } from './labels';
 })
 export class ScenarioParamsPanel {
   readonly scenario = input<CheckScenario | null>(null);
+  /** ユーザーが選択した構成ファイル（指定時は照合結果ではなく選択状態に編集寿命を結び付ける）。 */
+  readonly configFile = input<string | null | undefined>(undefined);
+  /** ユーザーが選択した実効シナリオパス。 */
+  readonly scenarioFile = input<string | null | undefined>(undefined);
+  /** ユーザーが選択したケース名。 */
+  readonly selectedCase = input<string | null | undefined>(undefined);
   /** ユーザーが上書きしたパラメータ（正しい JSON 型）。 */
   readonly overrides = model<Readonly<Record<string, ScenarioParamValue>>>({});
   /** 実行中などで編集できないとき。 */
@@ -276,11 +293,25 @@ export class ScenarioParamsPanel {
   readonly invalidChange = output<boolean>();
 
   private readonly drafts = signal<Readonly<Record<string, string>>>({});
-  private lastScenarioKey: string | null = null;
+  private lastScenarioKey: string | null | undefined = undefined;
   private lastOwnOverrides: Readonly<Record<string, ScenarioParamValue>> | null = null;
 
   protected readonly missingPlaceholder = $localize`必須`;
   protected readonly String = String;
+
+  private readonly scenarioKey = computed<string | null>(() => {
+    const file = this.configFile();
+    const scenario = this.scenarioFile();
+    const chosenCase = this.selectedCase();
+    if (file !== undefined || scenario !== undefined || chosenCase !== undefined) {
+      if (scenario === null) return null;
+      const resolvedScenario = scenario ?? this.scenario()?.file ?? null;
+      if (resolvedScenario === null) return null;
+      return `${file ?? ''}\0${resolvedScenario}\0${chosenCase ?? ''}`;
+    }
+    const sc = this.scenario();
+    return sc ? `${sc.file}\0${sc.case ?? ''}` : null;
+  });
 
   protected readonly rows = computed<ParamRow[]>(() =>
     buildScenarioParamRows(this.scenario(), this.overrides(), this.drafts()),
@@ -293,16 +324,14 @@ export class ScenarioParamsPanel {
 
   constructor() {
     effect(() => {
-      const sc = this.scenario();
-      const key = sc ? `${sc.file}\0${sc.case ?? ''}` : null;
-      if (key !== this.lastScenarioKey) {
-        this.lastScenarioKey = key;
-        this.drafts.set({});
-      }
+      this.syncScenarioKey();
     });
     effect(() => {
       const current = this.overrides();
-      if (current === this.lastOwnOverrides) return;
+      if (this.lastOwnOverrides !== null && sameParamOverrides(current, this.lastOwnOverrides)) {
+        this.lastOwnOverrides = current;
+        return;
+      }
       this.lastOwnOverrides = current;
       if (Object.keys(this.drafts()).length > 0) {
         this.drafts.set({});
@@ -323,6 +352,7 @@ export class ScenarioParamsPanel {
 
   protected onSelect(row: ParamRow, value: string | null): void {
     if (value === null) return;
+    this.syncScenarioKey();
     this.clearDraft(row.name);
     const typed = coerceSelectParamValue(value, row.type, row.resolvedValue);
     this.setOverride(row.name, typed);
@@ -330,11 +360,13 @@ export class ScenarioParamsPanel {
 
   protected onBoolean(row: ParamRow, value: string | null): void {
     if (value !== 'true' && value !== 'false') return;
+    this.syncScenarioKey();
     this.clearDraft(row.name);
     this.setOverride(row.name, value === 'true');
   }
 
   protected onTextInput(row: ParamRow, raw: string): void {
+    this.syncScenarioKey();
     this.drafts.update((current) => ({ ...current, [row.name]: raw }));
     const parsed = parseScenarioParamText(raw, row.control, row.type, row.resolvedValue);
     if (parsed.ok) {
@@ -359,6 +391,14 @@ export class ScenarioParamsPanel {
       this.lastOwnOverrides = next;
       this.overrides.set(next);
     }
+  }
+
+  private syncScenarioKey(): void {
+    const key = this.scenarioKey();
+    if (this.lastScenarioKey !== undefined && key !== this.lastScenarioKey) {
+      this.drafts.set({});
+    }
+    this.lastScenarioKey = key;
   }
 
   private clearDraft(name: string): void {

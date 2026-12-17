@@ -1,10 +1,19 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { CheckResult, ConnectEntry, Front, Outside, Readable } from '@vehicle-sil/gui-client';
-import { pageIntent } from '@vehicle-sil/gui-client/elements';
+import {
+  CheckResult,
+  ConfigList,
+  ConnectEntry,
+  Front,
+  LaunchDraft,
+  Outside,
+  Readable,
+  ScenarioList,
+  createLaunchDraft,
+} from '@vehicle-sil/gui-client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GUI_FRONT } from '../core/session/gui-client';
-import { OutsideChoice, OutsideRows, connectChoice, connectText } from './outside-connect';
+import { OutsideChoice, OutsideRows, connectText } from './outside-connect';
 
 /** 試験が値を決める、読める値。 */
 class Cell<T> implements Readable<T> {
@@ -36,13 +45,53 @@ const target = (value: string, detail: string, usable = true): ConnectEntry => (
   backend: 'packet',
 });
 
-/** 部品が使う正面の口の部分（状態は Cell、操作は spy）。 */
+/** LaunchDraft と `<vsil-connect>` / `<vsil-outside>` が使う正面の口。 */
 function fakeFront() {
   const outside = new Cell<readonly Outside[]>([]);
+  const status = new Cell({
+    link: 'online' as const,
+    run: 'none' as const,
+    run_id: null,
+    target: null,
+    file: 'start-up.yaml',
+    result: null,
+    problem: null,
+  });
+  const controls = new Cell({
+    start: { ok: true, reason: null, caution: null },
+    stop: { ok: false, reason: null, caution: null },
+    force_stop: { ok: false, reason: null, caution: null },
+    pause: { ok: false, reason: null, caution: null },
+    resume: { ok: false, reason: null, caution: null },
+    step: { ok: false, reason: null, caution: null, min_ms: 1, max_ms: 1000 },
+    run_until: { ok: false, reason: null, caution: null },
+    speed: { ok: false, reason: null, caution: null, min: 0.1, max: 10, fastest: true },
+    save: { ok: true, reason: null, caution: null },
+  });
+  const clock = new Cell({ sim_ms: null, speed: null, actual_speed: null });
   const front = {
-    // 起動のときのファイルは別: 部品は、画面が選んだファイルの一覧を取る
-    status: new Cell({ file: 'start-up.yaml' }),
+    status,
+    controls,
+    clock,
     outside,
+    low: {
+      app: new Cell({ initial_file: 'connect.yaml' }),
+      limits: new Cell({ speed_min: 0.1, speed_max: 10, speed_default: 1 }),
+      scenarios: vi.fn(async (file: string): Promise<ScenarioList> => ({
+        file,
+        directory: 'scenarios',
+        found: true,
+        scenarios: [],
+        truncated: false,
+      })),
+    },
+    configs: vi.fn(async (): Promise<ConfigList> => ({
+      files: [
+        { path: 'connect.yaml', simulation: true },
+        { path: 'other.yaml', simulation: true },
+      ],
+      truncated: false,
+    })),
     connections: vi.fn(async (): Promise<ConnectEntry[]> => []),
     check: vi.fn(async () => ({ findings: [], raw: {} }) as unknown as CheckResult),
   };
@@ -51,39 +100,53 @@ function fakeFront() {
 
 @Component({
   imports: [OutsideChoice],
-  template: `<app-outside-choice [check]="check()" [file]="file()" [hidden]="hidden()" />`,
+  template: `<app-outside-choice
+    [check]="check()"
+    [file]="file()"
+    [draft]="draft"
+    [hidden]="hidden()"
+  />`,
 })
 class ChoiceHost {
   readonly check = signal<CheckResult | null>(null);
   readonly file = signal<string | null>('connect.yaml');
   readonly hidden = signal(false);
-  readonly connect = connectChoice();
+  draft!: LaunchDraft;
 }
 
 describe('OutsideChoice', () => {
   let fixture: ComponentFixture<ChoiceHost>;
   let fake: ReturnType<typeof fakeFront>;
+  let draft: LaunchDraft;
   const element = () => fixture.nativeElement as HTMLElement;
   const part = (name: string) =>
-    element().querySelector<HTMLElement & { client: unknown }>(
+    element().querySelector<HTMLElement & { client: unknown; draft?: LaunchDraft | null }>(
       `[data-testid="connect-${name}"] vsil-connect`,
     );
 
   beforeEach(async () => {
     fake = fakeFront();
+    draft = createLaunchDraft(fake.front as unknown as Front, {
+      mode: 'selector',
+      initialFilePolicy: 'none',
+      checkMode: 'on-demand',
+    });
+    await draft.reloadConfigs();
+    draft.setFile('connect.yaml');
     TestBed.configureTestingModule({
       providers: [{ provide: GUI_FRONT, useValue: fake.front as unknown as Front }],
     });
     fixture = TestBed.createComponent(ChoiceHost);
+    fixture.componentInstance.draft = draft;
     await fixture.whenStable();
   });
 
   afterEach(() => {
     fixture.destroy();
-    pageIntent.update({ connect: undefined });
+    draft.dispose();
   });
 
-  it('puts a choice for each can and ethernet network, on the screen connection, and lists none until opened', async () => {
+  it('binds <vsil-connect> directly via .draft without setting a file attribute, and lists none until opened', async () => {
     expect(element().querySelector('app-outside-choice h3')).toBeNull();
     fixture.componentInstance.check.set(
       checkWith([
@@ -101,20 +164,20 @@ describe('OutsideChoice', () => {
     );
     expect(names).toEqual(['J1939_CAN', 'ETH_EXT']);
     const eth = part('ETH_EXT')!;
-    // 画面の接続を使う（部品が自分の接続を開いたら、トークンがないので誤りになる）
     expect(eth.client).toBe(fake.front);
+    expect(eth.draft).toBe(draft);
+    // Omitting `file` attribute ensures <vsil-connect> binds directly to Angular's LaunchDraft
+    expect(eth.hasAttribute('file')).toBe(false);
     expect(eth.hasAttribute('data-error')).toBe(false);
     expect(eth.lang).toBe('en');
     const select = eth.querySelector('select')!;
     expect(select.value).toBe('none');
     expect(eth.getAttribute('data-chosen')).toBe('none');
-    // 選択の名前は、見出しのネットワーク名から
     expect(select.closest('label')?.textContent).toContain('ETH_EXT');
-    // 開くまでは一覧を取らない
     expect(fake.front.connections).not.toHaveBeenCalled();
   });
 
-  it('shows the detail of a target that another bridge uses, and gives the choice to the screen', async () => {
+  it('writes selected bridge target directly into LaunchDraft and preserves it across DOM detach', async () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();
     fake.front.connections.mockResolvedValue([
@@ -135,13 +198,13 @@ describe('OutsideChoice', () => {
 
     select.value = 'fake0';
     select.dispatchEvent(new Event('change'));
-    expect(fixture.componentInstance.connect()).toEqual({ ETH_EXT: 'fake0' });
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
 
-    // ファイルを替えて照合がなくなったら、部品が外れ、選択も消える（黙ってつながない）
+    // Detaching <vsil-connect> does NOT clear LaunchDraft.selection.connect
     fixture.componentInstance.check.set(null);
     await fixture.whenStable();
     expect(element().querySelector('vsil-connect')).toBeNull();
-    expect(fixture.componentInstance.connect()).toEqual({});
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
   });
 
   it('surfaces unusable target remediation commands in wrappable code blocks', async () => {
@@ -171,43 +234,43 @@ describe('OutsideChoice', () => {
     expect(style.overflowWrap).toBe('anywhere');
   });
 
-  it('keeps the parts and the choice while the same networks are checked again', async () => {
+  it('keeps the parts and choice while the same networks are checked again', async () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();
     const before = part('ETH_EXT');
-    pageIntent.update({ connect: { ETH_EXT: 'fake0' } });
+    draft.setConnect('ETH_EXT', 'fake0');
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();
     expect(part('ETH_EXT')).toBe(before);
-    expect(fixture.componentInstance.connect()).toEqual({ ETH_EXT: 'fake0' });
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
   });
 
-  it('clears the choice when switching files even if the next file has the same network name', async () => {
+  it('clears connect atomically via LaunchDraft when switching files even if the next file has the same network name', async () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();
-    pageIntent.update({ connect: { ETH_EXT: 'fake0' } });
-    expect(fixture.componentInstance.connect()).toEqual({ ETH_EXT: 'fake0' });
+    draft.setConnect('ETH_EXT', 'fake0');
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
 
+    draft.setFile('other.yaml');
     fixture.componentInstance.file.set('other.yaml');
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();
-    expect(fixture.componentInstance.connect()).toEqual({});
+    expect(draft.get().selection.connect).toEqual({});
   });
 
-  it('keeps the part and the choice while hidden (a run), and nothing in it can be reached or opened', async () => {
+  it('keeps the part and choice while hidden and restores cleanly', async () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();
     const before = part('ETH_EXT')!;
     const select = before.querySelector('select')!;
     select.focus();
     expect(document.activeElement).toBe(select);
-    pageIntent.update({ connect: { ETH_EXT: 'fake0' } });
+    draft.setConnect('ETH_EXT', 'fake0');
 
     fixture.componentInstance.hidden.set(true);
     await fixture.whenStable();
     expect(part('ETH_EXT')).toBe(before);
-    expect(fixture.componentInstance.connect()).toEqual({ ETH_EXT: 'fake0' });
-    // 見えず、キーボードでも届かない（読み上げの木にもない）。開けないので、一覧も取らない
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
     expect(select.checkVisibility()).toBe(false);
     select.blur();
     select.focus();
@@ -215,12 +278,11 @@ describe('OutsideChoice', () => {
     expect(getComputedStyle(element().querySelector('app-outside-choice')!).display).toBe('none');
     expect(fake.front.connections).not.toHaveBeenCalled();
 
-    // また出すと、同じ部品が同じ選択のまま
     fixture.componentInstance.hidden.set(false);
     await fixture.whenStable();
     expect(part('ETH_EXT')).toBe(before);
     expect(select.value).toBe('fake0');
-    expect(fixture.componentInstance.connect()).toEqual({ ETH_EXT: 'fake0' });
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
   });
 });
 

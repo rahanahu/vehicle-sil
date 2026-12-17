@@ -104,23 +104,22 @@ export class EcuVariables {
   readonly selectedCheck = computed<CheckResult | null>(() => {
     const session = this.server.session();
     if (isRunActive(session)) return session?.check ?? null;
-    const draft = this.runCommands?.launchDraft() ?? null;
-    const lastCheck = this.runCommands?.lastCheck() ?? null;
-    if (draft?.file) {
-      if (draft.check && (!draft.check.file || draft.check.file === draft.file)) {
-        return draft.check;
+    const snap = this.runCommands?.draftSnapshot() ?? null;
+    if (snap?.file) {
+      const draftCheck = snap.check.result;
+      if (draftCheck && (!draftCheck.file || draftCheck.file === snap.file)) {
+        return draftCheck;
       }
-      if (lastCheck && lastCheck.file === draft.file) return lastCheck;
-      if (draft.file === session?.file) return session.check ?? draft.check ?? null;
-      return draft.check ?? null;
+      if (snap.file === session?.file) return session.check ?? draftCheck ?? null;
+      return draftCheck ?? null;
     }
-    return lastCheck ?? session?.check ?? null;
+    return session?.check ?? null;
   });
   /** Currently targeted configuration file (active session file, or newly selected idle/checked config). */
   readonly activeConfigFile = computed<string | null>(() => {
     const session = this.server.session();
     if (isRunActive(session)) return session?.file ?? null;
-    const draftFile = this.runCommands?.launchDraft()?.file ?? null;
+    const draftFile = this.runCommands?.draftSnapshot().file ?? null;
     if (draftFile) return draftFile;
     const checkFile = this.selectedCheck()?.file ?? null;
     if (checkFile) return checkFile;
@@ -133,8 +132,7 @@ export class EcuVariables {
   readonly isShowingOtherConfig = computed<boolean>(() => {
     const session = this.server.session();
     if (!session || isRunActive(session)) return false;
-    const targetFile =
-      this.runCommands?.launchDraft()?.file ?? this.runCommands?.lastCheck()?.file ?? null;
+    const targetFile = this.runCommands?.draftSnapshot().file ?? null;
     return targetFile !== null && targetFile !== session.file;
   });
   /**

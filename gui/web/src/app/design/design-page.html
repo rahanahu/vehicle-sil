@@ -19,7 +19,7 @@
           <mat-card-title><h2 i18n>構成ファイル</h2></mat-card-title>
         </mat-card-header>
         <mat-card-content>
-          @if (configs.hasValue()) {
+          @if (configs().status === 'loaded') {
             <div class="bar">
               <mat-form-field subscriptSizing="dynamic">
                 <mat-label i18n>構成ファイル</mat-label>
@@ -55,16 +55,12 @@
               </button>
             </div>
             @if (simulationConfigs().length === 0) {
-              @if (configs.value().files.length === 0) {
-                <p class="hint" i18n>選べる構成ファイル（.yaml、.yml）がありません。</p>
-              } @else {
-                <p class="hint" data-testid="no-simulation-configs" i18n>
-                  シミュレーション構成ファイル（<code>vehicle_sil_simulation</code> を含む .yaml /
-                  .yml）が見つかりません。
-                </p>
-              }
+              <p class="hint" data-testid="no-simulation-configs" i18n>
+                シミュレーション構成ファイル（<code>vehicle_sil_simulation</code> を含む .yaml /
+                .yml）が見つかりません。
+              </p>
             }
-          } @else if (configs.error()) {
+          } @else if (configs().status === 'error') {
             <p class="error" role="alert" i18n>構成ファイルの一覧を取得できませんでした。</p>
           } @else {
             <p class="hint" i18n>一覧を取得しています。</p>

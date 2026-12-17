@@ -217,11 +217,9 @@ const checkParticipant = (name: string, variables: Rec[]) => ({
     ...v,
   })),
 });
-const launchDraft = (participants: Rec[]) => ({
-  file: 'simulation.yaml',
-  intent: {},
-  pageBlocked: false,
+const checkBody = (participants: Rec[]) => ({
   check: {
+    vehicle_sil_check: 2,
     result: 'passed',
     file: 'simulation.yaml',
     errors: 0,
@@ -233,7 +231,7 @@ const launchDraft = (participants: Rec[]) => ({
     variant: null,
     scenario: null,
     participants,
-  } as never,
+  },
 });
 
 describe('VariablesPage', () => {
@@ -519,10 +517,31 @@ describe('VariablesPage', () => {
     it('allows staging role: parameter values before a run from check metadata and in ended state, with count pill and clear action', async () => {
       await mount(idleHello());
 
-      // Publish pre-run check metadata with a role: parameter variable and a role: input variable
+      // Publish pre-run check metadata via LaunchDraft with a role: parameter variable and a role: input variable
       const runCommands = TestBed.inject(RunCommands);
-      runCommands.setLaunchDraft(
-        launchDraft([
+      for (const req of http.match('api/configs')) {
+        req.flush({
+          root: '/root',
+          files: [{ path: 'simulation.yaml', simulation: true, modified: '', size: 10 }],
+          truncated: false,
+        });
+      }
+      await flush(0);
+      for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+        if (!req.cancelled) {
+          req.flush({
+            file: 'simulation.yaml',
+            directory: 'scenarios',
+            found: true,
+            scenarios: [],
+            truncated: false,
+          });
+        }
+      }
+      runCommands.draft.setFile('simulation.yaml');
+      const checked = runCommands.draft.check();
+      http.expectOne('api/check').flush(
+        checkBody([
           checkParticipant('Engine', [
             {
               name: 'engine.gain',
@@ -537,6 +556,7 @@ describe('VariablesPage', () => {
           ]),
         ]),
       );
+      await checked;
       await flush(0);
       await answerDashboards();
 
@@ -615,15 +635,43 @@ describe('VariablesPage', () => {
       expect(q('[data-variable="Engine/engine.mode"]')).not.toBeNull();
       expect(text('variables-notice')).toContain('実行は終わりました');
 
-      // Switch to Config B (simulation.yaml) with Brake.brake.gain parameter
+      // Switch to Config B (simulation.yaml) with Brake.brake.gain parameter via LaunchDraft
       const runCommands = TestBed.inject(RunCommands);
-      runCommands.setLaunchDraft(
-        launchDraft([
-          checkParticipant('Brake', [
-            { name: 'brake.gain', type: 'real', causality: 'parameter', max: 10, step: 0.5 },
+      for (const req of http.match('api/configs')) {
+        req.flush({
+          root: '/root',
+          files: [
+            { path: 'forever.yaml', simulation: true, modified: '', size: 10 },
+            { path: 'simulation.yaml', simulation: true, modified: '', size: 10 },
+          ],
+          truncated: false,
+        });
+      }
+      await flush(0);
+      runCommands.draft.setFile('simulation.yaml');
+      await flush(0);
+      for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+        if (!req.cancelled) {
+          req.flush({
+            file: 'simulation.yaml',
+            directory: 'scenarios',
+            found: true,
+            scenarios: [],
+            truncated: false,
+          });
+        }
+      }
+      const checked = runCommands.draft.check();
+      http
+        .expectOne('api/check')
+        .flush(
+          checkBody([
+            checkParticipant('Brake', [
+              { name: 'brake.gain', type: 'real', causality: 'parameter', max: 10, step: 0.5 },
+            ]),
           ]),
-        ]),
-      );
+        );
+      await checked;
       await flush(0);
       await answerDashboards();
 

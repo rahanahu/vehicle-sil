@@ -1,6 +1,6 @@
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
-import { CheckResult, Intent, RunTarget, isRunActive } from '@vehicle-sil/gui-client';
-import { DraftSpeed, LaunchDraft, RunCommands, StartOptions } from '../core/session/run-commands';
+import { Intent, RunTarget, isRunActive } from '@vehicle-sil/gui-client';
+import { RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 
 export type { StopAction } from '@vehicle-sil/gui-client';
@@ -8,9 +8,8 @@ export type { StopAction } from '@vehicle-sil/gui-client';
 /**
  * 実行の画面の操作（開始、停止、待たずに止める）と、そのための状態。画面の providers に置き、画面と同じ寿命。
  *
- * - セッションの状態はアプリ全体の接続（ServerConnection）に、操作とその状態は RunCommands にあり、ここはそれを
+ * - セッションの状態はアプリ全体の接続（ServerConnection）に、ドラフトと操作は RunCommands にあり、ここはそれを
  *   まとめて読む（中身はクライアントのライブラリ）。
- * - 操作の応答（いまの要約）は、通知を待たずにセッションの写しへ当たる（押した直後に古い表示が残らない）。
  * - 開始と停止は別々に送る。開始の応答を待っている間も、止めるよう頼める。
  */
 @Injectable()
@@ -51,6 +50,17 @@ export class RunSession {
   /** 最後の操作が開始か停止なら、それと正面の口の `status.problem`（RunCommands.failure）。 */
   readonly failure = this.commands.failure;
 
+  /** アプリ全体の `LaunchDraft` と、その reactive snapshot。 */
+  readonly draft = this.commands.draft;
+  readonly draftSnapshot = this.commands.draftSnapshot;
+  /** アプリ全体の `SpeedPreference` と、その reactive snapshot。 */
+  readonly speedPref = this.commands.speedPref;
+  readonly speedView = this.commands.speedView;
+  /** 前の終了済み実行と、現在のドラフトの正規対象が異なるか。 */
+  readonly otherSelection = this.commands.otherSelection;
+  /** Active configuration file shared across Run and Design views. */
+  readonly activeFile = this.commands.activeFile;
+
   /**
    * 経過時間（ミリ秒）。事象の t_ms から、次の事象までは時計で進める。
    * ランチャーが終わったら、またはつながっていない間は進めない。
@@ -68,18 +78,14 @@ export class RunSession {
     inject(DestroyRef).onDestroy(() => clearInterval(timer));
   }
 
-  /** `file` を `intent` で照合する（RunCommands.check）。 */
-  check(
-    intent: Intent,
-    file: string,
-    options: { signal?: AbortSignal; fresh?: boolean } = {},
-  ): Promise<CheckResult> {
-    return this.commands.check(intent, file, options);
+  /** 確認済みの `LaunchDraft` で新しい実行を始める。 */
+  startDraft(options?: { readonly requirePassingCheck?: boolean }): Promise<boolean> {
+    return this.commands.startDraft(options);
   }
 
-  /** `file` の実行を `intent` で始める。 */
-  start(intent: Intent, file: string, options?: StartOptions): void {
-    this.commands.start(intent, file, options);
+  /** 終了したセッションの登録条件で単独再実行する（ドラフト・希望速度を変更しない）。 */
+  rerun(intent: Intent, file: string): void {
+    this.commands.rerun(intent, file);
   }
 
   /** 確認した停止先が変わっていないか調べる。 */
@@ -95,43 +101,9 @@ export class RunSession {
     this.commands.forceStop(target);
   }
 
-  /** Active configuration file shared across Run and Design views. */
-  readonly activeFile = this.commands.activeFile;
-
   /** Update the shared active configuration file. */
   setActiveFile(file: string | null): void {
     this.commands.setActiveFile(file);
-  }
-
-  /** Remember the selected launch target so Tier 2 header controls can start/pause/stop cleanly. */
-  setLaunchDraft(draft: LaunchDraft): void {
-    this.commands.setLaunchDraft(draft);
-  }
-
-  /** Idle target speed chosen in Tier 2 header, if any. */
-  readonly draftSpeed = this.commands.draftSpeed;
-
-  /** Update or clear the Tier 2 idle target speed override. */
-  setDraftSpeed(speed: DraftSpeed | undefined): void {
-    this.commands.setDraftSpeed(speed);
-  }
-
-  /** Whether Tier 2 FreeRun override strips scenario fields on Start. */
-  readonly freeRunOverride = this.commands.freeRunOverride;
-
-  /** Enable or disable Tier 2 FreeRun launch override. */
-  setFreeRunOverride(enabled: boolean): void {
-    this.commands.setFreeRunOverride(enabled);
-  }
-
-  /** Toggle Tier 2 FreeRun launch override. */
-  toggleFreeRunOverride(): void {
-    this.commands.toggleFreeRunOverride();
-  }
-
-  /** Clear transient Run-page validation blocking on route unmount. */
-  clearPageBlocking(): void {
-    this.commands.clearPageBlocking();
   }
 
   /** 知らせを消す。 */

@@ -264,19 +264,21 @@ describe('RunPage: sub-tabs, jumps, badges, and collapsible advanced options', (
     expect(page.activeAdvancedCount()).toBe(0);
     expect(details.open).toBe(true);
 
-    // Ended session on simulation.yaml has stop_at_ms -> switching to forever.yaml collapses, switching back auto-opens
-    for (const msg of server('ws-pass')) {
-      harness.fake.last().send(msg);
-    }
-    await settle();
-    expect(page.activeAdvancedCount()).toBe(1);
-    expect(details.open).toBe(true);
-
+    // Switching to another file with no active advanced options collapses <details>
     page.selectFile('forever.yaml');
     await settle();
     await passCheck();
     expect(page.activeAdvancedCount()).toBe(0);
     expect(details.open).toBe(false);
+
+    // Enabling record-can activates advanced count badge & auto-opens <details>, and persists across file switch
+    const recordCanBox = root.querySelector<HTMLInputElement>(
+      '[data-testid="record-can"] input[type="checkbox"]',
+    )!;
+    recordCanBox.click();
+    TestBed.tick();
+    expect(page.activeAdvancedCount()).toBe(1);
+    expect(details.open).toBe(true);
 
     page.selectFile('simulation.yaml');
     await settle();

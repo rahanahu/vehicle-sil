@@ -1,23 +1,31 @@
 // ControlBar（ヘッダーの操作帯）の試験用に、SimulationTime / RunCommands / ServerConnection の偽物を一式で作る。
 // app.spec.ts の App 全体と ControlBar 単体の試験が共有する。偽物は「状態の signal」と「呼ばれた記録」だけを持ち、
-// 製品の判断（FreeRun で意図から何を落とすか、予約の消去で失敗が消えるか等）は持たない: それは本物の RunCommands の試験が見る。
+// 製品の判断（FreeRun の除外規則、予約の消去など）は持たない: それは LaunchDraft と本物の RunCommands の試験が見る。
 import { Provider, signal } from '@angular/core';
 import {
+  CheckResult,
   ConnectionState,
+  DEFAULT_LAUNCH_DRAFT_SELECTION,
+  DEFAULT_LAUNCH_DRAFT_VALIDATION,
+  DraftSpeed,
   FrontStatus,
+  LaunchDraftSnapshot,
+  Reason,
   RunTarget,
   SessionView,
   Speed,
+  SpeedPreferenceRealTimeLock,
+  SpeedPreferenceView,
 } from '@vehicle-sil/gui-client';
 import { RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { ACTION_GUARD } from '../run/run-outcome';
 
-type Reason = { code: string; message: string } | null;
+type ControlReason = { code: string; message: string } | null;
 export interface FakeControl {
   ok: boolean;
-  reason: Reason;
+  reason: ControlReason;
   caution: null;
 }
 export interface FakeControls {
@@ -32,7 +40,7 @@ export interface FakeControls {
 }
 export type ControlName = keyof FakeControls;
 
-export const NOT_RUNNING: Reason = { code: 'not-running', message: 'not running' };
+export const NOT_RUNNING: ControlReason = { code: 'not-running', message: 'not running' };
 
 /** 押せる操作。 */
 export const OK_CONTROL: FakeControl = { ok: true, reason: null, caution: null };
@@ -65,14 +73,110 @@ export function onlineStatus(fields: Partial<FrontStatus> = {}): FrontStatus {
   };
 }
 
+export interface FakeDraftInit {
+  file?: string | null;
+  scenario?: string | null;
+  freeRun?: boolean;
+  startRefusal?: Reason | null;
+  checkPassed?: boolean;
+  timeLock?: SpeedPreferenceRealTimeLock | null;
+}
+
+const PASSING_CHECK = {
+  result: 'passed',
+  file: 'sim.yaml',
+  errors: 0,
+  warnings: 0,
+  notes: 0,
+  findings: [],
+  networks: [],
+  variants: [],
+  variant: null,
+  scenario: null,
+  participants: [],
+} as unknown as CheckResult;
+
+export function makeDraftSnapshot(init: FakeDraftInit = {}): LaunchDraftSnapshot {
+  const file = init.file === undefined ? 'sim.yaml' : init.file;
+  const scenario = init.scenario ?? null;
+  const freeRun = init.freeRun ?? false;
+  const effectiveScenario = freeRun ? null : scenario;
+  const startRefusal =
+    init.startRefusal !== undefined
+      ? init.startRefusal
+      : file === null
+        ? { code: 'file-unselected', message: 'select a configuration file before starting' }
+        : null;
+  const checkPassed = init.checkPassed ?? true;
+  const req =
+    file !== null
+      ? {
+          file,
+          intent: effectiveScenario ? { scenario: effectiveScenario } : {},
+          key: JSON.stringify({ file, scenario: effectiveScenario }),
+        }
+      : null;
+  return {
+    revision: 1,
+    mode: 'selector',
+    checkMode: 'auto',
+    selection: {
+      ...DEFAULT_LAUNCH_DRAFT_SELECTION,
+      file: file !== null ? { kind: 'explicit', file } : { kind: 'unset' },
+      scenario,
+      freeRun,
+    },
+    validation: DEFAULT_LAUNCH_DRAFT_VALIDATION,
+    file,
+    fileStatus: file !== null ? 'confirmed' : 'unselected',
+    configs: {
+      status: 'loaded',
+      files: file !== null ? [file] : [],
+      truncated: false,
+      error: null,
+    },
+    scenario: effectiveScenario,
+    scenarioStatus: effectiveScenario !== null ? 'confirmed' : 'none',
+    scenarios: {
+      status: 'loaded',
+      file: file ?? 'sim.yaml',
+      items: [],
+      truncated: false,
+      error: null,
+    },
+    check: {
+      status: checkPassed && req !== null ? 'ready' : 'idle',
+      key: req?.key ?? null,
+      matchesCurrent: checkPassed && req !== null,
+      result: checkPassed && req !== null ? PASSING_CHECK : null,
+      timeLock: init.timeLock
+        ? { locked: init.timeLock.locked, because: init.timeLock.because }
+        : null,
+      reason: null,
+      error: null,
+    },
+    checkRequest: req,
+    startRequest: startRefusal === null ? req : null,
+    startRefusal,
+    blockingReasons: startRefusal ? [startRefusal] : [],
+    canStart: startRefusal === null && req !== null,
+    disconnectingMonitor: false,
+    disposed: false,
+  };
+}
+
 export interface ControlBarMockInit {
   status?: Partial<FrontStatus>;
   session?: SessionView | null;
   connectionState?: ConnectionState;
   target?: RunTarget | null;
   speed?: Speed;
+  preferredSpeed?: DraftSpeed | null;
+  realTimeLock?: SpeedPreferenceRealTimeLock | null;
   paused?: boolean | null;
-  launchDraft?: Record<string, unknown> | null;
+  draft?: FakeDraftInit;
+  onRunPage?: boolean;
+  otherSelection?: boolean;
   staged?: ReadonlyMap<string, number | boolean | string>;
   controls?: { [K in ControlName]?: Partial<FakeControls[K]> };
   failure?: unknown;
@@ -81,14 +185,15 @@ export interface ControlBarMockInit {
 
 /** 操作の記録（ControlBar が偽物のどの口を、どの引数で呼んだか）。 */
 export interface ControlBarCalls {
-  setSpeed: { value: number | 'max'; target: RunTarget | null | undefined }[];
-  start: { intent: Record<string, unknown>; file: string }[];
+  setSpeed: { value: DraftSpeed; target: RunTarget | null | undefined }[];
+  startDraft: number;
+  setFreeRun: boolean[];
   pause: (RunTarget | null | undefined)[];
   resume: (RunTarget | null | undefined)[];
   step: { ms: number; target: RunTarget | null | undefined }[];
   stop: number;
   forceStop: (RunTarget | undefined)[];
-  disconnectAndStart: { intent: Record<string, unknown>; file: string }[];
+  disconnectAndStart: number;
   clearStaged: number;
 }
 
@@ -113,9 +218,31 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
   const status = signal<FrontStatus>(onlineStatus(init.status));
   const starting = signal(false);
   const stopping = signal<'stop' | 'force' | null>(null);
-  const launchDraft = signal<Record<string, unknown> | null>(init.launchDraft ?? null);
-  const draftSpeed = signal<number | 'max' | undefined>(undefined);
-  const freeRunOverride = signal(false);
+  const draftSnapshot = signal<LaunchDraftSnapshot>(makeDraftSnapshot(init.draft));
+  const preferredSpeed = signal<DraftSpeed | null>(init.preferredSpeed ?? null);
+  const realTimeLock = signal<SpeedPreferenceRealTimeLock | null>(
+    init.realTimeLock ?? init.draft?.timeLock ?? null,
+  );
+  const speedView = signal<SpeedPreferenceView>({
+    preferred: preferredSpeed(),
+    effective: realTimeLock()?.locked ? 1 : (preferredSpeed() ?? 1),
+    limits: { min: 0.01, max: 1000, defaultSpeed: 1, fastest: true },
+    realTimeLock: realTimeLock(),
+    disposed: false,
+  });
+  const syncSpeedView = () => {
+    const lock = realTimeLock();
+    const pref = preferredSpeed();
+    speedView.set({
+      preferred: pref,
+      effective: lock?.locked ? 1 : (pref ?? 1),
+      limits: { min: 0.01, max: 1000, defaultSpeed: 1, fastest: true },
+      realTimeLock: lock,
+      disposed: false,
+    });
+  };
+  const onRunPage = signal(init.onRunPage ?? false);
+  const otherSelection = signal(init.otherSelection ?? false);
   const staged = signal<ReadonlyMap<string, number | boolean | string>>(init.staged ?? new Map());
   const failure = signal<unknown>(init.failure ?? null);
   const disconnectStartError = signal<string | null>(init.disconnectStartError ?? null);
@@ -130,13 +257,14 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
 
   const calls: ControlBarCalls = {
     setSpeed: [],
-    start: [],
+    startDraft: 0,
+    setFreeRun: [],
     pause: [],
     resume: [],
     step: [],
     stop: 0,
     forceStop: [],
-    disconnectAndStart: [],
+    disconnectAndStart: 0,
     clearStaged: 0,
   };
 
@@ -166,7 +294,7 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
       calls.step.push({ ms, target: runTarget });
       return Promise.resolve();
     },
-    setSpeed: (value: number | 'max', runTarget?: RunTarget | null) => {
+    setSpeed: (value: DraftSpeed, runTarget?: RunTarget | null) => {
       calls.setSpeed.push({ value, target: runTarget });
       return Promise.resolve();
     },
@@ -176,11 +304,27 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
     starting,
     stopping,
     controls,
-    launchDraft,
-    draftSpeed,
-    setDraftSpeed: (value: number | 'max' | undefined) => draftSpeed.set(value),
-    freeRunOverride,
-    toggleFreeRunOverride: () => freeRunOverride.update((value) => !value),
+    draftSnapshot,
+    speedView,
+    preferredSpeed,
+    onRunPage,
+    otherSelection,
+    draft: {
+      setFreeRun: (enabled: boolean) => {
+        calls.setFreeRun.push(enabled);
+        draftSnapshot.update((snap) => ({
+          ...snap,
+          selection: { ...snap.selection, freeRun: enabled },
+          scenario: enabled ? null : snap.selection.scenario,
+        }));
+      },
+    },
+    setSpeed: (value: DraftSpeed, runTarget?: RunTarget | null) => {
+      calls.setSpeed.push({ value, target: runTarget });
+      preferredSpeed.set(value);
+      syncSpeedView();
+      return Promise.resolve();
+    },
     stagedParameters: staged,
     clearStagedParameters: () => {
       calls.clearStaged += 1;
@@ -192,12 +336,13 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
     disconnectStartError,
     disconnectStartErrorEnglish: signal(false),
     clearDisconnectStartError: () => disconnectStartError.set(null),
-    disconnectMonitorAndStart: (intent: Record<string, unknown>, file: string) => {
-      calls.disconnectAndStart.push({ intent, file });
-      return Promise.resolve();
+    disconnectMonitorAndStart: () => {
+      calls.disconnectAndStart += 1;
+      return Promise.resolve(true);
     },
-    start: (intent: Record<string, unknown>, file: string) => {
-      calls.start.push({ intent, file });
+    startDraft: () => {
+      calls.startDraft += 1;
+      return Promise.resolve(true);
     },
     stop: () => {
       calls.stop += 1;
@@ -224,9 +369,13 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
     status,
     starting,
     stopping,
-    launchDraft,
-    draftSpeed,
-    freeRunOverride,
+    draftSnapshot,
+    speedView,
+    preferredSpeed,
+    realTimeLock,
+    syncSpeedView,
+    onRunPage,
+    otherSelection,
     staged,
     failure,
     disconnectStartError,

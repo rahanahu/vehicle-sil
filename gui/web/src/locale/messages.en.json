@@ -1642,14 +1642,6 @@
       "source": "目標速度を 1x に変更",
       "target": "Switch target speed to 1x"
     },
-    "302180237125690439": {
-      "source": "設定を確認してください。",
-      "target": "Check the settings before starting."
-    },
-    "5274138083243608815": {
-      "source": "実行の画面で構成ファイルを選んでください。",
-      "target": "Choose a configuration file on the Run page."
-    },
     "5355857844268745846": {
       "source": "ステップ送りの量は {$min} から {$max} までの整数（ミリ秒）にしてください。",
       "target": "Enter a whole number of milliseconds from {$min} to {$max}."
@@ -1678,17 +1670,93 @@
       "source": "時刻の補足欄の一部を省いています",
       "target": "Some time detail fields were omitted"
     },
+    "194409840720021302": {
+      "source": "構成ファイルの一覧を取得しています。",
+      "target": "Loading configuration files."
+    },
+    "987394291298224651": {
+      "source": "構成ファイルの一覧を取得できませんでした。",
+      "target": "Could not get the list of configuration files."
+    },
+    "3900310197901816835": {
+      "source": "選べるシミュレーション構成ファイルがありません。",
+      "target": "No simulation configuration files available."
+    },
+    "4802514740729461545": {
+      "source": "構成ファイルを選んでください。",
+      "target": "Choose a configuration file."
+    },
+    "6466871138062190318": {
+      "source": "構成ファイルの選択が解除されています。構成ファイルを選んでください。",
+      "target": "Configuration file selection is cleared. Choose a configuration file."
+    },
+    "8432731317043344040": {
+      "source": "選んだ構成ファイルが一覧にありません。選び直してください。",
+      "target": "The selected configuration file is not in the list. Choose another."
+    },
+    "8698400062319988731": {
+      "source": "一覧が途中で打ち切られたため、構成ファイルを確認できません。一覧から選び直してください。",
+      "target": "The configuration file list was truncated, so the selected file cannot be confirmed. Choose one from the list."
+    },
+    "3858816202891928322": {
+      "source": "シナリオの一覧を読んでいます。",
+      "target": "Loading the scenario list…"
+    },
+    "5040638888676210622": {
+      "source": "シナリオの一覧を読めないので、選んだシナリオで始められません。",
+      "target": "Cannot start with the selected scenario: the scenario list could not be read."
+    },
+    "6097150458324892483": {
+      "source": "選んだシナリオが一覧にありません。選び直してください。",
+      "target": "The selected scenario is not in the list. Choose another."
+    },
+    "5859048111038571278": {
+      "source": "シナリオの一覧が途中で打ち切られたため、選んだシナリオを確認できません。選び直してください。",
+      "target": "The scenario list was truncated, so the selected scenario cannot be confirmed. Choose one from the list."
+    },
+    "9155700212670801925": {
+      "source": "選んだケースは現在の構成・バリアントでは実行できません。選び直してください。",
+      "target": "The selected case cannot be run with the current configuration or variant. Choose another."
+    },
+    "startRefusedPausedWithScenario": {
+      "source": "シナリオ実行では「止めた状態で始める」を併用できません。チェックを外すか、フリーランに切り替えてから開始してください。",
+      "target": "\"Start paused\" cannot be combined with a scenario run. Uncheck it or switch to Free run before starting."
+    },
     "startRefusedStagedWithScenario": {
       "source": "シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。",
       "target": "Step-0 staged parameters cannot be combined with a scenario run. Clear the staged parameters or switch to Free run before starting."
     },
+    "4053196939421763623": {
+      "source": "停止時刻は 1 から 1000000000000 までの整数にしてください。",
+      "target": "Enter a whole number from 1 to 1000000000000 for the stop time."
+    },
+    "6406855750920371169": {
+      "source": "失敗後の追加記録は 1 から 600000 までの整数にしてください。",
+      "target": "Enter a whole number from 1 to 600000 for post-failure recording."
+    },
+    "868052471759353497": {
+      "source": "パラメータの入力値を確認してください。",
+      "target": "Check the parameter input values."
+    },
+    "2311313022214449144": {
+      "source": "速度の倍率が範囲の外です。",
+      "target": "The speed factor is out of range."
+    },
+    "8622944444543432409": {
+      "source": "照合の結果を待っています。",
+      "target": "Waiting for the check result…"
+    },
+    "8476752096662495149": {
+      "source": "照合で誤りが見つかりました。直してから始めてください。",
+      "target": "Check found errors. Fix them before starting."
+    },
+    "disconnectMonitorDraftChanged": {
+      "source": "外部モニターの切断待ち中に開始条件が変更されたため、開始を中止しました。",
+      "target": "Launch settings changed while waiting for the external monitor to disconnect, so start was cancelled."
+    },
     "disconnectMonitorTimeout": {
       "source": "外部 CAN モニターの切断を確認できませんでした。もう一度試してください。",
       "target": "Could not confirm that the external CAN monitor disconnected. Please try again."
-    },
-    "disconnectMonitorStartBlocked": {
-      "source": "外部モニター切断後にシミュレーションを開始できませんでした。",
-      "target": "Could not start the simulation after disconnecting the external monitor."
     },
     "2003932294110602969": {
       "source": "ネットワークの設計",
@@ -1710,17 +1778,9 @@
       "source": " ファイルを読み直す ",
       "target": " Reload the file "
     },
-    "4783322918523851928": {
-      "source": "選べる構成ファイル（.yaml、.yml）がありません。",
-      "target": "No configuration files (.yaml, .yml) to choose from."
-    },
     "5718077149610767089": {
       "source": " シミュレーション構成ファイル（{$START_TAG_CODE}vehicle_sil_simulation{$CLOSE_TAG_CODE} を含む .yaml / .yml）が見つかりません。 ",
       "target": " No simulation configuration files (.yaml or .yml containing {$START_TAG_CODE}vehicle_sil_simulation{$CLOSE_TAG_CODE}) were found. "
-    },
-    "987394291298224651": {
-      "source": "構成ファイルの一覧を取得できませんでした。",
-      "target": "Could not get the list of configuration files."
     },
     "6324604665730725815": {
       "source": "一覧を取得しています。",
@@ -2726,45 +2786,17 @@
       "source": "常駐ランチャーの準備に失敗したため、実行ごとの起動へ切り替えました。",
       "target": "Persistent launcher preparation failed; switched to launching per run."
     },
-    "4802514740729461545": {
-      "source": "構成ファイルを選んでください。",
-      "target": "Choose a configuration file."
+    "checkDeferredWhileRunning": {
+      "source": "実行中のため照合を保留しています。実行終了後に最新の条件で自動照合します。",
+      "target": "Check is deferred while a run is active. The latest settings will be checked automatically once the run ends."
     },
-    "2311313022214449144": {
-      "source": "速度の倍率が範囲の外です。",
-      "target": "The speed factor is out of range."
-    },
-    "4053196939421763623": {
-      "source": "停止時刻は 1 から 1000000000000 までの整数にしてください。",
-      "target": "Enter a whole number from 1 to 1000000000000 for the stop time."
-    },
-    "6406855750920371169": {
-      "source": "失敗後の追加記録は 1 から 600000 までの整数にしてください。",
-      "target": "Enter a whole number from 1 to 600000 for post-failure recording."
-    },
-    "868052471759353497": {
-      "source": "パラメータの入力値を確認してください。",
-      "target": "Check the parameter input values."
-    },
-    "5040638888676210622": {
-      "source": "シナリオの一覧を読めないので、選んだシナリオで始められません。",
-      "target": "Cannot start with the selected scenario: the scenario list could not be read."
-    },
-    "3858816202891928322": {
-      "source": "シナリオの一覧を読んでいます。",
-      "target": "Loading the scenario list…"
-    },
-    "1311482530912087155": {
-      "source": "選んだシナリオ {$file} が一覧にありません。選び直してください。",
-      "target": "The selected scenario {$file} is not in the list. Choose another."
+    "checkDeferredOffline": {
+      "source": "サーバーに接続すると自動で照合します。",
+      "target": "Settings will be checked automatically when connected to the server."
     },
     "4267031745399035688": {
       "source": "照合できませんでした: {$reason}",
       "target": "The check could not run: {$reason}"
-    },
-    "8622944444543432409": {
-      "source": "照合の結果を待っています。",
-      "target": "Waiting for the check result…"
     },
     "7383918844170423816": {
       "source": "未指定の必須パラメータ（{$names}）を入力してください。",
@@ -2982,14 +3014,6 @@
       "source": " 一覧を更新 ",
       "target": " Refresh "
     },
-    "8154358858101770346": {
-      "source": " 上限（最大 1000 件・50,000 エントリ・深さ 6 階層）に達したため、一覧を途中で打ち切りました。--root <dir> でディレクトリを絞り込んでください。 ",
-      "target": " The list was truncated after reaching the scan limit (up to 1,000 files, 50,000 entries, or depth 6). Narrow the folder with --root <dir>. "
-    },
-    "6649189367386432573": {
-      "source": "選べる範囲:",
-      "target": "Folder:"
-    },
     "1890265959852141753": {
       "source": "バリアント:",
       "target": "Variant:"
@@ -3018,13 +3042,29 @@
       "source": " 仮想時刻付き CAN フレームを記録 ",
       "target": " Record virtual-time CAN frames "
     },
+    "resetDefaultConfig": {
+      "source": " 既定の構成ファイルを選ぶ ",
+      "target": " Choose default configuration file "
+    },
+    "8154358858101770346": {
+      "source": " 上限（最大 1000 件・50,000 エントリ・深さ 6 階層）に達したため、一覧を途中で打ち切りました。--root <dir> でディレクトリを絞り込んでください。 ",
+      "target": " The list was truncated after reaching the scan limit (up to 1,000 files, 50,000 entries, or depth 6). Narrow the folder with --root <dir>. "
+    },
+    "7519409330386121005": {
+      "source": " 構成ファイルの一覧を取得できませんでした。 ",
+      "target": " Could not load the configuration file list. "
+    },
+    "6649189367386432573": {
+      "source": "選べる範囲:",
+      "target": "Folder:"
+    },
     "4650179018992621111": {
       "source": "なし（自分で操作する）",
       "target": "None (control the run yourself)"
     },
-    "1832778135201381990": {
-      "source": " シナリオはありません。{$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE}（既定では構成ファイルの隣の {$START_TAG_CODE}scenarios/{$CLOSE_TAG_CODE}、または {$START_TAG_CODE}vehicle-sil.yaml{$CLOSE_TAG_CODE} の {$START_TAG_CODE}paths.scenarios{$CLOSE_TAG_CODE}）に .yaml を置いて一覧を更新すると選べます。 ",
-      "target": " No scenarios found. Place .yaml files in {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} (by default {$START_TAG_CODE}scenarios/{$CLOSE_TAG_CODE} next to the configuration file, or {$START_TAG_CODE}paths.scenarios{$CLOSE_TAG_CODE} in {$START_TAG_CODE}vehicle-sil.yaml{$CLOSE_TAG_CODE}) and refresh the list. "
+    "931285772260042190": {
+      "source": " シナリオはありません。構成ファイルの隣の {$START_TAG_CODE}scenarios/{$CLOSE_TAG_CODE}（または {$START_TAG_CODE}vehicle-sil.yaml{$CLOSE_TAG_CODE} の {$START_TAG_CODE}paths.scenarios{$CLOSE_TAG_CODE}）に .yaml を置いて一覧を更新すると選べます。 ",
+      "target": " No scenarios found. Place .yaml files in {$START_TAG_CODE}scenarios/{$CLOSE_TAG_CODE} next to the configuration file (or {$START_TAG_CODE}paths.scenarios{$CLOSE_TAG_CODE} in {$START_TAG_CODE}vehicle-sil.yaml{$CLOSE_TAG_CODE}) and refresh the list. "
     },
     "4346371076971379188": {
       "source": "シナリオ終了後",
@@ -3201,10 +3241,6 @@
     "6751644102157707021": {
       "source": "シナリオ {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} も照合しました（{$INTERPOLATION_1} 手順）。",
       "target": "The scenario {$START_TAG_CODE}{$INTERPOLATION}{$CLOSE_TAG_CODE} was checked too (steps: {$INTERPOLATION_1})."
-    },
-    "5988127550695008293": {
-      "source": "この実行の照合の結果はありません。",
-      "target": "No check result for this run."
     },
     "4443246497430797772": {
       "source": "照合できませんでした。",

@@ -1,17 +1,47 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
+import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
 import {
   ActionError,
   CheckResult,
+  DraftSpeed,
   Intent,
+  LaunchDraft,
+  LaunchDraftSnapshot,
   OperationName,
+  RealTimeLockInfo,
+  Reason,
   RunTarget,
-  Speed,
+  ScenarioParamValue,
+  SessionView,
+  SpeedPreference,
+  SpeedPreferenceView,
   StagedParameterInput,
   VariableRef,
   VariableScalar,
-  VariableWrite,
+  createLaunchDraft,
+  createSpeedPreference,
   errorMessage,
+  extractTimeLock,
+  isRunActive,
 } from '@vehicle-sil/gui-client';
+import { GUI_FRONT, OperationFailure, lastOperation, readableSignal } from './gui-client';
+
+export { extractTimeLock };
+export type { DraftSpeed, RealTimeLockInfo };
+
+/** Debounce delay (ms) between draft edits and automatic `POST /api/check`. */
+export const CHECK_DELAY_MS = 300;
+/** 失敗後の追加記録（仮想時間 ms）の上限。 */
+export const RECORD_AFTER_FAIL_MS_MAX = 600_000;
+/** 自動停止（仮想時間 ms）の上限。 */
+export const STOP_AT_MS_MAX = 1_000_000_000_000;
+
+/**
+ * 数値テキスト欄が空でなく、1〜max の正の整数として読めないとき true（`stop-at-ms` / `record-after-fail-ms` 共通）。
+ */
+export function isInvalidPositiveInt(raw: string, max: number): boolean {
+  const value = raw.trim();
+  return value !== '' && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > max);
+}
 
 export interface ParsedStagedEntry {
   readonly key: string;
@@ -151,71 +181,188 @@ export function validateStagedParameterCheck(
   }
 }
 
-export type DraftSpeed = Exclude<Speed, null>;
-import { GUI_FRONT, OperationFailure, lastOperation, readableSignal } from './gui-client';
+export type RunTargetField = 'file' | 'variant' | 'scenario' | 'case' | 'params';
+
+export interface RunTargetSelection {
+  file: string | null;
+  variant: string | null;
+  scenario: string | null;
+  case: string | null;
+  params: Readonly<Record<string, ScenarioParamValue>>;
+}
+
+function sameParamOverrides(
+  a: Readonly<Record<string, ScenarioParamValue>> | undefined,
+  b: Readonly<Record<string, ScenarioParamValue>> | undefined,
+): boolean {
+  const keysA = a ? Object.keys(a) : [];
+  const keysB = b ? Object.keys(b) : [];
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a![k] === b![k]);
+}
+
+/**
+ * 現在の選択とセッションが実行した対象（ファイル・バリアント・シナリオ・ケース・パラメータ）を比べ、
+ * 異なる項目の配列を返す（一致していれば空配列）。
+ */
+export function diffRunTarget(current: RunTargetSelection, session: SessionView): RunTargetField[] {
+  const diffs: RunTargetField[] = [];
+  if (current.file !== session.file) {
+    diffs.push('file');
+  }
+  const sessionVariant = session.intent?.variant ?? session.check?.variant ?? null;
+  if ((current.variant ?? null) !== sessionVariant) {
+    diffs.push('variant');
+  }
+  const sessionScenario = session.intent?.scenario ?? session.scenario?.file ?? null;
+  const currentScenario = current.scenario ?? null;
+  if (currentScenario !== sessionScenario) {
+    diffs.push('scenario');
+  } else if (currentScenario !== null) {
+    const sessionCase = session.intent?.case ?? session.scenario?.case ?? null;
+    if ((current.case ?? null) !== sessionCase) {
+      diffs.push('case');
+    }
+    if (!sameParamOverrides(current.params, session.intent?.params)) {
+      diffs.push('params');
+    }
+  }
+  return diffs;
+}
 
 /** Operation failure surfaced by `RunCommands`, optionally pre-localized for UI-side refusals. */
 export type RunCommandFailure = OperationFailure & { readonly localized?: boolean };
 
-/** Real-time lock metadata extracted from `check.raw.time_lock`. */
-export interface RealTimeLockInfo {
-  readonly locked: boolean;
-  readonly because: readonly string[];
-}
-
-/** Extracts `time_lock` (`{ locked, because }`) from a `CheckResult`'s raw payload, if present. */
-export function extractTimeLock(check: CheckResult | null | undefined): RealTimeLockInfo | null {
-  const raw: unknown = check?.raw?.['time_lock'];
-  if (typeof raw !== 'object' || raw === null) return null;
-  const locked = Reflect.get(raw, 'locked');
-  if (typeof locked !== 'boolean') return null;
-  const rawBecause = Reflect.get(raw, 'because');
-  const because = Array.isArray(rawBecause)
-    ? rawBecause.filter((item): item is string => typeof item === 'string' && item.length > 0)
-    : [];
-  return { locked, because };
-}
-
-/** Removes scenario-specific fields from an intent when Tier 2 FreeRun override is active. */
-export function withoutScenarioFields(intent: Intent): Intent {
-  const next: Intent = { ...intent };
-  delete next.scenario;
-  delete next.case;
-  delete next.params;
-  delete next.after_scenario;
-  delete next.record_after_fail_ms;
-  return next;
-}
-
-/** Options controlling whether Tier 2 idle overrides apply to a start request. */
-export interface StartOptions {
-  /** Keep scenario fields even when Tier 2 FreeRun override is active (e.g. exact session rerun). */
-  readonly preserveScenario?: boolean;
-  /** Keep `intent.speed` and leave `draftSpeed` untouched (e.g. exact session rerun). */
-  readonly preserveIntentSpeed?: boolean;
-}
-
-/** Active Run-page launch target and validation state shared with Tier 2 header controls. */
-export interface LaunchDraft {
-  readonly file: string | null;
-  readonly intent: Intent;
-  readonly pageBlocked: boolean;
-  readonly blockedReason?: string | null;
-  readonly otherSelection?: boolean;
-  readonly onRunPage?: boolean;
-  readonly timeLock?: RealTimeLockInfo | null;
-  readonly check?: CheckResult | null;
+/** Formats a local `LaunchDraft` start refusal `Reason` into localized UI text when known. */
+export function formatDraftRefusal(reason: Reason): {
+  readonly text: string;
+  readonly english: boolean;
+} {
+  switch (reason.code) {
+    case 'configs-loading':
+      return { text: $localize`構成ファイルの一覧を取得しています。`, english: false };
+    case 'configs-error':
+      return {
+        text: $localize`構成ファイルの一覧を取得できませんでした。`,
+        english: false,
+      };
+    case 'no-configs':
+      return {
+        text: $localize`選べるシミュレーション構成ファイルがありません。`,
+        english: false,
+      };
+    case 'file-unselected':
+      return { text: $localize`構成ファイルを選んでください。`, english: false };
+    case 'file-cleared':
+      return {
+        text: $localize`構成ファイルの選択が解除されています。構成ファイルを選んでください。`,
+        english: false,
+      };
+    case 'file-not-listed':
+      return {
+        text: $localize`選んだ構成ファイルが一覧にありません。選び直してください。`,
+        english: false,
+      };
+    case 'file-unconfirmed':
+      return {
+        text: $localize`一覧が途中で打ち切られたため、構成ファイルを確認できません。一覧から選び直してください。`,
+        english: false,
+      };
+    case 'scenarios-not-loaded':
+    case 'scenarios-loading':
+      return { text: $localize`シナリオの一覧を読んでいます。`, english: false };
+    case 'scenarios-error':
+      return {
+        text: $localize`シナリオの一覧を読めないので、選んだシナリオで始められません。`,
+        english: false,
+      };
+    case 'scenario-not-listed':
+      return {
+        text: $localize`選んだシナリオが一覧にありません。選び直してください。`,
+        english: false,
+      };
+    case 'scenario-unconfirmed':
+      return {
+        text: $localize`シナリオの一覧が途中で打ち切られたため、選んだシナリオを確認できません。選び直してください。`,
+        english: false,
+      };
+    case 'case-not-listed':
+    case 'case-incompatible':
+      return {
+        text: $localize`選んだケースは現在の構成・バリアントでは実行できません。選び直してください。`,
+        english: false,
+      };
+    case 'start-paused-with-scenario':
+      return {
+        text: $localize`:@@startRefusedPausedWithScenario:シナリオ実行では「止めた状態で始める」を併用できません。チェックを外すか、フリーランに切り替えてから開始してください。`,
+        english: false,
+      };
+    case 'staged-parameters-with-scenario':
+      return {
+        text: $localize`:@@startRefusedStagedWithScenario:シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。`,
+        english: false,
+      };
+    case 'invalid-stop-at':
+      return {
+        text: $localize`停止時刻は 1 から 1000000000000 までの整数にしてください。`,
+        english: false,
+      };
+    case 'invalid-record-after-fail':
+      return {
+        text: $localize`失敗後の追加記録は 1 から 600000 までの整数にしてください。`,
+        english: false,
+      };
+    case 'invalid-scenario-param':
+      return {
+        text: $localize`パラメータの入力値を確認してください。`,
+        english: false,
+      };
+    case 'invalid-speed':
+      return {
+        text: $localize`速度の倍率が範囲の外です。`,
+        english: false,
+      };
+    case 'check-stale':
+      return { text: $localize`照合の結果を待っています。`, english: false };
+    case 'check-failed':
+      return {
+        text: $localize`照合で誤りが見つかりました。直してから始めてください。`,
+        english: false,
+      };
+    default:
+      return { text: reason.message, english: true };
+  }
 }
 
 /**
- * 実行の照合と操作（開始、順に止める、強制停止）の、Angular の包み。アプリ全体で 1 つ。操作の可否と理由は
- * 正面の口の `controls`、照合と操作は正面の口の `check` と `run`（Promise）で、ここは自分で可否を推測せず、意図を
- * 組み直さない。応答の要約は、ライブラリがセッションの写しに当てる。
+ * App-wide owner of the single `LaunchDraft`, `SpeedPreference`, and run operations
+ * (`startDraft`, `disconnectMonitorAndStart`, `rerun`, `stop`, `forceStop`).
  */
 @Injectable({ providedIn: 'root' })
 export class RunCommands {
   private readonly front = inject(GUI_FRONT);
   private readonly control = this.front.low.run;
+  private readonly session = readableSignal(this.front.low.session.session);
+
+  /** Preferred playback speed controller (kept outside `LaunchDraft`). */
+  readonly speedPref: SpeedPreference = createSpeedPreference(this.front);
+  /** Authoritative launch draft for the Angular GUI (selector mode, auto check, deferred while running). */
+  readonly draft: LaunchDraft = createLaunchDraft(this.front, {
+    mode: 'selector',
+    initialFilePolicy: 'default',
+    checkMode: 'auto',
+    checkDelayMs: CHECK_DELAY_MS,
+    deferCheckWhileRunning: true,
+    preferredSpeed: this.speedPref.preferred,
+  });
+  private readonly unbindIdleCheck = this.speedPref.bindIdleCheck(this.draft);
+
+  /** Reactive snapshot of the app-level `LaunchDraft`. */
+  readonly draftSnapshot = readableSignal<LaunchDraftSnapshot>(this.draft);
+  /** Reactive snapshot of the app-level `SpeedPreference`. */
+  readonly speedView = readableSignal<SpeedPreferenceView>(this.speedPref);
+  /** One-way preferred playback speed signal (`null` when unset). */
+  readonly preferredSpeed = readableSignal<DraftSpeed | null>(this.speedPref.preferred);
 
   /** 各操作を押せるか、押せない理由（正面の口が言う）。 */
   readonly controls = readableSignal(this.front.controls);
@@ -229,35 +376,53 @@ export class RunCommands {
   /** 開始の応答を待っている間に、止めるよう頼んだ。 */
   readonly stopWhileStarting = computed(() => this.starting() && this.stopping() !== null);
 
-  private readonly stagedEntriesState = signal<ReadonlyMap<string, ParsedStagedEntry>>(new Map());
-  /** Step-0 parameters staged in UI-local state for automatic passing via `run.start(..., { parameters })`. */
+  /** Active confirmed configuration file from `LaunchDraft` (`null` when unconfirmed/unselected). */
+  readonly activeFile = computed<string | null>(() => this.draftSnapshot().file);
+
+  /** Latest `CheckResult` cached by `LaunchDraft`. */
+  readonly lastCheck = computed<CheckResult | null>(() => this.draftSnapshot().check.result);
+
+  /** Step-0 parameters staged in `LaunchDraft.selection.parameters`. */
   readonly stagedParameters = computed<ReadonlyMap<string, VariableScalar>>(() => {
     const out = new Map<string, VariableScalar>();
-    for (const [key, entry] of this.stagedEntriesState()) {
-      out.set(key, entry.value);
+    for (const entry of this.draftSnapshot().selection.parameters) {
+      out.set(`${entry.peer}.${entry.name}`, entry.value);
     }
     return out;
   });
   /** Number of staged Step-0 parameters. */
-  readonly stagedParameterCount = computed(() => this.stagedEntriesState().size);
+  readonly stagedParameterCount = computed(() => this.draftSnapshot().selection.parameters.length);
 
-  private readonly lastCheckState = signal<CheckResult | null>(null);
-  /** Latest successful `check()` result cached for pre-run variable metadata and time-lock visibility. */
-  readonly lastCheck = this.lastCheckState.asReadonly();
-
-  private readonly disconnectingAndStartingState = signal(false);
-  /** True while chaining `stopCanMonitor()` -> `start()` from a 1-click action. */
-  readonly disconnectingAndStarting = this.disconnectingAndStartingState.asReadonly();
+  /** True while chaining `stopCanMonitor()` -> `start()` through `LaunchDraft`. */
+  readonly disconnectingAndStarting = computed(() => this.draftSnapshot().disconnectingMonitor);
 
   private readonly disconnectStartErrorState = signal<string | null>(null);
-  /** Error message if `stopCanMonitor()` failed or timed out during 1-click disconnect & start. */
+  /** Error message if `disconnectMonitorAndStart()` failed, timed out, or aborted on draft change. */
   readonly disconnectStartError = this.disconnectStartErrorState.asReadonly();
 
   private readonly disconnectStartErrorEnglishState = signal(true);
   /** True when `disconnectStartError()` is raw English server text (needs `lang="en"`). */
   readonly disconnectStartErrorEnglish = this.disconnectStartErrorEnglishState.asReadonly();
 
-  private readonly localStartErrorState = signal<RunCommandFailure | null>(null);
+  private readonly localStartErrorState = signal<{
+    readonly failure: RunCommandFailure;
+    readonly revision: number;
+  } | null>(null);
+
+  private readonly onRunPageState = signal(false);
+  /** True while `RunPage` is mounted (used by `ControlBar` only to avoid duplicate error banners). */
+  readonly onRunPage = this.onRunPageState.asReadonly();
+
+  /**
+   * Raw editing text and touched state for numeric draft inputs (`stop-at-ms`, `record-after-fail-ms`).
+   * Co-owned with `LaunchDraft` and its `validation` flags so route navigation never drops raw text
+   * while leaving a stale validation flag behind.
+   */
+  readonly stopAtText = signal<string>('');
+  readonly stopAtTouched = signal<boolean>(false);
+  readonly recordAfterFailText = signal<string>('');
+  readonly recordAfterFailTouched = signal<boolean>(false);
+  private updatingTextInputs = false;
 
   private readonly selfRunStartedSeqState = signal(0);
   /**
@@ -266,175 +431,299 @@ export class RunCommands {
    */
   readonly selfRunStartedSeq = this.selfRunStartedSeqState.asReadonly();
 
-  private readonly activeFileState = signal<string | null>(null);
-  /** Active configuration file selected on the Run or Design page, shared across routes. */
-  readonly activeFile = this.activeFileState.asReadonly();
-
-  private readonly draftState = signal<LaunchDraft | null>(null);
-  /** Latest configuration file and intent selected on the Run page, if any. */
-  readonly launchDraft = this.draftState.asReadonly();
-
-  private readonly draftSpeedState = signal<DraftSpeed | undefined>(undefined);
-  /** Target speed chosen in Tier 2 while idle (controls initial launch speed on and off /). */
-  readonly draftSpeed = this.draftSpeedState.asReadonly();
-
-  private readonly freeRunOverrideState = signal(false);
-  /** Whether Tier 2 FreeRun override strips scenario fields on Start without altering / selection. */
-  readonly freeRunOverride = this.freeRunOverrideState.asReadonly();
-
   private readonly last = lastOperation(this.status, ['start', 'stop', 'force_stop']);
+  private readonly speedLast = lastOperation(this.status, ['speed']);
+
   /**
    * 最後の操作がこのアプリの開始か停止なら、それと正面の口の `status.problem`、または UI 側の開始拒否理由
-   * （いつ消えるかは正面の口または解消条件が決める）。それ以外は null。
+   * （ドラフト編集・実行開始で自動解消）。それ以外は null。
    */
   readonly failure = computed<RunCommandFailure | null>(() => {
     const local = this.localStartErrorState();
     if (local !== null) {
       const run = this.status().run;
       const runActive = run !== 'none' && run !== 'ended' && run !== 'crashed';
-      const stagedCleared =
-        local.problem.code === 'staged-parameters-with-scenario' &&
-        this.stagedParameterCount() === 0;
-      if (!runActive && !stagedCleared) {
-        return local;
+      const sameRevision = local.revision === this.draftSnapshot().revision;
+      if (!runActive && sameRevision) {
+        return local.failure;
       }
     }
     return this.last.failure();
   });
 
   /**
-   * `file` を `intent` で照合する（正面の口の `check`: 1 つずつ送り、同じ意図の照合は分け合う。`signal` が中断した
-   * 照合は、待っている間なら送らない。`fresh` なら、送っている最中の照合は分け合わない）。失敗は呼んだ側のもの
-   * （`status.problem` には出ない）。
+   * True when an ended session differs from the current `LaunchDraft` canonical target.
+   * Compares strictly against `LaunchDraft`'s canonical `intent` (never re-stripping scenario fields).
    */
-  check(
-    intent: Intent,
-    file: string,
-    options: { signal?: AbortSignal; fresh?: boolean } = {},
-  ): Promise<CheckResult> {
-    return this.front.check(intent, { file, ...options }).then((result) => {
-      this.lastCheckState.set(result);
-      return result;
+  readonly otherSelection = computed<boolean>(() => {
+    const session = this.session();
+    const status = this.status();
+    if (!session || isRunActive(session) || status.run === 'starting') return false;
+    const snap = this.draftSnapshot();
+    const canonicalIntent = snap.startRequest?.intent ?? snap.checkRequest?.intent ?? null;
+    const effectiveVariant =
+      canonicalIntent?.variant ??
+      (snap.file === session.file ? (snap.check.result?.variant ?? null) : null);
+    return (
+      diffRunTarget(
+        {
+          file: snap.file,
+          variant: effectiveVariant,
+          scenario: canonicalIntent?.scenario ?? null,
+          case: canonicalIntent?.case ?? null,
+          params: canonicalIntent?.params ?? {},
+        },
+        session,
+      ).length > 0
+    );
+  });
+
+  constructor() {
+    // If api/configs finishes before the initial WebSocket hello delivers the active/last session file,
+    // align the untouched initial default (revision === 0) once when the link first comes online.
+    let initialOnlineSynced = this.front.status.get().link === 'online';
+    const unsubInitialSync = this.front.status.subscribe((st) => {
+      if (initialOnlineSynced || st.link !== 'online') return;
+      initialOnlineSynced = true;
+      const snap = this.draft.get();
+      const serverFile = st.file;
+      if (
+        snap.revision === 0 &&
+        snap.configs.status === 'loaded' &&
+        serverFile !== null &&
+        snap.file !== serverFile &&
+        snap.configs.files.includes(serverFile)
+      ) {
+        this.draft.resetToDefault();
+      }
+    });
+
+    // Keep raw numeric editing text aligned with LaunchDraft validation and selection resets
+    // across file/scenario/case switches and external draft updates (even while RunPage is unmounted).
+    let lastTextSyncFile: string | null = this.draft.get().file;
+    const syncTextInputsFromDraft = (snap: LaunchDraftSnapshot): void => {
+      if (this.updatingTextInputs) return;
+      const { file, selection, validation } = snap;
+      if (file !== lastTextSyncFile) {
+        lastTextSyncFile = file;
+        if (!validation.stopAtInvalid) this.stopAtTouched.set(false);
+        if (!validation.recordAfterFailInvalid) this.recordAfterFailTouched.set(false);
+      }
+      if (!validation.stopAtInvalid) {
+        const expectedStop = selection.stop_at_ms !== null ? String(selection.stop_at_ms) : '';
+        const rawStop = this.stopAtText().trim();
+        const stopMatches =
+          selection.stop_at_ms === null
+            ? rawStop === ''
+            : rawStop !== '' &&
+              !isInvalidPositiveInt(rawStop, STOP_AT_MS_MAX) &&
+              Number(rawStop) === selection.stop_at_ms;
+        if (!stopMatches) {
+          this.stopAtText.set(expectedStop);
+          this.stopAtTouched.set(false);
+        }
+      }
+      if (!validation.recordAfterFailInvalid) {
+        const expectedTail =
+          selection.record_after_fail_ms !== null ? String(selection.record_after_fail_ms) : '';
+        const rawTail = this.recordAfterFailText().trim();
+        const tailMatches =
+          selection.record_after_fail_ms === null
+            ? rawTail === ''
+            : rawTail !== '' &&
+              !isInvalidPositiveInt(rawTail, RECORD_AFTER_FAIL_MS_MAX) &&
+              Number(rawTail) === selection.record_after_fail_ms;
+        if (!tailMatches) {
+          this.recordAfterFailText.set(expectedTail);
+          this.recordAfterFailTouched.set(false);
+        }
+      }
+    };
+    syncTextInputsFromDraft(this.draft.get());
+    const unsubTextSync = this.draft.subscribe(syncTextInputsFromDraft);
+
+    inject(DestroyRef).onDestroy(() => {
+      unsubTextSync();
+      unsubInitialSync();
+      this.unbindIdleCheck();
+      this.draft.dispose();
+      this.speedPref.dispose();
     });
   }
 
-  /** Apply active Tier 2 idle overrides (`draftSpeed`, `freeRunOverride`) to a launch intent. */
-  applyLaunchOverrides(intent: Intent, options: StartOptions = {}): Intent {
-    const draftSpeed = this.draftSpeedState();
-    let effective =
-      !options.preserveIntentSpeed && draftSpeed !== undefined
-        ? { ...intent, speed: draftSpeed }
-        : intent;
-    if (!options.preserveScenario && this.freeRunOverrideState()) {
-      effective = withoutScenarioFields(effective);
-    }
-    return effective;
-  }
-
-  /** `file` の実行を `intent` で始める。断られたら `status.problem` または `failure()` に出る。 */
-  start(intent: Intent, file: string, options: StartOptions = {}): void {
+  /** Starts a new simulation from the confirmed `LaunchDraft`. Never clears `SpeedPreference`. */
+  async startDraft(options?: { readonly requirePassingCheck?: boolean }): Promise<boolean> {
     this.disconnectStartErrorState.set(null);
     this.localStartErrorState.set(null);
-    const effective = this.applyLaunchOverrides(intent, options);
-    const stagedEntries = this.stagedEntriesState();
-    if (stagedEntries.size > 0 && Boolean(effective.scenario)) {
-      this.localStartErrorState.set({
-        op: 'start',
-        problem: {
-          code: 'staged-parameters-with-scenario',
-          message: $localize`:@@startRefusedStagedWithScenario:シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。`,
-        },
-        localized: true,
+    const snap = this.draftSnapshot();
+    this.last.sending('start');
+    try {
+      await this.draft.start({
+        requirePassingCheck: options?.requirePassingCheck ?? true,
       });
-      return;
+      this.selfRunStartedSeqState.update((n) => n + 1);
+      return true;
+    } catch (error: unknown) {
+      if (!(error instanceof ActionError)) throw error;
+      const problem = this.status().problem;
+      if (problem?.code !== error.code || problem.message !== error.message) {
+        const formatted = formatDraftRefusal({ code: error.code, message: error.message });
+        this.localStartErrorState.set({
+          revision: snap.revision,
+          failure: {
+            op: 'start',
+            problem: { code: error.code, message: formatted.text },
+            localized: !formatted.english,
+          },
+        });
+      }
+      return false;
     }
-    if (!options.preserveIntentSpeed) {
-      this.draftSpeedState.set(undefined);
-    }
-    const parameters: readonly VariableWrite[] | undefined =
-      stagedEntries.size > 0
-        ? [...stagedEntries.values()].map((entry) => ({
-            peer: entry.ref.peer,
-            name: entry.ref.name,
-            value: entry.value,
-          }))
-        : undefined;
-    this.send('start', () =>
-      this.front.run
-        .start(effective, parameters !== undefined ? { file, parameters } : { file })
-        .then(() => {
-          this.selfRunStartedSeqState.update((n) => n + 1);
-        }),
-    );
   }
 
   /**
-   * Disconnects the active standalone external CAN monitor and immediately starts the simulation.
-   * Guards against double-clicks and in-flight starts; surfaces monitor stop errors or timeout without starting.
+   * Disconnects the active standalone external CAN monitor and starts the confirmed `LaunchDraft`.
+   * Automatically aborts with 0 `POST /api/run` if the draft mutates while awaiting monitor disconnect.
    */
-  async disconnectMonitorAndStart(
-    intent: Intent,
-    file: string,
-    options: StartOptions = {},
-  ): Promise<void> {
-    if (this.disconnectingAndStartingState() || this.starting()) return;
-    this.disconnectingAndStartingState.set(true);
+  async disconnectMonitorAndStart(options?: {
+    readonly requirePassingCheck?: boolean;
+    readonly monitorTimeoutMs?: number;
+  }): Promise<boolean> {
+    if (this.disconnectingAndStarting() || this.starting()) return false;
     this.disconnectStartErrorState.set(null);
     this.localStartErrorState.set(null);
+    this.last.sending('start');
     try {
-      await this.front.stopCanMonitor();
-      const cleared = await this.waitUntilMonitorCleared();
-      if (!cleared) {
-        const currentStart = this.front.controls.get().start;
-        if (isMonitorBlockReason(currentStart.reason)) {
+      await this.draft.disconnectMonitorAndStart({
+        requirePassingCheck: options?.requirePassingCheck ?? true,
+        ...(options?.monitorTimeoutMs !== undefined
+          ? { monitorTimeoutMs: options.monitorTimeoutMs }
+          : {}),
+      });
+      this.selfRunStartedSeqState.update((n) => n + 1);
+      return true;
+    } catch (error: unknown) {
+      if (error instanceof ActionError) {
+        if (error.code === 'busy') return false;
+        if (error.code === 'draft-changed') {
+          this.disconnectStartErrorState.set(
+            $localize`:@@disconnectMonitorDraftChanged:外部モニターの切断待ち中に開始条件が変更されたため、開始を中止しました。`,
+          );
+          this.disconnectStartErrorEnglishState.set(false);
+          return false;
+        }
+        if (error.code === 'can-monitor-active') {
           this.disconnectStartErrorState.set(
             $localize`:@@disconnectMonitorTimeout:外部 CAN モニターの切断を確認できませんでした。もう一度試してください。`,
           );
           this.disconnectStartErrorEnglishState.set(false);
-        } else {
-          this.disconnectStartErrorState.set(
-            currentStart.reason?.message ??
-              $localize`:@@disconnectMonitorStartBlocked:外部モニター切断後にシミュレーションを開始できませんでした。`,
-          );
-          this.disconnectStartErrorEnglishState.set(Boolean(currentStart.reason?.message));
+          return false;
         }
-        return;
+        const formatted = formatDraftRefusal({ code: error.code, message: error.message });
+        this.disconnectStartErrorState.set(formatted.text);
+        this.disconnectStartErrorEnglishState.set(formatted.english);
+        return false;
       }
-      if (!this.starting()) {
-        this.start(intent, file, options);
-      }
-    } catch (error: unknown) {
       this.disconnectStartErrorState.set(errorMessage(error));
       this.disconnectStartErrorEnglishState.set(true);
-    } finally {
-      this.disconnectingAndStartingState.set(false);
+      return false;
     }
   }
 
-  private waitUntilMonitorCleared(timeoutMs = 2000): Promise<boolean> {
-    const initial = this.front.controls.get().start;
-    if (!isMonitorBlockReason(initial.reason)) {
-      return Promise.resolve(initial.ok);
+  /**
+   * Reruns a previous session with its registered launch conditions directly via `front.run.start()`.
+   * Never mutates `LaunchDraft` and never clears `SpeedPreference`.
+   */
+  rerun(intent: Intent, file: string): void {
+    this.disconnectStartErrorState.set(null);
+    this.localStartErrorState.set(null);
+    this.send('start', () =>
+      this.front.run.start(intent, { file }).then(() => {
+        this.selfRunStartedSeqState.update((n) => n + 1);
+      }),
+    );
+  }
+
+  /**
+   * Updates the operator's preferred playback speed via `SpeedPreference`.
+   * When a run is active, also sends `front.time.setSpeed(value, { target })`.
+   */
+  async setSpeed(value: DraftSpeed, target?: RunTarget | null): Promise<void> {
+    if (isRunActive(this.session())) {
+      this.speedLast.sending('speed');
     }
-    return new Promise<boolean>((resolve) => {
-      let done = false;
-      const finish = (cleared: boolean) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        unsubscribe();
-        resolve(cleared);
-      };
-      const unsubscribe = this.front.controls.subscribe((ctrl) => {
-        if (!isMonitorBlockReason(ctrl.start.reason)) {
-          finish(ctrl.start.ok);
-        }
+    try {
+      await this.speedPref.set(value, target !== undefined ? { target } : undefined);
+    } catch (error: unknown) {
+      if (!(error instanceof ActionError)) throw error;
+    }
+  }
+
+  /**
+   * Saves or restores preferred playback speed for future runs without sending
+   * `POST /api/time` to any active run.
+   */
+  setPreferredSpeed(value: DraftSpeed | null): void {
+    try {
+      this.speedPref.setPreferred(value);
+    } catch (error: unknown) {
+      if (!(error instanceof ActionError)) throw error;
+    }
+  }
+
+  /** Atomically updates raw `stop-at-ms` text, `stopAtInvalid`, and `draft.selection.stop_at_ms`. */
+  setStopAtInput(raw: string): void {
+    const trimmed = raw.trim();
+    const invalid = isInvalidPositiveInt(raw, STOP_AT_MS_MAX);
+    this.updatingTextInputs = true;
+    try {
+      this.stopAtText.set(raw);
+      this.draft.setValidation({ stopAtInvalid: invalid });
+      this.draft.update({ stop_at_ms: trimmed === '' || invalid ? null : Number(trimmed) });
+    } finally {
+      this.updatingTextInputs = false;
+    }
+  }
+
+  /**
+   * Atomically updates raw `record-after-fail-ms` text, `recordAfterFailInvalid`,
+   * and `draft.selection.record_after_fail_ms`.
+   */
+  setRecordAfterFailInput(raw: string): void {
+    const trimmed = raw.trim();
+    const invalid = isInvalidPositiveInt(raw, RECORD_AFTER_FAIL_MS_MAX);
+    this.updatingTextInputs = true;
+    try {
+      this.recordAfterFailText.set(raw);
+      this.draft.setValidation({ recordAfterFailInvalid: invalid });
+      this.draft.update({
+        record_after_fail_ms: trimmed === '' || invalid ? null : Number(trimmed),
       });
-      const timer = setTimeout(() => {
-        const current = this.front.controls.get().start;
-        finish(!isMonitorBlockReason(current.reason) && current.ok);
-      }, timeoutMs);
-    });
+    } finally {
+      this.updatingTextInputs = false;
+    }
+  }
+
+  /**
+   * Restores carried raw numeric text inputs together with their validation flags
+   * (used during language reload after `draft.update(...)`).
+   */
+  restoreDraftTextInputs(rawStopAt: string, rawRecordAfterFail: string): void {
+    const stopAtInvalid = isInvalidPositiveInt(rawStopAt, STOP_AT_MS_MAX);
+    const tailInvalid = isInvalidPositiveInt(rawRecordAfterFail, RECORD_AFTER_FAIL_MS_MAX);
+    this.updatingTextInputs = true;
+    try {
+      this.stopAtText.set(rawStopAt);
+      this.stopAtTouched.set(stopAtInvalid);
+      this.recordAfterFailText.set(rawRecordAfterFail);
+      this.recordAfterFailTouched.set(tailInvalid);
+      this.draft.setValidation({
+        stopAtInvalid,
+        recordAfterFailInvalid: tailInvalid,
+      });
+    } finally {
+      this.updatingTextInputs = false;
+    }
   }
 
   /** Clears any error message left by a failed disconnect-monitor-and-start attempt. */
@@ -447,36 +736,17 @@ export class RunCommands {
     this.localStartErrorState.set(null);
   }
 
-  /** Stages one or more `role: parameter` writes for automatic Step-0 application on `start()`. */
+  /** Stages one or more `role: parameter` writes in `LaunchDraft` for Step-0 application on `startDraft()`. */
   stageParameters(writes: StagedParameterInput): void {
     const entries = parseStagedParameterEntries(writes);
-    validateStagedParameterCheck(
-      entries,
-      this.lastCheckState() ??
-        this.draftState()?.check ??
-        this.front.low.session.session.get()?.check,
-    );
+    validateStagedParameterCheck(entries, this.lastCheck() ?? this.session()?.check);
     if (entries.length === 0) return;
-    this.stagedEntriesState.update((prev) => {
-      const next = new Map(prev);
-      for (const entry of entries) next.set(entry.key, entry);
-      return next;
-    });
+    this.draft.stageParameters(writes);
   }
 
-  /** Clears all staged Step-0 parameters, or only the named `"Peer.variable"` keys. */
+  /** Clears all staged Step-0 parameters in `LaunchDraft`, or only the named `"Peer.variable"` keys. */
   clearStagedParameters(keys?: readonly string[]): void {
-    this.stagedEntriesState.update((prev) => {
-      if (keys === undefined) {
-        return prev.size === 0 ? prev : new Map();
-      }
-      let changed = false;
-      const next = new Map(prev);
-      for (const key of keys) {
-        if (next.delete(key)) changed = true;
-      }
-      return changed ? next : prev;
-    });
+    this.draft.clearStagedParameters(keys);
     if (this.stagedParameterCount() === 0) {
       this.localStartErrorState.set(null);
     }
@@ -496,62 +766,18 @@ export class RunCommands {
     );
   }
 
-  /** Update the shared active configuration file selected across Run and Design views. */
+  /** Update the shared active configuration file on `LaunchDraft` (Run & Design views). */
   setActiveFile(file: string | null): void {
-    this.activeFileState.set(file);
-  }
-
-  /** Publish the Run page's selected file, intent, and whether page validation currently blocks start. */
-  setLaunchDraft(draft: LaunchDraft): void {
-    this.draftState.set(draft);
-    if (draft.check !== undefined && draft.check !== null) {
-      this.lastCheckState.set(draft.check);
-    }
-    if (
-      !draft.intent.scenario &&
-      this.localStartErrorState()?.problem.code === 'staged-parameters-with-scenario'
-    ) {
-      this.localStartErrorState.set(null);
+    if (file !== null && file.length > 0) {
+      this.draft.setFile(file);
+    } else {
+      this.draft.clearFile();
     }
   }
 
-  /** Mark whether the Run page is currently mounted even while a run is active. */
+  /** Mark whether `RunPage` is currently mounted (for header alert deduplication). */
   setOnRunPage(onRunPage: boolean): void {
-    this.draftState.update((current) =>
-      current
-        ? { ...current, onRunPage }
-        : onRunPage
-          ? { file: this.status().file, intent: {}, pageBlocked: false, onRunPage: true }
-          : current,
-    );
-  }
-
-  /** Set or clear the Tier 2 idle target speed override used for the next launch. */
-  setDraftSpeed(speed: DraftSpeed | undefined): void {
-    this.draftSpeedState.set(speed);
-  }
-
-  /** Enable or disable Tier 2 FreeRun launch override. */
-  setFreeRunOverride(enabled: boolean): void {
-    this.freeRunOverrideState.set(enabled);
-    if (
-      enabled &&
-      this.localStartErrorState()?.problem.code === 'staged-parameters-with-scenario'
-    ) {
-      this.localStartErrorState.set(null);
-    }
-  }
-
-  /** Toggle Tier 2 FreeRun launch override. */
-  toggleFreeRunOverride(): void {
-    this.setFreeRunOverride(!this.freeRunOverrideState());
-  }
-
-  /** Clear transient page-level check/validation blocking when leaving the Run page. */
-  clearPageBlocking(): void {
-    this.draftState.update((current) =>
-      current ? { ...current, pageBlocked: false, blockedReason: null, onRunPage: false } : current,
-    );
+    this.onRunPageState.set(onRunPage);
   }
 
   /** Returns the current staged parameter entries as `[key, value]` pairs for display. */
@@ -566,12 +792,4 @@ export class RunCommands {
       if (!(error instanceof ActionError)) throw error;
     });
   }
-}
-
-function isMonitorBlockReason(
-  reason: { readonly code: string; readonly message: string } | null | undefined,
-): boolean {
-  if (!reason) return false;
-  if (reason.code === 'can-monitor-active') return true;
-  return reason.code === 'already-running' && /external CAN monitor/i.test(reason.message);
 }
