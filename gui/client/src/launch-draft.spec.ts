@@ -475,18 +475,30 @@ describe('createLaunchDraft', () => {
       { peer: 'ecu.a', name: 'gain', value: 2 },
     ]);
 
-    // Toggle FreeRun OFF: s1 restores -> staged Step-0 parameters refuse start
+    // Toggle FreeRun OFF: s1 restores -> BOTH start_paused and staged Step-0 parameters refuse start
     draft.setFreeRun(false);
     expect(draft.get().scenario).toBe('scenarios/s1.yaml');
     expect(draft.get().scenarioStatus).toBe('confirmed');
-    expect(draft.get().startRefusal?.code).toBe('staged-parameters-with-scenario');
+    expect(draft.get().blockingReasons.map((r) => r.code)).toEqual([
+      'start-paused-with-scenario',
+      'staged-parameters-with-scenario',
+    ]);
+    expect(draft.get().startRefusal?.code).toBe('start-paused-with-scenario');
     await expect(draft.start()).rejects.toMatchObject({
-      code: 'staged-parameters-with-scenario',
+      code: 'start-paused-with-scenario',
       outcome: 'refused',
     });
 
-    // Clear staged parameter by VariableRef -> start now allowed
+    // Clear staged parameter by VariableRef -> start_paused still refuses start until explicitly turned off
     draft.clearStagedParameters([{ peer: 'ecu.a', name: 'gain' }]);
+    expect(draft.get().startRefusal?.code).toBe('start-paused-with-scenario');
+    await expect(draft.start()).rejects.toMatchObject({
+      code: 'start-paused-with-scenario',
+      outcome: 'refused',
+    });
+
+    // Explicitly turn start_paused OFF -> start now allowed
+    draft.update({ start_paused: false });
     expect(draft.get().startRefusal).toBeNull();
 
     // FreeRun ON -> reloadScenarios drops s1 -> FreeRun OFF reports out-of-list & NEVER silently clears into free-run
@@ -1319,6 +1331,465 @@ describe('createLaunchDraft', () => {
     // Next valid start() works immediately
     shouldThrow = false;
     await expect(draft.start()).resolves.toMatchObject({ run_id: '55' });
+    draft.dispose();
+  });
+
+  it('refuses static scenario + start_paused with 0 POST /api/run and recovers when start_paused is cleared or FreeRun is enabled', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const draft = createLaunchDraft(rig.front, { mode: 'fixed', file: 'a.yaml' });
+    const scenario = 'scenarios/modes.yaml';
+    rig.http
+      .expectOne('api/scenarios?file=a.yaml')
+      .flush(makeScenariosResponse('a.yaml', [scenario]));
+    await rig.turn();
+
+    // Selecting scenario + start_paused refuses start cleanly without stripping start_paused or clearing selections
+    draft.update({ scenario, start_paused: true });
+    expect(draft.get().canStart).toBe(false);
+    expect(draft.get().startRequest).toBeNull();
+    expect(draft.get().startRefusal?.code).toBe('start-paused-with-scenario');
+    expect(draft.get().checkRequest?.intent.start_paused).toBe(true);
+    await expect(draft.start()).rejects.toMatchObject({
+      code: 'start-paused-with-scenario',
+      outcome: 'refused',
+    });
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
+
+    // Even if a check response arrives, canStart remains false while conflict stands
+    const chkP = draft.check();
+    rig.http.expectOne('api/check').flush(makeCheckResponse('a.yaml'));
+    await chkP;
+    expect(draft.get().canStart).toBe(false);
+    expect(draft.get().startRefusal?.code).toBe('start-paused-with-scenario');
+
+    // Resolution path A: FreeRun ON keeps scenario stored, strips scenario fields, starts paused
+    draft.setFreeRun(true);
+    expect(draft.get().canStart).toBe(true);
+    expect(draft.get().startRequest?.intent).toMatchObject({ start_paused: true });
+    expect(draft.get().startRequest?.intent.scenario).toBeUndefined();
+    draft.setFreeRun(false);
+    expect(draft.get().canStart).toBe(false);
+    expect(draft.get().selection.scenario).toBe(scenario);
+    expect(draft.get().selection.start_paused).toBe(true);
+
+    // Resolution path B: turn start_paused OFF -> next start() sends 1 POST /api/run with scenario
+    draft.update({ start_paused: false });
+    expect(draft.get().canStart).toBe(true);
+    const startP = draft.start();
+    const runReq = rig.http.expectOne('api/run');
+    expect(runReq.request.body).toMatchObject({ file: 'a.yaml', scenario });
+    expect((runReq.request.body as Record<string, unknown>)['start_paused']).toBeUndefined();
+    runReq.flush({ instance: 'x', run_id: '21' });
+    await rig.deliver({
+      type: 'session',
+      session: summary({ file: 'a.yaml' }, '21'),
+      allowed: serverAllowed(2, alreadyRunning),
+    });
+    expect((await startP).run_id).toBe('21');
+    draft.dispose();
+  });
+
+  it('atomically clears FILE_SCOPED_FIELDS in server-default mode on A -> B while preserving same-file A -> A', async () => {
+    const rig = await harness.open({ ...(harness.app() as object), initial_file: 'a.yaml' });
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const draft = createLaunchDraft(rig.front, { mode: 'server-default' });
+    const scenario = 'scenarios/modes.yaml';
+    rig.http
+      .expectOne('api/scenarios?file=a.yaml')
+      .flush(makeScenariosResponse('a.yaml', [scenario]));
+    await rig.turn();
+
+    draft.update({
+      variant: 'v1',
+      scenario,
+      case: 'old',
+      params: { gain: 42 },
+      after_scenario: 'pause',
+      connect: { CAN1: 'vcan0' },
+      record_after_fail_ms: 21,
+      strict: true,
+    });
+    draft.stageParameters([{ peer: 'ecu.a', name: 'gain', value: 3 }]);
+
+    // Same-file session update (A -> A): preserves all selections
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary(
+          {
+            file: 'a.yaml',
+            state: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              scenario: null,
+            },
+          },
+          '6',
+        ),
+      },
+      { type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) },
+    );
+    expect(draft.get().file).toBe('a.yaml');
+    expect(draft.get().selection.scenario).toBe(scenario);
+    expect(draft.get().selection.case).toBe('old');
+    expect(draft.get().selection.params).toEqual({ gain: 42 });
+    expect(draft.get().selection.connect).toEqual({ CAN1: 'vcan0' });
+
+    // Capture every subscriber snapshot during A -> B: NEVER observe file='b.yaml' with stale A fields
+    const observedOnB: {
+      file: string | null;
+      scenario: string | null;
+      variant: string | null;
+      connect: Readonly<Record<string, string>>;
+    }[] = [];
+    let startedInSub = false;
+    let immediateStartPromise: Promise<unknown> | null = null;
+    draft.subscribe((snap) => {
+      if (snap.file === 'b.yaml') {
+        observedOnB.push({
+          file: snap.file,
+          scenario: snap.selection.scenario,
+          variant: snap.selection.variant,
+          connect: snap.selection.connect,
+        });
+        if (!startedInSub) {
+          startedInSub = true;
+          // Even an immediate start() inside the A -> B subscriber notification must send clean B without A's fields
+          immediateStartPromise = draft.start();
+        }
+      }
+    });
+
+    // External session shifts effective file A -> B (even though B also has scenarios/modes.yaml)
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary(
+          {
+            file: 'b.yaml',
+            state: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              scenario: null,
+            },
+          },
+          '7',
+        ),
+      },
+      { type: 'allowed', run_id: null, allowed: serverAllowed(3, startOk) },
+    );
+    expect(observedOnB.length).toBeGreaterThan(0);
+    for (const obs of observedOnB) {
+      expect(obs).toEqual({ file: 'b.yaml', scenario: null, variant: null, connect: {} });
+    }
+    rig.http
+      .expectOne('api/scenarios?file=b.yaml')
+      .flush(makeScenariosResponse('b.yaml', [scenario]));
+    await rig.turn();
+
+    // Independent fields preserved; all FILE_SCOPED_FIELDS cleared; immediate start() sent clean B request
+    expect(draft.get().selection.strict).toBe(true);
+    expect(draft.get().selection.record_after_fail_ms).toBe(21);
+    expect(draft.get().selection.parameters).toEqual([]);
+    const runB = rig.http.expectOne('api/run');
+    const bodyB = runB.request.body as Record<string, unknown>;
+    expect(bodyB['file']).toBe('b.yaml');
+    expect(bodyB['strict']).toBe(true);
+    for (const leaked of ['variant', 'scenario', 'case', 'params', 'after_scenario', 'connect']) {
+      expect(bodyB[leaked]).toBeUndefined();
+    }
+    runB.flush({ instance: 'x', run_id: '8' });
+    await rig.deliver({
+      type: 'session',
+      session: summary({ file: 'b.yaml' }, '8'),
+      allowed: serverAllowed(4, alreadyRunning),
+    });
+    await expect(immediateStartPromise).resolves.toMatchObject({ run_id: '8' });
+    draft.dispose();
+  });
+
+  it('prevents A -> B -> A check from re-joining invalidated A#1 (passed or failed) while preserving same-generation coalescing', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const draft = createLaunchDraft(rig.front, { mode: 'selector', loadScenarios: 'on-demand' });
+    rig.http.expectOne('api/configs').flush(makeConfigsResponse(['a.yaml', 'b.yaml']));
+    await rig.turn();
+
+    for (const lateResult of ['passed', 'failed'] as const) {
+      draft.setFile('a.yaml');
+      const first = draft.check().catch((e: unknown) => (e as ActionError).code);
+      const oldReq = rig.http.expectOne('api/check');
+
+      // Switch A -> B -> A while A#1 is still in flight
+      draft.setFile('b.yaml');
+      draft.setFile('a.yaml');
+      const second = draft.check(); // fresh: false (default)
+
+      // Flush stale A#1 response: must NOT satisfy A#2 or flip matchesCurrent to true
+      oldReq.flush(makeCheckResponse('a.yaml', { result: lateResult, notes: 99 }));
+      expect(await first).toBe('draft-changed');
+      await rig.turn();
+
+      expect(draft.get().check.status).toBe('loading');
+      expect(draft.get().check.matchesCurrent).toBe(false);
+      expect(draft.get().check.result).toBeNull();
+      await expect(draft.start({ requirePassingCheck: true })).rejects.toMatchObject({
+        code: 'check-stale',
+        outcome: 'refused',
+      });
+
+      // A brand-new POST /api/check is dispatched for A#2
+      const freshReq = rig.http.expectOne('api/check');
+      freshReq.flush(makeCheckResponse('a.yaml', { result: 'passed', notes: 1 }));
+      const resolved = await second;
+      expect(resolved.notes).toBe(1);
+      expect(draft.get().check.status).toBe('ready');
+      expect(draft.get().check.matchesCurrent).toBe(true);
+      expect(draft.get().check.result?.notes).toBe(1);
+    }
+
+    // Legitimate same-generation coalescing between two live callers on the same Front still shares 1 HTTP check
+    const c1 = rig.front.check({}, { file: 'b.yaml' });
+    const c2 = rig.front.check({}, { file: 'b.yaml' });
+    const sharedReq = rig.http.expectOne('api/check');
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/check')).toHaveLength(0);
+    sharedReq.flush(makeCheckResponse('b.yaml', { notes: 7 }));
+    expect((await c1).notes).toBe(7);
+    expect((await c2).notes).toBe(7);
+
+    draft.dispose();
+  });
+
+  it('aborts disconnectMonitorAndStart with draft-changed if another Run on the same file drifts if_current (null -> 7), then recovers on fresh start', async () => {
+    const rig = await harness.open();
+    const monitorBlocked = refusal('can-monitor-active', 'external CAN monitor is active');
+    await rig.deliver(helloMsg({ allowed: serverAllowed(1, monitorBlocked) }), {
+      type: 'synced',
+      run_id: null,
+      last_seq: 0,
+    });
+
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'fixed',
+      file: 'sim-a.yaml',
+      loadScenarios: 'on-demand',
+    });
+
+    const p = draft.disconnectMonitorAndStart({ monitorTimeoutMs: 1000 }).catch((e: unknown) => e);
+    const stopReq = rig.http.expectOne('api/can-monitor/stop');
+
+    // While awaiting stopCanMonitor(), another Run ('7') on the SAME file finishes (if_current drifts null -> '7')
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary(
+          {
+            file: 'sim-a.yaml',
+            state: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              scenario: null,
+            },
+          },
+          '7',
+        ),
+      },
+      { type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) },
+    );
+
+    await expect(p).resolves.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
+    stopReq.flush({ instance: 'x', monitor: null });
+    await rig.turn();
+    expect(draft.get().disconnectingMonitor).toBe(false);
+    expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
+
+    // Next fresh start() recovers cleanly and carries the updated if_current { instance: 'x', run_id: '7' }
+    const freshStart = draft.start();
+    const runReq = rig.http.expectOne('api/run');
+    expect(runReq.request.body).toMatchObject({
+      file: 'sim-a.yaml',
+      if_current: { instance: 'x', run_id: '7' },
+    });
+    runReq.flush({ instance: 'x', run_id: '8' });
+    await rig.deliver({
+      type: 'session',
+      session: summary({ file: 'sim-a.yaml' }, '8'),
+      allowed: serverAllowed(3, alreadyRunning),
+    });
+    expect((await freshStart).run_id).toBe('8');
+    draft.dispose();
+  });
+
+  it('syncs server-default A -> B before start() or update() called from a front.status listener registered BEFORE createLaunchDraft()', async () => {
+    const rig = await harness.open({ ...(harness.app() as object), initial_file: 'a.yaml' });
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+
+    const scenario = 'scenarios/modes.yaml';
+    let draftRef: ReturnType<typeof createLaunchDraft> | null = null;
+    let startedEarly = false;
+    let updatedEarly = false;
+    let earlyStartP: Promise<unknown> | null = null;
+
+    // Register a front.status listener BEFORE createLaunchDraft() so it runs ahead of draft's onExternalUpdate
+    const stopEarlyStatus = rig.front.status.subscribe((st) => {
+      if (draftRef && st.file === 'b.yaml' && !startedEarly) {
+        startedEarly = true;
+        earlyStartP = draftRef.start();
+      } else if (draftRef && st.file === 'c.yaml' && !updatedEarly) {
+        updatedEarly = true;
+        draftRef.update({ variant: 'v2-for-c' });
+      }
+    });
+
+    const draft = createLaunchDraft(rig.front, { mode: 'server-default' });
+    draftRef = draft;
+    rig.http
+      .expectOne('api/scenarios?file=a.yaml')
+      .flush(makeScenariosResponse('a.yaml', [scenario]));
+    await rig.turn();
+
+    draft.update({
+      variant: 'v1',
+      scenario,
+      case: 'old',
+      params: { gain: 42 },
+      connect: { CAN1: 'vcan0' },
+      strict: true,
+    });
+    draft.stageParameters([{ peer: 'ecu.a', name: 'gain', value: 5 }]);
+
+    // Shift effective file A -> B: pre-registered listener calls draft.start() synchronously BEFORE draft's listener runs
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary(
+          {
+            file: 'b.yaml',
+            state: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              scenario: null,
+            },
+          },
+          '7',
+        ),
+      },
+      { type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) },
+    );
+
+    const runReq = rig.http.expectOne('api/run');
+    const body = runReq.request.body as Record<string, unknown>;
+    expect(body['file']).toBe('b.yaml');
+    expect(body['strict']).toBe(true);
+    for (const leaked of ['variant', 'scenario', 'case', 'params', 'connect']) {
+      expect(body[leaked]).toBeUndefined();
+    }
+    expect(draft.get().selection.parameters).toEqual([]);
+    runReq.flush({ instance: 'x', run_id: '8' });
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary({ file: 'b.yaml' }, '8'),
+      },
+      { type: 'allowed', run_id: '8', allowed: serverAllowed(3, alreadyRunning) },
+    );
+    await expect(earlyStartP).resolves.toMatchObject({ run_id: '8' });
+
+    // Adjacent path: pre-registered listener calls draft.update({ variant: 'v2-for-c' }) on B -> C:
+    // B's FILE_SCOPED_FIELDS are cleared first and only C's new variant survives.
+    rig.http
+      .expectOne('api/scenarios?file=b.yaml')
+      .flush(makeScenariosResponse('b.yaml', [scenario]));
+    await rig.turn();
+    draft.update({ scenario, connect: { CAN2: 'vcan1' } });
+    await rig.deliver(
+      {
+        type: 'session',
+        session: summary(
+          {
+            file: 'c.yaml',
+            state: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              scenario: null,
+            },
+          },
+          '9',
+        ),
+      },
+      { type: 'allowed', run_id: null, allowed: serverAllowed(4, startOk) },
+    );
+    expect(updatedEarly).toBe(true);
+    expect(draft.get().file).toBe('c.yaml');
+    expect(draft.get().selection.variant).toBe('v2-for-c');
+    expect(draft.get().selection.scenario).toBeNull();
+    expect(draft.get().selection.connect).toEqual({});
+
+    stopEarlyStatus();
     draft.dispose();
   });
 });

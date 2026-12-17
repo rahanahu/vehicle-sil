@@ -435,15 +435,25 @@ describe('RunPage', () => {
     expect(part?.getAttribute('data-chosen')).toBe('can0');
     await advance(CHECK_DELAY_MS);
     answerScenarios();
-    const once = harness.http.expectOne('api/check');
-    expect(once.request.body).toEqual({
+    // `<vsil-connect>` checks via canonical LaunchDraft `checkRequest` (omits empty `manual` and real-time-locked `speed`),
+    // while RunPage still sends its pre-LaunchDraft intent until RunPage migrates to LaunchDraft.
+    const partCheck = harness.http.expectOne('api/check');
+    expect(partCheck.request.body).toEqual({
+      file: 'bad-lines.yaml',
+      disable: ['Dashboard'],
+      connect: { J1939_CAN: 'can0' },
+    });
+    partCheck.flush(response('check-disabled'));
+    await settle();
+    const pageCheck = harness.http.expectOne('api/check');
+    expect(pageCheck.request.body).toEqual({
       file: 'bad-lines.yaml',
       disable: ['Dashboard'],
       manual: [],
       speed: 1,
       connect: { J1939_CAN: 'can0' },
     });
-    once.flush(response('check-disabled'));
+    pageCheck.flush(response('check-disabled'));
     await settle();
     expect(text(fixture, 'check-participant-Dashboard')).toContain('外した');
     harness.http.expectNone('api/check');

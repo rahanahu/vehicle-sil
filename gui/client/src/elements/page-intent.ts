@@ -199,12 +199,13 @@ function clearFileScopedMeta(): void {
   if (FILE_SCOPED_SET.has('connect')) rawConnectExtras = {};
 }
 
-function notifyAll(): void {
+function notifyAll(skipInternal?: () => void): void {
   cachedIntent = projectIntent();
   const currentVersion = ++version;
   const snapshot = cachedIntent;
   for (const listener of [...internalListeners]) {
     if (version !== currentVersion) return;
+    if (listener === skipInternal) continue;
     if (!internalListeners.has(listener)) continue;
     listener();
   }
@@ -350,18 +351,77 @@ export function applyPageIntentAction(action: LaunchDraftAction): boolean {
   return true;
 }
 
-interface ActivePageBridge {
-  readonly draft: LaunchDraft;
+interface ActivePageSpeedPref {
   readonly speedPreference: SpeedPreference;
-  readonly isPageBridge: () => boolean;
   refs: number;
   readonly dispose: () => void;
 }
 
+interface ActivePageBridge {
+  readonly draft: LaunchDraft;
+  readonly speedPreference: SpeedPreference;
+  refs: number;
+  readonly dispose: () => void;
+}
+
+const activePageSpeedPrefs = new Map<Front, ActivePageSpeedPref>();
 const activeBridges = new Map<Front, ActivePageBridge>();
 const activeFixedBridges = new Map<Front, Map<string, ActivePageBridge>>();
 
-function applyCoreStateToDraft(draft: LaunchDraft, targetState: LaunchDraftCoreState): void {
+/**
+ * @internal Borrows the screen-scoped ref-counted `SpeedPreference` for parentless `<vsil-*>` elements bound to
+ * `front`, shared across `<vsil-time-controls>`, default drafts, and fixed-file drafts. Disposes when `refs` hits 0.
+ */
+export function borrowPageSpeedPreference(front: Front): {
+  readonly speedPreference: SpeedPreference;
+  readonly release: () => void;
+} {
+  let entry = activePageSpeedPrefs.get(front);
+  if (!entry) {
+    let seenCompatSpeedSeq = compatSpeedSeq;
+    const speedPreference = createSpeedPreference(front, {
+      initialPreferred: compatSpeed,
+    });
+    const onSpeedChange = () => {
+      if (compatSpeedSeq === seenCompatSpeedSeq) return;
+      seenCompatSpeedSeq = compatSpeedSeq;
+      speedPreference.setPreferred(compatSpeed);
+    };
+    internalListeners.add(onSpeedChange);
+    let disposed = false;
+    entry = {
+      speedPreference,
+      refs: 0,
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        internalListeners.delete(onSpeedChange);
+        speedPreference.dispose();
+      },
+    };
+    activePageSpeedPrefs.set(front, entry);
+  }
+  entry.refs += 1;
+  let released = false;
+  return {
+    speedPreference: entry.speedPreference,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry!.refs -= 1;
+      if (entry!.refs <= 0) {
+        if (activePageSpeedPrefs.get(front) === entry) activePageSpeedPrefs.delete(front);
+        entry!.dispose();
+      }
+    },
+  };
+}
+
+function applyCoreStateToDraft(
+  draft: LaunchDraft,
+  targetState: LaunchDraftCoreState,
+  expectedVersion: number,
+): void {
   const targetSel = targetState.selection;
   const curSel = draft.get().selection;
 
@@ -369,13 +429,16 @@ function applyCoreStateToDraft(draft: LaunchDraft, targetState: LaunchDraftCoreS
     if (targetSel.file.kind === 'explicit') {
       if (curSel.file.kind !== 'explicit' || curSel.file.file !== targetSel.file.file) {
         draft.setFile(targetSel.file.file);
+        if (version !== expectedVersion) return;
       }
     } else if (targetSel.file.kind === 'cleared') {
       if (curSel.file.kind !== 'cleared') {
         draft.clearFile();
+        if (version !== expectedVersion) return;
       }
     } else if (curSel.file.kind !== 'unset') {
       draft.reset();
+      if (version !== expectedVersion) return;
     }
   }
 
@@ -403,7 +466,11 @@ function applyCoreStateToDraft(draft: LaunchDraft, targetState: LaunchDraftCoreS
   });
 }
 
-function mirrorDraftSelectionToPageIntent(draft: LaunchDraft, mirrorFile: boolean): void {
+function mirrorDraftSelectionToPageIntent(
+  draft: LaunchDraft,
+  mirrorFile: boolean,
+  originListener: () => void,
+): void {
   const sel = draft.get().selection;
   let next = coreState;
 
@@ -455,7 +522,7 @@ function mirrorDraftSelectionToPageIntent(draft: LaunchDraft, mirrorFile: boolea
 
   if (next !== coreState) {
     coreState = next;
-    notifyAll();
+    notifyAll(originListener);
   }
 }
 
@@ -471,15 +538,12 @@ function createBridge(
   const pageMatchesFixed = (): boolean => {
     if (fixedFile === null) return true;
     const selFile = coreState.selection.file;
-    if (selFile.kind === 'unset') return true;
     return selFile.kind === 'explicit' && selFile.file === fixedFile;
   };
   let detachedFromPage = !pageMatchesFixed();
-  let seenCompatSpeedSeq = compatSpeedSeq;
 
-  const speedPreference = createSpeedPreference(front, {
-    initialPreferred: !detachedFromPage ? compatSpeed : null,
-  });
+  const speedHandle = borrowPageSpeedPreference(front);
+  const speedPreference = speedHandle.speedPreference;
   const mode = fixedFile !== null ? 'fixed' : options.selectorMode ? 'selector' : 'server-default';
   const draft = createLaunchDraft(front, {
     mode,
@@ -488,24 +552,25 @@ function createBridge(
     loadScenarios: options.loadScenarios,
     preferredSpeed: speedPreference.preferred,
   });
-  const unbindIdle = speedPreference.bindIdleCheck(draft);
+  const unbindIdle = fixedFile === null ? speedPreference.bindIdleCheck(draft) : () => undefined;
 
-  let syncing = false;
+  let applyingDepth = 0;
+  let disposed = false;
   const stops: (() => void)[] = [];
 
   if (!detachedFromPage) {
     // Seed draft from pre-mount pageIntent state atomically when aligned with the target file.
-    syncing = true;
+    applyingDepth += 1;
     try {
-      applyCoreStateToDraft(draft, coreState);
+      applyCoreStateToDraft(draft, coreState, version);
     } finally {
-      syncing = false;
+      applyingDepth -= 1;
     }
   }
 
   const onPageIntentChange = () => {
-    if (syncing) return;
-    syncing = true;
+    const targetVersion = version;
+    applyingDepth += 1;
     try {
       if (fixedFile !== null) {
         const matches = pageMatchesFixed();
@@ -516,7 +581,6 @@ function createBridge(
             detachedFromPage = true;
             draft.reset();
           }
-          seenCompatSpeedSeq = compatSpeedSeq;
           return;
         }
         if (detachedFromPage) {
@@ -524,58 +588,38 @@ function createBridge(
         }
       }
 
-      applyCoreStateToDraft(draft, coreState);
-      // Only sync compatSpeed onto SpeedPreference when pageIntent.update({ speed }) or reset() ran;
-      // unrelated pageIntent edits/setFile() must NEVER clear or revert SpeedPreference.
-      if (compatSpeedSeq !== seenCompatSpeedSeq) {
-        seenCompatSpeedSeq = compatSpeedSeq;
-        if (compatSpeed !== null) {
-          if (speedPreference.get().preferred !== compatSpeed) {
-            void speedPreference.set(compatSpeed).catch(() => undefined);
-          }
-        } else if (speedPreference.get().preferred !== null) {
-          speedPreference.clear();
-        }
-      }
-      // Mirror back any synchronous refinements made by draft subscribers during applyCoreStateToDraft.
-      mirrorDraftSelectionToPageIntent(draft, fixedFile === null);
+      applyCoreStateToDraft(draft, coreState, targetVersion);
     } finally {
-      syncing = false;
+      applyingDepth -= 1;
     }
+    if (disposed || version !== targetVersion || applyingDepth > 0 || detachedFromPage) return;
+    // Mirror back any synchronous refinements made by draft subscribers during applyCoreStateToDraft.
+    mirrorDraftSelectionToPageIntent(draft, fixedFile === null, onPageIntentChange);
   };
   internalListeners.add(onPageIntentChange);
   stops.push(() => internalListeners.delete(onPageIntentChange));
 
   stops.push(
     draft.subscribe(() => {
-      if (syncing || detachedFromPage) return;
+      if (applyingDepth > 0 || detachedFromPage) return;
       if (fixedFile !== null && !pageMatchesFixed()) {
         detachedFromPage = true;
         return;
       }
-      syncing = true;
-      try {
-        mirrorDraftSelectionToPageIntent(draft, fixedFile === null);
-      } finally {
-        syncing = false;
-      }
+      mirrorDraftSelectionToPageIntent(draft, fixedFile === null, onPageIntentChange);
     }),
   );
 
-  let disposed = false;
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
     for (const stop of stops.splice(0)) stop();
     unbindIdle();
     draft.dispose();
-    speedPreference.dispose();
+    speedHandle.release();
   };
 
-  const isPageBridge = (): boolean =>
-    fixedFile === null || (!detachedFromPage && pageMatchesFixed());
-
-  return { draft, speedPreference, isPageBridge, refs: 0, dispose };
+  return { draft, speedPreference, refs: 0, dispose };
 }
 
 /**
@@ -592,7 +636,6 @@ export function borrowPageBridge(
 ): {
   readonly draft: LaunchDraft;
   readonly speedPreference: SpeedPreference;
-  readonly isPageBridge: () => boolean;
   readonly release: () => void;
 } {
   const explicitFile = options?.explicitFile || null;
@@ -624,7 +667,6 @@ export function borrowPageBridge(
     return {
       draft: entry.draft,
       speedPreference: entry.speedPreference,
-      isPageBridge: entry.isPageBridge,
       release: () => {
         if (released) return;
         released = true;
@@ -662,7 +704,6 @@ export function borrowPageBridge(
   return {
     draft: entry.draft,
     speedPreference: entry.speedPreference,
-    isPageBridge: entry.isPageBridge,
     release: () => {
       if (released) return;
       released = true;
