@@ -707,6 +707,7 @@ export class VsilBusGatesElement extends Part {
           bindPinnedWriteButton({
             client,
             button: btn,
+            root,
             tracker,
             alive,
             onInvoke: (target) => switchMode(rowDom, mode, target),

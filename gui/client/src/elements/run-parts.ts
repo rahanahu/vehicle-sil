@@ -411,6 +411,7 @@ export class VsilRunControlsElement extends Part {
       bindPinnedStartButton({
         client,
         button: startBtn,
+        root,
         tracker,
         alive,
         action: () => {
@@ -488,6 +489,7 @@ export class VsilRunControlsElement extends Part {
       bindPinnedRunButton({
         client,
         button: stopBtn,
+        root,
         tracker,
         alive,
         requireSameLink: false,
@@ -503,6 +505,7 @@ export class VsilRunControlsElement extends Part {
       bindPinnedRunButton({
         client,
         button: forceBtn,
+        root,
         tracker,
         alive,
         requireSameLink: false,
@@ -827,6 +830,7 @@ export class VsilTimeControlsElement extends Part {
         bindPinnedRunButton({
           client,
           button: btn,
+          root,
           tracker,
           alive,
           requireSameLink: true,

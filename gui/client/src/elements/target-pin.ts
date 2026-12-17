@@ -89,13 +89,14 @@ const isAssociatedLabelTarget = (
  */
 function bindAssociatedLabelPress(
   button: HTMLButtonElement,
+  hostRoot: Node | undefined,
   handlers: {
     readonly onPointerDown: (ev: PointerEvent) => void;
     readonly onMouseDown: (ev: MouseEvent) => void;
   },
 ): () => void {
   const doc = button.ownerDocument;
-  const root = button.getRootNode();
+  const root = (hostRoot ?? button).getRootNode();
   const labelRoot: EventTarget | null = root instanceof ShadowRoot ? root : doc;
   if (!labelRoot) return () => undefined;
 
@@ -126,6 +127,7 @@ interface InvalidatedPin {
  */
 function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(options: {
   readonly button: HTMLButtonElement;
+  readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly isDisabled: () => boolean;
@@ -133,7 +135,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
   readonly isValid: (pin: TPin) => boolean;
   readonly onCommit: (pin: TPin | undefined) => void;
 }): () => void {
-  const { button, tracker, alive, isDisabled, capture, isValid, onCommit } = options;
+  const { button, root, tracker, alive, isDisabled, capture, isValid, onCommit } = options;
   const win = button.ownerDocument.defaultView;
 
   let pin: undefined | InvalidatedPin | TPin = undefined;
@@ -254,7 +256,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     onCommit(undefined);
   };
 
-  const unbindLabel = bindAssociatedLabelPress(button, { onPointerDown, onMouseDown });
+  const unbindLabel = bindAssociatedLabelPress(button, root, { onPointerDown, onMouseDown });
   button.addEventListener('pointerdown', onPointerDown);
   button.addEventListener('mousedown', onMouseDown);
   button.addEventListener('pointercancel', onPointerCancel);
@@ -428,12 +430,13 @@ function bindPinnedSelectGesture<TPin extends { readonly kind: string }>(options
 export function bindPinnedRunButton(options: {
   readonly client: Front;
   readonly button: HTMLButtonElement;
+  readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly requireSameLink: boolean;
   readonly action: (target: RunTarget | null) => Promise<unknown>;
 }): () => void {
-  const { client, button, tracker, alive, requireSameLink, action } = options;
+  const { client, button, root, tracker, alive, requireSameLink, action } = options;
   const isDisabled = () => button.getAttribute('aria-disabled') === 'true';
 
   return bindPinnedButtonGesture<{
@@ -442,6 +445,7 @@ export function bindPinnedRunButton(options: {
     readonly linkGen: number;
   }>({
     button,
+    root,
     tracker,
     alive,
     isDisabled,
@@ -469,11 +473,12 @@ export function bindPinnedRunButton(options: {
 export function bindPinnedStartButton(options: {
   readonly client: Front;
   readonly button: HTMLButtonElement;
+  readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly action: () => Promise<unknown>;
 }): () => void {
-  const { client, button, tracker, alive, action } = options;
+  const { client, button, root, tracker, alive, action } = options;
   const isDisabled = () => button.getAttribute('aria-disabled') === 'true';
 
   return bindPinnedButtonGesture<{
@@ -483,6 +488,7 @@ export function bindPinnedStartButton(options: {
     readonly linkGen: number;
   }>({
     button,
+    root,
     tracker,
     alive,
     isDisabled,
@@ -603,11 +609,12 @@ export function bindPinnedSpeedSelect(options: {
 export function bindPinnedWriteButton(options: {
   readonly client: Front;
   readonly button: HTMLButtonElement;
+  readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly onInvoke: (target: RunTarget | null) => void;
 }): () => void {
-  const { client, button, tracker, alive, onInvoke } = options;
+  const { client, button, root, tracker, alive, onInvoke } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
 
   return bindPinnedButtonGesture<{
@@ -616,6 +623,7 @@ export function bindPinnedWriteButton(options: {
     readonly linkGen: number;
   }>({
     button,
+    root,
     tracker,
     alive,
     isDisabled,

@@ -1686,4 +1686,102 @@ describe('PR 5b U2 momentary', () => {
     await settle();
     expect(part.dataset['releaseUnconfirmed']).toBeUndefined();
   });
+
+  it('pins label presses inside a closed ShadowRoot for <vsil-write>, <vsil-run-controls> stop, and <vsil-time-controls> pause across run swap', async () => {
+    vi.useFakeTimers();
+    const rig = await openRig();
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const closedShadow = host.attachShadow({ mode: 'closed' });
+
+    // 1. Wrapping <label> around <vsil-write> inside closed ShadowRoot -> Run 1 -> Run 2 sends 0 writes.
+    const writeLabel = document.createElement('label');
+    writeLabel.append('Shadow enable ');
+    const wr = document.createElement('vsil-write');
+    wr.setAttribute('variable', 'Engine.e.enable');
+    wr.setAttribute('value', 'true');
+    wr.client = rig.front;
+    writeLabel.append(wr);
+    closedShadow.append(writeLabel);
+
+    // 2. <label for="..."> targeting <vsil-run-controls> Stop inside closed ShadowRoot -> Run 1 -> Run 2 sends 0 stops.
+    const stopLabel = document.createElement('label');
+    stopLabel.htmlFor = 'shadow-stop-btn';
+    stopLabel.textContent = 'Shadow stop';
+    const rc = document.createElement('vsil-run-controls');
+    rc.client = rig.front;
+    closedShadow.append(stopLabel, rc);
+
+    // 3. Adjacent path: <label for="..."> targeting <vsil-time-controls> Pause inside closed ShadowRoot -> 0 time calls.
+    const pauseLabel = document.createElement('label');
+    pauseLabel.htmlFor = 'shadow-pause-btn';
+    pauseLabel.textContent = 'Shadow pause';
+    const tc = document.createElement('vsil-time-controls');
+    tc.client = rig.front;
+    closedShadow.append(pauseLabel, tc);
+
+    await settle();
+    await rig.pushValues({ Engine: { 'e.enable': false } });
+
+    const stopBtn = rc.querySelector<HTMLButtonElement>('button[data-action="stop"]')!;
+    stopBtn.id = 'shadow-stop-btn';
+    const pauseBtn = tc.querySelector<HTMLButtonElement>('button')!;
+    expect(pauseBtn.textContent).toBe('Pause');
+    pauseBtn.id = 'shadow-pause-btn';
+
+    // Press wrapping <label> for <vsil-write> on Run 1 -> swap to Run 2 -> release -> 0 writes!
+    const writeBox = writeLabel.getBoundingClientRect();
+    const writePt = { x: writeBox.left + 5, y: writeBox.top + writeBox.height / 2 };
+    await userEvent.pointer([{ coords: writePt, keys: '[MouseLeft>]' }]);
+    await rig.switchRun(2, 'inst-a');
+    await rig.pushValues({ Engine: { 'e.enable': false } }, 20, 2);
+    await userEvent.pointer([{ coords: writePt, keys: '[/MouseLeft]' }]);
+    rig.http.expectNone('api/write');
+
+    // Fresh label click on Run 2 succeeds (1 write).
+    await userEvent.pointer([{ coords: writePt, keys: '[MouseLeft]' }]);
+    const freshWrite = rig.http.expectOne('api/write');
+    expect(freshWrite.request.body).toMatchObject({
+      run_id: '2',
+      instance: 'inst-a',
+      writes: { Engine: { 'e.enable': true } },
+    });
+    freshWrite.flush({ run_id: '2', operation: 1 });
+    await settle();
+
+    // Press <label for="..."> for Stop on Run 2 -> swap to Run 3 -> release -> 0 stops!
+    const stopBox = stopLabel.getBoundingClientRect();
+    const stopPt = { x: stopBox.left + 5, y: stopBox.top + stopBox.height / 2 };
+    await userEvent.pointer([{ coords: stopPt, keys: '[MouseLeft>]' }]);
+    await rig.switchRun(3, 'inst-a');
+    await userEvent.pointer([{ coords: stopPt, keys: '[/MouseLeft]' }]);
+    rig.http.expectNone('api/stop-session');
+
+    // Fresh click on Stop label on Run 3 succeeds (1 stop to Run 3).
+    await userEvent.pointer([{ coords: stopPt, keys: '[MouseLeft]' }]);
+    const freshStop = rig.http.expectOne('api/stop-session');
+    expect(freshStop.request.body).toMatchObject({ run_id: '3', instance: 'inst-a' });
+    freshStop.flush({ ok: true });
+    await settle();
+
+    // Press <label for="..."> for Pause on Run 3 -> swap to Run 4 -> release -> 0 time calls!
+    const pauseBox = pauseLabel.getBoundingClientRect();
+    const pausePt = { x: pauseBox.left + 5, y: pauseBox.top + pauseBox.height / 2 };
+    await userEvent.pointer([{ coords: pausePt, keys: '[MouseLeft>]' }]);
+    await rig.switchRun(4, 'inst-a');
+    await userEvent.pointer([{ coords: pausePt, keys: '[/MouseLeft]' }]);
+    rig.http.expectNone('api/time');
+
+    // Fresh click on Pause label on Run 4 succeeds (1 pause to Run 4).
+    await userEvent.pointer([{ coords: pausePt, keys: '[MouseLeft]' }]);
+    const freshPause = rig.http.expectOne('api/time');
+    expect(freshPause.request.body).toMatchObject({
+      run_id: '4',
+      instance: 'inst-a',
+      command: 'pause',
+    });
+    freshPause.flush({ ok: true });
+    await settle();
+  });
 });
