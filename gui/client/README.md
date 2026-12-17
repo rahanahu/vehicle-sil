@@ -47,7 +47,7 @@ Package subpaths (`package.json` `exports`):
 | Import path                            | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@vehicle-sil/gui-client`              | High-level `connect()` / `createFront()`, `parseServerUrl()`, `normalizeCanMonitorRegistryUri()`, low-level `createClient()`, `watch()`, `until()`, `createWaveforms()`, `createVariableEditor()`, `createMomentary()`, `bindMomentary()`, `createCanQueryController()`, `createCanRowDecodeCache()`, `MAX_WINDOW_ROWS`, lazy/cached CAN helpers and canonical 3-rule CAN ID / J1939 PGN prefix matchers (`matchesRawCanId`, `matchesJ1939Pgn`), CAN/J1939 codec error helpers (`extractCanCodecConflictDetail`, `extractCanCodecInvalidDetail`, `isCanCodecUnavailableError`), Vector ASC export path builders/parsers (`buildCanExportsPath`, `buildCanExportDownloadPath`, `readCanExportCreateResponse`), scenario parameter/case helpers, per-bus gate helpers (`busGateWritesForMode`, `computeBusGateState`, `discoverPeerBusGates`, `parseBusGateVariable`), `setUiText`, `definePanel`, `mountPanel`, `createPanelVariableHandle`, `DashboardPanelProps`, `ActionError`, `HttpError`, `WriteError`, and protocol types |
-| `@vehicle-sil/gui-client/elements`     | Registers the 21 `vsil-*` custom elements; exports `pageIntent`, `setReasonText`, `setUiText`, `DEFAULT_UI_TEXT`, element classes, `VsilElementContracts`, and write-event detail types (`WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `@vehicle-sil/gui-client/elements`     | Registers the 21 `vsil-*` custom elements; exports `setReasonText`, `setUiText`, `DEFAULT_UI_TEXT`, element classes, `VsilElementContracts`, and write-event detail types (`WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `@vehicle-sil/gui-client/elements.css` | Optional zero-build baseline stylesheet (`[hidden]`, `:host([hidden])`, `.tabnum`, default `<vsil-*>` spacing, distinct `.vsil-caution` vs error styling, `@media (forced-colors: active)`); also served at `/vsil/vehicle-sil-elements.css`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `@vehicle-sil/gui-client/vite`         | Zero-dependency `vehicleSilViteProxy(targetOrOptions?)` returning a Vite `server.proxy` map forwarding `/api`, `/ws` (`ws: true`), `/vsil`, `/timeline`, `/panels`, and `/can-exports` to `vehicle-sil-gui`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `@vehicle-sil/gui-client/panel`        | Hot-reload-safe custom panel helpers (`definePanel`, `mountPanel`, `createPanelVariableHandle`) and `PanelVariableHandle` (`get()` snapshot with `display_value`, `display_enum_label`, `enum_label`, `items`, `write_phase`, `problem`; `writeLatest()`, `enqueue()`, `write()`, `bindRange()`) types (standalone `/vsil/panel.d.ts` also bundled)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -60,12 +60,12 @@ Package subpaths (`package.json` `exports`):
 
 ## Choosing `connect()`, `createFront()`, or `createClient()`
 
-| Entry point                                                     | Connects immediately?                                                                                                                                                                     | Shared page connection?                            | Best for                                                                                                                                                                                           |
-| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `await connect()` (no options, browser)                         | Starts WS and awaits `loadApp()` + initial WS sync (`waitForSync: true` by default)                                                                                                       | Yes (shared with all `<vsil-*>` parts on the page) | Custom screens served by `--web`, scripts alongside `<vsil-*>` parts                                                                                                                               |
-| `await connect(serverUrl, options?)` / `await connect(options)` | Starts WS and awaits `loadApp()` + initial WS sync by default (`waitForSync: true`; pass `{ waitForSync: false }` to resolve after `loadApp()`)                                           | No (dedicated connection; call `close()`)          | Node.js scripts/automation (accepts printed `http://.../#token=...` URL directly), second connection, or explicit `batchMs` / `watchPeriodMs`                                                      |
-| `createFront(urlOrOptions?)`                                    | Starts WS and loads `/api/app` by default (`autoConnect: true`; pass `{ autoConnect: false }` to call `front.low.connect()` and `front.low.loadApp()` yourself; `{ signal }` auto-closes) | No (dedicated connection; call `close()`)          | Apps that must render UI before the server answers or while offline (e.g., `gui/web` with `{ autoConnect: false }`; auto-fills browser `baseUrl` and `takeToken(window)` when `window` is present) |
-| `createClient(options)`                                         | No (call `client.connect()` and `client.loadApp()` yourself)                                                                                                                              | No                                                 | Low-level access to raw session/events/logs, multi-variable atomic writes, or `variables.bind()` ([docs/gui-client-low-level.md](../../docs/gui-client-low-level.md))                              |
+| Entry point                                                     | Connects immediately?                                                                                                                                                                     | Shared page connection?                          | Best for                                                                                                                                                                                           |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `await connect()` (no options, browser)                         | Starts WS and awaits `loadApp()` + initial WS sync (`waitForSync: true` by default)                                                                                                       | Yes (shared with standalone displays and writes) | Custom screens served by `--web`, scripts alongside `<vsil-*>` parts                                                                                                                               |
+| `await connect(serverUrl, options?)` / `await connect(options)` | Starts WS and awaits `loadApp()` + initial WS sync by default (`waitForSync: true`; pass `{ waitForSync: false }` to resolve after `loadApp()`)                                           | No (dedicated connection; call `close()`)        | Node.js scripts/automation (accepts printed `http://.../#token=...` URL directly), second connection, or explicit `batchMs` / `watchPeriodMs`                                                      |
+| `createFront(urlOrOptions?)`                                    | Starts WS and loads `/api/app` by default (`autoConnect: true`; pass `{ autoConnect: false }` to call `front.low.connect()` and `front.low.loadApp()` yourself; `{ signal }` auto-closes) | No (dedicated connection; call `close()`)        | Apps that must render UI before the server answers or while offline (e.g., `gui/web` with `{ autoConnect: false }`; auto-fills browser `baseUrl` and `takeToken(window)` when `window` is present) |
+| `createClient(options)`                                         | No (call `client.connect()` and `client.loadApp()` yourself)                                                                                                                              | No                                               | Low-level access to raw session/events/logs, multi-variable atomic writes, or `variables.bind()` ([docs/gui-client-low-level.md](../../docs/gui-client-low-level.md))                              |
 
 All three option objects use camelCase keys (`ConnectOptions` extends `ClientOptions` with `waitForSync`, `timeoutMs`, and `signal`; `CreateFrontOptions` / `FrontConnectionOptions` extends `Partial<ClientOptions>` with `autoConnect` and `signal`):
 
@@ -95,7 +95,7 @@ Unknown or legacy snake_case keys (such as `base_url` or `timeout_ms`) are rejec
 ```ts
 import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
 
-// In a page served by --web, omit options to share the connection with <vsil-*> parts.
+// In a page served by --web, use session.front for parts grouped under <vsil-session>.
 // In Node.js, pass the printed URL directly (e.g. connect(serverUrl)) or { baseUrl, token }.
 const client = await connect();
 
@@ -333,10 +333,11 @@ try {
 The default 100 ms polling and 100 ms batching keep background overhead low. When `batchMs` is omitted (including `await connect()` in `--web` screens), opening a shorter watch (`{ periodMs: 20 }`) automatically shrinks WebSocket batching to match and restores 100 ms when the watch closes. Subscribe to **both** `client.variables(...)` and `client.status.subscribe()` so the display updates on variable snapshots as well as run-status transitions that occur before the variable snapshot changes (such as `ended` -> next run `starting`), while clearly distinguishing **waiting for first sample**, **live**, **paused**, **stale** (e.g., ECU disconnected with a cached value), **final value of ended run**, **ended (no sample)**, and **next run** (treat `status.run_id` as an opaque string and compare/display it in full rather than truncating to a leading prefix, since consecutive runs can share the same prefix):
 
 ```ts
-import { connect, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
+import '@vehicle-sil/gui-client/elements';
+import type { VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // Omitting batchMs automatically shrinks batching to 20 ms while the watch below is active
-const client = await connect();
+const client = document.querySelector('vsil-session')!.front;
 
 const SIGNALS = {
   speed: 'Engine.engine.speed',
@@ -497,12 +498,12 @@ For inline/batch signal decoding behind one revision-fenced LRU cache, combine t
 
 ## Parts (custom elements)
 
-`@vehicle-sil/gui-client/elements` defines 21 light-DOM custom elements built on `connect()`. Pair them with the optional baseline stylesheet (`/vsil/vehicle-sil-elements.css` or `@vehicle-sil/gui-client/elements.css`) for `[hidden]`, `.tabnum`, spacing, `.vsil-caution` vs error styling, 6-phase `[data-write-status]` / `[data-release-unconfirmed="true"]`, and `forced-colors` support. Every HTML attribute has a matching camelCase JS property (including boolean `noUnit`, `startPaused`, `recordCan`, `recordEvents`, `freeRun`, `allowWhilePaused`, falsy `value={false}` / `value={0}`, and numeric `stepMs` / `periodMs` / `watchPeriodMs`) so they bind cleanly in plain HTML and in Angular, React, Vue, and Svelte templates.
+`@vehicle-sil/gui-client/elements` defines 21 light-DOM custom elements. Pair them with the optional baseline stylesheet (`/vsil/vehicle-sil-elements.css` or `@vehicle-sil/gui-client/elements.css`) for `[hidden]`, `.tabnum`, spacing, `.vsil-caution` vs error styling, 6-phase `[data-write-status]` / `[data-release-unconfirmed="true"]`, and `forced-colors` support. Every HTML attribute has a matching camelCase JS property (including boolean `noUnit`, `startPaused`, `recordCan`, `recordEvents`, `freeRun`, `allowWhilePaused`, falsy `value={false}` / `value={0}`, and numeric `stepMs` / `periodMs` / `watchPeriodMs`) so they bind cleanly in plain HTML and in Angular, React, Vue, and Svelte templates.
 
 | Element                  | What it shows or does                                                                                                                                                                                                                                                                                                                                                             | Attributes / JS properties                                                                                                                                                                                                                                                      | Custom events                            |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
 | `<vsil-session>`         | Scoped session container that owns one `Front` connection, one `LaunchDraft`, and one `SpeedPreference` for descendant parts (auto-closing/disposing on DOM removal)                                                                                                                                                                                                              | `url`, `token`, `watch-period-ms` (`watchPeriodMs`), `file`, `file-mode` (`fileMode`), `client` (prop), `draft` (prop), `speedPreference` (prop), `front` (readonly prop)                                                                                                       | `vsil-status`                            |
-| `<vsil-config-select>`   | Configuration file selector synced with the enclosing `<vsil-session>` `LaunchDraft` (or explicit `draft` prop / `pageIntent`)                                                                                                                                                                                                                                                    | `value`, `draft` (prop), `client` (prop)                                                                                                                                                                                                                                        | `vsil-config-change`                     |
+| `<vsil-config-select>`   | Configuration file selector synced with the enclosing `<vsil-session>` `LaunchDraft` (or explicit `draft` prop)                                                                                                                                                                                                                                                                   | `value`, `draft` (prop), `client` (prop)                                                                                                                                                                                                                                        | `vsil-config-change`                     |
 | `<vsil-status>`          | Connection, run state, virtual time (marked when late), and active problem                                                                                                                                                                                                                                                                                                        | `client` (prop)                                                                                                                                                                                                                                                                 | —                                        |
 | `<vsil-run-controls>`    | Start (via `LaunchDraft.start()`, refusing unconfirmed drafts with 0 `POST /api/run`), Free-Run toggle, Stop, Force stop, and optional declarative run-flag checkboxes synced with `LaunchDraft`                                                                                                                                                                                  | `start-paused` (`startPaused`), `record-can` (`recordCan`), `record-events` (`recordEvents`), `free-run` (`freeRun`), `label-start` (`labelStart`), `label-stop` (`labelStop`), `label-force-stop` (`labelForceStop`), `file`, `draft` (prop), `intent` (prop), `client` (prop) | —                                        |
 | `<vsil-time-controls>`   | Pause, Resume, Step, Run until, speed selector backed by `SpeedPreference`, deduplicated `.vsil-why`, and distinct `.vsil-caution` / `data-caution` notice                                                                                                                                                                                                                        | `speeds`, `step-ms` (`stepMs`), `label-pause` (`labelPause`), `label-resume` (`labelResume`), `label-step` (`labelStep`), `label-run-until` (`labelRunUntil`), `speedPreference` (prop), `client` (prop)                                                                        | —                                        |
@@ -525,43 +526,45 @@ For inline/batch signal decoding behind one revision-fenced LRU cache, combine t
 
 ```html
 <script type="module" src="/vsil/vehicle-sil-gui-elements.mjs"></script>
-<vsil-status></vsil-status> <vsil-run-controls></vsil-run-controls>
-<label>Throttle <vsil-slider variable="Engine.engine.throttle"></vsil-slider></label>
-<vsil-write
-  variable="Engine.ecu.connected"
-  value="false"
-  label="Cut engine from the bus"
-></vsil-write>
-<p>
-  Engine lost:
-  <vsil-value variable="Dashboard.dashboard.engine_lost" on="LOST" off="ok"></vsil-value>
-</p>
-<vsil-time-controls speeds="0.5 1 5 max"></vsil-time-controls>
-<label>Variant <vsil-variant-select></vsil-variant-select></label>
-<label>Scenario of the next run <vsil-scenario-select></vsil-scenario-select></label>
-<label>Case <vsil-case-select></vsil-case-select></label>
-<vsil-scenario-result></vsil-scenario-result>
-<script src="/timeline/vehicle-sil-timeline.js"></script>
-<vsil-timeline>
-  <vehicle-sil-timeline compact hide="help tables"></vehicle-sil-timeline>
-</vsil-timeline>
+<vsil-session>
+  <vsil-status></vsil-status> <vsil-run-controls></vsil-run-controls>
+  <label>Throttle <vsil-slider variable="Engine.engine.throttle"></vsil-slider></label>
+  <vsil-write
+    variable="Engine.ecu.connected"
+    value="false"
+    label="Cut engine from the bus"
+  ></vsil-write>
+  <p>
+    Engine lost:
+    <vsil-value variable="Dashboard.dashboard.engine_lost" on="LOST" off="ok"></vsil-value>
+  </p>
+  <vsil-time-controls speeds="0.5 1 5 max"></vsil-time-controls>
+  <label>Variant <vsil-variant-select></vsil-variant-select></label>
+  <label>Scenario of the next run <vsil-scenario-select></vsil-scenario-select></label>
+  <label>Case <vsil-case-select></vsil-case-select></label>
+  <vsil-scenario-result></vsil-scenario-result>
+  <script src="/timeline/vehicle-sil-timeline.js"></script>
+  <vsil-timeline>
+    <vehicle-sil-timeline compact hide="help tables"></vehicle-sil-timeline>
+  </vsil-timeline>
+</vsil-session>
 ```
 
 `<vsil-timeline>` fetches the timeline JSON through the authenticated client (`client.timeline()`, falling back to `src` only on custom `Front` implementations without `timeline()`) and sets `data` and `hidden` on the `<vehicle-sil-timeline>` inside it (adding a default element if you omit one). When `timeline_url` becomes `null` (or the element disconnects), it aborts any in-flight fetch, sets `data = null` and removes `src` to release memory, hides the child, and sets `data-timeline="none"`. When a timeline is present, it sets `data-timeline="shown"` if `<vehicle-sil-timeline>` is defined; otherwise it sets `data-timeline="missing-element"`, logs a one-time `console.warn`, and flips to `shown` automatically once `<vehicle-sil-timeline>` is defined. Load the timeline script separately (`<script src="/timeline/vehicle-sil-timeline.js">` or `import '@vehicle-sil/gui-client/timeline'`).
 
 ```ts
 import '@vehicle-sil/gui-client/elements'; // defines the 21 parts
-import { pageIntent, setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
+import { setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
 
 setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
 setUiText({ start: 'Run', stop: 'Halt' }); // reactively updates mounted parts; pass null to reset
-pageIntent.update({ variant: 'winter' }); // merged into the next Start alongside <vsil-scenario-select>
-pageIntent.reset({ scenario: 'scenarios/nominal.yaml' }); // replaces the entire page intent
+const owner = document.querySelector('vsil-session')!;
+owner.draft.setFile('simulation.yaml');
+owner.draft.update({ variant: 'winter', scenario: 'scenarios/nominal.yaml' });
 const controls = document.querySelector('vsil-run-controls'); // typed via HTMLElementTagNameMap
 if (controls) {
   controls.intent = { speed: 'max' };
   controls.labelStart = 'Run';
-  controls.file = 'simulation.yaml';
 }
 ```
 
@@ -569,7 +572,7 @@ if (controls) {
 
 Inject the original `draft` or `speedPreference` for the active `Front`. A shallow spread with all original members resolves to the original handle on assignment. The method table is frozen. Edit state via methods. Parts reject a foreign or unverifiable handle with `client-mismatch`. Reassign the matching handle to resume. The caller disposes injected handles.
 
-- **Shared page connection**: by default every part calls `connect()` without options, sharing one WebSocket with your script. Set `element.client = front` to bind a part to another `Front`. Never mix `/vsil/` files with local copies of the library (a second module copy opens a second connection).
+- Keep launch and time controls in one `<vsil-session>`. Scripts should use its `front`. Standalone displays and writes may use the shared `connect()` connection.
 - **Per-element polling period (`period-ms` / `periodMs`) and `file` override**: all 7 variable parts (`<vsil-value>`, `<vsil-meter>`, `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`), `<vsil-momentary>`, and `<vsil-bus-gates>` accept `period-ms` / `periodMs` (`20..60_000` ms) to request a faster polling cadence while mounted. `<vsil-bus-gates>` also accepts optional `peer` and `network` filters to narrow which ECU/network rows appear. `<vsil-run-controls>`, `<vsil-scenario-select>`, `<vsil-variant-select>`, `<vsil-case-select>`, and `<vsil-connect>` accept `file` (attribute and property) to target a specific configuration file instead of the server's start-up/current file. `<vsil-slider>` and `<vsil-number>` accept `step`, `min`, and `max` attributes and properties to override the variable's declared metadata (`<vsil-number>` renders `<input type="text" inputmode="decimal" autocomplete="off">`). `<vsil-switch>` sets `data-on="true"` or `data-on="false"` on its host element whenever the boolean value is known (and removes `data-on` when `null`).
 - **Light DOM and `data-*` styling hooks**: parts draw inside a `<span class="vsil">` with no shadow DOM. Style them via `[aria-disabled="true"]`, `[data-link]`, `[data-run]`, `[data-pacing]`, `[data-stale="true"]`, `[data-can-write]`, `[data-availability="inactive"]`, `[data-on]` (`<vsil-switch>` `'true'`/`'false'`), `[data-pressed]` (`<vsil-momentary>` `'true'`/`'false'`), `[data-error]`, `[data-variants]` (`<vsil-variant-select>`: `none` or `available`), `[data-cases]` (`<vsil-case-select>`: `none` or `available`), `[data-timeline]` (`<vsil-timeline>`: `none`, `shown`, or `missing-element`), `[data-status]` and `[data-case]` (`<vsil-scenario-result>`, plus `data-status` on its steps), `[data-reason]`, `[data-caution]`, and `[data-write-status]`. On `<vsil-bus-gates>`, the host carries `data-empty`, `data-can-write`, and `data-write-status`, while each `li.vsil-bus-row` carries `data-peer`, `data-network`, `data-mode`, `data-effective-tx`, `data-effective-rx`, `data-ecu-disconnected`, `data-can-write`, `data-reason`, and `data-write-status`.
 - **Write lifecycle events (`vsil-write-queued` & `vsil-write-result`) and 6-phase `data-write-status`**: `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` expose `data-write-status` (`idle | sending | queued | applied | not-applied | unknown`, synchronized across all elements bound to the same variable key and reset automatically across run boundaries) and dispatch two bubbling, composed (`bubbles: true, composed: true`) lowercase custom events solely from the initiating element (never fired after disconnect or rebind):
@@ -577,7 +580,7 @@ Inject the original `draft` or `speedPreference` for the active `Front`. A shall
   - `vsil-write-result`: `CustomEvent<WriteOutcome>` — either `WriteSuccess` (`{ ok: true, run_id, seq, peer, name, value, applied_at_ms, late }`) or `WriteFailure` (`{ ok: false, phase: 'not-applied' | 'unknown', peer, name, value, error: ActionError, seq? }`).
   - Note: `<vsil-momentary>` wraps `createMomentary` / `bindMomentary` directly and does **not** dispatch `vsil-write-queued` or `vsil-write-result`; observe its state via `data-pressed`, `data-can-write`, `data-reason`, `data-release-unconfirmed`, and `data-write-status` (`idle | sending | queued | applied | not-applied | unknown`).
 - **Accessible, uncluttered reason display (`.vsil-why`, `.vsil-note`, `QUIET`)**: disabled buttons stay focusable with `aria-disabled="true"`, `data-reason`, and an `aria-describedby` link to `<small class="vsil-why">` (or `<small class="vsil-note">` on variable parts). Empty descriptions and self-evident default `QUIET` codes (`not-running`, `offline`, `connecting`, `already-running`, `paused`, `not-paused`, `not-stopping`, `already-stopping`, `starting`, plus `already` on `<vsil-write>`) set `hidden` so they stay readable to screen readers without cluttering layout. When styling `.vsil-why` or `.vsil-note` in CSS, target `:not([hidden])` so your `display` rule does not unhide hidden notes. See "[Styling parts and subscribing to write events](../../docs/gui-custom-screen.md#styling-parts-and-subscribing-to-write-events)" in `docs/gui-custom-screen.md`.
-- **Failure deduplication**: if the shared connection fails (e.g., missing token), every part gets `data-error` while the error sentence appears once (`<vsil-status>` first, otherwise the first part in document order).
+- **Failure deduplication**: if the shared connection fails (e.g., missing token), each part using that shared connection gets `data-error` while the error sentence appears once (`<vsil-status>` first, otherwise the first part in document order).
 
 ### Words and the next run
 
@@ -592,15 +595,17 @@ Inject the original `draft` or `speedPreference` for the active `Front`. A shall
 | Write failure codes (`problem.code`)        | Any `v.problem.code` (client-side `<vsil-number>` input validation errors are never suppressed)                                                                                                        | No                                                                                        |
 | Wildcards                                   | `all` (case-insensitive) or `*`                                                                                                                                                                        | Suppresses all non-validation notes visually                                              |
 
-Within `<vsil-session>` (or with an explicit `.draft` / `.speedPreference` prop), launch configuration state is owned by `LaunchDraft` (`session.draft`) and playback speed is owned separately by `SpeedPreference` (`session.speedPreference`). Switching files via `<vsil-config-select>` or `session.draft.setFile(...)` atomically invalidates all `FILE_SCOPED_FIELDS` (`variant`, `scenario`, `case`, `params`, `after_scenario`, `record_after_fail_ms`, `disable`, `enable`, `manual`, `record`, `connect`, `parameters`) before notifying subscribers—regardless of DOM mount order or detached/unmounted selectors—and `<vsil-run-controls>` refuses Start with 0 `POST /api/run` whenever file or scenario confirmation is incomplete. Toggling `free-run` preserves the selected scenario in `LaunchDraft` while stripping `SCENARIO_SCOPED_FIELDS` from the canonical start request. On pages without `<vsil-session>` or explicit `.draft`, `pageIntent` (`get()`, `getFile()`, `setFile(file)`, `subscribe(fn)`, `update(patch)`, `reset(next?)`) remains the compatibility store for the **next** run (`update(patch)` merges fields removing `undefined` or `""`; `reset(next = {})` replaces the entire intent).
+Within `<vsil-session>` (or with an explicit `.draft` / `.speedPreference` prop), launch configuration state is owned by `LaunchDraft` (`session.draft`) and playback speed is owned separately by `SpeedPreference` (`session.speedPreference`). Switching files via `<vsil-config-select>` or `session.draft.setFile(...)` atomically invalidates all `FILE_SCOPED_FIELDS` (`variant`, `scenario`, `case`, `params`, `after_scenario`, `disable`, `enable`, `manual`, `record`, `connect`, `parameters`) before notifying subscribers—regardless of DOM mount order or detached/unmounted selectors—and `<vsil-run-controls>` refuses Start with 0 `POST /api/run` whenever file or scenario confirmation is incomplete. Toggling `free-run` preserves the selected scenario in `LaunchDraft` while stripping `SCENARIO_SCOPED_FIELDS` from the canonical start request. Group launch and time controls under one session. If setting client directly, also supply its draft or speedPreference.
+
+For SPA navigation, keep the session mounted above the changing view. Separate sessions keep separate edits even on the same Front or file. A fixed-file part never joins a selector just because the file names match. Across DOM trees, set `run.client = owner.front` and `run.draft = owner.draft`. For time controls, set `time.client = owner.front` and `time.speedPreference = owner.speedPreference`. File changes retain `record_after_fail_ms`. It is omitted while the scenario is inactive.
 
 Assigning `controls.intent` takes a snapshot, including lists and dictionaries. Reading it returns a copy. To change an override, reassign it (for example, `controls.intent = { ...controls.intent, start_paused: false }`). Set `controls.intent = null` to return to the draft values.
 
-`<vsil-run-controls>` sends `speed` only when the active `SpeedPreference` (or `controls.intent.speed`) sets one and the run is not real-time locked. Without it the GUI server starts the run at real time (`limits.speed_default`, `1`); runs started from the command line or Python default to `max`. `<vsil-time-controls>` binds to `SpeedPreference` (`session.speedPreference` inside `<vsil-session>`, an explicit `.speedPreference`, or the parentless screen's `SpeedPreference` bridge — it does **not** write `pageIntent.speed`): before **Start** it shows the next run's effective speed (`preferred`, or `1` when real-time locked, else `limits.speed_default`) and saves your choice in `SpeedPreference`; once a run is active it updates `SpeedPreference` and sends `POST /api/time` to that run. Calling `pageIntent.update({ speed: 'max' })` or `pageIntent.reset({ speed: 'max' })` updates only the next-run preferred speed and never changes an active run.
+Use `owner.speedPreference.setPreferred(2)` for the next run. A real-time lock forces effective speed 1 without overwriting the preference. Use the time control to change a live run.
 
 ### Connecting a network outside with the parts
 
-`<vsil-connect network="ETH_EXT">` fetches `connections()` lazily when opened (never on page load or Tab focus), updates `LaunchDraft` (`setConnect()`), schedules canonical `check()`, and reverts unlisted targets to `none` with `data-reverted`. Set `time_policy` from script via `session.draft.update({ time_policy: 'free' })` (or `pageIntent.update({ time_policy: 'free' })` outside `<vsil-session>`). `<vsil-outside>` renders `client.outside` rows (both external `--connect` bridges and `role: bridge` participants from `check.raw.time_lock.because`) with `data-network`, `data-condition`, `data-role`, and `data-nothing-received`.
+`<vsil-connect network="ETH_EXT">` fetches `connections()` lazily when opened (never on page load or Tab focus), updates `LaunchDraft` (`setConnect()`), schedules canonical `check()`, and reverts unlisted targets to `none` with `data-reverted`. Set `time_policy` from script via `session.draft.update({ time_policy: 'free' })`. `<vsil-outside>` renders `client.outside` rows (both external `--connect` bridges and `role: bridge` participants from `check.raw.time_lock.because`) with `data-network`, `data-condition`, `data-role`, and `data-nothing-received`.
 
 ## Framework setup (5 frameworks)
 
@@ -650,20 +655,16 @@ import type { WriteOutcome, WriteQueuedInfo } from '@vehicle-sil/gui-client/elem
   standalone: true,
   schemas: [CUSTOM_ELEMENTS_SCHEMA],
   template: `
-    <vsil-status [client]="front"></vsil-status>
-    <vsil-run-controls [client]="front" [intent]="intent" label-start="Run"></vsil-run-controls>
-    <vsil-slider
-      [client]="front"
-      variable="Engine.engine.throttle"
-      (vsil-write-queued)="onQueued($event)"
-      (vsil-write-result)="onResult($event)"
-    ></vsil-slider>
-    <vsil-write
-      [client]="front"
-      variable="Engine.ecu.connected"
-      [value]="false"
-      label="Cut"
-    ></vsil-write>
+    <vsil-session [client]="front">
+      <vsil-status></vsil-status>
+      <vsil-run-controls [intent]="intent" label-start="Run"></vsil-run-controls>
+      <vsil-slider
+        variable="Engine.engine.throttle"
+        (vsil-write-queued)="onQueued($event)"
+        (vsil-write-result)="onResult($event)"
+      ></vsil-slider>
+      <vsil-write variable="Engine.ecu.connected" [value]="false" label="Cut"></vsil-write>
+    </vsil-session>
   `,
 })
 export class BenchComponent {
@@ -696,18 +697,19 @@ import type { VsilSliderElement, WriteOutcome } from '@vehicle-sil/gui-client/el
 export function BenchReact19({ front }: { front: Front }) {
   return (
     <div>
-      <vsil-status client={front} />
-      <vsil-run-controls client={front} intent={{ speed: 'max' }} labelStart="Run" />
-      <vsil-value client={front} variable="Engine.engine.speed" noUnit={false} />
-      <vsil-slider
-        client={front}
-        variable="Engine.engine.throttle"
-        onvsil-write-queued={(e) => console.log(e.detail.seq)}
-        onvsil-write-result={(e) =>
-          console.log(e.detail.ok ? e.detail.applied_at_ms : e.detail.error.code)
-        }
-      />
-      <vsil-write client={front} variable="Engine.ecu.connected" value={false} label="Cut" />
+      <vsil-session client={front}>
+        <vsil-status />
+        <vsil-run-controls intent={{ speed: 'max' }} labelStart="Run" />
+        <vsil-value variable="Engine.engine.speed" noUnit={false} />
+        <vsil-slider
+          variable="Engine.engine.throttle"
+          onvsil-write-queued={(e) => console.log(e.detail.seq)}
+          onvsil-write-result={(e) =>
+            console.log(e.detail.ok ? e.detail.applied_at_ms : e.detail.error.code)
+          }
+        />
+        <vsil-write variable="Engine.ecu.connected" value={false} label="Cut" />
+      </vsil-session>
       <vehicle-sil-timeline
         compact={true}
         variables={['Engine.*']}
@@ -891,23 +893,23 @@ function onWriteResult(event: CustomEvent<WriteOutcome>) {
 </script>
 
 <template>
-  <vsil-status :client="props.front" />
-  <vsil-run-controls :client="props.front" :intent="intent" label-start="Run" />
-  <vsil-value :client="props.front" variable="Engine.engine.speed" :noUnit="true" />
-  <vsil-slider
-    :client="props.front"
-    variable="Engine.engine.throttle"
-    @vsil-write-queued="onWriteQueued"
-    @vsil-write-result="onWriteResult"
-  />
-  <vsil-write
-    :client="props.front"
-    variable="Engine.ecu.connected"
-    :value="false"
-    label="Cut"
-    @vsil-write-queued="onWriteQueued"
-    @vsil-write-result="onWriteResult"
-  />
+  <vsil-session :client="props.front">
+    <vsil-status />
+    <vsil-run-controls :intent="intent" label-start="Run" />
+    <vsil-value variable="Engine.engine.speed" :noUnit="true" />
+    <vsil-slider
+      variable="Engine.engine.throttle"
+      @vsil-write-queued="onWriteQueued"
+      @vsil-write-result="onWriteResult"
+    />
+    <vsil-write
+      variable="Engine.ecu.connected"
+      :value="false"
+      label="Cut"
+      @vsil-write-queued="onWriteQueued"
+      @vsil-write-result="onWriteResult"
+    />
+  </vsil-session>
 </template>
 ```
 
@@ -933,24 +935,24 @@ Import `@vehicle-sil/gui-client/svelte` for `svelte-check` element and event typ
   }
 </script>
 
-<vsil-status client={front}></vsil-status>
-<vsil-run-controls client={front} {intent} label-start="Run"></vsil-run-controls>
-<vsil-time-controls client={front} speeds="0.5 1 max" stepMs={25}></vsil-time-controls>
-<vsil-value client={front} variable="Engine.engine.speed" noUnit={true}></vsil-value>
-<vsil-slider
-  client={front}
-  variable="Engine.engine.throttle"
-  onvsil-write-queued={onWriteQueued}
-  onvsil-write-result={onWriteResult}
-></vsil-slider>
-<vsil-write
-  client={front}
-  variable="Engine.ecu.connected"
-  value={false}
-  label="Cut"
-  onvsil-write-queued={onWriteQueued}
-  onvsil-write-result={onWriteResult}
-></vsil-write>
+<vsil-session client={front}>
+  <vsil-status></vsil-status>
+  <vsil-run-controls {intent} label-start="Run"></vsil-run-controls>
+  <vsil-time-controls speeds="0.5 1 max" stepMs={25}></vsil-time-controls>
+  <vsil-value variable="Engine.engine.speed" noUnit={true}></vsil-value>
+  <vsil-slider
+    variable="Engine.engine.throttle"
+    onvsil-write-queued={onWriteQueued}
+    onvsil-write-result={onWriteResult}
+  ></vsil-slider>
+  <vsil-write
+    variable="Engine.ecu.connected"
+    value={false}
+    label="Cut"
+    onvsil-write-queued={onWriteQueued}
+    onvsil-write-result={onWriteResult}
+  ></vsil-write>
+</vsil-session>
 ```
 
 ## Low-level API and see also

@@ -1,3 +1,4 @@
+import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
@@ -8,7 +9,7 @@ import type { ConfigList, CreateFrontOptions, FrontStatus } from '../index';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import './index';
-import { pageIntent, setUiText } from './index';
+import { setUiText } from './index';
 
 const created = vi.hoisted(() => ({
   calls: [] as (string | CreateFrontOptions | undefined)[],
@@ -45,7 +46,6 @@ beforeEach(() => {
 afterEach(() => {
   document.body.replaceChildren();
   setUiText(null);
-  pageIntent.reset();
 });
 
 describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () => {
@@ -175,7 +175,6 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
     await settle();
     expect(b.subscriptions()).toBe(0);
   });
-
   it('creates an owned Front once at connectedCallback after attributes/properties are set, and closes only after microtask if still disconnected', async () => {
     const session = document.createElement('vsil-session');
     session.url = 'http://127.0.0.1:8765/';
@@ -787,7 +786,7 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
 });
 
 describe('LaunchDraft per-<vsil-session> isolation and explicit sharing', () => {
-  it('isolates LaunchDraft per <vsil-session> instance (even on shared Front) and leaves pageIntent unchanged', async () => {
+  it('isolates LaunchDraft per <vsil-session> instance (even on shared Front)', async () => {
     const frontA = fakeFront();
     const frontB = fakeFront();
     frontA.spies.configs.mockResolvedValue({
@@ -825,7 +824,6 @@ describe('LaunchDraft per-<vsil-session> isolation and explicit sharing', () => 
 
     expect(sessionA.draft.get().file).toBe('a1.yaml');
     expect(sessionB.draft.get().file).toBe('b1.yaml');
-    expect(pageIntent.getFile()).toBeNull();
 
     // Selecting a2.yaml in session A updates only session A and triggers scenario fetch for a2.yaml.
     const selA = cfgA.querySelector('select')!;
@@ -835,7 +833,6 @@ describe('LaunchDraft per-<vsil-session> isolation and explicit sharing', () => 
 
     expect(sessionA.draft.get().file).toBe('a2.yaml');
     expect(sessionB.draft.get().file).toBe('b1.yaml');
-    expect(pageIntent.getFile()).toBeNull();
     expect(frontA.spies.scenarios).toHaveBeenLastCalledWith({
       file: 'a2.yaml',
       signal: expect.any(AbortSignal),
@@ -856,48 +853,6 @@ describe('LaunchDraft per-<vsil-session> isolation and explicit sharing', () => 
     runA.querySelector<HTMLButtonElement>('button[data-action="start"]')!.click();
     expect(frontA.spies.start).toHaveBeenLastCalledWith({}, { file: 'override.yaml' });
   });
-
-  it('supports SubscribeOptions (signal + immediate), duplicate listeners, and atomic FILE_SCOPED_FIELDS clearing on pageIntent', () => {
-    const ctrl = new AbortController();
-    const calls: string[] = [];
-    const fn = () => calls.push('hit');
-
-    const off1 = pageIntent.subscribe(fn, { immediate: true, signal: ctrl.signal });
-    const off2 = pageIntent.subscribe(fn);
-    expect(calls).toEqual(['hit']);
-
-    pageIntent.setFile('a.yaml');
-    pageIntent.update({
-      variant: 'v1',
-      scenario: 'scenarios/a.yaml',
-      case: 'c1',
-      connect: { CAN1: 'vcan0' },
-      record_can: true,
-      start_paused: true,
-    });
-    expect(pageIntent.get()).toMatchObject({
-      variant: 'v1',
-      scenario: 'scenarios/a.yaml',
-      case: 'c1',
-      connect: { CAN1: 'vcan0' },
-      record_can: true,
-      start_paused: true,
-    });
-
-    ctrl.abort();
-    // Pre-mount setFile atomically clears all FILE_SCOPED_FIELDS while preserving independent options.
-    pageIntent.setFile('b.yaml');
-    expect(pageIntent.getFile()).toBe('b.yaml');
-    expect(pageIntent.get()).toEqual({ record_can: true, start_paused: true });
-
-    off1();
-    off2();
-    const countBeforeReset = calls.length;
-    pageIntent.reset();
-    expect(calls.length).toBe(countBeforeReset);
-    expect(pageIntent.getFile()).toBeNull();
-    expect(pageIntent.get()).toEqual({});
-  });
 });
 
 describe('<vsil-config-select>', () => {
@@ -908,8 +863,7 @@ describe('<vsil-config-select>', () => {
       truncated: false,
     });
     const el = document.createElement('vsil-config-select');
-    el.client = front;
-    document.body.append(el);
+    scope(front).append(el);
     await settle();
 
     const select = el.querySelector('select')!;
@@ -934,20 +888,19 @@ describe('<vsil-config-select>', () => {
     });
     const events: (string | null)[] = [];
     const el2 = document.createElement('vsil-config-select');
-    el2.client = front2;
     el2.addEventListener('vsil-config-change', (ev) => events.push(ev.detail.file));
-    document.body.append(el2);
+    scope(front2).append(el2);
     await settle();
 
     const select2 = el2.querySelector('select')!;
     expect(select2.disabled).toBe(false);
     expect([...select2.options].map((o) => o.value)).toEqual(['alpha.yaml', 'beta.yaml']);
     expect(select2.value).toBe('alpha.yaml');
-    expect(pageIntent.getFile()).toBe('alpha.yaml');
+    expect(scope(front2).draft.get().file).toBe('alpha.yaml');
 
     select2.value = 'beta.yaml';
     select2.dispatchEvent(new Event('change'));
-    expect(pageIntent.getFile()).toBe('beta.yaml');
+    expect(scope(front2).draft.get().file).toBe('beta.yaml');
     expect(el2.value).toBe('beta.yaml');
     expect(events).toEqual(['beta.yaml']);
   });
@@ -1112,12 +1065,13 @@ describe('<vsil-config-select>', () => {
     document.body.append(session);
     await settle();
 
+    run.draft = scope(explicitFront).draft;
     run.client = explicitFront;
     run.startPaused = true;
     expect(session.draft.get().selection.start_paused).toBe(false);
     await settle();
     expect(session.draft.get().selection.start_paused).toBe(false);
-    expect(pageIntent.get().start_paused).toBe(true);
+    expect(scope(explicitFront).draft.get().selection.start_paused).toBe(true);
     expect(run.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!.checked).toBe(
       true,
     );
@@ -1662,4 +1616,128 @@ describe('<vsil-config-select>', () => {
     expect(front.spies.start).toHaveBeenCalledTimes(1);
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'a.yaml' });
   });
+});
+
+it('keeps a fixed file draft through a synchronous child move and retires it after removal', async () => {
+  const front = fakeFront();
+  const host = scope(front);
+  const run = document.createElement('vsil-run-controls');
+  run.file = 'fixed.yaml';
+  host.append(run);
+  await settle();
+  const box = run.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  box.click();
+  expect(box.checked).toBe(true);
+  host.append(run);
+  await settle();
+  expect(run.querySelector<HTMLInputElement>('input[type=checkbox]')!.checked).toBe(true);
+  run.remove();
+  await settle();
+  host.append(run);
+  await settle();
+  expect(run.querySelector<HTMLInputElement>('input[type=checkbox]')!.checked).toBe(false);
+  host.remove();
+  await settle();
+  expect(front.subscriptions()).toBe(0);
+});
+
+it('keeps the remounted session alive when draft disposal reconnects it', async () => {
+  const host = document.createElement('vsil-session');
+  document.body.append(host);
+  const front = host.front;
+  const speed = host.speedPreference;
+  const old = host.draft;
+  old.subscribe((s) => {
+    if (s.disposed) document.body.append(host);
+  });
+  host.remove();
+  await settle();
+  expect(host.isConnected).toBe(true);
+  expect(host.front).toBe(front);
+  expect(host.speedPreference).toBe(speed);
+  expect(speed.get().disposed).toBe(false);
+  expect(host.draft).not.toBe(old);
+  host.remove();
+  await settle();
+  expect(speed.get().disposed).toBe(true);
+});
+
+for (const resource of ['draft', 'speedPreference'] as const) {
+  it(`retires old fixed files before a synchronous DOM move from ${resource} disposal`, async () => {
+    const a = fakeFront(),
+      b = fakeFront();
+    const host = scope(a);
+    const run = document.createElement('vsil-run-controls');
+    run.file = 'fixed.yaml';
+    host.append(run);
+    await settle();
+    run.querySelector<HTMLInputElement>('[data-option=start-paused]')!.click();
+    host[resource].subscribe((s) => {
+      if (s.disposed) document.body.append(host);
+    });
+    host.client = b;
+    await settle();
+    expect(a.subscriptions()).toBe(0);
+    for (const intent of [null, {}]) {
+      run.intent = intent;
+      run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+      await settle();
+    }
+    expect(a.spies.start).not.toHaveBeenCalled();
+    expect(b.spies.start.mock.calls).toEqual([
+      [{}, { file: 'fixed.yaml' }],
+      [{}, { file: 'fixed.yaml' }],
+    ]);
+    host.remove();
+    await settle();
+    expect(b.subscriptions()).toBe(0);
+  });
+}
+
+it('reading a detached session during disposal does not subscribe again', async () => {
+  const front = fakeFront();
+  const host = scope(front);
+  const draft = host.draft,
+    speed = host.speedPreference;
+  const reads: unknown[] = [];
+  draft.subscribe((s) => {
+    if (s.disposed) reads.push(host.draft);
+  });
+  speed.subscribe((s) => {
+    if (s.disposed) reads.push(host.speedPreference);
+  });
+  host.remove();
+  await settle();
+  expect(reads).toEqual([draft, speed]);
+  expect(front.subscriptions()).toBe(0);
+  document.body.append(host);
+  expect(host.draft).not.toBe(draft);
+  host.remove();
+  await settle();
+  expect(front.subscriptions()).toBe(0);
+});
+
+it('honors detached edits on moves and releases first-time reads during teardown', async () => {
+  const front = fakeFront();
+  const host = scope(front);
+  host.file = 'a.yaml';
+  host.draft.update({ variant: 'old' });
+  host.remove();
+  host.file = 'b.yaml';
+  host.draft.update({ variant: 'new' });
+  document.body.append(host);
+  await settle();
+  expect(host.draft.get().startRequest).toMatchObject({
+    file: 'b.yaml',
+    intent: { variant: 'new' },
+  });
+  host.remove();
+  await settle();
+  const another = scope(front);
+  another.speedPreference.subscribe((s) => {
+    if (s.disposed) void another.draft.get();
+  });
+  another.remove();
+  await settle();
+  expect(front.subscriptions()).toBe(0);
 });

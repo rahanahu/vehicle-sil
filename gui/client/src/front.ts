@@ -1350,7 +1350,8 @@ function pageOptions(): ConnectOptions {
 
 /**
  * Connects to the GUI server and returns the front door. Without options (in the browser) it connects once and returns
- * the same connection to every caller: the parts of a page share it. With options or a server URL string it makes a
+ * the same connection to each caller and standalone displays and writes. Use session.front for a session.
+ * With options or a server URL string it makes a
  * connection of its own (close it with `close()`). A failure to connect is not remembered: the next call connects again.
  */
 export function connect(): Promise<Front>;

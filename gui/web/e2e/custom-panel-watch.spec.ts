@@ -276,6 +276,7 @@ function extractPublishedRecipe5Module(readmeFile: 'README.md' | 'README.ja.md')
   // Only adapt the module path (for `--web` /vsil/ serving) and the fake launcher's variable name
   // (`engine.throttle` -> `engine.demand`, matching `starter.spec.ts`); execute Recipe 5's exact logic verbatim.
   return transpiled.outputText
+    .replaceAll('@vehicle-sil/gui-client/elements', '/vsil/vehicle-sil-gui-elements.mjs')
     .replaceAll("'@vehicle-sil/gui-client'", "'/vsil/vehicle-sil-gui-client.mjs'")
     .replaceAll('"@vehicle-sil/gui-client"', '"/vsil/vehicle-sil-gui-client.mjs"')
     .replaceAll("'Engine.engine.throttle'", "'Engine.engine.demand'")
@@ -289,13 +290,14 @@ function recipe5Html(title: string, scriptSrc: string): string {
     <meta charset="utf-8" />
     <title>${title}</title>
     <link rel="stylesheet" href="/vsil/vehicle-sil-elements.css" />
-    <script type="module" src="/vsil/vehicle-sil-gui-elements.mjs"></script>
     <script type="module" src="${scriptSrc}"></script>
   </head>
   <body>
-    <vsil-status></vsil-status>
-    <vsil-run-controls></vsil-run-controls>
-    <vsil-time-controls speeds="1 max"></vsil-time-controls>
+    <vsil-session>
+      <vsil-status></vsil-status>
+      <vsil-run-controls></vsil-run-controls>
+      <vsil-time-controls speeds="1 max"></vsil-time-controls>
+    </vsil-session>
   </body>
 </html>
 `;

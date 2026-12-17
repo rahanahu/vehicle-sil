@@ -1,3 +1,4 @@
+import { scope } from './test-scope';
 import { ActionError, createFront } from '../index';
 import type { CheckResult, ConnectEntry, Finding, Outside } from '../index';
 import { FakeHttp } from '../testing/fake-http';
@@ -6,7 +7,6 @@ import { helloMsg } from '../testing/front-harness';
 import { buildProtocolExample } from '../testing/protocol-fixtures';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
-import { pageIntent } from './index';
 
 const settle = () => vi.advanceTimersByTimeAsync(0);
 
@@ -17,8 +17,11 @@ async function mount<K extends 'vsil-connect' | 'vsil-outside'>(
 ): Promise<HTMLElementTagNameMap[K]> {
   const part = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
-  part.client = front;
-  document.body.append(part);
+  if ('draft' in part || 'speedPreference' in part) scope(front).append(part);
+  else {
+    part.client = front;
+    document.body.append(part);
+  }
   await settle();
   return part;
 }
@@ -73,7 +76,7 @@ const checked = (findings: Finding[], because: string[] = []): CheckResult => {
 const options = (select: HTMLSelectElement) =>
   [...select.options].map((o) => [o.value, o.textContent, o.disabled]);
 
-/** Longer than the part waits for the page intent to settle before it checks. */
+/** Longer than the part waits for the session draft to settle before it checks. */
 const settleCheck = () => vi.advanceTimersByTimeAsync(300);
 
 /** A promise and the functions that end it. */
@@ -102,7 +105,6 @@ beforeEach(() => vi.useFakeTimers());
 
 afterEach(() => {
   document.body.replaceChildren();
-  pageIntent.update({ connect: undefined, time_policy: undefined, scenario: '' });
   vi.useRealTimers();
 });
 
@@ -174,7 +176,7 @@ describe('<vsil-connect>', () => {
     ]);
   });
 
-  it('writes the choice into the page intent, checks it once it settles and shows the findings as written', async () => {
+  it('writes the choice into the session draft, checks it once it settles and shows the findings as written', async () => {
     const front = fakeFront();
     front.spies.connections.mockResolvedValue(LIST);
     front.spies.check.mockResolvedValue(
@@ -209,13 +211,13 @@ describe('<vsil-connect>', () => {
       ),
     );
     front.spies.scenarios.mockResolvedValue([{ name: 's.yaml', path: 's.yaml', title: null }]);
-    pageIntent.update({ scenario: 's.yaml', connect: { CAN1: 'can0', CAN9: 'none' } });
+    scope(front).draft.update({ scenario: 's.yaml', connect: { CAN1: 'can0', CAN9: 'none' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
     const select = part.querySelector('select')!;
     await open(select);
     choose(select, 'eth1'); // moving through the choices with the arrows checks the last one only
     choose(select, 'eth0');
-    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0', CAN9: 'none', ETH_EXT: 'eth0' });
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'can0', ETH_EXT: 'eth0' });
     expect(part.dataset['chosen']).toBe('eth0');
     expect(front.spies.check).not.toHaveBeenCalled();
     await settleCheck();
@@ -237,19 +239,19 @@ describe('<vsil-connect>', () => {
     front.spies.check.mockResolvedValue(
       checked([finding({ code: 'outside-not-real-time', message: 'free.' })], ['ETH_EXT']),
     );
-    pageIntent.update({ time_policy: 'free' });
+    scope(front).draft.update({ time_policy: 'free' });
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(2);
     expect(lines(part, 'vsil-findings')).toEqual(['free.']);
-    pageIntent.update({ time_policy: 'free' }); // the same intent again: nothing new to check
+    scope(front).draft.update({ time_policy: 'free' }); // the same intent again: nothing new to check
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(2);
 
     // SIL Kit only takes the network out of connect, and its findings go
     choose(select, 'none');
-    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0', CAN9: 'none' });
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'can0' });
     expect(lines(part, 'vsil-findings')).toEqual([]);
-    pageIntent.update({ scenario: '' });
+    scope(front).draft.update({ scenario: null });
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(2);
   });
@@ -259,7 +261,7 @@ describe('<vsil-connect>', () => {
     front.spies.check.mockResolvedValue(
       checked([finding({ code: 'outside-speed-set', message: 'real time.' })], ['OTHER']),
     );
-    pageIntent.update({ connect: { ETH_EXT: 'eth0' } });
+    scope(front).draft.update({ connect: { ETH_EXT: 'eth0' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(1);
@@ -272,7 +274,7 @@ describe('<vsil-connect>', () => {
     // parts ask for the same intent and file, which `check()` sends once (front.spec)
     const answer = deferred<CheckResult>();
     front.spies.check.mockReturnValue(answer.promise);
-    pageIntent.update({ connect: { CAN1: 'can0', CAN2: 'can0' } });
+    scope(front).draft.update({ connect: { CAN1: 'can0', CAN2: 'can0' } });
     const first = await mount('vsil-connect', front, { network: 'CAN1' });
     const second = await mount('vsil-connect', front, { network: 'CAN2' });
     expect(first.querySelector('select')!.value).toBe('can0');
@@ -307,12 +309,12 @@ describe('<vsil-connect>', () => {
     );
     const signal = (n: number) =>
       (front.spies.check.mock.calls[n]![1] as { signal: AbortSignal }).signal;
-    pageIntent.update({ connect: { ETH_EXT: 'eth0' } });
+    scope(front).draft.update({ connect: { ETH_EXT: 'eth0' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
     await settleCheck();
     expect(signal(0).aborted).toBe(false);
     // The screen changed the intent: the check of the intent before is not wanted
-    pageIntent.update({ time_policy: 'free' });
+    scope(front).draft.update({ time_policy: 'free' });
     expect(signal(0).aborted).toBe(true);
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(2);
@@ -320,7 +322,7 @@ describe('<vsil-connect>', () => {
     // Back to SIL Kit only
     choose(part.querySelector('select')!, 'none');
     expect(signal(1).aborted).toBe(true);
-    pageIntent.update({ connect: { ETH_EXT: 'eth0' } });
+    scope(front).draft.update({ connect: { ETH_EXT: 'eth0' } });
     await settleCheck();
     // The part leaves
     part.remove();
@@ -328,7 +330,7 @@ describe('<vsil-connect>', () => {
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(3);
     expect(lines(part, 'vsil-findings')).toEqual([]);
-    pageIntent.update({ time_policy: undefined });
+    scope(front).draft.update({ time_policy: null });
   });
 
   it('drops the answer of a check that a newer choice has overtaken', async () => {
@@ -372,7 +374,7 @@ describe('<vsil-connect>', () => {
     expect(front.spies.connections).toHaveBeenCalledTimes(2);
     expect(front.spies.check).toHaveBeenCalledTimes(2);
     expect(lines(part, 'vsil-findings')).toEqual([]);
-    expect(pageIntent.get().connect).toEqual({ ETH_EXT: 'eth0' });
+    expect(scope(front).draft.get().selection.connect).toEqual({ ETH_EXT: 'eth0' });
 
     // Refused again after the new list: it stops there and shows the sentence
     front.spies.check.mockRejectedValue(refusal);
@@ -389,7 +391,7 @@ describe('<vsil-connect>', () => {
     front.spies.check.mockRejectedValue(
       new ActionError('target-not-listed', 'list it again.', 'refused'),
     );
-    pageIntent.update({ connect: { ETH_EXT: 'eth0' } });
+    scope(front).draft.update({ connect: { ETH_EXT: 'eth0' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
     await settleCheck();
     expect(lines(part, 'vsil-findings')).toEqual(['list it again.']);
@@ -399,12 +401,12 @@ describe('<vsil-connect>', () => {
   it('says so when a new list takes the choice back to SIL Kit only, until the user chooses again', async () => {
     const front = fakeFront();
     front.spies.connections.mockResolvedValue(LIST);
-    pageIntent.update({ connect: { ETH_EXT: 'packet:eth0' } });
+    scope(front).draft.update({ connect: { ETH_EXT: 'packet:eth0' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
     const select = part.querySelector('select')!;
     expect(select.value).toBe('packet:eth0');
     await open(select);
-    expect(pageIntent.get().connect).toBeUndefined();
+    expect(scope(front).draft.get().selection.connect).toEqual({});
     expect(select.value).toBe('none');
     expect(part.dataset['reverted']).toBe('packet:eth0');
     expect(lines(part, 'vsil-why').at(-1)).toBe(
@@ -412,7 +414,7 @@ describe('<vsil-connect>', () => {
     );
     expect(lines(part, 'vsil-findings')).toEqual([]);
 
-    pageIntent.update({ connect: { ETH_EXT: 'tap:lo' } });
+    scope(front).draft.update({ connect: { ETH_EXT: 'tap:lo' } });
     await open(select);
     expect(part.dataset['reverted']).toBe('tap:lo');
     expect(lines(part, 'vsil-why').at(-1)).toBe(
@@ -428,13 +430,13 @@ describe('<vsil-connect>', () => {
 
   it('shows a choice of the page as written, and takes that option away when the choice changes', async () => {
     const front = fakeFront();
-    pageIntent.update({ connect: { ETH_EXT: 'eth9' } });
+    scope(front).draft.update({ connect: { ETH_EXT: 'eth9' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
     const select = part.querySelector('select')!;
     expect(part.dataset['chosen']).toBe('eth9');
-    pageIntent.update({ connect: { ETH_EXT: 'eth8' } });
+    scope(front).draft.update({ connect: { ETH_EXT: 'eth8' } });
     expect(options(select).map(([value]) => value)).toEqual(['none', 'eth8']);
-    pageIntent.update({ connect: undefined });
+    scope(front).draft.update({ connect: {} });
     expect(options(select).map(([value]) => value)).toEqual(['none']);
   });
 
@@ -454,23 +456,25 @@ describe('<vsil-connect>', () => {
     expect(part.dataset['error']).toBeUndefined();
   });
 
-  it('preserves connect in pageIntent on DOM disconnect and attribute change (never wipes draft on disconnect) while stopping checks', async () => {
+  it('preserves connect in the session draft on DOM disconnect and attribute change (never wipes draft on disconnect) while stopping checks', async () => {
     const front = fakeFront();
-    pageIntent.update({ connect: { ETH_A: 'eth0', CAN1: 'can0' } });
+    scope(front).draft.update({ connect: { ETH_A: 'eth0', CAN1: 'can0' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_A' });
     part.setAttribute('network', 'ETH_B');
     await settle();
     // Preserved across attribute change and DOM disconnect; only explicit selection or file change clears it.
-    expect(pageIntent.get().connect).toEqual({ ETH_A: 'eth0', CAN1: 'can0' });
-    pageIntent.update({ connect: { CAN1: 'can0', ETH_B: 'eth1' } });
+    expect(scope(front).draft.get().selection.connect).toEqual({ ETH_A: 'eth0', CAN1: 'can0' });
+    scope(front).draft.update({ connect: { CAN1: 'can0', ETH_B: 'eth1' } });
     part.remove();
-    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0', ETH_B: 'eth1' });
+    expect(scope(front).draft.get().selection.connect).toEqual({ CAN1: 'can0', ETH_B: 'eth1' });
     await settleCheck();
     expect(front.spies.check).not.toHaveBeenCalled(); // nothing is checked for a part that has left
+    scope(front).remove();
+    await settle();
     expect(front.subscriptions()).toBe(0);
   });
 
-  it('lists and checks the file that its file attribute names with AbortSignal, and clears connect when pageIntent changes file', async () => {
+  it('lists and checks the file that its file attribute names with AbortSignal, and clears connect when the session draft changes file', async () => {
     const front = fakeFront();
     front.spies.connections.mockResolvedValue(LIST);
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT', file: 'connect.yaml' });
@@ -488,9 +492,9 @@ describe('<vsil-connect>', () => {
       { connect: { ETH_EXT: 'eth0' } },
       { file: 'connect.yaml', signal: expect.any(AbortSignal) },
     );
-    pageIntent.setFile('other.yaml');
+    scope(front).draft.setFile('other.yaml');
     await settle();
-    expect(pageIntent.get().connect).toBeUndefined();
+    expect(scope(front).draft.get().selection.connect).toEqual({});
     part.remove();
   });
 
@@ -502,6 +506,8 @@ describe('<vsil-connect>', () => {
     await settle();
     expect(part.querySelector('[role=alert]')).toBeNull();
     part.remove();
+    scope(front).remove();
+    await settle();
     expect(front.subscriptions()).toBe(0);
     expect(part.dataset['network']).toBeUndefined();
   });

@@ -153,9 +153,11 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
   </head>
   <body>
     <h1>エンジンの回転数</h1>
-    <vsil-status></vsil-status>
-    <vsil-run-controls></vsil-run-controls>
-    <p>Engine.engine.speed: <vsil-value variable="Engine.engine.speed"></vsil-value></p>
+    <vsil-session>
+      <vsil-status></vsil-status>
+      <vsil-run-controls></vsil-run-controls>
+      <p>Engine.engine.speed: <vsil-value variable="Engine.engine.speed"></vsil-value></p>
+    </vsil-session>
   </body>
 </html>
 ```
@@ -175,9 +177,9 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | `on`、`off` | bool の変数で、true と false に出す文字です（`on="LOST" off="ok"` なら `LOST` か `ok` と出ます）。指定しないと `on` と `off` と出ます。 |
 | `no-unit` | 単位を出しません（`1200 rpm` でなく `1200`）。 |
 
-部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。`<vsil-slider>`・`<vsil-value>`・`<vsil-write>` のほかに、型付きの入力部品（`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-momentary>`）、バス別方向別遮断操作部品（`<vsil-bus-gates>`）、時間の操作、構成/シナリオ選択部品（`<vsil-variant-select>`・`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>`）も用意されています。独自の画面から `variant` や型付きの `params` を渡すときは、`pageIntent.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。Vite などのバンドラー環境では同じベースライン CSS を `@vehicle-sil/gui-client/elements.css` から import でき、`@vehicle-sil/gui-client/vite` の `vehicleSilViteProxy()` で `/api`・`/ws`・`/vsil`・`/timeline`・`/panels`・`/can-exports` をまとめて `vehicle-sil-gui` へプロキシできます。
+部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。`<vsil-slider>`・`<vsil-value>`・`<vsil-write>` のほかに、型付きの入力部品（`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-momentary>`）、バス別方向別遮断操作部品（`<vsil-bus-gates>`）、時間の操作、構成/シナリオ選択部品（`<vsil-variant-select>`・`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>`）も用意されています。独自の画面から `variant` や型付きの `params` を渡すときは、`owner.draft.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。Vite などのバンドラー環境では同じベースライン CSS を `@vehicle-sil/gui-client/elements.css` から import でき、`@vehicle-sil/gui-client/vite` の `vehicleSilViteProxy()` で `/api`・`/ws`・`/vsil`・`/timeline`・`/panels`・`/can-exports` をまとめて `vehicle-sil-gui` へプロキシできます。
 
-`<vsil-run-controls>` は、ページが速さを選んだときだけ速さを送ります。選ばないと、GUI サーバーが実時間で始めます。GUI から始める実行は既定で実時間、コマンドラインと Python から始める実行は既定で最速です。もっと速く始めるには、自分のスクリプトから `pageIntent.update({ speed: 'max' })` を呼ぶか（`pageIntent` は `/vsil/vehicle-sil-gui-elements.mjs` が export しています）、部品の `intent` プロパティに `speed` を入れます。`<vsil-time-controls>` は、「Start」の前は次の実行の速さ（ページの選択、なければサーバーの既定）を表示して変えられます。始まった後は、その実行の速さを変えます。
+以下の例では `const owner = document.querySelector("vsil-session")` とします。希望速度は `owner.speedPreference.setPreferred("max")` で指定します。
 
 このページにはスクリプトがないので、`main.js` はもう使いません。`main.js` と `style.css` は消してかまいません（テンプレートにあるのは、「自分のスクリプト」と独自テーマの上書き見本としてです。その README を見てください）。`/vsil/vehicle-sil-elements.css` を読み込むと `[hidden]`・`.tabnum`・間隔・`.vsil-caution` とエラー表示の区別・`forced-colors` の既定スタイルが入り、テンプレートの `style.css` のように `data-*` 属性で上書き・差し替えできます。
 
@@ -186,7 +188,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | 項目 | 内容 |
 |---|---|
 | 名前 | この実行にない名前は、ページのエラーにはなりません。部品が「this variable is not in the current run: check the names (ECU and variable)」と表示します。 |
-| 接続は 1 本 | 部品はページの接続を共有します。自分のスクリプトも同じ接続を使います。テンプレートの `main.js` の `connect()` が同じ接続を返します。断られた開始、停止、時間の操作は `<vsil-status>` に出ます。断られた変数の書き込みは、その変数を出している部品（たとえばスライダー）の所と、自分のスクリプトが受ける `ActionError` に出ます。 |
+| 接続は 1 本 | 部品と `main.js` は親の `<vsil-session>` の `front` を使います。別途 `connect()` を呼ぶと接続が 2 本になることがあります。断られた開始、停止、時間の操作は `<vsil-status>` に出ます。断られた変数の書き込みは、その変数を出している部品（たとえばスライダー）の所と、自分のスクリプトが受ける `ActionError` に出ます。 |
 | ボタンが使えない理由 | 今は仕事をできない部品（実行がないときの「Stop」）は `aria-disabled="true"` になり、理由のコードが `data-reason` に入ります。文はスクリーンリーダーが読み、空の説明や自明な `QUIET` 理由（`not-running`、`offline`、`connecting`、`already-running`、`paused`、`not-paused`、`not-stopping`、`already-stopping`、`starting`）は `hidden` が付いてレイアウトを乱しません。`.vsil-why` や `.vsil-note` に CSS を当てるときは `:not([hidden])` を使ってください（[gui-custom-screen.md](../gui-custom-screen.md#部品のスタイリングと書き込みイベントの購読) の「部品のスタイリングと書き込みイベントの購読」）。 |
 | 書き込みイベントと状態 | `<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>`・`<vsil-bus-gates>` はバブリングする `vsil-write-queued` / `vsil-write-result` カスタムイベントを発火し、CSS 向けに `data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を設定します（`examples/gui_starter/style.css` 参照）。 |
 
@@ -311,26 +313,71 @@ rm token.header
 | `<vsil-connect network="...">` | 次の実行でネットワークをつなぐ先。最初は `SIL Kit only (not connected)` です。先の一覧は、開いたときにだけ取ります。一覧は GUI サーバーが動いている PC のもので、ブラウザーの PC のものではありません。選ぶと、その選択について check が言うことを、ランチャーの文のまま出します（たとえば、実行が実時間を保つこと）。`<vsil-run-controls>` の「Start」は、この選択で開始します。 |
 | `<vsil-outside>` | 実行中、つないだネットワークごとに 1 行: リンクかバス、状態、フレームの数。なければ何も出しません。 |
 
-外につないだ実行は実時間を保つので、一時停止とステップは使えません。それでも使うときは、つないだ先が実時間でないメッセージを受けても困らないときだけ、自分のスクリプトで時間の方針を決めます: `pageIntent.update({ time_policy: 'free' })`（`pageIntent` は `/vsil/vehicle-sil-gui-elements.mjs` が export します。それが何を意味するかは check が言います）。
+外につないだ実行は実時間を保つので、一時停止とステップは使えません。それでも使うときは、つないだ先が実時間でないメッセージを受けても困らないときだけ、自分のスクリプトで時間の方針を決めます: `owner.draft.update({ time_policy: 'free' })`。
 
 試験台は、選択を[要求ファイル](../simulation-run.md#要求ファイル--request)に持てます。スクリプトで、要求ファイルを次の実行の選択に読み込み、選択を要求ファイルとして保存できます。GUI サーバーはファイルを書きません。
 
-```js
-import { pageIntent } from '/vsil/vehicle-sil-gui-elements.mjs';
+この例では、同じ構成用の信頼できるバージョン 1 のファイルを使います。GUI 対応項目のみを含み、シナリオは構成ファイルのディレクトリ配下にあるものとします。接続を維持する親の `<vsil-session id="connection">` に空の `<div id="bench">` を置き、ファイル入力と保存ボタンは div の外に置きます。構成ファイルは GUI ルートからの相対パスで指定します。読込み時は新しいパネルの設定を完成させてから表示を切り替えます。保存対象は有効な起動要求です。編集中の値やステップ 0 の変数書込みは含みません。
 
-// <input type="file" id="request">: read the request file that the user picks
+```js
+const connection = document.querySelector('#connection');
+const bench = document.querySelector('#bench');
+const config = 'bench/simulation.yaml';
+const directory = config.slice(0, config.lastIndexOf('/') + 1);
+
+function panel({ speed, ...patch }) {
+  const next = document.createElement('vsil-session');
+  next.client = connection.front;
+  next.file = config;
+  next.speedPreference.setPreferred(speed ?? null);
+  next.draft.update(patch);
+  for (const network of Object.keys(patch.connect ?? {})) {
+    const choice = document.createElement('vsil-connect');
+    choice.setAttribute('network', network);
+    next.append(choice);
+  }
+  for (const name of ['vsil-scenario-select', 'vsil-run-controls', 'vsil-time-controls']) {
+    next.append(document.createElement(name));
+  }
+  return next;
+}
+bench.replaceChildren(panel({}));
+
 document.querySelector('#request').addEventListener('change', async (event) => {
-  const request = JSON.parse(await event.target.files[0].text());
-  delete request.$schema; // for an editor only
-  pageIntent.reset(request);
+  const input = event.target;
+  const file = input.files[0];
+  if (!file) return;
+  const owner = bench.firstElementChild;
+  const draft = owner.draft;
+  const before = draft.get();
+  const preference = owner.speedPreference;
+  const preferred = preference.get().preferred;
+  const { vehicle_sil_run_request, $schema, ...patch } = JSON.parse(await file.text());
+  if (file !== input.files[0] || owner !== bench.firstElementChild || !owner.isConnected ||
+      owner.front !== connection.front || preference !== owner.speedPreference ||
+      preference.get().preferred !== preferred || draft !== owner.draft ||
+      draft.get().revision !== before.revision || before.file !== config) {
+    throw new Error('Launch settings changed during import');
+  }
+  if (vehicle_sil_run_request !== 1) throw new Error('Unsupported request version');
+  if (patch.scenario) patch.scenario = directory + patch.scenario;
+  bench.replaceChildren(panel(patch));
 });
-// <button type="button" id="save">: save the choice of the next run as a request file
+
 document.querySelector('#save').addEventListener('click', () => {
-  const text = JSON.stringify({ vehicle_sil_run_request: 1, ...pageIntent.get() }, null, 2);
+  const plan = bench.firstElementChild.draft.get().startRequest;
+  if (!plan || plan.file !== config) throw new Error('Check launch choices first');
+  const request = { vehicle_sil_run_request: 1, ...plan.intent };
+  if (request.scenario) {
+    if (!request.scenario.startsWith(directory)) throw new Error('Unexpected scenario directory');
+    request.scenario = request.scenario.slice(directory.length);
+  }
+  const text = JSON.stringify(request, null, 2);
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
   link.download = 'request.json';
   link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 0);
 });
 ```
 

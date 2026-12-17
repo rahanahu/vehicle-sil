@@ -1,11 +1,8 @@
-// The parts (custom elements) of a page that uses the front door: `import '@vehicle-sil/gui-client/elements'` defines
-// all 21 `<vsil-*>` elements. They draw what `Front` returns, use an enclosing `<vsil-session>` (or explicit `.client`,
-// else the page's shared `connect()`), and have no styles of their own. This entry needs a browser (DOM); the main entry
-// does not import it.
+// Importing @vehicle-sil/gui-client/elements registers the 21 custom elements.
+// Launch and time controls require a session or explicit handles. Standalone
+// displays and writes may share connect(). The main entry stays DOM-free.
 import { DEFAULT_UI_TEXT, setUiText } from '../index';
 import type { UiTextDictionary, UiTextInput, UiTextKey, UiTextResolver } from '../index';
-import { pageIntent } from './page-intent';
-import type { IntentPatch, IntentStore } from './page-intent';
 import { VsilPartElement } from './part';
 import { setReasonText } from './reasons';
 import type { ReasonText } from './reasons';
@@ -47,12 +44,10 @@ import {
   VsilWritingVariablePartElement,
 } from './variable-parts';
 
-export { DEFAULT_UI_TEXT, pageIntent, setReasonText, setUiText };
+export { DEFAULT_UI_TEXT, setReasonText, setUiText };
 export type {
   BooleanAttr,
   ElementContract,
-  IntentPatch,
-  IntentStore,
   ReasonText,
   SliderCommitMode,
   UiTextDictionary,

@@ -29,103 +29,109 @@ import type {
   standalone: true,
   schemas: [CUSTOM_ELEMENTS_SCHEMA],
   template: `
-    <vsil-session #sessionRef url="http://127.0.0.1:8080/" token="tok" [watchPeriodMs]="50">
-      <vsil-config-select #configRef [client]="front" value="simulation.yaml"></vsil-config-select>
+    <vsil-session
+      [client]="front"
+      #sessionRef
+      url="http://127.0.0.1:8080/"
+      token="tok"
+      [watchPeriodMs]="50"
+    >
+      <vsil-config-select #configRef value="simulation.yaml"></vsil-config-select>
       <vsil-status [client]="front"></vsil-status>
+
+      <vsil-run-controls
+        [intent]="intent"
+        label-start="Run"
+        [labelStop]="'Stop'"
+        file="bench.yaml"
+      ></vsil-run-controls>
+      <vsil-time-controls [stepMs]="25" speeds="0.5 1 max"></vsil-time-controls>
+      <vsil-value
+        [client]="front"
+        [variable]="varName()"
+        [periodMs]="20"
+        [noUnit]="noUnit()"
+        on="ON"
+        off="off"
+      ></vsil-value>
+      <vsil-meter
+        #meterRef
+        [client]="front"
+        variable="Dash.d.speed"
+        [periodMs]="20"
+        [min]="0"
+        [max]="4000"
+        [low]="500"
+        [high]="3500"
+        [optimum]="2000"
+        [noUnit]="false"
+        quiet="stale-peer"
+      ></vsil-meter>
+      <vsil-slider
+        #sliderRef
+        [client]="front"
+        variable="Engine.e.throttle"
+        period-ms="20"
+        [step]="5"
+        [min]="0"
+        [max]="100"
+        commit-on="input"
+        (vsil-write-queued)="onWriteQueued($event)"
+        (vsil-write-result)="onWriteResult($event)"
+      ></vsil-slider>
+      <vsil-number
+        #numberRef
+        [client]="front"
+        variable="Engine.e.rpm"
+        period-ms="20"
+        [step]="50"
+        [min]="0"
+        [max]="8000"
+        label="Apply"
+        (vsil-write-queued)="onWriteQueued($event)"
+        (vsil-write-result)="onWriteResult($event)"
+      ></vsil-number>
+      <vsil-select
+        #selectRef
+        [client]="front"
+        variable="Engine.e.mode"
+        period-ms="50"
+        (vsil-write-queued)="onWriteQueued($event)"
+        (vsil-write-result)="onWriteResult($event)"
+      ></vsil-select>
+      <vsil-switch
+        #switchRef
+        [client]="front"
+        variable="Engine.e.enabled"
+        period-ms="20"
+        on="ON"
+        off="OFF"
+        (vsil-write-queued)="onWriteQueued($event)"
+        (vsil-write-result)="onWriteResult($event)"
+      ></vsil-switch>
+      <vsil-momentary
+        #momentaryRef
+        [client]="front"
+        variable="Engine.e.horn"
+        on="1"
+        off="0"
+        [allowWhilePaused]="true"
+        label="Horn"
+        quiet="paused"
+      ></vsil-momentary>
+      <vsil-write
+        #writeRef
+        [client]="front"
+        variable="Engine.e.flag"
+        [value]="false"
+        label="Cut"
+        quiet="already"
+        (vsil-write-queued)="onWriteQueued($event)"
+        (vsil-write-result)="onWriteResult($event)"
+      ></vsil-write>
+      <vsil-write [client]="front" variable="Engine.e.throttle" [value]="0"></vsil-write>
+      <vsil-connect network="CAN1" [file]="'bench.yaml'"></vsil-connect>
     </vsil-session>
-    <vsil-run-controls
-      [client]="front"
-      [intent]="intent"
-      label-start="Run"
-      [labelStop]="'Stop'"
-      file="bench.yaml"
-    ></vsil-run-controls>
-    <vsil-time-controls [client]="front" [stepMs]="25" speeds="0.5 1 max"></vsil-time-controls>
-    <vsil-value
-      [client]="front"
-      [variable]="varName()"
-      [periodMs]="20"
-      [noUnit]="noUnit()"
-      on="ON"
-      off="off"
-    ></vsil-value>
-    <vsil-meter
-      #meterRef
-      [client]="front"
-      variable="Dash.d.speed"
-      [periodMs]="20"
-      [min]="0"
-      [max]="4000"
-      [low]="500"
-      [high]="3500"
-      [optimum]="2000"
-      [noUnit]="false"
-      quiet="stale-peer"
-    ></vsil-meter>
-    <vsil-slider
-      #sliderRef
-      [client]="front"
-      variable="Engine.e.throttle"
-      period-ms="20"
-      [step]="5"
-      [min]="0"
-      [max]="100"
-      commit-on="input"
-      (vsil-write-queued)="onWriteQueued($event)"
-      (vsil-write-result)="onWriteResult($event)"
-    ></vsil-slider>
-    <vsil-number
-      #numberRef
-      [client]="front"
-      variable="Engine.e.rpm"
-      period-ms="20"
-      [step]="50"
-      [min]="0"
-      [max]="8000"
-      label="Apply"
-      (vsil-write-queued)="onWriteQueued($event)"
-      (vsil-write-result)="onWriteResult($event)"
-    ></vsil-number>
-    <vsil-select
-      #selectRef
-      [client]="front"
-      variable="Engine.e.mode"
-      period-ms="50"
-      (vsil-write-queued)="onWriteQueued($event)"
-      (vsil-write-result)="onWriteResult($event)"
-    ></vsil-select>
-    <vsil-switch
-      #switchRef
-      [client]="front"
-      variable="Engine.e.enabled"
-      period-ms="20"
-      on="ON"
-      off="OFF"
-      (vsil-write-queued)="onWriteQueued($event)"
-      (vsil-write-result)="onWriteResult($event)"
-    ></vsil-switch>
-    <vsil-momentary
-      #momentaryRef
-      [client]="front"
-      variable="Engine.e.horn"
-      on="1"
-      off="0"
-      [allowWhilePaused]="true"
-      label="Horn"
-      quiet="paused"
-    ></vsil-momentary>
-    <vsil-write
-      #writeRef
-      [client]="front"
-      variable="Engine.e.flag"
-      [value]="false"
-      label="Cut"
-      quiet="already"
-      (vsil-write-queued)="onWriteQueued($event)"
-      (vsil-write-result)="onWriteResult($event)"
-    ></vsil-write>
-    <vsil-write [client]="front" variable="Engine.e.throttle" [value]="0"></vsil-write>
-    <vsil-connect [client]="front" network="CAN1" [file]="'bench.yaml'"></vsil-connect>
     <vsil-outside [client]="front"></vsil-outside>
     <vsil-bus-gates
       #busGatesRef
@@ -136,9 +142,9 @@ import type {
       (vsil-write-queued)="onWriteQueued($event)"
       (vsil-write-result)="onWriteResult($event)"
     ></vsil-bus-gates>
-    <vsil-scenario-select [client]="front" file="bench.yaml"></vsil-scenario-select>
-    <vsil-variant-select [client]="front" file="bench.yaml"></vsil-variant-select>
-    <vsil-case-select [client]="front" file="bench.yaml"></vsil-case-select>
+    <vsil-scenario-select file="bench.yaml"></vsil-scenario-select>
+    <vsil-variant-select file="bench.yaml"></vsil-variant-select>
+    <vsil-case-select file="bench.yaml"></vsil-case-select>
     <vsil-scenario-result [client]="front"></vsil-scenario-result>
     <vsil-timeline [client]="front"></vsil-timeline>
     <vehicle-sil-timeline

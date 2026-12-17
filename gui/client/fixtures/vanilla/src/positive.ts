@@ -34,7 +34,7 @@ import type {
   WriteStatus,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
-import { pageIntent, setUiText } from '@vehicle-sil/gui-client/elements';
+import { setUiText } from '@vehicle-sil/gui-client/elements';
 import type {
   SliderCommitMode,
   VsilBusGatesElement,
@@ -168,10 +168,10 @@ export async function checkVanillaSdk(url: string): Promise<void> {
 }
 
 export function checkVanilla(front: Front): void {
-  pageIntent.reset({ scenario: 'scenarios/a.yaml' });
-  pageIntent.reset();
-
   const session: VsilSessionElement = document.createElement('vsil-session');
+  session.client = front;
+  session.draft.update({ scenario: 'scenarios/a.yaml' });
+  session.draft.reset();
   session.url = 'http://127.0.0.1:8080/';
   session.token = 'tok';
   session.watchPeriodMs = 50;
@@ -183,7 +183,7 @@ export function checkVanilla(front: Front): void {
   void sessionFront;
 
   const configSelect: VsilConfigSelectElement = document.createElement('vsil-config-select');
-  configSelect.client = front;
+  session.append(configSelect);
   configSelect.value = 'simulation.yaml';
   configSelect.addEventListener('vsil-config-change', (e) => {
     const file: string | null = e.detail.file;
@@ -194,7 +194,7 @@ export function checkVanilla(front: Front): void {
   status.client = front;
 
   const run: VsilRunControlsElement = document.createElement('vsil-run-controls');
-  run.client = front;
+  session.append(run);
   run.intent = { speed: 'max' };
   run.startPaused = true;
   run.recordCan = true;
@@ -208,7 +208,7 @@ export function checkVanilla(front: Front): void {
   void [vehicleSilViteProxy(), definePanel, mountPanel];
 
   const time: VsilTimeControlsElement = document.createElement('vsil-time-controls');
-  time.client = front;
+  session.append(time);
   time.speeds = '0.5 1 max';
   time.stepMs = 25;
   time.stepMs = '50';
@@ -358,20 +358,20 @@ export function checkVanilla(front: Front): void {
   });
 
   const select: VsilScenarioSelectElement = document.createElement('vsil-scenario-select');
-  select.client = front;
+  session.append(select);
   select.file = 'bench.yaml';
   const variantSelect: VsilVariantSelectElement = document.createElement('vsil-variant-select');
-  variantSelect.client = front;
+  session.append(variantSelect);
   variantSelect.file = 'bench.yaml';
   const caseSelect: VsilCaseSelectElement = document.createElement('vsil-case-select');
-  caseSelect.client = front;
+  session.append(caseSelect);
   caseSelect.file = 'bench.yaml';
   const result = document.createElement('vsil-scenario-result');
   result.client = front;
   const tlWrap = document.createElement('vsil-timeline');
   tlWrap.client = front;
   const conn = document.createElement('vsil-connect');
-  conn.client = front;
+  session.append(conn);
   conn.network = 'CAN1';
   conn.file = 'bench.yaml';
   const outside = document.createElement('vsil-outside');

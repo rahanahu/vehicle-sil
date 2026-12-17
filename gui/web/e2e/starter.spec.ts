@@ -90,19 +90,36 @@ test.describe('forever.yaml with control server', () => {
     await server?.stop();
   });
 
-  test('a starter opened without the token tells the failure once, and every part carries the mark', async ({
+  test('a starter opened without the token reports rejection and sends no start', async ({
     page,
   }) => {
-    const open = new URL(server.url);
-    open.hash = '';
-    await page.goto(open.href);
-    await expect(page.locator('vsil-status')).toHaveAttribute('data-error', /\S/);
-    await expect(page.locator('.vsil > small[role=alert]')).toHaveCount(1);
-    await expect(page.locator('vsil-status [role=alert]')).toHaveText(/\S/);
-    const names = ['vsil-run-controls', 'vsil-time-controls', 'vsil-slider', 'vsil-value'];
-    for (const name of names) {
-      for (const part of await page.locator(name).all())
-        await expect(part).toHaveAttribute('data-error', /\S/);
+    const isolated = await serve('forever.yaml');
+    try {
+      const open = new URL(isolated.url);
+      open.hash = '';
+      const posts: string[] = [];
+      page.on('request', (req) => {
+        if (req.method() === 'POST') posts.push(req.url());
+      });
+      await page.goto(open.href);
+      await expect(page.locator('vsil-status')).toHaveAttribute('data-link', 'rejected');
+      await expect(page.locator('vsil-status [role=alert]')).toHaveCount(1);
+      await expect(page.locator('vsil-status [role=alert]')).toHaveText(/\S/);
+      const button = page.locator('vsil-run-controls [data-action=start]');
+      await expect(button).toHaveAttribute('aria-disabled', 'true');
+      await expect(button).toHaveAttribute('data-reason', 'rejected');
+      await button.evaluate((b) => (b as HTMLElement).click());
+      await expect(page.locator('vsil-status')).toHaveAttribute('data-run', 'none');
+      expect(posts.filter((u) => u.endsWith('/api/run'))).toEqual([]);
+      await page.goto('about:blank');
+      await page.goto(isolated.url);
+      await expect(page.locator('vsil-status')).toHaveAttribute('data-link', 'online');
+      await expect(button).toHaveAttribute('aria-disabled', 'false');
+      await button.click();
+      await expect(page.locator('vsil-status')).toHaveAttribute('data-run', 'running');
+      expect(posts.filter((u) => u.endsWith('/api/run'))).toHaveLength(1);
+    } finally {
+      await isolated.stop();
     }
   });
 

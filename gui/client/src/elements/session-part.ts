@@ -20,7 +20,7 @@ import type {
   SubscribeOptions,
 } from '../index';
 import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts';
-import { Part, canonicalHandle, launchOwner, findSessionHost, h, setData } from './part';
+import { DraftPart, canonicalHandle, launchOwner, findSessionHost, h, setData } from './part';
 import type { SessionHost, SessionInvalidationScope, VsilPartElement } from './part';
 
 interface ClosingSession {
@@ -133,7 +133,8 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #statusGen = 0;
   #frontGen = 0;
   #clientGen = 0;
-  // Disposal listeners may inspect retiring values without creating a replacement.
+  // A disposal listener can inspect the departing values without accidentally
+  // opening a second set of subscriptions on a detached host.
   #closing: ClosingSession | null = null;
 
   #injectedDraft: LaunchDraft | null = null;
@@ -392,7 +393,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
 
   /**
    * @internal Borrows a ref-counted session-scoped fixed-file `LaunchDraft` for a child element with an explicit
-   * `file` attribute differing from the session's draft. Disposed when borrowers reach 0, on `.client` swap, or on
+   * `file` attribute differing from the session's draft. Disposed after the last same-turn rebind, on `.client` swap, or on
    * session disconnect.
    */
   _borrowFixedDraft(file: string): { readonly draft: LaunchDraft; readonly release: () => void } {
@@ -410,18 +411,24 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       entry = { draft, refs: 0 };
       this.#fixedDrafts.set(file, entry);
     }
-    entry.refs += 1;
+    const borrowed = entry;
+    borrowed.refs++;
     let released = false;
     return {
-      draft: entry.draft,
+      draft: borrowed.draft,
       release: () => {
         if (released) return;
         released = true;
-        entry!.refs -= 1;
-        if (entry!.refs <= 0 && this.#fixedDrafts.get(file) === entry) {
-          this.#fixedDrafts.delete(file);
-          entry!.draft.dispose();
-        }
+        if (--borrowed.refs !== 0) return;
+        // A synchronous DOM move queues the next bind *after* disconnect.
+        // Give that bind one microtask before retiring the last reference.
+        queueMicrotask(() =>
+          queueMicrotask(() => {
+            if (borrowed.refs !== 0 || this.#fixedDrafts.get(file) !== borrowed) return;
+            this.#fixedDrafts.delete(file);
+            borrowed.draft.dispose();
+          }),
+        );
       },
     };
   }
@@ -725,15 +732,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #startOwnedFront(front: Front): void {
     this.#stopOwnedAutoConnect();
     this.#ownedStarted = true;
-    const low = front.low as
-      | {
-          connect?: () => void;
-          loadApp?: () => Promise<unknown>;
-          app?: { get: () => unknown };
-          connection?: { state: { subscribe: (fn: (s: string) => void) => () => void } };
-        }
-      | undefined;
-    if (typeof low?.connect !== 'function') return;
+    const low = front.low;
     let appLoading = false;
     let stopped = false;
     const ensureAppLoaded = () => {
@@ -742,11 +741,10 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         appLoading ||
         !this.isConnected ||
         this.#ownedFront !== front ||
-        low.app?.get() !== null
+        low.app.get() !== null
       ) {
         return;
       }
-      if (typeof low.loadApp !== 'function') return;
       appLoading = true;
       void low.loadApp().then(
         () => {
@@ -757,15 +755,12 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
         },
       );
     };
-    const unsub =
-      typeof low.connection?.state?.subscribe === 'function'
-        ? low.connection.state.subscribe((connState) => {
-            if (connState === 'open') ensureAppLoaded();
-          })
-        : undefined;
+    const unsub = low.connection.state.subscribe((state) => {
+      if (state === 'open') ensureAppLoaded();
+    });
     this.#ownedAutoConnectStop = () => {
       stopped = true;
-      unsub?.();
+      unsub();
     };
     low.connect();
     ensureAppLoaded();
@@ -844,10 +839,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
  * without any extra placeholder option (using `select.selectedIndex = -1` when `file === null`), and dispatches
  * `vsil-config-change` (`{ file }`) on user selection. Never falls back silently to `status.file` or `files[0]`.
  */
-export class VsilConfigSelectElement extends Part {
+export class VsilConfigSelectElement extends DraftPart {
   static override observedAttributes = ['value'];
 
-  #draft: LaunchDraft | null = null;
   #syncingValue = false;
   #authoredValue: string | null = null;
   #pendingValueUpdate: string | null | undefined = undefined;
@@ -859,7 +853,7 @@ export class VsilConfigSelectElement extends Part {
   #peekTargetDraft(): LaunchDraft | null {
     const host = this.client === null ? findSessionHost(this) : null;
     const front = this.client ?? host?._peekFront();
-    const draft = this.#draft ?? host?._peekDraft();
+    const draft = this.draft ?? host?._peekDraft();
     return front && draft && launchOwner(draft) === front ? draft : null;
   }
 
@@ -873,17 +867,6 @@ export class VsilConfigSelectElement extends Part {
       this.#pendingTargetDraft = null;
       this.#pendingTargetRevision = 0;
     }
-  }
-
-  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
-  get draft(): LaunchDraft | null {
-    return this.#draft;
-  }
-  set draft(value: LaunchDraft | null) {
-    const next = canonicalHandle(value);
-    if (next === this.#draft) return;
-    this.#draft = next;
-    this.requestRebind();
   }
 
   get value(): string {
@@ -912,7 +895,7 @@ export class VsilConfigSelectElement extends Part {
   }
 
   #notifySelectorModeSync(): void {
-    if (this.#draft !== null) {
+    if (this.draft !== null) {
       this.#peekTargetDraft()?.enableSelectorMode({ initialFilePolicy: 'default' });
       return;
     }
@@ -1015,7 +998,7 @@ export class VsilConfigSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, { selectorMode: true });
+    const { draft, frontMismatch } = this.resolveDraft(client, this.draft, { selectorMode: true });
 
     if (frontMismatch) {
       const select = h('select', { disabled: '' }, new Option(uiText('no-configs'), ''));

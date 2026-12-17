@@ -1,8 +1,9 @@
+import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import { definePanel, setUiText as setUiTextFromMain } from '../index';
 import type { DashboardPanelProps, Outside } from '../index';
 import { fakeFront, refused, viewOf } from './fake-front';
-import { pageIntent, setReasonText, setUiText } from './index';
+import { setReasonText, setUiText } from './index';
 
 async function mount<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -11,8 +12,11 @@ async function mount<K extends keyof HTMLElementTagNameMap>(
 ): Promise<HTMLElementTagNameMap[K]> {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
-  (el as HTMLElement & { client: unknown }).client = front;
-  document.body.append(el);
+  if ('draft' in el || 'speedPreference' in el) scope(front).append(el);
+  else {
+    (el as HTMLElement & { client: unknown }).client = front;
+    document.body.append(el);
+  }
   await settle();
   return el;
 }
@@ -21,7 +25,6 @@ afterEach(() => {
   document.body.replaceChildren();
   setReasonText(null);
   setUiText(null);
-  pageIntent.reset();
 });
 
 describe('<vsil-momentary>', () => {
@@ -250,33 +253,36 @@ describe('<vsil-time-controls> deduplication and caution separation', () => {
 });
 
 describe('<vsil-run-controls> declarative boolean attributes', () => {
-  it('initializes and syncs start-paused, record-can, and record-events two-way with pageIntent and checkboxes', async () => {
+  it('initializes and syncs start-paused, record-can, and record-events two-way with the session draft and checkboxes', async () => {
     const front = fakeFront();
     const el = await mount('vsil-run-controls', front, {
       'start-paused': '',
       'record-can': '',
     });
-    expect(pageIntent.get()).toMatchObject({ start_paused: true, record_can: true });
-    expect(pageIntent.get().record_events).toBeUndefined();
+    expect(scope(front).draft.get().selection).toMatchObject({
+      start_paused: true,
+      record_can: true,
+    });
+    expect(scope(front).draft.get().selection.record_events).toBe(false);
 
     const cbPaused = el.querySelector<HTMLInputElement>('input[data-option="start-paused"]')!;
     const cbCan = el.querySelector<HTMLInputElement>('input[data-option="record-can"]')!;
     const cbEvents = el.querySelector<HTMLInputElement>('input[data-option="record-events"]')!;
     expect([cbPaused.checked, cbCan.checked, cbEvents.checked]).toEqual([true, true, false]);
 
-    // Toggling checkbox updates pageIntent and reflects attribute
+    // Toggling checkbox updates scope(front).draft and reflects attribute
     cbEvents.checked = true;
     cbEvents.dispatchEvent(new Event('change'));
-    expect(pageIntent.get().record_events).toBe(true);
+    expect(scope(front).draft.get().selection.record_events).toBe(true);
     expect(el.hasAttribute('record-events')).toBe(true);
 
-    // Property setter updates pageIntent and checkbox
+    // Property setter updates scope(front).draft and checkbox
     el.startPaused = false;
-    expect(pageIntent.get().start_paused).toBeUndefined();
+    expect(scope(front).draft.get().selection.start_paused).toBe(false);
     expect(cbPaused.checked).toBe(false);
 
-    // External pageIntent update reflects back into checkbox and attribute
-    pageIntent.update({ start_paused: true, record_can: undefined });
+    // External scope(front).draft update reflects back into checkbox and attribute
+    scope(front).draft.update({ start_paused: true, record_can: false });
     expect(cbPaused.checked).toBe(true);
     expect(el.startPaused).toBe(true);
     expect(cbCan.checked).toBe(false);

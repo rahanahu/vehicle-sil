@@ -22,6 +22,7 @@ export function PositiveReact18({ front }: { front: Front }) {
   return (
     <div>
       <vsil-session
+        client={front}
         url="http://127.0.0.1:8080/"
         token="tok"
         watch-period-ms={50}
@@ -32,7 +33,6 @@ export function PositiveReact18({ front }: { front: Front }) {
         }}
       >
         <vsil-config-select
-          client={front}
           value="simulation.yaml"
           onvsil-config-change={(e) => {
             const file: string | null = e.detail.file;
@@ -40,170 +40,169 @@ export function PositiveReact18({ front }: { front: Front }) {
           }}
         />
         <vsil-status client={front} />
+
+        <vsil-run-controls
+          intent={{ speed: 'max' }}
+          label-start="Run"
+          labelStop="Halt"
+          labelForceStop="Kill"
+          file="bench.yaml"
+        />
+        <vsil-time-controls
+          speeds="0.5 1 max"
+          stepMs={25}
+          step-ms="10"
+          labelPause="P"
+          labelResume="R"
+          labelStep="S"
+          labelRunUntil="U"
+        />
+        <vsil-value
+          client={front}
+          variable="Dash.d.speed"
+          period-ms={20}
+          periodMs={50}
+          on="HI"
+          off="lo"
+          no-unit
+          noUnit={true}
+        />
+        <vsil-meter
+          client={front}
+          variable="Dash.d.speed"
+          period-ms={20}
+          min={0}
+          max={4000}
+          low={500}
+          high={3500}
+          optimum={2000}
+          no-unit
+          noUnit={false}
+          quiet="stale-peer"
+        />
+        <vsil-slider
+          client={front}
+          variable="Engine.e.throttle"
+          period-ms={20}
+          step={5}
+          min={0}
+          max={100}
+          commit-on="input"
+          commitOn="change"
+          onvsil-write-queued={(e) => {
+            const seq: number = e.detail.seq;
+            void seq;
+          }}
+          onvsil-write-result={(e) => {
+            if (e.detail.ok) {
+              const at: number | null = e.detail.applied_at_ms;
+              void at;
+            } else {
+              const code: string = e.detail.error.code;
+              const phase: 'not-applied' | 'unknown' = e.detail.phase;
+              void [code, phase];
+            }
+          }}
+        />
+        <vsil-number
+          client={front}
+          variable="Engine.e.rpm"
+          period-ms={20}
+          step={50}
+          min={0}
+          max={8000}
+          label="Apply"
+          onvsil-write-queued={(e) => {
+            const seq: number = e.detail.seq;
+            void seq;
+          }}
+          onvsil-write-result={(e) => {
+            if (e.detail.ok) {
+              const at: number | null = e.detail.applied_at_ms;
+              void at;
+            } else {
+              const code: string = e.detail.error.code;
+              void code;
+            }
+          }}
+        />
+        <vsil-select
+          client={front}
+          variable="Engine.e.mode"
+          period-ms={50}
+          onvsil-write-queued={(e) => {
+            const seq: number = e.detail.seq;
+            void seq;
+          }}
+          onvsil-write-result={(e) => {
+            if (e.detail.ok) {
+              const late: boolean = e.detail.late;
+              void late;
+            } else {
+              const code: string = e.detail.error.code;
+              void code;
+            }
+          }}
+        />
+        <vsil-switch
+          client={front}
+          variable="Engine.e.enabled"
+          period-ms={20}
+          on="ON"
+          off="OFF"
+          onvsil-write-queued={(e) => {
+            const seq: number = e.detail.seq;
+            void seq;
+          }}
+          onvsil-write-result={(e) => {
+            if (e.detail.ok) {
+              const at: number | null = e.detail.applied_at_ms;
+              void at;
+            } else {
+              const code: string = e.detail.error.code;
+              void code;
+            }
+          }}
+        />
+        <vsil-momentary
+          client={front}
+          variable="Engine.e.horn"
+          on={1}
+          off={0}
+          allowWhilePaused={true}
+          label="Horn"
+          quiet="paused"
+        />
+        <vsil-write
+          client={front}
+          variable="Engine.e.flag"
+          periodMs={50}
+          value={false}
+          label="Cut"
+          quiet="already"
+          onvsil-write-queued={(e) => {
+            const session: string = e.detail.run_id;
+            void session;
+          }}
+          onvsil-write-result={(e) => {
+            if (e.detail.ok) {
+              const late: boolean = e.detail.late;
+              void late;
+            } else {
+              const outcome: 'refused' | 'unknown' = e.detail.error.outcome;
+              void outcome;
+            }
+          }}
+        />
+        <vsil-write client={front} variable="Engine.e.throttle" value={0} />
+        <vsil-write client={front} variable="Engine.e.mode" value="eco" />
+        <vsil-scenario-select file="bench.yaml" />
+        <vsil-variant-select file="bench.yaml" />
+        <vsil-case-select file="bench.yaml" />
+        <vsil-scenario-result client={front} />
+        <vsil-timeline client={front} />
+        <vsil-connect network="CAN1" file="bench.yaml" />
       </vsil-session>
-      <vsil-run-controls
-        client={front}
-        intent={{ speed: 'max' }}
-        label-start="Run"
-        labelStop="Halt"
-        labelForceStop="Kill"
-        file="bench.yaml"
-      />
-      <vsil-time-controls
-        client={front}
-        speeds="0.5 1 max"
-        stepMs={25}
-        step-ms="10"
-        labelPause="P"
-        labelResume="R"
-        labelStep="S"
-        labelRunUntil="U"
-      />
-      <vsil-value
-        client={front}
-        variable="Dash.d.speed"
-        period-ms={20}
-        periodMs={50}
-        on="HI"
-        off="lo"
-        no-unit
-        noUnit={true}
-      />
-      <vsil-meter
-        client={front}
-        variable="Dash.d.speed"
-        period-ms={20}
-        min={0}
-        max={4000}
-        low={500}
-        high={3500}
-        optimum={2000}
-        no-unit
-        noUnit={false}
-        quiet="stale-peer"
-      />
-      <vsil-slider
-        client={front}
-        variable="Engine.e.throttle"
-        period-ms={20}
-        step={5}
-        min={0}
-        max={100}
-        commit-on="input"
-        commitOn="change"
-        onvsil-write-queued={(e) => {
-          const seq: number = e.detail.seq;
-          void seq;
-        }}
-        onvsil-write-result={(e) => {
-          if (e.detail.ok) {
-            const at: number | null = e.detail.applied_at_ms;
-            void at;
-          } else {
-            const code: string = e.detail.error.code;
-            const phase: 'not-applied' | 'unknown' = e.detail.phase;
-            void [code, phase];
-          }
-        }}
-      />
-      <vsil-number
-        client={front}
-        variable="Engine.e.rpm"
-        period-ms={20}
-        step={50}
-        min={0}
-        max={8000}
-        label="Apply"
-        onvsil-write-queued={(e) => {
-          const seq: number = e.detail.seq;
-          void seq;
-        }}
-        onvsil-write-result={(e) => {
-          if (e.detail.ok) {
-            const at: number | null = e.detail.applied_at_ms;
-            void at;
-          } else {
-            const code: string = e.detail.error.code;
-            void code;
-          }
-        }}
-      />
-      <vsil-select
-        client={front}
-        variable="Engine.e.mode"
-        period-ms={50}
-        onvsil-write-queued={(e) => {
-          const seq: number = e.detail.seq;
-          void seq;
-        }}
-        onvsil-write-result={(e) => {
-          if (e.detail.ok) {
-            const late: boolean = e.detail.late;
-            void late;
-          } else {
-            const code: string = e.detail.error.code;
-            void code;
-          }
-        }}
-      />
-      <vsil-switch
-        client={front}
-        variable="Engine.e.enabled"
-        period-ms={20}
-        on="ON"
-        off="OFF"
-        onvsil-write-queued={(e) => {
-          const seq: number = e.detail.seq;
-          void seq;
-        }}
-        onvsil-write-result={(e) => {
-          if (e.detail.ok) {
-            const at: number | null = e.detail.applied_at_ms;
-            void at;
-          } else {
-            const code: string = e.detail.error.code;
-            void code;
-          }
-        }}
-      />
-      <vsil-momentary
-        client={front}
-        variable="Engine.e.horn"
-        on={1}
-        off={0}
-        allowWhilePaused={true}
-        label="Horn"
-        quiet="paused"
-      />
-      <vsil-write
-        client={front}
-        variable="Engine.e.flag"
-        periodMs={50}
-        value={false}
-        label="Cut"
-        quiet="already"
-        onvsil-write-queued={(e) => {
-          const session: string = e.detail.run_id;
-          void session;
-        }}
-        onvsil-write-result={(e) => {
-          if (e.detail.ok) {
-            const late: boolean = e.detail.late;
-            void late;
-          } else {
-            const outcome: 'refused' | 'unknown' = e.detail.error.outcome;
-            void outcome;
-          }
-        }}
-      />
-      <vsil-write client={front} variable="Engine.e.throttle" value={0} />
-      <vsil-write client={front} variable="Engine.e.mode" value="eco" />
-      <vsil-scenario-select client={front} file="bench.yaml" />
-      <vsil-variant-select client={front} file="bench.yaml" />
-      <vsil-case-select client={front} file="bench.yaml" />
-      <vsil-scenario-result client={front} />
-      <vsil-timeline client={front} />
-      <vsil-connect client={front} network="CAN1" file="bench.yaml" />
       <vsil-outside client={front} />
       <vsil-bus-gates
         client={front}

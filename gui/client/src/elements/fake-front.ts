@@ -439,10 +439,12 @@ export function fakeFront(): FakeFront {
   };
   const front = {
     low: {
+      connection: { state: new Cell('open'), epoch: linkEpoch },
+      connect: vi.fn(),
+      loadApp: vi.fn(async () => app.get()),
       app,
       scenarios: spies.lowScenarios,
       session: { session, timelines, runSwitchSeq: runSwitchSeq.get },
-      connection: { epoch: linkEpoch },
       limits,
       variables: {
         state: variablesState,

@@ -13,6 +13,9 @@ import {
 
 const smoke = initSmokeState();
 const front = createSmokeFront(smoke);
+const owner = document.createElement('vsil-session');
+owner.client = front;
+document.body.append(owner);
 const noUnit = ref(true);
 const rcClient = ref<Front | undefined>(front);
 const rcIntent = ref<Intent | undefined>({ speed: 'max' });
@@ -105,9 +108,15 @@ function onCursor(e: CustomEvent<{ cursor: number | null }>) {
     <vsil-value id="val" :client="front" variable="E.e.speed" :noUnit="noUnit" />
     <vsil-value id="val-kebab" :client="front" variable="E.e.speed" :no-unit="noUnit" />
     <button id="toggle-unit" type="button" @click="noUnit = !noUnit">Toggle unit</button>
-    <vsil-run-controls id="rc" :client="rcClient" :intent="rcIntent" />
+    <vsil-run-controls id="rc" :draft="owner.draft" :client="rcClient" :intent="rcIntent" />
     <button id="clear-client" type="button" @click="clearClient">Clear client</button>
-    <vsil-time-controls id="tc" :client="front" :stepMs="25" speeds="1 5 max" />
+    <vsil-time-controls
+      id="tc"
+      :speedPreference="owner.speedPreference"
+      :client="front"
+      :stepMs="25"
+      speeds="1 5 max"
+    />
     <vsil-bus-gates
       id="bg"
       :client="front"
@@ -117,7 +126,7 @@ function onCursor(e: CustomEvent<{ cursor: number | null }>) {
       @vsil-write-result="(e) => onResult('bg', e)"
     />
     <vsil-meter id="mtr" :client="front" variable="E.e.speed" :min="0" :max="200" />
-    <vsil-config-select id="cfg" :client="front" />
+    <vsil-config-select id="cfg" :draft="owner.draft" :client="front" />
     <vsil-momentary id="mom" :client="front" variable="E.e.horn" label="Horn" />
     <vehicle-sil-timeline
       id="tl"

@@ -1,7 +1,8 @@
+import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import { fakeFront } from './fake-front';
 import './index';
-import { pageIntent, setReasonText } from './index';
+import { setReasonText } from './index';
 
 // What `connect()` does in this test, and the arguments it was called with (a plain function: a spy would count a
 // rejected promise as unhandled a second time).
@@ -22,18 +23,19 @@ beforeEach(() => (page.calls.length = 0));
 afterEach(() => {
   document.body.replaceChildren();
   setReasonText(null);
-  pageIntent.update({ scenario: '' });
 });
 
 describe('the life of a part', () => {
   it('subscribes in the document and stops all of it when it is removed', async () => {
     const front = fakeFront();
     const part = document.createElement('vsil-time-controls');
-    part.client = front;
-    document.body.append(part);
+    const host = scope(front);
+    host.append(part);
     await settle();
     expect(front.subscriptions()).toBeGreaterThan(0);
     part.remove();
+    host.remove();
+    await settle();
     expect(front.subscriptions()).toBe(0);
     expect(part.querySelector('.vsil')).toBeNull();
   });
@@ -112,7 +114,7 @@ describe('the life of a part', () => {
     page.connect = async () => front;
     document.body.append(
       document.createElement('vsil-status'),
-      document.createElement('vsil-run-controls'),
+      document.createElement('vsil-outside'),
     );
     await settle();
     expect(page.calls).toEqual([[], []]);
@@ -208,6 +210,7 @@ describe('the life of a part', () => {
       labelPause?: string;
     };
     part.client = front;
+    Object.assign(part, { speedPreference: scope(front).speedPreference });
     part.stepMs = 25;
     part.speeds = '1 2 max';
     part.labelPause = 'Hold';
@@ -277,6 +280,8 @@ describe('the life of a part', () => {
     runEl.labelStop = 'Halt';
     runEl.labelForceStop = 'Kill';
 
+    Object.assign(connectEl, { draft: scope(front).draft });
+    Object.assign(runEl, { draft: scope(front).draft });
     document.body.append(writeFalse, writeZero, valueEl, connectEl, runEl);
     await settle();
 
@@ -333,12 +338,7 @@ describe('the life of a part', () => {
     });
 
     it('tells it once, by the status, and marks every part', async () => {
-      const parts = make(
-        'vsil-run-controls',
-        'vsil-time-controls',
-        'vsil-status',
-        'vsil-run-controls',
-      );
+      const parts = make('vsil-value', 'vsil-outside', 'vsil-status', 'vsil-value');
       await settle();
       expect(alerts()).toHaveLength(1);
       expect(parts[2].querySelector('[role=alert]')?.textContent).toBe(
@@ -348,7 +348,7 @@ describe('the life of a part', () => {
     });
 
     it('tells it by the first part when there is no status', async () => {
-      const parts = make('vsil-run-controls', 'vsil-time-controls');
+      const parts = make('vsil-value', 'vsil-outside');
       await settle();
       expect(alerts()).toHaveLength(1);
       expect(parts[0].querySelector('[role=alert]')).not.toBeNull();
@@ -356,7 +356,7 @@ describe('the life of a part', () => {
     });
 
     it('passes the sentence on when the part that tells it leaves', async () => {
-      const parts = make('vsil-status', 'vsil-run-controls', 'vsil-time-controls');
+      const parts = make('vsil-status', 'vsil-value', 'vsil-outside');
       await settle();
       parts[0].remove();
       await settle();
@@ -366,7 +366,7 @@ describe('the life of a part', () => {
     });
 
     it('moves the sentence to a status that is added later, and never shows two', async () => {
-      const parts = make('vsil-run-controls');
+      const parts = make('vsil-value');
       await settle();
       expect(parts[0].querySelector('[role=alert]')).not.toBeNull();
       const [status] = make('vsil-status');
@@ -377,7 +377,7 @@ describe('the life of a part', () => {
     });
 
     it('removes the mark and the sentence when the part binds again with a connection', async () => {
-      const parts = make('vsil-status', 'vsil-time-controls');
+      const parts = make('vsil-status', 'vsil-outside');
       await settle();
       const front = fakeFront();
       parts[0].client = front;
@@ -388,7 +388,7 @@ describe('the life of a part', () => {
     });
 
     it('lets a part with its own connection tell its own failure', async () => {
-      const own = document.createElement('vsil-time-controls');
+      const own = document.createElement('vsil-outside');
       own.client = new Proxy(fakeFront(), {
         get: () => {
           throw new Error('own connection failed');
@@ -420,4 +420,84 @@ describe('the life of a part', () => {
     // eslint-disable-next-line no-restricted-syntax
     await expect(import('./index')).resolves.toBeDefined();
   });
+});
+
+it('rejects unscoped launch controls before connecting and recovers under a session', async () => {
+  const front = fakeFront();
+  page.connect = async () => front;
+  const run = document.createElement('vsil-run-controls');
+  const time = document.createElement('vsil-time-controls');
+  document.body.append(run, time);
+  await settle();
+  for (const part of [run, time]) {
+    expect(part.querySelector('[role=alert]')?.textContent).toContain('vsil-session');
+    expect(part.querySelector('button')).toBeNull();
+  }
+  expect(page.calls).toHaveLength(0);
+  expect(front.spies.start).not.toHaveBeenCalled();
+  const host = scope(front);
+  host.append(run, time);
+  await settle();
+  run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+  await settle();
+  expect(front.spies.start).toHaveBeenCalledTimes(1);
+  expect(time.querySelector('select')).not.toBeNull();
+  host.remove();
+  await settle();
+  expect(front.subscriptions()).toBe(0);
+});
+
+it('round trips effective request files and atomically clears file fields before notifying', async () => {
+  const front = fakeFront();
+  front.spies.configs.mockResolvedValue({
+    files: ['simulation.yaml', 'selected.yaml', 'second.yaml'].map((path) => ({
+      path,
+      simulation: true,
+    })),
+    truncated: false,
+  });
+  const host = scope(front);
+  host.fileMode = 'selector';
+  const { draft, speedPreference } = host;
+  await settle();
+  draft.setFile('selected.yaml');
+  draft.update({ variant: 'eco', record_can: true, record_after_fail_ms: 5000 });
+  speedPreference.setPreferred(2);
+  const request = JSON.stringify({
+    vehicle_sil_run_request: 1,
+    ...draft.get().startRequest!.intent,
+  });
+  draft.update({ record_events: true });
+  const { vehicle_sil_run_request, speed, ...patch } = JSON.parse(request);
+  expect(vehicle_sil_run_request).toBe(1);
+  const replacement = document.createElement('vsil-session');
+  replacement.client = front;
+  replacement.file = draft.get().file!;
+  replacement.speedPreference.setPreferred(speed ?? null);
+  replacement.draft.update(patch);
+  expect(replacement.draft.get().startRequest?.file).toBe('selected.yaml');
+  expect(replacement.draft.get().startRequest!.intent).toEqual({
+    variant: 'eco',
+    record_can: true,
+    speed: 2,
+  });
+  expect(draft.get().selection.record_events).toBe(true);
+  document.body.append(replacement);
+  replacement.remove();
+  draft.update({ record_after_fail_ms: 5000, connect: { CAN1: 'vcan0' } });
+  const abort = new AbortController();
+  const snapshots: unknown[] = [];
+  draft.subscribe(({ selection }) => snapshots.push(selection), {
+    immediate: false,
+    signal: abort.signal,
+  });
+  draft.setFile('second.yaml');
+  abort.abort();
+  const count = snapshots.length;
+  expect(count).toBeGreaterThan(0);
+  for (const state of snapshots)
+    expect(state).toMatchObject({ variant: null, connect: {}, record_after_fail_ms: 5000 });
+  draft.update({ variant: 'new' });
+  expect(snapshots).toHaveLength(count);
+  await settle();
 });

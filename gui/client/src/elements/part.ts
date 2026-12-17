@@ -1,8 +1,7 @@
 // The base of the parts: a light-DOM element that binds to its explicit `.client`, an ancestor `<vsil-session>`, or
-// the page's shared connection (`connect()`) while it is in the document.
+// (only for parts that need no launch settings) the page's shared connection.
 import { connect, watch } from '../index';
 import type { Front, FrontControls, LaunchDraft, OperationName, SpeedPreference } from '../index';
-import { borrowPageBridge, borrowPageSpeedPreference, isDraftCapableFront } from './page-intent';
 import { onReasonTextChange, reasonText } from './reasons';
 
 const LAUNCH_DRAFT_SYNC_SYMBOL = Symbol.for('vehicle-sil.launch-draft.sync');
@@ -196,13 +195,14 @@ export function parseQuietAttr(raw: string | null): ((code: string) => boolean) 
  * callbacks with `own()`.
  *
  * - Draws into one `<span class="vsil">` that it appends; children the page put in the element stay.
- * - Resolves its `Front` in strict priority order: explicit `.client`, nearest ancestor `<vsil-session>`, else shared
- *   `connect()`. Never calls `close()` on a borrowed or injected `Front`.
+ * - Resolves its `Front` in strict priority order: explicit `.client`, nearest ancestor `<vsil-session>`, then shared
+ *   `connect()` only for parts that need no session. Never calls `close()` on a borrowed or injected `Front`.
  * - Binds when entering the document, unbinds when leaving, and rebinds when an observed attribute, `.client`, or
  *   ancestor `<vsil-session>` changes.
  */
 export abstract class VsilPartElement extends HTMLElement {
   static observedAttributes: string[] = [];
+  protected readonly needsSession: boolean = false;
 
   #stops: (() => void)[] = [];
   #client: Front | null = null;
@@ -271,22 +271,14 @@ export abstract class VsilPartElement extends HTMLElement {
    * 1. Explicit `.draft` property on the element (never disposed by this element).
    * 2. Enclosing `<vsil-session>`'s draft (or a ref-counted session-scoped fixed-file `LaunchDraft` when this element
    *    declares an explicit `file` attribute that differs from the parent session's fixed file).
-   * 3. Ref-counted parentless `pageIntent` bridge for `client` (disposed on disconnect with 0 leaked subscriptions).
-   *
-   * Returns `null` only when parentless on a minimal test stub `Front` that does not implement `LaunchDraft`'s `low` surface.
    */
-  protected resolveDraftOrNull(
+  protected resolveDraft(
     client: Front,
     explicitDraft: LaunchDraft | null,
-    options?: {
-      readonly explicitFile?: string | null;
-      readonly selectorMode?: boolean;
-      readonly loadScenarios?: 'auto' | 'on-demand';
-    },
-  ): ResolvedDraft | null {
+    options?: { readonly explicitFile?: string | null; readonly selectorMode?: boolean },
+  ): ResolvedDraft {
     if (explicitDraft !== null) {
-      const owner = launchOwner(explicitDraft);
-      const frontMismatch = owner !== client;
+      const frontMismatch = launchOwner(explicitDraft) !== client;
       if (!frontMismatch && options?.selectorMode) {
         explicitDraft.enableSelectorMode({ initialFilePolicy: 'default' });
       }
@@ -298,9 +290,7 @@ export abstract class VsilPartElement extends HTMLElement {
     if (session !== null) {
       const parentDraft = session.draft;
       this.#borrowedSessionDraft = parentDraft;
-      const parentOwner = launchOwner(parentDraft);
-      const parentMismatch = parentOwner !== client;
-      if (parentMismatch) return { draft: parentDraft, frontMismatch: true };
+      if (launchOwner(parentDraft) !== client) return { draft: parentDraft, frontMismatch: true };
       if (explicitFile !== null) {
         const snap = parentDraft.get();
         if (snap.mode === 'fixed' && snap.file === explicitFile) {
@@ -316,53 +306,17 @@ export abstract class VsilPartElement extends HTMLElement {
       return { draft: parentDraft, frontMismatch: false };
     }
 
-    if (!isDraftCapableFront(client)) return null;
-    const bridged = borrowPageBridge(client, {
-      explicitFile,
-      selectorMode: options?.selectorMode === true,
-      ...(options?.loadScenarios !== undefined ? { loadScenarios: options.loadScenarios } : {}),
-    });
-    this.own(bridged.release);
-    return { draft: bridged.draft, frontMismatch: false };
+    throw new Error('Provide a vsil-session or an explicit draft');
   }
 
-  /** Resolves the `LaunchDraft` for this part (assumes a draft-capable `Front`). */
-  protected resolveDraft(
-    client: Front,
-    explicitDraft: LaunchDraft | null,
-    options?: { readonly explicitFile?: string | null; readonly selectorMode?: boolean },
-  ): ResolvedDraft {
-    const resolved = this.resolveDraftOrNull(client, explicitDraft, options);
-    if (resolved !== null) return resolved;
-    throw new Error(`<${this.localName}> requires a Front with status, controls, clock, and low`);
-  }
-
-  /**
-   * Resolves the `SpeedPreference` for this part in strict priority order:
-   * 1. Explicit `.speedPreference` property (never disposed by this element).
-   * 2. Enclosing `<vsil-session>.speedPreference`.
-   * 3. Ref-counted parentless `pageIntent` bridge's `SpeedPreference` (disposed on disconnect).
-   */
   protected resolveSpeedPreference(
     client: Front,
     explicitPref: SpeedPreference | null,
   ): ResolvedSpeedPreference {
-    if (explicitPref !== null) {
-      const owner = launchOwner(explicitPref);
-      return { speedPreference: explicitPref, frontMismatch: owner !== client };
-    }
-    if (this.#session !== null) {
-      const parentPref = this.#session.speedPreference;
-      this.#borrowedSessionSpeed = parentPref;
-      const parentOwner = launchOwner(parentPref);
-      return {
-        speedPreference: parentPref,
-        frontMismatch: parentOwner !== client,
-      };
-    }
-    const bridged = borrowPageSpeedPreference(client);
-    this.own(bridged.release);
-    return { speedPreference: bridged.speedPreference, frontMismatch: false };
+    const speedPreference = explicitPref ?? this.#session?.speedPreference;
+    if (!speedPreference) throw new Error('Provide a vsil-session or an explicit speedPreference');
+    if (!explicitPref) this.#borrowedSessionSpeed = speedPreference;
+    return { speedPreference, frontMismatch: launchOwner(speedPreference) !== client };
   }
 
   /** Draws and subscribes. `alive()` turns false when the part has left the document or was bound again. */
@@ -501,6 +455,8 @@ export abstract class VsilPartElement extends HTMLElement {
           this.own(session._registerBorrower(this));
           client = session.front;
         } else {
+          if (this.needsSession)
+            throw new Error('Provide a vsil-session or inject client and its launch settings');
           shared = true;
           client = await connect();
           shared = false;
@@ -565,3 +521,18 @@ export abstract class VsilPartElement extends HTMLElement {
 }
 
 export { VsilPartElement as Part };
+
+// A draft is always borrowed. Session and explicit injection use the same binding rules.
+export abstract class DraftPart extends VsilPartElement {
+  protected override readonly needsSession = true;
+  #draft: LaunchDraft | null = null;
+  get draft(): LaunchDraft | null {
+    return this.#draft;
+  }
+  set draft(value: LaunchDraft | null) {
+    const next = canonicalHandle(value);
+    if (next === this.#draft) return;
+    this.#draft = next;
+    this.requestRebind();
+  }
+}
