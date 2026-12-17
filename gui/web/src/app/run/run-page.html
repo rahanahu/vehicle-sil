@@ -726,12 +726,25 @@
                 <mat-checkbox
                   class="start-paused"
                   data-testid="start-paused"
-                  [checked]="startPaused() && !scenarioActive()"
-                  [disabled]="scenarioActive()"
+                  [checked]="startPaused()"
+                  [attr.aria-describedby]="
+                    startPausedWithScenario() ? 'start-paused-scenario-error' : null
+                  "
                   (change)="setStartPaused($event.checked)"
                   i18n
                   >止めた状態で始める（仮想時間 0 で止まり、再開かステップ送りを待つ）</mat-checkbox
                 >
+                @if (startPausedWithScenario()) {
+                  <p
+                    id="start-paused-scenario-error"
+                    class="error"
+                    role="status"
+                    data-testid="start-paused-scenario-error"
+                    i18n="@@startRefusedPausedWithScenario"
+                  >
+                    シナリオ実行では「止めた状態で始める」を併用できません。チェックを外すか、フリーランに切り替えてから開始してください。
+                  </p>
+                }
                 @if (effectiveScenario() !== null) {
                   <mat-form-field class="picker picker-gap" subscriptSizing="dynamic">
                     <mat-label i18n>失敗後の追加記録 (ms)</mat-label>

@@ -13,6 +13,17 @@ import {
 } from '@vehicle-sil/gui-client';
 import { paramProvenanceLabel } from './labels';
 
+function sameParamOverrides(
+  a: Readonly<Record<string, ScenarioParamValue>>,
+  b: Readonly<Record<string, ScenarioParamValue>>,
+): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => Object.hasOwn(b, k) && Object.is(a[k], b[k]));
+}
+
 /**
  * シナリオのパラメータ確認・上書き表:
  * `check.scenario.params`・`param_meta`・`missing_params` を組み合わせて、実効値・由来バッジ・
@@ -302,7 +313,10 @@ export class ScenarioParamsPanel {
     });
     effect(() => {
       const current = this.overrides();
-      if (current === this.lastOwnOverrides) return;
+      if (this.lastOwnOverrides !== null && sameParamOverrides(current, this.lastOwnOverrides)) {
+        this.lastOwnOverrides = current;
+        return;
+      }
       this.lastOwnOverrides = current;
       if (Object.keys(this.drafts()).length > 0) {
         this.drafts.set({});

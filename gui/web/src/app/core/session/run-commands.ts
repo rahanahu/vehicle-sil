@@ -30,6 +30,18 @@ export type { DraftSpeed, RealTimeLockInfo };
 
 /** Debounce delay (ms) between draft edits and automatic `POST /api/check`. */
 export const CHECK_DELAY_MS = 300;
+/** 失敗後の追加記録（仮想時間 ms）の上限。 */
+export const RECORD_AFTER_FAIL_MS_MAX = 600_000;
+/** 自動停止（仮想時間 ms）の上限。 */
+export const STOP_AT_MS_MAX = 1_000_000_000_000;
+
+/**
+ * 数値テキスト欄が空でなく、1〜max の正の整数として読めないとき true（`stop-at-ms` / `record-after-fail-ms` 共通）。
+ */
+export function isInvalidPositiveInt(raw: string, max: number): boolean {
+  const value = raw.trim();
+  return value !== '' && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > max);
+}
 
 export interface ParsedStagedEntry {
   readonly key: string;
@@ -280,6 +292,11 @@ export function formatDraftRefusal(reason: Reason): {
         text: $localize`選んだケースは現在の構成・バリアントでは実行できません。選び直してください。`,
         english: false,
       };
+    case 'start-paused-with-scenario':
+      return {
+        text: $localize`:@@startRefusedPausedWithScenario:シナリオ実行では「止めた状態で始める」を併用できません。チェックを外すか、フリーランに切り替えてから開始してください。`,
+        english: false,
+      };
     case 'staged-parameters-with-scenario':
       return {
         text: $localize`:@@startRefusedStagedWithScenario:シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。`,
@@ -396,6 +413,17 @@ export class RunCommands {
   /** True while `RunPage` is mounted (used by `ControlBar` only to avoid duplicate error banners). */
   readonly onRunPage = this.onRunPageState.asReadonly();
 
+  /**
+   * Raw editing text and touched state for numeric draft inputs (`stop-at-ms`, `record-after-fail-ms`).
+   * Co-owned with `LaunchDraft` and its `validation` flags so route navigation never drops raw text
+   * while leaving a stale validation flag behind.
+   */
+  readonly stopAtText = signal<string>('');
+  readonly stopAtTouched = signal<boolean>(false);
+  readonly recordAfterFailText = signal<string>('');
+  readonly recordAfterFailTouched = signal<boolean>(false);
+  private updatingTextInputs = false;
+
   private readonly selfRunStartedSeqState = signal(0);
   /**
    * Incremented strictly after this tab's `front.run.start(...)` promise resolves normally.
@@ -469,7 +497,53 @@ export class RunCommands {
         this.draft.resetToDefault();
       }
     });
+
+    // Keep raw numeric editing text aligned with LaunchDraft validation and selection resets
+    // across file/scenario/case switches and external draft updates (even while RunPage is unmounted).
+    let lastTextSyncFile: string | null = this.draft.get().file;
+    const syncTextInputsFromDraft = (snap: LaunchDraftSnapshot): void => {
+      if (this.updatingTextInputs) return;
+      const { file, selection, validation } = snap;
+      if (file !== lastTextSyncFile) {
+        lastTextSyncFile = file;
+        if (!validation.stopAtInvalid) this.stopAtTouched.set(false);
+        if (!validation.recordAfterFailInvalid) this.recordAfterFailTouched.set(false);
+      }
+      if (!validation.stopAtInvalid) {
+        const expectedStop = selection.stop_at_ms !== null ? String(selection.stop_at_ms) : '';
+        const rawStop = this.stopAtText().trim();
+        const stopMatches =
+          selection.stop_at_ms === null
+            ? rawStop === ''
+            : rawStop !== '' &&
+              !isInvalidPositiveInt(rawStop, STOP_AT_MS_MAX) &&
+              Number(rawStop) === selection.stop_at_ms;
+        if (!stopMatches) {
+          this.stopAtText.set(expectedStop);
+          this.stopAtTouched.set(false);
+        }
+      }
+      if (!validation.recordAfterFailInvalid) {
+        const expectedTail =
+          selection.record_after_fail_ms !== null ? String(selection.record_after_fail_ms) : '';
+        const rawTail = this.recordAfterFailText().trim();
+        const tailMatches =
+          selection.record_after_fail_ms === null
+            ? rawTail === ''
+            : rawTail !== '' &&
+              !isInvalidPositiveInt(rawTail, RECORD_AFTER_FAIL_MS_MAX) &&
+              Number(rawTail) === selection.record_after_fail_ms;
+        if (!tailMatches) {
+          this.recordAfterFailText.set(expectedTail);
+          this.recordAfterFailTouched.set(false);
+        }
+      }
+    };
+    syncTextInputsFromDraft(this.draft.get());
+    const unsubTextSync = this.draft.subscribe(syncTextInputsFromDraft);
+
     inject(DestroyRef).onDestroy(() => {
+      unsubTextSync();
       unsubInitialSync();
       this.unbindIdleCheck();
       this.draft.dispose();
@@ -582,6 +656,73 @@ export class RunCommands {
       await this.speedPref.set(value, target !== undefined ? { target } : undefined);
     } catch (error: unknown) {
       if (!(error instanceof ActionError)) throw error;
+    }
+  }
+
+  /**
+   * Saves or restores preferred playback speed for future runs without sending
+   * `POST /api/time` to any active run.
+   */
+  setPreferredSpeed(value: DraftSpeed | null): void {
+    try {
+      this.speedPref.setPreferred(value);
+    } catch (error: unknown) {
+      if (!(error instanceof ActionError)) throw error;
+    }
+  }
+
+  /** Atomically updates raw `stop-at-ms` text, `stopAtInvalid`, and `draft.selection.stop_at_ms`. */
+  setStopAtInput(raw: string): void {
+    const trimmed = raw.trim();
+    const invalid = isInvalidPositiveInt(raw, STOP_AT_MS_MAX);
+    this.updatingTextInputs = true;
+    try {
+      this.stopAtText.set(raw);
+      this.draft.setValidation({ stopAtInvalid: invalid });
+      this.draft.update({ stop_at_ms: trimmed === '' || invalid ? null : Number(trimmed) });
+    } finally {
+      this.updatingTextInputs = false;
+    }
+  }
+
+  /**
+   * Atomically updates raw `record-after-fail-ms` text, `recordAfterFailInvalid`,
+   * and `draft.selection.record_after_fail_ms`.
+   */
+  setRecordAfterFailInput(raw: string): void {
+    const trimmed = raw.trim();
+    const invalid = isInvalidPositiveInt(raw, RECORD_AFTER_FAIL_MS_MAX);
+    this.updatingTextInputs = true;
+    try {
+      this.recordAfterFailText.set(raw);
+      this.draft.setValidation({ recordAfterFailInvalid: invalid });
+      this.draft.update({
+        record_after_fail_ms: trimmed === '' || invalid ? null : Number(trimmed),
+      });
+    } finally {
+      this.updatingTextInputs = false;
+    }
+  }
+
+  /**
+   * Restores carried raw numeric text inputs together with their validation flags
+   * (used during language reload after `draft.update(...)`).
+   */
+  restoreDraftTextInputs(rawStopAt: string, rawRecordAfterFail: string): void {
+    const stopAtInvalid = isInvalidPositiveInt(rawStopAt, STOP_AT_MS_MAX);
+    const tailInvalid = isInvalidPositiveInt(rawRecordAfterFail, RECORD_AFTER_FAIL_MS_MAX);
+    this.updatingTextInputs = true;
+    try {
+      this.stopAtText.set(rawStopAt);
+      this.stopAtTouched.set(stopAtInvalid);
+      this.recordAfterFailText.set(rawRecordAfterFail);
+      this.recordAfterFailTouched.set(tailInvalid);
+      this.draft.setValidation({
+        stopAtInvalid,
+        recordAfterFailInvalid: tailInvalid,
+      });
+    } finally {
+      this.updatingTextInputs = false;
     }
   }
 

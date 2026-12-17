@@ -3,6 +3,7 @@ import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BATCH_MS } from '@vehicle-sil/gui-client';
 import { BehaviorSubject } from 'rxjs';
 import { RunCommands } from '../core/session/run-commands';
+import { SimulationTime } from '../core/session/simulation-time';
 import { useRunPageHarness } from './run-page-test-harness';
 
 interface Page {
@@ -842,6 +843,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     it('enables start-paused while FreeRun is ON and preserves scenario across a full FreeRun start/stop cycle (D6 regressions a & b)', async () => {
       const scenario = harness.scenarioPath();
       const fixture = await openWithFiles();
+      TestBed.inject(SimulationTime);
       const commands = TestBed.inject(RunCommands);
       await passCheck();
 
@@ -850,12 +852,12 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
         element<HTMLInputElement>(fixture, 'start-paused', 'input[type="checkbox"]');
       const freeRunBtn = button(fixture, 'header-freerun');
 
-      // Select scenario -> start-paused is disabled while scenario is active
+      // Select scenario -> start-paused stays interactive (never disabled); checking it refuses Start with explicit reason
       page.selectScenario(scenario);
       await passCheck();
-      expect(startPausedBox().disabled).toBe(true);
+      expect(startPausedBox().disabled).toBe(false);
 
-      // D6 Bug (a): Toggle FreeRun ON -> start-paused MUST be enabled and forward start_paused: true
+      // D6 Bug (a): Toggle FreeRun ON -> start-paused forwards start_paused: true
       freeRunBtn.click();
       TestBed.tick();
       expect(startPausedBox().disabled).toBe(false);
@@ -904,15 +906,34 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       expect(commands.draftSnapshot().selection.scenario).toBe(scenario);
       expect(commands.draftSnapshot().selection.freeRun).toBe(true);
 
-      // Toggle FreeRun OFF -> restores scenario cleanly and disables start-paused again
+      // Toggle FreeRun OFF -> restores scenario, refuses start_paused + scenario with 0 starts while checkbox remains interactive
       freeRunBtn.click();
       TestBed.tick();
-      expect(startPausedBox().disabled).toBe(true);
+      expect(startPausedBox().checked).toBe(true);
+      expect(startPausedBox().disabled).toBe(false);
+      const conflictCheck = await checkRequest();
+      expect(body(conflictCheck)['scenario']).toBe(scenario);
+      expect(body(conflictCheck)['start_paused']).toBe(true);
+      conflictCheck.flush(response('check-passed'));
+      await advance(1);
+      await settle();
+      expect(commands.draftSnapshot().startRefusal?.code).toBe('start-paused-with-scenario');
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+      expect(text(fixture, 'blocked')).toContain('止めた状態で始める');
+      expect(text(fixture, 'start-paused-scenario-error')).toContain('止めた状態で始める');
+      button(fixture, 'start').click();
+      harness.http.expectNone('api/run');
+
+      // User explicitly unchecks start-paused -> resolves conflict and unlocks scenario start
+      startPausedBox().click();
+      TestBed.tick();
       const restoredCheck = await checkRequest();
       expect(body(restoredCheck)['scenario']).toBe(scenario);
       expect(body(restoredCheck)['start_paused']).toBeUndefined();
       restoredCheck.flush(response('check-passed'));
+      await advance(1);
       await settle();
+      expect(disabled(button(fixture, 'start'))).toBe(false);
 
       // Toggle FreeRun ON, drop the scenario from reloaded scenarios list, then toggle FreeRun OFF -> refuses (never silent free-run)
       freeRunBtn.click();
@@ -936,6 +957,219 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       expect(disabled(button(fixture, 'start'))).toBe(true);
       expect(text(fixture, 'blocked')).toContain('一覧にありません');
       harness.http.expectNone('api/run');
+    });
+
+    it('preserves hex 0x10 key-by-key typing across LaunchDraft cloned overrides', async () => {
+      const scenario = harness.scenarioPath();
+      const checkParams = (rpm = 40, throttle = 40) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'typed',
+            case: null,
+            cases: [],
+            steps: 1,
+            params: [
+              { name: 'throttle', value: throttle, from: 'scenario' },
+              { name: 'rpm', value: rpm, from: 'scenario' },
+            ],
+            param_meta: [
+              { name: 'throttle', type: 'integer' },
+              { name: 'rpm', type: 'integer' },
+            ],
+          },
+        });
+      const fixture = await openWithFiles();
+      await passCheck();
+      harness.runPage<Page>(fixture).selectScenario(scenario);
+      await passCheck(checkParams());
+
+      const throttleInput = element<HTMLInputElement>(fixture, 'param-input-throttle');
+      throttleInput.focus();
+      throttleInput.select();
+      for (const key of '0x10') {
+        expect(document.execCommand('insertText', false, key)).toBe(true);
+        await settle();
+      }
+      expect(throttleInput.value).toBe('0x10');
+      const hexCheck = await checkRequest();
+      expect(body(hexCheck)['params']).toEqual({ throttle: 16 });
+      hexCheck.flush(checkParams(40, 16));
+      await advance(1);
+      await settle();
+      expect(body(await harness.startRun(fixture))['params']).toEqual({ throttle: 16 });
+    });
+
+    it('preserves sibling invalid parameter input when another parameter is updated', async () => {
+      const scenario = harness.scenarioPath();
+      const checkParams = (rpm = 40, throttle = 40) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'typed',
+            case: null,
+            cases: [],
+            steps: 1,
+            params: [
+              { name: 'throttle', value: throttle, from: 'scenario' },
+              { name: 'rpm', value: rpm, from: 'scenario' },
+            ],
+            param_meta: [
+              { name: 'throttle', type: 'integer' },
+              { name: 'rpm', type: 'integer' },
+            ],
+          },
+        });
+      const fixture = await openWithFiles();
+      await passCheck();
+      harness.runPage<Page>(fixture).selectScenario(scenario);
+      await passCheck(checkParams());
+
+      const throttleInput = element<HTMLInputElement>(fixture, 'param-input-throttle');
+      const rpmInput = element<HTMLInputElement>(fixture, 'param-input-rpm');
+      harness.type(throttleInput, 'xxx');
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+      harness.type(rpmInput, '88');
+      await passCheck(checkParams(88));
+      await advance(1);
+      await settle();
+      expect(throttleInput.value).toBe('xxx');
+      button(fixture, 'start').click();
+      harness.http.expectNone('api/run');
+
+      harness.type(throttleInput, '75');
+      await passCheck(checkParams(88, 75));
+      expect(body(await harness.startRun(fixture))['params']).toEqual({ rpm: 88, throttle: 75 });
+    });
+
+    it('hides stale scenario/case param inputs while check is deferred on scenario or case switch', async () => {
+      const scenarioA = harness.scenarioPath(0);
+      const scenarioB = harness.scenarioPath(1);
+      const checkCase = (scFile: string, scCase: string | null, throttle: number) =>
+        checkWith({
+          scenario: {
+            file: scFile,
+            name: 'cases',
+            case: scCase,
+            cases: [
+              { name: 'normal', only: null },
+              { name: 'fast', only: null },
+            ],
+            steps: 1,
+            params: [{ name: 'throttle', value: throttle, from: 'case' }],
+            param_meta: [{ name: 'throttle', type: 'integer' }],
+          },
+        });
+      const fixture = await openWithFiles();
+      await passCheck();
+      const page = harness.runPage<Page & { selectCase(c: string | null): void }>(fixture);
+      page.selectScenario(scenarioA);
+      await passCheck(checkCase(scenarioA, null, 40));
+      page.selectCase('normal');
+      await passCheck(checkCase(scenarioA, 'normal', 55));
+
+      const running = (server('ws-pass')[3] as { session: Record<string, unknown> }).session;
+      await harness.sendSession({ ...running, file: 'bad-lines.yaml' }, 10);
+
+      // Switching case while check is deferred hides stale 'normal' params while keeping case selector usable
+      page.selectCase('fast');
+      await settle();
+      expect(element(fixture, 'case-select')).toBeTruthy();
+      expect(element(fixture, 'param-input-throttle')).toBeNull();
+
+      // Switching scenario while check is deferred hides both stale case selector and stale params
+      page.selectScenario(scenarioB);
+      await settle();
+      expect(element(fixture, 'case-select')).toBeNull();
+      expect(element(fixture, 'param-input-throttle')).toBeNull();
+
+      // After Run ends, scenario B checks cleanly with no leaked params from A
+      await harness.sendSession(harness.endedSession(), 12);
+      const nextCheck = await checkRequest();
+      expect(body(nextCheck)['scenario']).toBe(scenarioB);
+      expect(body(nextCheck)['params']).toBeUndefined();
+      nextCheck.flush(
+        checkWith({
+          scenario: {
+            file: scenarioB,
+            name: 'b',
+            case: null,
+            cases: [],
+            steps: 1,
+            params: [{ name: 'target', value: 12, from: 'scenario' }],
+            param_meta: [{ name: 'target', type: 'integer' }],
+          },
+        }),
+      );
+      await settle();
+      expect(element<HTMLInputElement>(fixture, 'param-input-target').value).toBe('12');
+    });
+
+    it('keeps invalid stop-at-ms and record-after-fail-ms text aligned with validation across route remounts', async () => {
+      const scenario = harness.scenarioPath();
+      const fixture = await openWithFiles();
+      await passCheck();
+      harness.runPage<Page>(fixture).selectScenario(scenario);
+      await passCheck();
+
+      harness.type(element(fixture, 'stop-at-ms'), 'bad', true);
+      harness.type(element(fixture, 'record-after-fail-ms'), 'oops', true);
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+
+      // Simulate navigating away (/run -> /variables) and returning (/variables -> /run)
+      fixture.destroy();
+      const remounted = harness.createFixture();
+      await advance(1);
+      await settle();
+
+      const stopInput = element<HTMLInputElement>(remounted, 'stop-at-ms');
+      const tailInput = element<HTMLInputElement>(remounted, 'record-after-fail-ms');
+      expect(stopInput.value).toBe('bad');
+      expect(tailInput.value).toBe('oops');
+      expect(disabled(button(remounted, 'start'))).toBe(true);
+
+      harness.type(stopInput, '400');
+      harness.type(tailInput, '50');
+      await passCheck();
+      const started = body(await harness.startRun(remounted));
+      expect(started['stop_at_ms']).toBe(400);
+      expect(started['record_after_fail_ms']).toBe(50);
+    });
+
+    it('restores carried preferred speed without sending POST /api/time when WS is active before RunPage mounts', async () => {
+      sessionStorage.setItem(
+        'vehicle-sil-gui-carry',
+        JSON.stringify({
+          run: {
+            session: null,
+            chosen: 'bad-lines.yaml',
+            file: 'bad-lines.yaml',
+            disable: [],
+            speed: 5,
+            logSource: '',
+          },
+        }),
+      );
+      TestBed.inject(SimulationTime);
+      const commands = TestBed.inject(RunCommands);
+      const wsMessages = server('ws-time');
+      const untilTime = wsMessages.slice(
+        0,
+        wsMessages.findIndex((m) => (m as { event?: { event?: string } }).event?.event === 'time') +
+          1,
+      );
+      TestBed.tick();
+      harness.http.expectOne('api/app').flush(response('app'));
+      harness.http.expectOne('api/configs').flush(response('configs'));
+      harness.fake.last().open();
+      await harness.feed(untilTime);
+
+      // Mount RunPage AFTER WebSocket already delivered active Run at 1x
+      harness.createFixture();
+      await settle();
+      expect(commands.status().run).toBe('paused');
+      expect(commands.preferredSpeed()).toBe(5);
+      expect(harness.http.match('api/time')).toHaveLength(0);
     });
   });
 });

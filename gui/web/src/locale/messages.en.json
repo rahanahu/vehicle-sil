@@ -1718,6 +1718,10 @@
       "source": "選んだケースは現在の構成・バリアントでは実行できません。選び直してください。",
       "target": "The selected case cannot be run with the current configuration or variant. Choose another."
     },
+    "startRefusedPausedWithScenario": {
+      "source": "シナリオ実行では「止めた状態で始める」を併用できません。チェックを外すか、フリーランに切り替えてから開始してください。",
+      "target": "\"Start paused\" cannot be combined with a scenario run. Uncheck it or switch to Free run before starting."
+    },
     "startRefusedStagedWithScenario": {
       "source": "シナリオ実行では Step-0 予約済みパラメーターを併用できません。予約をクリアするか、フリーランに切り替えてから開始してください。",
       "target": "Step-0 staged parameters cannot be combined with a scenario run. Clear the staged parameters or switch to Free run before starting."

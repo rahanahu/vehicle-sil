@@ -8,18 +8,16 @@ import {
   isParamRecord,
 } from '@vehicle-sil/gui-client';
 import {
+  RECORD_AFTER_FAIL_MS_MAX,
   type RunTargetField,
   type RunTargetSelection,
+  STOP_AT_MS_MAX,
   diffRunTarget,
+  isInvalidPositiveInt,
 } from '../core/session/run-commands';
 
-export { diffRunTarget };
+export { RECORD_AFTER_FAIL_MS_MAX, STOP_AT_MS_MAX, diffRunTarget, isInvalidPositiveInt };
 export type { RunTargetField, RunTargetSelection };
-
-/** 失敗後の追加記録（仮想時間 ms）の上限。 */
-export const RECORD_AFTER_FAIL_MS_MAX = 600_000;
-/** 自動停止（仮想時間 ms）の上限。 */
-export const STOP_AT_MS_MAX = 1_000_000_000_000;
 
 /** 実行画面（RunPage）のサブタブ。 */
 export type RunSubTab = 'overview' | 'logs' | 'diagnostics';
@@ -133,10 +131,4 @@ export function formatRunTargetSummary(session: SessionView): string {
   const tail =
     paramEntries.length > 0 ? `${scenarioPart} (${paramEntries.join(', ')})` : scenarioPart;
   return `${head} / ${tail}`;
-}
-
-/** 空欄以外が `1..max` の十進整数でないか。 */
-export function isInvalidPositiveInt(raw: string, max: number): boolean {
-  const value = raw.trim();
-  return value !== '' && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > max);
 }

@@ -15,7 +15,7 @@ import {
   stopButton,
 } from './support/run-page';
 import { scaled } from './support/timeouts';
-import { Target, stopRun } from './support/variables-page';
+import { Target, startRun, stopRun } from './support/variables-page';
 
 const FEATURES =
   'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,scenario,' +
@@ -55,7 +55,7 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     server = await launchGuiServer({
       launcher: REPLAY_LAUNCHER,
       root,
-      env: { REPLAY_TICK_MS: '10', REPLAY_FEATURES: FEATURES },
+      env: { REPLAY_TICK_MS: '10', REPLAY_FEATURES: FEATURES + ',run-stop-at' },
       port: 0,
     });
     target = { base: new URL('/', server.url).href, token: server.token };
@@ -169,10 +169,10 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     await selectOption(page, page.getByTestId('case-select'), /normal/);
     await caseCheck;
 
-    // Pre-fix bug (a): start-paused is disabled while scenario is active, MUST enable when Free-Run is ON
+    // #812 contract: start-paused stays interactive while scenario is active (never disabled); checking it refuses Start
     await openAdvancedOptions(page);
     const startPausedCheckbox = page.getByTestId('start-paused').locator('input[type="checkbox"]');
-    await expect(startPausedCheckbox).toBeDisabled();
+    await expect(startPausedCheckbox).toBeEnabled();
 
     const freeRunCheck = page.waitForResponse(
       (res) => res.url().endsWith('/api/check') && res.status() === 200,
@@ -212,14 +212,33 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     await expect(page.getByTestId('scenario-select')).toContainText('cases_typed.yaml');
     await expect(page.getByTestId('header-freerun')).toHaveAttribute('aria-pressed', 'true');
 
-    // Toggle Free-Run OFF -> restores scenario & case on POST /api/run
-    const restoreCheck = page.waitForResponse(
+    // Toggle Free-Run OFF -> restores scenario, refuses start_paused + scenario with explicit reason and 0 POST /api/run
+    let blockedRuns = 0;
+    const countBlocked = (req: { url(): string; method(): string }) => {
+      if (req.url().endsWith('/api/run') && req.method() === 'POST') blockedRuns++;
+    };
+    page.on('request', countBlocked);
+    const conflictCheck = page.waitForResponse(
       (res) => res.url().endsWith('/api/check') && res.status() === 200,
     );
     await page.getByTestId('header-freerun').click();
-    await restoreCheck;
+    await conflictCheck;
     await expect(page.getByTestId('header-freerun')).toHaveAttribute('aria-pressed', 'false');
-    await expect(startPausedCheckbox).toBeDisabled();
+    await expect(startPausedCheckbox).toBeEnabled();
+    await expect(startPausedCheckbox).toBeChecked();
+    await expect(page.getByTestId('start-paused-scenario-error')).toBeVisible();
+    await expect(startButton(page)).toHaveAttribute('aria-disabled', 'true');
+    await startButton(page).click({ force: true });
+    expect(blockedRuns).toBe(0);
+    page.off('request', countBlocked);
+
+    // Explicit user resolution: uncheck start-paused -> unlocks Start with preserved scenario & case
+    const restoreCheck = page.waitForResponse(
+      (res) => res.url().endsWith('/api/check') && res.status() === 200,
+    );
+    await page.getByTestId('start-paused').click();
+    await restoreCheck;
+    await expect(page.getByTestId('start-paused-scenario-error')).toBeHidden();
 
     const scenarioRunReq = page.waitForRequest(
       (req) => req.url().endsWith('/api/run') && req.method() === 'POST',
@@ -478,5 +497,129 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     await expect(page.getByTestId('run-disconnect-monitor-error')).toContainText('開始条件が変更');
     expect(stopMonitorCalls).toBe(1);
     expect(startRunCalls).toBe(0);
+  });
+
+  test('regressions: hex 0x10 typing, deferred-check isolation, invalid stop-at across routes, and WS-first language reload speed isolation', async ({
+    page,
+  }) => {
+    // 1. Key-by-key hex 0x10 integer parameter editing keeps '0x10' and submits throttle: 16
+    await openRunOnServer(page);
+    await selectOption(
+      page,
+      page.getByRole('combobox', { name: '構成ファイル' }),
+      'simulation.yaml',
+      {
+        exact: true,
+      },
+    );
+    await selectOption(page, page.getByTestId('scenario-select'), /cases_typed\.yaml/);
+    await selectOption(page, page.getByTestId('case-select'), /normal/);
+    const throttleInput = page.getByTestId('param-input-throttle');
+    await expect(throttleInput).toHaveValue('55');
+    await throttleInput.selectText();
+    for (const k of '0x10') {
+      await page.keyboard.press(k);
+    }
+    await expect(throttleInput).toHaveValue('0x10');
+    await expect(startButton(page)).toHaveAttribute('data-armed', 'true');
+    const hexRunReq = page.waitForRequest(
+      (req) => req.url().endsWith('/api/run') && req.method() === 'POST',
+    );
+    const hexRunRes = page.waitForResponse(
+      (res) => res.url().endsWith('/api/run') && res.request().method() === 'POST',
+    );
+    await press(startButton(page));
+    expect(
+      ((await hexRunReq).postDataJSON() as { params?: { throttle?: number } }).params?.throttle,
+    ).toBe(16);
+    const hexStarted = (await (await hexRunRes).json()) as { run_id: string };
+    await expect(result(page, hexStarted.run_id)).toBeVisible({ timeout: RUN_TIMEOUT });
+
+    // 2. Invalid stop-at-ms text & validation survive /run -> /variables -> /run (never blank & blocked)
+    await openAdvancedOptions(page);
+    const stopInput = page.getByTestId('stop-at-ms');
+    await stopInput.fill('0');
+    await expect(startButton(page)).toHaveAttribute('aria-disabled', 'true');
+    const nav = page.getByTestId('nav');
+    await nav.getByRole('link', { name: '変数' }).click();
+    await expect(stopInput).toHaveCount(0);
+    await nav.getByRole('link', { name: '実行' }).click();
+    await openAdvancedOptions(page);
+    await expect(stopInput).toHaveValue('0');
+    await expect(startButton(page)).toHaveAttribute('aria-disabled', 'true');
+    await stopInput.fill('');
+    await expect(startButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+      timeout: scaled(10_000),
+    });
+
+    // 3. Deferred check on scenario switch hides stale running scenario's params (no leak into next check)
+    const activeRun = await page.request.post(new URL('api/run', target.base).href, {
+      headers: { Authorization: 'Bearer ' + target.token, Origin: new URL(target.base).origin },
+      data: {
+        file: 'forever.yaml',
+        disable: [],
+        scenario: 'scenarios/cases_typed.yaml',
+        case: 'normal',
+        speed: 0.001,
+      },
+    });
+    expect(activeRun.status(), await activeRun.text()).toBe(200);
+    await openRunOnServer(page);
+    await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+      timeout: RUN_TIMEOUT,
+    });
+    await selectOption(page, page.getByTestId('scenario-select'), /throttle\.yaml/);
+    await expect(page.getByTestId('check-deferred-notice')).toBeVisible();
+    await expect(page.getByTestId('param-input-throttle')).toHaveCount(0);
+    const nextCheck = page.waitForRequest(
+      (req) =>
+        req.url().endsWith('/api/check') &&
+        (req.postDataJSON() as Record<string, unknown>)?.['scenario'] === 'scenarios/throttle.yaml',
+    );
+    await stopButton(page).click();
+    expect(((await nextCheck).postDataJSON() as { params?: unknown }).params).toBeUndefined();
+    await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true', {
+      timeout: RUN_TIMEOUT,
+    });
+
+    // 4. Language reload with WS active before lazy RunPage sends 0 POST /api/time and preserves live 1x
+    await startRun(page, target, 'forever.yaml', true);
+    await openRunOnServer(page);
+    const speedRes = page.waitForResponse((res) => res.url().endsWith('/api/time'));
+    await page.getByTestId('header-speed-2').click();
+    const speedBody = (await speedRes).request().postDataJSON() as Record<string, unknown>;
+    const ext = await page.request.post(new URL('api/time', target.base).href, {
+      headers: { Authorization: 'Bearer ' + target.token, Origin: new URL(target.base).origin },
+      data: { ...speedBody, value: 1 },
+    });
+    expect(ext.status()).toBe(200);
+    await expect(page.getByTestId('header-speed-1')).toHaveAttribute('aria-pressed', 'true');
+
+    const timePosts: unknown[] = [];
+    const trackTime = (req: { url(): string; postDataJSON(): unknown }) => {
+      if (req.url().endsWith('/api/time')) timePosts.push(req.postDataJSON());
+    };
+    page.on('request', trackTime);
+    await page.route('**/chunk-*.js', async (route) => {
+      const response = await route.fetch();
+      if ((await response.text()).includes('param-input-')) {
+        await expect(stopButton(page)).toBeVisible({ timeout: scaled(5000) });
+        await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
+          timeout: scaled(5000),
+        });
+      }
+      await route.fulfill({ response });
+    });
+    await page.getByTestId('language-menu').click();
+    const loaded = page.waitForEvent('load');
+    await page.getByRole('menuitemradio', { name: 'English' }).click();
+    await loaded;
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+    await expect(page.getByTestId('scenario-select')).toBeVisible();
+    await inSync(page, 'en');
+    expect(timePosts).toEqual([]);
+    await expect(page.getByTestId('header-speed-1')).toHaveAttribute('aria-pressed', 'true');
+    page.off('request', trackTime);
+    await page.unroute('**/chunk-*.js');
   });
 });

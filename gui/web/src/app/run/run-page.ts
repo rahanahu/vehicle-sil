@@ -281,15 +281,17 @@ export class RunPage {
     return isRunActive(session) && !session!.result;
   });
 
-  /** 停止時刻のテキスト入力値（不正値入力中も入力欄の文字を保つ）。 */
-  protected readonly stopAtText = signal<string>(
-    this.draftSelection().stop_at_ms !== null ? String(this.draftSelection().stop_at_ms) : '',
-  );
-  protected readonly stopAtTouched = signal(false);
+  /** 停止時刻のテキスト入力値（`RunCommands` が `LaunchDraft.validation` と同じ寿命で所有）。 */
+  protected readonly stopAtText = this.runCommands.stopAtText;
+  protected readonly stopAtTouched = this.runCommands.stopAtTouched;
   protected readonly stopAtInvalid = computed(() => this.draftSnapshot().validation.stopAtInvalid);
 
   /** 止めた状態で始める（`LaunchDraft.selection.start_paused`）。 */
   protected readonly startPaused = computed(() => this.draftSelection().start_paused);
+  /** `LaunchDraft` が静的シナリオ＋開始時停止を拒否しているか。 */
+  protected readonly startPausedWithScenario = computed(() =>
+    this.draftSnapshot().blockingReasons.some((r) => r.code === 'start-paused-with-scenario'),
+  );
 
   /** `LaunchDraft` が所有するシナリオ一覧状態。 */
   protected readonly scenariosState = computed(() => this.draftSnapshot().scenarios);
@@ -298,10 +300,6 @@ export class RunPage {
   protected readonly scenarioChoice = computed(() => this.draftSelection().scenario);
   /** 実効シナリオ（FreeRun ON または未確認時は null）。 */
   protected readonly effectiveScenario = computed(() => this.draftSnapshot().scenario);
-  /** ドラフト上でシナリオが有効か（FreeRun ON では false -> `start-paused` が有効になる）。 */
-  protected readonly scenarioActive = computed(
-    () => !this.draftSelection().freeRun && this.draftSelection().scenario !== null,
-  );
   /** シナリオの未確認・エラー・一覧外などの明示理由（FreeRun OFF 時）。 */
   protected readonly scenarioStatusMessage = computed<string | null>(() => {
     const snap = this.draftSnapshot();
@@ -320,13 +318,9 @@ export class RunPage {
   protected readonly caseChoice = computed(() => this.draftSelection().case);
   protected readonly paramOverrides = computed(() => this.draftSelection().params);
 
-  /** 失敗後の追加記録（仮想時間 ms）のテキスト入力値。 */
-  protected readonly recordAfterFailMs = signal<string>(
-    this.draftSelection().record_after_fail_ms !== null
-      ? String(this.draftSelection().record_after_fail_ms)
-      : '',
-  );
-  protected readonly recordAfterFailTouched = signal(false);
+  /** 失敗後の追加記録（仮想時間 ms）のテキスト入力値（`RunCommands` が所有）。 */
+  protected readonly recordAfterFailMs = this.runCommands.recordAfterFailText;
+  protected readonly recordAfterFailTouched = this.runCommands.recordAfterFailTouched;
   protected readonly recordAfterFailInvalid = computed(
     () => this.draftSnapshot().validation.recordAfterFailInvalid,
   );
@@ -408,17 +402,32 @@ export class RunPage {
     const session = this.session();
     return session?.intent?.variant ?? session?.check?.variant ?? null;
   });
+  /** 選択中シナリオに一致する照合シナリオ情報（他シナリオの古い照合結果を編集欄へ再利用しない）。 */
+  private readonly matchingScenarioCheck = computed(() => {
+    const selectedScenario = this.effectiveScenario();
+    if (selectedScenario === null) return null;
+    const sc = this.shownCheck()?.scenario ?? null;
+    if (sc === null || sc.file !== selectedScenario) return null;
+    return sc;
+  });
   /** 選択中シナリオのケース一覧（バリアント制限 `only` の判定つき）。 */
   protected readonly caseOptions = computed<readonly CaseOption[]>(() =>
     caseOptionsFor(
-      this.shownCheck()?.scenario,
+      this.matchingScenarioCheck(),
       this.variantChoice() ?? this.shownCheck()?.variant ?? null,
     ),
   );
-  /** 選択中シナリオの照合情報（パラメータ編集欄の入力）。 */
-  protected readonly editableScenario = computed(() =>
-    this.effectiveScenario() !== null ? (this.shownCheck()?.scenario ?? null) : null,
-  );
+  /** 選択中シナリオ・ケースに一致する照合情報（パラメータ編集欄の入力）。 */
+  protected readonly editableScenario = computed(() => {
+    const sc = this.matchingScenarioCheck();
+    if (sc === null) return null;
+    if (this.draftCheck().matchesCurrent) return sc;
+    const scCase = sc.case ?? null;
+    const chosenCase = this.caseChoice() ?? null;
+    if (scCase === chosenCase) return sc;
+    if (this.draftCheck().status === 'deferred' || scCase !== null) return null;
+    return sc;
+  });
   /** シナリオ終了後の「同じ条件で再実行」ボタンが押せるか。 */
   protected readonly rerunAllowed = computed(
     () =>
@@ -507,7 +516,7 @@ export class RunPage {
     const hasScenario = this.effectiveScenario() !== null;
     let count = 0;
     if (!this.pauseAfterScenario() && this.stopAtText().trim() !== '') count++;
-    if (sel.start_paused && !hasScenario) count++;
+    if (sel.start_paused) count++;
     if (Object.keys(sel.connect).length > 0) count++;
     if (hasScenario && this.recordAfterFailMs().trim() !== '') count++;
     if (sel.record_events) count++;
@@ -572,6 +581,8 @@ export class RunPage {
   constructor() {
     this.runCommands.setOnRunPage(true);
     this.destroyRef.onDestroy(() => {
+      if (this.stopAtInvalid()) this.stopAtTouched.set(true);
+      if (this.recordAfterFailInvalid()) this.recordAfterFailTouched.set(true);
       this.runCommands.setOnRunPage(false);
     });
 
@@ -602,52 +613,6 @@ export class RunPage {
       view.addEventListener('hashchange', onHashChange);
       this.destroyRef.onDestroy(() => view.removeEventListener('hashchange', onHashChange));
     }
-
-    // Sync local numeric text inputs when LaunchDraft clears/resets or updates values externally,
-    // without clobbering active invalid input or resetting stopAtTouched while stopAtInvalid holds.
-    let lastFileKey: string | null = this.selected();
-    effect(() => {
-      const file = this.selected();
-      const selection = this.draftSelection();
-      const stopInvalid = this.stopAtInvalid();
-      const tailInvalid = this.recordAfterFailInvalid();
-      untracked(() => {
-        if (file !== lastFileKey) {
-          lastFileKey = file;
-          if (!stopInvalid) this.stopAtTouched.set(false);
-          if (!tailInvalid) this.recordAfterFailTouched.set(false);
-        }
-        if (!stopInvalid) {
-          const expectedStop = selection.stop_at_ms !== null ? String(selection.stop_at_ms) : '';
-          const rawStop = this.stopAtText().trim();
-          const stopMatches =
-            selection.stop_at_ms === null
-              ? rawStop === ''
-              : rawStop !== '' &&
-                !isInvalidPositiveInt(rawStop, STOP_AT_MS_MAX) &&
-                Number(rawStop) === selection.stop_at_ms;
-          if (!stopMatches) {
-            this.stopAtText.set(expectedStop);
-            this.stopAtTouched.set(false);
-          }
-        }
-        if (!tailInvalid) {
-          const expectedTail =
-            selection.record_after_fail_ms !== null ? String(selection.record_after_fail_ms) : '';
-          const rawTail = this.recordAfterFailMs().trim();
-          const tailMatches =
-            selection.record_after_fail_ms === null
-              ? rawTail === ''
-              : rawTail !== '' &&
-                !isInvalidPositiveInt(rawTail, RECORD_AFTER_FAIL_MS_MAX) &&
-                Number(rawTail) === selection.record_after_fail_ms;
-          if (!tailMatches) {
-            this.recordAfterFailMs.set(expectedTail);
-            this.recordAfterFailTouched.set(false);
-          }
-        }
-      });
-    });
 
     let lastAdvancedFile: string | null | undefined = undefined;
     let prevHasAdvanced = false;
@@ -764,12 +729,10 @@ export class RunPage {
     const rawStopAt = carried.stopAt ?? '';
     const stopAtInvalid = isInvalidPositiveInt(rawStopAt, STOP_AT_MS_MAX);
     const stopAtMs = rawStopAt.trim() !== '' && !stopAtInvalid ? Number(rawStopAt.trim()) : null;
-    this.stopAtText.set(rawStopAt);
 
     const rawTail = carried.recordAfterFailMs ?? '';
     const tailInvalid = isInvalidPositiveInt(rawTail, RECORD_AFTER_FAIL_MS_MAX);
     const tailMs = rawTail.trim() !== '' && !tailInvalid ? Number(rawTail.trim()) : null;
-    this.recordAfterFailMs.set(rawTail);
 
     this.draft.update({
       disable: carried.disable,
@@ -787,12 +750,9 @@ export class RunPage {
       stop_at_ms: stopAtMs,
       record_after_fail_ms: tailMs,
     });
-    this.draft.setValidation({
-      stopAtInvalid,
-      recordAfterFailInvalid: tailInvalid,
-    });
+    this.runCommands.restoreDraftTextInputs(rawStopAt, rawTail);
     if (carried.speed !== null) {
-      void this.runCommands.setSpeed(carried.speed);
+      this.runCommands.setPreferredSpeed(carried.speed);
     }
   }
 
@@ -853,21 +813,11 @@ export class RunPage {
   }
 
   protected onStopAtInput(raw: string): void {
-    this.stopAtText.set(raw);
-    const trimmed = raw.trim();
-    const invalid = isInvalidPositiveInt(raw, STOP_AT_MS_MAX);
-    this.draft.setValidation({ stopAtInvalid: invalid });
-    this.draft.update({ stop_at_ms: trimmed === '' || invalid ? null : Number(trimmed) });
+    this.runCommands.setStopAtInput(raw);
   }
 
   protected onRecordAfterFailInput(raw: string): void {
-    this.recordAfterFailMs.set(raw);
-    const trimmed = raw.trim();
-    const invalid = isInvalidPositiveInt(raw, RECORD_AFTER_FAIL_MS_MAX);
-    this.draft.setValidation({ recordAfterFailInvalid: invalid });
-    this.draft.update({
-      record_after_fail_ms: trimmed === '' || invalid ? null : Number(trimmed),
-    });
+    this.runCommands.setRecordAfterFailInput(raw);
   }
 
   protected caseDisabledReason(option: CaseOption): string | null {

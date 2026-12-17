@@ -139,7 +139,7 @@ describe('RunCommands', () => {
       clock,
       low: {
         run: { starting, currentStopping },
-        session: { session: sessionCell },
+        session: { session: sessionCell, currentInstance: () => 'inst-1' },
         app: appCell,
         limits: limitsCell,
         scenarios: scenariosSpy,
@@ -545,5 +545,41 @@ describe('RunCommands', () => {
     // Editing the draft clears the local start failure cleanly
     commands.clearStagedParameters();
     expect(commands.failure()?.problem.code).not.toBe('staged-parameters-with-scenario');
+  });
+
+  it('setPreferredSpeed restores preferred speed with 0 live setSpeed calls even while a run is active', async () => {
+    status.set({ ...status.get(), run: 'running', run_id: 'active-1' });
+    clock.set({ sim_ms: 50, speed: 1, actual_speed: 1 });
+
+    commands.setPreferredSpeed(5);
+    expect(commands.preferredSpeed()).toBe(5);
+    expect(commands.speedView().effective).toBe(1);
+    expect(setSpeedSpy).not.toHaveBeenCalled();
+
+    // Explicit live setSpeed still forwards to front.time.setSpeed
+    const target = { instance: 'inst-1', run_id: 'active-1' };
+    await commands.setSpeed(2, target);
+    expect(commands.preferredSpeed()).toBe(2);
+    expect(setSpeedSpy).toHaveBeenCalledTimes(1);
+    expect(setSpeedSpy).toHaveBeenCalledWith(2, { target });
+  });
+
+  it('refuses start_paused + scenario locally with localized reason and 0 POST /api/run', async () => {
+    commands.draft.update({ scenario: 'scenarios/throttle.yaml', start_paused: true });
+    await commands.draft.check();
+
+    expect(commands.draftSnapshot().startRefusal?.code).toBe('start-paused-with-scenario');
+    expect(await commands.startDraft()).toBe(false);
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(commands.failure()).toMatchObject({
+      op: 'start',
+      localized: true,
+      problem: { code: 'start-paused-with-scenario' },
+    });
+
+    commands.draft.update({ start_paused: false });
+    await commands.draft.check();
+    expect(await commands.startDraft()).toBe(true);
+    expect(startSpy).toHaveBeenCalledTimes(1);
   });
 });

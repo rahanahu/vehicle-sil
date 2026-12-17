@@ -111,7 +111,7 @@ async function chooseScenario(page: Page, scenario: string) {
   await expect(page.getByTestId('check-scenario')).toContainText(scenario);
   await selectRunTab(page, 'overview');
   await openAdvancedOptions(page);
-  await expect(page.getByTestId('start-paused')).toHaveClass(/mat-mdc-checkbox-disabled/);
+  await expect(page.getByTestId('start-paused').locator('input[type="checkbox"]')).toBeEnabled();
 }
 
 async function startOnPage(page: Page) {
