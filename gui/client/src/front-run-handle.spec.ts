@@ -1,3 +1,4 @@
+import { createLaunchDraft } from './launch-draft';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
 import { connect, createFront } from './front';
@@ -137,7 +138,7 @@ function resultEventPayload(okResult = true, message = 'run-a-finished') {
   };
 }
 
-describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L2 boundaries', () => {
+describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and L1/L2 boundaries', () => {
   const harness = useFrontHarness();
   const { event, open, running } = harness;
 
@@ -234,7 +235,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
   });
 
   describe('L1.2: single lifecycle slot across same GuiClient, stopping 0-HTTP refusal, and pre-Ack explicit stop', () => {
-    it('enforces a single non-coalescing start/ensurePaused slot across two Front instances sharing one GuiClient', async () => {
+    it('enforces a single non-coalescing start slot across two Front instances sharing one GuiClient', async () => {
       const http = new FakeHttp();
       const fake = new FakeWebSockets();
       let runPosts = 0;
@@ -267,20 +268,22 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         fake.last().send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
         await vi.advanceTimersByTimeAsync(BATCH_MS);
 
-        // frontA starts -> frontB's concurrent start() and ensurePaused() both reject 0-HTTP busy/refused.
+        // The slot is shared regardless of the requested ready mode.
         const startA = frontA.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
         expect(runPosts).toBe(1);
         await expect(frontB.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
           code: 'busy',
           outcome: 'refused',
         });
-        await expect(frontB.run.ensurePaused({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+        await expect(
+          frontB.run.start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' }),
+        ).rejects.toMatchObject({
           code: 'busy',
           outcome: 'refused',
         });
         expect(runPosts).toBe(1);
 
-        // Complete startA -> slot is released -> frontB's next legitimate ensurePaused() joins Run 1 cleanly.
+        // Completion releases the slot. It leaves Run 1 available for explicit operations.
         http.expectOne('api/run').flush({ instance: 'inst-1', run_id: '1' });
         fake.last().send({
           type: 'session',
@@ -296,9 +299,12 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         const handleA = await startA;
         expect(handleA.run_id).toBe('1');
 
-        const handleB = await frontB.run.ensurePaused({}, { file: 'sim.yaml' });
+        await expect(frontB.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+          code: 'already-running',
+          outcome: 'refused',
+        });
+        const handleB = frontB.run.current()!;
         expect(handleB.run_id).toBe('1');
-        expect(handleB.joined_existing).toBe(true);
         expect(runPosts).toBe(1);
       } finally {
         frontA.close();
@@ -306,7 +312,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       }
     });
 
-    it('rejects start() and ensurePaused() immediately with 0 HTTP while stopping (never waits for end)', async () => {
+    it('rejects start() immediately with 0 HTTP while stopping (never waits for end)', async () => {
       const rig = await running();
       await rig.deliver({ type: 'session', session: summary({ stop: 'requested' }, '1') });
       expect(rig.front.status.get().run).toBe('stopping');
@@ -317,7 +323,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         code: 'stopping',
         outcome: 'refused',
       });
-      await expect(rig.front.run.ensurePaused({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+      await expect(
+        rig.front.run.start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' }),
+      ).rejects.toMatchObject({
         code: 'stopping',
         outcome: 'refused',
       });
@@ -532,7 +540,6 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       expect(cur1).not.toBeNull();
       expect(cur1).toBe(cur2);
       expect(cur1.active).toBe(true);
-      expect(cur1.joined_existing).toBe(true);
       // Verify PR4b run operations are exposed on RunHandle.
       expect(typeof cur1.readSnapshot).toBe('function');
       expect(typeof cur1.stepAndRead).toBe('function');
@@ -684,234 +691,287 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
     });
   });
 
-  describe('L1.5: ensurePaused policies, parameters, requireWritable, real stop point, and single pause', () => {
-    it('enforces onExisting (refuse / join-compatible / join-any) and 0-HTTP refuses non-empty parameters on existing holding run', async () => {
+  describe('New paused starts and existing-run controls', () => {
+    it.each([false, true])(
+      'refuses an observed run even if it ends before sync (finishing=%s)',
+      async (finishing) => {
+        const rig = await open();
+        await rig.deliver(
+          helloMsg({
+            session: summary({
+              launcher_state: pausedAt(1, 0),
+              ...(finishing ? { result: resultEventPayload().result } : {}),
+            }),
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+        );
+        const pending = rig.front.run
+          .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
+          .catch((error: unknown) => error);
+        await rig.deliver(endSessionMsg('1'), { type: 'synced', run_id: '1', last_seq: 0 });
+        rig.http.expectNone('api/run');
+        expect(await pending).toMatchObject({ code: 'already-running', outcome: 'refused' });
+      },
+    );
+
+    it('pins paused launch conditions before waiting for sync', async () => {
       const rig = await open();
+      const intent = { start_paused: true, disable: ['a'], connect: { net: 'none' } };
+      const options = { file: 'sim.yaml', waitUntil: 'ready' as const };
+      const pending = rig.front.run.start(intent, options);
+      intent.start_paused = false;
+      intent.disable.push('b');
+      intent.connect.net = 'other';
+      options.file = 'other.yaml';
+      await syncIdle(rig);
+      const req = rig.http.expectOne('api/run');
+      expect(req.request.body).toMatchObject({
+        file: 'sim.yaml',
+        start_paused: true,
+        disable: ['a'],
+        connect: { net: 'none' },
+      });
+      req.flush({ instance: 'inst-1', run_id: 'r1' });
       await rig.deliver(
-        helloMsg({
-          session: summary(
-            {
-              file: 'sim.yaml',
-              phase: 'waiting',
-              intent: { variant: 'v1' },
-              launcher_state: pausedAt(1, 0, 1, { phase: 'waiting', holding: true }),
-            },
-            '1',
-          ),
-          allowed: serverAllowed(1, alreadyRunning),
-        }),
-        varsMsg('1', 'ready'),
-        { type: 'synced', run_id: '1', last_seq: 1 },
+        {
+          type: 'session',
+          session: summary({ launcher_state: pausedAt(1, 0, 1, { holding: true }) }, 'r1'),
+        },
+        varsMsg('r1'),
       );
+      expect((await pending).target.run_id).toBe('r1');
+    });
 
-      // 1. onExisting: 'refuse' -> 0-HTTP already-running/refused.
-      await expect(
-        rig.front.run.ensurePaused({ variant: 'v1' }, { file: 'sim.yaml', onExisting: 'refuse' }),
-      ).rejects.toMatchObject({ code: 'already-running', outcome: 'refused' });
+    it.each(['front', 'low'])(
+      'remembers a %s stop confirmed before the start ACK',
+      async (source) => {
+        const rig = await open();
+        await syncIdle(rig);
+        const other = createFrontFromClient(rig.front.low);
+        try {
+          const pending = rig.front.run
+            .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
+            .catch((error: unknown) => error);
+          const req = rig.http.expectOne('api/run');
+          await rig.deliver({
+            type: 'session',
+            session: summary({ launcher_state: pausedAt(1, 0) }, 'r1'),
+          });
+          const stop = source === 'low' ? rig.front.low.run.stop() : other.run.stop();
+          rig.http
+            .expectOne('api/stop-session')
+            .flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+          await stop;
+          req.flush({ instance: 'inst-1', run_id: 'r1' });
+          await rig.deliver(event(pausedAt(2, 0), 'r1'), varsMsg('r1'));
+          expect(await pending).toMatchObject({ code: 'stopping', outcome: 'unknown' });
+        } finally {
+          other.close();
+        }
+      },
+    );
 
-      // 2. Non-empty parameters on existing run (even while holding at t=0!) -> 0-HTTP refused.
-      await expect(
-        rig.front.run.ensurePaused(
-          { variant: 'v1' },
-          { file: 'sim.yaml', parameters: { 'Engine.k_p': 2 } },
-        ),
-      ).rejects.toMatchObject({ outcome: 'refused' });
-
-      // 3. join-compatible (default) with mismatched file or intent -> 0-HTTP run-mismatch/refused.
-      await expect(
-        rig.front.run.ensurePaused({ variant: 'v2' }, { file: 'sim.yaml' }),
-      ).rejects.toMatchObject({ code: 'run-mismatch', outcome: 'refused' });
-      await expect(
-        rig.front.run.ensurePaused({ variant: 'v1' }, { file: 'other.yaml' }),
-      ).rejects.toMatchObject({ code: 'run-mismatch', outcome: 'refused' });
-
-      // 4. join-compatible matching (with empty parameters: {}) -> joins with 0 pause HTTP, paused_at_ns === 0n valid!
-      const joined = await rig.front.run.ensurePaused(
-        { variant: 'v1' },
-        { file: 'sim.yaml', parameters: {} },
+    it('blocks a reset before ACK and never stages after an unanswered Stop', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      const draft = createLaunchDraft(rig.front, {
+        mode: 'fixed',
+        file: 'sim.yaml',
+        loadScenarios: 'on-demand',
+      });
+      const target = { instance: 'inst-1', run_id: 'r1' };
+      const start = rig.front.run
+        .start(
+          { start_paused: true },
+          { file: 'sim.yaml', waitUntil: 'ready', parameters: { 'Engine.k_p': 2.5 } },
+        )
+        .catch((e: unknown) => e);
+      const req = rig.http.expectOne('api/run');
+      expect(req.request.body).toMatchObject({ requires_step0: true });
+      await rig.deliver(
+        {
+          type: 'session',
+          session: summary({ launcher_state: pausedAt(1, 0, 1, { holding: true }) }, 'r1'),
+        },
+        varsMsg('r1'),
       );
-      expect(joined.run_id).toBe('1');
-      expect(joined.joined_existing).toBe(true);
-
-      // 5. join-any joins even with mismatched file/intent (still 0 pause HTTP because already paused at 0n).
-      const joinedAny = await rig.front.run.ensurePaused(
-        { variant: 'v2' },
-        { file: 'other.yaml', onExisting: 'join-any' },
-      );
-      expect(joinedAny.run_id).toBe('1');
-      expect(joinedAny.joined_existing).toBe(true);
-
-      rig.http.expectNone('api/run');
-      rig.http.expectNone('api/time');
+      await expect(draft.resetRun(target)).rejects.toMatchObject({ code: 'busy' });
+      rig.http.verify();
+      const stop = rig.front.low.run.stop();
+      rig.http.expectOne('api/stop-session').flush(null, { status: 0, statusText: 'no answer' });
+      await expect(stop).rejects.toBeDefined();
+      // A second, rejected start cannot clear the first run's Stop.
+      const unsub = rig.front.low.run.starting.subscribe((busy) => {
+        if (busy) return;
+        unsub();
+        void rig.front.low.run.start({ file: 'other.yaml', disable: [] }).catch(() => undefined);
+        rig.http.expectOne('api/run').flush(null, { status: 409, statusText: 'Conflict' });
+      });
+      req.flush(target);
+      await rig.turn();
       rig.http.expectNone('api/write');
+      expect(await start).toMatchObject({ code: 'stopping', outcome: 'unknown' });
+      draft.dispose();
     });
 
-    it('waits past pre-step paused_at_ns: null until real stop point + catalog ready/off, sends only 1 pause, and never re-pauses after external resume', async () => {
+    it('honors cancellation from a currentStopping observer before stop transport', async () => {
+      const rig = await running();
+      const abort = new AbortController();
+      const unsubscribe = rig.front.low.run.currentStopping.subscribe((value) => {
+        if (value) abort.abort();
+      });
+      await expect(rig.front.run.current()!.stop({ signal: abort.signal })).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      unsubscribe();
+      rig.http.expectNone('api/stop-session');
+    });
+
+    it.each([false, true])(
+      'refuses new starts with zero requests while an observed run is active (paused=%s)',
+      async (paused) => {
+        const rig = await running();
+        if (paused) await rig.deliver(event(pausedAt(2, 0), '1'));
+        const current = rig.front.run.current()!;
+        expect(current.status.get().paused).toBe(paused);
+        await expect(rig.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+          code: 'already-running',
+          outcome: 'refused',
+        });
+        await expect(
+          rig.front.run.start(
+            { start_paused: true },
+            { file: 'sim.yaml', waitUntil: 'ready', parameters: { 'Engine.k_p': 1 } },
+          ),
+        ).rejects.toMatchObject({ code: 'already-running', outcome: 'refused' });
+        rig.http.expectNone('api/run');
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/write');
+        rig.http.expectNone('api/stop-session');
+        expect(rig.front.run.current()).toBe(current);
+      },
+    );
+
+    async function registerPausedStart(rig: Awaited<ReturnType<typeof open>>) {
+      const req = rig.http.expectOne('api/run');
+      expect(req.request.body).toMatchObject({ start_paused: true });
+      req.flush({ instance: 'inst-1', run_id: 'r1' });
+      await rig.deliver({
+        type: 'session',
+        session: summary({ phase: 'running', launcher_state: pausedAt(1, null) }, 'r1'),
+      });
+    }
+
+    it.each(['ready', 'off'] as const)(
+      'requires both a real stop point and the same catalog (%s)',
+      async (catalog) => {
+        const rig = await open();
+        await syncIdle(rig);
+        let completed = false;
+        const pending = rig.front.run
+          .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
+          .then((handle) => {
+            completed = true;
+            return handle;
+          });
+        await registerPausedStart(rig);
+        expect(rig.front.status.get().run).toBe('paused');
+        // Exercise both arrival orders, including a genuine stop at 0 ns.
+        const stop = () => event(pausedAt(2, 0, 1, { holding: true }), 'r1');
+        const vars = varsMsg('r1', catalog);
+        await rig.deliver(catalog === 'ready' ? vars : stop());
+        expect(completed).toBe(false);
+        await rig.deliver(catalog === 'ready' ? stop() : vars);
+        expect(rig.front.low.variables.state.get()).toMatchObject({
+          status: catalog,
+          run_id: 'r1',
+        });
+        expect(rig.front.low.session.session.get()?.launcherState?.paused_at_ns).toBe(0n);
+        expect((await pending).target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+      },
+    );
+
+    it.each([
+      'offline',
+      'session-changed',
+      'ended',
+      'stopping',
+      'interrupted',
+      'timeout',
+      'aborted',
+    ])(
+      'rejects %s before paused readiness and preserves the accepted run in the error',
+      async (code) => {
+        const rig = await open();
+        await syncIdle(rig);
+        const abort = new AbortController();
+        const pending = rig.front.run
+          .start(
+            { start_paused: true },
+            { file: 'sim.yaml', waitUntil: 'ready', timeoutMs: 5_000, signal: abort.signal },
+          )
+          .catch((error: unknown) => error);
+        await registerPausedStart(rig);
+        if (code === 'offline') rig.socket.fail();
+        if (code === 'session-changed') {
+          await rig.deliver(
+            { type: 'session', session: summary({ launcher_state: pausedAt(3, 0) }, 'r2') },
+            varsMsg('r2', 'ready'),
+          );
+        }
+        if (code === 'ended') await rig.deliver(endSessionMsg('r1'));
+        if (code === 'stopping') {
+          await rig.deliver({ type: 'session', session: summary({ stop: 'requested' }, 'r1') });
+        }
+        if (code === 'interrupted')
+          await rig.deliver(event(stateEvent(2, { paused: false }), 'r1'));
+        if (code === 'timeout') await vi.advanceTimersByTimeAsync(5_000);
+        if (code === 'aborted') abort.abort();
+        expect(await pending).toMatchObject({
+          code,
+          outcome: 'unknown',
+          detail: { target: { instance: 'inst-1', run_id: 'r1' }, stage: 'wait-paused' },
+        });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+      },
+    );
+
+    it('rejects paused readiness after an explicit stop is sent, before its acknowledgment', async () => {
       const rig = await open();
-      await rig.deliver(
-        helloMsg({
-          session: summary({ file: 'sim.yaml', phase: 'waiting' }, '1'),
-          allowed: serverAllowed(1, alreadyRunning),
-        }),
-        event(
-          stateEvent(1, { phase: 'waiting', paused: false, paused_at_ns: null, time_epoch: 1 }),
-          '1',
-        ),
-        { type: 'synced', run_id: '1', last_seq: 1 },
-      );
-
-      let resolved = false;
-      const p = rig.front.run.ensurePaused({}, { file: 'sim.yaml' }).then((h) => {
-        resolved = true;
-        return h;
+      await syncIdle(rig);
+      const pending = rig.front.run
+        .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
+        .catch((error: unknown) => error);
+      await registerPausedStart(rig);
+      const stop = rig.front.run.current()!.stop();
+      const request = rig.http.expectOne('api/stop-session');
+      expect(request.request.body).toMatchObject({ instance: 'inst-1', run_id: 'r1' });
+      await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'), varsMsg('r1', 'ready'));
+      expect(await pending).toMatchObject({
+        code: 'stopping',
+        outcome: 'unknown',
+        detail: { target: { instance: 'inst-1', run_id: 'r1' }, stage: 'wait-paused' },
       });
-
-      // Exactly 1 pause sent.
-      const pauseReq = rig.http.expectOne('api/time');
-      expect(pauseReq.request.body).toMatchObject({ command: 'pause', run_id: '1' });
-      pauseReq.flush({
-        run_id: '1',
-        command: { command: 'pause' },
-        decision: {
-          accepted: true,
-          command: 'pause',
-          id: 1,
-          seq: 20,
-          reason: null,
-          message: null,
-          time_epoch: 2,
-        },
-      });
-
-      // Pre-step pause (paused: true, paused_at_ns: null) MUST NOT resolve ensurePaused!
-      await rig.deliver(event(pausedAt(2, null, 2, { phase: 'waiting' }), '1'));
-      await rig.turn();
-      expect(resolved).toBe(false);
-
-      // Real stop point paused_at_ns: 0n arrives, but catalog is still 'unknown' -> still waiting!
-      await rig.deliver(event(pausedAt(3, 0, 2, { phase: 'waiting', holding: true }), '1'));
-      await rig.turn();
-      expect(resolved).toBe(false);
-
-      // Catalog 'off' (or 'ready') completes ensurePaused!
-      await rig.deliver(varsMsg('1', 'off'));
-      const handle = await p;
-      expect(resolved).toBe(true);
-      expect(handle.run_id).toBe('1');
-      expect(handle.joined_existing).toBe(true);
+      request.flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+      await stop;
       rig.http.expectNone('api/time');
-
-      // Counterexample: external resume while waiting after our single pause -> rejects interrupted/unknown with NO 2nd pause!
-      const rig2 = await open();
-      await rig2.deliver(
-        helloMsg({
-          session: summary({ file: 'sim.yaml', phase: 'waiting' }, '1'),
-          allowed: serverAllowed(1, alreadyRunning),
-        }),
-        event(
-          stateEvent(1, { phase: 'waiting', paused: false, paused_at_ns: null, time_epoch: 1 }),
-          '1',
-        ),
-        { type: 'synced', run_id: '1', last_seq: 1 },
-      );
-      const p2 = rig2.front.run
-        .ensurePaused({}, { file: 'sim.yaml' })
-        .catch((e: unknown) => e as ActionError);
-      const pauseReq2 = rig2.http.expectOne('api/time');
-      pauseReq2.flush({
-        run_id: '1',
-        command: { command: 'pause' },
-        decision: {
-          accepted: true,
-          command: 'pause',
-          id: 1,
-          seq: 20,
-          reason: null,
-          message: null,
-          time_epoch: 2,
-        },
-      });
-      // Pause lands at pre-step, then another actor resumes (paused: false)!
-      await rig2.deliver(event(pausedAt(2, null, 2, { phase: 'waiting' }), '1'));
-      await rig2.deliver(
-        event(stateEvent(3, { phase: 'running', paused: false, time_epoch: 3 }), '1'),
-      );
-      expect(await p2).toMatchObject({ code: 'interrupted', outcome: 'unknown' });
-      // Must NEVER send a 2nd pause or auto-stop!
-      rig2.http.expectNone('api/time');
-      rig2.http.expectNone('api/stop-session');
+      rig.http.expectNone('api/stop-session');
     });
 
-    it('checks requireWritable before pause (0-HTTP refused) and before completion (unknown, 0 auto-stop)', async () => {
-      // 1. Pre-pause refusal on running scenario -> 0-HTTP scenario-running/refused.
-      const rig1 = await open();
-      await rig1.deliver(
-        helloMsg({
-          session: summary(
-            {
-              file: 'sim.yaml',
-              phase: 'running',
-              launcher_state: stateEvent(
-                1,
-                { scenario: true, handed_over: false },
-                { write: refusal('scenario-running', 'scenario owns writes') },
-              ),
-            },
-            '1',
-          ),
-          allowed: serverAllowed(1, alreadyRunning),
-        }),
-        { type: 'synced', run_id: '1', last_seq: 1 },
-      );
+    it('refuses a static scenario with start_paused without omitting the pause flag', async () => {
+      const rig = await open();
+      await syncIdle(rig);
       await expect(
-        rig1.front.run.ensurePaused({}, { file: 'sim.yaml', requireWritable: true }),
-      ).rejects.toMatchObject({ code: 'scenario-running', outcome: 'refused' });
-      rig1.http.expectNone('api/time');
-      rig1.http.expectNone('api/stop-session');
-
-      // 2. Post-pause writability loss -> rejects unknown with target and 0 automatic stop!
-      const rig2 = await running(stateEvent(1, { phase: 'running', paused: false, time_epoch: 1 }));
-      const p2 = rig2.front.run
-        .ensurePaused({}, { file: 'sim.yaml', requireWritable: true })
-        .catch((e: unknown) => e as ActionError);
-      const pauseReq = rig2.http.expectOne('api/time');
-      pauseReq.flush({
-        run_id: '1',
-        command: { command: 'pause' },
-        decision: {
-          accepted: true,
-          command: 'pause',
-          id: 1,
-          seq: 20,
-          reason: null,
-          message: null,
-          time_epoch: 2,
-        },
-      });
-      await rig2.deliver(
-        event(
-          stateEvent(
-            2,
-            {
-              paused: true,
-              paused_at_ms: 500,
-              paused_at_ns: 500_000_000,
-              time_epoch: 2,
-              scenario: true,
-              handed_over: false,
-            },
-            { pause: ok, resume: ok, write: refusal('scenario-running', 'scenario took control') },
-          ),
-          '1',
+        rig.front.run.start(
+          { scenario: 'scenario.yaml', start_paused: true },
+          { file: 'sim.yaml' },
         ),
-        varsMsg('1', 'ready'),
-      );
-      expect(await p2).toMatchObject({
-        code: 'scenario-running',
-        outcome: 'unknown',
-        detail: { target: { instance: 'x', run_id: '1' } },
-      });
-      rig2.http.expectNone('api/stop-session');
+      ).rejects.toMatchObject({ code: 'start-paused-with-scenario', outcome: 'refused' });
+      rig.http.expectNone('api/run');
     });
   });
 
@@ -1071,6 +1131,45 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       front.close();
     });
 
+    it.each(['wait-holding', 'stage'])(
+      'blocks Step-0 writes while stop is pending at %s',
+      async (stage) => {
+        const rig = await open();
+        await syncIdle(rig);
+        const start = rig.front.run
+          .start(
+            { start_paused: true },
+            { file: 'sim.yaml', waitUntil: 'ready', parameters: { 'Engine.k_p': 2.5 } },
+          )
+          .catch((error: unknown) => error);
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r1' });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'starting' }, 'r1') },
+          event(pausedAt(1, 0, 1, { phase: 'waiting', holding: false }), 'r1'),
+        );
+        let stop: Promise<void> | undefined;
+        const off = rig.front.variable('Engine.k_p').subscribe((v) => {
+          if (stage === 'stage' && v.write_status.kind === 'sending') stop ??= rig.front.run.stop();
+        });
+        if (stage === 'wait-holding') stop = rig.front.run.stop();
+        await rig.deliver(
+          event(pausedAt(2, 0, 1, { phase: 'waiting', holding: true }), 'r1'),
+          varsMsg('r1'),
+        );
+        off();
+        const req = rig.http.expectOne('api/stop-session');
+        rig.http.expectNone('api/write');
+        rig.http.expectNone('api/time');
+        expect(await start).toMatchObject({
+          code: 'stopping',
+          outcome: 'unknown',
+          detail: { stage },
+        });
+        req.flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await stop;
+      },
+    );
+
     it('waits through pre-hold starting/waiting (paused=true, holding=false) until holding=true before staging Step-0 parameters', async () => {
       const rig = await open();
       await syncIdle(rig, 'inst-1');
@@ -1128,7 +1227,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
     });
   });
 
-  describe('Round 1 review & Challenger regressions (F1-F7, OCD-2, low-risk improvements)', () => {
+  describe('Round 1 review & Challenger regressions (F1-F7 and lower-risk improvements)', () => {
     it('F1: starting a next run after an ended run never resurrects the ended run as active starting (local & remote start)', async () => {
       const rig = await open();
       await rig.deliver(
@@ -1308,12 +1407,20 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       await expect(stopP2).resolves.toBeUndefined();
     });
 
-    it('F3: ensurePaused({ parameters }) fails immediately with interrupted/unknown preserving staged_operation.seq if another actor resumes during POST api/write', async () => {
+    it('F3: paused start with parameters fails immediately with interrupted/unknown preserving staged_operation.seq if another actor resumes during POST api/write', async () => {
       const rig = await open();
       await syncIdle(rig, 'inst-1');
 
-      const ensureP = rig.front.run
-        .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2 }, timeoutMs: 5000 })
+      const startP = rig.front.run
+        .start(
+          { start_paused: true },
+          {
+            waitUntil: 'ready',
+            file: 'sim.yaml',
+            parameters: { 'Engine.k_p': 2 },
+            timeoutMs: 5000,
+          },
+        )
         .catch((e: unknown) => e as ActionError);
 
       const runReq = rig.http.expectOne('api/run');
@@ -1356,7 +1463,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       });
 
       // Must reject immediately without waiting for timeoutMs (no timer advance!).
-      const err = await ensureP;
+      const err = await startP;
       expect(err).toBeInstanceOf(ActionError);
       expect(err).toMatchObject({
         code: 'interrupted',
@@ -1378,12 +1485,12 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       });
       rig.http.expectNone('api/stop-session');
 
-      // Normal control: ensurePaused({ parameters }) when nobody resumes succeeds with staged_operation.seq.
+      // Normal control: paused start with parameters when nobody resumes succeeds with staged_operation.seq.
       const rig2 = await open();
       await syncIdle(rig2, 'inst-2');
-      const okP = rig2.front.run.ensurePaused(
-        {},
-        { file: 'sim.yaml', parameters: { 'Engine.k_p': 3 }, timeoutMs: 5000 },
+      const okP = rig2.front.run.start(
+        { start_paused: true },
+        { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 3 }, timeoutMs: 5000 },
       );
       rig2.http.expectOne('api/run').flush({ instance: 'inst-2', run_id: 'r-p2' });
       await rig2.deliver({
@@ -1448,13 +1555,13 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         rig.http.expectNone('api/run');
       }
 
-      // 2c) Synchronous stopping transition inside low.run.starting subscriber -> stopping/refused, 0 api/run sends.
+      // 2c) A stopping report for the registered run can invalidate a start at the final transport gate.
       {
         const rig = await open();
         await rig.deliver(
           helloMsg({
             instance: 'inst-1',
-            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
+            session: endSessionMsg('r1').session,
             allowed: serverAllowed(1, startOk, ok),
           }),
           { type: 'synced', run_id: 'r1', last_seq: 1 },
@@ -1830,86 +1937,6 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       await expect(stopP).resolves.toBeUndefined();
     });
 
-    it('OCD-2: ensurePaused joining already-paused run with 0 HTTP rejects with outcome refused on abort/timeout, and unknown after pause HTTP', async () => {
-      // 1) Already paused (0 HTTP sent), abort during catalog wait -> aborted / refused.
-      {
-        const rig = await open();
-        await rig.deliver(
-          helloMsg({
-            stream_seq: 1,
-            instance: 'inst-1',
-            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
-            allowed: serverAllowed(1, alreadyRunning, ok),
-          }),
-          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
-        );
-        const ac = new AbortController();
-        const p = rig.front.run
-          .ensurePaused({}, { signal: ac.signal })
-          .catch((e: unknown) => e as ActionError);
-        rig.http.expectNone('api/time');
-        ac.abort();
-        expect(await p).toMatchObject({ code: 'aborted', outcome: 'refused' });
-        rig.http.expectNone('api/time');
-      }
-
-      // 2) Already paused (0 HTTP sent), timeout during catalog wait -> timeout / refused.
-      {
-        const rig = await open();
-        await rig.deliver(
-          helloMsg({
-            stream_seq: 1,
-            instance: 'inst-1',
-            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
-            allowed: serverAllowed(1, alreadyRunning, ok),
-          }),
-          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
-        );
-        const p = rig.front.run
-          .ensurePaused({}, { timeoutMs: 200 })
-          .catch((e: unknown) => e as ActionError);
-        rig.http.expectNone('api/time');
-        await vi.advanceTimersByTimeAsync(200);
-        expect(await p).toMatchObject({ code: 'timeout', outcome: 'refused' });
-        rig.http.expectNone('api/time');
-      }
-
-      // 3) Control: running run -> pause HTTP sent (pauseSent === true) -> abort & timeout during catalog wait reject with outcome unknown.
-      {
-        const rig = await open();
-        await rig.deliver(
-          helloMsg({
-            stream_seq: 1,
-            instance: 'inst-1',
-            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
-            allowed: serverAllowed(1, alreadyRunning, ok),
-          }),
-          { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
-        );
-        const ac = new AbortController();
-        const p = rig.front.run
-          .ensurePaused({}, { signal: ac.signal })
-          .catch((e: unknown) => e as ActionError);
-        const pauseReq = rig.http.expectOne('api/time');
-        pauseReq.flush({
-          run_id: 'r1',
-          command: { command: 'pause' },
-          decision: {
-            accepted: true,
-            command: 'pause',
-            id: 1,
-            seq: 2,
-            reason: null,
-            message: null,
-            time_epoch: 1,
-          },
-        });
-        await rig.deliver(event(pausedAt(2, 50, 1), 'r1'));
-        ac.abort();
-        expect(await p).toMatchObject({ code: 'aborted', outcome: 'unknown' });
-      }
-    });
-
     it('low-risk improvements: explicit RunHandle.time.* validation with extra JS args, connect(url, opts) baseUrl type guard, and FrontActions.once() canSend recheck', async () => {
       // 1) 3-argument JS call must NOT bypass validateRunActionOptions.
       {
@@ -2038,160 +2065,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
     });
   });
 
-  describe('Round 2 regressions (R2-B1, R2-B2, R2-B3, R2-NB1)', () => {
-    it('R2-B1: waitPausedAndCatalogReady rejects WS offline with outcome refused on 0-HTTP join and unknown after pause HTTP', async () => {
-      // 1) Joining an existing paused run (0 HTTP sent) -> WS offline must reject with outcome 'refused'.
-      {
-        const rig = await open();
-        await rig.deliver(
-          helloMsg({
-            instance: 'inst-1',
-            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
-            allowed: serverAllowed(1, alreadyRunning, ok),
-          }),
-          { type: 'synced', run_id: 'r1', last_seq: 1 },
-        );
-        const p = rig.front.run.ensurePaused({}).catch((e: unknown) => e as ActionError);
-        rig.http.expectNone('api/time');
-        rig.socket.fail();
-        expect(await p).toMatchObject({
-          code: 'offline',
-          outcome: 'refused',
-          detail: { target: { instance: 'inst-1', run_id: 'r1' }, stage: 'wait-paused' },
-        });
-        rig.http.expectNone('api/time');
-        rig.http.expectNone('api/stop-session');
-      }
-
-      // 2) Joining a running run after pause HTTP (pauseSent === true) -> WS offline rejects with outcome 'unknown'.
-      {
-        const rig = await open();
-        await rig.deliver(
-          helloMsg({
-            instance: 'inst-1',
-            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
-            allowed: serverAllowed(1, alreadyRunning, ok),
-          }),
-          { type: 'synced', run_id: 'r1', last_seq: 1 },
-        );
-        const p = rig.front.run.ensurePaused({}).catch((e: unknown) => e as ActionError);
-        rig.http.expectOne('api/time').flush({
-          run_id: 'r1',
-          command: { command: 'pause' },
-          decision: {
-            accepted: true,
-            command: 'pause',
-            id: 1,
-            seq: 2,
-            reason: null,
-            message: null,
-            time_epoch: 1,
-          },
-        });
-        await rig.deliver(event(pausedAt(2, 50, 1), 'r1'));
-        rig.socket.fail();
-        expect(await p).toMatchObject({
-          code: 'offline',
-          outcome: 'unknown',
-          detail: { target: { instance: 'inst-1', run_id: 'r1' }, stage: 'wait-paused' },
-        });
-        rig.http.expectNone('api/stop-session');
-      }
-
-      // 3) Normal control: joining an existing paused run succeeds once catalog is ready.
-      {
-        const rig = await open();
-        await rig.deliver(
-          helloMsg({
-            instance: 'inst-1',
-            session: summary({ phase: 'running', launcher_state: pausedAt(1, 0, 1) }, 'r1'),
-            allowed: serverAllowed(1, alreadyRunning, ok),
-          }),
-          { type: 'synced', run_id: 'r1', last_seq: 1 },
-        );
-        const p = rig.front.run.ensurePaused({});
-        rig.http.expectNone('api/time');
-        await rig.deliver(varsMsg('r1', 'ready'));
-        const handle = await p;
-        expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
-      }
-    });
-
-    it('R2-B2: joinExistingPaused rejects immediately with interrupted/unknown (0 auto-stop) when another actor resumes right after pause confirmation before waitPausedAndCatalogReady enters', async () => {
-      const rig = await open();
-      await rig.deliver(
-        helloMsg({
-          instance: 'inst-1',
-          session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
-          allowed: serverAllowed(1, alreadyRunning, ok),
-        }),
-        { type: 'synced', run_id: 'r1', last_seq: 1 },
-      );
-
-      const p = rig.front.run
-        .ensurePaused({}, { timeoutMs: 30_000 })
-        .catch((e: unknown) => e as ActionError);
-      const pauseReq = rig.http.expectOne('api/time');
-      expect(pauseReq.request.body).toMatchObject({ command: 'pause', run_id: 'r1' });
-      pauseReq.flush({
-        run_id: 'r1',
-        command: { command: 'pause' },
-        decision: {
-          accepted: true,
-          command: 'pause',
-          id: 1,
-          seq: 2,
-          reason: null,
-          message: null,
-          time_epoch: 1,
-        },
-      });
-
-      // Deliver pause confirmation and an immediate external resume in the same WS batch so
-      // actions.pause() resolves on frame 1 while launcherState.paused is already false before
-      // joinExistingPaused resumes into waitPausedAndCatalogReady().
-      await rig.deliver(
-        event(pausedAt(2, 50, 1), 'r1'),
-        event(
-          stateEvent(3, {
-            paused: false,
-            paused_at_ms: null,
-            paused_at_ns: null,
-            time_epoch: 2,
-          }),
-          'r1',
-        ),
-      );
-
-      // Must reject immediately without waiting for timeoutMs, and send 0 second pause / 0 stop.
-      expect(await p).toMatchObject({
-        code: 'interrupted',
-        outcome: 'unknown',
-        detail: { target: { instance: 'inst-1', run_id: 'r1' }, stage: 'wait-paused' },
-      });
-      rig.http.expectNone('api/time');
-      rig.http.expectNone('api/stop-session');
-
-      // Normal control: a subsequent ensurePaused when nobody resumes succeeds cleanly.
-      const p2 = rig.front.run.ensurePaused({});
-      rig.http.expectOne('api/time').flush({
-        run_id: 'r1',
-        command: { command: 'pause' },
-        decision: {
-          accepted: true,
-          command: 'pause',
-          id: 2,
-          seq: 3,
-          reason: null,
-          message: null,
-          time_epoch: 2,
-        },
-      });
-      await rig.deliver(event(pausedAt(4, 120, 2), 'r1'), varsMsg('r1', 'ready'));
-      const handle = await p2;
-      expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
-    });
-
+  describe('Round 2 regressions (R2-B3, R2-NB1)', () => {
     it('R2-B3: FrontActions.once() does not deadlock when Caller 2 joins inside Caller 1 signal.addEventListener and Caller 1 aborts synchronously', async () => {
       // 1) Re-entrant join + synchronous abort of Caller 1: Caller 1 aborts/refused, Caller 2 and follow-up stop() complete cleanly.
       {
@@ -2467,24 +2341,23 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       return next;
     };
 
-    it('EXT-1: start() and ensurePaused() refuse with session-changed/refused and 0 HTTP across all reconnect target/instance switches, while preserving initial connect, same-T recovery, onExisting, and precedence', async () => {
+    it('EXT-1: start() refuses with session-changed/refused and 0 HTTP across all reconnect target/instance switches, while preserving initial connect, same-target recovery and error precedence', async () => {
       interface ReconnectMismatchCase {
         name: string;
         initial: unknown[];
         reconnect: unknown[];
-        op: 'start' | 'ensurePaused';
-        onExisting?: 'refuse' | 'join-compatible' | 'join-any';
       }
 
+      // A registered ended run permits waiting for sync. Active runs now refuse at entry.
       const mismatchCases: ReconnectMismatchCase[] = [
         // 1. A -> B
         {
-          name: 'A -> B (start)',
+          name: 'A -> B',
           initial: [
             helloMsg({
               instance: 'inst-x',
-              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
-              allowed: serverAllowed(1, alreadyRunning, ok),
+              session: endSessionMsg('rA').session,
+              allowed: serverAllowed(10, startOk, notRunning),
             }),
             { type: 'synced', run_id: 'rA', last_seq: 1 },
           ],
@@ -2496,37 +2369,15 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             }),
             { type: 'synced', run_id: 'rB', last_seq: 1 },
           ],
-          op: 'start',
-        },
-        {
-          name: 'A -> B (ensurePaused with join-any)',
-          initial: [
-            helloMsg({
-              instance: 'inst-x',
-              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
-              allowed: serverAllowed(1, alreadyRunning, ok),
-            }),
-            { type: 'synced', run_id: 'rA', last_seq: 1 },
-          ],
-          reconnect: [
-            helloMsg({
-              instance: 'inst-x',
-              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rB'),
-              allowed: serverAllowed(1, alreadyRunning, ok),
-            }),
-            { type: 'synced', run_id: 'rB', last_seq: 1 },
-          ],
-          op: 'ensurePaused',
-          onExisting: 'join-any',
         },
         // 2. A -> hello(y, null)
         {
-          name: 'A -> hello(y, null) (start)',
+          name: 'A -> hello(y, null)',
           initial: [
             helloMsg({
               instance: 'inst-x',
-              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
-              allowed: serverAllowed(1, alreadyRunning, ok),
+              session: endSessionMsg('rA').session,
+              allowed: serverAllowed(10, startOk, notRunning),
             }),
             { type: 'synced', run_id: 'rA', last_seq: 1 },
           ],
@@ -2538,36 +2389,15 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             }),
             { type: 'synced', run_id: null, last_seq: null },
           ],
-          op: 'start',
-        },
-        {
-          name: 'A -> hello(y, null) (ensurePaused)',
-          initial: [
-            helloMsg({
-              instance: 'inst-x',
-              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
-              allowed: serverAllowed(1, alreadyRunning, ok),
-            }),
-            { type: 'synced', run_id: 'rA', last_seq: 1 },
-          ],
-          reconnect: [
-            helloMsg({
-              instance: 'inst-y',
-              session: null,
-              allowed: serverAllowed(1, startOk, notRunning),
-            }),
-            { type: 'synced', run_id: null, last_seq: null },
-          ],
-          op: 'ensurePaused',
         },
         // 3. Different instance, same run_id
         {
-          name: 'different instance same run_id (ensurePaused)',
+          name: 'different instance same run_id',
           initial: [
             helloMsg({
               instance: 'inst-x',
-              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r1'),
-              allowed: serverAllowed(1, alreadyRunning, ok),
+              session: endSessionMsg('r1').session,
+              allowed: serverAllowed(10, startOk, notRunning),
             }),
             { type: 'synced', run_id: 'r1', last_seq: 1 },
           ],
@@ -2579,16 +2409,15 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             }),
             { type: 'synced', run_id: 'r1', last_seq: 1 },
           ],
-          op: 'ensurePaused',
         },
         // 4. A -> hello(x, null)
         {
-          name: 'A -> hello(x, null) (ensurePaused)',
+          name: 'A -> hello(x, null)',
           initial: [
             helloMsg({
               instance: 'inst-x',
-              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
-              allowed: serverAllowed(1, alreadyRunning, ok),
+              session: endSessionMsg('rA').session,
+              allowed: serverAllowed(10, startOk, notRunning),
             }),
             { type: 'synced', run_id: 'rA', last_seq: 1 },
           ],
@@ -2600,11 +2429,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             }),
             { type: 'synced', run_id: null, last_seq: null },
           ],
-          op: 'ensurePaused',
         },
         // 7a. Synced-idle reconnect with different instance
         {
-          name: 'synced-idle reconnect -> different instance (start)',
+          name: 'synced-idle reconnect -> different instance',
           initial: [
             helloMsg({
               instance: 'inst-x',
@@ -2621,31 +2449,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             }),
             { type: 'synced', run_id: null, last_seq: null },
           ],
-          op: 'start',
-        },
-        {
-          name: 'synced-idle reconnect -> different instance (ensurePaused)',
-          initial: [
-            helloMsg({
-              instance: 'inst-x',
-              session: null,
-              allowed: serverAllowed(1, startOk, notRunning),
-            }),
-            { type: 'synced', run_id: null, last_seq: null },
-          ],
-          reconnect: [
-            helloMsg({
-              instance: 'inst-y',
-              session: null,
-              allowed: serverAllowed(1, startOk, notRunning),
-            }),
-            { type: 'synced', run_id: null, last_seq: null },
-          ],
-          op: 'ensurePaused',
         },
         // 7b. Synced-idle reconnect with new run on same instance
         {
-          name: 'synced-idle reconnect -> new run on same instance (start)',
+          name: 'synced-idle reconnect -> new run on same instance',
           initial: [
             helloMsg({
               instance: 'inst-x',
@@ -2662,28 +2469,6 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             }),
             { type: 'synced', run_id: 'r2', last_seq: 1 },
           ],
-          op: 'start',
-        },
-        {
-          name: 'synced-idle reconnect -> new run on same instance (ensurePaused)',
-          initial: [
-            helloMsg({
-              instance: 'inst-x',
-              session: null,
-              allowed: serverAllowed(1, startOk, notRunning),
-            }),
-            { type: 'synced', run_id: null, last_seq: null },
-          ],
-          reconnect: [
-            helloMsg({
-              instance: 'inst-x',
-              session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'r2'),
-              allowed: serverAllowed(1, alreadyRunning, ok),
-            }),
-            { type: 'synced', run_id: 'r2', last_seq: 1 },
-          ],
-          op: 'ensurePaused',
-          onExisting: 'join-any',
         },
       ];
 
@@ -2693,14 +2478,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         await reconnectSocket(ctx.fake);
         expect(ctx.front.status.get().link, tc.name).toBe('connecting');
 
-        const pending = (
-          tc.op === 'start'
-            ? ctx.front.run.start({}, { file: 'sim.yaml' })
-            : ctx.front.run.ensurePaused(
-                {},
-                { file: 'sim.yaml', ...(tc.onExisting ? { onExisting: tc.onExisting } : {}) },
-              )
-        ).catch((e: unknown) => e as ActionError);
+        const pending = ctx.front.run
+          .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
+          .catch((e: unknown) => e as ActionError);
 
         await ctx.deliver(...tc.reconnect);
         ctx.http.expectNone('api/run');
@@ -2727,31 +2507,30 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             event(pausedAt(2, 50, 2), curTarget.run_id),
             varsMsg(curTarget.run_id, 'ready'),
           );
-          const h = await ctx.front.run.ensurePaused(
-            {},
-            { file: 'sim.yaml', onExisting: 'join-any' },
-          );
+          const h = ctx.front.run.current()!;
           expect(h.target, tc.name).toEqual(curTarget);
+          await expect(ctx.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
+            code: 'already-running',
+            outcome: 'refused',
+          });
         }
         ctx.front.close();
       }
 
       // 5. hello(A) received before synced (link === 'connecting'), then session(B) + synced(B) arrives.
-      for (const op of ['start', 'ensurePaused'] as const) {
+      {
         const ctx = await openRaw();
         await ctx.deliver(
           helloMsg({
             instance: 'inst-x',
-            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
-            allowed: serverAllowed(1, alreadyRunning, ok),
+            session: endSessionMsg('rA').session,
+            allowed: serverAllowed(10, startOk, notRunning),
           }),
         );
         expect(ctx.front.status.get().link).toBe('connecting');
-        const pending = (
-          op === 'start'
-            ? ctx.front.run.start({}, { file: 'sim.yaml' })
-            : ctx.front.run.ensurePaused({}, { file: 'sim.yaml', onExisting: 'join-any' })
-        ).catch((e: unknown) => e as ActionError);
+        const pending = ctx.front.run
+          .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
+          .catch((e: unknown) => e as ActionError);
 
         await ctx.deliver(
           {
@@ -2767,7 +2546,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       }
 
       // 6. synced(A) notification callback switches to B -> 0 HTTP session-changed/refused.
-      for (const op of ['start', 'ensurePaused'] as const) {
+      {
         const ctx = await openRaw();
         let injected = false;
         const off = ctx.front.status.subscribe((s) => {
@@ -2781,11 +2560,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             ]);
           }
         });
-        const pending = (
-          op === 'start'
-            ? ctx.front.run.start({}, { file: 'sim.yaml' })
-            : ctx.front.run.ensurePaused({}, { file: 'sim.yaml', onExisting: 'join-any' })
-        ).catch((e: unknown) => e as ActionError);
+        const pending = ctx.front.run
+          .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
+          .catch((e: unknown) => e as ActionError);
 
         await ctx.deliver(
           helloMsg({
@@ -2809,14 +2586,14 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         await ctx.deliver(
           helloMsg({
             instance: 'inst-x',
-            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rA'),
-            allowed: serverAllowed(1, alreadyRunning, ok),
+            session: endSessionMsg('rA').session,
+            allowed: serverAllowed(10, startOk, notRunning),
           }),
           { type: 'synced', run_id: 'rA', last_seq: 1 },
         );
         await reconnectSocket(ctx.fake);
         const pending = ctx.front.run
-          .ensurePaused({}, { file: 'sim.yaml' })
+          .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
           .catch((e: unknown) => e as ActionError);
         await ctx.deliver(
           helloMsg({
@@ -2832,7 +2609,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         ctx.front.close();
       }
 
-      // Normal controls: (a) true initial unidentified start/ensurePaused, (b) same-T reconnect recovery & explicit onExisting.
+      // Normal controls: (a) initial unidentified start and (b) same-target refusal after reconnect.
       {
         // (a) Initial unidentified -> idle start succeeds.
         const ctx = await openRaw();
@@ -2857,10 +2634,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         });
         expect((await pStart).target).toEqual({ instance: 'inst-1', run_id: 'r1' });
 
-        // (b) Reconnect back to same T = (inst-1, r1) preserves onExisting contract.
+        // (b) Reconnect back to same T = (inst-1, r1) can identify the existing run and refuses another start.
         await reconnectSocket(ctx.fake);
         const pRefuse = ctx.front.run
-          .ensurePaused({}, { file: 'sim.yaml', onExisting: 'refuse' })
+          .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
           .catch((e: unknown) => e as ActionError);
         await ctx.deliver(
           helloMsg({
@@ -2875,31 +2652,14 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         ctx.http.expectNone('api/run');
         ctx.http.expectNone('api/time');
 
-        // Reconnect again to same T = (inst-1, r1) with join-compatible succeeds.
-        await reconnectSocket(ctx.fake);
-        const pJoin = ctx.front.run.ensurePaused(
-          {},
-          { file: 'sim.yaml', onExisting: 'join-compatible' },
-        );
-        await ctx.deliver(
-          helloMsg({
-            instance: 'inst-1',
-            session: summary({ phase: 'running', launcher_state: pausedAt(3, 0, 2) }, 'r1'),
-            allowed: serverAllowed(3, alreadyRunning, ok),
-          }),
-          varsMsg('r1', 'ready'),
-          { type: 'synced', run_id: 'r1', last_seq: 3 },
-        );
-        const joined = await pJoin;
-        expect(joined.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
-        expect(joined.joined_existing).toBe(true);
+        expect(ctx.front.run.current()?.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
         ctx.front.close();
       }
     });
 
-    it('EXT-2A: blocks POST api/write with 0 transport calls when holding is released inside paused status notification or before transport (start & ensurePaused, default batching), and succeeds normally while holding=true', async () => {
+    it('EXT-2A: blocks POST api/write with 0 transport calls when holding is released inside paused status notification or before transport (accepted and paused-ready starts, default batching), and succeeds normally while holding=true', async () => {
       for (const batchMode of ['default', 'zero'] as const) {
-        for (const mode of ['start', 'ensurePaused'] as const) {
+        for (const mode of ['start', 'paused'] as const) {
           const ctx = await openRaw(batchMode === 'zero' ? { batchMs: 0 } : {});
           await ctx.deliver(
             helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
@@ -2933,9 +2693,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           const pending = (
             mode === 'start'
               ? ctx.front.run.start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } })
-              : ctx.front.run.ensurePaused(
-                  {},
-                  { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
+              : ctx.front.run.start(
+                  { start_paused: true },
+                  { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
                 )
           ).catch((e: unknown) => e as ActionError);
 
@@ -3001,7 +2761,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         await syncIdle(rig, 'inst-1');
 
         const pending = rig.front.run
-          .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 7 } })
+          .start(
+            { start_paused: true },
+            { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 7 } },
+          )
           .catch((e: unknown) => e as ActionError);
         rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
 
@@ -3026,7 +2789,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           .catch(() => undefined);
         const blockerReq = rig.http.expectOne('api/write');
 
-        // Enter holding=true: ensurePaused enters enqueueFrontVariables -> queues behind blockerWrite in waitQueue!
+        // Enter holding=true: start enters enqueueFrontVariables -> queues behind blockerWrite in waitQueue!
         await rig.deliver(
           event(
             stateEvent(2, {
@@ -3127,7 +2890,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         });
 
         const p = front.run
-          .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 9.5 } })
+          .start(
+            { start_paused: true },
+            { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 9.5 } },
+          )
           .catch((e: unknown) => e as ActionError);
         http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
         await sendBatch(
@@ -3164,13 +2930,13 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         front.close();
       }
 
-      // Normal control: holding stays true -> POST api/write is sent and ensurePaused completes cleanly.
+      // Normal control: holding stays true -> POST api/write is sent and start completes cleanly.
       {
         const rig = await open();
         await syncIdle(rig, 'inst-1');
-        const p = rig.front.run.ensurePaused(
-          {},
-          { file: 'sim.yaml', parameters: { 'Engine.k_p': 3.5 } },
+        const p = rig.front.run.start(
+          { start_paused: true },
+          { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 3.5 } },
         );
         rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
         await rig.deliver(
@@ -3202,7 +2968,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       }
     });
 
-    it('EXT-2B: new-start ensurePaused (no parameters) rejects on resume, abort, close, or vars ready->failed during paused notification with 0 re-pause and 0 auto-stop, and succeeds on normal control', async () => {
+    it('EXT-2B: paused start (no parameters) rejects on resume, abort, close, or vars ready->failed during paused notification with 0 re-pause and 0 auto-stop, and succeeds on normal control', async () => {
       const startUntilReadyVars = async (rig: Awaited<ReturnType<typeof open>>) => {
         rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
         await rig.deliver(
@@ -3245,7 +3011,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         });
 
         const p = rig.front.run
-          .ensurePaused({}, { file: 'sim.yaml' })
+          .start({ start_paused: true }, { waitUntil: 'ready', file: 'sim.yaml' })
           .catch((e: unknown) => e as ActionError);
         await startUntilReadyVars(rig);
         await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
@@ -3261,8 +3027,8 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
         });
 
-        // Next legitimate ensurePaused cleanly pauses and joins the running simulation.
-        const p2 = rig.front.run.ensurePaused({}, { file: 'sim.yaml' });
+        const current = rig.front.run.current()!;
+        const pause = current.time.pause();
         const pauseReq = rig.http.expectOne('api/time');
         expect((pauseReq.request.body as Record<string, unknown>)['command']).toBe('pause');
         pauseReq.flush({
@@ -3279,9 +3045,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           },
         });
         await rig.deliver(event(pausedAt(5, 50, 3), 'r1'));
-        const h2 = await p2;
-        expect(h2.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
-        expect(h2.joined_existing).toBe(true);
+        await pause;
+        expect(current.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+        expect(current.status.get().state).toBe('paused');
       }
 
       // 2. Abort during paused notification (AFTER waitPausedAndCatalogReady resolves) -> aborted/unknown at stage 'complete', 0 pause, 0 stop.
@@ -3290,7 +3056,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         await syncIdle(rig, 'inst-1');
         const ac = new AbortController();
         const p = rig.front.run
-          .ensurePaused({}, { file: 'sim.yaml', signal: ac.signal })
+          .start(
+            { start_paused: true },
+            { waitUntil: 'ready', file: 'sim.yaml', signal: ac.signal },
+          )
           .catch((e: unknown) => e as ActionError);
         await startUntilReadyVars(rig);
         let injected = false;
@@ -3319,7 +3088,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         const rig = await open();
         await syncIdle(rig, 'inst-1');
         const p = rig.front.run
-          .ensurePaused({}, { file: 'sim.yaml' })
+          .start({ start_paused: true }, { waitUntil: 'ready', file: 'sim.yaml' })
           .catch((e: unknown) => e as ActionError);
         await startUntilReadyVars(rig);
         let injected = false;
@@ -3357,7 +3126,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           }
         });
         const p = rig.front.run
-          .ensurePaused({}, { file: 'sim.yaml' })
+          .start({ start_paused: true }, { waitUntil: 'ready', file: 'sim.yaml' })
           .catch((e: unknown) => e as ActionError);
         await startUntilReadyVars(rig);
         await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
@@ -3374,71 +3143,30 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         });
       }
 
-      // 5. Existing-join path shares assertEnsurePausedComplete: vars ready->failed during paused notification rejects not-ready/refused (0 HTTP).
-      {
-        const rig = await open();
-        await rig.deliver(
-          helloMsg({
-            instance: 'inst-1',
-            session: summary(
-              {
-                phase: 'starting',
-                launcher_state: stateEvent(1, { phase: 'starting', paused: true, holding: false }),
-              },
-              'r1',
-            ),
-            allowed: serverAllowed(1, alreadyRunning, ok),
-          }),
-          varsMsg('r1', 'ready'),
-          { type: 'synced', run_id: 'r1', last_seq: 1 },
-        );
-        let injected = false;
-        const off = rig.front.status.subscribe((s) => {
-          if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
-            injected = true;
-            rig.socket.send({ ...varsMsg('r1', 'failed'), stream_seq: 999 });
-            rig.socket.send(event(pausedAt(3, 0, 1, { holding: true }), 'r1'));
-          }
-        });
-        const p = rig.front.run
-          .ensurePaused({}, { file: 'sim.yaml' })
-          .catch((e: unknown) => e as ActionError);
-        await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
-        off();
-        expect(injected).toBe(true);
-        rig.http.expectNone('api/time');
-        rig.http.expectNone('api/stop-session');
-        const res = await p;
-        expect(res).toBeInstanceOf(ActionError);
-        expect(res).toMatchObject({
-          code: 'not-ready',
-          outcome: 'refused',
-          detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
-        });
-      }
-
       // 6. Normal control: no interference -> returns real paused stop-point RunHandle.
       {
         const rig = await open();
         await syncIdle(rig, 'inst-1');
-        const p = rig.front.run.ensurePaused({}, { file: 'sim.yaml' });
+        const p = rig.front.run.start(
+          { start_paused: true },
+          { waitUntil: 'ready', file: 'sim.yaml' },
+        );
         await startUntilReadyVars(rig);
         await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
         const h = await p;
         expect(h.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
-        expect(h.joined_existing).toBe(false);
         expect(h.status.get().state).toBe('paused');
         expect(h.status.get().paused).toBe(true);
       }
     });
 
-    it('EXT-3: shares staged_operation across pre-ack current(), post-ack current(), attach(), and join-existing ensurePaused() for the same run, clears on run switch / hello(null) / different instance, and stays O(1) bounded across 1,000 switches', async () => {
+    it('EXT-3: shares staged_operation across pre-ack current(), post-ack current(), attach(), and existing Run views for the same run, clears on run switch / hello(null) / different instance, and stays O(1) bounded across 1,000 switches', async () => {
       const rig = await open();
       await syncIdle(rig, 'inst-1');
 
-      const ensureP = rig.front.run.ensurePaused(
-        {},
-        { file: 'sim.yaml', parameters: { 'Engine.k_p': 4.2 } },
+      const startP = rig.front.run.start(
+        { start_paused: true },
+        { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 4.2 } },
       );
       rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
       await rig.deliver(
@@ -3466,30 +3194,23 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       const preCurrent = rig.front.run.current()!;
       expect(preCurrent).not.toBeNull();
       expect(preCurrent.staged_operation).toBeNull();
-      expect(preCurrent.joined_existing).toBe(true);
 
       const writeReq = rig.http.expectOne('api/write');
       writeReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 9 });
 
-      const startHandle = await ensureP;
-      expect(startHandle.joined_existing).toBe(false);
+      const startHandle = await startP;
       expect(startHandle.staged_operation?.seq).toBe(9);
 
-      // Pre-ack handle, post-ack current(), attach(target), and joined ensurePaused() all share seq === 9.
+      // The start handle, current(), and attach(target) all share seq === 9.
       expect(preCurrent.staged_operation?.seq).toBe(9);
       const postCurrent = rig.front.run.current()!;
       expect(postCurrent).toBe(preCurrent);
       expect(postCurrent.staged_operation?.seq).toBe(9);
-      expect(postCurrent.joined_existing).toBe(true);
 
       const attachedLive = rig.front.run.attach(startHandle.target);
       expect(attachedLive.staged_operation?.seq).toBe(9);
-      expect(attachedLive.joined_existing).toBe(true);
 
-      const joined = await rig.front.run.ensurePaused({}, { file: 'sim.yaml' });
-      expect(joined.joined_existing).toBe(true);
-      expect(joined.staged_operation?.seq).toBe(9);
-      expect(joined).not.toBe(startHandle);
+      expect(attachedLive).not.toBe(startHandle);
 
       // Unknown target attach always keeps staged_operation === null.
       expect(
@@ -3514,7 +3235,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       expect(
         rig.front.run.attach({ instance: 'inst-1', run_id: 'r2' }).staged_operation,
       ).toBeNull();
-      const joinedR2 = await rig.front.run.ensurePaused({}, { file: 'sim.yaml' });
+      const joinedR2 = rig.front.run.current()!;
       expect(joinedR2.staged_operation).toBeNull();
 
       // Same run_id 'r1' on a different server instance must NEVER inherit inst-1's staged_operation.
@@ -3648,9 +3369,8 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         });
 
         // Next legitimate operation on r2 still works cleanly.
-        const joinedR2 = await ctx.front.run.ensurePaused({}, { file: 'sim.yaml' });
+        const joinedR2 = ctx.front.run.current()!;
         expect(joinedR2.target).toEqual({ instance: 'inst-1', run_id: 'r2' });
-        expect(joinedR2.joined_existing).toBe(true);
         ctx.front.close();
       }
 
@@ -3663,7 +3383,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         );
 
         const pending = ctx.front.run
-          .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } })
+          .start(
+            { start_paused: true },
+            { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
+          )
           .catch((e: unknown) => e as ActionError);
 
         ctx.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
@@ -3734,7 +3457,10 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
         await syncIdle(rig, 'inst-1');
 
         const pending = rig.front.run
-          .ensurePaused({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 7 } })
+          .start(
+            { start_paused: true },
+            { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 7 } },
+          )
           .catch((e: unknown) => e as ActionError);
         rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
 
@@ -3795,9 +3521,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       {
         const rig = await open();
         await syncIdle(rig, 'inst-1');
-        const p = rig.front.run.ensurePaused(
-          {},
-          { file: 'sim.yaml', parameters: { 'Engine.k_p': 6.25 } },
+        const p = rig.front.run.start(
+          { start_paused: true },
+          { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 6.25 } },
         );
         rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
         await rig.deliver(
@@ -3829,7 +3555,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       }
     });
 
-    it('BLOCKING-2: late-registered front.status.subscribe injecting running/paused=false/holding=false inside paused notification blocks EXT-2A (0 api/write) and rejects EXT-2B (new-start & existing-join) with interrupted in both default and batchMs: 0 modes', async () => {
+    it('BLOCKING-2: late-registered front.status.subscribe injecting running/paused=false/holding=false inside paused notification blocks EXT-2A (0 api/write) and rejects EXT-2B (new paused starts) with interrupted in both default and batchMs: 0 modes', async () => {
       const resumeState = () =>
         event(
           stateEvent(
@@ -3850,8 +3576,8 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
       for (const batchMode of ['default', 'zero'] as const) {
         const opts = batchMode === 'zero' ? { batchMs: 0 } : {};
 
-        // 1. EXT-2A (start & ensurePaused with parameters): subscriber registered AFTER waitHoldingForStep0 subscribes.
-        for (const mode of ['start', 'ensurePaused'] as const) {
+        // 1. EXT-2A (start & paused start with parameters): subscriber registered AFTER waitHoldingForStep0 subscribes.
+        for (const mode of ['start', 'paused'] as const) {
           const ctx = await openRaw(opts);
           await ctx.deliver(
             helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
@@ -3861,9 +3587,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           const pending = (
             mode === 'start'
               ? ctx.front.run.start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } })
-              : ctx.front.run.ensurePaused(
-                  {},
-                  { file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
+              : ctx.front.run.start(
+                  { start_paused: true },
+                  { waitUntil: 'ready', file: 'sim.yaml', parameters: { 'Engine.k_p': 2.5 } },
                 )
           ).catch((e: unknown) => e as ActionError);
 
@@ -3886,7 +3612,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
             varsMsg('r1', 'ready'),
           );
 
-          // Register AFTER start()/ensurePaused() entered waitHoldingForStep0.
+          // Register AFTER start() entered waitHoldingForStep0.
           let injected = false;
           const off = ctx.front.status.subscribe((s) => {
             if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
@@ -3924,7 +3650,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           ctx.front.close();
         }
 
-        // 2. EXT-2B (new-start ensurePaused, no parameters): subscriber registered AFTER waitPausedAndCatalogReady subscribes.
+        // 2. EXT-2B (paused start, no parameters): subscriber registered AFTER waitPausedAndCatalogReady subscribes.
         {
           const ctx = await openRaw(opts);
           await ctx.deliver(
@@ -3933,7 +3659,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           );
 
           const pending = ctx.front.run
-            .ensurePaused({}, { file: 'sim.yaml' })
+            .start({ start_paused: true }, { waitUntil: 'ready', file: 'sim.yaml' })
             .catch((e: unknown) => e as ActionError);
           ctx.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
           await ctx.deliver(
@@ -3978,103 +3704,22 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           ctx.front.close();
         }
 
-        // 3. EXT-2B (existing-join ensurePaused): subscriber registered AFTER ensurePaused() subscribes.
+        // A late subscriber can observe the pause without interfering with startup.
         {
           const ctx = await openRaw(opts);
           await ctx.deliver(
-            helloMsg({
-              instance: 'inst-1',
-              session: summary(
-                {
-                  phase: 'starting',
-                  launcher_state: stateEvent(1, {
-                    phase: 'starting',
-                    paused: true,
-                    holding: false,
-                  }),
-                },
-                'r1',
-              ),
-              allowed: serverAllowed(1, alreadyRunning, ok),
-            }),
-            varsMsg('r1', 'ready'),
-            { type: 'synced', run_id: 'r1', last_seq: 1 },
+            helloMsg({ instance: 'inst-1', allowed: serverAllowed(1, startOk, notRunning) }),
+            { type: 'synced', run_id: null, last_seq: null },
           );
-
-          const pending = ctx.front.run
-            .ensurePaused({}, { file: 'sim.yaml' })
-            .catch((e: unknown) => e as ActionError);
-
-          // Register AFTER ensurePaused() synchronously entered waitPausedAndCatalogReady.
-          let injected = false;
-          const off = ctx.front.status.subscribe((s) => {
-            if (!injected && s.run === 'paused' && s.target?.run_id === 'r1') {
-              injected = true;
-              ctx.sendTo(ctx.fake.last(), [resumeState()]);
-            }
-          });
-
-          await ctx.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'));
-          off();
-
-          ctx.http.expectNone('api/time');
-          ctx.http.expectNone('api/stop-session');
-          const err = await pending;
-          expect(injected, `EXT-2B-existing/${batchMode}`).toBe(true);
-          expect(err, `EXT-2B-existing/${batchMode}`).toBeInstanceOf(ActionError);
-          expect(err, `EXT-2B-existing/${batchMode}`).toMatchObject({
-            code: 'interrupted',
-            outcome: 'refused',
-            detail: { instance: 'inst-1', run_id: 'r1', stage: 'complete' },
-          });
-
-          // Next legitimate ensurePaused cleanly pauses and joins the running simulation.
-          const p2 = ctx.front.run.ensurePaused({}, { file: 'sim.yaml' });
-          const pauseReq = ctx.http.expectOne('api/time');
-          expect((pauseReq.request.body as Record<string, unknown>)['command']).toBe('pause');
-          pauseReq.flush({
-            run_id: 'r1',
-            command: { command: 'pause' },
-            decision: {
-              accepted: true,
-              command: 'pause',
-              id: 1,
-              seq: 4,
-              reason: null,
-              message: null,
-              time_epoch: 3,
-            },
-          });
-          await ctx.deliver(event(pausedAt(5, 50, 3), 'r1'));
-          const h2 = await p2;
-          expect(h2.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
-          expect(h2.joined_existing).toBe(true);
-          ctx.front.close();
-        }
-
-        // 4. Normal control with late subscriber observing paused (no resume injection) -> completes cleanly.
-        {
-          const ctx = await openRaw(opts);
+          const pending = ctx.front.run.start(
+            { start_paused: true },
+            { file: 'sim.yaml', waitUntil: 'ready' },
+          );
+          ctx.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
           await ctx.deliver(
-            helloMsg({
-              instance: 'inst-1',
-              session: summary(
-                {
-                  phase: 'starting',
-                  launcher_state: stateEvent(1, {
-                    phase: 'starting',
-                    paused: true,
-                    holding: false,
-                  }),
-                },
-                'r1',
-              ),
-              allowed: serverAllowed(1, alreadyRunning, ok),
-            }),
+            { type: 'session', session: summary({ phase: 'starting' }, 'r1') },
             varsMsg('r1', 'ready'),
-            { type: 'synced', run_id: 'r1', last_seq: 1 },
           );
-          const pending = ctx.front.run.ensurePaused({}, { file: 'sim.yaml' });
           let sawPaused = false;
           const off = ctx.front.status.subscribe((s) => {
             if (s.run === 'paused' && s.target?.run_id === 'r1') sawPaused = true;
@@ -4084,7 +3729,6 @@ describe('PR4a RunHandle, RunVariable, conditional start, ensurePaused, and L1/L
           const h = await pending;
           expect(sawPaused, `normal/${batchMode}`).toBe(true);
           expect(h.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
-          expect(h.joined_existing).toBe(true);
           expect(h.status.get().state).toBe('paused');
           ctx.front.close();
         }

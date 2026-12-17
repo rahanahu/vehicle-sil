@@ -258,8 +258,8 @@ export function createSmokeFront(smoke: SmokeState): Front {
   const status = makeCell({
     link: 'online' as const,
     run: 'running' as const,
-    run_id: '1' as string | null,
-    target: { instance: 'smoke', run_id: '1' },
+    run_id: 's1' as string | null,
+    target: { instance: 'smoke', run_id: 's1' },
     file: 'simulation.yaml',
     result: null,
     problem: null,
@@ -432,9 +432,13 @@ export function createSmokeFront(smoke: SmokeState): Front {
       'ecu.bus.CAN1.rx': { value: true, sampleMs: 100, simMs: 100, paused: false },
     },
   });
-  const lowSession = makeCell(null);
+  const lowSession = makeCell({
+    launcher: { running: true },
+    state: 'running',
+    launcherState: { paused: false, allowed: { write: ok } },
+  });
 
-  const makeRunHandle = (instance = 'smoke', run_id = '1') => {
+  const makeRunHandle = (instance = 'smoke', run_id = 's1') => {
     const target = { instance, run_id };
     const handleStatus = makeCell({
       link: 'online' as const,
@@ -451,7 +455,6 @@ export function createSmokeFront(smoke: SmokeState): Front {
       run_id,
       target,
       file: 'simulation.yaml',
-      joined_existing: false,
       active: true,
       timeline_url: null,
       staged_operation: null,
@@ -507,7 +510,13 @@ export function createSmokeFront(smoke: SmokeState): Front {
         scenarios: [],
         truncated: false,
       }),
-      session: { session: lowSession, runSwitchSeq: () => 0 },
+      session: {
+        session: lowSession,
+        ready: makeCell(true),
+        currentTarget: () => status.get().target,
+        currentInstance: () => status.get().target.instance,
+        runSwitchSeq: () => 0,
+      },
       connection: { epoch: makeCell(0) },
       variables: {
         state: variablesState,
@@ -616,7 +625,6 @@ export function createSmokeFront(smoke: SmokeState): Front {
     check: async () => ({ findings: [] }),
     run: {
       start: async () => makeRunHandle(),
-      ensurePaused: async () => makeRunHandle(),
       current: () => null,
       attach: (target: { instance: string; run_id: string }) =>
         makeRunHandle(target.instance, target.run_id),

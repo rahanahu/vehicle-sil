@@ -211,8 +211,12 @@ export interface QueuedOperation {
   applied(options?: WriteWaitOptions): Promise<OperationView>;
 }
 
+/** Internal flag for clients which will advance time after confirming queue admission. */
+export const REQUIRE_ALL_QUEUED = Symbol.for('vehicle-sil.require-all-queued');
+
 /** Options of a write. */
 export interface WriteOptions {
+  [REQUIRE_ALL_QUEUED]?: true;
   /** Optional server instance identifier to reject stale writes across server restarts. */
   instance?: string;
   /** Virtual time at which to apply it (ms). Omitted: the next step. */

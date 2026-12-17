@@ -1083,7 +1083,7 @@ export class VsilConfigSelectElement extends DraftPart {
         // Render strictly the listed simulation configs (no extra placeholder <option>).
         select.replaceChildren(...files.map((path) => new Option(path, path)));
       }
-      select.disabled = snap.configs.status === 'loading';
+      select.disabled = !snap.canEdit || snap.configs.status === 'loading';
       setData(this, 'configs', 'available');
 
       if (snap.file !== null && files.includes(snap.file)) {
@@ -1098,6 +1098,10 @@ export class VsilConfigSelectElement extends DraftPart {
 
     select.addEventListener('change', () => {
       if (!alive()) return;
+      if (!draft.get().canEdit) {
+        render(draft.get());
+        return;
+      }
       const file = select.selectedIndex >= 0 && select.value !== '' ? select.value : null;
       if (file !== null) draft.setFile(file);
       else draft.clearFile();

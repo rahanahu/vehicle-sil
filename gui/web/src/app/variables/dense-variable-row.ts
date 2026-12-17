@@ -7,13 +7,23 @@ import {
   linkedSignal,
   output,
 } from '@angular/core';
-import { VariableValue, WriteBlock, WriteValue, isWriteError } from '@vehicle-sil/gui-client';
-import { blockText, numberProblemText, roleLabel, writeText } from '../widgets/labels';
+import { VariableValue, WriteValue, isWriteError } from '@vehicle-sil/gui-client';
+import {
+  blockText,
+  numberProblemText,
+  roleLabel,
+  unsentInputText,
+  writeText,
+} from '../widgets/labels';
+import { RunAction } from '../core/session/run-action';
 import { bindVariable } from '../widgets/variable-binding';
-import { parseNumber, variableDraft } from '../widgets/variable-state';
+import {
+  parseNumber,
+  variableDraft,
+  variableInput,
+  type VariableInputPin,
+} from '../widgets/variable-state';
 import { DenseVariableItem } from './workbench-model';
-
-type WriteBlockKey = WriteBlock | null;
 
 export interface DenseObservation {
   readonly key: string;
@@ -46,6 +56,7 @@ export function splitSignalName(name: string): readonly string[] {
 @Component({
   selector: 'app-dense-variable-row',
   changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [RunAction],
   host: {
     class: 'dense-row-host',
     '[attr.data-variable]': 'item().key',
@@ -101,6 +112,8 @@ export function splitSignalName(name: string): readonly string[] {
             [attr.aria-disabled]="blocked() ? 'true' : null"
             [attr.aria-labelledby]="variable.id + '-name'"
             [attr.title]="controlTitle()"
+            appRunAction
+            [appRunActionContext]="variable.editContext"
             (click)="toggleBool()"
           >
             <span class="sw-track" aria-hidden="true">
@@ -121,23 +134,25 @@ export function splitSignalName(name: string): readonly string[] {
         } @else if (isNumeric() && item().info.writable) {
           <div class="grp">
             @if (item().hasRange) {
-              <input
-                #slider
-                type="range"
-                class="slider"
-                data-testid="dense-slider"
-                [min]="min()"
-                [max]="max()"
-                [step]="sliderStep()"
-                [value]="sliderPosition()"
-                [disabled]="blocked()"
-                [attr.aria-label]="sliderAriaLabel()"
-                [attr.title]="controlTitle()"
-                (input)="dragging.set(slider.valueAsNumber)"
-                (change)="releaseSlider(slider.valueAsNumber)"
-                (blur)="dragging.set(null)"
-                (pointercancel)="dragging.set(null)"
-              />
+              @for (scope of [inputScope.scope()]; track scope.run) {
+                <input
+                  #slider
+                  type="range"
+                  class="slider"
+                  data-testid="dense-slider"
+                  [min]="min()"
+                  [max]="max()"
+                  [step]="sliderStep()"
+                  [value]="sliderPosition()"
+                  [disabled]="blocked()"
+                  [attr.aria-label]="sliderAriaLabel()"
+                  [attr.title]="controlTitle()"
+                  (input)="previewSlider(scope, slider.valueAsNumber)"
+                  (change)="releaseSlider(scope, slider.valueAsNumber)"
+                  (blur)="dragging.set(null)"
+                  (pointercancel)="dragging.set(null)"
+                />
+              }
             }
             <input
               #numField
@@ -151,6 +166,7 @@ export function splitSignalName(name: string): readonly string[] {
               [placeholder]="'—'"
               [value]="numberFieldValue()"
               [disabled]="blocked()"
+              (keydown)="inputScope.guardRepeat($event)"
               (input)="draft.set(numField.value)"
               (keydown.enter)="commitNumber($event)"
               (keydown.escape)="cancelDraft()"
@@ -173,22 +189,24 @@ export function splitSignalName(name: string): readonly string[] {
             }
           </div>
         } @else if (isWritableEnum()) {
-          <select
-            #enumSelect
-            class="enum-select pw-mono"
-            data-testid="dense-select"
-            [disabled]="blocked()"
-            [attr.aria-labelledby]="variable.id + '-name'"
-            [attr.title]="controlTitle()"
-            (change)="chooseEnum(enumSelect.value)"
-          >
-            <option value="" disabled [selected]="selectedEnum() === null">—</option>
-            @for (opt of enumItems(); track opt.value) {
-              <option [value]="opt.value" [selected]="selectedEnum() === opt.value">
-                {{ opt.name }}
-              </option>
-            }
-          </select>
+          @for (scope of [inputScope.scope()]; track scope.run) {
+            <select
+              #enumSelect
+              class="enum-select pw-mono"
+              data-testid="dense-select"
+              [disabled]="blocked()"
+              [attr.aria-labelledby]="variable.id + '-name'"
+              [attr.title]="controlTitle()"
+              (change)="chooseEnum(scope, enumSelect.value)"
+            >
+              <option value="" disabled [selected]="selectedEnum() === null">—</option>
+              @for (opt of enumItems(); track opt.value) {
+                <option [value]="opt.value" [selected]="selectedEnum() === opt.value">
+                  {{ opt.name }}
+                </option>
+              }
+            </select>
+          }
         } @else {
           <div class="grp" [attr.title]="controlTitle()">
             <span class="readout pw-mono" data-testid="dense-value">{{ genericReadout() }}</span>
@@ -213,6 +231,11 @@ export function splitSignalName(name: string): readonly string[] {
               </button>
             }
           </span>
+        }
+        @if (unsentText(); as text) {
+          <span class="staged-pill pw-mono" role="status" data-testid="dense-unsent">{{
+            text
+          }}</span>
         }
       </div>
 
@@ -516,6 +539,7 @@ export class DenseVariableRow {
   readonly observed = output<DenseObservation>();
 
   protected readonly variable = bindVariable(() => this.item().ref);
+  protected readonly inputScope = variableInput(this.variable);
 
   protected readonly unit = computed(() => this.item().info.unit || '');
   protected readonly blocked = computed(() => this.variable.block() !== null);
@@ -553,9 +577,9 @@ export class DenseVariableRow {
   });
 
   /** Slider drag preview cleared automatically when writing becomes blocked. */
-  protected readonly dragging = linkedSignal<WriteBlockKey, number | null>({
-    source: () => this.variable.block(),
-    computation: () => null,
+  protected readonly dragging = linkedSignal({
+    source: this.inputScope.scope,
+    computation: (): number | null => null,
   });
 
   /** Uncommitted user text in the numeric input, reset on block/key/info/session transitions. */
@@ -619,6 +643,12 @@ export class DenseVariableRow {
     return rendered.english ? `${rendered.text} ${rendered.english}` : rendered.text;
   });
 
+  protected readonly unsentText = computed(() =>
+    this.variable.manualPending() === null
+      ? null
+      : unsentInputText(this.variable.text(this.variable.reading()?.value)),
+  );
+
   protected readonly controlTitle = computed(() => {
     const why = blockText(this.variable.block(), this.variable.launcherReason()).text;
     if (why) return why;
@@ -647,17 +677,22 @@ export class DenseVariableRow {
     this.variable.write(!this.boolChecked());
   }
 
-  protected releaseSlider(value: number): void {
+  protected previewSlider(scope: VariableInputPin, value: number): void {
+    if (this.inputScope.isCurrent(scope)) this.dragging.set(value);
+  }
+
+  protected releaseSlider(scope: VariableInputPin, value: number): void {
+    if (!this.inputScope.isCurrent(scope)) return;
     this.dragging.set(null);
     this.draft.set(null);
     this.variable.clearInvalid();
-    if (!this.blocked() && Number.isFinite(value)) {
+    if (Number.isFinite(value)) {
       this.variable.write(value);
     }
   }
 
   protected commitNumber(event: Event): void {
-    if ((event as KeyboardEvent).isComposing) return;
+    if ((event as KeyboardEvent).isComposing || (event as KeyboardEvent).repeat) return;
     event.preventDefault();
     this.submitDraft();
   }
@@ -673,8 +708,8 @@ export class DenseVariableRow {
     this.variable.clearInvalid();
   }
 
-  protected chooseEnum(raw: string): void {
-    if (this.blocked() || raw === '') return;
+  protected chooseEnum(scope: VariableInputPin, raw: string): void {
+    if (!this.inputScope.isCurrent(scope) || raw === '') return;
     const value = Number(raw);
     if (Number.isFinite(value)) {
       this.variable.write(value);

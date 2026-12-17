@@ -503,6 +503,10 @@ export interface RunRequest extends CheckRequest {
   start_paused?: boolean;
   /** Optional GUI-only conditional start precondition checked atomically against current registration. */
   if_current?: RunStartCondition;
+  /** Replaying a pinned registration requires reproducible initial parameters. */
+  reset_from_current?: boolean;
+  /** Initial parameters will be supplied separately before the first step. */
+  requires_step0?: boolean;
 }
 
 export interface PrepareRequest {
@@ -631,6 +635,8 @@ export interface WriteAnswer {
   run_id: string;
   /** Operation number. The result arrives in `operation` notifications. */
   operation: number;
+  /** True when the server confirmed that each target was queued or applied. */
+  all_queued?: boolean;
 }
 
 export const readWriteResponse = (value: unknown): WriteAnswer => {
@@ -638,6 +644,9 @@ export const readWriteResponse = (value: unknown): WriteAnswer => {
   return {
     run_id: field(f, 'response', 'run_id', nonEmptyString),
     operation: field(f, 'response', 'operation', integer),
+    ...(f['all_queued'] === undefined
+      ? {}
+      : { all_queued: field(f, 'response', 'all_queued', boolean) }),
   };
 };
 

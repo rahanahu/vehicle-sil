@@ -2,6 +2,7 @@ import { clientVariableBinder } from './client';
 import { createFront, watch } from './front';
 import {
   createMomentary,
+  createManualInputs,
   type FrontConnectionOptions,
   type RangeInputLike,
   type VariableGroupSnapshot,
@@ -367,6 +368,19 @@ describe('PR3c contract reproducers and regressions', () => {
         expect(q.run_id).toBe('1');
       } finally {
         unsub();
+      }
+    });
+
+    it('rejects a range manual-input scope belonging to another client', async () => {
+      const first = await running();
+      const second = await running();
+      const manual = createManualInputs(second.front);
+      try {
+        expect(() =>
+          first.front.variable('Engine.throttle').bindRange(new FakeRangeInput(), { manual }),
+        ).toThrow('manual inputs must belong to this client');
+      } finally {
+        manual.close();
       }
     });
 

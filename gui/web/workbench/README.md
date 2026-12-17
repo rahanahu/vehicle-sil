@@ -23,10 +23,13 @@ Open the complete URL printed by the command. See the
 - Select a configuration, leave **Free run** selected, and select **Start** or
   **Record & start**. Select **Start paused** to hold before the first step.
 - Use the inline controls on **ECU I/O**. Press Enter to send a typed number.
-  A slider sends the value when the adjustment finishes. During a pause a
-  write remains pending until an ECU step applies it. If the result is lost,
-  the screen says the outcome is unknown; check the value before writing again.
+  A slider commits the value when the adjustment finishes. At a confirmed pause,
+  edits are unsent and each field keeps its last edit. **1 step** and **Resume**
+  send those edits and wait for all ECUs to accept them before advancing time.
   **1 step** requests the minimum step reported by the launcher.
+- Select a **Speed** preset or enter a custom multiplier. During a run the
+  control shows the latest target reported by the launcher. After stopping,
+  that target is retained for the next start.
 - Focus or hover over a signal to pin it or add it to **Waveforms**. Open an
   ECU or the waveform view in another browser tab. A detached ECU stays on
   the participant you selected. Current waveform history is bounded, sampled

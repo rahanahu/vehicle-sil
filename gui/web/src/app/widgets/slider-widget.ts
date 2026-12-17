@@ -2,10 +2,11 @@ import { ChangeDetectionStrategy, Component, computed, input, linkedSignal } fro
 import { MatButtonModule } from '@angular/material/button';
 import { MatSliderModule } from '@angular/material/slider';
 import { VariableRef } from '@vehicle-sil/gui-client';
+import { RunAction } from '../core/session/run-action';
 import { numberProblemText } from './labels';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
-import { parseNumber, variableDraft } from './variable-state';
+import { parseNumber, variableDraft, variableInput, type VariableInputPin } from './variable-state';
 
 /**
  * スライダー: 範囲（min と max）が決まっている、書ける数。動かしている間は書かず、放したとき（キーボードでは
@@ -17,7 +18,7 @@ import { parseNumber, variableDraft } from './variable-state';
 @Component({
   selector: 'app-slider-widget',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatButtonModule, MatSliderModule, VariableFrame],
+  imports: [RunAction, MatButtonModule, MatSliderModule, VariableFrame],
   template: `
     <app-variable-frame [variable]="variable" [label]="label()" [writable]="true">
       <p class="value" data-testid="widget-value">
@@ -26,27 +27,29 @@ import { parseNumber, variableDraft } from './variable-state';
           <span class="unit">{{ unit() }}</span>
         }
       </p>
-      <mat-slider
-        class="slider"
-        [min]="min()"
-        [max]="max()"
-        [step]="step()"
-        [disabled]="sliderDisabled()"
-        [displayWith]="valueText"
-      >
-        <input
-          #thumb
-          matSliderThumb
-          data-testid="widget-control"
-          [value]="position()"
-          [attr.aria-labelledby]="variable.id + '-name'"
-          [attr.aria-describedby]="sliderDescribedBy()"
-          (input)="dragging.set(thumb.valueAsNumber)"
-          (change)="release(thumb.valueAsNumber)"
-          (blur)="dragging.set(null)"
-          (pointercancel)="dragging.set(null)"
-        />
-      </mat-slider>
+      @for (scope of [sliderInput.scope()]; track scope.run) {
+        <mat-slider
+          class="slider"
+          [min]="min()"
+          [max]="max()"
+          [step]="step()"
+          [disabled]="sliderDisabled()"
+          [displayWith]="valueText"
+        >
+          <input
+            #thumb
+            matSliderThumb
+            data-testid="widget-control"
+            [value]="position()"
+            [attr.aria-labelledby]="variable.id + '-name'"
+            [attr.aria-describedby]="sliderDescribedBy()"
+            (input)="preview(scope, thumb.valueAsNumber)"
+            (change)="release(scope, thumb.valueAsNumber)"
+            (blur)="dragging.set(null)"
+            (pointercancel)="dragging.set(null)"
+          />
+        </mat-slider>
+      }
       <p class="range" aria-hidden="true">
         <span>{{ variable.text(min()) }}</span>
         <span>{{ variable.text(max()) }}</span>
@@ -62,7 +65,12 @@ import { parseNumber, variableDraft } from './variable-state';
         </p>
       }
       <!-- Enter は form の暗黙の送信で送る: 日本語入力の変換を確定する Enter では、ブラウザーは送らない -->
-      <form class="number-row" (submit)="sendNumber($event)">
+      <form
+        class="number-row"
+        appRunAction
+        [appRunActionContext]="variable.editContext"
+        (submit)="sendNumber($event)"
+      >
         <input
           #numField
           type="text"
@@ -75,6 +83,7 @@ import { parseNumber, variableDraft } from './variable-state';
           [value]="draft()"
           [disabled]="variable.block() !== null"
           [attr.aria-describedby]="variable.id + '-why'"
+          (keydown)="sliderInput.guardRepeat($event)"
           (input)="draft.set(numField.value)"
         />
         @if (unit()) {
@@ -179,6 +188,7 @@ export class SliderWidget {
   readonly label = input<string | null | undefined>(null);
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
   protected readonly variable = bindVariable(this.ref, { needsRange: true });
+  protected readonly sliderInput = variableInput(this.variable);
   protected readonly numberInputLabel = $localize`書く値`;
 
   protected readonly min = computed(() => this.variable.info()?.min ?? 0);
@@ -214,9 +224,9 @@ export class SliderWidget {
    * 動かしている途中の位置（放したら null）。スライダーを動かせなくなったら（実行が終わった、切れた、など）捨てる:
    * 無効にしたつまみには change が来ないことがあり、書いていない位置を値として出し続けないように。
    */
-  protected readonly dragging = linkedSignal<boolean, number | null>({
-    source: () => this.sliderDisabled(),
-    computation: () => null,
+  protected readonly dragging = linkedSignal({
+    source: () => [this.sliderDisabled(), this.sliderInput.scope()],
+    computation: (): number | null => null,
   });
   /** 出す値: 動かしている途中の位置（スライダーを動かせるときだけ）、送っていて結果がまだの値、読んだ値の順。 */
   private readonly shown = computed(() => {
@@ -234,9 +244,14 @@ export class SliderWidget {
     return unit ? `${this.variable.text(value)} ${unit}` : this.variable.text(value);
   };
 
-  protected release(value: number): void {
+  protected preview(scope: VariableInputPin, value: number): void {
+    if (this.sliderInput.isCurrent(scope)) this.dragging.set(value);
+  }
+
+  protected release(scope: VariableInputPin, value: number): void {
+    if (!this.sliderInput.isCurrent(scope)) return;
     this.dragging.set(null);
-    if (!this.sliderDisabled() && this.hasValue() && Number.isFinite(value)) {
+    if (!this.sliderDisabled() && Number.isFinite(value)) {
       this.variable.write(value);
     }
   }

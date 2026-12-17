@@ -1,47 +1,31 @@
-// U1 3-state DOM gesture RunTarget pinning for `<vsil-run-controls>`, `<vsil-time-controls>`, and write parts.
-// Distinguishes idle (`undefined`), no-target/invalidated (`invalidated`), and pinned (`{ instance, run_id }` + linkGen)
-// so a press started on Run A (or before any run) can never fire on Run B after a switch or reconnect.
-import { watch } from '../index';
+// The core owns the run and link lifetime. These bindings preserve each DOM gesture's start point.
 import type { Front, FrontStatus, RunTarget } from '../index';
+import { watch, createRunInputLifetime, type RunInputLifetime, type RunInputPin } from '../index';
 import { quietly } from './part';
 
-/** Value-copies the current confirmed `RunTarget` from `front.status`, or `null` when none exists. */
+export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): boolean {
+  return left?.instance === right?.instance && left?.run_id === right?.run_id;
+}
+
 export function snapshotRunTarget(client: Front): RunTarget | null {
-  const t = client.status.get().target;
-  return t ? { instance: t.instance, run_id: t.run_id } : null;
+  return client.low.session.currentTarget();
 }
 
-/** Compares two optional `RunTarget`s by both `instance` and `run_id`. */
-export function sameRunTarget(a: RunTarget | null, b: RunTarget | null): boolean {
-  if (a === null || b === null) return a === b;
-  return a.instance === b.instance && a.run_id === b.run_id;
-}
-
-/** Notifies pinned controls on status updates and exposes current run and link generations. */
-export interface StatusPinTracker {
-  readonly linkGen: () => number;
-  readonly runSeq: () => number;
+export interface StatusPinTracker extends RunInputLifetime {
   readonly onChange: (listener: () => void) => () => void;
   readonly stop: () => void;
 }
 
 export function createStatusPinTracker(client: Front): StatusPinTracker {
-  let gen = 0;
-  let prevLink = client.status.get().link;
+  const lifetime = createRunInputLifetime(client.low);
   const listeners = new Set<() => void>();
-  const stopWatch = watch(client.status, (status) => {
-    if (status.link !== prevLink) {
-      gen++;
-      prevLink = status.link;
-    }
+  const stopWatch = watch(client.status, () => {
     for (const listener of [...listeners]) {
       if (listeners.has(listener)) listener();
     }
   });
   return {
-    // Both counters advance monotonically, including epochs hidden by a coalesced status update.
-    linkGen: () => gen + client.low.connection.epoch.get(),
-    runSeq: () => client.low.session.runSwitchSeq(),
+    ...lifetime,
     onChange(listener: () => void): () => void {
       listeners.add(listener);
       return () => {
@@ -102,18 +86,9 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
   }
   const keyScope = visibleRoot instanceof ShadowRoot ? visibleRoot : (win ?? scope);
   const invalid: InvalidatedPin = { kind: 'invalidated' };
-  interface Press {
-    readonly pin: TPin;
-    readonly runSeq: number;
-  }
-  type Pin = Press | InvalidatedPin;
-  const pinCurrent = (): Pin => {
-    const runSeq = tracker.runSeq();
-    const target = capture();
-    return target.kind === 'invalidated' ? invalid : { pin: target, runSeq };
-  };
-  const stillValid = (pin: Pin | undefined): pin is Press =>
-    !!pin && !('kind' in pin) && pin.runSeq === tracker.runSeq() && isValid(pin.pin);
+  type Pin = TPin | InvalidatedPin;
+  const stillValid = (pin: Pin | undefined): pin is TPin =>
+    !!pin && pin.kind === 'pinned' && isValid(pin);
   let pointer:
     { pin: Pin; id: number | undefined; label: HTMLLabelElement | undefined } | undefined;
   let key: { readonly source: 'Enter' | ' '; pin: Pin } | undefined;
@@ -140,7 +115,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     const label = direct ? undefined : pressedLabel(path, button);
     pointer =
       direct || label
-        ? { pin: pinCurrent(), id: e instanceof PointerEvent ? e.pointerId : undefined, label }
+        ? { pin: capture(), id: e instanceof PointerEvent ? e.pointerId : undefined, label }
         : undefined;
   };
   const cancel = (e: PointerEvent) => {
@@ -157,7 +132,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
       return;
     }
     clearKeyExpiry();
-    key = { source: e.key, pin: pinCurrent() };
+    key = { source: e.key, pin: capture() };
     if (e.key === ' ') spaceHeld = true;
   };
   const up = (event: Event) => {
@@ -197,7 +172,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
         pin = press.pin;
       }
     } else {
-      pin = key?.pin ?? pinCurrent();
+      pin = key?.pin ?? capture();
       clearKeyExpiry();
       key = consumedSpace();
     }
@@ -205,7 +180,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     // Mouse and Space held on one control form a single activation.
     if (physical && spaceHeld && key?.source === ' ') key.pin = invalid;
     if (!physical) pointer = undefined;
-    onCommit(pin.pin);
+    onCommit(pin);
   };
 
   scope.addEventListener('pointerdown', begin, true);
@@ -367,22 +342,17 @@ function bindPinnedSelectGesture<TPin extends { readonly kind: string }>(options
  * observed when the user begins pressing it.
  */
 export function bindPinnedRunButton(options: {
-  readonly client: Front;
   readonly button: HTMLButtonElement;
   readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly requireSameLink: boolean;
-  readonly action: (target: RunTarget) => Promise<unknown>;
+  readonly action: (target: RunTarget, pin: RunInputPin) => Promise<unknown>;
 }): () => void {
-  const { client, button, root, tracker, alive, requireSameLink, action } = options;
+  const { button, root, tracker, alive, requireSameLink, action } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
 
-  return bindPinnedButtonGesture<{
-    readonly kind: 'pinned';
-    readonly target: RunTarget;
-    readonly linkGen: number;
-  }>({
+  return bindPinnedButtonGesture<WritePin & { readonly target: RunTarget }>({
     button,
     root,
     tracker,
@@ -390,25 +360,17 @@ export function bindPinnedRunButton(options: {
     isDisabled,
     capture: () => {
       if (isDisabled()) return { kind: 'invalidated' };
-      const target = snapshotRunTarget(client);
-      return target !== null
-        ? { kind: 'pinned', target, linkGen: tracker.linkGen() }
-        : { kind: 'invalidated' };
+      const pin = tracker.capture();
+      return pin.target ? { kind: 'pinned', pin, target: pin.target } : { kind: 'invalidated' };
     },
-    isValid: (pin) =>
-      sameRunTarget(pin.target, snapshotRunTarget(client)) &&
-      (!requireSameLink || tracker.linkGen() === pin.linkGen),
-    onCommit: (pin) => {
-      void quietly(() => action(pin.target));
+    isValid: ({ pin }) => (requireSameLink ? tracker.isCurrent(pin) : tracker.isSameRun(pin)),
+    onCommit: ({ target, pin }) => {
+      void quietly(() => action(target, pin));
     },
   });
 }
 
-/**
- * Pins `<vsil-run-controls>`'s Start button to the idle baseline (`run` + `target` + `linkGen`) observed at press
- * start, allowing legitimate starts from `none`/`ended`/`crashed` while preventing accidental restarts after another
- * run started/finished or a reconnect occurred mid-press.
- */
+/** Pins Start to the idle baseline and launch revision observed when the press begins. */
 export function bindPinnedStartButton(options: {
   readonly client: Front;
   readonly button: HTMLButtonElement;
@@ -421,65 +383,38 @@ export function bindPinnedStartButton(options: {
   const { client, button, root, tracker, alive, launchRevision, action } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
 
-  return bindPinnedButtonGesture<{
-    readonly kind: 'pinned';
-    readonly run: FrontStatus['run'];
-    readonly launchRev: number;
-    readonly target: RunTarget | null;
-    readonly linkGen: number;
-  }>({
+  return bindPinnedButtonGesture<
+    WritePin & {
+      readonly run: FrontStatus['run'];
+      readonly launchRev: number;
+    }
+  >({
     button,
     root,
     tracker,
     alive,
     isDisabled,
     capture: () => {
-      const status = client.status.get();
-      if (isDisabled() || !IDLE_RUNS.has(status.run)) return { kind: 'invalidated' };
-      return {
-        kind: 'pinned',
-        run: status.run,
-        launchRev: launchRevision(),
-        target: snapshotRunTarget(client),
-        linkGen: tracker.linkGen(),
-      };
+      const run = client.status.get().run;
+      if (isDisabled() || !IDLE_RUNS.has(run)) return { kind: 'invalidated' };
+      return { kind: 'pinned', run, launchRev: launchRevision(), pin: tracker.capture() };
     },
-    isValid: (pin) => {
-      const nowRun = client.status.get().run;
-      return (
-        nowRun === pin.run &&
-        launchRevision() === pin.launchRev &&
-        IDLE_RUNS.has(nowRun) &&
-        sameRunTarget(pin.target, snapshotRunTarget(client)) &&
-        tracker.linkGen() === pin.linkGen
-      );
-    },
+    isValid: ({ pin, run, launchRev }) =>
+      client.status.get().run === run && launchRevision() === launchRev && tracker.isCurrent(pin),
     onCommit: () => {
       void quietly(action);
     },
   });
 }
 
-type SpeedSelectActivePin =
-  | {
-      readonly kind: 'idle';
-      readonly target: RunTarget | null;
-      readonly linkGen: number;
-      readonly runSeq: number;
-    }
-  | {
-      readonly kind: 'run';
-      readonly target: RunTarget;
-      readonly linkGen: number;
-      readonly runSeq: number;
-    };
+interface SpeedSelectPin {
+  readonly kind: 'pinned';
+  readonly idle: boolean;
+  readonly pin: RunInputPin;
+}
 
-/**
- * Pins `<vsil-time-controls>`'s speed `<select>` across native popup open → `change`, discarding mismatched
- * run/idle/reconnect choices with 0 HTTP requests and restoring the displayed speed.
- */
+/** Pins a native speed choice to the original run or idle mode. */
 export function bindPinnedSpeedSelect(options: {
-  readonly client: Front;
   readonly select: HTMLSelectElement;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
@@ -488,176 +423,88 @@ export function bindPinnedSpeedSelect(options: {
   readonly onRunChoice: (target: RunTarget | null) => void;
   readonly onRestore: () => void;
 }): () => void {
-  const { client, select, tracker, alive, isIdle, onIdleChoice, onRunChoice, onRestore } = options;
+  const { select, tracker, alive, isIdle, onIdleChoice, onRunChoice, onRestore } = options;
   const isDisabled = () => select.disabled || select.getAttribute('aria-disabled') === 'true';
+  const isPinValid = (choice: SpeedSelectPin): boolean =>
+    choice.idle === isIdle() && tracker.isCurrent(choice.pin);
 
-  const isPinValid = (pin: SpeedSelectActivePin): boolean => {
-    if (pin.kind === 'run') {
-      return (
-        !isIdle() &&
-        sameRunTarget(pin.target, snapshotRunTarget(client)) &&
-        tracker.linkGen() === pin.linkGen &&
-        tracker.runSeq() === pin.runSeq
-      );
-    }
-    return (
-      isIdle() &&
-      sameRunTarget(pin.target, snapshotRunTarget(client)) &&
-      tracker.linkGen() === pin.linkGen &&
-      tracker.runSeq() === pin.runSeq
-    );
-  };
-
-  return bindPinnedSelectGesture<SpeedSelectActivePin>({
+  return bindPinnedSelectGesture<SpeedSelectPin>({
     select,
     tracker,
     alive,
     capture: () => {
-      if (isDisabled()) return { kind: 'invalidated' };
-      if (isIdle()) {
-        return {
-          kind: 'idle',
-          target: snapshotRunTarget(client),
-          linkGen: tracker.linkGen(),
-          runSeq: tracker.runSeq(),
-        };
-      }
-      const target = snapshotRunTarget(client);
-      return target !== null
-        ? { kind: 'run', target, linkGen: tracker.linkGen(), runSeq: tracker.runSeq() }
-        : { kind: 'invalidated' };
+      const idle = isIdle();
+      const pin = tracker.capture();
+      if (isDisabled() || (!idle && !pin.target)) return { kind: 'invalidated' };
+      return { kind: 'pinned', idle, pin };
     },
     isValid: isPinValid,
-    onChange: (currentPin) => {
-      if (currentPin?.kind === 'invalidated' || isDisabled()) {
+    onChange: (choice) => {
+      if (isDisabled() || (choice && (choice.kind === 'invalidated' || !isPinValid(choice)))) {
         onRestore();
         return;
       }
-      if (currentPin?.kind === 'idle') {
-        if (!isPinValid(currentPin)) {
-          onRestore();
-          return;
-        }
-        onIdleChoice();
-        return;
-      }
-      if (currentPin?.kind === 'run') {
-        if (!isPinValid(currentPin)) {
-          onRestore();
-          return;
-        }
-        onRunChoice(currentPin.target);
-        return;
-      }
-      // Idle standalone `change` (assistive technology or programmatic dispatch).
-      if (isIdle()) {
-        onIdleChoice();
-      } else {
-        onRunChoice(snapshotRunTarget(client));
-      }
+      if (isIdle()) onIdleChoice();
+      else onRunChoice((choice?.pin ?? tracker.capture()).target);
     },
   });
 }
 
-/**
- * Pins a variable/bus-gate write button (`<vsil-switch>`, `<vsil-write>`, `<vsil-bus-gates>`) from press start
- * (`pointerdown` / `mousedown` on the button or an associated `<label>`, or non-repeat `Enter`/`Space` `keydown`)
- * through `click` to the active `(instance, run_id)` and connection generation, while permitting idle standalone
- * assistive/programmatic clicks.
- */
+interface WritePin {
+  readonly kind: 'pinned';
+  readonly pin: RunInputPin;
+}
+
+/** Pins a variable or bus-gate write from the start of a button gesture. */
 export function bindPinnedWriteButton(options: {
-  readonly client: Front;
   readonly button: HTMLButtonElement;
   readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
-  readonly onInvoke: (target: RunTarget | null) => void;
+  readonly onInvoke: (target: RunTarget | null, pin: RunInputPin) => void;
 }): () => void {
-  const { client, button, root, tracker, alive, onInvoke } = options;
+  const { button, root, tracker, alive, onInvoke } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
 
-  return bindPinnedButtonGesture<{
-    readonly kind: 'pinned';
-    readonly target: RunTarget | null;
-    readonly linkGen: number;
-  }>({
+  return bindPinnedButtonGesture<WritePin>({
     button,
     root,
     tracker,
     alive,
     isDisabled,
     capture: () =>
-      isDisabled()
-        ? { kind: 'invalidated' }
-        : { kind: 'pinned', target: snapshotRunTarget(client), linkGen: tracker.linkGen() },
-    isValid: (pin) =>
-      sameRunTarget(pin.target, snapshotRunTarget(client)) && tracker.linkGen() === pin.linkGen,
-    onCommit: (pin) => {
-      onInvoke(pin.target);
-    },
+      isDisabled() ? { kind: 'invalidated' } : { kind: 'pinned', pin: tracker.capture() },
+    isValid: ({ pin }) => tracker.isCurrent(pin),
+    onCommit: ({ pin }) => onInvoke(pin.target, pin),
   });
 }
 
-/**
- * Pins `<vsil-select>` across native popup open (`pointerdown` / non-repeat `keydown`) -> `change`
- * without relying on `pointerup` (native select popups do not emit `pointerup`), handles `Escape`/`Enter`
- * dismiss and held auto-repeat arrow keys, while permitting idle standalone assistive/programmatic `change`.
- */
+/** Pins a native variable choice from popup opening or keyboard navigation. */
 export function bindPinnedWriteSelect(options: {
-  readonly client: Front;
   readonly select: HTMLSelectElement;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
-  readonly onSelect: (target: RunTarget | null) => void;
+  readonly onSelect: (target: RunTarget | null, pin: RunInputPin) => void;
   readonly onRestore: () => void;
 }): () => void {
-  const { client, select, tracker, alive, onSelect, onRestore } = options;
+  const { select, tracker, alive, onSelect, onRestore } = options;
   const isDisabled = () => select.disabled || select.getAttribute('aria-disabled') === 'true';
+  const isPinValid = ({ pin }: WritePin) => tracker.isCurrent(pin);
 
-  const isPinValid = (pin: {
-    readonly kind: 'pinned';
-    readonly target: RunTarget | null;
-    readonly linkGen: number;
-    readonly runSeq: number;
-  }): boolean =>
-    sameRunTarget(pin.target, snapshotRunTarget(client)) &&
-    tracker.linkGen() === pin.linkGen &&
-    tracker.runSeq() === pin.runSeq;
-
-  return bindPinnedSelectGesture<{
-    readonly kind: 'pinned';
-    readonly target: RunTarget | null;
-    readonly linkGen: number;
-    readonly runSeq: number;
-  }>({
+  return bindPinnedSelectGesture<WritePin>({
     select,
     tracker,
     alive,
     capture: () =>
-      isDisabled()
-        ? { kind: 'invalidated' }
-        : {
-            kind: 'pinned',
-            target: snapshotRunTarget(client),
-            linkGen: tracker.linkGen(),
-            runSeq: tracker.runSeq(),
-          },
+      isDisabled() ? { kind: 'invalidated' } : { kind: 'pinned', pin: tracker.capture() },
     isValid: isPinValid,
-    onChange: (currentPin) => {
-      if (currentPin?.kind === 'invalidated' || isDisabled()) {
+    onChange: (choice) => {
+      if (isDisabled() || (choice && (choice.kind === 'invalidated' || !isPinValid(choice)))) {
         onRestore();
         return;
       }
-      if (currentPin?.kind === 'pinned') {
-        if (!isPinValid(currentPin)) {
-          onRestore();
-          return;
-        }
-        onSelect(currentPin.target);
-        return;
-      }
-      // Idle standalone `change` (assistive technology or programmatic dispatch).
-      onSelect(snapshotRunTarget(client));
+      const pin = choice?.pin ?? tracker.capture();
+      onSelect(pin.target, pin);
     },
   });
 }

@@ -452,6 +452,7 @@ describe('vsil-* element contracts and property reflection', () => {
       'Begin',
       'End',
       'Abort',
+      'Reset',
     ]);
 
     el.labelStart = null;

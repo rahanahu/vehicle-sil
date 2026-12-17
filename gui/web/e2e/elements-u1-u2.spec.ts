@@ -895,6 +895,73 @@ test.describe('U1 desktop button activation', () => {
     }
   });
 
+  test('a held digit cannot restart a number edit on another Run', async ({ page }) => {
+    const server = new MockGuiServer({
+      initialRun: { runId: '1' },
+      routes: { '/': { contentType: 'text/html', body: U1_U2_HTML } },
+    });
+    await server.start();
+    try {
+      await page.goto(server.urlFor('/'));
+      const field = page.locator('#num-rpm input');
+      await expect(field).toHaveValue('1000');
+      await field.fill('');
+      await page.keyboard.down('5');
+      server.switchTarget({ runId: '2', values: { Engine: { 'engine.rpm_cmd': 23 } } });
+      await expect(field).toHaveValue('23');
+      await page.keyboard.down('5');
+      await page.keyboard.up('5');
+      await page.keyboard.press('Enter');
+      await expect(field).toHaveValue('23');
+      await page.evaluate(() => fetch('/api/app'));
+      expect(server.recordedWrites).toHaveLength(0);
+      await field.fill('42');
+      await field.press('Enter');
+      expect((await server.waitForRecordedWrite(1)).body).toMatchObject({
+        run_id: '2',
+        writes: { Engine: { 'engine.rpm_cmd': 42 } },
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test('Escape restores the unsent value and Step sends it from the built elements', async ({
+    page,
+  }) => {
+    const body = U1_U2_HTML.replace(
+      '</vsil-session>',
+      '<vsil-time-controls label-step="Advance"></vsil-time-controls></vsil-session>',
+    );
+    const server = new MockGuiServer({
+      initialRun: { runId: '1', paused: true, simMs: 100 },
+      routes: { '/': { contentType: 'text/html', body } },
+    });
+    await server.start();
+    try {
+      await page.goto(server.urlFor('/'));
+      const part = page.locator('#num-rpm');
+      const field = part.locator('input');
+      await expect(field).toHaveValue('1000');
+      await field.fill('2000');
+      await field.press('Enter');
+      await field.fill('3000');
+      await field.press('Escape');
+      await expect(field).toHaveValue('2000');
+      await expect(part.locator('.vsil-unsent')).toBeVisible();
+      await expect(part.locator('.vsil-unsent')).toHaveText('Unsent: 2000 (measured: 1000)');
+      expect(server.recordedWrites).toHaveLength(0);
+      await page.getByRole('button', { name: 'Advance' }).click();
+      await expect.poll(() => server.recordedTimes).toMatchObject([{ command: 'step' }]);
+      expect(server.recordedWrites).toMatchObject([
+        { body: { run_id: '1', writes: { Engine: { 'engine.rpm_cmd': 2000 } } } },
+      ]);
+      await expect(part.locator('.vsil-unsent')).toBeHidden();
+    } finally {
+      await server.stop();
+    }
+  });
+
   test('pins either mouse button chord and coalesces mouse plus Space; Enter repeat cannot retarget', async ({
     page,
   }) => {

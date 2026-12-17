@@ -26,9 +26,11 @@ import {
   WriteValue,
   VariableBinding as ClientBinding,
   hasRange,
+  sameEditableSchema,
 } from '@vehicle-sil/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT } from '../core/session/gui-client';
+import { ManualInputScreen } from '../core/session/manual-input-screen';
 import { ServerConnection } from '../core/session/server-connection';
 import { VALUE_WORDS } from './labels';
 import { formatValue } from './variable-state';
@@ -46,6 +48,8 @@ export interface BindOptions {
   needsRange?: boolean;
   /** 値（読んだ値か送った値）がない間は書かせない（値から動かす部品: スライダー）。 */
   needsValue?: boolean;
+  /** Explicit bus and other immediate operations keep their existing write semantics. */
+  immediate?: boolean;
 }
 
 /**
@@ -70,10 +74,14 @@ export interface VariableBinding {
   readonly condition: Signal<ValueCondition>;
   /** いま書けない理由（書けるなら null）。 */
   readonly block: Signal<WriteBlock | null>;
+  /** Stable identity for the editable variable and, when staging, its configuration. */
+  readonly editContext: Signal<EditContext>;
   /** block が launcher のとき、ランチャーの理由（`state.allowed.write` の code と英語の文）。ほかは null。 */
   readonly launcherReason: Signal<Reason | null>;
   /** この変数への最後の書き込みの様子（いまの実行の）。 */
   readonly writeStatus: Signal<WriteStatus>;
+  /** この画面で編集し、まだ送っていない値。 */
+  readonly manualPending: Signal<WriteValue | null>;
   /**
    * 送っていて結果がまだの値（なければ null）。部品は、これがあれば読んだ値の代わりに出す（押したスイッチが、
    * 結果を待つ間に元へ戻って見えないように）。実行が替わると消える。
@@ -104,6 +112,36 @@ export interface VariableBinding {
   unstage(): void;
 }
 
+interface EditContext {
+  readonly ref: VariableRef;
+  readonly info: VariableInfo | undefined;
+  readonly blocked: boolean;
+  readonly staging: boolean;
+  readonly file: string | null;
+}
+
+function sameEditContext(a: EditContext, b: EditContext): boolean {
+  if (
+    a.ref !== b.ref ||
+    a.blocked !== b.blocked ||
+    a.staging !== b.staging ||
+    a.file !== b.file ||
+    !sameEditableSchema(a.info, b.info)
+  )
+    return false;
+  const left = a.info?.enum;
+  const right = b.info?.enum;
+  if (left === right) return true;
+  return (
+    !!left &&
+    !!right &&
+    left.length === right.length &&
+    left.every(
+      (item, index) => item.name === right[index].name && item.value === right[index].value,
+    )
+  );
+}
+
 let nextId = 0;
 
 const sameRef = (a: VariableRef, b: VariableRef) => a.peer === b.peer && a.name === b.name;
@@ -119,6 +157,7 @@ const sameRef = (a: VariableRef, b: VariableRef) => a.peer === b.peer && a.name 
  */
 export function bindVariable(ref: () => VariableRef, options: BindOptions = {}): VariableBinding {
   const variables = inject(GUI_CLIENT).variables;
+  const manual = options.immediate ? null : inject(ManualInputScreen);
   const ecuVariables = inject(EcuVariables);
   // 接続を始めさせる（変数の状態は WebSocket で届く）
   inject(ServerConnection);
@@ -184,6 +223,37 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     computation: () => null as string | null,
   });
 
+  const block = computed(() => {
+    if (stagingMode()) {
+      const meta = info();
+      if (options.needsRange && (!meta || !hasRange(meta))) return 'no-range';
+      return null;
+    }
+    if (showingOtherConfig()) return 'not-ready';
+    const now = state();
+    if (!now) return 'not-ready';
+    if (now.block !== null) return now.block;
+    return manual?.busy() ? 'step-in-progress' : null;
+  });
+  const manualPending = computed(() => {
+    if (!manual || showingOtherConfig() || stagingMode()) return null;
+    manual.changes();
+    return manual.inputs.pending(current());
+  });
+  const editContext = computed<EditContext>(
+    () => {
+      const staging = stagingMode() === true;
+      return {
+        ref: current(),
+        info: info(),
+        blocked: block() !== null,
+        staging,
+        file: staging ? ecuVariables.activeConfigFile() : null,
+      };
+    },
+    { equal: sameEditContext },
+  );
+
   return {
     ref: current,
     info,
@@ -197,16 +267,8 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
       return historyAsked() ? (bound()?.history() ?? []) : [];
     }),
     condition: computed(() => (showingOtherConfig() ? UNKNOWN : (state()?.condition ?? UNKNOWN))),
-    block: computed(() => {
-      if (stagingMode()) {
-        const meta = info();
-        if (options.needsRange && (!meta || !hasRange(meta))) return 'no-range';
-        return null;
-      }
-      if (showingOtherConfig()) return 'not-ready';
-      const now = state();
-      return now ? now.block : 'not-ready';
-    }),
+    block,
+    editContext,
     launcherReason: computed(() =>
       stagingMode() || showingOtherConfig() ? null : (state()?.launcherReason ?? null),
     ),
@@ -217,12 +279,13 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
       }
       return showingOtherConfig() ? IDLE : (state()?.writeStatus ?? IDLE);
     }),
+    manualPending,
     pending: computed(() => {
       if (stagingMode()) {
         const value = staged();
         return value !== undefined ? value : null;
       }
-      return showingOtherConfig() ? null : (state()?.pending ?? null);
+      return showingOtherConfig() ? null : (manualPending() ?? state()?.pending ?? null);
     }),
     stagingMode,
     staged,
@@ -242,7 +305,12 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
         }
         return;
       }
-      untracked(bound)?.write(value);
+      const opened = untracked(bound);
+      const ref = untracked(current);
+      if (!opened || !sameRef(opened.ref, ref) || untracked(block) !== null) return;
+      const result = manual?.inputs.stage(ref, value) ?? 'running';
+      if (result === 'running') opened.write(value);
+      if (result === 'staged') opened.clearInvalid();
     },
     reject: (message) => {
       if (untracked(stagingMode)) {

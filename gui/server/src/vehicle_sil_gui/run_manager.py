@@ -1136,6 +1136,14 @@ class RunManager:
         start = allowed_start(self.facts(), self.run_facts().running)
         if start["reason"] in ("already-running", "starting", "can-monitor-active"):
             raise Refused(409, start["reason"], start["message"])
+        if req.reset_from_current:
+            old = self.current
+            if not req.if_current or not old:
+                raise Refused(409, "session-changed", "reset requires an existing registration")
+            if self._starts_in_flight:
+                raise Refused(409, "starting", "a start has not finished")
+            if old.variables.requires_step0:
+                raise Refused(409, "reset-parameters-unavailable", "cannot reproduce initial parameters")
         # From here until the launcher is registered (or the start fails), no other run may start.
         self._starting = True
         self._starts_in_flight += 1
@@ -1161,6 +1169,8 @@ class RunManager:
     async def _start(self, req: RunRequest, body: dict, finish_starting: Callable[[], None]) -> dict:
         resolved = await self._resolve_run_intent(req, body)
         run, sink = await self._launch_run(resolved)
+        if req.requires_step0:
+            run.variables.requires_step0 = True
         passed_check: dict | None = None
         if run.session.staged:
             passed_check = await self._await_staged_check(run, sink, resolved)
@@ -1595,7 +1605,10 @@ class RunManager:
                 self._normal_writes_in_flight.pop(run_id, None)
             else:
                 self._normal_writes_in_flight[run_id] = remaining
-        return {"run_id": run_id, "operation": seq}
+        operation = run.variables.operations.get(seq)
+        peers = operation["peers"] if operation is not None else {}
+        all_queued = all(peers.get(peer, {}).get("state") in ("queued", "applied") for peer, _, _ in writes)
+        return {"run_id": run_id, "operation": seq, "all_queued": all_queued}
 
     # ------------------------------------------------------------ variables, events, helpers
 

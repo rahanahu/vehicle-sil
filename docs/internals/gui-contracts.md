@@ -16,6 +16,12 @@ The DOM binding owns the interval from press to activation. [Built-in buttons](.
 
 Run identity includes both server instance and run ID. A turn away and back still invalidates a press. For link-sensitive actions, a reconnect also invalidates it. [Direct calls](../../gui/client/README.md) select their target once at invocation unless supplied explicitly. Queuing and validation before dispatch stay in the client. Touch, multitouch, pen and combinations involving them are outside the desktop contract and can still issue commands.
 
+## New run and paused readiness
+
+`front.run.start()` starts a new execution only. An observed active run is refused before transport. `if_current` protects the registered target at the server, which also excludes concurrent starts. Existing runs remain available through `current()` and explicit pinned operations.
+
+`start({ start_paused: true }, { waitUntil: 'ready' })` waits for the same run's launcher-reported stop point (`paused`, `holding` and `paused_at_ns` equal to zero) and its variable catalog (`ready` or `off`). A replacement, disconnect, end or stop request invalidates the wait. The client rechecks at completion because a synchronous subscriber can change the state during notification. Step-0 parameters still require the initial hold and a ready catalog. Writability is checked for each pinned variable and again before a write is sent.
+
 ## Stop during reconnect
 
 If the client knows the [instance and run ID](../../gui/protocol/README.md#run-targeting-instance-and-run_id) when `stop()` or `forceStop()` is called during reconnect, it keeps that target. After sync it can send to the same run, but [never forwards the stop to a replacement](../../gui/client/src/front-run.spec.ts).
@@ -25,6 +31,10 @@ If the client knows the [instance and run ID](../../gui/protocol/README.md#run-t
 - For the same variable, the client lets `enqueue` supersede an older **unsent** `writeLatest` value. [Once a send starts](../../gui/client/src/front-variable.spec.ts), `enqueue` waits its turn and a later `writeLatest` cannot overtake it.
 - An older result cannot replace [a newer write's settled `write_status`](../../gui/client/src/variable-binding.spec.ts). A failed wait can still update `problem`. Aborting the wait alone does not cancel the write.
 - If [waiting for application](../../gui/client/README.md#one-variable-clientvariableref) times out after queueing, the outcome is [`unknown`](../../gui/client/src/front-variable.spec.ts). Retrying can repeat the write.
+
+### Ordinary input at a pause
+
+Each `createManualInputs` scope keeps the most recent ordinary edit per ECU and variable at the same confirmed pause. Observed time advancement, link or Run changes, and screen closure discard the draft. Only that scope's Step and Resume can send its batch. They reuse the regular write queue and revalidate at transport. `all_queued: true` in the `/api/write` reply confirms receipt by every target, so time can advance before application. A request consumed by Step or Resume is never automatically repeated. A failure or lost answer can leave writes queued at some targets. The write and time requests are separate, and another client can act before this client observes the new state. See the [manual input regressions](../../gui/client/src/manual-inputs.spec.ts).
 
 ## Time commands and readings
 

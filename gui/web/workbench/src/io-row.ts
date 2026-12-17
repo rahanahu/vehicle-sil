@@ -13,6 +13,9 @@ import {
   watch,
   createVariableEditor,
   type Front,
+  type ManualInputs,
+  type RunInputPin,
+  type WriteValue,
   type VariableEditor,
   type VariableEditorState,
   type VariableInfo,
@@ -48,8 +51,8 @@ const viewport = new IntersectionObserver(
                 switch
                 role="switch"
                 [attr.aria-label]="info().name"
-                [checked]="view()?.value === true"
-                [disabled]="!view()?.can_write"
+                [checked]="switchValue() === true"
+                [disabled]="blocked()"
                 [attr.aria-disabled]="switchWaiting() || null"
                 [attr.aria-busy]="switchWaiting() || null"
                 [title]="view()?.why?.message ?? ''"
@@ -83,7 +86,7 @@ const viewport = new IntersectionObserver(
                   [value]="shown() ?? info().min!"
                   [disabled]="blocked()"
                   [title]="view()?.why?.message ?? ''"
-                  (input)="draft.set($any($event.target).value)"
+                  (input)="edit($any($event.target).value)"
                   (change)="send($any($event.target).valueAsNumber)"
                 />
               }
@@ -95,10 +98,10 @@ const viewport = new IntersectionObserver(
                 [max]="info().max"
                 [step]="info().type === 'integer' ? 1 : 'any'"
                 [value]="draft() ?? shown() ?? ''"
-                (input)="draft.set($any($event.target).value)"
-                (blur)="draft.set(null)"
+                (input)="edit($any($event.target).value)"
+                (blur)="clearEdit()"
                 (keydown.enter)="commit($any($event.target))"
-                (keydown.escape)="draft.set(null)"
+                (keydown.escape)="clearEdit()"
                 [title]="view()?.why?.message ?? ''"
               />
               <span>{{ info().unit }}</span>
@@ -117,7 +120,11 @@ const viewport = new IntersectionObserver(
           <span>{{ view()?.text || '—' }} {{ info().unit }}</span>
         }
       </div>
-      @if (view()?.writing) {
+      @if (pending() !== null) {
+        <span class="write-status" role="status"
+          >Unsent edit · Received: {{ view()?.text || '—' }}</span
+        >
+      } @else if (view()?.writing) {
         <span class="write-status" role="status">Write pending</span>
       } @else if (error()) {
         <span
@@ -149,6 +156,8 @@ const viewport = new IntersectionObserver(
 })
 export class IoRow {
   readonly front = input.required<Front>();
+  readonly manual = input.required<ManualInputs>();
+  readonly operationPin = input.required<RunInputPin>();
   readonly peer = input.required<string>();
   readonly info = input.required<VariableInfo>();
   readonly pinned = input.required<boolean>();
@@ -163,9 +172,19 @@ export class IoRow {
   readonly uncertain = computed(() =>
     ['no-answer', 'closed'].includes(this.view()?.write_status.kind ?? ''),
   );
-  readonly shown = computed(() => this.editing()?.shown ?? null);
+  private readonly manualRevision = signal(0);
+  private readonly ref = computed(() => ({ peer: this.peer(), name: this.info().name }));
+  readonly pending = computed(() => {
+    this.manualRevision();
+    return this.manual().pending(this.ref());
+  });
+  readonly shown = computed(() => this.pending() ?? this.editing()?.shown ?? null);
+  readonly switchValue = computed(() => this.pending() ?? this.view()?.value ?? null);
   readonly switchWaiting = computed(() => this.editing()?.waiting ?? false);
-  readonly blocked = computed(() => !this.editing()?.canWrite);
+  readonly blocked = computed(() => {
+    this.manualRevision();
+    return !this.editing()?.canWrite || this.manual().busy;
+  });
   readonly lampText = computed(() =>
     this.view()?.value == null ? 'No sample' : this.view()?.value ? 'ON' : 'OFF',
   );
@@ -175,16 +194,17 @@ export class IoRow {
 
   constructor() {
     effect((cleanup) => {
-      const editor = createVariableEditor(this.front(), {
-        peer: this.peer(),
-        name: this.info().name,
-      });
+      const stop = watch(this.manual().changes, (value) => this.manualRevision.set(value));
+      cleanup(stop);
+    });
+    effect((cleanup) => {
+      const editor = createVariableEditor(this.front(), this.ref());
       this.editor.set(editor);
       cleanup(() => {
         editor.close();
         this.editor.set(null);
         this.editing.set(null);
-        this.draft.set(null);
+        this.clearEdit();
       });
     });
     effect((cleanup) => {
@@ -233,14 +253,27 @@ export class IoRow {
 
   toggle(event: MouseEvent) {
     event.preventDefault();
-    if (!this.blocked()) void this.send(this.view()?.value !== true);
+    if (!this.blocked()) void this.send(this.switchValue() !== true);
   }
 
   commit(element: HTMLInputElement) {
     if (element.reportValidity()) void this.send(element.valueAsNumber);
   }
 
-  send(value: number | boolean) {
-    if (this.editor()?.write(value)) this.draft.set(null);
+  edit(value: string) {
+    this.draft.set(value);
+  }
+
+  clearEdit() {
+    this.draft.set(null);
+  }
+
+  send(value: WriteValue) {
+    const result = this.manual().stage(this.ref(), value, this.operationPin());
+    if (result === 'staged' || (result === 'running' && this.editor()?.write(value))) {
+      this.clearEdit();
+    } else if (result === 'refused') {
+      this.clearEdit();
+    }
   }
 }

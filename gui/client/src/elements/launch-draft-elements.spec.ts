@@ -754,7 +754,7 @@ describe('D6: Free-Run toggle & restore', () => {
 });
 
 describe('D7: running-edit deferred check & SpeedPreference isolation/locking', () => {
-  it('allows draft edits while running with 0 commands to active run, preserves preferred speed across runs/edits, and shows realTimeLock.reason', async () => {
+  it('locks run-panel edits, defers checks of separately edited drafts, and retains confirmed speed', async () => {
     const front = fakeFront();
     front.cells.status.patch({
       link: 'online',
@@ -792,10 +792,13 @@ describe('D7: running-edit deferred check & SpeedPreference isolation/locking', 
       document.body.append(session);
       await settle();
 
-      // 1. Editing draft while running sends 0 commands to active run and defers check.
+      // Operation-panel settings are fixed. A standalone draft can still be prepared separately.
       const cbCan = run.querySelector<HTMLInputElement>('input[data-option="record-can"]')!;
+      expect(cbCan.disabled).toBe(true);
       cbCan.checked = true;
       cbCan.dispatchEvent(new Event('change'));
+      expect(autoDraft.get().selection.record_can).toBe(false);
+      autoDraft.update({ record_can: true });
       expect(autoDraft.get().check.status).toBe('deferred');
       expect(autoDraft.get().check.reason?.code).toBe('check-deferred-while-running');
       expect(front.spies.stop).not.toHaveBeenCalled();
@@ -803,57 +806,56 @@ describe('D7: running-edit deferred check & SpeedPreference isolation/locking', 
       expect(front.spies.start).not.toHaveBeenCalled();
       expect(front.spies.check).not.toHaveBeenCalled();
 
-      // 2. Active speed change calls front.time.setSpeed(..., { target }) and stores preferred = 5.
+      // An active speed choice is sent to the original run.
       const speedSel = time.querySelector('select')!;
       speedSel.value = '5';
       speedSel.dispatchEvent(new Event('change'));
       await settle();
       expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
-      expect(speedPref.get().preferred).toBe(5);
+      expect(speedPref.get().preferred).toBe(1);
 
-      // 3. Another screen's run speed on clock does NOT overwrite operator's preferred speed.
+      // Authoritative state, including changes from another screen, updates the target.
       front.cells.clock.patch({ speed: 0.5 });
       expect(speedSel.value).toBe('0.5');
-      expect(speedSel.dataset['preferred']).toBe('5');
-      expect(speedPref.get().preferred).toBe(5);
+      expect(speedSel.dataset['preferred']).toBe('0.5');
+      expect(speedPref.get().preferred).toBe(0.5);
 
-      // 4. Transition to ended: deferred check runs automatically once (0 auto-start), and preferred speed 5 restores!
+      // After the run ends the draft check resumes and the confirmed target is retained.
       front.cells.status.patch({ run: 'ended', run_id: null, target: null });
       front.cells.controls.patch({ start: ok() });
       await new Promise((r) => setTimeout(r, 20));
       await settle();
       expect(front.spies.check).toHaveBeenCalledTimes(1);
       expect(front.spies.start).not.toHaveBeenCalled();
-      expect(speedSel.value).toBe('5');
-      expect(speedPref.get().preferred).toBe(5);
+      expect(speedSel.value).toBe('0.5');
+      expect(speedPref.get().preferred).toBe(0.5);
 
       // Draft edits & reset NEVER clear preferred speed!
       autoDraft.update({ record_events: true });
       autoDraft.reset();
-      expect(speedPref.get().preferred).toBe(5);
-      expect(speedSel.value).toBe('5');
+      expect(speedPref.get().preferred).toBe(0.5);
+      expect(speedSel.value).toBe('0.5');
 
-      // 5. Idle real-time lock (outside connection in draft): effective speed displays 1, preferred stays 5, reason is visible!
+      // An idle real-time lock shows the effective launch speed and the cause.
       autoDraft.setConnect('ETH_EXT', 'eth0');
-      expect(speedPref.get().preferred).toBe(5);
+      expect(speedPref.get().preferred).toBe(0.5);
       expect(speedPref.get().effective).toBe(1);
       expect(speedSel.value).toBe('1');
-      expect(speedSel.dataset['preferred']).toBe('5');
+      expect(speedSel.dataset['preferred']).toBe('0.5');
       expect(speedSel.dataset['reason']).toBe('outside-real-time');
       const speedWhy = document.getElementById(speedSel.getAttribute('aria-describedby')!)!;
       expect(speedWhy.hidden).toBe(false);
       expect(speedWhy.textContent).toContain('ETH_EXT');
 
-      // Removing outside connection restores effective speed = 5 and clears lock reason; Start sends { speed: 5 }.
+      // Removing the connection before another run uses the last confirmed target.
       autoDraft.setConnect('ETH_EXT', 'none');
-      expect(speedSel.value).toBe('5');
+      expect(speedSel.value).toBe('0.5');
       expect(speedSel.dataset['reason']).toBeUndefined();
       expect(speedWhy.hidden).toBe(true);
       run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
       await settle();
-      expect(front.spies.start).toHaveBeenLastCalledWith({ speed: 5 }, { file: 'sim-a.yaml' });
-      // Preferred speed stays 5 even after Start!
-      expect(speedPref.get().preferred).toBe(5);
+      expect(front.spies.start).toHaveBeenLastCalledWith({ speed: 0.5 }, { file: 'sim-a.yaml' });
+      expect(speedPref.get().preferred).toBe(0.5);
     } finally {
       unbindIdle();
       autoDraft.dispose();
@@ -902,8 +904,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       { file: 'sim-b.yaml' },
     );
 
-    // Adjacent path: explicit scope(front).speedPreference.setPreferred(2) -> user changes to 5 -> unrelated update while running
-    // MUST NOT revert back to 2 or call front.time.setSpeed(2).
+    // An unrelated draft update leaves the current confirmed speed intact while a request is pending.
     scope(front).speedPreference.setPreferred(2);
     await settle();
     expect(speedSel.dataset['preferred']).toBe('2');
@@ -919,6 +920,8 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     scope(front).draft.update({ variant: 'v1' });
     await settle();
     expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+    expect(speedSel.dataset['preferred']).toBe('2');
+    front.cells.clock.patch({ speed: 5 });
     expect(speedSel.dataset['preferred']).toBe('5');
 
     // Explicit scope(front).speedPreference.setPreferred(null) clears preferred speed back to default.
@@ -1879,6 +1882,27 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       { start_paused: true },
       { file: 'sim-a.yaml' },
     );
+  });
+
+  it('uses the latest override if a file change replaces it inside the click', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ file: 'a.yaml' });
+    const run = document.createElement('vsil-run-controls');
+    run.intent = { speed: 1e9 };
+    const off = front.status.subscribe((s) => {
+      if (s.file === 'b.yaml') run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    });
+    const session = scope(front);
+    session.append(run);
+    await settle();
+    session.draft.subscribe((s) => {
+      if (s.file === 'b.yaml' && run.intent?.speed !== 2) run.intent = { speed: 2 };
+    });
+    session.draft.update({ variant: 'old', connect: { CAN1: 'vcan0' } });
+    front.cells.status.patch({ file: 'b.yaml' });
+    off();
+    await settle();
+    expect(front.spies.start.mock.calls).toEqual([[{ speed: 2 }, { file: 'b.yaml' }]]);
   });
 
   it('syncs server-default file shifts before .intent-override Start during early status notifications', async () => {

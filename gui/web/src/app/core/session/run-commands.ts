@@ -3,7 +3,6 @@ import {
   ActionError,
   CheckResult,
   DraftSpeed,
-  Intent,
   LaunchDraft,
   LaunchDraftSnapshot,
   OperationName,
@@ -14,8 +13,6 @@ import {
   SessionView,
   SpeedPreference,
   SpeedPreferenceView,
-  StagedParameterInput,
-  VariableRef,
   VariableScalar,
   createLaunchDraft,
   createSpeedPreference,
@@ -41,144 +38,6 @@ export const STOP_AT_MS_MAX = 1_000_000_000_000;
 export function isInvalidPositiveInt(raw: string, max: number): boolean {
   const value = raw.trim();
   return value !== '' && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > max);
-}
-
-export interface ParsedStagedEntry {
-  readonly key: string;
-  readonly ref: VariableRef;
-  readonly value: VariableScalar;
-}
-
-const FORBIDDEN_PARAM_KEYS: ReadonlySet<string> = new Set([
-  '__proto__',
-  'constructor',
-  'prototype',
-]);
-
-function isValidStagedScalar(value: unknown): value is VariableScalar {
-  return (
-    typeof value === 'boolean' ||
-    typeof value === 'string' ||
-    (typeof value === 'number' && Number.isFinite(value))
-  );
-}
-
-function splitParamRef(rawKey: string): VariableRef {
-  const dot = rawKey.indexOf('.');
-  if (dot <= 0 || dot >= rawKey.length - 1) {
-    throw new ActionError(
-      'invalid-argument',
-      `staged parameter '${rawKey}' must be in "ECU.variable" format`,
-      'refused',
-    );
-  }
-  return { peer: rawKey.slice(0, dot), name: rawKey.slice(dot + 1) };
-}
-
-/** Parses `FlatVariableWrites | readonly VariableWrite[]` for UI-local Step-0 parameter staging. */
-export function parseStagedParameterEntries(writes: StagedParameterInput): ParsedStagedEntry[] {
-  const entries: ParsedStagedEntry[] = [];
-  if (Array.isArray(writes)) {
-    for (const item of writes) {
-      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-        throw new ActionError(
-          'invalid-argument',
-          'each staged parameter entry must be an object with { peer, name, value } or { variable, value }',
-          'refused',
-        );
-      }
-      const record = item as Record<string, unknown>;
-      const rawValue = record['value'];
-      if (!isValidStagedScalar(rawValue)) {
-        throw new ActionError(
-          'invalid-argument',
-          'staged parameter value must be a finite number, boolean, or string',
-          'refused',
-        );
-      }
-      let ref: VariableRef;
-      if ('variable' in record && record['variable'] !== undefined) {
-        if (typeof record['variable'] !== 'string') {
-          throw new ActionError(
-            'invalid-argument',
-            'staged parameter variable must be a "ECU.variable" string',
-            'refused',
-          );
-        }
-        ref = splitParamRef(record['variable']);
-      } else {
-        const peer = record['peer'];
-        const name = record['name'];
-        if (
-          typeof peer !== 'string' ||
-          peer.length === 0 ||
-          typeof name !== 'string' ||
-          name.length === 0
-        ) {
-          throw new ActionError(
-            'invalid-argument',
-            'staged parameter entry requires non-empty peer and name strings (or variable)',
-            'refused',
-          );
-        }
-        ref = { peer, name };
-      }
-      if (FORBIDDEN_PARAM_KEYS.has(ref.peer) || FORBIDDEN_PARAM_KEYS.has(ref.name)) {
-        throw new ActionError(
-          'invalid-argument',
-          `invalid staged parameter key '${ref.peer}.${ref.name}'`,
-          'refused',
-        );
-      }
-      entries.push({ key: `${ref.peer}.${ref.name}`, ref, value: rawValue });
-    }
-    return entries;
-  }
-  if (typeof writes !== 'object' || writes === null) {
-    throw new ActionError(
-      'invalid-argument',
-      'parameters expects a Record<string, WriteValue> or readonly VariableWrite[]',
-      'refused',
-    );
-  }
-  for (const [rawKey, rawValue] of Object.entries(writes as Record<string, unknown>)) {
-    const ref = splitParamRef(rawKey);
-    if (FORBIDDEN_PARAM_KEYS.has(ref.peer) || FORBIDDEN_PARAM_KEYS.has(ref.name)) {
-      throw new ActionError(
-        'invalid-argument',
-        `invalid staged parameter key '${rawKey}'`,
-        'refused',
-      );
-    }
-    if (!isValidStagedScalar(rawValue)) {
-      throw new ActionError(
-        'invalid-argument',
-        `value for '${rawKey}' must be a finite number, boolean, or string`,
-        'refused',
-      );
-    }
-    entries.push({ key: `${ref.peer}.${ref.name}`, ref, value: rawValue });
-  }
-  return entries;
-}
-
-/** Validates parsed Step-0 parameter entries against cached `CheckResult` metadata when known. */
-export function validateStagedParameterCheck(
-  entries: readonly ParsedStagedEntry[],
-  check: CheckResult | null | undefined,
-): void {
-  if (!check) return;
-  for (const entry of entries) {
-    const participant = check.participants.find((p) => p.name === entry.ref.peer);
-    const variable = participant?.variables?.find((v) => v.name === entry.ref.name);
-    if (variable && variable.causality !== 'parameter') {
-      throw new ActionError(
-        'not-parameter',
-        `'${entry.key}' has role '${variable.causality}' and cannot be staged for t=0 (only writable role: parameter variables can be staged)`,
-        'refused',
-      );
-    }
-  }
 }
 
 export type RunTargetField = 'file' | 'variant' | 'scenario' | 'case' | 'params';
@@ -336,7 +195,7 @@ export function formatDraftRefusal(reason: Reason): {
 
 /**
  * App-wide owner of the single `LaunchDraft`, `SpeedPreference`, and run operations
- * (`startDraft`, `disconnectMonitorAndStart`, `rerun`, `stop`, `forceStop`).
+ * (`startDraft`, `disconnectMonitorAndStart`, `resetRun`, `stop`, `forceStop`).
  */
 @Injectable({ providedIn: 'root' })
 export class RunCommands {
@@ -345,7 +204,7 @@ export class RunCommands {
   private readonly session = readableSignal(this.front.low.session.session);
 
   /** Preferred playback speed controller (kept outside `LaunchDraft`). */
-  readonly speedPref: SpeedPreference = createSpeedPreference(this.front);
+  private readonly speedPref: SpeedPreference = createSpeedPreference(this.front);
   /** Authoritative launch draft for the Angular GUI (selector mode, auto check, deferred while running). */
   readonly draft: LaunchDraft = createLaunchDraft(this.front, {
     mode: 'selector',
@@ -361,8 +220,6 @@ export class RunCommands {
   readonly draftSnapshot = readableSignal<LaunchDraftSnapshot>(this.draft);
   /** Reactive snapshot of the app-level `SpeedPreference`. */
   readonly speedView = readableSignal<SpeedPreferenceView>(this.speedPref);
-  /** One-way preferred playback speed signal (`null` when unset). */
-  readonly preferredSpeed = readableSignal<DraftSpeed | null>(this.speedPref.preferred);
 
   /** 各操作を押せるか、押せない理由（正面の口が言う）。 */
   readonly controls = readableSignal(this.front.controls);
@@ -394,7 +251,9 @@ export class RunCommands {
   readonly stagedParameterCount = computed(() => this.draftSnapshot().selection.parameters.length);
 
   /** True while chaining `stopCanMonitor()` -> `start()` through `LaunchDraft`. */
-  readonly disconnectingAndStarting = computed(() => this.draftSnapshot().disconnectingMonitor);
+  readonly disconnectingAndStarting = computed(
+    () => this.draftSnapshot().launchPhase === 'disconnecting',
+  );
 
   private readonly disconnectStartErrorState = signal<string | null>(null);
   /** Error message if `disconnectMonitorAndStart()` failed, timed out, or aborted on draft change. */
@@ -407,6 +266,7 @@ export class RunCommands {
   private readonly localStartErrorState = signal<{
     readonly failure: RunCommandFailure;
     readonly revision: number;
+    readonly allowActive?: boolean;
   } | null>(null);
 
   private readonly onRunPageState = signal(false);
@@ -432,7 +292,6 @@ export class RunCommands {
   readonly selfRunStartedSeq = this.selfRunStartedSeqState.asReadonly();
 
   private readonly last = lastOperation(this.status, ['start', 'stop', 'force_stop']);
-  private readonly speedLast = lastOperation(this.status, ['speed']);
 
   /**
    * 最後の操作がこのアプリの開始か停止なら、それと正面の口の `status.problem`、または UI 側の開始拒否理由
@@ -444,7 +303,7 @@ export class RunCommands {
       const run = this.status().run;
       const runActive = run !== 'none' && run !== 'ended' && run !== 'crashed';
       const sameRevision = local.revision === this.draftSnapshot().revision;
-      if (!runActive && sameRevision) {
+      if ((!runActive || local.allowActive) && sameRevision) {
         return local.failure;
       }
     }
@@ -479,25 +338,6 @@ export class RunCommands {
   });
 
   constructor() {
-    // If api/configs finishes before the initial WebSocket hello delivers the active/last session file,
-    // align the untouched initial default (revision === 0) once when the link first comes online.
-    let initialOnlineSynced = this.front.status.get().link === 'online';
-    const unsubInitialSync = this.front.status.subscribe((st) => {
-      if (initialOnlineSynced || st.link !== 'online') return;
-      initialOnlineSynced = true;
-      const snap = this.draft.get();
-      const serverFile = st.file;
-      if (
-        snap.revision === 0 &&
-        snap.configs.status === 'loaded' &&
-        serverFile !== null &&
-        snap.file !== serverFile &&
-        snap.configs.files.includes(serverFile)
-      ) {
-        this.draft.resetToDefault();
-      }
-    });
-
     // Keep raw numeric editing text aligned with LaunchDraft validation and selection resets
     // across file/scenario/case switches and external draft updates (even while RunPage is unmounted).
     let lastTextSyncFile: string | null = this.draft.get().file;
@@ -544,7 +384,6 @@ export class RunCommands {
 
     inject(DestroyRef).onDestroy(() => {
       unsubTextSync();
-      unsubInitialSync();
       this.unbindIdleCheck();
       this.draft.dispose();
       this.speedPref.dispose();
@@ -630,18 +469,30 @@ export class RunCommands {
     }
   }
 
-  /**
-   * Reruns a previous session with its registered launch conditions directly via `front.run.start()`.
-   * Never mutates `LaunchDraft` and never clears `SpeedPreference`.
-   */
-  rerun(intent: Intent, file: string): void {
-    this.disconnectStartErrorState.set(null);
+  readonly resetting = computed(() => this.draftSnapshot().launchPhase === 'resetting');
+
+  /** Restart the captured run with validated launch conditions. */
+  async resetRun(target: RunTarget | null): Promise<void> {
+    if (!target || this.resetting()) return;
     this.localStartErrorState.set(null);
-    this.send('start', () =>
-      this.front.run.start(intent, { file }).then(() => {
-        this.selfRunStartedSeqState.update((n) => n + 1);
-      }),
-    );
+    const revision = this.draftSnapshot().revision;
+    this.last.sending('start');
+    try {
+      await this.draft.resetRun(target);
+      this.selfRunStartedSeqState.update((n) => n + 1);
+    } catch (error: unknown) {
+      if (!(error instanceof ActionError)) throw error;
+      const formatted = formatDraftRefusal({ code: error.code, message: error.message });
+      this.localStartErrorState.set({
+        revision,
+        allowActive: true,
+        failure: {
+          op: 'start',
+          problem: { code: error.code, message: formatted.text },
+          localized: !formatted.english,
+        },
+      });
+    }
   }
 
   /**
@@ -650,7 +501,7 @@ export class RunCommands {
    */
   async setSpeed(value: DraftSpeed, target?: RunTarget | null): Promise<void> {
     if (isRunActive(this.session())) {
-      this.speedLast.sending('speed');
+      this.last.sending('speed');
     }
     try {
       await this.speedPref.set(value, target !== undefined ? { target } : undefined);
@@ -736,14 +587,6 @@ export class RunCommands {
     this.localStartErrorState.set(null);
   }
 
-  /** Stages one or more `role: parameter` writes in `LaunchDraft` for Step-0 application on `startDraft()`. */
-  stageParameters(writes: StagedParameterInput): void {
-    const entries = parseStagedParameterEntries(writes);
-    validateStagedParameterCheck(entries, this.lastCheck() ?? this.session()?.check);
-    if (entries.length === 0) return;
-    this.draft.stageParameters(writes);
-  }
-
   /** Clears all staged Step-0 parameters in `LaunchDraft`, or only the named `"Peer.variable"` keys. */
   clearStagedParameters(keys?: readonly string[]): void {
     this.draft.clearStagedParameters(keys);
@@ -753,9 +596,9 @@ export class RunCommands {
   }
 
   /** 順に止める（participant の終わりを待つ）。 */
-  stop(): void {
+  stop(target?: RunTarget): void {
     this.localStartErrorState.set(null);
-    this.send('stop', () => this.front.run.stop());
+    this.send('stop', () => this.front.run.stop(target ? { target } : undefined));
   }
 
   /** 強制停止（participant の終わりを待たずに強制終了する）。 */
@@ -778,11 +621,6 @@ export class RunCommands {
   /** Mark whether `RunPage` is currently mounted (for header alert deduplication). */
   setOnRunPage(onRunPage: boolean): void {
     this.onRunPageState.set(onRunPage);
-  }
-
-  /** Returns the current staged parameter entries as `[key, value]` pairs for display. */
-  stagedParameterEntries(): readonly (readonly [string, VariableScalar])[] {
-    return [...this.stagedParameters().entries()];
   }
 
   private send(op: OperationName, operation: () => Promise<void>): void {

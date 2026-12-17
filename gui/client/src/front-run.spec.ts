@@ -407,9 +407,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       await expect(
         rig.front.run.start(
           { stop_at_ms: 100 },
-          { file: 'simulation.yaml', onStarted: (() => undefined) as never },
+          // @ts-expect-error No callback option on the current start API.
+          { file: 'simulation.yaml', onStarted: () => undefined },
         ),
-      ).rejects.toMatchObject({ outcome: 'refused' });
+      ).rejects.toMatchObject({ outcome: 'refused', code: 'unknown-field' });
       rig.http.expectNone('api/run');
 
       const startPromise = rig.front.run.start(

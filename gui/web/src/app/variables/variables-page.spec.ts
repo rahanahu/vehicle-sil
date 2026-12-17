@@ -106,6 +106,8 @@ const pausedAllowed = (speed: Rec = ok) => ({
 const handedOver = (over: Rec = {}) => ({
   paused: true,
   paused_at_ms: 500,
+  paused_at_ns: 500_000_000,
+  time_epoch: 1,
   pacing: 'not-paced',
   scenario: true,
   handed_over: true,
@@ -418,9 +420,10 @@ describe('VariablesPage', () => {
       expect(notice()).toContain('目標速度が最速 (Max) のままです');
       expect(sw.getAttribute('aria-disabled')).not.toBe('true');
       sw.click();
-      const write = http.expectOne('api/write');
-      expect(write.request.body).toEqual(writeBody({ Engine: { 'engine.enabled': true } }));
-      write.flush({ run_id: '1', operation: 1 });
+      TestBed.tick();
+      http.expectNone('api/write');
+      expect(sw.getAttribute('aria-checked')).toBe('true');
+      expect(text('widget-unsent')).toContain('未送信');
 
       // Switching to 1x while still paused after handover clears the Max speed note
       send(stateEvent(3, handedOver({ speed: 1, pacing: 'on-time' }), 500));
@@ -587,6 +590,27 @@ describe('VariablesPage', () => {
       expect(runCommands.stagedParameterCount()).toBe(0);
       expect(q(tid('variables-staged-count'))).toBeNull();
       expect(paramFrame.querySelector(tid('widget-staged'))).toBeNull();
+
+      // A disconnected server still permits new local edits to the checked Step-0 draft.
+      fake.last().close(1006);
+      await flush(0);
+      const offlineInput = rowOf('Engine/engine.gain').querySelector<HTMLInputElement>(
+        tid('slider-number-input'),
+      )!;
+      expect(offlineInput.disabled).toBe(false);
+      typeInto(offlineInput, '5.5');
+      // A retry that never synchronizes must not discard a local edit.
+      await flush(1000);
+      const attempt = fake.last();
+      attempt.open();
+      attempt.close(1006);
+      await flush(1000);
+      expect(fake.last()).not.toBe(attempt);
+      expect(offlineInput.value).toBe('5.5');
+      offlineInput.form!.querySelector<HTMLButtonElement>(tid('slider-number-submit'))!.click();
+      TestBed.tick();
+      expect(runCommands.stagedParameters().get('Engine.engine.gain')).toBe(5.5);
+      http.expectNone('api/write');
     });
 
     it('switches from ended Config A variables to newly checked Config B parameters and clears data-changed on Workbench unstage', async () => {
@@ -1155,6 +1179,8 @@ describe('VariablesPage', () => {
         stateEvent(3, {
           paused: true,
           paused_at_ms: 300,
+          paused_at_ns: 300_000_000,
+          time_epoch: 1,
           speed: 1,
           scenario: true,
           handed_over: true,
@@ -1175,11 +1201,12 @@ describe('VariablesPage', () => {
       await flush();
       expect(denseInput(unblocked).value).toBe('－５');
 
-      // Full-width signed integer is normalized and written cleanly
+      // Full-width signed integer is normalized and retained at the handover pause.
       pressKey(denseInput(unblocked), 'Enter');
-      const writeReq = http.expectOne('api/write');
-      expect(writeReq.request.body).toEqual(writeBody({ Engine: { 'engine.offset': -5 } }));
-      writeReq.flush({ run_id: '1', operation: 3 });
+      TestBed.tick();
+      http.expectNone('api/write');
+      expect(denseInput(unblocked).value).toBe('-5');
+      expect(unblocked.querySelector(tid('dense-unsent'))?.textContent).toContain('未送信');
     });
 
     it('clears stale invalid errors while unmounted via ECU pill switch or Workbench filter across schema changes and block/unblock (Z1a/Z1b/Z1c)', async () => {

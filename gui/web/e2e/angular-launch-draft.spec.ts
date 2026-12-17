@@ -272,115 +272,68 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     });
   });
 
-  test('D7 running-edit, deferred check, auto-recheck, preferred speed isolation, and rerun vs start next', async ({
+  test('active launch conditions are locked and reset uses the confirmed speed', async ({
     page,
   }) => {
     await openRunOnServer(page);
-
-    // Start Run A paused so it stays active deterministically while we edit next-run draft
     await openAdvancedOptions(page);
-    const pausedCheck = page.waitForResponse(
-      (res) => res.url().endsWith('/api/check') && res.status() === 200,
-    );
     await page.getByTestId('start-paused').click();
-    await pausedCheck;
-
+    const initialResponse = page.waitForResponse(
+      (res) => res.url().endsWith('/api/run') && res.request().method() === 'POST',
+    );
     await press(startButton(page));
+    const initialRun = (await (await initialResponse).json()) as { run_id: string };
     await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
       timeout: RUN_TIMEOUT,
     });
 
-    // Track POST /api/check and POST /api/run while Run A is active
-    const checkBodiesWhileRunning: unknown[] = [];
-    let runPostsWhileRunning = 0;
-    const onRequest = (req: { url(): string; method(): string; postDataJSON(): unknown }) => {
-      if (req.url().endsWith('/api/check') && req.method() === 'POST') {
-        checkBodiesWhileRunning.push(req.postDataJSON());
-      }
-      if (req.url().endsWith('/api/run') && req.method() === 'POST') {
-        runPostsWhileRunning++;
-      }
+    const runPosts: unknown[] = [];
+    const trackRun = (req: { url(): string; method(): string; postDataJSON(): unknown }) => {
+      if (req.url().endsWith('/api/run') && req.method() === 'POST')
+        runPosts.push(req.postDataJSON());
     };
-    page.on('request', onRequest);
-
-    // Active speed change goes to POST /api/time and updates SpeedPreference
+    page.on('request', trackRun);
+    await expect(page.getByTestId('config-select')).toHaveAttribute('aria-disabled', 'true');
+    await expect(page.getByTestId('scenario-select')).toHaveAttribute('aria-disabled', 'true');
     const speedCmd = page.waitForRequest(
       (req) => req.url().endsWith('/api/time') && req.method() === 'POST',
     );
     await page.getByTestId('header-speed-2').click();
     expect((await speedCmd).postDataJSON()).toMatchObject({ command: 'speed', value: 2 });
-
-    // Edit next-run draft in RunPage while Run A is active -> shows deferred check notice, 0 /api/run, 0 /api/check
-    await selectOption(page, page.getByTestId('scenario-select'), /cases_typed\.yaml/);
-    await expect(page.getByTestId('check-deferred-notice')).toBeVisible();
-    expect(runPostsWhileRunning).toBe(0);
-    expect(checkBodiesWhileRunning).toHaveLength(0);
-
-    // Stop Run A -> LaunchDraft auto-rechecks the latest draft (with 0 auto-start!)
-    page.off('request', onRequest);
-    let autoRunPosts = 0;
-    const onAutoRun = (req: { url(): string; method(): string }) => {
-      if (req.url().endsWith('/api/run') && req.method() === 'POST') autoRunPosts++;
-    };
-    page.on('request', onAutoRun);
-
-    const deferredCheckReq = page.waitForRequest(
-      (req) =>
-        req.url().endsWith('/api/check') &&
-        req.method() === 'POST' &&
-        (req.postDataJSON() as Record<string, unknown>)?.['scenario'] ===
-          'scenarios/cases_typed.yaml',
-    );
-    const deferredCheckRes = page.waitForResponse(
-      (res) => res.url().endsWith('/api/check') && res.status() === 200,
-    );
-    await stopButton(page).click();
-    const recheckBody = (await deferredCheckReq).postDataJSON() as Record<string, unknown>;
-    await deferredCheckRes;
-    expect(recheckBody['scenario']).toBe('scenarios/cases_typed.yaml');
-    expect(recheckBody['speed']).toBe(2);
-    expect(autoRunPosts).toBe(0);
-    await expect(page.getByTestId('check-deferred-notice')).toBeHidden();
     await expect(page.getByTestId('header-speed-2')).toHaveAttribute('aria-pressed', 'true');
-    page.off('request', onAutoRun);
+    const customSpeedCmd = page.waitForRequest(
+      (req) => req.url().endsWith('/api/time') && req.method() === 'POST',
+    );
+    await page.getByTestId('header-custom-speed').fill('3.5');
+    await page.getByTestId('header-custom-speed-apply').click();
+    expect((await customSpeedCmd).postDataJSON()).toMatchObject({ command: 'speed', value: 3.5 });
+    await expect(page.getByTestId('header-confirmed-speed')).toContainText('3.5x');
+    expect(runPosts).toHaveLength(0);
 
-    // Simulate another screen starting & ending a scenario run with speed: 'max' -> MUST NOT overwrite SpeedPreference (2)
-    const otherStart = await page.request.post(`${target.base}api/run`, {
-      headers: {
-        Authorization: `Bearer ${target.token}`,
-        Origin: new URL(target.base).origin,
-      },
-      data: {
-        file: recheckBody['file'],
-        disable: [],
-        scenario: 'scenarios/cases_typed.yaml',
-        case: 'normal',
-        speed: 'max',
-      },
-    });
-    expect(otherStart.status(), await otherStart.text()).toBe(200);
-    const otherStarted = (await otherStart.json()) as { run_id: string };
-    await expect(result(page, otherStarted.run_id)).toBeVisible({ timeout: RUN_TIMEOUT });
-    await expect(page.getByTestId('scenario-rerun')).toBeVisible({ timeout: RUN_TIMEOUT });
-    // Preferred speed stays 2 (never overwritten by other screen's 'max')
-    await expect(page.getByTestId('header-speed-2')).toHaveAttribute('aria-pressed', 'true');
-
-    // Rerun same sends target run's speed ('max'), NOT preferredSpeed (2), and preserves preferredSpeed (2) after end
-    const rerunReq = page.waitForRequest(
+    const resetRequest = page.waitForRequest(
       (req) => req.url().endsWith('/api/run') && req.method() === 'POST',
     );
-    const rerunRes = page.waitForResponse(
+    const resetResponse = page.waitForResponse(
       (res) => res.url().endsWith('/api/run') && res.request().method() === 'POST',
     );
-    await page.getByTestId('scenario-rerun').click();
-    const rerunBody = (await rerunReq).postDataJSON() as Record<string, unknown>;
-    expect(rerunBody['scenario']).toBe('scenarios/cases_typed.yaml');
-    expect(rerunBody['speed']).toBe('max');
-    expect((rerunBody['if_current'] as { run_id?: string })?.run_id).toBe(otherStarted.run_id);
-    const rerunStarted = (await (await rerunRes).json()) as { run_id: string };
-
-    await expect(result(page, rerunStarted.run_id)).toBeVisible({ timeout: RUN_TIMEOUT });
-    await expect(page.getByTestId('header-speed-2')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('reset-run').click();
+    const body = (await resetRequest).postDataJSON() as Record<string, unknown>;
+    expect(body).toMatchObject({ speed: 3.5, start_paused: true });
+    expect((body['if_current'] as { run_id?: string }).run_id).toBe(initialRun.run_id);
+    const replacement = (await (await resetResponse).json()) as { run_id: string };
+    await expect
+      .poll(
+        async () => {
+          const response = await page.request.get(new URL('api/session', target.base).href, {
+            headers: { Authorization: `Bearer ${target.token}` },
+          });
+          const state = (await response.json()) as { session: { id: string } | null };
+          return state.session?.id;
+        },
+        { timeout: RUN_TIMEOUT },
+      )
+      .toBe(replacement.run_id);
+    page.off('request', trackRun);
   });
 
   test('D7 monitor disconnect: mutating draft while awaiting stopCanMonitor aborts with 0 POST /api/run', async ({
@@ -499,7 +452,7 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     expect(startRunCalls).toBe(0);
   });
 
-  test('regressions: hex 0x10 typing, deferred-check isolation, invalid stop-at across routes, and WS-first language reload speed isolation', async ({
+  test('regressions: hex typing, active scenario lock, invalid stop-at across routes, and confirmed speed after language reload', async ({
     page,
   }) => {
     // 1. Key-by-key hex 0x10 immediately after case selection (before case check settles) survives interim check arrival at '0x' and submits throttle: 16
@@ -564,7 +517,7 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
       timeout: scaled(10_000),
     });
 
-    // 3. Deferred check on scenario switch hides stale running scenario's params (no leak into next check)
+    // 3. The running scenario cannot be switched until the current run stops.
     const activeRun = await page.request.post(new URL('api/run', target.base).href, {
       headers: { Authorization: 'Bearer ' + target.token, Origin: new URL(target.base).origin },
       data: {
@@ -580,19 +533,19 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true', {
       timeout: RUN_TIMEOUT,
     });
-    await selectOption(page, page.getByTestId('scenario-select'), /throttle\.yaml/);
-    await expect(page.getByTestId('check-deferred-notice')).toBeVisible();
-    await expect(page.getByTestId('param-input-throttle')).toHaveCount(0);
+    await expect(page.getByTestId('scenario-select')).toHaveAttribute('aria-disabled', 'true');
+    await stopButton(page).click();
+    await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true', {
+      timeout: RUN_TIMEOUT,
+    });
+    await expect(page.getByTestId('scenario-select')).toHaveAttribute('aria-disabled', 'false');
     const nextCheck = page.waitForRequest(
       (req) =>
         req.url().endsWith('/api/check') &&
         (req.postDataJSON() as Record<string, unknown>)?.['scenario'] === 'scenarios/throttle.yaml',
     );
-    await stopButton(page).click();
+    await selectOption(page, page.getByTestId('scenario-select'), /throttle\.yaml/);
     expect(((await nextCheck).postDataJSON() as { params?: unknown }).params).toBeUndefined();
-    await expect(stopButton(page)).toHaveAttribute('aria-disabled', 'true', {
-      timeout: RUN_TIMEOUT,
-    });
 
     // 4. Language reload with WS active before lazy RunPage sends 0 POST /api/time and preserves live 1x
     await startRun(page, target, 'forever.yaml', true);

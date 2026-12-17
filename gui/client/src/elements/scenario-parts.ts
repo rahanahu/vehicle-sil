@@ -50,6 +50,10 @@ export class VsilScenarioSelectElement extends DraftPart {
 
     select.addEventListener('change', () => {
       if (!alive()) return;
+      if (!draft.get().canEdit) {
+        render(draft.get());
+        return;
+      }
       draft.update({ scenario: select.value || null });
     });
 
@@ -61,6 +65,7 @@ export class VsilScenarioSelectElement extends DraftPart {
 
     const render = (snap: LaunchDraftSnapshot) => {
       if (!alive()) return;
+      select.disabled = !snap.canEdit;
       setData(this, 'scenarioStatus', snap.scenarioStatus);
       setData(this, 'freeRun', snap.selection.freeRun ? 'true' : null);
 
@@ -161,6 +166,10 @@ export class VsilVariantSelectElement extends DraftPart {
 
     select.addEventListener('change', () => {
       if (!alive()) return;
+      if (!draft.get().canEdit) {
+        syncFromDraft(draft.get());
+        return;
+      }
       draft.update({ variant: select.value || null });
     });
 
@@ -193,21 +202,21 @@ export class VsilVariantSelectElement extends DraftPart {
         select.replaceChildren(new Option(uiText('no-variants'), ''));
         select.disabled = true;
         setData(this, 'variants', 'none');
-        if (draft.get().selection.variant !== null) {
+        if (draft.get().canEdit && draft.get().selection.variant !== null) {
           draft.update({ variant: null });
         }
         return;
       }
       select.replaceChildren(new Option(uiText('choose-variant'), ''));
       for (const variant of variants) select.add(new Option(variant, variant));
-      select.disabled = false;
+      select.disabled = !draft.get().canEdit;
       setData(this, 'variants', 'available');
       const wanted = draft.get().selection.variant ?? '';
       if (wanted === '' || variants.includes(wanted)) {
         select.value = wanted;
       } else {
         select.value = '';
-        draft.update({ variant: null });
+        if (draft.get().canEdit) draft.update({ variant: null });
       }
     };
 
@@ -225,12 +234,13 @@ export class VsilVariantSelectElement extends DraftPart {
 
       if (file === fetchedFile) {
         if (loadedFile === file) {
+          select.disabled = !snap.canEdit || availableVariants.length === 0;
           const wanted = snap.selection.variant ?? '';
           if (wanted === '' || availableVariants.includes(wanted)) {
             select.value = wanted;
           } else {
             select.value = '';
-            draft.update({ variant: null });
+            if (snap.canEdit) draft.update({ variant: null });
           }
         }
         return;
@@ -334,6 +344,10 @@ export class VsilCaseSelectElement extends DraftPart {
 
     select.addEventListener('change', () => {
       if (!alive()) return;
+      if (!draft.get().canEdit) {
+        syncFromDraft(draft.get());
+        return;
+      }
       draft.update({ case: select.value || null });
     });
 
@@ -374,7 +388,7 @@ export class VsilCaseSelectElement extends DraftPart {
         select.replaceChildren(new Option(uiText('no-cases'), ''));
         select.disabled = true;
         setData(this, 'cases', 'none');
-        if (draft.get().selection.case !== null) {
+        if (draft.get().canEdit && draft.get().selection.case !== null) {
           draft.update({ case: null });
         }
         return;
@@ -388,12 +402,12 @@ export class VsilCaseSelectElement extends DraftPart {
         }
         select.add(option);
       }
-      select.disabled = false;
+      select.disabled = !draft.get().canEdit;
       setData(this, 'cases', 'available');
       const wanted = draft.get().selection.case ?? '';
       const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
       select.value = valid ? wanted : '';
-      if (!valid && wanted !== '') {
+      if (!valid && wanted !== '' && draft.get().canEdit) {
         draft.update({ case: null });
       }
     };
@@ -423,13 +437,14 @@ export class VsilCaseSelectElement extends DraftPart {
 
       if (nextKey === activeKey) {
         if (loadedKey === nextKey) {
+          select.disabled = !snap.canEdit || select.options.length === 1;
           const wanted = snap.selection.case ?? '';
           const valid = [...select.options].some((o) => o.value === wanted && !o.disabled);
           if (valid) {
             select.value = wanted;
           } else {
             select.value = '';
-            if (wanted !== '') draft.update({ case: null });
+            if (wanted !== '' && snap.canEdit) draft.update({ case: null });
           }
         }
         return;
@@ -462,7 +477,7 @@ export class VsilCaseSelectElement extends DraftPart {
           if (!alive() || seq !== fetchSeq || nextController.signal.aborted) return;
           if (keyFor(draft.get()) !== nextKey) return;
           resetDom();
-          if (draft.get().selection.case !== null) {
+          if (draft.get().canEdit && draft.get().selection.case !== null) {
             draft.update({ case: null });
           }
           if (!alive() || seq !== fetchSeq || keyFor(draft.get()) !== nextKey) return;

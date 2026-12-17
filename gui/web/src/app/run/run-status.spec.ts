@@ -8,6 +8,7 @@ import {
   FrontClock,
   FrontControls,
   FrontStatus,
+  RunTarget,
   SessionSummary,
   SessionView,
   isRunActive,
@@ -15,7 +16,9 @@ import {
 import { sessionViewFrom } from '@vehicle-sil/gui-client/testing';
 import { ControlBar } from '../control-bar';
 import { DraftSpeed, RunCommands } from '../core/session/run-commands';
+import { RunInputLifetime } from '../core/session/run-input-lifetime';
 import { makeDraftSnapshot } from '../testing/control-bar-test-harness';
+import { fakeRunInputLifetime } from '../testing/run-input-lifetime-mock';
 import { ServerConnection } from '../core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { StopAction } from './run-session';
@@ -27,7 +30,7 @@ const GUARD_MS = 200;
 @Injectable()
 class FakeRunStatusBackend {
   readonly session = signal<SessionView | null>(null);
-  target = { run_id: '1', instance: 'one' };
+  target: RunTarget | null = { run_id: '1', instance: 'one' };
   readonly currentTarget = () => this.target;
   forces = 0;
   readonly ready = signal(true);
@@ -44,7 +47,7 @@ class FakeRunStatusBackend {
   readonly preferredSpeed = signal<DraftSpeed | null>(null);
   readonly speedView = computed(() => ({
     preferred: this.preferredSpeed(),
-    effective: this.preferredSpeed() ?? 1,
+    effective: isRunActive(this.session()) ? this.clock().speed : (this.preferredSpeed() ?? 1),
     limits: { min: 0.01, max: 1000, defaultSpeed: 1 as DraftSpeed, fastest: true },
     realTimeLock: null,
     disposed: false,
@@ -223,6 +226,12 @@ describe('RunStatus', () => {
     TestBed.configureTestingModule({
       providers: [
         FakeRunStatusBackend,
+        {
+          provide: RunInputLifetime,
+          useFactory: (b: FakeRunStatusBackend) =>
+            fakeRunInputLifetime(() => b.currentTarget(), b.ready),
+          deps: [FakeRunStatusBackend],
+        },
         { provide: ACTION_GUARD, useValue: GUARD_MS },
         {
           provide: RunCommands,
@@ -230,6 +239,7 @@ describe('RunStatus', () => {
             status: b.status,
             controls: b.controls,
             starting: b.starting,
+            resetting: signal(false),
             stopping: b.stopping,
             stopWhileStarting: b.stopWhileStarting,
             preferredSpeed: b.preferredSpeed,
@@ -238,6 +248,7 @@ describe('RunStatus', () => {
             onRunPage: signal(true),
             otherSelection: b.otherSelection,
             draft: {
+              get: b.draftSnapshot,
               setFreeRun: (enabled: boolean) =>
                 b.draftSnapshot.update((s) => ({
                   ...s,
@@ -561,6 +572,7 @@ describe('RunStatus', () => {
   });
 
   it('can be asked to stop while the start waits for its answer', async () => {
+    backend.target = null;
     backend.starting.set(true);
     await settle();
     expect(query('outcome')?.textContent).toContain('始めています');

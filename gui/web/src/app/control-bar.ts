@@ -17,14 +17,15 @@ import { Router } from '@angular/router';
 import {
   DraftSpeed,
   RunTarget,
-  extractTimeLock,
   isRunActive,
   isScenarioHandedOver,
   normalizeNumberText,
 } from '@vehicle-sil/gui-client';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
+import { RunAction } from './core/session/run-action';
 import { RunCommands } from './core/session/run-commands';
+import { RunInputLifetime, RunInputPin } from './core/session/run-input-lifetime';
 import { ServerConnection } from './core/session/server-connection';
 import { SimulationTime } from './core/session/simulation-time';
 import { settledAfter } from './core/streams/stream-signals';
@@ -345,7 +346,7 @@ class ControlBarAlerts {
 
 @Component({
   selector: 'app-control-bar',
-  imports: [MeasurePipe, ControlBarAlerts],
+  imports: [MeasurePipe, ControlBarAlerts, RunAction],
   template: `
     <div
       class="control-bar"
@@ -370,6 +371,8 @@ class ControlBarAlerts {
             [attr.aria-disabled]="startArmed() ? null : 'true'"
             [attr.aria-describedby]="startDescribedBy()"
             [attr.title]="startBlocked() ?? startLabel"
+            appRunAction
+            [appRunActionContext]="launchRevision"
             (click)="pressStart()"
           >
             <span class="btn-mark" aria-hidden="true">▶</span>
@@ -384,6 +387,8 @@ class ControlBarAlerts {
               [disabled]="disconnectingAndStarting()"
               [attr.aria-busy]="disconnectingAndStarting() || null"
               [attr.title]="disconnectMonitorAndStartLabel"
+              appRunAction
+              [appRunActionContext]="launchRevision"
               (click)="pressDisconnectMonitorAndStart()"
             >
               <span class="btn-mark" aria-hidden="true">⇄</span>
@@ -403,7 +408,8 @@ class ControlBarAlerts {
             [attr.aria-disabled]="stopArmed() ? null : 'true'"
             [attr.aria-describedby]="stopBlocked() === null ? null : 'run-outcome'"
             [attr.title]="stopBlocked() ?? (stopInProgress() ? stoppingLabel : stopLabel)"
-            (click)="pressStop()"
+            appRunAction
+            (click)="pressStop(target)"
           >
             <span class="btn-mark" aria-hidden="true">■</span>
             <span>{{ stopLabel }}</span>
@@ -411,10 +417,22 @@ class ControlBarAlerts {
 
           <button
             type="button"
+            class="transport-btn"
+            data-testid="reset-run"
+            [disabled]="target === null || runCommands.starting() || runCommands.resetting()"
+            appRunAction
+            (click)="runCommands.resetRun(target)"
+            i18n="@@resetRun"
+          >
+            リセット
+          </button>
+
+          <button
+            type="button"
             class="transport-btn freerun-toggle"
             data-testid="header-freerun"
             [attr.aria-pressed]="effectiveFreeRun()"
-            [disabled]="!hasSelectedScenario()"
+            [disabled]="!hasSelectedScenario() || !draftSnapshot().canEdit"
             [attr.title]="freeRunTitle()"
             (click)="toggleFreeRun()"
           >
@@ -430,6 +448,7 @@ class ControlBarAlerts {
             [attr.aria-describedby]="pauseWhy() ? 'header-pause-why' : null"
             [attr.aria-label]="pauseLabel"
             [attr.title]="pauseWhy()?.text ?? pauseLabel"
+            appRunAction
             (click)="pause(target)"
           >
             <span class="btn-mark" aria-hidden="true">‖</span>
@@ -444,6 +463,7 @@ class ControlBarAlerts {
             [attr.aria-describedby]="resumeWhy() ? 'header-resume-why' : null"
             [attr.aria-label]="resumeLabel"
             [attr.title]="resumeWhy()?.text ?? resumeLabel"
+            appRunAction
             (click)="resume(target)"
           >
             <span class="btn-mark" aria-hidden="true">▶</span>
@@ -460,6 +480,7 @@ class ControlBarAlerts {
               [attr.title]="forceStopLabel"
               (focus)="forceFocus(true)"
               (blur)="forceFocus(false, $event)"
+              appRunAction
               (click)="askForceStop()"
             >
               <span class="btn-mark" aria-hidden="true">✕</span>
@@ -476,6 +497,7 @@ class ControlBarAlerts {
                 class="handover-speed-btn"
                 data-testid="header-handover-speed-1x"
                 [attr.aria-label]="switchTo1xLabel"
+                appRunAction
                 (click)="selectSpeed(1, target)"
                 i18n="@@headerHandoverSpeed1x"
               >
@@ -484,7 +506,7 @@ class ControlBarAlerts {
             </span>
           }
 
-          <form class="step-form" (submit)="sendStep($event, target)">
+          <form class="step-form" appRunAction (submit)="sendStep($event, target)">
             <span class="step-field" [attr.data-invalid]="stepMs() === null">
               <input
                 #stepInput
@@ -567,6 +589,7 @@ class ControlBarAlerts {
             role="group"
             data-testid="header-speed-group"
             [attr.aria-label]="targetSpeedLabel"
+            [attr.aria-describedby]="'header-speed-limits header-speed-reason'"
           >
             <span class="bar-label speed-label" i18n>目標速度</span>
             @for (preset of speedPresets; track preset.id) {
@@ -576,12 +599,60 @@ class ControlBarAlerts {
                 [attr.data-testid]="'header-speed-' + preset.id"
                 [attr.aria-pressed]="isSpeedSelected(preset.value)"
                 [disabled]="!isSpeedEnabled(preset.value)"
+                appRunAction
+                [appRunActionContext]="isRunActiveOrStarting"
                 (click)="selectSpeed(preset.value, target)"
               >
                 {{ preset.label }}
               </button>
             }
           </div>
+          <span class="bar-label" data-testid="header-confirmed-speed">
+            <ng-container i18n="@@confirmedTargetSpeed">確定</ng-container>:
+            {{ confirmedSpeedText() }}
+          </span>
+          <form
+            class="speed-custom"
+            appRunAction
+            [appRunActionContext]="isRunActiveOrStarting"
+            (submit)="setCustomSpeed($event, customSpeed)"
+          >
+            <label for="header-custom-speed" i18n>倍率</label>
+            <input
+              id="header-custom-speed"
+              #customSpeed
+              type="number"
+              [attr.step]="'any'"
+              data-testid="header-custom-speed"
+              [disabled]="!canEnterSpeed()"
+              [attr.aria-describedby]="'header-speed-limits header-speed-reason'"
+              (input)="editCustomSpeed(customSpeed)"
+              (focus)="beginCustomSpeedFocus()"
+              (pointerdown)="beginCustomSpeedFocus()"
+            />
+            <button
+              type="submit"
+              [disabled]="!canEnterSpeed()"
+              data-testid="header-custom-speed-apply"
+              i18n="@@applyCustomSpeed"
+            >
+              適用
+            </button>
+          </form>
+          <span
+            class="bar-label speed-explanation"
+            id="header-speed-limits"
+            data-testid="header-speed-limits"
+            >{{ speedLimitsText() }}</span
+          >
+          <span
+            class="bar-label speed-explanation"
+            id="header-speed-reason"
+            data-testid="header-speed-reason"
+            role="status"
+            [attr.lang]="speedWhy()?.english ? 'en' : null"
+            >{{ speedWhy()?.text }}</span
+          >
           @if (realTimeLock(); as lock) {
             <span
               class="realtime-lock-badge"
@@ -937,6 +1008,11 @@ class ControlBarAlerts {
       max-inline-size: 100%;
     }
 
+    .speed-explanation {
+      max-inline-size: 100%;
+      overflow-wrap: anywhere;
+    }
+
     .speed-label {
       padding-inline: 6px;
       white-space: nowrap;
@@ -1140,6 +1216,7 @@ export class ControlBar {
   protected readonly runCommands = inject(RunCommands);
   private readonly server = inject(ServerConnection);
   private readonly guardMs = inject(ACTION_GUARD);
+  private readonly inputLifetime = inject(RunInputLifetime);
 
   private forceDialog: MatDialogRef<ForceStopDialog, boolean> | null = null;
   private forceHadFocus = false;
@@ -1186,7 +1263,7 @@ export class ControlBar {
       : this.freeRunNoScenarioTitle;
   });
 
-  protected readonly timeButtonsShown = computed(() => {
+  protected readonly isRunActiveOrStarting = computed(() => {
     if (this.runCommands.starting()) return true;
     const session = this.server.session();
     if (session) return isRunActive(session) && !session.result;
@@ -1199,10 +1276,6 @@ export class ControlBar {
       run === 'stopping'
     );
   });
-
-  protected readonly isRunActiveOrStarting = computed(
-    () => this.timeButtonsShown() || this.runCommands.starting(),
-  );
 
   private readonly stopRequestCount = computed(() =>
     stopRequestsOf(this.server.session(), this.runCommands.controls(), this.runCommands.starting()),
@@ -1293,8 +1366,9 @@ export class ControlBar {
   private readonly dismissedActionErrorKey = signal<string | null>(null);
   protected readonly actionError = computed<HeaderActionError | null>(() => {
     if (this.runCommands.onRunPage?.() ?? false) return null;
-    const failure = this.runCommands.failure?.() ?? null;
-    const line = failureLine(failure);
+    const timeFailure = this.time.failure?.() ?? null;
+    const failure = this.runCommands.failure?.() ?? timeFailure;
+    const line = failureLine(failure, timeFailure ? this.time.answerTimeoutMs : undefined);
     if (!failure || !line) return null;
     const key = `${failure.op}:${failure.problem.code}:${line.text}`;
     if (key === this.dismissedActionErrorKey()) return null;
@@ -1348,42 +1422,17 @@ export class ControlBar {
     () => this.time.controls().step.ok && this.stepMs() !== null,
   );
 
-  /** Explicit 1-line persistent `1x` real-time lock badge from `SpeedPreference.realTimeLock` / active controls. */
+  /** Display the real-time lock reported by SpeedPreference. */
   protected readonly realTimeLock = computed<{ label: string; title: string } | null>(() => {
-    const session = this.server.session();
-    const active = isRunActive(session) && !session!.result;
     const speedLock = this.speedView().realTimeLock;
-    const lockFromCheck = active ? extractTimeLock(session?.check) : null;
-
-    const controls = this.time.controls();
-    const lockReasons = active
-      ? [
-          controls.speed?.reason,
-          controls.speed?.caution,
-          controls.pause?.reason,
-          controls.pause?.caution,
-          controls.step?.reason,
-          controls.step?.caution,
-          controls.run_until?.reason,
-          controls.run_until?.caution,
-        ].filter((r) => r?.code === 'outside-real-time')
-      : [];
-
-    const locked =
-      speedLock?.locked === true || lockFromCheck?.locked === true || lockReasons.length > 0;
-    if (!locked) return null;
-
-    const because =
-      speedLock && speedLock.because.length > 0
-        ? speedLock.because
-        : (lockFromCheck?.because ?? []);
+    if (!speedLock?.locked) return null;
+    const because = speedLock.because;
     const label =
       because.length > 0
         ? $localize`:@@headerRealTimeLockBecause:1x 実時間固定 (${because.join(', ')}:because:)`
         : $localize`:@@headerRealTimeLock:1x 実時間固定`;
     const title =
-      speedLock?.reason?.message ??
-      lockReasons[0]?.message ??
+      speedLock.reason?.message ??
       $localize`:@@headerRealTimeLockTitle:外部接続または bridge により実時間 (1x) に固定されています`;
     return { label, title };
   });
@@ -1425,7 +1474,7 @@ export class ControlBar {
   });
 
   protected readonly actualSpeedText = computed(() => {
-    const value = this.time.actualSpeed();
+    const value = this.time.paused() ? null : this.time.actualSpeed();
     return value === null ? '—' : `${formatMeasure(value, 2)}x`;
   });
 
@@ -1473,9 +1522,35 @@ export class ControlBar {
     computation: () => false,
   });
 
+  private forcePin: RunInputPin | null = null;
+  protected readonly launchRevision = () => this.runCommands.draft.get().revision;
+
+  private readonly customSpeedPin = signal<
+    | {
+        pin: RunInputPin;
+        active: boolean;
+        input: HTMLInputElement;
+      }
+    | 'invalid'
+    | null
+  >(null);
+
   constructor() {
     effect(() => {
-      if (!this.canForce()) this.forceDialog?.close(false);
+      const edit = this.customSpeedPin();
+      if (
+        edit &&
+        edit !== 'invalid' &&
+        (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.isRunActiveOrStarting())
+      ) {
+        this.customSpeedPin.set('invalid');
+        edit.input.value = '';
+      }
+    });
+    effect(() => {
+      const canForce = this.canForce();
+      const current = this.inputLifetime.isCurrent(this.forcePin);
+      if (!canForce || !current) this.forceDialog?.close(false);
     });
     afterRenderEffect(() => {
       if (this.canForce() || !this.forceHadFocus) return;
@@ -1486,10 +1561,6 @@ export class ControlBar {
     this.destroyRef.onDestroy(() => {
       this.forceDialog?.close(false);
     });
-  }
-
-  private currentRunTarget(): RunTarget | null {
-    return this.server.currentTarget?.() ?? this.time.target();
   }
 
   private focusOutcome(): void {
@@ -1526,10 +1597,14 @@ export class ControlBar {
     void this.runCommands.disconnectMonitorAndStart?.();
   }
 
-  protected pressStop(): void {
-    if (this.stopBlocked() === null && this.stopArmed()) {
+  protected pressStop(target: RunTarget | null): void {
+    if (
+      (target || this.runCommands.starting()) &&
+      this.stopBlocked() === null &&
+      this.stopArmed()
+    ) {
       this.dismissedActionErrorKey.set(null);
-      this.runCommands.stop();
+      this.runCommands.stop(target ?? undefined);
     }
   }
 
@@ -1540,19 +1615,15 @@ export class ControlBar {
 
   protected askForceStop(): void {
     if (!this.forceEnabled() || !this.forceArmed() || this.forceDialog) return;
-    const target = this.currentRunTarget();
-    if (!target) return;
+    const pin = this.inputLifetime.capture();
+    if (!pin.target) return;
+    this.forcePin = pin;
     this.forceDialog = this.dialog.open<ForceStopDialog, void, boolean>(ForceStopDialog);
     this.forceDialog.afterClosed().subscribe((confirmed) => {
       this.forceDialog = null;
-      const current = this.currentRunTarget();
-      if (
-        confirmed &&
-        this.forceEnabled() &&
-        current?.run_id === target.run_id &&
-        current.instance === target.instance
-      ) {
-        this.runCommands.forceStop?.(target);
+      this.forcePin = null;
+      if (confirmed && this.forceEnabled() && pin.target && this.inputLifetime.isCurrent(pin)) {
+        this.runCommands.forceStop?.(pin.target);
       }
       if (!this.canForce()) this.focusOutcome();
     });
@@ -1581,27 +1652,85 @@ export class ControlBar {
     void this.router?.navigate(['/'], { fragment });
   }
 
+  protected readonly speedWhy = computed(() =>
+    this.isRunActiveOrStarting() ? controlLine('speed', this.time.controls().speed) : null,
+  );
+  protected readonly speedLimitsText = computed(() => {
+    const limits = this.speedLimits();
+    return limits.fastest
+      ? $localize`倍率は ${limits.min}:min: から ${limits.max}:max:、または Max`
+      : $localize`倍率は ${limits.min}:min: から ${limits.max}:max:`;
+  });
+
+  protected readonly confirmedSpeedText = computed(() => {
+    const speed = this.speedView().effective;
+    return speed === null ? '—' : speed === 'max' ? 'Max' : `${speed}x`;
+  });
+
   protected isSpeedSelected(value: DraftSpeed): boolean {
-    if (this.timeButtonsShown()) return this.time.speed() === value;
     return this.speedView().effective === value;
   }
 
+  private readonly speedLimits = computed(() =>
+    this.isRunActiveOrStarting() ? this.time.controls().speed : this.speedView().limits,
+  );
+  private readonly canChangeSpeed = computed(() =>
+    this.isRunActiveOrStarting()
+      ? this.time.controls().speed.ok
+      : this.runCommands.status().link === 'online',
+  );
+  protected readonly canEnterSpeed = computed(
+    () => this.canChangeSpeed() && this.speedLimits().min !== this.speedLimits().max,
+  );
+
   protected isSpeedEnabled(value: DraftSpeed): boolean {
-    if (!this.timeButtonsShown()) {
-      if (this.runCommands.status().link !== 'online' || this.runCommands.starting()) return false;
-      const limits = this.speedView().limits;
-      if (value === 'max') return limits.fastest;
-      return value >= limits.min && value <= limits.max;
+    const limits = this.speedLimits();
+    return (
+      this.canChangeSpeed() &&
+      (value === 'max' ? limits.fastest : value >= limits.min && value <= limits.max)
+    );
+  }
+
+  protected beginCustomSpeedFocus(): void {
+    if (this.customSpeedPin() === 'invalid') this.customSpeedPin.set(null);
+  }
+
+  protected editCustomSpeed(input: HTMLInputElement): void {
+    const edit = this.customSpeedPin();
+    if (!edit) {
+      this.customSpeedPin.set({
+        pin: this.inputLifetime.capture(),
+        active: this.isRunActiveOrStarting(),
+        input,
+      });
+    } else if (
+      edit === 'invalid' ||
+      !this.inputLifetime.isCurrent(edit.pin) ||
+      edit.active !== this.isRunActiveOrStarting()
+    ) {
+      input.value = '';
+      this.customSpeedPin.set('invalid');
     }
-    const control = this.time.controls().speed;
-    if (!control.ok) return false;
-    if (value === 'max') return control.fastest;
-    return value >= control.min && value <= control.max;
+  }
+
+  protected setCustomSpeed(event: Event, input: HTMLInputElement): void {
+    event.preventDefault();
+    const edit = this.customSpeedPin();
+    const raw = input.value;
+    input.value = '';
+    if (!edit || edit === 'invalid') return;
+    this.customSpeedPin.set(null);
+    if (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.isRunActiveOrStarting())
+      return;
+    const value = Number(raw);
+    if (raw.trim() && Number.isFinite(value) && value > 0 && this.isSpeedEnabled(value)) {
+      void this.runCommands.setSpeed(value, edit.active ? edit.pin.target : undefined);
+    }
   }
 
   protected selectSpeed(value: DraftSpeed, target: RunTarget | null = this.time.target()): void {
     if (!this.isSpeedEnabled(value)) return;
-    void this.runCommands.setSpeed(value, target);
+    void this.runCommands.setSpeed(value, this.isRunActiveOrStarting() ? target : undefined);
   }
 
   protected pause(target: RunTarget | null): void {

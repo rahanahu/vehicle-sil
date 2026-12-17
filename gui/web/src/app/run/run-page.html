@@ -90,6 +90,8 @@
         data-testid="run-disconnect-monitor-and-start"
         [disabled]="disconnectingAndStarting()"
         [attr.aria-busy]="disconnectingAndStarting() || null"
+        appRunAction
+        [appRunActionContext]="launchRevision"
         (click)="disconnectMonitorAndStart()"
       >
         @if (disconnectingAndStarting()) {
@@ -321,11 +323,7 @@
                 [running]="runActive(session) && !session.result"
                 [paused]="status.run === 'paused'"
                 [crashed]="status.run === 'crashed'"
-                [rerunAllowed]="!running() ? rerunAllowed() : null"
-                [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
                 [retainedTimelines]="compare.retainedTimelines()"
-                (rerun)="rerunSession()"
-                (rerunWithTail)="rerunSessionWithTail($event)"
                 (compareWithServer)="compare.startCompareWithServer(url, $event)"
                 (compareWithFile)="compare.startCompareWithLocalFile(url, $event)"
               />
@@ -492,6 +490,7 @@
                 <mat-select
                   [value]="selected()"
                   (valueChange)="selectFile($event)"
+                  [disabled]="!draftSnapshot().canEdit"
                   data-testid="config-select"
                 >
                   @for (path of configOptions(); track path) {
@@ -512,6 +511,7 @@
                 <button
                   matButton="tonal"
                   type="button"
+                  [disabled]="!draftSnapshot().canEdit"
                   data-testid="reset-default-config"
                   (click)="resetToDefaultFile()"
                   i18n="@@resetDefaultConfig"
@@ -561,6 +561,7 @@
                 <mat-select
                   [value]="variantChoice()"
                   (valueChange)="selectVariant($event)"
+                  [disabled]="!draftSnapshot().canEdit"
                   data-testid="variant-select"
                 >
                   @for (variant of availableVariants(); track variant) {
@@ -575,6 +576,7 @@
                 <mat-select
                   [value]="scenarioChoice()"
                   (valueChange)="selectScenario($event)"
+                  [disabled]="!draftSnapshot().canEdit"
                   data-testid="scenario-select"
                 >
                   <mat-option [value]="null" i18n>なし（自分で操作する）</mat-option>
@@ -609,6 +611,7 @@
                     <mat-select
                       [value]="caseChoice()"
                       (valueChange)="selectCase($event)"
+                      [disabled]="!draftSnapshot().canEdit"
                       data-testid="case-select"
                     >
                       @for (option of caseOptions(); track option.name) {
@@ -633,7 +636,7 @@
                   [selectedCase]="caseChoice()"
                   [overrides]="paramOverrides()"
                   (overridesChange)="setParamOverrides($event)"
-                  [locked]="false"
+                  [locked]="!draftSnapshot().canEdit"
                   (invalidChange)="setParamInvalid($event)"
                 />
                 <div class="after-scenario">
@@ -642,6 +645,7 @@
                   >
                   <mat-radio-group
                     aria-labelledby="after-scenario-label"
+                    [disabled]="!draftSnapshot().canEdit"
                     data-testid="after-scenario"
                     [value]="afterScenario()"
                     (change)="selectAfterScenario($event.value)"
@@ -702,7 +706,7 @@
                     inputmode="numeric"
                     data-testid="stop-at-ms"
                     [value]="pauseAfterScenario() ? '' : stopAtText()"
-                    [disabled]="!run.ready() || pauseAfterScenario()"
+                    [disabled]="!run.ready() || !draftSnapshot().canEdit || pauseAfterScenario()"
                     [attr.aria-invalid]="
                       !pauseAfterScenario() && stopAtTouched() && stopAtInvalid()
                     "
@@ -757,7 +761,7 @@
                       inputmode="numeric"
                       data-testid="record-after-fail-ms"
                       [value]="recordAfterFailMs()"
-                      [disabled]="!run.ready()"
+                      [disabled]="!run.ready() || !draftSnapshot().canEdit"
                       [attr.aria-invalid]="recordAfterFailTouched() && recordAfterFailInvalid()"
                       [aria-describedby]="
                         recordAfterFailTouched() && recordAfterFailInvalid()
@@ -778,6 +782,7 @@
                 }
                 <mat-checkbox
                   class="record-events"
+                  [disabled]="!draftSnapshot().canEdit"
                   data-testid="record-events"
                   [checked]="recordEvents()"
                   (change)="setRecordEvents($event.checked)"
@@ -786,6 +791,7 @@
                 >
                 <mat-checkbox
                   class="record-can"
+                  [disabled]="!draftSnapshot().canEdit"
                   data-testid="record-can"
                   [checked]="recordCan()"
                   (change)="setRecordCan($event.checked)"
@@ -899,10 +905,6 @@
                     [running]="runActive(session) && !session.result"
                     [paused]="status.run === 'paused'"
                     [crashed]="status.run === 'crashed'"
-                    [rerunAllowed]="!running() ? rerunAllowed() : null"
-                    [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
-                    (rerun)="rerunSession()"
-                    (rerunWithTail)="rerunSessionWithTail($event)"
                   />
                 </mat-card-content>
               </mat-card>
@@ -939,8 +941,6 @@
                   [result]="session.result"
                   [outcome]="status.result"
                   [variant]="sessionVariant()"
-                  [rerunAllowed]="!running() && session.scenario ? rerunAllowed() : null"
-                  (rerun)="rerunSession()"
                 />
               </mat-card-content>
             </mat-card>
@@ -1166,7 +1166,7 @@
                 (disabledChange)="setDisabled($event)"
                 [manual]="manual()"
                 (manualChange)="setManual($event)"
-                [locked]="false"
+                [locked]="!draftSnapshot().canEdit"
               />
             } @else if (draftCheck().status === 'loading') {
               <p class="hint" i18n>照合しています。</p>

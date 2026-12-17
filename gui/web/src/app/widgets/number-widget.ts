@@ -3,10 +3,11 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { VariableRef } from '@vehicle-sil/gui-client';
+import { RunAction } from '../core/session/run-action';
 import { numberProblemText } from './labels';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
-import { parseNumber, variableDraft } from './variable-state';
+import { parseNumber, variableDraft, variableInput } from './variable-state';
 
 /**
  * 数値の入力: 書ける数（範囲がなくてもよい）。入れて Enter か「書く」で書く（全角の数字も受ける）。型（整数）と範囲は送る前に確かめ、
@@ -15,7 +16,7 @@ import { parseNumber, variableDraft } from './variable-state';
 @Component({
   selector: 'app-number-widget',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatButtonModule, MatFormFieldModule, MatInputModule, VariableFrame],
+  imports: [RunAction, MatButtonModule, MatFormFieldModule, MatInputModule, VariableFrame],
   template: `
     <app-variable-frame [variable]="variable" [label]="label()" [writable]="true">
       <p class="value" data-testid="widget-value">
@@ -25,7 +26,12 @@ import { parseNumber, variableDraft } from './variable-state';
         }
       </p>
       <!-- Enter は form の暗黙の送信で送る: 日本語入力の変換を確定する Enter では、ブラウザーは送らない -->
-      <form class="row" (submit)="send($event)">
+      <form
+        class="row"
+        appRunAction
+        [appRunActionContext]="variable.editContext"
+        (submit)="send($event)"
+      >
         <mat-form-field class="field" subscriptSizing="dynamic">
           <mat-label i18n>書く値</mat-label>
           <input
@@ -38,6 +44,7 @@ import { parseNumber, variableDraft } from './variable-state';
             [value]="draft()"
             [disabled]="variable.block() !== null"
             [attr.aria-describedby]="variable.id + '-why'"
+            (keydown)="guardRepeat($event)"
             (input)="draft.set(field.value)"
           />
           @if (unit()) {
@@ -100,6 +107,7 @@ export class NumberWidget {
     this.variable.text(this.variable.pending() ?? this.variable.reading()?.value),
   );
   /** 欄に入れている文字（実行・変数・ブロックの変化で初期化する）。 */
+  protected readonly guardRepeat = variableInput(this.variable).guardRepeat;
   protected readonly draft = variableDraft(this.variable, '');
 
   /** 「書く」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */

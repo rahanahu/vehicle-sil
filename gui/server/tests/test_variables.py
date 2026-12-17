@@ -100,7 +100,7 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
         assert (stale_inst[0], stale_inst[1]["error"]["code"]) == (409, "session-changed")
         # A write before the start, a parameter too: queued, then applied in the first step.
         status, body = await c.post("api/write", {"run_id": session["id"], "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}})
-        assert status == 200 and body == {"run_id": session["id"], "operation": 1}
+        assert status == 200 and body == {"run_id": session["id"], "operation": 1, "all_queued": True}
         await ws.until(is_operation(1, "queued"))
         # It stands still before the first step: the phase is still waiting, and no time event has come.
         _, body = await c.get("api/session")
@@ -404,7 +404,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             b_status, b_body = await app.client.post(
                 "api/write", {**target, "writes": {"Body": {"body.demand": 60}}}
             )
-            assert (b_status, b_body) == (200, {"run_id": run_id, "operation": 2})
+            assert (b_status, b_body) == (200, {"run_id": run_id, "operation": 2, "all_queued": True})
 
             # Engine times out with 504 write-timeout and detail {operation: 1, state: "sent"}.
             e_status, e_body = await slow_engine
@@ -426,7 +426,21 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             assert "Engine.engine.demand: 25.0" in rec["recording"]["yaml"]
             assert "Body.body.demand: 60.0" in rec["recording"]["yaml"]
 
-            # WaitOperation RPC failure after seq -> 502 write-failed with detail {operation: 3, state: "sent"}.
+            # A participant schema can change after server validation. The launcher now rejects Engine's
+            # item while Body accepts it. This completes WAIT_FOR_QUEUED but does not confirm the whole edit.
+            engine_variables = grpc_server.peers["Engine"]
+            with grpc_server.changed:
+                grpc_server.peers["Engine"] = [v for v in engine_variables if v["name"] != "engine.demand"]
+            try:
+                m_status, m_body = await app.client.post("api/write", {**target, "writes": {
+                    "Engine": {"engine.demand": 35}, "Body": {"body.demand": 65},
+                }})
+                assert (m_status, m_body) == (200, {"run_id": run_id, "operation": 3, "all_queued": False})
+            finally:
+                with grpc_server.changed:
+                    grpc_server.peers["Engine"] = engine_variables
+
+            # WaitOperation RPC failure after seq -> 502 write-failed with detail {operation: 4, state: "sent"}.
             grpc_server.hold_sent.add("Engine")
             grpc_server.wait_queued_error = (grpc_server.grpc.StatusCode.UNAVAILABLE, "control link lost")
             f_status, f_body = await app.client.post(
@@ -434,7 +448,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             )
             assert f_status == 502
             assert f_body["error"]["code"] == "write-failed"
-            assert f_body["error"]["detail"] == {"operation": 3, "state": "sent"}
+            assert f_body["error"]["detail"] == {"operation": 4, "state": "sent"}
 
             # Run closing mid-wait_queued while still 'sent' & done=False MUST return 502 write-failed (never HTTP 200).
             grpc_server.wait_queued_error = None
@@ -456,7 +470,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             await close_task
             assert c_status == 502
             assert c_body["error"]["code"] == "write-failed"
-            assert c_body["error"]["detail"] == {"operation": 4, "state": "sent"}
+            assert c_body["error"]["detail"] == {"operation": 5, "state": "sent"}
             await sock.close()
 
     try:

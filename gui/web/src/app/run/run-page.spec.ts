@@ -429,12 +429,11 @@ describe('RunPage', () => {
     harness.http.expectNone('api/check');
   });
 
-  it('allows editing next launch conditions while Run A is active, defers check with reason, and auto-rechecks latest once Run A ends (D7)', async () => {
+  it('locks the launch panel during Run A, defers check and rechecks once after exit', async () => {
     const fixture = await openWithFiles();
     const commands = TestBed.inject(RunCommands);
     await passCheck();
     const page = harness.runPage<{
-      selectFile(file: string): void;
       running(): boolean;
     }>(fixture);
 
@@ -445,9 +444,11 @@ describe('RunPage', () => {
     TestBed.tick();
     expect(page.running()).toBe(true);
 
-    // Edit draft for Run B while Run A is active: 0 commands to Run A, check deferred with explicit reason
-    page.selectFile('forever.yaml');
-    commands.draft.update({ disable: ['Dashboard'] });
+    // The panel stays locked, and a received target must not trigger a live check or start.
+    expect(commands.draftSnapshot().canEdit).toBe(false);
+    const file = commands.draftSnapshot().file;
+    // Start paused is the one launch toggle available for Reset during this run.
+    commands.draft.update({ start_paused: true });
     await advance(CHECK_DELAY_MS);
     TestBed.tick();
     harness.http.expectNone('api/check');
@@ -458,16 +459,14 @@ describe('RunPage', () => {
     expect(commands.draftSnapshot().check.reason?.code).toBe('check-deferred-while-running');
     expect(text(fixture, 'check-deferred-notice')).toContain('実行中のため照合を保留');
 
-    // Run A ends -> LaunchDraft automatically checks the latest edited conditions once (0 auto-start)
+    // Recheck the original file with the last received speed, without auto-starting.
     for (const message of messages.slice(6)) harness.fake.last().send(message);
     await advance(BATCH_MS);
     TestBed.tick();
     expect(page.running()).toBe(false);
     const autoCheck = await checkRequest();
-    expect(autoCheck.request.body).toEqual({
-      file: 'forever.yaml',
-      disable: ['Dashboard'],
-    });
+    expect(commands.draftSnapshot().canEdit).toBe(true);
+    expect(autoCheck.request.body).toEqual({ file, disable: [], speed: 'max', start_paused: true });
     autoCheck.flush(response('check-passed'));
     await settle();
     harness.http.expectNone('api/run');
@@ -492,7 +491,7 @@ describe('RunPage', () => {
       start_paused: true,
       connect: { ETH_EXT: 'fake0' },
     });
-    expect(commands.preferredSpeed()).toBe(2);
+    expect(commands.speedView().preferred).toBe(2);
     expect(commands.speedView().realTimeLock?.locked).toBe(true);
     expect(text(fixture, 'header-realtime-lock')).toContain('ETH_EXT');
 

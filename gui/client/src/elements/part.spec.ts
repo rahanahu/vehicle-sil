@@ -313,6 +313,7 @@ describe('the life of a part', () => {
       'Go',
       'Halt',
       'Kill',
+      'Reset',
     ]);
   });
 

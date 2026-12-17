@@ -43,6 +43,7 @@ import { parseFiniteNonNegativeMs } from '../can/can-replay';
 import { shortPath } from '../core/format/short-path';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { CanMonitor } from '../core/session/can-monitor';
+import { RunAction } from '../core/session/run-action';
 import { CHECK_DELAY_MS, RunCommands, formatDraftRefusal } from '../core/session/run-commands';
 import { ServerInfo } from '../core/session/server-info';
 import { SimulationTime } from '../core/session/simulation-time';
@@ -117,6 +118,7 @@ const ANCHOR_TABS: Readonly<Record<string, RunSubTab>> = {
 @Component({
   selector: 'app-run-page',
   imports: [
+    RunAction,
     MatButtonModule,
     MatCardModule,
     MatCheckboxModule,
@@ -169,6 +171,7 @@ export class RunPage {
   /** Authoritative `LaunchDraft` and reactive snapshot owned by `RunCommands`. */
   protected readonly draft = this.runCommands.draft;
   protected readonly draftSnapshot = this.runCommands.draftSnapshot;
+  protected readonly launchRevision = () => this.runCommands.draft.get().revision;
   protected readonly draftSelection = computed(() => this.draftSnapshot().selection);
   protected readonly speedView = this.runCommands.speedView;
 
@@ -428,31 +431,6 @@ export class RunPage {
     if (this.draftCheck().status === 'deferred' || scCase !== null) return null;
     return sc;
   });
-  /** シナリオ終了後の「同じ条件で再実行」ボタンが押せるか。 */
-  protected readonly rerunAllowed = computed(
-    () =>
-      !this.running() &&
-      !this.run.starting() &&
-      this.run.controls().start.ok &&
-      this.session()?.scenario != null &&
-      this.session()?.intent != null,
-  );
-  /** 失敗したシナリオで「失敗後も +500 ms 記録して再実行」を出せるか（出せるときは 500、それ以外は null）。 */
-  protected readonly recordAfterFailRerunMs = computed<number | null>(() => {
-    const session = this.session();
-    if (
-      this.running() ||
-      !this.rerunAllowed() ||
-      session?.scenario?.status !== 'failed' ||
-      session.intent?.record_after_fail_ms != null ||
-      !this.app.hasValue() ||
-      !this.app.value().launcher.features.includes('record-after-fail')
-    ) {
-      return null;
-    }
-    return 500;
-  });
-
   /** 始められない理由（なければ空）。すべての判定は `LaunchDraft` が所有し、ここは表示整形のみ。 */
   protected readonly blockedBy = computed<string[]>(() => blockedByDraft(this.draftSnapshot()));
 
@@ -824,19 +802,6 @@ export class RunPage {
     return caseDisabledReasonText(option);
   }
 
-  /**
-   * 終了したセッションと同じ条件で単独再実行する（ドラフトと希望速度は変更しない）。
-   */
-  protected rerunSession(): void {
-    const session = this.session();
-    if (!session?.intent || !this.rerunAllowed()) return;
-    if (!this.compare.pinnedOrCompareActive()) {
-      this.clearInitialTimelineCursor();
-      this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    }
-    this.run.rerun({ ...session.intent }, session.file);
-  }
-
   /** Disconnects the active external CAN monitor and starts the confirmed `LaunchDraft`. */
   protected disconnectMonitorAndStart(): void {
     if (!this.canDisconnectMonitorAndStart() || this.disconnectingAndStarting()) return;
@@ -845,17 +810,6 @@ export class RunPage {
       this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
     }
     void this.runCommands.disconnectMonitorAndStart();
-  }
-
-  /** 失敗後の追加記録を付けて同じセッションを再実行する（ドラフトと希望速度は変更しない）。 */
-  protected rerunSessionWithTail(ms: number): void {
-    const session = this.session();
-    if (!session?.intent || !this.rerunAllowed()) return;
-    if (!this.compare.pinnedOrCompareActive()) {
-      this.clearInitialTimelineCursor();
-      this.document.querySelector('mat-sidenav-content')?.scrollTo(0, 0);
-    }
-    this.run.rerun({ ...session.intent, record_after_fail_ms: ms }, session.file);
   }
 
   private clearInitialTimelineCursor(): void {

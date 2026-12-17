@@ -136,34 +136,6 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
             (change)="onCompareFileSelected($event)"
           />
         }
-        @if (recordAfterFailRerunMs(); as tailMs) {
-          @if (rerunAllowed() !== null && !running() && s.status === 'failed') {
-            <button
-              matButton="outlined"
-              type="button"
-              class="rerun-tail"
-              data-testid="rerun-with-tail"
-              [disabled]="rerunAllowed() === false"
-              (click)="rerunWithTail.emit(tailMs)"
-              i18n
-            >
-              失敗後も +{{ tailMs }} ms 記録して再実行
-            </button>
-          }
-        }
-        @if (rerunAllowed() !== null && !running() && s.status !== null) {
-          <button
-            matButton="tonal"
-            type="button"
-            class="rerun"
-            data-testid="scenario-rerun"
-            [disabled]="!rerunAllowed()"
-            (click)="rerun.emit()"
-            i18n
-          >
-            同じ条件で再実行
-          </button>
-        }
       </div>
     </div>
     @if (handoverBadge(); as notice) {
@@ -476,16 +448,8 @@ export class ScenarioPanel {
   readonly crashed = input(false);
   /** 実行に使われたバリアント（なければ null）。 */
   readonly variant = input<string | null>(null);
-  /** 同条件での再実行ボタンの可否（null のときはボタンを出さない）。 */
-  readonly rerunAllowed = input<boolean | null>(null);
-  /** 失敗後の追加記録を付けて再実行する既定時間（ms。null のときはボタンを出さない）。 */
-  readonly recordAfterFailRerunMs = input<number | null>(null);
   /** サーバーに保持されている比較候補のタイムライン一覧。 */
   readonly retainedTimelines = input<readonly RetainedTimelineSummary[]>([]);
-  /** 「同じ条件で再実行」が押された。 */
-  readonly rerun = output();
-  /** 「失敗後も +N ms 記録して再実行」が押された。 */
-  readonly rerunWithTail = output<number>();
   /** 比較対象の基準（Before）としてサーバー保持 Run が選ばれた。 */
   readonly compareWithServer = output<string>();
   /** 比較対象の基準（Before）としてローカル `.timeline.json` が選ばれた。 */

@@ -1,13 +1,13 @@
-import { Component, computed, inject, linkedSignal, signal } from '@angular/core';
+import { Component, computed, inject, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
-import { RunTarget, Speed, normalizeNumberText } from '@vehicle-sil/gui-client';
+import { RunTarget, normalizeNumberText } from '@vehicle-sil/gui-client';
 import { MeasurePipe } from '../core/format/measure-pipe';
+import { RunAction } from '../core/session/run-action';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { controlLine, reasonLine } from '../widgets/control-labels';
 import { failureLine, latenessText, speedLabel } from './labels';
-import { SpeedPicker } from './speed-picker';
 
 export { DEFAULT_STEP_MS };
 
@@ -29,7 +29,7 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
  */
 @Component({
   selector: 'app-time-panel',
-  imports: [MatButtonModule, MatFormFieldModule, MatInputModule, MeasurePipe, SpeedPicker],
+  imports: [RunAction, MatButtonModule, MatFormFieldModule, MatInputModule, MeasurePipe],
   template: `
     @let target = time.target();
     <dl class="facts">
@@ -45,7 +45,12 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
       </div>
       <div>
         <dt i18n>速度</dt>
-        <dd data-testid="time-speed">{{ speedText() }}</dd>
+        <dd
+          data-testid="time-speed"
+          [attr.aria-describedby]="'header-speed-limits header-speed-reason'"
+        >
+          {{ speedText() }}
+        </dd>
       </div>
       <div>
         <dt i18n>実際の速さ</dt>
@@ -100,7 +105,7 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
       </p>
     }
     <!-- Enter は form の暗黙の送信で送る: 日本語入力の変換を確定する Enter では、ブラウザーは送らない -->
-    <form class="row" (submit)="sendStep($event, target)">
+    <form class="row" appRunAction (submit)="sendStep($event, target)">
       <mat-form-field class="ms" subscriptSizing="dynamic">
         <mat-label i18n>ステップ送りの量（ms）</mat-label>
         <input
@@ -147,37 +152,6 @@ const SAID_ELSEWHERE = new Set([...BAND_SAYS, 'paused', 'not-paused', 'not-runni
       }
       {{ stepMoved() }}
     </p>
-
-    <div class="row">
-      <app-speed-picker
-        [label]="speedLabelText"
-        [min]="controls().speed.min"
-        [max]="controls().speed.max"
-        [fastest]="controls().speed.fastest"
-        [locked]="speedLocked()"
-        [(speed)]="newSpeed"
-        [(invalid)]="newSpeedInvalid"
-      />
-      <button
-        matButton="tonal"
-        type="button"
-        data-testid="set-speed"
-        [disabled]="!canSetSpeed()"
-        disabledInteractive
-        [attr.aria-describedby]="speedWhy() ? 'time-speed-why' : null"
-        (click)="setSpeed(target)"
-        i18n
-      >
-        速度を変える
-      </button>
-    </div>
-    @if (speedWhy(); as why) {
-      <p class="hint" id="time-speed-why" data-testid="speed-hint">
-        <span [class.quiet]="!why.shown" [attr.lang]="why.english ? 'en' : null">{{
-          why.text
-        }}</span>
-      </p>
-    }
 
     <p class="error" role="alert" data-testid="time-refused" [class.shown]="refusal() !== null">
       @if (refusal(); as reason) {
@@ -268,7 +242,6 @@ export class TimePanel {
   protected readonly time = inject(SimulationTime);
   /** 押せるか、押せない理由、範囲（正面の口が言う）。 */
   protected readonly controls = this.time.controls;
-  protected readonly speedLabelText = $localize`新しい速度`;
 
   protected readonly simSeconds = computed(() => {
     const ms = this.time.simMs();
@@ -339,24 +312,6 @@ export class TimePanel {
     return shown;
   });
 
-  /** 変える先の速度。いまの速度から始め、いまの速度が変わったら、それに戻す。 */
-  protected readonly newSpeed = linkedSignal<Speed>(() => this.time.speed() ?? 1);
-  protected readonly newSpeedInvalid = signal(false);
-  protected readonly canSetSpeed = computed(
-    () => this.controls().speed.ok && !this.newSpeedInvalid() && this.newSpeed() !== null,
-  );
-  /** 「速度を変える」の説明（stepWhy と同じ決まり。ステップの行と同じ文も見せない）。 */
-  protected readonly speedWhy = computed(() => {
-    const step = this.stepWhy();
-    const above = this.pauseLines().map((l) => l.text);
-    return this.cardLine('speed', step?.shown ? [...above, step.text] : above);
-  });
-  /** 速度の欄を触れなくする: 実行が速度を受け付けない間（応答を待っている間は触れる）。 */
-  protected readonly speedLocked = computed(() => {
-    const speed = this.controls().speed;
-    return !speed.ok && speed.reason?.code !== 'busy';
-  });
-
   /**
    * 断られた命令の理由: このアプリの最後の時刻の命令の失敗（正面の口の `status.problem`）、なければ、ほかの送り手の命令を
    * ランチャーが受け付けなかったこと（最後の command の事象。停止の命令を除く。正面の口にないので下の口から）。
@@ -371,7 +326,7 @@ export class TimePanel {
   });
 
   private cardLine(
-    op: 'step' | 'speed',
+    op: 'step',
     above: readonly string[],
   ): { text: string; english: boolean; shown: boolean } | null {
     const control = this.controls()[op];
@@ -392,10 +347,5 @@ export class TimePanel {
     this.stepChecked.set(true);
     const ms = this.stepMs();
     if (ms !== null && this.canStep()) void this.time.step(ms, target);
-  }
-
-  protected setSpeed(target: RunTarget | null): void {
-    const speed = this.newSpeed();
-    if (speed !== null && this.canSetSpeed()) void this.time.setSpeed(speed, target);
   }
 }

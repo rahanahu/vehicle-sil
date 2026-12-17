@@ -1,14 +1,9 @@
+import { createRunInputLifetime } from './run-input-lifetime';
+import { isRunBusy } from './front-staged';
 // Preferred playback speed controller outside LaunchDraft.
-// Separates operator preference (`preferred`) from live/effective speed (`effective`) and real-time lock (`realTimeLock`).
-// Never reads `front.clock.speed` while idle, and exposes a one-way `preferred` Readable to avoid feedback cycles with LaunchDraft.
+// Retains the last confirmed target speed for the next launch.
 import { bindLaunchOwner } from './launch-owner';
-import {
-  ActionError,
-  type Front,
-  type Reason,
-  type RunState,
-  type TimeActionOptions,
-} from './front-types';
+import { ActionError, type Front, type Reason, type TimeActionOptions } from './front-types';
 import {
   extractTimeLock,
   isSpeedWithinLimits,
@@ -18,7 +13,7 @@ import {
 } from './launch-draft-rules';
 import type { Speed } from './protocol';
 import { isRunActive } from './session-state';
-import { type ErrorSink, type Readable, Writable, rethrowLater } from './values';
+import { type ErrorSink, type Readable, Writable, rethrowLater, subscribeReadable } from './values';
 
 /** Real-time lock view surfaced by `SpeedPreference`. */
 export interface SpeedPreferenceRealTimeLock extends RealTimeLockInfo {
@@ -29,6 +24,7 @@ export interface SpeedPreferenceRealTimeLock extends RealTimeLockInfo {
 export interface SpeedPreferenceView {
   readonly preferred: DraftSpeed | null;
   readonly effective: Speed;
+  readonly actual: number | null;
   readonly limits: SpeedLimitsInfo;
   readonly realTimeLock: SpeedPreferenceRealTimeLock | null;
   readonly disposed: boolean;
@@ -49,7 +45,7 @@ export type IdleTimeLockSource =
 
 /**
  * Operator speed preference controller (`Readable<SpeedPreferenceView>`).
- * Keeps `preferred` independent of draft edits, starts, reruns, and other screens' run speeds.
+ * Keeps the last confirmed target speed across runs.
  */
 export interface SpeedPreference extends Readable<SpeedPreferenceView> {
   /**
@@ -58,17 +54,15 @@ export interface SpeedPreference extends Readable<SpeedPreferenceView> {
    */
   readonly preferred: Readable<DraftSpeed | null>;
   /**
-   * Validates `value` against current speed limits and updates `preferred`.
-   * When a run is active, also calls `front.time.setSpeed(value, options)`.
+   * Sets the next launch speed while idle. During a run, sends a speed request
+   * and updates the confirmed speed only when a launcher state reports it.
    */
   set(value: DraftSpeed, options?: TimeActionOptions): Promise<void>;
   /**
-   * Saves or restores `preferred` for future runs without sending `POST /api/time` to any active run.
-   * Passing `null` clears `preferred`.
+   * Sets the next launch speed while idle without sending a request.
+   * Passing `null` selects the server default.
    */
   setPreferred(value: DraftSpeed | null): void;
-  /** Explicit clear only (never invoked by draft edits, start, or rerun). */
-  clear(): void;
   /**
    * Optional read-only link to an idle draft's `check.timeLock` for pre-run real-time lock display.
    * Returns an unbind function.
@@ -76,16 +70,6 @@ export interface SpeedPreference extends Readable<SpeedPreferenceView> {
   bindIdleCheck(source: IdleTimeLockSource | null): () => void;
   /** Releases all subscriptions owned by this controller (never closes `front`). */
   dispose(): void;
-}
-
-function isRunActiveForSpeed(run: RunState): boolean {
-  return (
-    run === 'starting' ||
-    run === 'waiting' ||
-    run === 'running' ||
-    run === 'paused' ||
-    run === 'stopping'
-  );
 }
 
 function isValidDraftSpeedType(value: unknown): value is DraftSpeed {
@@ -135,6 +119,7 @@ function sameView(a: SpeedPreferenceView, b: SpeedPreferenceView): boolean {
   return (
     Object.is(a.preferred, b.preferred) &&
     Object.is(a.effective, b.effective) &&
+    Object.is(a.actual, b.actual) &&
     a.disposed === b.disposed &&
     sameLimits(a.limits, b.limits) &&
     sameLock(a.realTimeLock, b.realTimeLock)
@@ -156,8 +141,40 @@ export function createSpeedPreference(
     );
   }
 
-  let preferredValue: DraftSpeed | null = initialPreferred;
-  let setSeq = 0;
+  // Only a live clock sample can replace the idle setting. The view and
+  // its preferred-only projection share that target across notifications.
+  const lifetime = createRunInputLifetime(front.low);
+  const validTarget = (speed: unknown) => {
+    const { speed_min, speed_max } = front.low.limits.get();
+    return isValidDraftSpeedType(speed) &&
+      isSpeedWithinLimits(speed, {
+        min: speed_min,
+        max: speed_max,
+        fastest: speed_min !== speed_max,
+      })
+      ? speed
+      : null;
+  };
+  const currentSpeed = () => validTarget(front.clock.get().speed);
+  // The retained value alone cannot tell whether an unknown sample is from
+  // the same run or from a new one. Keep the source pin, never a second value.
+  const observation = (speed: DraftSpeed | null) =>
+    isRunBusy(front.status.get().run)
+      ? { pin: lifetime.capture(), confirmed: speed !== null }
+      : null;
+  let observed = observation(currentSpeed());
+  let last = lifetime.capture();
+  let epoch = front.low.connection.epoch.get();
+  const freshEnd = () =>
+    last.ready &&
+    epoch === front.low.connection.epoch.get() &&
+    !lifetime.isSameRun(last) &&
+    front.low.session.ready.get();
+  const preferredWritable = new Writable<DraftSpeed | null>(
+    currentSpeed() ?? initialPreferred,
+    Object.is,
+    onError,
+  );
   let idleBindSeq = 0;
   let idleSource: IdleTimeLockSource | null = null;
   let idleUnsub: (() => void) | null = null;
@@ -183,7 +200,7 @@ export function createSpeedPreference(
   };
 
   const computeView = (): SpeedPreferenceView => {
-    const active = isRunActiveForSpeed(front.status.get().run);
+    const active = isRunBusy(front.status.get().run);
     const limits = computeLimits(active);
     const session = front.low.session.session.get();
     const liveSession = session !== null && isRunActive(session) ? session : null;
@@ -247,13 +264,10 @@ export function createSpeedPreference(
       }
     }
 
-    // Active: authoritative live clock speed (never leak a prior ended session's clock speed during 'starting').
-    // Idle: NEVER read front.clock.speed.
-    const endedPriorSession = session !== null && !isRunActive(session);
+    const preferredValue = preferredWritable.get();
     const effective: Speed = active
-      ? endedPriorSession
-        ? null
-        : front.clock.get().speed
+      ? (currentSpeed() ??
+        (observed?.confirmed && lifetime.isCurrent(observed.pin) ? preferredValue : null))
       : realTimeLock?.locked
         ? 1
         : (preferredValue ?? limits.defaultSpeed);
@@ -261,16 +275,16 @@ export function createSpeedPreference(
     return Object.freeze({
       preferred: preferredValue,
       effective,
+      actual: active && effective !== null ? front.clock.get().actual_speed : null,
       limits,
       realTimeLock,
       disposed,
     });
   };
 
-  const preferredWritable = new Writable<DraftSpeed | null>(preferredValue, Object.is, onError);
   const viewWritable = new Writable<SpeedPreferenceView>(computeView(), sameView, onError);
 
-  const commitAll = (): void => {
+  const commitTarget = (preferredValue: DraftSpeed | null): void => {
     const notifyPreferred = preferredWritable.setDeferred(preferredValue);
     const notifyView = viewWritable.setDeferred(computeView());
     notifyPreferred();
@@ -278,25 +292,60 @@ export function createSpeedPreference(
   };
 
   const recompute = (): void => {
+    if (!disposed) viewWritable.set(computeView());
+  };
+  const onClockOrSessionChange = (): void => {
     if (disposed) return;
-    viewWritable.set(computeView());
+    const fresh = freshEnd();
+    last = lifetime.capture();
+    epoch = front.low.connection.epoch.get();
+    const sample = currentSpeed();
+    const same = observed && lifetime.isCurrent(observed.pin);
+    if (isRunBusy(front.status.get().run)) {
+      if (!same) observed = observation(sample);
+      else if (sample !== null && observed) observed.confirmed = true;
+      commitTarget(sample ?? preferredWritable.get());
+      return;
+    }
+    // A WS batch can contain the first target report and the end of this
+    // run. Only consume the final state once, never from a replay.
+    const final =
+      (same || fresh) && front.status.get().link === 'online'
+        ? validTarget(front.low.session.session.get()?.launcherState?.speed)
+        : null;
+    observed = null;
+    commitTarget(final ?? preferredWritable.get());
   };
 
   const unsubs: (() => void)[] = [
     front.status.subscribe(recompute),
     front.controls.subscribe(recompute),
     front.low.limits.subscribe(recompute),
-    front.low.session.session.subscribe(recompute),
-    front.clock.subscribe(() => {
-      if (disposed) return;
-      // Never read or react to clock speed while idle.
-      if (!isRunActiveForSpeed(front.status.get().run)) return;
-      viewWritable.set(computeView());
-    }),
+    front.low.session.session.subscribe(onClockOrSessionChange),
+    front.clock.subscribe(onClockOrSessionChange),
   ];
 
   const readonlyView = viewWritable.readonly();
-  const readonlyPreferred = Object.freeze(preferredWritable.readonly());
+  const preferredNow = () => {
+    if (disposed || front.status.get().link !== 'online') return preferredWritable.get();
+    if (isRunBusy(front.status.get().run)) return currentSpeed() ?? preferredWritable.get();
+    return freshEnd() || (observed && lifetime.isCurrent(observed.pin))
+      ? (validTarget(front.low.session.session.get()?.launcherState?.speed) ??
+          preferredWritable.get())
+      : preferredWritable.get();
+  };
+  const readonlyPreferred: Readable<DraftSpeed | null> = Object.freeze({
+    get: preferredNow,
+    subscribe: (
+      listener: (value: DraftSpeed | null) => void,
+      options?: import('./values').SubscribeOptions,
+    ) =>
+      subscribeReadable(
+        { get: preferredNow, subscribeRaw: preferredWritable.readonly().subscribe },
+        listener,
+        options,
+      ),
+  });
 
   const pref: SpeedPreference = {
     get: readonlyView.get,
@@ -318,7 +367,7 @@ export function createSpeedPreference(
           ),
         );
       }
-      const active = isRunActiveForSpeed(front.status.get().run);
+      const active = isRunBusy(front.status.get().run);
       const limits = computeLimits(active);
       if (!isSpeedWithinLimits(value, limits)) {
         return Promise.reject(
@@ -331,28 +380,16 @@ export function createSpeedPreference(
           ),
         );
       }
-      const seq = ++setSeq;
-      preferredValue = value;
-      commitAll();
-      // Re-check after synchronous subscriber notifications in commitAll().
-      if (disposed) {
-        return Promise.reject(
-          new ActionError('closed', 'the speed preference was disposed', 'refused'),
-        );
-      }
-      if (seq !== setSeq) {
-        return Promise.reject(
-          new ActionError('aborted', 'speed change was superseded before it was sent', 'refused'),
-        );
-      }
-      if (isRunActiveForSpeed(front.status.get().run)) {
-        return front.time.setSpeed(value, timeOptions);
-      }
+      if (active) return front.time.setSpeed(value, timeOptions);
+      // A gesture pinned to a run must never turn into an idle edit when that
+      // run ends before the handler calls set().
+      if (timeOptions?.target !== undefined) return front.time.setSpeed(value, timeOptions);
+      pref.setPreferred(value);
       return Promise.resolve();
     },
 
     setPreferred: (value: DraftSpeed | null): void => {
-      if (disposed) return;
+      if (disposed || isRunBusy(front.status.get().run)) return;
       if (value !== null && !isValidDraftSpeedType(value)) {
         throw new ActionError(
           'invalid-argument',
@@ -360,17 +397,11 @@ export function createSpeedPreference(
           'refused',
         );
       }
-      if (Object.is(preferredValue, value)) return;
-      setSeq += 1;
-      preferredValue = value;
-      commitAll();
-    },
-
-    clear: (): void => {
-      if (disposed || preferredValue === null) return;
-      setSeq += 1;
-      preferredValue = null;
-      commitAll();
+      // An explicit idle edit wins even inside the notification ending this run.
+      observed = null;
+      last = lifetime.capture();
+      epoch = front.low.connection.epoch.get();
+      if (!Object.is(preferredWritable.get(), value)) commitTarget(value);
     },
 
     bindIdleCheck: (source: IdleTimeLockSource | null): (() => void) => {
@@ -388,7 +419,7 @@ export function createSpeedPreference(
       idleSource = source;
       const stop = source.subscribe(() => {
         if (disposed || idleBindSeq !== token) return;
-        if (isRunActiveForSpeed(front.status.get().run)) return;
+        if (isRunBusy(front.status.get().run)) return;
         viewWritable.set(computeView());
       });
       if (disposed || idleBindSeq !== token) {

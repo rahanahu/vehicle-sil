@@ -1,0 +1,37 @@
+import { Injectable, inject } from '@angular/core';
+import { createRunInputLifetime, type RunInputPin } from '@vehicle-sil/gui-client';
+import { GUI_CLIENT, readableSignal } from './gui-client';
+
+export type { RunInputPin } from '@vehicle-sil/gui-client';
+
+/** Lifetime of the run or idle server observed at the start of a desktop input. */
+@Injectable({ providedIn: 'root' })
+export class RunInputLifetime {
+  private readonly client = inject(GUI_CLIENT);
+  private readonly lifetime = createRunInputLifetime(this.client);
+  private readonly session = readableSignal(this.client.session.session);
+  private readonly ready = readableSignal(this.client.session.ready);
+  private readonly epoch = readableSignal(this.client.connection.epoch);
+
+  capture(): RunInputPin {
+    this.trackInputs();
+    return this.lifetime.capture();
+  }
+
+  isCurrent(pin: RunInputPin | null): pin is RunInputPin {
+    this.trackInputs();
+    return this.lifetime.isCurrent(pin);
+  }
+
+  isSameRun(pin: RunInputPin | null): pin is RunInputPin {
+    this.trackInputs();
+    return this.lifetime.isSameRun(pin);
+  }
+
+  private trackInputs(): void {
+    // Track Angular dependencies. Validation uses the committed client state.
+    this.session();
+    this.ready();
+    this.epoch();
+  }
+}

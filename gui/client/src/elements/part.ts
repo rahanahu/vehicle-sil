@@ -4,14 +4,6 @@ import { connect, watch } from '../index';
 import type { Front, FrontControls, LaunchDraft, OperationName, SpeedPreference } from '../index';
 import { onReasonTextChange, reasonText } from './reasons';
 
-const LAUNCH_DRAFT_SYNC_SYMBOL = Symbol.for('vehicle-sil.launch-draft.sync');
-
-/** @internal Synchronizes any pending `server-default` effective-file shift on `draft` before reading its snapshot. */
-export function syncDraftServerDefault(draft: LaunchDraft): void {
-  const sync: unknown = Reflect.get(draft as object, LAUNCH_DRAFT_SYNC_SYMBOL);
-  if (typeof sync === 'function') (sync as () => void)();
-}
-
 type LaunchHandle = LaunchDraft | SpeedPreference;
 function binding<T extends LaunchHandle>(value: T) {
   const read: unknown = Reflect.get(value, Symbol.for('vehicle-sil.launch-owner'));

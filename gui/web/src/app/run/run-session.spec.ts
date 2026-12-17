@@ -12,6 +12,7 @@ import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { SimulationTime } from '../core/session/simulation-time';
 import { RunSession } from './run-session';
+import { RunCommands } from '../core/session/run-commands';
 
 // 包みの試験: HttpClient（トークンつき）で送ること、LaunchDraft / SpeedPreference / rerun の連携。
 describe('RunSession', () => {
@@ -107,7 +108,7 @@ describe('RunSession', () => {
   it('starts from LaunchDraft, and shows the new session from the answer at once', async () => {
     await confirmDraft('a.yaml');
     run.draft.update({ disable: ['B'], start_paused: false });
-    await run.speedPref.set('max');
+    await TestBed.inject(RunCommands).setSpeed('max');
     const started = run.startDraft({ requirePassingCheck: false });
     expect(run.starting()).toBe(true);
     const request = http.expectOne('api/run');
@@ -123,15 +124,15 @@ describe('RunSession', () => {
     expect(run.status().run).toBe('starting');
     expect(run.status().result).toBeNull();
     // Preferred speed is preserved across start (D7)
-    expect(run.speedPref.preferred.get()).toBe('max');
+    expect(run.speedView().preferred).toBe('max');
     await deliverSession('1', 1);
     await started;
     expect(run.launcherRunning()).toBe(true);
   });
 
   it('does not show a pending stop of the previous run on the next run', async () => {
-    await syncConnection();
-    run.rerun({}, 'a.yaml');
+    await confirmDraft('a.yaml');
+    void run.startDraft({ requirePassingCheck: false });
     flushRun({ instance: '0123456789abcdef' });
     await deliverSession('1', 1);
     run.stop();
@@ -144,8 +145,8 @@ describe('RunSession', () => {
   });
 
   it('shows why the server refused', async () => {
-    await syncConnection();
-    run.rerun({}, 'a.yaml');
+    await confirmDraft('a.yaml');
+    void run.startDraft({ requirePassingCheck: false });
     flushRun({ instance: '0123456789abcdef' });
     await deliverSession('1', 1);
     run.forceStop();
@@ -165,8 +166,8 @@ describe('RunSession', () => {
   });
 
   it('leaves the failure of a time command to the time card', async () => {
-    await syncConnection();
-    run.rerun({}, 'a.yaml');
+    await confirmDraft('a.yaml');
+    void run.startDraft({ requirePassingCheck: false });
     flushRun({ instance: '0123456789abcdef' });
     await deliverSession('1', 1);
     run.stop();
@@ -179,7 +180,7 @@ describe('RunSession', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(run.failure()?.op).toBe('stop');
     const time = TestBed.inject(SimulationTime);
-    const sent = time.setSpeed(2);
+    const sent = time.pause();
     expect(run.failure()).toBeNull();
     http
       .expectOne('api/time')
@@ -188,7 +189,7 @@ describe('RunSession', () => {
         { status: 409, statusText: 'Conflict' },
       );
     await sent;
-    expect(time.failure()).toMatchObject({ op: 'speed', problem: { code: 'not-running' } });
+    expect(time.failure()).toMatchObject({ op: 'pause', problem: { code: 'not-running' } });
     expect(run.failure()).toBeNull();
   });
 
@@ -222,23 +223,9 @@ describe('RunSession', () => {
     expect(run.draftSnapshot().selection.scenario).toBe('scenarios/a.yaml');
   });
 
-  it('keeps rerun separate from LaunchDraft freeRun and preserves SpeedPreference', async () => {
-    await confirmDraft('a.yaml');
-    await run.speedPref.set(5);
-    run.draft.setFreeRun(true);
-
-    run.rerun({ scenario: 'scenarios/a.yaml', case: 'c1', speed: 1 }, 'a.yaml');
-    const rerunReq = http.expectOne('api/run');
-    expect(rerunReq.request.body).toEqual({
-      file: 'a.yaml',
-      disable: [],
-      scenario: 'scenarios/a.yaml',
-      case: 'c1',
-      speed: 1,
-      if_current: { instance: '0123456789abcdef', run_id: null },
-    });
-    expect(run.speedPref.preferred.get()).toBe(5);
-    expect(run.draftSnapshot().selection.freeRun).toBe(true);
-    rerunReq.flush(runResponse());
+  it('refuses reset without a current target', async () => {
+    const commands = TestBed.inject(RunCommands);
+    await commands.resetRun({ instance: '0123456789abcdef', run_id: '1' });
+    expect(http.match('api/run')).toHaveLength(0);
   });
 });

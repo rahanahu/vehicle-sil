@@ -36,6 +36,7 @@ import {
 } from '@vehicle-sil/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-client';
+import { RunAction } from '../core/session/run-action';
 import { ServerConnection } from '../core/session/server-connection';
 import { CONNECTING_TEXT } from './control-labels';
 import { ReasonLine, blockText, writeText } from './labels';
@@ -235,6 +236,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
 @Component({
   selector: 'app-bus-gates',
   changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [RunAction],
   host: {
     'data-testid': 'bus-gates',
     '[attr.data-compact]': 'compact() ? "true" : null',
@@ -322,6 +324,7 @@ function watchKeyOf(refs: readonly VariableRef[]): string {
                     [attr.aria-disabled]="row.disabled ? 'true' : null"
                     [attr.aria-label]="modeButtonLabel(mode, row.gate)"
                     [attr.aria-describedby]="row.describedBy || null"
+                    appRunAction
                     (click)="selectMode(row, mode)"
                   >
                     {{ modeLabel(mode) }}

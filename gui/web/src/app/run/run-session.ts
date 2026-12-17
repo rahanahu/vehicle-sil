@@ -1,5 +1,5 @@
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
-import { Intent, RunTarget, isRunActive } from '@vehicle-sil/gui-client';
+import { RunTarget, isRunActive } from '@vehicle-sil/gui-client';
 import { RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 
@@ -54,7 +54,6 @@ export class RunSession {
   readonly draft = this.commands.draft;
   readonly draftSnapshot = this.commands.draftSnapshot;
   /** アプリ全体の `SpeedPreference` と、その reactive snapshot。 */
-  readonly speedPref = this.commands.speedPref;
   readonly speedView = this.commands.speedView;
   /** 前の終了済み実行と、現在のドラフトの正規対象が異なるか。 */
   readonly otherSelection = this.commands.otherSelection;
@@ -81,11 +80,6 @@ export class RunSession {
   /** 確認済みの `LaunchDraft` で新しい実行を始める。 */
   startDraft(options?: { readonly requirePassingCheck?: boolean }): Promise<boolean> {
     return this.commands.startDraft(options);
-  }
-
-  /** 終了したセッションの登録条件で単独再実行する（ドラフト・希望速度を変更しない）。 */
-  rerun(intent: Intent, file: string): void {
-    this.commands.rerun(intent, file);
   }
 
   /** 確認した停止先が変わっていないか調べる。 */

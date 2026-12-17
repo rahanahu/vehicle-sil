@@ -8,7 +8,15 @@ import {
   isHolding,
   isRunActive,
 } from '@vehicle-sil/gui-client';
-import { ANSWER_TIMEOUT, GUI_FRONT, lastOperation, readableSignal } from './gui-client';
+import {
+  ANSWER_TIMEOUT,
+  GUI_FRONT,
+  lastOperation,
+  readableSignal,
+  type OperationFailure,
+} from './gui-client';
+import { ManualInputScreen } from './manual-input-screen';
+import { RunInputLifetime, type RunInputPin } from './run-input-lifetime';
 import { ServerConnection } from './server-connection';
 import { ServerInfo } from './server-info';
 
@@ -30,6 +38,8 @@ export const DEFAULT_STEP_MS = 100;
 @Injectable({ providedIn: 'root' })
 export class SimulationTime {
   private readonly front = inject(GUI_FRONT);
+  private readonly manual = inject(ManualInputScreen);
+  private readonly inputLifetime = inject(RunInputLifetime);
   /** 時刻の命令の答えを待つ時間（ミリ秒。これを過ぎると `no-answer` で失敗する）。 */
   readonly answerTimeoutMs = inject(ANSWER_TIMEOUT);
   // 接続と api/app の読み込みを始めさせる（範囲はサーバーの limits から）
@@ -44,7 +54,20 @@ export class SimulationTime {
   });
 
   /** 各操作を押せるか、押せない理由、範囲（ステップ送りの上限、速さの範囲）。正面の口が言う。 */
-  readonly controls = readableSignal(this.front.controls);
+  private readonly frontControls = readableSignal(this.front.controls);
+  readonly controls = computed(() => {
+    const controls = this.frontControls();
+    if (!this.manual.busy()) return controls;
+    const busy = {
+      ok: false,
+      reason: { code: 'busy', message: 'waiting for the current time operation' },
+    };
+    return {
+      ...controls,
+      resume: controls.resume.ok ? { ...controls.resume, ...busy } : controls.resume,
+      step: controls.step.ok ? { ...controls.step, ...busy } : controls.step,
+    };
+  });
   private readonly status = readableSignal(this.front.status);
   /** 仮想時間と速さ（正面の口の `clock`。状態の帯もこれを読む: 帯とカードで値がずれない）。 */
   readonly clock = readableSignal(this.front.clock);
@@ -87,11 +110,18 @@ export class SimulationTime {
   });
 
   private readonly last = lastOperation(this.status, ['pause', 'resume', 'step', 'speed']);
+  private readonly inputFailure = signal<{ pin: RunInputPin; failure: OperationFailure } | null>(
+    null,
+  );
+  private lastAttempt = 0;
   /**
    * 最後の操作がこのアプリの時刻の命令なら、それと正面の口の `status.problem`（いつ消えるかは正面の口が決める: 次の
    * 操作か、`status.run` が変わったとき）。それ以外は null。
    */
-  readonly failure = this.last.failure;
+  readonly failure = computed(() => {
+    const input = this.inputFailure();
+    return input && this.inputLifetime.isCurrent(input.pin) ? input.failure : this.last.failure();
+  });
 
   /** 一時停止を送る。失敗は `status.problem` に出る（この Promise は断られても失敗しない）。 */
   pause(target?: RunTarget | null): Promise<void> {
@@ -101,32 +131,45 @@ export class SimulationTime {
   }
 
   resume(target?: RunTarget | null): Promise<void> {
-    return this.send('resume', () =>
-      this.front.time.resume(target !== undefined ? { target } : undefined),
-    );
+    const pin = this.capture(target);
+    return pin ? this.send('resume', () => this.manual.inputs.resume(pin), pin) : Promise.resolve();
   }
 
   /** 一時停止しているとき、仮想時間を ms 進めて、また止める（ランチャーが刻みの倍数に切り上げる）。 */
   step(ms: number, target?: RunTarget | null): Promise<void> {
-    return this.send('step', () =>
-      this.front.time.step(ms, target !== undefined ? { target } : undefined),
-    );
+    const pin = this.capture(target);
+    return pin ? this.send('step', () => this.manual.inputs.step(ms, pin), pin) : Promise.resolve();
   }
 
-  /** 速さを変える（一時停止はそのまま）。 */
-  setSpeed(value: number | 'max', target?: RunTarget | null): Promise<void> {
-    return this.send('speed', () =>
-      this.front.time.setSpeed(value, target !== undefined ? { target } : undefined),
-    );
+  private capture(target: RunTarget | null | undefined): RunInputPin | null {
+    const pin = this.inputLifetime.capture();
+    if (target === undefined) return pin;
+    return target &&
+      pin.target?.instance === target.instance &&
+      pin.target?.run_id === target.run_id
+      ? pin
+      : null;
   }
 
-  private async send(op: OperationName, operation: () => Promise<unknown>): Promise<void> {
+  private async send(
+    op: OperationName,
+    operation: () => Promise<unknown>,
+    pin?: RunInputPin,
+  ): Promise<void> {
+    const attempt = ++this.lastAttempt;
+    this.inputFailure.set(null);
     this.last.sending(op);
     try {
       await operation();
     } catch (error) {
-      // 失敗は正面の口が `status.problem` に置く
       if (!(error instanceof ActionError)) throw error;
+      // Admission of buffered variables can fail before a time request exists.
+      if (pin && attempt === this.lastAttempt && this.inputLifetime.isCurrent(pin)) {
+        this.inputFailure.set({
+          pin,
+          failure: { op, problem: { code: error.code, message: error.message } },
+        });
+      }
     }
   }
 }

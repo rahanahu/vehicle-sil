@@ -3,6 +3,7 @@ import { Control, FrontControls, RunTarget } from '@vehicle-sil/gui-client';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { OperationFailure } from '../core/session/gui-client';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
+import { mockRunInputLifetime } from '../testing/run-input-lifetime-mock';
 import { DEFAULT_STEP_MS as REEXPORTED_DEFAULT_STEP_MS, TimePanel } from './time-panel';
 
 const yes: Control = { ok: true, reason: null, caution: null };
@@ -63,7 +64,7 @@ describe('TimePanel: the step field', () => {
       },
     });
     TestBed.configureTestingModule({
-      providers: [{ provide: SimulationTime, useValue: time }],
+      providers: [mockRunInputLifetime(), { provide: SimulationTime, useValue: time }],
     });
     fixture = TestBed.createComponent(TimePanel);
     await fixture.whenStable();
@@ -176,12 +177,10 @@ describe('TimePanel: why an operation cannot be used', () => {
   let fixture: ComponentFixture<TimePanel>;
   const controls = signal<FrontControls>(realTime());
   const failure = signal<OperationFailure | null>(null);
-  const speeds: (number | 'max')[] = [];
 
   beforeEach(async () => {
     controls.set(realTime());
     failure.set(null);
-    speeds.length = 0;
     const time = createFakeTime({
       simMs: signal(1000),
       actualSpeed: signal(1),
@@ -189,20 +188,16 @@ describe('TimePanel: why an operation cannot be used', () => {
       paced: signal(true),
       controls,
       failure,
-      setSpeed: (value: number | 'max') =>
-        Promise.resolve(speeds.push(value)).then(() => undefined),
     });
-    TestBed.configureTestingModule({ providers: [{ provide: SimulationTime, useValue: time }] });
+    TestBed.configureTestingModule({
+      providers: [mockRunInputLifetime(), { provide: SimulationTime, useValue: time }],
+    });
     fixture = TestBed.createComponent(TimePanel);
     await fixture.whenStable();
   });
 
   const query = (testId: string): HTMLElement | null =>
     (fixture.nativeElement as HTMLElement).querySelector(`[data-testid="${testId}"]`);
-  const toggle = (name: string): HTMLButtonElement =>
-    [...(fixture.nativeElement as HTMLElement).querySelectorAll('mat-button-toggle button')].find(
-      (b) => b.textContent?.trim() === name,
-    ) as HTMLButtonElement;
   const described = (element: Element): string =>
     (element.getAttribute('aria-describedby') ?? '')
       .split(' ')
@@ -221,24 +216,7 @@ describe('TimePanel: why an operation cannot be used', () => {
     expect(query('step-hint')!.querySelector('span')?.getAttribute('lang')).toBe('en');
   });
 
-  it('does not let a speed other than 1 be chosen when the range is 1 only, and says why', async () => {
-    for (const name of ['最速', '倍率'])
-      expect(toggle(name).getAttribute('aria-disabled')).toBe('true');
-    expect(toggle('等速').getAttribute('aria-disabled')).not.toBe('true');
-    // 選べる速さの文は、選択肢の並びの説明
-    const group = (fixture.nativeElement as HTMLElement).querySelector('mat-button-toggle-group')!;
-    expect(described(group)).toBe('この実行で選べる速さは等速だけです。');
-    // 押しても選ばれない
-    toggle('最速').click();
-    await fixture.whenStable();
-    expect(toggle('最速').getAttribute('aria-checked')).toBe('false');
-    expect(toggle('等速').getAttribute('aria-checked')).toBe('true');
-    // 「速度を変える」は押せる（速さ 1 は受け付ける）。理由も注意もないので説明はない
-    expect(query('set-speed')!.getAttribute('aria-disabled')).not.toBe('true');
-    expect(query('speed-hint')).toBeNull();
-  });
-
-  it('says the reason and the caution of the speed change, and takes the step range of the controls', async () => {
+  it('shows the pause caution and enforces the step range', async () => {
     const caution = { code: 'outside-not-real-time', message: 'what is connected does not wait' };
     controls.set({
       ...realTime(),
@@ -247,13 +225,6 @@ describe('TimePanel: why an operation cannot be used', () => {
     });
     await fixture.whenStable();
     expect(query('pause-hint')!.textContent).toContain('what is connected does not wait');
-    const setSpeed = query('set-speed')!;
-    expect(described(setSpeed)).toBe('送った命令へのランチャーの答えを待っています。');
-    expect(query('speed-hint')!.querySelector('span')?.hasAttribute('lang')).toBe(false);
-    expect(query('speed-limits')).toBeNull();
-    controls.set({ ...realTime(), speed: { ...yes, caution, min: 0.5, max: 10, fastest: true } });
-    await fixture.whenStable();
-    expect(described(setSpeed)).toBe('what is connected does not wait');
     // ステップ送りの量の下限は controls.step.min_ms
     const field = query('step-ms') as HTMLInputElement;
     field.value = '3';
@@ -280,17 +251,13 @@ describe('TimePanel: why an operation cannot be used', () => {
     await fixture.whenStable();
     expect(query('pause-hint')).toBeNull();
     expect(shownText('step-hint')).toBe('');
-    expect(shownText('speed-hint')).toBe('');
     expect(described(query('step')!)).toContain('サーバーとの接続が切れています');
-    expect(described(query('set-speed')!)).toContain('サーバーとの接続が切れています');
     // 3 つの操作の同じ文は、カードに 1 回
     const unsupported = 'the launcher has not said yet what it accepts';
     controls.set(all('unsupported', unsupported));
     await fixture.whenStable();
     expect(query('pause-hint')!.textContent?.trim()).toBe(unsupported);
     expect(shownText('step-hint')).toBe('');
-    expect(shownText('speed-hint')).toBe('');
-    expect(described(query('set-speed')!)).toBe(unsupported);
   });
 
   it("shows the last time command's failure from status.problem, and not what the screen leaves out", async () => {

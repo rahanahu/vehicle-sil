@@ -2,6 +2,7 @@ import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { FrontResult, RunResult, ScenarioStep, ScenarioView } from '@vehicle-sil/gui-client';
+import { mockRunInputLifetime } from '../testing/run-input-lifetime-mock';
 import { ResultPanel } from './result-panel';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';
 
@@ -75,10 +76,6 @@ const NESTED_FAILED_STEP = step({
     [running]="running()"
     [paused]="paused()"
     [crashed]="crashed()"
-    [rerunAllowed]="rerunAllowed()"
-    [recordAfterFailRerunMs]="recordAfterFailRerunMs()"
-    (rerun)="reruns = reruns + 1"
-    (rerunWithTail)="tailReruns.push($event)"
   />`,
 })
 class Host {
@@ -89,10 +86,6 @@ class Host {
   readonly running = signal(false);
   readonly paused = signal(false);
   readonly crashed = signal(false);
-  readonly rerunAllowed = signal<boolean | null>(null);
-  readonly recordAfterFailRerunMs = signal<number | null>(null);
-  reruns = 0;
-  readonly tailReruns: number[] = [];
 }
 
 describe('ScenarioPanel', () => {
@@ -105,6 +98,7 @@ describe('ScenarioPanel', () => {
   const handover = () => tid('scenario-handover');
 
   beforeEach(async () => {
+    TestBed.configureTestingModule({ providers: [mockRunInputLifetime()] });
     fixture = TestBed.createComponent(Host);
     await fixture.whenStable();
   });
@@ -292,8 +286,7 @@ describe('ScenarioPanel', () => {
     expect(rows[519]?.querySelector('.state')?.textContent).toContain('飛ばした');
   });
 
-  it('auto-expands timeline to failed step, jumps to clicked step, renders params, and emits rerun', async () => {
-    host().rerunAllowed.set(true);
+  it('auto-expands timeline to failed step, jumps to clicked step, and renders params', async () => {
     host().timelineUrl.set('api/timeline/9');
     host().scenario.set(
       scenario({
@@ -349,9 +342,7 @@ describe('ScenarioPanel', () => {
     await fixture.whenStable();
     expect(tid('timeline-readout')?.textContent).toContain('選んだ手順: 1');
 
-    // Rerun button emits rerun event
-    tid('scenario-rerun')?.click();
-    expect(host().reruns).toBe(1);
+    expect(tid('scenario-rerun')).toBeNull();
   });
 
   it('displays distinct failed_line instead of step.line and 2-frame nested call_stack with paren filenames', async () => {
@@ -373,29 +364,11 @@ describe('ScenarioPanel', () => {
     expect(stackText).toContain('scenarios/templates/outer (stage 1).yaml:5');
   });
 
-  it('displays variant badge and 1-click failure tail rerun CTA when provided', async () => {
-    expect(tid('scenario-variant')).toBeNull();
-    expect(tid('rerun-with-tail')).toBeNull();
-
+  it('displays the variant without a separate rerun action', async () => {
     host().variant.set('big');
     host().scenario.set(scenario({ status: 'failed' }));
-    host().rerunAllowed.set(true);
-    host().recordAfterFailRerunMs.set(500);
     await fixture.whenStable();
-
     expect(tid('scenario-variant')?.textContent).toContain('big');
-    expect(tid('rerun-with-tail')?.textContent).toContain('+500 ms');
-    tid('rerun-with-tail')!.click();
-    expect(host().tailReruns).toEqual([500]);
-
-    // Hidden when scenario passed or rerunAllowed is null
-    host().scenario.set(scenario({ status: 'passed' }));
-    await fixture.whenStable();
-    expect(tid('rerun-with-tail')).toBeNull();
-
-    host().scenario.set(scenario({ status: 'failed' }));
-    host().rerunAllowed.set(null);
-    await fixture.whenStable();
     expect(tid('rerun-with-tail')).toBeNull();
   });
 

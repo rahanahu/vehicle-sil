@@ -1,154 +1,171 @@
-@let target = runTarget();
 <header class="bar">
   <strong class="brand">vehicle-sil <span>Workbench</span></strong>
-  @if (!fixedPeer && !detachedWave) {
-    @if (live() && runActive(session())) {
-      <span>Network: {{ session()!.file }}</span>
-      @if (session()?.intent?.variant ?? session()?.check?.variant; as activeVariant) {
-        <span data-testid="workbench-active-variant">Variant: {{ activeVariant }}</span>
-      }
-      <span
-        >Scenario:
-        {{
-          runScenario()?.file ?? (session()?.launcherState?.scenario === false ? 'Free run' : '—')
-        }}
-        @if (runScenario()?.case; as activeCase) {
-          <span>[{{ activeCase }}]</span>
+  @for (pin of operationPins(); track pin) {
+    @if (!fixedPeer && !detachedWave) {
+      @if (live() && runActive(session())) {
+        <span>Network: {{ session()!.file }}</span>
+        @if (session()?.intent?.variant ?? session()?.check?.variant; as activeVariant) {
+          <span data-testid="workbench-active-variant">Variant: {{ activeVariant }}</span>
         }
-      </span>
-    } @else {
-      <label
-        >Network
-        <select
-          #networkFile
-          [disabled]="live() || configBusy()"
-          (change)="changeNetwork(networkFile)"
-        >
-          @for (file of files(); track file) {
-            <option [value]="file" [selected]="selectedFile() === file">{{ file }}</option>
-          } @empty {
-            <option value="">No networks found</option>
+        <span
+          >Scenario:
+          {{
+            runScenario()?.file ?? (session()?.launcherState?.scenario === false ? 'Free run' : '—')
+          }}
+          @if (runScenario()?.case; as activeCase) {
+            <span>[{{ activeCase }}]</span>
           }
-        </select>
-      </label>
-      @if (availableVariants().length > 0) {
+        </span>
+      } @else {
         <label
-          >Variant
+          >Network
           <select
-            aria-label="Variant"
-            data-testid="workbench-variant-select"
-            [disabled]="live()"
-            (change)="selectVariant($any($event.target).value)"
+            #networkFile
+            [disabled]="live() || configBusy()"
+            (change)="changeNetwork(networkFile)"
           >
-            <option value="" [selected]="!selectedVariant()">Select variant…</option>
-            @for (variant of availableVariants(); track variant) {
-              <option [value]="variant" [selected]="selectedVariant() === variant">
-                {{ variant }}
+            @for (file of files(); track file) {
+              <option [value]="file" [selected]="selectedFile() === file">{{ file }}</option>
+            } @empty {
+              <option value="">No networks found</option>
+            }
+          </select>
+        </label>
+        @if (availableVariants().length > 0) {
+          <label
+            >Variant
+            <select
+              aria-label="Variant"
+              data-testid="workbench-variant-select"
+              [disabled]="live()"
+              (change)="selectVariant($any($event.target).value)"
+            >
+              <option value="" [selected]="!selectedVariant()">Select variant…</option>
+              @for (variant of availableVariants(); track variant) {
+                <option [value]="variant" [selected]="selectedVariant() === variant">
+                  {{ variant }}
+                </option>
+              }
+            </select>
+          </label>
+        }
+        <label
+          >Scenario
+          <select
+            aria-label="Scenario"
+            [disabled]="live()"
+            (change)="selectScenario($any($event.target).value)"
+          >
+            <option value="" [selected]="!selectedScenario()">Free run</option>
+            @for (scenario of scenarios(); track scenario.path) {
+              <option [value]="scenario.path" [selected]="selectedScenario() === scenario.path">
+                {{ scenario.name }}
               </option>
             }
           </select>
         </label>
+        @if (selectedScenario() && caseOptions().length > 0) {
+          <label
+            >Case
+            <select
+              aria-label="Case"
+              data-testid="workbench-case-select"
+              [disabled]="live()"
+              (change)="selectCase($any($event.target).value)"
+            >
+              <option value="" [selected]="!selectedCase()">Select case…</option>
+              @for (option of caseOptions(); track option.name) {
+                <option
+                  [value]="option.name"
+                  [selected]="selectedCase() === option.name"
+                  [disabled]="option.disabled"
+                  [title]="
+                    option.disabled && option.only
+                      ? 'Only for variant(s): ' + option.only.join(', ')
+                      : ''
+                  "
+                >
+                  {{ option.name }}
+                  @if (option.disabled && option.only) {
+                    (only: {{ option.only.join(', ') }})
+                  }
+                </option>
+              }
+            </select>
+          </label>
+        }
+        @if (selectedScenario()) {
+          <label
+            >After scenario
+            <select
+              aria-label="After scenario"
+              [disabled]="live()"
+              [value]="afterScenario()"
+              (change)="selectAfterScenario($any($event.target).value)"
+            >
+              <option value="stop">Stop run</option>
+              <option value="pause">Pause for manual control</option>
+            </select>
+          </label>
+        }
       }
       <label
-        >Scenario
+        >Speed
         <select
-          aria-label="Scenario"
-          [disabled]="live()"
-          (change)="selectScenario($any($event.target).value)"
+          #pace
+          [disabled]="!speedView() || (live() && !controls()?.speed?.ok)"
+          [title]="live() ? (controls()?.speed?.reason?.message ?? '') : ''"
+          (change)="chooseSpeed(pace, pin)"
         >
-          <option value="" [selected]="!selectedScenario()">Free run</option>
-          @for (scenario of scenarios(); track scenario.path) {
-            <option [value]="scenario.path" [selected]="selectedScenario() === scenario.path">
-              {{ scenario.name }}
+          <option value="" disabled [selected]="speedView()?.effective == null">—</option>
+          @for (factor of speedChoices(); track factor) {
+            <option [value]="factor" [selected]="factor === '' + speedView()?.effective">
+              {{ factor === 'max' ? 'Fastest' : factor + '×' }}
             </option>
           }
         </select>
       </label>
-      @if (selectedScenario() && caseOptions().length > 0) {
-        <label
-          >Case
-          <select
-            aria-label="Case"
-            data-testid="workbench-case-select"
-            [disabled]="live()"
-            (change)="selectCase($any($event.target).value)"
-          >
-            <option value="" [selected]="!selectedCase()">Select case…</option>
-            @for (option of caseOptions(); track option.name) {
-              <option
-                [value]="option.name"
-                [selected]="selectedCase() === option.name"
-                [disabled]="option.disabled"
-                [title]="
-                  option.disabled && option.only
-                    ? 'Only for variant(s): ' + option.only.join(', ')
-                    : ''
-                "
-              >
-                {{ option.name }}
-                @if (option.disabled && option.only) {
-                  (only: {{ option.only.join(', ') }})
-                }
-              </option>
-            }
-          </select>
-        </label>
-      }
-      @if (selectedScenario()) {
-        <label
-          >After scenario
-          <select
-            aria-label="After scenario"
-            [disabled]="live()"
-            [value]="afterScenario()"
-            (change)="selectAfterScenario($any($event.target).value)"
-          >
-            <option value="stop">Stop run</option>
-            <option value="pause">Pause for manual control</option>
-          </select>
-        </label>
-      }
-    }
-    <label
-      >Speed
-      <select
-        #pace
-        [value]="live() && clock()?.speed != null ? clock()?.speed : speed()"
-        [disabled]="live() && !controls()?.speed?.ok"
-        [title]="live() ? (controls()?.speed?.reason?.message ?? '') : ''"
-        (change)="action(() => setSpeed(pace.value, target))"
+      <form
+        class="custom-speed"
+        (submit)="$event.preventDefault(); action(() => setSpeed(customPace.value, pin))"
       >
-        @for (factor of ['0.1', '0.5', '1', '2', '5', 'max']; track factor) {
-          <option [value]="factor">{{ factor === 'max' ? 'Fastest' : factor + '×' }}</option>
-        }
-      </select>
-    </label>
-    @if (live()) {
-      <span>Stop at (ms): {{ activeStopAt() }}</span>
-    } @else {
-      <label for="run-limit">
-        Stop at (ms)
         <input
-          id="run-limit"
-          class="run-limit"
-          type="text"
-          inputmode="numeric"
-          [disabled]="handoverSelected()"
-          [attr.aria-invalid]="!validStopAt()"
-          [attr.aria-describedby]="validStopAt() ? null : 'run-limit-error'"
-          [value]="handoverSelected() ? '' : stopAt()"
-          [placeholder]="handoverSelected() ? 'Disabled on handover' : ''"
-          (input)="onStopAtInput($any($event.target).value)"
+          #customPace
+          type="number"
+          aria-label="Custom speed multiplier"
+          required
+          step="any"
+          [min]="speedView()?.limits?.min"
+          [max]="speedView()?.limits?.max"
+          [disabled]="!speedView() || (live() && !controls()?.speed?.ok)"
         />
-      </label>
-      @if (!validStopAt()) {
-        <span id="run-limit-error" role="alert"
-          >Enter a whole number from 1 to 1,000,000,000,000 ms.</span
-        >
+        <button [disabled]="!speedView() || (live() && !controls()?.speed?.ok)">Set speed</button>
+      </form>
+      @if (live()) {
+        <span>Stop at (ms): {{ activeStopAt() }}</span>
+      } @else {
+        <label for="run-limit">
+          Stop at (ms)
+          <input
+            id="run-limit"
+            class="run-limit"
+            type="text"
+            inputmode="numeric"
+            [disabled]="handoverSelected()"
+            [attr.aria-invalid]="!validStopAt()"
+            [attr.aria-describedby]="validStopAt() ? null : 'run-limit-error'"
+            [value]="handoverSelected() ? '' : stopAt()"
+            [placeholder]="handoverSelected() ? 'Disabled on handover' : ''"
+            (input)="onStopAtInput($any($event.target).value)"
+          />
+        </label>
+        @if (!validStopAt()) {
+          <span id="run-limit-error" role="alert"
+            >Enter a whole number from 1 to 1,000,000,000,000 ms.</span
+          >
+        }
       }
-    }
-    @if (!live()) {
-      @if (!selectedScenario()) {
+      @if (!live()) {
         <label
           ><input
             type="checkbox"
@@ -157,61 +174,70 @@
           />
           Start paused</label
         >
-      }
-      <button
-        class="primary"
-        [disabled]="
-          !controls()?.start?.ok ||
-          !selectedFile() ||
-          !validStopAt() ||
-          !validParams() ||
-          selectionGuidance() !== null
-        "
-        [title]="controls()?.start?.reason?.message ?? ''"
-        (click)="action(() => start(false))"
-      >
-        Start
-      </button>
-      @if (!selectedScenario()) {
+        @if (selectedScenario() && startPaused()) {
+          <span role="alert">Clear Start paused to run a static scenario.</span>
+        }
         <button
+          class="primary"
           [disabled]="
             !controls()?.start?.ok ||
             !selectedFile() ||
             !validStopAt() ||
+            (selectedScenario() && startPaused()) ||
             !validParams() ||
-            selectionGuidance() !== null ||
-            !canRecord()
+            selectionGuidance() !== null
           "
-          (click)="action(() => start(true))"
+          [title]="controls()?.start?.reason?.message ?? ''"
+          (click)="action(() => start(false, pin))"
         >
-          <span class="record-dot" aria-hidden="true"></span> Record &amp; start
+          Start
         </button>
+        @if (!selectedScenario()) {
+          <button
+            [disabled]="
+              !controls()?.start?.ok ||
+              !selectedFile() ||
+              !validStopAt() ||
+              !validParams() ||
+              selectionGuidance() !== null ||
+              !canRecord()
+            "
+            (click)="action(() => start(true, pin))"
+          >
+            <span class="record-dot" aria-hidden="true"></span> Record &amp; start
+          </button>
+        }
       }
-    } @else {
-      @if (paused()) {
-        <button
-          [disabled]="!controls()?.resume?.ok"
-          (click)="action(() => front()!.time.resume({ target }))"
-        >
-          Resume
-        </button>
-        <button
-          [disabled]="!controls()?.step?.ok"
-          [title]="controls()?.step?.reason?.message ?? ''"
-          (click)="action(() => front()!.time.step(controls()!.step.min_ms, { target }))"
-        >
-          1 step
-        </button>
-      } @else if (run() === 'running') {
+    }
+    @if (!detachedWave && paused()) {
+      <button
+        [disabled]="!controls()?.resume?.ok || advancing()"
+        (click)="action(() => manual()!.resume(pin))"
+      >
+        Resume
+      </button>
+      <button
+        [disabled]="!controls()?.step?.ok || advancing()"
+        [title]="controls()?.step?.reason?.message ?? ''"
+        (click)="action(() => manual()!.step(controls()!.step.min_ms, pin))"
+      >
+        1 step
+      </button>
+    }
+    @if (!fixedPeer && !detachedWave && live()) {
+      @if (run() === 'running') {
         <button
           [disabled]="!controls()?.pause?.ok"
           [title]="controls()?.pause?.reason?.message ?? ''"
-          (click)="action(() => front()!.time.pause({ target }))"
+          (click)="isCurrent(pin) && action(() => front()!.time.pause({ target: pin.target }))"
         >
           Pause
         </button>
       }
-      <button [disabled]="!controls()?.stop?.ok" (click)="action(() => front()!.run.stop())">
+      <button
+        [disabled]="!controls()?.stop?.ok"
+        (click)="isCurrent(pin) && action(() => front()!.run.stop({ target: pin.target }))"
+      >
         Stop
       </button>
       @if (!pending() && recordedRun() !== null && recordedRun() === session()?.id) {
@@ -225,8 +251,11 @@
     @if (clock()?.sim_ms != null) {
       Sim {{ clock()!.sim_ms! / 1000 | number: '1.3-3' }} s
     }
-    @if (clock()?.actual_speed != null) {
-      · Actual {{ clock()!.actual_speed | number: '1.2-2' }}×
+    · Actual
+    @if (speedView()?.actual != null) {
+      {{ speedView()!.actual | number: '1.2-2' }}×
+    } @else {
+      —
     }
     @if (late() != null) {
       · <span [class.late]="clock()?.pacing === 'late'">Late {{ late() }} ms</span>
@@ -320,15 +349,19 @@
                   @for (lane of group.lanes; track $index) {
                     <div class="lane">
                       @for (item of lane; track item.name) {
-                        <app-io-row
-                          [front]="front()!"
-                          [peer]="ecu.name"
-                          [info]="item"
-                          [pinned]="isPinned(ecu.name, item)"
-                          [running]="run() === 'running'"
-                          (pin)="pin(ecu.name, item)"
-                          (trace)="addTrace(ecu.name, item)"
-                        />
+                        @for (operationPin of operationPins(); track operationPin) {
+                          <app-io-row
+                            [front]="front()!"
+                            [manual]="manual()!"
+                            [operationPin]="operationPin"
+                            [peer]="ecu.name"
+                            [info]="item"
+                            [pinned]="isPinned(ecu.name, item)"
+                            [running]="run() === 'running'"
+                            (pin)="pin(ecu.name, item)"
+                            (trace)="addTrace(ecu.name, item)"
+                          />
+                        }
                       }
                     </div>
                   }
@@ -781,14 +814,26 @@
     @case ('Network Designer') {
       <h1>Network Designer</h1>
       <div class="tools">
-        <button [disabled]="!selectedFile() || configBusy()" (click)="action(() => readConfig())">
+        <label>
+          Network file
+          <select
+            #designFile
+            [disabled]="configBusy()"
+            (change)="action(() => changeDesignerFile(designFile))"
+          >
+            @for (file of files(); track file) {
+              <option [value]="file" [selected]="designerFile() === file">{{ file }}</option>
+            }
+          </select>
+        </label>
+        <button [disabled]="!designerFile() || configBusy()" (click)="action(() => readConfig())">
           {{ configStamp() ? 'Reload network' : 'Load network' }}
         </button>
         <button [disabled]="!configStamp() || configBusy()" (click)="action(() => checkConfig())">
           Check network
         </button>
         <button
-          [disabled]="!configDirty() || configBusy() || !controls()?.save?.ok"
+          [disabled]="!configDirty() || configBusy() || configLocked() || !controls()?.save?.ok"
           (click)="action(() => saveConfig())"
         >
           Save network
@@ -799,8 +844,11 @@
           <span class="muted">Unsaved changes</span>
         }
       </div>
+      @if (configLocked()) {
+        <p role="status">This network file is in use by the active run.</p>
+      }
       @if (design(); as model) {
-        @if (!designCurrent() && !configBusy()) {
+        @if (!designCurrent() && !configBusy() && !configLocked()) {
           <p class="muted">Check the edited YAML to update the network diagram.</p>
         }
         <h2>Buses</h2>
@@ -911,11 +959,12 @@
       @if (configStamp()) {
         <h2>Network YAML</h2>
         <textarea
+          #networkYaml
           aria-label="Network YAML"
           spellcheck="false"
-          [disabled]="configBusy()"
+          [disabled]="configBusy() || configLocked()"
           [value]="configText()"
-          (input)="configText.set($any($event.target).value)"
+          (input)="onConfigInput(networkYaml)"
         ></textarea>
       }
       @if (configCheck(); as report) {

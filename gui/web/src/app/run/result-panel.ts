@@ -1,4 +1,4 @@
-import { Component, LOCALE_ID, computed, inject, input, output } from '@angular/core';
+import { Component, LOCALE_ID, computed, inject, input } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import {
   CheckScenarioParam,
@@ -35,19 +35,6 @@ import { formatCallFrame } from './scenario-panel';
         <span class="mark" aria-hidden="true">{{ mark() }}</span>
         <span [attr.lang]="line().english ? 'en' : null">{{ line().text }}</span>
       </p>
-      @if (rerunAllowed() !== null && result().scenario) {
-        <button
-          matButton="tonal"
-          type="button"
-          class="rerun"
-          data-testid="result-rerun"
-          [disabled]="!rerunAllowed()"
-          (click)="rerun.emit()"
-          i18n
-        >
-          同じ条件で再実行
-        </button>
-      }
     </div>
     <dl class="facts">
       @if (variant(); as v) {
@@ -313,10 +300,6 @@ export class ResultPanel {
   readonly outcome = input.required<FrontResult>();
   /** 実行に使われたバリアント（なければ null）。 */
   readonly variant = input<string | null>(null);
-  /** 同条件での再実行ボタンの可否（null のときはボタンを出さない）。 */
-  readonly rerunAllowed = input<boolean | null>(null);
-  /** 「同じ条件で再実行」が押された。 */
-  readonly rerun = output();
 
   private readonly cut = computed(() => cutShort(this.outcome(), this.result().result));
   /** 成功は ✓、止めた実行と中断は ■ で色を付けない（失敗ではない）、ほかは ✕。 */

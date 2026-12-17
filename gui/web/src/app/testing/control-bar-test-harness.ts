@@ -21,6 +21,7 @@ import { RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';
 import { ACTION_GUARD } from '../run/run-outcome';
+import { mockRunInputLifetime } from './run-input-lifetime-mock';
 
 type ControlReason = { code: string; message: string } | null;
 export interface FakeControl {
@@ -118,6 +119,7 @@ export function makeDraftSnapshot(init: FakeDraftInit = {}): LaunchDraftSnapshot
       : null;
   return {
     revision: 1,
+    canEdit: true,
     mode: 'selector',
     checkMode: 'auto',
     selection: {
@@ -160,7 +162,7 @@ export function makeDraftSnapshot(init: FakeDraftInit = {}): LaunchDraftSnapshot
     startRefusal,
     blockingReasons: startRefusal ? [startRefusal] : [],
     canStart: startRefusal === null && req !== null,
-    disconnectingMonitor: false,
+    launchPhase: 'idle',
     disposed: false,
   };
 }
@@ -226,6 +228,7 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
   const speedView = signal<SpeedPreferenceView>({
     preferred: preferredSpeed(),
     effective: realTimeLock()?.locked ? 1 : (preferredSpeed() ?? 1),
+    actual: null,
     limits: { min: 0.01, max: 1000, defaultSpeed: 1, fastest: true },
     realTimeLock: realTimeLock(),
     disposed: false,
@@ -236,6 +239,7 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
     speedView.set({
       preferred: pref,
       effective: lock?.locked ? 1 : (pref ?? 1),
+      actual: null,
       limits: { min: 0.01, max: 1000, defaultSpeed: 1, fastest: true },
       realTimeLock: lock,
       disposed: false,
@@ -303,6 +307,8 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
     status,
     starting,
     stopping,
+    resetting: signal(false),
+    resetRun: () => Promise.resolve(),
     controls,
     draftSnapshot,
     speedView,
@@ -310,6 +316,7 @@ export function createControlBarMocks(init: ControlBarMockInit = {}) {
     onRunPage,
     otherSelection,
     draft: {
+      get: draftSnapshot,
       setFreeRun: (enabled: boolean) => {
         calls.setFreeRun.push(enabled);
         draftSnapshot.update((snap) => ({
@@ -394,6 +401,7 @@ export type ControlBarMocks = ReturnType<typeof createControlBarMocks>;
 export function controlBarProviders(mocks: ControlBarMocks, actionGuard = 0): Provider[] {
   return [
     { provide: ACTION_GUARD, useValue: actionGuard },
+    mockRunInputLifetime(mocks.target),
     { provide: ServerConnection, useValue: mocks.server },
     { provide: SimulationTime, useValue: mocks.time },
     { provide: RunCommands, useValue: mocks.runCommands },

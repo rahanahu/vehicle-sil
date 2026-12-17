@@ -1,6 +1,6 @@
 // Pure Step-0 parameter parsing, merging, and metadata validation helpers. Internal module.
 // Global `stageParameters` / `clearStagedParameters` / `stagedParameters` APIs were removed in v0.13.0:
-// Step-0 parameters are scoped per `front.run.start(..., { parameters })` / `ensurePaused(..., { parameters })` call.
+// Step-0 parameters are scoped per `front.run.start(..., { parameters })` call.
 import {
   ActionError,
   type RunState,
@@ -21,6 +21,10 @@ export interface ParsedStagedEntry {
 export interface ParameterMeta {
   readonly role: string;
   readonly writable: boolean;
+}
+
+export function parameterMetaFromCheck(role: string): ParameterMeta {
+  return { role, writable: role === 'input' || role === 'parameter' };
 }
 
 export function isVariableScalar(value: unknown): value is WriteValue {
@@ -166,24 +170,22 @@ export function assertParameterMeta(
   return null;
 }
 
-/** Bounded per-file cache of variable role metadata observed from `front.check()`. */
+/** Bounded file/variant cache of variable role metadata observed from `front.check()`. */
 export class CheckMetadataCache {
   private readonly maxFiles = 16;
   private readonly byFile = new Map<string, Map<string, ParameterMeta>>();
 
   record(result: CheckResult, fallbackFile?: string | null): void {
-    const fileKey = result.file ?? fallbackFile ?? null;
-    if (!fileKey) return;
+    const file = result.file ?? fallbackFile;
+    if (!file) return;
+    const fileKey = JSON.stringify([file, result.variant ?? null]);
     const map = new Map<string, ParameterMeta>();
     let hasAny = false;
     for (const participant of result.participants) {
       if (!participant.name || !participant.variables) continue;
       for (const v of participant.variables) {
         hasAny = true;
-        map.set(`${participant.name}\u0000${v.name}`, {
-          role: v.causality,
-          writable: v.causality === 'input' || v.causality === 'parameter',
-        });
+        map.set(`${participant.name}\u0000${v.name}`, parameterMetaFromCheck(v.causality));
       }
     }
     if (!hasAny) return;
@@ -196,9 +198,13 @@ export class CheckMetadataCache {
     }
   }
 
-  lookup(file: string | null, ref: VariableRef): ParameterMeta | null {
+  lookup(file: string | null, variant: string | undefined, ref: VariableRef): ParameterMeta | null {
     if (!file) return null;
-    return this.byFile.get(file)?.get(`${ref.peer}\u0000${ref.name}`) ?? null;
+    return (
+      this.byFile
+        .get(JSON.stringify([file, variant ?? null]))
+        ?.get(`${ref.peer}\u0000${ref.name}`) ?? null
+    );
   }
 
   clear(): void {
@@ -208,4 +214,8 @@ export class CheckMetadataCache {
 
 export function isActiveRunState(run: RunState): boolean {
   return run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
+}
+
+export function isRunBusy(run: RunState): boolean {
+  return isActiveRunState(run) || run === 'stopping';
 }

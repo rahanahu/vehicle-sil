@@ -256,11 +256,16 @@ describe('the buttons', () => {
       'label-start': 'Los',
       'label-stop': 'Halt',
     });
-    expect(buttons(part).map((b) => b.textContent)).toEqual(['Los', 'Halt', 'Force stop']);
-    expect(buttons(part).map((b) => b.dataset['action'])).toEqual(['start', 'stop', 'force-stop']);
+    expect(buttons(part).map((b) => b.textContent)).toEqual(['Los', 'Halt', 'Force stop', 'Reset']);
+    expect(buttons(part).map((b) => b.dataset['action'])).toEqual([
+      'start',
+      'stop',
+      'force-stop',
+      'reset',
+    ]);
   });
 
-  it('starts with the page selection, and the intent property wins via canonical LaunchDraft rules', async () => {
+  it('serializes normal and overridden starts on one draft and applies the next intent', async () => {
     front.spies.scenarios.mockResolvedValue([
       { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
       { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
@@ -275,6 +280,11 @@ describe('the buttons', () => {
     );
     part.intent = { scenario: 'scenarios/b.yaml' };
     button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    await settle();
+    button(part, 'Start').click();
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    expect(scope(front).draft.get().selection.scenario).toBe('scenarios/a.yaml');
     expect(front.spies.start).toHaveBeenLastCalledWith(
       { scenario: 'scenarios/b.yaml', variant: 'v1' },
       { file: 'simulation.yaml' },
@@ -286,6 +296,46 @@ describe('the buttons', () => {
     expect(button(part, 'Start').dataset['reason']).toBe('scenario-not-listed');
     button(part, 'Start').click();
     expect(front.spies.start).toHaveBeenCalledTimes(beforeRefused);
+  });
+
+  it('agrees with direct starts for cleared keys, invalid speeds and temporary unlocks', async () => {
+    const part = await mount('vsil-run-controls', front);
+    const { draft, speedPreference } = scope(front);
+    const start = button(part, 'Start');
+    draft.setConnect('CAN1', 'tap');
+    draft.update({ record_can: true });
+    speedPreference.setPreferred(1e20);
+    const locked = draft.get();
+    // JavaScript callers can explicitly clear a field using undefined.
+    part.intent = { record_can: undefined, connect: undefined } as unknown as typeof part.intent;
+    expect(start.dataset['reason']).toBe('invalid-speed');
+    speedPreference.setPreferred(2);
+    expect(draft.get().revision).toBeGreaterThan(locked.revision);
+    expect(start.getAttribute('aria-disabled')).toBe('false');
+    expect(draft.previewStart(part.intent).startRequest?.intent).toEqual({ speed: 2 });
+    start.click();
+    await settle();
+    await draft.start({ override: part.intent! });
+    expect(front.spies.start.mock.calls).toEqual([
+      [{ speed: 2 }, { file: 'simulation.yaml' }],
+      [{ speed: 2 }, { file: 'simulation.yaml' }],
+    ]);
+    for (const speed of [0, -1, NaN, Infinity]) {
+      part.intent = { connect: {}, speed };
+      expect(start.dataset['reason']).toBe('invalid-speed');
+      start.click();
+      await expect(draft.start({ override: part.intent })).rejects.toMatchObject({
+        code: 'invalid-speed',
+      });
+    }
+    expect(front.spies.start).toHaveBeenCalledTimes(2);
+    part.intent = null;
+    start.click();
+    await settle();
+    expect(front.spies.start).toHaveBeenLastCalledWith(
+      { record_can: true, connect: { CAN1: 'tap' } },
+      { file: 'simulation.yaml' },
+    );
   });
 
   it('uses the assigned intent for both the locked checkbox and Start until reassigned', async () => {
@@ -436,6 +486,47 @@ describe('the buttons', () => {
 });
 
 describe('<vsil-time-controls>', () => {
+  it('submits a custom speed with Enter and waits for a confirmed run target speed', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-time-controls', front);
+    const custom = part.querySelector<HTMLInputElement>('form input')!;
+    const speed = part.querySelector('select')!;
+    const actual = part.querySelector('output')!;
+    await userEvent.fill(custom, '2.75');
+    await userEvent.keyboard('{Enter}');
+    expect(speed.value).toBe('2.75');
+    expect(front.spies.setSpeed).not.toHaveBeenCalled();
+
+    front.cells.status.patch({ run: 'paused', run_id: TARGET_A.run_id, target: TARGET_A });
+    front.cells.clock.patch({ speed: 2.75, actual_speed: null });
+    await userEvent.fill(custom, '3.25');
+    await userEvent.keyboard('{Enter}');
+    expect(front.spies.setSpeed).toHaveBeenCalledExactlyOnceWith(3.25, { target: TARGET_A });
+    expect(speed.value).toBe('2.75');
+    expect(actual.textContent).toBe('—');
+
+    front.cells.clock.patch({ speed: 3.25 });
+    expect(speed.value).toBe('3.25');
+    await userEvent.fill(custom, '4');
+    front.cells.status.patch({ run_id: TARGET_B.run_id, target: TARGET_B });
+    front.cells.clock.patch({ speed: 1 });
+    await userEvent.keyboard('{Enter}');
+    expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
+    await userEvent.fill(custom, '4');
+    await userEvent.keyboard('{Enter}');
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(4, { target: TARGET_B });
+    await userEvent.fill(custom, '5');
+    front.cells.status.patch({ run: 'ended' });
+    expect(custom.value).toBe('');
+    await userEvent.keyboard('{Enter}');
+    expect(speed.value).toBe('1');
+    await userEvent.fill(custom, '6');
+    front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
+    await userEvent.fill(custom, '7');
+    await userEvent.keyboard('{Enter}');
+    expect(front.spies.setSpeed).toHaveBeenLastCalledWith(7, { target: TARGET_A });
+  });
+
   it('calls the time operations with the inputs, and the speed with the chosen value', async () => {
     const front = fakeFront();
     front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
@@ -447,7 +538,9 @@ describe('<vsil-time-controls>', () => {
     expect(step!.min).toBe('5');
     button(part, 'Pause').click();
     button(part, 'Resume').click();
+    await settle();
     button(part, 'Step').click();
+    await settle();
     until!.value = '900';
     button(part, 'Run until').click();
     expect(front.spies.pause).toHaveBeenCalledExactlyOnceWith({ target: TARGET_A });
@@ -518,7 +611,7 @@ describe('<vsil-time-controls>', () => {
 
   it('describes the speed like a button, and goes back to the clock when it is refused', async () => {
     const front = fakeFront();
-    front.cells.status.patch({ run: 'running' });
+    front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
     front.cells.controls.patch({
       speed: { ...refused('not-running', 'No run is going.'), min: 0.1, max: 100, fastest: true },
     });
@@ -538,13 +631,13 @@ describe('<vsil-time-controls>', () => {
     speed.value = '1';
     speed.dispatchEvent(new Event('change'));
     await settle();
-    expect(front.spies.setSpeed).toHaveBeenCalledWith(1, undefined);
+    expect(front.spies.setSpeed).toHaveBeenCalledWith(1, { target: TARGET_A });
     expect(speed.value).toBe('max');
   });
 
   it('does not let a speed be chosen that the run does not take, nor offer the fastest when it does not take it', async () => {
     const front = fakeFront();
-    front.cells.status.patch({ run: 'running' });
+    front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
     const part = await mount('vsil-time-controls', front, { speeds: '0.5 1 5 max' });
     const speed = part.querySelector('select')!;
     const option = (value: string) => [...speed.options].find((o) => o.value === value)!;

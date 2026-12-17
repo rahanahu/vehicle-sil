@@ -99,27 +99,26 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   const dash: DashboardResponse = await front.dashboard({ file: 'bench.yaml' });
   const runHandle: RunHandle = await front.run.start(
     { start_paused: true },
-    { file: 'bench.yaml', parameters: { 'Engine.e.gain': 1 } },
+    { file: 'bench.yaml', parameters: { 'Engine.e.gain': 1 }, waitUntil: 'ready' },
   );
-  const ensuredRun: RunHandle = await front.run.ensurePaused({}, { file: 'bench.yaml' });
   const currentRun: RunHandle | null = front.run.current();
   const attachedRun: RunHandle = front.run.attach(runHandle.target);
   const dottedRef: VariableRef = { peer: 'Engine.ecu', name: 'speed' };
   const snapRes: ReadSnapshotResult<{ rpm: string; dotted: VariableRef }> =
-    await ensuredRun.readSnapshot({ rpm: 'Engine.e.speed', dotted: dottedRef });
+    await runHandle.readSnapshot({ rpm: 'Engine.e.speed', dotted: dottedRef });
   const snapReading: SnapshotReading = snapRes.readings.rpm;
   const stepOpts: StepAndReadOptions = {
     writes: { 'Engine.e.throttle': 25 },
     stepMs: 10,
     read: { rpm: 'Engine.e.speed', dotted: dottedRef },
   };
-  const stepRes: StepAndReadResult = await ensuredRun.stepAndRead(stepOpts);
+  const stepRes: StepAndReadResult = await runHandle.stepAndRead(stepOpts);
   const stepWin: StepWindow = stepRes.time;
-  const canFrames: CanWindowResult<'frames'> = await ensuredRun.queryCanWindow(stepWin, {
+  const canFrames: CanWindowResult<'frames'> = await runHandle.queryCanWindow(stepWin, {
     network: 'CAN1',
     canId: 0x123,
   });
-  const canJ1939: CanWindowResult<'j1939'> = await ensuredRun.queryCanWindow(stepWin, {
+  const canJ1939: CanWindowResult<'j1939'> = await runHandle.queryCanWindow(stepWin, {
     mode: 'j1939',
     network: 'CAN1',
     pgn: 0xff10,
@@ -154,7 +153,6 @@ export async function checkVanillaSdk(url: string): Promise<void> {
     ready,
     done,
     runHandle,
-    ensuredRun,
     currentRun,
     attachedRun,
     tlUrl,

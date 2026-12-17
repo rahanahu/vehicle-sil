@@ -120,8 +120,8 @@ SUCCESS_DESCRIPTIONS: dict[str, str] = {
         "`decision` verdict; otherwise the decision arrives asynchronously as a WebSocket `command` event)."
     ),
     "writeVariables": (
-        "Write registered and acknowledged by every target ECU (`WAIT_FOR_QUEUED`, queued or immediately settled; "
-        "final execution outcome arrives on `/ws` as `operation` messages)."
+        "Every target ECU has queued or immediately settled the write (`WAIT_FOR_QUEUED`). `all_queued` is true "
+        "when every target is known to be queued or applied. Final outcomes arrive on `/ws` as `operation` messages."
     ),
     "getTimeline": "Recorded scenario timeline JSON (`schema/timeline.schema.json`).",
     "createRunCanExport": (
@@ -136,7 +136,7 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     401: "Missing or wrong bearer token (`unauthorized`). Skipped when the server is started with `--no-auth`.",
     403: "Forbidden `Host` or `Origin` header, CORS preflight, disabled save, or disallowed command change (`forbidden-host`, `forbidden-origin`, `cors-not-allowed`, `save-disabled`, `commands-changed`).",
     404: "Requested resource, file, or timeline was not found (`file-not-found`, `not-found`, `no-timeline`).",
-    409: "Conflict with current server, run, or file state (`already-running`, `can-monitor-active`, `starting`, `not-running`, `not-paused`, `snapshot-inconsistent`, `snapshot-unavailable`, `future-pause`, `step-in-progress`, `write-in-progress`, `interrupted`, `launcher-unsupported`, `scenario-running`, `session-changed`, `config-changed`, `config-busy`, `already-exists`, `variables-not-ready`, `codec-conflict`, `run-active`).",
+    409: "Conflict with current server, run, or file state (`already-running`, `can-monitor-active`, `starting`, `not-running`, `not-paused`, `snapshot-inconsistent`, `snapshot-unavailable`, `future-pause`, `step-in-progress`, `write-in-progress`, `interrupted`, `launcher-unsupported`, `scenario-running`, `session-changed`, `reset-parameters-unavailable`, `config-changed`, `config-busy`, `already-exists`, `variables-not-ready`, `codec-conflict`, `run-active`).",
     413: "Request body or file exceeds the configured size limit (`too-large`, `text-too-large`, `config-too-large`).",
     415: "`Content-Type` is not `application/json` (`unsupported-media-type`).",
     422: "Configuration or scenario check failed, file is not valid UTF-8, CAN/J1939 codec definition is invalid/unsupported, or CAN export encountered an unrepresentable frame (`check-failed`, `config-unreadable`, `invalid-scenario`, `invalid-codec`, `export-format-error`).",

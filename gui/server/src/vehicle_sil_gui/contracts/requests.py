@@ -248,6 +248,8 @@ class RunStartCondition(ContractModel):
 
 
 class RunRequest(CheckFileRequest):
+    reset_from_current: OmitBool = False
+    requires_step0: OmitBool = False
     if_current: Annotated[RunStartCondition | None, OmitOnly] = None
 
 

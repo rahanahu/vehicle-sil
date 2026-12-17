@@ -131,8 +131,8 @@ try {
 ### `run`、`time`、`until()`
 
 - **`synced(options?)`**: `status.link === 'online'` になるまで待ちます。`rejected`、`incompatible`、`offline`、または `close()` で即座に reject します。`timeoutMs` の既定値は `answerTimeoutMs`（または `ANSWER_TIMEOUT_MS`）です。失敗しても `status.problem` は書き換えません。
-- **`run.start(intent?, { file?, parameters?, waitUntil?, signal?, timeoutMs? }?)`**: 実行を開始し、`POST api/run` と WebSocket `session` の登録が揃った時点（または `waitUntil: 'ready'` 指定時は `'running'` / `'paused'` と変数到達まで待った時点）で対象 Run に固定された `RunHandle` で解決します。`intent` は `schema/run-request.schema.json` のキー（`variant`、`params`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`disable`、`enable`、`manual`、`strict`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`connect`、`time_policy`）を取り、未指定キーは `null` ではなく省略します（`record_after_fail_ms` は `scenario` 指定時のみ有効です）。直近のセッションと同じ条件で再実行するときは、`session.intent` をそのまま渡せます: `const run = await front.run.start(session.intent, { file: session.file })`（`session.intent.scenario` はルート相対パスのまま保持されています）。
-- **`run.ensurePaused(intent?, options?)` / `run.current()` / `run.attach(target)`**: `ensurePaused()` は新規の停止実行を開始（または互換のある既存実行を一時停止して参加。`onExisting` で切替）し、一時停止と変数準備完了で `RunHandle` を返します。`current()` は現在の `RunHandle | null` を返し、`attach(target)` は既存の `RunTarget` に固定した `RunHandle` を返します。
+- **`run.start(intent?, { file?, parameters?, waitUntil?, signal?, timeoutMs? }?)`**: 実行を開始し、`POST api/run` と WebSocket `session` の登録が揃った時点で対象 Run に固定された `RunHandle` で解決します。実行中・一時停止中に新規起動を呼ぶと `already-running` で拒否されます。通常起動で `waitUntil: 'ready'` を指定すると、対象 Run が `'running'` / `'paused'` に達し、変数の準備が完了するか変数機能が無効と判明するまで待ちます。`front.run.start({ start_paused: true }, { waitUntil: 'ready' })` は同じ接続・Run の実停止点も待ちます。`intent` は `schema/run-request.schema.json` のキー（`variant`、`params`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`disable`、`enable`、`manual`、`strict`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`connect`、`time_policy`）を取り、未指定キーは `null` ではなく省略します（`record_after_fail_ms` は `scenario` 指定時のみ有効です）。終了済みのセッションと同じ条件で起動するときは、`session.intent` をそのまま渡せます: `const run = await front.run.start(session.intent, { file: session.file })`（`session.intent.scenario` はルート相対パスのまま保持されています）。
+- **`run.current()` / `run.attach(target)`**: `current()` は現在の `RunHandle | null` を返し、`attach(target)` は指定した `RunTarget` に固定した `RunHandle` を返します。それぞれのハンドルから明示的な時間操作・停止・変数操作を実行できます。対象に固定した `run.variable(ref).get()` の `can_write` と `block` で現在の書込み可否を確認できます。クライアントは送信前に書込み可否を再検証します。
 - **`RunHandle.ready(options?)` / `RunHandle.done(options?)`**: `run.ready()` は固定対象 Run が `'running'` または `'paused'` に到達するまで待ち（`waitForVariables` 既定 `true`）、`FrontStatus` で解決します。`run.done()` は `'ended'` または `'crashed'` になり非 null の `result` がそろうまで待ち、`FrontResult` で解決します。置換（`session-changed`）、失敗、または `close()` で即座に reject します。
 - **`RunHandle.readSnapshot(read, options?)`**: 1 HTTP（`GET api/runs/{run_id}/snapshot`）で一時停止点（または別 Run 交代前の終了直後記録）の権威変数スナップショットを取得します（ライブ WebSocket 状態へ逆マージしません）。`"Peer.variable"` 文字列と `{ peer, name }`（`VariableRef`）の両方を受け付け、`ReadSnapshotResult`（`target`、`run_state`、`sim_ms`、`sim_ns: bigint`、`holding`、各エイリアスの 5 状態 `SnapshotReading`: `'observed' | 'waiting' | 'ecu-disconnected' | 'not-settled' | 'missing'`）で解決します。
 - **`RunHandle.stepAndRead(options)`**: 任意のフラット `writes`、条件付き時間進行（`stepMs` または `runUntilMs`）、厳密停止確定、`read`（文字列または `{ peer, name }`）、書込みおよび初回 `holding` 解除時の Step-0 `staged_writes` 決済を 1 HTTP（`POST api/runs/{run_id}/step-and-read`、クライアント `fetch` タイムアウト `timeoutMs + 5_000`）で実行します。通常書込みとは非キューの双方向排他（適用待ち `queued` のみ許可、複合実行中は全キーの新規通常書込みを保存・後送せず即拒否、`pause` / `stop` / `forceStop` / `setSpeed` / `GET` は非阻害）を行います。
@@ -145,7 +145,7 @@ try {
 - **`waitCanMonitorReady(options?)` と `saveScenario(request)`**: `front.waitCanMonitorReady(options?)` は `GuiClient.waitCanMonitorReady()` へ委譲して CAN モニターの検出完了を待ち、`front.saveScenario(request)` は `GuiClient.saveScenario()` へ委譲して `POST /api/scenario` でシナリオを検証・原子的保存します（エラーは `ActionError` へ変換）。
 - **`problem` と `HttpError.detail`**: `ActionError` と `HttpError` はともに `code`（`HttpError` では `string | undefined`）および `detail`（`HttpError` では `unknown`、すなわち `this.problem?.detail` を返し、省略時または `problem === null` 時は `undefined`）を持ち、サーバーの構造化エラー詳細を参照できます。
 - **生 `SessionView` へのアクセス（`front.low.session.session.get()`）**: ログ、participant の状態/PID/終了コード、シナリオ手順詳細、`timelineUrl`、`intent`、`launcherState?.allowed` などの生データを参照するには `front.low.session.session.get()`（または `front.low.session.session.subscribe(...)`）から `SessionView | null` を読みます（サーバー単位の `allowed` は `front.low.session.allowed.get()` を参照してください）。
-- **ステップ 0 パラメーター・ステージング（`options.parameters`）**: `front.run.start(intent?, { parameters })` または `front.run.ensurePaused(intent?, { parameters })` の呼び出しごとに `role: "parameter"` 変数の値を指定します（新規起動時のみ許可、既存アクティブ Run への指定は `'run-mismatch'` で拒否）。読み込み済みメタデータに対して `role === "parameter"` を検証し、`parameters` が非空のときは内部で `start_paused: true` で起動して `t=0` の `holding` 中に適用・キュー（`run.staged_operation`）し、呼び出し元が明示的に `start_paused: true` を指定していない限り自動で `resume()` します。Step-0 パラメーターとシナリオ実行は併用できません（`ActionError('staged-parameters-with-scenario', ..., 'refused')`。シナリオの上書きには `intent.params` を使うか、`sweep()` でシナリオなしの `runUntilMs` + `measure` を使ってください）。
+- **ステップ 0 パラメーター・ステージング（`options.parameters`）**: `front.run.start(intent?, { parameters })` の呼び出しごとに `role: "parameter"` 変数の値を指定します。読み込み済みメタデータに対して `role === "parameter"` を検証し、`parameters` が非空のときは内部で `start_paused: true` で起動して `t=0` の `holding` 中に適用・キュー（`run.staged_operation`）し、呼び出し元が明示的に `start_paused: true` を指定していない限り自動で `resume()` します。Step-0 パラメーターとシナリオ実行は併用できません（`ActionError('staged-parameters-with-scenario', ..., 'refused')`。シナリオの上書きには `intent.params` を使うか、`sweep()` でシナリオなしの `runUntilMs` + `measure` を使ってください）。
 - **逐次パラメータースイープ（`front.sweep(cases, options?)`）**: ケースごとのステップ 0 `parameters`、任意の `runUntilMs` / `collect` / `measure` フック、および `AbortSignal` 中断に対応した連続実行を行い、中断・エラー時も購読リークなく `SweepCaseResult[]`（`run_id`、`timeline_url`、`values`、`output`、`error`）を収集します。`continueOnError: true` を指定した場合、`staged-parameters-with-scenario` の事前拒否はそのケースの `SweepCaseResult`（`ok: false`、`result: null`、`error: ActionError`）として記録されたうえで後続ケースが続行されます。
 
 ### 変数 1 つを扱う（`client.variable(ref)`）
@@ -192,7 +192,7 @@ stop();
 
 ### 再利用可能なビュー補助関数・カスタムパネル・タイムライン解析
 
-- **起動ドラフトと希望速度（`createLaunchDraft`、`createSpeedPreference`、`launch-draft-rules`）**: フレームワーク非依存・DOM 非依存の `Readable` コントローラーとして、実行条件の編集・照合・開始を管理します。`createLaunchDraft(front, options?)` は `'selector'` / `'fixed'`（`GET /api/configs` 0 回）/ `'server-default'` のファイルモードに対応し、未確定状態（`truncated` 一覧を含む）での開始を明示的な `Reason` で拒否、`reduceLaunchDraft()` によりファイル変更時に `FILE_SCOPED_FIELDS` を原子的に無効化、FreeRun 切替時はシナリオ選択を保持しつつ `buildCanonicalLaunchRequest()` で `SCENARIO_SCOPED_FIELDS` を除外します。Step-0 の `parameters` はドット付き peer 名を保持する `VariableWrite[]` のまま扱い（`check` へ漏洩させない）、実行中編集時は `deferCheckWhileRunning` により待機かつ `link === 'online'` 復帰後に自動照合、`start()` と `disconnectMonitorAndStart()` の送信前・送信後中断境界を分離します。希望速度はドラフト外の `createSpeedPreference(front, options?)` で管理し、次回条件の保存・復元には実行中 Run へ `POST /api/time` を送らない `setPreferred(speed | null)` を、実行中の明示的な速度変更には `set(speed, options?)` を使います。一方向の `speedPref.preferred` を `createLaunchDraft(front, { preferredSpeed: speedPref.preferred })` へ渡し、必要に応じて `speedPref.bindIdleCheck(draft)` で待機中の実時間固定理由を表示します（待機中に `front.clock.speed` を読まず、`outside-real-time` エラーを起こさずに `preferred` を保持）。
+- **起動条件と目標速度**。`const speed = createSpeedPreference(front)` で目標速度を保持し、`const draft = createLaunchDraft(front, { preferredSpeed: speed.preferred })` に渡します。操作盤の設定欄は `draft.get().canEdit` に従います。起動には `draft.start()`、リセットには `draft.resetRun(target)` を使います。リセットは対象の条件を照合してから停止し、同じ登録を条件に新しく起動します。開始時一時停止と目標速度は操作時の設定を使います。静的シナリオと開始時一時停止の併用は拒否されます。
 - **複数変数の同期グループ（`front.variables(refs, { periodMs? })`）**: 名前付きマップで指定した `"ECU.variable"` 文字列や `{ peer, name }` 参照群を**1 本**の内部 watch 購読にまとめる遅延・参照カウント型 `Readable<VariableGroupSnapshot<M>>` を返します（購読されるまでサーバー watch を開きません）。`{ immediate?, signal? }` 付きで購読すると、1 回の `values` フレームごとに `{ run, run_id, sim_ms, paused, values, views }`（ライブ書き込み状態と一致する一時停止点を含む）で `listener(snapshot)` を 1 回だけ呼び出し、変数間の描画ティアリングやコールバック順依存を防ぎます。
 - **ライブ波形（`createWaveforms`）**: `createWaveforms(frontOrClient, options?)` は `Front` と `GuiClient` のどちらでも受け取り、選択順でリングバッファー履歴（既定 600 点/信号）を保持します。`waves.setSignals(refs)` には `"ECU.variable"` 文字列または `{ peer, name }` の `VariableRef` を渡せます。
 - **型付き変数エディター（`createVariableEditor`）**: `createVariableEditor(front, ref, { periodMs?, visible? }?)` は `"ECU.variable"` または `{ peer, name }` に型付きエディターを接続し、数値・真偽値・列挙値の書き込みを `VariableInfo` に照らして検証します（`visible` の既定値は `false`。`editor.setVisible(true)` または `{ visible: true }` で購読を開始し、終了時に `editor.close()` を呼びます）。
@@ -215,6 +215,46 @@ stop();
 - **保存済み CAN ログの Vector ASC エクスポート（`GuiClient.createCanExport`）**: 所有権検証済みの `.canlog` サイドカーを持つ完了済み実行に対して `front.low.createCanExport(runId, request?, options?)`（`POST api/runs/{run_id}/can/exports`、任意の `CanExportCreateRequest`: `{ format?: 'asc', networks?, can_ids?, extended?, rtr?, fd?, pgns?, sas?, das?, da_kind?, from_ns?, to_ns?, from_ms?, to_ms?, on_unsupported?: 'error' | 'skip' }`）を呼ぶと、`.asc` ファイルを一時生成して `CanExportCreateResponse`（`{ instance, run_id, export_id, filename, size_bytes, api_download_path, download_url, scope, report }`、3 軸 `CanExportReport`: `execution`・`source_gaps`・`conversion`）を返します。ブラウザの `<a download>` ストリーミングには `download_url` を、スクリプトからの Bearer 認証ダウンロードには `api_download_path`（`buildCanExportDownloadPath(runId, exportId)`）を使います。
 
 ## レシピ
+
+### 操作画面ごとに入力をまとめる
+
+同じ画面の入力欄と Step・再開ボタンで一つの `createManualInputs(front)` を共有します。次の例では、編集開始やボタンを押した時点で `begin…()` を呼び、返された関数を確定時に一度だけ呼びます。キャンセル時は関数を捨て、画面を破棄するときは `close()` を呼びます。ジェスチャの判別や確認ダイアログは画面が担当します。
+
+```ts
+import { createManualInputs, createRunInputLifetime } from '@vehicle-sil/gui-client';
+import type { Front } from '@vehicle-sil/gui-client';
+
+export function controls(front: Front) {
+  const inputs = createManualInputs(front);
+  const lifetime = createRunInputLifetime(front.low);
+  const throttle = 'Engine.engine.throttle';
+  return {
+    beginEdit() {
+      const pin = inputs.capture();
+      return (value: number) => inputs.write(throttle, value, pin);
+    },
+    values: () => ({
+      measured: front.variable(throttle).get().value,
+      unsent: inputs.pending(throttle),
+    }),
+    beginStep() {
+      const pin = inputs.capture();
+      return () => inputs.step(10, pin);
+    },
+    beginStop() {
+      const pin = lifetime.capture();
+      return async () => {
+        if (pin.target && lifetime.isCurrent(pin)) await front.run.stop({ target: pin.target });
+      };
+    },
+    close: inputs.close,
+  };
+}
+```
+
+実行中の通常入力はそのまま送信します。一時停止中は `inputs.changes` を購読して未送信値を再描画します。受信値、未送信値、サーバー受付済みの適用待ちは別の状態です。同じ画面の `inputs.step(ms)` と `inputs.resume()` は変更分を一括送信し、全対象の受付を確認してから進めます。受付後の適用を待つ必要はありません。
+
+他の画面で時間が進む、切断する、Run が替わる、画面を破棄する、のいずれかで古い編集を破棄します。一部拒否や受付不明の場合は進行を中止し、自動再送しません。受付済みの値が次の進行で適用されることがあります。再入力の前に操作結果を確認してください。瞬時押下、Step-0 パラメータ、明示的な `enqueue`・`write`・`front.time.step`・`stepAndRead` はこの保留処理を使いません。
 
 ### 1. 実行開始前に変数を発見する（`client.check()`）
 
@@ -240,23 +280,24 @@ try {
 }
 ```
 
-### 2. `run.start()` 後に `starting` 状態の完了を待つ
+### 2. 新規 Run の実停止点を待つ
 
-`client.run.start()` は `POST api/run` の応答と WebSocket の登録が一致した時点で `RunHandle` で解決するため、直後は `status.run === 'starting'` の場合があります。`run.ready()`（または `start(..., { waitUntil: 'ready' })`）を使うか、camelCase の `timeoutMs` を指定した `until()` で遷移を待ち、その後の `status.run` と `status.result` を確認します。
+新規 Run の実停止点と変数の準備状況を確認してから操作するときは、`start_paused: true` と `waitUntil: 'ready'` を指定します。
 
 ```ts
-import { connect, until } from '@vehicle-sil/gui-client';
+import { connect } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  const run = await client.run.start({ start_paused: true });
-  void run;
-  const settled = await until(client.status, (s) => s.run !== 'starting' && s.run !== 'waiting', {
-    timeoutMs: 30_000,
-  });
-  if (settled.run !== 'paused') {
-    throw new Error(`Run did not pause: ${settled.run} (${settled.result?.message ?? ''})`);
-  }
+  const run = await client.run.start(
+    { start_paused: true },
+    {
+      waitUntil: 'ready',
+      timeoutMs: 30_000,
+    },
+  );
+  console.log(run.run_id, run.status.get().state);
+  await run.stop();
 } finally {
   client.close();
 }
@@ -267,26 +308,33 @@ try {
 `enqueue()` は ECU キューへの到達（`WAIT_FOR_QUEUED`）まで待つため、`step()` や `runUntil()` の前に固定の `sleep()` や無限タイムアウトを書く必要はありません。
 
 ```ts
-import { connect, until } from '@vehicle-sil/gui-client';
+import { connect } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  await client.run.start({ start_paused: true });
-  await until(client.status, (s) => s.run === 'paused', { timeoutMs: 30_000 });
+  const run = await client.run.start(
+    { start_paused: true },
+    {
+      waitUntil: 'ready',
+      timeoutMs: 30_000,
+    },
+  );
+  try {
+    const throttle = run.variable('Engine.engine.throttle');
 
-  const throttle = client.variable('Engine.engine.throttle');
+    // 一時停止中に立ち上がり・立ち下がりをキューへ積む（sleep 不要）
+    const rise = await throttle.enqueue(80, { atMs: 100 });
+    const fall = await throttle.enqueue(20, { atMs: 250 });
 
-  // 一時停止中に立ち上がり・立ち下がりをキューへ積む（sleep 不要）
-  const rise = await throttle.enqueue(80, { atMs: 100 });
-  const fall = await throttle.enqueue(20, { atMs: 250 });
+    // 仮想時間を決定論的に進めて両方反映させる
+    await run.time.runUntil(300);
 
-  // 仮想時間を決定論的に進めて両方反映させる
-  await client.time.runUntil(300);
-
-  const [r1, r2] = await Promise.all([rise.applied(), fall.applied()]);
-  console.log('applied at:', r1.applied_at_ms, r2.applied_at_ms);
+    const [r1, r2] = await Promise.all([rise.applied(), fall.applied()]);
+    console.log('applied at:', r1.applied_at_ms, r2.applied_at_ms);
+  } finally {
+    await run.stop().catch(() => undefined);
+  }
 } finally {
-  await client.run.stop().catch(() => undefined);
   client.close();
 }
 ```
@@ -576,6 +624,7 @@ if (controls) {
 - **要素単位のポーリング周期（`period-ms` / `periodMs`）と `file` 指定**: 変数部品 7 種（`<vsil-value>`、`<vsil-meter>`、`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`）、`<vsil-momentary>`、および `<vsil-bus-gates>` は `period-ms` / `periodMs`（`20..60_000` ms）を受け取り、マウント中だけポーリング周期を短縮できます。`<vsil-bus-gates>` は表示対象を絞り込む任意の `peer` / `network` 属性・プロパティも受け付けます。`<vsil-run-controls>`、`<vsil-scenario-select>`、`<vsil-variant-select>`、`<vsil-case-select>`、`<vsil-connect>` は属性・プロパティの `file` で起動時・現在ファイル以外の構成ファイルを指定できます。`<vsil-slider>` と `<vsil-number>` は `step`・`min`・`max` の属性とプロパティで変数のメタデータを上書きできます（`<vsil-number>` は内部に `<input type="text" inputmode="decimal" autocomplete="off">` を描画します）。`<vsil-switch>` は boolean 値が確定している間ホスト要素に `data-on="true"` または `data-on="false"` を設定します（`null` の間は除去されます）。
 - **ライト DOM と `data-*` スタイル属性**: shadow DOM は使わず `<span class="vsil">` 内に描画します。`[aria-disabled="true"]`、`[data-link]`、`[data-run]`、`[data-pacing]`、`[data-stale="true"]`、`[data-can-write]`、`[data-availability="inactive"]`、`[data-on]`（`<vsil-switch>` の `'true'`/`'false'`）、`[data-pressed]`（`<vsil-momentary>` の `'true'`/`'false'`）、`[data-error]`、`[data-variants]`（`<vsil-variant-select>`: `none` または `available`）、`[data-cases]`（`<vsil-case-select>`: `none` または `available`）、`[data-timeline]`（`<vsil-timeline>`: `none`、`shown`、または `missing-element`）、`[data-status]` と `[data-case]`（`<vsil-scenario-result>`、手順は `data-status`）、`[data-reason]`、`[data-caution]`、`[data-write-status]` で見た目を付けられます。`<vsil-bus-gates>` ではホスト要素に `data-empty`、`data-can-write`、`data-write-status` が付き、各行 `li.vsil-bus-row` には `data-peer`、`data-network`、`data-mode`、`data-effective-tx`、`data-effective-rx`、`data-ecu-disconnected`、`data-can-write`、`data-reason`、`data-write-status` が付きます。
 - **書き込みライフサイクルイベント（`vsil-write-queued` と `vsil-write-result`）と 6 区分 `data-write-status`**: `<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`、`<vsil-bus-gates>` は 6 区分の `data-write-status`（`idle | sending | queued | applied | not-applied | unknown`、同一変数キーの全要素で共有同期し実行の切り替わりで自動リセット）を持ち、バブリング・composed（`bubbles: true, composed: true`）の小文字カスタムイベントを 2 つ、起動元要素のみから発火します（切断・再バインド後は発火しません）。
+  - 一時停止中の通常編集は `data-unsent` で識別し、実測値を併記します。Step・再開時は画面単位で一括送信するため、個別の要素を起点とする下記のイベントは発生しません。
   - `vsil-write-queued`: `CustomEvent<WriteQueuedInfo>`（`{ run_id, seq, peer, name, value }`）— 書き込みが ECU キューへ到達したとき（`<vsil-bus-gates>` では `name: "ecu.bus.<network>"`、`value` に目標 `BusGateTargetMode` が入ります）。
   - `vsil-write-result`: `CustomEvent<WriteOutcome>` — 成功時は `WriteSuccess`（`{ ok: true, run_id, seq, peer, name, value, applied_at_ms, late }`）、失敗時は `WriteFailure`（`{ ok: false, phase: 'not-applied' | 'unknown', peer, name, value, error: ActionError, seq? }`）。
   - 注意: `<vsil-momentary>` は `createMomentary` / `bindMomentary` を直接ラップするため、`vsil-write-queued` および `vsil-write-result` を**発火しません**。状態は `data-pressed`、`data-can-write`、`data-reason`、`data-release-unconfirmed`、`data-write-status`（`idle | sending | queued | applied | not-applied | unknown`）で参照してください。
@@ -599,9 +648,11 @@ if (controls) {
 
 SPA で編集を維持するには、画面切替で破棄されない位置に親を置きます。同じ `Front` や同名ファイルを使う別の親とは編集を共有しません。固定ファイルの部品は選択中のファイルと名前が一致しても自動で合流しません。別の DOM へは `run.client = owner.front` と `run.draft = owner.draft` を指定します。時間部品には `time.client = owner.front` と `time.speedPreference = owner.speedPreference` を指定します。ファイル変更後も `record_after_fail_ms` の値は残ります。シナリオが無効な間は送信されません。
 
+`draft.previewStart(intent)` でボタンの上書きを適用した起動条件と拒否理由を確認できます。`draft.start({ override: intent })` は送信直前に同じ規則で再評価します。どちらも下書きや希望速度を上書きしません。同じ下書きの起動処理が進行中なら、別のボタンからの起動も `busy` で拒否します。 省略した項目は下書きの値を使います。JavaScript で明示的に `undefined` を渡すと、その項目を解除します。
+
 `controls.intent` は代入時に配列・辞書を含めて値をコピーします。読み出した値もコピーです。変更するときは `controls.intent = { ...controls.intent, start_paused: false }` のように再代入してください。`controls.intent = null` で上書きを解除し、ドラフトの値に戻せます。
 
-希望速度は `owner.speedPreference.setPreferred(2)` で指定します。実時間固定中は実効値が1になり、希望値は保持します。実行中の速度変更には対象を確認する時間操作部品を使います。
+停止中は `owner.speedPreference.setPreferred(2)` で次回の目標を設定できます。実行中は `await owner.speedPreference.set(2)` で変更を要求します。サーバーから受信した目標だけを次回へ引き継ぎます。実時間固定で目標 1 倍を受信すれば解除後も 1 倍です。実速度は引き継ぎません。
 
 ### 部品でネットワークを外につなぐ
 

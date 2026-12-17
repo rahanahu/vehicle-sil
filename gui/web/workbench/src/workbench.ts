@@ -16,6 +16,9 @@ import {
   checkSelectionGuidance,
   coerceSelectParamValue,
   connect,
+  createManualInputs,
+  createRunInputLifetime,
+  createSpeedPreference,
   createWaveforms,
   formatParamValue,
   isRunActive,
@@ -32,12 +35,16 @@ import {
   type FrontScenario,
   type FrontStatus,
   type Intent,
+  type ManualInputs,
   type ParamProvenance,
   type ParamRow,
-  type RunTarget,
+  type RunInputLifetime,
+  type RunInputPin,
   type ScenarioFile,
   type ScenarioParamValue,
   type SessionView,
+  type SpeedPreference,
+  type SpeedPreferenceView,
   type VariableInfo,
   type VariablesState,
   type Waveforms,
@@ -146,7 +153,27 @@ export class Workbench {
   readonly handoverSelected = computed(() =>
     Boolean(this.selectedScenario() && this.afterScenario() === 'pause'),
   );
-  readonly speed = signal('1');
+  private speedPreference: SpeedPreference | null = null;
+  readonly speedView = signal<SpeedPreferenceView | null>(null);
+  readonly speed = computed(() => String(this.speedView()?.preferred ?? ''));
+  readonly speedChoices = computed(() => {
+    const view = this.speedView();
+    if (!view) return [];
+    const factors = [0.1, 0.5, 1, 2, 5].filter(
+      (factor) => factor >= view.limits.min && factor <= view.limits.max,
+    );
+    if (typeof view.effective === 'number' && !factors.includes(view.effective))
+      factors.push(view.effective);
+    const choices = factors.sort((a, b) => a - b).map(String);
+    if (view.limits.fastest || view.effective === 'max') choices.push('max');
+    return choices;
+  });
+  readonly manual = signal<ManualInputs | null>(null);
+  readonly advancing = signal(false);
+  private inputLifetime: RunInputLifetime | null = null;
+  // Key the native controls by input lifetime so their focus, presses and text
+  // drafts cannot carry over to a replacement run or connection.
+  readonly operationPins = signal<readonly RunInputPin[]>([]);
   readonly stopAt = signal('');
   readonly activeStopAt = computed(() => formatActiveStopAt(this.session()));
   readonly validStopAt = computed(() =>
@@ -194,6 +221,7 @@ export class Workbench {
   );
   readonly selectionGuidance = computed(() => checkSelectionGuidance(this.activeCheck()));
   readonly String = String;
+  readonly designerFile = signal('');
   readonly configText = signal('');
   readonly savedConfigText = signal('');
   readonly configStamp = signal<string | null>(null);
@@ -205,8 +233,16 @@ export class Workbench {
     const answer = this.configAnswer();
     return answer ? view(open(answer.text), answer.result) : null;
   });
+  readonly configLocked = computed(() => {
+    const active = this.session();
+    return (
+      (this.pending() && this.designerFile() === this.selectedFile()) ||
+      (active !== null && this.live() && active.file === this.designerFile())
+    );
+  });
   readonly designCurrent = computed(
-    () => this.configAnswer()?.text === this.configText() && !this.configBusy(),
+    () =>
+      this.configAnswer()?.text === this.configText() && !this.configBusy() && !this.configLocked(),
   );
   readonly folder = signal<Folder | null>(null);
   readonly fallbackFolder = signal<FallbackFolder | null>(null);
@@ -417,16 +453,48 @@ export class Workbench {
       const front = pageToken
         ? await connect({ baseUrl: new URL('/', location.href).href, token: pageToken })
         : await connect();
+      const speedPreference = createSpeedPreference(front);
+      const manual = createManualInputs(front);
+      const lifetime = createRunInputLifetime(front.low);
+      this.inputLifetime = lifetime;
+      let wasActive: boolean | undefined;
+      const refreshPin = () => {
+        const active = ['starting', 'waiting', 'running', 'paused', 'stopping'].includes(
+          front.status.get().run,
+        );
+        if (active !== wasActive || !lifetime.isCurrent(this.operationPins()[0] ?? null, 'point')) {
+          wasActive = active;
+          this.operationPins.set([lifetime.capture()]);
+        }
+      };
+      this.speedPreference = speedPreference;
+      this.manual.set(manual);
       this.front.set(front);
-      this.destroy.onDestroy(() => front.close());
+      this.destroy.onDestroy(() => {
+        manual.close();
+        speedPreference.dispose();
+        front.close();
+      });
       const releases = [
-        watch(front.status, (value) => this.status.set(value)),
+        watch(speedPreference, (value) => this.speedView.set(value)),
+        watch(manual.changes, () => this.advancing.set(manual.busy)),
+        watch(front.status, (value) => {
+          this.status.set(value);
+          refreshPin();
+        }),
+        watch(front.low.connection.epoch, refreshPin),
         watch(front.clock, (value) => this.clock.set(value)),
         watch(front.controls, (value) => this.controls.set(value)),
         watch(front.scenario, (value) => this.runScenario.set(value)),
         watch(front.timeline_url, (value) => this.timelineUrl.set(value)),
-        watch(front.low.session.session, (value) => this.session.set(value)),
-        watch(front.low.session.ready, (value) => this.sessionReady.set(value)),
+        watch(front.low.session.session, (value) => {
+          this.session.set(value);
+          refreshPin();
+        }),
+        watch(front.low.session.ready, (value) => {
+          this.sessionReady.set(value);
+          refreshPin();
+        }),
         watch(front.low.variables.state, (value) => this.variables.set(value)),
         watch(front.low.app, (value) => {
           this.canRecord.set(value?.variables?.available === true);
@@ -469,7 +537,7 @@ export class Workbench {
 
   showTab(tab: Tab) {
     this.tab.set(tab);
-    if (tab === 'Network Designer' && this.selectedFile() && !this.configStamp()) {
+    if (tab === 'Network Designer' && this.designerFile() && !this.configStamp()) {
       void this.action(() => this.readConfig());
     }
   }
@@ -484,10 +552,7 @@ export class Workbench {
     this.paramDrafts.set({});
     this.afterScenario.set('stop');
     this.scenarios.set([]);
-    this.configStamp.set(null);
-    this.configText.set('');
-    this.savedConfigText.set('');
-    this.configAnswer.set(null);
+    this.resetDesigner(file);
     this.check.set(null);
     this.selectionCheck.set(null);
     if (!this.live() && file) {
@@ -684,7 +749,8 @@ export class Workbench {
     });
   }
 
-  async start(record: boolean) {
+  async start(record: boolean, pin: RunInputPin) {
+    if (!this.isCurrent(pin)) return;
     const front = this.front()!;
     if (this.pending() || !this.controls()?.start?.ok) return;
     this.pending.set(true);
@@ -702,12 +768,27 @@ export class Workbench {
     }
   }
 
-  async setSpeed(value: string, target: RunTarget | null) {
-    this.cancelInspect();
-    if (this.live() && value)
-      await this.front()!.time.setSpeed(value === 'max' ? value : Number(value), { target });
-    this.speed.set(value);
-    this.check.set(null);
+  isCurrent(pin: RunInputPin): boolean {
+    return this.operationPins()[0] === pin && this.inputLifetime?.isCurrent(pin) === true;
+  }
+
+  chooseSpeed(select: HTMLSelectElement, pin: RunInputPin) {
+    const value = select.value;
+    select.value = String(this.speedView()?.effective ?? '');
+    void this.action(() => this.setSpeed(value, pin));
+  }
+
+  async setSpeed(value: string, pin: RunInputPin) {
+    if (!this.isCurrent(pin)) return;
+    const previous = this.speed();
+    await this.speedPreference?.set(
+      value === 'max' ? value : Number(value),
+      this.live() ? { target: pin.target } : undefined,
+    );
+    if (previous !== this.speed()) {
+      this.cancelInspect();
+      this.check.set(null);
+    }
   }
 
   async assess() {
@@ -902,8 +983,34 @@ export class Workbench {
     }
   }
 
+  private resetDesigner(file: string) {
+    this.designerFile.set(file);
+    this.configStamp.set(null);
+    this.configText.set('');
+    this.savedConfigText.set('');
+    this.configAnswer.set(null);
+  }
+
+  async changeDesignerFile(select: HTMLSelectElement) {
+    const file = select.value;
+    select.value = this.designerFile();
+    if (this.configBusy() || file === this.designerFile()) return;
+    if (this.configDirty() && !window.confirm('Switch and discard unsaved network changes?'))
+      return;
+    this.resetDesigner(file);
+    await this.readConfig();
+  }
+
+  onConfigInput(input: HTMLTextAreaElement) {
+    if (this.configLocked()) {
+      input.value = this.configText();
+      return;
+    }
+    this.configText.set(input.value);
+  }
+
   async readConfig() {
-    const file = this.selectedFile();
+    const file = this.designerFile();
     if (!file || this.configBusy()) return;
     if (this.configDirty() && !window.confirm('Reload and discard unsaved network changes?'))
       return;
@@ -922,7 +1029,7 @@ export class Workbench {
 
   async checkConfig() {
     if (this.configBusy()) return;
-    const file = this.selectedFile();
+    const file = this.designerFile();
     const text = this.configText();
     this.configBusy.set(true);
     try {
@@ -963,7 +1070,7 @@ export class Workbench {
   async refreshChannels() {
     this.configBusy.set(true);
     try {
-      await this.front()!.describeAgain({ file: this.selectedFile() });
+      await this.front()!.describeAgain({ file: this.designerFile() });
     } finally {
       this.configBusy.set(false);
     }
@@ -971,7 +1078,8 @@ export class Workbench {
   }
 
   async saveConfig() {
-    const file = this.selectedFile();
+    if (this.configLocked() || this.configBusy() || !this.controls()?.save.ok) return;
+    const file = this.designerFile();
     const text = this.configText();
     this.configBusy.set(true);
     try {

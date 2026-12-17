@@ -285,6 +285,7 @@ class StopSessionResponse(RunTarget):
 class WriteResponse(ContractModel):
     run_id: NonEmptyStr
     operation: NonNegInt
+    all_queued: Annotated[StrictBool | None, OmitOnly] = None
 
 
 RunSnapshotPeerStatus = Literal["observed", "waiting", "not-settled", "disconnected", "missing"]
