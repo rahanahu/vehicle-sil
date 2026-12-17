@@ -462,7 +462,7 @@ export class Workbench {
         const active = ['starting', 'waiting', 'running', 'paused', 'stopping'].includes(
           front.status.get().run,
         );
-        if (active !== wasActive || !lifetime.isCurrent(this.operationPins()[0] ?? null)) {
+        if (active !== wasActive || !lifetime.isCurrent(this.operationPins()[0] ?? null, 'point')) {
           wasActive = active;
           this.operationPins.set([lifetime.capture()]);
         }
