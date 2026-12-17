@@ -1,18 +1,88 @@
-// The base of the parts: a light-DOM element that binds to the page's connection while it is in the document.
+// The base of the parts: a light-DOM element that binds to its explicit `.client`, an ancestor `<vsil-session>`, or
+// the page's shared connection (`connect()`) while it is in the document.
 import { connect, watch } from '../index';
-import type { Front, FrontControls, OperationName } from '../index';
+import type { Front, FrontControls, LaunchDraft, OperationName, SpeedPreference } from '../index';
+import { borrowPageBridge, borrowPageSpeedPreference, isDraftCapableFront } from './page-intent';
 import { onReasonTextChange, reasonText } from './reasons';
+
+const LAUNCH_DRAFT_FRONT_SYMBOL = Symbol.for('vehicle-sil.launch-draft.front');
+const LAUNCH_DRAFT_SYNC_SYMBOL = Symbol.for('vehicle-sil.launch-draft.sync');
+const SPEED_PREFERENCE_FRONT_SYMBOL = Symbol.for('vehicle-sil.speed-preference.front');
+
+/** @internal Returns the owning `Front` attached by `createLaunchDraft()`, or `null` for custom stubs. */
+export function draftFrontOf(draft: LaunchDraft): Front | null {
+  const owner: unknown = Reflect.get(draft as object, LAUNCH_DRAFT_FRONT_SYMBOL);
+  return owner !== null && typeof owner === 'object' ? (owner as Front) : null;
+}
+
+/** @internal Synchronizes any pending `server-default` effective-file shift on `draft` before reading its snapshot. */
+export function syncDraftServerDefault(draft: LaunchDraft): void {
+  const sync: unknown = Reflect.get(draft as object, LAUNCH_DRAFT_SYNC_SYMBOL);
+  if (typeof sync === 'function') (sync as () => void)();
+}
+
+/** @internal Returns the owning `Front` attached by `createSpeedPreference()`, or `null` for custom stubs. */
+export function speedPreferenceFrontOf(pref: SpeedPreference): Front | null {
+  const owner: unknown = Reflect.get(pref as object, SPEED_PREFERENCE_FRONT_SYMBOL);
+  return owner !== null && typeof owner === 'object' ? (owner as Front) : null;
+}
 
 let ids = 0;
 
+/** Scope of a `<vsil-session>` resource change used to target borrower rebinding without tearing down unaffected parts. */
+export type SessionInvalidationScope = 'all' | 'draft' | 'speed';
+
+/** Internal host interface implemented by `<vsil-session>` to supply a `Front`, `LaunchDraft`, and `SpeedPreference` to descendants. */
+export interface SessionHost extends HTMLElement {
+  readonly front: Front;
+  readonly draft: LaunchDraft;
+  readonly speedPreference: SpeedPreference;
+  _enableSelectorMode(): void;
+  _borrowFixedDraft(file: string): {
+    readonly draft: LaunchDraft;
+    readonly release: () => void;
+  };
+  _registerBorrower(part: VsilPartElement): () => void;
+}
+
+/** Resolved `LaunchDraft` handle for a part's current binding. */
+export interface ResolvedDraft {
+  readonly draft: LaunchDraft;
+  /** True when an externally injected `LaunchDraft` belongs to a different `Front` than this element's active `client`. */
+  readonly frontMismatch: boolean;
+}
+
+/** Resolved `SpeedPreference` handle for a part's current binding. */
+export interface ResolvedSpeedPreference {
+  readonly speedPreference: SpeedPreference;
+  /** True when an externally injected `SpeedPreference` belongs to a different `Front` than this element's active `client`. */
+  readonly frontMismatch: boolean;
+}
+
+/** Finds the nearest enclosing `<vsil-session>`, traversing across Shadow DOM boundaries if present. */
+export function findSessionHost(element: HTMLElement): SessionHost | null {
+  let node: Node | null = element.parentNode;
+  while (node) {
+    if (
+      node instanceof HTMLElement &&
+      node.localName === 'vsil-session' &&
+      typeof (node as Partial<SessionHost>)._registerBorrower === 'function'
+    ) {
+      return node as SessionHost;
+    }
+    node = node instanceof ShadowRoot ? node.host : node.parentNode;
+  }
+  return null;
+}
+
 /** Parts whose bind failed on the page's connection and that are still in a document: one of them tells it. */
-const failed = new Map<Part, (speaking: boolean) => void>();
+const failed = new Map<VsilPartElement, (speaking: boolean) => void>();
 let reconciling = false;
 
 /** The part that shows the sentence of a failed connection in `document`: the first `<vsil-status>`, else the first part. */
-function speaker(document: Document): Part | null {
-  let chosen: Part | null = null;
-  const rank = (part: Part) => (part.localName === 'vsil-status' ? 0 : 1);
+function speaker(document: Document): VsilPartElement | null {
+  let chosen: VsilPartElement | null = null;
+  const rank = (part: VsilPartElement) => (part.localName === 'vsil-status' ? 0 : 1);
   for (const part of failed.keys()) {
     if (part.ownerDocument !== document) continue;
     if (
@@ -33,7 +103,7 @@ function reconcile(): void {
   reconciling = true;
   queueMicrotask(() => {
     reconciling = false;
-    const speakers = new Set<Part>();
+    const speakers = new Set<VsilPartElement>();
     for (const part of failed.keys()) {
       const chosen = speaker(part.ownerDocument);
       if (chosen) speakers.add(chosen);
@@ -69,7 +139,10 @@ export async function quietly(operation: () => Promise<unknown>): Promise<void> 
   }
 }
 
-/** Reasons that only say there is nothing to do yet or a state is already self-evident: their sentence is in the description, hidden. */
+/**
+ * Reasons that only say there is nothing to do yet or a state is already self-evident: their sentence is in the
+ * description, hidden. Intentionally excludes `can-monitor-active` so external CAN monitor blocking remains visible.
+ */
 const QUIET = new Set([
   'not-running',
   'offline',
@@ -106,23 +179,30 @@ export function parseQuietAttr(raw: string | null): ((code: string) => boolean) 
 }
 
 /**
- * The base of the parts. Subclasses draw into `root` in `draw()` and register what to stop with `own()`.
+ * Shared base class of `<vsil-*>` custom elements. Subclasses draw into `root` in `draw()` and register cleanup
+ * callbacks with `own()`.
  *
- * - The part draws into one `<span class="vsil">` that it adds; children the page put in the element stay.
- * - It binds when it enters the document, unbinds when it leaves, and binds again when one of
- *   `observedAttributes` changes or `client` is set.
+ * - Draws into one `<span class="vsil">` that it appends; children the page put in the element stay.
+ * - Resolves its `Front` in strict priority order: explicit `.client`, nearest ancestor `<vsil-session>`, else shared
+ *   `connect()`. Never calls `close()` on a borrowed or injected `Front`.
+ * - Binds when entering the document, unbinds when leaving, and rebinds when an observed attribute, `.client`, or
+ *   ancestor `<vsil-session>` changes.
  */
-export abstract class Part extends HTMLElement {
+export abstract class VsilPartElement extends HTMLElement {
   static observedAttributes: string[] = [];
 
   #stops: (() => void)[] = [];
   #client: Front | null = null;
+  #session: SessionHost | null = null;
+  #borrowedSessionDraft = false;
+  #borrowedSessionSpeed = false;
   #bindings = 0;
+  #boundGen: number | null = null;
   #bindScheduled = false;
   #root: HTMLElement | null = null;
   #sentence: string | null = null;
 
-  /** Another connection than the page's (`connect()`). Setting it while the part is in the document binds it again. */
+  /** Explicit connection overriding any ancestor `<vsil-session>` or shared `connect()`. Setting while connected rebinds. */
   get client(): Front | null {
     return this.#client;
   }
@@ -163,6 +243,114 @@ export abstract class Part extends HTMLElement {
     else this.setAttribute(name, String(value));
   }
 
+  /** Requests a coalesced rebind on the next microtask while connected. */
+  protected requestRebind(): void {
+    if (this.isConnected) this.#scheduleBind();
+  }
+
+  /** Active enclosing `<vsil-session>` for the current binding (`null` when parentless or using explicit `.client`). */
+  protected boundSession(): SessionHost | null {
+    return this.#session;
+  }
+
+  /**
+   * Resolves the `LaunchDraft` for this part in strict priority order:
+   * 1. Explicit `.draft` property on the element (never disposed by this element).
+   * 2. Enclosing `<vsil-session>`'s draft (or a ref-counted session-scoped fixed-file `LaunchDraft` when this element
+   *    declares an explicit `file` attribute that differs from the parent session's fixed file).
+   * 3. Ref-counted parentless `pageIntent` bridge for `client` (disposed on disconnect with 0 leaked subscriptions).
+   *
+   * Returns `null` only when parentless on a minimal test stub `Front` that does not implement `LaunchDraft`'s `low` surface.
+   */
+  protected resolveDraftOrNull(
+    client: Front,
+    explicitDraft: LaunchDraft | null,
+    options?: {
+      readonly explicitFile?: string | null;
+      readonly selectorMode?: boolean;
+      readonly loadScenarios?: 'auto' | 'on-demand';
+    },
+  ): ResolvedDraft | null {
+    if (explicitDraft !== null) {
+      const owner = draftFrontOf(explicitDraft);
+      const frontMismatch = owner !== null && owner !== client;
+      if (!frontMismatch && options?.selectorMode) {
+        explicitDraft.enableSelectorMode({ initialFilePolicy: 'default' });
+      }
+      return { draft: explicitDraft, frontMismatch };
+    }
+
+    const explicitFile = options?.explicitFile || null;
+    const session = this.#session;
+    if (session !== null) {
+      this.#borrowedSessionDraft = true;
+      const parentDraft = session.draft;
+      const parentOwner = draftFrontOf(parentDraft);
+      const parentMismatch = parentOwner !== null && parentOwner !== client;
+      if (explicitFile !== null) {
+        const snap = parentDraft.get();
+        if (snap.mode === 'fixed' && snap.file === explicitFile && !parentMismatch) {
+          return { draft: parentDraft, frontMismatch: false };
+        }
+        const borrowed = session._borrowFixedDraft(explicitFile);
+        this.own(borrowed.release);
+        return { draft: borrowed.draft, frontMismatch: false };
+      }
+      if (options?.selectorMode) {
+        session._enableSelectorMode();
+      }
+      return { draft: parentDraft, frontMismatch: parentMismatch };
+    }
+
+    if (!isDraftCapableFront(client)) return null;
+    const bridged = borrowPageBridge(client, {
+      explicitFile,
+      selectorMode: options?.selectorMode === true,
+      ...(options?.loadScenarios !== undefined ? { loadScenarios: options.loadScenarios } : {}),
+    });
+    this.own(bridged.release);
+    return { draft: bridged.draft, frontMismatch: false };
+  }
+
+  /** Resolves the `LaunchDraft` for this part (assumes a draft-capable `Front`). */
+  protected resolveDraft(
+    client: Front,
+    explicitDraft: LaunchDraft | null,
+    options?: { readonly explicitFile?: string | null; readonly selectorMode?: boolean },
+  ): ResolvedDraft {
+    const resolved = this.resolveDraftOrNull(client, explicitDraft, options);
+    if (resolved !== null) return resolved;
+    throw new Error(`<${this.localName}> requires a Front with status, controls, clock, and low`);
+  }
+
+  /**
+   * Resolves the `SpeedPreference` for this part in strict priority order:
+   * 1. Explicit `.speedPreference` property (never disposed by this element).
+   * 2. Enclosing `<vsil-session>.speedPreference`.
+   * 3. Ref-counted parentless `pageIntent` bridge's `SpeedPreference` (disposed on disconnect).
+   */
+  protected resolveSpeedPreference(
+    client: Front,
+    explicitPref: SpeedPreference | null,
+  ): ResolvedSpeedPreference {
+    if (explicitPref !== null) {
+      const owner = speedPreferenceFrontOf(explicitPref);
+      return { speedPreference: explicitPref, frontMismatch: owner !== null && owner !== client };
+    }
+    if (this.#session !== null) {
+      this.#borrowedSessionSpeed = true;
+      const parentPref = this.#session.speedPreference;
+      const parentOwner = speedPreferenceFrontOf(parentPref);
+      return {
+        speedPreference: parentPref,
+        frontMismatch: parentOwner !== null && parentOwner !== client,
+      };
+    }
+    const bridged = borrowPageSpeedPreference(client);
+    this.own(bridged.release);
+    return { speedPreference: bridged.speedPreference, frontMismatch: false };
+  }
+
   /** Draws and subscribes. `alive()` turns false when the part has left the document or was bound again. */
   protected abstract draw(
     client: Front,
@@ -170,14 +358,34 @@ export abstract class Part extends HTMLElement {
     alive: () => boolean,
   ): void | Promise<void>;
 
-  /** Stops `stop` when the part is unbound. */
+  /** Stops `stop` when the part is unbound, or immediately if the current binding was already invalidated. */
   protected own(stop: () => void): void {
+    if (this.#boundGen !== this.#bindings || this.#bindScheduled || !this.isConnected) {
+      stop();
+      return;
+    }
     this.#stops.push(stop);
   }
 
   /** The attribute `name`, or `fallback` when it is not there. */
   protected text(name: string, fallback: string): string {
     return this.getAttribute(name) ?? fallback;
+  }
+
+  /**
+   * @internal Called synchronously by an ancestor `<vsil-session>` when its provided `Front`, `LaunchDraft`, or
+   * `SpeedPreference` is replaced, recreated, or disconnected. Tears down only parts currently borrowing the
+   * affected resource from `session`; `Front`-only parts are unaffected by `'draft'` or `'speed'` invalidations,
+   * and parts with an explicit `.client` or borrowing from a different session are unaffected.
+   */
+  _invalidateSession(session: SessionHost, scope: SessionInvalidationScope = 'all'): void {
+    if (this.#session !== session) return;
+    if (scope === 'draft' && !this.#borrowedSessionDraft) return;
+    if (scope === 'speed' && !this.#borrowedSessionSpeed) return;
+    this.#bindings++;
+    this.#bindScheduled = false;
+    this.#clear();
+    if (this.isConnected) this.#scheduleBind();
   }
 
   connectedCallback(): void {
@@ -194,9 +402,17 @@ export abstract class Part extends HTMLElement {
     if (before !== after && this.isConnected) this.#scheduleBind();
   }
 
+  /** Hook invoked synchronously whenever a connect or rebind is scheduled on a connected element. */
+  protected onScheduleBind(): void {
+    // Subclasses may perform synchronous pre-bind hooks (e.g. enabling selector mode on an enclosing session).
+  }
+
   #scheduleBind(): void {
-    if (this.#bindScheduled || !this.isConnected) return;
+    if (!this.isConnected) return;
+    const alreadyScheduled = this.#bindScheduled;
     this.#bindScheduled = true;
+    this.onScheduleBind();
+    if (alreadyScheduled) return;
     const generation = this.#bindings;
     queueMicrotask(() => {
       if (this.#bindings !== generation) return;
@@ -234,7 +450,11 @@ export abstract class Part extends HTMLElement {
   }
 
   #clear(): void {
+    this.#boundGen = null;
     this.#sentence = null;
+    this.#session = null;
+    this.#borrowedSessionDraft = false;
+    this.#borrowedSessionSpeed = false;
     setData(this, 'error', null);
     if (failed.delete(this)) reconcile();
     for (const stop of this.#stops.splice(0)) stop();
@@ -245,14 +465,22 @@ export abstract class Part extends HTMLElement {
   async #bind(): Promise<void> {
     this.#clear();
     const binding = ++this.#bindings;
+    this.#boundGen = binding;
     const alive = () => binding === this.#bindings && !this.#bindScheduled && this.isConnected;
     let shared = false;
     try {
       let client = this.#client;
       if (!client) {
-        shared = true;
-        client = await connect();
-        shared = false;
+        const session = findSessionHost(this);
+        if (session) {
+          this.#session = session;
+          this.own(session._registerBorrower(this));
+          client = session.front;
+        } else {
+          shared = true;
+          client = await connect();
+          shared = false;
+        }
       }
       if (!alive()) return;
       this.#root = this.appendChild(h('span', { class: 'vsil' }));
@@ -311,3 +539,5 @@ export abstract class Part extends HTMLElement {
     return [button, why];
   }
 }
+
+export { VsilPartElement as Part };

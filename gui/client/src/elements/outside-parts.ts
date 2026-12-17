@@ -9,9 +9,10 @@ import type {
   Finding,
   Front,
   Intent,
+  LaunchDraft,
   Outside,
 } from '../index';
-import { pageIntent } from './page-intent';
+import { applyPageIntentAction, pageIntent } from './page-intent';
 import { Part, h, setData } from './part';
 
 let ids = 0;
@@ -30,13 +31,13 @@ const noneText = () => uiText('sil-kit-only');
 const prefixed = (finding: Finding, prefixes: readonly string[]) =>
   prefixes.some((prefix) => finding.code.startsWith(prefix));
 
-/** How long the part lets the page intent settle before it checks it (ms): a run of changes is checked once. */
+/** How long the part lets the draft settle before it checks it (ms): a run of changes is checked once. */
 const CHECK_DELAY_MS = 200;
 
 /** Keys that pass the select by, or close it: they do not open the choice. */
 const PASSING_KEYS = new Set(['Tab', 'Shift', 'Escape', 'Control', 'Alt', 'Meta']);
 
-const keyOf = (intent: Intent, file: string | undefined) => JSON.stringify([file ?? null, intent]);
+const keyOf = (intent: Intent, file: string | null) => JSON.stringify([file, intent]);
 
 /**
  * The lines of a check that are about connecting `network`: its own `connect-*` and `outside-*` findings; the
@@ -84,12 +85,25 @@ function targetText(target: ConnectTarget): string {
 /**
  * `<vsil-connect network="N">`: where network N of the next run is connected outside the simulation. The first choice
  * is SIL Kit only (`none`). The list of the GUI server's computer is asked for only when the user opens the select (a
- * press, or a key other than Tab, Escape and the modifiers). When the part leaves the page, or `network` or `file`
- * changes, N leaves `pageIntent.connect`: no run is connected by a choice that is not on the page. `file` names the
- * configuration file that the page starts (default: the start-up file, as `run.start`).
+ * press, or a key other than Tab, Escape and the modifiers). Writes through `LaunchDraft.setConnect(network, value)`
+ * and NEVER clears `connect` on DOM disconnect (preserving draft state across DOM detach/reattach and moves; file
+ * switches invalidate `connect` atomically inside `LaunchDraft`).
  */
 export class VsilConnectElement extends Part {
   static override observedAttributes = ['network', 'file'];
+
+  #draft: LaunchDraft | null = null;
+
+  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
+  get draft(): LaunchDraft | null {
+    return this.#draft;
+  }
+  set draft(value: LaunchDraft | null) {
+    const next = value ?? null;
+    if (next === this.#draft) return;
+    this.#draft = next;
+    this.requestRebind();
+  }
 
   get network(): string {
     return this.getAttribute('network') ?? '';
@@ -107,10 +121,18 @@ export class VsilConnectElement extends Part {
 
   constructor() {
     super();
-    this.upgrade('network', 'file');
+    this.upgrade('draft', 'network', 'file');
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
+    const explicitFile = this.getAttribute('file') || null;
+    const resolved = this.resolveDraftOrNull(client, this.#draft, {
+      explicitFile,
+      loadScenarios: 'on-demand',
+    });
+    const draft = resolved?.draft ?? null;
+    const frontMismatch = resolved?.frontMismatch ?? false;
+
     const network = this.getAttribute('network');
     if (!network) {
       throw new Error(
@@ -124,8 +146,42 @@ export class VsilConnectElement extends Part {
     root.append(select, notes, findings);
     setData(this, 'network', network);
 
-    const file = () => this.getAttribute('file') ?? client.status.get().file ?? undefined;
-    const chosen = () => pageIntent.get().connect?.[network] ?? 'none';
+    if (frontMismatch) {
+      select.disabled = true;
+      select.value = 'none';
+      setData(this, 'chosen', 'none');
+      setData(this, 'reason', 'client-mismatch');
+      this.own(() => {
+        setData(this, 'network', null);
+        setData(this, 'chosen', null);
+        setData(this, 'reverted', null);
+        setData(this, 'error', null);
+        setData(this, 'reason', null);
+      });
+      return;
+    }
+
+    const activeFile = (): string | null => {
+      if (draft !== null) return draft.get().file;
+      return explicitFile ?? pageIntent.getFile() ?? client.status.get().file ?? null;
+    };
+
+    const chosen = (): string => {
+      if (draft !== null) return draft.get().selection.connect[network] ?? 'none';
+      return pageIntent.get().connect?.[network] ?? 'none';
+    };
+
+    const currentCheckTarget = (): { readonly file: string; readonly intent: Intent } | null => {
+      if (draft !== null) {
+        if (frontMismatch) return null;
+        const req = draft.get().checkRequest;
+        return req !== null ? { file: req.file, intent: req.intent } : null;
+      }
+      const f = activeFile();
+      if (f === null) return null;
+      return { file: f, intent: pageIntent.get() };
+    };
+
     const say = (list: HTMLElement, lines: readonly string[]) =>
       list.replaceChildren(...lines.map((line) => h('li', {}, line)));
 
@@ -134,15 +190,16 @@ export class VsilConnectElement extends Part {
     let reverted: string | null = null;
     const sayNotes = () => say(notes, reverted === null ? listNotes : [...listNotes, reverted]);
 
-    /** Writes the choice into the page intent (`none`: the network is left out of `connect`). */
+    /** Writes the choice through `LaunchDraft.setConnect` (or `pageIntent` reducer on minimal test stubs). */
     const write = (value: string) => {
-      const connect = { ...pageIntent.get().connect };
-      if (value === 'none') delete connect[network];
-      else connect[network] = value;
-      pageIntent.update({ connect: Object.keys(connect).length > 0 ? connect : undefined });
+      if (draft !== null) {
+        draft.setConnect(network, value);
+      } else {
+        applyPageIntentAction({ type: 'set-connect', network, target: value });
+      }
     };
 
-    /** The option of a choice that the list does not have, shown as written (the page put it into the intent). */
+    /** The option of a choice that the list does not have, shown as written (the page put it into the draft). */
     let written: HTMLOptionElement | null = null;
     const show = () => {
       const value = chosen();
@@ -161,30 +218,63 @@ export class VsilConnectElement extends Part {
     /** The user has opened the choice: a refused check may list the network again (once). */
     let opened = false;
     let relisted = false;
+    let listSeq = 0;
     let listing: Promise<void> | null = null;
+    let listAbort: AbortController | null = null;
+
+    const abortList = () => {
+      const prev = listAbort;
+      listAbort = null;
+      prev?.abort();
+    };
+
     const list = (): Promise<void> => {
       if (listing) return listing; // one list at a time: a press and the keys that follow ask once
+      const requestedFile = activeFile();
+      if (requestedFile === null) return Promise.resolve();
+      const seq = ++listSeq;
+      abortList();
+      const ac = new AbortController();
+      listAbort = ac;
       select.setAttribute('aria-busy', 'true');
-      listing = client
-        .connections({ network }, { file: file() })
+      const current = client
+        .connections({ network }, { file: requestedFile, signal: ac.signal })
         .then(
           (entries) => {
-            if (!alive()) return;
+            if (
+              !alive() ||
+              seq !== listSeq ||
+              ac.signal.aborted ||
+              activeFile() !== requestedFile
+            ) {
+              return;
+            }
             setData(this, 'error', null);
             fill(entries);
           },
           (error: unknown) => {
-            if (!alive()) return;
+            if (
+              !alive() ||
+              seq !== listSeq ||
+              ac.signal.aborted ||
+              activeFile() !== requestedFile
+            ) {
+              return;
+            }
             setData(this, 'error', codeOf(error));
             listNotes = [messageOf(error)];
             sayNotes();
           },
         )
         .finally(() => {
-          listing = null;
-          select.removeAttribute('aria-busy');
+          if (seq === listSeq && listing === current) {
+            listing = null;
+            if (listAbort === ac) listAbort = null;
+            select.removeAttribute('aria-busy');
+          }
         });
-      return listing;
+      listing = current;
+      return current;
     };
 
     /** The targets in the answer's order, under the name of their backend; a backend that has no list is a note. */
@@ -208,7 +298,7 @@ export class VsilConnectElement extends Part {
         group.append(option);
       }
       // A choice that the new list cannot take goes back to none, and says so: the run is not connected to what was
-      // not listed
+      // not listed.
       const value = chosen();
       const offered = entries.find((e): e is ConnectTarget => !('error' in e) && e.value === value);
       if (value !== 'none' && !offered?.usable) {
@@ -227,27 +317,28 @@ export class VsilConnectElement extends Part {
     let checks = 0;
     let checked: string | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    /** The last check asked for: aborted when the intent changes, the choice goes back to none or the part leaves. */
+    /** The last check asked for: aborted when the draft changes, the choice goes back to none, or the part leaves. */
     let asking: AbortController | null = null;
     const stopAsking = () => {
-      asking?.abort();
+      const prev = asking;
       asking = null;
+      prev?.abort();
     };
+
     const check = () => {
-      const intent = pageIntent.get();
+      const target = currentCheckTarget();
+      if (target === null) return;
       const asked = ++checks;
-      checked = keyOf(intent, file());
+      checked = keyOf(target.intent, target.file);
       stopAsking();
       asking = new AbortController();
       const { signal } = asking;
-      // The parts and the screen of a page that check the same intent share one check (`check()` does). A check that
-      // still waits when this one is aborted is not sent (unless the screen still wants it)
-      client.check(intent, { file: file(), signal }).then(
+      client.check(target.intent, { file: target.file, signal }).then(
         (result) => {
           if (!alive() || asked !== checks || signal.aborted) return;
           relisted = false;
           findings.replaceChildren(
-            ...findingsFor(result, intent, network).map(({ text, finding }) => {
+            ...findingsFor(result, target.intent, network).map(({ text, finding }) => {
               const item = h('li', {}, text);
               setData(item, 'severity', finding.severity);
               setData(item, 'code', finding.code);
@@ -256,12 +347,12 @@ export class VsilConnectElement extends Part {
           );
         },
         (error: unknown) => {
-          // An abort is not a failure: the part has asked, or will ask, about the intent that replaced it
+          // An abort is not a failure: the part has asked, or will ask, about the intent that replaced it.
           if (!alive() || asked !== checks || signal.aborted) return;
           checked = null; // the same intent is checked again at its next change
           say(findings, [messageOf(error)]);
           // The server's last list does not have the choice (the file changed, or no list was made). After the user
-          // has opened the choice, list again once, and check again if the choice is still there
+          // has opened the choice, list again once, and check again if the choice is still there.
           if (codeOf(error) !== 'target-not-listed' || !opened || relisted) return;
           relisted = true;
           void list().then(() => {
@@ -271,19 +362,73 @@ export class VsilConnectElement extends Part {
       );
     };
 
-    /** The page intent changed: check it again after it settles, while this network has a choice. */
-    const changed = () => {
+    let observedFile: string | null = activeFile();
+
+    /** Resets local DOM options/notes/findings and aborts in-flight requests when the draft's file changes. */
+    const resetUiForFileChange = (nextFile: string | null) => {
+      observedFile = nextFile;
+      listSeq++;
+      listing = null;
+      select.removeAttribute('aria-busy');
+      opened = false;
+      relisted = false;
+      clearTimeout(timer);
+      checks++;
+      checked = null;
+      select.replaceChildren(new Option(noneText(), 'none'));
+      written = null;
+      listNotes = [];
+      reverted = null;
+      setData(this, 'reverted', null);
+      setData(this, 'error', null);
+      sayNotes();
+      findings.replaceChildren();
+      show();
+      // Abort in-flight list and check after resetting local state.
+      abortList();
+      stopAsking();
+    };
+
+    const sync = () => {
+      if (!alive()) return;
+      if (draft !== null && !frontMismatch) {
+        const snap = draft.get();
+        if (
+          !snap.disposed &&
+          snap.file !== null &&
+          snap.scenarios.status === 'idle' &&
+          !snap.selection.freeRun &&
+          snap.selection.scenario !== null &&
+          chosen() !== 'none'
+        ) {
+          void draft.reloadScenarios().catch(() => undefined);
+          if (!alive() || draft.get() !== snap) return;
+        }
+      }
+      const nextFile = activeFile();
+      if (nextFile !== observedFile) {
+        resetUiForFileChange(nextFile);
+        if (!alive() || activeFile() !== nextFile) return;
+      }
       show();
       clearTimeout(timer);
       if (chosen() === 'none') {
-        checks++; // an answer on its way is no longer about this choice
+        checks++;
         stopAsking();
         checked = null;
         findings.replaceChildren();
         return;
       }
-      if (keyOf(pageIntent.get(), file()) === checked) return;
-      stopAsking(); // the check of the intent before is not wanted any more
+      const target = currentCheckTarget();
+      if (target === null) {
+        checks++;
+        stopAsking();
+        checked = null;
+        findings.replaceChildren();
+        return;
+      }
+      if (keyOf(target.intent, target.file) === checked) return;
+      stopAsking();
       timer = setTimeout(check, CHECK_DELAY_MS);
     };
 
@@ -296,29 +441,45 @@ export class VsilConnectElement extends Part {
       if (!PASSING_KEYS.has(event.key)) open();
     });
     select.addEventListener('change', () => {
+      if (!alive()) return;
       reverted = null;
       setData(this, 'reverted', null);
       relisted = false;
       sayNotes();
       write(select.value);
     });
-    this.own(pageIntent.subscribe(changed));
+
+    if (draft !== null) {
+      this.own(draft.subscribe(sync));
+    } else {
+      this.own(pageIntent.subscribe(sync));
+      this.own(
+        watch(client.status, () => {
+          if (activeFile() !== observedFile) sync();
+        }),
+      );
+    }
     this.own(
       onUiTextChange(() => {
         const noneOption = [...select.options].find((o) => o.value === 'none');
         if (noneOption) noneOption.textContent = noneText();
       }),
     );
+    // Disconnect cleans up only local DOM/timers/requests; NEVER clears `connect` from the draft.
     this.own(() => {
       clearTimeout(timer);
+      abortList();
       stopAsking();
       checks++;
+      listSeq++;
+      listing = null;
+      select.removeAttribute('aria-busy');
       setData(this, 'network', null);
       setData(this, 'chosen', null);
       setData(this, 'reverted', null);
-      if (chosen() !== 'none') write('none'); // a choice that is not on the page connects nothing
+      setData(this, 'error', null);
     });
-    changed();
+    sync();
   }
 }
 

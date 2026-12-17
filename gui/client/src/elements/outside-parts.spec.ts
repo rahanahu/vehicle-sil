@@ -1,5 +1,9 @@
-import { ActionError } from '../index';
+import { ActionError, createFront } from '../index';
 import type { CheckResult, ConnectEntry, Finding, Outside } from '../index';
+import { FakeHttp } from '../testing/fake-http';
+import { FakeWebSockets } from '../testing/fake-web-socket';
+import { helloMsg } from '../testing/front-harness';
+import { buildProtocolExample } from '../testing/protocol-fixtures';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { pageIntent } from './index';
@@ -127,7 +131,7 @@ describe('<vsil-connect>', () => {
     expect(front.spies.connections).toHaveBeenCalledTimes(1);
     expect(front.spies.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
-      { file: 'simulation.yaml' },
+      { file: 'simulation.yaml', signal: expect.any(AbortSignal) },
     );
     expect(select.hasAttribute('aria-busy')).toBe(false);
     expect(options(select)).toEqual([
@@ -204,6 +208,7 @@ describe('<vsil-connect>', () => {
         ['ETH_EXT'],
       ),
     );
+    front.spies.scenarios.mockResolvedValue([{ name: 's.yaml', path: 's.yaml', title: null }]);
     pageIntent.update({ scenario: 's.yaml', connect: { CAN1: 'can0', CAN9: 'none' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
     const select = part.querySelector('select')!;
@@ -216,7 +221,7 @@ describe('<vsil-connect>', () => {
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(1);
     expect(front.spies.check).toHaveBeenCalledWith(
-      { scenario: 's.yaml', connect: { CAN1: 'can0', CAN9: 'none', ETH_EXT: 'eth0' } },
+      { scenario: 's.yaml', connect: { CAN1: 'can0', ETH_EXT: 'eth0' } },
       { file: 'simulation.yaml', signal: expect.any(AbortSignal) },
     );
     expect(lines(part, 'vsil-findings')).toEqual(['shared.', 'real time.', 'CAN1: a loop.']);
@@ -307,7 +312,7 @@ describe('<vsil-connect>', () => {
     await settleCheck();
     expect(signal(0).aborted).toBe(false);
     // The screen changed the intent: the check of the intent before is not wanted
-    pageIntent.update({ speed: 2 });
+    pageIntent.update({ time_policy: 'free' });
     expect(signal(0).aborted).toBe(true);
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(2);
@@ -323,7 +328,7 @@ describe('<vsil-connect>', () => {
     await settleCheck();
     expect(front.spies.check).toHaveBeenCalledTimes(3);
     expect(lines(part, 'vsil-findings')).toEqual([]);
-    pageIntent.update({ speed: undefined });
+    pageIntent.update({ time_policy: undefined });
   });
 
   it('drops the answer of a check that a newer choice has overtaken', async () => {
@@ -449,21 +454,23 @@ describe('<vsil-connect>', () => {
     expect(part.dataset['error']).toBeUndefined();
   });
 
-  it('takes its network out of the page intent when it leaves or its network changes', async () => {
+  it('preserves connect in pageIntent on DOM disconnect and attribute change (never wipes draft on disconnect) while stopping checks', async () => {
     const front = fakeFront();
     pageIntent.update({ connect: { ETH_A: 'eth0', CAN1: 'can0' } });
     const part = await mount('vsil-connect', front, { network: 'ETH_A' });
     part.setAttribute('network', 'ETH_B');
     await settle();
-    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0' });
+    // Preserved across attribute change and DOM disconnect; only explicit selection or file change clears it.
+    expect(pageIntent.get().connect).toEqual({ ETH_A: 'eth0', CAN1: 'can0' });
     pageIntent.update({ connect: { CAN1: 'can0', ETH_B: 'eth1' } });
     part.remove();
-    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0' });
+    expect(pageIntent.get().connect).toEqual({ CAN1: 'can0', ETH_B: 'eth1' });
     await settleCheck();
     expect(front.spies.check).not.toHaveBeenCalled(); // nothing is checked for a part that has left
+    expect(front.subscriptions()).toBe(0);
   });
 
-  it('lists and checks the file that its file attribute names, and drops its choice when the file changes', async () => {
+  it('lists and checks the file that its file attribute names with AbortSignal, and clears connect when pageIntent changes file', async () => {
     const front = fakeFront();
     front.spies.connections.mockResolvedValue(LIST);
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT', file: 'connect.yaml' });
@@ -472,7 +479,7 @@ describe('<vsil-connect>', () => {
     await settle();
     expect(front.spies.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
-      { file: 'connect.yaml' },
+      { file: 'connect.yaml', signal: expect.any(AbortSignal) },
     );
     select.value = 'eth0';
     select.dispatchEvent(new Event('change'));
@@ -481,7 +488,7 @@ describe('<vsil-connect>', () => {
       { connect: { ETH_EXT: 'eth0' } },
       { file: 'connect.yaml', signal: expect.any(AbortSignal) },
     );
-    part.setAttribute('file', 'other.yaml');
+    pageIntent.setFile('other.yaml');
     await settle();
     expect(pageIntent.get().connect).toBeUndefined();
     part.remove();
@@ -498,6 +505,261 @@ describe('<vsil-connect>', () => {
     expect(front.subscriptions()).toBe(0);
     expect(part.dataset['network']).toBeUndefined();
   });
+
+  it('drops bridge choice, invalidates late A/A->B->A lists and retries on session file change while keeping explicit-file, other-network, unrelated-intent, and sibling-session state', async () => {
+    const front1 = fakeFront();
+    front1.cells.status.patch({ file: 'connect.yaml' });
+    front1.spies.configs.mockResolvedValue({
+      files: [
+        { path: 'connect.yaml', simulation: true },
+        { path: 'simulation.yaml', simulation: true },
+      ],
+      truncated: false,
+    });
+    const front2 = fakeFront();
+    front2.cells.status.patch({ file: 'connect.yaml' });
+
+    const session1 = document.createElement('vsil-session');
+    session1.client = front1;
+    const cfg = document.createElement('vsil-config-select');
+    const run = document.createElement('vsil-run-controls');
+    const bridge = document.createElement('vsil-connect');
+    bridge.network = 'ETH_EXT';
+    const fixedBridge = document.createElement('vsil-connect');
+    fixedBridge.network = 'CAN_FIXED';
+    fixedBridge.file = 'fixed.yaml';
+    session1.append(cfg, run, bridge, fixedBridge);
+
+    const session2 = document.createElement('vsil-session');
+    session2.client = front2;
+    const siblingBridge = document.createElement('vsil-connect');
+    siblingBridge.network = 'ETH_EXT';
+    session2.append(siblingBridge);
+
+    document.body.append(session1, session2);
+    await settle();
+
+    const cfgSel = cfg.querySelector('select')!;
+    const ethSel = bridge.querySelector('select')!;
+    const fixedSel = fixedBridge.querySelector('select')!;
+    const sibSel = siblingBridge.querySelector('select')!;
+
+    // 1. Deliberate connection on file A is preserved across unrelated speed preference updates,
+    // and explicit-file `fixedBridge` (`fixed.yaml`) is isolated in its own fixed-file draft (NEVER mixed into connect.yaml).
+    front1.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValueOnce(LIST);
+    front2.spies.connections.mockResolvedValueOnce(LIST);
+    await open(ethSel);
+    await open(fixedSel);
+    await open(sibSel);
+    choose(ethSel, 'eth0');
+    choose(fixedSel, 'eth1');
+    choose(sibSel, 'eth0');
+
+    await session1.speedPreference.set(2);
+    expect(session1.draft.get().selection.connect).toEqual({ ETH_EXT: 'eth0' });
+    expect(fixedSel.value).toBe('eth1');
+
+    // Because ETH_EXT is connected under default realtime policy, LaunchDraft omits speed from POST /api/run while preserving preferred speed.
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    await settle();
+    expect(front1.spies.start).toHaveBeenLastCalledWith(
+      { connect: { ETH_EXT: 'eth0' } },
+      { file: 'connect.yaml' },
+    );
+    expect(session1.speedPreference.get().preferred).toBe(2);
+
+    // 2. Switching config A -> B synchronously drops ETH_EXT before Start, while keeping isolated fixedBridge and sibling session2.
+    choose(cfgSel, 'simulation.yaml');
+    expect(session1.draft.get().selection.connect).toEqual({});
+    expect(session2.draft.get().selection.connect).toEqual({ ETH_EXT: 'eth0' });
+    expect(fixedSel.value).toBe('eth1');
+    expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    await settle();
+    expect(front1.spies.start).toHaveBeenLastCalledWith({ speed: 2 }, { file: 'simulation.yaml' });
+
+    // 3. Late connections() response from B must NOT leak into A, and A -> B -> A must not clobber new B request state.
+    const lateB = deferred<ConnectEntry[]>();
+    let lateSignal: AbortSignal | undefined;
+    front1.spies.connections.mockImplementationOnce(
+      (_req: unknown, opts?: { file?: string; signal?: AbortSignal }) => {
+        lateSignal = opts?.signal;
+        return lateB.promise;
+      },
+    );
+    ethSel.dispatchEvent(new Event('pointerdown'));
+    expect(ethSel.getAttribute('aria-busy')).toBe('true');
+
+    // Switch B -> A -> B while lateB is still pending -> lateSignal is aborted immediately.
+    choose(cfgSel, 'connect.yaml');
+    expect(lateSignal?.aborted).toBe(true);
+    expect(ethSel.hasAttribute('aria-busy')).toBe(false);
+    choose(cfgSel, 'simulation.yaml');
+
+    const freshB = deferred<ConnectEntry[]>();
+    front1.spies.connections.mockReturnValueOnce(freshB.promise);
+    ethSel.dispatchEvent(new Event('pointerdown'));
+    expect(ethSel.getAttribute('aria-busy')).toBe('true');
+
+    // Late resolution from the earlier B request must be ignored and must NOT clear freshB's aria-busy.
+    lateB.resolve(LIST);
+    await settle();
+    expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
+    expect(ethSel.getAttribute('aria-busy')).toBe('true');
+
+    // Fresh B list resolves cleanly and lets user select a new target on B.
+    freshB.resolve([
+      {
+        backend: 'packet',
+        value: 'ethB0',
+        label: 'ethB0',
+        detail: 'up',
+        usable: true,
+        reason: null,
+      },
+    ]);
+    await settle();
+    expect(ethSel.hasAttribute('aria-busy')).toBe(false);
+    choose(ethSel, 'ethB0');
+    run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+    expect(front1.spies.start).toHaveBeenLastCalledWith(
+      { connect: { ETH_EXT: 'ethB0' } },
+      { file: 'simulation.yaml' },
+    );
+
+    // 4. In-flight target-not-listed retry on B is invalidated when switching back to A.
+    const retryList = deferred<ConnectEntry[]>();
+    front1.spies.check.mockImplementationOnce((_intent: unknown, opts?: { file?: string }) =>
+      opts?.file === 'simulation.yaml'
+        ? Promise.reject(new ActionError('target-not-listed', 'list again', 'refused'))
+        : Promise.resolve(checked([])),
+    );
+    front1.spies.connections.mockReturnValueOnce(retryList.promise);
+    await settleCheck();
+    const callsBeforeSwitch = front1.spies.check.mock.calls.length;
+    choose(cfgSel, 'connect.yaml');
+    retryList.resolve(LIST);
+    await settle();
+    await settleCheck();
+    expect(front1.spies.check.mock.calls.length).toBe(callsBeforeSwitch);
+    expect(options(ethSel)).toEqual([['none', 'SIL Kit only (not connected)', false]]);
+    expect(session1.draft.get().selection.connect).toEqual({});
+    expect(fixedSel.value).toBe('eth1');
+  });
+
+  for (const early of [false, true]) {
+    it(
+      'never carries the old bridge into a synchronous Start from a LaunchDraft observer registered ' +
+        (early ? 'before' : 'after') +
+        ' the elements, while keeping isolated fixed-file, sibling-session, and post-switch selections',
+      async () => {
+        const example = (name: string) =>
+          (buildProtocolExample(name) as { response: Record<string, unknown> }).response;
+        const fileA = 'connect.yaml';
+        const fileB = 'simulation.yaml';
+        const http = new FakeHttp();
+        const sockets = new FakeWebSockets();
+        const front = createFront({
+          baseUrl: 'http://test.invalid/',
+          token: 'tok',
+          http: http.transport,
+          socket: sockets.factory,
+          batchMs: 0,
+        });
+        const siblingFront = fakeFront();
+        const cleanups: (() => void)[] = [() => front.close()];
+        try {
+          const session = document.createElement('vsil-session');
+          session.client = front;
+          const config = document.createElement('vsil-config-select');
+          const run = document.createElement('vsil-run-controls');
+          const bridge = document.createElement('vsil-connect');
+          bridge.network = 'ETH_EXT';
+          const fixedBridge = document.createElement('vsil-connect');
+          fixedBridge.network = 'CAN_FIXED';
+          fixedBridge.file = 'fixed.yaml';
+          session.append(config, run, bridge, fixedBridge);
+
+          const siblingSession = document.createElement('vsil-session');
+          siblingSession.client = siblingFront;
+          const siblingBridge = document.createElement('vsil-connect');
+          siblingBridge.network = 'ETH_EXT';
+          siblingSession.append(siblingBridge);
+
+          let fired = false;
+          const arm = () => {
+            const off = session.draft.subscribe((snap) => {
+              if (fired || snap.file !== fileB) return;
+              fired = true;
+              run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+            });
+            cleanups.push(off);
+          };
+          if (early) arm();
+
+          document.body.append(session, siblingSession);
+          await settle();
+          http.expectOne('api/app').flush({ ...example('app'), initial_file: fileA });
+          const ws = sockets.last();
+          ws.open();
+          ws.send({ ...helloMsg(), stream_seq: 1 });
+          ws.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+          await settle();
+          http.expectOne('api/configs').flush(example('configs'));
+          await settle();
+          expect(config.querySelector('select')!.value).toBe(fileA);
+
+          // Select ETH_EXT=fake0 on file A, OTHER_NET=can1 on file A, and sibling session ETH_EXT=sib0.
+          const ethSel = bridge.querySelector('select')!;
+          ethSel.dispatchEvent(new Event('pointerdown'));
+          await settle();
+          http.expectOne('api/connections').flush(example('connections'));
+          await settle();
+          choose(ethSel, 'fake0');
+          session.draft.setConnect('OTHER_NET', 'can1');
+          siblingSession.draft.setConnect('ETH_EXT', 'sib0');
+          expect(session.draft.get().selection.connect).toEqual({
+            ETH_EXT: 'fake0',
+            OTHER_NET: 'can1',
+          });
+
+          if (!early) arm();
+          choose(config.querySelector('select')!, fileB);
+          const firstReq = http.expectOne('api/run');
+          const body = firstReq.request.body as {
+            file: string;
+            connect?: Record<string, string>;
+          };
+          // Switching A -> B atomically clears ALL file-A connect mappings (even OTHER_NET with no mounted element).
+          expect(session.draft.get().selection.connect).toEqual({});
+          expect(siblingSession.draft.get().selection.connect).toEqual({ ETH_EXT: 'sib0' });
+          expect(body.file).toBe(fileB);
+          expect(body.connect).toBeUndefined();
+          firstReq.flush({ run_id: '1' });
+          await settle();
+
+          // Explicit selection written AFTER switching back to file A inside an early observer is preserved.
+          let armedPostSwitch = false;
+          const offPost = session.draft.subscribe((snap) => {
+            if (armedPostSwitch || snap.file !== fileA) return;
+            armedPostSwitch = true;
+            session.draft.setConnect('ETH_EXT', 'freshA0');
+            run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
+          });
+          cleanups.push(offPost);
+          choose(config.querySelector('select')!, fileA);
+          const secondBody = http.expectOne('api/run').request.body as {
+            file: string;
+            connect?: Record<string, string>;
+          };
+          expect(secondBody.file).toBe(fileA);
+          expect(secondBody.connect).toEqual({ ETH_EXT: 'freshA0' });
+        } finally {
+          for (const fn of cleanups.splice(0)) fn();
+        }
+      },
+    );
+  }
 });
 
 const outside = (fields: Partial<Outside> = {}): Outside => ({

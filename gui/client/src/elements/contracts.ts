@@ -1,7 +1,15 @@
-// Single source of truth for the attributes, JS properties and custom events of all `vsil-*` custom elements.
+// Single source of truth for the attributes, JS properties and custom events of all 21 `vsil-*` custom elements.
 // Framework adapters (`@vehicle-sil/gui-client/react`, `/vue`, `/svelte`) derive their types from this map and
 // `VehicleSilTimelineContract` without duplicating element tables or pulling framework packages into core types.
-import type { ActionError, Front, Intent, WriteResult } from '../index';
+import type {
+  ActionError,
+  Front,
+  FrontStatus,
+  Intent,
+  LaunchDraft,
+  SpeedPreference,
+  WriteResult,
+} from '../index';
 import type { VsilBusGatesElement } from './bus-parts';
 import type { VsilConnectElement, VsilOutsideElement } from './outside-parts';
 import type {
@@ -16,7 +24,9 @@ import type {
   VsilTimelineElement,
   VsilVariantSelectElement,
 } from './scenario-parts';
+import type { VsilConfigSelectElement, VsilSessionElement } from './session-part';
 import type {
+  VsilMeterElement,
   VsilMomentaryElement,
   VsilNumberElement,
   VsilSelectElement,
@@ -42,9 +52,9 @@ export interface ElementContract<
 /** HTML boolean attribute value accepted in markup (`<el attr>`, `attr=""`, `attr={true}`). Use the camelCase JS property for dynamic boolean `false` bindings. */
 export type BooleanAttr = true | '';
 
-/** Properties common to every `Part` custom element. */
+/** Properties common to every `VsilPartElement` custom element (`exactOptionalPropertyTypes`-safe). */
 export interface VsilPartProps {
-  client?: Front | null;
+  client?: Front | null | undefined;
 }
 
 /** Detail of the `vsil-write-queued` event: the write reached the ECU queue (`seq` assigned). */
@@ -68,7 +78,7 @@ export interface WriteFailure {
   readonly name: string;
   readonly value: number | boolean | string;
   readonly error: ActionError;
-  readonly seq?: number;
+  readonly seq?: number | undefined;
 }
 
 /** Detail of the `vsil-write-result` event: either applied (`ok: true`) or failed (`ok: false`). */
@@ -80,205 +90,278 @@ export interface VsilWriteEventMap {
   'vsil-write-result': CustomEvent<WriteOutcome>;
 }
 
-/** Contracts of all 18 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements`. */
+/** Custom DOM events dispatched by `<vsil-session>`. */
+export interface VsilSessionEventMap {
+  'vsil-status': CustomEvent<FrontStatus>;
+}
+
+/** Custom DOM events dispatched by `<vsil-config-select>`. */
+export interface VsilConfigSelectEventMap {
+  'vsil-config-change': CustomEvent<{ readonly file: string | null }>;
+}
+
+/** Contracts of all 21 `vsil-*` custom elements defined by `@vehicle-sil/gui-client/elements` (`exactOptionalPropertyTypes`-safe). */
 export interface VsilElementContracts {
+  'vsil-session': ElementContract<
+    VsilSessionElement,
+    {
+      url?: string | undefined;
+      token?: string | undefined;
+      'watch-period-ms'?: string | number | undefined;
+      file?: string | undefined;
+      'file-mode'?: string | undefined;
+    },
+    VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
+      speedPreference?: SpeedPreference | null | undefined;
+      url?: string | null | undefined;
+      token?: string | null | undefined;
+      watchPeriodMs?: number | string | null | undefined;
+      file?: string | null | undefined;
+      fileMode?: string | null | undefined;
+    },
+    VsilSessionEventMap
+  >;
+  'vsil-config-select': ElementContract<
+    VsilConfigSelectElement,
+    {
+      value?: string | undefined;
+    },
+    VsilPartProps & {
+      draft?: LaunchDraft | null | undefined;
+      value?: string | null | undefined;
+    },
+    VsilConfigSelectEventMap
+  >;
   'vsil-status': ElementContract<VsilStatusElement, Record<never, never>, VsilPartProps>;
   'vsil-run-controls': ElementContract<
     VsilRunControlsElement,
     {
-      'label-start'?: string;
-      'label-stop'?: string;
-      'label-force-stop'?: string;
-      file?: string;
-      'start-paused'?: BooleanAttr;
-      'record-can'?: BooleanAttr;
-      'record-events'?: BooleanAttr;
+      'label-start'?: string | undefined;
+      'label-stop'?: string | undefined;
+      'label-force-stop'?: string | undefined;
+      file?: string | undefined;
+      'start-paused'?: BooleanAttr | undefined;
+      'record-can'?: BooleanAttr | undefined;
+      'record-events'?: BooleanAttr | undefined;
+      'free-run'?: BooleanAttr | undefined;
     },
     VsilPartProps & {
-      intent?: Intent | null;
-      labelStart?: string | null;
-      labelStop?: string | null;
-      labelForceStop?: string | null;
-      file?: string | null;
-      startPaused?: boolean;
-      recordCan?: boolean;
-      recordEvents?: boolean;
+      draft?: LaunchDraft | null | undefined;
+      intent?: Intent | null | undefined;
+      labelStart?: string | null | undefined;
+      labelStop?: string | null | undefined;
+      labelForceStop?: string | null | undefined;
+      file?: string | null | undefined;
+      startPaused?: boolean | undefined;
+      recordCan?: boolean | undefined;
+      recordEvents?: boolean | undefined;
+      freeRun?: boolean | undefined;
     }
   >;
   'vsil-time-controls': ElementContract<
     VsilTimeControlsElement,
     {
-      speeds?: string;
-      'step-ms'?: string | number;
-      'label-pause'?: string;
-      'label-resume'?: string;
-      'label-step'?: string;
-      'label-run-until'?: string;
+      speeds?: string | undefined;
+      'step-ms'?: string | number | undefined;
+      'label-pause'?: string | undefined;
+      'label-resume'?: string | undefined;
+      'label-step'?: string | undefined;
+      'label-run-until'?: string | undefined;
     },
     VsilPartProps & {
-      speeds?: string | null;
-      stepMs?: number | string | null;
-      labelPause?: string | null;
-      labelResume?: string | null;
-      labelStep?: string | null;
-      labelRunUntil?: string | null;
+      speedPreference?: SpeedPreference | null | undefined;
+      speeds?: string | null | undefined;
+      stepMs?: number | string | null | undefined;
+      labelPause?: string | null | undefined;
+      labelResume?: string | null | undefined;
+      labelStep?: string | null | undefined;
+      labelRunUntil?: string | null | undefined;
     }
   >;
   'vsil-value': ElementContract<
     VsilValueElement,
     {
-      variable?: string;
-      'period-ms'?: string | number;
-      on?: string;
-      off?: string;
-      'no-unit'?: BooleanAttr;
-      quiet?: string;
+      variable?: string | undefined;
+      'period-ms'?: string | number | undefined;
+      on?: string | undefined;
+      off?: string | undefined;
+      'no-unit'?: BooleanAttr | undefined;
+      quiet?: string | undefined;
     },
     VsilPartProps & {
-      variable?: string | null;
-      periodMs?: number | string | null;
-      on?: string | null;
-      off?: string | null;
-      noUnit?: boolean;
-      quiet?: string | null;
+      variable?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
+      on?: string | null | undefined;
+      off?: string | null | undefined;
+      noUnit?: boolean | undefined;
+      quiet?: string | null | undefined;
+    }
+  >;
+  'vsil-meter': ElementContract<
+    VsilMeterElement,
+    {
+      variable?: string | undefined;
+      'period-ms'?: string | number | undefined;
+      min?: string | number | undefined;
+      max?: string | number | undefined;
+      low?: string | number | undefined;
+      high?: string | number | undefined;
+      optimum?: string | number | undefined;
+      'no-unit'?: BooleanAttr | undefined;
+      quiet?: string | undefined;
+    },
+    VsilPartProps & {
+      variable?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
+      min?: number | string | null | undefined;
+      max?: number | string | null | undefined;
+      low?: number | string | null | undefined;
+      high?: number | string | null | undefined;
+      optimum?: number | string | null | undefined;
+      noUnit?: boolean | undefined;
+      quiet?: string | null | undefined;
     }
   >;
   'vsil-slider': ElementContract<
     VsilSliderElement,
     {
-      variable?: string;
-      'period-ms'?: string | number;
-      step?: string | number;
-      min?: string | number;
-      max?: string | number;
-      quiet?: string;
+      variable?: string | undefined;
+      'period-ms'?: string | number | undefined;
+      step?: string | number | undefined;
+      min?: string | number | undefined;
+      max?: string | number | undefined;
+      quiet?: string | undefined;
     },
     VsilPartProps & {
-      variable?: string | null;
-      periodMs?: number | string | null;
-      step?: number | string | null;
-      min?: number | string | null;
-      max?: number | string | null;
-      quiet?: string | null;
+      variable?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
+      step?: number | string | null | undefined;
+      min?: number | string | null | undefined;
+      max?: number | string | null | undefined;
+      quiet?: string | null | undefined;
     },
     VsilWriteEventMap
   >;
   'vsil-number': ElementContract<
     VsilNumberElement,
     {
-      variable?: string;
-      'period-ms'?: string | number;
-      step?: string | number;
-      min?: string | number;
-      max?: string | number;
-      label?: string;
-      quiet?: string;
+      variable?: string | undefined;
+      'period-ms'?: string | number | undefined;
+      step?: string | number | undefined;
+      min?: string | number | undefined;
+      max?: string | number | undefined;
+      label?: string | undefined;
+      quiet?: string | undefined;
     },
     VsilPartProps & {
-      variable?: string | null;
-      periodMs?: number | string | null;
-      step?: number | string | null;
-      min?: number | string | null;
-      max?: number | string | null;
-      label?: string | null;
-      quiet?: string | null;
+      variable?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
+      step?: number | string | null | undefined;
+      min?: number | string | null | undefined;
+      max?: number | string | null | undefined;
+      label?: string | null | undefined;
+      quiet?: string | null | undefined;
     },
     VsilWriteEventMap
   >;
   'vsil-select': ElementContract<
     VsilSelectElement,
     {
-      variable?: string;
-      'period-ms'?: string | number;
-      quiet?: string;
+      variable?: string | undefined;
+      'period-ms'?: string | number | undefined;
+      quiet?: string | undefined;
     },
     VsilPartProps & {
-      variable?: string | null;
-      periodMs?: number | string | null;
-      quiet?: string | null;
+      variable?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
+      quiet?: string | null | undefined;
     },
     VsilWriteEventMap
   >;
   'vsil-switch': ElementContract<
     VsilSwitchElement,
     {
-      variable?: string;
-      'period-ms'?: string | number;
-      on?: string;
-      off?: string;
-      quiet?: string;
+      variable?: string | undefined;
+      'period-ms'?: string | number | undefined;
+      on?: string | undefined;
+      off?: string | undefined;
+      quiet?: string | undefined;
     },
     VsilPartProps & {
-      variable?: string | null;
-      periodMs?: number | string | null;
-      on?: string | null;
-      off?: string | null;
-      quiet?: string | null;
+      variable?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
+      on?: string | null | undefined;
+      off?: string | null | undefined;
+      quiet?: string | null | undefined;
     },
     VsilWriteEventMap
   >;
   'vsil-momentary': ElementContract<
     VsilMomentaryElement,
     {
-      variable?: string;
-      'period-ms'?: string | number;
-      on?: string | number | boolean;
-      off?: string | number | boolean;
-      'allow-while-paused'?: BooleanAttr;
-      label?: string;
-      quiet?: string;
+      variable?: string | undefined;
+      'period-ms'?: string | number | undefined;
+      on?: string | number | boolean | undefined;
+      off?: string | number | boolean | undefined;
+      'allow-while-paused'?: BooleanAttr | undefined;
+      label?: string | undefined;
+      quiet?: string | undefined;
     },
     VsilPartProps & {
-      variable?: string | null;
-      periodMs?: number | string | null;
-      on?: string | number | boolean | null;
-      off?: string | number | boolean | null;
-      allowWhilePaused?: boolean;
-      label?: string | null;
-      quiet?: string | null;
+      variable?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
+      on?: string | number | boolean | null | undefined;
+      off?: string | number | boolean | null | undefined;
+      allowWhilePaused?: boolean | undefined;
+      label?: string | null | undefined;
+      quiet?: string | null | undefined;
     }
   >;
   'vsil-write': ElementContract<
     VsilWriteElement,
     {
-      variable?: string;
-      'period-ms'?: string | number;
-      value?: string;
-      label?: string;
+      variable?: string | undefined;
+      'period-ms'?: string | number | undefined;
+      value?: string | undefined;
+      label?: string | undefined;
     },
     VsilPartProps & {
-      variable?: string | null;
-      periodMs?: number | string | null;
-      value?: string | number | boolean | null;
-      label?: string | null;
+      variable?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
+      value?: string | number | boolean | null | undefined;
+      label?: string | null | undefined;
     },
     VsilWriteEventMap
   >;
   'vsil-scenario-select': ElementContract<
     VsilScenarioSelectElement,
     {
-      file?: string;
+      file?: string | undefined;
     },
     VsilPartProps & {
-      file?: string | null;
+      draft?: LaunchDraft | null | undefined;
+      file?: string | null | undefined;
     }
   >;
   'vsil-variant-select': ElementContract<
     VsilVariantSelectElement,
     {
-      file?: string;
+      file?: string | undefined;
     },
     VsilPartProps & {
-      file?: string | null;
+      draft?: LaunchDraft | null | undefined;
+      file?: string | null | undefined;
     }
   >;
   'vsil-case-select': ElementContract<
     VsilCaseSelectElement,
     {
-      file?: string;
+      file?: string | undefined;
     },
     VsilPartProps & {
-      file?: string | null;
+      draft?: LaunchDraft | null | undefined;
+      file?: string | null | undefined;
     }
   >;
   'vsil-scenario-result': ElementContract<
@@ -290,26 +373,27 @@ export interface VsilElementContracts {
   'vsil-connect': ElementContract<
     VsilConnectElement,
     {
-      network?: string;
-      file?: string;
+      network?: string | undefined;
+      file?: string | undefined;
     },
     VsilPartProps & {
-      network?: string | null;
-      file?: string | null;
+      draft?: LaunchDraft | null | undefined;
+      network?: string | null | undefined;
+      file?: string | null | undefined;
     }
   >;
   'vsil-outside': ElementContract<VsilOutsideElement, Record<never, never>, VsilPartProps>;
   'vsil-bus-gates': ElementContract<
     VsilBusGatesElement,
     {
-      peer?: string;
-      network?: string;
-      'period-ms'?: string | number;
+      peer?: string | undefined;
+      network?: string | undefined;
+      'period-ms'?: string | number | undefined;
     },
     VsilPartProps & {
-      peer?: string | null;
-      network?: string | null;
-      periodMs?: number | string | null;
+      peer?: string | null | undefined;
+      network?: string | null | undefined;
+      periodMs?: number | string | null | undefined;
     },
     VsilWriteEventMap
   >;

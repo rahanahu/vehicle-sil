@@ -3,7 +3,9 @@ import type { VehicleSilTimelineContract } from '../../../timeline/vehicle-sil-t
 import { fakeFront, viewOf } from './fake-front';
 import './index';
 import type {
+  VsilConfigSelectEventMap,
   VsilElementContracts,
+  VsilSessionEventMap,
   VsilWriteEventMap,
   WriteOutcome,
   WriteQueuedInfo,
@@ -43,11 +45,27 @@ type CheckWritable = {
   ) => void;
 };
 const _writableVsil: CheckWritable = {
+  'vsil-session': (el, p) => {
+    el.client = p.client;
+    el.draft = p.draft;
+    el.speedPreference = p.speedPreference;
+    el.url = p.url;
+    el.token = p.token;
+    el.watchPeriodMs = p.watchPeriodMs;
+    el.file = p.file;
+    el.fileMode = p.fileMode;
+  },
+  'vsil-config-select': (el, p) => {
+    el.client = p.client;
+    el.draft = p.draft;
+    el.value = p.value;
+  },
   'vsil-status': (el, p) => {
     el.client = p.client;
   },
   'vsil-run-controls': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.intent = p.intent;
     el.labelStart = p.labelStart;
     el.labelStop = p.labelStop;
@@ -56,9 +74,11 @@ const _writableVsil: CheckWritable = {
     el.startPaused = p.startPaused;
     el.recordCan = p.recordCan;
     el.recordEvents = p.recordEvents;
+    el.freeRun = p.freeRun;
   },
   'vsil-time-controls': (el, p) => {
     el.client = p.client;
+    el.speedPreference = p.speedPreference;
     el.speeds = p.speeds;
     el.stepMs = p.stepMs;
     el.labelPause = p.labelPause;
@@ -72,6 +92,18 @@ const _writableVsil: CheckWritable = {
     el.periodMs = p.periodMs;
     el.on = p.on;
     el.off = p.off;
+    el.noUnit = p.noUnit;
+    el.quiet = p.quiet;
+  },
+  'vsil-meter': (el, p) => {
+    el.client = p.client;
+    el.variable = p.variable;
+    el.periodMs = p.periodMs;
+    el.min = p.min;
+    el.max = p.max;
+    el.low = p.low;
+    el.high = p.high;
+    el.optimum = p.optimum;
     el.noUnit = p.noUnit;
     el.quiet = p.quiet;
   },
@@ -127,14 +159,17 @@ const _writableVsil: CheckWritable = {
   },
   'vsil-scenario-select': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.file = p.file;
   },
   'vsil-variant-select': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.file = p.file;
   },
   'vsil-case-select': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.file = p.file;
   },
   'vsil-scenario-result': (el, p) => {
@@ -145,6 +180,7 @@ const _writableVsil: CheckWritable = {
   },
   'vsil-connect': (el, p) => {
     el.client = p.client;
+    el.draft = p.draft;
     el.network = p.network;
     el.file = p.file;
   },
@@ -188,6 +224,14 @@ const _writableTimeline = (
   void [_loaded, _loadedCompare];
 };
 
+const _sessionEventsMatch: AssertExact<
+  VsilElementContracts['vsil-session']['events'],
+  VsilSessionEventMap
+> = true;
+const _configSelectEventsMatch: AssertExact<
+  VsilElementContracts['vsil-config-select']['events'],
+  VsilConfigSelectEventMap
+> = true;
 const _sliderEventsMatch: AssertExact<
   VsilElementContracts['vsil-slider']['events'],
   VsilWriteEventMap
@@ -264,6 +308,8 @@ void [
   _elementsMatch,
   _writableVsil,
   _writableTimeline,
+  _sessionEventsMatch,
+  _configSelectEventsMatch,
   _sliderEventsMatch,
   _numberEventsMatch,
   _selectEventsMatch,
@@ -274,10 +320,13 @@ void [
 ];
 
 const ALL_VSIL_TAGS: (keyof VsilElementContracts)[] = [
+  'vsil-session',
+  'vsil-config-select',
   'vsil-status',
   'vsil-run-controls',
   'vsil-time-controls',
   'vsil-value',
+  'vsil-meter',
   'vsil-slider',
   'vsil-number',
   'vsil-select',
@@ -314,7 +363,72 @@ describe('vsil-* element contracts and property reflection', () => {
         expect(hasAccessor(el, prop), `${tag}.${prop} (from ${attr})`).toBe(true);
       }
     }
-    expect(totalObserved).toBe(59);
+    expect(totalObserved).toBe(75);
+  });
+
+  it('reflects vsil-session, vsil-config-select, and vsil-meter properties to attributes', async () => {
+    const front = fakeFront();
+
+    const session = document.createElement('vsil-session');
+    session.client = front;
+    session.url = 'http://127.0.0.1:8765/';
+    session.token = 'secret';
+    session.watchPeriodMs = 50;
+    expect([session.url, session.token, session.watchPeriodMs]).toEqual([
+      'http://127.0.0.1:8765/',
+      'secret',
+      '50',
+    ]);
+    expect([
+      session.getAttribute('url'),
+      session.getAttribute('token'),
+      session.getAttribute('watch-period-ms'),
+    ]).toEqual(['http://127.0.0.1:8765/', 'secret', '50']);
+    session.url = null;
+    session.token = '';
+    session.watchPeriodMs = null;
+    expect(session.hasAttribute('url')).toBe(false);
+    expect(session.hasAttribute('token')).toBe(false);
+    expect(session.hasAttribute('watch-period-ms')).toBe(false);
+
+    const configSel = document.createElement('vsil-config-select');
+    configSel.client = front;
+    configSel.value = 'simulation.yaml';
+    expect(configSel.value).toBe('simulation.yaml');
+    expect(configSel.getAttribute('value')).toBe('simulation.yaml');
+    configSel.value = null;
+    expect(configSel.hasAttribute('value')).toBe(false);
+
+    const meter = document.createElement('vsil-meter');
+    meter.client = front;
+    meter.variable = 'Engine.engine.speed';
+    meter.min = 0;
+    meter.max = 4000;
+    meter.low = 500;
+    meter.high = 3500;
+    meter.optimum = 2000;
+    meter.noUnit = true;
+    meter.quiet = 'waiting';
+    document.body.append(meter);
+    await settle();
+    expect([
+      meter.min,
+      meter.max,
+      meter.low,
+      meter.high,
+      meter.optimum,
+      meter.noUnit,
+      meter.quiet,
+    ]).toEqual(['0', '4000', '500', '3500', '2000', true, 'waiting']);
+    meter.min = null;
+    meter.max = '';
+    meter.low = null;
+    meter.high = null;
+    meter.optimum = null;
+    meter.noUnit = false;
+    expect(meter.hasAttribute('min')).toBe(false);
+    expect(meter.hasAttribute('max')).toBe(false);
+    expect(meter.hasAttribute('no-unit')).toBe(false);
   });
 
   it('reflects vsil-run-controls label properties to attributes and rendered buttons', async () => {

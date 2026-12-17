@@ -11,18 +11,25 @@
   display: none !important;
 }
 
+vsil-session {
+  display: contents;
+}
+
 .tabnum,
 vsil-status .vsil-time,
 vsil-value output,
+vsil-meter output,
 vsil-slider output {
   font-variant-numeric: tabular-nums;
 }
 
 /* Shared part layout */
+vsil-config-select > .vsil,
 vsil-status > .vsil,
 vsil-run-controls > .vsil,
 vsil-time-controls > .vsil,
 vsil-value > .vsil,
+vsil-meter > .vsil,
 vsil-slider > .vsil,
 vsil-number > .vsil,
 vsil-select > .vsil,
