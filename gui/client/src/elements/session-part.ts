@@ -144,7 +144,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   /** Persists across `.client` swaps and attribute updates once enabled by `<vsil-config-select>` or `file-mode="selector"`. */
   #selectorModeEnabled = false;
 
-  readonly #preferredSpeedProxy = new PreferredSpeedProxy();
+  #preferredSpeedProxy = new PreferredSpeedProxy();
   readonly #fixedDrafts = new Map<string, FixedDraftEntry>();
   readonly #borrowers = new Set<VsilPartElement>();
 
@@ -805,9 +805,9 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#ownedSpeedPref = null;
     this.#ownedSpeedPrefFront = null;
     this.#fixedDrafts.clear();
+    this.#preferredSpeedProxy = new PreferredSpeedProxy();
     this.#unbindIdleCheck();
     this.#invalidateBorrowers();
-    this.#syncPreferredSpeedProxy();
     draft?.dispose();
     speed?.dispose();
     for (const entry of fixed) entry.draft.dispose();
