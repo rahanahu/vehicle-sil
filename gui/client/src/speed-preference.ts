@@ -140,6 +140,8 @@ function sameView(a: SpeedPreferenceView, b: SpeedPreferenceView): boolean {
   );
 }
 
+const SPEED_PREFERENCE_FRONT_SYMBOL = Symbol.for('vehicle-sil.speed-preference.front');
+
 /** Creates a `SpeedPreference` controller bound to `front` (never closes `front` on `dispose()`). */
 export function createSpeedPreference(
   front: Front,
@@ -297,7 +299,7 @@ export function createSpeedPreference(
   const readonlyView = viewWritable.readonly();
   const readonlyPreferred = preferredWritable.readonly();
 
-  return {
+  const pref: SpeedPreference = {
     get: readonlyView.get,
     subscribe: readonlyView.subscribe,
     preferred: readonlyPreferred,
@@ -422,4 +424,6 @@ export function createSpeedPreference(
       viewWritable.set(computeView());
     },
   };
+  Object.defineProperty(pref, SPEED_PREFERENCE_FRONT_SYMBOL, { value: front });
+  return pref;
 }

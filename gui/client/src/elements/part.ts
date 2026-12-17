@@ -6,10 +6,24 @@ import { borrowPageBridge, borrowPageSpeedPreference, isDraftCapableFront } from
 import { onReasonTextChange, reasonText } from './reasons';
 
 const LAUNCH_DRAFT_FRONT_SYMBOL = Symbol.for('vehicle-sil.launch-draft.front');
+const LAUNCH_DRAFT_SYNC_SYMBOL = Symbol.for('vehicle-sil.launch-draft.sync');
+const SPEED_PREFERENCE_FRONT_SYMBOL = Symbol.for('vehicle-sil.speed-preference.front');
 
 /** @internal Returns the owning `Front` attached by `createLaunchDraft()`, or `null` for custom stubs. */
 export function draftFrontOf(draft: LaunchDraft): Front | null {
   const owner: unknown = Reflect.get(draft as object, LAUNCH_DRAFT_FRONT_SYMBOL);
+  return owner !== null && typeof owner === 'object' ? (owner as Front) : null;
+}
+
+/** @internal Synchronizes any pending `server-default` effective-file shift on `draft` before reading its snapshot. */
+export function syncDraftServerDefault(draft: LaunchDraft): void {
+  const sync: unknown = Reflect.get(draft as object, LAUNCH_DRAFT_SYNC_SYMBOL);
+  if (typeof sync === 'function') (sync as () => void)();
+}
+
+/** @internal Returns the owning `Front` attached by `createSpeedPreference()`, or `null` for custom stubs. */
+export function speedPreferenceFrontOf(pref: SpeedPreference): Front | null {
+  const owner: unknown = Reflect.get(pref as object, SPEED_PREFERENCE_FRONT_SYMBOL);
   return owner !== null && typeof owner === 'object' ? (owner as Front) : null;
 }
 
@@ -35,6 +49,13 @@ export interface SessionHost extends HTMLElement {
 export interface ResolvedDraft {
   readonly draft: LaunchDraft;
   /** True when an externally injected `LaunchDraft` belongs to a different `Front` than this element's active `client`. */
+  readonly frontMismatch: boolean;
+}
+
+/** Resolved `SpeedPreference` handle for a part's current binding. */
+export interface ResolvedSpeedPreference {
+  readonly speedPreference: SpeedPreference;
+  /** True when an externally injected `SpeedPreference` belongs to a different `Front` than this element's active `client`. */
   readonly frontMismatch: boolean;
 }
 
@@ -311,15 +332,23 @@ export abstract class VsilPartElement extends HTMLElement {
   protected resolveSpeedPreference(
     client: Front,
     explicitPref: SpeedPreference | null,
-  ): SpeedPreference {
-    if (explicitPref !== null) return explicitPref;
+  ): ResolvedSpeedPreference {
+    if (explicitPref !== null) {
+      const owner = speedPreferenceFrontOf(explicitPref);
+      return { speedPreference: explicitPref, frontMismatch: owner !== null && owner !== client };
+    }
     if (this.#session !== null) {
       this.#borrowedSessionSpeed = true;
-      return this.#session.speedPreference;
+      const parentPref = this.#session.speedPreference;
+      const parentOwner = speedPreferenceFrontOf(parentPref);
+      return {
+        speedPreference: parentPref,
+        frontMismatch: parentOwner !== null && parentOwner !== client,
+      };
     }
     const bridged = borrowPageSpeedPreference(client);
     this.own(bridged.release);
-    return bridged.speedPreference;
+    return { speedPreference: bridged.speedPreference, frontMismatch: false };
   }
 
   /** Draws and subscribes. `alive()` turns false when the part has left the document or was bound again. */

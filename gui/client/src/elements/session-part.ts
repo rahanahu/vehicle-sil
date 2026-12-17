@@ -20,7 +20,7 @@ import type {
   SubscribeOptions,
 } from '../index';
 import type { VsilConfigSelectEventMap, VsilSessionEventMap } from './contracts';
-import { Part, draftFrontOf, findSessionHost, h, setData } from './part';
+import { Part, draftFrontOf, findSessionHost, h, setData, speedPreferenceFrontOf } from './part';
 import type { SessionHost, SessionInvalidationScope, VsilPartElement } from './part';
 
 interface FixedDraftEntry {
@@ -551,9 +551,20 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     return false;
   }
 
+  #syncPreferredSpeedProxy(front: Front | null = this._peekFront()): void {
+    const injected = this.#injectedSpeedPref;
+    if (injected !== null) {
+      const owner = speedPreferenceFrontOf(injected);
+      const compatible = owner === null || front === null || owner === front;
+      this.#preferredSpeedProxy.setSource(compatible ? injected : null);
+      return;
+    }
+    this.#preferredSpeedProxy.setSource(this.#ownedSpeedPref);
+  }
+
   #ensureOwnedSpeedPref(front: Front): SpeedPreference {
     if (this.#injectedSpeedPref !== null) {
-      this.#preferredSpeedProxy.setSource(this.#injectedSpeedPref);
+      this.#syncPreferredSpeedProxy(front);
       return this.#injectedSpeedPref;
     }
     if (
@@ -565,13 +576,13 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     }
     this.#disposeOwnedSpeedPref();
     if (this.#injectedSpeedPref !== null) {
-      this.#preferredSpeedProxy.setSource(this.#injectedSpeedPref);
+      this.#syncPreferredSpeedProxy(front);
       return this.#injectedSpeedPref;
     }
     const created = createSpeedPreference(front);
     this.#ownedSpeedPref = created;
     this.#ownedSpeedPrefFront = front;
-    this.#preferredSpeedProxy.setSource(created);
+    this.#syncPreferredSpeedProxy(front);
     this.#syncIdleCheckBinding();
     return created;
   }
@@ -647,7 +658,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     const prev = this.#ownedSpeedPref;
     this.#ownedSpeedPref = null;
     this.#ownedSpeedPrefFront = null;
-    this.#preferredSpeedProxy.setSource(this.#injectedSpeedPref);
+    this.#syncPreferredSpeedProxy();
     prev?.dispose();
   }
 
