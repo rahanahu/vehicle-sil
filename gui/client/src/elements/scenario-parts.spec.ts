@@ -1,8 +1,8 @@
+import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import { ActionError } from '../index';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
-import { pageIntent } from './index';
 
 async function mount<
   K extends
@@ -14,20 +14,22 @@ async function mount<
 ): Promise<HTMLElementTagNameMap[K]> {
   const part = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
-  part.client = front;
-  document.body.append(part);
+  if ('draft' in part || 'speedPreference' in part) scope(front).append(part);
+  else {
+    part.client = front;
+    document.body.append(part);
+  }
   await settle();
   return part;
 }
 
 afterEach(() => {
   document.body.replaceChildren();
-  pageIntent.reset();
   vi.restoreAllMocks();
 });
 
 describe('<vsil-scenario-select>', () => {
-  it('lists the scenarios of the status file, writes to page intent, and clears case on change', async () => {
+  it('lists the scenarios of the status file, writes to session draft, and clears case on change', async () => {
     const front = fakeFront();
     const part = await mount('vsil-scenario-select', front);
     expect(front.spies.scenarios).toHaveBeenCalledWith({
@@ -36,14 +38,14 @@ describe('<vsil-scenario-select>', () => {
     });
     const select = part.querySelector('select')!;
     expect([...select.options].map((o) => o.textContent)).toEqual(['(no scenario)', 'a.yaml']);
-    pageIntent.update({ case: 'old_case' });
+    scope(front).draft.update({ case: 'old_case' });
     select.value = 'scenarios/a.yaml';
     select.dispatchEvent(new Event('change'));
-    expect(pageIntent.get().scenario).toBe('scenarios/a.yaml');
-    expect(pageIntent.get().case).toBeUndefined();
+    expect(scope(front).draft.get().selection.scenario).toBe('scenarios/a.yaml');
+    expect(scope(front).draft.get().selection.case).toBeNull();
     select.value = '';
     select.dispatchEvent(new Event('change'));
-    expect(pageIntent.get().scenario).toBeUndefined();
+    expect(scope(front).draft.get().selection.scenario).toBeNull();
   });
 
   it('reads the list again when the file changes, and is empty without a file', async () => {
@@ -66,9 +68,9 @@ describe('<vsil-scenario-select>', () => {
 
   it('marks an unlisted scenario out-of-list without auto-clearing into free-run', async () => {
     const front = fakeFront();
-    pageIntent.update({ scenario: 'scenarios/gone.yaml' });
+    scope(front).draft.update({ scenario: 'scenarios/gone.yaml' });
     const part = await mount('vsil-scenario-select', front);
-    expect(pageIntent.get().scenario).toBe('scenarios/gone.yaml');
+    expect(scope(front).draft.get().selection.scenario).toBe('scenarios/gone.yaml');
     expect(part.dataset['scenarioStatus']).toBe('out-of-list');
     expect(part.querySelector('select')!.selectedIndex).toBe(-1);
   });
@@ -93,7 +95,7 @@ describe('<vsil-scenario-select>', () => {
 });
 
 describe('<vsil-variant-select>', () => {
-  it('checks variants for the active file, writes variant to pageIntent, and clears stale variant', async () => {
+  it('checks variants for the active file, updates the draft and clears a stale variant', async () => {
     const front = fakeFront();
     front.spies.check.mockResolvedValueOnce({
       result: 'usage',
@@ -117,16 +119,16 @@ describe('<vsil-variant-select>', () => {
 
     select.value = 'hil';
     select.dispatchEvent(new Event('change'));
-    expect(pageIntent.get().variant).toBe('hil');
+    expect(scope(front).draft.get().selection.variant).toBe('hil');
 
-    // External pageIntent updates sync select.value
-    pageIntent.update({ variant: 'sil' });
+    // External scope(front).draft updates sync select.value
+    scope(front).draft.update({ variant: 'sil' });
     expect(select.value).toBe('sil');
-    pageIntent.reset();
+    scope(front).draft.reset();
     expect(select.value).toBe('');
 
     // Switching to a file with different variants clears a stale invalid variant
-    pageIntent.update({ variant: 'sil' });
+    scope(front).draft.update({ variant: 'sil' });
     front.spies.check.mockResolvedValueOnce({
       result: 'usage',
       findings: [],
@@ -134,19 +136,19 @@ describe('<vsil-variant-select>', () => {
     });
     front.cells.status.patch({ file: 'bench.yaml' });
     await settle();
-    expect(pageIntent.get().variant).toBeUndefined();
+    expect(scope(front).draft.get().selection.variant).toBeNull();
     expect(select.value).toBe('');
     expect([...select.options].map((o) => o.value)).toEqual(['', 'bench']);
 
     // Switching to a file with no variants disables select and clears variant
-    pageIntent.update({ variant: 'bench' });
+    scope(front).draft.update({ variant: 'bench' });
     front.spies.check.mockResolvedValueOnce({ result: 'ok', findings: [] });
     front.cells.status.patch({ file: 'plain.yaml' });
     await settle();
     expect(select.disabled).toBe(true);
     expect(part.dataset['variants']).toBe('none');
     expect([...select.options].map((o) => o.textContent)).toEqual(['(no variants)']);
-    expect(pageIntent.get().variant).toBeUndefined();
+    expect(scope(front).draft.get().selection.variant).toBeNull();
   });
 
   it('respects file attribute, aborts in-flight checks on change/disconnect, and recovers from errors', async () => {
@@ -215,7 +217,7 @@ describe('<vsil-case-select>', () => {
         steps: 0,
       },
     });
-    pageIntent.update({ scenario: 'scenarios/cases.yaml', variant: 'sil' });
+    scope(front).draft.update({ scenario: 'scenarios/cases.yaml', variant: 'sil' });
     await settle();
 
     expect(front.spies.check).toHaveBeenCalledWith(
@@ -232,7 +234,7 @@ describe('<vsil-case-select>', () => {
 
     select.value = 'idle';
     select.dispatchEvent(new Event('change'));
-    expect(pageIntent.get().case).toBe('idle');
+    expect(scope(front).draft.get().selection.case).toBe('idle');
 
     // Switching to an incompatible variant clears the selected case when disabled
     front.spies.check.mockResolvedValueOnce({
@@ -249,9 +251,9 @@ describe('<vsil-case-select>', () => {
         steps: 0,
       },
     });
-    pageIntent.update({ variant: 'hil' });
+    scope(front).draft.update({ variant: 'hil' });
     await settle();
-    expect(pageIntent.get().case).toBeUndefined();
+    expect(scope(front).draft.get().selection.case).toBeNull();
     expect([...select.options].map((o) => [o.value, o.disabled])).toEqual([
       ['', false],
       ['idle', true],
@@ -271,12 +273,12 @@ describe('<vsil-case-select>', () => {
       return new Promise(() => undefined);
     });
     const part = await mount('vsil-case-select', front);
-    pageIntent.update({ scenario: 'scenarios/a.yaml' });
+    scope(front).draft.update({ scenario: 'scenarios/a.yaml' });
     await settle();
     expect(signals).toHaveLength(1);
     expect(signals[0].aborted).toBe(false);
 
-    pageIntent.update({ scenario: 'scenarios/b.yaml' });
+    scope(front).draft.update({ scenario: 'scenarios/b.yaml' });
     await settle();
     expect(signals).toHaveLength(2);
     expect(signals[0].aborted).toBe(true);
@@ -311,7 +313,7 @@ describe('<vsil-case-select>', () => {
     const select = part.querySelector('select')!;
 
     // Load scenario A cases
-    pageIntent.update({ scenario: 'scenarios/a.yaml' });
+    scope(front).draft.update({ scenario: 'scenarios/a.yaml' });
     await settle();
     expect(select.disabled).toBe(false);
     expect([...select.options].map((o) => o.value)).toEqual(['', 'caseA1', 'caseA2']);
@@ -324,13 +326,13 @@ describe('<vsil-case-select>', () => {
           resolveB = resolve;
         }),
     );
-    pageIntent.update({ scenario: 'scenarios/b.yaml', case: 'caseB2' });
+    scope(front).draft.update({ scenario: 'scenarios/b.yaml', case: 'caseB2' });
     // Immediately reset DOM so A's options cannot be selected while B's check is pending
     expect(select.disabled).toBe(true);
     expect(part.dataset['cases']).toBe('none');
     expect([...select.options].map((o) => o.value)).toEqual(['']);
-    // Pre-selected case stays in pageIntent until B's check settles
-    expect(pageIntent.get().case).toBe('caseB2');
+    // Pre-selected case stays in scope(front).draft until B's check settles
+    expect(scope(front).draft.get().selection.case).toBe('caseB2');
 
     resolveB({
       result: 'usage',
@@ -350,16 +352,16 @@ describe('<vsil-case-select>', () => {
     expect(select.disabled).toBe(false);
     expect(part.dataset['cases']).toBe('available');
     expect(select.value).toBe('caseB2');
-    expect(pageIntent.get().case).toBe('caseB2');
+    expect(scope(front).draft.get().selection.case).toBe('caseB2');
 
     // Switch to scenario C whose check fails: clears options and stale case without retry loop, then recovers on status update
     front.spies.check.mockRejectedValueOnce(new Error('503 check-busy'));
-    pageIntent.update({ scenario: 'scenarios/c.yaml', case: 'caseB2' });
+    scope(front).draft.update({ scenario: 'scenarios/c.yaml', case: 'caseB2' });
     await settle();
     expect(select.disabled).toBe(true);
     expect(part.dataset['cases']).toBe('none');
     expect([...select.options].map((o) => o.value)).toEqual(['']);
-    expect(pageIntent.get().case).toBeUndefined();
+    expect(scope(front).draft.get().selection.case).toBeNull();
     const callsAfterFailure = front.spies.check.mock.calls.length;
 
     // Subsequent status update (e.g. reconnect or run end) retries and recovers
@@ -395,8 +397,8 @@ describe('<vsil-case-select>', () => {
         steps: 0,
       },
     });
-    pageIntent.setFile('override.yaml');
-    pageIntent.update({ scenario: 'scenarios/a.yaml' });
+    scope(front).file = 'override.yaml';
+    scope(front).draft.update({ scenario: 'scenarios/a.yaml' });
     await mount('vsil-case-select', front, { file: 'override.yaml' });
     expect(front.spies.check).toHaveBeenCalledWith(
       { scenario: 'scenarios/a.yaml' },
@@ -798,7 +800,7 @@ describe('<vsil-timeline>', () => {
     expect(part.dataset['error']).toBe('http-500');
   });
 
-  it('reconciles variant-select and case-select DOM and pageIntent when pageIntent.reset() sets invalid or disabled options', async () => {
+  it('reconciles variant-select and case-select DOM and the session draft when a draft update sets invalid or disabled options', async () => {
     const front = fakeFront();
     front.spies.scenarios.mockResolvedValue([
       { path: 'scenarios/a.yaml', name: 'a.yaml', title: null },
@@ -818,11 +820,13 @@ describe('<vsil-timeline>', () => {
         : ({ variants: ['summer', 'winter'] } as never),
     );
     const variantEl = document.createElement('vsil-variant-select');
-    variantEl.client = front;
     const caseEl = document.createElement('vsil-case-select');
-    caseEl.client = front;
-    document.body.append(variantEl, caseEl);
-    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'summer', case: 'hot_soak' });
+    scope(front).append(variantEl, caseEl);
+    scope(front).draft.update({
+      scenario: 'scenarios/b.yaml',
+      variant: 'summer',
+      case: 'hot_soak',
+    });
     await settle();
 
     const varSelect = variantEl.querySelector('select')!;
@@ -830,15 +834,19 @@ describe('<vsil-timeline>', () => {
     expect(varSelect.value).toBe('summer');
     expect(caseSelect.value).toBe('hot_soak');
 
-    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'summer', case: 'cold_start' });
+    scope(front).draft.update({
+      scenario: 'scenarios/b.yaml',
+      variant: 'summer',
+      case: 'cold_start',
+    });
     await settle();
     expect(caseSelect.value).toBe('');
-    expect(pageIntent.get().case).toBeUndefined();
+    expect(scope(front).draft.get().selection.case).toBeNull();
 
-    pageIntent.reset({ scenario: 'scenarios/b.yaml', variant: 'arctic' });
+    scope(front).draft.update({ scenario: 'scenarios/b.yaml', variant: 'arctic' });
     await settle();
     expect(varSelect.value).toBe('');
-    expect(pageIntent.get().variant).toBeUndefined();
+    expect(scope(front).draft.get().selection.variant).toBeNull();
   });
 
   it('clears file-A scenario/variant/case synchronously on config switch (including sync Start in vsil-config-change, pending/failed/late fetches) without breaking explicit overrides', async () => {

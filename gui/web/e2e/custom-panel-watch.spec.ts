@@ -293,9 +293,11 @@ function recipe5Html(title: string, scriptSrc: string): string {
     <script type="module" src="${scriptSrc}"></script>
   </head>
   <body>
-    <vsil-status></vsil-status>
-    <vsil-run-controls></vsil-run-controls>
-    <vsil-time-controls speeds="1 max"></vsil-time-controls>
+    <vsil-session>
+      <vsil-status></vsil-status>
+      <vsil-run-controls></vsil-run-controls>
+      <vsil-time-controls speeds="1 max"></vsil-time-controls>
+    </vsil-session>
   </body>
 </html>
 `;

@@ -14,6 +14,9 @@ import {
 
 const smoke = initSmokeState();
 const front = createSmokeFront(smoke);
+const owner = document.createElement('vsil-session');
+owner.client = front;
+document.body.append(owner);
 const variables = ['Body.level'];
 
 function App() {
@@ -86,7 +89,7 @@ function App() {
       <button id="toggle-unit" type="button" onClick={() => setNoUnit((v) => !v)}>
         Toggle unit
       </button>
-      <vsil-run-controls id="rc" client={rcClient} intent={rcIntent} />
+      <vsil-run-controls id="rc" draft={owner.draft} client={rcClient} intent={rcIntent} />
       <button
         id="clear-client"
         type="button"
@@ -97,7 +100,13 @@ function App() {
       >
         Clear client
       </button>
-      <vsil-time-controls id="tc" client={front} stepMs={25} speeds="1 5 max" />
+      <vsil-time-controls
+        id="tc"
+        speedPreference={owner.speedPreference}
+        client={front}
+        stepMs={25}
+        speeds="1 5 max"
+      />
       <vsil-bus-gates
         id="bg"
         client={front}
@@ -107,7 +116,7 @@ function App() {
         onvsil-write-result={(e) => recordResult(smoke, 'bg', e.detail)}
       />
       <vsil-meter id="mtr" client={front} variable="E.e.speed" min={0} max={200} />
-      <vsil-config-select id="cfg" client={front} />
+      <vsil-config-select id="cfg" draft={owner.draft} client={front} />
       <vsil-momentary id="mom" client={front} variable="E.e.horn" label="Horn" />
       <vehicle-sil-timeline
         id="tl"

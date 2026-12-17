@@ -20,8 +20,16 @@ import type {
   RunTarget,
   SpeedPreference,
 } from '../index';
-import { copyIntent, intentPatchToLaunchDraftPatch } from './page-intent';
-import { Part, canonicalHandle, h, isQuietReason, setData, syncDraftServerDefault } from './part';
+import { copyIntent, buttonOverride } from './intent-override';
+import {
+  Part,
+  DraftPart,
+  canonicalHandle,
+  h,
+  isQuietReason,
+  setData,
+  syncDraftServerDefault,
+} from './part';
 import { onReasonTextChange, reasonText } from './reasons';
 import {
   bindPinnedRunButton,
@@ -138,7 +146,7 @@ function evaluateStartWithIntentOverride(
       refusal: { code: 'file-unselected', message: 'configuration file is still updating' },
     };
   }
-  const { draftPatch, hasSpeed, speed } = intentPatchToLaunchDraftPatch(overrideIntent);
+  const { draftPatch, hasSpeed, speed } = buttonOverride(overrideIntent);
   if (!hasSpeed) {
     const invalidSpeed = snap.blockingReasons.find((r) => r.code === 'invalid-speed');
     if (invalidSpeed) {
@@ -179,7 +187,7 @@ function evaluateStartWithIntentOverride(
  * Free-Run toggle (preserving scenario in `LaunchDraft` while stripping `SCENARIO_SCOPED_FIELDS`), Stop, and
  * Force stop (all with `RunTarget` gesture pinning).
  */
-export class VsilRunControlsElement extends Part {
+export class VsilRunControlsElement extends DraftPart {
   static override observedAttributes = [
     'label-start',
     'label-stop',
@@ -191,7 +199,6 @@ export class VsilRunControlsElement extends Part {
     'free-run',
   ];
 
-  #draft: LaunchDraft | null = null;
   #intent: Intent | null = null;
   #syncingAttr = false;
   readonly #authoredOptions = new Set<RunOptionAttr>();
@@ -200,17 +207,6 @@ export class VsilRunControlsElement extends Part {
   #applyOptionAttr: ((attr: RunOptionAttr, enabled: boolean) => boolean) | null = null;
   #syncStartControl: (() => void) | null = null;
   #syncOptionsControl: (() => void) | null = null;
-
-  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
-  get draft(): LaunchDraft | null {
-    return this.#draft;
-  }
-  set draft(value: LaunchDraft | null) {
-    const next = canonicalHandle(value);
-    if (next === this.#draft) return;
-    this.#draft = next;
-    this.requestRebind();
-  }
 
   /** Override snapshot subject to LaunchDraft rules. Reassign to update, or set null to clear. */
   get intent(): Intent | null {
@@ -348,7 +344,7 @@ export class VsilRunControlsElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const mismatchReason: Reason = {
@@ -558,7 +554,7 @@ export class VsilRunControlsElement extends Part {
     }
 
     const optionOverrides = (): LaunchDraftPatch =>
-      this.#intent === null ? {} : intentPatchToLaunchDraftPatch(this.#intent).draftPatch;
+      this.#intent === null ? {} : buttonOverride(this.#intent).draftPatch;
 
     const makeOption = (attr: RunOptionAttr, key: RunOptionKey) => {
       const input = h('input', { type: 'checkbox', 'data-option': attr });
@@ -689,6 +685,7 @@ const speedValue = (text: string): DraftSpeed | null => {
 
 /** `<vsil-time-controls speeds="0.5 1 5 max" step-ms="10">`: pause, resume, step, run until and speed (bound to `SpeedPreference`). */
 export class VsilTimeControlsElement extends Part {
+  protected override readonly needsSession = true;
   static override observedAttributes = [
     'speeds',
     'step-ms',

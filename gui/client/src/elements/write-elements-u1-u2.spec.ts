@@ -1,3 +1,4 @@
+import { scope } from './test-scope';
 // Real-Front + real Chromium browser verification of PR 5b U1 (6 write elements + <vsil-bus-gates>)
 // and U2 (<vsil-momentary> release guarantee & release_unconfirmed).
 // Zero fakeFront() mocks for write lifecycle: all write state derives from real createFront + VariableBinder + bindRange + createMomentary.
@@ -1711,6 +1712,7 @@ describe('PR 5b U2 momentary', () => {
     stopLabel.textContent = 'Shadow stop';
     const rc = document.createElement('vsil-run-controls');
     rc.client = rig.front;
+    rc.draft = scope(rig.front).draft;
     closedShadow.append(stopLabel, rc);
 
     // 3. Adjacent path: <label for="..."> targeting <vsil-time-controls> Pause inside closed ShadowRoot -> 0 time calls.
@@ -1719,6 +1721,7 @@ describe('PR 5b U2 momentary', () => {
     pauseLabel.textContent = 'Shadow pause';
     const tc = document.createElement('vsil-time-controls');
     tc.client = rig.front;
+    tc.speedPreference = scope(rig.front).speedPreference;
     closedShadow.append(pauseLabel, tc);
 
     await settle();

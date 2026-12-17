@@ -12,6 +12,9 @@
 
   const smoke = initSmokeState();
   const front = createSmokeFront(smoke);
+const owner = document.createElement('vsil-session');
+owner.client = front;
+document.body.append(owner);
   let noUnit = $state(true);
   let rcClient = $state<Front | undefined>(front);
   let rcIntent = $state<Intent | undefined>({ speed: 'max' });
@@ -102,9 +105,9 @@
   ></vsil-number>
   <vsil-value id="val" client={front} variable="E.e.speed" {noUnit}></vsil-value>
   <button id="toggle-unit" type="button" onclick={() => (noUnit = !noUnit)}>Toggle unit</button>
-  <vsil-run-controls id="rc" client={rcClient} intent={rcIntent}></vsil-run-controls>
+  <vsil-run-controls id="rc" draft={owner.draft} client={rcClient} intent={rcIntent}></vsil-run-controls>
   <button id="clear-client" type="button" onclick={clearClient}>Clear client</button>
-  <vsil-time-controls id="tc" client={front} stepMs={25} speeds="1 5 max"></vsil-time-controls>
+  <vsil-time-controls id="tc" speedPreference={owner.speedPreference} client={front} stepMs={25} speeds="1 5 max"></vsil-time-controls>
   <vsil-bus-gates
     id="bg"
     client={front}
@@ -114,7 +117,7 @@
     onvsil-write-result={onResultFor('bg')}
   ></vsil-bus-gates>
   <vsil-meter id="mtr" client={front} variable="E.e.speed" min={0} max={200}></vsil-meter>
-  <vsil-config-select id="cfg" client={front}></vsil-config-select>
+  <vsil-config-select id="cfg" draft={owner.draft} client={front}></vsil-config-select>
   <vsil-momentary id="mom" client={front} variable="E.e.horn" label="Horn"></vsil-momentary>
   <vehicle-sil-timeline
     id="tl"

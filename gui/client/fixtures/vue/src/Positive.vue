@@ -97,113 +97,117 @@ void hyphenCheck;
 <template>
   <div>
     <vsil-session
+      :client="front"
       url="http://127.0.0.1:8080/"
       token="tok"
       :watch-period-ms="50"
       :watchPeriodMs="50"
       @vsil-status="onSessionStatus"
     >
-      <vsil-config-select
-        :client="front"
-        value="simulation.yaml"
-        @vsil-config-change="onConfigChange"
-      />
+      <vsil-config-select value="simulation.yaml" @vsil-config-change="onConfigChange" />
       <vsil-status :client="front" />
+
+      <vsil-run-controls
+        :intent="intent"
+        :startPaused="true"
+        record-can
+        label-start="Run"
+        labelStop="Halt"
+        labelForceStop="Kill"
+        file="bench.yaml"
+      />
+      <vsil-time-controls speeds="0.5 1 max" :step-ms="25" />
+      <vsil-time-controls :stepMs="50" />
+      <vsil-value
+        :client="front"
+        variable="Dash.d.speed"
+        :period-ms="20"
+        on="HI"
+        off="lo"
+        no-unit
+      />
+      <vsil-value :client="front" variable="Dash.d.speed" :periodMs="50" :noUnit="true" />
+      <vsil-value :client="front" variable="Dash.d.speed" :noUnit="false" />
+      <vsil-meter
+        :client="front"
+        variable="Dash.d.speed"
+        :period-ms="20"
+        :min="0"
+        :max="4000"
+        :low="500"
+        :high="3500"
+        :optimum="2000"
+        :noUnit="false"
+        quiet="stale-peer"
+      />
+      <vsil-slider
+        :client="front"
+        variable="Engine.e.throttle"
+        :period-ms="20"
+        :step="5"
+        :min="0"
+        :max="100"
+        commit-on="input"
+        commitOn="change"
+        @vsil-write-queued="onWriteQueued"
+        @vsil-write-result="onWriteResult"
+      />
+      <vsil-number
+        :client="front"
+        variable="Engine.e.rpm"
+        :period-ms="20"
+        :step="50"
+        :min="0"
+        :max="8000"
+        label="Apply"
+        @vsil-write-queued="onWriteQueued"
+        @vsil-write-result="onWriteResult"
+      />
+      <vsil-select
+        :client="front"
+        variable="Engine.e.mode"
+        :period-ms="50"
+        @vsil-write-queued="onWriteQueued"
+        @vsil-write-result="onWriteResult"
+      />
+      <vsil-switch
+        :client="front"
+        variable="Engine.e.enabled"
+        :period-ms="20"
+        on="ON"
+        off="OFF"
+        quiet="read-only"
+        @vsil-write-queued="onWriteQueued"
+        @vsil-write-result="onWriteResult"
+      />
+      <vsil-momentary
+        :client="front"
+        variable="Engine.e.horn"
+        :on="1"
+        :off="0"
+        :allowWhilePaused="true"
+        label="Horn"
+        quiet="paused"
+      />
+      <vsil-write
+        :client="front"
+        variable="Engine.e.flag"
+        :periodMs="50"
+        :value="false"
+        label="Cut"
+        quiet="already"
+        @vsil-write-queued="onWriteQueued"
+        @vsil-write-result="onWriteResult"
+      />
+      <vsil-write :client="front" variable="Engine.e.throttle" :value="0" />
+      <vsil-write :client="front" variable="Engine.e.mode" value="eco" />
+      <vsil-scenario-select file="bench.yaml" />
+      <vsil-variant-select file="bench.yaml" />
+      <vsil-case-select file="bench.yaml" />
+      <vsil-scenario-result :client="front" />
+      <vsil-timeline :client="front" />
+      <vsil-connect network="CAN1" file="bench.yaml" />
     </vsil-session>
-    <vsil-run-controls
-      :client="front"
-      :intent="intent"
-      :startPaused="true"
-      record-can
-      label-start="Run"
-      labelStop="Halt"
-      labelForceStop="Kill"
-      file="bench.yaml"
-    />
-    <vsil-time-controls :client="front" speeds="0.5 1 max" :step-ms="25" />
-    <vsil-time-controls :client="front" :stepMs="50" />
-    <vsil-value :client="front" variable="Dash.d.speed" :period-ms="20" on="HI" off="lo" no-unit />
-    <vsil-value :client="front" variable="Dash.d.speed" :periodMs="50" :noUnit="true" />
-    <vsil-value :client="front" variable="Dash.d.speed" :noUnit="false" />
-    <vsil-meter
-      :client="front"
-      variable="Dash.d.speed"
-      :period-ms="20"
-      :min="0"
-      :max="4000"
-      :low="500"
-      :high="3500"
-      :optimum="2000"
-      :noUnit="false"
-      quiet="stale-peer"
-    />
-    <vsil-slider
-      :client="front"
-      variable="Engine.e.throttle"
-      :period-ms="20"
-      :step="5"
-      :min="0"
-      :max="100"
-      commit-on="input"
-      commitOn="change"
-      @vsil-write-queued="onWriteQueued"
-      @vsil-write-result="onWriteResult"
-    />
-    <vsil-number
-      :client="front"
-      variable="Engine.e.rpm"
-      :period-ms="20"
-      :step="50"
-      :min="0"
-      :max="8000"
-      label="Apply"
-      @vsil-write-queued="onWriteQueued"
-      @vsil-write-result="onWriteResult"
-    />
-    <vsil-select
-      :client="front"
-      variable="Engine.e.mode"
-      :period-ms="50"
-      @vsil-write-queued="onWriteQueued"
-      @vsil-write-result="onWriteResult"
-    />
-    <vsil-switch
-      :client="front"
-      variable="Engine.e.enabled"
-      :period-ms="20"
-      on="ON"
-      off="OFF"
-      quiet="read-only"
-      @vsil-write-queued="onWriteQueued"
-      @vsil-write-result="onWriteResult"
-    />
-    <vsil-momentary
-      :client="front"
-      variable="Engine.e.horn"
-      :on="1"
-      :off="0"
-      :allowWhilePaused="true"
-      label="Horn"
-      quiet="paused"
-    />
-    <vsil-write
-      :client="front"
-      variable="Engine.e.flag"
-      :periodMs="50"
-      :value="false"
-      label="Cut"
-      quiet="already"
-      @vsil-write-queued="onWriteQueued"
-      @vsil-write-result="onWriteResult"
-    />
-    <vsil-write :client="front" variable="Engine.e.throttle" :value="0" />
-    <vsil-write :client="front" variable="Engine.e.mode" value="eco" />
-    <vsil-scenario-select :client="front" file="bench.yaml" />
-    <vsil-variant-select :client="front" file="bench.yaml" />
-    <vsil-case-select :client="front" file="bench.yaml" />
-    <vsil-scenario-result :client="front" />
-    <vsil-timeline :client="front" />
-    <vsil-connect :client="front" network="CAN1" file="bench.yaml" />
     <vsil-outside :client="front" />
     <vsil-bus-gates
       :client="front"

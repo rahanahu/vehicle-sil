@@ -151,9 +151,11 @@ To see how little a page needs, replace `my-screen/index.html` with the followin
   </head>
   <body>
     <h1>Engine speed</h1>
-    <vsil-status></vsil-status>
-    <vsil-run-controls></vsil-run-controls>
-    <p>Engine.engine.speed: <vsil-value variable="Engine.engine.speed"></vsil-value></p>
+    <vsil-session>
+      <vsil-status></vsil-status>
+      <vsil-run-controls></vsil-run-controls>
+      <p>Engine.engine.speed: <vsil-value variable="Engine.engine.speed"></vsil-value></p>
+    </vsil-session>
   </body>
 </html>
 ```
@@ -173,9 +175,9 @@ Attributes of `<vsil-value>` that this page does not use:
 | `on`, `off` | For a bool variable: the words to show for true and false (`on="LOST" off="ok"` shows `LOST` or `ok`). Without them it shows `on` and `off`. |
 | `no-unit` | Leave the unit out (`1200` instead of `1200 rpm`). |
 
-All the parts and their attributes are in "Parts" in [gui/client/README.md](../../gui/client/README.md#parts-custom-elements): besides `<vsil-slider>`, `<vsil-value>`, and `<vsil-write>`, the library also provides typed input parts (`<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-momentary>`), per-bus directional disconnect controls (`<vsil-bus-gates>`), time controls, and configuration/scenario selectors (`<vsil-variant-select>`, `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>`). To pass a `variant` or typed `params` from a custom screen, update `pageIntent` (`pageIntent.update({ variant, params })`) or pass `Intent` (including `session.intent` to re-run with the same settings) to `front.run.start()`. For Vite or other bundler projects, import `@vehicle-sil/gui-client/elements.css` for the same baseline stylesheet and use `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` to proxy `/api`, `/ws`, `/vsil`, `/timeline`, `/panels`, and `/can-exports` to `vehicle-sil-gui`.
+All the parts and their attributes are in "Parts" in [gui/client/README.md](../../gui/client/README.md#parts-custom-elements): besides `<vsil-slider>`, `<vsil-value>`, and `<vsil-write>`, the library also provides typed input parts (`<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-momentary>`), per-bus directional disconnect controls (`<vsil-bus-gates>`), time controls, and configuration/scenario selectors (`<vsil-variant-select>`, `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>`). To pass a `variant` or typed `params` from a custom screen, update the owner draft (`owner.draft.update({ variant, params })`) or pass `Intent` (including `session.intent` to re-run with the same settings) to `front.run.start()`. For Vite or other bundler projects, import `@vehicle-sil/gui-client/elements.css` for the same baseline stylesheet and use `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` to proxy `/api`, `/ws`, `/vsil`, `/timeline`, `/panels`, and `/can-exports` to `vehicle-sil-gui`.
 
-`<vsil-run-controls>` sends a speed only when the page has chosen one. Without it the GUI server starts the run at real time: a run that the GUI starts goes at real time by default, and one that the command line or Python starts goes as fast as possible. To start faster, call `pageIntent.update({ speed: 'max' })` from a script of your own (`pageIntent` is exported by `/vsil/vehicle-sil-gui-elements.mjs`), or set `speed` in the part's `intent` property. `<vsil-time-controls>` shows the speed of the next run before **Start** (the page's choice, else the server's default) and lets you change it; once the run has started, it changes the speed of that run.
+Use `const owner = document.querySelector("vsil-session")` in these examples. Set the desired speed with `owner.speedPreference.setPreferred("max")`.
 
 The page has no script, so `main.js` is no longer used and you can delete `main.js` and `style.css` (the template has them as the model for "a script of your own" and for customizing the theme; see its README). Linking `/vsil/vehicle-sil-elements.css` gives sensible defaults for `[hidden]`, `.tabnum`, spacing, `.vsil-caution` vs error styling, and `forced-colors`, and you can override or replace it using the `data-*` attributes shown in the template's `style.css`.
 
@@ -184,7 +186,7 @@ Some details of this page:
 | What | Details |
 |---|---|
 | Names | A name that is not in this run does not make an error in the page: the part shows "this variable is not in the current run: check the names (ECU and variable)". |
-| One connection | The parts share the connection of the page. A script of your own shares it too: `connect()` in the template's `main.js` returns the same connection. A refused start, stop or time operation shows in `<vsil-status>`. A refused write of a variable shows next to the part that shows that variable (the slider, for example), and in the `ActionError` that your own script receives. |
+| One connection | The parts and `main.js` use the enclosing `<vsil-session>` element’s `front`. Calling `connect()` separately can open a second connection. A refused start, stop or time operation shows in `<vsil-status>`. A refused write of a variable shows next to the part that shows that variable (the slider, for example), and in the `ActionError` that your own script receives. |
 | Why a button cannot be used | A part that cannot do its job now (**Stop** with no run) has `aria-disabled="true"` and the code of the reason in `data-reason`. The sentence is read by a screen reader; empty descriptions and self-evident `QUIET` reasons (`not-running`, `offline`, `connecting`, `already-running`, `paused`, `not-paused`, `not-stopping`, `already-stopping`, `starting`) carry `hidden` so they do not clutter the layout. When styling `.vsil-why` or `.vsil-note`, use `:not([hidden])` (see "[Styling parts and subscribing to write events](../gui-custom-screen.md#styling-parts-and-subscribing-to-write-events)" in `gui-custom-screen.md`). |
 | Write events and status | `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` dispatch bubbling `vsil-write-queued` and `vsil-write-result` custom events and set `data-write-status` (`idle`, `sending`, `queued`, `applied`, `failed`) for CSS styling (see `examples/gui_starter/style.css`). |
 
@@ -309,26 +311,47 @@ A `can` or `ethernet` network of your configuration file can be connected to a r
 | `<vsil-connect network="...">` | Where the network is connected in the next run. It starts at `SIL Kit only (not connected)`. It asks for the list of targets only when you open it, and the list is that of the PC where the GUI server runs, not of the PC of the browser. After you choose, it shows what the check says about that choice, in the launcher's words (for example, that the run then keeps real time). **Start** of `<vsil-run-controls>` starts with the choice. |
 | `<vsil-outside>` | While the run goes, one row for each network that it connected: the link or the bus, the condition and the frame counts. Nothing when there is none. |
 
-A run connected outside keeps real time, so pause and step cannot be used. To use them anyway, and only when what is connected there can take messages that do not come in real time, set the time policy from a script of your own: `pageIntent.update({ time_policy: 'free' })` (`pageIntent` is exported by `/vsil/vehicle-sil-gui-elements.mjs`; the check then says what that means).
+A run connected outside keeps real time, so pause and step cannot be used. To use them anyway, and only when what is connected there can take messages that do not come in real time, set the time policy from a script of your own: `owner.draft.update({ time_policy: 'free' })`.
 
 A test bench can keep its choices in a [request file](../simulation-run.md#request-files---request). A script can read one into the choice of the next run, and save the choice as one; the GUI server writes no file:
 
 ```js
-import { pageIntent } from '/vsil/vehicle-sil-gui-elements.mjs';
+const owner = document.querySelector('vsil-session');
 
 // <input type="file" id="request">: read the request file that the user picks
 document.querySelector('#request').addEventListener('change', async (event) => {
-  const request = JSON.parse(await event.target.files[0].text());
+  const draft = owner.draft;
+  const before = draft.get();
+  const preference = owner.speedPreference;
+  const preferred = preference.get().preferred;
+  if (!before.file) throw new Error('Select a configuration file first');
+  const file = event.target.files[0];
+  if (!file) return;
+  const request = JSON.parse(await file.text());
+  if (preference !== owner.speedPreference || preference.get().preferred !== preferred ||
+      draft !== owner.draft || draft.get().revision !== before.revision || draft.get().file !== before.file) {
+    throw new Error('Launch settings changed during import');
+  }
   delete request.$schema; // for an editor only
-  pageIntent.reset(request);
+  // Example for trusted version-1 files matching this configuration only.
+  const { vehicle_sil_run_request, speed, ...patch } = request;
+  if (vehicle_sil_run_request !== 1) throw new Error('Unsupported request version');
+  draft.reset();
+  if (before.selection.file.kind === 'explicit') draft.setFile(before.selection.file.file);
+  draft.update(patch);
+  preference.setPreferred(speed ?? null);
 });
 // <button type="button" id="save">: save the choice of the next run as a request file
 document.querySelector('#save').addEventListener('click', () => {
-  const text = JSON.stringify({ vehicle_sil_run_request: 1, ...pageIntent.get() }, null, 2);
+  // Export the currently valid effective launch request. Hidden choices are omitted.
+  const plan = owner.draft.get().startRequest;
+  if (!plan) throw new Error('Check launch choices first');
+  const text = JSON.stringify({ vehicle_sil_run_request: 1, ...plan.intent }, null, 2);
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
   link.download = 'request.json';
   link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 0);
 });
 ```
 

@@ -1,3 +1,4 @@
+import { scope } from './test-scope';
 // Comprehensive browser Vitest coverage for PR #809 LaunchDraft & SpeedPreference Web Component migration (D1–D7).
 import { userEvent } from 'vitest/browser';
 import { settle } from '../testing/elements-harness';
@@ -5,7 +6,6 @@ import { createLaunchDraft, createSpeedPreference } from '../index';
 import type { ConfigList, ConnectEntry, RunTarget, ScenarioList } from '../index';
 import { fakeFront, ok, refused } from './fake-front';
 import './index';
-import { pageIntent } from './index';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -21,7 +21,6 @@ const TARGET_A: RunTarget = { instance: 'inst-1', run_id: 'run-A' };
 
 afterEach(() => {
   document.body.replaceChildren();
-  pageIntent.reset();
   vi.restoreAllMocks();
 });
 
@@ -486,7 +485,7 @@ describe('D4: all 7 unconfirmed selector states + fixed-file zero-configs mode',
       expect(sel.selectedIndex).toBe(-1);
       expectRefused('file-unconfirmed');
 
-      // Parentless / explicit `.intent` override MUST NOT bypass unconfirmed state.
+      // Scoped / explicit `.intent` override MUST NOT bypass unconfirmed state.
       run.intent = { speed: 'max' };
       expectRefused('file-unconfirmed');
       run.intent = null;
@@ -832,7 +831,7 @@ describe('D7: running-edit deferred check & SpeedPreference isolation/locking', 
 });
 
 describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
-  it('CE-1: parentless <vsil-time-controls> preserves preferred speed across unrelated pageIntent updates and file switches', async () => {
+  it('CE-1: scoped <vsil-time-controls> preserves preferred speed across unrelated the session draft updates and file switches', async () => {
     const front = fakeFront();
     front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
     front.cells.controls.patch({
@@ -842,13 +841,11 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
 
     const time = document.createElement('vsil-time-controls');
     time.speeds = '0.5 1 2 5 max';
-    time.client = front;
     const run = document.createElement('vsil-run-controls');
-    run.client = front;
-    document.body.append(time, run);
+    scope(front).append(time, run);
     await settle();
 
-    // Pick speed 5 via <vsil-time-controls> (compatSpeed stays null).
+    // Pick speed 5 via <vsil-time-controls>.
     const speedSel = time.querySelector('select')!;
     speedSel.value = '5';
     speedSel.dispatchEvent(new Event('change'));
@@ -856,12 +853,12 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(speedSel.value).toBe('5');
     expect(speedSel.dataset['preferred']).toBe('5');
 
-    // Unrelated pageIntent.update(...) and setFile(...) MUST NOT clear preferred speed.
-    pageIntent.update({ record_can: true });
+    // Unrelated scope(front).draft.update(...) and setFile(...) MUST NOT clear preferred speed.
+    scope(front).draft.update({ record_can: true });
     expect(speedSel.value).toBe('5');
     expect(speedSel.dataset['preferred']).toBe('5');
 
-    pageIntent.setFile('sim-b.yaml');
+    scope(front).draft.setFile('sim-b.yaml');
     expect(speedSel.value).toBe('5');
     expect(speedSel.dataset['preferred']).toBe('5');
 
@@ -873,9 +870,9 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       { file: 'sim-b.yaml' },
     );
 
-    // Adjacent path: explicit pageIntent.update({ speed: 2 }) -> user changes to 5 -> unrelated update while running
+    // Adjacent path: explicit scope(front).speedPreference.setPreferred(2) -> user changes to 5 -> unrelated update while running
     // MUST NOT revert back to 2 or call front.time.setSpeed(2).
-    pageIntent.update({ speed: 2 });
+    scope(front).speedPreference.setPreferred(2);
     await settle();
     expect(speedSel.dataset['preferred']).toBe('2');
 
@@ -887,20 +884,20 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
     expect(front.spies.setSpeed).toHaveBeenLastCalledWith(5, { target: TARGET_A });
 
-    pageIntent.update({ variant: 'v1' });
+    scope(front).draft.update({ variant: 'v1' });
     await settle();
     expect(front.spies.setSpeed).toHaveBeenCalledTimes(1);
     expect(speedSel.dataset['preferred']).toBe('5');
 
-    // Explicit pageIntent.update({ speed: undefined }) clears preferred speed back to default.
+    // Explicit scope(front).speedPreference.setPreferred(null) clears preferred speed back to default.
     front.cells.status.patch({ run: 'none', run_id: null, target: null });
-    pageIntent.update({ speed: undefined });
+    scope(front).speedPreference.setPreferred(null);
     await settle();
     expect(speedSel.dataset['preferred']).toBeUndefined();
     expect(speedSel.value).toBe('1');
   });
 
-  it('CE-2: parentless fixed-file <vsil-run-controls file="B.yaml"> isolates immediately when pageIntent switches to A.yaml', async () => {
+  it('CE-2: scoped fixed-file <vsil-run-controls file="B.yaml"> isolates immediately when the session draft switches to A.yaml', async () => {
     const front = fakeFront();
     front.cells.status.patch({ link: 'online', run: 'none', file: 'A.yaml' });
     const pendingConfigs = deferred<ConfigList>();
@@ -912,16 +909,14 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       return [];
     });
 
-    // Mount both before configs resolve (pageIntent.getFile() is still null).
+    // Mount both before configs resolve (scope(front).draft.get().file is still null).
     const cfg = document.createElement('vsil-config-select');
-    cfg.client = front;
     const runB = document.createElement('vsil-run-controls');
     runB.setAttribute('file', 'B.yaml');
-    runB.client = front;
-    document.body.append(cfg, runB);
+    scope(front).append(cfg, runB);
     await settle();
 
-    // Configs resolve -> <vsil-config-select> selects A.yaml in pageIntent.
+    // Configs resolve -> <vsil-config-select> selects A.yaml in scope(front).draft.
     pendingConfigs.resolve({
       files: [
         { path: 'A.yaml', simulation: true },
@@ -930,10 +925,10 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       truncated: false,
     });
     await settle();
-    expect(pageIntent.getFile()).toBe('A.yaml');
+    expect(scope(front).draft.get().file).toBe('A.yaml');
 
     // Selecting scenario & variant on A.yaml MUST NEVER leak into runB (fixed B.yaml).
-    pageIntent.update({ scenario: 'scenarios/a.yaml', variant: 'vA' });
+    scope(front).draft.update({ scenario: 'scenarios/a.yaml', variant: 'vA' });
     await settle();
 
     const startB = runB.querySelector<HTMLButtonElement>('[data-action="start"]')!;
@@ -943,14 +938,14 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(front.spies.start).toHaveBeenCalledTimes(1);
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'B.yaml' });
 
-    // Adjacent path: switching pageIntent to B.yaml re-attaches cleanly and propagates B's fields.
-    pageIntent.setFile('B.yaml');
-    pageIntent.update({ record_can: true });
+    // A fixed-file draft remains independent even after the selector chooses the same file.
+    scope(front).draft.setFile('B.yaml');
+    scope(front).draft.update({ record_can: true });
     await settle();
     startB.click();
     await settle();
     expect(front.spies.start).toHaveBeenCalledTimes(2);
-    expect(front.spies.start).toHaveBeenLastCalledWith({ record_can: true }, { file: 'B.yaml' });
+    expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'B.yaml' });
   });
 
   it('CE-3: <vsil-run-controls> with .intent enforces single-flight Start and recovers after resolve or sync throw', async () => {
@@ -1083,7 +1078,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(front.subscriptions()).toBe(0);
   });
 
-  it('CE-2b: parentless <vsil-connect file="B.yaml"> uses live bridge alignment for check across unset->A.yaml, setFile(null), and re-attach to B.yaml', async () => {
+  it('CE-2b: scoped <vsil-connect file="B.yaml"> keeps its check isolated until explicitly bound to the selected draft', async () => {
     const front = fakeFront();
     front.cells.status.patch({ link: 'online', run: 'none', file: 'A.yaml' });
     const pendingConfigs = deferred<ConfigList>();
@@ -1099,17 +1094,15 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       },
     ]);
 
-    // 1. Mount <vsil-config-select> (configs pending -> pageIntent unset) + <vsil-connect file="B.yaml">.
+    // 1. Mount <vsil-config-select> (configs pending -> scope(front).draft unset) + <vsil-connect file="B.yaml">.
     const cfg = document.createElement('vsil-config-select');
-    cfg.client = front;
     const connB = document.createElement('vsil-connect');
     connB.setAttribute('network', 'ETH_EXT');
     connB.setAttribute('file', 'B.yaml');
-    connB.client = front;
-    document.body.append(cfg, connB);
+    scope(front).append(cfg, connB);
     await settle();
 
-    // Configs resolve -> pageIntent selects A.yaml and updates A.yaml fields.
+    // Configs resolve -> scope(front).draft selects A.yaml and updates A.yaml fields.
     pendingConfigs.resolve({
       files: [
         { path: 'A.yaml', simulation: true },
@@ -1118,16 +1111,16 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       truncated: false,
     });
     await settle();
-    expect(pageIntent.getFile()).toBe('A.yaml');
+    expect(scope(front).draft.get().file).toBe('A.yaml');
 
-    pageIntent.update({
+    scope(front).draft.update({
       scenario: 'scenarios/a.yaml',
       variant: 'vA',
       connect: { ETH_EXT: 'ethA' },
     });
     await settle();
 
-    // Open and choose ethB on connB: check MUST use B.yaml's isolated draft (0 A.yaml fields) and NOT touch pageIntent.
+    // Open and choose ethB on connB: check MUST use B.yaml's isolated draft (0 A.yaml fields) and NOT touch scope(front).draft.
     const selB = connB.querySelector('select')!;
     selB.dispatchEvent(new Event('pointerdown'));
     await vi.waitFor(() => expect(selB.querySelector('option[value="ethB"]')).not.toBeNull());
@@ -1138,28 +1131,28 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       { connect: { ETH_EXT: 'ethB' } },
       expect.objectContaining({ file: 'B.yaml' }),
     );
-    expect(pageIntent.get().connect).toEqual({ ETH_EXT: 'ethA' });
+    expect(scope(front).draft.get().selection.connect).toEqual({ ETH_EXT: 'ethA' });
 
-    // Adjacent path: re-attaching pageIntent to B.yaml re-aligns connB and checks pageIntent on B.yaml.
-    pageIntent.setFile('B.yaml');
-    pageIntent.update({ variant: 'vB', connect: { ETH_EXT: 'ethB' } });
+    // Explicitly rebind if sharing is wanted when the file matches.
+    scope(front).draft.setFile('B.yaml');
+    scope(front).draft.update({ variant: 'vB', connect: { ETH_EXT: 'ethB' } });
+    connB.draft = scope(front).draft;
     await vi.waitFor(() => expect(front.spies.check).toHaveBeenCalledTimes(2));
     expect(front.spies.check).toHaveBeenLastCalledWith(
       { variant: 'vB', connect: { ETH_EXT: 'ethB' } },
       expect.objectContaining({ file: 'B.yaml' }),
     );
 
-    // 2. Fresh mount after pageIntent.setFile(null) ('cleared'): starts detached and checks its own isolated draft.
+    // 2. Fresh mount after scope(front).draft.clearFile() ('cleared'): starts detached and checks its own isolated draft.
     cfg.remove();
     connB.remove();
     front.spies.check.mockClear();
-    pageIntent.setFile(null);
+    scope(front).draft.clearFile();
 
     const connCleared = document.createElement('vsil-connect');
     connCleared.setAttribute('network', 'ETH_EXT');
     connCleared.setAttribute('file', 'B.yaml');
-    connCleared.client = front;
-    document.body.append(connCleared);
+    scope(front).append(connCleared);
     await settle();
 
     const selCleared = connCleared.querySelector('select')!;
@@ -1172,7 +1165,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       { connect: { ETH_EXT: 'ethB' } },
       expect.objectContaining({ file: 'B.yaml' }),
     );
-    expect(pageIntent.get().connect).toBeUndefined();
+    expect(scope(front).draft.get().selection.connect).toEqual({});
   });
 
   it('CE-6: A(scenario) -> B(free) -> A(scenario) without <vsil-scenario-select> reloads scenarios on return to A', async () => {
@@ -1380,7 +1373,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     }
   });
 
-  it('refuses scenario + start_paused across both orders, explicit .intent, and parentless mode while keeping checkbox interactive', async () => {
+  it('refuses scenario + start_paused across both orders, explicit .intent, and scoped mode while keeping checkbox interactive', async () => {
     const front = fakeFront();
     front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
     front.spies.scenarios.mockResolvedValue([
@@ -1433,14 +1426,12 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     startBtn.click();
     expect(front.spies.start).toHaveBeenCalledTimes(1);
 
-    // 3. Parentless mode uses the same canonical refusal and resolves when unchecked.
+    // 3. Scoped mode uses the same canonical refusal and resolves when unchecked.
     session.remove();
     run.intent = null;
     const pScen = document.createElement('vsil-scenario-select');
-    pScen.client = front;
     const pRun = document.createElement('vsil-run-controls');
-    pRun.client = front;
-    document.body.append(pScen, pRun);
+    scope(front).append(pScen, pRun);
     await settle();
 
     const pPick = pScen.querySelector('select')!;
@@ -1516,7 +1507,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     off();
   });
 
-  it('parentless pageIntent handles re-entrant setFile+Start, isolates unset fixed files, never sends setSpeed on active run, shares preferred speed with fixed-file run, and strips Free-Run check fields', async () => {
+  it('scoped reentry, isolation, idle speed and Free-Run', async () => {
     const front = fakeFront();
     front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
     front.spies.configs.mockResolvedValue({
@@ -1530,20 +1521,17 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       { name: 's.yaml', path: 'scenarios/s.yaml', title: null },
     ]);
 
-    // 1. Re-entrant pageIntent.setFile(B) + Start inside scenario-selection notification sends B (never A + S).
+    // 1. Re-entrant scope(front).draft.setFile(B) + Start inside scenario-selection notification sends B (never A + S).
     const cfg = document.createElement('vsil-config-select');
-    cfg.client = front;
     const sc = document.createElement('vsil-scenario-select');
-    sc.client = front;
     const run = document.createElement('vsil-run-controls');
-    run.client = front;
-    document.body.append(cfg, sc, run);
+    scope(front).append(cfg, sc, run);
     await settle();
     let fired = false;
-    const off = pageIntent.subscribe((intent) => {
+    const off = scope(front).draft.subscribe(({ selection: intent }) => {
       if (!fired && intent.scenario === 'scenarios/s.yaml') {
         fired = true;
-        pageIntent.setFile('sim-b.yaml');
+        scope(front).draft.setFile('sim-b.yaml');
         run.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
       }
     });
@@ -1557,19 +1545,16 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     cfg.remove();
     sc.remove();
     run.remove();
-    pageIntent.reset();
+    scope(front).draft.reset();
 
-    // 2. Parentless fixed-file A scenario picker + fixed-file B run controls when pageIntent file is unset.
+    // 2. Scoped fixed-file A scenario picker + fixed-file B run controls when scope(front).draft file is unset.
     const scA = document.createElement('vsil-scenario-select');
-    scA.client = front;
     scA.file = 'sim-a.yaml';
     const runB = document.createElement('vsil-run-controls');
-    runB.client = front;
     runB.file = 'sim-b.yaml';
     const runA = document.createElement('vsil-run-controls');
-    runA.client = front;
     runA.file = 'sim-a.yaml';
-    document.body.append(scA, runB, runA);
+    scope(front).append(scA, runB, runA);
     await settle();
     const scASel = scA.querySelector('select')!;
     scASel.value = 'scenarios/s.yaml';
@@ -1583,11 +1568,10 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       { file: 'sim-a.yaml' },
     );
 
-    // 3. Parentless <vsil-time-controls> preferred speed propagates to fixed-file <vsil-run-controls file="...">.
+    // 3. Scoped <vsil-time-controls> preferred speed propagates to fixed-file <vsil-run-controls file="...">.
     const time = document.createElement('vsil-time-controls');
-    time.client = front;
     time.speeds = '1 2 5';
-    document.body.append(time);
+    scope(front).append(time);
     await settle();
     const speedSel = time.querySelector('select')!;
     speedSel.value = '5';
@@ -1596,10 +1580,10 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     runB.querySelector<HTMLButtonElement>('[data-action="start"]')!.click();
     expect(front.spies.start).toHaveBeenLastCalledWith({ speed: 5 }, { file: 'sim-b.yaml' });
 
-    // 4. pageIntent.update({ speed }) / reset({ speed }) while running sends 0 setSpeed calls.
+    // Changing the next-run preference while running never dispatches a live time command.
     front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
-    pageIntent.update({ speed: 2 });
-    pageIntent.reset({ speed: 2 });
+    scope(front).speedPreference.setPreferred(2);
+    scope(front).speedPreference.setPreferred(null);
     await settle();
     expect(front.spies.setSpeed).not.toHaveBeenCalled();
 
@@ -1607,10 +1591,11 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     runB.remove();
     runA.remove();
     time.remove();
+    scope(front).remove();
     await settle();
     expect(front.subscriptions()).toBe(0);
 
-    // 5. Parentless <vsil-connect> in Free-Run strips SCENARIO_SCOPED_FIELDS from check() identically to start().
+    // 5. Scoped <vsil-connect> in Free-Run strips SCENARIO_SCOPED_FIELDS from check() identically to start().
     vi.useFakeTimers();
     try {
       front.cells.status.patch({
@@ -1620,9 +1605,9 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
         run_id: null,
         target: null,
       });
-      pageIntent.reset();
-      pageIntent.setFile('sim-b.yaml');
-      pageIntent.update({
+      scope(front).draft.reset();
+      scope(front).draft.setFile('sim-b.yaml');
+      scope(front).draft.update({
         connect: { ETH_EXT: 'eth0' },
         scenario: 'scenarios/s.yaml',
         case: 'c1',
@@ -1630,11 +1615,9 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
         record_after_fail_ms: 10,
       });
       const con = document.createElement('vsil-connect');
-      con.client = front;
       con.network = 'ETH_EXT';
       const freeRunCtrl = document.createElement('vsil-run-controls');
-      freeRunCtrl.client = front;
-      document.body.append(con, freeRunCtrl);
+      scope(front).append(con, freeRunCtrl);
       await vi.advanceTimersByTimeAsync(0);
       freeRunCtrl.freeRun = true;
       await vi.advanceTimersByTimeAsync(300);

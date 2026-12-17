@@ -1,3 +1,4 @@
+import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import type { VehicleSilTimelineContract } from '../../../timeline/vehicle-sil-timeline';
 import { fakeFront, viewOf } from './fake-front';
@@ -437,11 +438,10 @@ describe('vsil-* element contracts and property reflection', () => {
   it('reflects vsil-run-controls label properties to attributes and rendered buttons', async () => {
     const front = fakeFront();
     const el = document.createElement('vsil-run-controls');
-    el.client = front;
     el.labelStart = 'Begin';
     el.labelStop = 'End';
     el.labelForceStop = 'Abort';
-    document.body.append(el);
+    scope(front).append(el);
     await settle();
 
     expect(el.getAttribute('label-start')).toBe('Begin');
@@ -469,14 +469,13 @@ describe('vsil-* element contracts and property reflection', () => {
   it('reflects vsil-time-controls properties including numeric and string stepMs', async () => {
     const front = fakeFront();
     const el = document.createElement('vsil-time-controls');
-    el.client = front;
     el.speeds = '0.25 1 4';
     el.stepMs = 25;
     el.labelPause = 'P';
     el.labelResume = 'R';
     el.labelStep = 'S';
     el.labelRunUntil = 'U';
-    document.body.append(el);
+    scope(front).append(el);
     await settle();
 
     expect(el.getAttribute('speeds')).toBe('0.25 1 4');
@@ -620,10 +619,9 @@ describe('vsil-* element contracts and property reflection', () => {
   it('reflects vsil-connect network and file properties', async () => {
     const front = fakeFront();
     const el = document.createElement('vsil-connect');
-    el.client = front;
     el.network = 'ETH0';
     el.file = 'custom.yaml';
-    document.body.append(el);
+    scope(front).append(el);
     await settle();
 
     expect(el.network).toBe('ETH0');

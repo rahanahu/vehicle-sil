@@ -82,18 +82,18 @@ A variable is written `<participant>.<variable>`, cut at the first dot (`Engine.
 
 ### A script of your own
 
-`main.js` shows the 2 things that a script is for. `connect()` without options returns the connection that the parts already use, so the page has one WebSocket. A refused start, stop or time operation shows in `<vsil-status>`; a refused write of a variable shows next to the part that shows that variable, and in the `ActionError` that your script receives.
+Use `const session = document.querySelector('vsil-session')` in `main.js`. The parts share `session.front`, `session.draft` and `session.speedPreference`.
 
 | In `main.js` | What it shows |
 |---|---|
 | `watch(client.variable('Engine.engine.speed'), fn)` | A value drawn your own way (a meter). `fn` runs now and on every change. |
 | `await client.variable('Engine.engine.throttle').write(100)` | An operation of your own: a Promise that rejects with an `ActionError` (a sentence in `message`, and `outcome`: `refused` or `unknown`). |
 
-What the starter leaves out, because the sample screens do it: choosing the configuration file, **Check**, and a field to choose any variable and type a value. To choose the file, list the files with `client.low.configs()` and start with your own button: `client.run.start(intent, { file })` (`<vsil-run-controls>` starts the file of the last run). `client.low` is the lower library of the same connection (`check`, `variables.bind` and more); see "[Build widgets (`bind`)](../../docs/gui-client-low-level.md#build-widgets-bind)" for widgets of your own.
+Add `<vsil-config-select>` under the same session to choose a file. Custom buttons can use `session.draft.check()` and `session.draft.start()` with the same settings.
 
 ### Connect a network outside
 
-To connect a `can` or `ethernet` network of your configuration file to a real bus, add `<vsil-connect network="<network>">` (where it is connected in the next run; it starts at SIL Kit only and lists the targets of the GUI server's PC only when it is opened) and `<vsil-outside>` (the connected networks while the run goes). The starter has neither, because the network names are those of your configuration file. A run connected outside keeps real time; `pageIntent.update({ time_policy: 'free' })` from your script lifts that, for when what is connected can take messages that do not come in real time. How to read a request file of a test bench into the next run and save one is in "Connect a network outside (optional)" in the [guide](../../docs/howto/gui-screen.md#connect-a-network-outside-optional).
+To connect a `can` or `ethernet` network of your configuration file to a real bus, add `<vsil-connect network="<network>">` (where it is connected in the next run; it starts at SIL Kit only and lists the targets of the GUI server's PC only when it is opened) and `<vsil-outside>` (the connected networks while the run goes). The starter has neither, because the network names are those of your configuration file. A run connected outside keeps real time; `document.querySelector('vsil-session').draft.update({ time_policy: 'free' })` from your script lifts that, for when what is connected can take messages that do not come in real time. How to read a request file of a test bench into the next run and save one is in "Connect a network outside (optional)" in the [guide](../../docs/howto/gui-screen.md#connect-a-network-outside-optional).
 
 ### A project with a framework
 
@@ -108,9 +108,9 @@ The library comes as a typed npm package (`.tgz`) with the parts. Run `npm insta
 
 ```ts
 import '@vehicle-sil/gui-client/elements'; // defines the parts: write <vsil-slider ...> in your templates
-import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
+import { ActionError, watch } from '@vehicle-sil/gui-client';
 
-const client = await connect(); // the connection that the parts use
+const client = document.querySelector('vsil-session')!.front;
 watch([client.variable('Engine.engine.speed')], (view) => console.log(view.text, view.unit));
 try {
   await client.variable('Engine.engine.throttle').write(60);
@@ -120,15 +120,18 @@ try {
 ```
 
 - `npm run pack:client` type-checks this example, and the other `ts` examples below (except the one that imports from Angular), against the types of the package it built, with both `nodenext` and `bundler` module resolution. It checks the types only: it does not run the calls.
-- Through the front door only, a screen starts, pauses, steps, resumes and stops a run, writes an input and reads an output (every call is an operation of `connect()`). A write while the run is paused is applied by the next step, so the example sends it without waiting, steps, and then waits for it. `until` waits for a state of `status`:
+- Through the front door only, a screen starts, pauses, steps, resumes and stops a run, writes an input and reads an output (using `session.front`). A write while the run is paused is applied by the next step, so the example sends it without waiting, steps, and then waits for it. `until` waits for a state of `status`:
 
 ```ts
-import { ActionError, connect, until } from '@vehicle-sil/gui-client';
+import { ActionError, until } from '@vehicle-sil/gui-client';
 
-const front = await connect();
+import '@vehicle-sil/gui-client/elements';
+const front = document.querySelector('vsil-session')!.front;
+await front.synced();
+let run: Awaited<ReturnType<typeof front.run.start>> | undefined;
 let unsubscribe = () => {};
 try {
-  await front.run.start({ start_paused: true }); // resolves when the server has accepted the start, not when the run is up
+  run = await front.run.start({ start_paused: true }); // resolves when the server has accepted the start, not when the run is up
   await until(front.status, (status) => status.run === 'paused', { timeoutMs: 30_000 });
   unsubscribe = front.variable('Engine.engine.speed').subscribe((view) => console.log(view.text, view.unit)); // values arrive while you subscribe
   const queued = await front.variable('Engine.engine.throttle').enqueue(60); // resolves once queued by the ECU
@@ -141,7 +144,7 @@ try {
   else throw error;
 } finally {
   unsubscribe();
-  await front.run.stop().catch(() => undefined); // never leave the run behind
+  await run?.stop().catch(() => undefined); // never leave the run behind
 }
 ```
 
@@ -149,9 +152,11 @@ try {
 - To play a scenario, choose one of the scenario files next to the start-up file (`scenarios()` takes `{ file }` for another configuration file; give the same `file` to `run.start`) and wait for the end of the run. A run with a scenario refuses writes (`scenario-running`), so this example writes nothing:
 
 ```ts
-import { connect, until } from '@vehicle-sil/gui-client';
+import { until } from '@vehicle-sil/gui-client';
 
-const front = await connect();
+import '@vehicle-sil/gui-client/elements';
+const front = document.querySelector('vsil-session')!.front;
+await front.synced();
 const [scenario] = await front.scenarios(); // the list is empty if there are none
 if (scenario) {
   await front.run.start({ scenario: scenario.path }); // when it resolves, `status` already shows this run, not an earlier one that ended

@@ -9,11 +9,9 @@ import type {
   Finding,
   Front,
   Intent,
-  LaunchDraft,
   Outside,
 } from '../index';
-import { applyPageIntentAction, pageIntent } from './page-intent';
-import { Part, canonicalHandle, h, setData } from './part';
+import { Part, DraftPart, h, setData } from './part';
 
 let ids = 0;
 
@@ -89,21 +87,8 @@ function targetText(target: ConnectTarget): string {
  * and NEVER clears `connect` on DOM disconnect (preserving draft state across DOM detach/reattach and moves; file
  * switches invalidate `connect` atomically inside `LaunchDraft`).
  */
-export class VsilConnectElement extends Part {
+export class VsilConnectElement extends DraftPart {
   static override observedAttributes = ['network', 'file'];
-
-  #draft: LaunchDraft | null = null;
-
-  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
-  get draft(): LaunchDraft | null {
-    return this.#draft;
-  }
-  set draft(value: LaunchDraft | null) {
-    const next = canonicalHandle(value);
-    if (next === this.#draft) return;
-    this.#draft = next;
-    this.requestRebind();
-  }
 
   get network(): string {
     return this.getAttribute('network') ?? '';
@@ -126,13 +111,7 @@ export class VsilConnectElement extends Part {
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
     const explicitFile = this.getAttribute('file') || null;
-    const resolved = this.resolveDraftOrNull(client, this.#draft, {
-      explicitFile,
-      loadScenarios: 'on-demand',
-    });
-    const draft = resolved?.draft ?? null;
-    const frontMismatch = resolved?.frontMismatch ?? false;
-
+    const { draft, frontMismatch } = this.resolveDraft(client, this.draft, { explicitFile });
     const network = this.getAttribute('network');
     if (!network) {
       throw new Error(
@@ -161,27 +140,8 @@ export class VsilConnectElement extends Part {
       return;
     }
 
-    const activeFile = (): string | null => {
-      if (draft !== null) return draft.get().file;
-      return explicitFile ?? pageIntent.getFile() ?? client.status.get().file ?? null;
-    };
-
-    const chosen = (): string => {
-      if (draft !== null) return draft.get().selection.connect[network] ?? 'none';
-      return pageIntent.get().connect?.[network] ?? 'none';
-    };
-
-    const currentCheckTarget = (): { readonly file: string; readonly intent: Intent } | null => {
-      if (draft !== null) {
-        if (frontMismatch) return null;
-        const req = draft.get().checkRequest;
-        return req !== null ? { file: req.file, intent: req.intent } : null;
-      }
-      const f = activeFile();
-      if (f === null) return null;
-      return { file: f, intent: pageIntent.get() };
-    };
-
+    const activeFile = () => draft.get().file;
+    const chosen = () => draft.get().selection.connect[network] ?? 'none';
     const say = (list: HTMLElement, lines: readonly string[]) =>
       list.replaceChildren(...lines.map((line) => h('li', {}, line)));
 
@@ -190,14 +150,7 @@ export class VsilConnectElement extends Part {
     let reverted: string | null = null;
     const sayNotes = () => say(notes, reverted === null ? listNotes : [...listNotes, reverted]);
 
-    /** Writes the choice through `LaunchDraft.setConnect` (or `pageIntent` reducer on minimal test stubs). */
-    const write = (value: string) => {
-      if (draft !== null) {
-        draft.setConnect(network, value);
-      } else {
-        applyPageIntentAction({ type: 'set-connect', network, target: value });
-      }
-    };
+    const write = (value: string) => draft.setConnect(network, value);
 
     /** The option of a choice that the list does not have, shown as written (the page put it into the draft). */
     let written: HTMLOptionElement | null = null;
@@ -325,8 +278,6 @@ export class VsilConnectElement extends Part {
       prev?.abort();
     };
 
-    const isRealDraft = (): boolean => draft !== null;
-
     const renderFindingsFromCheck = (result: CheckResult, intent: Intent) => {
       findings.replaceChildren(
         ...findingsFor(result, intent, network).map(({ text, finding }) => {
@@ -339,8 +290,8 @@ export class VsilConnectElement extends Part {
     };
 
     const check = () => {
-      if (isRealDraft() && draft!.get().check.status === 'deferred') return;
-      const target = currentCheckTarget();
+      if (draft.get().check.status === 'deferred') return;
+      const target = draft.get().checkRequest;
       if (target === null) return;
       const asked = ++checks;
       checked = keyOf(target.intent, target.file);
@@ -398,19 +349,17 @@ export class VsilConnectElement extends Part {
 
     const sync = () => {
       if (!alive()) return;
-      if (draft !== null && !frontMismatch) {
-        const snap = draft.get();
-        if (
-          !snap.disposed &&
-          snap.file !== null &&
-          snap.scenarios.status === 'idle' &&
-          !snap.selection.freeRun &&
-          snap.selection.scenario !== null &&
-          chosen() !== 'none'
-        ) {
-          void draft.reloadScenarios().catch(() => undefined);
-          if (!alive() || draft.get() !== snap) return;
-        }
+      const snap = draft.get();
+      if (
+        !snap.disposed &&
+        snap.file !== null &&
+        snap.scenarios.status === 'idle' &&
+        !snap.selection.freeRun &&
+        snap.selection.scenario !== null &&
+        chosen() !== 'none'
+      ) {
+        void draft.reloadScenarios().catch(() => undefined);
+        if (!alive() || draft.get() !== snap) return;
       }
       const nextFile = activeFile();
       if (nextFile !== observedFile) {
@@ -419,15 +368,8 @@ export class VsilConnectElement extends Part {
       }
       show();
       clearTimeout(timer);
-      if (chosen() === 'none') {
-        checks++;
-        stopAsking();
-        checked = null;
-        findings.replaceChildren();
-        return;
-      }
-      const target = currentCheckTarget();
-      if (target === null) {
+      const target = snap.checkRequest;
+      if (chosen() === 'none' || target === null || snap.check.status === 'deferred') {
         checks++;
         stopAsking();
         checked = null;
@@ -435,25 +377,13 @@ export class VsilConnectElement extends Part {
         return;
       }
       const targetKey = keyOf(target.intent, target.file);
-      if (isRealDraft()) {
-        const snap = draft!.get();
-        // Respect LaunchDraft's deferCheckWhileRunning: never leak POST /api/check while deferred.
-        if (snap.check.status === 'deferred') {
-          checks++;
-          stopAsking();
-          checked = null;
-          findings.replaceChildren();
-          return;
-        }
-        // Reuse the LaunchDraft check result directly when it already matches the current target.
-        if (snap.check.matchesCurrent && snap.check.result !== null) {
-          checks++;
-          stopAsking();
-          checked = targetKey;
-          relisted = false;
-          renderFindingsFromCheck(snap.check.result, target.intent);
-          return;
-        }
+      if (snap.check.matchesCurrent && snap.check.result !== null) {
+        checks++;
+        stopAsking();
+        checked = targetKey;
+        relisted = false;
+        renderFindingsFromCheck(snap.check.result, target.intent);
+        return;
       }
       if (targetKey === checked) return;
       stopAsking();
@@ -477,16 +407,7 @@ export class VsilConnectElement extends Part {
       write(select.value);
     });
 
-    if (draft !== null) {
-      this.own(draft.subscribe(sync));
-    } else {
-      this.own(pageIntent.subscribe(sync));
-      this.own(
-        watch(client.status, () => {
-          if (activeFile() !== observedFile) sync();
-        }),
-      );
-    }
+    this.own(draft.subscribe(sync));
     this.own(
       onUiTextChange(() => {
         const noneOption = [...select.options].find((o) => o.value === 'none');

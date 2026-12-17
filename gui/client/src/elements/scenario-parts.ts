@@ -3,33 +3,19 @@ import { caseOptionsFor, onUiTextChange, uiText, watch } from '../index';
 import type {
   CheckResult,
   Front,
-  LaunchDraft,
   LaunchDraftSnapshot,
   ScenarioFile,
   ScenarioParamValue,
 } from '../index';
-import { Part, canonicalHandle, h, setData } from './part';
+import { Part, DraftPart, h, setData } from './part';
 
 function formatParamValue(value: ScenarioParamValue): string {
   return typeof value === 'string' ? value : String(value);
 }
 
 /** `<vsil-scenario-select>`: binds to a `LaunchDraft` to choose the scenario of the next run. */
-export class VsilScenarioSelectElement extends Part {
+export class VsilScenarioSelectElement extends DraftPart {
   static override observedAttributes = ['file'];
-
-  #draft: LaunchDraft | null = null;
-
-  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
-  get draft(): LaunchDraft | null {
-    return this.#draft;
-  }
-  set draft(value: LaunchDraft | null) {
-    const next = canonicalHandle(value);
-    if (next === this.#draft) return;
-    this.#draft = next;
-    this.requestRebind();
-  }
 
   get file(): string {
     return this.getAttribute('file') ?? '';
@@ -44,7 +30,7 @@ export class VsilScenarioSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', {}, new Option(uiText('no-scenario'), ''));
@@ -141,21 +127,8 @@ export class VsilScenarioSelectElement extends Part {
 }
 
 /** `<vsil-variant-select>`: binds to a `LaunchDraft` to choose the variant of the confirmed configuration file. */
-export class VsilVariantSelectElement extends Part {
+export class VsilVariantSelectElement extends DraftPart {
   static override observedAttributes = ['file'];
-
-  #draft: LaunchDraft | null = null;
-
-  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
-  get draft(): LaunchDraft | null {
-    return this.#draft;
-  }
-  set draft(value: LaunchDraft | null) {
-    const next = canonicalHandle(value);
-    if (next === this.#draft) return;
-    this.#draft = next;
-    this.requestRebind();
-  }
 
   get file(): string {
     return this.getAttribute('file') ?? '';
@@ -170,7 +143,7 @@ export class VsilVariantSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', { disabled: '' }, new Option(uiText('no-variants'), ''));
@@ -327,21 +300,8 @@ export class VsilVariantSelectElement extends Part {
 }
 
 /** `<vsil-case-select>`: binds to a `LaunchDraft` to choose the named case of the selected scenario. */
-export class VsilCaseSelectElement extends Part {
+export class VsilCaseSelectElement extends DraftPart {
   static override observedAttributes = ['file'];
-
-  #draft: LaunchDraft | null = null;
-
-  /** Explicit `LaunchDraft` overriding parent `<vsil-session>` lookup (never disposed by this element). */
-  get draft(): LaunchDraft | null {
-    return this.#draft;
-  }
-  set draft(value: LaunchDraft | null) {
-    const next = canonicalHandle(value);
-    if (next === this.#draft) return;
-    this.#draft = next;
-    this.requestRebind();
-  }
 
   get file(): string {
     return this.getAttribute('file') ?? '';
@@ -356,7 +316,7 @@ export class VsilCaseSelectElement extends Part {
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
-    const { draft, frontMismatch } = this.resolveDraft(client, this.#draft, {
+    const { draft, frontMismatch } = this.resolveDraft(client, this.draft, {
       explicitFile: this.getAttribute('file') || null,
     });
     const select = h('select', { disabled: '' }, new Option(uiText('no-cases'), ''));

@@ -41,7 +41,7 @@
 | import パス                            | 用途                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@vehicle-sil/gui-client`              | 高水準 `connect()` / `createFront()`、`parseServerUrl()`、`normalizeCanMonitorRegistryUri()`、低水準 `createClient()`、`watch()`、`until()`、`createWaveforms()`、`createVariableEditor()`、`createMomentary()`、`bindMomentary()`、`createCanQueryController()`、`createCanRowDecodeCache()`、`MAX_WINDOW_ROWS`、遅延/キャッシュ付き CAN 補助関数および 3 規則 CAN ID / J1939 PGN 前方一致マッチャー（`matchesRawCanId`、`matchesJ1939Pgn`）、CAN/J1939 コーデックエラー補助関数（`extractCanCodecConflictDetail`、`extractCanCodecInvalidDetail`、`isCanCodecUnavailableError`）、Vector ASC エクスポート用パス組み立て/読み取り関数（`buildCanExportsPath`、`buildCanExportDownloadPath`、`readCanExportCreateResponse`）、シナリオパラメーター/ケース補助関数、バス別ゲート補助関数（`busGateWritesForMode`、`computeBusGateState`、`discoverPeerBusGates`、`parseBusGateVariable`）、`setUiText`、`definePanel`、`mountPanel`、`createPanelVariableHandle`、`DashboardPanelProps`、`ActionError`、`HttpError`、`WriteError`、プロトコル型 |
-| `@vehicle-sil/gui-client/elements`     | 21 種の `vsil-*` カスタム要素を登録し、`pageIntent`、`setReasonText`、`setUiText`、`DEFAULT_UI_TEXT`、要素クラス、`VsilElementContracts`、書き込みイベント詳細型（`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）を公開                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `@vehicle-sil/gui-client/elements`     | 21 種の `vsil-*` カスタム要素を登録し、`setReasonText`、`setUiText`、`DEFAULT_UI_TEXT`、要素クラス、`VsilElementContracts`、書き込みイベント詳細型（`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）を公開                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `@vehicle-sil/gui-client/elements.css` | 任意のゼロビルド・ベースライン CSS（`[hidden]`、`:host([hidden])`、`.tabnum`、`<vsil-*>` 既定レイアウト、`.vsil-caution` とエラー表示の区別、`@media (forced-colors: active)`）。`/vsil/vehicle-sil-elements.css` としても配信                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `@vehicle-sil/gui-client/vite`         | 依存ゼロの `vehicleSilViteProxy(targetOrOptions?)`。`/api`、`/ws`（`ws: true`）、`/vsil`、`/timeline`、`/panels`、`/can-exports` を `vehicle-sil-gui` へ転送する Vite の `server.proxy` マップを返す                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `@vehicle-sil/gui-client/panel`        | ホットリロード対応のカスタムパネル登録ヘルパー（`definePanel`、`mountPanel`、`createPanelVariableHandle`）と `PanelVariableHandle`（`display_value`・`display_enum_label`・`enum_label`・`items`・`write_phase`・`problem` を持つ `get()` スナップショット、`writeLatest()`、`enqueue()`、`write()`、`bindRange()`）の型（単体 `/vsil/panel.d.ts` も同梱）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -54,12 +54,12 @@
 
 ## `connect()`・`createFront()`・`createClient()` の使い分け
 
-| 入口                                                            | すぐ接続するか                                                                                                                                                           | ページ共有接続か                         | 向いている用途                                                                                                                                                     |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `await connect()`（引数なし、ブラウザ）                         | WS を開始して `loadApp()` と初回 WS 同期を待機（既定 `waitForSync: true`）                                                                                               | はい（ページ上の `<vsil-*>` 部品と共有） | `--web` で配信する独自画面、`<vsil-*>` 部品と併用するスクリプト                                                                                                    |
-| `await connect(serverUrl, options?)` / `await connect(options)` | WS を開始して `loadApp()` と初回 WS 同期を待機（既定 `waitForSync: true`。`{ waitForSync: false }` で `loadApp()` 完了直後に解決）                                       | いいえ（専用接続。終了時に `close()`）   | Node.js スクリプト・自動化（サーバー表示の `http://.../#token=...` URL をそのまま渡せる）、2 本目の接続、`batchMs` / `watchPeriodMs` を明示したいとき              |
-| `createFront(urlOrOptions?)`                                    | 既定で WS を開始し `/api/app` を読み込む（`autoConnect: true`。`{ autoConnect: false }` で `front.low.connect()` / `loadApp()` を手動制御、`{ signal }` で自動クローズ） | いいえ（専用接続。終了時に `close()`）   | サーバー応答前やオフライン中も画面を描画し続けたいアプリ（`gui/web` は `{ autoConnect: false }` を使用。ブラウザでは `baseUrl` と `takeToken(window)` を自動補完） |
-| `createClient(options)`                                         | いいえ（`client.connect()` と `client.loadApp()` を自分で呼ぶ）                                                                                                          | いいえ                                   | 生のセッション・イベント・ログ、複数変数の同時書き込み、`variables.bind()`（[docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md)）             |
+| 入口                                                            | すぐ接続するか                                                                                                                                                           | ページ共有接続か                       | 向いている用途                                                                                                                                                     |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `await connect()`（引数なし、ブラウザ）                         | WS を開始して `loadApp()` と初回 WS 同期を待機（既定 `waitForSync: true`）                                                                                               | はい（単独の表示・書込み部品と共有）   | `--web` で配信する独自画面、`<vsil-*>` 部品と併用するスクリプト                                                                                                    |
+| `await connect(serverUrl, options?)` / `await connect(options)` | WS を開始して `loadApp()` と初回 WS 同期を待機（既定 `waitForSync: true`。`{ waitForSync: false }` で `loadApp()` 完了直後に解決）                                       | いいえ（専用接続。終了時に `close()`） | Node.js スクリプト・自動化（サーバー表示の `http://.../#token=...` URL をそのまま渡せる）、2 本目の接続、`batchMs` / `watchPeriodMs` を明示したいとき              |
+| `createFront(urlOrOptions?)`                                    | 既定で WS を開始し `/api/app` を読み込む（`autoConnect: true`。`{ autoConnect: false }` で `front.low.connect()` / `loadApp()` を手動制御、`{ signal }` で自動クローズ） | いいえ（専用接続。終了時に `close()`） | サーバー応答前やオフライン中も画面を描画し続けたいアプリ（`gui/web` は `{ autoConnect: false }` を使用。ブラウザでは `baseUrl` と `takeToken(window)` を自動補完） |
+| `createClient(options)`                                         | いいえ（`client.connect()` と `client.loadApp()` を自分で呼ぶ）                                                                                                          | いいえ                                 | 生のセッション・イベント・ログ、複数変数の同時書き込み、`variables.bind()`（[docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md)）             |
 
 3 つのオプションはすべて camelCase に統一されています（`ConnectOptions` は `ClientOptions` に `waitForSync`・`timeoutMs`・`signal` を加えた型、`CreateFrontOptions` / `FrontConnectionOptions` は `Partial<ClientOptions>` に `autoConnect` と `signal` を加えた型）:
 
@@ -89,7 +89,7 @@
 ```ts
 import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
 
-// --web で配信するページでは引数なしで呼ぶと <vsil-*> 部品と接続を共有する。
+// --web で配信するページでは<vsil-session> 配下の部品とは session.front を共有する。
 // Node.js ではサーバー表示 URL をそのまま渡す（例: connect(serverUrl)）か { baseUrl, token } を渡す。
 const client = await connect();
 
@@ -330,7 +330,7 @@ try {
 import { connect, type VariableGroupSnapshot } from '@vehicle-sil/gui-client';
 
 // batchMs を省略すると、下の watch が有効な間だけ自動で 20 ms バッチへ短縮される
-const client = await connect();
+const client = document.querySelector('vsil-session')?.front ?? (await connect());
 
 const SIGNALS = {
   speed: 'Engine.engine.speed',
@@ -496,7 +496,7 @@ if (runId) {
 | 要素                     | 表示・動作                                                                                                                                                                                                                                                                                                                                                                                        | 属性 / JS プロパティ                                                                                                                                                                                                                                                                      | カスタムイベント                         |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
 | `<vsil-session>`         | 子孫部品へ単一の `Front` 接続、`LaunchDraft`、および `SpeedPreference` を供給するスコープコンテナ（DOM 除去時に自動クローズ／破棄）                                                                                                                                                                                                                                                               | `url`、`token`、`watch-period-ms`（`watchPeriodMs`）、`file`、`file-mode`（`fileMode`）、`client`（prop）、`draft`（prop）、`speedPreference`（prop）、`front`（読み取り専用 prop）                                                                                                       | `vsil-status`                            |
-| `<vsil-config-select>`   | 親 `<vsil-session>` の `LaunchDraft`（または明示 `draft` prop / `pageIntent`）と同期する構成ファイル選択                                                                                                                                                                                                                                                                                          | `value`、`draft`（prop）、`client`（prop）                                                                                                                                                                                                                                                | `vsil-config-change`                     |
+| `<vsil-config-select>`   | 親 `<vsil-session>` の `LaunchDraft`（または明示 `draft` prop）と同期する構成ファイル選択                                                                                                                                                                                                                                                                                                         | `value`、`draft`（prop）、`client`（prop）                                                                                                                                                                                                                                                | `vsil-config-change`                     |
 | `<vsil-status>`          | 接続、実行状態、仮想時間（遅れ表示付き）、現在の問題 1 件                                                                                                                                                                                                                                                                                                                                         | `client`（prop）                                                                                                                                                                                                                                                                          | —                                        |
 | `<vsil-run-controls>`    | 開始（`LaunchDraft.start()` 経由。未確定ドラフトは `POST /api/run` 0 回で拒否）、Free-Run 切替、停止、強制停止、`LaunchDraft` と同期する任意の実行フラグチェックボックス                                                                                                                                                                                                                          | `start-paused`（`startPaused`）、`record-can`（`recordCan`）、`record-events`（`recordEvents`）、`free-run`（`freeRun`）、`label-start`（`labelStart`）、`label-stop`（`labelStop`）、`label-force-stop`（`labelForceStop`）、`file`、`draft`（prop）、`intent`（prop）、`client`（prop） | —                                        |
 | `<vsil-time-controls>`   | 一時停止、再開、ステップ、時刻まで実行、`SpeedPreference` に接続された速度選択、重複排除した `.vsil-why`、および区別された `.vsil-caution` / `data-caution` 注意表示                                                                                                                                                                                                                              | `speeds`、`step-ms`（`stepMs`）、`label-pause`（`labelPause`）、`label-resume`（`labelResume`）、`label-step`（`labelStep`）、`label-run-until`（`labelRunUntil`）、`speedPreference`（prop）、`client`（prop）                                                                           | —                                        |
@@ -519,43 +519,45 @@ if (runId) {
 
 ```html
 <script type="module" src="/vsil/vehicle-sil-gui-elements.mjs"></script>
-<vsil-status></vsil-status> <vsil-run-controls></vsil-run-controls>
-<label>Throttle <vsil-slider variable="Engine.engine.throttle"></vsil-slider></label>
-<vsil-write
-  variable="Engine.ecu.connected"
-  value="false"
-  label="Cut engine from the bus"
-></vsil-write>
-<p>
-  Engine lost:
-  <vsil-value variable="Dashboard.dashboard.engine_lost" on="LOST" off="ok"></vsil-value>
-</p>
-<vsil-time-controls speeds="0.5 1 5 max"></vsil-time-controls>
-<label>Variant <vsil-variant-select></vsil-variant-select></label>
-<label>Scenario of the next run <vsil-scenario-select></vsil-scenario-select></label>
-<label>Case <vsil-case-select></vsil-case-select></label>
-<vsil-scenario-result></vsil-scenario-result>
-<script src="/timeline/vehicle-sil-timeline.js"></script>
-<vsil-timeline>
-  <vehicle-sil-timeline compact hide="help tables"></vehicle-sil-timeline>
-</vsil-timeline>
+<vsil-session>
+  <vsil-status></vsil-status> <vsil-run-controls></vsil-run-controls>
+  <label>Throttle <vsil-slider variable="Engine.engine.throttle"></vsil-slider></label>
+  <vsil-write
+    variable="Engine.ecu.connected"
+    value="false"
+    label="Cut engine from the bus"
+  ></vsil-write>
+  <p>
+    Engine lost:
+    <vsil-value variable="Dashboard.dashboard.engine_lost" on="LOST" off="ok"></vsil-value>
+  </p>
+  <vsil-time-controls speeds="0.5 1 5 max"></vsil-time-controls>
+  <label>Variant <vsil-variant-select></vsil-variant-select></label>
+  <label>Scenario of the next run <vsil-scenario-select></vsil-scenario-select></label>
+  <label>Case <vsil-case-select></vsil-case-select></label>
+  <vsil-scenario-result></vsil-scenario-result>
+  <script src="/timeline/vehicle-sil-timeline.js"></script>
+  <vsil-timeline>
+    <vehicle-sil-timeline compact hide="help tables"></vehicle-sil-timeline>
+  </vsil-timeline>
+</vsil-session>
 ```
 
 `<vsil-timeline>` は認証付きクライアントの `client.timeline()` でタイムライン JSON を取得し（`timeline()` を持たない独自 `Front` 実装時のみ `src` へフォールバック）、内部の `<vehicle-sil-timeline>` の `data` と `hidden` を管理します（中身が空なら既定要素を追加）。`timeline_url` が `null` になったとき（または要素が切断されたとき）は進行中の取得を中断して `data = null`・`src` 除去でメモリを解放し、要素を隠して `data-timeline="none"` を設定します。タイムライン表示時に `<vehicle-sil-timeline>` が定義済みなら `data-timeline="shown"`、未定義なら `data-timeline="missing-element"` を付けて 1 回だけ `console.warn` を出し、後から定義された時点で自動的に `shown` へ切り替えます。タイムラインのスクリプト自体はページ側で読み込みます（`<script src="/timeline/vehicle-sil-timeline.js">` または `import '@vehicle-sil/gui-client/timeline'`）。
 
 ```ts
 import '@vehicle-sil/gui-client/elements'; // 21 個の部品を定義する
-import { pageIntent, setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
+import { setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
 
 setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
 setUiText({ start: '実行', stop: '停止' }); // マウント済み部品も即時再描画（null で英語既定へ戻す）
-pageIntent.update({ variant: 'winter' }); // <vsil-scenario-select> と合わせて次の Start にマージされる
-pageIntent.reset({ scenario: 'scenarios/nominal.yaml' }); // ページの意図全体を置き換える
+const owner = document.querySelector('vsil-session')!;
+owner.draft.setFile('simulation.yaml');
+owner.draft.update({ variant: 'winter', scenario: 'scenarios/nominal.yaml' });
 const controls = document.querySelector('vsil-run-controls'); // HTMLElementTagNameMap で型が付く
 if (controls) {
   controls.intent = { speed: 'max' };
   controls.labelStart = 'Run';
-  controls.file = 'simulation.yaml';
 }
 ```
 
@@ -563,7 +565,7 @@ if (controls) {
 
 `draft` / `speedPreference` には、使用中の `Front` で生成した実体を渡します。未変更の浅いコピーは代入時に元の実体へ解決します。実体のメソッドは固定され、状態はメソッド経由で編集します。所属が異なる場合や確認できない場合は `client-mismatch` で拒否します。正しい実体を再代入すると操作を再開できます。注入した実体は呼び出し側で破棄します。
 
-- **ページ共有の接続**: 既定では各部品が引数なしの `connect()` を呼び、自分のスクリプトと 1 本の WebSocket を共有します。別の `Front` を使わせたいときは `element.client = front` を設定します。`/vsil/` のファイルとローカルコピーを混ぜないでください（ライブラリが二重になると接続が 2 本になります）。
+- 起動・時間部品には同じ `<vsil-session>` を使います。独自処理はその `front` を参照します。親の外の表示・書込み部品は `connect()` の共有接続を使えます。
 - **要素単位のポーリング周期（`period-ms` / `periodMs`）と `file` 指定**: 変数部品 7 種（`<vsil-value>`、`<vsil-meter>`、`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`）、`<vsil-momentary>`、および `<vsil-bus-gates>` は `period-ms` / `periodMs`（`20..60_000` ms）を受け取り、マウント中だけポーリング周期を短縮できます。`<vsil-bus-gates>` は表示対象を絞り込む任意の `peer` / `network` 属性・プロパティも受け付けます。`<vsil-run-controls>`、`<vsil-scenario-select>`、`<vsil-variant-select>`、`<vsil-case-select>`、`<vsil-connect>` は属性・プロパティの `file` で起動時・現在ファイル以外の構成ファイルを指定できます。`<vsil-slider>` と `<vsil-number>` は `step`・`min`・`max` の属性とプロパティで変数のメタデータを上書きできます（`<vsil-number>` は内部に `<input type="text" inputmode="decimal" autocomplete="off">` を描画します）。`<vsil-switch>` は boolean 値が確定している間ホスト要素に `data-on="true"` または `data-on="false"` を設定します（`null` の間は除去されます）。
 - **ライト DOM と `data-*` スタイル属性**: shadow DOM は使わず `<span class="vsil">` 内に描画します。`[aria-disabled="true"]`、`[data-link]`、`[data-run]`、`[data-pacing]`、`[data-stale="true"]`、`[data-can-write]`、`[data-availability="inactive"]`、`[data-on]`（`<vsil-switch>` の `'true'`/`'false'`）、`[data-pressed]`（`<vsil-momentary>` の `'true'`/`'false'`）、`[data-error]`、`[data-variants]`（`<vsil-variant-select>`: `none` または `available`）、`[data-cases]`（`<vsil-case-select>`: `none` または `available`）、`[data-timeline]`（`<vsil-timeline>`: `none`、`shown`、または `missing-element`）、`[data-status]` と `[data-case]`（`<vsil-scenario-result>`、手順は `data-status`）、`[data-reason]`、`[data-caution]`、`[data-write-status]` で見た目を付けられます。`<vsil-bus-gates>` ではホスト要素に `data-empty`、`data-can-write`、`data-write-status` が付き、各行 `li.vsil-bus-row` には `data-peer`、`data-network`、`data-mode`、`data-effective-tx`、`data-effective-rx`、`data-ecu-disconnected`、`data-can-write`、`data-reason`、`data-write-status` が付きます。
 - **書き込みライフサイクルイベント（`vsil-write-queued` と `vsil-write-result`）と 6 区分 `data-write-status`**: `<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`、`<vsil-bus-gates>` は 6 区分の `data-write-status`（`idle | sending | queued | applied | not-applied | unknown`、同一変数キーの全要素で共有同期し実行の切り替わりで自動リセット）を持ち、バブリング・composed（`bubbles: true, composed: true`）の小文字カスタムイベントを 2 つ、起動元要素のみから発火します（切断・再バインド後は発火しません）。
@@ -571,7 +573,7 @@ if (controls) {
   - `vsil-write-result`: `CustomEvent<WriteOutcome>` — 成功時は `WriteSuccess`（`{ ok: true, run_id, seq, peer, name, value, applied_at_ms, late }`）、失敗時は `WriteFailure`（`{ ok: false, phase: 'not-applied' | 'unknown', peer, name, value, error: ActionError, seq? }`）。
   - 注意: `<vsil-momentary>` は `createMomentary` / `bindMomentary` を直接ラップするため、`vsil-write-queued` および `vsil-write-result` を**発火しません**。状態は `data-pressed`、`data-can-write`、`data-reason`、`data-release-unconfirmed`、`data-write-status`（`idle | sending | queued | applied | not-applied | unknown`）で参照してください。
 - **アクセシブルで簡潔な理由表示（`.vsil-why`、`.vsil-note`、`QUIET`）**: 使えないボタンも `aria-disabled="true"` のままフォーカス可能で、`data-reason` と `aria-describedby` で `<small class="vsil-why">`（変数部品は `<small class="vsil-note">`）を指します。空の説明や自明な既定 `QUIET` 理由（`not-running`、`offline`、`connecting`、`already-running`、`paused`、`not-paused`、`not-stopping`、`already-stopping`、`starting`、および `<vsil-write>` の `already`）は `hidden` が付き、スクリーンリーダーには読まれつつ画面のレイアウトを乱しません。CSS で `.vsil-why` や `.vsil-note` に `display` を当てるときは `:not([hidden])` を付けてください（[docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md#部品のスタイリングと書き込みイベントの購読) の「部品のスタイリングと書き込みイベントの購読」）。
-- **接続失敗の重複抑止**: 共有接続が失敗したとき（トークン未指定など）、すべての部品に `data-error` が付き、エラー文はページ内で 1 か所だけ（`<vsil-status>`、なければ文書順で最初の部品）に表示されます。
+- **接続失敗の重複抑止**: 共有接続が失敗したとき（トークン未指定など）、その共有接続を使う部品に `data-error` が付き、エラー文はページ内で 1 か所だけ（`<vsil-status>`、なければ文書順で最初の部品）に表示されます。
 
 ### 文言と次の実行
 
@@ -586,15 +588,17 @@ if (controls) {
 | 書き込み失敗コード（`problem.code`） | 任意の `v.problem.code`（`<vsil-number>` のクライアント側入力バリデーションエラーは抑制されません）                                                                                                    | なし                                                                                   |
 | ワイルドカード                       | `all`（大文字小文字不問）または `*`                                                                                                                                                                    | 非バリデーション注記をすべて視覚的非表示                                               |
 
-`<vsil-session>` 配下（または明示的な `.draft` / `.speedPreference` 指定時）では、起動条件の状態は `LaunchDraft`（`session.draft`）が所有し、希望再生速度は分離された `SpeedPreference`（`session.speedPreference`）が所有します。`<vsil-config-select>` や `session.draft.setFile(...)` で構成ファイルを切り替えると、DOM マウント順やセレクターの脱着・未マウントに関係なく、購読者通知の前にすべての `FILE_SCOPED_FIELDS`（`variant`、`scenario`、`case`、`params`、`after_scenario`、`record_after_fail_ms`、`disable`、`enable`、`manual`、`record`、`connect`、`parameters`）が原子的に無効化され、ファイルまたはシナリオの確認が未完了の間は `<vsil-run-controls>` が `POST /api/run` 0 回で開始を拒否します。`free-run` を切り替えると `LaunchDraft` 内のシナリオ選択を保持したまま正規化リクエストから `SCENARIO_SCOPED_FIELDS` を除外します。`<vsil-session>` も明示 `.draft` も使わないページでは、`pageIntent`（`get()`、`getFile()`、`setFile(file)`、`subscribe(fn)`、`update(patch)`、`reset(next?)`）が**次の**実行の意図を保持する互換ストアとして機能します（`update(patch)` はフィールドをマージし `undefined` と `""` は削除、`reset(next = {})` は意図全体を置き換え）。
+`<vsil-session>` 配下（または明示的な `.draft` / `.speedPreference` 指定時）では、起動条件の状態は `LaunchDraft`（`session.draft`）が所有し、希望再生速度は分離された `SpeedPreference`（`session.speedPreference`）が所有します。`<vsil-config-select>` や `session.draft.setFile(...)` で構成ファイルを切り替えると、DOM マウント順やセレクターの脱着・未マウントに関係なく、購読者通知の前にすべての `FILE_SCOPED_FIELDS`（`variant`、`scenario`、`case`、`params`、`after_scenario`、`disable`、`enable`、`manual`、`record`、`connect`、`parameters`）が原子的に無効化され、ファイルまたはシナリオの確認が未完了の間は `<vsil-run-controls>` が `POST /api/run` 0 回で開始を拒否します。`free-run` を切り替えると `LaunchDraft` 内のシナリオ選択を保持したまま正規化リクエストから `SCENARIO_SCOPED_FIELDS` を除外します。起動条件や速度を共有する部品を同じ親に入れます。子に client を直接渡すときは対応する draft または speedPreference も渡してください。
+
+SPA で編集を維持するには、画面切替で破棄されない位置に親を置きます。同じ `Front` や同名ファイルを使う別の親とは編集を共有しません。固定ファイルの部品は選択中のファイルと名前が一致しても自動で合流しません。別の DOM へは `run.client = owner.front` と `run.draft = owner.draft` を指定します。時間部品には `time.client = owner.front` と `time.speedPreference = owner.speedPreference` を指定します。ファイル変更後も `record_after_fail_ms` の値は残ります。シナリオが無効な間は送信されません。
 
 `controls.intent` は代入時に配列・辞書を含めて値をコピーします。読み出した値もコピーです。変更するときは `controls.intent = { ...controls.intent, start_paused: false }` のように再代入してください。`controls.intent = null` で上書きを解除し、ドラフトの値に戻せます。
 
-`<vsil-run-controls>` は、有効な `SpeedPreference`（または `controls.intent.speed`）に希望速度があり、実時間固定でないときだけ `speed` を送ります。指定がないと、GUI サーバーは実時間（`limits.speed_default`、`1`）で始めます（コマンドラインと Python の既定は `max`）。`<vsil-time-controls>` は `SpeedPreference`（`<vsil-session>` 内では `session.speedPreference`、明示的な `.speedPreference`、または親なし画面の共有 `SpeedPreference` ブリッジ）に結び付き、**`pageIntent.speed` は書き換えません**。「Start」の前は次の実行の実効速度（`preferred`、実時間固定中は `1`、未設定なら `limits.speed_default`）を表示して選択を `SpeedPreference` に保存し、実行中は `SpeedPreference` を更新しつつその実行へ `POST /api/time` を送ります。`pageIntent.update({ speed: 'max' })` や `pageIntent.reset({ speed: 'max' })` は次回実行の希望速度だけを更新し、実行中の Run へは送信しません。
+希望速度は `owner.speedPreference.setPreferred(2)` で指定します。実時間固定中は実効値が1になり、希望値は保持します。実行中の速度変更には対象を確認する時間操作部品を使います。
 
 ### 部品でネットワークを外につなぐ
 
-`<vsil-connect network="ETH_EXT">` は選択を開いたときにだけ `connections()` を呼び（ページ読込や Tab 移動では呼ばない）、選択を `LaunchDraft`（`setConnect()`）へ反映して正規化 `check()` を実行し、一覧から消えた接続先は `none` へ戻して `data-reverted` を付けます。`time_policy` はスクリプトから `session.draft.update({ time_policy: 'free' })`（`<vsil-session>` 外では `pageIntent.update({ time_policy: 'free' })`）で設定します。`<vsil-outside>` は `client.outside` の各行（外部 `--connect` ブリッジおよび `check.raw.time_lock.because` 由来の `role: bridge` 参加者）を `data-network`、`data-condition`、`data-role`、`data-nothing-received` 付きで描画します。
+`<vsil-connect network="ETH_EXT">` は選択を開いたときにだけ `connections()` を呼び（ページ読込や Tab 移動では呼ばない）、選択を `LaunchDraft`（`setConnect()`）へ反映して正規化 `check()` を実行し、一覧から消えた接続先は `none` へ戻して `data-reverted` を付けます。`time_policy` はスクリプトから `session.draft.update({ time_policy: 'free' })`で設定します。`<vsil-outside>` は `client.outside` の各行（外部 `--connect` ブリッジおよび `check.raw.time_lock.because` 由来の `role: bridge` 参加者）を `data-network`、`data-condition`、`data-role`、`data-nothing-received` 付きで描画します。
 
 ## 5 フレームワークでのセットアップ
 
@@ -644,20 +648,16 @@ import type { WriteOutcome, WriteQueuedInfo } from '@vehicle-sil/gui-client/elem
   standalone: true,
   schemas: [CUSTOM_ELEMENTS_SCHEMA],
   template: `
-    <vsil-status [client]="front"></vsil-status>
-    <vsil-run-controls [client]="front" [intent]="intent" label-start="Run"></vsil-run-controls>
-    <vsil-slider
-      [client]="front"
-      variable="Engine.engine.throttle"
-      (vsil-write-queued)="onQueued($event)"
-      (vsil-write-result)="onResult($event)"
-    ></vsil-slider>
-    <vsil-write
-      [client]="front"
-      variable="Engine.ecu.connected"
-      [value]="false"
-      label="Cut"
-    ></vsil-write>
+    <vsil-session [client]="front">
+      <vsil-status></vsil-status>
+      <vsil-run-controls [intent]="intent" label-start="Run"></vsil-run-controls>
+      <vsil-slider
+        variable="Engine.engine.throttle"
+        (vsil-write-queued)="onQueued($event)"
+        (vsil-write-result)="onResult($event)"
+      ></vsil-slider>
+      <vsil-write variable="Engine.ecu.connected" [value]="false" label="Cut"></vsil-write>
+    </vsil-session>
   `,
 })
 export class BenchComponent {
@@ -690,18 +690,19 @@ import type { VsilSliderElement, WriteOutcome } from '@vehicle-sil/gui-client/el
 export function BenchReact19({ front }: { front: Front }) {
   return (
     <div>
-      <vsil-status client={front} />
-      <vsil-run-controls client={front} intent={{ speed: 'max' }} labelStart="Run" />
-      <vsil-value client={front} variable="Engine.engine.speed" noUnit={false} />
-      <vsil-slider
-        client={front}
-        variable="Engine.engine.throttle"
-        onvsil-write-queued={(e) => console.log(e.detail.seq)}
-        onvsil-write-result={(e) =>
-          console.log(e.detail.ok ? e.detail.applied_at_ms : e.detail.error.code)
-        }
-      />
-      <vsil-write client={front} variable="Engine.ecu.connected" value={false} label="Cut" />
+      <vsil-session client={front}>
+        <vsil-status />
+        <vsil-run-controls intent={{ speed: 'max' }} labelStart="Run" />
+        <vsil-value variable="Engine.engine.speed" noUnit={false} />
+        <vsil-slider
+          variable="Engine.engine.throttle"
+          onvsil-write-queued={(e) => console.log(e.detail.seq)}
+          onvsil-write-result={(e) =>
+            console.log(e.detail.ok ? e.detail.applied_at_ms : e.detail.error.code)
+          }
+        />
+        <vsil-write variable="Engine.ecu.connected" value={false} label="Cut" />
+      </vsil-session>
       <vehicle-sil-timeline
         compact={true}
         variables={['Engine.*']}
@@ -885,23 +886,23 @@ function onWriteResult(event: CustomEvent<WriteOutcome>) {
 </script>
 
 <template>
-  <vsil-status :client="props.front" />
-  <vsil-run-controls :client="props.front" :intent="intent" label-start="Run" />
-  <vsil-value :client="props.front" variable="Engine.engine.speed" :noUnit="true" />
-  <vsil-slider
-    :client="props.front"
-    variable="Engine.engine.throttle"
-    @vsil-write-queued="onWriteQueued"
-    @vsil-write-result="onWriteResult"
-  />
-  <vsil-write
-    :client="props.front"
-    variable="Engine.ecu.connected"
-    :value="false"
-    label="Cut"
-    @vsil-write-queued="onWriteQueued"
-    @vsil-write-result="onWriteResult"
-  />
+  <vsil-session :client="props.front">
+    <vsil-status />
+    <vsil-run-controls :intent="intent" label-start="Run" />
+    <vsil-value variable="Engine.engine.speed" :noUnit="true" />
+    <vsil-slider
+      variable="Engine.engine.throttle"
+      @vsil-write-queued="onWriteQueued"
+      @vsil-write-result="onWriteResult"
+    />
+    <vsil-write
+      variable="Engine.ecu.connected"
+      :value="false"
+      label="Cut"
+      @vsil-write-queued="onWriteQueued"
+      @vsil-write-result="onWriteResult"
+    />
+  </vsil-session>
 </template>
 ```
 
@@ -927,24 +928,24 @@ function onWriteResult(event: CustomEvent<WriteOutcome>) {
   }
 </script>
 
-<vsil-status client={front}></vsil-status>
-<vsil-run-controls client={front} {intent} label-start="Run"></vsil-run-controls>
-<vsil-time-controls client={front} speeds="0.5 1 max" stepMs={25}></vsil-time-controls>
-<vsil-value client={front} variable="Engine.engine.speed" noUnit={true}></vsil-value>
-<vsil-slider
-  client={front}
-  variable="Engine.engine.throttle"
-  onvsil-write-queued={onWriteQueued}
-  onvsil-write-result={onWriteResult}
-></vsil-slider>
-<vsil-write
-  client={front}
-  variable="Engine.ecu.connected"
-  value={false}
-  label="Cut"
-  onvsil-write-queued={onWriteQueued}
-  onvsil-write-result={onWriteResult}
-></vsil-write>
+<vsil-session client={front}>
+  <vsil-status></vsil-status>
+  <vsil-run-controls {intent} label-start="Run"></vsil-run-controls>
+  <vsil-time-controls speeds="0.5 1 max" stepMs={25}></vsil-time-controls>
+  <vsil-value variable="Engine.engine.speed" noUnit={true}></vsil-value>
+  <vsil-slider
+    variable="Engine.engine.throttle"
+    onvsil-write-queued={onWriteQueued}
+    onvsil-write-result={onWriteResult}
+  ></vsil-slider>
+  <vsil-write
+    variable="Engine.ecu.connected"
+    value={false}
+    label="Cut"
+    onvsil-write-queued={onWriteQueued}
+    onvsil-write-result={onWriteResult}
+  ></vsil-write>
+</vsil-session>
 ```
 
 ## 低水準 API と関連ドキュメント

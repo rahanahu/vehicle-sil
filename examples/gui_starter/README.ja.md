@@ -82,18 +82,18 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 
 ### 自分のスクリプト
 
-`main.js` は、スクリプトの役目の 2 つを見せます。`connect()` を引数なしで呼ぶと、部品がすでに使っている接続が返ります。だからページの WebSocket は 1 本です。断られた開始、停止、時間の操作は `<vsil-status>` に出ます。断られた変数の書き込みは、その変数を出している部品の所と、自分のスクリプトが受ける `ActionError` に出ます。
+`main.js` では `const session = document.querySelector('vsil-session')` で親を取得します。部品と同じ `session.front`、`session.draft`、`session.speedPreference` を使用できます。
 
 | `main.js` の中 | 見せること |
 |---|---|
 | `watch(client.variable('Engine.engine.speed'), fn)` | 自分の流儀で描く値（メーター）。`fn` はいま呼ばれ、変わるたびに呼ばれます。 |
 | `await client.variable('Engine.engine.throttle').write(100)` | 自分の操作。通らなければ `ActionError` で reject する Promise です（文は `message`、`outcome` は `refused` か `unknown`）。 |
 
-スターターに入れていないものは、サンプルの画面がやっていることです。設定ファイルの選択、「Check」、任意の変数を選んで値を入力する欄です。設定ファイルを選ぶには、`client.low.configs()` で一覧を取り、自分のボタンで `client.run.start(intent, { file })` を呼びます（`<vsil-run-controls>` は最後の実行のファイルを開始します）。同じ接続の低い口 `client.low`（`check`、`variables.bind` など）も使えます。自分の部品の作り方は「[コンポーネントを作る（`bind`）](../../docs/ja/gui-client-low-level.md#コンポーネントを作るbind)」にあります。
+設定ファイルの選択には同じ親の中に `<vsil-config-select>` を置きます。独自のボタンで同じ設定を使うには `session.draft.check()` と `session.draft.start()` を使います。
 
 ### ネットワークを外につなぐ
 
-構成ファイルの `can` か `ethernet` のネットワークを実機のバスにつなぐには、`<vsil-connect network="<network>">`（次の実行でつなぐ先。最初は SIL Kit だけで、GUI サーバーの PC の先の一覧は開いたときにだけ取ります）と `<vsil-outside>`（実行中、つないだネットワーク）を足します。ネットワークの名前は構成ファイルのものなので、スターターにはどちらも置いていません。外につないだ実行は実時間を保ちます。つないだ先が実時間でないメッセージを受けても困らないときは、スクリプトから `pageIntent.update({ time_policy: 'free' })` で外せます。試験台の要求ファイルを次の実行に読み込む方法と、保存する方法は、[ガイド](../../docs/ja/howto/gui-screen.md#ネットワークを外につなぐ任意) の「ネットワークを外につなぐ（任意）」にあります。
+構成ファイルの `can` か `ethernet` のネットワークを実機のバスにつなぐには、`<vsil-connect network="<network>">`（次の実行でつなぐ先。最初は SIL Kit だけで、GUI サーバーの PC の先の一覧は開いたときにだけ取ります）と `<vsil-outside>`（実行中、つないだネットワーク）を足します。ネットワークの名前は構成ファイルのものなので、スターターにはどちらも置いていません。外につないだ実行は実時間を保ちます。つないだ先が実時間でないメッセージを受けても困らないときは、スクリプトから `document.querySelector('vsil-session').draft.update({ time_policy: 'free' })` で外せます。試験台の要求ファイルを次の実行に読み込む方法と、保存する方法は、[ガイド](../../docs/ja/howto/gui-screen.md#ネットワークを外につなぐ任意) の「ネットワークを外につなぐ（任意）」にあります。
 
 ### フレームワークのプロジェクト
 
@@ -108,9 +108,9 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 
 ```ts
 import '@vehicle-sil/gui-client/elements'; // 部品を定義します。テンプレートに <vsil-slider ...> と書けます
-import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
+import { ActionError, watch } from '@vehicle-sil/gui-client';
 
-const client = await connect(); // 部品が使う接続
+const client = document.querySelector('vsil-session')!.front;
 watch([client.variable('Engine.engine.speed')], (view) => console.log(view.text, view.unit));
 try {
   await client.variable('Engine.engine.throttle').write(60);
@@ -120,15 +120,18 @@ try {
 ```
 
 - `npm run pack:client` は、この例と、以下のほかの `ts` の例（Angular を import するものを除く）を、作ったパッケージの型で検査します（`nodenext` と `bundler` の両方のモジュール解決で）。型だけを検査し、呼び出しは実行しません。
-- 正面の口だけで、画面は、実行の開始、一時停止、ステップ、再開、停止、入力の書き込み、出力の読み取りができます（どの呼び出しも `connect()` の操作です）。一時停止中の書き込みは、次のステップで適用されます。そのため、例は、書き込みを待たずに送り、ステップしてから、書き込みを待ちます。`until` は `status` がある状態になるのを待ちます:
+- 正面の口だけで、画面は、実行の開始、一時停止、ステップ、再開、停止、入力の書き込み、出力の読み取りができます（`session.front` を使用します）。一時停止中の書き込みは、次のステップで適用されます。そのため、例は、書き込みを待たずに送り、ステップしてから、書き込みを待ちます。`until` は `status` がある状態になるのを待ちます:
 
 ```ts
-import { ActionError, connect, until } from '@vehicle-sil/gui-client';
+import { ActionError, until } from '@vehicle-sil/gui-client';
 
-const front = await connect();
+import '@vehicle-sil/gui-client/elements';
+const front = document.querySelector('vsil-session')!.front;
+await front.synced();
+let run: Awaited<ReturnType<typeof front.run.start>> | undefined;
 let unsubscribe = () => {};
 try {
-  await front.run.start({ start_paused: true }); // サーバーが開始を受けたときに解決します。実行が立ち上がったときではありません
+  run = await front.run.start({ start_paused: true }); // サーバーが開始を受けたときに解決します。実行が立ち上がったときではありません
   await until(front.status, (status) => status.run === 'paused', { timeoutMs: 30_000 });
   unsubscribe = front.variable('Engine.engine.speed').subscribe((view) => console.log(view.text, view.unit)); // 値は購読している間に届きます
   const queued = await front.variable('Engine.engine.throttle').enqueue(60); // ECU キューへの到達で解決します
@@ -141,7 +144,7 @@ try {
   else throw error;
 } finally {
   unsubscribe();
-  await front.run.stop().catch(() => undefined); // 実行を残しません
+  await run?.stop().catch(() => undefined); // 実行を残しません
 }
 ```
 
@@ -149,9 +152,11 @@ try {
 - シナリオを再生するには、起動時のファイルの隣のシナリオから 1 つ選び（別の設定ファイルには `scenarios()` に `{ file }` を渡し、`run.start` にも同じ `file` を渡します）、実行の終わりを待ちます。シナリオのある実行は書き込みを断る（`scenario-running`）ので、この例は何も書きません:
 
 ```ts
-import { connect, until } from '@vehicle-sil/gui-client';
+import { until } from '@vehicle-sil/gui-client';
 
-const front = await connect();
+import '@vehicle-sil/gui-client/elements';
+const front = document.querySelector('vsil-session')!.front;
+await front.synced();
 const [scenario] = await front.scenarios(); // なければ一覧は空です
 if (scenario) {
   await front.run.start({ scenario: scenario.path }); // 解決したとき、`status` はこの実行を示しています（前に終わった実行ではありません）

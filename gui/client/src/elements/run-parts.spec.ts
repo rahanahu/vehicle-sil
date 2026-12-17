@@ -1,3 +1,4 @@
+import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
@@ -13,7 +14,7 @@ import { userEvent } from 'vitest/browser';
 import { ActionError, createFront } from '../index';
 import { fakeFront, ok, refused } from './fake-front';
 import type { FakeFront } from './fake-front';
-import { pageIntent, setReasonText } from './index';
+import { setReasonText } from './index';
 
 async function mount<K extends 'vsil-status' | 'vsil-run-controls' | 'vsil-time-controls'>(
   tag: K,
@@ -22,8 +23,11 @@ async function mount<K extends 'vsil-status' | 'vsil-run-controls' | 'vsil-time-
 ): Promise<HTMLElementTagNameMap[K]> {
   const part = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
-  part.client = front;
-  document.body.append(part);
+  if ('draft' in part || 'speedPreference' in part) scope(front).append(part);
+  else {
+    part.client = front;
+    document.body.append(part);
+  }
   await settle();
   return part;
 }
@@ -36,29 +40,6 @@ const described = (b: HTMLElement) => document.getElementById(b.getAttribute('ar
 afterEach(() => {
   document.body.replaceChildren();
   setReasonText(null);
-  pageIntent.reset();
-});
-
-describe('pageIntent.reset', () => {
-  it('replaces intent wholesale, strips empty/undefined fields while preserving falsy values, and notifies listeners', () => {
-    pageIntent.update({ scenario: 'scenarios/a.yaml', variant: 'v1', speed: 'max' });
-    const seen: unknown[] = [];
-    const off = pageIntent.subscribe((next) => seen.push(next));
-
-    pageIntent.reset({
-      strict: false,
-      stop_at_ms: 0,
-      scenario: '',
-      variant: undefined,
-    } as never);
-    expect(pageIntent.get()).toEqual({ strict: false, stop_at_ms: 0 });
-    expect(seen).toEqual([{ strict: false, stop_at_ms: 0 }]);
-
-    pageIntent.reset();
-    expect(pageIntent.get()).toEqual({});
-    expect(seen).toEqual([{ strict: false, stop_at_ms: 0 }, {}]);
-    off();
-  });
 });
 
 describe('<vsil-status>', () => {
@@ -271,7 +252,8 @@ describe('the buttons', () => {
       { path: 'scenarios/b.yaml', name: 'b.yaml', title: null },
     ]);
     const part = await mount('vsil-run-controls', front);
-    pageIntent.update({ scenario: 'scenarios/a.yaml', variant: 'v1' });
+    scope(front).draft.update({ scenario: 'scenarios/a.yaml', variant: 'v1' });
+    await settle();
     button(part, 'Start').click();
     expect(front.spies.start).toHaveBeenLastCalledWith(
       { scenario: 'scenarios/a.yaml', variant: 'v1' },
@@ -485,7 +467,7 @@ describe('<vsil-time-controls>', () => {
     expect(speed.value).toBe('1'); // limits.speed_default
     expect(speed.getAttribute('aria-disabled')).toBe('false');
     expect(described(speed).textContent).toBe('');
-    // Server limits arriving after mount update the shown default when pageIntent has no speed
+    // Server limits arriving after mount update the shown default when scope(front).draft has no speed
     front.cells.limits.patch({ speed_default: 0.5 });
     expect(speed.value).toBe('0.5');
     front.cells.limits.patch({ speed_default: 1 });
@@ -493,13 +475,12 @@ describe('<vsil-time-controls>', () => {
     speed.value = 'max';
     speed.dispatchEvent(new Event('change'));
     await settle();
-    // Preferred speed lives in SpeedPreference, NOT in pageIntent/IntentStore.
-    expect(pageIntent.get().speed).toBeUndefined();
+    expect(scope(front).speedPreference.preferred.get()).toBe('max');
     expect(speed.dataset['preferred']).toBe('max');
     expect(front.spies.setSpeed).not.toHaveBeenCalled();
     expect(speed.value).toBe('max');
-    // Explicit clear via pageIntent compat or SpeedPreference clears back to default.
-    pageIntent.update({ speed: undefined });
+    // Clear only the idle preference.
+    scope(front).speedPreference.setPreferred(null);
     expect(speed.value).toBe('1');
     // Leaving idle for 'starting' restores the refusal state even when controls.speed itself did not change
     front.cells.status.patch({ run: 'starting' });
@@ -1244,6 +1225,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     run2.recordCan = true;
     session2.append(run2);
     const offSwap = session2.draft.subscribe(() => {
+      run2.draft = scope(fB).draft;
       run2.client = fB;
     });
     document.body.append(session2);
@@ -1257,6 +1239,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
       true,
     );
     session2.remove();
+    scope(fB).remove();
     await settle();
     expect(fA.subscriptions()).toBe(0);
     expect(fB.subscriptions()).toBe(0);
@@ -1544,6 +1527,8 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
         const label = document.createElement('label');
         const part = document.createElement(tag);
         part.client = front;
+        if ('draft' in part) part.draft = scope(front).draft;
+        else part.speedPreference = scope(front).speedPreference;
 
         const selector = tag === 'vsil-run-controls' ? 'button[data-action="stop"]' : 'button';
         const getBtn = () => part.querySelector<HTMLButtonElement>(selector)!;
@@ -1769,6 +1754,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     const shadow = host.attachShadow({ mode: 'closed' });
     const run = document.createElement('vsil-run-controls');
     run.client = front;
+    run.draft = scope(front).draft;
     const stopLabel = document.createElement('label');
     stopLabel.textContent = 'Stop Run';
     shadow.append(stopLabel, run);

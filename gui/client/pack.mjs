@@ -92,13 +92,10 @@ import '@vehicle-sil/gui-client/elements';
 import '@vehicle-sil/gui-client/elements.css';
 import {
   DEFAULT_UI_TEXT,
-  pageIntent,
   setReasonText,
   setUiText,
 } from '@vehicle-sil/gui-client/elements';
 import type {
-  IntentPatch,
-  IntentStore,
   SliderCommitMode,
   VsilBusGatesElement,
   VsilCaseSelectElement,
@@ -122,13 +119,15 @@ setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
 setUiText({ start: 'Run', 'no-configs': '(none)' });
 setUiText(null);
 const noConfigsLabel: '(no configurations)' = DEFAULT_UI_TEXT['no-configs'];
-const defaultIntent: IntentStore = pageIntent;
-const patchSample: IntentPatch = { scenario: 'scenarios/a.yaml', case: '' };
-pageIntent.update(patchSample);
-pageIntent.setFile('simulation.yaml');
-const chosenFile: string | null = pageIntent.getFile();
-pageIntent.reset();
+// @ts-expect-error A page-wide store must not reappear on the public entry.
+type NoPageStore = typeof import('@vehicle-sil/gui-client/elements').pageIntent;
+// @ts-expect-error Removed store type.
+type NoIntentStore = import('@vehicle-sil/gui-client/elements').IntentStore;
+// @ts-expect-error Removed store patch type.
+type NoIntentPatch = import('@vehicle-sil/gui-client/elements').IntentPatch;
 const sessionEl: VsilSessionElement = document.createElement('vsil-session');
+sessionEl.draft.update({ scenario: 'scenarios/a.yaml' });
+const chosenFile: string | null = sessionEl.draft.get().file;
 sessionEl.url = 'http://127.0.0.1:8765/';
 sessionEl.token = 'tok';
 sessionEl.watchPeriodMs = 100;
@@ -228,7 +227,6 @@ void [
   _contractChecks,
   _eventMapChecks,
   noConfigsLabel,
-  defaultIntent,
   chosenFile,
   sessionEl,
   configSelect,

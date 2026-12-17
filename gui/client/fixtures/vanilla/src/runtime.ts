@@ -10,6 +10,9 @@ import {
 
 const smoke = initSmokeState();
 const front = createSmokeFront(smoke);
+const owner = document.createElement('vsil-session');
+owner.client = front;
+document.body.append(owner);
 const app = document.getElementById('app')!;
 
 const writeFalse = document.createElement('vsil-write');
@@ -89,6 +92,7 @@ toggle.addEventListener('click', () => {
 const rc = document.createElement('vsil-run-controls');
 rc.id = 'rc';
 rc.client = front;
+rc.draft = owner.draft;
 rc.intent = { speed: 'max' };
 
 const clearClient = document.createElement('button');
@@ -103,6 +107,7 @@ clearClient.addEventListener('click', () => {
 const tc = document.createElement('vsil-time-controls');
 tc.id = 'tc';
 tc.client = front;
+tc.speedPreference = owner.speedPreference;
 tc.stepMs = 25;
 tc.speeds = '1 5 max';
 
@@ -124,6 +129,7 @@ meter.max = 200;
 const cfg = document.createElement('vsil-config-select');
 cfg.id = 'cfg';
 cfg.client = front;
+cfg.draft = owner.draft;
 
 const mom = document.createElement('vsil-momentary');
 mom.id = 'mom';
