@@ -984,52 +984,46 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     root.append(form);
     this.own(onUiTextChange(() => (submit.textContent = submitLabel())));
 
-    type NumberEditPin =
-      | undefined
-      | { readonly kind: 'invalidated' }
-      | { readonly kind: 'pinned'; readonly target: RunTarget | null; readonly linkGen: number };
+    interface NumberPin {
+      readonly kind: 'pinned';
+      readonly target: RunTarget | null;
+      readonly linkGen: number;
+      readonly runSeq: number;
+    }
 
     let editing = false;
     let composing = false;
     let validationError: string | null = null;
-    let editPin: NumberEditPin = undefined;
+    let editPin: NumberPin | { readonly kind: 'invalidated' } | undefined;
+    let submitPin: NumberPin | undefined;
     let inputEnterHeld = false;
-    let submitPointerId: number | null = null;
-    const submitHeldKeys = new Set<string>();
     let blurExpireTimer: ReturnType<typeof setTimeout> | undefined;
-    let pendingReleaseExpire = false;
-    const win = submit.ownerDocument.defaultView;
+    const pinTracker = tracker!;
+    const currentPin = (target: RunTarget | null): NumberPin => ({
+      kind: 'pinned',
+      target,
+      linkGen: pinTracker.linkGen(),
+      runSeq: pinTracker.runSeq(),
+    });
 
-    const hasHeldSubmit = (): boolean =>
-      inputEnterHeld || submitPointerId !== null || submitHeldKeys.size > 0;
+    const pinValid = (pin: NumberPin): boolean =>
+      sameRunTarget(pin.target, snapshotRunTarget(client)) &&
+      pinTracker.linkGen() === pin.linkGen &&
+      pinTracker.runSeq() === pin.runSeq;
 
     const clearBlurExpire = (): void => {
       clearTimeout(blurExpireTimer);
       blurExpireTimer = undefined;
-      pendingReleaseExpire = false;
     };
 
-    const schedulePinExpire = (allowSubmitFocus = false): void => {
+    const schedulePinExpire = (): void => {
       clearBlurExpire();
-      pendingReleaseExpire = allowSubmitFocus;
       blurExpireTimer = setTimeout(() => {
         blurExpireTimer = undefined;
-        pendingReleaseExpire = false;
-        if (hasHeldSubmit()) return;
         const active = submit.ownerDocument.activeElement;
-        if (active === input) return;
-        if (!allowSubmitFocus && active === submit) return;
-        if (!editing || editPin?.kind === 'invalidated') {
-          editPin = undefined;
-        }
+        if (active === input || active === submit || inputEnterHeld) return;
+        if (!editing || editPin?.kind === 'invalidated') editPin = undefined;
       }, 0);
-    };
-
-    const flushPendingReleaseExpire = (): void => {
-      if (pendingReleaseExpire && !hasHeldSubmit() && editPin?.kind === 'invalidated') {
-        clearBlurExpire();
-        editPin = undefined;
-      }
     };
 
     const restoreInputValue = (v: VariableView): void => {
@@ -1046,73 +1040,17 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       if (hadEdit) {
         editPin = { kind: 'invalidated' };
         restoreInputValue(variable.get());
-        if (!hasHeldSubmit()) {
-          schedulePinExpire();
-        }
+        if (!inputEnterHeld) schedulePinExpire();
       }
     };
 
-    const pinTracker = tracker!;
     this.own(
       pinTracker.onChange(() => {
-        if (editPin?.kind !== 'pinned') return;
-        if (
-          !sameRunTarget(editPin.target, snapshotRunTarget(client)) ||
-          pinTracker.linkGen() !== editPin.linkGen
-        ) {
-          invalidateActiveEdit();
-        }
+        if (editPin?.kind === 'pinned' && !pinValid(editPin)) invalidateActiveEdit();
       }),
     );
-    ctx.onRunBoundary(() => {
-      invalidateActiveEdit();
-    });
-
-    const onSubmitPointerUp = (ev: PointerEvent): void => {
-      const pid =
-        typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
-      if (submitPointerId === null || pid !== submitPointerId) return;
-      submitPointerId = null;
-      if (!hasHeldSubmit()) schedulePinExpire(true);
-    };
-    const onSubmitPointerCancel = (ev: PointerEvent): void => {
-      const pid =
-        typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
-      if (submitPointerId === null || pid !== submitPointerId) return;
-      submitPointerId = null;
-      if (editPin !== undefined) editPin = { kind: 'invalidated' };
-      if (!hasHeldSubmit()) schedulePinExpire(true);
-    };
-    const onKeyUp = (ev: KeyboardEvent): void => {
-      if (ev.key === 'Enter') {
-        const hadInputEnter = inputEnterHeld;
-        const hadSubmitEnter = submitHeldKeys.delete('Enter');
-        inputEnterHeld = false;
-        if (!hadInputEnter && !hadSubmitEnter) return;
-        if (!hasHeldSubmit() && editPin?.kind === 'invalidated') {
-          clearBlurExpire();
-          editPin = undefined;
-        }
-        return;
-      }
-      if (ev.key === ' ') {
-        if (!submitHeldKeys.delete(' ')) return;
-        if (!hasHeldSubmit()) schedulePinExpire(true);
-      }
-    };
-    win?.addEventListener('pointerup', onSubmitPointerUp);
-    win?.addEventListener('pointercancel', onSubmitPointerCancel);
-    win?.addEventListener('keyup', onKeyUp);
-    this.own(() => {
-      clearBlurExpire();
-      editPin = undefined;
-      inputEnterHeld = false;
-      submitPointerId = null;
-      submitHeldKeys.clear();
-      win?.removeEventListener('pointerup', onSubmitPointerUp);
-      win?.removeEventListener('pointercancel', onSubmitPointerCancel);
-      win?.removeEventListener('keyup', onKeyUp);
-    });
+    ctx.onRunBoundary(invalidateActiveEdit);
+    this.own(clearBlurExpire);
 
     const syncNote = (v: VariableView): void => {
       if (validationError !== null && v.can_write && !v.problem) {
@@ -1145,70 +1083,42 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
 
     const captureEditPin = (): void => {
       clearBlurExpire();
-      editPin = {
-        kind: 'pinned',
-        target: snapshotRunTarget(client),
-        linkGen: pinTracker.linkGen(),
-      };
+      editPin = currentPin(snapshotRunTarget(client));
     };
 
     input.addEventListener('focus', () => {
       clearBlurExpire();
-      if (editPin === undefined) {
-        captureEditPin();
-      }
+      if (editPin === undefined) captureEditPin();
     });
     input.addEventListener('blur', (event) => {
       inputEnterHeld = false;
-      if (event.relatedTarget === submit) return;
-      schedulePinExpire();
+      if (event.relatedTarget !== submit) schedulePinExpire();
     });
-    submit.addEventListener('pointerdown', (ev) => {
-      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
-      if (submitPointerId !== null) return;
-      flushPendingReleaseExpire();
-      submitPointerId =
-        typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : 0;
-      clearBlurExpire();
-      if (editPin === undefined) {
-        editPin = submit.disabled
-          ? { kind: 'invalidated' }
-          : {
-              kind: 'pinned',
-              target: snapshotRunTarget(client),
-              linkGen: pinTracker.linkGen(),
-            };
-      }
+    // Every native click, including label forwarding and implicit Enter,
+    // submits only through the gesture binder.
+    submit.addEventListener('click', (event) => event.preventDefault());
+    this.own(
+      bindPinnedWriteButton({
+        client,
+        button: submit,
+        root,
+        tracker: pinTracker,
+        alive,
+        onInvoke: (target) => {
+          submitPin = currentPin(target);
+          try {
+            form.requestSubmit(submit);
+          } finally {
+            submitPin = undefined;
+          }
+        },
+      }),
+    );
+    submit.addEventListener('click', () => {
+      // A discarded Apply consumes the stale edit, even without a submit event.
+      if (!inputEnterHeld && editPin?.kind === 'invalidated') editPin = undefined;
     });
-    submit.addEventListener('pointercancel', onSubmitPointerCancel);
-    submit.addEventListener('keydown', (ev) => {
-      if (ev.key !== 'Enter' && ev.key !== ' ') return;
-      if (!ev.repeat) flushPendingReleaseExpire();
-      submitHeldKeys.add(ev.key);
-      if (ev.repeat) {
-        ev.preventDefault();
-        if (editPin === undefined) {
-          clearBlurExpire();
-          editPin = { kind: 'invalidated' };
-        }
-        return;
-      }
-      clearBlurExpire();
-      if (editPin === undefined) {
-        editPin = submit.disabled
-          ? { kind: 'invalidated' }
-          : {
-              kind: 'pinned',
-              target: snapshotRunTarget(client),
-              linkGen: pinTracker.linkGen(),
-            };
-      }
-    });
-    submit.addEventListener('keyup', onKeyUp);
-    submit.addEventListener('blur', () => {
-      submitHeldKeys.clear();
-      if (!hasHeldSubmit()) schedulePinExpire();
-    });
+    submit.addEventListener('blur', schedulePinExpire);
     input.addEventListener('compositionstart', () => (composing = true));
     input.addEventListener('compositionend', () => (composing = false));
     input.addEventListener('keydown', (event) => {
@@ -1217,7 +1127,6 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
           event.preventDefault();
           return;
         }
-        if (!event.repeat) flushPendingReleaseExpire();
         inputEnterHeld = true;
         if (event.repeat) {
           event.preventDefault();
@@ -1239,7 +1148,11 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
         syncNote(current);
       }
     });
-    input.addEventListener('keyup', onKeyUp);
+    input.addEventListener('keyup', (event) => {
+      if (event.key !== 'Enter' || !inputEnterHeld) return;
+      inputEnterHeld = false;
+      if (editPin?.kind === 'invalidated') editPin = undefined;
+    });
     input.addEventListener('input', () => {
       editing = true;
       validationError = null;
@@ -1258,31 +1171,23 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       const current = variable.get();
       if (!current.can_write || current.write_phase === 'sending') return;
 
-      if (pin?.kind === 'invalidated') {
+      if (
+        pin?.kind === 'invalidated' ||
+        (pin && !pinValid(pin)) ||
+        (submitPin && !pinValid(submitPin))
+      ) {
         editing = false;
         validationError = null;
-        editPin = hasHeldSubmit() ? { kind: 'invalidated' } : undefined;
+        editPin = inputEnterHeld ? { kind: 'invalidated' } : undefined;
         restoreInputValue(current);
         syncNote(current);
         return;
       }
-      let submitTarget: RunTarget | null;
-      if (pin?.kind === 'pinned') {
-        if (
-          !sameRunTarget(pin.target, snapshotRunTarget(client)) ||
-          pinTracker.linkGen() !== pin.linkGen
-        ) {
-          editing = false;
-          validationError = null;
-          editPin = hasHeldSubmit() ? { kind: 'invalidated' } : undefined;
-          restoreInputValue(current);
-          syncNote(current);
-          return;
-        }
-        submitTarget = pin.target;
-      } else {
-        submitTarget = snapshotRunTarget(client);
-      }
+      const submitTarget = submitPin
+        ? submitPin.target
+        : pin
+          ? pin.target
+          : snapshotRunTarget(client);
 
       const effectiveMin = attrMin ?? current.min;
       const effectiveMax = attrMax ?? current.max;
@@ -1322,7 +1227,7 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       const parsed = result.value;
       editing = false;
       validationError = null;
-      editPin = hasHeldSubmit() ? { kind: 'invalidated' } : undefined;
+      editPin = inputEnterHeld ? { kind: 'invalidated' } : undefined;
       initiateEnqueue(parsed, submitTarget);
     });
 

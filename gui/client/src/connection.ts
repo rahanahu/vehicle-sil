@@ -131,6 +131,8 @@ export interface ConnectionOptions {
  * Read side of the connection (GuiClient.connection). Connect and disconnect with GuiClient's connect() and close().
  */
 export interface ClientConnection {
+  /** Changes when the socket opens or disconnects, even if the run stays the same. */
+  readonly epoch: Readable<number>;
   /** Connection state. */
   readonly state: Readable<ConnectionState>;
   /**

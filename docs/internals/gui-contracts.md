@@ -2,6 +2,12 @@
 
 This is a guide to the API and its regression tests. If they disagree, check the implementation and intended behavior. Update this guide only when a guarantee, its owner or a reference changes.
 
+## Desktop input and run identity
+
+The DOM binding owns the interval from press to activation. [Built-in buttons](../../gui/client/src/elements/target-pin.ts) accept a physical click only for the button or its label associated at press time. Missing and invalidated presses are discarded. A later independent activation can start immediately. A standalone `.click()`, an implicit form submit and a standalone select change have their own entry points. A browser event without origin information can be indistinguishable from a standalone activation.
+
+Run identity includes both server instance and run ID. A turn away and back still invalidates a press. For link-sensitive actions, a reconnect also invalidates it. [Direct calls](../../gui/client/README.md) select their target once at invocation unless supplied explicitly. Queuing and validation before dispatch stay in the client. Touch, multitouch, pen and combinations involving them are outside the desktop contract and can still issue commands.
+
 ## Stop during reconnect
 
 If the client knows the [instance and run ID](../../gui/protocol/README.md#run-targeting-instance-and-run_id) when `stop()` or `forceStop()` is called during reconnect, it keeps that target. After sync it can send to the same run, but [never forwards the stop to a replacement](../../gui/client/src/front-run.spec.ts).

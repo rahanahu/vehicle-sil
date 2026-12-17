@@ -97,6 +97,38 @@ describe('SessionFeed', () => {
     expect(clientsLast().session.currentInstance()).toBe('new-server');
   });
 
+  it('distinguishes a same-batch server round trip without a run from a socket drop', () => {
+    const { socket } = open();
+    const { connection, session } = clientsLast();
+    const hello = (instance: string) =>
+      socket.send({
+        type: 'hello',
+        vehicle_sil_gui: 5,
+        version: '0.7.0',
+        instance,
+        stream_seq: 0,
+        session: null,
+        allowed: defaultAllowed,
+        replay: null,
+        runtime: defaultRuntime,
+      });
+    hello('a');
+    vi.advanceTimersByTime(BATCH_MS);
+    const epoch = connection.epoch.get();
+    const seq = session.runSwitchSeq();
+    hello('b');
+    hello('a');
+    vi.advanceTimersByTime(BATCH_MS);
+    expect(session.currentInstance()).toBe('a');
+    expect(session.currentTarget()).toBeNull();
+    expect(session.runSwitchSeq()).toBeGreaterThan(seq);
+    expect(connection.epoch.get()).toBe(epoch);
+    const restored = session.runSwitchSeq();
+    socket.fail();
+    expect(connection.epoch.get()).toBeGreaterThan(epoch);
+    expect(session.runSwitchSeq()).toBe(restored);
+  });
+
   it('authenticates first, then follows a whole run', () => {
     const { run, socket } = open();
     expect(socket.greeting).toEqual([{ type: 'auth', token: 'secret' }]);
