@@ -26,7 +26,7 @@ export function canonicalHandle<T extends LaunchHandle>(value: T | null): T | nu
   const original = binding(value)?.handle;
   if (!original || original === value) return value;
   return Object.keys(original).every(
-    (key) => Reflect.get(value, key) === Reflect.get(original, key),
+    (key) => Object.getOwnPropertyDescriptor(value, key)?.value === Reflect.get(original, key),
   )
     ? original
     : value;

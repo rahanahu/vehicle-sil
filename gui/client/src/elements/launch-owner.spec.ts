@@ -216,6 +216,15 @@ it('rejects a stale adapter before reading its state, including pending config e
       throw new Error('read rejected adapter');
     },
   };
+  host.draft = Object.defineProperty({ ...own }, 'start', {
+    get() {
+      throw new Error('expired method');
+    },
+  });
+  await settle();
+  expect(run.querySelector<HTMLButtonElement>('[data-action=start]')!.dataset['reason']).toBe(
+    'client-mismatch',
+  );
   host.draft = stale;
   const cfg = document.createElement('vsil-config-select');
   cfg.value = 'simulation.yaml';
@@ -251,7 +260,11 @@ it('keeps the next client preference installed during previous draft disposal', 
   document.body.append(host);
   await settle();
   old.subscribe((s) => {
-    if (s.disposed) host.speedPreference.setPreferred(2);
+    if (s.disposed) {
+      const next = host.speedPreference;
+      next.setPreferred(2);
+      host.speedPreference = { ...next };
+    }
   });
   host.client = b;
   await settle();
