@@ -705,7 +705,6 @@ export class VsilBusGatesElement extends Part {
         );
         rowDom.unbindPins.push(
           bindPinnedWriteButton({
-            client,
             button: btn,
             root,
             tracker,

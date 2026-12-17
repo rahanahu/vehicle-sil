@@ -409,7 +409,7 @@ test.describe('Angular desktop run actions', () => {
       .toEqual([expect.objectContaining({ instance: 'inst-a', run_id: '2', force: true })]);
   });
 
-  test('Rerun does not replace the result selected at mouse down', async ({ page }) => {
+  test('Reset does not replace the run selected at mouse down', async ({ page }) => {
     server = new MockGuiServer({ initialRun: { runId: '1' } });
     await server.start();
     await mapHello(page, (hello) => {
@@ -432,15 +432,16 @@ test.describe('Angular desktop run actions', () => {
       };
     });
     await openMockAngular(page, server);
-    const rerun = page.getByTestId('scenario-rerun').first();
-    const release = await hold(page, rerun, 'mouse');
+    checkPasses(server);
+    const reset = page.getByTestId('reset-run');
+    const release = await hold(page, reset, 'mouse');
     server.switchTarget({ runId: '2' });
     await expect(page.getByText('scenario-2.yaml', { exact: true }).first()).toBeVisible();
-    await expect(rerun).toBeEnabled();
+    await expect(reset).toBeEnabled();
     await finishInput(page, release);
     expect(server.recordedRuns).toEqual([]);
 
-    await rerun.click();
+    await reset.click();
     await expect
       .poll(() => server.recordedRuns)
       .toEqual([

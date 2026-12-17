@@ -1595,7 +1595,10 @@ class RunManager:
                 self._normal_writes_in_flight.pop(run_id, None)
             else:
                 self._normal_writes_in_flight[run_id] = remaining
-        return {"run_id": run_id, "operation": seq}
+        operation = run.variables.operations.get(seq)
+        peers = operation["peers"] if operation is not None else {}
+        all_queued = all(peers.get(peer, {}).get("state") in ("queued", "applied") for peer, _, _ in writes)
+        return {"run_id": run_id, "operation": seq, "all_queued": all_queued}
 
     # ------------------------------------------------------------ variables, events, helpers
 

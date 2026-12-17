@@ -942,7 +942,7 @@ export class MockGuiServer {
       ): number => {
         const seq = explicitSeq ?? ++this.opSeq;
         this.queuedOps.set(seq, { runId, writes: body.writes });
-        this.sendJson(res, 200, { run_id: runId, operation: seq });
+        this.sendJson(res, 200, { run_id: runId, operation: seq, all_queued: true });
         if (applyNow) {
           queueMicrotask(() => this.applyOperation(seq));
         }

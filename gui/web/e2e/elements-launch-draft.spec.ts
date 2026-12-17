@@ -800,6 +800,9 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
 
     await fixedStart.click();
     await expect(fixedStatus).toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    await expect(fixedScen).toBeDisabled();
+    await expect(fixedCase).toBeDisabled();
+    await expect(freeRunCheckbox).toBeDisabled();
     expect(runPosts).toHaveLength(1);
     expect(runPosts[0]!.body).toMatchObject({
       file: 'simulation.yaml',
@@ -819,6 +822,8 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
     // 0 POST), then unchecking start-paused launches with previously preserved scenario + case + params!
     await fixedStop.click();
     await expect(fixedStatus).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
+    await expect(fixedScen).toBeEnabled();
+    await expect(freeRunCheckbox).toBeEnabled();
     await freeRunCheckbox.uncheck();
     await expect(fixedStart).toHaveAttribute('aria-disabled', 'true');
     await expect(fixedStart).toHaveAttribute('data-reason', 'start-paused-with-scenario');

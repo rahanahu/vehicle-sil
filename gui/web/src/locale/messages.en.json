@@ -2670,10 +2670,6 @@
       "source": " 保存のためにブラウザへ渡しました: {$INTERPOLATION} ",
       "target": " Sent to the browser to save: {$INTERPOLATION} "
     },
-    "595259397746660222": {
-      "source": " 同じ条件で再実行 ",
-      "target": " Run again with same settings "
-    },
     "7021650277600365342": {
       "source": "終わり方",
       "target": "How it ended"
@@ -3329,10 +3325,6 @@
     "8930339233208026921": {
       "source": "手順と値を時間の軸の図で見る（新しいタブ）",
       "target": "See the steps and values on a timeline chart (new tab)"
-    },
-    "3287454081564764144": {
-      "source": " 失敗後も +{$INTERPOLATION} ms 記録して再実行 ",
-      "target": " Rerun with +{$INTERPOLATION} ms after failure "
     },
     "scenarioNameParen": {
       "source": "（{$START_TAG_SPAN}{$INTERPOLATION}{$CLOSE_TAG_SPAN}）",
@@ -4362,9 +4354,13 @@
       "source": "ECU がつながっていないので書けません",
       "target": "Cannot write: the ECU is not connected"
     },
-    "8694408878515841960": {
-      "source": "ステップ実行と読み取りの途中なので書けません",
-      "target": "Cannot write while step-and-read is in progress"
+    "writeBlockedTimeAdvance": {
+      "source": "時刻を進める処理中は書けません",
+      "target": "Cannot write while advancing time"
+    },
+    "unsentInputObserved": {
+      "source": "未送信（受信値 {$observed}）",
+      "target": "Unsent (observed value {$observed})"
     },
     "9099861318126985288": {
       "source": "範囲（最小と最大）のない変数なので、スライダーは使えません（数値の入力を使ってください）",
@@ -4573,6 +4569,18 @@
     "widgetStagingHint": {
       "source": "実行開始時の Step 0 に適用するパラメーター値を予約できます",
       "target": "Edit to stage a Step-0 parameter value for the next run"
+    },
+    "resetRun": {
+      "source": " リセット ",
+      "target": "Reset"
+    },
+    "applyCustomSpeed": {
+      "source": " 適用 ",
+      "target": "Apply"
+    },
+    "confirmedTargetSpeed": {
+      "source": "確定",
+      "target": "Confirmed"
     }
   }
 }

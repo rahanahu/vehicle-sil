@@ -1,4 +1,4 @@
-// Run lifecycle registry, RunHandle, RunVariable, start(), and ensurePaused() (v0.13.0 PR4a).
+// Run lifecycle registry, RunHandle, RunVariable, and start() (v0.13.0 PR4a).
 // Single-source-of-truth authority: SessionFeed commits transitions atomically (including superseded
 // same-batch sessions); HTTP Ack never overwrites current; bounded O(1) memory retention.
 import type { GuiClient, RunLifecycleGate } from './client';
@@ -34,8 +34,6 @@ import {
   type CanWindowFilter,
   type CanWindowRange,
   type CanWindowResult,
-  type EnsurePausedOptions,
-  type ExistingRunPolicy,
   type FlatVariableWrites,
   type Front,
   type FrontClock,
@@ -93,14 +91,7 @@ import {
   sameOptionalRunTarget,
   sameRunTarget,
 } from './session';
-import {
-  type SessionView,
-  isHolding,
-  isRunActive,
-  isScenarioRunning,
-  launcherAnswer,
-  runOutcome,
-} from './session-state';
+import { type SessionView, isHolding, isRunActive, runOutcome } from './session-state';
 import {
   type ErrorSink,
   type Readable,
@@ -112,15 +103,6 @@ import { IDLE_WRITE_STATUS, type WriteValue } from './variable-state';
 import { type OperationView, type VariableRef, isAbortSignalLike } from './variables';
 
 const RUN_START_OPTION_FIELDS = new Set(['file', 'parameters', 'waitUntil', 'signal', 'timeoutMs']);
-
-const ENSURE_PAUSED_OPTION_FIELDS = new Set([
-  'file',
-  'parameters',
-  'onExisting',
-  'requireWritable',
-  'signal',
-  'timeoutMs',
-]);
 
 const RUN_READY_OPTION_FIELDS = new Set(['timeoutMs', 'signal', 'failIf', 'waitForVariables']);
 
@@ -252,71 +234,6 @@ function isRealPausedStopPoint(session: SessionView | null): boolean {
   return ls?.paused === true && typeof ls.paused_at_ns === 'bigint';
 }
 
-function checkSessionWritable(
-  session: SessionView | null,
-): { code: string; message: string } | null {
-  if (!session) return { code: 'not-running', message: 'no run is active' };
-  if (isScenarioRunning(session)) {
-    return {
-      code: 'scenario-running',
-      message: 'cannot write variables while a scenario is running',
-    };
-  }
-  const ls = session.launcherState;
-  if (ls) {
-    const ans = launcherAnswer(ls, 'write');
-    if (ans.reason !== null) {
-      return { code: ans.reason.code, message: ans.reason.message };
-    }
-  }
-  return null;
-}
-
-function checkExistingRunCompatibility(
-  session: SessionView,
-  intent: Intent,
-  fileOption: string | undefined,
-): string | null {
-  if (fileOption !== undefined && fileOption !== session.file) {
-    return `active run uses file '${session.file}', expected '${fileOption}'`;
-  }
-  if (intent.record_can !== undefined) {
-    const activeCan =
-      session.intent?.record_can === true || (session.can !== null && session.can.state !== 'off');
-    if (intent.record_can && !activeCan) {
-      return 'active run does not have record_can enabled';
-    }
-    if (!intent.record_can && session.intent?.record_can === true) {
-      return 'active run has record_can enabled, expected false';
-    }
-  }
-  if (intent.record_events !== undefined) {
-    const activeEvents = session.intent?.record_events === true;
-    if (intent.record_events !== activeEvents) {
-      return `active run has record_events=${String(activeEvents)}, expected ${String(intent.record_events)}`;
-    }
-  }
-  if (intent.scenario !== undefined) {
-    const activeScenario = session.intent?.scenario ?? session.scenario?.file ?? undefined;
-    if (activeScenario !== intent.scenario) {
-      return `active run uses scenario '${activeScenario ?? ''}', expected '${intent.scenario}'`;
-    }
-  }
-  if (intent.case !== undefined) {
-    const activeCase = session.intent?.case ?? session.scenario?.case ?? undefined;
-    if (activeCase !== intent.case) {
-      return `active run uses case '${activeCase ?? ''}', expected '${intent.case}'`;
-    }
-  }
-  if (intent.variant !== undefined) {
-    const activeVariant = session.intent?.variant ?? undefined;
-    if (activeVariant !== intent.variant) {
-      return `active run uses variant '${activeVariant ?? ''}', expected '${intent.variant}'`;
-    }
-  }
-  return null;
-}
-
 function validateTargetArg(target: unknown): RunTarget {
   if (!isPlainObject(target)) {
     throw new ActionError(
@@ -348,13 +265,6 @@ function validateRunStartOptions(raw: unknown): RunStartOptions {
     throw new ActionError(
       'invalid-argument',
       'the options of run.start must be an object',
-      'refused',
-    );
-  }
-  if ('onStarted' in raw) {
-    throw new ActionError(
-      'invalid-argument',
-      'options.onStarted was removed in v0.13.0: await front.run.start() for the RunHandle',
       'refused',
     );
   }
@@ -396,78 +306,6 @@ function validateRunStartOptions(raw: unknown): RunStartOptions {
     );
   }
   return raw as RunStartOptions;
-}
-
-function validateEnsurePausedOptions(raw: unknown): EnsurePausedOptions {
-  if (raw === undefined) return {};
-  if (!isPlainObject(raw)) {
-    throw new ActionError(
-      'invalid-argument',
-      'the options of run.ensurePaused must be an object',
-      'refused',
-    );
-  }
-  if ('waitUntil' in raw) {
-    throw new ActionError(
-      'invalid-argument',
-      'options.waitUntil is not accepted by run.ensurePaused()',
-      'refused',
-    );
-  }
-  if ('onStarted' in raw) {
-    throw new ActionError(
-      'invalid-argument',
-      'options.onStarted was removed in v0.13.0: await front.run.ensurePaused() for the RunHandle',
-      'refused',
-    );
-  }
-  const unknown = Object.keys(raw).filter((k) => !ENSURE_PAUSED_OPTION_FIELDS.has(k));
-  if (unknown.length > 0) {
-    throw new ActionError(
-      'unknown-field',
-      `the options of run.ensurePaused have ${unknown.join(', ')}, which run.ensurePaused does not know: the fields are ${[...ENSURE_PAUSED_OPTION_FIELDS].join(', ')}`,
-      'refused',
-    );
-  }
-  if (raw['file'] !== undefined && (typeof raw['file'] !== 'string' || raw['file'].length === 0)) {
-    throw new ActionError('invalid-argument', 'options.file must be a non-empty string', 'refused');
-  }
-  const onExisting = raw['onExisting'];
-  if (
-    onExisting !== undefined &&
-    onExisting !== 'join-compatible' &&
-    onExisting !== 'join-any' &&
-    onExisting !== 'refuse'
-  ) {
-    throw new ActionError(
-      'invalid-argument',
-      "options.onExisting must be 'join-compatible', 'join-any', or 'refuse'",
-      'refused',
-    );
-  }
-  if (raw['requireWritable'] !== undefined && typeof raw['requireWritable'] !== 'boolean') {
-    throw new ActionError(
-      'invalid-argument',
-      'options.requireWritable must be a boolean',
-      'refused',
-    );
-  }
-  if (raw['signal'] !== undefined && !isAbortSignalLike(raw['signal'])) {
-    throw new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
-  }
-  if (
-    raw['timeoutMs'] !== undefined &&
-    (typeof raw['timeoutMs'] !== 'number' ||
-      !Number.isFinite(raw['timeoutMs']) ||
-      raw['timeoutMs'] <= 0)
-  ) {
-    throw new ActionError(
-      'invalid-argument',
-      'options.timeoutMs must be a finite number of milliseconds greater than 0',
-      'refused',
-    );
-  }
-  return raw as EnsurePausedOptions;
 }
 
 function validateRunReadyOptions(raw: unknown): RunReadyOptions | ActionError {
@@ -612,7 +450,6 @@ export interface RunHandleRegistryDeps {
 class RunHandleImpl implements RunHandle {
   readonly instance: string;
   readonly run_id: string;
-  readonly joined_existing: boolean;
   readonly readOnlyUnknown: boolean;
 
   private readonly pinnedTarget: RunTarget;
@@ -639,7 +476,6 @@ class RunHandleImpl implements RunHandle {
     init: {
       readonly target: RunTarget;
       readonly file: string | null;
-      readonly joinedExisting: boolean;
       readonly readOnlyUnknown: boolean;
       readonly replaced: boolean;
       readonly terminalState: 'ended' | 'crashed' | null;
@@ -653,7 +489,6 @@ class RunHandleImpl implements RunHandle {
     this.pinnedTarget = copyTarget(init.target);
     this.instance = this.pinnedTarget.instance;
     this.run_id = this.pinnedTarget.run_id;
-    this.joined_existing = init.joinedExisting;
     this.readOnlyUnknown = init.readOnlyUnknown;
     this.frozenFile = init.file;
     this.frozenTimelineUrl = init.timelineUrl;
@@ -1758,11 +1593,12 @@ class RunHandleImpl implements RunHandle {
         };
         return bindRangeControl(
           adapter,
-          () => (this.active ? target : null),
+          this.registry.deps.low,
+          named,
           input,
           bindOptions,
           this.registry.deps.onError,
-          () => this.registry.deps.connectionEpoch.get(),
+          () => this.active,
         );
       },
     };
@@ -2138,7 +1974,6 @@ export class RunHandleRegistry {
     const handle = new RunHandleImpl(this, {
       target,
       file: session.file ?? s.file,
-      joinedExisting: true,
       readOnlyUnknown: false,
       replaced: false,
       terminalState: null,
@@ -2181,7 +2016,6 @@ export class RunHandleRegistry {
       const handle = new RunHandleImpl(this, {
         target,
         file: snap?.file ?? s.file,
-        joinedExisting: true,
         readOnlyUnknown: false,
         replaced: false,
         terminalState: snap?.terminalState ?? null,
@@ -2203,7 +2037,6 @@ export class RunHandleRegistry {
       return new RunHandleImpl(this, {
         target,
         file: obs.file,
-        joinedExisting: true,
         readOnlyUnknown: false,
         replaced:
           obs.terminalState === null ||
@@ -2220,7 +2053,6 @@ export class RunHandleRegistry {
     return new RunHandleImpl(this, {
       target,
       file: null,
-      joinedExisting: true,
       readOnlyUnknown: true,
       replaced: false,
       terminalState: null,
@@ -2231,24 +2063,19 @@ export class RunHandleRegistry {
     });
   }
 
-  private createHandleFromObserved(
-    snap: ObservedRunSnapshot,
-    joinedExisting: boolean,
-    stagedOp: FrontQueuedOperation | null,
-  ): RunHandleImpl {
+  private createHandleFromObserved(snap: ObservedRunSnapshot): RunHandleImpl {
     const currentTarget = this.deps.low.session.currentTarget();
     const isCurrent = sameRunTarget(currentTarget, snap.target);
     const handle = new RunHandleImpl(this, {
       target: snap.target,
       file: snap.file,
-      joinedExisting,
       readOnlyUnknown: false,
       replaced: !isCurrent,
       terminalState: snap.terminalState,
       terminalResult: snap.terminalResult,
       timelineUrl: snap.timeline_url,
       simMs: snap.sim_ms,
-      stagedOperation: stagedOp,
+      stagedOperation: null,
       recordedCan: snap.recordedCan,
     });
     if (isCurrent) {
@@ -2257,190 +2084,17 @@ export class RunHandleRegistry {
     return handle;
   }
 
-  // --- High-level start() & ensurePaused() ---------------------------------------------------
+  // --- High-level start() ---------------------------------------------------------------------
 
   start(intent: Intent = {}, rawOptions?: RunStartOptions): Promise<RunHandle> {
-    return this.runWithLifecycleSlot(
-      'start',
-      intent,
-      rawOptions,
-      (validatedIntent, options, deadline) => {
-        const guard = Object.getOwnPropertyDescriptor(options, launchStartGuard)?.value as
-          LaunchStartGuard | undefined;
-        return this.executeNewStart(validatedIntent, options, {
-          deadline,
-          requireRealPausedStopPoint: false,
-          requireWritable: false,
-          launchGuard: typeof guard === 'function' ? guard : undefined,
-        });
-      },
-    );
-  }
-
-  ensurePaused(intent: Intent = {}, rawOptions?: EnsurePausedOptions): Promise<RunHandle> {
     if (this.deps.isClosed()) {
       return Promise.reject(
-        new ActionError('closed', 'the client was closed before ensurePaused was sent', 'refused'),
+        new ActionError('closed', 'the client was closed before start was sent', 'refused'),
       );
     }
     if (!isPlainObject(intent)) {
       return Promise.reject(
-        new ActionError(
-          'invalid-argument',
-          'the intent of run.ensurePaused must be an object',
-          'refused',
-        ),
-      );
-    }
-    let options: EnsurePausedOptions;
-    try {
-      options = validateEnsurePausedOptions(rawOptions);
-    } catch (err) {
-      return Promise.reject(this.deps.actions.record(actionError(err)));
-    }
-    let parsedParams: ReturnType<typeof parseStagedParameters> = [];
-    if (options.parameters !== undefined) {
-      try {
-        parsedParams = parseStagedParameters(options.parameters);
-      } catch (err) {
-        return Promise.reject(this.deps.actions.record(actionError(err)));
-      }
-    }
-    if (options.signal?.aborted) {
-      return Promise.reject(
-        new ActionError('aborted', 'ensurePaused was aborted before it was sent', 'refused'),
-      );
-    }
-    // Validate intent fields early (even if joining an existing run).
-    const intentCheck = this.deps.actions.validateIntentFields(intent);
-    if (intentCheck instanceof ActionError) {
-      return Promise.reject(this.deps.actions.record(intentCheck));
-    }
-
-    const token = this.deps.lifecycleGate.tryAcquire();
-    if (token === null || this.deps.low.run.starting.get()) {
-      if (token !== null) this.deps.lifecycleGate.release(token);
-      return Promise.reject(
-        this.deps.actions.record(
-          new ActionError(
-            'busy',
-            'another start or ensurePaused operation is already in progress',
-            'refused',
-          ),
-        ),
-      );
-    }
-
-    const entryInstance = this.deps.low.session.currentInstance();
-    const entryTarget = this.deps.low.session.currentTarget();
-    const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
-    const continueEnsurePaused = (verifiedPin?: {
-      readonly instance: string;
-      readonly target: RunTarget | null;
-    }): Promise<RunHandle> => {
-      const linkErr = this.checkOnlineSync('ensurePaused', options.signal, deadline, verifiedPin);
-      if (linkErr) return Promise.reject(linkErr);
-      const s = this.deps.status.get();
-      if (s.run === 'stopping') {
-        return Promise.reject(
-          this.deps.actions.record(
-            new ActionError(
-              'stopping',
-              'a run is stopping: wait until it finishes before calling ensurePaused',
-              'refused',
-            ),
-          ),
-        );
-      }
-      const session = this.deps.low.session.session.get();
-      const currentT = this.deps.low.session.currentTarget();
-      const hasExistingActive =
-        isActiveRunState(s.run) &&
-        session !== null &&
-        isRunActive(session) &&
-        session.result === null &&
-        currentT !== null;
-
-      if (hasExistingActive) {
-        return this.joinExistingPaused(
-          intent,
-          options,
-          parsedParams.length > 0,
-          session,
-          copyTarget(currentT),
-          deadline,
-        );
-      }
-
-      if (
-        options.requireWritable === true &&
-        typeof intent['scenario'] === 'string' &&
-        intent['scenario'].trim().length > 0
-      ) {
-        return Promise.reject(
-          this.deps.actions.record(
-            new ActionError(
-              'scenario-running',
-              'cannot satisfy requireWritable when starting a scenario run',
-              'refused',
-            ),
-          ),
-        );
-      }
-
-      const startIntent: Intent = { ...intent, start_paused: true };
-      const startOptions: RunStartOptions = {
-        ...(options.file !== undefined ? { file: options.file } : {}),
-        ...(options.parameters !== undefined ? { parameters: options.parameters } : {}),
-        waitUntil: 'ready',
-        ...(options.signal !== undefined ? { signal: options.signal } : {}),
-        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      };
-      return this.executeNewStart(startIntent, startOptions, {
-        deadline,
-        requireRealPausedStopPoint: true,
-        requireWritable: options.requireWritable === true,
-      });
-    };
-
-    const runPromise =
-      linkOf(this.deps.snapshot()) === 'connecting'
-        ? this.ensureOnlineForLifecycle(
-            'ensurePaused',
-            options.signal,
-            deadline,
-            entryInstance,
-            entryTarget,
-          ).then((pin) => continueEnsurePaused(pin))
-        : continueEnsurePaused();
-
-    return runPromise.finally(() => {
-      this.deps.lifecycleGate.release(token);
-    });
-  }
-
-  private runWithLifecycleSlot(
-    opLabel: string,
-    intent: Intent,
-    rawOptions: RunStartOptions | undefined,
-    body: (
-      validatedIntent: Intent,
-      options: RunStartOptions,
-      deadline: number | undefined,
-    ) => Promise<RunHandle>,
-  ): Promise<RunHandle> {
-    if (this.deps.isClosed()) {
-      return Promise.reject(
-        new ActionError('closed', `the client was closed before ${opLabel} was sent`, 'refused'),
-      );
-    }
-    if (!isPlainObject(intent)) {
-      return Promise.reject(
-        new ActionError(
-          'invalid-argument',
-          `the intent of run.${opLabel} must be an object`,
-          'refused',
-        ),
+        new ActionError('invalid-argument', 'the intent of run.start must be an object', 'refused'),
       );
     }
     let options: RunStartOptions;
@@ -2451,7 +2105,7 @@ export class RunHandleRegistry {
     }
     if (options.signal?.aborted) {
       return Promise.reject(
-        new ActionError('aborted', `${opLabel} was aborted before it was sent`, 'refused'),
+        new ActionError('aborted', 'start was aborted before it was sent', 'refused'),
       );
     }
     const intentCheck = this.deps.actions.validateIntentFields(intent);
@@ -2464,18 +2118,30 @@ export class RunHandleRegistry {
       if (token !== null) this.deps.lifecycleGate.release(token);
       return Promise.reject(
         this.deps.actions.record(
-          new ActionError(
-            'busy',
-            'another start or ensurePaused operation is already in progress',
-            'refused',
-          ),
+          new ActionError('busy', 'another start operation is already in progress', 'refused'),
         ),
       );
     }
     const release = () => this.deps.lifecycleGate.release(token);
     try {
       const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
-      return body(intent, options, deadline).finally(release);
+      const guard = Object.getOwnPropertyDescriptor(options, launchStartGuard)?.value as
+        LaunchStartGuard | undefined;
+      const pinned: Intent = { ...intent };
+      if (pinned.disable) pinned.disable = [...pinned.disable];
+      if (pinned.enable) pinned.enable = [...pinned.enable];
+      if (pinned.manual) pinned.manual = [...pinned.manual];
+      if (pinned.record) pinned.record = [...pinned.record];
+      if (pinned.params) pinned.params = { ...pinned.params };
+      if (pinned.connect) pinned.connect = { ...pinned.connect };
+      return this.executeNewStart(
+        pinned,
+        { ...options },
+        {
+          deadline,
+          launchGuard: typeof guard === 'function' ? guard : undefined,
+        },
+      ).finally(release);
     } catch (error) {
       release();
       return Promise.reject(error);
@@ -2648,24 +2314,21 @@ export class RunHandleRegistry {
     };
   }
 
-  private assertEnsurePausedComplete(
+  private assertPausedStartComplete(
     T: RunTarget,
     expectedLinkEpoch: number,
     opts: {
       readonly signal: AbortSignalLike | undefined;
       readonly deadline: number | undefined;
-      readonly sideEffectOccurred: boolean;
-      readonly requireWritable: boolean;
       readonly stagedSeq?: number;
     },
   ): SessionView {
-    const outcomeOnErr: 'refused' | 'unknown' = opts.sideEffectOccurred ? 'unknown' : 'refused';
     const op = opts.stagedSeq !== undefined ? unknownOperationView(T.run_id, opts.stagedSeq) : null;
     const failWith = (code: string, message: string, stage = 'complete', record = true) => {
       const err = new ActionError(
         code,
         message,
-        outcomeOnErr,
+        'unknown',
         [],
         makeLifecycleDetail(T, stage, opts.stagedSeq),
         op,
@@ -2676,16 +2339,21 @@ export class RunHandleRegistry {
     if (this.deps.isClosed()) {
       throw failWith(
         'closed',
-        'the client was closed before ensurePaused completed',
+        'the client was closed before the paused start completed',
         'complete',
         false,
       );
     }
     if (opts.signal?.aborted) {
-      throw failWith('aborted', 'ensurePaused was aborted before completion', 'complete', false);
+      throw failWith(
+        'aborted',
+        'the paused start was aborted before completion',
+        'complete',
+        false,
+      );
     }
     if (opts.deadline !== undefined && Date.now() >= opts.deadline) {
-      throw failWith('timeout', 'ensurePaused timed out before completion');
+      throw failWith('timeout', 'the paused start timed out before completion');
     }
     const s = this.deps.status.get();
     if (s.link === 'rejected' || s.link === 'incompatible') {
@@ -2694,33 +2362,35 @@ export class RunHandleRegistry {
     if (this.deps.connectionEpoch.get() !== expectedLinkEpoch || s.link !== 'online') {
       throw failWith(
         'offline',
-        s.problem?.message ?? 'the connection dropped before ensurePaused completed',
+        s.problem?.message ?? 'the connection dropped before the paused start completed',
       );
     }
     if (!sameRunTarget(this.deps.low.session.currentTarget(), T)) {
       throw failWith(
         'session-changed',
-        'another run replaced the target run before ensurePaused completed',
+        'another run replaced the target run before the paused start completed',
       );
     }
     if (s.run === 'crashed') {
       throw failWith(
         'launcher-crashed',
-        s.result?.message ?? s.problem?.message ?? 'launcher crashed before ensurePaused completed',
+        s.result?.message ??
+          s.problem?.message ??
+          'launcher crashed before the paused start completed',
       );
     }
     if (s.run === 'ended') {
       throw failWith(
         s.result?.ok ? 'ended' : 'run-failed',
-        s.result?.message ?? 'the run ended before ensurePaused completed',
+        s.result?.message ?? 'the run ended before the paused start completed',
       );
     }
-    if (s.run === 'stopping') {
-      throw failWith('stopping', 'the run is stopping before ensurePaused completed');
+    if (s.run === 'stopping' || this.deps.low.run.currentStopping.get() !== null) {
+      throw failWith('stopping', 'the run is stopping before the paused start completed');
     }
     const curSession = this.deps.low.session.session.get();
-    if (!isRealPausedStopPoint(curSession)) {
-      throw failWith('interrupted', 'the run state changed before ensurePaused completed');
+    if (s.run !== 'paused' || !isRealPausedStopPoint(curSession)) {
+      throw failWith('interrupted', 'the run state changed before the paused start completed');
     }
     const vars = this.deps.low.variables.state.get();
     const catalogReady =
@@ -2728,123 +2398,10 @@ export class RunHandleRegistry {
     if (!catalogReady) {
       throw failWith(
         'not-ready',
-        vars.reason ?? 'the variable catalog is no longer ready before ensurePaused completed',
+        vars.reason ?? 'the variable catalog is no longer ready before the paused start completed',
       );
-    }
-    if (opts.requireWritable) {
-      const blocked = checkSessionWritable(curSession);
-      if (blocked !== null) {
-        throw failWith(blocked.code, blocked.message, 'require-writable');
-      }
     }
     return curSession!;
-  }
-
-  private async joinExistingPaused(
-    intent: Intent,
-    options: EnsurePausedOptions,
-    hasParameters: boolean,
-    session: SessionView,
-    T: RunTarget,
-    deadline: number | undefined,
-  ): Promise<RunHandle> {
-    const onExisting: ExistingRunPolicy = options.onExisting ?? 'join-compatible';
-    const signal = options.signal;
-
-    // 1. Non-empty parameters on ANY existing active run (even holding at t=0) is 0-HTTP refused.
-    if (hasParameters) {
-      if (onExisting === 'refuse') {
-        throw this.deps.actions.record(
-          new ActionError('already-running', 'a run is already active', 'refused'),
-        );
-      }
-      throw this.deps.actions.record(
-        new ActionError(
-          'run-mismatch',
-          'options.parameters can only be staged when starting a new run',
-          'refused',
-        ),
-      );
-    }
-
-    // 2. Policy check (0-HTTP refused).
-    if (onExisting === 'refuse') {
-      throw this.deps.actions.record(
-        new ActionError('already-running', 'a run is already active', 'refused'),
-      );
-    }
-    if (onExisting === 'join-compatible') {
-      const mismatch = checkExistingRunCompatibility(session, intent, options.file);
-      if (mismatch !== null) {
-        throw this.deps.actions.record(new ActionError('run-mismatch', mismatch, 'refused'));
-      }
-    }
-
-    // 3. requireWritable check BEFORE issuing pause() (0-HTTP refused).
-    if (options.requireWritable === true) {
-      const blocked = checkSessionWritable(session);
-      if (blocked !== null) {
-        throw this.deps.actions.record(new ActionError(blocked.code, blocked.message, 'refused'));
-      }
-    }
-
-    const L = this.deps.connectionEpoch.get();
-    let pauseSent = false;
-
-    // 4. Pause at most ONCE if not already at a real paused stop point (and not already pausing).
-    if (!isRealPausedStopPoint(session)) {
-      const alreadyPausing = session.launcherState?.paused === true;
-      if (!alreadyPausing) {
-        const rem = this.remainingMs(deadline);
-        if (rem !== undefined && rem <= 0) {
-          throw this.deps.actions.record(
-            new ActionError('timeout', 'ensurePaused timed out before pause was sent', 'refused'),
-          );
-        }
-        try {
-          pauseSent = true;
-          await this.deps.actions.pause({
-            target: T,
-            ...(signal !== undefined ? { signal } : {}),
-            ...(rem !== undefined ? { timeoutMs: rem } : {}),
-          });
-        } catch (err) {
-          const ae = actionError(err);
-          // If pause was refused before side effects, keep 'refused'; otherwise preserve target/stage as 'unknown'.
-          if (ae.outcome === 'refused') {
-            throw ae;
-          }
-          throw new ActionError(
-            ae.code,
-            ae.message,
-            'unknown',
-            ae.findings,
-            makeLifecycleDetail(T, 'pause'),
-            ae.operation,
-          );
-        }
-      }
-    }
-
-    // 5. Wait for real paused stop point (paused === true && paused_at_ns !== null, 0n valid)
-    //    AND variable catalog settled ('ready' | 'off'), without EVER re-pausing if another actor intervenes.
-    await this.waitPausedAndCatalogReady(T, L, {
-      signal,
-      deadline,
-      sideEffectOccurred: pauseSent,
-      allowPrePausedTransition: false,
-    });
-
-    // 6. Final check immediately before completion (same T, same L, real stop point, catalog ready, requireWritable).
-    const curSession = this.assertEnsurePausedComplete(T, L, {
-      signal,
-      deadline,
-      sideEffectOccurred: pauseSent,
-      requireWritable: options.requireWritable === true,
-    });
-
-    const snap = extractSessionSnapshot(T.instance, curSession);
-    return this.createHandleFromObserved(snap, true, this.stagedOperationFor(T));
   }
 
   private executeNewStart(
@@ -2852,9 +2409,7 @@ export class RunHandleRegistry {
     options: RunStartOptions,
     cfg: {
       readonly deadline: number | undefined;
-      readonly requireRealPausedStopPoint: boolean;
-      readonly requireWritable: boolean;
-      readonly launchGuard?: LaunchStartGuard | undefined;
+      readonly launchGuard: LaunchStartGuard | undefined;
     },
   ): Promise<RunHandle> {
     const signal = options.signal;
@@ -2869,12 +2424,25 @@ export class RunHandleRegistry {
     const hasParams = parsedParams.length > 0;
 
     // 1. Validate parameters & file before any sync or HTTP (0-HTTP refused).
-    if (hasParams && typeof intent.scenario === 'string' && intent.scenario.trim().length > 0) {
+    const scenarioRequested =
+      typeof intent.scenario === 'string' && intent.scenario.trim().length > 0;
+    if (hasParams && scenarioRequested) {
       return Promise.reject(
         this.deps.actions.record(
           new ActionError(
             'staged-parameters-with-scenario',
             'Step-0 parameters cannot be combined with a scenario run: pass scenario overrides via intent.params instead, or run a manual simulation with runUntilMs',
+            'refused',
+          ),
+        ),
+      );
+    }
+    if (intent.start_paused === true && scenarioRequested) {
+      return Promise.reject(
+        this.deps.actions.record(
+          new ActionError(
+            'start-paused-with-scenario',
+            'cannot start paused with a static scenario, which writes its initial values before the first step',
             'refused',
           ),
         ),
@@ -2890,6 +2458,10 @@ export class RunHandleRegistry {
         }
       }
     }
+
+    // Never queue a new start behind an active or finishing run during sync.
+    const busy = this.deps.actions.refuseActiveStart();
+    if (busy) return Promise.reject(this.deps.actions.record(busy));
 
     // 2. Ensure synced WS registration for if_current (synchronous when already online!).
     const entryInstance = this.deps.low.session.currentInstance();
@@ -2926,9 +2498,7 @@ export class RunHandleRegistry {
     options: RunStartOptions,
     cfg: {
       readonly deadline: number | undefined;
-      readonly requireRealPausedStopPoint: boolean;
-      readonly requireWritable: boolean;
-      readonly launchGuard?: LaunchStartGuard | undefined;
+      readonly launchGuard: LaunchStartGuard | undefined;
     },
     waitUntil: 'accepted' | 'ready',
     parsedParams: ReturnType<typeof parseStagedParameters>,
@@ -2940,18 +2510,6 @@ export class RunHandleRegistry {
     if (verifiedPin !== undefined) {
       const postSyncErr = this.checkOnlineSync('start', signal, cfg.deadline, verifiedPin);
       if (postSyncErr) throw postSyncErr;
-    }
-
-    // 3. Reject immediately during 'stopping' (0-HTTP refused; never wait for stopping to end).
-    const statusBefore = this.deps.status.get();
-    if (statusBefore.run === 'stopping') {
-      throw this.deps.actions.record(
-        new ActionError(
-          'stopping',
-          'a run is stopping: wait until it finishes before starting another',
-          'refused',
-        ),
-      );
     }
 
     // 4. Construct RunRequest with GUI-only conditional start `if_current` (never in Intent or CheckRequest).
@@ -2967,7 +2525,7 @@ export class RunHandleRegistry {
       run_id: syncedRunId,
     };
 
-    const keepPaused = intent.start_paused === true || cfg.requireRealPausedStopPoint;
+    const keepPaused = intent.start_paused === true;
     const effectiveIntent: Intent = hasParams ? { ...intent, start_paused: true } : intent;
     const baseRequest = this.deps.actions.buildRunRequest(effectiveIntent, options.file);
     if (baseRequest instanceof ActionError) {
@@ -3000,7 +2558,7 @@ export class RunHandleRegistry {
           new ActionError('timeout', 'start timed out before it was sent', 'refused'),
         );
       }
-      // Final synchronous pre-send verification: closed, signal, link === 'online', not stopping, same registration.
+      // Recheck after staging the pending observation and before dispatch.
       const recheckLink = linkOf(this.deps.snapshot());
       if (this.deps.isClosed()) {
         throw new ActionError('closed', 'the client was closed before start was sent', 'refused');
@@ -3013,15 +2571,6 @@ export class RunHandleRegistry {
           new ActionError(
             recheckLink === 'connecting' ? 'offline' : recheckLink,
             linkProblem(this.deps.snapshot())?.message ?? recheckLink,
-            'refused',
-          ),
-        );
-      }
-      if (this.deps.status.get().run === 'stopping') {
-        throw this.deps.actions.record(
-          new ActionError(
-            'stopping',
-            'a run is stopping: wait until it finishes before starting another',
             'refused',
           ),
         );
@@ -3074,7 +2623,7 @@ export class RunHandleRegistry {
     }
 
     // 7. Create RunHandle for accepted T.
-    const handle = this.createHandleFromObserved(acceptedSnap, false, null);
+    const handle = this.createHandleFromObserved(acceptedSnap);
 
     // 8. If Step-0 parameters were specified, stage them ONLY on the new run's initial holding on same (T, L).
     //    NO automatic stop on any post-start failure, NO auto-stage/resume after disconnect!
@@ -3354,20 +2903,17 @@ export class RunHandleRegistry {
       }
     }
 
-    // 9. Post-accept readiness wait (`ensurePaused` or `waitUntil: 'ready'`).
-    if (cfg.requireRealPausedStopPoint) {
+    // 9. A paused start needs the launcher's actual stop point.
+    if (waitUntil === 'ready' && keepPaused) {
       await this.waitPausedAndCatalogReady(ackTarget, linkEpochAtStart, {
         signal,
         deadline: cfg.deadline,
-        sideEffectOccurred: true,
         allowPrePausedTransition: !hasParams,
         ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
       });
-      const curSession = this.assertEnsurePausedComplete(ackTarget, linkEpochAtStart, {
+      const curSession = this.assertPausedStartComplete(ackTarget, linkEpochAtStart, {
         signal,
         deadline: cfg.deadline,
-        sideEffectOccurred: true,
-        requireWritable: cfg.requireWritable,
         ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
       });
       handle.absorbSnapshot(extractSessionSnapshot(ackTarget.instance, curSession));
@@ -3846,17 +3392,15 @@ export class RunHandleRegistry {
     opts: {
       readonly signal: AbortSignalLike | undefined;
       readonly deadline: number | undefined;
-      readonly sideEffectOccurred: boolean;
       readonly allowPrePausedTransition: boolean;
       readonly stagedSeq?: number;
     },
   ): Promise<void> {
-    const outcomeOnErr: 'refused' | 'unknown' = opts.sideEffectOccurred ? 'unknown' : 'refused';
     const failWith = (code: string, message: string) =>
       new ActionError(
         code,
         message,
-        outcomeOnErr,
+        'unknown',
         [],
         makeLifecycleDetail(T, 'wait-paused', opts.stagedSeq),
         opts.stagedSeq !== undefined ? unknownOperationView(T.run_id, opts.stagedSeq) : null,
@@ -3864,11 +3408,11 @@ export class RunHandleRegistry {
 
     return new Promise<void>((resolve, reject) => {
       if (this.deps.isClosed()) {
-        reject(failWith('closed', 'the client was closed before ensurePaused completed'));
+        reject(failWith('closed', 'the client was closed before the paused start completed'));
         return;
       }
       if (opts.signal?.aborted) {
-        reject(failWith('aborted', 'ensurePaused was aborted'));
+        reject(failWith('aborted', 'the paused start was aborted'));
         return;
       }
       const budgetMs =
@@ -3876,7 +3420,7 @@ export class RunHandleRegistry {
           ? opts.deadline - Date.now()
           : Math.max(this.deps.answerTimeoutMs, 30_000);
       if (budgetMs <= 0) {
-        reject(failWith('timeout', 'ensurePaused timed out waiting for paused stop point'));
+        reject(failWith('timeout', 'the paused start timed out waiting for paused stop point'));
         return;
       }
 
@@ -3886,8 +3430,8 @@ export class RunHandleRegistry {
       const cleanups: (() => void)[] = [];
       let sawPausedTrue = this.deps.low.session.session.get()?.launcherState?.paused === true;
       const closeHook = this.deps.makeCloseHook(
-        'the client was closed before ensurePaused completed',
-        outcomeOnErr,
+        'the client was closed before the paused start completed',
+        'unknown',
       );
 
       const finish = (done: () => void) => {
@@ -3909,7 +3453,8 @@ export class RunHandleRegistry {
         done();
       };
 
-      const onAbort = () => finish(() => reject(failWith('aborted', 'ensurePaused was aborted')));
+      const onAbort = () =>
+        finish(() => reject(failWith('aborted', 'the paused start was aborted')));
 
       const evaluate = () => {
         if (settled) return;
@@ -3923,7 +3468,7 @@ export class RunHandleRegistry {
             reject(
               failWith(
                 'offline',
-                s.problem?.message ?? 'the connection dropped before ensurePaused completed',
+                s.problem?.message ?? 'the connection dropped before the paused start completed',
               ),
             ),
           );
@@ -3934,7 +3479,7 @@ export class RunHandleRegistry {
             reject(
               failWith(
                 'session-changed',
-                'another run replaced the target run before ensurePaused completed',
+                'another run replaced the target run before the paused start completed',
               ),
             ),
           );
@@ -3956,15 +3501,15 @@ export class RunHandleRegistry {
             reject(
               failWith(
                 s.result?.ok ? 'ended' : 'run-failed',
-                s.result?.message ?? 'the run ended before ensurePaused completed',
+                s.result?.message ?? 'the run ended before the paused start completed',
               ),
             ),
           );
           return;
         }
-        if (s.run === 'stopping') {
+        if (s.run === 'stopping' || this.deps.low.run.currentStopping.get() !== null) {
           finish(() =>
-            reject(failWith('stopping', 'the run is stopping before ensurePaused completed')),
+            reject(failWith('stopping', 'the run is stopping before the paused start completed')),
           );
           return;
         }
@@ -3973,13 +3518,16 @@ export class RunHandleRegistry {
         const ls = session?.launcherState ?? null;
         if (ls?.paused === true) {
           sawPausedTrue = true;
-        } else if (ls?.paused === false && (sawPausedTrue || !opts.allowPrePausedTransition)) {
-          // Another actor resumed the run — NEVER send a second pause()!
+        } else if (
+          ls?.paused === false &&
+          (sawPausedTrue || !opts.allowPrePausedTransition || s.run === 'running')
+        ) {
+          // The initial pause was released by another actor.
           finish(() =>
             reject(
               failWith(
                 'interrupted',
-                'another actor resumed the run before ensurePaused completed',
+                'another actor resumed the run before the paused start completed',
               ),
             ),
           );
@@ -3997,7 +3545,7 @@ export class RunHandleRegistry {
         const realPaused = isRealPausedStopPoint(session);
         const catalogReady =
           vars.run_id === T.run_id && (vars.status === 'ready' || vars.status === 'off');
-        if (s.link === 'online' && realPaused && catalogReady) {
+        if (s.link === 'online' && s.run === 'paused' && realPaused && catalogReady) {
           finish(() => resolve());
         }
       };
@@ -4007,6 +3555,7 @@ export class RunHandleRegistry {
         this.deps.low.session.session,
         this.deps.low.variables.state,
         this.deps.connectionEpoch,
+        this.deps.low.run.currentStopping,
       ]) {
         cleanups.push(src.subscribe(evaluate));
       }
@@ -4022,7 +3571,7 @@ export class RunHandleRegistry {
               reject(
                 failWith(
                   'timeout',
-                  `ensurePaused timed out waiting for paused stop point and variable catalog (${budgetMs / 1000} s)`,
+                  `the paused start timed out waiting for paused stop point and variable catalog (${budgetMs / 1000} s)`,
                 ),
               ),
             ),
@@ -4036,7 +3585,6 @@ export class RunHandleRegistry {
   asFrontRun(): FrontRun {
     return {
       start: (intent, options) => this.start(intent, options),
-      ensurePaused: (intent, options) => this.ensurePaused(intent, options),
       current: () => this.current(),
       attach: (target) => this.attach(target),
       stop: (options) => this.deps.actions.stop(options),

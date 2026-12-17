@@ -83,6 +83,7 @@ import { parseNumber, variableDraft, variableInput, type VariableInputPin } from
           [value]="draft()"
           [disabled]="variable.block() !== null"
           [attr.aria-describedby]="variable.id + '-why'"
+          (keydown)="sliderInput.guardRepeat($event)"
           (input)="draft.set(numField.value)"
         />
         @if (unit()) {

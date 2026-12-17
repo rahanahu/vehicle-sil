@@ -178,6 +178,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
     low,
     http,
     startRun: (request, startOpts) => runControl.start(request, startOpts),
+    stopConfirmedFor: runControl.stopConfirmedFor,
     captureStop: (target) => runControl.captureStop(target, false),
     hasUnobservedStart: () =>
       runControl.hasUnobservedStart() || (runRegistry?.awaitingNewRun.get() ?? false),
@@ -199,7 +200,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
     onError,
   );
   const controlsValue = derived(
-    [...sources, actions.busy, awaitingStartCell, actions.stopConfirmedFor],
+    [...sources, actions.busy, awaitingStartCell, runControl.stopConfirmedFor],
     () => {
       const s = snapshot();
       return controlsOf(s, runOf(s));
@@ -209,7 +210,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
   );
 
   const writeControl = derived(
-    [...sources, actions.busy, awaitingStartCell, actions.stopConfirmedFor],
+    [...sources, actions.busy, awaitingStartCell, runControl.stopConfirmedFor],
     () => {
       const s = snapshot();
       return writeOf(s, runOf(s));
@@ -219,7 +220,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
   );
 
   const status: Readable<FrontStatus> = derived(
-    [...sources, actions.busy, awaitingStartCell, actions.stopConfirmedFor, actions.failure],
+    [...sources, actions.busy, awaitingStartCell, runControl.stopConfirmedFor, actions.failure],
     () => {
       const s = snapshot();
       const base = statusOf(s, initialFile());
@@ -607,9 +608,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
       const key = `${named.peer}\u0000${named.name}`;
       let variable = lookupVariable(named.peer, named.name);
       if (!variable) {
-        const base = makeVariable(low, named, refuseWriteForLink, writeControl, {
-          connectionEpoch: () => connectionEpoch.get(),
-        });
+        const base = makeVariable(low, named, refuseWriteForLink, writeControl);
         let strongEntry: { variable: FrontVariable; refs: number } | null = null;
         const retain = () => {
           if (!strongEntry) {
@@ -794,14 +793,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
             });
           },
           bindRange: (input, bindOptions) =>
-            bindRangeControl(
-              wrapped,
-              () => low.session.currentTarget(),
-              input,
-              bindOptions,
-              onError,
-              () => connectionEpoch.get(),
-            ),
+            bindRangeControl(wrapped, low, named, input, bindOptions, onError),
         };
         variable = wrapped;
         variableRefs.set(key, new WeakRef(variable));

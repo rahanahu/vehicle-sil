@@ -15,6 +15,7 @@ import {
   ON_SETTLED,
   OperationView,
   QueuedOperation,
+  REQUIRE_ALL_QUEUED,
   REQUESTED_AT_MS,
   TIMER_MAX_MS,
   WRITE_TIMEOUT_MS,
@@ -897,6 +898,17 @@ export class WriteTracker {
           summary?.operations.find((o) => o.seq === opSeq && o.run_id === flight.session);
         if (already?.done && already.state !== 'applied') {
           reject(failedWriteError(already));
+          return;
+        }
+        if (options?.[REQUIRE_ALL_QUEUED] && (!isObject(answer) || answer['all_queued'] !== true)) {
+          reject(
+            new WriteError(
+              'no-answer',
+              `not all targets confirmed receipt of write ${opSeq}; some values may still take effect`,
+              'write-not-queued',
+              already ?? { run_id: answered, seq: opSeq, state: 'unknown', done: false, peers: {} },
+            ),
+          );
           return;
         }
         const lostErr = !already?.done && summary ? lost(opSeq, summary) : null;

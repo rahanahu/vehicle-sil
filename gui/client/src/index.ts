@@ -12,6 +12,11 @@ export type {
 } from './client';
 export type { ClientConnection, CloseInfo, ConnectionState } from './connection';
 export type { ClientSession, Notice, RunTarget } from './session';
+export {
+  createRunInputLifetime,
+  type RunInputLifetime,
+  type RunInputPin,
+} from './run-input-lifetime';
 export type { ClientRun, StopAction } from './run';
 export type {
   ClientTime,
@@ -51,8 +56,6 @@ export type {
   Control,
   CreateFrontOptions,
   EndKind,
-  EnsurePausedOptions,
-  ExistingRunPolicy,
   FlatVariableWrites,
   Front,
   FrontClock,
@@ -642,6 +645,7 @@ export type {
   LaunchDraftCheckSnapshot,
   LaunchDraftDisconnectStartOptions,
   LaunchDraftOptions,
+  LaunchDraftResetOptions,
   LaunchDraftSnapshot,
   LaunchDraftStartOptions,
 } from './launch-draft';
@@ -656,6 +660,8 @@ export type {
 export { createWaveforms } from './waveforms';
 export type { Waveforms, WaveformSeries } from './waveforms';
 export { createVariableEditor } from './variable-editor';
+export { createManualInputs } from './manual-inputs';
+export type { ManualInputs } from './manual-inputs';
 export type { VariableEditor, VariableEditorOptions, VariableEditorState } from './variable-editor';
 export { bindMomentary, createMomentary } from './momentary';
 export type {
@@ -727,6 +733,7 @@ export type {
 /** Built-in English UI labels used across `<vsil-*>` custom elements. */
 export const DEFAULT_UI_TEXT = {
   start: 'Start',
+  reset: 'Reset',
   stop: 'Stop',
   'force-stop': 'Force stop',
   'start-paused': 'Start paused',
@@ -740,6 +747,8 @@ export const DEFAULT_UI_TEXT = {
   'step-ms': 'Step (ms)',
   'until-ms': 'Until (ms)',
   speed: 'Speed',
+  'actual-speed': 'Actual speed',
+  'custom-speed': 'Custom speed',
   fastest: 'fastest',
   ready: 'ready',
   'behind-real-time': 'behind real time',

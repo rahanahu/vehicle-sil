@@ -451,7 +451,6 @@ export function createSmokeFront(smoke: SmokeState): Front {
       run_id,
       target,
       file: 'simulation.yaml',
-      joined_existing: false,
       active: true,
       timeline_url: null,
       staged_operation: null,
@@ -616,7 +615,6 @@ export function createSmokeFront(smoke: SmokeState): Front {
     check: async () => ({ findings: [] }),
     run: {
       start: async () => makeRunHandle(),
-      ensurePaused: async () => makeRunHandle(),
       current: () => null,
       attach: (target: { instance: string; run_id: string }) =>
         makeRunHandle(target.instance, target.run_id),

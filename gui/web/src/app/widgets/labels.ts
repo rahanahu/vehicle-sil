@@ -85,7 +85,7 @@ const BLOCKS: Record<Exclude<WriteBlock, 'launcher'>, string> = {
   ended: $localize`実行が終わったので書けません`,
   missing: $localize`この実行にない変数なので書けません`,
   'peer-disconnected': $localize`ECU がつながっていないので書けません`,
-  'step-in-progress': $localize`ステップ実行と読み取りの途中なので書けません`,
+  'step-in-progress': $localize`:@@writeBlockedTimeAdvance:時刻を進める処理中は書けません`,
   'no-range': $localize`範囲（最小と最大）のない変数なので、スライダーは使えません（数値の入力を使ってください）`,
   'no-value': $localize`値がまだないので動かせません（値が届くと動かせます）`,
   parameter: $localize`パラメーターは、止めて始めた実行の最初のステップの前だけ書けます`,
@@ -110,6 +110,10 @@ export function blockText(block: WriteBlock | null, launcher: Reason | null): Re
   if (block === null || block === 'read-only') return { text: '', english: false };
   if (block !== 'launcher') return { text: BLOCKS[block], english: false };
   return launcherWriteText(launcher);
+}
+
+export function unsentInputText(observed: string): string {
+  return $localize`:@@unsentInputObserved:未送信（受信値 ${observed}:observed:）`;
 }
 
 /** ランチャーが書き込みを断る理由の文。表にない code は、ランチャーの英語の文をそのまま出す（実行の画面と同じ）。 */

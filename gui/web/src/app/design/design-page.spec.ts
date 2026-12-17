@@ -438,6 +438,7 @@ describe('DesignPage', () => {
     });
     await settle();
     expect(area(fixture).value).toContain('# forever');
+    expect(area(fixture).readOnly).toBe(false);
 
     fake.last().send(messages[3]);
     await advance(BATCH_MS);
@@ -451,6 +452,7 @@ describe('DesignPage', () => {
     });
     await settle();
     expect(area(fixture).value).toContain('# running session');
+    expect(area(fixture).readOnly).toBe(true);
   });
 
   it('never overwrites unsaved edits when the active Run config or running session changes', async () => {
@@ -485,6 +487,9 @@ describe('DesignPage', () => {
   it('updates RunCommands.activeFile when choosing a configuration file on DesignPage', async () => {
     const commands = TestBed.inject(RunCommands);
     const fixture = await openWith();
+    for (const message of server('ws-pass').slice(3)) fake.last().send(message);
+    await advance(BATCH_MS);
+    await settle();
     const page = fixture.componentInstance as unknown as {
       selectFile: (change: { value: string; source: { value: string | null } }) => void;
     };
@@ -493,6 +498,29 @@ describe('DesignPage', () => {
 
     expect(commands.activeFile()).toBe('simulation.yaml');
     expect(configGet().request.url).toContain('file=simulation.yaml');
+  });
+
+  it('opens another file locally while preserving the running launch selection and staged parameters', async () => {
+    const commands = TestBed.inject(RunCommands);
+    const fixture = await openWith();
+    commands.draft.stageParameters({ 'Engine.engine.mode': 1 });
+    fake.last().send(server('ws-pass')[3]);
+    await advance(BATCH_MS);
+    await settle();
+    const before = commands.draftSnapshot().selection;
+    const staged = [...commands.stagedParameters().entries()];
+    const page = fixture.componentInstance as unknown as {
+      selectFile: (change: { value: string; source: { value: string | null } }) => void;
+    };
+    page.selectFile({ value: 'forever.yaml', source: { value: 'forever.yaml' } });
+    await settle();
+    expect(
+      http
+        .match((r) => r.method === 'GET' && r.url.startsWith('api/config?'))
+        .some((r) => r.request.url.includes('file=forever.yaml')),
+    ).toBe(true);
+    expect(commands.draftSnapshot().selection).toEqual(before);
+    expect([...commands.stagedParameters().entries()]).toEqual(staged);
   });
 
   it('keeps launcher execution findings separate from saving a readable draft, and quotes tricky network names', async () => {

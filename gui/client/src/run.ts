@@ -7,7 +7,7 @@ import {
   readRunResponse,
   readSessionInstance,
 } from './protocol';
-import { RunTarget, SessionFeed } from './session';
+import { RunTarget, SessionFeed, sameOptionalRunTarget } from './session';
 import { isRunActive } from './session-state';
 import { ErrorSink, Readable, Writable, derived, rethrowLater } from './values';
 
@@ -42,6 +42,10 @@ export interface StopCapture {
     onSend?: () => void,
     options?: { readonly signal?: AbortSignalLike; readonly timeoutMs?: number },
   ) => Promise<RunAck>;
+}
+
+function stopTargetKey(target: RunTarget | null): string {
+  return JSON.stringify(target ? [target.instance, target.run_id] : null);
 }
 
 /** Run control and its state (GuiClient.run). */
@@ -96,6 +100,8 @@ export class RunControl implements ClientRun {
     key: object | string;
   }>();
   private readonly pendingRevision: Writable<number>;
+  private readonly confirmedStop: Writable<RunTarget | null>;
+  readonly stopConfirmedFor: Readable<RunTarget | null>;
   private readonly startSending: Writable<boolean>;
   private readonly stopSending: Writable<StopAction | null>;
   private readonly stopAskedWhileStarting: Writable<boolean>;
@@ -116,6 +122,8 @@ export class RunControl implements ClientRun {
      */
     private readonly startTimeoutMs: () => number = () => 0,
   ) {
+    this.confirmedStop = new Writable<RunTarget | null>(null, sameOptionalRunTarget, onError);
+    this.stopConfirmedFor = this.confirmedStop.readonly();
     this.startSending = new Writable<boolean>(false, Object.is, onError);
     this.stopSending = new Writable<StopAction | null>(null, Object.is, onError);
     this.pendingRevision = new Writable<number>(0, Object.is, onError);
@@ -128,7 +136,7 @@ export class RunControl implements ClientRun {
       () => {
         const key = this.hasUnobservedStart()
           ? this.startOperation
-          : JSON.stringify(this.activeTarget());
+          : stopTargetKey(this.activeTarget());
         return (
           [...this.pendingStops].filter((pending) => pending.key === key).at(-1)?.action ?? null
         );
@@ -330,11 +338,8 @@ export class RunControl implements ClientRun {
           : allowPendingStart
             ? this.activeTarget()
             : this.feed.currentTarget();
-    const targetKey = target
-      ? JSON.stringify({ instance: target.instance, run_id: target.run_id })
-      : 'null';
     return {
-      key: starting ?? targetKey,
+      key: starting ?? stopTargetKey(target),
       target,
       send: (force, canSend, onSend, options) =>
         this.requestStop(
@@ -369,7 +374,7 @@ export class RunControl implements ClientRun {
     const pending = {
       action: force ? ('force' as const) : ('stop' as const),
       starting: !!starting,
-      key: starting ?? JSON.stringify(target),
+      key: starting ?? stopTargetKey(target),
     };
     this.pendingStops.add(pending);
     this.pendingRevision.update((n) => n + 1);
@@ -448,7 +453,7 @@ export class RunControl implements ClientRun {
             finishErr(new Error('the client was closed before stop was sent'));
             return;
           }
-          pending.key = JSON.stringify({ run_id: ack.run_id, instance: ack.instance });
+          pending.key = stopTargetKey(ack);
           this.pendingRevision.update((n) => n + 1);
           // Final synchronous pre-send re-check right before physical transport call.
           if (
@@ -689,6 +694,11 @@ export class RunControl implements ClientRun {
             done();
             reject(new Error(message));
             return;
+          }
+          // Publish before clearing currentStopping. A late reply for an old run
+          // must not replace the current target’s acknowledged stop.
+          if (path === 'api/stop-session' && sameOptionalRunTarget(this.activeTarget(), ack)) {
+            this.confirmedStop.set({ instance: ack.instance, run_id: ack.run_id });
           }
           done(ack);
           resolve(ack);

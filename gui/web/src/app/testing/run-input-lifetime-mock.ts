@@ -5,27 +5,19 @@ import { RunInputLifetime, RunInputPin } from '../core/session/run-input-lifetim
 export function fakeRunInputLifetime(
   target: () => RunTarget | null,
   ready: () => boolean = () => true,
-): Pick<RunInputLifetime, 'capture' | 'isCurrent'> {
+): Pick<RunInputLifetime, 'capture' | 'isCurrent' | 'isSameRun'> {
+  const isSameRun = (pin: RunInputPin | null): pin is RunInputPin => {
+    const current = target();
+    return (
+      pin !== null &&
+      pin.target?.instance === current?.instance &&
+      pin.target?.run_id === current?.run_id
+    );
+  };
   return {
-    capture: (): RunInputPin => {
-      const current = target();
-      return {
-        target: current,
-        ready: ready(),
-        instance: current?.instance ?? null,
-        runSequence: 0,
-        connectionEpoch: 0,
-      };
-    },
-    isCurrent: (pin: RunInputPin | null): pin is RunInputPin => {
-      const current = target();
-      return (
-        pin !== null &&
-        pin.ready === ready() &&
-        pin.target?.instance === current?.instance &&
-        pin.target?.run_id === current?.run_id
-      );
-    },
+    capture: () => ({ target: target(), ready: ready() }),
+    isSameRun,
+    isCurrent: (pin): pin is RunInputPin => isSameRun(pin) && pin.ready === ready(),
   };
 }
 

@@ -3,7 +3,6 @@ import {
   CheckResult,
   HistoryPoint,
   OperationView,
-  StagedParameterInput,
   VariableInfo,
   VariablePeer,
   VariableReading,
@@ -18,12 +17,7 @@ import {
   pendingVariablePeers,
 } from '@vehicle-sil/gui-client';
 import { GUI_CLIENT, readableSignal } from './gui-client';
-import {
-  ParsedStagedEntry,
-  RunCommands,
-  parseStagedParameterEntries,
-  validateStagedParameterCheck,
-} from './run-commands';
+import { RunCommands } from './run-commands';
 import { ServerConnection } from './server-connection';
 
 /** Converts `CheckResult.participants[].variables` into `VariablePeer[]` for pre-run inspection/staging. */
@@ -86,7 +80,7 @@ export class EcuVariables {
   private readonly client = inject(GUI_CLIENT).variables;
   // 接続を始めさせる（変数の状態は WebSocket で届く）
   private readonly server = inject(ServerConnection);
-  private readonly runCommands = inject(RunCommands, { optional: true });
+  private readonly runCommands = inject(RunCommands);
   private readonly current = readableSignal(this.client.state);
 
   /** どの実行のものか（実行がなければ null）。 */
@@ -104,22 +98,16 @@ export class EcuVariables {
   readonly selectedCheck = computed<CheckResult | null>(() => {
     const session = this.server.session();
     if (isRunActive(session)) return session?.check ?? null;
-    const snap = this.runCommands?.draftSnapshot() ?? null;
-    if (snap?.file) {
-      const draftCheck = snap.check.result;
-      if (draftCheck && (!draftCheck.file || draftCheck.file === snap.file)) {
-        return draftCheck;
-      }
-      if (snap.file === session?.file) return session.check ?? draftCheck ?? null;
-      return draftCheck ?? null;
-    }
-    return session?.check ?? null;
+    const snap = this.runCommands.draftSnapshot();
+    if (!snap.file) return session?.check ?? null;
+    const check = snap.check.result ?? (session?.file === snap.file ? session.check : null);
+    return check?.file && check.file !== snap.file ? null : check;
   });
   /** Currently targeted configuration file (active session file, or newly selected idle/checked config). */
   readonly activeConfigFile = computed<string | null>(() => {
     const session = this.server.session();
     if (isRunActive(session)) return session?.file ?? null;
-    const draftFile = this.runCommands?.draftSnapshot().file ?? null;
+    const draftFile = this.runCommands.draftSnapshot().file;
     if (draftFile) return draftFile;
     const checkFile = this.selectedCheck()?.file ?? null;
     if (checkFile) return checkFile;
@@ -132,7 +120,7 @@ export class EcuVariables {
   readonly isShowingOtherConfig = computed<boolean>(() => {
     const session = this.server.session();
     if (!session || isRunActive(session)) return false;
-    const targetFile = this.runCommands?.draftSnapshot().file ?? null;
+    const targetFile = this.runCommands.draftSnapshot().file;
     return targetFile !== null && targetFile !== session.file;
   });
   /**
@@ -157,21 +145,10 @@ export class EcuVariables {
   /** 最近の書き込みの結果（古い順）。 */
   readonly operations: Signal<readonly OperationView[]> = readableSignal(this.client.operations);
 
-  private readonly fallbackStagedEntries = signal<ReadonlyMap<string, ParsedStagedEntry>>(
-    new Map(),
-  );
-  /** Step-0 parameters staged in UI-local state (delegated to `RunCommands`). */
-  readonly stagedParameters: Signal<ReadonlyMap<string, VariableScalar>> = computed(() => {
-    if (this.runCommands) return this.runCommands.stagedParameters();
-    const out = new Map<string, VariableScalar>();
-    for (const [key, entry] of this.fallbackStagedEntries()) out.set(key, entry.value);
-    return out;
-  });
-  /** Number of currently staged Step-0 parameters. */
-  readonly stagedParameterCount = computed(() => this.stagedParameters().size);
+  readonly stagedParameters = this.runCommands.stagedParameters;
   /** True when pre-run Step-0 `role: parameter` staging is allowed (idle or ended, not actively running). */
   readonly canStageParameters = computed(() => {
-    if (this.runCommands?.starting()) return false;
+    if (this.runCommands.starting()) return false;
     if (isRunActive(this.server.session())) return false;
     const status = this.status();
     return status !== 'ready' && status !== 'connecting';
@@ -210,7 +187,7 @@ export class EcuVariables {
    */
   missingRunVariables(refs: readonly VariableRef[]): readonly string[] {
     if (refs.length === 0) return [];
-    if (this.isShowingOtherConfig() || this.runCommands?.starting()) return [];
+    if (this.isShowingOtherConfig() || this.runCommands.starting()) return [];
     const state = this.current();
     const session = this.server.session();
     if (session && state.run_id !== null && session.id !== state.run_id) return [];
@@ -226,40 +203,12 @@ export class EcuVariables {
 
   /** Stages a single `role: parameter` value for Step 0 of the next run. */
   stageParameter(ref: VariableRef, value: VariableScalar): void {
-    this.stageParameters([{ peer: ref.peer, name: ref.name, value }]);
-  }
-
-  /** Stages one or more `role: parameter` values for Step 0 of the next run. */
-  stageParameters(writes: StagedParameterInput): void {
-    const entries = parseStagedParameterEntries(writes);
-    validateStagedParameterCheck(entries, this.selectedCheck());
-    if (this.runCommands) {
-      this.runCommands.stageParameters(writes);
-      return;
-    }
-    if (entries.length === 0) return;
-    this.fallbackStagedEntries.update((prev) => {
-      const next = new Map(prev);
-      for (const entry of entries) next.set(entry.key, entry);
-      return next;
-    });
+    this.runCommands.draft.stageParameters([{ peer: ref.peer, name: ref.name, value }]);
   }
 
   /** Clears all staged Step-0 parameters, or only the named `"Peer.variable"` keys. */
   clearStagedParameters(keys?: readonly string[]): void {
-    if (this.runCommands) {
-      this.runCommands.clearStagedParameters(keys);
-      return;
-    }
-    this.fallbackStagedEntries.update((prev) => {
-      if (keys === undefined) return prev.size === 0 ? prev : new Map();
-      let changed = false;
-      const next = new Map(prev);
-      for (const key of keys) {
-        if (next.delete(key)) changed = true;
-      }
-      return changed ? next : prev;
-    });
+    this.runCommands.clearStagedParameters(keys);
   }
 
   /**

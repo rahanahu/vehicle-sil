@@ -355,7 +355,12 @@ describe('bindMomentary (Chromium real DOM)', () => {
 
   it('works cleanly with FakeFront for both string and VariableRef refs', async () => {
     const fake = fakeFront();
-    fake.cells.status.patch({ link: 'online', run: 'running' });
+    fake.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
 
     const fromString = createMomentary(fake, 'Cab.cab.horn');
     const fromObject = createMomentary(fake, { peer: 'Cab', name: 'cab.horn' });
@@ -365,11 +370,17 @@ describe('bindMomentary (Chromium real DOM)', () => {
 
     fromString.press();
     await flushMicrotasks();
-    expect(fake.enqueueBatch).toHaveBeenCalledWith({ Cab: { 'cab.horn': true } });
+    expect(fake.enqueueBatch).toHaveBeenCalledWith(
+      { Cab: { 'cab.horn': true } },
+      { instance: 'test' },
+    );
 
     fromString.release();
     await flushMicrotasks();
-    expect(fake.enqueueBatch).toHaveBeenCalledWith({ Cab: { 'cab.horn': false } });
+    expect(fake.enqueueBatch).toHaveBeenCalledWith(
+      { Cab: { 'cab.horn': false } },
+      { instance: 'test' },
+    );
 
     fromObject.press();
     await flushMicrotasks();

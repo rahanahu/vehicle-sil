@@ -631,6 +631,8 @@ export interface WriteAnswer {
   run_id: string;
   /** Operation number. The result arrives in `operation` notifications. */
   operation: number;
+  /** True when the server confirmed that each target was queued or applied. */
+  all_queued?: boolean;
 }
 
 export const readWriteResponse = (value: unknown): WriteAnswer => {
@@ -638,6 +640,9 @@ export const readWriteResponse = (value: unknown): WriteAnswer => {
   return {
     run_id: field(f, 'response', 'run_id', nonEmptyString),
     operation: field(f, 'response', 'operation', integer),
+    ...(f['all_queued'] === undefined
+      ? {}
+      : { all_queued: field(f, 'response', 'all_queued', boolean) }),
   };
 };
 

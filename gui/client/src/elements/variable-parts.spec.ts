@@ -1,3 +1,4 @@
+import type { SessionView } from '../session-state';
 import { settle } from '../testing/elements-harness';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
@@ -18,6 +19,7 @@ import { userEvent } from 'vitest/browser';
 import { ActionError, createFront } from '../index';
 import type { Front, ValueCondition, VariableInfo } from '../index';
 import { fakeFront, viewOf } from './fake-front';
+import { scope } from './test-scope';
 import { setReasonText } from './index';
 import type { WriteOutcome, WriteQueuedInfo } from './index';
 
@@ -1082,6 +1084,145 @@ describe('<vsil-slider>', () => {
 });
 
 describe('<vsil-number>', () => {
+  it('admits paused edits before the same screen steps', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      run: 'paused',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
+    front.cells.session.set({
+      launcherState: { paused: true, paused_at_ns: 100n, time_epoch: 1, holding: false },
+    } as unknown as SessionView);
+    const part = await mount('vsil-number', front, { variable: 'Engine.throttle' });
+    const variable = front.variableMap.get('Engine.throttle')!;
+    variable.cell.set(viewOf({ value: 10, text: '10', info: infoOf({ min: 0, max: 100 }) }));
+    const time = document.createElement('vsil-time-controls');
+    time.setAttribute('label-step', 'Advance');
+    const brake = await mount('vsil-switch', front, { variable: 'Engine.brake' });
+    const brakeVar = front.variableMap.get('Engine.brake')!;
+    brakeVar.cell.set(viewOf({ value: false, info: infoOf({ type: 'bool' }) }));
+    const mode = await mount('vsil-select', front, { variable: 'Engine.mode' });
+    const modeVar = front.variableMap.get('Engine.mode')!;
+    const choices = [
+      { name: 'Off', value: 0 },
+      { name: 'Eco', value: 1 },
+    ];
+    modeVar.cell.set(
+      viewOf({ value: 0, text: 'Off', info: infoOf({ type: 'enum', enum: choices }) }),
+    );
+    scope(front).append(part, brake, mode, time);
+    await settle();
+    const input = part.querySelector('input')!;
+    for (const value of ['20', '50', '80']) {
+      input.value = value;
+      input.dispatchEvent(new Event('input'));
+      part.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    }
+    brake.querySelector('button')!.click();
+    expect(brakeVar.enqueue).not.toHaveBeenCalled();
+    expect(brake.querySelector('button')!.getAttribute('aria-checked')).toBe('true');
+    expect(brake.dataset['unsent']).toBe('true');
+    expect(part.querySelector('.vsil-unsent')!.textContent).toBe('Unsent: 80 (measured: 10)');
+    let accept!: (value: Awaited<ReturnType<typeof front.enqueueBatch>>) => void;
+    front.enqueueBatch.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+    );
+    expect(time.textContent).toContain('Advance');
+    [...time.querySelectorAll('button')]
+      .find((button) => button.textContent === 'Advance')!
+      .click();
+    await settle();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+    expect(front.enqueueBatch.mock.calls[0]![0]).toEqual({ Engine: { throttle: 80, brake: true } });
+    expect(front.spies['step']).not.toHaveBeenCalled();
+    // The batch has been consumed. Edits refused while awaiting acceptance must not stick.
+    input.value = '90';
+    input.dispatchEvent(new Event('input'));
+    part.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(input.value).toBe('10');
+    const select = mode.querySelector('select')!;
+    select.value = '1';
+    select.dispatchEvent(new Event('change'));
+    expect(select.value).toBe('0');
+    brake.querySelector('button')!.click();
+    expect(brake.querySelector('button')!.getAttribute('aria-checked')).toBe('false');
+    expect(brake.dataset['unsent']).toBeUndefined();
+    expect(modeVar.enqueue).not.toHaveBeenCalled();
+    accept({
+      run_id: '1',
+      seq: 1,
+      applied: async () => {
+        throw new Error('must not wait for application');
+      },
+    });
+    await settle();
+    expect(front.spies['step']).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not send another session’s pending edit when stepping', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      run: 'paused',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
+    front.cells.session.set({
+      launcherState: { paused: true, paused_at_ns: 100n, time_epoch: 1, holding: false },
+    } as unknown as SessionView);
+    const part = await mount('vsil-number', front, { variable: 'Engine.throttle' });
+    const variable = front.variableMap.get('Engine.throttle')!;
+    variable.cell.set(viewOf({ value: 10, text: '10', info: infoOf({ min: 0, max: 100 }) }));
+    scope(front).append(part);
+    const other = document.createElement('vsil-session');
+    other.client = front;
+    const time = document.createElement('vsil-time-controls');
+    time.setAttribute('label-step', 'Advance');
+    other.append(time);
+    document.body.append(other);
+    await settle();
+    const input = part.querySelector('input')!;
+    input.value = '80';
+    input.dispatchEvent(new Event('input'));
+    part.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    [...time.querySelectorAll('button')]
+      .find((button) => button.textContent === 'Advance')!
+      .click();
+    await settle();
+    expect(front.enqueueBatch).not.toHaveBeenCalled();
+    expect(front.spies['step']).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the last paused edit locally without sending it', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      run: 'paused',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
+    front.cells.session.set({
+      launcherState: { paused: true, paused_at_ns: 100n, time_epoch: 1, holding: false },
+    } as unknown as SessionView);
+    const part = await mount('vsil-number', front, { variable: 'Engine.throttle' });
+    const variable = front.variableMap.get('Engine.throttle')!;
+    variable.cell.set(viewOf({ value: 10, text: '10', info: infoOf({ min: 0, max: 100 }) }));
+    const input = part.querySelector('input')!;
+    const form = part.querySelector('form')!;
+    for (const value of ['20', '50', '80']) {
+      input.value = value;
+      input.dispatchEvent(new Event('input'));
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+    }
+    await settle();
+    expect(variable.enqueue).not.toHaveBeenCalled();
+    expect(variable.writeLatest).not.toHaveBeenCalled();
+    expect(variable.get().value).toBe(10);
+    expect(input.value).toBe('80');
+  });
+
   it('preserves user draft while editing, restores on Escape, and ignores IME composing Enter', async () => {
     const front = fakeFront();
     const part = await mount('vsil-number', front, { variable: 'Engine.e.rpm', label: 'Set' });
@@ -1171,6 +1312,12 @@ describe('<vsil-number>', () => {
 
   it('rejects unsafe integers and inverted ranges, and normalizes full-width digits and signs', async () => {
     const front = fakeFront();
+    front.cells.status.patch({
+      run: 'running',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
+    front.cells.session.set({ launcherState: { paused: false } } as unknown as SessionView);
     const intPart = await mount('vsil-number', front, { variable: 'Engine.e.count' });
     const intVar = front.variableMap.get('Engine.e.count')!;
     intVar.cell.set(
@@ -1334,6 +1481,12 @@ describe('<vsil-select>', () => {
 
   it('populates options once without rebuilding DOM nodes on unchanged enum updates, and writes on change', async () => {
     const front = fakeFront();
+    front.cells.status.patch({
+      run: 'running',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
+    front.cells.session.set({ launcherState: { paused: false } } as unknown as SessionView);
     const part = await mount('vsil-select', front, { variable: 'Engine.e.mode' });
     const variable = front.variableMap.get('Engine.e.mode')!;
     const enumItems = [
@@ -1517,6 +1670,12 @@ describe('<vsil-switch>', () => {
 
   it('writes true before Step 0 when a writable bool parameter has value null, and disables on non-bool info or parameter-locked', async () => {
     const front = fakeFront();
+    front.cells.status.patch({
+      run: 'running',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
+    front.cells.session.set({ launcherState: { paused: false } } as unknown as SessionView);
     const part = await mount('vsil-switch', front, {
       variable: 'E.param.enable',
       on: 'ON',

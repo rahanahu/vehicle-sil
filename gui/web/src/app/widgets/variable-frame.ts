@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import { isWriteError } from '@vehicle-sil/gui-client';
-import { blockText, conditionText, roleLabel, writeText } from './labels';
+import { blockText, conditionText, roleLabel, unsentInputText, writeText } from './labels';
 import { VariableBinding } from './variable-binding';
 
 /**
@@ -64,7 +64,9 @@ import { VariableBinding } from './variable-binding';
       @if (writable()) {
         <!-- 書き込みの誤りは alert、それ以外の様子は status。領域は中身が変わる前から置いておく -->
         <p class="write" role="status" data-testid="widget-write">
-          @if (!failed()) {
+          @if (unsentText(); as text) {
+            <span data-testid="widget-unsent">{{ text }}</span>
+          } @else if (!failed()) {
             @if (stagedStatusText(); as stagedText) {
               <span class="mark" aria-hidden="true">✓</span>
               {{ stagedText }}
@@ -229,6 +231,12 @@ export class VariableFrame {
   protected readonly description = computed(() => this.variable().info()?.description || null);
   protected readonly condition = computed(() => conditionText(this.variable().condition()));
   protected readonly write = computed(() => writeText(this.variable().writeStatus()));
+  protected readonly unsentText = computed(() => {
+    const variable = this.variable();
+    return variable.manualPending() === null
+      ? null
+      : unsentInputText(variable.text(variable.reading()?.value));
+  });
   protected readonly failed = computed(() => isWriteError(this.variable().writeStatus()));
   protected readonly why = computed(() =>
     blockText(this.variable().block(), this.variable().launcherReason()),

@@ -414,7 +414,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     await settle();
 
     // Switching to an ended session with session.intent restores after_scenario='pause', variant, case, params,
-    // and clicking rerun sends session.intent directly to POST /api/run
+    // while reset continues to address the registered session.
     const endedIntent = {
       disable: [],
       manual: [],
@@ -439,39 +439,18 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     // Incoming ended session does NOT overwrite the operator's LaunchDraft (D7)
     expect(element<HTMLInputElement>(fixture, 'after-scenario-pause', 'input').checked).toBe(false);
 
-    // Selecting an idle Tier 2 speed before clicking rerun must not alter session.intent.speed or wipe preferredSpeed
+    // Selecting an idle speed sets the next launch target without mutating the recorded intent.
     button(fixture, 'header-speed-2').click();
     TestBed.tick();
     await flushChecks();
     expect(button(fixture, 'header-speed-2').getAttribute('aria-pressed')).toBe('true');
 
-    // Clicking rerun sends session.intent directly to POST /api/run without consuming preferredSpeed
+    // Reset uses the captured run and the shared launch controller.
     const runCommands = TestBed.inject(RunCommands);
+    const reset = vi.spyOn(runCommands, 'resetRun').mockResolvedValue(undefined);
+    button(fixture, 'reset-run').click();
+    expect(reset).toHaveBeenCalledWith({ instance: '0123456789abcdef', run_id: '42' });
     expect(runCommands.preferredSpeed()).toBe(2);
-    button(fixture, 'scenario-rerun').click();
-    const rerunReq = harness.http.expectOne('api/run');
-    expect(rerunReq.request.body).toEqual({
-      file: 'bad-lines.yaml',
-      ...endedIntent,
-      if_current: { instance: '0123456789abcdef', run_id: '42' },
-    });
-    expect(runCommands.preferredSpeed()).toBe(2);
-    rerunReq.flush(response('run'));
-    // Rerun does not wipe SpeedPreference; once the rerun ends, idle effective speed returns to 2 (D7)
-    expect(runCommands.preferredSpeed()).toBe(2);
-    await harness.sendSession(
-      scenarioSession({
-        id: '43',
-        intent: endedIntent,
-        scenarioCase: 'c1',
-        params: params(75, '0123', 'request_file'),
-      }),
-      60,
-    );
-    await flushChecks();
-    await settle();
-    expect(runCommands.preferredSpeed()).toBe(2);
-    expect(button(fixture, 'header-speed-2').getAttribute('aria-pressed')).toBe('true');
   });
 
   it('clears parameter overrides and invalid drafts on case switch, variant case invalidation, and external session sync', async () => {
@@ -586,7 +565,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(thrInput().value).toBe('80');
   });
 
-  it('clears ?at= initialTimelineCursor when starting or rerunning a session from /?at=<ms>', async () => {
+  it('clears ?at= initialTimelineCursor on session transition and start', async () => {
     const scenario = harness.scenarioPath();
     const initialMap = convertToParamMap({ at: '20' });
     const queryParams$ = new BehaviorSubject(initialMap);
@@ -595,7 +574,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       queryParamMap: queryParams$.asObservable(),
     };
     await harness.reconfigure([{ provide: ActivatedRoute, useValue: routeMock }]);
-    const navSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
     const endedAt = (id: string) =>
       scenarioSession({
         id,
@@ -616,19 +595,13 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     }>(fixture);
     expect(page.initialTimelineCursor()).toBe(20);
 
-    // Rerunning clears initialTimelineCursor and strips ?at= from URL
-    button(fixture, 'scenario-rerun').click();
-    harness.http.expectOne('api/run').flush(response('run'));
-    expect(page.initialTimelineCursor()).toBeNull();
-    expect(navSpy).toHaveBeenCalledWith([], {
-      relativeTo: routeMock as unknown as ActivatedRoute,
-      queryParams: { at: null },
-      queryParamsHandling: 'merge',
-      replaceUrl: true,
-    });
-
-    await harness.sendSession(endedAt((response('run') as { run_id: string }).run_id), 2);
+    // Session transition after reset clears the old cursor.
+    const reset = vi.spyOn(TestBed.inject(RunCommands), 'resetRun').mockResolvedValue(undefined);
+    button(fixture, 'reset-run').click();
+    expect(reset).toHaveBeenCalledWith({ instance: '0123456789abcdef', run_id: '42' });
+    await harness.sendSession(endedAt('44'), 2);
     await flushChecks();
+    expect(page.initialTimelineCursor()).toBeNull();
 
     // External session transition while ?at= is set also clears initialTimelineCursor; start() clears ?at= too
     queryParams$.next(convertToParamMap({ at: '35' }));
@@ -649,7 +622,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(page.initialTimelineCursor()).toBeNull();
   });
 
-  it('disambiguates stale results with variant/target banners and offers 1-click failure tail rerun CTA', async () => {
+  it('disambiguates stale results and offers a single reset action', async () => {
     const firstScenario = harness.scenarioPath();
     const secondScenario = harness.scenarioPath(1);
     const fixture = await openWithFiles({
@@ -702,26 +675,12 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
     expect(text(fixture, 'stale-scenario-result')).toContain(firstScenario);
     expect(text(fixture, 'stale-run-result')).toContain(firstScenario);
 
-    // 1-click failure tail rerun starts with record_after_fail_ms: 500 without mutating draft or preferredSpeed
-    const runCommands = TestBed.inject(RunCommands);
-    button(fixture, 'header-speed-5').click();
-    TestBed.tick();
-    await flushChecks();
-    expect(runCommands.preferredSpeed()).toBe(5);
-    const tailBtn = button(fixture, 'rerun-with-tail');
-    expect(tailBtn.textContent).toContain('+500 ms');
-    tailBtn.click();
-    const runReq = harness.http.expectOne('api/run');
-    expect(runReq.request.body).toMatchObject({
-      file: 'bad-lines.yaml',
-      variant: 'small',
-      scenario: firstScenario,
-      speed: 1,
-      record_after_fail_ms: 500,
-    });
-    expect(runCommands.preferredSpeed()).toBe(5);
-    runReq.flush(response('run'));
-    expect(page.recordAfterFailMs()).toBe('');
+    // Reset remains the sole restart action for a failed scenario.
+    expect(element(fixture, 'rerun-with-tail')).toBeNull();
+    expect(element(fixture, 'scenario-rerun')).toBeNull();
+    const reset = vi.spyOn(TestBed.inject(RunCommands), 'resetRun').mockResolvedValue(undefined);
+    button(fixture, 'reset-run').click();
+    expect(reset).toHaveBeenCalledTimes(1);
   });
 
   describe('Tier 2 header-freerun override', () => {
@@ -1266,7 +1225,7 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       harness.createFixture();
       await settle();
       expect(commands.status().run).toBe('paused');
-      expect(commands.preferredSpeed()).toBe(5);
+      expect(commands.preferredSpeed()).toBe('max');
       expect(harness.http.match('api/time')).toHaveLength(0);
     });
   });

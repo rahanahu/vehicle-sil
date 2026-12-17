@@ -7,17 +7,21 @@ import type {
   Intent,
   LaunchDraft,
   Reason,
+  RunInputPin,
   RunTarget,
   SpeedPreference,
 } from '../index';
 import { copyIntent } from './intent-override';
 import { Part, DraftPart, canonicalHandle, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
+import { borrowManualInputs } from './manual-scope';
 import {
   bindPinnedRunButton,
   bindPinnedSpeedSelect,
   bindPinnedStartButton,
   createStatusPinTracker,
+  sameRunTarget,
+  snapshotRunTarget,
 } from './target-pin';
 
 let runIds = 0;
@@ -292,7 +296,7 @@ export class VsilRunControlsElement extends DraftPart {
       // Updating the server-default file can synchronously replace the
       // override and repaint this button from its setter.
       const intent = this.#intent;
-      const snap = draft.previewStart(intent);
+      const snap = intent === null ? draft.get() : draft.previewStart(intent);
       if (!alive() || this.#intent !== intent) return;
       if (
         !snap.disposed &&
@@ -306,7 +310,7 @@ export class VsilRunControlsElement extends DraftPart {
         return;
       }
       const ctrl = client.controls.get().start;
-      const ok = snap.canStart;
+      const ok = snap.canStart && ctrl.ok;
       const effectiveReason: Reason | null = !ctrl.ok
         ? ctrl.reason
         : snap.disposed
@@ -356,7 +360,6 @@ export class VsilRunControlsElement extends DraftPart {
     setData(stopBtn, 'action', 'stop');
     this.own(
       bindPinnedRunButton({
-        client,
         button: stopBtn,
         root,
         tracker,
@@ -371,7 +374,6 @@ export class VsilRunControlsElement extends DraftPart {
     setData(forceBtn, 'action', 'force-stop');
     this.own(
       bindPinnedRunButton({
-        client,
         button: forceBtn,
         root,
         tracker,
@@ -381,6 +383,55 @@ export class VsilRunControlsElement extends DraftPart {
       }),
     );
     const force = h('span', { class: 'vsil-force' }, forceBtn, forceWhy);
+
+    const resetBtn = h('button', { type: 'button' }, uiText('reset'));
+    const resetWhy = h('small', {
+      id: `vsil-run-why-${++runIds}`,
+      class: 'vsil-why',
+      role: 'status',
+    });
+    resetBtn.setAttribute('aria-describedby', resetWhy.id);
+    setData(resetBtn, 'action', 'reset');
+    let resetAbort: AbortController | null = null;
+    this.own(() => resetAbort?.abort());
+    const syncReset = () => {
+      if (!alive()) return;
+      const status = client.status.get();
+      resetBtn.hidden = frontMismatch || status.target === null;
+      resetBtn.disabled =
+        resetBtn.hidden ||
+        resetAbort !== null ||
+        status.link !== 'online' ||
+        status.run === 'starting';
+    };
+    this.own(
+      bindPinnedRunButton({
+        button: resetBtn,
+        root,
+        tracker,
+        alive,
+        requireSameLink: true,
+        action: async (target) => {
+          const ac = (resetAbort = new AbortController());
+          resetWhy.textContent = '';
+          syncReset();
+          try {
+            await draft.resetRun(target, {
+              signal: ac.signal,
+              start_paused: overridden('start_paused'),
+            });
+          } catch (error) {
+            if (alive() && error instanceof Error) {
+              resetWhy.textContent =
+                error instanceof ActionError ? reasonText(error) : error.message;
+            }
+          } finally {
+            resetAbort = null;
+            syncReset();
+          }
+        },
+      }),
+    );
 
     if (!frontMismatch) {
       // Seed authored host run-option attributes once per LaunchDraft so runtime-reflected checkbox state
@@ -419,7 +470,7 @@ export class VsilRunControlsElement extends DraftPart {
       const label = h('label', { class: 'vsil-run-option' }, input, text);
       input.addEventListener('change', () => {
         if (!alive() || frontMismatch) return;
-        if (overridden(key) !== undefined) {
+        if (overridden(key) !== undefined || (key !== 'start_paused' && !draft.get().canEdit)) {
           syncOptionsFromDraft();
           return;
         }
@@ -449,16 +500,20 @@ export class VsilRunControlsElement extends DraftPart {
 
     const syncOptionsFromDraft = () => {
       if (!alive() || frontMismatch) return;
-      const sel = draft.get().selection;
+      const { selection, canEdit } = draft.get();
       this.#syncingAttr = true;
       try {
         for (const opt of allOptions) {
           const override = overridden(opt.key);
-          const locked = override !== undefined;
-          const on = override ?? sel[opt.key];
+          const locked = override !== undefined || (opt.key !== 'start_paused' && !canEdit);
+          const on = override ?? selection[opt.key];
           opt.input.checked = on;
           opt.input.disabled = locked;
-          setData(opt.input, 'reason', locked ? 'intent-override' : null);
+          setData(
+            opt.input,
+            'reason',
+            override !== undefined ? 'intent-override' : locked ? 'already-running' : null,
+          );
           if (this.hasAttribute(opt.attr) !== on) {
             this.toggleAttribute(opt.attr, on);
           }
@@ -485,10 +540,12 @@ export class VsilRunControlsElement extends DraftPart {
       startBtn.textContent = startLabel();
       stopBtn.textContent = stopLabel();
       forceBtn.textContent = forceLabel();
+      resetBtn.textContent = uiText('reset');
       for (const opt of allOptions) opt.text.textContent = uiText(opt.attr);
     };
 
-    root.append(startBtn, startWhy, stopBtn, stopWhy, force, optionsGroup);
+    root.append(startBtn, startWhy, stopBtn, stopWhy, force, resetBtn, resetWhy, optionsGroup);
+    this.own(watch(client.status, syncReset));
     if (frontMismatch) {
       syncStart();
     } else {
@@ -629,6 +686,10 @@ export class VsilTimeControlsElement extends Part {
     const stepMs = h('input', { type: 'number', min: '1', value: this.text('step-ms', '10') });
     const untilMs = h('input', { type: 'number', min: '0', value: '1000' });
     const speed = h('select');
+    const customSpeed = h('input', { type: 'number', step: 'any', inputmode: 'decimal' });
+    const customSpeedText = document.createTextNode(`${uiText('custom-speed')} `);
+    const actualSpeed = h('output', { class: 'vsil-actual-speed' });
+    const speedForm = h('form', {}, h('label', {}, customSpeedText, customSpeed));
     const speeds: string[] = [];
     speed.add(new Option('-', '')); // no speed known yet
     const addSpeed = (text: string) => {
@@ -662,6 +723,8 @@ export class VsilTimeControlsElement extends Part {
     // Option availability is governed strictly by `SpeedPreferenceView.limits` + `isSpeedWithinLimits()`.
     const markSpeeds = () => {
       const limits = speedFrontMismatch ? ownSpeedLimits() : speedPref.get().limits;
+      customSpeed.min = String(limits.min);
+      customSpeed.max = String(limits.max);
       for (const option of speed.options) {
         if (option.value === '') continue;
         const parsed = speedValue(option.value);
@@ -681,6 +744,8 @@ export class VsilTimeControlsElement extends Part {
         }
         speed.value = text;
         setData(speed, 'preferred', null);
+        const actual = client.clock.get().actual_speed;
+        actualSpeed.textContent = actual === null ? '—' : `${actual.toFixed(2)}×`;
         return;
       }
       const view = speedPref.get();
@@ -691,11 +756,12 @@ export class VsilTimeControlsElement extends Part {
       }
       speed.value = text;
       setData(speed, 'preferred', view.preferred !== null ? String(view.preferred) : null);
+      customSpeed.placeholder = view.effective === 'max' ? uiText('fastest') : text;
+      actualSpeed.textContent = view.actual === null ? '—' : `${view.actual.toFixed(2)}×`;
     };
 
     this.own(
       bindPinnedSpeedSelect({
-        client,
         select: speed,
         tracker,
         alive,
@@ -710,7 +776,7 @@ export class VsilTimeControlsElement extends Part {
             showSpeed();
             return;
           }
-          speedPref.setPreferred(value);
+          void speedPref.set(value).catch(() => undefined);
           if (alive()) showSpeed();
         },
         onRunChoice: (target) => {
@@ -728,30 +794,65 @@ export class VsilTimeControlsElement extends Part {
             showSpeed();
             return;
           }
-          void speedPref
-            .set(value, target !== null ? { target } : undefined)
-            .catch(() => undefined)
-            .finally(() => {
-              if (alive()) showSpeed();
-            });
+          const request = speedPref.set(value, { target });
+          if (alive()) showSpeed();
+          void request.catch(() => undefined);
         },
         onRestore: showSpeed,
       }),
     );
+
+    let customPin: { pin: RunInputPin; idle: boolean } | null = null;
+    customSpeed.addEventListener('keydown', (event) => {
+      if (
+        event.repeat &&
+        (!customPin || !tracker.isCurrent(customPin.pin) || idle() !== customPin.idle)
+      )
+        event.preventDefault();
+    });
+    customSpeed.addEventListener('input', () => {
+      customPin ??= { pin: tracker.capture(), idle: idle() };
+    });
+    customSpeed.addEventListener('blur', () => {
+      customPin = null;
+      customSpeed.value = '';
+    });
+    speedForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const value = speedValue(customSpeed.value);
+      const edit = customPin;
+      customSpeed.value = '';
+      customPin = null;
+      if (
+        !alive() ||
+        customSpeed.disabled ||
+        value === null ||
+        !edit ||
+        edit.idle !== idle() ||
+        !tracker.isCurrent(edit.pin)
+      )
+        return;
+      const request = edit.idle
+        ? speedPref.set(value)
+        : speedPref.set(value, { target: edit.pin.target });
+      void request.catch(() => undefined);
+    });
 
     const pauseLabel = () => this.getAttribute('label-pause') ?? uiText('pause');
     const resumeLabel = () => this.getAttribute('label-resume') ?? uiText('resume');
     const stepLabel = () => this.getAttribute('label-step') ?? uiText('step');
     const untilLabel = () => this.getAttribute('label-run-until') ?? uiText('run-until');
 
-    const makeTimeButton = (label: string, action: (target: RunTarget) => Promise<unknown>) => {
+    const makeTimeButton = (
+      label: string,
+      action: (target: RunTarget, pin: RunInputPin) => Promise<unknown>,
+    ) => {
       const btn = h('button', { type: 'button' }, label);
       const why = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
       why.hidden = true;
       btn.setAttribute('aria-describedby', why.id);
       this.own(
         bindPinnedRunButton({
-          client,
           button: btn,
           root,
           tracker,
@@ -763,10 +864,17 @@ export class VsilTimeControlsElement extends Part {
       return { btn, why };
     };
 
+    const borrowed = borrowManualInputs(this, client);
+    this.own(borrowed.release);
     const pause = makeTimeButton(pauseLabel(), (target) => client.time.pause({ target }));
-    const resume = makeTimeButton(resumeLabel(), (target) => client.time.resume({ target }));
-    const step = makeTimeButton(stepLabel(), (target) =>
-      client.time.step(Number(stepMs.value), { target }),
+    const resume = makeTimeButton(resumeLabel(), (target, pin) => {
+      if (!sameRunTarget(target, snapshotRunTarget(client))) return Promise.resolve();
+      return borrowed.manual.resume(pin);
+    });
+    const step = makeTimeButton(stepLabel(), (target, pin) =>
+      sameRunTarget(target, snapshotRunTarget(client))
+        ? borrowed.manual.step(Number(stepMs.value), pin)
+        : Promise.resolve(),
     );
     const runUntil = makeTimeButton(untilLabel(), (target) =>
       client.time.runUntil(Number(untilMs.value), { target }),
@@ -786,6 +894,7 @@ export class VsilTimeControlsElement extends Part {
     const stepMsText = document.createTextNode(`${uiText('step-ms')} `);
     const untilMsText = document.createTextNode(`${uiText('until-ms')} `);
     const speedText = document.createTextNode(`${uiText('speed')} `);
+    const actualSpeedText = document.createTextNode(`${uiText('actual-speed')} `);
 
     root.append(
       pause.btn,
@@ -799,6 +908,8 @@ export class VsilTimeControlsElement extends Part {
       runUntil.btn,
       runUntil.why,
       h('label', {}, speedText, speed),
+      speedForm,
+      h('span', {}, actualSpeedText, actualSpeed),
       speedWhy,
       sharedWhy,
       sharedCaution,
@@ -809,6 +920,11 @@ export class VsilTimeControlsElement extends Part {
       const controls = client.controls.get();
       const speedView = speedFrontMismatch ? null : speedPref.get();
       const isIdle = idle();
+      if (customPin && (customPin.idle !== isIdle || !tracker.isCurrent(customPin.pin))) {
+        customPin = null;
+        customSpeed.value = '';
+      }
+      customSpeed.disabled = speedFrontMismatch || (!isIdle && !controls.speed.ok);
 
       // Deduplicate identical blocking reasons across Pause, Step, and Run until into one shared `.vsil-why`.
       const grouped = [
@@ -946,6 +1062,8 @@ export class VsilTimeControlsElement extends Part {
       stepMsText.textContent = `${uiText('step-ms')} `;
       untilMsText.textContent = `${uiText('until-ms')} `;
       speedText.textContent = `${uiText('speed')} `;
+      actualSpeedText.textContent = `${uiText('actual-speed')} `;
+      customSpeedText.textContent = `${uiText('custom-speed')} `;
       for (const option of speed.options) {
         if (option.value === 'max') option.textContent = uiText('fastest');
       }

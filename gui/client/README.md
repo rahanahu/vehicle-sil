@@ -131,8 +131,8 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
 ### `run`, `time`, and `until()`
 
 - **`synced(options?)`**: waits until `status.link === 'online'`. Rejects immediately on `rejected`, `incompatible`, `offline`, or `close()`. Defaults `timeoutMs` to `answerTimeoutMs` (or `ANSWER_TIMEOUT_MS`). Failures do not write to `status.problem`.
-- **`run.start(intent?, { file?, parameters?, waitUntil?, signal?, timeoutMs? }?)`**: starts a run and resolves with a pinned `RunHandle` once both `POST api/run` and WebSocket `session` registration match (or once `'running'`/`'paused'` and variables are ready when `waitUntil: 'ready'`). `intent` uses the keys of `schema/run-request.schema.json` (`variant`, `params`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `disable`, `enable`, `manual`, `strict`, `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `connect`, `time_policy`); omit unset keys rather than sending `null` (`record_after_fail_ms` only takes effect when `scenario` is specified). To re-run the current or last session with the exact same options, pass `session.intent` directly: `const run = await front.run.start(session.intent, { file: session.file })` (`session.intent.scenario` is already root-relative).
-- **`run.ensurePaused(intent?, options?)` / `run.current()` / `run.attach(target)`**: `ensurePaused()` starts a new paused run (or pauses and joins a compatible active run, controlled by `onExisting`) and resolves with a `RunHandle` once paused and variables are ready/off; `current()` returns the active `RunHandle | null`; `attach(target)` pins a `RunHandle` to an existing `RunTarget`.
+- **`run.start(intent?, { file?, parameters?, waitUntil?, signal?, timeoutMs? }?)`**: starts a run and resolves with a pinned `RunHandle` once both `POST api/run` and WebSocket `session` registration match. If a run is running or paused, a new start rejects with `already-running`. For a normal start, `waitUntil: 'ready'` waits until the new run is `'running'` or `'paused'` and the variable catalog is ready or off. `front.run.start({ start_paused: true }, { waitUntil: 'ready' })` also waits for the launcher's actual stop point on the same run and connection. `intent` uses the keys of `schema/run-request.schema.json` (`variant`, `params`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `disable`, `enable`, `manual`, `strict`, `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `connect`, `time_policy`); omit unset keys rather than sending `null` (`record_after_fail_ms` only takes effect when `scenario` is specified). To start with the same options as the ended session, pass `session.intent` directly: `const run = await front.run.start(session.intent, { file: session.file })` (`session.intent.scenario` is already root-relative).
+- **`run.current()` / `run.attach(target)`**: `current()` returns the active `RunHandle | null`. `attach(target)` pins a `RunHandle` to an explicit `RunTarget`. Use either handle for explicit time, stop, and variable operations. Check the `can_write` and `block` fields from `run.variable(ref).get()` for its current writability. The client revalidates write permission before sending.
 - **`RunHandle.ready(options?)` / `RunHandle.done(options?)`**: `run.ready()` waits until the pinned run reaches `'running'` or `'paused'` (`waitForVariables` defaults to `true`) and resolves with `FrontStatus`; `run.done()` waits until it reaches `'ended'` or `'crashed'` with a non-null `result` and resolves with `FrontResult`. Both reject if superseded (`session-changed`), failed, or closed.
 - **`RunHandle.readSnapshot(read, options?)`**: fetches an authoritative paused-point (or retained post-end, until replaced) variable snapshot via `GET api/runs/{run_id}/snapshot` in 1 HTTP call without merging into live WebSocket state. Accepts `"Peer.variable"` strings or `{ peer, name }` `VariableRef` objects and resolves with `ReadSnapshotResult` (`target`, `run_state`, `sim_ms`, `sim_ns: bigint`, `holding`, and 5-variant `SnapshotReading` per alias: `'observed' | 'waiting' | 'ecu-disconnected' | 'not-settled' | 'missing'`).
 - **`RunHandle.stepAndRead(options)`**: coordinates optional flat `writes`, conditional virtual-time advance (`stepMs` or `runUntilMs`), exact stop confirmation, settled `read` (string or `{ peer, name }`), and write/Step-0 `staged_writes` reconciliation in 1 HTTP call (`POST api/runs/{run_id}/step-and-read`, client fetch timeout `timeoutMs + 5_000`). Enforces immediate non-queued bidirectional exclusion with normal writes (`queued` apply-wait writes are allowed; active `stepAndRead` rejects new normal writes on all keys without buffering/auto-resending while keeping `pause`, `stop`, `forceStop`, `setSpeed`, and `GET` unblocked).
@@ -145,7 +145,7 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
 - **`waitCanMonitorReady(options?)` and `saveScenario(request)`**: `front.waitCanMonitorReady(options?)` delegates to `GuiClient.waitCanMonitorReady()` to wait until CAN monitor discovery is ready; `front.saveScenario(request)` delegates to `GuiClient.saveScenario()` to validate and atomically save a scenario file via `POST /api/scenario` (mapping errors to `ActionError`).
 - **`problem` and `HttpError.detail`**: `ActionError` and `HttpError` both expose `code` (`string | undefined` on `HttpError`) and `detail` (`unknown`, returning `this.problem?.detail` on `HttpError` or `undefined` when omitted or when `problem === null`) for structured server error payloads.
 - **Raw `SessionView` access (`front.low.session.session.get()`)**: read `front.low.session.session.get()` (or subscribe to `front.low.session.session`) to inspect the raw `SessionView | null` (logs, participant states/PIDs/exit codes, scenario step details, `timelineUrl`, `intent`, and `launcherState?.allowed`; read `front.low.session.allowed.get()` for server-level `allowed`).
-- **Step-0 parameter staging (`options.parameters`)**: pass `role: "parameter"` variable values per call via `front.run.start(intent?, { parameters })` or `front.run.ensurePaused(intent?, { parameters })` (only when starting a new run; staging onto an existing active run rejects with `'run-mismatch'`). Targets are validated against loaded `role === "parameter"` metadata, and when `parameters` is non-empty, `start()` automatically starts with `start_paused: true`, waits for `holding` at `t=0`, queues `run.staged_operation`, and resumes automatically unless `start_paused: true` was explicitly passed. Step-0 parameters cannot be combined with a scenario run (`ActionError('staged-parameters-with-scenario', ..., 'refused')`; pass scenario overrides via `intent.params`, or run without a scenario using `runUntilMs` + `measure` in `sweep()`).
+- **Step-0 parameter staging (`options.parameters`)**: pass `role: "parameter"` variable values per call via `front.run.start(intent?, { parameters })`. Targets are validated against loaded `role === "parameter"` metadata, and when `parameters` is non-empty, `start()` automatically starts with `start_paused: true`, waits for `holding` at `t=0`, queues `run.staged_operation`, and resumes automatically unless `start_paused: true` was explicitly passed. Step-0 parameters cannot be combined with a scenario run (`ActionError('staged-parameters-with-scenario', ..., 'refused')`; pass scenario overrides via `intent.params`, or run without a scenario using `runUntilMs` + `measure` in `sweep()`).
 - **Sequential parameter sweeps (`front.sweep(cases, options?)`)**: runs an ordered list of cases with per-case Step-0 `parameters`, optional `runUntilMs` / `collect` / `measure` hooks, and `AbortSignal` cancellation without leaking subscriptions, returning `SweepCaseResult[]` (`run_id`, `timeline_url`, `values`, `output`, `error`). When `continueOnError: true` is set, a `staged-parameters-with-scenario` refusal is recorded on that case's `SweepCaseResult` (`ok: false`, `result: null`, `error: ActionError`) while subsequent cases continue.
 
 ### One variable (`client.variable(ref)`)
@@ -192,7 +192,7 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
 
 ### Reusable view helpers, panels, and timeline analysis
 
-- **Launch draft and speed preference (`createLaunchDraft`, `createSpeedPreference`, `launch-draft-rules`)**: DOM-independent `Readable` controllers for preparing, checking, and starting runs without framework glue. `createLaunchDraft(front, options?)` supports `'selector'`, `'fixed'` (zero `GET /api/configs`), and `'server-default'` file modes, refuses all unconfirmed selector states (including `truncated` lists) with explicit `Reason` codes, atomically invalidates `FILE_SCOPED_FIELDS` on file change via `reduceLaunchDraft()`, preserves scenario fields across FreeRun toggles while stripping `SCENARIO_SCOPED_FIELDS` in `buildCanonicalLaunchRequest()`, keeps Step-0 `parameters` as dotted-peer-safe `VariableWrite[]` (never leaking into `check`), defers automatic checks while a run is active (`deferCheckWhileRunning`) until idle and online, and guards pre-send vs post-send abort boundaries in `start()` and `disconnectMonitorAndStart()`. Keep playback speed outside the draft with `createSpeedPreference(front, options?)`: use `setPreferred(speed | null)` to save or restore next-run speed preference with zero `POST /api/time` calls (even while another run is active) and `set(speed, options?)` for explicit live speed commands, pass its one-way `speedPref.preferred` into `createLaunchDraft(front, { preferredSpeed: speedPref.preferred })`, and optionally link idle real-time locks via `speedPref.bindIdleCheck(draft)` so `preferred` is preserved without leaking idle `front.clock.speed` or causing `outside-real-time` errors.
+- **Launch conditions and target speed**. Pass the target from `const speed = createSpeedPreference(front)` to `const draft = createLaunchDraft(front, { preferredSpeed: speed.preferred })`. Use `draft.get().canEdit` for configuration fields, `draft.start()` for a fresh run and `draft.resetRun(target)` for Reset. Reset checks the target's launch conditions before stopping it and starts only against that same registration. It uses the current start-paused setting and target speed. Static scenarios cannot start paused.
 - **Synchronized multi-variable group (`front.variables(refs, { periodMs? })`)**: returns a lazy, ref-counted `Readable<VariableGroupSnapshot<M>>` watching a named map of `"ECU.variable"` strings or `{ peer, name }` refs under a **single** underlying watch subscription (opening zero server watches until subscribed). Subscribing with `{ immediate?, signal? }` invokes `listener(snapshot)` once per `values` frame with `{ run, run_id, sim_ms, paused, values, views }` (reflecting live binder write states and aligned pause stop points), avoiding cross-variable tearing and callback-ordering bugs.
 - **Live waveforms (`createWaveforms`)**: `createWaveforms(frontOrClient, options?)` accepts either a `Front` or a `GuiClient` and keeps ring-buffered histories (600 points per signal by default) in selection order across run resets. Pass `"ECU.variable"` strings or `{ peer, name }` `VariableRef` objects to `waves.setSignals(refs)`.
 - **Typed variable editor (`createVariableEditor`)**: `createVariableEditor(front, ref, { periodMs?, visible? }?)` binds a typed editor to `"ECU.variable"` or `{ peer, name }`, validating numeric, boolean, and enum writes against `VariableInfo` (`visible` defaults to `false`; call `editor.setVisible(true)` or pass `{ visible: true }`, and call `editor.close()` when done).
@@ -215,6 +215,46 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
 - **Saved CAN log Vector ASC export (`GuiClient.createCanExport`)**: call `front.low.createCanExport(runId, request?, options?)` (`POST api/runs/{run_id}/can/exports`, taking optional `CanExportCreateRequest`: `{ format?: 'asc', networks?, can_ids?, extended?, rtr?, fd?, pgns?, sas?, das?, da_kind?, from_ns?, to_ns?, from_ms?, to_ms?, on_unsupported?: 'error' | 'skip' }`) on a completed run with a verified `.canlog` sidecar to stage an `.asc` export and receive `CanExportCreateResponse` (`{ instance, run_id, export_id, filename, size_bytes, api_download_path, download_url, scope, report }`, with the 3-axis `CanExportReport`: `execution`, `source_gaps`, `conversion`). Use `download_url` for browser `<a download>` streaming or `api_download_path` (`buildCanExportDownloadPath(runId, exportId)`) with Bearer auth from scripts.
 
 ## Recipes
+
+### Share manual edits within one screen
+
+Create one `createManualInputs(front)` for the screen's editors and Step/Resume controls. Call a `begin…()` function when editing or pressing starts. Invoke the returned function once on commit, discard it on cancellation, and call `close()` when leaving the screen. The view handles the gesture and confirmation dialog.
+
+```ts
+import { createManualInputs, createRunInputLifetime } from '@vehicle-sil/gui-client';
+import type { Front } from '@vehicle-sil/gui-client';
+
+export function controls(front: Front) {
+  const inputs = createManualInputs(front);
+  const lifetime = createRunInputLifetime(front.low);
+  const throttle = 'Engine.engine.throttle';
+  return {
+    beginEdit() {
+      const pin = inputs.capture();
+      return (value: number) => inputs.write(throttle, value, pin);
+    },
+    values: () => ({
+      measured: front.variable(throttle).get().value,
+      unsent: inputs.pending(throttle),
+    }),
+    beginStep() {
+      const pin = inputs.capture();
+      return () => inputs.step(10, pin);
+    },
+    beginStop() {
+      const pin = lifetime.capture();
+      return async () => {
+        if (pin.target && lifetime.isCurrent(pin)) await front.run.stop({ target: pin.target });
+      };
+    },
+    close: inputs.close,
+  };
+}
+```
+
+Ordinary edits send immediately while running. Subscribe to `inputs.changes` to redraw unsent edits while paused. Keep measurements, local edits and server-queued writes distinct. This screen's `inputs.step(ms)` and `inputs.resume()` send only the last edit per variable and wait for every target to accept the batch. Application can follow the time command.
+
+Edits expire on another screen's progress, disconnect, run change or disposal. A partial refusal or uncertain admission halts progress without automatic retries. An accepted subset can still take effect on the next advance. Check the operation before editing again. Momentary actions, Step-0 parameters and explicit `enqueue`, `write`, `front.time.step` and `stepAndRead` calls bypass this buffer.
 
 ### 1. Discover variables before starting a run (`client.check()`)
 
@@ -240,23 +280,21 @@ try {
 }
 ```
 
-### 2. Wait through `starting` state after `run.start()`
+### 2. Wait for a newly started run to pause
 
-`client.run.start()` resolves with a `RunHandle` once `POST api/run` and WebSocket registration match, while `status.run` may still be `'starting'`. Call `run.ready()` (or pass `{ waitUntil: 'ready' }` to `start()`), or wait with `until()` using camelCase `timeoutMs`, then inspect `status.run` and `status.result`.
+Use `start_paused: true` with `waitUntil: 'ready'` when you need the new run's actual stop point and its variable catalog state before continuing.
 
 ```ts
-import { connect, until } from '@vehicle-sil/gui-client';
+import { connect } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  const run = await client.run.start({ start_paused: true });
-  void run;
-  const settled = await until(client.status, (s) => s.run !== 'starting' && s.run !== 'waiting', {
+  const run = await client.run.start({ start_paused: true }, {
+    waitUntil: 'ready',
     timeoutMs: 30_000,
   });
-  if (settled.run !== 'paused') {
-    throw new Error(`Run did not pause: ${settled.run} (${settled.result?.message ?? ''})`);
-  }
+  console.log(run.run_id, run.status.get().state);
+  await run.stop();
 } finally {
   client.close();
 }
@@ -267,26 +305,30 @@ try {
 Because `enqueue()` waits until the ECU has actually queued the command (`WAIT_FOR_QUEUED`), you never need fixed `sleep()` delays or infinite timeouts before calling `step()` or `runUntil()`.
 
 ```ts
-import { connect, until } from '@vehicle-sil/gui-client';
+import { connect } from '@vehicle-sil/gui-client';
 
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
-  await client.run.start({ start_paused: true });
-  await until(client.status, (s) => s.run === 'paused', { timeoutMs: 30_000 });
+  const run = await client.run.start({ start_paused: true }, {
+    waitUntil: 'ready',
+    timeoutMs: 30_000,
+  });
+  try {
+    const throttle = run.variable('Engine.engine.throttle');
 
-  const throttle = client.variable('Engine.engine.throttle');
+    // Queue a rising and falling pulse while paused (zero sleep required)
+    const rise = await throttle.enqueue(80, { atMs: 100 });
+    const fall = await throttle.enqueue(20, { atMs: 250 });
 
-  // Queue a rising and falling pulse while paused (zero sleep required)
-  const rise = await throttle.enqueue(80, { atMs: 100 });
-  const fall = await throttle.enqueue(20, { atMs: 250 });
+    // Advance virtual time deterministically to apply both writes
+    await run.time.runUntil(300);
 
-  // Advance virtual time deterministically to apply both writes
-  await client.time.runUntil(300);
-
-  const [r1, r2] = await Promise.all([rise.applied(), fall.applied()]);
-  console.log('applied at:', r1.applied_at_ms, r2.applied_at_ms);
+    const [r1, r2] = await Promise.all([rise.applied(), fall.applied()]);
+    console.log('applied at:', r1.applied_at_ms, r2.applied_at_ms);
+  } finally {
+    await run.stop().catch(() => undefined);
+  }
 } finally {
-  await client.run.stop().catch(() => undefined);
   client.close();
 }
 ```
@@ -603,7 +645,7 @@ Use `draft.previewStart(intent)` to inspect the effective request and refusal fo
 
 Assigning `controls.intent` takes a snapshot, including lists and dictionaries. Reading it returns a copy. To change an override, reassign it (for example, `controls.intent = { ...controls.intent, start_paused: false }`). Set `controls.intent = null` to return to the draft values.
 
-Use `owner.speedPreference.setPreferred(2)` for the next run. A real-time lock forces effective speed 1 without overwriting the preference. Use the time control to change a live run.
+While idle, use `owner.speedPreference.setPreferred(2)` for the next run. During a run, request a change with `await owner.speedPreference.set(2)`. Only a confirmed target carries over. A target of 1 received under a real-time lock persists after unlock. Actual speed never sets the target.
 
 ### Connecting a network outside with the parts
 

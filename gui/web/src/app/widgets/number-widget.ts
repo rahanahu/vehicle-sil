@@ -7,7 +7,7 @@ import { RunAction } from '../core/session/run-action';
 import { numberProblemText } from './labels';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
-import { parseNumber, variableDraft } from './variable-state';
+import { parseNumber, variableDraft, variableInput } from './variable-state';
 
 /**
  * 数値の入力: 書ける数（範囲がなくてもよい）。入れて Enter か「書く」で書く（全角の数字も受ける）。型（整数）と範囲は送る前に確かめ、
@@ -44,6 +44,7 @@ import { parseNumber, variableDraft } from './variable-state';
             [value]="draft()"
             [disabled]="variable.block() !== null"
             [attr.aria-describedby]="variable.id + '-why'"
+            (keydown)="guardRepeat($event)"
             (input)="draft.set(field.value)"
           />
           @if (unit()) {
@@ -106,6 +107,7 @@ export class NumberWidget {
     this.variable.text(this.variable.pending() ?? this.variable.reading()?.value),
   );
   /** 欄に入れている文字（実行・変数・ブロックの変化で初期化する）。 */
+  protected readonly guardRepeat = variableInput(this.variable).guardRepeat;
   protected readonly draft = variableDraft(this.variable, '');
 
   /** 「書く」か Enter。ページは移らない（サーバーの CSP は form-action 'none'）。 */

@@ -477,6 +477,7 @@
               aria-label="YAML"
               i18n-aria-label
               [value]="draft()"
+              [readOnly]="runningFileLocked()"
               (input)="typed(valueOf($event))"
               data-testid="design-text"
             ></textarea>
@@ -484,7 +485,7 @@
               <button
                 matButton="filled"
                 type="button"
-                [disabled]="!saveControl().ok || saving() || !changed()"
+                [disabled]="runningFileLocked() || !saveControl().ok || saving() || !changed()"
                 (click)="save()"
                 data-testid="save"
                 i18n

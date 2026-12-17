@@ -1,4 +1,4 @@
-import { Component, LOCALE_ID, computed, inject, input, output } from '@angular/core';
+import { Component, LOCALE_ID, computed, inject, input } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import {
   CheckScenarioParam,
@@ -10,7 +10,6 @@ import {
   normalizeProvenance,
 } from '@vehicle-sil/gui-client';
 import { MeasurePipe } from '../core/format/measure-pipe';
-import { RunAction } from '../core/session/run-action';
 import { FindingsList } from '../widgets/findings-list';
 import {
   TONE_MARKS,
@@ -28,7 +27,7 @@ import { formatCallFrame } from './scenario-panel';
 /** 実行の結果: 結果と、どう終わったか、時間の進み方、シナリオ出典・パラメータ、理由（所見）。 */
 @Component({
   selector: 'app-result-panel',
-  imports: [MatButtonModule, FindingsList, MeasurePipe, RunAction],
+  imports: [MatButtonModule, FindingsList, MeasurePipe],
   template: `
     <!-- ランチャーの英語の値（result、simulation、interrupted_by）は、日本語の横に並べず title に置く -->
     <div class="outcome-row">
@@ -36,20 +35,6 @@ import { formatCallFrame } from './scenario-panel';
         <span class="mark" aria-hidden="true">{{ mark() }}</span>
         <span [attr.lang]="line().english ? 'en' : null">{{ line().text }}</span>
       </p>
-      @if (rerunAllowed() !== null && result().scenario) {
-        <button
-          matButton="tonal"
-          type="button"
-          class="rerun"
-          data-testid="result-rerun"
-          [disabled]="!rerunAllowed()"
-          appRunAction
-          (click)="rerun.emit()"
-          i18n
-        >
-          同じ条件で再実行
-        </button>
-      }
     </div>
     <dl class="facts">
       @if (variant(); as v) {
@@ -316,9 +301,7 @@ export class ResultPanel {
   /** 実行に使われたバリアント（なければ null）。 */
   readonly variant = input<string | null>(null);
   /** 同条件での再実行ボタンの可否（null のときはボタンを出さない）。 */
-  readonly rerunAllowed = input<boolean | null>(null);
   /** 「同じ条件で再実行」が押された。 */
-  readonly rerun = output();
 
   private readonly cut = computed(() => cutShort(this.outcome(), this.result().result));
   /** 成功は ✓、止めた実行と中断は ■ で色を付けない（失敗ではない）、ほかは ✕。 */

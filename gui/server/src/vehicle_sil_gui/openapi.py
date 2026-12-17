@@ -120,8 +120,8 @@ SUCCESS_DESCRIPTIONS: dict[str, str] = {
         "`decision` verdict; otherwise the decision arrives asynchronously as a WebSocket `command` event)."
     ),
     "writeVariables": (
-        "Write registered and acknowledged by every target ECU (`WAIT_FOR_QUEUED`, queued or immediately settled; "
-        "final execution outcome arrives on `/ws` as `operation` messages)."
+        "Every target ECU has queued or immediately settled the write (`WAIT_FOR_QUEUED`). `all_queued` is true "
+        "when every target is known to be queued or applied. Final outcomes arrive on `/ws` as `operation` messages."
     ),
     "getTimeline": "Recorded scenario timeline JSON (`schema/timeline.schema.json`).",
     "createRunCanExport": (

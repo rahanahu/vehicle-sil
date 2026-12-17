@@ -17,7 +17,6 @@ import { Router } from '@angular/router';
 import {
   DraftSpeed,
   RunTarget,
-  extractTimeLock,
   isRunActive,
   isScenarioHandedOver,
   normalizeNumberText,
@@ -418,10 +417,22 @@ class ControlBarAlerts {
 
           <button
             type="button"
+            class="transport-btn"
+            data-testid="reset-run"
+            [disabled]="target === null || runCommands.starting() || runCommands.resetting()"
+            appRunAction
+            (click)="runCommands.resetRun(target)"
+            i18n="@@resetRun"
+          >
+            リセット
+          </button>
+
+          <button
+            type="button"
             class="transport-btn freerun-toggle"
             data-testid="header-freerun"
             [attr.aria-pressed]="effectiveFreeRun()"
-            [disabled]="!hasSelectedScenario()"
+            [disabled]="!hasSelectedScenario() || !draftSnapshot().canEdit"
             [attr.title]="freeRunTitle()"
             (click)="toggleFreeRun()"
           >
@@ -588,12 +599,39 @@ class ControlBarAlerts {
                 [attr.aria-pressed]="isSpeedSelected(preset.value)"
                 [disabled]="!isSpeedEnabled(preset.value)"
                 appRunAction
+                [appRunActionContext]="speedActionContext"
                 (click)="selectSpeed(preset.value, target)"
               >
                 {{ preset.label }}
               </button>
             }
           </div>
+          <span class="bar-label" data-testid="header-confirmed-speed">
+            <ng-container i18n="@@confirmedTargetSpeed">確定</ng-container>:
+            {{ confirmedSpeedText() }}
+          </span>
+          <form
+            class="speed-custom"
+            appRunAction
+            [appRunActionContext]="speedActionContext"
+            (submit)="setCustomSpeed($event, customSpeed)"
+          >
+            <label for="header-custom-speed" i18n>倍率</label>
+            <input
+              id="header-custom-speed"
+              #customSpeed
+              type="number"
+              [attr.step]="'any'"
+              data-testid="header-custom-speed"
+              [value]="customSpeedText()"
+              (input)="editCustomSpeed(customSpeed)"
+              (keydown)="beginCustomSpeedKey($event)"
+              (pointerdown)="beginCustomSpeedPointer()"
+            />
+            <button type="submit" data-testid="header-custom-speed-apply" i18n="@@applyCustomSpeed">
+              適用
+            </button>
+          </form>
           @if (realTimeLock(); as lock) {
             <span
               class="realtime-lock-badge"
@@ -1306,8 +1344,9 @@ export class ControlBar {
   private readonly dismissedActionErrorKey = signal<string | null>(null);
   protected readonly actionError = computed<HeaderActionError | null>(() => {
     if (this.runCommands.onRunPage?.() ?? false) return null;
-    const failure = this.runCommands.failure?.() ?? null;
-    const line = failureLine(failure);
+    const timeFailure = this.time.failure?.() ?? null;
+    const failure = this.runCommands.failure?.() ?? timeFailure;
+    const line = failureLine(failure, timeFailure ? this.time.answerTimeoutMs : undefined);
     if (!failure || !line) return null;
     const key = `${failure.op}:${failure.problem.code}:${line.text}`;
     if (key === this.dismissedActionErrorKey()) return null;
@@ -1361,42 +1400,17 @@ export class ControlBar {
     () => this.time.controls().step.ok && this.stepMs() !== null,
   );
 
-  /** Explicit 1-line persistent `1x` real-time lock badge from `SpeedPreference.realTimeLock` / active controls. */
+  /** Display the real-time lock reported by SpeedPreference. */
   protected readonly realTimeLock = computed<{ label: string; title: string } | null>(() => {
-    const session = this.server.session();
-    const active = isRunActive(session) && !session!.result;
     const speedLock = this.speedView().realTimeLock;
-    const lockFromCheck = active ? extractTimeLock(session?.check) : null;
-
-    const controls = this.time.controls();
-    const lockReasons = active
-      ? [
-          controls.speed?.reason,
-          controls.speed?.caution,
-          controls.pause?.reason,
-          controls.pause?.caution,
-          controls.step?.reason,
-          controls.step?.caution,
-          controls.run_until?.reason,
-          controls.run_until?.caution,
-        ].filter((r) => r?.code === 'outside-real-time')
-      : [];
-
-    const locked =
-      speedLock?.locked === true || lockFromCheck?.locked === true || lockReasons.length > 0;
-    if (!locked) return null;
-
-    const because =
-      speedLock && speedLock.because.length > 0
-        ? speedLock.because
-        : (lockFromCheck?.because ?? []);
+    if (!speedLock?.locked) return null;
+    const because = speedLock.because;
     const label =
       because.length > 0
         ? $localize`:@@headerRealTimeLockBecause:1x 実時間固定 (${because.join(', ')}:because:)`
         : $localize`:@@headerRealTimeLock:1x 実時間固定`;
     const title =
-      speedLock?.reason?.message ??
-      lockReasons[0]?.message ??
+      speedLock.reason?.message ??
       $localize`:@@headerRealTimeLockTitle:外部接続または bridge により実時間 (1x) に固定されています`;
     return { label, title };
   });
@@ -1438,7 +1452,7 @@ export class ControlBar {
   });
 
   protected readonly actualSpeedText = computed(() => {
-    const value = this.time.actualSpeed();
+    const value = this.time.paused() ? null : this.time.actualSpeed();
     return value === null ? '—' : `${formatMeasure(value, 2)}x`;
   });
 
@@ -1489,7 +1503,22 @@ export class ControlBar {
   private forcePin: RunInputPin | null = null;
   protected readonly launchRevision = () => this.runCommands.draft.get().revision;
 
+  private readonly customSpeedPin = signal<{ pin: RunInputPin; active: boolean } | null>(null);
+  protected readonly customSpeedText = signal('');
+  private customSpeedInvalidated = false;
+
   constructor() {
+    effect(() => {
+      const edit = this.customSpeedPin();
+      if (
+        edit &&
+        (!this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.timeButtonsShown())
+      ) {
+        this.customSpeedPin.set(null);
+        this.customSpeedText.set('');
+        this.customSpeedInvalidated = true;
+      }
+    });
     effect(() => {
       const canForce = this.canForce();
       const current = this.inputLifetime.isCurrent(this.forcePin);
@@ -1595,8 +1624,14 @@ export class ControlBar {
     void this.router?.navigate(['/'], { fragment });
   }
 
+  protected readonly confirmedSpeedText = computed(() => {
+    const speed = this.speedView().effective;
+    return speed === null ? '—' : speed === 'max' ? 'Max' : `${speed}x`;
+  });
+
+  protected readonly speedActionContext = () => this.timeButtonsShown();
+
   protected isSpeedSelected(value: DraftSpeed): boolean {
-    if (this.timeButtonsShown()) return this.time.speed() === value;
     return this.speedView().effective === value;
   }
 
@@ -1613,9 +1648,46 @@ export class ControlBar {
     return value >= control.min && value <= control.max;
   }
 
+  protected beginCustomSpeedKey(event: KeyboardEvent): void {
+    if (!event.repeat) this.customSpeedInvalidated = false;
+  }
+
+  protected beginCustomSpeedPointer(): void {
+    this.customSpeedInvalidated = false;
+  }
+
+  protected editCustomSpeed(input: HTMLInputElement): void {
+    if (this.customSpeedInvalidated) {
+      input.value = '';
+      return;
+    }
+    if (!this.customSpeedPin()) {
+      this.customSpeedPin.set({
+        pin: this.inputLifetime.capture(),
+        active: this.timeButtonsShown(),
+      });
+    }
+    this.customSpeedText.set(input.value);
+  }
+
+  protected setCustomSpeed(event: Event, input: HTMLInputElement): void {
+    event.preventDefault();
+    const edit = this.customSpeedPin();
+    const raw = input.value;
+    input.value = '';
+    this.customSpeedText.set('');
+    this.customSpeedPin.set(null);
+    if (!edit || !this.inputLifetime.isCurrent(edit.pin) || edit.active !== this.timeButtonsShown())
+      return;
+    const value = Number(raw);
+    if (raw.trim() && Number.isFinite(value) && value > 0 && this.isSpeedEnabled(value)) {
+      void this.runCommands.setSpeed(value, edit.active ? edit.pin.target : undefined);
+    }
+  }
+
   protected selectSpeed(value: DraftSpeed, target: RunTarget | null = this.time.target()): void {
     if (!this.isSpeedEnabled(value)) return;
-    void this.runCommands.setSpeed(value, target);
+    void this.runCommands.setSpeed(value, this.timeButtonsShown() ? target : undefined);
   }
 
   protected pause(target: RunTarget | null): void {

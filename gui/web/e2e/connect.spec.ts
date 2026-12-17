@@ -91,7 +91,7 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
       await expect(card.getByRole('radio', { name })).toHaveAttribute('aria-disabled', 'true');
     await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true');
     await selectRunTab(page, 'overview');
-    // Under D7 running-edit, next-run draft connect selector remains visible & preserves selection without mutating active run
+    // The selected connection remains visible and reflects the active configuration.
     await expect(page.getByTestId('connect-ETH_EXT')).toBeVisible();
     await expect(select).toHaveValue('fake0');
     await shoot('running');

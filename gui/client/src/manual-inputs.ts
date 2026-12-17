@@ -1,0 +1,287 @@
+import { clientErrorSink } from './client';
+import { guardedTimeOptions } from './front-actions';
+import { onItsWay } from './front-compose';
+import { ActionError, type Front, type StepWindow, type TimeActionOptions } from './front-types';
+import { enqueueFrontVariables, refOf } from './front-variable';
+import { createRunInputLifetime, type RunInputPin } from './run-input-lifetime';
+import { keyOf } from './variable-binding-types';
+import {
+  pauseStopPointOf,
+  sameEditableSchema,
+  validateVariableNumber,
+  type WriteValue,
+} from './variable-state';
+import type { VariableInfo, VariableRef } from './variables';
+import { Writable, type Readable } from './values';
+
+type InputRef = string | VariableRef;
+
+export interface ManualInputs {
+  /** Aborts any queued immediate editor writes on screen close. */
+  readonly signal: AbortSignal;
+  /** Notifies when a local edit is buffered/discarded or `busy` changes. */
+  readonly changes: Readable<number>;
+  /** True while this screen's Step or Resume is in flight, including its write admission. */
+  readonly busy: boolean;
+  capture(): RunInputPin;
+  /** Latest unsent edit in this scope. Continue to read measurements from `front.variable(ref)`. */
+  pending(ref: InputRef): WriteValue | null;
+  /** Buffers at a confirmed pause, or sends a normal latest-value write when editing immediately. */
+  write(ref: InputRef, value: WriteValue, pin?: RunInputPin | null): boolean;
+  /** Use `running` to continue an existing immediate editor path, including Step-0. */
+  stage(
+    ref: InputRef,
+    value: WriteValue,
+    pin?: RunInputPin | null,
+  ): 'running' | 'staged' | 'refused';
+  step(ms: number, pin?: RunInputPin | null): Promise<StepWindow>;
+  resume(pin?: RunInputPin | null): Promise<void>;
+  /** Discards local edits and invalidates any pending dispatch from this scope. */
+  close(): void;
+}
+
+interface Edit {
+  readonly ref: VariableRef;
+  readonly info: VariableInfo;
+  readonly value: WriteValue;
+}
+
+interface Draft {
+  readonly pin: RunInputPin;
+  readonly pausedAtNs: bigint;
+  readonly timeEpoch: number;
+  readonly edits: Map<string, Edit>;
+}
+
+function acceptsValue(info: VariableInfo, value: WriteValue): boolean {
+  if (info.type === 'bool') return typeof value === 'boolean';
+  if (info.type === 'enum') {
+    return info.enum?.some((item) => value === item.value || value === item.name) ?? false;
+  }
+  return typeof value === 'number' && 'value' in validateVariableNumber(info, value);
+}
+
+/** Create one scope for a screen's ordinary inputs and its Step/Resume controls. */
+export function createManualInputs(front: Front): ManualInputs {
+  const { low } = front;
+  const lifetime = createRunInputLifetime(low);
+  const changes = new Writable<number>(0, Object.is, clientErrorSink(low));
+  // Advancing consumes the draft. Its local batch belongs only to that call,
+  // even when the screen closes before admission returns.
+  let state: 'idle' | Draft | 'advancing' = 'idle';
+  const scope = new AbortController();
+  const closed = () => scope.signal.aborted;
+
+  const notify = () => changes.set(changes.get() + 1);
+  const stopPoint = () => {
+    const session = low.session.session.get();
+    const stop = pauseStopPointOf(session);
+    const last = session?.lastCommand;
+    if (
+      onItsWay(session) ||
+      (last?.accepted &&
+        last.timeEpoch !== undefined &&
+        stop?.timeEpoch != null &&
+        last.timeEpoch > stop.timeEpoch)
+    )
+      return null;
+    return stop;
+  };
+  const active = (
+    pin: RunInputPin | null,
+  ): pin is RunInputPin & { target: NonNullable<RunInputPin['target']> } =>
+    !closed() &&
+    pin?.target != null &&
+    pin.ready &&
+    lifetime.isCurrent(pin) &&
+    front.status.get().link === 'online';
+  const atSamePause = (batch: Draft) => {
+    if (!active(batch.pin) || front.status.get().run !== 'paused') return false;
+    const now = stopPoint();
+    return (
+      now?.paused === true &&
+      now.pausedAtNs === batch.pausedAtNs &&
+      now.timeEpoch === batch.timeEpoch
+    );
+  };
+  const reconcile = () => {
+    if (typeof state === 'object' && !atSamePause(state)) {
+      state = 'idle';
+      notify();
+    }
+  };
+  const stops = [
+    front.status.subscribe(reconcile),
+    low.session.session.subscribe(reconcile),
+    low.session.ready.subscribe(reconcile),
+    low.connection.epoch.subscribe(reconcile),
+  ];
+
+  const stage = (ref: VariableRef, value: WriteValue, pin: RunInputPin | null) => {
+    reconcile();
+    if (state === 'advancing' || !active(pin)) return 'refused';
+    const now = stopPoint();
+    if (now?.paused === false) return 'running';
+    const { info, can_write: canWrite } = front.variable(ref).get();
+    if (now?.holding && info?.role === 'parameter') return 'running';
+    if (!canWrite || !info || !acceptsValue(info, value)) return 'refused';
+    if (
+      !now?.paused ||
+      now.pausedAtNs === null ||
+      now.timeEpoch === null ||
+      front.status.get().run !== 'paused'
+    ) {
+      return 'refused';
+    }
+    if (typeof state !== 'object')
+      state = { pin, pausedAtNs: now.pausedAtNs, timeEpoch: now.timeEpoch, edits: new Map() };
+    const key = keyOf(ref);
+    if (state.edits.get(key)?.value !== value) {
+      state.edits.set(key, { ref, info, value });
+      notify();
+    }
+    return 'staged';
+  };
+
+  async function advance<Result>(
+    pin: RunInputPin | null,
+    name: 'step' | 'resume',
+    command: (options: TimeActionOptions) => Promise<Result>,
+    ms?: number,
+  ): Promise<Result> {
+    reconcile();
+    if (state === 'advancing')
+      throw new ActionError('busy', 'this screen is already advancing time', 'refused');
+    if (closed()) throw new ActionError('closed', 'this input screen was closed', 'refused');
+    const targetChanged = () =>
+      new ActionError('session-changed', 'the target run or connection changed', 'refused');
+    if (!active(pin)) throw targetChanged();
+    const target = pin.target;
+    const batch = typeof state === 'object' ? state : null;
+    const checkStep = () => {
+      if (batch === null || ms === undefined) return null;
+      const { min_ms: min, max_ms: max } = front.controls.get().step;
+      return ms < min || ms > max
+        ? new ActionError(
+            'invalid-argument',
+            `step needs a duration between ${min} and ${max} ms`,
+            'refused',
+          )
+        : null;
+    };
+    const checkScope = () => {
+      if (closed()) return new ActionError('closed', 'this input screen was closed', 'refused');
+      if (!active(pin)) return targetChanged();
+      if (batch !== null && !atSamePause(batch)) {
+        return new ActionError(
+          'epoch-mismatch',
+          'the simulation advanced from the edited pause point',
+          'refused',
+        );
+      }
+      return null;
+    };
+    const checkBatch = () => {
+      const invalid = checkScope() ?? checkStep();
+      if (invalid) return invalid;
+      if (batch === null) return null;
+      const control = front.controls.get()[name];
+      if (!control.ok) {
+        return new ActionError(
+          control.reason?.code ?? 'busy',
+          control.reason?.message ?? `cannot ${name} at the edited pause point`,
+          'refused',
+        );
+      }
+      for (const edit of batch.edits.values()) {
+        const view = front.variable(edit.ref).get();
+        if (
+          !view.can_write ||
+          !view.info ||
+          !sameEditableSchema(edit.info, view.info) ||
+          !acceptsValue(view.info, edit.value)
+        ) {
+          return new ActionError(
+            view.why?.code ?? 'invalid-argument',
+            view.why?.message ??
+              `cannot write '${edit.ref.peer}.${edit.ref.name}' at the edited pause point`,
+            'refused',
+          );
+        }
+      }
+      return null;
+    };
+    // Reject an invalid time request before consuming any local edits.
+    const invalidStep = checkStep();
+    if (invalidStep) throw invalidStep;
+    // Consume once. An unsuccessful or missing reply can still mean some ECUs accepted a write.
+    state = 'advancing';
+    try {
+      notify();
+      if (batch !== null) {
+        const writes: Record<string, Record<string, WriteValue>> = Object.create(null);
+        for (const { ref, value } of batch.edits.values()) {
+          writes[ref.peer] ??= Object.create(null) as Record<string, WriteValue>;
+          writes[ref.peer]![ref.name] = value;
+        }
+        await enqueueFrontVariables(low, writes, checkBatch, undefined, target, undefined, true);
+      }
+      const invalid = checkScope();
+      if (invalid) throw invalid;
+      return await command(guardedTimeOptions({ target }, checkScope));
+    } finally {
+      if (!closed()) {
+        state = 'idle';
+        notify();
+      }
+    }
+  }
+
+  return {
+    signal: scope.signal,
+    changes,
+    get busy() {
+      return state === 'advancing';
+    },
+    capture: lifetime.capture,
+    pending(ref) {
+      return typeof state === 'object' && atSamePause(state)
+        ? (state.edits.get(keyOf(refOf(ref)))?.value ?? null)
+        : null;
+    },
+    stage: (ref, value, pin = lifetime.capture()) => stage(refOf(ref), value, pin),
+    write(ref, value, pin = lifetime.capture()) {
+      const resolved = refOf(ref);
+      const result = stage(resolved, value, pin);
+      if (result === 'refused') return false;
+      if (result === 'running' && active(pin)) {
+        const variable = front.variable(resolved);
+        const { info, can_write: canWrite } = variable.get();
+        if (!canWrite || !info || !acceptsValue(info, value)) return false;
+        variable.writeLatest(value, { target: pin.target, signal: scope.signal });
+      }
+      return true;
+    },
+    step(ms, pin = lifetime.capture()) {
+      if (!Number.isSafeInteger(ms) || ms <= 0) {
+        return Promise.reject(
+          new ActionError(
+            'invalid-argument',
+            'step needs a whole number of milliseconds greater than 0',
+            'refused',
+          ),
+        );
+      }
+      return advance(pin, 'step', (options) => front.time.step(ms, options), ms);
+    },
+    resume: (pin = lifetime.capture()) =>
+      advance(pin, 'resume', (options) => front.time.resume(options)),
+    close() {
+      if (closed()) return;
+      state = 'idle';
+      scope.abort();
+      for (const stop of stops) stop();
+      notify();
+    },
+  };
+}

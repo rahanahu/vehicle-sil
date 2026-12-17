@@ -177,7 +177,17 @@ describe('EcuVariables', () => {
         });
       }
     }
+    runCommands.draft.setFile('forever.yaml');
+    expect(() => variables.stageParameter(DEMAND, 10)).toThrowError(
+      expect.objectContaining({ code: 'not-parameter' }),
+    );
     runCommands.draft.setFile('other.yaml');
+    // The old file's input cannot veto staging while the new catalog is unknown.
+    variables.stageParameter(DEMAND, 10);
+    expect(runCommands.stagedParameters().get('Engine.engine.demand')).toBe(10);
+    variables.clearStagedParameters();
+    expect(variables.stagedValue(DEMAND)).toBeUndefined();
+    http.expectNone('api/write');
     await vi.advanceTimersByTimeAsync(0);
     for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
       if (!req.cancelled) {

@@ -8,7 +8,13 @@ import {
   output,
 } from '@angular/core';
 import { VariableValue, WriteValue, isWriteError } from '@vehicle-sil/gui-client';
-import { blockText, numberProblemText, roleLabel, writeText } from '../widgets/labels';
+import {
+  blockText,
+  numberProblemText,
+  roleLabel,
+  unsentInputText,
+  writeText,
+} from '../widgets/labels';
 import { RunAction } from '../core/session/run-action';
 import { bindVariable } from '../widgets/variable-binding';
 import {
@@ -160,6 +166,7 @@ export function splitSignalName(name: string): readonly string[] {
               [placeholder]="'—'"
               [value]="numberFieldValue()"
               [disabled]="blocked()"
+              (keydown)="inputScope.guardRepeat($event)"
               (input)="draft.set(numField.value)"
               (keydown.enter)="commitNumber($event)"
               (keydown.escape)="cancelDraft()"
@@ -224,6 +231,11 @@ export function splitSignalName(name: string): readonly string[] {
               </button>
             }
           </span>
+        }
+        @if (unsentText(); as text) {
+          <span class="staged-pill pw-mono" role="status" data-testid="dense-unsent">{{
+            text
+          }}</span>
         }
       </div>
 
@@ -631,6 +643,12 @@ export class DenseVariableRow {
     return rendered.english ? `${rendered.text} ${rendered.english}` : rendered.text;
   });
 
+  protected readonly unsentText = computed(() =>
+    this.variable.manualPending() === null
+      ? null
+      : unsentInputText(this.variable.text(this.variable.reading()?.value)),
+  );
+
   protected readonly controlTitle = computed(() => {
     const why = blockText(this.variable.block(), this.variable.launcherReason()).text;
     if (why) return why;
@@ -674,7 +692,7 @@ export class DenseVariableRow {
   }
 
   protected commitNumber(event: Event): void {
-    if ((event as KeyboardEvent).isComposing) return;
+    if ((event as KeyboardEvent).isComposing || (event as KeyboardEvent).repeat) return;
     event.preventDefault();
     this.submitDraft();
   }

@@ -21,7 +21,7 @@ import { Writable } from './values';
 describe('createSpeedPreference', () => {
   const harness = useFrontHarness();
 
-  it('computes idle effective speed from preferred/default/realTimeLock and NEVER reads front.clock.speed while idle', async () => {
+  it('retains the target speed across runs independently of observed speed', async () => {
     const rig = await harness.open();
     await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
 
@@ -30,19 +30,14 @@ describe('createSpeedPreference', () => {
     expect(pref.get().effective).toBe(1);
     expect(pref.get().realTimeLock).toBeNull();
 
-    // Start a run at speed 4, then end it — front.clock may retain last speed, idle effective must NOT leak it
-    await rig.deliver(
-      {
-        type: 'session',
-        session: summary({ launcher_state: stateEvent(1, { speed: 4 }) }),
-        allowed: serverAllowed(2, alreadyRunning),
-      },
-      harness.event(timeEvent(2, 100)),
-    );
-    expect(pref.get().preferred).toBeNull();
-    expect(pref.get().effective).toBe(4);
+    // Confirmed target and observed progress describe different quantities.
+    await rig.deliver({
+      type: 'session',
+      session: summary({ launcher_state: stateEvent(1, { speed: 3 }), time: timeEvent(12, 100) }),
+      allowed: serverAllowed(2, alreadyRunning),
+    });
+    expect(pref.get()).toMatchObject({ preferred: 3, effective: 3, actual: 1 });
 
-    // Run ends (idle again) -> effective drops back to default (1), NOT clock.speed (4), and preferred stays null
     await rig.deliver({
       type: 'session',
       session: summary({
@@ -67,8 +62,7 @@ describe('createSpeedPreference', () => {
       allowed: serverAllowed(3, startOk),
     });
     expect(rig.front.status.get().run).toBe('ended');
-    expect(pref.get().effective).toBe(1);
-    expect(pref.get().preferred).toBeNull();
+    expect(pref.get()).toMatchObject({ preferred: 3, effective: 3, actual: null });
 
     // Setting preferred while idle sends 0 POST api/time and updates effective
     await pref.set(2);
@@ -77,6 +71,41 @@ describe('createSpeedPreference', () => {
     expect(pref.get().effective).toBe(2);
     expect(pref.preferred.get()).toBe(2);
 
+    pref.dispose();
+  });
+
+  it('retains the last valid report even if the same batch ends the run, without replaying it later', async () => {
+    const rig = await harness.running(stateEvent(1, { speed: 2 }));
+    const pref = createSpeedPreference(rig.front);
+    await rig.deliver(harness.event(stateEvent(2, { speed: 1e9 })));
+    expect(pref.get()).toMatchObject({ preferred: 2, effective: 2 });
+    await rig.deliver(harness.event(stateEvent(3, { speed: 3 })), {
+      type: 'session',
+      session: summary({
+        state: 'ended',
+        launcher: {
+          pid: 1,
+          running: false,
+          mode: 'cold',
+          process_alive: false,
+          exit_code: 0,
+          signal: null,
+          silent_s: null,
+        },
+        result: {
+          result: 'stopped',
+          end: 'stopped',
+          ok: true,
+          message: 'stopped',
+          scenario: null,
+        },
+      }),
+      allowed: serverAllowed(3, startOk),
+    });
+    expect(pref.get()).toMatchObject({ preferred: 3, effective: 3, actual: null });
+    await pref.set(5);
+    await rig.deliver(harness.event(stateEvent(4, { speed: 9 })));
+    expect(pref.get().preferred).toBe(5);
     pref.dispose();
   });
 
@@ -98,13 +127,13 @@ describe('createSpeedPreference', () => {
       outcome: 'refused',
     });
     expect(rig.http.requests.length).toBe(0);
-    expect(pref.get().preferred).toBeNull();
+    expect(pref.get().preferred).toBe(1);
 
-    // Valid active set updates preferred AND sends POST api/time
+    // Only a confirmed state updates the displayed and retained target.
     const pending = pref.set(5);
     const req = rig.http.expectOne('api/time');
     expect(req.request.body).toMatchObject({ command: 'speed', value: 5 });
-    expect(pref.get().preferred).toBe(5);
+    expect(pref.get()).toMatchObject({ preferred: 1, effective: 1 });
     req.flush({
       run_id: '1',
       command: { command: 'speed' },
@@ -118,10 +147,30 @@ describe('createSpeedPreference', () => {
       },
     });
     await pending;
+    expect(pref.get()).toMatchObject({ preferred: 1, effective: 1 });
+    await rig.deliver(harness.event(stateEvent(2, { speed: 5 })));
+    expect(pref.get()).toMatchObject({ preferred: 5, effective: 5 });
 
-    // Preserved across clear-less transitions; clear() explicitly resets preferred
-    pref.clear();
-    expect(pref.get().preferred).toBeNull();
+    pref.setPreferred(null);
+    expect(pref.get().preferred).toBe(5);
+    pref.dispose();
+  });
+
+  it('tracks a paused run’s observed target and ignores older and replaced run states', async () => {
+    const rig = await harness.running(stateEvent(1, { speed: 3 }));
+    const pref = createSpeedPreference(rig.front);
+    await rig.deliver(harness.event(stateEvent(3, { paused: true, speed: 'max' })));
+    expect(pref.get()).toMatchObject({ preferred: 'max', effective: 'max', actual: null });
+    await rig.deliver(harness.event(stateEvent(2, { paused: true, speed: 4 })));
+    expect(pref.get()).toMatchObject({ preferred: 'max', effective: 'max', actual: null });
+
+    await rig.deliver(
+      { type: 'session', session: summary({ launcher_state: null }, '2') },
+      harness.event(stateEvent(4, { speed: 5 }), '1'),
+    );
+    expect(pref.get()).toMatchObject({ preferred: 'max', effective: null, actual: null });
+    await rig.deliver(harness.event(stateEvent(5, { speed: 2.75 }), '2'));
+    expect(pref.get()).toMatchObject({ preferred: 2.75, effective: 2.75 });
     pref.dispose();
   });
 
@@ -202,7 +251,7 @@ describe('createSpeedPreference', () => {
       allowed: serverAllowed(4, alreadyRunning),
     });
     expect(pref.get().effective).toBe(1);
-    expect(pref.get().preferred).toBe(8);
+    expect(pref.get().preferred).toBe(1);
     expect(pref.get().realTimeLock).toEqual({
       locked: true,
       because: [],
@@ -234,7 +283,7 @@ describe('createSpeedPreference', () => {
     expect(pref.get().disposed).toBe(true);
 
     // Mutators no-op after dispose
-    pref.clear();
+    pref.setPreferred(null);
     expect(pref.get().preferred).toBe(2);
     const unbind = pref.bindIdleCheck(
       new Writable<RealTimeLockInfo | null>({ locked: true, because: ['X'] }),
@@ -252,45 +301,54 @@ describe('createSpeedPreference', () => {
     expect(launcherAllowed().speed).toMatchObject(ok);
   });
 
-  it('does not dispatch POST api/time if a subscriber disposes or supersedes during commitAll() in set()', async () => {
-    const rig = await harness.running(stateEvent(1, { speed: 1 }));
-    const pref = createSpeedPreference(rig.front);
-    pref.subscribe((view) => {
-      if (view.preferred === 2) {
-        pref.dispose();
-      }
-    });
+  it.each(['refusal', 'ended before confirmation'])(
+    'retains the last target through %s without publishing the requested speed',
+    async (outcome) => {
+      const rig = await harness.running(stateEvent(1, { speed: 2 }));
+      const pref = createSpeedPreference(rig.front);
+      const changes: unknown[] = [];
+      pref.preferred.subscribe((speed) => changes.push(speed));
 
-    await expect(pref.set(2)).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
-
-    // Supersede inside subscriber: inner set(4) dispatches value 4, outer set(2) sends 0 stale requests
-    const pref2 = createSpeedPreference(rig.front);
-    let innerPromise: Promise<void> | null = null;
-    pref2.subscribe((view) => {
-      if (view.preferred === 2 && innerPromise === null) {
-        innerPromise = pref2.set(4);
-      }
-    });
-    const outerPromise = pref2.set(2);
-    await expect(outerPromise).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
-    const req = rig.http.expectOne('api/time');
-    expect(req.request.body).toMatchObject({ command: 'speed', value: 4 });
-    req.flush({
-      run_id: '1',
-      command: { command: 'speed' },
-      decision: {
-        accepted: true,
-        command: 'speed',
-        id: 1,
-        seq: 60,
-        reason: null,
-        message: null,
-      },
-    });
-    await innerPromise;
-    pref2.dispose();
-  });
+      const request = pref.set(5);
+      const http = rig.http.expectOne('api/time');
+      http.flush({
+        run_id: '1',
+        command: { command: 'speed' },
+        decision: {
+          accepted: outcome !== 'refusal',
+          command: 'speed',
+          id: 1,
+          seq: 60,
+          reason: outcome === 'refusal' ? 'refused' : null,
+          message: null,
+        },
+      });
+      if (outcome === 'refusal')
+        await expect(request).rejects.toMatchObject({ outcome: 'refused' });
+      else await request;
+      await rig.deliver({
+        type: 'session',
+        session: summary({
+          state: 'ended',
+          launcher: { ...summary().launcher, running: false, process_alive: false, exit_code: 0 },
+          allowed: serverAllowed(4, startOk),
+          result: {
+            result: 'stopped',
+            end: 'stopped',
+            ok: true,
+            message: 'stopped',
+            scenario: null,
+          },
+        }),
+        allowed: serverAllowed(3, startOk),
+      });
+      expect(rig.front.status.get().run).toBe('ended');
+      expect(pref.get()).toMatchObject({ preferred: 2, effective: 2, actual: null });
+      expect(changes).toEqual([]);
+      rig.http.expectNone('api/time');
+      pref.dispose();
+    },
+  );
 
   it('surfaces active real-time lock when speed.ok=true (min=max=1) and pause/step/run_until are refused outside-real-time, and clears on time_policy free or ended', async () => {
     const locked = refusal('outside-real-time', 'this run keeps to real time');
@@ -313,7 +371,7 @@ describe('createSpeedPreference', () => {
       reason: { code: 'outside-real-time', message: 'this run keeps to real time' },
     });
     expect(pref.get().effective).toBe(1);
-    expect(pref.get().preferred).toBe(4);
+    expect(pref.get().preferred).toBe(1);
 
     // Free time policy caution (outside-not-real-time) is NOT reported as locked
     const caution = { code: 'outside-not-real-time', message: 'free time with external bridge' };
@@ -334,7 +392,7 @@ describe('createSpeedPreference', () => {
     expect(pref.get().realTimeLock).toBeNull();
     expect(pref.get().effective).toBe(2);
 
-    // Run ends -> active lock cleared, idle effective restores preferred (4)
+    // The most recent confirmed target survives the end of the run.
     await rig.deliver({
       type: 'session',
       session: summary({
@@ -353,7 +411,7 @@ describe('createSpeedPreference', () => {
       allowed: serverAllowed(3, startOk),
     });
     expect(pref.get().realTimeLock).toBeNull();
-    expect(pref.get().effective).toBe(4);
+    expect(pref.get().effective).toBe(2);
     pref.dispose();
   });
 
@@ -396,7 +454,7 @@ describe('createSpeedPreference', () => {
     pref.dispose();
   });
 
-  it('separates setPreferred() persistence (0 POST /api/time even while active or locked) from explicit live set()', async () => {
+  it('keeps the confirmed real-time target after ending and unlocking', async () => {
     const locked = refusal('outside-real-time', 'only 1x');
     const rig = await harness.running(
       stateEvent(
@@ -412,22 +470,17 @@ describe('createSpeedPreference', () => {
     );
     const pref = createSpeedPreference(rig.front);
 
-    // Restoring or saving next-run preferred speed while a locked run is active sends 0 POST /api/time
-    // and preserves live effective speed (1)
+    // Idle-only changes cannot replace the confirmed target of an active run.
     pref.setPreferred(5);
     expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
-    expect(pref.get().preferred).toBe(5);
-    expect(pref.preferred.get()).toBe(5);
+    expect(pref.get().preferred).toBe(1);
+    expect(pref.preferred.get()).toBe(1);
     expect(pref.get().effective).toBe(1);
 
     pref.setPreferred(null);
-    expect(pref.get().preferred).toBeNull();
+    expect(pref.get().preferred).toBe(1);
     expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
 
-    expect(() => pref.setPreferred(-2)).toThrow(ActionError);
-
-    // Setting preferred=2, then run ends -> idle effective reflects saved preference (2) with 0 POST /api/time
-    pref.setPreferred(2);
     await rig.deliver({
       type: 'session',
       session: summary({
@@ -445,7 +498,9 @@ describe('createSpeedPreference', () => {
       }),
       allowed: serverAllowed(3, startOk),
     });
-    expect(pref.get().effective).toBe(2);
+    expect(pref.get().effective).toBe(1);
+    await pref.set(2.75);
+    expect(pref.get().effective).toBe(2.75);
     expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
 
     pref.dispose();

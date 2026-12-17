@@ -286,14 +286,14 @@ test('handover disables stop_at_ms, pauses at end at speed=max, and unlocks manu
   await expect(demandSlider).toBeEnabled();
   await demandSlider.focus();
   await page.keyboard.press('End');
-  await expect(demand).toContainText('受け付けました', { timeout: RUN_TIMEOUT });
+  await expect(demand.getByTestId('widget-unsent')).toBeVisible();
 
-  // Return to Run page on same run_id, step +100 ms, then stop
+  // Step on the same screen admits the edited value before advancing.
+  await page.getByTestId('header-step-ms').fill('100');
+  await page.getByTestId('header-step').click();
+  await expect(page.getByTestId('sim-time')).toHaveText('1.100 s', { timeout: RUN_TIMEOUT });
   await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
   await selectRunTab(page, 'diagnostics');
-  await page.getByTestId('step-ms').fill('100');
-  await page.getByTestId('step').click();
-  await expect(page.getByTestId('sim-time')).toHaveText('1.100 s', { timeout: RUN_TIMEOUT });
   const sessionResp = (await (
     await page.request.get(new URL('api/session', target.base).href, {
       headers: { Authorization: `Bearer ${target.token}` },
@@ -308,7 +308,7 @@ test('handover disables stop_at_ms, pauses at end at speed=max, and unlocks manu
   await expect(page.getByTestId('scenario-handover')).toHaveCount(0);
 });
 
-test('selects variant, case (with only disabled), typed parameters, and reruns with identical session intent', async ({
+test('selects variant, case (with only disabled), typed parameters, and resets with the registered session intent', async ({
   page,
 }) => {
   await page.goto(`${target.base}#token=${target.token}`);
@@ -359,21 +359,22 @@ test('selects variant, case (with only disabled), typed parameters, and reruns w
   );
   await expect(page.getByTestId('result-scenario-case')).toHaveText('normal');
 
-  const rerunReq = page.waitForRequest(
+  const resetReq = page.waitForRequest(
     (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
   );
-  const rerunRes = page.waitForResponse(
+  const resetRes = page.waitForResponse(
     (r) => r.url().endsWith('/api/run') && r.request().method() === 'POST',
   );
-  await page.getByTestId('scenario-rerun').click();
-  expect((await rerunReq).postDataJSON()).toMatchObject({
+  await page.getByTestId('reset-run').click();
+  expect((await resetReq).postDataJSON()).toMatchObject({
     file: 'variants.yaml',
     variant: 'small',
     scenario: 'scenarios/cases_typed.yaml',
     case: 'normal',
     params: { code: '0123', flag: false, throttle: 75 },
+    if_current: { run_id: firstId },
   });
-  const secondId = ((await (await rerunRes).json()) as { run_id: string }).run_id;
+  const secondId = ((await (await resetRes).json()) as { run_id: string }).run_id;
   expect(secondId).not.toBe(firstId);
   await expect(page.getByTestId('result-card')).toHaveAttribute('data-session', secondId, {
     timeout: RUN_TIMEOUT,

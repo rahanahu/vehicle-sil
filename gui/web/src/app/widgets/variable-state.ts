@@ -68,7 +68,13 @@ export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
   const scope = computed(capture, {
     equal: (old, next) => old.context === next.context && lifetime.isCurrent(old.run),
   });
-  return { isCurrent, scope };
+  // Native key repeats can otherwise restart a cleared draft on the replacement Run.
+  let held: { code: string; pin: VariableInputPin } | undefined;
+  const guardRepeat = (event: KeyboardEvent) => {
+    if (!event.repeat) held = { code: event.code, pin: scope() };
+    else if (held?.code !== event.code || !isCurrent(held.pin)) event.preventDefault();
+  };
+  return { isCurrent, scope, guardRepeat };
 }
 
 /** Reset a draft when its variable, configuration or Run lifetime changes. */
@@ -84,6 +90,7 @@ export function variableDraft(
   variable: Pick<VariableBinding, 'editContext'>,
   initial: string | null,
 ): WritableSignal<string | null> {
+  const lifetime = inject(RunInputLifetime);
   return linkedSignal<VariableInputPin, string | null>({
     source: variableInput(variable).scope,
     computation: ({ run, context }, previous) => {
@@ -96,8 +103,7 @@ export function variableDraft(
         context.staging &&
         !old.run.ready &&
         !run.ready &&
-        old.run.instance === run.instance &&
-        old.run.runSequence === run.runSequence
+        lifetime.isSameRun(old.run)
       ) {
         return previous.value;
       }

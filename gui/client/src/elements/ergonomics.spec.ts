@@ -30,7 +30,12 @@ afterEach(() => {
 describe('<vsil-momentary>', () => {
   const setupRunning = (type: 'bool' | 'integer' | 'real' = 'bool') => {
     const front = fakeFront();
-    front.cells.status.patch({ link: 'online', run: 'running', run_id: '1' });
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
     front.variable('Engine.e.horn');
     const v = front.variableMap.get('Engine.e.horn')!;
     v.cell.set(
@@ -78,7 +83,10 @@ describe('<vsil-momentary>', () => {
     expect(setCap).toHaveBeenCalledWith(7);
     expect(el.dataset['pressed']).toBe('true');
     expect(btn.getAttribute('aria-pressed')).toBe('true');
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': true } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': true } },
+      { instance: 'test' },
+    );
 
     // Pointerup releases -> writes false
     btn.dispatchEvent(
@@ -86,7 +94,10 @@ describe('<vsil-momentary>', () => {
     );
     await settle();
     expect(el.dataset['pressed']).toBe('false');
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': false } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': false } },
+      { instance: 'test' },
+    );
     setCap.mockRestore();
   });
 
@@ -105,22 +116,34 @@ describe('<vsil-momentary>', () => {
       new KeyboardEvent('keydown', { code: 'Space', repeat: false, bubbles: true }),
     );
     await settle();
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': 1 } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': 1 } },
+      { instance: 'test' },
+    );
 
     // Button blur releases and writes 0
     btn.dispatchEvent(new FocusEvent('blur'));
     await settle();
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': 0 } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': 0 } },
+      { instance: 'test' },
+    );
 
     // Enter + keyup
     btn.dispatchEvent(
       new KeyboardEvent('keydown', { code: 'Enter', repeat: false, bubbles: true }),
     );
     await settle();
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': 1 } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': 1 } },
+      { instance: 'test' },
+    );
     btn.dispatchEvent(new KeyboardEvent('keyup', { code: 'Enter', bubbles: true }));
     await settle();
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': 0 } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': 0 } },
+      { instance: 'test' },
+    );
   });
 
   it('releases with keepalive on pagehide, releases on disconnect while pressed, and respects allow-while-paused', async () => {
@@ -132,14 +155,17 @@ describe('<vsil-momentary>', () => {
       new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 1 }),
     );
     await settle();
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': true } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': true } },
+      { instance: 'test' },
+    );
 
     // pagehide triggers keepalive: true off write
     window.dispatchEvent(new Event('pagehide'));
     await settle();
     expect(front.enqueueBatch).toHaveBeenLastCalledWith(
       { Engine: { 'e.horn': false } },
-      { keepalive: true },
+      { keepalive: true, instance: 'test' },
     );
 
     // Disconnect while pressed sends off write
@@ -147,10 +173,16 @@ describe('<vsil-momentary>', () => {
       new PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 2 }),
     );
     await settle();
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': true } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': true } },
+      { instance: 'test' },
+    );
     el.remove();
     await settle();
-    expect(front.enqueueBatch).toHaveBeenLastCalledWith({ Engine: { 'e.horn': false } });
+    expect(front.enqueueBatch).toHaveBeenLastCalledWith(
+      { Engine: { 'e.horn': false } },
+      { instance: 'test' },
+    );
 
     // Paused without allow-while-paused disables control; with allow-while-paused enables it
     front.cells.status.patch({ run: 'paused' });

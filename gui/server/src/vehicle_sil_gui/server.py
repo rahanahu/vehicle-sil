@@ -202,8 +202,8 @@ API_ROUTES: tuple[RouteSpec, ...] = (
                   "mismatches return `409 session-changed`; targeting an ended run returns `409 not-running`). "
                   "Validates variable names, writability, and value bounds against the active run's schema, registers "
                   "the write with the launcher Control Server in arrival order, and waits until every target ECU has "
-                  "left `sent` (`WAIT_FOR_QUEUED`, queued or immediately settled). HTTP 200 `{run_id, operation}` "
-                  "confirms ECU queue arrival (or immediate terminal settlement); the execution outcome arrives on "
+                  "left `sent` (`WAIT_FOR_QUEUED`, queued or immediately settled). HTTP 200 `{run_id, operation, all_queued}` "
+                  "reports `all_queued: true` when every target is known to be queued or applied; the execution outcome arrives on "
                   "`/ws` as `operation` messages. If the RPC fails or times out after `operation` is assigned, "
                   "`502 write-failed` / `504 write-timeout` carries `detail: {operation, state: \"sent\"}`."
               )),

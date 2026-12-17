@@ -1,8 +1,10 @@
+import { isRunBusy } from './front-staged';
 // Stateful, DOM-independent launch draft coordinator (`createLaunchDraft`).
 // Owns config/scenario list loading, revision-guarded async checks, running-edit deferred checks,
 // and pre-send vs post-send abort-safe start / disconnectMonitorAndStart orchestration.
 import { bindLaunchOwner, launchStartGuard, type LaunchStartGuard } from './launch-owner';
 import { actionError } from './front-actions';
+import { until } from './front-wait';
 import {
   ActionError,
   type AbortSignalLike,
@@ -11,14 +13,15 @@ import {
   type Reason,
   type RunHandle,
   type RunStartOptions,
-  type RunState,
   type StagedParameterInput,
 } from './front-types';
 import {
   buildCanonicalLaunchRequest,
   DEFAULT_LAUNCH_DRAFT_SELECTION,
   createInitialLaunchDraftState,
+  launchSpeedRefusal,
   reduceLaunchDraft,
+  resolveEffectiveTimeLock,
   resolveDefaultFileSelection,
   type CanonicalCheckRequest,
   type CanonicalLaunchBuildContext,
@@ -41,6 +44,9 @@ import {
   type SpeedLimitsInfo,
 } from './launch-draft-rules';
 import type { AppInfo, CheckResult, ScenarioFile } from './protocol';
+import { createRunInputLifetime } from './run-input-lifetime';
+import { sameRunTarget, type RunTarget } from './session';
+import { isRunActive } from './session-state';
 import { type ErrorSink, type Readable, Writable, rethrowLater, shallowEqual } from './values';
 import type { VariableRef } from './variables';
 
@@ -73,8 +79,10 @@ export interface LaunchDraftSnapshot {
   readonly startRequest: CanonicalStartRequest | null;
   readonly startRefusal: Reason | null;
   readonly blockingReasons: readonly Reason[];
+  /** Whether the operation panel may edit launch conditions other than start-paused. */
+  readonly canEdit: boolean;
   readonly canStart: boolean;
-  readonly disconnectingMonitor: boolean;
+  readonly launchPhase: 'idle' | 'starting' | 'resetting' | 'disconnecting';
   readonly disposed: boolean;
 }
 
@@ -130,6 +138,12 @@ export interface LaunchDraftStartOptions extends Omit<RunStartOptions, 'file' | 
   readonly requirePassingCheck?: boolean | undefined;
 }
 
+/** Options for `LaunchDraft.resetRun()`. */
+export type LaunchDraftResetOptions = Omit<RunStartOptions, 'file' | 'parameters'> & {
+  /** Explicit pause setting when a host overrides the draft checkbox. */
+  readonly start_paused?: boolean | undefined;
+};
+
 /** Options for `LaunchDraft.disconnectMonitorAndStart()`. */
 export interface LaunchDraftDisconnectStartOptions extends Omit<
   LaunchDraftStartOptions,
@@ -153,6 +167,7 @@ export interface LaunchDraft extends Readable<LaunchDraftSnapshot> {
   update(patch: LaunchDraftPatch): void;
   setFreeRun(enabled: boolean): void;
   setConnect(network: string, target: string | 'none'): void;
+  /** Rejects the whole edit if the selected file identifies a non-parameter. */
   stageParameters(writes: StagedParameterInput): void;
   clearStagedParameters(targets?: readonly (string | VariableRef)[]): void;
   setValidation(validation: LaunchDraftValidation): void;
@@ -167,6 +182,8 @@ export interface LaunchDraft extends Readable<LaunchDraftSnapshot> {
   /** Evaluate the same conditions as start without sending or committing the override. */
   previewStart(override?: Intent | null): LaunchDraftSnapshot;
   start(options?: LaunchDraftStartOptions): Promise<RunHandle>;
+  /** Validate and restart the specified current or most recently ended run. */
+  resetRun(target: RunTarget, options?: LaunchDraftResetOptions): Promise<RunHandle>;
   disconnectMonitorAndStart(options?: LaunchDraftDisconnectStartOptions): Promise<RunHandle>;
 
   /** Releases timers, AbortControllers, and subscriptions owned by this draft (never closes `front`). */
@@ -194,16 +211,6 @@ const DEFERRED_RUNNING_REASON: Reason = Object.freeze({
 });
 
 const DEFAULT_MONITOR_TIMEOUT_MS = 2_000;
-
-function isRunBusyForDraft(run: RunState): boolean {
-  return (
-    run === 'starting' ||
-    run === 'waiting' ||
-    run === 'running' ||
-    run === 'paused' ||
-    run === 'stopping'
-  );
-}
 
 function isMonitorBlockReason(reason: Reason | null | undefined): boolean {
   if (!reason) return false;
@@ -264,17 +271,16 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   const deferCheckWhileRunning = options?.deferCheckWhileRunning ?? checkMode === 'auto';
   const loadScenarios = options?.loadScenarios ?? 'auto';
   const preferredSpeedSource = options?.preferredSpeed ?? null;
+  const lifetime = createRunInputLifetime(front.low);
 
   let coreState: LaunchDraftCoreState = createInitialLaunchDraftState(options?.initial, fixedFile);
   let revision = 0;
   let disposed = false;
 
   let configsState: ConfigsListState = IDLE_CONFIGS;
-  let configsSeq = 0;
   let configsAbort: AbortController | null = null;
 
   let scenariosState: ScenariosListState = IDLE_SCENARIOS;
-  let scenariosSeq = 0;
   let scenariosAbort: AbortController | null = null;
 
   let checkResult: CheckResult | null = null;
@@ -283,18 +289,15 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   let lastCheckedConnect: Readonly<Record<string, string>> = {};
   let checkError: ActionError | null = null;
   let checkErrorKey: string | null = null;
-  let checkInFlightKey: string | null = null;
-  let checkInFlightIsAuto = false;
-  let checkSeq = 0;
-  let checkAbort: AbortController | null = null;
+  // The controller already identifies a request across every async boundary.
+  let checking: { key: string; auto: boolean; ac: AbortController } | null = null;
   const abortedCheckCounts = new Map<string, number>();
 
-  let autoCheckTimer: ReturnType<typeof setTimeout> | null = null;
-  let scheduledAutoCheckKey: string | null = null;
+  let scheduled: { key: string; timer: ReturnType<typeof setTimeout> } | null = null;
 
-  let preStartInFlight = false;
-  let startInFlight = false;
-  let disconnectingMonitor = false;
+  // A single draft owns at most one launch. Only a monitor handoff needs
+  // its own identity: releasing its listeners can synchronously start another.
+  let launch: 'idle' | 'starting' | 'resetting' | AbortController = 'idle';
 
   // Internal synchronous listeners for pre-send abort on draft mutation or dispose
   const mutationListeners = new Set<(cause: 'draft-changed' | 'closed') => void>();
@@ -311,24 +314,17 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   };
 
   const cancelAutoCheckTimer = (): void => {
-    if (autoCheckTimer !== null) {
-      clearTimeout(autoCheckTimer);
-      autoCheckTimer = null;
-    }
-    scheduledAutoCheckKey = null;
+    if (scheduled) clearTimeout(scheduled.timer);
+    scheduled = null;
   };
 
   const abortInFlightCheck = (reason: ActionError): void => {
-    checkSeq += 1;
-    checkInFlightKey = null;
-    checkInFlightIsAuto = false;
-    const ac = checkAbort;
-    checkAbort = null;
+    const ac = checking?.ac;
+    checking = null;
     ac?.abort(reason);
   };
 
   const abortInFlightScenarios = (reason: ActionError): void => {
-    scenariosSeq += 1;
     const ac = scenariosAbort;
     scenariosAbort = null;
     ac?.abort(reason);
@@ -361,15 +357,24 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     return typeof raw === 'string' && raw.length > 0 ? raw : null;
   };
 
-  const reduce = (action: LaunchDraftAction) => {
-    const context =
-      checkResult !== null && checkResultScenario === coreState.selection.scenario
-        ? { checkScenario: checkResult.scenario }
-        : undefined;
-    return reduceLaunchDraft(coreState, action, context);
+  const stagingCheck = (): CheckResult | null => {
+    const file = currentSnapshot().file;
+    if (!file) return null;
+    const session = front.low.session.session.get();
+    const check = checkResult ?? (session?.file === file ? session.check : null);
+    return check?.file && check.file !== file ? null : check;
   };
 
+  const reduce = (action: LaunchDraftAction) =>
+    reduceLaunchDraft(coreState, action, {
+      checkScenario:
+        checkResultScenario === coreState.selection.scenario ? checkResult?.scenario : undefined,
+      checkParticipants:
+        action.type === 'stage-parameters' ? stagingCheck()?.participants : undefined,
+    });
+
   const readPreferredSpeed = () => preferredSpeedSource?.get() ?? null;
+  let publishedSpeed = readPreferredSpeed();
 
   const startSelection = (override?: Intent | null) => {
     const state = override
@@ -384,8 +389,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     startOk: boolean,
   ): boolean =>
     !disposed &&
-    !disconnectingMonitor &&
-    !startInFlight &&
+    launch === 'idle' &&
     plan.startRequest !== null &&
     plan.startRefusal === null &&
     startOk;
@@ -398,7 +402,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     requirePassingCheck: boolean | undefined,
   ): ActionError | null => {
     if (!requirePassingCheck) return null;
-    const result = checkInFlightKey === key ? null : checkResultFor(key);
+    const result = checking?.key === key ? null : checkResultFor(key);
     if (result === null) {
       return new ActionError(
         'check-stale',
@@ -438,7 +442,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     buildCanonicalLaunchRequest(state, { ...inputs, speedLimits: speedLimitsOf(limits) });
 
   const buildProjection = (
-    preferredSpeed = readPreferredSpeed(),
+    preferredSpeed = publishedSpeed,
     state = coreState,
   ): LaunchDraftProjection => {
     // Always read front.status and front.controls fresh together inside one recompute.
@@ -457,14 +461,14 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
     if (reqKey === null) {
       checkStatus = 'idle';
-    } else if (checkInFlightKey === reqKey) {
+    } else if (checking?.key === reqKey) {
       checkStatus = 'loading';
     } else if (matchesCurrent) {
       checkStatus = 'ready';
     } else if (checkError !== null && checkErrorKey === reqKey) {
       checkStatus = 'error';
       visibleError = checkError;
-    } else if (checkMode === 'auto' && deferCheckWhileRunning && isRunBusyForDraft(status.run)) {
+    } else if (checkMode === 'auto' && deferCheckWhileRunning && isRunBusy(status.run)) {
       checkStatus = 'deferred';
       checkReason = DEFERRED_RUNNING_REASON;
     } else if (checkMode === 'auto' && status.link !== 'online') {
@@ -504,8 +508,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       startRequest: built.startRequest,
       startRefusal: built.startRefusal,
       blockingReasons: built.blockingReasons,
+      canEdit: !disposed && !isRunBusy(status.run),
       canStart: canStartWith(built, controls.start.ok),
-      disconnectingMonitor,
+      launchPhase: typeof launch === 'object' ? 'disconnecting' : launch,
       disposed,
     });
     return { snapshot, state, inputs };
@@ -556,13 +561,10 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     const entryRevision = revision;
     const reqScenario = snap.scenario;
     const reqConnect = snap.selection.connect;
-    const seq = ++checkSeq;
 
-    const prevAc = checkAbort;
+    const prevAc = checking?.ac;
     const ac = new AbortController();
-    checkAbort = ac;
-    checkInFlightKey = req.key;
-    checkInFlightIsAuto = opts.auto;
+    checking = { key: req.key, auto: opts.auto, ac };
     checkError = null;
     checkErrorKey = null;
     prevAc?.abort(new ActionError('aborted', 'check was superseded by a newer check', 'refused'));
@@ -594,10 +596,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         callerAborted = true;
         const err = abortedReason(opts.signal, 'the check was aborted');
         ac.abort(err);
-        if (seq === checkSeq) {
-          checkInFlightKey = null;
-          checkInFlightIsAuto = false;
-          checkAbort = null;
+        if (checking?.ac === ac) {
+          checking = null;
           if (!disposed) commit();
         }
         rejectImmediate(err);
@@ -629,10 +629,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         return;
       }
       if (callerAborted || opts.signal?.aborted) {
-        if (seq === checkSeq) {
-          checkInFlightKey = null;
-          checkInFlightIsAuto = false;
-          checkAbort = null;
+        if (checking?.ac === ac) {
+          checking = null;
           commit();
         }
         rejectImmediate(abortedReason(opts.signal, 'the check was aborted before it was sent'));
@@ -643,10 +641,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         revision !== entryRevision ||
         currentSnapshot().checkRequest?.key !== req.key
       ) {
-        if (seq === checkSeq) {
-          checkInFlightKey = null;
-          checkInFlightIsAuto = false;
-          checkAbort = null;
+        if (checking?.ac === ac) {
+          checking = null;
           commit();
         }
         rejectImmediate(
@@ -654,7 +650,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         );
         return;
       }
-      if (seq !== checkSeq) {
+      if (checking?.ac !== ac) {
         rejectImmediate(
           new ActionError('aborted', 'check was superseded before it was sent', 'refused'),
         );
@@ -690,53 +686,51 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       };
       ac.signal.addEventListener('abort', markInFlightAborted, { once: true });
 
+      // A late success and a late failure have the same ownership check.
+      const acceptCompletion = (): boolean => {
+        clearInFlightAborted();
+        if (settled) return false;
+        settled = true;
+        cleanupListeners();
+        if (disposed || draftAbortCause === 'closed') {
+          reject(new ActionError('closed', 'the launch draft was disposed', 'refused'));
+          return false;
+        }
+        if (draftAbortCause === 'draft-changed' || revision !== entryRevision) {
+          reject(new ActionError('draft-changed', 'launch draft changed during check', 'refused'));
+          return false;
+        }
+        if (callerAborted || opts.signal?.aborted) {
+          if (checking?.ac === ac) {
+            checking = null;
+            commit();
+          }
+          reject(abortedReason(opts.signal, 'the check was aborted'));
+          return false;
+        }
+        if (checking?.ac !== ac) {
+          reject(new ActionError('aborted', 'check was superseded by a newer check', 'refused'));
+          return false;
+        }
+        if (buildSnapshot().checkRequest?.key !== req.key) {
+          checking = null;
+          commit();
+          reject(
+            new ActionError(
+              'draft-changed',
+              'launch draft check request became invalid during check',
+              'refused',
+            ),
+          );
+          return false;
+        }
+        checking = null;
+        return true;
+      };
+
       front.check(req.intent, checkOptions).then(
         (result) => {
-          clearInFlightAborted();
-          if (settled) return;
-          settled = true;
-          cleanupListeners();
-          if (disposed || draftAbortCause === 'closed') {
-            reject(new ActionError('closed', 'the launch draft was disposed', 'refused'));
-            return;
-          }
-          if (draftAbortCause === 'draft-changed' || revision !== entryRevision) {
-            reject(
-              new ActionError('draft-changed', 'launch draft changed during check', 'refused'),
-            );
-            return;
-          }
-          if (callerAborted || opts.signal?.aborted) {
-            if (seq === checkSeq) {
-              checkInFlightKey = null;
-              checkInFlightIsAuto = false;
-              checkAbort = null;
-              commit();
-            }
-            reject(abortedReason(opts.signal, 'the check was aborted'));
-            return;
-          }
-          if (seq !== checkSeq) {
-            reject(new ActionError('aborted', 'check was superseded by a newer check', 'refused'));
-            return;
-          }
-          if (buildSnapshot().checkRequest?.key !== req.key) {
-            checkInFlightKey = null;
-            checkInFlightIsAuto = false;
-            checkAbort = null;
-            commit();
-            reject(
-              new ActionError(
-                'draft-changed',
-                'launch draft check request became invalid during check',
-                'refused',
-              ),
-            );
-            return;
-          }
-          checkInFlightKey = null;
-          checkInFlightIsAuto = false;
-          checkAbort = null;
+          if (!acceptCompletion()) return;
           checkResult = result;
           checkResultKey = req.key;
           checkResultScenario = reqScenario;
@@ -749,52 +743,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           resolve(result);
         },
         (error: unknown) => {
-          clearInFlightAborted();
-          if (settled) return;
-          settled = true;
-          cleanupListeners();
-          if (disposed || draftAbortCause === 'closed') {
-            reject(new ActionError('closed', 'the launch draft was disposed', 'refused'));
-            return;
-          }
-          if (draftAbortCause === 'draft-changed' || revision !== entryRevision) {
-            reject(
-              new ActionError('draft-changed', 'launch draft changed during check', 'refused'),
-            );
-            return;
-          }
-          if (callerAborted || opts.signal?.aborted) {
-            if (seq === checkSeq) {
-              checkInFlightKey = null;
-              checkInFlightIsAuto = false;
-              checkAbort = null;
-              commit();
-            }
-            reject(abortedReason(opts.signal, 'the check was aborted'));
-            return;
-          }
-          if (seq !== checkSeq) {
-            reject(new ActionError('aborted', 'check was superseded by a newer check', 'refused'));
-            return;
-          }
-          if (buildSnapshot().checkRequest?.key !== req.key) {
-            checkInFlightKey = null;
-            checkInFlightIsAuto = false;
-            checkAbort = null;
-            commit();
-            reject(
-              new ActionError(
-                'draft-changed',
-                'launch draft check request became invalid during check',
-                'refused',
-              ),
-            );
-            return;
-          }
+          if (!acceptCompletion()) return;
           const err = actionError(error);
-          checkInFlightKey = null;
-          checkInFlightIsAuto = false;
-          checkAbort = null;
           checkError = err;
           checkErrorKey = req.key;
           commit();
@@ -815,7 +765,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     const req = snap.checkRequest;
     if (req === null) {
       cancelAutoCheckTimer();
-      if (checkInFlightIsAuto) {
+      if (checking?.auto) {
         abortInFlightCheck(
           new ActionError('draft-changed', 'check request became unavailable', 'refused'),
         );
@@ -827,9 +777,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       return;
     }
     const status = front.status.get();
-    if (deferCheckWhileRunning && isRunBusyForDraft(status.run)) {
+    if (deferCheckWhileRunning && isRunBusy(status.run)) {
       cancelAutoCheckTimer();
-      if (checkInFlightIsAuto && checkInFlightKey !== req.key) {
+      if (checking?.auto && checking?.key !== req.key) {
         abortInFlightCheck(
           new ActionError('draft-changed', 'auto-check deferred while running', 'refused'),
         );
@@ -845,35 +795,34 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       cancelAutoCheckTimer();
       return;
     }
-    if (checkInFlightKey === req.key) {
+    if (checking?.key === req.key) {
       cancelAutoCheckTimer();
       return;
     }
-    if (scheduledAutoCheckKey === req.key && autoCheckTimer !== null) {
+    if (scheduled?.key === req.key) {
       return;
     }
     cancelAutoCheckTimer();
-    scheduledAutoCheckKey = req.key;
     const targetKey = req.key;
-    autoCheckTimer = setTimeout(() => {
-      autoCheckTimer = null;
-      scheduledAutoCheckKey = null;
+    const timer = setTimeout(() => {
+      scheduled = null;
       if (disposed || checkMode !== 'auto') return;
       const liveStatus = front.status.get();
       if (liveStatus.link !== 'online') return;
-      if (deferCheckWhileRunning && isRunBusyForDraft(liveStatus.run)) return;
+      if (deferCheckWhileRunning && isRunBusy(liveStatus.run)) return;
       const latest = buildSnapshot();
       if (latest.checkRequest?.key !== targetKey) return;
-      if (latest.check.matchesCurrent || checkInFlightKey === targetKey) return;
+      if (latest.check.matchesCurrent || checking?.key === targetKey) return;
       void runCheckInternal({ fresh: false, auto: true }).catch(() => undefined);
     }, checkDelayMs);
+    scheduled = { key: targetKey, timer };
   };
 
   const invalidateStaleInFlightCheck = (currentKey?: string | null): void => {
-    if (checkInFlightKey === null) return;
+    if (checking === null) return;
     const key =
       currentKey !== undefined ? currentKey : (currentSnapshot().checkRequest?.key ?? null);
-    if (key !== checkInFlightKey) {
+    if (key !== checking?.key) {
       abortInFlightCheck(
         new ActionError(
           'draft-changed',
@@ -885,8 +834,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     }
   };
 
-  const prepareScenariosFetch = (file: string): { seq: number; ac: AbortController } => {
-    const seq = ++scenariosSeq;
+  const prepareScenariosFetch = (file: string): AbortController => {
     const prevAc = scenariosAbort;
     const ac = new AbortController();
     scenariosAbort = ac;
@@ -898,19 +846,18 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       error: null,
     });
     prevAc?.abort(new ActionError('aborted', 'scenario reload was superseded', 'refused'));
-    return { seq, ac };
+    return ac;
   };
 
   const dispatchScenariosFetch = (
     file: string,
-    seq: number,
     ac: AbortController,
   ): Promise<readonly ScenarioFile[]> => {
     // Re-check after commit() so synchronous re-entry (dispose / file change / supersede) sends 0 HTTP.
     if (disposed) {
       return Promise.reject(new ActionError('closed', 'the launch draft was disposed', 'refused'));
     }
-    if (seq !== scenariosSeq || lastObservedConfirmedFile !== file) {
+    if (scenariosAbort !== ac || lastObservedConfirmedFile !== file) {
       return Promise.reject(
         new ActionError(
           'draft-changed',
@@ -925,7 +872,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         if (disposed) {
           throw new ActionError('closed', 'the launch draft was disposed', 'refused');
         }
-        if (seq !== scenariosSeq || lastObservedConfirmedFile !== file) {
+        if (scenariosAbort !== ac || lastObservedConfirmedFile !== file) {
           throw new ActionError(
             'draft-changed',
             'configuration file changed while loading scenarios',
@@ -950,7 +897,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         if (disposed) {
           throw new ActionError('closed', 'the launch draft was disposed', 'refused');
         }
-        if (seq !== scenariosSeq || lastObservedConfirmedFile !== file) {
+        if (scenariosAbort !== ac || lastObservedConfirmedFile !== file) {
           throw new ActionError(
             'draft-changed',
             'configuration file changed while loading scenarios',
@@ -999,14 +946,14 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
     let abortedInternal = false;
     if (confirmedChanged || forceClearCheck) {
-      if (confirmedChanged && (prevObservedFile !== null || checkInFlightKey !== null)) {
+      if (confirmedChanged && (prevObservedFile !== null || checking !== null)) {
         abortedInternal = true;
         notifyInternalAbort('draft-changed');
       }
       clearCheckForFileChange();
     }
 
-    let pendingScenarios: { file: string; seq: number; ac: AbortController } | null = null;
+    let pendingScenarios: { file: string; ac: AbortController } | null = null;
     if (confirmedChanged) {
       lastObservedConfirmedFile = nextFile;
       if (
@@ -1019,7 +966,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       if (nextFile !== null) {
         if (loadScenarios === 'auto') {
           const prepared = prepareScenariosFetch(nextFile);
-          pendingScenarios = { file: nextFile, ...prepared };
+          pendingScenarios = { file: nextFile, ac: prepared };
         } else {
           abortInFlightScenarios(
             new ActionError('draft-changed', 'configuration file changed', 'refused'),
@@ -1034,7 +981,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       }
     }
 
-    if (!confirmedChanged && (beforeStartKey !== undefined || checkInFlightKey !== null)) {
+    if (!confirmedChanged && (beforeStartKey !== undefined || checking !== null)) {
       const preCommit = buildSnapshot();
       const preCommitStartKey = preCommit.startRequest?.key ?? null;
       if (
@@ -1050,11 +997,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
     const snap = commit();
     if (pendingScenarios !== null) {
-      void dispatchScenariosFetch(
-        pendingScenarios.file,
-        pendingScenarios.seq,
-        pendingScenarios.ac,
-      ).catch(() => undefined);
+      void dispatchScenariosFetch(pendingScenarios.file, pendingScenarios.ac).catch(
+        () => undefined,
+      );
     }
     maybeScheduleAutoCheck();
     return snap;
@@ -1067,7 +1012,6 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     if (mode === 'fixed') {
       return Promise.resolve(Object.freeze([]));
     }
-    const seq = ++configsSeq;
     const prevAc = configsAbort;
     const ac = new AbortController();
     configsAbort = ac;
@@ -1084,7 +1028,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     if (disposed) {
       return Promise.reject(new ActionError('closed', 'the launch draft was disposed', 'refused'));
     }
-    if (seq !== configsSeq) {
+    if (configsAbort !== ac) {
       return Promise.reject(
         new ActionError('aborted', 'config reload was superseded before it was sent', 'refused'),
       );
@@ -1095,7 +1039,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         if (disposed) {
           throw new ActionError('closed', 'the launch draft was disposed', 'refused');
         }
-        if (seq !== configsSeq) {
+        if (configsAbort !== ac) {
           throw new ActionError('aborted', 'config reload was superseded', 'refused');
         }
         configsAbort = null;
@@ -1147,7 +1091,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         if (disposed) {
           throw new ActionError('closed', 'the launch draft was disposed', 'refused');
         }
-        if (seq !== configsSeq) {
+        if (configsAbort !== ac) {
           throw new ActionError('aborted', 'config reload was superseded', 'refused');
         }
         configsAbort = null;
@@ -1202,7 +1146,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       priorServerDefaultFile = null;
       lastServerDefaultFile = null;
       clearCheckForFileChange();
-    } else if (checkInFlightKey !== null) {
+    } else if (checking !== null) {
       abortInFlightCheck(
         new ActionError('draft-changed', 'launch draft changed during check', 'refused'),
       );
@@ -1237,8 +1181,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   ];
   if (preferredSpeedSource) {
     unsubs.push(
-      preferredSpeedSource.subscribe(() => {
+      preferredSpeedSource.subscribe((speed) => {
         if (disposed) return;
+        publishedSpeed = speed;
         const prev = currentSnapshot();
         const beforeKey = prev.checkRequest?.key ?? null;
         const beforeStartKey = prev.startRequest?.key ?? null;
@@ -1261,7 +1206,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         revision += 1;
         notifyInternalAbort('draft-changed');
         cancelAutoCheckTimer();
-        if (checkInFlightKey !== null && checkInFlightKey !== afterKey) {
+        if (checking !== null && checking?.key !== afterKey) {
           abortInFlightCheck(
             new ActionError('draft-changed', 'preferred speed changed during check', 'refused'),
           );
@@ -1420,13 +1365,17 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
     // Commit the busy view before handing off to Front. Defer this notification
     // across that call and let Writable drop it if Front published a newer view.
-    startInFlight = true;
+    launch = 'starting';
     const notifyStarted = snapshotWritable.setDeferred({
       ...base,
-      snapshot: Object.freeze({ ...base.snapshot, canStart: false, disconnectingMonitor: false }),
+      snapshot: Object.freeze({
+        ...base.snapshot,
+        canStart: false,
+        launchPhase: 'starting' as const,
+      }),
     });
     const finish = () => {
-      startInFlight = false;
+      launch = 'idle';
       refreshStartAvailability();
     };
     let operation: Promise<RunHandle>;
@@ -1452,8 +1401,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       ...current,
       snapshot: Object.freeze({
         ...snapshot,
+        canEdit: !isRunBusy(front.status.get().run),
         canStart: canStartWith(snapshot, startOk),
-        disconnectingMonitor,
+        launchPhase: typeof launch === 'object' ? 'disconnecting' : launch,
       }),
     });
   };
@@ -1463,7 +1413,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       ? abortedReason(signal, 'start was aborted before it was sent')
       : null;
     if (disposed) return new ActionError('closed', 'the launch draft was disposed', 'refused');
-    if (preStartInFlight || startInFlight)
+    if (launch !== 'idle')
       return new ActionError(
         'busy',
         'a launch start is already in progress on this draft',
@@ -1579,7 +1529,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       lastObservedConfirmedFile = snap.file;
       const prepared = prepareScenariosFetch(snap.file);
       commit();
-      return dispatchScenariosFetch(snap.file, prepared.seq, prepared.ac);
+      return dispatchScenariosFetch(snap.file, prepared);
     },
 
     check: (checkOptions?: {
@@ -1594,8 +1544,20 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
     previewStart: (override) => {
       ensureServerDefaultSynced();
-      const { state, speed } = startSelection(override);
-      return buildSnapshot(speed, state);
+      try {
+        const { state, speed } = startSelection(override);
+        return buildSnapshot(speed === undefined ? readPreferredSpeed() : speed, state);
+      } catch (error) {
+        const { code, message } = actionError(error);
+        const reason = { code, message };
+        return Object.freeze({
+          ...currentSnapshot(),
+          canStart: false,
+          startRequest: null,
+          startRefusal: reason,
+          blockingReasons: [reason],
+        });
+      }
     },
 
     start: async (startOptions?: LaunchDraftStartOptions): Promise<RunHandle> => {
@@ -1657,6 +1619,183 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       return dispatchFrontStart(snap.startRequest, plan, base, options, overrideSpeed);
     },
 
+    resetRun: async (target, resetOptions) => {
+      const pin = lifetime.capture();
+      const sessionSource = front.low.session.session;
+      const session = sessionSource.get();
+      const startPaused = resetOptions?.start_paused ?? coreState.selection.start_paused;
+      const signal = resetOptions?.signal;
+      const blocked = startBlock(signal);
+      if (blocked) throw blocked;
+      if (!pin.ready || front.status.get().link !== 'online') {
+        throw new ActionError('offline', 'the server is not ready for reset', 'refused');
+      }
+      if (!pin.target || !sameRunTarget(pin.target, target) || !session) {
+        throw new ActionError(
+          'session-changed',
+          'the selected run is no longer current',
+          'refused',
+        );
+      }
+      const waitUntil = resetOptions?.waitUntil;
+      const timeoutMs = resetOptions?.timeoutMs;
+      if (waitUntil !== undefined && waitUntil !== 'accepted' && waitUntil !== 'ready') {
+        throw new ActionError(
+          'invalid-argument',
+          "waitUntil must be 'accepted' or 'ready'",
+          'refused',
+        );
+      }
+      if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+        throw new ActionError(
+          'invalid-argument',
+          'timeoutMs must be positive and finite',
+          'refused',
+        );
+      }
+      const run = front.run.attach(pin.target);
+      if (run.staged_operation !== null) {
+        throw new ActionError(
+          'reset-parameters-unavailable',
+          'this run used Step-0 parameters that are unavailable for reset',
+          'refused',
+        );
+      }
+      let preferred: DraftSpeed | null;
+      try {
+        preferred = readPreferredSpeed();
+      } catch (error) {
+        throw actionError(error);
+      }
+      const validateLimits = (limits: AppInfo['limits']): ActionError | null => {
+        const reason = launchSpeedRefusal(preferred, speedLimitsOf(limits));
+        return reason ? new ActionError(reason.code, reason.message, 'refused') : null;
+      };
+
+      const makeIntent = (checked: CheckResult | null): Intent => {
+        const intent: Intent = { ...session.intent };
+        const connect = Object.fromEntries(
+          Object.entries(intent.connect ?? {}).filter(([, value]) => value !== 'none'),
+        );
+        const lock = resolveEffectiveTimeLock(
+          { connect, time_policy: intent.time_policy ?? null },
+          checked,
+        );
+        delete intent.speed;
+        if (!lock?.locked && preferred !== null) intent.speed = preferred;
+        if (startPaused) intent.start_paused = true;
+        else delete intent.start_paused;
+        return intent;
+      };
+
+      const ac = new AbortController();
+      let stopped = false;
+      const resetError = (code: string, message: string): ActionError =>
+        new ActionError(code, message, stopped ? 'unknown' : 'refused', [], {
+          target: pin.target,
+          stage: stopped ? 'stop' : 'check',
+        });
+      const validatePin = (): ActionError | null => {
+        if (disposed) return resetError('closed', 'the launch draft was disposed during reset');
+        if (!lifetime.isSameRun(pin)) {
+          return resetError('session-changed', 'the registered run changed during reset');
+        }
+        if (!lifetime.isCurrent(pin) || front.status.get().link !== 'online') {
+          return resetError('offline', 'the connection changed during reset');
+        }
+        return null;
+      };
+      const recheck = () => {
+        const error = validatePin() ?? validateLimits(front.low.limits.get());
+        if (error) ac.abort(error);
+      };
+      const onAbort = () => ac.abort(resetError('aborted', 'reset was aborted'));
+      const requireValid = () => {
+        if (signal?.aborted) onAbort();
+        recheck();
+        if (ac.signal.aborted) throw ac.signal.reason;
+      };
+      requireValid();
+      const busy = startBlock(signal);
+      if (busy) throw busy;
+      launch = 'resetting';
+      const onDraftAbort = (cause: 'draft-changed' | 'closed') => {
+        if (cause === 'closed')
+          ac.abort(resetError(cause, 'the launch draft was disposed during reset'));
+      };
+      mutationListeners.add(onDraftAbort);
+      const subscriptions = [
+        sessionSource.subscribe(recheck),
+        front.low.limits.subscribe(recheck),
+        front.status.subscribe(recheck),
+        front.low.connection.epoch.subscribe(recheck),
+      ];
+      let detached = false;
+      const detach = () => {
+        if (detached) return;
+        detached = true;
+        mutationListeners.delete(onDraftAbort);
+        for (const unsubscribe of subscriptions) unsubscribe();
+        try {
+          signal?.removeEventListener('abort', onAbort);
+        } catch {
+          // Releasing a caller's signal must not replace the outcome of the reset.
+        }
+      };
+      try {
+        signal?.addEventListener('abort', onAbort, { once: true });
+        refreshStartAvailability();
+        requireValid();
+        let intent = makeIntent(session.check);
+        const checkOptions = { file: session.file, fresh: true, signal: ac.signal };
+        let checked = await front.check(intent, checkOptions);
+        requireValid();
+        const checkedIntent = makeIntent(checked);
+        if (checkedIntent.speed !== intent.speed) {
+          intent = checkedIntent;
+          checked = await front.check(intent, checkOptions);
+          requireValid();
+        }
+        if (startPaused && (intent.scenario || checked.scenario !== null)) {
+          throw resetError('start-paused-with-scenario', 'a scenario run cannot start paused');
+        }
+        if (checked.result !== 'passed') {
+          throw new ActionError(
+            'check-failed',
+            'configuration check did not pass for reset',
+            'refused',
+            checked.findings,
+          );
+        }
+        if (isRunActive(sessionSource.get())) {
+          stopped = true;
+          if (front.status.get().run !== 'stopping') {
+            await run.stop({ signal: ac.signal, timeoutMs });
+          }
+          requireValid();
+          await until(sessionSource, (current) => !isRunActive(current), {
+            signal: ac.signal,
+            timeoutMs,
+          });
+          requireValid();
+        }
+        // After handoff a new registration is expected. The guard still checks
+        // the original lifetime just before the actual start POST.
+        detach();
+        requireValid();
+        const forward: RunStartOptions = { file: session.file, signal, waitUntil, timeoutMs };
+        const guard: LaunchStartGuard = (limits) => validatePin() ?? validateLimits(limits);
+        Object.defineProperty(forward, launchStartGuard, { value: guard });
+        return await front.run.start(intent, forward);
+      } catch (error) {
+        throw ac.signal.aborted ? ac.signal.reason : actionError(error);
+      } finally {
+        detach();
+        launch = 'idle';
+        refreshStartAvailability();
+      }
+    },
+
     disconnectMonitorAndStart: async (
       disconnectOptions?: LaunchDraftDisconnectStartOptions,
     ): Promise<RunHandle> => {
@@ -1682,7 +1821,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         requirePassingCheck: disconnectOptions?.requirePassingCheck,
       };
 
-      const initialSnap = buildSnapshot();
+      const initialSnap = buildSnapshot(readPreferredSpeed());
       const initialCtrl = front.controls.get().start;
       const entryInstance = front.low.session.currentInstance();
       const entryRunId = front.low.session.session.get()?.id ?? null;
@@ -1827,8 +1966,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           );
         });
 
-      preStartInFlight = true;
-      disconnectingMonitor = true;
+      launch = preSendAc;
       try {
         // Attach abort listeners BEFORE commit() so synchronous re-entry inside subscribers is caught.
         mutationListeners.add(onDraftAbort);
@@ -1863,7 +2001,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         }
 
         const beforeFinal = currentSnapshot();
-        const finalPlan = buildProjection();
+        const finalPlan = buildProjection(readPreferredSpeed());
         const finalSnap = finalPlan.snapshot;
         const finalCtrl = front.controls.get().start;
         checkPreSend();
@@ -1905,14 +2043,11 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
         // The monitor's abort signal is private to the wait. Listener cleanup
         // can reenter, so run it in finally after either refusal or handoff to Front.
-        preStartInFlight = false;
-        disconnectingMonitor = false;
         return dispatchFrontStart(finalSnap.startRequest, finalPlan, finalPlan, startOptions);
       } finally {
         detachPreSendListeners();
-        if (preStartInFlight || disconnectingMonitor) {
-          preStartInFlight = false;
-          disconnectingMonitor = false;
+        if (launch === preSendAc) {
+          launch = 'idle';
           refreshStartAvailability();
         }
       }
@@ -1925,7 +2060,6 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       notifyInternalAbort('closed');
       mutationListeners.clear();
 
-      configsSeq += 1;
       const cAc = configsAbort;
       configsAbort = null;
       cAc?.abort(new ActionError('closed', 'the launch draft was disposed', 'refused'));
@@ -1933,8 +2067,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       abortInFlightScenarios(new ActionError('closed', 'the launch draft was disposed', 'refused'));
       abortInFlightCheck(new ActionError('closed', 'the launch draft was disposed', 'refused'));
 
-      preStartInFlight = false;
-      disconnectingMonitor = false;
+      launch = 'idle';
 
       for (const unsub of unsubs.splice(0, unsubs.length)) {
         unsub();

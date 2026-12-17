@@ -179,7 +179,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 
 部品の全部と属性は、[gui/client/README.md](../../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」にあります。`<vsil-slider>`・`<vsil-value>`・`<vsil-write>` のほかに、型付きの入力部品（`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-momentary>`）、バス別方向別遮断操作部品（`<vsil-bus-gates>`）、時間の操作、構成/シナリオ選択部品（`<vsil-variant-select>`・`<vsil-scenario-select>`・`<vsil-case-select>`・`<vsil-scenario-result>`）も用意されています。独自の画面から `variant` や型付きの `params` を渡すときは、`owner.draft.update({ variant, params })` を使うか、`front.run.start()` に `Intent`（同じ条件で再実行する場合は `session.intent`）を渡します。Vite などのバンドラー環境では同じベースライン CSS を `@vehicle-sil/gui-client/elements.css` から import でき、`@vehicle-sil/gui-client/vite` の `vehicleSilViteProxy()` で `/api`・`/ws`・`/vsil`・`/timeline`・`/panels`・`/can-exports` をまとめて `vehicle-sil-gui` へプロキシできます。
 
-以下の例では `const owner = document.querySelector("vsil-session")` とします。希望速度は `owner.speedPreference.setPreferred("max")` で指定します。
+以下の例では `const owner = document.querySelector("vsil-session")` とします。停止中に次回の目標速度を `owner.speedPreference.setPreferred("max")` で指定します。
 
 このページにはスクリプトがないので、`main.js` はもう使いません。`main.js` と `style.css` は消してかまいません（テンプレートにあるのは、「自分のスクリプト」と独自テーマの上書き見本としてです。その README を見てください）。`/vsil/vehicle-sil-elements.css` を読み込むと `[hidden]`・`.tabnum`・間隔・`.vsil-caution` とエラー表示の区別・`forced-colors` の既定スタイルが入り、テンプレートの `style.css` のように `data-*` 属性で上書き・差し替えできます。
 

@@ -1,6 +1,6 @@
 // Pure Step-0 parameter parsing, merging, and metadata validation helpers. Internal module.
 // Global `stageParameters` / `clearStagedParameters` / `stagedParameters` APIs were removed in v0.13.0:
-// Step-0 parameters are scoped per `front.run.start(..., { parameters })` / `ensurePaused(..., { parameters })` call.
+// Step-0 parameters are scoped per `front.run.start(..., { parameters })` call.
 import {
   ActionError,
   type RunState,
@@ -21,6 +21,10 @@ export interface ParsedStagedEntry {
 export interface ParameterMeta {
   readonly role: string;
   readonly writable: boolean;
+}
+
+export function parameterMetaFromCheck(role: string): ParameterMeta {
+  return { role, writable: role === 'input' || role === 'parameter' };
 }
 
 export function isVariableScalar(value: unknown): value is WriteValue {
@@ -180,10 +184,7 @@ export class CheckMetadataCache {
       if (!participant.name || !participant.variables) continue;
       for (const v of participant.variables) {
         hasAny = true;
-        map.set(`${participant.name}\u0000${v.name}`, {
-          role: v.causality,
-          writable: v.causality === 'input' || v.causality === 'parameter',
-        });
+        map.set(`${participant.name}\u0000${v.name}`, parameterMetaFromCheck(v.causality));
       }
     }
     if (!hasAny) return;
@@ -208,4 +209,8 @@ export class CheckMetadataCache {
 
 export function isActiveRunState(run: RunState): boolean {
   return run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
+}
+
+export function isRunBusy(run: RunState): boolean {
+  return isActiveRunState(run) || run === 'stopping';
 }

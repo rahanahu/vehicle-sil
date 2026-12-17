@@ -488,18 +488,27 @@ const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
 u.hash = '';
 const front = await connect({ baseUrl: u.href, token });
 try {
-  await front.run.start({ start_paused: true }, { file: 'forever.yaml' });
-  await until(front.status, (s) => s.link === 'online' && s.run === 'paused', { timeoutMs: 30_000 });
+  const run = await front.run.start(
+    { start_paused: true },
+    { file: 'forever.yaml', waitUntil: 'ready', timeoutMs: 30_000 },
+  );
+  const session = front.low.session.session.get();
+  const catalog = front.low.variables.state.get();
+  if (session?.id !== run.run_id || run.status.get().state !== 'paused' ||
+      session.launcherState?.holding !== true || session.launcherState.paused_at_ns !== 0n ||
+      catalog.run_id !== run.run_id || catalog.status !== 'ready') {
+    throw new Error('paused start completed before the target stopped at 0 ns and its catalog was ready');
+  }
   await until(
     front.low.variables.state,
     (v) => v.status === 'ready' && v.peers.length === 2 && v.peers.every((p) => p.connected && p.variables.length > 0),
     { timeoutMs: 30_000 },
   );
-  const throttle = front.variable('Engine.engine.throttle');
+  const throttle = run.variable('Engine.engine.throttle');
 
   // 1. Immediate write while paused before step 0 -> step(10) -> applied at 0 ms (zero sleep)
   const q1 = await throttle.enqueue(50);
-  await front.time.step(10);
+  await run.time.step(10);
   const r1 = await q1.applied();
 
   // 2. Competing scheduled writes at 50 ms and 100 ms -> writing stays true until both apply
@@ -507,16 +516,16 @@ try {
   const q3 = await throttle.enqueue(20, { atMs: 100 });
   const writingBefore50 = throttle.get().writing;
 
-  await front.time.runUntil(50);
+  await run.time.runUntil(50);
   const r2 = await q2.applied();
   const writingAt50 = throttle.get().writing;
 
-  await front.time.runUntil(100);
+  await run.time.runUntil(100);
   const r3 = await q3.applied();
   const writingAt100 = throttle.get().writing;
 
-  await front.run.stop();
-  await until(front.status, (s) => s.run === 'ended' || s.run === 'crashed', { timeoutMs: 30_000 });
+  await run.stop();
+  await run.done({ timeoutMs: 30_000 });
   console.log(JSON.stringify({ r1, r2, r3, writingBefore50, writingAt50, writingAt100 }));
 } finally {
   front.close();
@@ -865,7 +874,7 @@ u.hash = '';
 const f1 = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 20_000 });
 const f2 = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 20_000 });
 try {
-  const run = await f1.run.ensurePaused({ start_paused: true }, { file: 'simulation.yaml', timeoutMs: 20_000 });
+  const run = await f1.run.start({ start_paused: true }, { file: 'simulation.yaml', waitUntil: 'ready', timeoutMs: 20_000 });
   const run2 = f2.run.current();
   if (!run2 || run2.run_id !== run.run_id) {
     throw new Error(`f2 did not observe active run ${run.run_id}`);
@@ -953,7 +962,7 @@ try {
   }
 
   // 6. Start a second run -> replaced handle refuses readSnapshot with 0-HTTP session-changed.
-  const runB = await f1.run.ensurePaused({ start_paused: true }, { file: 'simulation.yaml', timeoutMs: 20_000 });
+  const runB = await f1.run.start({ start_paused: true }, { file: 'simulation.yaml', waitUntil: 'ready', timeoutMs: 20_000 });
   let replacedCode = null;
   try {
     await run.readSnapshot({ demand: 'Engine.engine.demand' });
@@ -1009,9 +1018,9 @@ u.hash = '';
 const f1 = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 30_000 });
 const f2 = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 30_000 });
 try {
-  const run = await f1.run.ensurePaused(
+  const run = await f1.run.start(
     { start_paused: true, record_can: true },
-    { file: 'forever.yaml', timeoutMs: 30_000 },
+    { file: 'forever.yaml', waitUntil: 'ready', timeoutMs: 30_000 },
   );
   const run2 = f2.run.current();
   if (!run2 || run2.run_id !== run.run_id) {

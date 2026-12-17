@@ -888,7 +888,7 @@ SEMANTIC_CHECKS = {
     "stop-force": _assert_stop_ack(True),
     "stop-ended": _assert_stop_ack(False),
     "time": lambda e: e["status"] == 200 and e["response"] == {"run_id": "1", "command": {"command": "step", "ms": 25}},
-    "write": lambda e: e["status"] == 200 and e["response"] == {"run_id": "1", "operation": 1},
+    "write": lambda e: e["status"] == 200 and e["response"] == {"run_id": "1", "operation": 1, "all_queued": True},
     "error-already-running": _assert_http_error(409, "already-running", detail_is_none=True),
     "error-check-failed": _assert_http_error(422, "check-failed", detail_keys={"result", "findings"}),
     "error-commands-changed": _assert_http_error(403, "commands-changed", detail_keys={"result", "commands", "findings"}),

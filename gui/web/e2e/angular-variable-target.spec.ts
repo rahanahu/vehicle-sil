@@ -167,6 +167,37 @@ for (const dense of [false, true]) {
       });
     });
 
+    if (!dense) {
+      test('a held digit cannot restart the numeric slider edit on a new Run', async ({ page }) => {
+        const field = widget(page, 'Engine', range).getByTestId('slider-number-input');
+        await field.fill('');
+        await page.keyboard.down('5');
+        await swap(page);
+        await page.keyboard.down('5');
+        await page.keyboard.up('5');
+        await page.keyboard.press('Enter');
+        await verifyRecovery(page, { Engine: { [range]: 42 } }, async () => {
+          await field.fill('42');
+          await page.keyboard.press('Enter');
+        });
+      });
+    }
+
+    test('a held digit cannot restart a draft on another Run', async ({ page }) => {
+      const field = control(page, count, 'dense-number-input');
+      const commit = dense ? 'Tab' : 'Enter';
+      await field.fill('');
+      await page.keyboard.down('5');
+      await swap(page);
+      await page.keyboard.down('5');
+      await page.keyboard.up('5');
+      await page.keyboard.press(commit);
+      await verifyRecovery(page, { Engine: { [count]: 42 } }, async () => {
+        await field.fill('42');
+        await page.keyboard.press(commit);
+      });
+    });
+
     for (const commit of dense ? ['Enter', 'blur'] : ['Enter', 'button']) {
       test(`number ${commit} across an instance change`, async ({ page }) => {
         const field = control(page, count, 'dense-number-input');

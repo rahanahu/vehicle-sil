@@ -14,6 +14,7 @@ import { ControlBar } from './control-bar';
 import { Layout, WidthClass } from './core/layout/layout';
 import { SOCKET_FACTORY } from './core/session/gui-client';
 import { RunCommands } from './core/session/run-commands';
+import { RunInputLifetime, RunInputPin } from './core/session/run-input-lifetime';
 import { THEME_STORAGE_KEY } from './core/theme/theme-choice';
 import { ACTION_GUARD } from './run/run-outcome';
 import {
@@ -175,6 +176,93 @@ describe('App', () => {
     const maxBtn = query(element, 'header-speed-max') as HTMLButtonElement;
     maxBtn.click();
     expect(m.calls.setSpeed[1]).toEqual({ value: 'max', target: runTarget });
+
+    const custom = query(element, 'header-custom-speed') as HTMLInputElement;
+    custom.value = '3.5';
+    custom.dispatchEvent(new Event('input'));
+    (query(element, 'header-custom-speed-apply') as HTMLButtonElement).click();
+    expect(m.calls.setSpeed[2]).toEqual({ value: 3.5, target: runTarget });
+    custom.value = '20';
+    custom.dispatchEvent(new Event('input'));
+    (query(element, 'header-custom-speed-apply') as HTMLButtonElement).click();
+    expect(m.calls.setSpeed).toHaveLength(3);
+  });
+
+  it('drops a custom speed edited for an old run, including repeated keys', async () => {
+    m.target.set({ instance: 'i1', run_id: 'a' });
+    m.status.set(onlineStatus({ run: 'running', run_id: 'a', file: 'sim.yaml' }));
+    m.setControl('speed', {
+      ok: true,
+      reason: null,
+      caution: null,
+      min: 0.5,
+      max: 10,
+      fastest: true,
+    });
+    const fixture = TestBed.createComponent(App);
+    await fixture.whenStable();
+    const element = fixture.nativeElement as HTMLElement;
+    const custom = query(element, 'header-custom-speed') as HTMLInputElement;
+    const apply = query(element, 'header-custom-speed-apply') as HTMLButtonElement;
+    custom.dispatchEvent(new KeyboardEvent('keydown', { key: '2' }));
+    custom.value = '2.75';
+    custom.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    m.target.set({ instance: 'i1', run_id: 'b' });
+    m.status.set(onlineStatus({ run: 'running', run_id: 'b', file: 'sim.yaml' }));
+    TestBed.tick();
+    expect(custom.value).toBe('');
+    custom.dispatchEvent(new KeyboardEvent('keydown', { key: '2', repeat: true }));
+    custom.value = '2';
+    custom.dispatchEvent(new Event('input'));
+    apply.click();
+    expect(m.calls.setSpeed).toEqual([]);
+    custom.dispatchEvent(new KeyboardEvent('keydown', { key: '3' }));
+    custom.value = '3';
+    custom.dispatchEvent(new Event('input'));
+    apply.click();
+    expect(m.calls.setSpeed).toEqual([{ value: 3, target: { instance: 'i1', run_id: 'b' } }]);
+    expect(custom.value).toBe('');
+  });
+
+  it('drops a custom speed after reconnecting to the same run', async () => {
+    const epoch = signal(1);
+    const origins = new WeakMap<RunInputPin, number>();
+    m.target.set({ instance: 'i1', run_id: 'a' });
+    m.status.set(onlineStatus({ run: 'running', run_id: 'a', file: 'sim.yaml' }));
+    m.setControl('speed', {
+      ok: true,
+      reason: null,
+      caution: null,
+      min: 0.5,
+      max: 10,
+      fastest: true,
+    });
+    const current = (pin: RunInputPin | null): pin is RunInputPin =>
+      !!pin && origins.get(pin) === epoch();
+    TestBed.overrideProvider(RunInputLifetime, {
+      useValue: {
+        capture: () => {
+          const pin = { target: m.target(), ready: true };
+          origins.set(pin, epoch());
+          return pin;
+        },
+        isCurrent: current,
+        isSameRun: current,
+      },
+    });
+    const fixture = TestBed.createComponent(App);
+    await fixture.whenStable();
+    const element = fixture.nativeElement as HTMLElement;
+    const custom = query(element, 'header-custom-speed') as HTMLInputElement;
+    custom.value = '2.75';
+    custom.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    epoch.set(2);
+    TestBed.tick();
+    expect(custom.value).toBe('');
+    (query(element, 'header-custom-speed-apply') as HTMLButtonElement).click();
+    expect(m.calls.setSpeed).toEqual([]);
   });
 
   it('gates outcome pill on FrontStatus.link even after WebSocket opens', async () => {

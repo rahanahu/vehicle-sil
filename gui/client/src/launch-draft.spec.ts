@@ -92,6 +92,188 @@ describe('createLaunchDraft', () => {
 
   const fixedDraft = { mode: 'fixed', file: 'sim.yaml', loadScenarios: 'on-demand' } as const;
 
+  it('settles the sent start even if the external speed getter becomes unavailable', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+    let unreadable = false;
+    const draft = createLaunchDraft(rig.front, {
+      ...fixedDraft,
+      preferredSpeed: {
+        get: () => {
+          if (unreadable) throw new Error('speed source is unavailable');
+          return 2;
+        },
+        subscribe: () => () => undefined,
+      },
+    });
+    const stopWatch = rig.front.low.run.starting.subscribe((starting) => {
+      if (starting) unreadable = true;
+    });
+    const start = draft.start();
+    const sent = rig.http.expectOne('api/run');
+    expect(sent.request.body).toMatchObject({ speed: 2 });
+    sent.flush({ instance: 'x', run_id: '2' });
+    await rig.deliver({ type: 'session', session: summary({}, '2') });
+    await expect(start).resolves.toMatchObject({ run_id: '2' });
+    await rig.deliver({
+      type: 'session',
+      session: { ...endedSession('2'), allowed: serverAllowed(4, startOk) },
+    });
+    expect(draft.get().canStart).toBe(true);
+    unreadable = false;
+    stopWatch();
+    await acceptRetry(rig, draft, false);
+    draft.dispose();
+  });
+
+  it.each([false, true])(
+    'resets the same run after a fresh check and observed end (start paused: %s)',
+    async (paused) => {
+      const rig = await harness.open();
+      await rig.deliver(
+        helloMsg({
+          session: summary({
+            file: 'registered.yaml',
+            intent: { variant: 'registered', speed: 4, start_paused: !paused },
+            launcher_state: stateEvent(1, { speed: 3 }),
+          }),
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+        { type: 'synced', run_id: '1', last_seq: 11 },
+      );
+      const pref = createSpeedPreference(rig.front);
+      const draft = createLaunchDraft(rig.front, { ...fixedDraft, preferredSpeed: pref.preferred });
+      expect(draft.get().canEdit).toBe(false);
+      draft.update({ variant: 'unrelated', start_paused: paused });
+      const reset = draft.resetRun({ instance: 'x', run_id: '1' });
+      const expected = {
+        file: 'registered.yaml',
+        variant: 'registered',
+        speed: 3,
+        ...(paused ? { start_paused: true } : {}),
+      };
+      const check = rig.http.expectOne('api/check');
+      expect(check.request.body).toMatchObject(expected);
+      if (!paused) expect(check.request.body).not.toHaveProperty('start_paused');
+      rig.http.expectNone('api/stop-session');
+      check.flush(makeCheckResponse('registered.yaml'));
+      await rig.turn();
+
+      const stop = rig.http.expectOne('api/stop-session');
+      expect(stop.request.body).toMatchObject({ instance: 'x', run_id: '1' });
+      stop.flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
+      rig.http.expectNone('api/run');
+      await rig.deliver({
+        type: 'session',
+        session: { ...endedSession('1', 'registered.yaml'), allowed: serverAllowed(4, startOk) },
+      });
+      const started = rig.http.expectOne('api/run');
+      expect(started.request.body).toMatchObject({
+        ...expected,
+        if_current: { instance: 'x', run_id: '1' },
+      });
+      if (!paused) expect(started.request.body).not.toHaveProperty('start_paused');
+      started.flush({ instance: 'x', run_id: '2' });
+      await rig.deliver({ type: 'session', session: summary({ file: 'registered.yaml' }, '2') });
+      await expect(reset).resolves.toMatchObject({ run_id: '2' });
+      expect(draft.get().selection).toMatchObject({ variant: 'unrelated', start_paused: paused });
+      draft.dispose();
+      pref.dispose();
+    },
+  );
+
+  it('reads the speed at reset entry and aborts if limits change before Stop transport', async () => {
+    const rig = await harness.running(stateEvent(1, { speed: 2 }));
+    const pref = createSpeedPreference(rig.front);
+    const reload = rig.front.low.loadApp();
+    const response = rig.http.expectOne('api/app');
+    const app = harness.app() as { limits: Record<string, unknown> };
+    const unsub = rig.front.low.run.currentStopping.subscribe((stopping) => {
+      if (stopping) response.flush({ ...app, limits: { ...app.limits, speed_max: 1.5 } });
+    });
+    let reset: Promise<unknown> | undefined;
+    pref.preferred.subscribe((speed) => {
+      if (speed === 3) reset = draft.resetRun({ instance: 'x', run_id: '1' });
+    });
+    const draft = createLaunchDraft(rig.front, { ...fixedDraft, preferredSpeed: pref.preferred });
+    await rig.deliver(harness.event(stateEvent(2, { paused: true, speed: 3 })));
+    expect(draft.get().launchPhase).toBe('resetting');
+    const check = rig.http.expectOne('api/check');
+    expect(check.request.body).toMatchObject({ speed: 3 });
+    const refusal = expect(reset).rejects.toMatchObject({ code: 'invalid-speed' });
+    check.flush(makeCheckResponse('sim-a.yaml'));
+    await refusal;
+    await reload;
+    rig.http.expectNone('api/stop-session');
+    rig.http.expectNone('api/run');
+    expect(draft.get().launchPhase).toBe('idle');
+    unsub();
+    draft.dispose();
+    pref.dispose();
+  });
+
+  it('refuses a registered scenario and start-paused without stopping the current run', async () => {
+    const rig = await harness.open();
+    await rig.deliver(
+      helloMsg({
+        session: summary({ intent: { scenario: 'scenarios/static.yaml' } }),
+        allowed: serverAllowed(1, alreadyRunning),
+      }),
+      { type: 'synced', run_id: '1', last_seq: 11 },
+    );
+    const draft = createLaunchDraft(rig.front, { ...fixedDraft, initial: { start_paused: true } });
+    const reset = draft.resetRun({ instance: 'x', run_id: '1' });
+    const refused = expect(reset).rejects.toMatchObject({
+      code: 'start-paused-with-scenario',
+      outcome: 'refused',
+    });
+    const check = rig.http.expectOne('api/check');
+    expect(check.request.body).toMatchObject({
+      start_paused: true,
+      scenario: 'scenarios/static.yaml',
+    });
+    check.flush(makeCheckResponse('sim-a.yaml'));
+    await refused;
+    rig.http.expectNone('api/stop-session');
+    rig.http.expectNone('api/run');
+    draft.dispose();
+  });
+
+  it('abandons reset when a replacement run starts and finishes before the stop response', async () => {
+    const rig = await harness.running();
+    const draft = createLaunchDraft(rig.front, fixedDraft);
+    const reset = draft.resetRun({ instance: 'x', run_id: '1' });
+    const refused = expect(reset).rejects.toMatchObject({
+      code: 'session-changed',
+      outcome: 'unknown',
+    });
+    rig.http.expectOne('api/check').flush(makeCheckResponse('sim-a.yaml'));
+    await rig.turn();
+    const stop = rig.http.expectOne('api/stop-session');
+    expect(stop.request.body).toMatchObject({ instance: 'x', run_id: '1' });
+    await rig.deliver(
+      { type: 'session', session: summary({}, '2') },
+      { type: 'session', session: { ...endedSession('2'), allowed: serverAllowed(4, startOk) } },
+    );
+    await refused;
+    rig.http.expectNone('api/run');
+    rig.http.expectNone('api/stop-session');
+    expect(rig.front.status.get()).toMatchObject({ run: 'ended', run_id: '2' });
+    expect(draft.get().canStart).toBe(true);
+
+    const next = draft.resetRun({ instance: 'x', run_id: '2' });
+    rig.http.expectOne('api/check').flush(makeCheckResponse('sim-a.yaml'));
+    await rig.turn();
+    rig.http.expectNone('api/stop-session');
+    const start = rig.http.expectOne('api/run');
+    expect(start.request.body).toMatchObject({ if_current: { instance: 'x', run_id: '2' } });
+    start.flush({ instance: 'x', run_id: '3' });
+    await rig.deliver({ type: 'session', session: summary({}, '3') });
+    await expect(next).resolves.toMatchObject({ run_id: '3' });
+    draft.dispose();
+  });
+
   const acceptRetry = async (
     rig: Awaited<ReturnType<typeof harness.open>>,
     draft: LaunchDraft,
@@ -1108,7 +1290,7 @@ describe('createLaunchDraft', () => {
 
     // 1. Pre-send mutation during stopCanMonitor() aborts with draft-changed/refused and 0 POST /api/run
     const p1 = draft.disconnectMonitorAndStart();
-    expect(draft.get().disconnectingMonitor).toBe(true);
+    expect(draft.get().launchPhase === 'disconnecting').toBe(true);
     expect(draft.previewStart({ record_can: true }).canStart).toBe(false);
     await expect(draft.start({ override: { record_can: true } })).rejects.toMatchObject({
       code: 'busy',
@@ -1123,7 +1305,7 @@ describe('createLaunchDraft', () => {
     const stopReq1 = rig.http.expectOne('api/can-monitor/stop');
     draft.update({ start_paused: true });
     await expect(p1).rejects.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
-    expect(draft.get().disconnectingMonitor).toBe(false);
+    expect(draft.get().launchPhase === 'disconnecting').toBe(false);
     stopReq1.flush({ instance: 'x', monitor: null });
     await rig.turn();
     expect(rig.http.requests.filter((p) => p.request.path === 'api/run')).toHaveLength(0);
@@ -1132,10 +1314,10 @@ describe('createLaunchDraft', () => {
     const p2 = draft.disconnectMonitorAndStart({ monitorTimeoutMs: 1000 });
     rig.http.expectOne('api/can-monitor/stop').flush({ instance: 'x', monitor: null });
     await rig.turn();
-    expect(draft.get().disconnectingMonitor).toBe(true);
+    expect(draft.get().launchPhase === 'disconnecting').toBe(true);
     draft.update({ record_can: true });
     await expect(p2).rejects.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
-    expect(draft.get().disconnectingMonitor).toBe(false);
+    expect(draft.get().launchPhase === 'disconnecting').toBe(false);
     expect(rig.http.requests.filter((p) => p.request.path === 'api/run')).toHaveLength(0);
 
     // 3. Pre-send dispose during stopCanMonitor() rejects closed/refused with 0 POST /api/run
@@ -1162,7 +1344,7 @@ describe('createLaunchDraft', () => {
       code: 'can-monitor-active',
       outcome: 'refused',
     });
-    expect(draft.get().disconnectingMonitor).toBe(false);
+    expect(draft.get().launchPhase === 'disconnecting').toBe(false);
     expect(rig.http.requests.filter((p) => p.request.path === 'api/run')).toHaveLength(0);
 
     // 5. Post-send boundary: once front.run.start() is dispatched after monitor clears,
@@ -1174,7 +1356,7 @@ describe('createLaunchDraft', () => {
     await rig.turn();
 
     const runReq = rig.http.expectOne('api/run');
-    expect(draft.get().disconnectingMonitor).toBe(false);
+    expect(draft.get().launchPhase === 'disconnecting').toBe(false);
     expect(runReq.request.body).toMatchObject({
       file: 'sim-a.yaml',
       start_paused: true,
@@ -1251,6 +1433,43 @@ describe('createLaunchDraft', () => {
 
     // Front was NOT closed by draft.dispose()
     expect(rig.front.status.get().link).toBe('online');
+  });
+
+  it('refuses a mixed Step-0 batch atomically and accepts the next parameter for the checked file', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+    const draft = createLaunchDraft(rig.front, fixedDraft);
+    const check = draft.check();
+    rig.http.expectOne('api/check').flush(
+      makeCheckResponse('sim.yaml', {
+        participants: [
+          {
+            name: 'ecu.a',
+            required: true,
+            enabled: true,
+            step_ms: 10,
+            status: 'described',
+            variables: [
+              { name: 'gain', type: 'real', causality: 'parameter', builtin: false },
+              { name: 'demand', type: 'real', causality: 'input', builtin: false },
+            ],
+          },
+        ],
+      }),
+    );
+    await check;
+    const gain = { peer: 'ecu.a', name: 'gain', value: 2 };
+    const before = draft.get();
+    expect(() => draft.stageParameters([gain, { ...gain, name: 'demand' }])).toThrowError(
+      expect.objectContaining({ code: 'not-parameter', outcome: 'refused' }),
+    );
+    expect(draft.get()).toBe(before);
+    draft.stageParameters([gain]);
+    expect(draft.get().revision).toBe(before.revision + 1);
+    expect(draft.get().startRequest?.parameters).toEqual([gain]);
+    rig.http.expectNone('api/write');
+    rig.http.expectNone('api/run');
+    draft.dispose();
   });
 
   it('keeps checkMode on-demand silent, never leaks if_current/parameters into check, and handles scenarioStatus idle', async () => {
@@ -1360,7 +1579,7 @@ describe('createLaunchDraft', () => {
       last_seq: 0,
     });
 
-    // 1. disconnectMonitorAndStart: subscriber mutates on disconnectingMonitor === true -> 0 POST /api/can-monitor/stop
+    // 1. disconnectMonitorAndStart: subscriber mutates on disconnecting phase -> 0 POST /api/can-monitor/stop
     const d1 = createLaunchDraft(rig.front, {
       mode: 'fixed',
       file: 'a.yaml',
@@ -1368,7 +1587,7 @@ describe('createLaunchDraft', () => {
     });
     let mutatedOnDisconnect = false;
     d1.subscribe((snap) => {
-      if (!mutatedOnDisconnect && snap.disconnectingMonitor) {
+      if (!mutatedOnDisconnect && snap.launchPhase === 'disconnecting') {
         mutatedOnDisconnect = true;
         d1.update({ strict: true });
       }
@@ -1380,7 +1599,7 @@ describe('createLaunchDraft', () => {
     expect(rig.http.requests.filter((r) => r.request.path === 'api/can-monitor/stop')).toHaveLength(
       0,
     );
-    expect(d1.get().disconnectingMonitor).toBe(false);
+    expect(d1.get().launchPhase === 'disconnecting').toBe(false);
     d1.dispose();
 
     // 2. check(): subscriber mutates on check.status === 'loading' -> 0 POST /api/check
@@ -1679,8 +1898,8 @@ describe('createLaunchDraft', () => {
     await rig.deliver({ type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) });
     await expect(p1).resolves.toMatchObject({ code: 'boom', outcome: 'refused' });
 
-    // Snapshot MUST recover canStart === true and disconnectingMonitor === false
-    expect(draft.get().disconnectingMonitor).toBe(false);
+    // Snapshot MUST recover canStart === true and idle phase
+    expect(draft.get().launchPhase === 'disconnecting').toBe(false);
     expect(draft.get().canStart).toBe(true);
 
     // Next valid start() works immediately
@@ -1732,12 +1951,12 @@ describe('createLaunchDraft', () => {
           : expect(start).rejects.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
       rig.http.expectOne('api/can-monitor/stop').flush({ instance: 'x', monitor: null });
       await rig.turn();
-      expect(draft.get().disconnectingMonitor).toBe(true);
+      expect(draft.get().launchPhase === 'disconnecting').toBe(true);
       rig.http.expectNone('api/run');
       await rig.deliver({ type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) });
       rig.http.expectNone('api/run');
       await result;
-      expect(draft.get()).toMatchObject({ disconnectingMonitor: false, canStart: true });
+      expect(draft.get()).toMatchObject({ launchPhase: 'idle', canStart: true });
 
       const retry = draft.start();
       const sent = rig.http.expectOne('api/run');
@@ -1765,7 +1984,10 @@ describe('createLaunchDraft', () => {
       });
       const draft = createLaunchDraft(rig.front, fixedDraft);
       const unsubscribe = draft.subscribe((snap) => {
-        if (snap.disconnectingMonitor || rig.front.controls.get().start.reason?.code !== 'busy')
+        if (
+          snap.launchPhase === 'disconnecting' ||
+          rig.front.controls.get().start.reason?.code !== 'busy'
+        )
           return;
         unsubscribe();
         rig.http.expectNone('api/run');
@@ -1780,13 +2002,13 @@ describe('createLaunchDraft', () => {
       if (kind === 'monitor') {
         rig.http.expectOne('api/can-monitor/stop').flush({ instance: 'x', monitor: null });
         await rig.turn();
-        expect(draft.get().disconnectingMonitor).toBe(true);
+        expect(draft.get().launchPhase === 'disconnecting').toBe(true);
         rig.http.expectNone('api/run');
         await rig.deliver({ type: 'allowed', run_id: null, allowed: serverAllowed(2, startOk) });
       }
       rig.http.expectNone('api/run');
       await result;
-      expect(draft.get()).toMatchObject({ canStart: true, disconnectingMonitor: false });
+      expect(draft.get()).toMatchObject({ canStart: true, launchPhase: 'idle' });
       await acceptRetry(rig, draft, true);
       draft.dispose();
     },
@@ -2232,7 +2454,7 @@ describe('createLaunchDraft', () => {
     await expect(p).resolves.toMatchObject({ code: 'draft-changed', outcome: 'refused' });
     stopReq.flush({ instance: 'x', monitor: null });
     await rig.turn();
-    expect(draft.get().disconnectingMonitor).toBe(false);
+    expect(draft.get().launchPhase === 'disconnecting').toBe(false);
     expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
 
     // Next fresh start() recovers cleanly and carries the updated if_current { instance: 'x', run_id: '7' }

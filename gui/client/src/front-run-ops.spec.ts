@@ -2281,7 +2281,7 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       return startHandle;
     }
 
-    it('shares consumed state across start(), current(), attach(), and join-existing ensurePaused() (both directions, partial/ok) before WS holding=false arrives, while preserving staged_operation and WS-first control', async () => {
+    it('shares consumed state across start(), current(), and attach() (both directions, partial/ok) before WS holding=false arrives, while preserving staged_operation and WS-first control', async () => {
       const rig = await open();
       await rig.deliver(helloMsg({ instance: 'inst-1', session: null }), {
         type: 'synced',
@@ -2293,10 +2293,8 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       const startH = await bootStagedHoldRun(rig, 'run-ext4-a', 11);
       const currentH = rig.front.run.current()!;
       const attachedH = rig.front.run.attach(startH.target);
-      const joinedH = await rig.front.run.ensurePaused({});
       expect(currentH.staged_operation?.seq).toBe(11);
       expect(attachedH.staged_operation?.seq).toBe(11);
-      expect(joinedH.staged_operation?.seq).toBe(11);
 
       const step1P = startH.stepAndRead({ stepMs: 10 });
       const req1 = rig.http.expectOne(buildStepAndReadPath('run-ext4-a'));
@@ -2335,8 +2333,8 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       expect(res1.status).toBe('partial');
 
       // Without WS holding=false arriving yet, all sibling handles AND newly acquired handles must NOT resend staged_operation_seq.
-      const joinedAfterH = await rig.front.run.ensurePaused({});
-      for (const h of [currentH, attachedH, joinedH, joinedAfterH]) {
+      const attachedAfterH = rig.front.run.attach(startH.target);
+      for (const h of [currentH, attachedH, attachedAfterH]) {
         expect(h.staged_operation?.seq).toBe(11);
         const p = h.stepAndRead({ stepMs: 10 });
         const req = rig.http.expectOne(buildStepAndReadPath('run-ext4-a'));
@@ -2346,12 +2344,12 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       }
       expect(startH.staged_operation?.seq).toBe(11);
 
-      // 2) Reverse order: joined handle completes with ok/applied while WS still has holding=true -> startHandle & current() do not resend.
+      // 2) Reverse order: attached handle completes with ok/applied while WS still has holding=true -> startHandle & current() do not resend.
       await rig.deliver(endSessionMsg('run-ext4-a'));
       const startRev = await bootStagedHoldRun(rig, 'run-ext4-rev', 12);
-      const joinedRev = await rig.front.run.ensurePaused({});
+      const attachedRev = rig.front.run.attach(startRev.target);
       const currentRev = rig.front.run.current()!;
-      const rev1P = joinedRev.stepAndRead({ stepMs: 10 });
+      const rev1P = attachedRev.stepAndRead({ stepMs: 10 });
       const revReq1 = rig.http.expectOne(buildStepAndReadPath('run-ext4-rev'));
       expect(revReq1.request.body).toMatchObject({ staged_operation_seq: 12 });
       revReq1.flush(
@@ -2401,8 +2399,8 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       await rig.deliver(
         event(pausedAt(2, 10, 2, { holding: false, phase: 'running' }), 'run-ext4-ws'),
       );
-      const joinedWs = await rig.front.run.ensurePaused({});
-      for (const h of [startWs, joinedWs]) {
+      const currentWs = rig.front.run.current()!;
+      for (const h of [startWs, currentWs]) {
         expect(h.staged_operation?.seq).toBe(13);
         const p = h.stepAndRead({ stepMs: 10 });
         const req = rig.http.expectOne(buildStepAndReadPath('run-ext4-ws'));

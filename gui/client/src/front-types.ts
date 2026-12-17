@@ -1,3 +1,4 @@
+import type { ManualInputs } from './manual-inputs';
 // Shapes of the front door (`connect()` in front.ts). Data fields use the wire's names (snake_case: the same words as
 // the launcher's `state` event and the GUI server's `allowed`); functions use JavaScript's (`forceStop`, `runUntil`).
 import type { ClientCan } from './can';
@@ -346,7 +347,7 @@ export type VariableWrite =
   | { readonly peer: string; readonly name: string; readonly value: WriteValue }
   | { readonly variable: string; readonly value: WriteValue };
 
-/** Step-0 parameter values passed to `front.run.start(..., { parameters })` or `front.run.ensurePaused(..., { parameters })`. */
+/** Step-0 parameter values passed to `front.run.start(..., { parameters })`. */
 export type StagedParameterInput = FlatVariableWrites | readonly VariableWrite[];
 
 /** Options for `front.run.start(intent, options)`. */
@@ -357,37 +358,13 @@ export interface RunStartOptions {
   /**
    * `'accepted'` (default): resolves as soon as both `POST api/run` Ack and WebSocket `session` registration match the started `(instance, run_id)`
    * (safe for fast-finishing scenario runs and `manual` participant waits).
-   * `'ready'`: additionally waits until `run` reaches `'running'` or `'paused'` (and variables catalog is ready/off).
+   * `'ready'`: waits for the same run and its variable catalog (ready/off). With `start_paused: true`,
+   * it also waits for the launcher's actual stop point on the same connection. Otherwise the run must
+   * reach `'running'` or `'paused'`.
    */
   readonly waitUntil?: 'accepted' | 'ready' | undefined;
   readonly signal?: AbortSignalLike | undefined;
   readonly timeoutMs?: number | undefined;
-  /** Compile-time guard rejecting removed v0.12 `onStarted` callback (`start()` now resolves to `RunHandle`). */
-  readonly onStarted?: never;
-}
-
-/** Policy when `front.run.ensurePaused()` finds an already-active run on the server. */
-export type ExistingRunPolicy = 'join-compatible' | 'join-any' | 'refuse';
-
-/** Options for `front.run.ensurePaused(intent, options)`. */
-export interface EnsurePausedOptions extends Omit<RunStartOptions, 'waitUntil'> {
-  /**
-   * How to handle an already-active run:
-   * - `'join-compatible'` (default): pauses and joins if `file`, `record_can`, `record_events`, `scenario`, `case`, `variant`
-   *   match and `parameters` is omitted (staging `parameters` onto an existing active run, including `holding` at
-   *   `t = 0`, is not permitted and rejects with `ActionError('run-mismatch', ..., 'refused')`).
-   * - `'join-any'`: pauses and joins whatever run is active regardless of `intent`/`file`.
-   * - `'refuse'`: rejects with `ActionError('already-running', ..., 'refused')` instead of pausing or joining an existing run.
-   */
-  readonly onExisting?: ExistingRunPolicy | undefined;
-  /**
-   * When `true`, checks writability both before issuing `pause()` and immediately before completion:
-   * rejects with `ActionError('scenario-running', ..., 'refused')` if blocked before `pause()` (zero side effects),
-   * or `ActionError('scenario-running', ..., 'unknown')` (preserving known target/stage in `detail`, without auto-`stop`) if writability is lost after `pause()` acceptance or run start.
-   */
-  readonly requireWritable?: boolean | undefined;
-  /** Compile-time guard: `ensurePaused()` always waits until paused and variables ready/off. */
-  readonly waitUntil?: never;
 }
 
 /** Options for `run.ready(options)`. */
@@ -462,8 +439,6 @@ export interface RunHandle {
   readonly run_id: string;
   readonly target: RunTarget;
   readonly file: string | null;
-  /** True when `ensurePaused()`, `current()`, or `attach()` bound to an already-existing run instead of starting a new one. */
-  readonly joined_existing: boolean;
   /** True only while this run is `'starting' | 'waiting' | 'running' | 'paused'` (`false` on `'stopping' | 'ended' | 'crashed' | 'replaced'`). */
   readonly active: boolean;
   readonly timeline_url: string | null;
@@ -950,14 +925,10 @@ export interface FrontRun {
   /**
    * Starts a new simulation run via conditional start (`if_current: { instance, run_id }`) and resolves with its
    * `RunHandle` once both HTTP Ack and WS `session` registration match (or `'ready'` when requested). Post-start
-   * failures reject with `outcome: 'unknown'` and known target/seq WITHOUT automatically stopping the run.
+   * failures reject with `outcome: 'unknown'` and the known target/seq. An active run causes an
+   * `already-running` refusal.
    */
   start(intent?: Intent, options?: RunStartOptions): Promise<RunHandle>;
-  /**
-   * One-line entry point for interactive debugging: starts a new paused run (via conditional `if_current`) with
-   * variables ready, or safely pauses and joins a compatible active run (`onExisting` defaults to `'join-compatible'`).
-   */
-  ensurePaused(intent?: Intent, options?: EnsurePausedOptions): Promise<RunHandle>;
   /** Returns the memoized `RunHandle` of the currently active run (`'starting' | 'waiting' | 'running' | 'paused'`), or `null`. */
   current(): RunHandle | null;
   /** Creates or retrieves a `RunHandle` pinned to an explicit `RunTarget` (an unknown target stays read-only and never auto-promotes). */
@@ -1154,6 +1125,8 @@ export interface RangeInputLike {
 
 /** Options for `variable.bindRange(input, options)` (bidirectional range-slider binding with automatic Run-pinning). */
 export interface BindRangeOptions {
+  /** Screen-local paused edits; share with the controls that advance time. */
+  readonly manual?: ManualInputs | undefined;
   /** Automatically unbinds all DOM and variable listeners when aborted. */
   readonly signal?: AbortSignalLike | undefined;
   /** Requested server watch interval in ms (`20..60_000`). */

@@ -122,7 +122,10 @@ function subscribeFake<T>(
 
 export class Cell<T> implements Readable<T> {
   readonly listeners = new Set<(value: T) => void>();
-  constructor(private value: T) {}
+  constructor(
+    private value: T,
+    private readonly beforeSet?: (next: T, previous: T) => void,
+  ) {}
   get = (): T => this.value;
   subscribe = (listener: (value: T) => void, options?: SubscribeOptions): (() => void) =>
     subscribeFake(
@@ -135,6 +138,7 @@ export class Cell<T> implements Readable<T> {
       options,
     );
   set(value: T): void {
+    this.beforeSet?.(value, this.value);
     this.value = value;
     for (const listener of [...this.listeners]) {
       if (this.listeners.has(listener)) listener(value);
@@ -263,16 +267,25 @@ export interface FakeFront extends Front {
 }
 
 export function fakeFront(): FakeFront {
-  const status = new Cell<FrontStatus>({
-    link: 'online',
-    run: 'none',
-    run_id: null,
-    target: null,
-    file: 'simulation.yaml',
-    result: null,
-    problem: null,
-  });
   const linkEpoch = new Cell(0);
+  const ready = new Cell(true);
+  const status = new Cell<FrontStatus>(
+    {
+      link: 'online',
+      run: 'none',
+      run_id: null,
+      target: null,
+      file: 'simulation.yaml',
+      result: null,
+      problem: null,
+    },
+    (next, previous) => {
+      if (next.link !== previous.link) {
+        linkEpoch.set(linkEpoch.get() + 1);
+        ready.set(next.link === 'online');
+      }
+    },
+  );
   const runSwitchSeq = new Cell(0);
   const clock = new Cell<FrontClock>({
     sim_ms: null,
@@ -444,7 +457,14 @@ export function fakeFront(): FakeFront {
       loadApp: vi.fn(async () => app.get()),
       app,
       scenarios: spies.lowScenarios,
-      session: { session, timelines, runSwitchSeq: runSwitchSeq.get },
+      session: {
+        session,
+        timelines,
+        ready,
+        currentTarget: () => status.get().target,
+        currentInstance: () => status.get().target?.instance ?? null,
+        runSwitchSeq: runSwitchSeq.get,
+      },
       limits,
       variables: {
         state: variablesState,
@@ -496,7 +516,6 @@ export function fakeFront(): FakeFront {
     synced: spies.synced,
     run: {
       start: spies.start,
-      ensurePaused: vi.fn(async () => undefined),
       current: () => null,
       attach: vi.fn(),
       stop: spies.stop,

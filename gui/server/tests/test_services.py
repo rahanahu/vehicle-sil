@@ -599,7 +599,7 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
             assert run.session.launcher_state["rev"] == 1
             wrote = await runs.write_variables({"instance": "inst-1", "run_id": started["run_id"],
                                                 "writes": {"Engine": {"engine.demand": 25}}})
-            assert wrote == {"run_id": started["run_id"], "operation": 1}
+            assert wrote == {"run_id": started["run_id"], "operation": 1, "all_queued": True}
 
             # 4. After normal state with not-running, still refused as not-running even when handed_over is True
             run.session.feed_event({
@@ -1165,7 +1165,7 @@ def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> 
                 async with http.post(ts.make_url("/api/write"), headers=headers, json=payload) as r:
                     assert r.status == 200
                     body = await r.json()
-                    assert body == {"run_id": started["run_id"], "operation": 1}
+                    assert body == {"run_id": started["run_id"], "operation": 1, "all_queued": True}
 
                 assert stub_src.recorded_writes == [[
                     ("Engine", "ecu.bus.CAN1.connected", False),

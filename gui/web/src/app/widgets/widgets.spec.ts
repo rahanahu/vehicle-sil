@@ -436,6 +436,8 @@ describe('variable widgets', () => {
         t_ms: 500,
         paused: true,
         paused_at_ms: 500,
+        paused_at_ns: 500_000_000,
+        time_epoch: 1,
         scenario: true,
         handed_over: true,
         scenario_over_at_ms: 500,
@@ -443,13 +445,10 @@ describe('variable widgets', () => {
     });
     expect(button.getAttribute('aria-disabled')).not.toBe('true');
     button.click();
-    const write = rig.http.expectOne('api/write');
-    expect(write.request.body).toEqual({
-      run_id: '2',
-      instance: 'x',
-      writes: { Engine: { 'engine.enabled': true } },
-    });
-    write.flush({ run_id: '2', operation: 1 });
+    fixture.detectChanges();
+    expect(writes()).toHaveLength(0);
+    expect(button.getAttribute('aria-checked')).toBe('true');
+    expect(text(fixture, 'widget-unsent')).toContain('未送信');
   });
 
   it('does not let anything be written when the run has ended', async () => {

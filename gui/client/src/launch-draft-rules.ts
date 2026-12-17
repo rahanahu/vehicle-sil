@@ -1,10 +1,11 @@
 // Pure, synchronous decision core for LaunchDraft (zero timers, zero Promises, zero Front, zero DOM).
 // Owns atomic field invalidation, file/scenario confirmation, free-run exclusion, mutual-exclusion rules,
 // real-time lock derivation, and canonical check/start request synthesis.
-import { parseStagedParameters } from './front-staged';
+import { assertParameterMeta, parameterMetaFromCheck, parseStagedParameters } from './front-staged';
 import { ActionError, type Intent, type Reason, type StagedParameterInput } from './front-types';
 import type {
   AfterScenario,
+  CheckParticipant,
   CheckResult,
   CheckScenario,
   Open,
@@ -146,9 +147,11 @@ export type LaunchDraftAction =
   | { readonly type: 'set-validation'; readonly validation: LaunchDraftValidation }
   | { readonly type: 'reset'; readonly keepFile?: FileSelection | undefined };
 
-/** Optional context supplied to `reduceLaunchDraft()` for synchronous variant->case revalidation. */
+/** Metadata for synchronous case and Step-0 validation. */
 export interface LaunchDraftReduceContext {
   readonly checkScenario?: CheckScenario | null | undefined;
+  /** Only from a check of the selected file. Unknown variables are checked at start. */
+  readonly checkParticipants?: readonly CheckParticipant[] | undefined;
 }
 
 /** Result of `reduceLaunchDraft()`. */
@@ -595,6 +598,13 @@ export function reduceLaunchDraft(
         byKey.set(`${existing.peer}\u0000${existing.name}`, existing);
       }
       for (const entry of parsed) {
+        const peer = context?.checkParticipants?.find((p) => p.name === entry.ref.peer);
+        const variable = peer?.variables?.find((v) => v.name === entry.ref.name);
+        if (variable) {
+          const meta = parameterMetaFromCheck(variable.causality);
+          const problem = assertParameterMeta(entry.key, meta);
+          if (problem) throw problem;
+        }
         byKey.set(
           `${entry.ref.peer}\u0000${entry.ref.name}`,
           Object.freeze({ peer: entry.ref.peer, name: entry.ref.name, value: entry.value }),
@@ -980,7 +990,7 @@ export function extractTimeLock(check: CheckResult | null | undefined): RealTime
  * without oscillating when `connect` or `time_policy` is edited.
  */
 export function resolveEffectiveTimeLock(
-  selection: LaunchDraftSelection,
+  selection: Pick<LaunchDraftSelection, 'connect' | 'time_policy'>,
   checkResult: CheckResult | null | undefined,
   lastCheckedConnect: Readonly<Record<string, string>> = {},
 ): RealTimeLockInfo | null {
@@ -1019,6 +1029,20 @@ export function isSpeedWithinLimits(
     speed >= limits.min &&
     speed <= limits.max
   );
+}
+
+export function launchSpeedRefusal(
+  speed: DraftSpeed | null,
+  limits: SpeedLimitsInfo,
+): Reason | null {
+  if (speed === null || isSpeedWithinLimits(speed, limits)) return null;
+  return {
+    code: 'invalid-speed',
+    message:
+      speed === 'max'
+        ? 'fastest speed ("max") is not permitted by current speed limits'
+        : `preferred speed ${speed} is outside [${limits.min}, ${limits.max}]`,
+  };
 }
 
 function fileStatusRefusal(
@@ -1221,22 +1245,9 @@ export function buildCanonicalLaunchRequest(
     });
   }
 
-  // Speed preference validation against limits (omitted when time-locked)
-  const preferredSpeed = ctx.preferredSpeed;
-  let speedForIntent: DraftSpeed | undefined = undefined;
-  if (preferredSpeed !== null && !timeLocked) {
-    if (isSpeedWithinLimits(preferredSpeed, ctx.speedLimits)) {
-      speedForIntent = preferredSpeed;
-    } else {
-      blockingReasons.push({
-        code: 'invalid-speed',
-        message:
-          preferredSpeed === 'max'
-            ? 'fastest speed ("max") is not permitted by current speed limits'
-            : `preferred speed ${preferredSpeed} is outside [${ctx.speedLimits.min}, ${ctx.speedLimits.max}]`,
-      });
-    }
-  }
+  const speedRefusal = launchSpeedRefusal(ctx.preferredSpeed, ctx.speedLimits);
+  if (speedRefusal) blockingReasons.push(speedRefusal);
+  const speedForIntent = timeLocked || speedRefusal ? null : ctx.preferredSpeed;
 
   // Build canonical Intent (always omits `if_current` and Step-0 `parameters`)
   const rawIntent: Record<string, unknown> = {};
@@ -1260,7 +1271,7 @@ export function buildCanonicalLaunchRequest(
     rawIntent['record_can'] = true;
     if (selection.can_max_bytes !== null) rawIntent['can_max_bytes'] = selection.can_max_bytes;
   }
-  if (speedForIntent !== undefined) rawIntent['speed'] = speedForIntent;
+  if (speedForIntent !== null) rawIntent['speed'] = speedForIntent;
   if (selection.start_paused) rawIntent['start_paused'] = true;
   if (!pauseAfter && selection.stop_at_ms !== null) rawIntent['stop_at_ms'] = selection.stop_at_ms;
   if (selection.late_tolerance_ms !== null) {

@@ -395,7 +395,7 @@ export function createClient(options: ClientOptions): GuiClient {
   return buildClient(options).client;
 }
 
-/** Single-slot mutual exclusion gate per underlying `GuiClient` for high-level `start` / `ensurePaused`. */
+/** Single-slot mutual exclusion gate per underlying `GuiClient` for high-level `start`. */
 export interface RunLifecycleGate {
   isActive(): boolean;
   tryAcquire(): symbol | null;

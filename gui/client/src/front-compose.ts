@@ -234,6 +234,7 @@ export function clockOf(s: Snapshot): FrontClock {
   const state = session?.launcherState ?? null;
   const time = session?.time ?? null;
   const live = isRunActive(session);
+  const observing = live && session?.result === null && linkOf(s) === 'online';
   const pacing = state?.pacing;
   let simMs = simMsOf(session ?? null);
   if (
@@ -245,11 +246,15 @@ export function clockOf(s: Snapshot): FrontClock {
   ) {
     simMs = simMs === null ? s.valuesSimMs : Math.max(simMs, s.valuesSimMs);
   }
+  const speed = observing ? (state?.speed ?? null) : null;
   return {
     sim_ms: simMs,
-    speed: state?.speed ?? null,
+    speed,
     // The last time event may be from before the pause: nothing moves while it stands still
-    actual_speed: state?.paused === true ? null : (time?.actualSpeed ?? null),
+    actual_speed:
+      speed !== null && state?.phase === 'running' && state.paused === false
+        ? (time?.actualSpeed ?? null)
+        : null,
     pacing: !live
       ? NOT_PACED
       : pacing === 'late'

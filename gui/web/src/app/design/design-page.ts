@@ -276,7 +276,13 @@ export class DesignPage {
     const draft = this.draft();
     return draft === null ? null : open(draft);
   });
-  protected readonly editable = computed(() => this.model()?.editable ?? false);
+  protected readonly runningFileLocked = computed(() => {
+    const session = this.connection.session();
+    return !!session && isRunActive(session) && session.file === this.file();
+  });
+  protected readonly editable = computed(
+    () => !this.runningFileLocked() && (this.model()?.editable ?? false),
+  );
   protected readonly parseErrors = computed(() => this.model()?.errors ?? []);
   protected readonly json = computed(() => this.model()?.json ?? false);
 
@@ -350,7 +356,7 @@ export class DesignPage {
       return;
     }
     this.file.set(change.value);
-    this.commands.setActiveFile(change.value);
+    if (this.commands.draftSnapshot().canEdit) this.commands.setActiveFile(change.value);
   }
 
   protected selectVariant(name: string | null): void {
@@ -383,7 +389,7 @@ export class DesignPage {
   /** 文を、表の操作で書き換える。書き換えられなければ（共通の部分にいない participant など）、理由を出す。 */
   private edit(change: (model: DesignerModel) => void): boolean {
     const draft = this.draft();
-    if (draft === null) return false;
+    if (draft === null || this.runningFileLocked()) return false;
     const model = open(draft);
     if (!model.editable) return false;
     try {
@@ -445,7 +451,14 @@ export class DesignPage {
   protected async save(): Promise<void> {
     const file = this.file();
     const draft = this.draft();
-    if (file === null || draft === null || this.saving() || !this.saveControl().ok) return;
+    if (
+      file === null ||
+      draft === null ||
+      this.runningFileLocked() ||
+      this.saving() ||
+      !this.saveControl().ok
+    )
+      return;
     this.saving.set(true);
     this.saveProblem.set(null);
     this.justSaved.set(false);
@@ -483,6 +496,7 @@ export class DesignPage {
   }
 
   protected typed(value: string): void {
+    if (this.runningFileLocked()) return;
     // 文の欄は改行を LF で返す。読んだファイルが CRLF なら、CRLF に戻す
     this.draft.set(this.readText()?.includes('\r\n') ? value.replace(/\r?\n/g, '\r\n') : value);
   }

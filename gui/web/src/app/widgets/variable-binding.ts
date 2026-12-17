@@ -30,6 +30,7 @@ import {
 } from '@vehicle-sil/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT } from '../core/session/gui-client';
+import { ManualInputScreen } from '../core/session/manual-input-screen';
 import { ServerConnection } from '../core/session/server-connection';
 import { VALUE_WORDS } from './labels';
 import { formatValue } from './variable-state';
@@ -47,6 +48,8 @@ export interface BindOptions {
   needsRange?: boolean;
   /** 値（読んだ値か送った値）がない間は書かせない（値から動かす部品: スライダー）。 */
   needsValue?: boolean;
+  /** Explicit bus and other immediate operations keep their existing write semantics. */
+  immediate?: boolean;
 }
 
 /**
@@ -77,6 +80,8 @@ export interface VariableBinding {
   readonly launcherReason: Signal<Reason | null>;
   /** この変数への最後の書き込みの様子（いまの実行の）。 */
   readonly writeStatus: Signal<WriteStatus>;
+  /** この画面で編集し、まだ送っていない値。 */
+  readonly manualPending: Signal<WriteValue | null>;
   /**
    * 送っていて結果がまだの値（なければ null）。部品は、これがあれば読んだ値の代わりに出す（押したスイッチが、
    * 結果を待つ間に元へ戻って見えないように）。実行が替わると消える。
@@ -152,6 +157,7 @@ const sameRef = (a: VariableRef, b: VariableRef) => a.peer === b.peer && a.name 
  */
 export function bindVariable(ref: () => VariableRef, options: BindOptions = {}): VariableBinding {
   const variables = inject(GUI_CLIENT).variables;
+  const manual = options.immediate ? null : inject(ManualInputScreen);
   const ecuVariables = inject(EcuVariables);
   // 接続を始めさせる（変数の状態は WebSocket で届く）
   inject(ServerConnection);
@@ -225,7 +231,14 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     }
     if (showingOtherConfig()) return 'not-ready';
     const now = state();
-    return now ? now.block : 'not-ready';
+    if (!now) return 'not-ready';
+    if (now.block !== null) return now.block;
+    return manual?.busy() ? 'step-in-progress' : null;
+  });
+  const manualPending = computed(() => {
+    if (!manual || showingOtherConfig() || stagingMode()) return null;
+    manual.changes();
+    return manual.inputs.pending(current());
   });
   const editContext = computed<EditContext>(
     () => {
@@ -266,12 +279,13 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
       }
       return showingOtherConfig() ? IDLE : (state()?.writeStatus ?? IDLE);
     }),
+    manualPending,
     pending: computed(() => {
       if (stagingMode()) {
         const value = staged();
         return value !== undefined ? value : null;
       }
-      return showingOtherConfig() ? null : (state()?.pending ?? null);
+      return showingOtherConfig() ? null : (manualPending() ?? state()?.pending ?? null);
     }),
     stagingMode,
     staged,
@@ -291,7 +305,12 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
         }
         return;
       }
-      untracked(bound)?.write(value);
+      const opened = untracked(bound);
+      const ref = untracked(current);
+      if (!opened || !sameRef(opened.ref, ref) || untracked(block) !== null) return;
+      const result = manual?.inputs.stage(ref, value) ?? 'running';
+      if (result === 'running') opened.write(value);
+      if (result === 'staged') opened.clearInvalid();
     },
     reject: (message) => {
       if (untracked(stagingMode)) {

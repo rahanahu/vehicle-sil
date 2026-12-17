@@ -72,6 +72,7 @@ export interface ActionSources {
       timeoutMs?: number;
     },
   ): Promise<RunAck>;
+  readonly stopConfirmedFor: Readable<RunTarget | null>;
   captureStop(target?: RunTarget | null): StopCapture;
   hasUnobservedStart?(): boolean;
   runSwitchSeq?(): number;
@@ -410,6 +411,17 @@ function validateTimeActionOptions(rawOptions: unknown): TimeActionOptions | Act
   return candidate as TimeActionOptions;
 }
 
+const timeSendGates = new WeakMap<TimeActionOptions, () => ActionError | null>();
+
+/** Internal send guard for a screen action that has already crossed an asynchronous write boundary. */
+export function guardedTimeOptions(
+  options: TimeActionOptions,
+  check: () => ActionError | null,
+): TimeActionOptions {
+  timeSendGates.set(options, check);
+  return options;
+}
+
 interface StopInFlightEntry {
   readonly key: object | string;
   readonly promise: Promise<void>;
@@ -424,7 +436,6 @@ interface StopInFlightEntry {
 export class FrontActions {
   private readonly busyValue: Writable<ReadonlySet<OperationName>>;
   private readonly failureValue: Writable<Failure | null>;
-  private readonly stopConfirmedForValue: Writable<RunTarget | null>;
   private readonly activeTimeOps = new Set<ActiveTimeOp>();
   private activeStart: { cancel: () => void } | null = null;
   private pendingStartNotify: (() => void) | null = null;
@@ -448,19 +459,12 @@ export class FrontActions {
 
   readonly busy: Readable<ReadonlySet<OperationName>>;
   readonly failure: Readable<Failure | null>;
-  readonly stopConfirmedFor: Readable<RunTarget | null>;
 
   constructor(private readonly src: ActionSources) {
     this.busyValue = new Writable<ReadonlySet<OperationName>>(new Set(), Object.is, src.onError);
     this.failureValue = new Writable<Failure | null>(null, Object.is, src.onError);
-    this.stopConfirmedForValue = new Writable<RunTarget | null>(
-      null,
-      sameOptionalRunTarget,
-      src.onError,
-    );
     this.busy = this.busyValue.readonly();
     this.failure = this.failureValue.readonly();
-    this.stopConfirmedFor = this.stopConfirmedForValue.readonly();
     this.stops.push(
       src.low.run.starting.subscribe((starting) => {
         if (!starting || !this.pendingStartNotify) return;
@@ -615,13 +619,6 @@ export class FrontActions {
           'refused',
         );
       }
-      if (this.src.run() === 'stopping') {
-        return new ActionError(
-          'stopping',
-          'a run is stopping: wait until it finishes before starting another',
-          'refused',
-        );
-      }
       if (request.if_current !== undefined) {
         if (
           this.src.low.session.currentInstance() !== request.if_current.instance ||
@@ -634,6 +631,8 @@ export class FrontActions {
           );
         }
       }
+      const busy = this.refuseActiveStart(snap);
+      if (busy) return busy;
       return (
         options.launchGuard?.(snap.limits, snap.session?.file ?? this.src.initialFile()) ?? null
       );
@@ -673,19 +672,11 @@ export class FrontActions {
 
     this.activeStart = entry;
     const priorFailure = this.failureValue.get();
-    const priorStopConfirmed = this.stopConfirmedForValue.get();
     this.pendingStartNotify = () => {
       if (this.disposed || finished) return;
       this.setBusy('start', true);
       if (!this.disposed && !finished && this.failureValue.get() === priorFailure) {
         this.failureValue.set(null);
-      }
-      if (
-        !this.disposed &&
-        !finished &&
-        sameOptionalRunTarget(this.stopConfirmedForValue.get(), priorStopConfirmed)
-      ) {
-        this.stopConfirmedForValue.set(null);
       }
     };
 
@@ -730,8 +721,22 @@ export class FrontActions {
     return promise;
   }
 
+  refuseActiveStart(snap = this.src.snapshot()): ActionError | null {
+    if (runOf(snap) === 'stopping') {
+      return new ActionError(
+        'stopping',
+        'a run is stopping: wait until it finishes before starting another',
+        'refused',
+      );
+    }
+    if (isRunActive(snap.session)) {
+      return new ActionError('already-running', 'a run is already active', 'refused');
+    }
+    return null;
+  }
+
   isStopConfirmed(): boolean {
-    const confirmed = this.stopConfirmedForValue.get();
+    const confirmed = this.src.stopConfirmedFor.get();
     const currentTarget = this.src.low.session.currentTarget();
     const session = this.src.low.session.session.get();
     return (
@@ -1861,10 +1866,9 @@ export class FrontActions {
       else this.setBusy(name, true);
     }
     operation.then(
-      (ack) => {
+      () => {
         if (finished) return;
         finished = true;
-        this.stopConfirmedForValue.set({ instance: ack.instance, run_id: ack.run_id });
         finishEntry();
         resolveBase();
       },
@@ -2431,15 +2435,9 @@ export class FrontActions {
       }
 
       // FINAL SYNCHRONOUS PRE-SEND CHECK: zero user callbacks remain between here and src.http().
-      const finalPreSendFailure = this.preSendTimeCheck(
-        op,
-        T,
-        L,
-        signal,
-        deadline,
-        fromNs,
-        startEpoch,
-      );
+      const finalPreSendFailure =
+        timeSendGates.get(options)?.() ??
+        this.preSendTimeCheck(op, T, L, signal, deadline, fromNs, startEpoch);
       if (finalPreSendFailure) {
         settled = true;
         try {

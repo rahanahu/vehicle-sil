@@ -99,7 +99,7 @@ import { bindVariable } from './variable-binding';
 export class BusConnection {
   readonly ref = input.required<VariableRef>();
   readonly showPeer = input(false);
-  protected readonly variable = bindVariable(this.ref);
+  protected readonly variable = bindVariable(this.ref, { immediate: true });
 
   /** 読んだ値で: "true"、"false"、まだわからなければ null。 */
   protected readonly connected = computed(() => {

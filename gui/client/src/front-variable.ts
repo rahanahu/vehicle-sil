@@ -65,7 +65,7 @@ import {
   validateWriteOptions,
   validateWriteWaitOptions,
 } from './variables';
-import { TIMER_MAX_MS } from './variables-types';
+import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS } from './variables-types';
 import { failedWriteError } from './variables-wire';
 import { failedOutcome } from './write-outcome';
 
@@ -749,8 +749,6 @@ export function toLowWriteOptions(options?: FrontWriteAppliedOptions): WriteOpti
 export interface MakeVariableOptions {
   /** Called synchronously whenever the variable drops to 0 active subscribers. */
   readonly onIdle?: () => void;
-  /** Monotonic WebSocket connection generation getter for `bindRange()`. */
-  readonly connectionEpoch?: () => number;
 }
 
 function setOwnField<T>(target: Record<string, T>, key: string, value: T): void {
@@ -877,6 +875,7 @@ export function enqueueFrontVariables(
   options?: FrontWriteAppliedOptions,
   pinnedTarget: RunTarget | null = copyWriteTarget(options),
   deadline?: number,
+  requireAllQueued = false,
 ): Promise<InternalFrontQueuedOperation> {
   if (options?.signal?.aborted) {
     return Promise.reject(
@@ -892,17 +891,20 @@ export function enqueueFrontVariables(
   if (own) return Promise.reject(own);
 
   const binder = clientVariableBinder(low);
+  const lowOptions = requireAllQueued
+    ? { ...toLowWriteOptions(options), [REQUIRE_ALL_QUEUED]: true as const }
+    : toLowWriteOptions(options);
   const enqueuePromise = binder
     ? binder.enqueueExplicit(grouped, {
         pinnedTarget,
-        writeOptions: toLowWriteOptions(options),
+        writeOptions: lowOptions,
         deadline,
         signal: options?.signal,
         checkGate: refuse,
         toActionError: writeFailure,
       })
     : (low.variables.enqueue(grouped, {
-        ...(toLowWriteOptions(options) ?? {}),
+        ...lowOptions,
         ...(pinnedTarget ? { instance: pinnedTarget.instance } : {}),
       }) as Promise<InternalQueuedOperation>);
 
@@ -1313,14 +1315,7 @@ export function makeVariable(
     enqueue,
     write,
     bindRange: (input: RangeInputLike, bindOptions?: BindRangeOptions): (() => void) =>
-      bindRangeControl(
-        handle,
-        () => low.session.currentTarget(),
-        input,
-        bindOptions,
-        onError,
-        options?.connectionEpoch,
-      ),
+      bindRangeControl(handle, low, ref, input, bindOptions, onError),
   };
 
   return handle;
