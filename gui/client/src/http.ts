@@ -162,12 +162,22 @@ export function markPreSendError(error: HttpError, failure: PreSendFailure): Htt
   return error;
 }
 
+function cloneHttpError(source: HttpError): HttpError {
+  const copy = new HttpError(source.status, source.statusText, source.problem, source.timedOut);
+  if (copy.message !== source.message) copy.message = source.message;
+  Object.defineProperty(copy, 'cause', { value: source, configurable: true, writable: true });
+  return copy;
+}
+
 /** @internal Wraps an arbitrary pre-send refusal or thrown error into an `HttpError` carrying `PreSendFailure`. */
 export function toPreSendHttpError(cause: unknown, code = 'failed'): HttpError {
-  if (cause instanceof HttpError && preSendErrors.has(cause)) return cause;
+  if (cause instanceof HttpError) {
+    const existing = preSendErrors.get(cause);
+    return markPreSendError(cloneHttpError(cause), existing ?? { code, cause });
+  }
   const isAction = cause instanceof Error && cause.name === 'ActionError';
-  const httpErr = cause instanceof HttpError ? cause : new HttpError(0, errorMessage(cause), null);
-  if (!isAction && cause !== undefined && cause !== httpErr) {
+  const httpErr = new HttpError(0, errorMessage(cause), null);
+  if (!isAction && cause !== undefined) {
     Object.defineProperty(httpErr, 'cause', { value: cause, configurable: true, writable: true });
   }
   return markPreSendError(httpErr, isAction ? { error: cause } : { code, cause });

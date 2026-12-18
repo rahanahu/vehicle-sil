@@ -1,4 +1,4 @@
-import { HttpError, HttpTransport, attachRequestHooks, errorMessage } from './http';
+import { HttpError, HttpTransport, attachRequestHooks, errorMessage, preSendErrorOf } from './http';
 import { ServerMessage, TimeCommand, TimeCommandName } from './protocol';
 import { sameRunTarget, type RunTarget } from './session';
 import { CommandView, SessionView, TimeView, isRunActive } from './session-state';
@@ -199,6 +199,10 @@ export class TimeControl implements ClientTime {
       afterSeq: session.lastCommand?.seq ?? -1,
     };
     this.awaitingHttp.set(pending);
+    if (this.awaitingHttp.get() !== pending || !sameRunTarget(this.currentTarget(), target)) {
+      if (this.awaitingHttp.get() === pending) this.awaitingHttp.set(null);
+      return { sent: false, reason: 'no-session' };
+    }
     this.pending.set(pending);
     clearTimeout(this.answerTimer);
     this.answerTimer = setTimeout(() => this.giveUp(pending), this.answerTimeoutMs);
@@ -220,6 +224,9 @@ export class TimeControl implements ClientTime {
       },
     );
     this.transport(request, (outcome) => {
+      if (!outcome.ok && preSendErrorOf(outcome.error) !== undefined) {
+        refusedBeforeDispatch = true;
+      }
       if (this.awaitingHttp.get() === pending) this.awaitingHttp.set(null);
       if (outcome.ok) {
         if (

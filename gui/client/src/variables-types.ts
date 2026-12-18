@@ -93,6 +93,21 @@ export interface QueuedOperation {
 /** Internal flag for clients which will advance time after confirming queue admission. */
 export const REQUIRE_ALL_QUEUED = Symbol.for('vehicle-sil.require-all-queued');
 
+const writeSendGate = Symbol.for('vehicle-sil.write-send-gate');
+
+/** @internal Attaches a pre-dispatch validity guard to `WriteOptions` without widening the public options type. */
+export function guardedWriteOptions(options: WriteOptions, check: () => unknown): WriteOptions {
+  Object.defineProperty(options, writeSendGate, { value: check });
+  return options;
+}
+
+/** @internal Reads any pre-dispatch validity guard attached via `guardedWriteOptions()`. */
+export function readWriteSendGate(options?: WriteOptions): (() => unknown) | undefined {
+  return (options as (WriteOptions & { [writeSendGate]?: () => unknown }) | undefined)?.[
+    writeSendGate
+  ];
+}
+
 /** Options of a write. */
 export interface WriteOptions {
   [REQUIRE_ALL_QUEUED]?: true;

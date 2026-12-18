@@ -6,7 +6,15 @@ import * as canEntry from './can-public';
 import * as protocolEntry from './protocol-public';
 import { createPanelVariableHandle } from './panel';
 import { BATCH_MS } from './connection';
-import { HttpError, WriteError, createClient, createFrontWithTransport, getLowClient } from './low';
+import {
+  HttpError,
+  WriteError,
+  createClient,
+  createFrontWithTransport,
+  fetchTransport,
+  getLowClient,
+  type HttpOutcome,
+} from './low';
 import {
   ActionError,
   connect,
@@ -2773,6 +2781,456 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
           expect(vi.getTimerCount()).toBe(0);
         } finally {
           client.close();
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it('keeps pre-send HttpError classification per-request across shared instances (cross-Front and same-Front) and preserves low-level details', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+    const input = {
+      file: 'scenarios/test.yaml',
+      text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+      overwrite: true,
+    };
+
+    try {
+      // 1. Cross-Front: shared and distinct HttpError instances
+      for (const shared of [false, true]) {
+        const failure = new HttpError(0, 'connection lost', null);
+        const aPosts: string[] = [];
+        let completeA!: (outcome: HttpOutcome) => void;
+        let nextAOk = false;
+        const a = createFrontWithTransport({
+          baseUrl,
+          autoConnect: false,
+          http(req, done) {
+            aPosts.push(req.path);
+            if (nextAOk) {
+              done({
+                ok: true,
+                body: { file: input.file, stamp: 'a'.repeat(64) },
+              });
+              return;
+            }
+            completeA = done;
+          },
+        });
+
+        const bPosts: string[] = [];
+        let throwOnToken = true;
+        globalThis.WebSocket = class FakeWs {
+          send() {
+            return undefined;
+          }
+          close() {
+            return undefined;
+          }
+        } as unknown as typeof globalThis.WebSocket;
+        globalThis.fetch = (async (u: string | URL | Request) => {
+          const pathname = new URL(String(u)).pathname;
+          bPosts.push(pathname);
+          return new Response(JSON.stringify({ file: input.file, stamp: 'b'.repeat(64) }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as typeof globalThis.fetch;
+
+        const b = createFront({
+          baseUrl,
+          batchMs: 0,
+          autoConnect: false,
+          token: () => {
+            if (throwOnToken) {
+              throw shared ? failure : new HttpError(0, 'connection lost', null);
+            }
+            return 'tok';
+          },
+        });
+
+        try {
+          const sentA = a.saveScenario(input).catch((e: unknown) => e);
+          expect(aPosts).toEqual(['api/scenario']);
+
+          const bErr = (await b.saveScenario(input).catch((e: unknown) => e)) as ActionError;
+          expect(bPosts).toEqual([]);
+          expect(bErr).toBeInstanceOf(ActionError);
+          expect(bErr.outcome).toBe('refused');
+          expect((bErr as Error & { cause?: unknown }).cause).toBeInstanceOf(HttpError);
+
+          completeA({ ok: false, error: failure });
+          const aErr = (await sentA) as ActionError;
+          expect(aPosts).toEqual(['api/scenario']);
+          expect(aErr).toBeInstanceOf(ActionError);
+          expect(aErr.outcome).toBe('unknown');
+
+          // Next valid operations succeed on both Fronts
+          nextAOk = true;
+          const savedA = await a.saveScenario(input);
+          expect(savedA.file).toBe(input.file);
+          expect(aPosts).toEqual(['api/scenario', 'api/scenario']);
+
+          throwOnToken = false;
+          const savedB = await b.saveScenario(input);
+          expect(savedB.file).toBe(input.file);
+          expect(bPosts).toEqual(['/api/scenario']);
+        } finally {
+          a.close();
+          b.close();
+        }
+      }
+
+      // 2. Same-Front: sent request A and pre-send failing request B sharing one HttpError
+      for (const shared of [false, true]) {
+        const failure = new HttpError(0, 'connection lost', null);
+        const sentPosts: string[] = [];
+        const preSendFetches: string[] = [];
+        let completeA!: (outcome: HttpOutcome) => void;
+        let callIndex = 0;
+
+        const preSendTransport = fetchTransport({
+          baseUrl,
+          token: () => {
+            throw shared ? failure : new HttpError(0, 'connection lost', null);
+          },
+          fetch: async (url) => {
+            preSendFetches.push(url);
+            return new Response(JSON.stringify({}), { status: 200 });
+          },
+        });
+
+        const front = createFrontWithTransport({
+          baseUrl,
+          autoConnect: false,
+          http(req, done) {
+            callIndex += 1;
+            if (callIndex === 1) {
+              sentPosts.push(req.path);
+              completeA = done;
+            } else if (callIndex === 2) {
+              preSendTransport(req, done);
+            } else {
+              sentPosts.push(req.path);
+              done({ ok: true, body: { file: input.file, stamp: 'c'.repeat(64) } });
+            }
+          },
+        });
+
+        try {
+          const sentA = front.saveScenario(input).catch((e: unknown) => e);
+          expect(sentPosts).toEqual(['api/scenario']);
+
+          const bErr = (await front.saveScenario(input).catch((e: unknown) => e)) as ActionError;
+          expect(preSendFetches).toEqual([]);
+          expect(bErr).toBeInstanceOf(ActionError);
+          expect(bErr.outcome).toBe('refused');
+
+          completeA({ ok: false, error: failure });
+          const aErr = (await sentA) as ActionError;
+          expect(aErr).toBeInstanceOf(ActionError);
+          expect(aErr.outcome).toBe('unknown');
+          expect(sentPosts).toEqual(['api/scenario']);
+
+          // Next valid operation succeeds on the same Front
+          const saved = await front.saveScenario(input);
+          expect(saved.file).toBe(input.file);
+          expect(sentPosts).toEqual(['api/scenario', 'api/scenario']);
+        } finally {
+          front.close();
+        }
+      }
+
+      // 3. Low-level HttpError details (status, problem, code, detail, cause) are preserved without tagging original
+      const detailed = new HttpError(401, 'Unauthorized', {
+        code: 'unauthorized',
+        message: 'token rejected',
+        detail: { scope: 'session' },
+      });
+      const lowTransport = fetchTransport({
+        baseUrl,
+        token: () => {
+          throw detailed;
+        },
+        fetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+      });
+      const lowOutcome = await new Promise<HttpOutcome>((resolve) => {
+        lowTransport({ method: 'POST', path: 'api/scenario', body: {} }, resolve);
+      });
+      expect(lowOutcome.ok).toBe(false);
+      if (!lowOutcome.ok) {
+        expect(lowOutcome.error).not.toBe(detailed);
+        expect(lowOutcome.error).toBeInstanceOf(HttpError);
+        expect(lowOutcome.error.status).toBe(401);
+        expect(lowOutcome.error.statusText).toBe('Unauthorized');
+        expect(lowOutcome.error.code).toBe('unauthorized');
+        expect(lowOutcome.error.detail).toEqual({ scope: 'session' });
+        expect(lowOutcome.error.message).toBe('token rejected');
+        expect((lowOutcome.error as Error & { cause?: unknown }).cause).toBe(detailed);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it('reports accurate SendResult.sent on borrowed low.time.pause() across pre-send close/abort and post-send close', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+    const runningHello = helloMsg({
+      stream_seq: 1,
+      session: summary(
+        { id: '1', launcher_state: stateEvent(1, { time_epoch: 1 }, { pause: ok }) },
+        '1',
+      ),
+      allowed: serverAllowed(1, alreadyRunning, ok, ok),
+    });
+
+    try {
+      for (const mode of [
+        'owner-close',
+        'owner-abort',
+        'observer-close',
+        'close-after-send',
+        'normal',
+      ] as const) {
+        const ac = new AbortController();
+        const posts: string[] = [];
+        let armed = false;
+        let wsOpen!: () => void;
+        let wsReceive!: (msg: unknown) => void;
+
+        globalThis.WebSocket = class FakeWs {
+          onopen: (() => void) | null = null;
+          onmessage: ((e: { data: string }) => void) | null = null;
+          readyState = 0;
+          constructor() {
+            wsOpen = () => {
+              this.readyState = 1;
+              this.onopen?.();
+            };
+            wsReceive = (msg: unknown) => {
+              this.onmessage?.({ data: JSON.stringify(msg) });
+            };
+          }
+          send() {
+            return undefined;
+          }
+          close() {
+            this.readyState = 3;
+          }
+        } as unknown as typeof globalThis.WebSocket;
+
+        const holder: { front?: Front } = {};
+        globalThis.fetch = (async (u: string | URL | Request) => {
+          const pathname = new URL(String(u)).pathname;
+          if (pathname === '/api/app') {
+            return new Response(JSON.stringify(app()), { status: 200 });
+          }
+          posts.push(pathname);
+          if (mode === 'close-after-send') holder.front?.close();
+          return new Response(JSON.stringify({}), { status: 409 });
+        }) as typeof globalThis.fetch;
+
+        const front = createFront({
+          baseUrl,
+          batchMs: 0,
+          autoConnect: true,
+          signal: ac.signal,
+          token: () => {
+            if (armed && mode === 'owner-close') holder.front?.close();
+            if (armed && mode === 'owner-abort') ac.abort();
+            return 'tok';
+          },
+        });
+        holder.front = front;
+        try {
+          wsOpen();
+          wsReceive(runningHello);
+          wsReceive({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+          await vi.advanceTimersByTimeAsync(0);
+          expect(front.status.get().link).toBe('online');
+
+          const low = getLowClient(front);
+          const off =
+            mode === 'observer-close'
+              ? low.time.state.subscribe((v) => {
+                  if (v.sending) front.close();
+                })
+              : () => undefined;
+          try {
+            armed = true;
+            const result = low.time.pause();
+            await vi.advanceTimersByTimeAsync(0);
+            const expectedSent = mode === 'normal' || mode === 'close-after-send';
+            expect(posts.filter((p) => p === '/api/time').length).toBe(expectedSent ? 1 : 0);
+            expect(result).toEqual(
+              expectedSent ? { sent: true } : { sent: false, reason: 'no-session' },
+            );
+            if (mode === 'normal') {
+              // Next valid command after settlement still dispatches cleanly
+              const next = low.time.pause();
+              await vi.advanceTimersByTimeAsync(0);
+              expect(next).toEqual({ sent: true });
+              expect(posts.filter((p) => p === '/api/time').length).toBe(2);
+            }
+          } finally {
+            off();
+          }
+        } finally {
+          front.close();
+        }
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it('distinguishes screen-only manual.close() before /api/write from close after /api/write acceptance while Front stays open', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+    const pausedVarsPayload = makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]);
+    const pausedState = stateEvent(
+      1,
+      { paused: true, paused_at_ms: 100, paused_at_ns: 100_000_000, time_epoch: 1 },
+      { step: { ...ok, min_ms: 10, max_ms: 5000 }, resume: ok, write: ok },
+    );
+    const pausedHello = helloMsg({
+      stream_seq: 1,
+      session: summary(
+        { id: '1', launcher_state: pausedState, variables: pausedVarsPayload.variables },
+        '1',
+      ),
+      allowed: serverAllowed(1, alreadyRunning, ok, ok),
+    });
+
+    try {
+      for (const op of ['step', 'resume'] as const) {
+        for (const mode of ['screen-before-write', 'screen-after-write'] as const) {
+          const posts: string[] = [];
+          let manual: ReturnType<Front['createManualInputs']> | undefined;
+          let tokenCalls = 0;
+          let wsOpen!: () => void;
+          let wsReceive!: (msg: unknown) => void;
+
+          globalThis.WebSocket = class FakeWs {
+            onopen: (() => void) | null = null;
+            onmessage: ((e: { data: string }) => void) | null = null;
+            readyState = 0;
+            constructor() {
+              wsOpen = () => {
+                this.readyState = 1;
+                this.onopen?.();
+              };
+              wsReceive = (msg: unknown) => {
+                this.onmessage?.({ data: JSON.stringify(msg) });
+              };
+            }
+            send() {
+              return undefined;
+            }
+            close() {
+              this.readyState = 3;
+            }
+          } as unknown as typeof globalThis.WebSocket;
+
+          globalThis.fetch = (async (u: string | URL | Request) => {
+            const pathname = new URL(String(u)).pathname;
+            if (pathname === '/api/app') {
+              return new Response(JSON.stringify(app()), { status: 200 });
+            }
+            posts.push(pathname);
+            if (pathname === '/api/write') {
+              return new Response(JSON.stringify({ run_id: '1', operation: 4, all_queued: true }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            return new Response(
+              JSON.stringify(timeDecision(op, 2, op === 'step' ? 110 : undefined)),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }) as typeof globalThis.fetch;
+
+          const front = createFront({
+            baseUrl,
+            batchMs: 0,
+            autoConnect: true,
+            token: () => {
+              if (manual) {
+                tokenCalls += 1;
+                if (tokenCalls === 1 && mode === 'screen-before-write') manual.close();
+                if (tokenCalls === 2 && mode === 'screen-after-write') manual.close();
+              }
+              return 'tok';
+            },
+          });
+
+          try {
+            wsOpen();
+            wsReceive(pausedHello);
+            wsReceive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+            wsReceive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(front.status.get().link).toBe('online');
+
+            manual = front.createManualInputs();
+            expect(manual.write('Engine.rpm', 40)).toBe(true);
+            const err = (await (op === 'step' ? manual.step(10) : manual.resume()).catch(
+              (e: unknown) => e,
+            )) as ActionError;
+
+            expect(posts).toEqual(mode === 'screen-before-write' ? [] : ['/api/write']);
+            expect(err).toBeInstanceOf(ActionError);
+            expect(err.code).toBe('closed');
+            expect(err.outcome).toBe(mode === 'screen-before-write' ? 'refused' : 'unknown');
+            if (mode === 'screen-after-write') {
+              expect(err.operation?.seq).toBe(4);
+            }
+
+            // Front remains open and a subsequent fresh ManualInputs screen succeeds cleanly
+            manual = undefined;
+            const nextManual = front.createManualInputs();
+            try {
+              expect(nextManual.write('Engine.rpm', 55)).toBe(true);
+              const nextP = op === 'step' ? nextManual.step(10) : nextManual.resume();
+              await vi.advanceTimersByTimeAsync(0);
+              wsReceive({
+                type: 'event',
+                stream_seq: 4,
+                run_id: '1',
+                event:
+                  op === 'step'
+                    ? stateEvent(
+                        2,
+                        {
+                          paused: true,
+                          paused_at_ms: 110,
+                          paused_at_ns: 110_000_000,
+                          time_epoch: 2,
+                        },
+                        { step: { ...ok, min_ms: 10, max_ms: 5000 }, resume: ok, write: ok },
+                      )
+                    : stateEvent(2, { paused: false, time_epoch: 2 }),
+              });
+              await vi.advanceTimersByTimeAsync(0);
+              await nextP;
+              expect(posts.slice(-2)).toEqual(['/api/write', '/api/time']);
+            } finally {
+              nextManual.close();
+            }
+          } finally {
+            front.close();
+          }
+          expect(vi.getTimerCount()).toBe(0);
         }
       }
     } finally {

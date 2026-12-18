@@ -32,6 +32,7 @@ import {
   WriteOptions,
   WriteWaitOptions,
   isObject,
+  readWriteSendGate,
   runIdOf,
 } from './variables-types';
 import { failedWriteError, validateWriteOptions, validateWriteWaitOptions } from './variables-wire';
@@ -802,11 +803,12 @@ export class WriteTracker {
         reject,
       };
       this.inFlight.add(flight);
+      const sendGate = readWriteSendGate(options);
       const request: HttpRequest = attachRequestHooks(
         { method: 'POST', path: 'api/write', body },
         {
           beforeDispatch: () =>
-            this.inFlight.has(flight) ? null : new HttpError(0, 'aborted', null),
+            this.inFlight.has(flight) ? (sendGate?.() ?? null) : new HttpError(0, 'aborted', null),
           onDispatch: () => {
             flight.dispatched = true;
           },

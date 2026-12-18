@@ -10,6 +10,7 @@ import {
   VariableRef,
   WriteError,
   WriteOptions,
+  guardedWriteOptions,
 } from './variables-types';
 import { settleItemPhase } from './write-outcome';
 import {
@@ -532,10 +533,13 @@ export class ExplicitAdmissionCoordinator {
 
     this.detachAdmissionAbort(admission);
 
-    const lowOpts: WriteOptions = {
-      ...(admission.writeOptions ?? {}),
-      ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
-    };
+    const lowOpts: WriteOptions = guardedWriteOptions(
+      {
+        ...(admission.writeOptions ?? {}),
+        ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
+      },
+      admission.checkGate,
+    );
     const httpTimeoutMs =
       admission.deadline !== undefined ? Math.max(1, admission.deadline - Date.now()) : undefined;
 
