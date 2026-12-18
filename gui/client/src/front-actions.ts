@@ -3,8 +3,8 @@
 // allocates a non-colliding wire ID and returns the authoritative `decision: TimeCommandDecision`,
 // while `pause`, `resume`, `step`, and `runUntil` confirm completion strictly via WS `state` on the
 // same target `T = (instance, run_id)` and WebSocket connection epoch `L`.
-import { clientVariableBinder, type GuiClient } from './client';
-import { HttpError, HttpTransport, errorMessage, isClosedBeforeSendError } from './http';
+import { clientVariableBinder, longRequestMs, type GuiClient } from './client';
+import { HttpError, HttpTransport, errorMessage, onRequestDispatch, preSendErrorOf } from './http';
 import type { LaunchStartGuard } from './launch-owner';
 import type {
   AbortSignalLike,
@@ -28,6 +28,7 @@ import {
 import { isRunActive } from './session-state';
 import { linkOf, linkProblem, runOf } from './front-compose';
 import {
+  readCheckResponse,
   readStepWindowWire,
   readTimeResponse,
   type CheckResult,
@@ -161,12 +162,9 @@ function normalizeActionErrorDetail(detail: unknown): {
  */
 export function actionError(error: unknown, fallbackRunId = ''): ActionError {
   if (error instanceof ActionError) return error;
-  if (isClosedBeforeSendError(error)) {
-    return new ActionError(
-      'closed',
-      'the client was closed before the request was sent',
-      'refused',
-    );
+  const preSend = preSendErrorOf(error);
+  if (preSend !== undefined) {
+    return actionError(preSend, fallbackRunId);
   }
   if (isAbortDomError(error)) {
     const msg =
@@ -246,6 +244,7 @@ interface ActiveTimeOp {
   stage: 'sent' | 'moving';
   expectedEpoch?: number;
   readonly cancel: (error: ActionError, report?: boolean) => void;
+  readonly cancelOnClose: () => void;
 }
 
 /** Why a check that waited was not sent. */
@@ -794,8 +793,8 @@ export class FrontActions {
     if (going) {
       return going.addCaller(signal);
     }
-    return this.enqueue(key, signal, (httpSignal) =>
-      this.src.low.check(request, { signal: httpSignal }).then((result) => {
+    return this.enqueue(key, signal, (httpSignal, onDispatch) =>
+      this.sendCheckRequest('api/check', request, httpSignal, onDispatch).then((result) => {
         if (!this.disposed && options.text === undefined) {
           this.src.onCheck?.(result, options.file ?? this.src.initialFile());
         }
@@ -858,16 +857,51 @@ export class FrontActions {
     if (going) {
       return going.addCaller(null);
     }
-    return this.enqueue(key, null, (httpSignal) =>
-      this.src.low.describe(request, { signal: httpSignal }),
+    return this.enqueue(key, null, (httpSignal, onDispatch) =>
+      this.sendCheckRequest('api/describe', request, httpSignal, onDispatch),
     );
+  }
+
+  private sendCheckRequest(
+    path: 'api/check' | 'api/describe',
+    body: unknown,
+    signal: AbortSignalLike,
+    onDispatch: () => void,
+  ): Promise<CheckResult> {
+    const req = onRequestDispatch(
+      {
+        method: 'POST',
+        path,
+        body,
+        timeoutMs: longRequestMs(this.src.low.limits.get()),
+        signal,
+      },
+      onDispatch,
+    );
+    return new Promise<CheckResult>((resolve, reject) => {
+      try {
+        this.src.http(req, (outcome) => {
+          if (!outcome.ok) {
+            reject(outcome.error);
+            return;
+          }
+          try {
+            resolve(readCheckResponse(outcome.body));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      } catch (error) {
+        reject(error);
+      }
+    });
   }
 
   /** The line of the checks: one is sent after the answer to the one before. `key` null: nothing is shared. */
   private enqueue(
     key: string | null,
     initialSignal: AbortSignalLike | null,
-    run: (httpSignal: AbortSignalLike) => Promise<CheckResult>,
+    run: (httpSignal: AbortSignalLike, onDispatch: () => void) => Promise<CheckResult>,
   ): Promise<CheckResult> {
     const callers: (AbortSignalLike | null)[] = [initialSignal];
     const httpAc = new AbortController();
@@ -1067,8 +1101,9 @@ export class FrontActions {
         resolveDone();
         return;
       }
-      handedOff = true;
-      run(httpAc.signal).then(
+      run(httpAc.signal, () => {
+        handedOff = true;
+      }).then(
         (result) => {
           finishOk(result);
           resolveDone();
@@ -2211,6 +2246,17 @@ export class FrontActions {
         op,
         stage: 'sent',
         cancel: (err, report = true) => finishErr(err, report),
+        cancelOnClose: () =>
+          finishErr(
+            new ActionError(
+              'closed',
+              handedOff
+                ? `the client was closed before ${op} was done`
+                : `the client was closed before ${op} was sent`,
+              handedOff ? 'unknown' : 'refused',
+            ),
+            handedOff,
+          ),
       };
 
       const cleanup = () => {
@@ -2552,9 +2598,8 @@ export class FrontActions {
           ? Math.max(1, serverWaitTimeoutMs + 5_000)
           : Math.max(1, this.src.answerTimeoutMs + 5_000);
 
-      // Physical HTTP send — zero re-entrancy points between finalPreSendFailure check above and here.
-      handedOff = true;
-      this.src.http(
+      // Physical HTTP send — handedOff flips only when the request leaves pre-send for fetch() / custom transport.
+      const req = onRequestDispatch(
         {
           method: 'POST',
           path: 'api/time',
@@ -2562,7 +2607,12 @@ export class FrontActions {
           signal: reqAc.signal,
           timeoutMs: httpTimeoutMs,
         },
-        (outcome) => {
+        () => {
+          handedOff = true;
+        },
+      );
+      try {
+        this.src.http(req, (outcome) => {
           if (settled) return;
           if (!outcome.ok) {
             finishErr(actionError(outcome.error));
@@ -2675,8 +2725,10 @@ export class FrontActions {
           }
           bufferedStates.length = 0;
           checkSessionAndLink();
-        },
-      );
+        });
+      } catch (err) {
+        finishErr(actionError(err));
+      }
     });
   }
 
@@ -2834,9 +2886,7 @@ export class FrontActions {
     }
     this.inFlight.clear();
     for (const entry of [...this.activeTimeOps]) {
-      entry.cancel(
-        new ActionError('closed', `the client was closed before ${entry.op} was done`, 'unknown'),
-      );
+      entry.cancelOnClose();
     }
     this.activeTimeOps.clear();
   }

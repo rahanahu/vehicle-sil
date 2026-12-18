@@ -5,7 +5,7 @@ import { actionError, noFileError } from './front-actions';
 import { entriesOf } from './front-outside';
 import type { AbortSignalLike } from './front-types';
 import { ActionError, type ConnectEntry, type Front } from './front-types';
-import { type HttpTransport, isClosedBeforeSendError } from './http';
+import { type HttpTransport, preSendErrorOf } from './http';
 import type { DashboardResponse, ScenarioFile } from './protocol';
 import type { Readable } from './values';
 import { isAbortSignalLike } from './variables';
@@ -179,25 +179,33 @@ export function fetchFrontTimeline(
       reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    deps.http({ method: 'GET', path, ...(signal ? { signal } : {}) }, (outcome) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      if (!outcome.ok) {
-        if (
-          !isClosedBeforeSendError(outcome.error) &&
-          outcome.error.status === 0 &&
-          !outcome.error.timedOut &&
-          signal?.aborted
-        ) {
-          reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
+    try {
+      deps.http({ method: 'GET', path, ...(signal ? { signal } : {}) }, (outcome) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        if (!outcome.ok) {
+          if (
+            preSendErrorOf(outcome.error) === undefined &&
+            outcome.error.status === 0 &&
+            !outcome.error.timedOut &&
+            signal?.aborted
+          ) {
+            reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
+            return;
+          }
+          reject(actionError(outcome.error));
           return;
         }
-        reject(actionError(outcome.error));
-        return;
+        resolve(outcome.body);
+      });
+    } catch (error) {
+      if (!settled) {
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        reject(actionError(error));
       }
-      resolve(outcome.body);
-    });
+    }
   });
 }
 

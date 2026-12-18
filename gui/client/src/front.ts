@@ -1376,7 +1376,12 @@ function resolveCreateFrontOptions(
 function createFrontInternal(
   urlOrOptions: string | CreateFrontOptions | CreateFrontWithTransportOptions | undefined,
   allowTransport: boolean,
+  ...rest: unknown[]
 ): Front {
+  if (rest.some((arg) => arg !== undefined)) {
+    const fnName = allowTransport ? 'createFrontWithTransport' : 'createFront';
+    throw new ActionError('invalid-argument', `${fnName}() takes at most one argument`, 'refused');
+  }
   const { clientOptions, autoConnect, signal } = resolveCreateFrontOptions(
     urlOrOptions,
     allowTransport,
@@ -1435,6 +1440,15 @@ function createFrontInternal(
   return front;
 }
 
+/** @internal Implementation entry for `front-public.ts`, forwarding all runtime arguments intact for validation. */
+export function createFrontPublic(urlOrOptions?: unknown, ...rest: unknown[]): Front {
+  return createFrontInternal(
+    urlOrOptions as string | CreateFrontOptions | undefined,
+    false,
+    ...rest,
+  );
+}
+
 /**
  * Synchronously creates a `Front` handle for apps that need to render UI before the server answers or while offline.
  * By default (`autoConnect: true`), it starts the WebSocket connection and loads `/api/app` in the background (retrying
@@ -1443,8 +1457,9 @@ function createFrontInternal(
  * `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`).
  * For scripts that want to await `/api/app` (or initial sync), use `await connect()`.
  */
-export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
-  return createFrontInternal(urlOrOptions, false);
+export function createFront(urlOrOptions?: string | CreateFrontOptions): Front;
+export function createFront(urlOrOptions?: string | CreateFrontOptions, ...rest: unknown[]): Front {
+  return createFrontInternal(urlOrOptions, false, ...rest);
 }
 
 /**
@@ -1453,8 +1468,12 @@ export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
  */
 export function createFrontWithTransport(
   urlOrOptions?: string | CreateFrontWithTransportOptions,
+): Front;
+export function createFrontWithTransport(
+  urlOrOptions?: string | CreateFrontWithTransportOptions,
+  ...rest: unknown[]
 ): Front {
-  return createFrontInternal(urlOrOptions, true);
+  return createFrontInternal(urlOrOptions, true, ...rest);
 }
 
 /** Internal test-only helper allowing fake transport injection into `open()`. Never exported publicly. */

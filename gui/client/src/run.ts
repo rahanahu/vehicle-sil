@@ -1,5 +1,5 @@
 import type { AbortSignalLike } from './front-types';
-import { HttpError, HttpTransport, errorMessage } from './http';
+import { HttpError, HttpTransport, errorMessage, onRequestDispatch } from './http';
 import {
   ProtocolError,
   RunAck,
@@ -642,14 +642,19 @@ export class RunControl implements ClientRun {
         );
         (timer as { unref?: () => void }).unref?.();
       }
-      onSend?.();
       if (settled || this.disposed) return;
       try {
-        if (path === 'api/stop-session') {
-          const { instance, run_id } = body as RunTarget;
-          this.sentDuringStart = { instance, run_id };
-        }
-        this.transport({ method: 'POST', path, body, timeoutMs, signal: ac.signal }, (outcome) => {
+        const req = onRequestDispatch(
+          { method: 'POST', path, body, timeoutMs, signal: ac.signal },
+          () => {
+            onSend?.();
+            if (path === 'api/stop-session') {
+              const { instance, run_id } = body as RunTarget;
+              this.sentDuringStart = { instance, run_id };
+            }
+          },
+        );
+        this.transport(req, (outcome) => {
           if (settled || this.disposed) return;
           settled = true;
           detachHooks();

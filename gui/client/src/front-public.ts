@@ -1,6 +1,6 @@
 // Public root function declarations decoupled from `./front` internal/low-level transport helpers so
 // `index.d.ts` never references `GuiClient`, `ClientOptions`, `HttpTransport`, or `SocketFactory`.
-import { connectPublic, createFront as createFrontImpl } from './front';
+import { connectPublic, createFrontPublic } from './front';
 import type { ConnectOptions, CreateFrontOptions, Front } from './front-types';
 
 export { until, watch } from './front-wait';
@@ -12,8 +12,9 @@ export type { ConnectOptions, UntilOptions } from './front-types';
  * Pass `{ autoConnect: false }` to defer connection, and pass `{ signal }` to close the `Front` automatically when aborted.
  * Rejects `http`/`socket` options (use `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`).
  */
-export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
-  return createFrontImpl(urlOrOptions);
+export function createFront(urlOrOptions?: string | CreateFrontOptions): Front;
+export function createFront(urlOrOptions?: string | CreateFrontOptions, ...rest: unknown[]): Front {
+  return createFrontPublic(urlOrOptions, ...rest);
 }
 
 /**

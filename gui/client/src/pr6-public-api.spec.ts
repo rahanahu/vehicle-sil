@@ -1450,6 +1450,384 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     expect(standalone.app.get()).not.toBeNull();
     standalone.close();
   });
+
+  it('handles throwing token() cleanly in default fetchTransport with zero leaked timers, ActionError, and no busy wedge on front.time.pause()', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+    const sockets: {
+      handlers: { open?: () => void; message?: (e: { data: string }) => void; close?: () => void };
+      send: (data: string) => void;
+      close: () => void;
+    }[] = [];
+    let shouldThrow = false;
+    const fetches: string[] = [];
+
+    globalThis.fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+      const pathname = new URL(String(u)).pathname;
+      fetches.push(`${init?.method ?? 'GET'} ${pathname}`);
+      if (pathname === '/api/app') {
+        return new Response(JSON.stringify(app()), { status: 200 });
+      }
+      if (pathname === '/api/time') {
+        return new Response(JSON.stringify(timeDecision('pause', 2)), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    globalThis.WebSocket = class FakeGlobalWs {
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: ((e: { code: number; reason: string }) => void) | null = null;
+      readyState = 0;
+      constructor() {
+        const entry = {
+          handlers: {
+            open: () => {
+              this.readyState = 1;
+              this.onopen?.();
+            },
+            message: (e: { data: string }) => {
+              this.onmessage?.(e);
+            },
+            close: () => {
+              this.readyState = 3;
+              this.onclose?.({ code: 1000, reason: '' });
+            },
+          },
+          send: () => undefined,
+          close: () => undefined,
+        };
+        sockets.push(entry);
+      }
+      send() {
+        return undefined;
+      }
+      close() {
+        return undefined;
+      }
+    } as unknown as typeof globalThis.WebSocket;
+
+    const front = createFront({
+      baseUrl,
+      batchMs: 0,
+      token: () => {
+        if (shouldThrow) throw new Error('token exploded');
+        return 'tok';
+      },
+    });
+    try {
+      const ws = sockets[0]!;
+      ws.handlers.open?.();
+      ws.handlers.message?.({
+        data: JSON.stringify(
+          helloMsg({
+            stream_seq: 1,
+            session: summary(
+              {
+                id: '1',
+                launcher_state: stateEvent(1, { time_epoch: 1 }, { pause: ok }),
+              },
+              '1',
+            ),
+            allowed: serverAllowed(1, alreadyRunning, ok, ok),
+          }),
+        ),
+      });
+      ws.handlers.message?.({
+        data: JSON.stringify({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(front.status.get().link).toBe('online');
+
+      fetches.length = 0;
+      const timersBefore = vi.getTimerCount();
+      shouldThrow = true;
+
+      // 1. front.time.pause() with throwing token(): 0 fetches, ActionError, 0 leaked timers
+      const pauseErr = await front.time.pause().catch((e: unknown) => e);
+      expect(fetches).toEqual([]);
+      expect(pauseErr).toBeInstanceOf(ActionError);
+      expect((pauseErr as ActionError).message).toContain('token exploded');
+      expect(vi.getTimerCount()).toBe(timersBefore);
+
+      // 2. front.timeline() with throwing token(): 0 fetches, ActionError
+      const timelineErr = await front.timeline({ runId: '1' }).catch((e: unknown) => e);
+      expect(fetches).toEqual([]);
+      expect(timelineErr).toBeInstanceOf(ActionError);
+      expect((timelineErr as ActionError).message).toContain('token exploded');
+
+      // 3. Recovery: next front.time.pause() after token() stops throwing succeeds (not wedged in busy)
+      shouldThrow = false;
+      const pauseOkP = front.time.pause();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetches).toEqual(['POST /api/time']);
+      ws.handlers.message?.({
+        data: JSON.stringify({
+          type: 'event',
+          stream_seq: 3,
+          run_id: '1',
+          event: pausedWithTime(2, 10, 2),
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(pauseOkP).resolves.toBeUndefined();
+    } finally {
+      front.close();
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it('settles front.run.start/stop, front.time.pause, front.variable().write, run.readSnapshot, and front.check as closed/refused when token() closes/aborts before fetch, while preserving unknown once dispatched', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+
+    interface GlobalWsHarness {
+      open: () => void;
+      receive: (msg: unknown) => void;
+    }
+
+    const makeOnlineFront = async (
+      mode: 'idle' | 'running',
+      onToken: (f: Front, ac: AbortController) => void,
+    ) => {
+      const ac = new AbortController();
+      const fetches: string[] = [];
+      let armed = false;
+      const wsList: GlobalWsHarness[] = [];
+
+      globalThis.fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+        const pathname = new URL(String(u)).pathname;
+        fetches.push(`${init?.method ?? 'GET'} ${pathname}`);
+        if (pathname === '/api/app') {
+          return new Response(JSON.stringify(app()), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof globalThis.fetch;
+
+      globalThis.WebSocket = class FakeGlobalWs {
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onclose: ((e: { code: number; reason: string }) => void) | null = null;
+        readyState = 0;
+        constructor() {
+          wsList.push({
+            open: () => {
+              this.readyState = 1;
+              this.onopen?.();
+            },
+            receive: (msg: unknown) => {
+              this.onmessage?.({ data: JSON.stringify(msg) });
+            },
+          });
+        }
+        send() {
+          return undefined;
+        }
+        close() {
+          return undefined;
+        }
+      } as unknown as typeof globalThis.WebSocket;
+
+      const f: Front = createFront({
+        baseUrl,
+        batchMs: 0,
+        signal: ac.signal,
+        token: () => {
+          if (armed) onToken(f, ac);
+          return 'tok';
+        },
+      });
+      const ws = wsList[0]!;
+      ws.open();
+      if (mode === 'idle') {
+        ws.receive(helloMsg({ stream_seq: 1, session: null, allowed: serverAllowed(1, startOk) }));
+        ws.receive({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+      } else {
+        ws.receive(
+          helloMsg({
+            stream_seq: 1,
+            session: summary(
+              {
+                id: '1',
+                launcher_state: stateEvent(1, { time_epoch: 1 }, { pause: ok }),
+              },
+              '1',
+            ),
+            allowed: serverAllowed(1, alreadyRunning, ok, ok),
+          }),
+        );
+        ws.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+        ws.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.status.get().link).toBe('online');
+      fetches.length = 0;
+      const arm = () => {
+        armed = true;
+      };
+      return { f, ac, fetches, arm };
+    };
+
+    try {
+      for (const via of ['close', 'abort'] as const) {
+        const trigger = (f: Front, ac: AbortController) => {
+          if (via === 'abort') ac.abort();
+          else f.close();
+        };
+
+        // 1. front.run.start
+        {
+          const { f, fetches, arm } = await makeOnlineFront('idle', trigger);
+          arm();
+          const err = await f.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+          expect(fetches, `run.start (${via})`).toEqual([]);
+          expect(err, `run.start (${via})`).toBeInstanceOf(ActionError);
+          expect(err, `run.start (${via})`).toMatchObject({ code: 'closed', outcome: 'refused' });
+          expect(vi.getTimerCount(), `run.start timers (${via})`).toBe(0);
+        }
+
+        // 2. front.run.stop
+        {
+          const { f, fetches, arm } = await makeOnlineFront('running', trigger);
+          arm();
+          const err = await f.run.stop().catch((e: unknown) => e);
+          expect(fetches, `run.stop (${via})`).toEqual([]);
+          expect(err, `run.stop (${via})`).toBeInstanceOf(ActionError);
+          expect(err, `run.stop (${via})`).toMatchObject({ code: 'closed', outcome: 'refused' });
+          expect(vi.getTimerCount(), `run.stop timers (${via})`).toBe(0);
+        }
+
+        // 3. front.time.pause
+        {
+          const { f, fetches, arm } = await makeOnlineFront('running', trigger);
+          arm();
+          const err = await f.time.pause().catch((e: unknown) => e);
+          expect(fetches, `time.pause (${via})`).toEqual([]);
+          expect(err, `time.pause (${via})`).toBeInstanceOf(ActionError);
+          expect(err, `time.pause (${via})`).toMatchObject({ code: 'closed', outcome: 'refused' });
+          expect(vi.getTimerCount(), `time.pause timers (${via})`).toBe(0);
+        }
+
+        // 4. front.variable().write
+        {
+          const { f, fetches, arm } = await makeOnlineFront('running', trigger);
+          arm();
+          const err = await f
+            .variable('Engine.rpm')
+            .write(42)
+            .catch((e: unknown) => e);
+          expect(fetches, `variable.write (${via})`).toEqual([]);
+          expect(err, `variable.write (${via})`).toBeInstanceOf(ActionError);
+          expect(err, `variable.write (${via})`).toMatchObject({
+            code: 'closed',
+            outcome: 'refused',
+          });
+          expect(vi.getTimerCount(), `variable.write timers (${via})`).toBe(0);
+        }
+
+        // 5. run.readSnapshot
+        {
+          const { f, fetches, arm } = await makeOnlineFront('running', trigger);
+          const runHandle = f.run.current()!;
+          expect(runHandle).not.toBeNull();
+          arm();
+          const err = await runHandle.readSnapshot({ rpm: 'Engine.rpm' }).catch((e: unknown) => e);
+          expect(fetches, `run.readSnapshot (${via})`).toEqual([]);
+          expect(err, `run.readSnapshot (${via})`).toBeInstanceOf(ActionError);
+          expect(err, `run.readSnapshot (${via})`).toMatchObject({
+            code: 'closed',
+            outcome: 'refused',
+          });
+          expect(vi.getTimerCount(), `run.readSnapshot timers (${via})`).toBe(0);
+        }
+
+        // 6. front.check
+        {
+          const { f, fetches, arm } = await makeOnlineFront('idle', trigger);
+          arm();
+          const err = await f.check({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+          expect(fetches, `check (${via})`).toEqual([]);
+          expect(err, `check (${via})`).toBeInstanceOf(ActionError);
+          expect(err, `check (${via})`).toMatchObject({ code: 'closed', outcome: 'refused' });
+          expect(vi.getTimerCount(), `check timers (${via})`).toBe(0);
+        }
+      }
+
+      // Adjacent per-request boundary: Request #1 (api/run) ALREADY handed to fetch() -> 'unknown',
+      // while Request #2 (api/check) closes Front inside token() before fetch() -> 'refused' & 0 fetch for api/check
+      {
+        const { f, fetches, arm } = await makeOnlineFront('idle', (frontRef) => frontRef.close());
+        const baseFetch = globalThis.fetch;
+        globalThis.fetch = ((u: string | URL | Request, init?: RequestInit) => {
+          const pathname = new URL(String(u)).pathname;
+          if (pathname === '/api/run') {
+            fetches.push(`POST ${pathname}`);
+            return new Promise<Response>(() => undefined);
+          }
+          return baseFetch(u, init);
+        }) as typeof globalThis.fetch;
+
+        const startP = f.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+        expect(fetches).toEqual(['POST /api/run']);
+        arm();
+        const checkP = f.check({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+
+        const [startErr, checkErr] = await Promise.all([startP, checkP]);
+        expect(fetches).toEqual(['POST /api/run']);
+        expect(startErr).toMatchObject({ code: 'closed', outcome: 'unknown' });
+        expect(checkErr).toMatchObject({ code: 'closed', outcome: 'refused' });
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it('rejects createFront() unexpected extra arguments before any transport starts', () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+    const noopHttp = () => undefined;
+    let sends = 0;
+    globalThis.fetch = (async () => {
+      sends += 1;
+      return new Response(JSON.stringify(app()));
+    }) as unknown as typeof globalThis.fetch;
+    globalThis.WebSocket = class MockSocket {
+      constructor() {
+        sends += 1;
+      }
+      close() {
+        return undefined;
+      }
+    } as unknown as typeof globalThis.WebSocket;
+
+    try {
+      const cases: readonly (readonly unknown[])[] = [
+        [baseUrl, { http: noopHttp }],
+        [{ baseUrl, autoConnect: false }, { http: noopHttp }],
+        [undefined, { http: noopHttp }],
+      ];
+      for (const args of cases) {
+        let thrown: unknown;
+        try {
+          (createFront as (...a: unknown[]) => Front)(...args);
+        } catch (err) {
+          thrown = err;
+        }
+        expect(thrown).toBeInstanceOf(ActionError);
+        expect(thrown).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      }
+      expect(sends).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
 });
 
 // Unused import suppression check for protocol example builder if needed

@@ -132,17 +132,32 @@ export interface FetchTransportOptions {
   timeoutMs?: number | undefined;
 }
 
-const closedBeforeSendErrors = new WeakSet<HttpError>();
+const preSendErrors = new WeakMap<HttpError, unknown>();
+const dispatchListeners = new WeakMap<HttpRequest, () => void>();
 
-/** @internal Marks a pre-send closed refusal `HttpError` so client/front layers map it to `ActionError('closed', ..., 'refused')`. */
-export function markClosedBeforeSendError(error: HttpError): HttpError {
-  closedBeforeSendErrors.add(error);
+/** @internal Attaches an authoritative pre-send error (such as closed/refused or a `token()` `ActionError`) to an `HttpError`. */
+export function markPreSendError(error: HttpError, cause: unknown): HttpError {
+  preSendErrors.set(error, cause);
   return error;
 }
 
-/** @internal Returns true if `error` was produced by an owner seal check before handing the request to transport/`fetch`. */
-export function isClosedBeforeSendError(error: unknown): boolean {
-  return error instanceof HttpError && closedBeforeSendErrors.has(error);
+/** @internal Returns the attached pre-send error if `error` failed before handing the request to transport/`fetch`. */
+export function preSendErrorOf(error: unknown): unknown {
+  return error instanceof HttpError ? preSendErrors.get(error) : undefined;
+}
+
+/** @internal Registers a one-shot callback invoked immediately before `fetch()` (or custom transport) receives `request`. */
+export function onRequestDispatch(request: HttpRequest, listener: () => void): HttpRequest {
+  dispatchListeners.set(request, listener);
+  return request;
+}
+
+/** @internal Consumes and invokes any registered dispatch listener for `request`. */
+export function notifyRequestDispatch(request: HttpRequest): void {
+  const listener = dispatchListeners.get(request);
+  if (!listener) return;
+  dispatchListeners.delete(request);
+  listener();
 }
 
 /** @internal Pre-send eligibility gate for `createFetchTransport`, checked before starting timers or calling `fetch`. */
@@ -177,7 +192,21 @@ export function createFetchTransport(
       return;
     }
     const headers: Record<string, string> = {};
-    const current = token();
+    let current: string | null;
+    try {
+      current = token();
+    } catch (error) {
+      if (gate && !gate.canSend()) {
+        done({ ok: false, error: gate.refusalError() });
+        return;
+      }
+      const httpErr = new HttpError(0, errorMessage(error), null);
+      if (error instanceof Error && error.name === 'ActionError') {
+        markPreSendError(httpErr, error);
+      }
+      done({ ok: false, error: httpErr });
+      return;
+    }
     if (gate && !gate.canSend()) {
       done({ ok: false, error: gate.refusalError() });
       return;
@@ -244,6 +273,7 @@ export function createFetchTransport(
       }
       return;
     }
+    notifyRequestDispatch(request);
     timer = setTimeout(() => {
       timedOut = true;
       try {
