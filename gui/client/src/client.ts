@@ -15,7 +15,15 @@ import {
   type CanMonitorStartOptions,
   type PublicConnectionOptions,
 } from './front-types';
-import { DEFAULT_TIMEOUT_MS, HttpError, HttpRequest, HttpTransport, fetchTransport } from './http';
+import {
+  DEFAULT_TIMEOUT_MS,
+  HttpError,
+  HttpRequest,
+  HttpTransport,
+  createFetchTransport,
+  isClosedBeforeSendError,
+  markClosedBeforeSendError,
+} from './http';
 import {
   AppInfo,
   AuthMessage,
@@ -399,7 +407,10 @@ export interface ClientParts {
   lifecycleGate: RunLifecycleGate;
   connectionEpoch: Readable<number>;
   valuesSimMs: Readable<number | null>;
-  /** Permanently seals this owned client on `Front.close()`, blocking all subsequent sends and new subscriptions. */
+  /**
+   * Permanently seals this owned client on `Front.close()`, blocking all subsequent sends, new subscriptions,
+   * and late state mutations before teardown notifications run. Call `client.close()` separately for physical teardown.
+   */
   seal(): void;
   /** Returns true once permanently sealed by its owning `Front`. */
   isSealed(): boolean;
@@ -610,10 +621,20 @@ export function buildClient(options: ClientOptions): ClientParts {
   const origin = options.origin ?? defaultOrigin(baseUrl);
   let sealed = false;
   const closedClientError = () => new ActionError('closed', 'the client was closed', 'refused');
-  const rawHttp = options.http ?? fetchTransport({ baseUrl, token, origin });
+  const closedBeforeSendHttpError = () =>
+    markClosedBeforeSendError(new HttpError(0, 'the client was closed', null));
+  const rawHttp =
+    options.http ??
+    createFetchTransport(
+      { baseUrl, token, origin },
+      {
+        canSend: () => !sealed,
+        refusalError: closedBeforeSendHttpError,
+      },
+    );
   const http: HttpTransport = (request, done) => {
     if (sealed) {
-      done({ ok: false, error: new HttpError(0, 'the client was closed', null) });
+      done({ ok: false, error: closedBeforeSendHttpError() });
       return;
     }
     rawHttp(request, done);
@@ -725,18 +746,20 @@ export function buildClient(options: ClientOptions): ClientParts {
   const canConcurrencyGate = createCanConcurrencyGate();
   const lifecycleGate = createRunLifecycleGate();
 
-  /** Sends and parses. after is called with the parsed value before the Promise resolves (in the same call). */
+  /** Sends and parses. after reflects state into the client before resolving, skipped if the client was sealed in flight. */
   const call = <T>(req: HttpRequest, read: (body: unknown) => T, after?: (value: T) => void) => {
     if (sealed) return Promise.reject(closedClientError());
     return new Promise<T>((resolve, reject) =>
       http(req, (outcome) => {
         if (!outcome.ok) {
-          reject(outcome.error);
+          reject(isClosedBeforeSendError(outcome.error) ? closedClientError() : outcome.error);
           return;
         }
         try {
           const value = read(outcome.body);
-          after?.(value);
+          if (!sealed) {
+            after?.(value);
+          }
           resolve(value);
         } catch (error) {
           reject(error);
@@ -1499,9 +1522,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     connectionEpoch: connection.epoch,
     valuesSimMs: variables.valuesSimMs,
     seal: () => {
-      if (sealed) return;
       sealed = true;
-      client.close();
     },
     isSealed: () => sealed,
   };

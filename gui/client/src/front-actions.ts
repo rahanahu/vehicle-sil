@@ -4,7 +4,7 @@
 // while `pause`, `resume`, `step`, and `runUntil` confirm completion strictly via WS `state` on the
 // same target `T = (instance, run_id)` and WebSocket connection epoch `L`.
 import { clientVariableBinder, type GuiClient } from './client';
-import { HttpError, HttpTransport, errorMessage } from './http';
+import { HttpError, HttpTransport, errorMessage, isClosedBeforeSendError } from './http';
 import type { LaunchStartGuard } from './launch-owner';
 import type {
   AbortSignalLike,
@@ -161,6 +161,13 @@ function normalizeActionErrorDetail(detail: unknown): {
  */
 export function actionError(error: unknown, fallbackRunId = ''): ActionError {
   if (error instanceof ActionError) return error;
+  if (isClosedBeforeSendError(error)) {
+    return new ActionError(
+      'closed',
+      'the client was closed before the request was sent',
+      'refused',
+    );
+  }
   if (isAbortDomError(error)) {
     const msg =
       error instanceof Error && error.message ? error.message : 'the operation was aborted';

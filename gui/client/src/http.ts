@@ -132,19 +132,56 @@ export interface FetchTransportOptions {
   timeoutMs?: number | undefined;
 }
 
+const closedBeforeSendErrors = new WeakSet<HttpError>();
+
+/** @internal Marks a pre-send closed refusal `HttpError` so client/front layers map it to `ActionError('closed', ..., 'refused')`. */
+export function markClosedBeforeSendError(error: HttpError): HttpError {
+  closedBeforeSendErrors.add(error);
+  return error;
+}
+
+/** @internal Returns true if `error` was produced by an owner seal check before handing the request to transport/`fetch`. */
+export function isClosedBeforeSendError(error: unknown): boolean {
+  return error instanceof HttpError && closedBeforeSendErrors.has(error);
+}
+
+/** @internal Pre-send eligibility gate for `createFetchTransport`, checked before starting timers or calling `fetch`. */
+export interface FetchPreSendGate {
+  /** Checked before and after `token()` and signal listener setup, immediately before `fetch()`. */
+  canSend(): boolean;
+  /** Error reported via `done({ ok: false, error })` when `canSend()` fails before handoff. */
+  refusalError(): HttpError;
+}
+
 /**
  * HttpTransport that sends with the standard fetch. Works in browsers and in Node 18 or later. Does not follow
  * redirects (so the token is never sent elsewhere). After the timeout, fails with an HttpError of status 0.
  */
 export function fetchTransport(options: FetchTransportOptions): HttpTransport {
+  return createFetchTransport(options);
+}
+
+/** @internal Default `fetchTransport` factory supporting an owner seal pre-send gate without widening `FetchTransportOptions`. */
+export function createFetchTransport(
+  options: FetchTransportOptions,
+  gate?: FetchPreSendGate,
+): HttpTransport {
   const send: FetchLike =
     options.fetch ?? ((input, init) => globalThis.fetch(input, init as RequestInit));
   const rawToken = options.token;
   const token: () => string | null =
     typeof rawToken === 'function' ? rawToken : () => rawToken ?? null;
   return (request, done) => {
+    if (gate && !gate.canSend()) {
+      done({ ok: false, error: gate.refusalError() });
+      return;
+    }
     const headers: Record<string, string> = {};
     const current = token();
+    if (gate && !gate.canSend()) {
+      done({ ok: false, error: gate.refusalError() });
+      return;
+    }
     if (current) headers['Authorization'] = `Bearer ${current}`;
     if (request.method === 'POST') {
       headers['Content-Type'] = 'application/json';
@@ -191,6 +228,10 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
       fail(null);
     };
     request.signal?.addEventListener('abort', onAbort, { once: true });
+    if (gate && !gate.canSend()) {
+      finish({ ok: false, error: gate.refusalError() });
+      return;
+    }
     if (settled || request.signal?.aborted) {
       if (!settled) {
         onAbort();

@@ -1,6 +1,6 @@
 // Public root function declarations decoupled from `./front` internal/low-level transport helpers so
 // `index.d.ts` never references `GuiClient`, `ClientOptions`, `HttpTransport`, or `SocketFactory`.
-import { connect as connectImpl, createFront as createFrontImpl } from './front';
+import { connectPublic, createFront as createFrontImpl } from './front';
 import type { ConnectOptions, CreateFrontOptions, Front } from './front-types';
 
 export { until, watch } from './front-wait';
@@ -33,14 +33,7 @@ export function connect(
 export function connect(
   optionsOrUrl?: (Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string | undefined }) | string,
   extraOptions?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
+  ...rest: unknown[]
 ): Promise<Front> {
-  if (typeof optionsOrUrl === 'string') {
-    return extraOptions !== undefined
-      ? connectImpl(optionsOrUrl, extraOptions)
-      : connectImpl(optionsOrUrl);
-  }
-  if (optionsOrUrl !== undefined) {
-    return connectImpl(optionsOrUrl);
-  }
-  return connectImpl();
+  return connectPublic(optionsOrUrl, extraOptions, ...rest);
 }

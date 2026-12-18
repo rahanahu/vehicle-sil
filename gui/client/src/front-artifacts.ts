@@ -5,7 +5,7 @@ import { actionError, noFileError } from './front-actions';
 import { entriesOf } from './front-outside';
 import type { AbortSignalLike } from './front-types';
 import { ActionError, type ConnectEntry, type Front } from './front-types';
-import type { HttpTransport } from './http';
+import { type HttpTransport, isClosedBeforeSendError } from './http';
 import type { DashboardResponse, ScenarioFile } from './protocol';
 import type { Readable } from './values';
 import { isAbortSignalLike } from './variables';
@@ -184,7 +184,12 @@ export function fetchFrontTimeline(
       settled = true;
       signal?.removeEventListener('abort', onAbort);
       if (!outcome.ok) {
-        if (outcome.error.status === 0 && !outcome.error.timedOut && signal?.aborted) {
+        if (
+          !isClosedBeforeSendError(outcome.error) &&
+          outcome.error.status === 0 &&
+          !outcome.error.timedOut &&
+          signal?.aborted
+        ) {
           reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
           return;
         }

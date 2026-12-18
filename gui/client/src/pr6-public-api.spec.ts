@@ -1037,6 +1037,419 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
       front.close();
     }
   });
+
+  it('seals owned client before teardown notifications so controls subscribers cannot dispatch new POSTs during close or owner abort', async () => {
+    for (const via of ['close', 'abort'] as const) {
+      const http = new FakeHttp();
+      const fake = new FakeWebSockets();
+      const ac = new AbortController();
+      const front = createFrontWithTransport({
+        baseUrl: 'http://127.0.0.1:1/',
+        signal: ac.signal,
+        batchMs: 0,
+        http: http.transport,
+        socket: fake.factory,
+      });
+      const low = getLowClient(front);
+      http.expectOne('api/app').flush(app());
+      const ws = fake.last();
+      ws.open();
+      ws.send(helloMsg({ stream_seq: 1, session: null, allowed: serverAllowed(1, startOk) }));
+      ws.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(front.status.get().link).toBe('online');
+      expect(front.controls.get().start.ok).toBe(true);
+
+      const startP = front.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+      expect(http.requests.at(-1)?.request.path).toBe('api/run');
+      expect(front.controls.get().start.ok).toBe(false);
+
+      const reqCountBeforeClose = http.requests.length;
+      const wsCountBeforeClose = fake.sockets.length;
+      const reentrantResults: Promise<unknown>[] = [];
+      let timePauseResult: ReturnType<typeof low.time.pause> | undefined;
+      const stop = front.controls.subscribe((c) => {
+        if (!c.start.ok) return;
+        reentrantResults.push(
+          low
+            .saveScenario({
+              file: 'scenarios/saved.yaml',
+              text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+              overwrite: true,
+            })
+            .catch((e: unknown) => e),
+          low.saveConfig({ file: 'sim.yaml', text: '', stamp: null }).catch((e: unknown) => e),
+          low
+            .startCanMonitor({ registry_uri: 'silkit://127.0.0.1:8500', networks: ['CAN1'] })
+            .catch((e: unknown) => e),
+          low.stopCanMonitor().catch((e: unknown) => e),
+          low.createCanExport('1', { format: 'asc' }).catch((e: unknown) => e),
+          low.decodeCanBatch({ items: [] }).catch((e: unknown) => e),
+          low.run.start({ file: 'sim.yaml', disable: [] }).catch((e: unknown) => e),
+          low.variables.enqueue({ Engine: { rpm: 10 } }).catch((e: unknown) => e),
+        );
+        timePauseResult = low.time.pause();
+        low.connect();
+      });
+
+      if (via === 'abort') ac.abort();
+      else front.close();
+      stop();
+
+      const startErr = await startP;
+      expect(startErr).toBeInstanceOf(ActionError);
+      expect(startErr).toMatchObject({ code: 'closed', outcome: 'unknown' });
+
+      expect(reentrantResults.length).toBeGreaterThan(0);
+      const settled = await Promise.all(reentrantResults);
+      for (const err of settled.slice(0, -1)) {
+        expect(err).toBeInstanceOf(ActionError);
+        expect(err).toMatchObject({ code: 'closed', outcome: 'refused' });
+      }
+      expect(settled.at(-1)).toBeInstanceOf(WriteError);
+      expect(timePauseResult).toEqual({ sent: false, reason: 'no-session' });
+      expect(http.requests.slice(reqCountBeforeClose)).toEqual([]);
+      expect(fake.sockets.length).toBe(wsCountBeforeClose);
+    }
+  });
+
+  it('re-checks owner seal after token() callback before default fetch, returning closed/refused on unsent and preserving unknown once dispatched', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    try {
+      const invokeCases: readonly {
+        readonly name: string;
+        readonly path: string;
+        readonly body: unknown;
+        readonly run: (f: Front) => Promise<unknown>;
+      }[] = [
+        {
+          name: 'saveScenario',
+          path: '/api/scenario',
+          body: { file: 'scenarios/saved.yaml', stamp: 'a'.repeat(64) },
+          run: (f) =>
+            f.saveScenario({
+              file: 'scenarios/saved.yaml',
+              text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+              overwrite: true,
+            }),
+        },
+        {
+          name: 'saveConfig',
+          path: '/api/config',
+          body: { file: 'sim.yaml', stamp: 'b'.repeat(64) },
+          run: (f) => f.saveConfig({ file: 'sim.yaml', text: 'x: 1\n', stamp: null }),
+        },
+        {
+          name: 'canMonitor.start',
+          path: '/api/can-monitor',
+          body: { instance: 'x', monitor: null },
+          run: (f) =>
+            f.canMonitor.start({ registry_uri: 'silkit://127.0.0.1:8500', networks: ['CAN1'] }),
+        },
+        {
+          name: 'canMonitor.stop',
+          path: '/api/can-monitor/stop',
+          body: { instance: 'x', monitor: null },
+          run: (f) => f.canMonitor.stop(),
+        },
+        {
+          name: 'exportCan',
+          path: '/api/runs/1/can/exports',
+          body: {
+            instance: 'x',
+            run_id: '1',
+            export_id: 'exp-1',
+            filename: 'run-1.asc',
+            size_bytes: 128,
+            api_download_path: 'api/runs/1/can/exports/exp-1',
+            download_url: 'can-exports/ticket/run-1.asc',
+            scope: {
+              format: 'asc',
+              networks: ['CAN1'],
+              can_ids: null,
+              extended: null,
+              rtr: null,
+              fd: null,
+              pgns: null,
+              sas: null,
+              das: null,
+              da_kind: null,
+              from_ns: null,
+              to_ns: null,
+              on_unsupported: 'error',
+            },
+            report: {
+              format: 'asc',
+              execution: {
+                complete: true,
+                matched_frames: 0,
+                written_frames: 0,
+                skipped_frames: 0,
+                first_seq: null,
+                last_seq: null,
+                first_at_ns: null,
+                last_at_ns: null,
+              },
+              source_gaps: {
+                may_have_gaps: false,
+                clean_close: true,
+                requested_evicted: false,
+                matching_networks_have_untimed_drops: false,
+                matching_networks_untimed_dropped: 0,
+                recording_dropped_frames: 0,
+                recording_untimed_dropped: 0,
+                affected_networks: [],
+              },
+              conversion: {
+                has_value_or_frame_loss: false,
+                value_losses: {},
+                skipped_frames: 0,
+                skipped_reasons: {},
+                omitted_source_fields: [],
+                assumed_target_defaults: [],
+                format_metadata: {},
+              },
+            },
+          },
+          run: (f) => exportCan(f, '1', { format: 'asc' }),
+        },
+        {
+          name: 'decodeCanBatch',
+          path: '/api/can-codecs/decode-batch',
+          body: { codec_revision: 1, items: [] },
+          run: (f) => decodeCanBatch(f, { items: [] }),
+        },
+      ];
+
+      for (const mode of ['close', 'abort', 'normal'] as const) {
+        for (const c of invokeCases) {
+          const ac = new AbortController();
+          const calls: string[] = [];
+          globalThis.fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+            calls.push(`${init?.method ?? 'GET'} ${new URL(String(u)).pathname}`);
+            return new Response(JSON.stringify(c.body), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }) as typeof globalThis.fetch;
+
+          const f: Front = createFront({
+            baseUrl,
+            autoConnect: false,
+            signal: ac.signal,
+            token: () => {
+              if (mode === 'close') f.close();
+              if (mode === 'abort') ac.abort();
+              return null;
+            },
+          });
+          try {
+            const res = await c.run(f).catch((e: unknown) => e);
+            if (mode === 'normal') {
+              expect(calls, `${c.name} (${mode})`).toEqual([`POST ${c.path}`]);
+              expect(res).not.toBeInstanceOf(Error);
+            } else {
+              expect(calls, `${c.name} (${mode})`).toEqual([]);
+              expect(res, `${c.name} (${mode})`).toBeInstanceOf(ActionError);
+              expect(res, `${c.name} (${mode})`).toMatchObject({
+                code: 'closed',
+                outcome: 'refused',
+              });
+              expect(vi.getTimerCount()).toBe(0);
+            }
+          } finally {
+            f.close();
+          }
+        }
+      }
+
+      // Already-dispatched fetch that fails after close preserves outcome: 'unknown'
+      let rejectFetch!: (err: Error) => void;
+      const dispatchedCalls: string[] = [];
+      globalThis.fetch = ((u: string | URL | Request, init?: RequestInit) => {
+        dispatchedCalls.push(`${init?.method ?? 'GET'} ${new URL(String(u)).pathname}`);
+        return new Promise<Response>((_resolve, reject) => {
+          rejectFetch = reject;
+        });
+      }) as typeof globalThis.fetch;
+      const inFlightFront = createFront({ baseUrl, autoConnect: false, token: () => 'tok' });
+      const inFlightP = inFlightFront
+        .saveScenario({
+          file: 'scenarios/saved.yaml',
+          text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+          overwrite: true,
+        })
+        .catch((e: unknown) => e);
+      expect(dispatchedCalls).toEqual(['POST /api/scenario']);
+      inFlightFront.close();
+      rejectFetch(new Error('socket hang up'));
+      const inFlightErr = await inFlightP;
+      expect(inFlightErr).toBeInstanceOf(ActionError);
+      expect(inFlightErr).toMatchObject({ outcome: 'unknown' });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('rejects connect() extra/second arguments for object, url, undefined, and 3rd arg before any transport starts', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+    const origWindow = (globalThis as { window?: unknown }).window;
+    let sends = 0;
+    globalThis.fetch = (async () => {
+      sends += 1;
+      return new Response(JSON.stringify(app()));
+    }) as unknown as typeof globalThis.fetch;
+    const noopHttp = () => undefined;
+    globalThis.WebSocket = class MockSocket {
+      constructor() {
+        sends += 1;
+      }
+      close() {
+        return undefined;
+      }
+    } as unknown as typeof globalThis.WebSocket;
+
+    try {
+      const forms: readonly { readonly label: string; readonly args: readonly unknown[] }[] = [
+        { label: 'object + 2nd', args: [{ baseUrl, waitForSync: false }, { http: noopHttp }] },
+        { label: 'url + 2nd(http)', args: [baseUrl, { http: noopHttp }] },
+        { label: 'undefined + 2nd', args: [undefined, { http: noopHttp }] },
+        { label: 'null + 2nd', args: [null, { http: noopHttp }] },
+        {
+          label: 'url + valid 2nd + 3rd',
+          args: [baseUrl, { waitForSync: false }, { http: noopHttp }],
+        },
+      ];
+      for (const form of forms) {
+        if (form.label === 'undefined + 2nd') {
+          (globalThis as { window?: unknown }).window = {
+            location: { href: baseUrl, hash: '', pathname: '/', search: '' },
+            history: { state: null, replaceState: () => undefined },
+            sessionStorage: {
+              getItem: () => null,
+              removeItem: () => undefined,
+            },
+          };
+        } else if (origWindow === undefined) {
+          delete (globalThis as { window?: unknown }).window;
+        } else {
+          (globalThis as { window?: unknown }).window = origWindow;
+        }
+        let openedFront: Front | undefined;
+        const err = await (connect as (...a: unknown[]) => Promise<Front>)(...form.args).then(
+          (f) => {
+            openedFront = f;
+            return 'resolved';
+          },
+          (e: unknown) => e,
+        );
+        openedFront?.close();
+        expect(sends, form.label).toBe(0);
+        expect(err, form.label).toBeInstanceOf(ActionError);
+        expect((err as ActionError).outcome, form.label).toBe('refused');
+        expect((err as ActionError).code, form.label).toMatch(/^(invalid-argument|unknown-field)$/);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+      if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = origWindow;
+    }
+  });
+
+  it('drops late api/app state mutations on sealed owned clients while preserving normal and standalone reconnect updates', async () => {
+    for (const via of ['close', 'abort'] as const) {
+      const http = new FakeHttp();
+      const fake = new FakeWebSockets();
+      const ac = new AbortController();
+      const front = createFrontWithTransport({
+        baseUrl: 'http://127.0.0.1:1/',
+        signal: ac.signal,
+        batchMs: 0,
+        http: http.transport,
+        socket: fake.factory,
+      });
+      const low = getLowClient(front);
+      const pendingApp = http.expectOne('api/app');
+      let appCallbacks = 0;
+      let limitsCallbacks = 0;
+      const stopApp = low.app.subscribe((a) => {
+        if (a) appCallbacks += 1;
+      });
+      const stopLimits = low.limits.subscribe(() => {
+        limitsCallbacks += 1;
+      });
+      // Explicit caller still receives the HTTP response without hanging
+      const callerAppP = low.loadApp();
+      const callerAppReq = http.expectOne('api/app');
+
+      if (via === 'abort') ac.abort();
+      else front.close();
+
+      const baseApp = app() as Record<string, unknown> & { limits: Record<string, unknown> };
+      const customApp = { ...baseApp, limits: { ...baseApp.limits, check_timeout_s: 999 } };
+      pendingApp.flush(customApp);
+      callerAppReq.flush(customApp);
+      stopApp();
+      stopLimits();
+
+      const callerResult = await callerAppP;
+      expect(callerResult.limits.check_timeout_s).toBe(999);
+      expect(appCallbacks).toBe(0);
+      expect(limitsCallbacks).toBe(0);
+      expect(low.app.get()).toBeNull();
+      expect(low.limits.get().check_timeout_s).not.toBe(999);
+    }
+
+    // Adjacent normal (non-closed) Front updates low.app and notifies subscribers
+    const normalHttp = new FakeHttp();
+    const normalWs = new FakeWebSockets();
+    const normalFront = createFrontWithTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      batchMs: 0,
+      http: normalHttp.transport,
+      socket: normalWs.factory,
+    });
+    try {
+      const normalLow = getLowClient(normalFront);
+      let normalCallbacks = 0;
+      const stopNormal = normalLow.app.subscribe((a) => {
+        if (a) normalCallbacks += 1;
+      });
+      normalHttp.expectOne('api/app').flush(app());
+      stopNormal();
+      expect(normalCallbacks).toBe(1);
+      expect(normalLow.app.get()).not.toBeNull();
+    } finally {
+      normalFront.close();
+    }
+
+    // Adjacent standalone createClient() after close() -> connect() still updates app normally
+    const standaloneHttp = new FakeHttp();
+    const standaloneWs = new FakeWebSockets();
+    const standalone = createClient({
+      baseUrl: 'http://127.0.0.1:1/',
+      http: standaloneHttp.transport,
+      socket: standaloneWs.factory,
+    });
+    standalone.connect();
+    standalone.close();
+    standalone.connect();
+    let standaloneCallbacks = 0;
+    const stopStandalone = standalone.app.subscribe((a) => {
+      if (a) standaloneCallbacks += 1;
+    });
+    const standaloneAppP = standalone.loadApp();
+    standaloneHttp.expectOne('api/app').flush(app());
+    await standaloneAppP;
+    stopStandalone();
+    expect(standaloneCallbacks).toBe(1);
+    expect(standalone.app.get()).not.toBeNull();
+    standalone.close();
+  });
 });
 
 // Unused import suppression check for protocol example builder if needed

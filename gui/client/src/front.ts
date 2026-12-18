@@ -967,6 +967,9 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
     close: () => {
       if (closed) return;
       closed = true;
+      if (ownsClient) {
+        parts.seal();
+      }
       stopVariablePrune();
       stopAwaitingSync();
       for (const cancel of [...waitCancelers]) cancel();
@@ -976,7 +979,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
       outside.stop();
       actions.dispose();
       if (ownsClient) {
-        parts.seal();
+        low.close();
       }
       activeVariables.clear();
       variableRefs.clear();
@@ -1483,7 +1486,13 @@ function connectInternal(
   optionsOrUrl: unknown,
   extraOptions: unknown,
   allowTransport: boolean,
+  ...rest: unknown[]
 ): Promise<Front> {
+  if (rest.some((arg) => arg !== undefined)) {
+    return Promise.reject(
+      new ActionError('invalid-argument', 'connect() takes at most two arguments', 'refused'),
+    );
+  }
   if (typeof optionsOrUrl === 'string') {
     if (extraOptions !== undefined) {
       if (
@@ -1577,6 +1586,15 @@ function connectInternal(
   return promise;
 }
 
+/** @internal Implementation entry for `front-public.ts`, forwarding all runtime arguments intact for validation. */
+export function connectPublic(
+  optionsOrUrl: unknown,
+  extraOptions: unknown,
+  ...rest: unknown[]
+): Promise<Front> {
+  return connectInternal(optionsOrUrl, extraOptions, false, ...rest);
+}
+
 /**
  * Connects to the GUI server and returns the front door. Without options (in the browser) it connects once and returns
  * the same connection to each caller and standalone displays and writes. Use session.front for a session.
@@ -1595,6 +1613,7 @@ export function connect(
 export function connect(
   optionsOrUrl?: (Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string | undefined }) | string,
   extraOptions?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
+  ...rest: unknown[]
 ): Promise<Front> {
-  return connectInternal(optionsOrUrl, extraOptions, false);
+  return connectInternal(optionsOrUrl, extraOptions, false, ...rest);
 }
