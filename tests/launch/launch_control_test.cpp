@@ -364,6 +364,8 @@ void an_ecu_without_variables_is_waited_for(const fs::path& ecu, const fs::path&
             "the finding says that its hello did not come" + shown);
 }
 
+vehicle_sil::runner::Command resume_command();
+
 /// A run of one participant that does not describe itself (Body, describe: false) and has a
 /// variable map with an entry that does not fit what its agent announces. The window before the
 /// start does not wait for its hello (the launcher does not know that it has an agent), so the
@@ -424,8 +426,19 @@ void a_late_hello(const fs::path& ecu, const fs::path& dir, bool in_window)
     bool marker_arrived = false;
     launch::RunRequest asked = sim_of(dir);
     asked.intent.stop_at_ms = 100;
+    // At max speed the run can reach its stop before the "simulation running" observer sends
+    // the hello. The hub ignores new hellos once stopping starts. Hold the first step until
+    // the late hello has reached the hub, after the launcher has taken its startup snapshot.
+    asked.intent.start_paused = !in_window;
+    if (!in_window)
+    {
+        asked.host.timeout = scaled_timeout(60s);
+    }
+    runner::StopRequests stops;
+    runner::RunControls controls(stops, asked.intent.start_paused);
     vehicle_sil::runner::RunObservers watching;
     launch::RunLent lent;
+    lent.controls = &controls;
     vehicle_sil::runner::RunLimits limits;
     watching.before_start = [&](const std::shared_ptr<control::Hub>& given) {
         hub = given;
@@ -474,6 +487,7 @@ void a_late_hello(const fs::path& ecu, const fs::path& dir, bool in_window)
             // After the launcher has looked at the links for the second time (after the start).
             say_hello("Body", session);
             hello_arrived = wait_for_peer("Body");
+            require(controls.time().apply(resume_command(), "stdin").accepted, "the late-hello run did not resume");
         }
     };
     const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
