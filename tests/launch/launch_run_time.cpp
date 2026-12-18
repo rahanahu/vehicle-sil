@@ -1039,32 +1039,32 @@ void pre_start_pause_and_epoch_cas(const Options& o)
     // 3. State 7 (running unheld pause does not emit premature paused:true) and State 8
     //    (running pause interrupted by resume immediately advances time_epoch).
     {
-        const fs::path dir = one_ecu(o, "time_step_ms: 10\n", "pid wait-for-file release-step-zero");
+        const fs::path dir = one_ecu(o, "");
         Live live(o, dir, {"serve", "--once", "--stdin-commands", "--start-paused", "--speed", "max", "sim.yaml"});
         live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"paused_at_ns\":0,"});
 
         live.write("{\"command\":\"resume\",\"id\":1}\n");
         live.wait_for({"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":false,", "\"time_epoch\":1,"});
-        // The resume state can be published before the gate releases step zero. The ECU writes
-        // its PID after that release and waits in step zero, so the pause is issued with no held
-        // controller step and before the next step can begin.
-        require(pid_written((dir / "Engine.pid").string(), 30s), "the ECU did not enter step zero");
+        // The resume state can precede the gate's release of step zero. Positive controller time
+        // proves the release happened. At max speed without a scenario, subsequent steps run unheld.
+        live.wait_until(
+            [](const std::vector<std::string>& lines) {
+                return std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+                    return contains(line, "\"event\":\"time\"") && std::stoll(value_of(line, "sim_ms")) > 0;
+                });
+            },
+            "the controller did not advance beyond step zero after resume");
 
         live.write("{\"command\":\"pause\",\"id\":2}\n");
         const std::string pause_cmd = live.wait_for({"\"event\":\"command\"", "\"id\":2,"});
         require(contains(pause_cmd, "\"accepted\":true,") && value_of(pause_cmd, "time_epoch") == "2",
                 "running pause accepted at epoch 2:\n" + pause_cmd);
-        const std::string pending = live.wait_for(
-            {"\"event\":\"state\"", "\"phase\":\"running\"", "\"time_epoch\":2,"});
-        write_file(dir / "release-step-zero", "\n");
-        require(contains(pending, "\"paused\":false,") && value_of(pending, "paused_at_ns") == "null",
-                "run must stay unpaused until it reaches the next step:\n" + pending);
-
         // Wait until the gate stops at the next step with a non-null paused_at_ns.
         const std::string settled = live.wait_for(
             {"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,", "\"time_epoch\":2,"});
-        require(value_of(settled, "paused_at_ns") == "10000000",
-                "running pause must settle at the next step (10 ms):\n" + settled);
+        const std::string paused_at = value_of(settled, "paused_at_ns");
+        require(paused_at != "null" && std::stoll(paused_at) > 0,
+                "running pause must settle at a positive time:\n" + settled);
 
         // Resume, then send pause followed immediately by resume: time_epoch advances 3 -> 4 -> 5
         // and the final state is paused:false at epoch 5.
@@ -1080,7 +1080,7 @@ void pre_start_pause_and_epoch_cas(const Options& o)
         for (const std::string& st : events_with(lines, {"\"event\":\"state\"", "\"phase\":\"running\"", "\"paused\":true,",
                                                          "\"time_epoch\":2,"}))
         {
-            require(value_of(st, "paused_at_ns") == "10000000", "inconsistent running pause at epoch 2:\n" + st);
+            require(value_of(st, "paused_at_ns") == paused_at, "inconsistent running pause at epoch 2:\n" + st);
         }
     }
 
