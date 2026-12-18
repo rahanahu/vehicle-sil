@@ -1,5 +1,5 @@
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
-import type { CanBucketItem } from '@vehicle-sil/gui-client';
+import type { CanBucketItem } from '@vehicle-sil/gui-client/can';
 
 interface DensityBarItem {
   readonly index: number;

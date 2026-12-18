@@ -1,5 +1,5 @@
 import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
-import { isWriteError } from '@vehicle-sil/gui-client';
+import { isWriteError } from '@vehicle-sil/gui-client/low';
 import { blockText, conditionText, roleLabel, unsentInputText, writeText } from './labels';
 import { VariableBinding } from './variable-binding';
 

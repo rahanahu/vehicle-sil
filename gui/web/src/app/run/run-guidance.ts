@@ -1,14 +1,11 @@
+import type { LaunchDraftSnapshot, Reason, RuntimeStatus } from '@vehicle-sil/gui-client';
+import { checkSelectionGuidance, type CaseOption } from '@vehicle-sil/gui-client/ui';
 import {
-  CaseOption,
-  ConnectionState,
-  LaunchDraftSnapshot,
-  Reason,
-  RuntimeStatus,
-  SessionView,
-  checkSelectionGuidance,
   errorMessage,
   isRunActive,
-} from '@vehicle-sil/gui-client';
+  type ConnectionState,
+  type SessionView,
+} from '@vehicle-sil/gui-client/low';
 import { formatDraftRefusal } from '../core/session/run-commands';
 import { STDERR_CODE } from './launcher-stderr';
 

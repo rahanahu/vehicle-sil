@@ -1,5 +1,5 @@
 import { DOCUMENT, DestroyRef, Injectable, inject, signal } from '@angular/core';
-import { takeToken } from '@vehicle-sil/gui-client';
+import { takeToken } from '@vehicle-sil/gui-client/low';
 
 /** 同じオリジンの別タブ（時間の軸など）へトークンを渡すための BroadcastChannel 名。 */
 export const AUTH_CHANNEL_NAME = 'vehicle-sil-gui-auth';

@@ -8,7 +8,7 @@ import {
   linkedSignal,
   signal,
 } from '@angular/core';
-import { errorMessage } from '@vehicle-sil/gui-client';
+import { errorMessage } from '@vehicle-sil/gui-client/low';
 import { CanMonitor } from '../core/session/can-monitor';
 
 /**

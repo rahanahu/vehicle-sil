@@ -1,15 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { CanJ1939MessageItem, CanRowDecodeSummary } from '@vehicle-sil/gui-client';
 import {
   CAN_FLAG_EXTENDED,
-  CanCodecDecodeBatchRequest,
-  CanCodecDecodeBatchResponse,
-  CanCodecInfo,
-  CanJ1939MessageItem,
-  CanQueryController,
-  CanRowDecodeBatchClient,
-  CanRowDecodeSummary,
   createLazyCanFrame,
-} from '@vehicle-sil/gui-client';
+  type CanCodecDecodeBatchRequest,
+  type CanCodecDecodeBatchResponse,
+  type CanCodecInfo,
+  type CanQueryController,
+  type CanRowDecodeBatchClient,
+} from '@vehicle-sil/gui-client/can';
 import { CanRowDecodeController, MAX_VISIBLE_BATCH_SLICE } from './can-row-decode';
 
 function makeCodecInfo(overrides: Partial<CanCodecInfo> = {}): CanCodecInfo {

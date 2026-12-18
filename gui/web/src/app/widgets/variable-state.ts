@@ -1,10 +1,6 @@
 import { WritableSignal, computed, inject, linkedSignal } from '@angular/core';
-import {
-  NumberValidationResult,
-  VariableInfo,
-  VariableValue,
-  parseVariableNumber,
-} from '@vehicle-sil/gui-client';
+import type { VariableInfo, VariableValue } from '@vehicle-sil/gui-client';
+import { parseVariableNumber, type NumberValidationResult } from '@vehicle-sil/gui-client/ui';
 import { formatMeasure } from '../core/format/measure-pipe';
 import { RunInputLifetime, type RunInputPin } from '../core/session/run-input-lifetime';
 import type { VariableBinding } from './variable-binding';

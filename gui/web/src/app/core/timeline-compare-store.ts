@@ -1,5 +1,6 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
-import { ActionError, RetainedTimelineSummary, errorMessage } from '@vehicle-sil/gui-client';
+import { ActionError, type RetainedTimelineSummary } from '@vehicle-sil/gui-client';
+import { errorMessage } from '@vehicle-sil/gui-client/low';
 import { TimelineDocument, readTimeline } from '@vehicle-sil/gui-client/timeline';
 import {
   CanReplayModel,

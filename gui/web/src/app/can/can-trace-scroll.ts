@@ -7,12 +7,8 @@ import {
   signal,
   untracked,
 } from '@angular/core';
-import {
-  CanFrame,
-  CanJ1939MessageItem,
-  CanMonitorMeta,
-  CanQueryState,
-} from '@vehicle-sil/gui-client';
+import type { CanFrame, CanJ1939MessageItem, CanMonitorMeta } from '@vehicle-sil/gui-client';
+import type { CanQueryState } from '@vehicle-sil/gui-client/can';
 import { CanMonitor } from '../core/session/can-monitor';
 import { SimulationTime } from '../core/session/simulation-time';
 import { CAN_TRACE_ROW_PX } from './can-format';

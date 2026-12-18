@@ -1,6 +1,6 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { CanExportCreateRequest, CanExportCreateResponse } from '@vehicle-sil/gui-client';
+import type { CanExportCreateRequest, CanExportCreateResponse } from '@vehicle-sil/gui-client/can';
 import { CanExportPanel } from './can-export-panel';
 import { CanTraceMode } from './can-search';
 

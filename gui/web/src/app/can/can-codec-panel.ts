@@ -10,7 +10,7 @@ import {
   untracked,
   viewChild,
 } from '@angular/core';
-import {
+import type {
   CanCodecConflictDetail,
   CanCodecDbcMode,
   CanCodecInfo,
@@ -18,7 +18,7 @@ import {
   CanCodecRegisterRequest,
   CanCodecSyncWarning,
   CanCodecUnregisterRequest,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/can';
 
 interface CodecNetworkGroup {
   readonly network: string;

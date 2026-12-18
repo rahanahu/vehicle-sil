@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
-import { HistoryPoint, VariableInfo, VariableRef } from '@vehicle-sil/gui-client';
+import type { VariableInfo, VariableRef } from '@vehicle-sil/gui-client';
+import type { HistoryPoint } from '@vehicle-sil/gui-client/ui';
 import { formatMeasure } from '../core/format/measure-pipe';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';

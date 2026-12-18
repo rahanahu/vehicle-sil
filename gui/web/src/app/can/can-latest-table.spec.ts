@@ -1,12 +1,11 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import type { CanFrame, CanRowDecodeSummary } from '@vehicle-sil/gui-client';
 import {
-  CAN_FLAG_EXTENDED,
-  CanFrame,
-  CanRowDecodeSummary,
   aggregateCanLatest,
+  CAN_FLAG_EXTENDED,
   createLazyCanFrame,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/can';
 import { CanLatestRow, CanLatestTable } from './can-latest-table';
 import { CanTraceMode } from './can-search';
 

@@ -7,7 +7,8 @@ import {
   linkedSignal,
   output,
 } from '@angular/core';
-import { VariableValue, WriteValue, isWriteError } from '@vehicle-sil/gui-client';
+import type { VariableValue, WriteValue } from '@vehicle-sil/gui-client';
+import { isWriteError } from '@vehicle-sil/gui-client/low';
 import {
   blockText,
   numberProblemText,

@@ -11,15 +11,17 @@ import {
 } from '@angular/core';
 import {
   watch,
-  createVariableEditor,
   type Front,
   type ManualInputs,
   type RunInputPin,
+  type VariableInfo,
   type WriteValue,
+} from '@vehicle-sil/gui-client';
+import {
+  createVariableEditor,
   type VariableEditor,
   type VariableEditorState,
-  type VariableInfo,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/ui';
 
 const onVisibility = new WeakMap<Element, (visible: boolean) => void>();
 const OUTPUT_REFRESH_MS = 150;

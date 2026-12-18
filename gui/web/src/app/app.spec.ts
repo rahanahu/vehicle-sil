@@ -7,7 +7,7 @@ import { Router, provideRouter } from '@angular/router';
 import { MatDialog } from '@angular/material/dialog';
 import { MatSidenavContent } from '@angular/material/sidenav';
 import { Subject } from 'rxjs';
-import { BATCH_MS, SessionView } from '@vehicle-sil/gui-client';
+import { BATCH_MS, type SessionView } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets, httpExamples, webSocketExamples } from '@vehicle-sil/gui-client/testing';
 import { App } from './app';
 import { ControlBar } from './control-bar';

@@ -1,13 +1,13 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import {
+import type {
   CanCodecConflictDetail,
   CanCodecInfo,
   CanCodecInvalidDetail,
   CanCodecRegisterRequest,
   CanCodecSyncWarning,
   CanCodecUnregisterRequest,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/can';
 import { CanCodecPanel } from './can-codec-panel';
 
 @Component({

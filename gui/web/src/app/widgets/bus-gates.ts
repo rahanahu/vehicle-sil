@@ -10,30 +10,34 @@ import {
   signal,
   untracked,
 } from '@angular/core';
-import {
-  BUS_GATE_MODES,
-  BusGateMode,
-  BusGateNetwork,
-  BusGateState,
-  BusGateTargetMode,
-  ECU_CONNECTED_VARIABLE,
+import type {
   FrontStatus,
   Link,
-  QueuedOperation,
   Reason,
   RunState,
-  SessionView,
   VariableRef,
-  VariableWatch,
-  VariablesStatus,
-  WatchValues,
-  WriteError,
   WriteStatus,
+} from '@vehicle-sil/gui-client';
+import {
+  BUS_GATE_MODES,
   busGateWritesForMode,
   computeBusGateState,
+  ECU_CONNECTED_VARIABLE,
+  type BusGateMode,
+  type BusGateNetwork,
+  type BusGateState,
+  type BusGateTargetMode,
+} from '@vehicle-sil/gui-client/ui';
+import {
   isWriteError,
   launcherAnswer,
-} from '@vehicle-sil/gui-client';
+  WriteError,
+  type QueuedOperation,
+  type SessionView,
+  type VariablesStatus,
+  type VariableWatch,
+  type WatchValues,
+} from '@vehicle-sil/gui-client/low';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-client';
 import { RunAction } from '../core/session/run-action';

@@ -1,15 +1,14 @@
 import { Component, computed, inject, input, output, viewChild } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatMenuModule } from '@angular/material/menu';
-import {
+import type {
   CheckScenarioParam,
   RetainedTimelineSummary,
-  ScenarioCallFrame,
   ScenarioStep,
-  ScenarioView,
-  formatParamValue,
-  normalizeProvenance,
 } from '@vehicle-sil/gui-client';
+import { formatParamValue, normalizeProvenance } from '@vehicle-sil/gui-client/ui';
+import type { ScenarioView } from '@vehicle-sil/gui-client/low';
+import type { ScenarioCallFrame } from '@vehicle-sil/gui-client/protocol';
 import { normalizeTimelineApiPath } from '../can/can-replay';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { paramProvenanceLabel, scenarioOutcomeLabel, stepStateLabel } from './labels';

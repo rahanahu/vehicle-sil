@@ -1,4 +1,6 @@
-import { FrontStatus, SessionView, readServerMessage } from '@vehicle-sil/gui-client';
+import type { FrontStatus } from '@vehicle-sil/gui-client';
+import type { SessionView } from '@vehicle-sil/gui-client/low';
+import { readServerMessage } from '@vehicle-sil/gui-client/protocol';
 import { webSocketExamples } from '@vehicle-sil/gui-client/testing';
 import {
   extractCrashAlert,

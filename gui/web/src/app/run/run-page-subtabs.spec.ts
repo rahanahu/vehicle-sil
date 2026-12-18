@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { Router } from '@angular/router';
-import { BATCH_MS } from '@vehicle-sil/gui-client';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { LanguageChoice, PAGE_RELOAD } from '../core/i18n/language-choice';
 import { useRunPageHarness } from './run-page-test-harness';
 

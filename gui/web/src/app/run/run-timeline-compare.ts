@@ -1,7 +1,8 @@
 import { DestroyRef, Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Router } from '@angular/router';
-import { RetainedTimelineSummary, errorMessage, isRunActive } from '@vehicle-sil/gui-client';
+import type { RetainedTimelineSummary } from '@vehicle-sil/gui-client';
+import { errorMessage, isRunActive } from '@vehicle-sil/gui-client/low';
 import {
   TimelineDiffResult,
   TimelineDocument,

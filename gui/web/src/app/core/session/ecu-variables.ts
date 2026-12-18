@@ -1,21 +1,25 @@
 import { DestroyRef, Injectable, Signal, computed, inject, signal } from '@angular/core';
-import {
+import type {
   CheckResult,
-  HistoryPoint,
   OperationView,
   VariableInfo,
   VariablePeer,
   VariableReading,
   VariableRef,
   WriteValue,
-  VariableWatch,
-  WatchOptions,
-  WatchValues,
-  WriteOptions,
-  isRunActive,
+} from '@vehicle-sil/gui-client';
+import {
   missingVariables,
   pendingVariablePeers,
-} from '@vehicle-sil/gui-client';
+  type HistoryPoint,
+  type WatchOptions,
+} from '@vehicle-sil/gui-client/ui';
+import {
+  isRunActive,
+  type VariableWatch,
+  type WatchValues,
+  type WriteOptions,
+} from '@vehicle-sil/gui-client/low';
 import { GUI_CLIENT, readableSignal } from './gui-client';
 import { RunCommands } from './run-commands';
 import { ServerConnection } from './server-connection';

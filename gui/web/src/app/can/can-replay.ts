@@ -1,14 +1,13 @@
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
+import type { CanFrame, CanLatestEntry } from '@vehicle-sil/gui-client';
 import {
+  aggregateCanLatest,
   CAN_FLAG_EXTENDED,
   CAN_FLAG_FD,
   CAN_FLAG_RTR,
-  CanFrame,
-  CanLatestEntry,
-  aggregateCanLatest,
   createLazyCanFrame,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/can';
 import {
   VehicleSilTimelineFault,
   VehicleSilTimelineFaultDropCounts,

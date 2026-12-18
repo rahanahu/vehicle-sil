@@ -2,9 +2,9 @@
 
 [English](../gui-client-low-level.md)
 
-`@vehicle-sil/gui-client` の低水準リファレンスです。`createClient()`、`GuiClient`、公開 API の全一覧、プロトコルに近い ECU 変数の watch・書き込み、コンポーネント向け `bind`、ライフサイクルの詳細、開発者向けテスト手順をまとめています。入門手順、`connect()` と `createFront()` の選び方、高水準レシピ、5 フレームワーク対応の 17 部品（`@vehicle-sil/gui-client/elements`）については、まず [gui/client/README.ja.md](../../gui/client/README.ja.md) を参照してください。
+`@vehicle-sil/gui-client/low` の低水準リファレンスです。`createClient()`、`createFrontWithTransport()`、`getLowClient()`、`GuiClient`、プロトコルに近い ECU 変数の watch・書き込み、コンポーネント向け `bind`、ライフサイクルの詳細、開発者向けテスト手順をまとめています。入門手順、`connect()` と `createFront()` の選び方、高水準レシピ、5 フレームワーク対応の 21 部品（`@vehicle-sil/gui-client/elements`）については、まず [gui/client/README.ja.md](../../gui/client/README.ja.md) を参照してください。
 
-正面の口（`connect()` / `createFront()`）は `createClient()` の上に作られており、同じインスタンスを `front.low` として公開しています。生のイベント、ログ、指摘、participant の状態、複数変数の同時 `enqueue()` / `write()`、あるいは `variables.bind()` が必要なときに、この低水準 API を使います。
+各正面の口（`connect()` / `createFront()` / `createFrontWithTransport()`）は 1 つの `GuiClient` を所有し、同一モジュール群の呼び出し元は `@vehicle-sil/gui-client/low` の `getLowClient(front)` で参照できます（`Front` に `.low` プロパティはありません）。生のイベント、ログ、指摘、participant の状態、通信差し替え、複数変数の同時 `enqueue()` / `write()`、あるいは `variables.bind()` が必要なときに、この低水準 API を使います。
 
 | 知りたいこと | 節 |
 | --- | --- |
@@ -20,8 +20,14 @@
 
 | エントリーポイント | 名前 | 中身 |
 | --- | --- | --- |
-| `src/index.ts` | `@vehicle-sil/gui-client` | 公開 API（下の「[公開 API](#公開-api)」）。互換を保証するのはここと `./elements` |
-| `src/elements/index.ts`（`dist/index.js` を import する `dist/elements.js`） | `@vehicle-sil/gui-client/elements` | 21 個の `vsil-*` カスタム要素、`setReasonText`、および要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM を要します。本体の入口はこれを import しません |
+| `src/index.ts` | `@vehicle-sil/gui-client` | DOM 非依存の高水準ルート: 実行時 5 個（`connect`、`createFront`、`watch`、`until`、`ActionError`）と `Front`・`RunHandle`・`ManualInputs`・`LaunchDraft`・`SpeedPreference`・`RunInputLifetime`・公開結果型 |
+| `src/ui.ts` | `@vehicle-sil/gui-client/ui` | 自作部品補助（`createWaveforms`、`createVariableEditor`、`createMomentary`、`bindMomentary`、数値検証、シナリオ引数・バスゲート補助）。要素登録の副作用なし |
+| `src/can-public.ts` | `@vehicle-sil/gui-client/can` | CAN ログ照会・デコード・エクスポート補助（`createCanQueryController`、`createCanRowDecodeCache`、`exportCan`、`decodeCanBatch`、履歴・最新値・J1939 補助） |
+| `src/low.ts` | `@vehicle-sil/gui-client/low` | DOM 非依存の低水準クライアント（`createClient`、`createFrontWithTransport`、`getLowClient`、`ActionError`、`HttpError`、`WriteError`、トランスポート、`takeToken`、セッション補助） |
+| `src/protocol-public.ts` | `@vehicle-sil/gui-client/protocol` | DOM 非依存の公開ワイヤ定数（`PROTOCOL_VERSION`、`PHASES`）、`ProtocolError`、公開 `read*`/`build*` 関数とワイヤ型 |
+| `src/elements/index.ts` | `@vehicle-sil/gui-client/elements` | 21 個の `vsil-*` カスタム要素、`DEFAULT_UI_TEXT`、`setUiText`、`setReasonText`、要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM が要ります（ベースライン CSS は `./elements.css`） |
+| `src/panel.ts` | `@vehicle-sil/gui-client/panel` | ダッシュボード用カスタムパネル補助（`definePanel`、`mountPanel`、`createPanelVariableHandle`、`PanelContext`、`DashboardPanelProps`） |
+| `src/vite.ts` | `@vehicle-sil/gui-client/vite` | ゼロ依存の Vite 開発プロキシ補助（`vehicleSilViteProxy`、`DEFAULT_VEHICLE_SIL_GUI_TARGET`、`VEHICLE_SIL_PROXY_PATHS`） |
 | `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`readFaults`、`buildModel`、`modelMetadata`、`valueAt`、`isFaultActiveAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
 | `types/frameworks/react.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
 | `types/frameworks/vue.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
@@ -40,7 +46,7 @@
 
 | 種類 | 名前 |
 | --- | --- |
-| 関数 | `createClient(options)` |
+| 関数（`@vehicle-sil/gui-client/low`） | `createClient(options)`、`createFrontWithTransport(options?)`、`getLowClient(front)` |
 | 型 | `ClientOptions`（`baseUrl`、`token`、`origin`、`http`、`socket`、`answerTimeoutMs`、`batchMs`、`watchPeriodMs`、`onError`） |
 | 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`saveScenario()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`canMonitor()`、`startCanMonitor()`、`waitCanMonitorReady()`、`stopCanMonitor()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`、`getCanLatest()`、`queryCanJ1939Messages()`、`getCanJ1939MessageDetail()`、`listCanCodecs()`、`registerCanCodec()`、`unregisterCanCodec()`、`decodeCanRow()`、`decodeCanBatch()`、`createCanExport()`） |
 | 定数 | `DEFAULT_LIMITS` |
@@ -51,7 +57,7 @@
 | --- | --- |
 | 関数 | `connect(serverUrlOrOptions?, options?)`、`createFront(options?)`、`watch(source, fn)`、`until(source, test, options?)` |
 | クラス | `ActionError`（`code`、`message`、`outcome`、`findings`） |
-| 型 | `ConnectOptions`（`ClientOptions` + `waitForSync`）、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`low`、`status`、`clock`、`controls`、`scenario`、`timelineUrl`、`timelines`、`runtime`、`outside`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`variables()`、`enqueueVariables()`、`writeVariables()`、`decodeCanBatch()`、`exportCan()`、`canMonitor()`、`startCanMonitor()`、`stopCanMonitor()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`（`run_id` を含む）、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FlatVariableWrites`、`FrontQueuedOperation`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
+| 型 | `ConnectOptions`（公開接続設定 + `waitForSync`、`http`/`socket` 不可）、`CreateFrontOptions`、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`status`、`clock`、`controls`、`scenario`、`timeline_url`、`timelines`、`runtime`、`outside`、`can`、`canMonitor.{status,start,ready,stop}`、`createManualInputs()`、`createLaunchDraft()`、`createSpeedPreference()`、`createRunInputLifetime()`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`variables()`、`enqueueVariables()`、`writeVariables()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`（`run_id` を含む）、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FlatVariableWrites`、`FrontQueuedOperation`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
 
 ### トークン
 
@@ -200,7 +206,8 @@
 `createVariableEditor(front, ref, options?)` は `"ECU.variable"` または `VariableRef` と任意の `VariableEditorOptions`（`{ periodMs?, visible? }`、`visible` の既定は `false`）を受け取り、変数の定義、表示値、書き込みの結果を `state` に公開します。数値・真偽値・列挙値を定義に照らして検査します。真偽値は適用の通知を受けてから、読み戻しが届くまで最長 500 ms、次の操作を待ちます。`visible: true` または `setVisible(true)` で値の購読を切り替え、使い終えたら両方とも `close()` を呼びます。
 
 ```ts
-import { connect, createVariableEditor, createWaveforms } from '@vehicle-sil/gui-client';
+import { connect } from '@vehicle-sil/gui-client';
+import { createVariableEditor, createWaveforms } from '@vehicle-sil/gui-client/ui';
 
 const front = await connect();
 const waves = createWaveforms(front, { periodMs: 20 });
@@ -211,10 +218,10 @@ const editor = createVariableEditor(front, 'Engine.engine.throttle', { periodMs:
 
 ## 基本の使い方
 
-`createClient()` は、`connect()` や `createFront()` の土台となる低水準の入口です（`front.low` がこの同じオブジェクトです）。未知のキーや旧 snake_case キー（`base_url` など）は実行時に `ActionError('unknown-field', ..., 'refused')` で拒否されます。
+`createClient()`（`@vehicle-sil/gui-client/low`）は低水準の入口です。各 `Front` は 1 つの `GuiClient` を所有し、`getLowClient(front)` で参照できます。未知のキーや旧 snake_case キー（`base_url` など）は実行時に `ActionError('unknown-field', ..., 'refused')` で拒否されます。
 
 ```ts
-import { createClient, takeToken } from '@vehicle-sil/gui-client';
+import { createClient, takeToken } from '@vehicle-sil/gui-client/low';
 
 // サーバーが表示した URL（http://127.0.0.1:<port>/#token=<token>）から開いた画面: URL の #token= を受け取って消す。
 // Node のツールでは、baseUrl とトークンをその URL から自分で取り出して渡す（リポジトリの examples/gui_client）。

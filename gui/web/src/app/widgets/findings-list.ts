@@ -1,5 +1,6 @@
 import { Component, computed, input } from '@angular/core';
-import { Finding, severityRank } from '@vehicle-sil/gui-client';
+import type { Finding } from '@vehicle-sil/gui-client';
+import { severityRank } from '@vehicle-sil/gui-client/protocol';
 import { severityLabel } from './check-labels';
 import { extractRemediationCommands, sanitizeCliWording } from './labels';
 

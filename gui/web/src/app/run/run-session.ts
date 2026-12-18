@@ -1,9 +1,10 @@
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
-import { RunTarget, isRunActive } from '@vehicle-sil/gui-client';
+import type { RunTarget } from '@vehicle-sil/gui-client';
+import { isRunActive } from '@vehicle-sil/gui-client/low';
 import { RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 
-export type { StopAction } from '@vehicle-sil/gui-client';
+export type { StopAction } from '@vehicle-sil/gui-client/low';
 
 /**
  * 実行の画面の操作（開始、停止、待たずに止める）と、そのための状態。画面の providers に置き、画面と同じ寿命。

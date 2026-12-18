@@ -3,7 +3,7 @@ import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import { BATCH_MS, SocketFactory } from '@vehicle-sil/gui-client';
+import { BATCH_MS, type SocketFactory } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
 import { ControlBar } from '../control-bar';
 import { authInterceptor } from '../core/auth/auth-interceptor';

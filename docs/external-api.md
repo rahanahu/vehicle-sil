@@ -20,7 +20,7 @@ Every `/api/*` request sends `Authorization: Bearer <token>`, where the token is
 | CLI `--json` readiness schema | `build/gui-protocol/schemas/cli-json.schema.json` (generated) | Draft 2020-12 JSON Schema for the `vehicle-sil-gui --json` stdout readiness line |
 | Dashboard file schema | [gui/protocol/dashboard.schema.json](../gui/protocol/dashboard.schema.json) | Draft 2020-12 JSON Schema for `<configuration>.dashboard.yaml` |
 | Wire examples | `build/gui-protocol/examples/` (generated) | 61 captured HTTP and WebSocket JSON exchanges covering the core HTTP endpoints and WebSocket frames, exported on demand via `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` and validated against the generated schemas |
-| TypeScript client library | [gui/client/README.md](../gui/client/README.md) | `@vehicle-sil/gui-client` (`connect()` front door and low-level `createClient()`) |
+| TypeScript client library | [gui/client/README.md](../gui/client/README.md) | `@vehicle-sil/gui-client` (`connect()`, `createFront()`, plus `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./panel`, `./timeline`, `./vite`) |
 
 All GUI Server API schemas (`openapi.yaml` and `schemas/*.schema.json`) are exported deterministically offline without starting a server into `build/gui-protocol/` (`uv run python -m vehicle_sil_gui.openapi --write` / `--check`, or `--stdout [TARGET]`) and are bundled under `protocol/` in the prebuilt tools archive.
 

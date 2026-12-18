@@ -2,17 +2,15 @@ import { Component, Injectable, computed, inject, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { MatDialog } from '@angular/material/dialog';
 import { Subject } from 'rxjs';
-import {
-  ConnectionState,
+import type {
   Control,
   FrontClock,
   FrontControls,
   FrontStatus,
   RunTarget,
-  SessionSummary,
-  SessionView,
-  isRunActive,
 } from '@vehicle-sil/gui-client';
+import { isRunActive, type ConnectionState, type SessionView } from '@vehicle-sil/gui-client/low';
+import type { SessionSummary } from '@vehicle-sil/gui-client/protocol';
 import { sessionViewFrom } from '@vehicle-sil/gui-client/testing';
 import { ControlBar } from '../control-bar';
 import { DraftSpeed, RunCommands } from '../core/session/run-commands';

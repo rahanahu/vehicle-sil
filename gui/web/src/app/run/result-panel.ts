@@ -1,14 +1,8 @@
 import { Component, LOCALE_ID, computed, inject, input } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import {
-  CheckScenarioParam,
-  FrontResult,
-  RunResult,
-  ScenarioCallFrame,
-  ScenarioStep,
-  formatParamValue,
-  normalizeProvenance,
-} from '@vehicle-sil/gui-client';
+import type { CheckScenarioParam, FrontResult, ScenarioStep } from '@vehicle-sil/gui-client';
+import { formatParamValue, normalizeProvenance } from '@vehicle-sil/gui-client/ui';
+import type { RunResult, ScenarioCallFrame } from '@vehicle-sil/gui-client/protocol';
 import { MeasurePipe } from '../core/format/measure-pipe';
 import { FindingsList } from '../widgets/findings-list';
 import {

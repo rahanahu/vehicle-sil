@@ -15,14 +15,13 @@ import { MatCardModule } from '@angular/material/card';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { RouterLink } from '@angular/router';
+import type { DashboardResponse, VariableValue } from '@vehicle-sil/gui-client';
 import {
-  DashboardResponse,
-  VariableValue,
   errorMessage,
   isRunActive,
   isScenarioHandedOver,
   launcherAnswer,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/low';
 import { AuthToken } from '../core/auth/auth-token';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { ServerConnection } from '../core/session/server-connection';

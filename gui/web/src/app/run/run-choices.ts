@@ -1,12 +1,6 @@
-import {
-  AfterScenario,
-  ConfigFile,
-  ScenarioParamValue,
-  SessionView,
-  Speed,
-  formatParamValue,
-  isParamRecord,
-} from '@vehicle-sil/gui-client';
+import type { AfterScenario, ConfigFile, ScenarioParamValue, Speed } from '@vehicle-sil/gui-client';
+import { formatParamValue, isParamRecord } from '@vehicle-sil/gui-client/ui';
+import type { SessionView } from '@vehicle-sil/gui-client/low';
 import {
   RECORD_AFTER_FAIL_MS_MAX,
   type RunTargetField,

@@ -11,22 +11,19 @@ import {
 } from '@angular/core';
 import {
   ActionError,
-  BoundVariable,
-  HistoryPoint,
-  Reason,
-  ValueCondition,
-  VariableAvailability,
-  VariableInfo,
-  VariableReading,
-  VariableRef,
-  VariableValue,
-  WriteBlock,
-  WriteStatus,
-  WriteValue,
-  VariableBinding as ClientBinding,
-  hasRange,
-  sameEditableSchema,
+  type Reason,
+  type ValueCondition,
+  type VariableAvailability,
+  type VariableInfo,
+  type VariableReading,
+  type VariableRef,
+  type VariableValue,
+  type WriteBlock,
+  type WriteStatus,
+  type WriteValue,
 } from '@vehicle-sil/gui-client';
+import { hasRange, sameEditableSchema, type HistoryPoint } from '@vehicle-sil/gui-client/ui';
+import type { BoundVariable, VariableBinding as ClientBinding } from '@vehicle-sil/gui-client/low';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT } from '../core/session/gui-client';
 import { ManualInputScreen } from '../core/session/manual-input-screen';

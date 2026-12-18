@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
-import { VariableRef, isWriteError } from '@vehicle-sil/gui-client';
+import type { VariableRef } from '@vehicle-sil/gui-client';
+import { isWriteError } from '@vehicle-sil/gui-client/low';
 import { RunAction } from '../core/session/run-action';
 import { blockText, busToggleLabel, writeText } from './labels';
 import { bindVariable } from './variable-binding';

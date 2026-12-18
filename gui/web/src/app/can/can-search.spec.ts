@@ -1,9 +1,5 @@
-import {
-  CAN_FLAG_EXTENDED,
-  CanJ1939MessageItem,
-  createLazyCanFrame,
-  decodeJ1939Id,
-} from '@vehicle-sil/gui-client';
+import type { CanJ1939MessageItem } from '@vehicle-sil/gui-client';
+import { CAN_FLAG_EXTENDED, createLazyCanFrame, decodeJ1939Id } from '@vehicle-sil/gui-client/can';
 import {
   CanSearchCriteria,
   buildCanFrameMatcher,

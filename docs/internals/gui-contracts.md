@@ -36,7 +36,7 @@ If the client knows the [instance and run ID](../../gui/protocol/README.md#run-t
 
 ### Ordinary input at a pause
 
-Each `createManualInputs` scope keeps the most recent ordinary edit per ECU and variable at the same confirmed pause. Observed time advancement, link or Run changes, and screen closure discard the draft. Only that scope's Step and Resume can send its batch. They reuse the regular write queue and revalidate at transport. `all_queued: true` in the `/api/write` reply confirms receipt by every target, so time can advance before application. A request consumed by Step or Resume is never automatically repeated. A failure or lost answer can leave writes queued at some targets. The write and time requests are separate, and another client can act before this client observes the new state. See the [manual input regressions](../../gui/client/src/manual-inputs.spec.ts).
+Each `front.createManualInputs()` scope keeps the most recent ordinary edit per ECU and variable at the same confirmed pause. Observed time advancement, link or Run changes, and screen closure discard the draft. Only that scope's Step and Resume can send its batch. They reuse the regular write queue and revalidate at transport. `all_queued: true` in the `/api/write` reply confirms receipt by every target, so time can advance before application. A request consumed by Step or Resume is never automatically repeated. A failure or lost answer can leave writes queued at some targets. The write and time requests are separate, and another client can act before this client observes the new state. See the [manual input regressions](../../gui/client/src/manual-inputs.spec.ts).
 
 ## Time commands and readings
 

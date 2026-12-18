@@ -1,11 +1,9 @@
+import type { CanFrame, CanJ1939MessageItem, CanJ1939MessageStatus } from '@vehicle-sil/gui-client';
 import {
-  CanFrame,
-  CanJ1939ConstituentFrame,
-  CanJ1939FrameRole,
-  CanJ1939MessageItem,
-  CanJ1939MessageStatus,
   formatCanDataHex,
-} from '@vehicle-sil/gui-client';
+  type CanJ1939ConstituentFrame,
+  type CanJ1939FrameRole,
+} from '@vehicle-sil/gui-client/can';
 
 /** 仮想スクロール 1 行あたりの固定高さ（px）。CSS の `.tr` / `td` と一致させる。 */
 export const CAN_TRACE_ROW_PX = 28;

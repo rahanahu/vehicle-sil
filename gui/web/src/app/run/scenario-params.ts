@@ -3,14 +3,13 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelectModule } from '@angular/material/select';
+import type { CheckScenario, ScenarioParamValue } from '@vehicle-sil/gui-client';
 import {
-  CheckScenario,
-  ParamRow,
-  ScenarioParamValue,
   buildScenarioParamRows,
   coerceSelectParamValue,
   parseScenarioParamText,
-} from '@vehicle-sil/gui-client';
+  type ParamRow,
+} from '@vehicle-sil/gui-client/ui';
 import { paramProvenanceLabel } from './labels';
 
 function sameParamOverrides(

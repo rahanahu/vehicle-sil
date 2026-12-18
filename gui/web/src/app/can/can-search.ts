@@ -1,15 +1,14 @@
+import type { CanFrame, CanJ1939MessageItem } from '@vehicle-sil/gui-client';
 import {
-  CanFilterParams,
-  CanFrame,
-  CanFramePredicate,
-  CanJ1939MessageFilterParams,
-  CanJ1939MessageItem,
-  CanJ1939MessagePredicate,
   formatCanDataHex,
   matchesJ1939Pgn as clientMatchesJ1939Pgn,
   matchesRawCanId as clientMatchesRawCanId,
   parseCanHexId,
-} from '@vehicle-sil/gui-client';
+  type CanFilterParams,
+  type CanFramePredicate,
+  type CanJ1939MessageFilterParams,
+  type CanJ1939MessagePredicate,
+} from '@vehicle-sil/gui-client/can';
 
 /** トレースの表示モード。29-bit 拡張フレームを暗黙に J1939 とみなさないため、明示的に切り替える。 */
 export type CanTraceMode = 'raw' | 'j1939';

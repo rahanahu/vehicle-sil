@@ -1,11 +1,6 @@
 import { Injectable, computed, inject, resource } from '@angular/core';
-import {
-  AppInfo,
-  ConfigList,
-  DashboardResponse,
-  Recording,
-  ScenarioList,
-} from '@vehicle-sil/gui-client';
+import type { ConfigList, DashboardResponse, Recording } from '@vehicle-sil/gui-client';
+import type { AppInfo, ScenarioList } from '@vehicle-sil/gui-client/protocol';
 import { GUI_CLIENT, readableSignal } from './gui-client';
 
 /**
