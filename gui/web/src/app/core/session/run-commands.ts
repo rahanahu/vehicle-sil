@@ -1,26 +1,28 @@
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
 import {
   ActionError,
-  CheckResult,
-  DraftSpeed,
-  LaunchDraft,
-  LaunchDraftSnapshot,
-  OperationName,
-  RealTimeLockInfo,
-  Reason,
-  RunTarget,
-  ScenarioParamValue,
-  SessionView,
-  SpeedPreference,
-  SpeedPreferenceView,
-  VariableScalar,
-  createLaunchDraft,
-  createSpeedPreference,
-  errorMessage,
-  extractTimeLock,
-  isRunActive,
+  type CheckResult,
+  type DraftSpeed,
+  type LaunchDraft,
+  type LaunchDraftSnapshot,
+  type OperationName,
+  type RealTimeLockInfo,
+  type Reason,
+  type RunTarget,
+  type ScenarioParamValue,
+  type SpeedPreference,
+  type SpeedPreferenceView,
+  type WriteValue,
 } from '@vehicle-sil/gui-client';
-import { GUI_FRONT, OperationFailure, lastOperation, readableSignal } from './gui-client';
+import { errorMessage, isRunActive, type SessionView } from '@vehicle-sil/gui-client/low';
+import { extractTimeLock } from '@vehicle-sil/gui-client/ui';
+import {
+  GUI_CLIENT,
+  GUI_FRONT,
+  OperationFailure,
+  lastOperation,
+  readableSignal,
+} from './gui-client';
 
 export { extractTimeLock };
 export type { DraftSpeed, RealTimeLockInfo };
@@ -200,13 +202,14 @@ export function formatDraftRefusal(reason: Reason): {
 @Injectable({ providedIn: 'root' })
 export class RunCommands {
   private readonly front = inject(GUI_FRONT);
-  private readonly control = this.front.low.run;
-  private readonly session = readableSignal(this.front.low.session.session);
+  private readonly client = inject(GUI_CLIENT);
+  private readonly control = this.client.run;
+  private readonly session = readableSignal(this.client.session.session);
 
   /** Preferred playback speed controller (kept outside `LaunchDraft`). */
-  private readonly speedPref: SpeedPreference = createSpeedPreference(this.front);
+  private readonly speedPref: SpeedPreference = this.front.createSpeedPreference();
   /** Authoritative launch draft for the Angular GUI (selector mode, auto check, deferred while running). */
-  readonly draft: LaunchDraft = createLaunchDraft(this.front, {
+  readonly draft: LaunchDraft = this.front.createLaunchDraft({
     mode: 'selector',
     initialFilePolicy: 'default',
     checkMode: 'auto',
@@ -240,8 +243,8 @@ export class RunCommands {
   readonly lastCheck = computed<CheckResult | null>(() => this.draftSnapshot().check.result);
 
   /** Step-0 parameters staged in `LaunchDraft.selection.parameters`. */
-  readonly stagedParameters = computed<ReadonlyMap<string, VariableScalar>>(() => {
-    const out = new Map<string, VariableScalar>();
+  readonly stagedParameters = computed<ReadonlyMap<string, WriteValue>>(() => {
+    const out = new Map<string, WriteValue>();
     for (const entry of this.draftSnapshot().selection.parameters) {
       out.set(`${entry.peer}.${entry.name}`, entry.value);
     }

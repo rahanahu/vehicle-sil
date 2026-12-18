@@ -7,7 +7,7 @@ import {
   VariablePeer,
   VariableReading,
   VariableRef,
-  VariableScalar,
+  WriteValue,
   VariableWatch,
   WatchOptions,
   WatchValues,
@@ -198,12 +198,12 @@ export class EcuVariables {
   }
 
   /** Returns the staged Step-0 value for `ref`, if staged. */
-  stagedValue(ref: VariableRef): VariableScalar | undefined {
+  stagedValue(ref: VariableRef): WriteValue | undefined {
     return this.stagedParameters().get(`${ref.peer}.${ref.name}`);
   }
 
   /** Stages a single `role: parameter` value for Step 0 of the next run. */
-  stageParameter(ref: VariableRef, value: VariableScalar): void {
+  stageParameter(ref: VariableRef, value: WriteValue): void {
     this.runCommands.draft.stageParameters([{ peer: ref.peer, name: ref.name, value }]);
   }
 

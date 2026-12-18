@@ -1,12 +1,14 @@
 import { TestBed } from '@angular/core/testing';
 import {
   ActionError,
-  CheckResult,
-  ConfigList,
-  Front,
-  Readable,
-  ScenarioList,
+  type CheckResult,
+  type ConfigList,
+  type Front,
+  type Readable,
 } from '@vehicle-sil/gui-client';
+import { createFrontWithTransport, getLowClient } from '@vehicle-sil/gui-client/low';
+import type { ScenarioList } from '@vehicle-sil/gui-client/protocol';
+import { FakeHttp, FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { GUI_FRONT } from './gui-client';
 import { RunCommands, extractTimeLock } from './run-commands';
 
@@ -89,6 +91,7 @@ describe('RunCommands', () => {
   let configsSpy: ReturnType<typeof vi.fn>;
   let scenariosSpy: ReturnType<typeof vi.fn>;
   let checkSpy: ReturnType<typeof vi.fn>;
+  let testFront: Front | null = null;
   let commands: RunCommands;
 
   beforeEach(async () => {
@@ -133,40 +136,52 @@ describe('RunCommands', () => {
     }));
     checkSpy = vi.fn(async () => PASSING_CHECK);
 
-    const fakeFront = {
+    const front = createFrontWithTransport({
+      autoConnect: false,
+      http: new FakeHttp().transport,
+      socket: new FakeWebSockets().factory,
+    });
+    testFront = front;
+    const low = getLowClient(front);
+    Object.assign(low, {
+      run: { starting, currentStopping },
+      session: {
+        session: sessionCell,
+        currentInstance: () => 'inst-1',
+        runSwitchSeq: () => 0,
+        ready: { get: () => false },
+        currentTarget: () =>
+          status.get().run_id ? { instance: 'inst-1', run_id: status.get().run_id } : null,
+      },
+      connection: { epoch: { get: () => 0 } },
+      app: appCell,
+      limits: limitsCell,
+      scenarios: scenariosSpy,
+    });
+    Object.assign(front, {
       controls,
       status,
       clock,
-      low: {
-        run: { starting, currentStopping },
-        session: {
-          session: sessionCell,
-          currentInstance: () => 'inst-1',
-          runSwitchSeq: () => 0,
-          ready: { get: () => false },
-          currentTarget: () =>
-            status.get().run_id ? { instance: 'inst-1', run_id: status.get().run_id } : null,
-        },
-        connection: { epoch: { get: () => 0 } },
-        app: appCell,
-        limits: limitsCell,
-        scenarios: scenariosSpy,
-      },
       configs: configsSpy,
       run: {
+        ...front.run,
         start: startSpy,
         stop: vi.fn(async () => undefined),
         forceStop: forceStopSpy,
       },
       time: {
+        ...front.time,
         setSpeed: setSpeedSpy,
       },
       check: checkSpy,
-      stopCanMonitor: stopMonitorSpy,
-    };
+      canMonitor: {
+        ...front.canMonitor,
+        stop: stopMonitorSpy,
+      },
+    });
 
     TestBed.configureTestingModule({
-      providers: [{ provide: GUI_FRONT, useValue: fakeFront as unknown as Front }],
+      providers: [{ provide: GUI_FRONT, useValue: front }],
     });
     commands = TestBed.inject(RunCommands);
     // Let initial configs + scenarios promises settle
@@ -178,6 +193,8 @@ describe('RunCommands', () => {
 
   afterEach(() => {
     TestBed.resetTestingModule();
+    testFront?.close();
+    testFront = null;
   });
 
   it('chains stopCanMonitor -> start cleanly through LaunchDraft and prevents double-starting while in-flight', async () => {

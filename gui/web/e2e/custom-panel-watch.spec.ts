@@ -38,7 +38,12 @@ const CONTROL_FEATURES =
 const CLIENT_BUILD = join(REPOSITORY, 'build', 'gui-client');
 
 function ensureClientBundlesBuilt(): void {
-  for (const name of ['vehicle-sil-gui-client.mjs', 'vehicle-sil-gui-elements.mjs', 'panel.d.ts']) {
+  for (const name of [
+    'vehicle-sil-gui-client.mjs',
+    'vehicle-sil-gui-elements.mjs',
+    'vehicle-sil-gui-panel.mjs',
+    'panel.d.ts',
+  ]) {
     if (!existsSync(join(CLIENT_BUILD, name))) {
       throw new Error(
         `${join(CLIENT_BUILD, name)} is missing: run npm run build:client in gui/web first`,
@@ -64,7 +69,7 @@ test.describe('custom panel mid-run reload (rpm-bar + writable definePanel)', ()
     writeFileSync(
       join(rootDir, 'panels', 'step-panel.js'),
       `
-import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+import { definePanel } from '/vsil/vehicle-sil-gui-panel.mjs';
 
 definePanel('step-panel', {
   styles: 'step-panel .step-body { display: flex; gap: 0.5rem; align-items: center; }',
@@ -277,6 +282,11 @@ function extractPublishedRecipe5Module(readmeFile: 'README.md' | 'README.ja.md')
   // (`engine.throttle` -> `engine.demand`, matching `starter.spec.ts`); execute Recipe 5's exact logic verbatim.
   return transpiled.outputText
     .replaceAll('@vehicle-sil/gui-client/elements', '/vsil/vehicle-sil-gui-elements.mjs')
+    .replaceAll('@vehicle-sil/gui-client/panel', '/vsil/vehicle-sil-gui-panel.mjs')
+    .replaceAll('@vehicle-sil/gui-client/ui', '/vsil/vehicle-sil-gui-ui.mjs')
+    .replaceAll('@vehicle-sil/gui-client/can', '/vsil/vehicle-sil-gui-can.mjs')
+    .replaceAll('@vehicle-sil/gui-client/low', '/vsil/vehicle-sil-gui-low.mjs')
+    .replaceAll('@vehicle-sil/gui-client/protocol', '/vsil/vehicle-sil-gui-protocol.mjs')
     .replaceAll("'@vehicle-sil/gui-client'", "'/vsil/vehicle-sil-gui-client.mjs'")
     .replaceAll('"@vehicle-sil/gui-client"', '"/vsil/vehicle-sil-gui-client.mjs"')
     .replaceAll("'Engine.engine.throttle'", "'Engine.engine.demand'")

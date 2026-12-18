@@ -1,13 +1,16 @@
 import {
-  CanCodecDecodeRequest,
-  CanFrame,
-  CanJ1939MessageFilterParams,
-  CanJ1939MessageItem,
-  CanMonitorState,
-  CanVisibilityState,
-  DEFAULT_CAN_QUERY_PAGE_SIZE,
-  HttpError,
+  ActionError,
+  type CanFrame,
+  type CanJ1939MessageItem,
+  type CanMonitorState,
+  type CanVisibilityState,
 } from '@vehicle-sil/gui-client';
+import {
+  DEFAULT_CAN_QUERY_PAGE_SIZE,
+  type CanCodecDecodeRequest,
+  type CanJ1939MessageFilterParams,
+} from '@vehicle-sil/gui-client/can';
+import { HttpError } from '@vehicle-sil/gui-client/low';
 import { SelectedLatestMeta } from './can-inspector';
 import { CanReplayLoadResult } from './can-replay';
 import { CanTraceMode } from './can-search';
@@ -115,6 +118,9 @@ export function j1939DetailSyncSig(msg: CanJ1939MessageItem): string {
 }
 
 export function isAbortError(error: unknown): boolean {
+  if (error instanceof ActionError) {
+    return error.code === 'aborted';
+  }
   if (error instanceof HttpError) {
     return error.status === 0 && error.statusText === 'aborted';
   }

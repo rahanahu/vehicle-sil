@@ -353,20 +353,16 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
             };
           };
           front: {
-            low: {
-              session: {
-                session: {
-                  get: () => {
-                    file: string | null;
-                    intent: Record<string, unknown>;
-                  } | null;
-                };
+            status: {
+              get: () => {
+                file: string | null;
+                run_id: string | null;
               };
             };
           } | null;
         };
         const snap = sess.draft.get();
-        const registered = sess.front?.low.session.session.get() ?? null;
+        const status = sess.front?.status.get() ?? null;
         return {
           d1Record: (window as unknown as Record<string, unknown>).__d1Record,
           draft: {
@@ -377,11 +373,18 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
             params: snap.selection.params,
             recordAfterFailMs: snap.selection.record_after_fail_ms,
           },
-          registeredSession: registered
-            ? { file: registered.file, intent: registered.intent }
-            : null,
+          frontStatus: status ? { file: status.file, runId: status.run_id } : null,
         };
       });
+      const sessionResp = await page.request.get(new URL('api/session', target.base).href, {
+        headers: { Authorization: `Bearer ${target.token}` },
+      });
+      expect(sessionResp.status()).toBe(200);
+      const registeredSession = (
+        (await sessionResp.json()) as {
+          session: { file: string | null; intent: Record<string, unknown> } | null;
+        }
+      ).session;
 
       expect(browserSnapshot.d1Record).toEqual({
         sawModesOnStep10: true,
@@ -411,11 +414,12 @@ test.describe('LaunchDraft & SpeedPreference Web Components (real Chromium + Pyt
       expect(runPosts[0]!.body).not.toHaveProperty('params');
       expect(runPosts[0]!.body).not.toHaveProperty('record_after_fail_ms');
 
-      // 4. Verify registered session conditions on the GUI server WS state.
-      expect(browserSnapshot.registeredSession).not.toBeNull();
-      expect(browserSnapshot.registeredSession!.file).toBe('simulation.yaml');
-      expect(browserSnapshot.registeredSession!.intent).not.toHaveProperty('scenario');
-      expect(browserSnapshot.registeredSession!.intent['start_paused']).toBe(true);
+      // 4. Verify registered session conditions on the GUI server and Front status.
+      expect(browserSnapshot.frontStatus?.file).toBe('simulation.yaml');
+      expect(registeredSession).not.toBeNull();
+      expect(registeredSession!.file).toBe('simulation.yaml');
+      expect(registeredSession!.intent).not.toHaveProperty('scenario');
+      expect(registeredSession!.intent['start_paused']).toBe(true);
 
       // 5. Verify what actually reached stub_launcher.py via REPLAY_SEEN_REQUESTS.
       const newSeen = readSeenServeRequests(seenRequestsDir).slice(baselineSeen);

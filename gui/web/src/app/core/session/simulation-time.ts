@@ -1,15 +1,14 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
+import { ActionError, type OperationName, type RunTarget } from '@vehicle-sil/gui-client';
 import {
-  ActionError,
-  CommandView,
-  OperationName,
-  RunTarget,
-  TimeView,
   isHolding,
   isRunActive,
-} from '@vehicle-sil/gui-client';
+  type CommandView,
+  type TimeView,
+} from '@vehicle-sil/gui-client/low';
 import {
   ANSWER_TIMEOUT,
+  GUI_CLIENT,
   GUI_FRONT,
   lastOperation,
   readableSignal,
@@ -31,13 +30,14 @@ export const DEFAULT_STEP_MS = 100;
  *
  * - 中身はクライアントのライブラリ（`@vehicle-sil/gui-client`）。操作の可否と理由は正面の口の `controls`、命令は
  *   正面の口の `time`（Promise）で、ここは自分で可否を推測しない。仮想時間と速さは正面の口の `clock`、一時停止は
- *   ランチャーの `state`（セッションの写しの `launcherState`）、遅れの数と最後の命令は `front.low.time`、命令の
+ *   ランチャーの `state`（セッションの写しの `launcherState`）、遅れの数と最後の命令は `GUI_CLIENT.time`、命令の
  *   失敗は正面の口の `status.problem`。
  * - 画面の部品はここの signal を読むだけにする（どの部品からも同じ状態が見える）。
  */
 @Injectable({ providedIn: 'root' })
 export class SimulationTime {
   private readonly front = inject(GUI_FRONT);
+  private readonly client = inject(GUI_CLIENT);
   private readonly manual = inject(ManualInputScreen);
   private readonly inputLifetime = inject(RunInputLifetime);
   /** 時刻の命令の答えを待つ時間（ミリ秒。これを過ぎると `no-answer` で失敗する）。 */
@@ -45,12 +45,12 @@ export class SimulationTime {
   // 接続と api/app の読み込みを始めさせる（範囲はサーバーの limits から）
   private readonly server = inject(ServerConnection);
   private readonly info = inject(ServerInfo);
-  private readonly control = this.front.low.time;
+  private readonly control = this.client.time;
   private readonly state = readableSignal(this.control.state);
-  private readonly session = readableSignal(this.front.low.session.session);
+  private readonly session = readableSignal(this.client.session.session);
   readonly target = computed(() => {
     this.session();
-    return this.front.low.session.currentTarget();
+    return this.client.session.currentTarget();
   });
 
   /** 各操作を押せるか、押せない理由、範囲（ステップ送りの上限、速さの範囲）。正面の口が言う。 */

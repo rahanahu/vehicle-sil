@@ -15,28 +15,31 @@ import {
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import {
-  CanCodecRegisterRequest,
-  CanCodecUnregisterRequest,
-  CanExportCreateRequest,
-  CanFilterParams,
+import type {
   CanFrame,
-  CanFramePredicate,
-  CanJ1939ConstituentFrame,
-  CanJ1939MessageFilterParams,
   CanJ1939MessageItem,
-  CanJ1939MessagePredicate,
   CanLatestEntry,
   CanVisibilityState,
-  createCanQueryController,
-  isCanLatestStale,
-  isRunActive,
-  queryItemToCanFrame,
 } from '@vehicle-sil/gui-client';
+import {
+  createCanQueryController,
+  decodeCanBatch,
+  isCanLatestStale,
+  queryItemToCanFrame,
+  type CanCodecRegisterRequest,
+  type CanCodecUnregisterRequest,
+  type CanExportCreateRequest,
+  type CanFilterParams,
+  type CanFramePredicate,
+  type CanJ1939ConstituentFrame,
+  type CanJ1939MessageFilterParams,
+  type CanJ1939MessagePredicate,
+} from '@vehicle-sil/gui-client/can';
+import { isRunActive } from '@vehicle-sil/gui-client/low';
 import { AuthToken } from '../core/auth/auth-token';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { CanMonitor } from '../core/session/can-monitor';
-import { GUI_CLIENT, readableSignal } from '../core/session/gui-client';
+import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-client';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';
 import {
@@ -190,6 +193,7 @@ export class CanPage {
   protected readonly monitor = inject(CanMonitor);
   protected readonly server = inject(ServerConnection);
   protected readonly simTime = inject(SimulationTime);
+  private readonly front = inject(GUI_FRONT);
   private readonly guiClient = inject(GUI_CLIENT);
   private readonly destroyRef = inject(DestroyRef);
   private readonly language = inject(LanguageChoice);
@@ -202,11 +206,12 @@ export class CanPage {
     () => this.server.session()?.timelineUrl ?? null,
   );
 
-  protected readonly rowDecode = new CanRowDecodeController(this.guiClient);
+  protected readonly rowDecode = new CanRowDecodeController({
+    decodeCanBatch: (request, options) => decodeCanBatch(this.front, request, options),
+  });
   protected readonly latestDecodeLookup = (frame: CanFrame) =>
     this.rowDecode.summaryForFrame(frame, this.mode());
-  private readonly queryController = createCanQueryController(this.guiClient, {
-    liveFeed: this.guiClient.can,
+  private readonly queryController = createCanQueryController(this.front, {
     decodeCache: this.rowDecode.cache,
   });
 
@@ -1043,6 +1048,7 @@ export class CanPage {
 
   // --- 局所コントローラ 4: Codec 管理・デコード・ASC エクスポート ---
   private readonly codecExport = new CanPageCodecExportController({
+    front: this.front,
     guiClient: this.guiClient,
     auth: this.auth,
     server: this.server,

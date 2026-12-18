@@ -1,7 +1,7 @@
 // Deterministic real-TCP HTTP + WebSocket mock GUI server for Playwright Chromium E2E verification
 // of Web Components U1/U2 contracts and the unmodified approved Screen A screen.
 // Serves the real built bundles from `build/gui-client/` under `/vsil/*`.
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { join } from 'node:path';
@@ -681,16 +681,33 @@ export class MockGuiServer {
       return;
     }
 
-    // Serve built /vsil/* bundles directly from build/gui-client/
+    // Serve built /vsil/* bundles and manifest-registered chunks from build/gui-client/
     if (path.startsWith('/vsil/')) {
       const file = path.slice('/vsil/'.length);
       const allowed: Record<string, string> = {
         'vehicle-sil-gui-client.mjs': 'text/javascript; charset=utf-8',
+        'vehicle-sil-gui-ui.mjs': 'text/javascript; charset=utf-8',
+        'vehicle-sil-gui-can.mjs': 'text/javascript; charset=utf-8',
+        'vehicle-sil-gui-low.mjs': 'text/javascript; charset=utf-8',
+        'vehicle-sil-gui-protocol.mjs': 'text/javascript; charset=utf-8',
         'vehicle-sil-gui-elements.mjs': 'text/javascript; charset=utf-8',
+        'vehicle-sil-gui-panel.mjs': 'text/javascript; charset=utf-8',
         'vehicle-sil-elements.css': 'text/css; charset=utf-8',
+        'panel.d.ts': 'text/plain; charset=utf-8',
       };
-      const contentType = allowed[file];
-      if (!contentType) {
+      let contentType = allowed[file];
+      if (!contentType && file.startsWith('chunks/') && !file.includes('..')) {
+        const manifestPath = join(BUILD_CLIENT_DIR, 'vsil-manifest.json');
+        if (existsSync(manifestPath)) {
+          const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+            chunks?: unknown;
+          };
+          if (Array.isArray(manifest.chunks) && manifest.chunks.includes(file)) {
+            contentType = 'text/javascript; charset=utf-8';
+          }
+        }
+      }
+      if (!contentType || !existsSync(join(BUILD_CLIENT_DIR, file))) {
         res.writeHead(404).end('not found');
         return;
       }

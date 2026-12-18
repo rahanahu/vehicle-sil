@@ -19,7 +19,6 @@ import {
   VariableInfo,
   VariableReading,
   VariableRef,
-  VariableScalar,
   VariableValue,
   WriteBlock,
   WriteStatus,
@@ -90,7 +89,7 @@ export interface VariableBinding {
   /** True when idle/ended and this writable `role: parameter` variable edits Stage-0 staged values. */
   readonly stagingMode: Signal<boolean>;
   /** Currently staged Step-0 value for this parameter variable, if any. */
-  readonly staged: Signal<VariableScalar | undefined>;
+  readonly staged: Signal<WriteValue | undefined>;
   /** 部品ごとに違う、要素の id の頭（aria の結びつけに使う）。 */
   readonly id: string;
   /**

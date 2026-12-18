@@ -1,8 +1,9 @@
 import { HttpClient } from '@angular/common/http';
 import { HttpTestingController } from '@angular/common/http/testing';
-import { DOCUMENT, ErrorHandler, inject } from '@angular/core';
+import { DOCUMENT, DestroyRef, ErrorHandler, inject } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { BATCH_MS, CanSummary, createFront } from '@vehicle-sil/gui-client';
+import type { CanSummary } from '@vehicle-sil/gui-client';
+import { BATCH_MS, createFrontWithTransport } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { AuthToken } from '../core/auth/auth-token';
 import { GUI_FRONT, SOCKET_FACTORY, httpClientTransport } from '../core/session/gui-client';
@@ -1087,7 +1088,7 @@ describe('CanPage live update throttling (10 Hz)', () => {
           useFactory: () => {
             const auth = inject(AuthToken);
             const errors = inject(ErrorHandler);
-            return createFront({
+            const front = createFrontWithTransport({
               baseUrl: inject(DOCUMENT).baseURI,
               token: () => auth.token(),
               autoConnect: false,
@@ -1096,6 +1097,8 @@ describe('CanPage live update throttling (10 Hz)', () => {
               batchMs: 10,
               onError: (error) => errors.handleError(error),
             });
+            inject(DestroyRef).onDestroy(() => front.close());
+            return front;
           },
         },
       ],

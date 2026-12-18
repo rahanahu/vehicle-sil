@@ -1,16 +1,16 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import {
+import type {
   CheckResult,
   ConfigList,
   ConnectEntry,
-  Front,
   LaunchDraft,
   Outside,
   Readable,
-  ScenarioList,
-  createLaunchDraft,
 } from '@vehicle-sil/gui-client';
+import { createFrontWithTransport, getLowClient } from '@vehicle-sil/gui-client/low';
+import type { ScenarioList } from '@vehicle-sil/gui-client/protocol';
+import { FakeHttp, FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GUI_FRONT } from '../core/session/gui-client';
 import { OutsideChoice, OutsideRows, connectText } from './outside-connect';
@@ -69,22 +69,29 @@ function fakeFront() {
     save: { ok: true, reason: null, caution: null },
   });
   const clock = new Cell({ sim_ms: null, speed: null, actual_speed: null });
-  const front = {
+  const connections = vi.fn(async (): Promise<ConnectEntry[]> => []);
+  const front = createFrontWithTransport({
+    autoConnect: false,
+    http: new FakeHttp().transport,
+    socket: new FakeWebSockets().factory,
+  });
+  const low = getLowClient(front);
+  Object.assign(low, {
+    app: new Cell({ initial_file: 'connect.yaml' }),
+    limits: new Cell({ speed_min: 0.1, speed_max: 10, speed_default: 1 }),
+    scenarios: vi.fn(async (file: string): Promise<ScenarioList> => ({
+      file,
+      directory: 'scenarios',
+      found: true,
+      scenarios: [],
+      truncated: false,
+    })),
+  });
+  Object.assign(front, {
     status,
     controls,
     clock,
     outside,
-    low: {
-      app: new Cell({ initial_file: 'connect.yaml' }),
-      limits: new Cell({ speed_min: 0.1, speed_max: 10, speed_default: 1 }),
-      scenarios: vi.fn(async (file: string): Promise<ScenarioList> => ({
-        file,
-        directory: 'scenarios',
-        found: true,
-        scenarios: [],
-        truncated: false,
-      })),
-    },
     configs: vi.fn(async (): Promise<ConfigList> => ({
       files: [
         { path: 'connect.yaml', simulation: true },
@@ -92,10 +99,10 @@ function fakeFront() {
       ],
       truncated: false,
     })),
-    connections: vi.fn(async (): Promise<ConnectEntry[]> => []),
+    connections,
     check: vi.fn(async () => ({ findings: [], raw: {} }) as unknown as CheckResult),
-  };
-  return { front, outside };
+  });
+  return { front, connections, outside };
 }
 
 @Component({
@@ -126,7 +133,7 @@ describe('OutsideChoice', () => {
 
   beforeEach(async () => {
     fake = fakeFront();
-    draft = createLaunchDraft(fake.front as unknown as Front, {
+    draft = fake.front.createLaunchDraft({
       mode: 'selector',
       initialFilePolicy: 'none',
       checkMode: 'on-demand',
@@ -134,7 +141,7 @@ describe('OutsideChoice', () => {
     await draft.reloadConfigs();
     draft.setFile('connect.yaml');
     TestBed.configureTestingModule({
-      providers: [{ provide: GUI_FRONT, useValue: fake.front as unknown as Front }],
+      providers: [{ provide: GUI_FRONT, useValue: fake.front }],
     });
     fixture = TestBed.createComponent(ChoiceHost);
     fixture.componentInstance.draft = draft;
@@ -144,6 +151,7 @@ describe('OutsideChoice', () => {
   afterEach(() => {
     fixture.destroy();
     draft.dispose();
+    fake.front.close();
   });
 
   it('binds <vsil-connect> directly via .draft without setting a file attribute, and lists none until opened', async () => {
@@ -174,20 +182,20 @@ describe('OutsideChoice', () => {
     expect(select.value).toBe('none');
     expect(eth.getAttribute('data-chosen')).toBe('none');
     expect(select.closest('label')?.textContent).toContain('ETH_EXT');
-    expect(fake.front.connections).not.toHaveBeenCalled();
+    expect(fake.connections).not.toHaveBeenCalled();
   });
 
   it('writes selected bridge target directly into LaunchDraft and preserves it across DOM detach', async () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();
-    fake.front.connections.mockResolvedValue([
+    fake.connections.mockResolvedValue([
       target('fake0', 'up, connected, in use by a vehicle-sil bridge (process 4321)'),
       target('tap:lo', 'loopback', false),
     ]);
     const select = part('ETH_EXT')!.querySelector('select')!;
     select.dispatchEvent(new Event('pointerdown'));
     await vi.waitFor(() => expect(select.querySelector('option[value="fake0"]')).not.toBeNull());
-    expect(fake.front.connections).toHaveBeenCalledWith(
+    expect(fake.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
       expect.objectContaining({ file: 'connect.yaml', signal: expect.any(AbortSignal) }),
     );
@@ -211,7 +219,7 @@ describe('OutsideChoice', () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();
     const cmdText = 'sudo setcap cap_net_raw+ep /opt/vehicle-sil/bin/vehicle_sil_ethernet_bridge';
-    fake.front.connections.mockResolvedValue([
+    fake.connections.mockResolvedValue([
       {
         value: 'eth0',
         label: 'eth0',
@@ -276,7 +284,7 @@ describe('OutsideChoice', () => {
     select.focus();
     expect(document.activeElement).not.toBe(select);
     expect(getComputedStyle(element().querySelector('app-outside-choice')!).display).toBe('none');
-    expect(fake.front.connections).not.toHaveBeenCalled();
+    expect(fake.connections).not.toHaveBeenCalled();
 
     fixture.componentInstance.hidden.set(false);
     await fixture.whenStable();
@@ -295,40 +303,44 @@ class RowsHost {}
 describe('OutsideRows', () => {
   it('shows a card with a row for each connected network, and nothing without one', async () => {
     const fake = fakeFront();
-    TestBed.configureTestingModule({
-      providers: [{ provide: GUI_FRONT, useValue: fake.front as unknown as Front }],
-    });
-    const fixture = TestBed.createComponent(RowsHost);
-    await fixture.whenStable();
-    const element = fixture.nativeElement as HTMLElement;
-    expect(element.querySelector('[data-testid="outside-card"]')).toBeNull();
+    try {
+      TestBed.configureTestingModule({
+        providers: [{ provide: GUI_FRONT, useValue: fake.front }],
+      });
+      const fixture = TestBed.createComponent(RowsHost);
+      await fixture.whenStable();
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid="outside-card"]')).toBeNull();
 
-    fake.outside.set([
-      {
-        network: 'ETH_EXT',
-        target: 'fake0',
-        participant: 'bridge.ETH_EXT',
-        link: 'up',
-        bus: null,
-        condition: 'degraded',
-        reasons: ['frames-dropped'],
-        nothing_received: true,
-        to_outside: 3,
-        from_outside: 0,
-      } as Outside,
-    ]);
-    await fixture.whenStable();
-    expect(element.querySelector('h2')?.textContent).toContain('外につないだネットワーク');
-    const row = element.querySelector('vsil-outside li');
-    expect(row?.getAttribute('data-network')).toBe('ETH_EXT');
-    expect(row?.textContent).toContain('fake0');
-    expect(row?.textContent).toContain('frames-dropped');
-    expect(row?.textContent).toContain('nothing received');
-    expect(element.querySelector('vsil-outside')?.hasAttribute('data-error')).toBe(false);
+      fake.outside.set([
+        {
+          network: 'ETH_EXT',
+          target: 'fake0',
+          participant: 'bridge.ETH_EXT',
+          link: 'up',
+          bus: null,
+          condition: 'degraded',
+          reasons: ['frames-dropped'],
+          nothing_received: true,
+          to_outside: 3,
+          from_outside: 0,
+        } as Outside,
+      ]);
+      await fixture.whenStable();
+      expect(element.querySelector('h2')?.textContent).toContain('外につないだネットワーク');
+      const row = element.querySelector('vsil-outside li');
+      expect(row?.getAttribute('data-network')).toBe('ETH_EXT');
+      expect(row?.textContent).toContain('fake0');
+      expect(row?.textContent).toContain('frames-dropped');
+      expect(row?.textContent).toContain('nothing received');
+      expect(element.querySelector('vsil-outside')?.hasAttribute('data-error')).toBe(false);
 
-    fake.outside.set([]);
-    await fixture.whenStable();
-    expect(element.querySelector('[data-testid="outside-card"]')).toBeNull();
+      fake.outside.set([]);
+      await fixture.whenStable();
+      expect(element.querySelector('[data-testid="outside-card"]')).toBeNull();
+    } finally {
+      fake.front.close();
+    }
   });
 });
 

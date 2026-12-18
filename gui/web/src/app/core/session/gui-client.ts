@@ -10,22 +10,19 @@ import {
   inject,
   signal,
 } from '@angular/core';
+import type { Front, FrontStatus, OperationName, Readable, Reason } from '@vehicle-sil/gui-client';
 import {
   ANSWER_TIMEOUT_MS,
   DEFAULT_TIMEOUT_MS,
-  Front,
-  FrontStatus,
-  GuiClient,
   HttpError,
-  HttpTransport,
-  OperationName,
-  Readable,
-  Reason,
-  SocketFactory,
-  createFront,
+  createFrontWithTransport,
   errorMessage,
+  getLowClient,
   webSocketFactory,
-} from '@vehicle-sil/gui-client';
+  type GuiClient,
+  type HttpTransport,
+  type SocketFactory,
+} from '@vehicle-sil/gui-client/low';
 import { TimeoutError, timeout } from 'rxjs';
 import { AuthToken } from '../auth/auth-token';
 
@@ -89,15 +86,16 @@ export function httpClientTransport(http: HttpClient): HttpTransport {
 }
 
 /**
- * アプリ全体で 1 つの GUI サーバーの正面の口（gui-client の `createFront`）。実行の画面は、操作の可否と理由、状態、
- * 操作をここから読む。接続は GUI_CLIENT（`front.low`）と同じ 1 本。注入した側が connect() する（ServerConnection）。
+ * アプリ全体で 1 つの GUI サーバーの正面の口（`@vehicle-sil/gui-client/low` の `createFrontWithTransport`）。
+ * 実行の画面は、操作の可否と理由、状態、操作をここから読む。接続は `GUI_CLIENT`（`getLowClient(front)`）と同じ 1 本。
+ * 注入した側が connect() する（ServerConnection）。`front.close()` は所有するクライアントも恒久的に閉じる。
  */
 export const GUI_FRONT = new InjectionToken<Front>('GUI_FRONT', {
   providedIn: 'root',
   factory: () => {
     const auth = inject(AuthToken);
     const errors = inject(ErrorHandler);
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: inject(DOCUMENT).baseURI,
       token: () => auth.token(),
       autoConnect: false,
@@ -112,10 +110,10 @@ export const GUI_FRONT = new InjectionToken<Front>('GUI_FRONT', {
   },
 });
 
-/** アプリ全体で 1 つの GUI サーバーのクライアント（正面の口と同じ接続: `front.low`）。 */
+/** アプリ全体で 1 つの GUI サーバーのクライアント（正面の口が所有する同じ接続: `getLowClient(front)`）。 */
 export const GUI_CLIENT = new InjectionToken<GuiClient>('GUI_CLIENT', {
   providedIn: 'root',
-  factory: () => inject(GUI_FRONT).low,
+  factory: () => getLowClient(inject(GUI_FRONT)),
 });
 
 /** 操作の失敗と、その操作。 */
