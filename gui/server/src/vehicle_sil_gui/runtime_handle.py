@@ -74,6 +74,8 @@ class LauncherRuntime(Protocol):
 
     async def start_run(self, spec: RunSpec) -> RunHandle: ...
 
+    def begin_shutdown(self, *, hurry: bool = False) -> None: ...
+
     async def shutdown(self, hurry: asyncio.Event, stop_timeout_s: float | None) -> None: ...
 
     def kill_all(self) -> None: ...
@@ -113,7 +115,9 @@ class ServeRunHandle:
         self._on_finished = on_finished
         self._run_id: str | None = None
         self._started_event = asyncio.Event()
-        self._startup_refusal: str | None = None
+        self._startup_refused: bool = False
+        self._startup_refusal_reason: str | None = None
+        self._startup_refusal_message: str | None = None
         self._queue: asyncio.Queue[tuple] = asyncio.Queue()
         self._sink: RunSink | None = None
         self._task: asyncio.Task | None = None
@@ -310,14 +314,19 @@ def _track_seq(resident: _Resident, current: ServeRunHandle | None, ev: dict) ->
         current.enqueue(problem)
 
 
+def _is_matching_cmd_id(ev_id: object, expected: int) -> bool:
+    return type(ev_id) is int and ev_id == expected
+
+
 def _on_run_start(resident: _Resident, ev: dict, size: int) -> StdoutOutcome:
     run_id = ev.get("run")
     pending = resident.pending_run
+    ev_id = ev.get("id")
     if (
         pending is None
         or not isinstance(run_id, str)
         or not run_id
-        or ev.get("id") not in (None, pending._command_id)
+        or (ev_id is not None and not _is_matching_cmd_id(ev_id, pending._command_id))
     ):
         return _NO_OUTCOME
     resident.pending_run = None
@@ -339,7 +348,7 @@ def _on_prepare(resident: _Resident, ev: dict) -> StdoutOutcome:
         sync_status = True
     if (prep := resident.pending_prepare) is not None:
         req_id, fut = prep
-        if req_id is None or ev.get("id") == req_id:
+        if req_id is None or _is_matching_cmd_id(ev.get("id"), req_id):
             resident.pending_prepare = None
             if not fut.done():
                 fut.set_result(ev)
@@ -381,12 +390,15 @@ def _on_unscoped_command(
         current.enqueue(("event", ev, size))
     elif (
         (pending := resident.pending_run) is not None
-        and ev.get("id") == pending._command_id
+        and _is_matching_cmd_id(ev.get("id"), pending._command_id)
+        and ev.get("command") == "run"
+        and ev.get("asked_run") is None
         and ev.get("accepted") is False
     ):
-        pending._startup_refusal = (
-            ev.get("message") if isinstance(ev.get("message"), str) else ev.get("reason")
-        )
+        resident.pending_run = None
+        pending._startup_refused = True
+        pending._startup_refusal_reason = ev.get("reason") if isinstance(ev.get("reason"), str) else None
+        pending._startup_refusal_message = ev.get("message") if isinstance(ev.get("message"), str) else None
         pending._started_event.set()
 
 
@@ -395,6 +407,7 @@ def _on_startup_result(resident: _Resident, ev: dict) -> None:
     resident.ending = True
     resident.ready_or_ended.set()
     if (pending := resident.pending_run) is not None:
+        resident.pending_run = None
         pending._started_event.set()
     if (prep := resident.pending_prepare) is not None:
         resident.pending_prepare = None

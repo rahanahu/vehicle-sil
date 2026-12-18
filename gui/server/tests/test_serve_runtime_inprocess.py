@@ -121,8 +121,14 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
         cred_path = Path(argv[argv.index("--control-credentials") + 1])
     once_mode = "--once" in argv
     cfg = argv[-1]
+    log_event({"cmd": "serve-spawn", "pid": os.getpid(), "config": cfg, "argv": argv, "once": once_mode})
 
-    if mode == "startup-refuse":
+    if mode == "startup-hang-ignore-eof":
+        import time as _time
+        _time.sleep(float(os.environ.get("FAKE_SERVE_HANG_S", "30.0")))
+        sys.exit(0)
+
+    if mode == "startup-refuse" or (mode == "resident-startup-refuse" and not once_mode):
         emit({
             "event": "hello", "seq": 0, "t_ms": 0, "vehicle_sil_events": 4,
             "vehicle_sil": "__VEHICLE_SIL_VERSION__", "pid": os.getpid(), "file": cfg,
@@ -149,6 +155,7 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
     launcher_state = "unprepared"
     elig_state = {"eligible": True, "reason": None, "message": None}
     stop_requests = 0
+    pending_late_refusal = None
 
     def current_status_payload():
         busy = launcher_state in ("preparing", "running")
@@ -254,6 +261,47 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
                 import time as _time
                 _time.sleep(5.0)
                 continue
+            if mode == "resident-withhold-run-start" and not once_mode:
+                marker = os.environ.get("FAKE_SERVE_RUN_MARKER")
+                if marker:
+                    tmp_marker = Path(marker + ".tmp")
+                    tmp_marker.write_text(json.dumps({"pid": os.getpid(), "id": cmd.get("id")}), encoding="utf-8")
+                    os.replace(tmp_marker, marker)
+                for _ in sys.stdin:
+                    pass
+                sys.exit(0)
+            if mode == "resident-exit-after-run" and not once_mode:
+                os._exit(9)
+            if mode == "once-exit-after-run" and once_mode:
+                os._exit(9)
+            if mode == "resident-refuse-run" and not once_mode:
+                emit({
+                    "event": "command", "seq": seq, "t_ms": t_ms, "id": cmd.get("id"),
+                    "command": "run", "accepted": False, "asked_run": None,
+                    "reason": "contaminated",
+                    "message": "resident refused run: launcher is contaminated",
+                })
+                seq += 1
+                current_run = None
+                launcher_state = "contaminated"
+                continue
+            if mode == "late-time-collision" and pending_late_refusal is not None:
+                emit({
+                    "event": "command", "seq": seq, "t_ms": t_ms,
+                    "id": pending_late_refusal["id"],
+                    "command": pending_late_refusal["command"],
+                    "accepted": False, "reason": "run-changed",
+                    "asked_run": pending_late_refusal["asked_run"],
+                    "message": "not current run",
+                })
+                seq += 1
+                pending_late_refusal = None
+            if mode == "resident-startup-result-after-run" and not once_mode:
+                emit({
+                    "event": "result", "seq": seq, "t_ms": t_ms, "launcher_ends": True,
+                    "result": {"result": "failed", "findings": [{"severity": "error", "message": "resident failed after run"}]},
+                })
+                sys.exit(4)
             t_ms += 100
             emit({"event": "run_start", "seq": seq, "t_ms": t_ms, "run": run_id, "id": cmd.get("id")})
             seq += 1
@@ -346,7 +394,9 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
                     _time.sleep(0.15)
                     emit({"event": "heartbeat", "seq": seq, "t_ms": t_ms + 20 + step * 150, "run": run_id})
                     seq += 1
-            elif mode not in ("wait-stop", "stop-ends", "natural-pass", "natural-ends"):
+            elif mode not in ("wait-stop", "stop-ends", "natural-pass", "natural-ends") and not (
+                mode == "late-time-collision" and run_counter == 1
+            ):
                 last_run = current_run
                 current_run = None
                 status_rev += 1
@@ -361,12 +411,28 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
                     sys.exit(0)
         elif name in ("stop", "pause", "resume", "step", "run_until", "speed"):
             asked_run = cmd.get("run")
+            if mode == "late-time-collision" and name == "pause" and current_run is not None and asked_run == current_run:
+                fin_run = current_run
+                last_run = current_run
+                current_run = None
+                status_rev += 1
+                launcher_state = "ready" if elig_state["eligible"] else "idle"
+                pending_late_refusal = {"command": name, "id": cmd.get("id"), "asked_run": asked_run}
+                emit({"event": "result", "seq": seq, "t_ms": t_ms + 5, "run": fin_run,
+                      "launcher_ends": False,
+                      "result": {"result": "passed", "errors": 0, "warnings": 0, "notes": 0, "findings": []},
+                      "status": current_status_payload()})
+                seq += 1
+                continue
             if current_run is None or asked_run != current_run:
-                emit({
+                refusal = {
                     "event": "command", "seq": seq, "t_ms": t_ms + 1, "command": name,
                     "accepted": False, "reason": "run-changed", "asked_run": asked_run,
                     "message": "not current run",
-                })
+                }
+                if "id" in cmd:
+                    refusal["id"] = cmd["id"]
+                emit(refusal)
                 seq += 1
             elif name == "stop":
                 f = cmd.get("force")
@@ -2479,5 +2545,715 @@ def test_prepare_revalidates_cold_to_hot_edit_under_runtime_lock(tmp_path: Path)
             assert rt.status()["mode"] == "hot"
             assert rt.resident_pid is not None
             assert counts() == (2, 2)
+
+    asyncio.run(run())
+
+
+def _run_receive_counts(log_path: Path) -> tuple[int, int, int]:
+    """Returns `(resident_runs, single_runs, total_runs)` recorded by FAKE_SERVE_SCRIPT."""
+    if not log_path.exists():
+        return 0, 0, 0
+    entries = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    run_entries = [e for e in entries if isinstance(e.get("cmd"), dict) and e["cmd"].get("command") == "run"]
+    resident = sum(1 for e in run_entries if "--once" not in e.get("argv", ()))
+    single = sum(1 for e in run_entries if "--once" in e.get("argv", ()))
+    return resident, single, len(run_entries)
+
+
+def _serve_spawn_counts(log_path: Path) -> tuple[int, int, int]:
+    """Returns `(resident_spawns, single_spawns, total_spawns)` recorded by FAKE_SERVE_SCRIPT."""
+    if not log_path.exists():
+        return 0, 0, 0
+    entries = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    spawns = [e for e in entries if e.get("cmd") == "serve-spawn"]
+    resident = sum(1 for e in spawns if not e.get("once"))
+    single = sum(1 for e in spawns if e.get("once"))
+    return resident, single, len(spawns)
+
+
+class _RuntimeAsyncioTimeoutProxy:
+    """Forwards `runtime.asyncio` while synchronizing a sentinel `RUN_START_TIMEOUT_S` on a receipt marker."""
+
+    def __init__(self, marker_path: Path, sentinel: object, *, wait_limit_s: float = 10.0):
+        self._marker_path = marker_path
+        self._sentinel = sentinel
+        self._wait_limit_s = wait_limit_s
+
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+    @asynccontextmanager
+    async def timeout(self, delay):
+        if delay is self._sentinel:
+            deadline = asyncio.get_running_loop().time() + scaled(self._wait_limit_s)
+            while not self._marker_path.exists():
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise AssertionError("resident never recorded receipt of run before timeout trigger")
+                await asyncio.sleep(0.005)
+            async with asyncio.timeout(0):
+                yield
+            return
+        async with asyncio.timeout(delay):
+            yield
+
+
+def test_run_start_timeout_never_resends_to_single_run_and_recovers(tmp_path: Path, monkeypatch) -> None:
+    """One HTTP POST /api/run must never resend `run` to single-run `--once` after resident received it."""
+    import vehicle_sil_gui.runtime as runtime_mod
+
+    marker = tmp_path / "resident_run_received.json"
+    timeout_sentinel = object()
+
+    async def run() -> None:
+        async with _serve_gui(
+            tmp_path,
+            variables=False,
+            env={
+                "FAKE_SERVE_BEHAVIOR": "resident-withhold-run-start",
+                "FAKE_SERVE_RUN_MARKER": str(marker),
+            },
+        ) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+
+            st_prep, _ = await c.post("api/prepare", {"file": "a.yaml"})
+            assert st_prep == 200
+            res = rt._resident
+            assert res is not None
+
+            # Trigger run_start timeout strictly after the child confirms receipt of `run`.
+            with monkeypatch.context() as mp:
+                mp.setattr(runtime_mod, "RUN_START_TIMEOUT_S", timeout_sentinel)
+                mp.setattr(runtime_mod, "asyncio", _RuntimeAsyncioTimeoutProxy(marker, timeout_sentinel))
+                st, body = await c.post("api/run", {"file": "a.yaml"})
+
+            assert marker.exists(), "resident never recorded receipt of run before timeout"
+            counts = _run_receive_counts(log_path)
+            assert counts == (1, 0, 1), f"expected (resident=1, single=0, total=1), got {counts}; reply={(st, body)}"
+            assert st == 504, body
+            assert body["error"]["code"] == "command-timeout", body
+            assert body["error"]["detail"] == {
+                "mutated": True,
+                "command": "run",
+                "reason": "command-timeout",
+            }
+            msg = body["error"]["message"].lower()
+            assert "could not be confirmed" in msg, body
+            assert "did not run" not in msg and "before starting" not in msg, body
+
+            # Zero leaked pending_run, starting flags, processes, or stale cold status.
+            assert res.pending_run is None
+            assert rt.resident_pid is None
+            assert rt.active_pids() == []
+            assert not rt._residents
+            assert server.runs._starting is False
+            assert server.runs._starts_in_flight == 0
+            assert server.runs._started.is_set()
+            assert not server.runs._runs
+            assert rt.status() == {"mode": "hot", "state": "idle", "config": None, "reason": None, "message": None}
+
+            st_sess, sess = await c.get("api/session")
+            assert st_sess == 200 and sess["session"] is None
+            assert sess["allowed"]["start"]["ok"] is True
+
+            # Subsequent explicit user start succeeds cleanly on a fresh resident.
+            os.environ["FAKE_SERVE_BEHAVIOR"] = "normal"
+            st2, body2 = await c.post("api/run", {"file": "a.yaml"})
+            assert st2 == 200, body2
+            msgs2 = await sock.until(is_ended)
+            assert msgs2[-1]["session"]["id"] == body2["run_id"]
+            assert msgs2[-1]["session"]["launcher"]["mode"] == "hot"
+            assert msgs2[-1]["session"]["result"]["result"] == "passed"
+            assert _run_receive_counts(log_path) == (2, 0, 2)
+
+            # Post-reset start (`reset_from_current: true`) on a reused resident also never resends on timeout,
+            # keeps `current` unchanged, and allows a subsequent explicit reset start after cleanup.
+            marker.unlink()
+            os.environ["FAKE_SERVE_BEHAVIOR"] = "resident-withhold-run-start"
+            # Spawn a fresh resident whose env picks up resident-withhold-run-start by switching config or resetting,
+            # wait: fake_serve reads FAKE_SERVE_BEHAVIOR at startup, so prepare b.yaml first.
+            st_prep_b, _ = await c.post("api/prepare", {"file": "b.yaml"})
+            assert st_prep_b == 200
+            with monkeypatch.context() as mp:
+                mp.setattr(runtime_mod, "RUN_START_TIMEOUT_S", timeout_sentinel)
+                mp.setattr(runtime_mod, "asyncio", _RuntimeAsyncioTimeoutProxy(marker, timeout_sentinel))
+                st3, body3 = await c.post("api/run", {
+                    "file": "b.yaml",
+                    "reset_from_current": True,
+                    "if_current": {"instance": server.instance, "run_id": body2["run_id"]},
+                })
+            assert marker.exists()
+            assert _run_receive_counts(log_path) == (3, 0, 3)
+            assert st3 == 504 and body3["error"]["code"] == "command-timeout", body3
+            assert body3["error"]["detail"]["mutated"] is True
+            assert server.runs.session is not None and server.runs.session.id == body2["run_id"]
+            assert server.runs._starting is False and server.runs._starts_in_flight == 0
+            assert rt.active_pids() == []
+
+            os.environ["FAKE_SERVE_BEHAVIOR"] = "normal"
+            st4, body4 = await c.post("api/run", {
+                "file": "b.yaml",
+                "reset_from_current": True,
+                "if_current": {"instance": server.instance, "run_id": body2["run_id"]},
+            })
+            assert st4 == 200 and body4["run_id"] != body2["run_id"], body4
+            msgs4 = await sock.until(is_ended)
+            assert msgs4[-1]["session"]["id"] == body4["run_id"]
+            assert msgs4[-1]["session"]["result"]["result"] == "passed"
+            assert _run_receive_counts(log_path) == (4, 0, 4)
+            await sock.close()
+
+    asyncio.run(run())
+
+
+def test_post_send_exit_write_error_and_single_run_report_unknown_without_resend(tmp_path: Path) -> None:
+    """Post-send exit, startup result, stdin.write exception, and single-run post-send exit report unknown outcome."""
+    async def run() -> None:
+        # 1. Resident exits immediately after receiving `run` before emitting `run_start`.
+        case1 = tmp_path / "case1"
+        case1.mkdir()
+        async with _serve_gui(
+            case1, variables=False, env={"FAKE_SERVE_BEHAVIOR": "resident-exit-after-run"},
+        ) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+
+            st_prep, _ = await c.post("api/prepare", {"file": "a.yaml"})
+            assert st_prep == 200
+            res = rt._resident
+            assert res is not None
+
+            st, err = await c.post("api/run", {"file": "a.yaml"})
+            assert _run_receive_counts(log_path) == (1, 0, 1)
+            assert st == 502 and err["error"]["code"] == "launcher-output", err
+            assert err["error"]["detail"] == {
+                "mutated": True,
+                "command": "run",
+                "reason": "launcher-exited",
+            }
+            msg = err["error"]["message"].lower()
+            assert "exit code 9" in msg and "could not be confirmed" in msg, err
+            assert "before starting" not in msg and "did not run" not in msg, err
+            assert res.pending_run is None
+            assert rt.active_pids() == []
+            assert server.runs._starting is False
+            assert server.runs._starts_in_flight == 0
+            assert rt.status() == {"mode": "hot", "state": "idle", "config": None, "reason": None, "message": None}
+
+            # Subsequent explicit start recovers cleanly.
+            os.environ["FAKE_SERVE_BEHAVIOR"] = "normal"
+            st_ok, _ = await c.post("api/run", {"file": "a.yaml"})
+            assert st_ok == 200
+            msgs = await sock.until(is_ended)
+            assert msgs[-1]["session"]["result"]["result"] == "passed"
+            assert _run_receive_counts(log_path) == (2, 0, 2)
+            await sock.close()
+
+        # 2. Resident emits unscoped startup result after receiving `run` before `run_start`.
+        case2 = tmp_path / "case2"
+        case2.mkdir()
+        async with _serve_gui(
+            case2, variables=False, env={"FAKE_SERVE_BEHAVIOR": "resident-startup-result-after-run"},
+        ) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            st_prep, _ = await c.post("api/prepare", {"file": "a.yaml"})
+            assert st_prep == 200
+
+            st, err = await c.post("api/run", {"file": "a.yaml"})
+            assert _run_receive_counts(log_path) == (1, 0, 1)
+            assert st == 502 and err["error"]["code"] == "launcher-output", err
+            assert err["error"]["detail"]["mutated"] is True
+            assert "resident failed after run" in err["error"]["message"]
+            assert "could not be confirmed" in err["error"]["message"].lower()
+            assert rt.active_pids() == []
+
+        # 3. `stdin.write(...)` exception on resident is treated as possibly delivered (no single-run resend).
+        case3 = tmp_path / "case3"
+        case3.mkdir()
+        async with _serve_gui(case3, variables=False) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+
+            st_prep, _ = await c.post("api/prepare", {"file": "a.yaml"})
+            assert st_prep == 200
+            res = rt._resident
+            assert res is not None and res.proc.stdin is not None
+            orig_ensure = rt._ensure_resident
+            write_attempts = 0
+
+            async def patch_write_once(config: str, *, want_control: bool):
+                r = await orig_ensure(config, want_control=want_control)
+                if r is res and r.proc.stdin is not None:
+                    def fail_write(_data: bytes) -> None:
+                        nonlocal write_attempts
+                        write_attempts += 1
+                        raise BrokenPipeError("broken pipe during run write")
+
+                    r.proc.stdin.write = fail_write  # type: ignore[method-assign]
+                return r
+
+            rt._ensure_resident = patch_write_once  # type: ignore[method-assign]
+            try:
+                st, err = await c.post("api/run", {"file": "a.yaml"})
+            finally:
+                rt._ensure_resident = orig_ensure  # type: ignore[method-assign]
+
+            assert write_attempts == 1
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+            assert st == 502 and err["error"]["code"] == "launcher-output", err
+            assert err["error"]["detail"] == {
+                "mutated": True,
+                "command": "run",
+                "reason": "write-failed",
+            }
+            assert "could not be confirmed" in err["error"]["message"].lower()
+            assert res.pending_run is None
+            assert rt.active_pids() == []
+            assert server.runs._starting is False
+            assert server.runs._starts_in_flight == 0
+
+            # Subsequent explicit start succeeds on a fresh resident.
+            st_ok, _ = await c.post("api/run", {"file": "a.yaml"})
+            assert st_ok == 200
+            msgs = await sock.until(is_ended)
+            assert msgs[-1]["session"]["result"]["result"] == "passed"
+            assert _run_receive_counts(log_path) == (1, 0, 1)
+            await sock.close()
+
+        # 4. Single-run (`--once`) post-send exit also reports unknown outcome (never "before starting").
+        case4 = tmp_path / "case4"
+        case4.mkdir()
+        async with _serve_gui(
+            case4, variables=False, env={"FAKE_SERVE_BEHAVIOR": "once-exit-after-run"},
+        ) as (server, c, log_path):
+            st, err = await c.post("api/run", {"file": "fixed.yaml"})
+            assert _run_receive_counts(log_path) == (0, 1, 1)
+            assert st == 502 and err["error"]["code"] == "launcher-output", err
+            assert err["error"]["detail"] == {
+                "mutated": True,
+                "command": "run",
+                "reason": "launcher-exited",
+            }
+            msg = err["error"]["message"].lower()
+            assert "exit code 9" in msg and "could not be confirmed" in msg, err
+            assert "before starting" not in msg and "did not run" not in msg, err
+            assert server.runs.runtime.active_pids() == []
+
+    asyncio.run(run())
+
+
+def test_resident_explicit_run_refusal_preserves_reason_without_single_run_bypass(tmp_path: Path) -> None:
+    """Explicit matching-ID `command` refusal (`accepted=false`) preserves the reason and never bypasses via `--once`."""
+    async def run() -> None:
+        async with _serve_gui(
+            tmp_path, variables=False, env={"FAKE_SERVE_BEHAVIOR": "resident-refuse-run"},
+        ) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+
+            st_prep, _ = await c.post("api/prepare", {"file": "a.yaml"})
+            assert st_prep == 200
+            res = rt._resident
+            assert res is not None
+
+            st, err = await c.post("api/run", {"file": "a.yaml"})
+            assert _run_receive_counts(log_path) == (1, 0, 1)
+            assert st == 502 and err["error"]["code"] == "launcher-output", err
+            assert err["error"]["detail"] == {
+                "mutated": False,
+                "command": "run",
+                "reason": "contaminated",
+            }
+            assert "resident refused run: launcher is contaminated" in err["error"]["message"]
+            assert res.pending_run is None
+            assert rt.resident_pid is None
+            assert rt.active_pids() == []
+            assert server.runs._starting is False
+            assert server.runs._starts_in_flight == 0
+            assert rt.status() == {"mode": "hot", "state": "idle", "config": None, "reason": None, "message": None}
+
+            # Subsequent explicit start succeeds cleanly on a fresh resident.
+            os.environ["FAKE_SERVE_BEHAVIOR"] = "normal"
+            st_ok, body_ok = await c.post("api/run", {"file": "a.yaml"})
+            assert st_ok == 200, body_ok
+            msgs = await sock.until(is_ended)
+            assert msgs[-1]["session"]["launcher"]["mode"] == "hot"
+            assert msgs[-1]["session"]["result"]["result"] == "passed"
+            assert _run_receive_counts(log_path) == (2, 0, 2)
+            await sock.close()
+
+    asyncio.run(run())
+
+
+def test_pre_send_failures_preserve_single_run_fallback_and_block_during_shutdown(tmp_path: Path) -> None:
+    """Legitimate pre-send failures fall back to `--once`; shutdown blocks spawning any replacement."""
+    from vehicle_sil_gui.refusal import Refused
+    from vehicle_sil_gui.runtime import HotDecision, RunSpec
+
+    async def run() -> None:
+        # 1. `_ensure_resident` returns None (resident failed during startup before `run` is ever sent).
+        case1 = tmp_path / "case1"
+        case1.mkdir()
+        async with _serve_gui(
+            case1, variables=False, env={"FAKE_SERVE_BEHAVIOR": "resident-startup-refuse"},
+        ) as (server, c, log_path):
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            st, _ = await c.post("api/run", {"file": "a.yaml"})
+            assert st == 200
+            msgs = await sock.until(is_ended)
+            assert msgs[-1]["session"]["launcher"]["mode"] == "cold"
+            assert msgs[-1]["session"]["result"]["result"] == "passed"
+            assert _run_receive_counts(log_path) == (0, 1, 1)
+            await sock.close()
+
+        # 2. Proven not sent before `stdin.write` (`can_accept_command()` is False) -> single-run fallback succeeds.
+        case2 = tmp_path / "case2"
+        case2.mkdir()
+        async with _serve_gui(case2, variables=False) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+
+            st_prep, _ = await c.post("api/prepare", {"file": "a.yaml"})
+            assert st_prep == 200
+            res = rt._resident
+            assert res is not None and res.proc.stdin is not None
+            orig_ensure = rt._ensure_resident
+            resident_write_calls = 0
+
+            async def close_stdin_before_send(config: str, *, want_control: bool):
+                r = await orig_ensure(config, want_control=want_control)
+                if r is res and r.proc.stdin is not None:
+                    def spy_write(data: bytes) -> None:
+                        nonlocal resident_write_calls
+                        resident_write_calls += 1
+                        raise AssertionError("stdin.write must not be called when can_accept_command() is False")
+
+                    r.proc.stdin.close()
+                    r.proc.stdin.write = spy_write  # type: ignore[method-assign]
+                return r
+
+            rt._ensure_resident = close_stdin_before_send  # type: ignore[method-assign]
+            try:
+                st, _ = await c.post("api/run", {"file": "a.yaml"})
+            finally:
+                rt._ensure_resident = orig_ensure  # type: ignore[method-assign]
+
+            assert st == 200
+            msgs = await sock.until(is_ended)
+            assert msgs[-1]["session"]["launcher"]["mode"] == "cold"
+            assert msgs[-1]["session"]["result"]["result"] == "passed"
+            assert resident_write_calls == 0
+            assert _run_receive_counts(log_path) == (0, 1, 1)
+            assert rt.status()["mode"] == "cold" and rt.status()["reason"] == "resident-failed"
+            await sock.close()
+
+        # 3. Shutdown starting during pre-send resident cleanup must never spawn `_start_once`.
+        case3 = tmp_path / "case3"
+        case3.mkdir()
+        root = case3 / "cfg"
+        root.mkdir()
+        script = case3 / "fake_serve.py"
+        log_path3 = case3 / "calls.jsonl"
+        _write_configs(root, script)
+        req_file = case3 / "req.json"
+        req_file.write_text('{"vehicle_sil_run_request":1}\n', encoding="utf-8")
+        prev_log = os.environ.get("FAKE_SERVE_LOG")
+        os.environ["FAKE_SERVE_LOG"] = str(log_path3)
+        launcher = FakeLauncher(features=DEFAULT_FEATURES, path=script)
+        rt3 = ServeRuntime(launcher, cwd=root, escalate_wait_s=0.1)
+        try:
+            await rt3.prepare("a.yaml", want_control=False)
+            res3 = rt3._resident
+            assert res3 is not None and res3.proc.stdin is not None
+            res3.proc.stdin.close()
+            orig_close = rt3._close_resident_shielded
+            once_called = False
+            orig_once = rt3._start_once
+
+            async def close_then_begin_shutdown(r):
+                await orig_close(r)
+                rt3.begin_shutdown()
+
+            async def spy_once(spec):
+                nonlocal once_called
+                once_called = True
+                return await orig_once(spec)
+
+            rt3._close_resident_shielded = close_then_begin_shutdown  # type: ignore[method-assign]
+            rt3._start_once = spy_once  # type: ignore[method-assign]
+            with pytest.raises(Refused) as exc_info:
+                await rt3.start_run(RunSpec(config="a.yaml", request=req_file, hot_decision=HotDecision(True)))
+            assert exc_info.value.status == 503 and exc_info.value.code == "shutting-down"
+            assert once_called is False
+            assert _run_receive_counts(log_path3) == (0, 0, 0)
+            assert _serve_spawn_counts(log_path3)[1] == 0
+            assert rt3.active_pids() == []
+        finally:
+            await rt3.shutdown(asyncio.Event(), 0.1)
+            if prev_log is None:
+                os.environ.pop("FAKE_SERVE_LOG", None)
+            else:
+                os.environ["FAKE_SERVE_LOG"] = prev_log
+
+    asyncio.run(run())
+
+
+def test_stale_unscoped_time_refusal_collision_does_not_abort_reused_resident_run(tmp_path: Path) -> None:
+    """A late POST /api/time refusal whose `id` collides with Run 2's `command_id` must not abort Run 2."""
+    async def run() -> None:
+        async with _serve_gui(
+            tmp_path, variables=False, env={"FAKE_SERVE_BEHAVIOR": "late-time-collision"},
+        ) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+
+            # Run 1 starts on a fresh persistent resident (`command_id == 1`).
+            st1, r1 = await c.post("api/run", {"file": "a.yaml"})
+            assert st1 == 200, r1
+            await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
+            pid1 = rt.resident_pid
+            assert pid1 is not None
+            assert rt._resident is not None and rt._resident.command_seq == 1
+
+            # Send a late POST /api/time (`wait: false`) whose client `id` (3) collides with Run 2's `command_id`
+            # (reused resident live inspect sends `prepare` as id=2, then `run` as id=3).
+            st_t, time_body = await c.post("api/time", {
+                "command": "pause",
+                "id": 3,
+                "run_id": r1["run_id"],
+                "instance": server.instance,
+                "wait": False,
+            })
+            assert st_t == 200, time_body
+            await sock.until(is_ended)
+            assert rt.resident_pid == pid1
+
+            # Run 2 (`reset_from_current: true`) reuses the same resident; launcher emits the unscoped `pause`
+            # refusal (`id=3`, `asked_run="feed-1"`, `reason="run-changed"`) immediately before Run 2's `run_start`.
+            st2, r2 = await c.post("api/run", {
+                "file": "a.yaml",
+                "reset_from_current": True,
+                "if_current": {"instance": server.instance, "run_id": r1["run_id"]},
+            })
+            assert st2 == 200, r2
+            assert r2["run_id"] != r1["run_id"]
+            msgs2 = await sock.until(is_ended)
+            assert msgs2[-1]["session"]["id"] == r2["run_id"]
+            assert msgs2[-1]["session"]["result"]["result"] == "passed"
+            assert msgs2[-1]["session"]["launcher"]["mode"] == "hot"
+            assert rt.resident_pid == pid1
+            assert rt.resident_starts == 1
+            assert _run_receive_counts(log_path) == (2, 0, 2)
+            await sock.close()
+
+    asyncio.run(run())
+
+
+def test_resident_stdout_demux_strict_command_id_and_refusal_matching() -> None:
+    """Boolean `id: True`, non-`run` commands, and non-None `asked_run` never collide with integer command IDs."""
+    from types import SimpleNamespace
+    from vehicle_sil_gui.runtime_handle import ServeRunHandle, _Resident, handle_resident_stdout_line
+
+    async def run() -> None:
+        fake_proc = SimpleNamespace(pid=1234, returncode=None, stdin=None)
+        resident = _Resident(
+            config="a.yaml",
+            want_control=False,
+            proc=fake_proc,  # type: ignore[arg-type]
+            credentials=None,
+            token=None,
+        )
+
+        # 1. `_on_unscoped_command`: ignore stale time/stop refusals, non-None `asked_run`, missing `command`, and bool `id: True`.
+        pending_refuse = ServeRunHandle(resident, command_id=1, on_finished=lambda _h: None)
+        resident.pending_run = pending_refuse
+        for ignored in (
+            {"event": "command", "seq": 1, "t_ms": 1, "id": 1, "command": "pause", "accepted": False, "asked_run": "feed-0", "reason": "run-changed"},
+            {"event": "command", "seq": 2, "t_ms": 2, "id": 1, "command": "run", "accepted": False, "asked_run": "feed-0", "reason": "run-changed"},
+            {"event": "command", "seq": 3, "t_ms": 3, "id": 1, "accepted": False, "asked_run": None, "reason": "bad"},
+            {"event": "command", "seq": 4, "t_ms": 4, "id": True, "command": "run", "accepted": False, "asked_run": None, "reason": "bool-id"},
+        ):
+            handle_resident_stdout_line(resident, json.dumps(ignored))
+            assert resident.pending_run is pending_refuse
+            assert pending_refuse._startup_refused is False
+            assert not pending_refuse._started_event.is_set()
+
+        handle_resident_stdout_line(
+            resident,
+            json.dumps({
+                "event": "command", "seq": 5, "t_ms": 5, "id": 1,
+                "command": "run", "accepted": False, "asked_run": None,
+                "reason": "contaminated", "message": "launcher is contaminated",
+            }),
+        )
+        assert resident.pending_run is None
+        assert pending_refuse._startup_refused is True
+        assert pending_refuse._startup_refusal_reason == "contaminated"
+        assert pending_refuse._startup_refusal_message == "launcher is contaminated"
+        assert pending_refuse._started_event.is_set()
+
+        # 2. `_on_run_start`: boolean `id: True` must not match `command_id == 1`; exact integer `1` matches.
+        pending_start = ServeRunHandle(resident, command_id=1, on_finished=lambda _h: None)
+        resident.pending_run = pending_start
+        handle_resident_stdout_line(
+            resident,
+            json.dumps({"event": "run_start", "seq": 6, "t_ms": 6, "run": "feed-bool", "id": True}),
+        )
+        assert resident.pending_run is pending_start
+        assert resident.current_run is None
+        assert not pending_start._started_event.is_set()
+
+        handle_resident_stdout_line(
+            resident,
+            json.dumps({"event": "run_start", "seq": 7, "t_ms": 7, "run": "feed-1", "id": 1}),
+        )
+        assert resident.pending_run is None
+        assert resident.current_run is pending_start
+        assert pending_start.run_id == "feed-1"
+        assert pending_start._started_event.is_set()
+
+        # 3. Adjacent `_on_prepare`: boolean `id: True` must not resolve `pending_prepare` for `req_id == 1`.
+        fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+        resident.pending_prepare = (1, fut)
+        handle_resident_stdout_line(
+            resident,
+            json.dumps({"event": "prepare", "seq": 8, "t_ms": 8, "id": True, "accepted": True}),
+        )
+        assert resident.pending_prepare == (1, fut)
+        assert not fut.done()
+
+        handle_resident_stdout_line(
+            resident,
+            json.dumps({"event": "prepare", "seq": 9, "t_ms": 9, "id": 1, "accepted": True}),
+        )
+        assert resident.pending_prepare is None
+        assert fut.done() and fut.result()["id"] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("config", "behavior", "control_counts"),
+    [
+        ("a.yaml", "resident-startup-refuse", (0, 1, 1)),
+        ("a.yaml", "normal", (1, 0, 1)),
+        ("manual.yaml", "normal", (0, 1, 1)),
+    ],
+)
+def test_server_shutdown_during_launcher_startup_blocks_unsent_run_and_fallback(
+    tmp_path: Path,
+    config: str,
+    behavior: str,
+    control_counts: tuple[int, int, int],
+) -> None:
+    """Real `server.shutdown()` before startup readiness blocks unsent `run` and any `--once` fallback across all 3 routes."""
+    async def run() -> None:
+        # 1. Control: normal start without shutdown runs once via the expected route.
+        ctrl_dir = tmp_path / "control"
+        ctrl_dir.mkdir()
+        async with _serve_gui(ctrl_dir, variables=False, env={"FAKE_SERVE_BEHAVIOR": behavior}) as (server, c, log_path):
+            sock = await c.ws()
+            await sock.until(lambda m: m["type"] == "synced")
+            st, body = await c.post("api/run", {"file": config})
+            assert st == 200, body
+            msgs = await sock.until(is_ended)
+            assert msgs[-1]["session"]["result"]["result"] == "passed"
+            assert _run_receive_counts(log_path) == control_counts
+            if behavior == "resident-startup-refuse":
+                assert _serve_spawn_counts(log_path) == (1, 1, 2)
+            await sock.close()
+
+        # 2. Shutdown: real `server.shutdown()` after child registration and before readiness sends zero `run`
+        #    commands, spawns zero `--once` replacements on resident failure, and reaps all child PIDs.
+        shut_dir = tmp_path / "shutdown"
+        shut_dir.mkdir()
+        async with _serve_gui(shut_dir, variables=False, env={"FAKE_SERVE_BEHAVIOR": behavior}) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            req = asyncio.create_task(c.post("api/run", {"file": config}))
+            async with asyncio.timeout(scaled(5.0)):
+                while not rt._residents:
+                    if req.done():
+                        raise AssertionError(f"missed startup window: {await req}")
+                    await asyncio.sleep(0)
+            child, = rt._residents
+            assert not child.ready_or_ended.is_set(), "missed pre-ready startup window"
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+
+            await server.shutdown()
+            st, body = await req
+            assert st == 503 and body["error"]["code"] == "shutting-down", (st, body)
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+            assert rt.active_pids() == []
+            if behavior == "resident-startup-refuse":
+                assert _serve_spawn_counts(log_path)[1] == 0
+                if log_path.exists():
+                    entries = [
+                        json.loads(ln)
+                        for ln in log_path.read_text(encoding="utf-8").splitlines()
+                        if ln.strip()
+                    ]
+                    assert not any("--once" in e.get("argv", ()) for e in entries), entries
+
+    asyncio.run(run())
+
+
+def test_second_server_shutdown_hurries_unresponsive_startup_child(tmp_path: Path) -> None:
+    """A second `server.shutdown()` (`hurry`) shortens closing an unresponsive startup child without sending `run`."""
+    async def run() -> None:
+        async with _serve_gui(
+            tmp_path,
+            variables=False,
+            stop_timeout_s=scaled(30.0),
+            env={
+                "FAKE_SERVE_BEHAVIOR": "startup-hang-ignore-eof",
+                "FAKE_SERVE_HANG_S": str(scaled(60.0)),
+            },
+        ) as (server, c, log_path):
+            rt = server.runs.runtime
+            assert isinstance(rt, ServeRuntime)
+            rt._escalate_wait_s = scaled(30.0)
+
+            req = asyncio.create_task(c.post("api/run", {"file": "a.yaml"}))
+            async with asyncio.timeout(scaled(5.0)):
+                while not rt._residents:
+                    if req.done():
+                        raise AssertionError(f"missed startup window: {await req}")
+                    await asyncio.sleep(0)
+            child, = rt._residents
+            assert not child.ready_or_ended.is_set()
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+
+            shutdown_task = asyncio.create_task(server.shutdown())
+            async with asyncio.timeout(scaled(5.0)):
+                while not (child.ending and child.proc.stdin is not None and child.proc.stdin.is_closing()):
+                    await asyncio.sleep(0)
+            assert not shutdown_task.done()
+            assert child.proc.returncode is None
+            assert not rt._hurry.is_set()
+
+            # Second shutdown request escalates via `hurry`, shortening the 30s close wait immediately.
+            await server.shutdown()
+            await asyncio.wait_for(shutdown_task, timeout=scaled(5.0))
+            st, body = await asyncio.wait_for(req, timeout=scaled(5.0))
+            assert st == 503 and body["error"]["code"] == "shutting-down", (st, body)
+            assert rt._hurry.is_set()
+            assert _run_receive_counts(log_path) == (0, 0, 0)
+            assert _serve_spawn_counts(log_path)[1] == 0
+            assert rt.active_pids() == []
 
     asyncio.run(run())
