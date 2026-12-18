@@ -10,6 +10,7 @@
 // test ECU started there, and its --describe). What it does besides comes from the file
 // "<name>.behaviour" in its working directory (none: nothing), words separated by spaces:
 //   pid                     writes its process ID to "<name>.pid" in its first step
+//   wait-for-file <path>    waits in its first step until the test creates <path>
 //   exit-at-ms <t> <code>   ends the process at once with <code> in its step at <t> ms
 //   throw-at-ms <t>         its step at <t> ms throws (the ECU fails)
 //   hang-at-ms <t>          its step at <t> ms never returns
@@ -153,6 +154,10 @@ public:
             if (word == "pid")
             {
                 pid_ = true;
+            }
+            else if (word == "wait-for-file")
+            {
+                in >> step_zero_release_;
             }
             else if (word == "exit-at-ms")
             {
@@ -384,6 +389,18 @@ public:
 #endif
                 vehicle_sil::test::write_text_atomic(name_ + ".pid", pid_text);
             }
+            if (!step_zero_release_.empty())
+            {
+                const auto deadline = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(30s);
+                while (!std::ifstream(step_zero_release_))
+                {
+                    if (std::chrono::steady_clock::now() >= deadline)
+                    {
+                        throw std::runtime_error("the test did not release the ECU's first step: " + step_zero_release_);
+                    }
+                    std::this_thread::sleep_for(2ms);
+                }
+            }
             if (!grandchild_.empty())
             {
                 vehicle_sil::test::spawn_sleeper(grandchild_, name_ + "-grandchild.pid");
@@ -519,6 +536,7 @@ private:
     int chatter_ = 0;
     long long linger_ = 0;
     bool ran_ = false;
+    std::string step_zero_release_;
     int stop_code_ = -1;
     std::int64_t level_ = 0;
     std::int64_t gain_ = 0;
