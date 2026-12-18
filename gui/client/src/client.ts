@@ -20,9 +20,11 @@ import {
   HttpError,
   HttpRequest,
   HttpTransport,
+  cancelRequestHooks,
+  checkRequestBeforeDispatch,
+  commitRequestDispatch,
   createFetchTransport,
   markPreSendError,
-  notifyRequestDispatch,
   preSendErrorOf,
 } from './http';
 import {
@@ -623,11 +625,19 @@ export function buildClient(options: ClientOptions): ClientParts {
   let sealed = false;
   const closedClientError = () => new ActionError('closed', 'the client was closed', 'refused');
   const closedBeforeSendHttpError = () =>
-    markPreSendError(new HttpError(0, 'the client was closed', null), closedClientError());
+    markPreSendError(new HttpError(0, 'the client was closed', null), {
+      error: closedClientError(),
+    });
   const customHttp = options.http;
   const rawHttp: HttpTransport = customHttp
     ? (request, done) => {
-        notifyRequestDispatch(request);
+        const refusal = checkRequestBeforeDispatch(request);
+        if (sealed || refusal) {
+          cancelRequestHooks(request);
+          done({ ok: false, error: sealed ? closedBeforeSendHttpError() : refusal! });
+          return;
+        }
+        commitRequestDispatch(request);
         customHttp(request, done);
       }
     : createFetchTransport(
@@ -639,6 +649,7 @@ export function buildClient(options: ClientOptions): ClientParts {
       );
   const http: HttpTransport = (request, done) => {
     if (sealed) {
+      cancelRequestHooks(request);
       done({ ok: false, error: closedBeforeSendHttpError() });
       return;
     }
@@ -757,7 +768,8 @@ export function buildClient(options: ClientOptions): ClientParts {
     return new Promise<T>((resolve, reject) =>
       http(req, (outcome) => {
         if (!outcome.ok) {
-          reject(preSendErrorOf(outcome.error) ?? outcome.error);
+          const preSend = preSendErrorOf(outcome.error);
+          reject(preSend?.error !== undefined ? preSend.error : outcome.error);
           return;
         }
         try {

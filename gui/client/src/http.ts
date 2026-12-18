@@ -132,37 +132,87 @@ export interface FetchTransportOptions {
   timeoutMs?: number | undefined;
 }
 
-const preSendErrors = new WeakMap<HttpError, unknown>();
-const dispatchListeners = new WeakMap<HttpRequest, () => void>();
+/** @internal Pre-send failure metadata attached to an `HttpError` when a request fails provably before dispatch. */
+export interface PreSendFailure {
+  /** Authoritative error to unwrap (such as a closed/caller-guard `ActionError` or an `ActionError` thrown by `token()`). */
+  readonly error?: unknown;
+  /** Machine code when no authoritative `ActionError` was supplied (such as `'aborted'` or `'failed'`). */
+  readonly code?: string;
+  /** Original thrown cause (such as an error thrown by `token()` or `JSON.stringify()`). */
+  readonly cause?: unknown;
+}
 
-/** @internal Attaches an authoritative pre-send error (such as closed/refused or a `token()` `ActionError`) to an `HttpError`. */
-export function markPreSendError(error: HttpError, cause: unknown): HttpError {
-  preSendErrors.set(error, cause);
+/** @internal Per-request pre-dispatch guard and dispatch-commit callback. */
+export interface RequestDispatchHooks {
+  /**
+   * Caller-owned validity check evaluated during pre-send preparation and immediately before dispatch.
+   * Returning a non-nullish value (or throwing) refuses the request before handoff with zero sends.
+   */
+  readonly beforeDispatch?: () => unknown;
+  /** One-shot callback invoked strictly after all pre-send checks pass, immediately before `fetch()` or custom transport. */
+  readonly onDispatch?: () => void;
+}
+
+const preSendErrors = new WeakMap<HttpError, PreSendFailure>();
+const requestHooks = new WeakMap<HttpRequest, RequestDispatchHooks>();
+
+/** @internal Attaches pre-send refusal metadata to an `HttpError`. */
+export function markPreSendError(error: HttpError, failure: PreSendFailure): HttpError {
+  preSendErrors.set(error, failure);
   return error;
 }
 
-/** @internal Returns the attached pre-send error if `error` failed before handing the request to transport/`fetch`. */
-export function preSendErrorOf(error: unknown): unknown {
+/** @internal Wraps an arbitrary pre-send refusal or thrown error into an `HttpError` carrying `PreSendFailure`. */
+export function toPreSendHttpError(cause: unknown, code = 'failed'): HttpError {
+  if (cause instanceof HttpError && preSendErrors.has(cause)) return cause;
+  const isAction = cause instanceof Error && cause.name === 'ActionError';
+  const httpErr = cause instanceof HttpError ? cause : new HttpError(0, errorMessage(cause), null);
+  if (!isAction && cause !== undefined && cause !== httpErr) {
+    Object.defineProperty(httpErr, 'cause', { value: cause, configurable: true, writable: true });
+  }
+  return markPreSendError(httpErr, isAction ? { error: cause } : { code, cause });
+}
+
+/** @internal Returns pre-send failure metadata if `error` failed provably before handing the request to transport/`fetch`. */
+export function preSendErrorOf(error: unknown): PreSendFailure | undefined {
   return error instanceof HttpError ? preSendErrors.get(error) : undefined;
 }
 
-/** @internal Registers a one-shot callback invoked immediately before `fetch()` (or custom transport) receives `request`. */
-export function onRequestDispatch(request: HttpRequest, listener: () => void): HttpRequest {
-  dispatchListeners.set(request, listener);
+/** @internal Attaches optional pre-dispatch guard and/or dispatch-commit callback to `request`. */
+export function attachRequestHooks(request: HttpRequest, hooks: RequestDispatchHooks): HttpRequest {
+  requestHooks.set(request, hooks);
   return request;
 }
 
-/** @internal Consumes and invokes any registered dispatch listener for `request`. */
-export function notifyRequestDispatch(request: HttpRequest): void {
-  const listener = dispatchListeners.get(request);
-  if (!listener) return;
-  dispatchListeners.delete(request);
-  listener();
+/** @internal Evaluates any registered `beforeDispatch` guard on `request` without consuming `onDispatch`. */
+export function checkRequestBeforeDispatch(request: HttpRequest): HttpError | null {
+  const hooks = requestHooks.get(request);
+  if (!hooks?.beforeDispatch) return null;
+  let refusal: unknown;
+  try {
+    refusal = hooks.beforeDispatch();
+  } catch (error) {
+    return toPreSendHttpError(error);
+  }
+  return refusal !== null && refusal !== undefined ? toPreSendHttpError(refusal) : null;
+}
+
+/** @internal Drops any registered hooks on `request` after a pre-send refusal. */
+export function cancelRequestHooks(request: HttpRequest): void {
+  requestHooks.delete(request);
+}
+
+/** @internal Consumes and invokes any registered dispatch-commit callback for `request`. */
+export function commitRequestDispatch(request: HttpRequest): void {
+  const hooks = requestHooks.get(request);
+  if (!hooks) return;
+  requestHooks.delete(request);
+  hooks.onDispatch?.();
 }
 
 /** @internal Pre-send eligibility gate for `createFetchTransport`, checked before starting timers or calling `fetch`. */
 export interface FetchPreSendGate {
-  /** Checked before and after `token()` and signal listener setup, immediately before `fetch()`. */
+  /** Checked before and after user preparation (`token()`, `JSON.stringify()`, signal setup), immediately before `fetch()`. */
   canSend(): boolean;
   /** Error reported via `done({ ok: false, error })` when `canSend()` fails before handoff. */
   refusalError(): HttpError;
@@ -187,56 +237,104 @@ export function createFetchTransport(
   const token: () => string | null =
     typeof rawToken === 'function' ? rawToken : () => rawToken ?? null;
   return (request, done) => {
-    if (gate && !gate.canSend()) {
-      done({ ok: false, error: gate.refusalError() });
+    const preSendAbortedError = () =>
+      markPreSendError(new HttpError(0, 'aborted', null), { code: 'aborted' });
+
+    const preSendRefusal = (): HttpError | null => {
+      if (gate && !gate.canSend()) return gate.refusalError();
+      if (request.signal?.aborted) return preSendAbortedError();
+      const callerRefusal = checkRequestBeforeDispatch(request);
+      if (callerRefusal) return callerRefusal;
+      // Re-check owner and signal in case beforeDispatch mutated or aborted them re-entrantly.
+      if (gate && !gate.canSend()) return gate.refusalError();
+      if (request.signal?.aborted) return preSendAbortedError();
+      return null;
+    };
+
+    // Phase 1: run all user-reentrant preparation (token(), JSON.stringify(), signal registration,
+    // and caller guards) before arming any timer or committing dispatch.
+    const method = request.method;
+    const path = request.path;
+    const keepalive = request.keepalive;
+    const timeoutMs = request.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+    const initialRefusal = preSendRefusal();
+    if (initialRefusal) {
+      cancelRequestHooks(request);
+      done({ ok: false, error: initialRefusal });
       return;
     }
-    const headers: Record<string, string> = {};
+
     let current: string | null;
     try {
       current = token();
     } catch (error) {
+      cancelRequestHooks(request);
       if (gate && !gate.canSend()) {
         done({ ok: false, error: gate.refusalError() });
         return;
       }
-      const httpErr = new HttpError(0, errorMessage(error), null);
-      if (error instanceof Error && error.name === 'ActionError') {
-        markPreSendError(httpErr, error);
-      }
-      done({ ok: false, error: httpErr });
+      done({ ok: false, error: toPreSendHttpError(error) });
       return;
     }
-    if (gate && !gate.canSend()) {
-      done({ ok: false, error: gate.refusalError() });
+
+    const afterTokenRefusal = preSendRefusal();
+    if (afterTokenRefusal) {
+      cancelRequestHooks(request);
+      done({ ok: false, error: afterTokenRefusal });
       return;
     }
+
+    const headers: Record<string, string> = {};
     if (current) headers['Authorization'] = `Bearer ${current}`;
-    if (request.method === 'POST') {
+    if (method === 'POST') {
       headers['Content-Type'] = 'application/json';
       if (options.origin) headers['Origin'] = options.origin;
     }
-    const url = new URL(request.path, options.baseUrl).href;
-    const timeoutMs = request.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    if (request.signal?.aborted) {
-      done({ ok: false, error: new HttpError(0, 'aborted', null) });
+
+    let url: string;
+    let serializedBody: string | undefined;
+    try {
+      url = new URL(path, options.baseUrl).href;
+      if (method === 'POST') {
+        serializedBody = JSON.stringify(request.body ?? {});
+      }
+    } catch (error) {
+      cancelRequestHooks(request);
+      if (gate && !gate.canSend()) {
+        done({ ok: false, error: gate.refusalError() });
+        return;
+      }
+      done({ ok: false, error: toPreSendHttpError(error) });
       return;
     }
+
+    const afterBodyRefusal = preSendRefusal();
+    if (afterBodyRefusal) {
+      cancelRequestHooks(request);
+      done({ ok: false, error: afterBodyRefusal });
+      return;
+    }
+
     let settled = false;
+    let dispatched = false;
     const abort = new AbortController();
     let timedOut = false;
     let callerAborted = false;
     let timer: ReturnType<typeof setTimeout> | undefined = undefined;
-    const finish = (outcome: HttpOutcome) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      timer = undefined;
+    const detachSignal = () => {
       try {
         request.signal?.removeEventListener('abort', onAbort);
       } catch {
         // Ignore removeEventListener errors during cleanup.
       }
+    };
+    const finish = (outcome: HttpOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      timer = undefined;
+      detachSignal();
       done(outcome);
     };
     const fail = (error: unknown) =>
@@ -244,8 +342,14 @@ export function createFetchTransport(
         ok: false,
         error:
           timedOut && !callerAborted
-            ? HttpError.noAnswer(request.method, request.path, timeoutMs)
-            : new HttpError(0, callerAborted ? 'aborted' : errorMessage(error), null),
+            ? HttpError.noAnswer(method, path, timeoutMs)
+            : !dispatched && gate && !gate.canSend()
+              ? gate.refusalError()
+              : callerAborted
+                ? dispatched
+                  ? new HttpError(0, 'aborted', null)
+                  : preSendAbortedError()
+                : new HttpError(0, errorMessage(error), null),
       });
     const onAbort = () => {
       callerAborted = true;
@@ -256,24 +360,38 @@ export function createFetchTransport(
       }
       fail(null);
     };
-    request.signal?.addEventListener('abort', onAbort, { once: true });
-    if (gate && !gate.canSend()) {
-      finish({ ok: false, error: gate.refusalError() });
-      return;
-    }
-    if (settled || request.signal?.aborted) {
+    try {
+      request.signal?.addEventListener('abort', onAbort, { once: true });
+    } catch (error) {
+      cancelRequestHooks(request);
+      detachSignal();
       if (!settled) {
-        onAbort();
-      } else {
-        try {
-          request.signal?.removeEventListener('abort', onAbort);
-        } catch {
-          // Ignore removeEventListener errors during cleanup.
-        }
+        finish({
+          ok: false,
+          error: gate && !gate.canSend() ? gate.refusalError() : toPreSendHttpError(error),
+        });
       }
       return;
     }
-    notifyRequestDispatch(request);
+    if (settled) {
+      cancelRequestHooks(request);
+      detachSignal();
+      return;
+    }
+    const finalRefusal = preSendRefusal();
+    if (finalRefusal || settled) {
+      cancelRequestHooks(request);
+      if (!settled) {
+        finish({ ok: false, error: finalRefusal! });
+      } else {
+        detachSignal();
+      }
+      return;
+    }
+
+    // Phase 2: commit dispatch, arm timer, and invoke fetch() with zero user code in between.
+    dispatched = true;
+    commitRequestDispatch(request);
     timer = setTimeout(() => {
       timedOut = true;
       try {
@@ -284,14 +402,21 @@ export function createFetchTransport(
       fail(null);
     }, timeoutMs);
     const init: FetchInitLike = {
-      method: request.method,
+      method,
       headers,
       redirect: 'error',
       signal: abort.signal,
     };
-    if (request.keepalive !== undefined) init.keepalive = request.keepalive;
-    if (request.method === 'POST') init.body = JSON.stringify(request.body ?? {});
-    send(url, init)
+    if (keepalive !== undefined) init.keepalive = keepalive;
+    if (serializedBody !== undefined) init.body = serializedBody;
+    let fetchPromise: Promise<FetchResponseLike>;
+    try {
+      fetchPromise = send(url, init);
+    } catch (error) {
+      fail(error);
+      return;
+    }
+    fetchPromise
       .then(async (response) => {
         // null if the body is not JSON (unless it has the error shape, the status code reports the failure)
         let body: unknown;
@@ -318,11 +443,7 @@ export function createFetchTransport(
       }, fail)
       .finally(() => {
         clearTimeout(timer);
-        try {
-          request.signal?.removeEventListener('abort', onAbort);
-        } catch {
-          // Ignore removeEventListener errors during cleanup.
-        }
+        detachSignal();
       });
   };
 }

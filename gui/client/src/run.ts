@@ -1,5 +1,5 @@
 import type { AbortSignalLike } from './front-types';
-import { HttpError, HttpTransport, errorMessage, onRequestDispatch } from './http';
+import { HttpError, HttpTransport, attachRequestHooks, errorMessage, preSendErrorOf } from './http';
 import {
   ProtocolError,
   RunAck,
@@ -644,14 +644,28 @@ export class RunControl implements ClientRun {
       }
       if (settled || this.disposed) return;
       try {
-        const req = onRequestDispatch(
+        const req = attachRequestHooks(
           { method: 'POST', path, body, timeoutMs, signal: ac.signal },
-          () => {
-            onSend?.();
-            if (path === 'api/stop-session') {
-              const { instance, run_id } = body as RunTarget;
-              this.sentDuringStart = { instance, run_id };
-            }
+          {
+            beforeDispatch: () => {
+              if (settled) return new HttpError(0, 'aborted', null);
+              if (this.disposed) {
+                return new Error('the client was closed before the request was sent');
+              }
+              const incompatible = this.feed.incompatible.get();
+              if (incompatible) return new Error(incompatible);
+              if (canSend && !canSend()) {
+                return new Error('the client was closed before the request was sent');
+              }
+              return null;
+            },
+            onDispatch: () => {
+              onSend?.();
+              if (path === 'api/stop-session') {
+                const { instance, run_id } = body as RunTarget;
+                this.sentDuringStart = { instance, run_id };
+              }
+            },
           },
         );
         this.transport(req, (outcome) => {
@@ -660,14 +674,20 @@ export class RunControl implements ClientRun {
           detachHooks();
           if (!outcome.ok) {
             const failure = outcome.error;
-            const session = this.feed.session.get();
-            this.failure.set({
-              message: answerMissing(path, failure) ?? errorMessage(failure),
-              session: session?.id ?? null,
-              running: isRunActive(session),
-            });
+            const preSend = preSendErrorOf(failure);
+            if (
+              preSend === undefined ||
+              (preSend.error === undefined && preSend.code !== 'aborted')
+            ) {
+              const session = this.feed.session.get();
+              this.failure.set({
+                message: answerMissing(path, failure) ?? errorMessage(failure),
+                session: session?.id ?? null,
+                running: isRunActive(session),
+              });
+            }
             done();
-            reject(failure);
+            reject(preSend?.error !== undefined ? preSend.error : failure);
             return;
           }
           let ack: RunAck;

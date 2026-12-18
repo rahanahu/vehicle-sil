@@ -1828,6 +1828,584 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
       globalThis.WebSocket = origWebSocket;
     }
   });
+  it('keeps check() cancellation and serialization consistent across solo, queued, mid-token join, reverse-order, and post-dispatch paths', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+
+    const makeHarness = (
+      tokenFn: () => string | null,
+      onPost: (file: string) => Promise<Response>,
+    ) => {
+      const posts: string[] = [];
+      globalThis.WebSocket = class FakeWs {
+        send() {
+          return undefined;
+        }
+        close() {
+          return undefined;
+        }
+      } as unknown as typeof globalThis.WebSocket;
+      globalThis.fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+        const pathname = new URL(String(u)).pathname;
+        if (pathname === '/api/app') {
+          return new Response(JSON.stringify(app()), { status: 200 });
+        }
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { file?: string };
+        const file = parsed.file ?? '';
+        posts.push(file);
+        return onPost(file);
+      }) as typeof globalThis.fetch;
+      const front = createFront({ baseUrl, autoConnect: false, batchMs: 0, token: tokenFn });
+      return { front, posts };
+    };
+
+    const okCheckBody = (
+      buildProtocolExample('check-passed') as { response: Record<string, unknown> }
+    ).response;
+    const okCheckResp = () =>
+      new Response(JSON.stringify(okCheckBody), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    try {
+      // 1. Mid-token shared join: cancel both (forward and reverse order) vs cancel only one
+      for (const order of ['both-ab', 'both-ba', 'only-a'] as const) {
+        const a = new AbortController();
+        const b = new AbortController();
+        let armed = true;
+        let sharedP: Promise<unknown> | undefined;
+        const releases: (() => void)[] = [];
+        const { front, posts } = makeHarness(
+          () => {
+            if (armed) {
+              armed = false;
+              sharedP = front
+                .check({}, { file: 'sim.yaml', signal: b.signal })
+                .catch((e: unknown) => e);
+              if (order === 'both-ba') {
+                b.abort();
+                a.abort();
+              } else {
+                a.abort();
+                if (order === 'both-ab') b.abort();
+              }
+            }
+            return null;
+          },
+          () =>
+            new Promise<Response>((resolve) => {
+              releases.push(() => resolve(okCheckResp()));
+            }),
+        );
+        try {
+          const firstP = front
+            .check({}, { file: 'sim.yaml', signal: a.signal })
+            .catch((e: unknown) => e);
+          const nextP = front.check({}, { file: 'other.yaml' }).catch((e: unknown) => e);
+          await vi.advanceTimersByTimeAsync(0);
+          const beforeRelease = [...posts];
+          if (order === 'only-a') {
+            // Post-dispatch abort of surviving caller b must not overturn the already-sent check
+            expect(beforeRelease, order).toEqual(['sim.yaml']);
+            b.abort();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(posts, `${order} after post-dispatch abort`).toEqual(['sim.yaml']);
+          } else {
+            expect(beforeRelease, order).toEqual(['other.yaml']);
+          }
+          while (releases.length > 0) {
+            releases.shift()?.();
+            await vi.advanceTimersByTimeAsync(0);
+          }
+          const [firstRes, sharedRes, nextRes] = await Promise.all([firstP, sharedP, nextP]);
+          if (order === 'only-a') {
+            expect(posts, order).toEqual(['sim.yaml', 'other.yaml']);
+            expect(firstRes, order).not.toBeInstanceOf(Error);
+            expect(sharedRes, order).not.toBeInstanceOf(Error);
+            expect(nextRes, order).not.toBeInstanceOf(Error);
+          } else {
+            expect(posts, order).toEqual(['other.yaml']);
+            expect(firstRes, order).toMatchObject({ code: 'aborted', outcome: 'refused' });
+            expect(sharedRes, order).toMatchObject({ code: 'aborted', outcome: 'refused' });
+            expect(nextRes, order).not.toBeInstanceOf(Error);
+          }
+          expect(vi.getTimerCount(), `${order} timers`).toBe(0);
+        } finally {
+          front.close();
+        }
+      }
+
+      // 2. Solo check aborted in token() sends 0 sim.yaml; queued check cancelled while waiting sends 0; next check proceeds
+      {
+        const solo = new AbortController();
+        let armSolo = true;
+        const releases: (() => void)[] = [];
+        const { front, posts } = makeHarness(
+          () => {
+            if (armSolo) {
+              armSolo = false;
+              solo.abort();
+            }
+            return null;
+          },
+          () =>
+            new Promise<Response>((resolve) => {
+              releases.push(() => resolve(okCheckResp()));
+            }),
+        );
+        try {
+          const soloP = front
+            .check({}, { file: 'sim.yaml', signal: solo.signal })
+            .catch((e: unknown) => e);
+          const inflightP = front.check({}, { file: 'first.yaml' });
+          const queuedAc = new AbortController();
+          const queuedP = front
+            .check({}, { file: 'queued.yaml', signal: queuedAc.signal })
+            .catch((e: unknown) => e);
+          const tailP = front.check({}, { file: 'tail.yaml' });
+          await vi.advanceTimersByTimeAsync(0);
+          expect(posts).toEqual(['first.yaml']);
+          queuedAc.abort();
+          const [soloErr, queuedErr] = await Promise.all([soloP, queuedP]);
+          expect(soloErr).toMatchObject({ code: 'aborted', outcome: 'refused' });
+          expect(queuedErr).toMatchObject({ code: 'aborted', outcome: 'refused' });
+          expect(posts).toEqual(['first.yaml']);
+          releases.shift()?.();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(posts).toEqual(['first.yaml', 'tail.yaml']);
+          releases.shift()?.();
+          await vi.advanceTimersByTimeAsync(0);
+          await expect(inflightP).resolves.toMatchObject({ result: 'passed' });
+          await expect(tailP).resolves.toMatchObject({ result: 'passed' });
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          front.close();
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it('refuses stale or disposed LaunchDraft before POST /api/run inside token(), allows next explicit start, and preserves post-dispatch start', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+
+    const setupDraftFront = async (
+      onToken: (ctx: { front: Front; draft: ReturnType<Front['createLaunchDraft']> }) => void,
+      onRunPost?: () => Promise<Response>,
+    ) => {
+      const posts: { path: string; body: Record<string, unknown> }[] = [];
+      let armed = false;
+      let wsOpen!: () => void;
+      let wsReceive!: (msg: unknown) => void;
+      const draftHolder: { current?: ReturnType<Front['createLaunchDraft']> } = {};
+
+      globalThis.WebSocket = class FakeWs {
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        readyState = 0;
+        constructor() {
+          wsOpen = () => {
+            this.readyState = 1;
+            this.onopen?.();
+          };
+          wsReceive = (msg: unknown) => {
+            this.onmessage?.({ data: JSON.stringify(msg) });
+          };
+        }
+        send() {
+          return undefined;
+        }
+        close() {
+          return undefined;
+        }
+      } as unknown as typeof globalThis.WebSocket;
+
+      globalThis.fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+        const pathname = new URL(String(u)).pathname;
+        if (pathname === '/api/app') {
+          return new Response(JSON.stringify(app()), { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        posts.push({ path: pathname, body });
+        if (pathname === '/api/run' && onRunPost) {
+          return onRunPost();
+        }
+        return new Response(JSON.stringify({ run_id: '1', instance: 'x' }), { status: 200 });
+      }) as typeof globalThis.fetch;
+
+      const front = createFront({
+        baseUrl,
+        batchMs: 0,
+        token: () => {
+          if (armed) {
+            armed = false;
+            onToken({ front, draft: draftHolder.current! });
+          }
+          return 'tok';
+        },
+      });
+      wsOpen();
+      wsReceive(helloMsg({ stream_seq: 1, session: null, allowed: serverAllowed(1, startOk) }));
+      wsReceive({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(front.status.get().link).toBe('online');
+
+      const draft = front.createLaunchDraft({
+        mode: 'fixed',
+        file: 'sim.yaml',
+        loadScenarios: 'on-demand',
+      });
+      draftHolder.current = draft;
+      return {
+        front,
+        draft,
+        posts,
+        wsReceive,
+        arm: () => {
+          armed = true;
+        },
+      };
+    };
+
+    const emitStartedSession = (wsReceive: (msg: unknown) => void, seq = 3) => {
+      wsReceive({
+        type: 'session',
+        stream_seq: seq,
+        session: summary({ id: '1' }, '1'),
+      });
+    };
+
+    try {
+      // 1. Edit in token() -> draft-changed/refused, 0 POST /api/run, no auto-start; next explicit start sends latest selection
+      {
+        const { front, draft, posts, wsReceive, arm } = await setupDraftFront(({ draft: d }) => {
+          d.update({ start_paused: true });
+        });
+        try {
+          arm();
+          const err = await draft.start().catch((e: unknown) => e);
+          expect(posts).toEqual([]);
+          expect(err).toMatchObject({ code: 'draft-changed', outcome: 'refused' });
+          expect(draft.get().selection.start_paused).toBe(true);
+          expect(draft.get().launchPhase).toBe('idle');
+
+          // Next explicit start sends once with start_paused: true
+          const nextStartP = draft.start();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(posts).toHaveLength(1);
+          expect(posts[0]?.path).toBe('/api/run');
+          expect(posts[0]?.body['start_paused']).toBe(true);
+          emitStartedSession(wsReceive);
+          await vi.advanceTimersByTimeAsync(0);
+          const handle = await nextStartP;
+          expect(handle.target).toEqual({ instance: 'x', run_id: '1' });
+        } finally {
+          draft.dispose();
+          front.close();
+        }
+        expect(vi.getTimerCount()).toBe(0);
+      }
+
+      // 2. Dispose in token() -> closed/refused, 0 POST /api/run, gate released for a fresh draft
+      {
+        const { front, draft, posts, wsReceive, arm } = await setupDraftFront(({ draft: d }) => {
+          d.dispose();
+        });
+        try {
+          const timersBefore = vi.getTimerCount();
+          arm();
+          const err = await draft.start().catch((e: unknown) => e);
+          expect(posts).toEqual([]);
+          expect(err).toMatchObject({ code: 'closed', outcome: 'refused' });
+          expect(vi.getTimerCount()).toBe(timersBefore);
+
+          const freshDraft = front.createLaunchDraft({
+            mode: 'fixed',
+            file: 'sim.yaml',
+            loadScenarios: 'on-demand',
+          });
+          try {
+            const freshStartP = freshDraft.start();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(posts).toHaveLength(1);
+            emitStartedSession(wsReceive);
+            await vi.advanceTimersByTimeAsync(0);
+            const handle = await freshStartP;
+            expect(handle.target).toEqual({ instance: 'x', run_id: '1' });
+          } finally {
+            freshDraft.dispose();
+          }
+        } finally {
+          draft.dispose();
+          front.close();
+        }
+        expect(vi.getTimerCount()).toBe(0);
+      }
+
+      // 3. Post-dispatch edit/dispose does not overturn an already-sent start
+      {
+        let resolveRun!: (r: Response) => void;
+        const { front, draft, posts, wsReceive } = await setupDraftFront(
+          () => undefined,
+          () =>
+            new Promise<Response>((resolve) => {
+              resolveRun = resolve;
+            }),
+        );
+        try {
+          const startP = draft.start();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(posts).toHaveLength(1);
+          draft.update({ start_paused: true });
+          draft.dispose();
+          resolveRun(new Response(JSON.stringify({ run_id: '1', instance: 'x' }), { status: 200 }));
+          await vi.advanceTimersByTimeAsync(0);
+          emitStartedSession(wsReceive);
+          await vi.advanceTimersByTimeAsync(0);
+          const handle = await startP;
+          expect(handle.target).toEqual({ instance: 'x', run_id: '1' });
+        } finally {
+          draft.dispose();
+          front.close();
+        }
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it('refuses saveScenario when body serialization closes, aborts, or throws before fetch, leaving zero timers and allowing subsequent saves', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+
+    try {
+      for (const useLow of [false, true]) {
+        for (const mode of ['normal', 'close', 'abort', 'throw'] as const) {
+          const ac = new AbortController();
+          const posts: string[] = [];
+          globalThis.fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+            posts.push(`${init?.method ?? 'GET'} ${new URL(String(u)).pathname}`);
+            return new Response(
+              JSON.stringify({ file: 'scenarios/saved.yaml', stamp: 'a'.repeat(64) }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }) as typeof globalThis.fetch;
+
+          const front = createFront({
+            baseUrl,
+            autoConnect: false,
+            signal: ac.signal,
+            token: () => null,
+          });
+          try {
+            const target = useLow ? getLowClient(front) : front;
+            const res = await target
+              .saveScenario({
+                file: 'scenarios/saved.yaml',
+                overwrite: true,
+                get text() {
+                  if (mode === 'close') front.close();
+                  if (mode === 'abort') ac.abort();
+                  if (mode === 'throw') throw new Error('getter exploded');
+                  return 'vehicle_sil_scenario: 2\nsteps: []\n';
+                },
+              })
+              .catch((e: unknown) => e);
+
+            if (mode === 'normal') {
+              expect(posts, `${useLow}/${mode}`).toEqual(['POST /api/scenario']);
+              expect(res, `${useLow}/${mode}`).toMatchObject({ file: 'scenarios/saved.yaml' });
+            } else if (mode === 'throw') {
+              expect(posts, `${useLow}/${mode}`).toEqual([]);
+              expect(vi.getTimerCount(), `${useLow}/${mode} timers`).toBe(0);
+              if (!useLow) {
+                expect(res).toBeInstanceOf(ActionError);
+                expect(res).toMatchObject({ outcome: 'refused', message: 'getter exploded' });
+                expect((res as Error & { cause?: unknown }).cause).toBeInstanceOf(Error);
+              } else {
+                expect(res).toBeInstanceOf(Error);
+                expect((res as Error).message).toContain('getter exploded');
+              }
+              // Subsequent valid save still succeeds cleanly
+              const okRes = await target.saveScenario({
+                file: 'scenarios/saved.yaml',
+                overwrite: true,
+                text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+              });
+              expect(okRes.file).toBe('scenarios/saved.yaml');
+              expect(posts).toEqual(['POST /api/scenario']);
+            } else {
+              expect(posts, `${useLow}/${mode}`).toEqual([]);
+              expect(vi.getTimerCount(), `${useLow}/${mode} timers`).toBe(0);
+              expect(res, `${useLow}/${mode}`).toBeInstanceOf(ActionError);
+              expect(res, `${useLow}/${mode}`).toMatchObject({
+                code: 'closed',
+                outcome: 'refused',
+              });
+            }
+          } finally {
+            front.close();
+          }
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('classifies provably unsent write self-abort and plain token() throws as refused while keeping post-dispatch aborts unknown', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+
+    try {
+      // 1. Write aborted by its own op.signal inside token() (owner still open) -> aborted/refused, 0 sends;
+      //    post-dispatch abort of op.signal -> aborted/unknown
+      {
+        const opPre = new AbortController();
+        const opPost = new AbortController();
+        let abortInToken = false;
+        const posts: string[] = [];
+        let wsOpen!: () => void;
+        let wsReceive!: (msg: unknown) => void;
+
+        globalThis.WebSocket = class FakeWs {
+          onopen: (() => void) | null = null;
+          onmessage: ((e: { data: string }) => void) | null = null;
+          readyState = 0;
+          constructor() {
+            wsOpen = () => {
+              this.readyState = 1;
+              this.onopen?.();
+            };
+            wsReceive = (msg: unknown) => {
+              this.onmessage?.({ data: JSON.stringify(msg) });
+            };
+          }
+          send() {
+            return undefined;
+          }
+          close() {
+            return undefined;
+          }
+        } as unknown as typeof globalThis.WebSocket;
+
+        globalThis.fetch = (async (u: string | URL | Request) => {
+          const pathname = new URL(String(u)).pathname;
+          if (pathname === '/api/app') {
+            return new Response(JSON.stringify(app()), { status: 200 });
+          }
+          posts.push(pathname);
+          return new Promise<Response>(() => undefined);
+        }) as typeof globalThis.fetch;
+
+        const front = createFront({
+          baseUrl,
+          batchMs: 0,
+          token: () => {
+            if (abortInToken) {
+              abortInToken = false;
+              opPre.abort();
+            }
+            return 'tok';
+          },
+        });
+        try {
+          wsOpen();
+          wsReceive(
+            helloMsg({
+              stream_seq: 1,
+              session: summary(
+                { id: '1', launcher_state: stateEvent(1, { time_epoch: 1 }, { pause: ok }) },
+                '1',
+              ),
+              allowed: serverAllowed(1, alreadyRunning, ok, ok),
+            }),
+          );
+          wsReceive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          wsReceive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
+          await vi.advanceTimersByTimeAsync(0);
+          expect(front.status.get().link).toBe('online');
+
+          abortInToken = true;
+          const preErr = await front
+            .variable('Engine.rpm')
+            .write(42, { signal: opPre.signal })
+            .catch((e: unknown) => e);
+          expect(posts).toEqual([]);
+          expect(preErr).toMatchObject({ code: 'aborted', outcome: 'refused' });
+
+          const postP = front
+            .variable('Engine.rpm')
+            .write(43, { signal: opPost.signal })
+            .catch((e: unknown) => e);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(posts).toEqual(['/api/write']);
+          opPost.abort();
+          const postErr = await postP;
+          expect(postErr).toMatchObject({ code: 'aborted', outcome: 'unknown' });
+        } finally {
+          front.close();
+        }
+      }
+
+      // 2. Plain Error thrown in token() during saveScenario -> 0 sends, refused with cause preserved; next save succeeds
+      {
+        const tokenErr = new Error('no token');
+        let shouldThrow = true;
+        const posts: string[] = [];
+        globalThis.fetch = (async (u: string | URL | Request) => {
+          posts.push(new URL(String(u)).pathname);
+          return new Response(
+            JSON.stringify({ file: 'scenarios/saved.yaml', stamp: 'b'.repeat(64) }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }) as typeof globalThis.fetch;
+
+        const front = createFront({
+          baseUrl,
+          autoConnect: false,
+          token: () => {
+            if (shouldThrow) throw tokenErr;
+            return 'tok';
+          },
+        });
+        try {
+          const err = await front
+            .saveScenario({
+              file: 'scenarios/saved.yaml',
+              text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+            })
+            .catch((e: unknown) => e);
+          expect(posts).toEqual([]);
+          expect(err).toBeInstanceOf(ActionError);
+          expect(err).toMatchObject({ outcome: 'refused', message: 'no token' });
+          expect((err as Error & { cause?: unknown }).cause).toBe(tokenErr);
+
+          shouldThrow = false;
+          const okRes = await front.saveScenario({
+            file: 'scenarios/saved.yaml',
+            text: 'vehicle_sil_scenario: 2\nsteps: []\n',
+          });
+          expect(okRes.file).toBe('scenarios/saved.yaml');
+          expect(posts).toEqual(['/api/scenario']);
+        } finally {
+          front.close();
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
 });
 
 // Unused import suppression check for protocol example builder if needed

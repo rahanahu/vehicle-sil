@@ -4,8 +4,8 @@ import {
   HttpError,
   HttpRequest,
   HttpTransport,
+  attachRequestHooks,
   errorMessage,
-  onRequestDispatch,
   preSendErrorOf,
 } from './http';
 import { isHolding, isRunActive, type SessionView } from './session-state';
@@ -791,10 +791,12 @@ export class WriteTracker {
         reject,
       };
       this.inFlight.add(flight);
-      const request: HttpRequest = onRequestDispatch(
+      const request: HttpRequest = attachRequestHooks(
         { method: 'POST', path: 'api/write', body },
-        () => {
-          flight.dispatched = true;
+        {
+          onDispatch: () => {
+            flight.dispatched = true;
+          },
         },
       );
       if (options?.keepalive !== undefined) request.keepalive = options.keepalive;
@@ -815,11 +817,17 @@ export class WriteTracker {
             const error = outcome.error;
             const preSend = preSendErrorOf(error);
             if (preSend !== undefined) {
+              const cause = preSend.error ?? preSend.cause ?? error;
               const code =
-                typeof preSend === 'object' && preSend !== null && 'code' in preSend
-                  ? String((preSend as { code: unknown }).code)
-                  : 'closed';
-              reject(new WriteError('refused', errorMessage(preSend), code));
+                preSend.code ??
+                (typeof cause === 'object' && cause !== null && 'code' in cause
+                  ? String((cause as { code: unknown }).code)
+                  : 'closed');
+              const message =
+                code === 'aborted' && preSend.error === undefined
+                  ? 'the write was aborted before it was sent'
+                  : errorMessage(cause);
+              reject(new WriteError('refused', message, code));
               return;
             }
             if (flight.signal?.aborted && error instanceof HttpError && error.status === 0) {
