@@ -1,5 +1,4 @@
 // A session (or the document for ungrouped parts) is one editing screen.
-import { createManualInputs } from '../index';
 import type { Front, ManualInputs } from '../index';
 import { findSessionHost } from './part';
 
@@ -20,7 +19,7 @@ export function borrowManualInputs(
   }
   let entry = entries.get(front);
   if (!entry) {
-    entry = { manual: createManualInputs(front), refs: 0 };
+    entry = { manual: front.createManualInputs(), refs: 0 };
     entries.set(front, entry);
   }
   entry.refs++;

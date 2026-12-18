@@ -3,7 +3,8 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { Provider } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
-import { BATCH_MS, CanJ1939MessageItem } from '@vehicle-sil/gui-client';
+import type { CanJ1939MessageItem } from '@vehicle-sil/gui-client';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { authInterceptor } from '../core/auth/auth-interceptor';

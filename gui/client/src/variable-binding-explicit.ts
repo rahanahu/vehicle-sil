@@ -10,6 +10,7 @@ import {
   VariableRef,
   WriteError,
   WriteOptions,
+  guardedWriteOptions,
 } from './variables-types';
 import { settleItemPhase } from './write-outcome';
 import {
@@ -165,7 +166,7 @@ export class ExplicitAdmissionCoordinator {
         resolve,
         reject,
         onAbort: null,
-        waitTimer: undefined,
+        cancelWaitTimer: undefined,
         state: 'waiting',
       };
 
@@ -206,13 +207,14 @@ export class ExplicitAdmissionCoordinator {
       if (!started) {
         if (admission.state === 'waiting' && admission.deadline !== undefined) {
           const delayMs = Math.min(TIMER_MAX_MS, Math.max(1, admission.deadline - Date.now()));
-          admission.waitTimer = setTimeout(() => {
+          const timer = setTimeout(() => {
             this.cancelWaitingAdmission(
               admission,
               new ActionError('timeout', 'the write timed out before it was sent', 'refused'),
             );
           }, delayMs);
-          (admission.waitTimer as { unref?: () => void }).unref?.();
+          (timer as { unref?: () => void }).unref?.();
+          admission.cancelWaitTimer = () => clearTimeout(timer);
         }
         const toNotify = admission.silentView ? reconciledEntries : entries;
         for (const entry of toNotify) {
@@ -223,9 +225,9 @@ export class ExplicitAdmissionCoordinator {
   }
 
   detachAdmissionAbort(admission: ExplicitAdmission): void {
-    if (admission.waitTimer !== undefined) {
-      clearTimeout(admission.waitTimer);
-      admission.waitTimer = undefined;
+    if (admission.cancelWaitTimer !== undefined) {
+      admission.cancelWaitTimer();
+      admission.cancelWaitTimer = undefined;
     }
     if (admission.onAbort && admission.signal) {
       try {
@@ -531,10 +533,13 @@ export class ExplicitAdmissionCoordinator {
 
     this.detachAdmissionAbort(admission);
 
-    const lowOpts: WriteOptions = {
-      ...(admission.writeOptions ?? {}),
-      ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
-    };
+    const lowOpts: WriteOptions = guardedWriteOptions(
+      {
+        ...(admission.writeOptions ?? {}),
+        ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
+      },
+      admission.checkGate,
+    );
     const httpTimeoutMs =
       admission.deadline !== undefined ? Math.max(1, admission.deadline - Date.now()) : undefined;
 

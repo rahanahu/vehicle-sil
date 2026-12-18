@@ -1,3 +1,4 @@
+import type { AbortSignalLike } from './abort-signal';
 import { HttpError } from './http';
 
 /** Maximum concurrent CAN REST queries allowed per client/page instance (§5.5). */
@@ -42,7 +43,7 @@ function isAbortLikeError(error: unknown): boolean {
   return false;
 }
 
-function createCallerAbortError(signal: AbortSignal): Error {
+function createCallerAbortError(signal: AbortSignalLike): Error {
   if (signal.reason instanceof Error) return signal.reason;
   if (typeof DOMException === 'function') {
     return new DOMException('The operation was aborted.', 'AbortError');
@@ -63,7 +64,7 @@ interface GateEntry {
 export interface CanConcurrencyGate {
   readonly maxConcurrent: number;
   readonly activeCount: number;
-  run<T>(fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T>;
+  run<T>(fn: (signal: AbortSignalLike) => Promise<T>, signal?: AbortSignalLike): Promise<T>;
   abortAll(reason?: unknown): void;
 }
 
@@ -86,7 +87,10 @@ export function createCanConcurrencyGate(
     get activeCount(): number {
       return inFlight.length;
     },
-    run<T>(fn: (signal: AbortSignal) => Promise<T>, callerSignal?: AbortSignal): Promise<T> {
+    run<T>(
+      fn: (signal: AbortSignalLike) => Promise<T>,
+      callerSignal?: AbortSignalLike,
+    ): Promise<T> {
       if (callerSignal?.aborted) {
         return Promise.reject(createCallerAbortError(callerSignal));
       }

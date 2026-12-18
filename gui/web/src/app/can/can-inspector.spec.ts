@@ -1,16 +1,15 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import type { CanFrame, CanJ1939MessageItem } from '@vehicle-sil/gui-client';
 import {
   CAN_FLAG_EXTENDED,
   CAN_FLAG_FD,
-  CanCodecDecodeResponse,
-  CanCodecDecodedSignal,
-  CanFrame,
-  CanJ1939ConstituentFrame,
-  CanJ1939MessageDetailResponse,
-  CanJ1939MessageItem,
   createLazyCanFrame,
-} from '@vehicle-sil/gui-client';
+  type CanCodecDecodedSignal,
+  type CanCodecDecodeResponse,
+  type CanJ1939ConstituentFrame,
+  type CanJ1939MessageDetailResponse,
+} from '@vehicle-sil/gui-client/can';
 import { CanInspector, SelectedLatestMeta } from './can-inspector';
 import { formatInspectorPhysical } from './can-format';
 import { CanTraceMode } from './can-search';

@@ -65,7 +65,7 @@ import {
   validateWriteOptions,
   validateWriteWaitOptions,
 } from './variables';
-import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS } from './variables-types';
+import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS, guardedWriteOptions } from './variables-types';
 import { failedWriteError } from './variables-wire';
 import { failedOutcome } from './write-outcome';
 
@@ -903,10 +903,16 @@ export function enqueueFrontVariables(
         checkGate: refuse,
         toActionError: writeFailure,
       })
-    : (low.variables.enqueue(grouped, {
-        ...lowOptions,
-        ...(pinnedTarget ? { instance: pinnedTarget.instance } : {}),
-      }) as Promise<InternalQueuedOperation>);
+    : (low.variables.enqueue(
+        grouped,
+        guardedWriteOptions(
+          {
+            ...lowOptions,
+            ...(pinnedTarget ? { instance: pinnedTarget.instance } : {}),
+          },
+          refuse,
+        ),
+      ) as Promise<InternalQueuedOperation>);
 
   return enqueuePromise.then(
     (queuedOp): InternalFrontQueuedOperation => {

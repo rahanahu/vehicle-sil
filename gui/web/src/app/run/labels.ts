@@ -1,14 +1,12 @@
 // ランチャーの値（英語の固定の名前）を、画面の言葉にする。知らない値はそのまま出す。
-import {
+import type { FrontResult, OperationName, Speed } from '@vehicle-sil/gui-client';
+import type { ParamProvenance } from '@vehicle-sil/gui-client/ui';
+import type {
   ControlLink,
-  FrontResult,
-  OperationName,
-  ParamProvenance,
   ParticipantState,
   Phase,
   RunResultName,
-  Speed,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/protocol';
 import { isTimeOperation } from '../widgets/control-labels';
 
 function label(table: Record<string, string>, value: string): string {

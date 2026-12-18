@@ -1,13 +1,11 @@
 import { InjectionToken } from '@angular/core';
+import type { FrontControls, FrontResult, FrontStatus } from '@vehicle-sil/gui-client';
 import {
-  ConnectionState,
-  FrontControls,
-  FrontResult,
-  FrontStatus,
-  SessionView,
   isRunActive,
   isScenarioHandedOver,
-} from '@vehicle-sil/gui-client';
+  type ConnectionState,
+  type SessionView,
+} from '@vehicle-sil/gui-client/low';
 import { TONE_MARKS, cutShort, resultLine, resultTone } from './labels';
 
 /**

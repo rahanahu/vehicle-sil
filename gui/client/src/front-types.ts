@@ -1,21 +1,14 @@
+import type { AbortSignalLike } from './abort-signal';
 import type { ManualInputs } from './manual-inputs';
+import type { LaunchDraft, LaunchDraftOptions } from './launch-draft';
+import type { SpeedPreference, SpeedPreferenceOptions } from './speed-preference';
 // Shapes of the front door (`connect()` in front.ts). Data fields use the wire's names (snake_case: the same words as
 // the launcher's `state` event and the GUI server's `allowed`); functions use JavaScript's (`forceStop`, `runUntil`).
-import type { ClientCan } from './can';
+import type { CanSnapshot, CanWatchOptions } from './can-types';
 import type { J1939DaKind } from './can-j1939';
-import type {
-  CanMonitorReadyOptions,
-  CanMonitorStartOptions,
-  ClientOptions,
-  GuiClient,
-} from './client';
-import type { RunTarget } from './session';
+import type { RunTarget } from './run-target';
 import type {
   AfterScenario,
-  CanCodecDecodeBatchRequest,
-  CanCodecDecodeBatchResponse,
-  CanExportCreateRequest,
-  CanExportCreateResponse,
   CanJ1939MessageItem,
   CanJ1939MessageStatus,
   CanJ1939Transport,
@@ -43,7 +36,7 @@ import type {
   ScenarioStatus,
   ScenarioStep,
   VariableAvailability,
-} from './protocol';
+} from './protocol-public';
 import type {
   ValueCondition,
   WriteBlock,
@@ -58,7 +51,7 @@ import type {
   VariableRef,
   VariableValue,
   WriteAppliedWaitOptions,
-} from './variables';
+} from './variable-data-types';
 import type { Readable, SubscribeOptions } from './values';
 
 import type { Reason } from './session-state';
@@ -99,15 +92,22 @@ export interface FrontResult {
 }
 
 /** Structural AbortSignal contract usable in both DOM and headless Node TypeScript environments. */
-export interface AbortSignalLike {
-  readonly aborted: boolean;
-  readonly reason?: unknown;
-  addEventListener(
-    type: 'abort',
-    listener: () => void,
-    options?: { readonly once?: boolean },
-  ): void;
-  removeEventListener(type: 'abort', listener: () => void): void;
+export type { AbortSignalLike };
+
+/** Options for `front.canMonitor.ready()` and `GuiClient.waitCanMonitorReady()`. */
+export interface CanMonitorReadyOptions {
+  /** Maximum time to wait for `monitor.state === 'recording'` (ms; default `DEFAULT_TIMEOUT_MS` = 30_000). */
+  timeoutMs?: number | undefined;
+  /** Optional abort signal cancelling the readiness wait immediately. */
+  signal?: AbortSignalLike | undefined;
+}
+
+/** Options for `front.canMonitor.start()` and `GuiClient.startCanMonitor()`. */
+export interface CanMonitorStartOptions extends CanRequestOptions {
+  /** When `true`, waits until the started CAN monitor reaches `state === 'recording'` (rejecting on `'failed'` or `'ended'`). */
+  waitReady?: boolean | undefined;
+  /** Timeout for the readiness wait when `waitReady: true` (ms; default `DEFAULT_TIMEOUT_MS`). */
+  readyTimeoutMs?: number | undefined;
 }
 
 /** Options accepted by `watch()`. */
@@ -116,21 +116,116 @@ export interface WatchCallOptions {
   readonly signal?: AbortSignalLike | undefined;
 }
 
+/** Common transport-free connection options shared across `connect()`, `createFront()`, `createFrontWithTransport()`, and `createClient()`. */
+export interface PublicConnectionOptions {
+  /**
+   * URL of the GUI server (`http://127.0.0.1:<port>/`: the URL the server printed, without `#token=...`).
+   * Optional in browser pages served by the GUI server; required in Node.
+   */
+  baseUrl?: string | undefined;
+  /**
+   * The token (what follows `#token=` in the URL the server printed), if required. A function is called each time the
+   * token is used. Omit or return null when connecting to a server started with `--no-auth`.
+   */
+  token?: string | null | (() => string | null) | undefined;
+  /**
+   * Origin to send with POST and the WebSocket handshake. Not needed in browsers, which add it themselves. In Node,
+   * the origin of baseUrl is sent if omitted.
+   */
+  origin?: string | undefined;
+  /** How long to wait for the answer to a time command (ms; default ANSWER_TIMEOUT_MS). */
+  answerTimeoutMs?: number | undefined;
+  /**
+   * Interval for batching incoming WebSocket notifications (ms; finite number `0..1000`, default `BATCH_MS` = 100).
+   * `0` flushes each turn's messages on a microtask.
+   */
+  batchMs?: number | undefined;
+  /**
+   * Default interval for variable watches created through this connection (ms; finite number `20..60_000`, default
+   * `WATCH_PERIOD_MS` = 100).
+   */
+  watchPeriodMs?: number | undefined;
+  /** Receives errors thrown by subscribers. The default prints to `console.error`. */
+  onError?: ((error: unknown) => void) | undefined;
+}
+
 /** Options accepted by `createFront()`. */
-export interface CreateFrontOptions extends Partial<ClientOptions> {
+export interface CreateFrontOptions extends PublicConnectionOptions {
   /**
    * Automatically open the WebSocket and load `/api/app` (retrying `/api/app` on reconnect).
-   * Defaults to `true`. Pass `false` only when deferring connection via `front.low.connect()`.
+   * Defaults to `true`. Pass `false` only when deferring connection.
    */
   readonly autoConnect?: boolean | undefined;
   /** Closes the created `Front` automatically when aborted. */
   readonly signal?: AbortSignalLike | undefined;
   /** Compile-time guard: `createFront()` is synchronous; use `await connect()` to wait for initial sync. */
   readonly waitForSync?: never;
+  /** Compile-time guard: custom HTTP transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
+  readonly http?: never;
+  /** Compile-time guard: custom WebSocket transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
+  readonly socket?: never;
+}
+
+/** Snapshot taken when a user begins an input. Keep it through confirmation or release. */
+export interface RunInputPin {
+  readonly target: Readonly<RunTarget> | null;
+  readonly ready: boolean;
+}
+
+/** DOM-independent input lifetime tracker tied to one `Front`. */
+export interface RunInputLifetime {
+  capture(): RunInputPin;
+  /** Checks the original run or idle baseline and connection. Use 'point' for edits tied to a pause. */
+  isCurrent(pin: RunInputPin | null, scope?: 'run' | 'point'): pin is RunInputPin;
+  /** Checks run identity across reconnects, for operations whose contract permits it. */
+  isSameRun(pin: RunInputPin | null): pin is RunInputPin;
+}
+
+/** Options of `connect()`: transport-free `PublicConnectionOptions` plus `waitForSync`, `timeoutMs`, and `signal`. */
+export interface ConnectOptions extends PublicConnectionOptions {
+  /** URL of the GUI server (`http://127.0.0.1:<port>/`). Required in Node; optional in GUI-server-hosted browser pages. */
+  baseUrl: string;
+  /** When true (default), `connect()` waits for initial WebSocket sync (`status.link === 'online'`) before resolving. */
+  waitForSync?: boolean | undefined;
+  /** Total deadline (ms) covering `/api/app` and initial sync wait (default: `answerTimeoutMs` or 15 s). */
+  timeoutMs?: number | undefined;
+  /** Cancels `connect()` and closes the temporary `Front` before rejecting with `ActionError('aborted', ...)`. */
+  signal?: AbortSignalLike | undefined;
+  /** Compile-time guard: custom HTTP transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
+  readonly http?: never;
+  /** Compile-time guard: custom WebSocket transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
+  readonly socket?: never;
 }
 
 /** Alias for `CreateFrontOptions` aligned with the v0.13 connection options contract. */
 export type FrontConnectionOptions = CreateFrontOptions;
+
+/** Live CAN trace stream exposed on `front.can`: `Readable<CanSnapshot>` plus `state()`, `watch()`, and `clear()`. */
+export interface FrontCan extends Readable<CanSnapshot> {
+  /** Returns the current immutable CAN trace snapshot (same source as `get()`). */
+  state(): CanSnapshot;
+  /** Subscribes to snapshot changes (supports `immediate` and `signal`). Returns an unsubscribe function. */
+  subscribe(listener: (snapshot: CanSnapshot) => void, options?: SubscribeOptions): () => void;
+  /** Opts in to live CAN frame streaming over WebSocket. */
+  watch(options?: CanWatchOptions): () => void;
+  /** Clears the client-side frame buffer without unwatching or rewinding `latestSeq`. */
+  clear(): void;
+}
+
+/** Standalone external CAN monitor operations exposed on `front.canMonitor`. */
+export interface FrontCanMonitor {
+  /** Returns current or last standalone external CAN monitor summary (`GET api/can-monitor`). */
+  status(): Promise<CanMonitorResponse>;
+  /** Attaches a passive standalone CAN monitor to a local external SIL Kit registry (`POST api/can-monitor`). */
+  start(
+    request: CanMonitorStartRequest,
+    options?: CanMonitorStartOptions,
+  ): Promise<CanMonitorResponse>;
+  /** Waits until the standalone external CAN monitor reaches `state === 'recording'`. */
+  ready(options?: CanMonitorReadyOptions): Promise<CanMonitorResponse>;
+  /** Disconnects the active standalone external CAN monitor (`POST api/can-monitor/stop`). */
+  stop(): Promise<CanMonitorResponse>;
+}
 
 /** What a screen shows as the state (discrete values only; the time is in `clock`). */
 export interface FrontStatus {
@@ -338,9 +433,6 @@ export interface Outside {
   /** Present on `role: 'bridge'` rows: whether the run is locked to real time (`time_lock.locked`). */
   time_locked?: boolean;
 }
-
-/** Scalar value accepted when staging Step-0 parameters or writing variables. */
-export type VariableScalar = WriteValue;
 
 /** One variable write entry accepted in Step-0 `options.parameters`. */
 export type VariableWrite =
@@ -1224,8 +1316,6 @@ export interface FrontVariable extends Readable<VariableView> {
 
 /** The front door: `connect()` returns it. */
 export interface Front {
-  /** The client of the same connection (events, logs, findings, participants, the write trail). */
-  readonly low: GuiClient;
   readonly status: Readable<FrontStatus>;
   readonly clock: Readable<FrontClock>;
   readonly controls: Readable<FrontControls>;
@@ -1240,8 +1330,18 @@ export interface Front {
   readonly runtime: Readable<RuntimeStatus | null>;
   readonly run: FrontRun;
   readonly time: FrontTime;
-  /** Opt-in live CAN trace stream (`watch()` / `state()` / `subscribe()` / `clear()`). */
-  readonly can: ClientCan;
+  /** Opt-in live CAN trace stream (`get()` / `state()` / `subscribe()` / `watch()` / `clear()`). */
+  readonly can: FrontCan;
+  /** Standalone external CAN monitor controls (`status()` / `start()` / `ready()` / `stop()`). */
+  readonly canMonitor: FrontCanMonitor;
+  /** Creates a screen-scoped manual input coordinator sharing this `Front`. Rejects if this `Front` is closed. */
+  createManualInputs(): ManualInputs;
+  /** Creates a launch draft coordinator sharing this `Front`. Rejects if this `Front` is closed. */
+  createLaunchDraft(options?: LaunchDraftOptions): LaunchDraft;
+  /** Creates a speed preference coordinator sharing this `Front`. Rejects if this `Front` is closed. */
+  createSpeedPreference(options?: SpeedPreferenceOptions): SpeedPreference;
+  /** Creates a DOM-independent run input lifetime tracker bound to this `Front`. Rejects if this `Front` is closed. */
+  createRunInputLifetime(): RunInputLifetime;
   /**
    * Runs sequential multi-run sweep cases cleanly with optional per-case Step-0 parameters, `runUntilMs` or
    * completion waits, variable collection, and `AbortSignal` cleanup.
@@ -1261,40 +1361,11 @@ export interface Front {
     manual?: string[];
   }): Promise<RuntimeStatus | null>;
   /** Lists the configuration files under the server root (`GET api/configs`). */
-  configs(options?: { readonly signal?: AbortSignal | undefined }): Promise<ConfigList>;
+  configs(options?: { readonly signal?: AbortSignalLike | undefined }): Promise<ConfigList>;
   /** Returns applied writes recorded in the current or last run as scenario YAML (`GET api/recording`). */
   recording(): Promise<Recording | null>;
-  /** Returns current or last standalone external CAN monitor summary (`GET api/can-monitor`). */
-  canMonitor(): Promise<CanMonitorResponse>;
-  /** Attaches a passive standalone CAN monitor to a local external SIL Kit registry (`POST api/can-monitor`). */
-  startCanMonitor(
-    request: CanMonitorStartRequest,
-    options?: CanMonitorStartOptions,
-  ): Promise<CanMonitorResponse>;
-  /** Waits until the standalone external CAN monitor reaches `state === 'recording'`. */
-  waitCanMonitorReady(options?: CanMonitorReadyOptions): Promise<CanMonitorResponse>;
-  /** Disconnects the active standalone external CAN monitor (`POST api/can-monitor/stop`). */
-  stopCanMonitor(): Promise<CanMonitorResponse>;
   /** Validates and atomically saves a scenario YAML file under `scenarios/<relative>.yaml` (`POST api/scenario`). */
   saveScenario(request: ScenarioSaveRequest): Promise<ScenarioSaveResponse>;
-  /**
-   * Exports a completed run's saved `.canlog` recording to a staged Vector ASC file (`POST api/runs/{run_id}/can/exports`),
-   * returning the sanitized report and download paths. Failures reject with `ActionError` and do not write to `status.problem`.
-   */
-  exportCan(
-    runId: string,
-    request?: CanExportCreateRequest,
-    options?: CanRequestOptions,
-  ): Promise<CanExportCreateResponse>;
-  /**
-   * Statelessly decodes a batch of Raw CAN frame rows and/or reconstructed J1939 message rows in input order
-   * (`POST api/can-codecs/decode-batch`, up to `MAX_CAN_CODEC_DECODE_BATCH_ITEMS` = 2,000 items).
-   * Failures reject with `ActionError` and do not write to `status.problem`.
-   */
-  decodeCanBatch(
-    request: CanCodecDecodeBatchRequest,
-    options?: CanRequestOptions,
-  ): Promise<CanCodecDecodeBatchResponse>;
   /**
    * Waits until `status.link === 'online'`. Rejects immediately on `rejected`, `incompatible`, `offline`, or `close()`.
    * Defaults `timeoutMs` to `answerTimeoutMs` (or `ANSWER_TIMEOUT_MS`). Failures do not write to `status.problem`.
@@ -1329,17 +1400,17 @@ export interface Front {
    */
   connections(
     request: { network: string },
-    options?: { file?: string; readonly signal?: AbortSignal | undefined },
+    options?: { file?: string; readonly signal?: AbortSignalLike | undefined },
   ): Promise<ConnectEntry[]>;
   /**
    * The scenario files next to `file` (default: the start-up file, as for `run.start` and `connections()`; pass the
    * same `file` to this and to `run.start` when a run uses another file), as the list that
-   * `client.low.scenarios(file)` gives, without its directory. Give `path` of an entry as `intent.scenario`. Rejects
+   * `scenarios(file)` gives, without its directory. Give `path` of an entry as `intent.scenario`. Rejects
    * with an ActionError (`no-file` when there is no file to ask for, and the server's code otherwise).
    */
   scenarios(options?: {
     file?: string;
-    readonly signal?: AbortSignal | undefined;
+    readonly signal?: AbortSignalLike | undefined;
   }): Promise<ScenarioFile[]>;
   /**
    * Checks what `intent` would start, without starting it (`POST api/check`), and returns the launcher's check result
@@ -1356,11 +1427,11 @@ export interface Front {
    */
   check(
     intent: Pick<Intent, 'vehicle_sil_run_request' | 'variant' | 'strict'>,
-    options: { file?: string; text: string; signal?: AbortSignal },
+    options: { file?: string; text: string; signal?: AbortSignalLike | undefined },
   ): Promise<CheckResult>;
   check(
     intent?: Intent,
-    options?: { file?: string; signal?: AbortSignal; fresh?: boolean },
+    options?: { file?: string; signal?: AbortSignalLike | undefined; fresh?: boolean },
   ): Promise<CheckResult>;
   /**
    * Reads the text of a configuration file as it is saved (`GET api/config`), with the SHA-256 of its bytes (`stamp`).

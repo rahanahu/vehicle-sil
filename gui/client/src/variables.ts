@@ -623,6 +623,11 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   }
 }
 
+/** Internal helper: associates a wrapped `Readable<VariablesState>` with its `VariablesFeed`. */
+export function registerVariablesState(state: Readable<VariablesState>, feed: VariablesFeed): void {
+  feedByState.set(state, feed);
+}
+
 /** Internal helper: latest monotonic `values` frame generation received by `vars`. */
 export function currentValuesFrameGen(vars: ClientVariables): number {
   return feedByState.get(vars.state)?.currentFrameGen() ?? 0;

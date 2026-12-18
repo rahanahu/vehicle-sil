@@ -5,7 +5,7 @@
  * every CAN identifier at a stable position even across dual-bus traffic with overlapping IDs.
  */
 
-import type { CanFrame } from './can';
+import type { CanFrame } from './can-types';
 import { formatCanDataHex } from './can-j1939';
 
 /** Minimum virtual-time silence before an ID is considered stale (ms). */

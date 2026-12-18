@@ -23,10 +23,10 @@ export const PANEL_DTS = `// Standalone type declarations for vehicle-sil custom
 // Use with JSDoc in zero-build panels served by vehicle-sil-gui:
 //
 //   /** @typedef {import('/vsil/panel.d.ts').PanelContext} PanelContext */
-//   import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+//   import { definePanel } from '/vsil/vehicle-sil-gui-panel.mjs';
 //
 // To type-check zero-build panels locally with \`tsc --noEmit --checkJs\`, map both
-// '/vsil/panel.d.ts' and '/vsil/vehicle-sil-gui-client.mjs' in tsconfig.json (adjust
+// '/vsil/panel.d.ts' and '/vsil/vehicle-sil-gui-panel.mjs' in tsconfig.json (adjust
 // the path if your unpacked tools live elsewhere, e.g. './build/gui-client/panel.d.ts'
 // in a repository checkout or './node_modules/@vehicle-sil/gui-client/dist/panel.d.ts'):
 //
@@ -40,7 +40,7 @@ export const PANEL_DTS = `// Standalone type declarations for vehicle-sil custom
 //       "moduleResolution": "bundler",
 //       "paths": {
 //         "/vsil/panel.d.ts": ["./tools/current/client/panel.d.ts"],
-//         "/vsil/vehicle-sil-gui-client.mjs": ["./tools/current/client/panel.d.ts"]
+//         "/vsil/vehicle-sil-gui-panel.mjs": ["./tools/current/client/panel.d.ts"]
 //       }
 //     },
 //     "include": ["panels/**/*.js", "panels/**/*.mjs"]

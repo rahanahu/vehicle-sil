@@ -19,7 +19,7 @@ from vehicle_sil_gui.variables_state import Rejected
 
 ROOT = Path(__file__).resolve().parents[3]
 ESBUILD = ROOT / "gui" / "web" / "node_modules" / "esbuild" / "bin" / "esbuild"
-CLIENT_ENTRY = ROOT / "gui" / "client" / "src" / "index.ts"
+CLIENT_LOW_ENTRY = ROOT / "gui" / "client" / "src" / "low.ts"
 NODE = shutil.which("node")
 
 
@@ -540,12 +540,12 @@ def test_ws_watch_can_resets_after_seq_on_run_id_mismatch_and_silence_stream_seq
 def test_real_gui_client_reconnect_and_connected_run_switch_regression(tmp_path: Path) -> None:
     """Real GuiServer + real GuiClient (default batchMs=100) regression for B1 (reconnect) and B2 (connected burst)."""
     assert NODE is not None
-    bundle_path = tmp_path / "vehicle-sil-gui-client.mjs"
+    bundle_path = tmp_path / "vehicle-sil-gui-low.mjs"
     built = subprocess.run(
         [
             NODE,
             str(ESBUILD),
-            str(CLIENT_ENTRY),
+            str(CLIENT_LOW_ENTRY),
             "--bundle",
             "--format=esm",
             "--platform=neutral",

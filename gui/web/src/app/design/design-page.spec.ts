@@ -4,7 +4,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { FakeWebSockets, protocolExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
-import { BATCH_MS } from '@vehicle-sil/gui-client';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { RunCommands } from '../core/session/run-commands';
 import { DESIGN_CHECK_DELAY_MS, DesignPage } from './design-page';
 

@@ -13,13 +13,18 @@ import { ActionError } from './front-types';
 /** sessionStorage key. Screens of the same server (same origin) share this key. */
 export const TOKEN_STORAGE_KEY = 'vehicle-sil-gui-token';
 
+/** Structural URL-like contract accepted by `parseServerUrl()` without requiring `lib.dom.d.ts` or `@types/node`. */
+export interface UrlLike {
+  readonly href: string;
+}
+
 /**
  * Splits a GUI server URL (such as `http://127.0.0.1:<port>/#token=<...>`) into its fragment-free `baseUrl`
  * and decoded `token` (or `null` when `#token=` is absent or empty).
  * Throws `ActionError('invalid-argument', ..., 'refused')` if the URL or `#token=` percent-encoding is invalid,
  * without echoing the `#...` fragment or token in the error message.
  */
-export function parseServerUrl(url: string | URL): { baseUrl: string; token: string | null } {
+export function parseServerUrl(url: string | UrlLike): { baseUrl: string; token: string | null } {
   if ((typeof url !== 'string' || url.length === 0) && !(url instanceof URL)) {
     throw new ActionError(
       'invalid-argument',
@@ -29,7 +34,7 @@ export function parseServerUrl(url: string | URL): { baseUrl: string; token: str
   }
   let parsed: URL;
   try {
-    parsed = new URL(url);
+    parsed = new URL(url instanceof URL ? url.href : url);
   } catch {
     const redacted = typeof url === 'string' ? url.split('#', 1)[0] : '';
     throw new ActionError(

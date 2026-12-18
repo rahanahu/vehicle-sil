@@ -2,9 +2,9 @@
 
 [日本語](ja/gui-client-low-level.md)
 
-Low-level reference for `@vehicle-sil/gui-client`: `createClient()`, `GuiClient`, the full public API surface, wire-adjacent ECU variable watches and writes, widget binding (`bind`), lifecycle details, and contributor tests. For onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and the 17 custom elements (`@vehicle-sil/gui-client/elements`) across all 5 frameworks, start with [gui/client/README.md](../gui/client/README.md).
+Low-level reference for `@vehicle-sil/gui-client/low`: `createClient()`, `createFrontWithTransport()`, `getLowClient()`, `GuiClient`, wire-adjacent ECU variable watches and writes, widget binding (`bind`), lifecycle details, and contributor tests. For onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and the 21 custom elements (`@vehicle-sil/gui-client/elements`) across all 5 frameworks, start with [gui/client/README.md](../gui/client/README.md).
 
-The front door (`connect()` / `createFront()`) is built directly on `createClient()` and exposes the same instance as `front.low`. Use this low-level API when you need direct access to raw events, logs, findings, participant state, multi-variable atomic `enqueue()` / `write()`, or `variables.bind()`.
+Each front door (`connect()` / `createFront()` / `createFrontWithTransport()`) owns one `GuiClient`, which same-graph callers can look up via `getLowClient(front)` from `@vehicle-sil/gui-client/low` (`Front` does not expose `.low`). Use this low-level API when you need direct access to raw events, logs, findings, participant state, custom transports, multi-variable atomic `enqueue()` / `write()`, or `variables.bind()`.
 
 | To find | See |
 | --- | --- |
@@ -20,8 +20,14 @@ The front door (`connect()` / `createFront()`) is built directly on `createClien
 
 | Entry point | Name | Contents |
 | --- | --- | --- |
-| `src/index.ts` | `@vehicle-sil/gui-client` | The public API ([Public API](#public-api) below). This entry point and `./elements` are kept compatible |
-| `src/elements/index.ts` (`dist/elements.js`, which imports `dist/index.js`) | `@vehicle-sil/gui-client/elements` | The 21 `vsil-*` custom elements, `setReasonText`, and element/event types (`VsilElementContracts`, `WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`). Needs a DOM; the main entry does not import it |
+| `src/index.ts` | `@vehicle-sil/gui-client` | DOM-free high-level root: 5 runtime exports (`connect`, `createFront`, `watch`, `until`, `ActionError`) + `Front`, `RunHandle`, `ManualInputs`, `LaunchDraft`, `SpeedPreference`, `RunInputLifetime`, and public view/result types |
+| `src/ui.ts` | `@vehicle-sil/gui-client/ui` | Custom widget helpers (`createWaveforms`, `createVariableEditor`, `createMomentary`, `bindMomentary`, numeric validation, scenario-parameter and bus-gate helpers). No element registration |
+| `src/can-public.ts` | `@vehicle-sil/gui-client/can` | CAN log query, decode, and export helpers (`createCanQueryController`, `createCanRowDecodeCache`, `exportCan`, `decodeCanBatch`, scrollback/latest/J1939 helpers) |
+| `src/low.ts` | `@vehicle-sil/gui-client/low` | DOM-free low-level client (`createClient`, `createFrontWithTransport`, `getLowClient`, `ActionError`, `HttpError`, `WriteError`, transports, `takeToken`, session helpers) |
+| `src/protocol-public.ts` | `@vehicle-sil/gui-client/protocol` | DOM-free curated public wire constants (`PROTOCOL_VERSION`, `PHASES`), `ProtocolError`, and public `read*`/`build*` helpers & wire types |
+| `src/elements/index.ts` | `@vehicle-sil/gui-client/elements` | The 21 `vsil-*` custom elements, `DEFAULT_UI_TEXT`, `setUiText`, `setReasonText`, and element/event types (`VsilElementContracts`, `WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`). Needs a DOM (`./elements.css` provides the baseline stylesheet) |
+| `src/panel.ts` | `@vehicle-sil/gui-client/panel` | Dashboard custom panel helpers (`definePanel`, `mountPanel`, `createPanelVariableHandle`, `PanelContext`, `DashboardPanelProps`) |
+| `src/vite.ts` | `@vehicle-sil/gui-client/vite` | Zero-dependency Vite dev proxy helper (`vehicleSilViteProxy`, `DEFAULT_VEHICLE_SIL_GUI_TARGET`, `VEHICLE_SIL_PROXY_PATHS`) |
 | `../timeline/vehicle-sil-timeline.js` (`timeline/vehicle-sil-timeline.mjs`) | `@vehicle-sil/gui-client/timeline` | The `<vehicle-sil-timeline>` element (when a DOM is present), named headless analysis exports (`readTimeline`, `readFaults`, `buildModel`, `modelMetadata`, `valueAt`, `isFaultActiveAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`), and element/event/model types ("Putting a timeline on your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#putting-a-timeline-on-your-own-screen)) |
 | `types/frameworks/react.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/react` | Type-only React 18/19 JSX intrinsic element declarations derived from `AllElementContracts` (no runtime dependency on `react`) |
 | `types/frameworks/vue.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/vue` | Type-only Vue 3 `GlobalComponents` declarations derived from `AllElementContracts` (no runtime dependency on `vue`) |
@@ -40,7 +46,7 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 
 | Kind | Name |
 | --- | --- |
-| Function | `createClient(options)` |
+| Function (`@vehicle-sil/gui-client/low`) | `createClient(options)`, `createFrontWithTransport(options?)`, `getLowClient(front)` |
 | Type | `ClientOptions` (`baseUrl`, `token`, `origin`, `http`, `socket`, `answerTimeoutMs`, `batchMs`, `watchPeriodMs`, `onError`) |
 | Type | `GuiClient` (`connection`, `session`, `run`, `time`, `variables`, `can`, `app`, `limits`, `connect()`, `close()`, `loadApp()`, `configs()`, `config(file)`, `check()`, `describe()`, `saveConfig()`, `saveScenario()`, `prepare()`, `connections()`, `dashboard(file)`, `scenarios(file)`, `recording()`, `canMonitor()`, `startCanMonitor()`, `waitCanMonitorReady()`, `stopCanMonitor()`, `getCanSummary()`, `queryCanFrames()`, `getCanBuckets()`, `getCanLatest()`, `queryCanJ1939Messages()`, `getCanJ1939MessageDetail()`, `listCanCodecs()`, `registerCanCodec()`, `unregisterCanCodec()`, `decodeCanRow()`, `decodeCanBatch()`, `createCanExport()`) |
 | Constant | `DEFAULT_LIMITS` |
@@ -51,7 +57,7 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 | --- | --- |
 | Function | `connect(serverUrlOrOptions?, options?)`, `createFront(options?)`, `watch(source, fn)`, `until(source, test, options?)` |
 | Class | `ActionError` (`code`, `message`, `outcome`, `findings`) |
-| Type | `ConnectOptions` (`ClientOptions` + `waitForSync`), `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`low`, `status`, `clock`, `controls`, `scenario`, `timelineUrl`, `timelines`, `runtime`, `outside`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `variables()`, `enqueueVariables()`, `writeVariables()`, `decodeCanBatch()`, `exportCan()`, `canMonitor()`, `startCanMonitor()`, `stopCanMonitor()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus` (includes `run_id`), `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FlatVariableWrites`, `FrontQueuedOperation`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
+| Type | `ConnectOptions` (public connection options + `waitForSync`, no `http`/`socket`), `CreateFrontOptions`, `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`status`, `clock`, `controls`, `scenario`, `timeline_url`, `timelines`, `runtime`, `outside`, `can`, `canMonitor.{status,start,ready,stop}`, `createManualInputs()`, `createLaunchDraft()`, `createSpeedPreference()`, `createRunInputLifetime()`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `variables()`, `enqueueVariables()`, `writeVariables()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus` (includes `run_id`), `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FlatVariableWrites`, `FrontQueuedOperation`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
 
 ### Token
 
@@ -200,7 +206,8 @@ Types for the shapes that `gui/protocol` defines, and the parsers to use when yo
 `createVariableEditor(front, ref, options?)` accepts `"ECU.variable"` or `VariableRef` and optional `VariableEditorOptions` (`{ periodMs?, visible? }`, defaulting `visible` to `false`), exposing the variable definition, display value, and write outcome in `state`. It validates numeric, Boolean, and enum edits against the definition. After a Boolean edit is applied, it waits for readback for up to 500 ms before accepting another edit. Set visibility (`visible: true` or `setVisible(true)`) to subscribe to values, and call `close()` on both parts when done.
 
 ```ts
-import { connect, createVariableEditor, createWaveforms } from '@vehicle-sil/gui-client';
+import { connect } from '@vehicle-sil/gui-client';
+import { createVariableEditor, createWaveforms } from '@vehicle-sil/gui-client/ui';
 
 const front = await connect();
 const waves = createWaveforms(front, { periodMs: 20 });
@@ -211,10 +218,10 @@ const editor = createVariableEditor(front, 'Engine.engine.throttle', { periodMs:
 
 ## Basic usage
 
-`createClient()` is the lower door of the library, which `connect()` and `createFront()` are built on (`front.low` is this same object). Unknown or legacy snake_case option keys (such as `base_url`) are rejected at runtime with `ActionError('unknown-field', ..., 'refused')`.
+`createClient()` (from `@vehicle-sil/gui-client/low`) is the lower door of the library; each `Front` owns one `GuiClient` accessible via `getLowClient(front)`. Unknown or legacy snake_case option keys (such as `base_url`) are rejected at runtime with `ActionError('unknown-field', ..., 'refused')`.
 
 ```ts
-import { createClient, takeToken } from '@vehicle-sil/gui-client';
+import { createClient, takeToken } from '@vehicle-sil/gui-client/low';
 
 // A screen opened from the URL the server printed (http://127.0.0.1:<port>/#token=<token>): take #token= from the URL and remove it.
 // A Node tool takes baseUrl and the token out of that URL itself and passes them (examples/gui_client, in a clone of the repository).

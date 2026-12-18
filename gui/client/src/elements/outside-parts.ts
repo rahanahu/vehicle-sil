@@ -1,7 +1,8 @@
 // The parts of connecting a network outside the simulation: choose where a network of the next run is connected, and
 // show the networks that the run connected. They have no rules: the sentences are the launcher's, the bridges' and the
 // GUI server's, and whether a target can be chosen is the launcher's `usable`.
-import { onUiTextChange, uiText, watch } from '../index';
+import { onUiTextChange, uiText } from './ui-text';
+import { watch } from '../index';
 import type {
   CheckResult,
   ConnectEntry,

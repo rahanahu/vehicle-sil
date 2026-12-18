@@ -1,5 +1,7 @@
 // The parts of the scenario: choose the one of the next run, choose its variant and case, show the result and timeline.
-import { caseOptionsFor, onUiTextChange, uiText, watch } from '../index';
+import { caseOptionsFor } from '../ui';
+import { onUiTextChange, uiText } from './ui-text';
+import { watch } from '../index';
 import type {
   CheckResult,
   Front,

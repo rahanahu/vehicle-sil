@@ -1,7 +1,7 @@
 import { HttpTestingController } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Router, convertToParamMap } from '@angular/router';
-import { BATCH_MS } from '@vehicle-sil/gui-client';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { TimelineCompareStore } from '../core/timeline-compare-store';

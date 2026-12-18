@@ -9,7 +9,7 @@
  * @typedef {import('/vsil/panel.d.ts').PanelContext<{ max?: number }>} RpmBarContext
  * @typedef {import('/vsil/panel.d.ts').PanelVariableSnapshot} PanelVariableSnapshot
  */
-import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+import { definePanel } from '/vsil/vehicle-sil-gui-panel.mjs';
 
 definePanel('rpm-bar', {
   styles: `

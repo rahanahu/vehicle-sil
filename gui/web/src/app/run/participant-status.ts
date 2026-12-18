@@ -1,6 +1,6 @@
 import { Component, LOCALE_ID, computed, inject, input, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { ParticipantView } from '@vehicle-sil/gui-client';
+import type { ParticipantView } from '@vehicle-sil/gui-client/low';
 import { controlLabel, failureReasonLabel, participantStateLabel } from './labels';
 
 /** 終わりが決まった状態。ほかの状態は、ランチャーが先に終わると、その後どうなったかわからない。 */

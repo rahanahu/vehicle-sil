@@ -6,7 +6,7 @@ import {
   runInInjectionContext,
 } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { BATCH_MS, HttpOutcome, WriteError } from '@vehicle-sil/gui-client';
+import { BATCH_MS, WriteError, type HttpOutcome } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets, httpExamples, webSocketExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../auth/auth-interceptor';
 import { EcuVariables } from './ecu-variables';

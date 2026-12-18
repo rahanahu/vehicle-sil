@@ -1,5 +1,5 @@
 import { DestroyRef, Injectable, computed, inject, linkedSignal, signal } from '@angular/core';
-import {
+import type {
   CanFrame,
   CanLatestEntry,
   CanMonitorMeta,
@@ -8,11 +8,11 @@ import {
   CanSnapshot,
   CanWatchOptions,
 } from '@vehicle-sil/gui-client';
-import { GUI_CLIENT, readableSignal } from './gui-client';
+import { GUI_CLIENT, GUI_FRONT, readableSignal } from './gui-client';
 import { ServerConnection } from './server-connection';
 
 /**
- * ライブ CAN トレースの Angular サービス（`@vehicle-sil/gui-client` の `client.can` の包み）。
+ * ライブ CAN トレースの Angular サービス（`@vehicle-sil/gui-client` の `front.can` / `front.canMonitor` の包み）。
  *
  * - 接続とサマリー（`hello`、`session`、`can_status`）はアプリ全体で受け取り、どの画面からでも参照できる。
  * - フレームの配信（`watch_can` / `unwatch_can`）は `watch()` を呼んだ画面が表示されている間だけ有効になる。
@@ -21,11 +21,12 @@ import { ServerConnection } from './server-connection';
  */
 @Injectable({ providedIn: 'root' })
 export class CanMonitor {
+  private readonly front = inject(GUI_FRONT);
   private readonly guiClient = inject(GUI_CLIENT);
   // WebSocket 接続を始めさせる（CAN 状態とフレームは WebSocket で届く）
   private readonly server = inject(ServerConnection);
   private readonly destroyRef = inject(DestroyRef);
-  private readonly client = this.guiClient.can;
+  private readonly client = this.front.can;
   private readonly appInfo = readableSignal(this.guiClient.app);
 
   private readonly liveSnapshot = signal<CanSnapshot>(this.client.state());
@@ -188,11 +189,11 @@ export class CanMonitor {
 
   /** ローカル外部 SIL Kit レジストリへスタンドアロン CAN モニターを接続する（`POST api/can-monitor`）。 */
   startExternalMonitor(request: CanMonitorStartRequest): Promise<CanMonitorResponse> {
-    return this.guiClient.startCanMonitor(request);
+    return this.front.canMonitor.start(request);
   }
 
   /** スタンドアロン外部 CAN モニターを切断する（`POST api/can-monitor/stop`）。 */
   stopExternalMonitor(): Promise<CanMonitorResponse> {
-    return this.guiClient.stopCanMonitor();
+    return this.front.canMonitor.stop();
   }
 }

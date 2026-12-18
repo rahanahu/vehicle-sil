@@ -1,17 +1,19 @@
-import {
-  BusGateNetwork,
+import type {
   DashboardFile,
   DashboardPanelModule,
   DashboardSpan,
-  ECU_CONNECTED_VARIABLE,
-  HISTORY_MAX,
   VariableInfo,
   VariablePeer,
   VariableRef,
+} from '@vehicle-sil/gui-client';
+import {
   discoverPeerBusGates,
+  ECU_CONNECTED_VARIABLE,
   hasRange,
   parseBusGateVariable,
-} from '@vehicle-sil/gui-client';
+  type BusGateNetwork,
+} from '@vehicle-sil/gui-client/ui';
+import { HISTORY_MAX } from '@vehicle-sil/gui-client/low';
 
 export { hasRange };
 export type { DashboardSpan };

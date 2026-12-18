@@ -24,20 +24,20 @@ import { MatMenuModule } from '@angular/material/menu';
 import { MatRadioModule } from '@angular/material/radio';
 import { MatSelectModule } from '@angular/material/select';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import {
+import type {
   AfterScenario,
-  CaseOption,
   CheckResult,
   RetainedTimelineSummary,
   ScenarioParamValue,
+} from '@vehicle-sil/gui-client';
+import {
   caseOptionsFor,
   checkSelectionGuidance,
-  errorMessage,
-  isLauncherFinishing,
-  isRunActive,
   resolveDefaultFileSelection,
-  severityRank,
-} from '@vehicle-sil/gui-client';
+  type CaseOption,
+} from '@vehicle-sil/gui-client/ui';
+import { errorMessage, isLauncherFinishing, isRunActive } from '@vehicle-sil/gui-client/low';
+import { severityRank } from '@vehicle-sil/gui-client/protocol';
 import { AuthToken } from '../core/auth/auth-token';
 import { parseFiniteNonNegativeMs } from '../can/can-replay';
 import { shortPath } from '../core/format/short-path';

@@ -1,10 +1,6 @@
-import {
-  FrontStatus,
-  ParticipantView,
-  ServerProblem,
-  SessionView,
-  severityRank,
-} from '@vehicle-sil/gui-client';
+import type { FrontStatus } from '@vehicle-sil/gui-client';
+import type { ParticipantView, SessionView } from '@vehicle-sil/gui-client/low';
+import { severityRank, type ServerProblem } from '@vehicle-sil/gui-client/protocol';
 import { failureReasonLabel, sanitizeCliWording } from './labels';
 import { outcomeToneOf } from './run-outcome';
 

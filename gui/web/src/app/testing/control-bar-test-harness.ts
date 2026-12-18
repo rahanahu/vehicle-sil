@@ -2,21 +2,22 @@
 // app.spec.ts の App 全体と ControlBar 単体の試験が共有する。偽物は「状態の signal」と「呼ばれた記録」だけを持ち、
 // 製品の判断（FreeRun の除外規則、予約の消去など）は持たない: それは LaunchDraft と本物の RunCommands の試験が見る。
 import { Provider, signal } from '@angular/core';
-import {
+import type {
   CheckResult,
-  ConnectionState,
-  DEFAULT_LAUNCH_DRAFT_SELECTION,
-  DEFAULT_LAUNCH_DRAFT_VALIDATION,
   DraftSpeed,
   FrontStatus,
   LaunchDraftSnapshot,
   Reason,
   RunTarget,
-  SessionView,
   Speed,
   SpeedPreferenceRealTimeLock,
   SpeedPreferenceView,
 } from '@vehicle-sil/gui-client';
+import {
+  DEFAULT_LAUNCH_DRAFT_SELECTION,
+  DEFAULT_LAUNCH_DRAFT_VALIDATION,
+} from '@vehicle-sil/gui-client/ui';
+import type { ConnectionState, SessionView } from '@vehicle-sil/gui-client/low';
 import { RunCommands } from '../core/session/run-commands';
 import { ServerConnection } from '../core/session/server-connection';
 import { DEFAULT_STEP_MS, SimulationTime } from '../core/session/simulation-time';

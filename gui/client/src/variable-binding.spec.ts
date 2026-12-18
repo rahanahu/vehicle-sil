@@ -1,13 +1,9 @@
+import { createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
 import { GuiClient, clientVariableBinder } from './client';
-import {
-  ActionError,
-  createFront,
-  createVariableEditor,
-  createWaveforms,
-  until,
-  watch,
-  type Front,
-} from './index';
+import { ActionError, until, watch } from './index';
+import { createVariableEditor, createWaveforms } from './ui';
+import type { Front } from './index';
 import { isHolding } from './session-state';
 import { FakeHttp, FakeRequest } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -100,7 +96,7 @@ describe('client.variables.bind', () => {
     vi.useFakeTimers();
     fake = new FakeWebSockets();
     http = new FakeHttp();
-    front = createFront({
+    front = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:8765/',
       token: 'secret',
       autoConnect: false,
@@ -110,7 +106,7 @@ describe('client.variables.bind', () => {
         throw error;
       },
     });
-    client = front.low;
+    client = getLowClient(front);
     client.connect();
     socket().open();
     deliver = createStreamDeliver(socket);

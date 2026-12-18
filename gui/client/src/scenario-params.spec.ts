@@ -8,9 +8,8 @@ import {
   isParamRecord,
   normalizeProvenance,
   parseScenarioParamText,
-  type CheckResult,
-  type CheckScenario,
-} from './index';
+} from './ui';
+import type { CheckResult, CheckScenario } from './index';
 
 function checkResult(overrides: Partial<CheckResult> = {}): CheckResult {
   return {

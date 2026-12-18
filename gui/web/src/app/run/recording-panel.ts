@@ -1,6 +1,6 @@
 import { Component, DOCUMENT, computed, inject, input, resource, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { errorMessage } from '@vehicle-sil/gui-client';
+import { errorMessage } from '@vehicle-sil/gui-client/low';
 import { AuthToken } from '../core/auth/auth-token';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { ServerInfo } from '../core/session/server-info';

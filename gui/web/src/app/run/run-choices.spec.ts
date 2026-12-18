@@ -1,4 +1,4 @@
-import { SessionView } from '@vehicle-sil/gui-client';
+import type { SessionView } from '@vehicle-sil/gui-client/low';
 import {
   RECORD_AFTER_FAIL_MS_MAX,
   RunChoices,

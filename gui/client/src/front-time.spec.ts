@@ -1,3 +1,4 @@
+import { getLowClient } from './front-low';
 import { ActionError, type StepWindow } from './front-types';
 import {
   ANSWER_MS,
@@ -53,7 +54,7 @@ describe('the front door: time operations (Candidate 1)', () => {
   describe('the time operations', () => {
     it('does not send a step from a rendered view of another run', async () => {
       const rig = await running(pausedAt(1, 500, 1));
-      const shown = rig.front.low.session.currentTarget();
+      const shown = getLowClient(rig.front).session.currentTarget();
       await rig.deliver({ type: 'session', session: summary({}, 2) });
       await expect(rig.front.time.step(10, { target: shown })).rejects.toMatchObject({
         code: 'session-changed',
@@ -64,7 +65,7 @@ describe('the front door: time operations (Candidate 1)', () => {
 
     it('rejects legacy bare { instance, run_id } target argument at runtime as refused', async () => {
       const rig = await running(pausedAt(1, 500, 1));
-      const bare = rig.front.low.session.currentTarget() as unknown as Parameters<
+      const bare = getLowClient(rig.front).session.currentTarget() as unknown as Parameters<
         typeof rig.front.time.pause
       >[0];
       await expect(rig.front.time.pause(bare)).rejects.toMatchObject({
@@ -784,7 +785,7 @@ describe('the front door: time operations (Candidate 1)', () => {
       expect(rig.front.clock.get().sim_ms).toBe(1040);
       expect(clockUpdates).toEqual([1020, 1040]);
 
-      expect(rig.front.low.time.state.get().time?.simMs).toBe(1000);
+      expect(getLowClient(rig.front).time.state.get().time?.simMs).toBe(1000);
 
       stopClock();
       stopVar();
@@ -799,7 +800,7 @@ describe('the front door: time operations (Candidate 1)', () => {
       expect(rig.front.clock.get().sim_ms).toBe(1040);
 
       const seenOnSwitch: { sessionId: string | null; simMs: number | null }[] = [];
-      const stopSession = rig.front.low.session.session.subscribe((s) => {
+      const stopSession = getLowClient(rig.front).session.session.subscribe((s) => {
         seenOnSwitch.push({ sessionId: s?.id ?? null, simMs: rig.front.clock.get().sim_ms });
       });
       const seenOnStatus: { run: string; simMs: number | null }[] = [];

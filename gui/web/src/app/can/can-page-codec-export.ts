@@ -1,28 +1,31 @@
 import { Signal, computed, effect, signal } from '@angular/core';
-import {
-  CanCodecConflictDetail,
-  CanCodecDecodeJ1939Request,
-  CanCodecDecodeRawRequest,
-  CanCodecDecodeRequest,
-  CanCodecDecodeResponse,
-  CanCodecInfo,
-  CanCodecInvalidDetail,
-  CanCodecRegisterRequest,
-  CanCodecSyncWarning,
-  CanCodecUnregisterRequest,
-  CanExportCreateRequest,
-  CanExportCreateResponse,
+import type {
   CanFrame,
   CanJ1939MessageItem,
   CanMonitorMeta,
-  CanQueryState,
   CanVisibilityState,
-  GuiClient,
-  errorMessage,
+  Front,
+} from '@vehicle-sil/gui-client';
+import {
+  exportCan,
   extractCanCodecConflictDetail,
   extractCanCodecInvalidDetail,
   isCanCodecUnavailableError,
-} from '@vehicle-sil/gui-client';
+  type CanCodecConflictDetail,
+  type CanCodecDecodeJ1939Request,
+  type CanCodecDecodeRawRequest,
+  type CanCodecDecodeRequest,
+  type CanCodecDecodeResponse,
+  type CanCodecInfo,
+  type CanCodecInvalidDetail,
+  type CanCodecRegisterRequest,
+  type CanCodecSyncWarning,
+  type CanCodecUnregisterRequest,
+  type CanExportCreateRequest,
+  type CanExportCreateResponse,
+  type CanQueryState,
+} from '@vehicle-sil/gui-client/can';
+import { errorMessage, type GuiClient } from '@vehicle-sil/gui-client/low';
 import { AuthToken } from '../core/auth/auth-token';
 import { CanMonitor } from '../core/session/can-monitor';
 import { ServerConnection } from '../core/session/server-connection';
@@ -40,6 +43,7 @@ import { CanRowDecodeController } from './can-row-decode';
 import { CanTraceMode } from './can-search';
 
 export interface CanPageCodecExportDeps {
+  readonly front: Front;
   readonly guiClient: GuiClient;
   readonly auth: AuthToken;
   readonly server: ServerConnection;
@@ -420,7 +424,7 @@ export class CanPageCodecExportController {
     this.exportError.set(null);
     this.exportResult.set(null);
     try {
-      const resp = await this.deps.guiClient.createCanExport(runId, request, {
+      const resp = await exportCan(this.deps.front, runId, request, {
         signal: token.signal,
       });
       if (!token.isCurrent() || this.exportableRunId() !== runId) return;

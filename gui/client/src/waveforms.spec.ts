@@ -1,11 +1,9 @@
-import {
-  ActionError,
-  createFront,
-  createWaveforms,
-  type Front,
-  type GuiClient,
-  type VariableRef,
-} from './index';
+import { createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
+import { ActionError } from './index';
+import { createWaveforms } from './ui';
+import type { Front, VariableRef } from './index';
+import type { GuiClient } from './low';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import {
@@ -44,7 +42,7 @@ describe('createWaveforms', () => {
     vi.useFakeTimers();
     http = new FakeHttp();
     sockets = new FakeWebSockets();
-    front = createFront({
+    front = createFrontWithTransport({
       baseUrl: 'http://localhost:8080',
       http: http.transport,
       socket: sockets.factory,
@@ -52,7 +50,7 @@ describe('createWaveforms', () => {
         throw error;
       },
     });
-    client = front.low;
+    client = getLowClient(front);
     client.connect();
     sockets.last().open();
     deliver = createStreamDeliver(() => sockets.last());

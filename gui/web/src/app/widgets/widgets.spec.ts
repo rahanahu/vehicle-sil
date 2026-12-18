@@ -22,7 +22,7 @@ import {
   values,
   variable,
 } from '../testing/widget-test-harness';
-import { BATCH_MS } from '@vehicle-sil/gui-client';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 
 // 部品の試験: 値と状態の見え方、書き込みの途中・成功・失敗の見え方。サーバーの通知は偽の WebSocket で、
 // 書き込みは HttpTestingController で答える。まとめ方と結果の待ち方そのものは gui/client の試験。

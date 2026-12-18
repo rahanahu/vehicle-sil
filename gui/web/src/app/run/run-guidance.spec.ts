@@ -1,9 +1,5 @@
-import {
-  ActionError,
-  CheckResult,
-  LaunchDraftSnapshot,
-  SessionView,
-} from '@vehicle-sil/gui-client';
+import { ActionError, type CheckResult, type LaunchDraftSnapshot } from '@vehicle-sil/gui-client';
+import type { SessionView } from '@vehicle-sil/gui-client/low';
 import { makeDraftSnapshot } from '../testing/control-bar-test-harness';
 import {
   LAUNCHER_SOURCE,

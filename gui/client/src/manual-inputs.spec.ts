@@ -1,4 +1,3 @@
-import { createManualInputs } from './index';
 import {
   helloMsg,
   ok,
@@ -64,7 +63,7 @@ describe('screen manual inputs', () => {
 
   it.each(['direct', 'range'])('cancels deferred %s writes on screen close', async (mode) => {
     const rig = await start(stateEvent(1, { time_epoch: 1 }));
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     const input = Object.assign(new EventTarget(), {
       valueAsNumber: 20,
       value: '20',
@@ -94,7 +93,7 @@ describe('screen manual inputs', () => {
     'sends only final edits as one batch before %s',
     async (op) => {
       const rig = await start();
-      const manual = createManualInputs(rig.front);
+      const manual = rig.front.createManualInputs();
       expect(manual.write(throttle, 20)).toBe(true);
       expect(manual.write(throttle, 50)).toBe(true);
       expect(manual.write(throttle, 80)).toBe(true);
@@ -132,8 +131,8 @@ describe('screen manual inputs', () => {
 
   it('keeps another screen’s Step independent and discards edits when that Step advances the epoch', async () => {
     const rig = await start();
-    const edits = createManualInputs(rig.front);
-    const other = createManualInputs(rig.front);
+    const edits = rig.front.createManualInputs();
+    const other = rig.front.createManualInputs();
     expect(edits.write(throttle, 80)).toBe(true);
     const advance = other.step(10);
     rig.http.expectOne('api/time').flush(decision('step', 2, 110));
@@ -150,7 +149,7 @@ describe('screen manual inputs', () => {
     'blocks advancement and consumes the batch when all_queued is %s',
     async (allQueued) => {
       const rig = await start();
-      const manual = createManualInputs(rig.front);
+      const manual = rig.front.createManualInputs();
       manual.write(throttle, 80);
       manual.write(brake, true);
       const advance = manual.step(10);
@@ -170,7 +169,7 @@ describe('screen manual inputs', () => {
 
   it('keeps the write receipt when a different screen advances before Step admission', async () => {
     const rig = await start();
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     manual.write(throttle, 80);
     const advance = manual.step(10);
     rig.http.expectOne('api/write').flush({ run_id: '1', operation: 10, all_queued: true });
@@ -193,7 +192,7 @@ describe('screen manual inputs', () => {
 
   it('refuses an invalid Step before consuming or sending edits', async () => {
     const rig = await start();
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     manual.write(throttle, 80);
     await expect(manual.step(10.5)).rejects.toMatchObject({ code: 'invalid-argument' });
     await expect(manual.step(5001)).rejects.toMatchObject({ code: 'invalid-argument' });
@@ -204,7 +203,7 @@ describe('screen manual inputs', () => {
 
   it('does not send time after a newer pause or after the screen closes during write admission', async () => {
     const rig = await start();
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     manual.write(throttle, 80);
     const advance = manual.step(10);
     const write = rig.http.expectOne('api/write');
@@ -228,7 +227,7 @@ describe('screen manual inputs', () => {
 
   it('rechecks the paused stop point when a buffered batch reaches the front of the write queue', async () => {
     const rig = await start();
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     const existing = rig.front.variable(throttle).enqueue(20);
     const firstWrite = rig.http.expectOne('api/write');
     expect(manual.write(throttle, 80)).toBe(true);
@@ -244,7 +243,7 @@ describe('screen manual inputs', () => {
 
   it('rechecks screen lifetime immediately before sending time despite a reentrant controls update', async () => {
     const rig = await start();
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     expect(manual.write(throttle, 80)).toBe(true);
     const advance = manual.resume();
     const stop = rig.front.controls.subscribe((controls) => {
@@ -258,7 +257,7 @@ describe('screen manual inputs', () => {
 
   it('discards a draft on Run replacement and refuses an old gesture', async () => {
     const rig = await start();
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     const pin = manual.capture();
     manual.write(throttle, 80);
     await rig.deliver({ type: 'session', session: summary({ variables }, '2') });
@@ -275,7 +274,7 @@ describe('screen manual inputs', () => {
 
   it('discards a draft when the connection is lost', async () => {
     const rig = await start();
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     expect(manual.write(throttle, 60)).toBe(true);
     rig.socket.close();
     expect(manual.pending(throttle)).toBeNull();
@@ -285,7 +284,7 @@ describe('screen manual inputs', () => {
 
   it('keeps running writes and explicit paused enqueue on their original paths', async () => {
     const rig = await start(stateEvent(1, { time_epoch: 1 }));
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     expect(manual.write(throttle, 20)).toBe(true);
     rig.http.expectOne('api/write').flush({ run_id: '1', operation: 4 });
     expect(manual.pending(throttle)).toBeNull();
@@ -299,7 +298,7 @@ describe('screen manual inputs', () => {
 
   it('buffers ordinary edits during the initial hold and rejects writes while a scenario owns input', async () => {
     const rig = await start(pausedAt(1, 1, 0, true));
-    const manual = createManualInputs(rig.front);
+    const manual = rig.front.createManualInputs();
     expect(manual.stage(throttle, 80)).toBe('staged');
     expect(manual.pending(throttle)).toBe(80);
     expect(manual.write('Engine.parameter.bias', 3)).toBe(true);

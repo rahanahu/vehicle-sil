@@ -20,7 +20,7 @@ GUI サーバー API、ランチャー CLI / イベント、Control API、およ
 | CLI `--json` 起動通知スキーマ | `build/gui-protocol/schemas/cli-json.schema.json`（生成物） | `vehicle-sil-gui --json` が標準出力に書き出す起動完了 JSON 行の Draft 2020-12 JSON Schema |
 | ダッシュボードファイルスキーマ | [gui/protocol/dashboard.schema.json](../../gui/protocol/dashboard.schema.json) | `<configuration>.dashboard.yaml` の Draft 2020-12 JSON Schema |
 | 通信例の JSON | `build/gui-protocol/examples/`（生成物） | 主要な HTTP エンドポイントと WebSocket 交換を網羅する 61 件の JSON 例。`VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` で書き出し、生成スキーマで検証 |
-| TypeScript クライアントライブラリ | [gui/client/README.ja.md](../../gui/client/README.ja.md) | `@vehicle-sil/gui-client`（正面入口 `connect()` および低レベル `createClient()`） |
+| TypeScript クライアントライブラリ | [gui/client/README.ja.md](../../gui/client/README.ja.md) | `@vehicle-sil/gui-client`（正面入口 `connect()`・`createFront()`、および `./ui`・`./can`・`./low`・`./protocol`・`./elements`・`./panel`・`./timeline`・`./vite`） |
 
 GUI サーバー API の全スキーマ（`openapi.yaml` と `schemas/*.schema.json`）は、サーバーを起動せずにオフラインで決定論的に `build/gui-protocol/` へ生成・検証でき（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
 

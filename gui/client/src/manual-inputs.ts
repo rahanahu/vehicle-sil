@@ -1,15 +1,18 @@
+import type { AbortSignalLike } from './abort-signal';
 import { clientErrorSink } from './client';
 import { actionError, guardedTimeOptions } from './front-actions';
 import { onItsWay } from './front-compose';
+import { getLowClient } from './front-low';
 import {
   ActionError,
   type Front,
   type FrontQueuedOperation,
+  type RunInputPin,
   type StepWindow,
   type TimeActionOptions,
 } from './front-types';
 import { enqueueFrontVariables, refOf } from './front-variable';
-import { sameInputPoint, createRunInputLifetime, type RunInputPin } from './run-input-lifetime';
+import { sameInputPoint, createRunInputLifetime } from './run-input-lifetime';
 import { keyOf } from './variable-binding-types';
 import {
   pauseStopPointOf,
@@ -17,14 +20,14 @@ import {
   validateVariableNumber,
   type WriteValue,
 } from './variable-state';
-import type { VariableInfo, VariableRef } from './variables';
+import type { VariableInfo, VariableRef } from './variable-data-types';
 import { Writable, type Readable } from './values';
 
 type InputRef = string | VariableRef;
 
 export interface ManualInputs {
   /** Aborts any queued immediate editor writes on screen close. */
-  readonly signal: AbortSignal;
+  readonly signal: AbortSignalLike;
   /** Notifies when a local edit is buffered/discarded or `busy` changes. */
   readonly changes: Readable<number>;
   /** True while this screen's Step or Resume is in flight, including its write admission. */
@@ -75,7 +78,7 @@ export function createManualInputs(front: Front): ManualInputs {
 }
 
 export function ownedManualInputs(front: Front): ManualInputs {
-  const { low } = front;
+  const low = getLowClient(front);
   const lifetime = createRunInputLifetime(low);
   const changes = new Writable<number>(0, Object.is, clientErrorSink(low));
   // Advancing consumes the draft. Its local batch belongs only to that call,

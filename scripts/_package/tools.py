@@ -161,17 +161,32 @@ def tools_command(args: argparse.Namespace) -> int:
                         "other distributions: install it (Fedora: libstdc++-static; Debian and Ubuntu: it is in "
                         "libstdc++-<n>-dev), or pass --shared-runtime for an archive that needs the system's "
                         "libstdc++ (for a local try, not for a release)")
-    # The main library plus every sibling bundle built next to it (`vehicle-sil-gui-elements.mjs`,
-    # `vehicle-sil-elements.css`, `panel.d.ts`).
+    # All 9 public /vsil/ files + internal vsil-manifest.json + manifest-registered shared chunks.
     bundles = [client, *(client.with_name(name) for name in common.CLIENT_BUNDLES[1:])]
+    client_chunks: tuple[str, ...] = ()
     web_licenses = web.parent / "3rdpartylicenses.txt"
     if not build_only:
         missing_bundles = [b.name for b in bundles if not b.is_file()]
+        if not (client.parent / common.CLIENT_MANIFEST).is_file():
+            missing_bundles.append(common.CLIENT_MANIFEST)
         if not (web / "index.html").is_file() or missing_bundles:
             raise Usage(f"the built screen ({web}/index.html) or the client bundles ({', '.join(missing_bundles) or client} "
                         f"next to {client}) are missing: build them "
                         "with scripts/verify-web.py --skip-e2e (or in gui/web: npm ci, npm run build, npm run build:client),"
                         " or name them with --web and --client")
+        try:
+            client_chunks = common.read_client_manifest_chunks(client.parent)
+        except ValueError as e:
+            raise Usage(f"invalid client chunk manifest next to {client}: {e}") from None
+        missing_chunks = [
+            rel for rel in client_chunks
+            if (client.parent / rel).is_symlink() or not (client.parent / rel).is_file()
+        ]
+        if missing_chunks:
+            raise Usage(
+                f"the client chunks listed in {common.CLIENT_MANIFEST} next to {client} are missing "
+                f"({', '.join(missing_chunks)}): run `npm run build:client` in gui/web"
+            )
         if client_package.name != common.client_package_path(version).name or not client_package.is_file():
             raise Usage(f"the client library's npm package {common.client_package_path(version).name} is missing ({client_package}):"
                         " make it with scripts/verify-web.py --skip-e2e (or in gui/web: npm run pack:client), or name it"
@@ -319,9 +334,7 @@ def tools_command(args: argparse.Namespace) -> int:
         py = stage / "python"
         common.copy_tree(common.ROOT / "gui" / "server" / "src" / "vehicle_sil_gui", py / "vehicle_sil_gui")
         shutil.copytree(web, py / "vehicle_sil_gui" / "web")
-        (py / "vehicle_sil_gui" / "client").mkdir()
-        for bundle, name in zip(bundles, common.CLIENT_BUNDLES, strict=True):
-            shutil.copy2(bundle, py / "vehicle_sil_gui" / "client" / name)
+        common.stage_client_dir(client.parent, py / "vehicle_sil_gui" / "client", client_chunks)
         (py / "vehicle_sil_gui" / "timeline").mkdir()
         for name in common.TIMELINE_PAGE:
             src = timeline if name == "vehicle-sil-timeline.js" else common.ROOT / "gui" / "timeline" / name
@@ -337,9 +350,7 @@ def tools_command(args: argparse.Namespace) -> int:
         shutil.copytree(python_dir / "_generated", py / "vehicle_sil_control" / "_generated")
         shutil.copy2(python_dir / "requirements.txt", py / "requirements.txt")
         shutil.copy2(python_dir / "requirements-control.txt", py / "requirements-control.txt")
-        (stage / "client").mkdir()
-        for bundle, name in zip(bundles, common.CLIENT_BUNDLES, strict=True):
-            shutil.copy2(bundle, stage / "client" / name)
+        common.stage_client_dir(client.parent, stage / "client", client_chunks)
         shutil.copy2(client_package, stage / "client" / client_package.name)
         for name in common.CLIENT_READMES:
             shutil.copy2(common.ROOT / "gui" / "client" / name, stage / "client" / name)

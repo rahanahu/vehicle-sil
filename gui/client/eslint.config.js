@@ -66,21 +66,27 @@ module.exports = defineConfig([
     rules: { 'no-restricted-globals': 'off' },
   },
   {
-    // The bundle of the parts (build-elements.mjs) leaves only '../index' outside it: a part that imports another
-    // module of the client would copy that module into the bundle, and the page would have two connections.
-    // Types cost nothing at run time, so they may come from anywhere.
+    // Parts share the single common-chunk ESM build (build-client.mjs) and only pull runtime values from
+    // `./*` or the split public/bridge modules (`../index`, `../ui`, `../low`, `../front-low`,
+    // `../front-variable`). Unrelated modules (CAN, panel, vite, framework adapters, testing) must not be
+    // imported by value into custom elements; types cost nothing at run time, so relative type imports are allowed.
     files: ['src/elements/**/*.ts'],
-    ignores: ['src/elements/**/*.spec.ts'],
+    ignores: ['src/elements/**/*.spec.ts', 'src/elements/fake-front.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
         {
           patterns: [
             {
-              regex: '^(?!\\./)(?!\\.\\./index$)',
+              regex: '^[^.]',
+              message:
+                'gui/client depends on nothing: import only its own files (a relative path). Framework glue belongs in the app (gui/web/src/app/core/).',
+            },
+            {
+              regex: '^(?!\\./)(?!\\.\\./(?:index|ui|low|front-low|front-variable)$)',
               allowTypeImports: true,
               message:
-                "A part takes its values only from '../index' (the bundle of the parts leaves just that module outside); import types from anywhere.",
+                "A part takes its values only from './*' or '../{index,ui,low,front-low,front-variable}'; import types from relative modules.",
             },
           ],
         },

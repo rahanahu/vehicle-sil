@@ -1,3 +1,4 @@
+import type { AbortSignalLike } from './abort-signal';
 import { CanFeed, ClientCan } from './can';
 import { createCanConcurrencyGate } from './can-concurrency';
 import {
@@ -8,8 +9,24 @@ import {
   SocketFactory,
   webSocketFactory,
 } from './connection';
-import { ActionError } from './front-types';
-import { DEFAULT_TIMEOUT_MS, HttpRequest, HttpTransport, fetchTransport } from './http';
+import {
+  ActionError,
+  type CanMonitorReadyOptions,
+  type CanMonitorStartOptions,
+  type PublicConnectionOptions,
+} from './front-types';
+import {
+  DEFAULT_TIMEOUT_MS,
+  HttpError,
+  HttpRequest,
+  HttpTransport,
+  cancelRequestHooks,
+  checkRequestBeforeDispatch,
+  commitRequestDispatch,
+  createFetchTransport,
+  markPreSendError,
+  preSendErrorOf,
+} from './http';
 import {
   AppInfo,
   AuthMessage,
@@ -103,7 +120,11 @@ import {
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
   VariablesFeed,
+  WriteError,
+  registerVariablesState,
 } from './variables';
+import type { BoundVariable, VariableBinding } from './variable-binding';
+import { IDLE_WRITE_STATUS } from './variable-state';
 import { ErrorSink, Readable, Writable, rethrowLater } from './values';
 
 /**
@@ -138,66 +159,19 @@ export const DEFAULT_LIMITS: AppInfo['limits'] = {
 const reportToConsole: ErrorSink = (error) =>
   console.error('vehicle-sil gui-client: a subscriber threw (the client goes on):', error);
 
-/** Options for `GuiClient.waitCanMonitorReady`. */
-export interface CanMonitorReadyOptions {
-  /** Maximum time to wait for `monitor.state === 'recording'` (ms; default `DEFAULT_TIMEOUT_MS` = 30_000). */
-  timeoutMs?: number;
-  /** Optional AbortSignal cancelling the readiness wait immediately. */
-  signal?: AbortSignal;
-}
+export type { CanMonitorReadyOptions, CanMonitorStartOptions };
 
-/** Options for `GuiClient.startCanMonitor`. */
-export interface CanMonitorStartOptions extends CanRequestOptions {
-  /** When `true`, waits until the started CAN monitor reaches `state === 'recording'` (rejecting on `'failed'` or `'ended'`). */
-  waitReady?: boolean;
-  /** Timeout for the readiness wait when `waitReady: true` (ms; default `DEFAULT_TIMEOUT_MS`). */
-  readyTimeoutMs?: number;
-}
-
-/** Options of createClient. */
-export interface ClientOptions {
+/** Options of createClient (extends transport-free `PublicConnectionOptions` with `http` and `socket` injection). */
+export interface ClientOptions extends PublicConnectionOptions {
   /**
    * URL of the GUI server (`http://127.0.0.1:<port>/`: the URL the server printed, without `#token=...`).
-   * HTTP paths and the WebSocket (`ws`) are relative to it. In the browser, use the server's root
-   * (`new URL('/', location.href).href`). `document.baseURI` is the screen's route on a page without
-   * `<base href="/">`.
+   * HTTP paths and the WebSocket (`ws`) are relative to it.
    */
   baseUrl: string;
-  /**
-   * The token (what follows `#token=` in the URL the server printed), if required. A function is called each time the
-   * token is used. Omit or return null when connecting to a server started with `--no-auth`. Switching to another
-   * token after a refusal does not reconnect (create a new client instead).
-   */
-  token?: string | null | (() => string | null);
-  /**
-   * Origin to send with POST and the WebSocket handshake. Not needed in browsers, which add it themselves. In Node,
-   * the origin of baseUrl is sent if omitted (the server accepts only its own origin). Do not pass it in a Web Worker
-   * (a Worker's WebSocket cannot add handshake headers; the browser adds Origin).
-   */
-  origin?: string;
   /** HTTP transport (default fetchTransport). */
-  http?: HttpTransport;
+  http?: HttpTransport | undefined;
   /** Function that opens the WebSocket (default webSocketFactory). */
-  socket?: SocketFactory;
-  /** How long to wait for the answer to a time command (ms; default ANSWER_TIMEOUT_MS). */
-  answerTimeoutMs?: number;
-  /**
-   * Interval for batching incoming WebSocket notifications (ms; finite number `0..1000`, default `BATCH_MS` = 100).
-   * `0` flushes each turn's messages on a microtask.
-   */
-  batchMs?: number;
-  /**
-   * Default interval for variable watches created through this client (ms; finite number `20..60_000`, default
-   * `WATCH_PERIOD_MS` = 100). Rounded down to the nearest tier in `WATCH_PERIODS_MS` and clamped to the server's
-   * limits. Note: latest-value polling at 20 ms does not guarantee capturing pulses shorter than 20 ms.
-   */
-  watchPeriodMs?: number;
-  /**
-   * Receives what subscribers (functions passed to subscribe, onBatch, onMessages, onUnreadable) threw. The client
-   * carries on (other subscribers still get notified, and handling such as disconnecting after a refusal still
-   * completes). The default prints to console.error.
-   */
-  onError?: (error: unknown) => void;
+  socket?: SocketFactory | undefined;
 }
 
 /**
@@ -237,7 +211,7 @@ export interface GuiClient {
   /** Reads `GET api/app` into app. */
   loadApp(): Promise<AppInfo>;
   /** `GET api/configs`: the configuration files to choose from. */
-  configs(options?: { readonly signal?: AbortSignal | undefined }): Promise<ConfigList>;
+  configs(options?: { readonly signal?: AbortSignalLike | undefined }): Promise<ConfigList>;
   /**
    * `POST api/check`: checks a configuration file (a failed check still gets a successful answer; its result is then
    * not passed). Waits twice the server's check limit (limits.check_timeout_s; waiting its turn, then checking) plus
@@ -246,7 +220,7 @@ export interface GuiClient {
    */
   check(
     request: CheckRequest | CheckTextRequest,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignalLike | undefined },
   ): Promise<CheckResult>;
   /**
    * `GET api/config`: the text of a configuration file as it is saved, with the SHA-256 of its bytes (`stamp`).
@@ -257,7 +231,10 @@ export interface GuiClient {
    * `POST api/describe`: checks the saved file and saves its participants' descriptions again (after an executable
    * was built again), and returns that check. Waits in the queue of the checks, as long as `check`.
    */
-  describe(request: DescribeRequest, options?: { signal?: AbortSignal }): Promise<CheckResult>;
+  describe(
+    request: DescribeRequest,
+    options?: { signal?: AbortSignalLike | undefined },
+  ): Promise<CheckResult>;
   /**
    * `POST api/config`: saves a text as a configuration file, with the `stamp` it was read with (null: a new file).
    * Rejects with an HttpError (`save-disabled`, `commands-changed` (also a new file to a server started without
@@ -272,7 +249,7 @@ export interface GuiClient {
    */
   connections(
     request: ConnectionsRequest,
-    options?: { readonly signal?: AbortSignal | undefined },
+    options?: { readonly signal?: AbortSignalLike | undefined },
   ): Promise<Connections>;
   /** `POST api/prepare`: prepares a persistent launcher when eligible. */
   prepare(request: PrepareRequest): Promise<PrepareResponse>;
@@ -284,7 +261,7 @@ export interface GuiClient {
   /** `GET api/scenarios`: the scenario files in `scenarios` next to the configuration file (relative to root). */
   scenarios(
     file: string,
-    options?: { readonly signal?: AbortSignal | undefined },
+    options?: { readonly signal?: AbortSignalLike | undefined },
   ): Promise<ScenarioList>;
   /** `POST api/scenario`: validate and atomically save a format-2 scenario YAML file under `scenarios/<relative>.yaml`. */
   saveScenario(request: ScenarioSaveRequest): Promise<ScenarioSaveResponse>;
@@ -433,6 +410,13 @@ export interface ClientParts {
   lifecycleGate: RunLifecycleGate;
   connectionEpoch: Readable<number>;
   valuesSimMs: Readable<number | null>;
+  /**
+   * Permanently seals this owned client on `Front.close()`, blocking all subsequent sends, new subscriptions,
+   * and late state mutations before teardown notifications run. Call `client.close()` separately for physical teardown.
+   */
+  seal(): void;
+  /** Returns true once permanently sealed by its owning `Front`. */
+  isSealed(): boolean;
 }
 
 export interface BatchCoordinator {
@@ -511,17 +495,17 @@ export function clientVariableBinder(client: GuiClient): VariableBinder | undefi
   return Object.getOwnPropertyDescriptor(client, binderKey)?.value as VariableBinder | undefined;
 }
 
-export const CLIENT_OPTION_FIELDS = new Set([
+export const PUBLIC_CLIENT_OPTION_FIELDS = new Set([
   'baseUrl',
   'token',
   'origin',
-  'http',
-  'socket',
   'answerTimeoutMs',
   'batchMs',
   'watchPeriodMs',
   'onError',
 ]);
+
+export const CLIENT_OPTION_FIELDS = new Set([...PUBLIC_CLIENT_OPTION_FIELDS, 'http', 'socket']);
 
 const TOKEN_CONFLICT_MESSAGE = 'options.baseUrl contains a #token= that differs from options.token';
 
@@ -638,7 +622,46 @@ export function buildClient(options: ClientOptions): ClientParts {
       : () => resolveTokenValue(rawToken, urlToken);
   const onError = options.onError ?? reportToConsole;
   const origin = options.origin ?? defaultOrigin(baseUrl);
-  const http = options.http ?? fetchTransport({ baseUrl, token, origin });
+  let sealed = false;
+  const closedClientError = () => new ActionError('closed', 'the client was closed', 'refused');
+  const closedBeforeSendHttpError = () =>
+    markPreSendError(new HttpError(0, 'the client was closed', null), {
+      error: closedClientError(),
+    });
+  const customHttp = options.http;
+  const rawHttp: HttpTransport = customHttp
+    ? (request, done) => {
+        const refusal = checkRequestBeforeDispatch(request);
+        if (sealed || refusal) {
+          cancelRequestHooks(request);
+          done({ ok: false, error: sealed ? closedBeforeSendHttpError() : refusal! });
+          return;
+        }
+        commitRequestDispatch(request);
+        customHttp(request, done);
+      }
+    : createFetchTransport(
+        { baseUrl, token, origin },
+        {
+          canSend: () => !sealed,
+          refusalError: closedBeforeSendHttpError,
+        },
+      );
+  const http: HttpTransport = (request, done) => {
+    if (sealed) {
+      cancelRequestHooks(request);
+      done({ ok: false, error: closedBeforeSendHttpError() });
+      return;
+    }
+    rawHttp(request, done);
+  };
+  const sealableReadable = <T>(source: Readable<T>): Readable<T> => ({
+    get: () => source.get(),
+    subscribe: (listener, subOptions) => {
+      if (sealed) return () => undefined;
+      return source.subscribe(listener, subOptions);
+    },
+  });
   const app = new Writable<AppInfo | null>(null, Object.is, onError);
   const limits = new Writable<AppInfo['limits']>(DEFAULT_LIMITS, Object.is, onError);
   app.subscribe((info) => limits.set(info?.limits ?? DEFAULT_LIMITS));
@@ -684,7 +707,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   const session = feed;
   variablesFeed = new VariablesFeed(
     {
-      send: (message) => connection.send(message),
+      send: (message) => (sealed ? false : connection.send(message)),
       onBatch: (listener) => session.onRawMessages(listener),
     },
     http,
@@ -704,7 +727,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   const variables = variablesFeed;
   canFeed = new CanFeed(
     {
-      send: (message) => connection.send(message),
+      send: (message) => (sealed ? false : connection.send(message)),
       onBatch: (listener) => session.onRawMessages(listener),
     },
     onError,
@@ -739,92 +762,141 @@ export function buildClient(options: ClientOptions): ClientParts {
   const canConcurrencyGate = createCanConcurrencyGate();
   const lifecycleGate = createRunLifecycleGate();
 
-  /** Sends and parses. after is called with the parsed value before the Promise resolves (in the same call). */
-  const call = <T>(req: HttpRequest, read: (body: unknown) => T, after?: (value: T) => void) =>
-    new Promise<T>((resolve, reject) =>
+  /** Sends and parses. after reflects state into the client before resolving, skipped if the client was sealed in flight. */
+  const call = <T>(req: HttpRequest, read: (body: unknown) => T, after?: (value: T) => void) => {
+    if (sealed) return Promise.reject(closedClientError());
+    return new Promise<T>((resolve, reject) =>
       http(req, (outcome) => {
         if (!outcome.ok) {
-          reject(outcome.error);
+          const preSend = preSendErrorOf(outcome.error);
+          reject(preSend?.error !== undefined ? preSend.error : outcome.error);
           return;
         }
         try {
           const value = read(outcome.body);
-          after?.(value);
+          if (!sealed) {
+            after?.(value);
+          }
           resolve(value);
         } catch (error) {
           reject(error);
         }
       }),
     );
+  };
+
+  const closedWatch = (): ReturnType<ClientVariables['watch']> => ({
+    values: { get: () => ({}), subscribe: () => () => undefined },
+    value: () => undefined,
+    history: () => [],
+    close: () => undefined,
+  });
+
+  const closedBinding = (ref: VariableRef): VariableBinding => {
+    const snap: BoundVariable = {
+      ref,
+      info: undefined,
+      reading: undefined,
+      availability: 'unknown',
+      condition: { kind: 'unavailable', status: 'unknown' },
+      block: 'disconnected',
+      launcherReason: null,
+      pending: null,
+      writeStatus: IDLE_WRITE_STATUS,
+    };
+    return {
+      ref,
+      state: { get: () => snap, subscribe: () => () => undefined },
+      history: () => [],
+      setVisible: () => undefined,
+      write: () => undefined,
+      reject: () => undefined,
+      clearInvalid: () => undefined,
+      close: () => undefined,
+    };
+  };
 
   // Expose only the read side and the safe operations (not the methods of the internal parts)
   const client: ClientParts['client'] = {
     connection: {
-      state: connection.state,
-      epoch: connection.epoch,
-      failures: connection.failures,
-      lastClose: connection.lastClose,
-      tryAgainReason: connection.tryAgainReason,
-      onBatch: (listener) => connection.onBatch(listener),
-      onUnreadable: (listener) => connection.onUnreadable(listener),
+      state: sealableReadable(connection.state),
+      epoch: sealableReadable(connection.epoch),
+      failures: sealableReadable(connection.failures),
+      lastClose: sealableReadable(connection.lastClose),
+      tryAgainReason: sealableReadable(connection.tryAgainReason),
+      onBatch: (listener) => (sealed ? () => undefined : connection.onBatch(listener)),
+      onUnreadable: (listener) => (sealed ? () => undefined : connection.onUnreadable(listener)),
     },
     session: {
-      session: session.session,
+      session: sealableReadable(session.session),
       currentTarget: () => session.currentTarget(),
       currentInstance: () => session.currentInstance(),
       runSwitchSeq: () => session.runSwitchSeq(),
-      ready: session.ready,
-      allowed: session.allowed,
-      runtime: session.runtime,
-      timelines: session.timelines,
-      lastEventAt: session.lastEventAt,
-      notices: session.notices,
-      rejected: session.rejected,
-      incompatible: session.incompatible,
-      onMessages: (listener) => session.onMessages(listener),
-      report: (message, count) => session.report(message, count),
-      dismissNotice: (id) => session.dismissNotice(id),
+      ready: sealableReadable(session.ready),
+      allowed: sealableReadable(session.allowed),
+      runtime: sealableReadable(session.runtime),
+      timelines: sealableReadable(session.timelines),
+      lastEventAt: sealableReadable(session.lastEventAt),
+      notices: sealableReadable(session.notices),
+      rejected: sealableReadable(session.rejected),
+      incompatible: sealableReadable(session.incompatible),
+      onMessages: (listener) => (sealed ? () => undefined : session.onMessages(listener)),
+      report: (message, count) => {
+        if (!sealed) session.report(message, count);
+      },
+      dismissNotice: (id) => {
+        if (!sealed) session.dismissNotice(id);
+      },
     },
     run: {
-      starting: run.starting,
-      stopping: run.stopping,
-      currentStopping: run.currentStopping,
-      stopWhileStarting: run.stopWhileStarting,
-      error: run.error,
-      start: (request) => run.start(request),
-      stop: () => run.stop(),
-      forceStop: () => run.forceStop(),
+      starting: sealableReadable(run.starting),
+      stopping: sealableReadable(run.stopping),
+      currentStopping: sealableReadable(run.currentStopping),
+      stopWhileStarting: sealableReadable(run.stopWhileStarting),
+      error: sealableReadable(run.error),
+      start: (request) => (sealed ? Promise.reject(closedClientError()) : run.start(request)),
+      stop: () => (sealed ? Promise.reject(closedClientError()) : run.stop()),
+      forceStop: () => (sealed ? Promise.reject(closedClientError()) : run.forceStop()),
     },
     time: {
-      state: time.state,
+      state: sealableReadable(time.state),
       answerTimeoutMs: time.answerTimeoutMs,
-      pause: () => time.pause(),
-      resume: () => time.resume(),
-      step: (ms) => time.step(ms),
-      runUntil: (atMs) => time.runUntil(atMs),
-      setSpeed: (value) => time.setSpeed(value),
-      send: (command) => time.send(command),
+      pause: () => (sealed ? { sent: false, reason: 'no-session' } : time.pause()),
+      resume: () => (sealed ? { sent: false, reason: 'no-session' } : time.resume()),
+      step: (ms) => (sealed ? { sent: false, reason: 'no-session' } : time.step(ms)),
+      runUntil: (atMs) => (sealed ? { sent: false, reason: 'no-session' } : time.runUntil(atMs)),
+      setSpeed: (value) => (sealed ? { sent: false, reason: 'no-session' } : time.setSpeed(value)),
+      send: (command) => (sealed ? { sent: false, reason: 'no-session' } : time.send(command)),
     },
     variables: {
-      state: variables.state,
-      operations: variables.operations,
-      watchProblem: variables.watchProblem,
-      watch: (wanted, watchOptions) => variables.watch(wanted, watchOptions),
-      enqueue: (writes, writeOptions) => variables.enqueue(writes, writeOptions),
-      write: (writes, writeOptions) => variables.write(writes, writeOptions),
-      bind: (ref, bindOptions) => binder.bind(ref, bindOptions),
+      state: sealableReadable(variables.state),
+      operations: sealableReadable(variables.operations),
+      watchProblem: sealableReadable(variables.watchProblem),
+      watch: (wanted, watchOptions) =>
+        sealed ? closedWatch() : variables.watch(wanted, watchOptions),
+      enqueue: (writes, writeOptions) =>
+        sealed
+          ? Promise.reject(new WriteError('closed', 'the client was closed', 'closed'))
+          : variables.enqueue(writes, writeOptions),
+      write: (writes, writeOptions) =>
+        sealed
+          ? Promise.reject(new WriteError('closed', 'the client was closed', 'closed'))
+          : variables.write(writes, writeOptions),
+      bind: (ref, bindOptions) => (sealed ? closedBinding(ref) : binder.bind(ref, bindOptions)),
       [RUN_EPOCH]: () => variables.runEpoch(),
     } as InternalClientVariables,
     can: {
       state: () => can.state(),
-      subscribe: (listener) => can.subscribe(listener),
-      watch: (watchOptions) => can.watch(watchOptions),
-      clear: () => can.clear(),
+      subscribe: (listener) => (sealed ? () => undefined : can.subscribe(listener)),
+      watch: (watchOptions) => (sealed ? () => undefined : can.watch(watchOptions)),
+      clear: () => {
+        if (!sealed) can.clear();
+      },
     },
-    app: app.readonly(),
-    limits: limits.readonly(),
+    app: sealableReadable(app.readonly()),
+    limits: sealableReadable(limits.readonly()),
     connect: () => {
-      if (!session.stopped) connection.connect();
+      if (!sealed && !session.stopped) connection.connect();
     },
     close: () => {
       for (const abortWait of [...pendingMonitorWaits]) {
@@ -889,6 +961,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     recording: () => call({ method: 'GET', path: 'api/recording' }, readRecording),
     canMonitor: () => call({ method: 'GET', path: 'api/can-monitor' }, readCanMonitorResponse),
     startCanMonitor: async (body, startOptions) => {
+      if (sealed) throw closedClientError();
       if (startOptions?.waitReady) {
         if (startOptions.readyTimeoutMs !== undefined) {
           validateMonitorReadyTimeout(startOptions.readyTimeoutMs, 'readyTimeoutMs');
@@ -920,6 +993,13 @@ export function buildClient(options: ClientOptions): ClientParts {
       if (!startOptions?.waitReady) {
         return resp;
       }
+      if (sealed) {
+        throw new ActionError(
+          'closed',
+          'client closed while waiting for CAN monitor readiness',
+          'unknown',
+        );
+      }
       return waitCanMonitorReadyInternal(
         {
           ...(startOptions.readyTimeoutMs !== undefined
@@ -932,52 +1012,66 @@ export function buildClient(options: ClientOptions): ClientParts {
         resp,
       );
     },
-    waitCanMonitorReady: (readyOptions) => waitCanMonitorReadyInternal(readyOptions),
+    waitCanMonitorReady: (readyOptions) =>
+      sealed ? Promise.reject(closedClientError()) : waitCanMonitorReadyInternal(readyOptions),
     stopCanMonitor: () =>
       call({ method: 'POST', path: 'api/can-monitor/stop', body: {} }, readCanMonitorResponse),
     getCanSummary: (runId, reqOptions) =>
-      canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanSummaryPath(runId),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanRunSummary,
+      sealed
+        ? Promise.reject(closedClientError())
+        : canConcurrencyGate.run(
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanSummaryPath(runId),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanRunSummary,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     queryCanFrames: (runId, params, reqOptions) =>
-      canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanFramesQueryPath(runId, params),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanFramesQuery,
+      sealed
+        ? Promise.reject(closedClientError())
+        : canConcurrencyGate.run(
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanFramesQueryPath(runId, params),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanFramesQuery,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     getCanBuckets: (runId, params, reqOptions) =>
-      canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanBucketsQueryPath(runId, params),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanBuckets,
+      sealed
+        ? Promise.reject(closedClientError())
+        : canConcurrencyGate.run(
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanBucketsQueryPath(runId, params),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanBuckets,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     getCanLatest: (runId, paramsOrOptions, reqOptions) => {
+      if (sealed) return Promise.reject(closedClientError());
       const callerSignal = reqOptions?.signal ?? paramsOrOptions?.signal;
       const timeoutMs = reqOptions?.timeoutMs ?? paramsOrOptions?.timeoutMs;
       return canConcurrencyGate.run(
@@ -995,33 +1089,41 @@ export function buildClient(options: ClientOptions): ClientParts {
       );
     },
     queryCanJ1939Messages: (runId, params, reqOptions) =>
-      canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanJ1939MessagesPath(runId, params),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanJ1939Messages,
+      sealed
+        ? Promise.reject(closedClientError())
+        : canConcurrencyGate.run(
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanJ1939MessagesPath(runId, params),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanJ1939Messages,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     getCanJ1939MessageDetail: (runId, seq, reqOptions) =>
-      canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanJ1939MessageDetailPath(runId, seq),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanJ1939MessageDetail,
+      sealed
+        ? Promise.reject(closedClientError())
+        : canConcurrencyGate.run(
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanJ1939MessageDetailPath(runId, seq),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanJ1939MessageDetail,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     listCanCodecs: (network, reqOptions) =>
       call(
         {
@@ -1159,6 +1261,17 @@ export function buildClient(options: ClientOptions): ClientParts {
     readyOptions?: CanMonitorReadyOptions,
     initialResponse?: CanMonitorResponse,
   ): Promise<CanMonitorResponse> {
+    if (sealed) {
+      return Promise.reject(
+        initialResponse !== undefined
+          ? new ActionError(
+              'closed',
+              'client closed while waiting for CAN monitor readiness',
+              'unknown',
+            )
+          : closedClientError(),
+      );
+    }
     let timeoutMs: number;
     try {
       timeoutMs = validateMonitorReadyTimeout(readyOptions?.timeoutMs, 'timeoutMs');
@@ -1405,6 +1518,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   clientErrorSinks.set(client, onError);
   clientStaleChecks.set(client, (ref) => variables.isStale(ref));
   clientBatches.set(client, batch);
+  registerVariablesState(client.variables.state, variables);
   Object.defineProperty(client, binderKey, { value: binder });
   registerSessionSyncedTarget(
     client.session,
@@ -1424,6 +1538,10 @@ export function buildClient(options: ClientOptions): ClientParts {
     lifecycleGate,
     connectionEpoch: connection.epoch,
     valuesSimMs: variables.valuesSimMs,
+    seal: () => {
+      sealed = true;
+    },
+    isSealed: () => sealed,
   };
   clientPartsMap.set(client, parts);
   return parts;

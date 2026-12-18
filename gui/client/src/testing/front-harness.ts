@@ -1,5 +1,5 @@
 import { BATCH_MS } from '../connection';
-import { connect } from '../front';
+import { connectWithTransport } from '../front';
 import type { Front } from '../front-types';
 import { FakeHttp } from './fake-http';
 import { FakeSocket, FakeWebSockets } from './fake-web-socket';
@@ -231,7 +231,7 @@ export function useFrontHarness(): FrontHarness {
   const open = async (appAnswer: unknown = appAnswerDefault): Promise<Rig> => {
     const fake = new FakeWebSockets();
     const http = new FakeHttp();
-    const promise = connect({
+    const promise = connectWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       waitForSync: false,

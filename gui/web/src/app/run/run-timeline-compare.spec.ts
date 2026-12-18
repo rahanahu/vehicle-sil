@@ -7,7 +7,8 @@ import {
   convertToParamMap,
   provideRouter,
 } from '@angular/router';
-import { Front, Readable, RetainedTimelineSummary, SessionView } from '@vehicle-sil/gui-client';
+import type { Front, Readable, RetainedTimelineSummary } from '@vehicle-sil/gui-client';
+import type { SessionView } from '@vehicle-sil/gui-client/low';
 import type { TimelineDocument } from '@vehicle-sil/gui-client/timeline';
 import { BehaviorSubject } from 'rxjs';
 import { vi } from 'vitest';

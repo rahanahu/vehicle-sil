@@ -11,16 +11,9 @@ import {
   output,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import {
-  FrontControls,
-  FrontStatus,
-  PHASES,
-  RunTarget,
-  SessionView,
-  isRunActive,
-  phaseIndex,
-  severityRank,
-} from '@vehicle-sil/gui-client';
+import type { FrontControls, FrontStatus, RunTarget } from '@vehicle-sil/gui-client';
+import { isRunActive, phaseIndex, type SessionView } from '@vehicle-sil/gui-client/low';
+import { PHASES, severityRank } from '@vehicle-sil/gui-client/protocol';
 import { MeasurePipe } from '../core/format/measure-pipe';
 import { reasonText } from '../widgets/control-labels';
 import { LATE_ANNOUNCEMENT, latenessText, phaseLabel, sanitizeCliWording } from './labels';

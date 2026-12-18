@@ -125,7 +125,7 @@ ECU の変数の読み書きは、サーバーの API とクライアントの�
 ### ID 別最新値（`ID 別最新値`）
 
 - **保持記録全体の ID 別固定行と集計対象の明示**: `(network, extended, id)` をキーに初回出現順で集計するため、複数バスで同じ CAN ID が流れても行の位置が安定します。`CanRingLog` 対応の実行中セッション（`ring_log_backed: true`）、終了後セッション、およびサーバー上のタイムラインリプレイ（`?timeline=api/timeline/<run_id>`）では、WebSocket の 4,000 件ライブ末尾だけでなく `GET api/runs/<run_id>/can/latest` で C++ `CanRingLog` / `.canlog` サイドカー全体を集計し、対象範囲バッジ（`対象: 保持リング全体`、`対象: 保持リング範囲（押し出し後）`、外部接続・非リング時の `対象: ライブ受信末尾（最大 4,000 件）`、ローカル `.timeline.json` 読み込み時の `対象: タイムライン内フレームのみ`）を明示します。
-- **独自画面・スクリプト向けの SDK 入口**: 独自の画面やスクリプトからライブ `CanRingLog` や保持済み `.canlog` の CAN・J1939 履歴を照会するには、`createCanQueryController()`（および `createCanRowDecodeCache()`）または `front.low.getCanSummary()`・`queryCanFrames()`・`getCanBuckets()`・`getCanLatest()`・`queryCanJ1939Messages()`・`getCanJ1939MessageDetail()` を使います（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollerfrontlowquerycanframes)）。
+- **独自画面・スクリプト向けの SDK 入口**: 独自の画面やスクリプトからライブ `CanRingLog` や保持済み `.canlog` の CAN・J1939 履歴を照会するには、`@vehicle-sil/gui-client/can` の `createCanQueryController()`（および `createCanRowDecodeCache()`）または `@vehicle-sil/gui-client/low` の `getLowClient(front)`（`getCanSummary()`・`queryCanFrames()`・`getCanBuckets()`・`getCanLatest()`・`queryCanJ1939Messages()`・`getCanJ1939MessageDetail()`） を使います（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollergetlowclient)）。
 - **変化バイト強調・間隔・仮想時刻ベースの停滞検知**: 前回フレームから変化したバイト（および DLC / CAN FD 拡張で増えたバイト）と DLC 変化（`prev_dlc`）を強調表示し、受信 `回数`、`間隔 (ms)`、`最終時刻 (ms)`、`状態`（`変化`・`受信中`・`停滞`）を表示します。停滞判定は仮想時刻の経過を `max(lastIntervalMs * 3, 500 ms)` と比較し、シミュレーション一時停止中や追従一時停止中は基準時刻を固定するため、一時停止中に健全な ID が誤って停滞扱いになりません。行をクリックすると、インスペクターに前回データ（16 進）、変化バイト数、DLC 変化の有無、受信回数、直近間隔が表示されます。
 
 ### シグナルデコード（`シグナル定義`）
@@ -450,7 +450,7 @@ sections:
 - `auto` の「ファイルのほかの所」は、`variable` とパネルの `variables` です。全部の変数を書かなくて済むようにするためのキーです。監視用の変数は、そのセクションの後の畳んだセクションにします。いまの実行にない participant なら、その場所に理由を表示します。
 - **エラー**: GUI サーバーが読むときに、YAML のエラーと形のエラーを、ファイルの行と桁、データの中の場所、直し方とともに返します。画面はエラーの一覧を表示して、変数を自動で並べます。
 - **変数との照合**: 変数があるか、コンポーネントが変数に合うかは、画面がいまの変数の一覧で確認し、合わないコンポーネントの場所に理由を表示します（ほかは描きます）。いまの実行にない変数は「この実行にない変数です」と表示します。実行を開始する前でも、ファイルのとおりに並んだコンポーネントを見られます。
-- **読み直す**: 画面は、実行が替わるたびにファイルを読み直します。ダッシュボード YAML を直した後すぐに見るには、画面の「読み直す」を押します。`@vehicle-sil/gui-client/panel`（または `/vsil/vehicle-sil-gui-client.mjs`）の `definePanel` で登録したカスタムパネルを編集したときは、パネル見出しの **`↻`** ホットリロードボタンを押すと、ページ全体を読み込み直さずにモジュールを `?v=<n>` で再取得して要素を再マウントできます。
+- **読み直す**: 画面は、実行が替わるたびにファイルを読み直します。ダッシュボード YAML を直した後すぐに見るには、画面の「読み直す」を押します。`@vehicle-sil/gui-client/panel`（または `/vsil/vehicle-sil-gui-panel.mjs`）の `definePanel` で登録したカスタムパネルを編集したときは、パネル見出しの **`↻`** ホットリロードボタンを押すと、ページ全体を読み込み直さずにモジュールを `?v=<n>` で再取得して要素を再マウントできます。
 - **エディターの補完**: リポジトリ内の正本 JSON Schema は [gui/protocol/dashboard.schema.json](../../gui/protocol/dashboard.schema.json) ですが、配布テンプレート、`get_tools.py` が構成するユーザーワークスペース、および `vehicle_sil_launch init --kind dashboard` では `schema/dashboard.schema.json` に配置・参照されます。YAML の言語サーバーを使うエディターでは、ファイルの先頭に `# yaml-language-server: $schema=schema/dashboard.schema.json`（またはそのファイルへの相対パス）と書くと補完と検査が効きます。
 - **上限と YAML 規則**: 共通の YAML 1.2 Core 入力契約に従います（[yaml-input-contract.md](yaml-input-contract.md)。`vehicle_sil_dashboard` は整数 `2` のみで `2.0` は不可、旧版 `1` は `python3 -m vehicle_sil_control migrate-check` を案内して拒否）。`collapsed` は真偽値のみ（`on` や `null` は型エラー）、自由形式の `items[].options` 内では `null` を JSON `null` として保持し、整数値は JavaScript の安全整数範囲 `±(2^53 - 1)` に制限されます（より広い識別子は文字列で渡してください）。上限は 256 KiB、入れ子 16 段、値 50000 個、セクション 200 個、項目は全部で 2000 個（多いときは `auto` を使います）、1 つの値は 1024 文字です。YAML の別名（`&name`、`*name`）、マージ（`<<`）、タグ（`!!python/...` など）、2 つ目の文書（`---`）は使えません。
 - **保存**: 画面で並べ替えて保存することはできません（ファイルを書き換えます）。
@@ -486,7 +486,7 @@ sections:
 | `options` | 項目の `options`（プレーンなオブジェクト） |
 | `variables` | 項目の `variables`（`[{peer, name}]`） |
 
-- **ホットリロード対応登録（`definePanel` / `mountPanel`）と `↻` ボタン**: カスタムパネルは `@vehicle-sil/gui-client/panel`（または `/vsil/vehicle-sil-gui-client.mjs`。型定義単体は `/vsil/panel.d.ts`）の `definePanel(tag, impl)` で登録してください。パネル枠ヘッダーの **`↻`** ボタンを押すと、同一オリジンかつキャッシュバスト付き URL（`/panels/<key>/<path>?v=<n>`、CSP `script-src 'self'` 準拠）でモジュールを再取得し、旧要素を破棄して新しい要素を再マウントします。`definePanel` は拡充された `PanelVariableHandle`（`get()` スナップショットの `enum_label`・`display_enum_label`・`items`・`write_phase`・`can_write`・`problem`、および `writeLatest()`・`enqueue()`・`write()`・`bindRange()`）も提供します。既存の生 `customElements.define(tag, ...)` を使うパネルが再読込時に `NotSupportedError` を投げた場合も、他ウィジェットを壊さずに捕捉し、`definePanel` への移行案内をパネル枠内へ表示します。
+- **ホットリロード対応登録（`definePanel` / `mountPanel`）と `↻` ボタン**: カスタムパネルは `@vehicle-sil/gui-client/panel`（または `/vsil/vehicle-sil-gui-panel.mjs`。型定義単体は `/vsil/panel.d.ts`）の `definePanel(tag, impl)` で登録してください。パネル枠ヘッダーの **`↻`** ボタンを押すと、同一オリジンかつキャッシュバスト付き URL（`/panels/<key>/<path>?v=<n>`、CSP `script-src 'self'` 準拠）でモジュールを再取得し、旧要素を破棄して新しい要素を再マウントします。`definePanel` は拡充された `PanelVariableHandle`（`get()` スナップショットの `enum_label`・`display_enum_label`・`items`・`write_phase`・`can_write`・`problem`、および `writeLatest()`・`enqueue()`・`write()`・`bindRange()`）も提供します。既存の生 `customElements.define(tag, ...)` を使うパネルが再読込時に `NotSupportedError` を投げた場合も、他ウィジェットを壊さずに捕捉し、`definePanel` への移行案内をパネル枠内へ表示します。
 - **`styles` 指定時の安全な DOM 操作と最小動作例**: `definePanel` / `mountPanel` に `styles` を渡すと、`ctx.host` の先頭に `<style data-vsil-panel-style>` が挿入されます。`ctx.host.replaceChildren(...)` を直接呼ぶとこのスタイル要素ごと消えてしまうため、専用のコンテナ要素を `ctx.host.append(root)` で追加し、描画更新は `root.replaceChildren(...)` のように `root` の内側で行ってください。イベントリスナーに `{ signal: ctx.signal }` を渡し、変数購読に `PanelVariableHandle` を使うことで、ホットリロード時も表示・購読・書き込みが二重化しません。
 
   ```js
@@ -494,7 +494,7 @@ sections:
    * @typedef {import('/vsil/panel.d.ts').PanelContext<{ step?: number }>} StepPanelContext
    * @typedef {import('/vsil/panel.d.ts').PanelVariableSnapshot} PanelVariableSnapshot
    */
-  import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+  import { definePanel } from '/vsil/vehicle-sil-gui-panel.mjs';
 
   definePanel('step-panel', {
     styles: 'step-panel .body { display: flex; gap: 0.5rem; align-items: center; }',

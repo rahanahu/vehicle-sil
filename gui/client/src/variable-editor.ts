@@ -1,5 +1,6 @@
 import { clientErrorSink, clientVariableBinder } from './client';
 import { sameData } from './front-compose';
+import { getLowClient } from './front-low';
 import { ActionError, type Front, type VariableView } from './front-types';
 import { refOf, viewOf } from './front-variable';
 import { Writable, subscribeReadable, type Readable } from './values';
@@ -95,7 +96,7 @@ export function createVariableEditor(
   ref: string | VariableRef,
   options?: VariableEditorOptions,
 ): VariableEditor {
-  const client = front.low;
+  const client = getLowClient(front);
   const named = refOf(ref);
   const opts = validateEditorOptions(options);
   const variable = front.variable(named);

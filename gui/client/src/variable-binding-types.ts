@@ -362,7 +362,7 @@ export interface ExplicitAdmission {
   readonly resolve: (queued: InternalQueuedOperation) => void;
   readonly reject: (error: unknown) => void;
   onAbort: (() => void) | null;
-  waitTimer: ReturnType<typeof setTimeout> | undefined;
+  cancelWaitTimer: (() => void) | undefined;
   state: 'waiting' | 'sending' | 'done';
 }
 

@@ -1,10 +1,11 @@
-// The front door of the client: `connect()` returns it. It is built from `client.low` (the client that
-// `createClient` makes; the same object is `front.low`), the launcher's `state` and the GUI server's `allowed`. It adds
+// The front door of the client: `connect()` returns it. It owns a private `GuiClient` (accessible
+// to advanced callers via `getLowClient(front)` from `@vehicle-sil/gui-client/low`), the launcher's `state` and the GUI server's `allowed`. It adds
 // to the low client and changes nothing in it. The rules of what it shows are in front-compose.ts, the operations in
 // front-actions.ts, the variable in front-variable.ts, Step-0 staging in front-staged.ts, sweeps in front-sweep.ts,
 // wait helpers in front-wait.ts, and artifact/metadata fetches in front-artifacts.ts.
 import {
   CLIENT_OPTION_FIELDS,
+  PUBLIC_CLIENT_OPTION_FIELDS,
   type ClientOptions,
   type ClientParts,
   type GuiClient,
@@ -13,23 +14,28 @@ import {
   clientVariableBinder,
   validateClientOptions,
 } from './client';
-import { HttpError } from './http';
+import type { SocketFactory } from './connection';
+import type { HttpTransport } from './http';
 import { ANSWER_TIMEOUT_MS } from './time';
 import { takeToken } from './token';
+import { getLowClient, registerFrontLow } from './front-low';
 import {
   type AbortSignalLike,
   ActionError,
+  type ConnectOptions,
   type CreateFrontOptions,
-  Front,
-  FrontClock,
-  FrontControls,
-  FrontScenario,
-  FrontStatus,
-  FrontVariable,
+  type Front,
+  type FrontCan,
+  type FrontClock,
+  type FrontControls,
+  type FrontScenario,
+  type FrontStatus,
+  type FrontVariable,
   type FrontQueuedOperation,
   type FrontWriteAppliedOptions,
   type FrontWriteOptions,
   type OperationName,
+  type PublicConnectionOptions,
   type VariableWriteLatestOptions,
 } from './front-types';
 import {
@@ -56,7 +62,10 @@ import {
 import { outsideRows } from './front-outside';
 import { RunHandleRegistry } from './front-run-handle';
 import { CheckMetadataCache } from './front-staged';
+import { createLaunchDraft } from './launch-draft';
 import { ownedManualInputs } from './manual-inputs';
+import { createRunInputLifetime } from './run-input-lifetime';
+import { createSpeedPreference } from './speed-preference';
 import { runFrontSweep } from './front-sweep';
 import {
   computeWriteDeadline,
@@ -79,23 +88,35 @@ import type { WriteValue } from './variable-state';
 import { createVariableGroup } from './watch-variables';
 import { sameOptionalRunTarget, type RunTarget } from './session';
 import { type CloseWaitHook, TIMER_MAX_MS, waitUntil } from './front-wait';
-import { Readable, Writable, derived } from './values';
+import { Readable, Writable, derived, subscribeReadable } from './values';
 import { type VariablePeer, isAbortSignalLike } from './variables';
 
-export type { UntilOptions } from './front-types';
+export type { ConnectOptions, UntilOptions } from './front-types';
 export { until, watch } from './front-wait';
+export { getLowClient } from './front-low';
 
-/** Options of `connect()`: the same camelCase options as `createFront()` and `createClient()`, plus `waitForSync`, `timeoutMs`, and `signal`. */
-export interface ConnectOptions extends ClientOptions {
-  /** When true (default), `connect()` waits for initial WebSocket sync (`status.link === 'online'`) before resolving. */
-  waitForSync?: boolean;
-  /** Total deadline (ms) covering `/api/app` and initial sync wait (default: `answerTimeoutMs` or 15 s). */
-  timeoutMs?: number;
-  /** Cancels `connect()` and closes the temporary `Front` before rejecting with `ActionError('aborted', ...)`. */
-  signal?: AbortSignalLike;
+/** Options of `createFrontWithTransport()` on `@vehicle-sil/gui-client/low`. */
+export interface CreateFrontWithTransportOptions extends PublicConnectionOptions {
+  /** Custom HTTP transport (default `fetchTransport`). */
+  http?: HttpTransport | undefined;
+  /** Custom WebSocket factory (default `webSocketFactory`). */
+  socket?: SocketFactory | undefined;
+  /** Automatically open the WebSocket and load `/api/app` (retrying `/api/app` on reconnect). Defaults to `true`. */
+  readonly autoConnect?: boolean | undefined;
+  /** Closes the created `Front` automatically when aborted. */
+  readonly signal?: AbortSignalLike | undefined;
+  /** Compile-time guard: `createFrontWithTransport()` is synchronous. */
+  readonly waitForSync?: never;
 }
 
-function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
+/** Internal test-only connect options allowing custom transport injection. */
+export interface InternalConnectWithTransportOptions extends ClientOptions {
+  waitForSync?: boolean | undefined;
+  timeoutMs?: number | undefined;
+  signal?: AbortSignalLike | undefined;
+}
+
+function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient = true): Front {
   const {
     client: low,
     http,
@@ -340,6 +361,25 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
   const waitCancelers = new Set<() => void>();
   let closed = false;
 
+  const closedRefusal = (what: string) =>
+    new ActionError('closed', `the client was closed before ${what}`, 'refused');
+
+  const guardReadable = <T>(source: Readable<T>): Readable<T> => ({
+    get: () => source.get(),
+    subscribe: (listener, subOptions) =>
+      closed ? () => undefined : source.subscribe(listener, subOptions),
+  });
+
+  const guardedStatus = guardReadable(status);
+  const guardedClock = guardReadable(clock);
+  const guardedControls = guardReadable(controls);
+  const guardedScenario = guardReadable(scenario);
+  const guardedTimelineUrl = guardReadable(timeline_url);
+  const guardedTimelines = guardReadable(low.session.timelines);
+  const guardedRuntime = guardReadable(low.session.runtime);
+  const guardedPeers = guardReadable(peers);
+  const guardedOutside = guardReadable(outside.value);
+
   const makeCloseHook = (message: string, outcome: 'refused' | 'unknown'): CloseWaitHook => ({
     isClosed: () => closed,
     register: (cancel) => {
@@ -441,9 +481,9 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
     sessionFeed,
     lifecycleGate,
     actions,
-    status,
-    clock,
-    timelineUrl: timeline_url,
+    status: guardedStatus,
+    clock: guardedClock,
+    timelineUrl: guardedTimelineUrl,
     snapshot,
     connectionEpoch,
     initialFile,
@@ -464,35 +504,97 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
     low,
     http,
     baseUrl,
-    timeline_url,
+    timeline_url: guardedTimelineUrl,
     initialFile,
+    isClosed: () => closed,
+  };
+
+  const frontCan: FrontCan = {
+    get: () => low.can.state(),
+    state: () => low.can.state(),
+    subscribe: (listener, subOptions) =>
+      closed
+        ? () => undefined
+        : subscribeReadable(
+            { get: () => low.can.state(), subscribeRaw: (fn) => low.can.subscribe(fn) },
+            listener,
+            subOptions,
+          ),
+    watch: (watchOptions) => (closed ? () => undefined : low.can.watch(watchOptions)),
+    clear: () => {
+      if (!closed) low.can.clear();
+    },
   };
 
   const front: Front = {
-    low,
-    status,
-    clock,
-    controls,
-    scenario,
-    timeline_url,
-    timelines: low.session.timelines,
-    runtime: low.session.runtime,
-    peers,
-    outside: outside.value,
-    can: low.can,
+    status: guardedStatus,
+    clock: guardedClock,
+    controls: guardedControls,
+    scenario: guardedScenario,
+    timeline_url: guardedTimelineUrl,
+    timelines: guardedTimelines,
+    runtime: guardedRuntime,
+    peers: guardedPeers,
+    outside: guardedOutside,
+    can: frontCan,
+    canMonitor: {
+      status: () =>
+        closed
+          ? Promise.reject(closedRefusal('checking the CAN monitor'))
+          : low.canMonitor().catch((error: unknown) => {
+              throw actionError(error);
+            }),
+      start: (request, startOptions) =>
+        closed
+          ? Promise.reject(closedRefusal('starting the CAN monitor'))
+          : low.startCanMonitor(request, startOptions).catch((error: unknown) => {
+              throw actionError(error);
+            }),
+      ready: (readyOptions) =>
+        closed
+          ? Promise.reject(closedRefusal('waiting for the CAN monitor'))
+          : low.waitCanMonitorReady(readyOptions).catch((error: unknown) => {
+              throw actionError(error);
+            }),
+      stop: () =>
+        closed
+          ? Promise.reject(closedRefusal('stopping the CAN monitor'))
+          : low.stopCanMonitor().catch((error: unknown) => {
+              throw actionError(error);
+            }),
+    },
+    createManualInputs: () => {
+      if (closed) throw closedRefusal('creating manual inputs');
+      return ownedManualInputs(front);
+    },
+    createLaunchDraft: (draftOptions) => {
+      if (closed) throw closedRefusal('creating a launch draft');
+      return createLaunchDraft(front, draftOptions);
+    },
+    createSpeedPreference: (speedOptions) => {
+      if (closed) throw closedRefusal('creating a speed preference');
+      return createSpeedPreference(front, speedOptions);
+    },
+    createRunInputLifetime: () => {
+      if (closed) throw closedRefusal('creating a run input lifetime');
+      return createRunInputLifetime(low);
+    },
     sweep: (cases, sweepOptions) =>
-      runFrontSweep(
-        {
-          front,
-          low,
-          status,
-          answerTimeoutMs,
-          makeCloseHook,
-        },
-        cases,
-        sweepOptions,
-      ),
+      closed
+        ? Promise.reject(closedRefusal('running the sweep'))
+        : runFrontSweep(
+            {
+              front,
+              low,
+              status,
+              answerTimeoutMs,
+              makeCloseHook,
+            },
+            cases,
+            sweepOptions,
+          ),
     prepare: (prepareOptions = {}) => {
+      if (closed) return Promise.reject(closedRefusal('preparing the runtime'));
       const file = prepareOptions.file ?? initialFile();
       if (file === null) {
         return Promise.reject(noFileError());
@@ -513,69 +615,23 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
         );
     },
     configs: (options) =>
-      (options !== undefined ? low.configs(options) : low.configs()).catch((error: unknown) => {
-        throw actionError(error);
-      }),
+      closed
+        ? Promise.reject(closedRefusal('listing configurations'))
+        : (options !== undefined ? low.configs(options) : low.configs()).catch((error: unknown) => {
+            throw actionError(error);
+          }),
     recording: () =>
-      low.recording().catch((error: unknown) => {
-        throw actionError(error);
-      }),
-    canMonitor: () =>
-      low.canMonitor().catch((error: unknown) => {
-        throw actionError(error);
-      }),
-    startCanMonitor: (request, startOptions) =>
-      low.startCanMonitor(request, startOptions).catch((error: unknown) => {
-        throw actionError(error);
-      }),
-    waitCanMonitorReady: (readyOptions) =>
-      low.waitCanMonitorReady(readyOptions).catch((error: unknown) => {
-        throw actionError(error);
-      }),
-    stopCanMonitor: () =>
-      low.stopCanMonitor().catch((error: unknown) => {
-        throw actionError(error);
-      }),
+      closed
+        ? Promise.reject(closedRefusal('fetching the recording'))
+        : low.recording().catch((error: unknown) => {
+            throw actionError(error);
+          }),
     saveScenario: (request) =>
-      low.saveScenario(request).catch((error: unknown) => {
-        throw actionError(error);
-      }),
-    exportCan: (runId, request, reqOptions) => {
-      if (reqOptions?.signal?.aborted) {
-        return Promise.reject(
-          new ActionError('aborted', 'the CAN export request was aborted', 'unknown'),
-        );
-      }
-      return low.createCanExport(runId, request, reqOptions).catch((error: unknown) => {
-        if (
-          error instanceof HttpError &&
-          error.status === 0 &&
-          !error.timedOut &&
-          reqOptions?.signal?.aborted
-        ) {
-          throw new ActionError('aborted', 'the CAN export request was aborted', 'unknown');
-        }
-        throw actionError(error);
-      });
-    },
-    decodeCanBatch: (request, reqOptions) => {
-      if (reqOptions?.signal?.aborted) {
-        return Promise.reject(
-          new ActionError('aborted', 'the CAN batch decode request was aborted', 'unknown'),
-        );
-      }
-      return low.decodeCanBatch(request, reqOptions).catch((error: unknown) => {
-        if (
-          error instanceof HttpError &&
-          error.status === 0 &&
-          !error.timedOut &&
-          reqOptions?.signal?.aborted
-        ) {
-          throw new ActionError('aborted', 'the CAN batch decode request was aborted', 'unknown');
-        }
-        throw actionError(error);
-      });
-    },
+      closed
+        ? Promise.reject(closedRefusal('saving the scenario'))
+        : low.saveScenario(request).catch((error: unknown) => {
+            throw actionError(error);
+          }),
     synced: (waitOptions) =>
       waitUntil(
         status,
@@ -725,7 +781,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
           get: base.get,
           subscribe: (listener, subOptions) => {
             const validated = validateFrontSubscribeOptions(subOptions);
-            if (validated.signal?.aborted) {
+            if (closed || validated.signal?.aborted) {
               return () => undefined;
             }
             retain();
@@ -794,7 +850,9 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
             });
           },
           bindRange: (input, bindOptions) =>
-            bindRangeControl(wrapped, low, named, input, bindOptions, onError),
+            closed
+              ? () => undefined
+              : bindRangeControl(wrapped, low, named, input, bindOptions, onError),
         };
         variable = wrapped;
         variableRefs.set(key, new WeakRef(variable));
@@ -802,7 +860,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
       }
       return variable;
     },
-    variables: (refs, varOptions) => createVariableGroup(front, refs, varOptions),
+    variables: (refs, varOptions) => guardReadable(createVariableGroup(front, refs, varOptions)),
     enqueueVariables: (writes, writeOptions) => {
       if (closed) {
         return Promise.reject(
@@ -909,6 +967,9 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
     close: () => {
       if (closed) return;
       closed = true;
+      if (ownsClient) {
+        parts.seal();
+      }
       stopVariablePrune();
       stopAwaitingSync();
       for (const cancel of [...waitCancelers]) cancel();
@@ -917,7 +978,9 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
       checkMetadata.clear();
       outside.stop();
       actions.dispose();
-      low.close();
+      if (ownsClient) {
+        low.close();
+      }
       activeVariables.clear();
       variableRefs.clear();
       stamps.clear();
@@ -968,18 +1031,20 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void): Front {
   });
 
   Object.defineProperty(front, Symbol.for('vehicle-sil.manual-factory'), {
-    value: ownedManualInputs,
+    value: (targetFront: Front) => ownedManualInputs(targetFront),
   });
+  registerFrontLow(front, low, () => closed);
   return front;
 }
 
 function makeFront(options: ClientOptions, onClose: () => void): Front {
-  return makeFrontFromParts(buildClient(options), onClose);
+  return makeFrontFromParts(buildClient(options), onClose, true);
 }
 
 /**
  * Internal helper for tests: builds an additional `Front` attached to an existing `GuiClient`
  * (sharing its underlying `RunLifecycleGate`, `SessionFeed`, and transports).
+ * Does NOT close or seal the borrowed `GuiClient` when closed.
  */
 export function createFrontFromClient(client: GuiClient): Front {
   const parts = clientPartsOf(client);
@@ -990,13 +1055,27 @@ export function createFrontFromClient(client: GuiClient): Front {
       'refused',
     );
   }
-  return makeFrontFromParts(parts, () => undefined);
+  return makeFrontFromParts(parts, () => undefined, false);
 }
 
 /** The connection that `connect()` without options shares (a promise, so that two callers at once get one connection). */
 let shared: Promise<Front> | null = null;
 
-function splitConnectOptions(options: unknown): {
+function rejectTransportFields(record: Record<string, unknown>, fnName: string): void {
+  const disallowed = (['http', 'socket'] as const).filter((k) => k in record);
+  if (disallowed.length > 0) {
+    throw new ActionError(
+      'unknown-field',
+      `options has ${disallowed.join(', ')}, which ${fnName} does not accept: use createFrontWithTransport() from '@vehicle-sil/gui-client/low' for custom transports`,
+      'refused',
+    );
+  }
+}
+
+function splitConnectOptions(
+  options: unknown,
+  allowTransport: boolean,
+): {
   clientOptions: ClientOptions;
   waitForSync: boolean;
   timeoutMs: number | undefined;
@@ -1006,6 +1085,7 @@ function splitConnectOptions(options: unknown): {
     throw new ActionError('invalid-argument', 'options must be an object with baseUrl', 'refused');
   }
   const record = options as Record<string, unknown>;
+  if (!allowTransport) rejectTransportFields(record, 'connect');
   const waitForSync = record['waitForSync'];
   if (waitForSync !== undefined && typeof waitForSync !== 'boolean') {
     throw new ActionError('invalid-argument', 'options.waitForSync must be a boolean', 'refused');
@@ -1099,18 +1179,26 @@ function awaitWithDeadlineAndSignal<T>(
   });
 }
 
-async function open(rawOptions: unknown, onClose: () => void): Promise<Front> {
-  const { clientOptions, waitForSync, timeoutMs, signal } = splitConnectOptions(rawOptions);
+async function open(
+  rawOptions: unknown,
+  onClose: () => void,
+  allowTransport = false,
+): Promise<Front> {
+  const { clientOptions, waitForSync, timeoutMs, signal } = splitConnectOptions(
+    rawOptions,
+    allowTransport,
+  );
   if (signal?.aborted) {
     throw new ActionError('aborted', 'connect was aborted before it started', 'refused');
   }
   const totalBudgetMs = timeoutMs ?? clientOptions.answerTimeoutMs ?? ANSWER_TIMEOUT_MS;
   const deadline = Date.now() + totalBudgetMs;
   const front = makeFront(clientOptions, onClose);
-  front.low.connect();
+  const low = getLowClient(front);
+  low.connect();
   try {
     await awaitWithDeadlineAndSignal(
-      front.low.loadApp(),
+      low.loadApp(),
       deadline,
       `connect() did not finish loading /api/app within ${totalBudgetMs / 1000} s`,
       signal,
@@ -1162,14 +1250,26 @@ function safeTakeToken(page: Window): string | null {
   return takeToken(page);
 }
 
-const CREATE_FRONT_OPTION_FIELDS = new Set([...CLIENT_OPTION_FIELDS, 'autoConnect', 'signal']);
+const CREATE_FRONT_PUBLIC_OPTION_FIELDS = new Set([
+  ...PUBLIC_CLIENT_OPTION_FIELDS,
+  'autoConnect',
+  'signal',
+]);
+const CREATE_FRONT_TRANSPORT_OPTION_FIELDS = new Set([
+  ...CLIENT_OPTION_FIELDS,
+  'autoConnect',
+  'signal',
+]);
 
-function resolveCreateFrontOptions(rawInput?: string | CreateFrontOptions): {
+function resolveCreateFrontOptions(
+  rawInput: string | CreateFrontOptions | CreateFrontWithTransportOptions | undefined,
+  allowTransport: boolean,
+): {
   clientOptions: ClientOptions;
   autoConnect: boolean;
   signal: CreateFrontOptions['signal'];
 } {
-  let rawOptions: CreateFrontOptions | undefined;
+  let rawOptions: CreateFrontOptions | CreateFrontWithTransportOptions | undefined;
   if (typeof rawInput === 'string') {
     rawOptions = { baseUrl: rawInput };
   } else {
@@ -1178,6 +1278,10 @@ function resolveCreateFrontOptions(rawInput?: string | CreateFrontOptions): {
   let autoConnect = true;
   let signal: CreateFrontOptions['signal'] = undefined;
   const clientCandidate: Record<string, unknown> = {};
+  const allowedFields = allowTransport
+    ? CREATE_FRONT_TRANSPORT_OPTION_FIELDS
+    : CREATE_FRONT_PUBLIC_OPTION_FIELDS;
+  const fnName = allowTransport ? 'createFrontWithTransport' : 'createFront';
   if (rawOptions !== undefined) {
     if (typeof rawOptions !== 'object' || rawOptions === null || Array.isArray(rawOptions)) {
       throw new ActionError(
@@ -1187,11 +1291,12 @@ function resolveCreateFrontOptions(rawInput?: string | CreateFrontOptions): {
       );
     }
     const record = rawOptions as Record<string, unknown>;
-    const unknown = Object.keys(record).filter((k) => !CREATE_FRONT_OPTION_FIELDS.has(k));
+    if (!allowTransport) rejectTransportFields(record, 'createFront');
+    const unknown = Object.keys(record).filter((k) => !allowedFields.has(k));
     if (unknown.length > 0) {
       throw new ActionError(
         'unknown-field',
-        `options has ${unknown.join(', ')}, which createFront does not know: the fields are ${[...CREATE_FRONT_OPTION_FIELDS].join(', ')}`,
+        `options has ${unknown.join(', ')}, which ${fnName} does not know: the fields are ${[...allowedFields].join(', ')}`,
         'refused',
       );
     }
@@ -1268,15 +1373,19 @@ function resolveCreateFrontOptions(rawInput?: string | CreateFrontOptions): {
   return { clientOptions, autoConnect, signal };
 }
 
-/**
- * Synchronously creates a `Front` handle for apps that need to render UI before the server answers or while offline.
- * By default (`autoConnect: true`), it starts the WebSocket connection and loads `/api/app` in the background (retrying
- * `/api/app` on reconnect if still unloaded). Pass `{ autoConnect: false }` to defer `front.low.connect()` and
- * `front.low.loadApp()`, and pass `{ signal }` to close the `Front` automatically when aborted.
- * For scripts that want to await `/api/app` (or initial sync), use `await connect()`.
- */
-export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
-  const { clientOptions, autoConnect, signal } = resolveCreateFrontOptions(urlOrOptions);
+function createFrontInternal(
+  urlOrOptions: string | CreateFrontOptions | CreateFrontWithTransportOptions | undefined,
+  allowTransport: boolean,
+  ...rest: unknown[]
+): Front {
+  if (rest.some((arg) => arg !== undefined)) {
+    const fnName = allowTransport ? 'createFrontWithTransport' : 'createFront';
+    throw new ActionError('invalid-argument', `${fnName}() takes at most one argument`, 'refused');
+  }
+  const { clientOptions, autoConnect, signal } = resolveCreateFrontOptions(
+    urlOrOptions,
+    allowTransport,
+  );
   let closed = false;
   let stopConnSub: (() => void) | undefined;
   let appLoading = false;
@@ -1309,10 +1418,11 @@ export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
     return front;
   }
   if (autoConnect) {
+    const low = getLowClient(front);
     const ensureAppLoaded = () => {
-      if (closed || appLoading || front.low.app.get() !== null) return;
+      if (closed || appLoading || low.app.get() !== null) return;
       appLoading = true;
-      void front.low.loadApp().then(
+      void low.loadApp().then(
         () => {
           appLoading = false;
         },
@@ -1321,13 +1431,60 @@ export function createFront(urlOrOptions?: string | CreateFrontOptions): Front {
         },
       );
     };
-    stopConnSub = front.low.connection.state.subscribe((connState) => {
+    stopConnSub = low.connection.state.subscribe((connState) => {
       if (connState === 'open') ensureAppLoaded();
     });
-    front.low.connect();
+    low.connect();
     ensureAppLoaded();
   }
   return front;
+}
+
+/** @internal Implementation entry for `front-public.ts`, forwarding all runtime arguments intact for validation. */
+export function createFrontPublic(urlOrOptions?: unknown, ...rest: unknown[]): Front {
+  return createFrontInternal(
+    urlOrOptions as string | CreateFrontOptions | undefined,
+    false,
+    ...rest,
+  );
+}
+
+/**
+ * Synchronously creates a `Front` handle for apps that need to render UI before the server answers or while offline.
+ * By default (`autoConnect: true`), it starts the WebSocket connection and loads `/api/app` in the background (retrying
+ * `/api/app` on reconnect if still unloaded). Pass `{ autoConnect: false }` to defer connection, and pass `{ signal }`
+ * to close the `Front` automatically when aborted. Rejects `http`/`socket` transport injection (use
+ * `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`).
+ * For scripts that want to await `/api/app` (or initial sync), use `await connect()`.
+ */
+export function createFront(urlOrOptions?: string | CreateFrontOptions): Front;
+export function createFront(urlOrOptions?: string | CreateFrontOptions, ...rest: unknown[]): Front {
+  return createFrontInternal(urlOrOptions, false, ...rest);
+}
+
+/**
+ * Synchronously creates a `Front` handle with optional custom `http` / `socket` transports (`@vehicle-sil/gui-client/low`).
+ * Preserves the same `autoConnect` (`true` default; `false` starts no transport) and owner `signal` close semantics as `createFront()`.
+ */
+export function createFrontWithTransport(
+  urlOrOptions?: string | CreateFrontWithTransportOptions,
+): Front;
+export function createFrontWithTransport(
+  urlOrOptions?: string | CreateFrontWithTransportOptions,
+  ...rest: unknown[]
+): Front {
+  return createFrontInternal(urlOrOptions, true, ...rest);
+}
+
+/** Internal test-only helper allowing fake transport injection into `open()`. Never exported publicly. */
+export function connectWithTransport(
+  optionsOrUrl:
+    (Omit<InternalConnectWithTransportOptions, 'baseUrl'> & { baseUrl?: string }) | string,
+  extraOptions?: Omit<InternalConnectWithTransportOptions, 'baseUrl'> & {
+    readonly baseUrl?: never;
+  },
+): Promise<Front> {
+  return connectInternal(optionsOrUrl, extraOptions, true);
 }
 
 /** Where this page was opened from, in the browser (the server's root and, if present, the token of the URL it printed). */
@@ -1344,25 +1501,17 @@ function pageOptions(): ConnectOptions {
   return { baseUrl: new URL('/', pageHref).href, token: safeTakeToken(page) };
 }
 
-/**
- * Connects to the GUI server and returns the front door. Without options (in the browser) it connects once and returns
- * the same connection to each caller and standalone displays and writes. Use session.front for a session.
- * With options or a server URL string it makes a
- * connection of its own (close it with `close()`). A failure to connect is not remembered: the next call connects again.
- */
-export function connect(): Promise<Front>;
-export function connect(
-  serverUrl: string,
-  options?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
-): Promise<Front>;
-export function connect(options: ConnectOptions): Promise<Front>;
-export function connect(
-  options: Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string },
-): Promise<Front>;
-export function connect(
-  optionsOrUrl?: (Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string }) | string,
-  extraOptions?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
+function connectInternal(
+  optionsOrUrl: unknown,
+  extraOptions: unknown,
+  allowTransport: boolean,
+  ...rest: unknown[]
 ): Promise<Front> {
+  if (rest.some((arg) => arg !== undefined)) {
+    return Promise.reject(
+      new ActionError('invalid-argument', 'connect() takes at most two arguments', 'refused'),
+    );
+  }
   if (typeof optionsOrUrl === 'string') {
     if (extraOptions !== undefined) {
       if (
@@ -1383,8 +1532,19 @@ export function connect(
           ),
         );
       }
+      if (!allowTransport) {
+        try {
+          rejectTransportFields(extraOptions as Record<string, unknown>, 'connect');
+        } catch (error) {
+          return Promise.reject(error);
+        }
+      }
     }
-    return open({ ...(extraOptions ?? {}), baseUrl: optionsOrUrl }, () => undefined);
+    return open(
+      { ...((extraOptions as Record<string, unknown> | undefined) ?? {}), baseUrl: optionsOrUrl },
+      () => undefined,
+      allowTransport,
+    );
   }
   if (optionsOrUrl !== undefined) {
     if (extraOptions !== undefined) {
@@ -1400,7 +1560,7 @@ export function connect(
     ) {
       let defaults: ConnectOptions;
       try {
-        const { clientOptions } = splitConnectOptions(optionsOrUrl);
+        const { clientOptions } = splitConnectOptions(optionsOrUrl, allowTransport);
         validateClientOptions({ ...clientOptions, baseUrl: 'http://vehicle-sil.invalid/' });
         defaults = pageOptions();
       } catch (error) {
@@ -1412,9 +1572,9 @@ export function connect(
         if ((key === 'baseUrl' || key === 'token') && record[key] === undefined) continue;
         merged[key] = record[key];
       }
-      return open(merged, () => undefined);
+      return open(merged, () => undefined, allowTransport);
     }
-    return open(optionsOrUrl, () => undefined);
+    return open(optionsOrUrl, () => undefined, allowTransport);
   }
   if (extraOptions !== undefined) {
     return Promise.reject(
@@ -1428,9 +1588,13 @@ export function connect(
   if (shared) return shared;
   let promise: Promise<Front>;
   try {
-    promise = open(pageOptions(), () => {
-      if (shared === promise) shared = null;
-    });
+    promise = open(
+      pageOptions(),
+      () => {
+        if (shared === promise) shared = null;
+      },
+      false,
+    );
   } catch (error) {
     return Promise.reject(error);
   }
@@ -1439,4 +1603,36 @@ export function connect(
     if (shared === promise) shared = null;
   });
   return promise;
+}
+
+/** @internal Implementation entry for `front-public.ts`, forwarding all runtime arguments intact for validation. */
+export function connectPublic(
+  optionsOrUrl: unknown,
+  extraOptions: unknown,
+  ...rest: unknown[]
+): Promise<Front> {
+  return connectInternal(optionsOrUrl, extraOptions, false, ...rest);
+}
+
+/**
+ * Connects to the GUI server and returns the front door. Without options (in the browser) it connects once and returns
+ * the same connection to each caller and standalone displays and writes. Use session.front for a session.
+ * With options or a server URL string it makes a
+ * connection of its own (close it with `close()`). A failure to connect is not remembered: the next call connects again.
+ */
+export function connect(): Promise<Front>;
+export function connect(
+  serverUrl: string,
+  options?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
+): Promise<Front>;
+export function connect(options: ConnectOptions): Promise<Front>;
+export function connect(
+  options: Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string | undefined },
+): Promise<Front>;
+export function connect(
+  optionsOrUrl?: (Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string | undefined }) | string,
+  extraOptions?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
+  ...rest: unknown[]
+): Promise<Front> {
+  return connectInternal(optionsOrUrl, extraOptions, false, ...rest);
 }

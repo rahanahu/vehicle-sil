@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // The smallest client of the GUI server (vehicle-sil-gui) that uses the front door of the client library
-// (gui/client: connect(), status, controls, Promise operations). Plain JavaScript that loads the library bundled into
-// one file (ESM). It starts a run, prints every change of the run's state, and prints the result and its sentence.
-// Compare run-with-library.mjs, which does the same with the low client (createClient): the front door takes the
-// "which state is this, and what may I press now" work off the screen.
+// (gui/client: connect(), status, controls, Promise operations). Plain JavaScript that loads the built ESM client
+// entry (with its sibling chunks/ directory). It starts a run, prints every change of the run's state, and prints the
+// result and its sentence. Compare run-with-library.mjs, which does the same with the low-level client (createClient
+// from vehicle-sil-gui-low.mjs): the front door takes the "which state is this, and what may I press now" work off the
+// screen.
 //
 //   (cd gui/web && npm run build:client)   # builds build/gui-client/vehicle-sil-gui-client.mjs
 //   VEHICLE_SIL_GUI_URL='<URL the server printed (with #token=)>' node examples/gui_client/front.mjs simulation.yaml --stop-at-ms 1000

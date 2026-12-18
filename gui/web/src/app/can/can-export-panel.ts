@@ -10,12 +10,12 @@ import {
   untracked,
   viewChild,
 } from '@angular/core';
-import {
+import type {
   CanExportCreateRequest,
   CanExportCreateResponse,
   CanExportNetworkGapInfo,
   CanExportOnUnsupported,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/can';
 import { formatTimeMs } from './can-format';
 import { CanTraceMode } from './can-search';
 

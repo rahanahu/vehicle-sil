@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// The smallest example that reads and writes ECU variables with the client library (gui/client). Plain JavaScript.
-// It starts a run paused, writes one variable before the first step, advances virtual time and pauses, reads and
-// checks the value at the paused time, then runs to the end. It checks its own result (exit code 0 if as expected).
+// The smallest example that reads and writes ECU variables with the low-level client library (gui/client /low). Plain
+// JavaScript. It starts a run paused, writes one variable before the first step, advances virtual time and pauses,
+// reads and checks the value at the paused time, then runs to the end. It checks its own result (exit code 0 if as
+// expected).
 //
-//   (cd gui/web && npm run build:client)   # builds build/gui-client/vehicle-sil-gui-client.mjs
+//   (cd gui/web && npm run build:client)   # builds build/gui-client/vehicle-sil-gui-low.mjs (+ chunks/)
 //   VEHICLE_SIL_GUI_URL='<URL the server printed (with #token=)>' node examples/gui_client/variables.mjs simulation.yaml
 //
 // The defaults suit the 2 ECUs of examples/ecu_main (build/<preset>/examples/ecu_main/simulation.yaml): write 50 to
@@ -78,10 +79,11 @@ if (typeof WebSocket === "undefined")
   usage(`Node ${process.versions.node} has no WebSocket: use Node 22 or later`);
 
 const library =
+  process.env.VEHICLE_SIL_GUI_LOW ??
   process.env.VEHICLE_SIL_GUI_CLIENT ??
   fileURLToPath(
     new URL(
-      "../../build/gui-client/vehicle-sil-gui-client.mjs",
+      "../../build/gui-client/vehicle-sil-gui-low.mjs",
       import.meta.url,
     ),
   );

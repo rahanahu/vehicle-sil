@@ -1,0 +1,128 @@
+// Custom widget helpers (`@vehicle-sil/gui-client/ui`).
+// Zero custom-element registration side effects. Components borrow an existing `Front` rather than creating
+// connections or duplicating ManualInputs write coordination.
+
+export { createWaveforms } from './waveforms';
+export type { WaveformSeries, Waveforms } from './waveforms';
+export type { HistoryPoint, WatchOptions } from './variables';
+
+export { createVariableEditor } from './variable-editor';
+export type { VariableEditor, VariableEditorOptions, VariableEditorState } from './variable-editor';
+
+export { bindMomentary, createMomentary } from './momentary';
+export type {
+  BindMomentaryOptions,
+  MomentaryControl,
+  MomentaryOptions,
+  MomentaryReleaseOptions,
+  MomentaryState,
+} from './momentary';
+
+export {
+  IDLE_WRITE_STATUS,
+  hasRange,
+  missingVariables,
+  normalizeNumberText,
+  parseVariableNumber,
+  pendingVariablePeers,
+  sameEditableSchema,
+  validateVariableNumber,
+  valueCondition,
+  writeBlock,
+} from './variable-state';
+export type {
+  ConditionInput,
+  MissingVariablesOptions,
+  NumberValidationProblem,
+  NumberValidationResult,
+  ValueCondition,
+  WriteBlock,
+  WriteBlockInput,
+  WriteOutcomePhase,
+  WriteStatus,
+  WriteValue,
+} from './variable-state';
+
+export {
+  buildScenarioParamRows,
+  caseOptionsFor,
+  checkSelectionGuidance,
+  coerceSelectParamValue,
+  controlKindFor,
+  formatParamValue,
+  isParamRecord,
+  normalizeProvenance,
+  parseScenarioParamText,
+} from './scenario-params';
+export type {
+  CaseOption,
+  ParamControlKind,
+  ParamProvenance,
+  ParamRow,
+  SelectionGuidance,
+} from './scenario-params';
+
+export {
+  BUS_GATE_MODES,
+  ECU_BUS_PREFIX,
+  ECU_CONNECTED_VARIABLE,
+  busGateVariableName,
+  busGateWritesForMode,
+  computeBusGateState,
+  discoverBusGateNetworks,
+  discoverPeerBusGates,
+  isBusGateVariableName,
+  parseBusGateVariable,
+} from './bus-gates';
+export type {
+  BusGateAxis,
+  BusGateFilter,
+  BusGateMode,
+  BusGateNetwork,
+  BusGateState,
+  BusGateTargetMode,
+  ParsedBusGateVariable,
+  PeerBusGates,
+} from './bus-gates';
+
+export {
+  DEFAULT_LAUNCH_DRAFT_SELECTION,
+  DEFAULT_LAUNCH_DRAFT_VALIDATION,
+  FILE_SCOPED_FIELDS,
+  SCENARIO_SCOPED_FIELDS,
+  buildCanonicalLaunchRequest,
+  createInitialLaunchDraftState,
+  evaluateFileStatus,
+  evaluateScenarioStatus,
+  extractTimeLock,
+  isSpeedWithinLimits,
+  reduceLaunchDraft,
+  resolveDefaultFileSelection,
+  resolveEffectiveTimeLock,
+} from './launch-draft-rules';
+export type {
+  CanonicalCheckRequest,
+  CanonicalLaunchBuildContext,
+  CanonicalLaunchBuildResult,
+  CanonicalStartRequest,
+  ConfigsListState,
+  DraftCheckStatus,
+  DraftFileStatus,
+  DraftScenarioStatus,
+  DraftSpeed,
+  FileSelection,
+  LaunchCheckMode,
+  LaunchDraftAction,
+  LaunchDraftCoreState,
+  LaunchDraftPatch,
+  LaunchDraftReduceContext,
+  LaunchDraftReduceResult,
+  LaunchDraftSelection,
+  LaunchDraftValidation,
+  LaunchFileMode,
+  RealTimeLockInfo,
+  ScenarioSelection,
+  ScenariosListState,
+  SpeedLimitsInfo,
+  StagedParameterEntry,
+} from './launch-draft-rules';

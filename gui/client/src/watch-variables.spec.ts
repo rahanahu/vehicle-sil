@@ -1,19 +1,19 @@
+import { createFrontWithTransport } from './front';
+import { getLowClient, registerFrontLow } from './front-low';
+import type { GuiClient } from './client';
 import { BATCH_MS, backoffMs } from './connection';
-import {
-  ActionError,
-  WATCH_PERIOD_MS,
-  createFront,
-  type Front,
-  type FrontClock,
-  type FrontControls,
-  type FrontStatus,
-  type VariableGroupSnapshot,
-  type VariableRef,
-  type VariableWatch,
-  type VariablesState,
-  type WatchOptions,
-  type WatchValues,
+import { ActionError } from './index';
+import { WATCH_PERIOD_MS } from './low';
+import type {
+  Front,
+  FrontClock,
+  FrontControls,
+  FrontStatus,
+  VariableGroupSnapshot,
+  VariableRef,
 } from './index';
+import type { VariableWatch, VariablesState, WatchValues } from './low';
+import type { WatchOptions } from './ui';
 import { Writable } from './values';
 import { createVariableGroup } from './watch-variables';
 import { FakeHttp } from './testing/fake-http';
@@ -105,7 +105,7 @@ describe('watchVariables', () => {
     const rig = await running();
     await rig.deliver({ type: 'variables', run_id: '1', variables: TEN_VARS_SUMMARY() });
 
-    const watchSpy = vi.spyOn(rig.front.low.variables, 'watch');
+    const watchSpy = vi.spyOn(getLowClient(rig.front).variables, 'watch');
     const snaps: VariableGroupSnapshot<typeof TEN_REFS>[] = [];
     const stop = rig.front
       .variables(TEN_REFS, { periodMs: 20 })
@@ -241,7 +241,7 @@ describe('watchVariables', () => {
     const rig = await running();
     await rig.deliver({ type: 'variables', run_id: '1', variables: TEN_VARS_SUMMARY() });
 
-    const watchSpy = vi.spyOn(rig.front.low.variables, 'watch');
+    const watchSpy = vi.spyOn(getLowClient(rig.front).variables, 'watch');
     const seen: { a: unknown; b: unknown }[] = [];
     const stop = rig.front
       .variables({
@@ -270,8 +270,10 @@ describe('watchVariables', () => {
     // Throwing listener on immediate: true cleans up its watch and listeners before rethrowing
     watchSpy.mockRestore();
     let closeCount = 0;
-    const realWatch = rig.front.low.variables.watch.bind(rig.front.low.variables);
-    vi.spyOn(rig.front.low.variables, 'watch').mockImplementation((refs, opts) => {
+    const realWatch = getLowClient(rig.front).variables.watch.bind(
+      getLowClient(rig.front).variables,
+    );
+    vi.spyOn(getLowClient(rig.front).variables, 'watch').mockImplementation((refs, opts) => {
       const w = realWatch(refs, opts);
       return {
         ...w,
@@ -296,7 +298,7 @@ describe('watchVariables', () => {
     const fake = new FakeWebSockets();
     const http = new FakeHttp();
     const errors: unknown[] = [];
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       autoConnect: false,
@@ -304,7 +306,7 @@ describe('watchVariables', () => {
       socket: fake.factory,
       onError: (e) => errors.push(e),
     });
-    front.low.connect();
+    getLowClient(front).connect();
     fake.last().open();
 
     const deliver = async (...messages: unknown[]) => {
@@ -741,6 +743,7 @@ describe('watchVariables', () => {
         };
       },
     } as unknown as Front;
+    registerFrontLow(stubFront, (stubFront as unknown as { low: GuiClient }).low);
 
     const snaps: VariableGroupSnapshot<{
       rpm: string;
@@ -792,17 +795,17 @@ describe('watchVariables', () => {
   it('tracks implicit batchMs across multiple watch handles and leaves explicit batchMs untouched', async () => {
     const fakeImplicit = new FakeWebSockets();
     const httpImplicit = new FakeHttp();
-    const implicit = createFront({
+    const implicit = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       autoConnect: false,
       http: httpImplicit.transport,
       socket: fakeImplicit.factory,
     });
-    implicit.low.connect();
+    getLowClient(implicit).connect();
     fakeImplicit.last().open();
     const implicitBatches: unknown[][] = [];
-    implicit.low.connection.onBatch((b) => implicitBatches.push([...b]));
+    getLowClient(implicit).connection.onBatch((b) => implicitBatches.push([...b]));
 
     const w50 = implicit
       .variables({ a: 'Table.table.ball_x' }, { periodMs: 50 })
@@ -838,7 +841,7 @@ describe('watchVariables', () => {
     // Explicit batchMs: 250 is never shrunk even with a 20 ms watch
     const fakeExplicit = new FakeWebSockets();
     const httpExplicit = new FakeHttp();
-    const explicit = createFront({
+    const explicit = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       autoConnect: false,
@@ -846,10 +849,10 @@ describe('watchVariables', () => {
       socket: fakeExplicit.factory,
       batchMs: 250,
     });
-    explicit.low.connect();
+    getLowClient(explicit).connect();
     fakeExplicit.last().open();
     const explicitBatches: unknown[][] = [];
-    explicit.low.connection.onBatch((b) => explicitBatches.push([...b]));
+    getLowClient(explicit).connection.onBatch((b) => explicitBatches.push([...b]));
 
     const stopExplicit = explicit
       .variables({ a: 'Table.table.ball_x' }, { periodMs: 20 })
@@ -866,14 +869,14 @@ describe('watchVariables', () => {
   it('coalesces single WebSocket batches across state+values, variables+values, availability+values, session+variables+values, and hello+variables+values+synced', async () => {
     const fake = new FakeWebSockets();
     const http = new FakeHttp();
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       autoConnect: false,
       http: http.transport,
       socket: fake.factory,
     });
-    front.low.connect();
+    getLowClient(front).connect();
     fake.last().open();
 
     const deliver = async (...messages: unknown[]) => {
@@ -1143,17 +1146,17 @@ describe('watchVariables', () => {
   it('does not shrink implicit batchMs for an empty refs map and closes groupWatch if initial compute throws', async () => {
     const fake = new FakeWebSockets();
     const http = new FakeHttp();
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       autoConnect: false,
       http: http.transport,
       socket: fake.factory,
     });
-    front.low.connect();
+    getLowClient(front).connect();
     fake.last().open();
     const batches: unknown[][] = [];
-    front.low.connection.onBatch((b) => batches.push([...b]));
+    getLowClient(front).connection.onBatch((b) => batches.push([...b]));
 
     // Empty refs map sends no WS watch frame and must NOT shrink autoBatchMs to 20 ms
     const stopEmpty = front
@@ -1200,6 +1203,7 @@ describe('watchVariables', () => {
       clock: { get: () => ({ sim_ms: null }), subscribe: () => () => undefined },
       variable: () => ({}),
     } as unknown as Front;
+    registerFrontLow(brokenFront, (brokenFront as unknown as { low: GuiClient }).low);
 
     expect(() =>
       createVariableGroup(brokenFront, { a: 'Engine.rpm' }).subscribe(() => undefined, {

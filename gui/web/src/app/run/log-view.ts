@@ -14,7 +14,7 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelectModule } from '@angular/material/select';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
-import { LogLine, LogSource } from '@vehicle-sil/gui-client';
+import type { LogLine, LogSource } from '@vehicle-sil/gui-client/low';
 
 function countLines(lines: readonly LogLine[]): number {
   let count = 0;

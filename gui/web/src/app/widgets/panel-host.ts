@@ -11,7 +11,8 @@ import {
   signal,
   viewChild,
 } from '@angular/core';
-import { DashboardPanelModule, errorMessage } from '@vehicle-sil/gui-client';
+import type { DashboardPanelModule } from '@vehicle-sil/gui-client';
+import { errorMessage } from '@vehicle-sil/gui-client/low';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_FRONT } from '../core/session/gui-client';
 import { DashboardPanel } from './dashboard-spec';

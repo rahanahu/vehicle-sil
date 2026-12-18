@@ -4,6 +4,7 @@ import {
   clientVariableBinder,
   isClientVariableStale,
 } from './client';
+import { tryGetLowClient } from './front-low';
 import { sameData } from './front-compose';
 import {
   ActionError,
@@ -129,13 +130,13 @@ export function createVariableGroup<const M extends VariableRefMap>(
   refs: M,
   options?: Pick<VariableSubscribeOptions, 'periodMs'>,
 ): Readable<VariableGroupSnapshot<M>> {
+  const low = tryGetLowClient(front);
   if (
     typeof front !== 'object' ||
     front === null ||
-    typeof front.low !== 'object' ||
-    front.low === null ||
-    typeof front.low.variables !== 'object' ||
-    front.low.variables === null
+    !low ||
+    typeof low.variables !== 'object' ||
+    low.variables === null
   ) {
     throw new ActionError('invalid-argument', 'variables requires a Front instance', 'refused');
   }
@@ -162,7 +163,6 @@ export function createVariableGroup<const M extends VariableRefMap>(
   }
   const targets = [...uniqueByKey.values()];
 
-  const low = front.low;
   const binder = clientVariableBinder(low);
   const batch = clientBatchCoordinator(low);
   const onError = clientErrorSink(low) ?? rethrowLater;

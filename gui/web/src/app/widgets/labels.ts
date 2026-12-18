@@ -1,13 +1,13 @@
 // 部品の言葉。状態の名前（機械が読む値）から、画面の言葉を作る。
-import {
-  NumberValidationProblem,
+import type {
   Reason,
   ValueCondition,
   VariableInfo,
-  VariablesStatus,
   WriteBlock,
   WriteStatus,
 } from '@vehicle-sil/gui-client';
+import type { NumberValidationProblem } from '@vehicle-sil/gui-client/ui';
+import type { VariablesStatus } from '@vehicle-sil/gui-client/low';
 import { formatMeasure } from '../core/format/measure-pipe';
 import { ItemProblem, WidgetKind } from './dashboard-spec';
 

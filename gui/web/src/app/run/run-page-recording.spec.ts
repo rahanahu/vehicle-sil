@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
-import { BATCH_MS } from '@vehicle-sil/gui-client';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { BehaviorSubject } from 'rxjs';
 import { LanguageChoice, PAGE_RELOAD } from '../core/i18n/language-choice';
 import { RunCommands } from '../core/session/run-commands';

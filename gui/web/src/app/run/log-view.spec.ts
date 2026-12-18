@@ -1,6 +1,6 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { LogLine, LogSource } from '@vehicle-sil/gui-client';
+import type { LogLine, LogSource } from '@vehicle-sil/gui-client/low';
 import { MAX_LOG_LINES_PER_SOURCE } from '@vehicle-sil/gui-client/internal';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LogView } from './log-view';

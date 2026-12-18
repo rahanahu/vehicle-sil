@@ -5,6 +5,8 @@
 
 import type { CanFrame } from './can';
 import { CAN_FLAG_EXTENDED, CAN_FLAG_FD, CAN_FLAG_RTR } from './can';
+import { tryGetLowClient } from './front-low';
+import type { Front } from './front-types';
 import type {
   CanCodecDecodeBatchRequest,
   CanCodecDecodeBatchResponse,
@@ -210,7 +212,7 @@ export interface CanRowDecodeCache extends CanRowDecodeCacheSink {
   /** Fetches summaries via `decode-batch` only for uncached misses on active networks. */
   ensureBatch(
     candidates: readonly CanDecodeBatchCandidate[],
-    client: CanRowDecodeBatchClient,
+    client: CanRowDecodeBatchClient | Front,
     options?: { readonly maxSignals?: number },
   ): Promise<void>;
   /** Clears cached entries, aborts pending batch requests, and advances the clear generation epoch. */
@@ -404,9 +406,11 @@ class CanRowDecodeCacheImpl implements CanRowDecodeCache {
 
   async ensureBatch(
     candidates: readonly CanDecodeBatchCandidate[],
-    client: CanRowDecodeBatchClient,
+    clientOrFront: CanRowDecodeBatchClient | Front,
     options: { readonly maxSignals?: number } = {},
   ): Promise<void> {
+    const client: CanRowDecodeBatchClient =
+      tryGetLowClient(clientOrFront) ?? (clientOrFront as CanRowDecodeBatchClient);
     if (this.disposed || candidates.length === 0) return;
 
     const misses: { key: string; network: string; wire: CanCodecDecodeRequest }[] = [];

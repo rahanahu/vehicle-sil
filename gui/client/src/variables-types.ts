@@ -1,101 +1,35 @@
 import type { ConnectionState } from './connection';
 import type { AbortSignalLike } from './front-types';
-import type { Open, VariableAvailability } from './protocol';
 import type { SessionView } from './session-state';
 import type { Readable } from './values';
 import type { BindOptions, VariableBinding } from './variable-binding';
+import type {
+  OperationPeer,
+  OperationView,
+  VariableInfo,
+  VariablePeer,
+  VariableReading,
+  VariableRef,
+  VariableValue,
+  VariablesState,
+  VariablesStatus,
+  WriteAppliedWaitOptions,
+  WriteWaitOptions,
+} from './variable-data-types';
 
-/**
- * Value of a variable: a number for reals, integers and enums, a boolean for bool. A non-finite real (NaN, infinity) is
- * null.
- */
-export type VariableValue = number | boolean | null;
-
-/** Names a variable: which ECU (peer), which variable. */
-export interface VariableRef {
-  peer: string;
-  name: string;
-}
-
-/** Definition of a variable (from the ECU's declaration). */
-export interface VariableInfo {
-  name: string;
-  type: Open<'bool' | 'integer' | 'real' | 'enum'>;
-  /** input: writable during the run; parameter: writable only before the first step; output: read-only. */
-  role: Open<'input' | 'output' | 'parameter'>;
-  /** Whether it can be written (role is input or parameter). */
-  writable: boolean;
-  /** Whether vehicle-sil added the variable (`ecu.connected`, `peer.*`, `j1939.*`, `can.*`, `lin.*`, `eth.*`) rather than the ECU application declaring it. */
-  builtin: boolean;
-  unit: string;
-  min: number | null;
-  max: number | null;
-  /** Suggested increment for editing (not enforced). */
-  step: number | null;
-  description: string;
-  /** Items of an enum (when type is enum; null otherwise). */
-  enum: { name: string; value: number }[] | null;
-}
-
-/** A participant that has variables. */
-export interface VariablePeer {
-  name: string;
-  /** Whether it is connected to the Control Server now. */
-  connected: boolean;
-  variables: VariableInfo[];
-}
-
-/**
- * State of the variable API. unknown: not heard from the server yet; off: this run has no variables (reason says
- * why); connecting: connecting to the launcher's Control Server (also while reconnecting after a drop; reason says
- * why); ready: values can be read and written; failed: could not connect (reason says why); ended: the run has ended
- * (the values are the last ones).
- */
-export type VariablesStatus = Open<'unknown' | 'off' | 'connecting' | 'ready' | 'failed' | 'ended'>;
-
-/** List and state of the variables (of the current run). */
-export interface VariablesState {
-  /** Which run they belong to (null without a run). */
-  readonly run_id: string | null;
-  readonly status: VariablesStatus;
-  /** Why the API is unavailable or cannot connect (the server's English text). null if none. */
-  readonly reason: string | null;
-  readonly peers: VariablePeer[];
-  /**
-   * Whether each ECU uses each variable now (participant, then variable name): information only (it changes neither
-   * how the variable is read nor whether it can be written). Kept apart from `peers`, which holds the declared
-   * definitions, so that a notification replaces this table and leaves `peers` as it is. Every variable in `peers` has
-   * an entry; `active` when the server does not say.
-   */
-  readonly availability: ReadonlyMap<string, ReadonlyMap<string, VariableAvailability>>;
-  /** Number of participants and variables beyond the limit that the server did not keep. */
-  readonly peers_omitted: number;
-  readonly variables_omitted: number;
-}
-
-/** One value read, and when it is from. */
-export interface VariableReading {
-  value: VariableValue;
-  /** Virtual time of the step that read this value (ms). */
-  sampleMs: number;
-  /** The controller's virtual time when this value arrived (ms; null if unknown). */
-  simMs: number | null;
-  /**
-   * Whether this is the value at the paused time. If true, this value includes the steps that began before simMs (it
-   * may be shown as the value at the paused time). If false, it is the last value while running.
-   */
-  paused: boolean;
-  /** The controller's virtual time in nanoseconds from the read that produced this frame (null if unconfirmed). */
-  simNs?: bigint | null;
-  /** Monotonic time_epoch from the read that produced this frame (null if unconfirmed). */
-  timeEpoch?: number | null;
-  /** Whether the controller was in pre-step-0 hold when this frame was produced (null if unspecified). */
-  holding?: boolean | null;
-  /** Virtual time of the step that produced this peer's sample in nanoseconds (null if absent). */
-  sampleNs?: bigint | null;
-  /** Monotonic sample sequence number for this peer (null if absent). */
-  sampleSeq?: bigint | null;
-}
+export type {
+  OperationPeer,
+  OperationView,
+  VariableInfo,
+  VariablePeer,
+  VariableReading,
+  VariableRef,
+  VariableValue,
+  VariablesState,
+  VariablesStatus,
+  WriteAppliedWaitOptions,
+  WriteWaitOptions,
+};
 
 /**
  * The last value of each watched variable: `values[peer]?.[name]`. Variables whose value has not arrived yet are
@@ -146,61 +80,6 @@ export interface WatchProblem {
   message: string;
 }
 
-/** Per-participant state of a write's result (operation). */
-export interface OperationPeer {
-  /** sent, queued, disconnected (in progress); applied, late, rejected, cancelled, invalid, busy, unknown (settled). */
-  readonly state: string;
-  /** Virtual time of the step that applied it (ms). */
-  readonly applied_at_ms: number | null;
-  /** Applied in a step after the requested time. */
-  readonly late: boolean;
-  /** Why it went wrong (English text from the ECU or the Control Server). */
-  readonly reason: string | null;
-  /**
-   * How many of this participant's writes took effect, counted from the first (its writes are those
-   * of the request for it, in order). null: not known.
-   */
-  readonly applied_writes: number | null;
-  /** Position (from 0) of the write that `reason` is about. null: none, or not known. */
-  readonly failed_write: number | null;
-}
-
-/** Result of a write (operation). */
-export interface OperationView {
-  readonly run_id: string;
-  /** Operation number (operation in the `api/write` answer). */
-  readonly seq: number;
-  /**
-   * Overall state: sent, queued (in progress). Once settled, the common state if every participant has the same one
-   * (applied, late, rejected, cancelled, invalid, busy, unknown), mixed if they differ.
-   */
-  readonly state: string;
-  /** Whether it has settled (will not change any more). */
-  readonly done: boolean;
-  readonly peers: Readonly<Record<string, OperationPeer>>;
-}
-
-/** Options of waiting for a low-level queued write to settle (`client.variables.enqueue().applied(options)`). */
-export interface WriteWaitOptions {
-  /**
-   * Watchdog timeout budget (ms; default WRITE_TIMEOUT_MS). Must be a finite number greater than 0.
-   * Suspended while healthy and paused/holding before all target ECUs settle; scaled by slow playback speed and
-   * target ECU step period while advancing towards due; bounded across disconnect/non-sync or past due.
-   */
-  timeoutMs?: number;
-  /** Aborts the wait (`WriteError('no-answer', ..., 'aborted', lastKnownOperation)`). */
-  signal?: AbortSignalLike | undefined;
-}
-
-/** Options of waiting for a high-level queued write to settle (`queued.applied(options)`). */
-export interface WriteAppliedWaitOptions extends WriteWaitOptions {
-  /**
-   * On high-level `Front` writes/waits, allow waiting while the run is stationary paused instead of immediately
-   * rejecting with `'run-paused'` (still bounded by real-time `timeoutMs` and WS disconnect).
-   */
-  allowPausedWait?: boolean;
-}
-
 /**
  * Stages 1+2 result of `client.variables.enqueue`: the server accepted the write and every target ECU has queued it
  * (or settled as `applied`). Call `applied()` for stages 3+4 (waiting for all target ECUs to apply it).
@@ -213,6 +92,21 @@ export interface QueuedOperation {
 
 /** Internal flag for clients which will advance time after confirming queue admission. */
 export const REQUIRE_ALL_QUEUED = Symbol.for('vehicle-sil.require-all-queued');
+
+const writeSendGate = Symbol.for('vehicle-sil.write-send-gate');
+
+/** @internal Attaches a pre-dispatch validity guard to `WriteOptions` without widening the public options type. */
+export function guardedWriteOptions(options: WriteOptions, check: () => unknown): WriteOptions {
+  Object.defineProperty(options, writeSendGate, { value: check });
+  return options;
+}
+
+/** @internal Reads any pre-dispatch validity guard attached via `guardedWriteOptions()`. */
+export function readWriteSendGate(options?: WriteOptions): (() => unknown) | undefined {
+  return (options as (WriteOptions & { [writeSendGate]?: () => unknown }) | undefined)?.[
+    writeSendGate
+  ];
+}
 
 /** Options of a write. */
 export interface WriteOptions {

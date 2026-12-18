@@ -1,20 +1,22 @@
 import { Signal, WritableSignal, computed, effect, signal, untracked } from '@angular/core';
-import {
-  CanFilterParams,
+import type {
   CanFrame,
-  CanFramePredicate,
-  CanJ1939MessageDetailResponse,
-  CanJ1939MessageFilterParams,
   CanJ1939MessageItem,
-  CanJ1939MessagePredicate,
   CanMonitorMeta,
-  CanQueryController,
-  CanQueryState,
-  CanRunSummaryResponse,
   CanVisibilityState,
-  MAX_WINDOW_ROWS,
-  VariablesState,
 } from '@vehicle-sil/gui-client';
+import {
+  MAX_WINDOW_ROWS,
+  type CanFilterParams,
+  type CanFramePredicate,
+  type CanJ1939MessageDetailResponse,
+  type CanJ1939MessageFilterParams,
+  type CanJ1939MessagePredicate,
+  type CanQueryController,
+  type CanQueryState,
+  type CanRunSummaryResponse,
+} from '@vehicle-sil/gui-client/can';
+import type { VariablesState } from '@vehicle-sil/gui-client/low';
 import { CanMonitor } from '../core/session/can-monitor';
 import { ServerConnection } from '../core/session/server-connection';
 import { SimulationTime } from '../core/session/simulation-time';

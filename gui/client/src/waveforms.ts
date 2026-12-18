@@ -1,4 +1,5 @@
 import { clientErrorSink, type GuiClient } from './client';
+import { tryGetLowClient } from './front-low';
 import { ActionError, type Front } from './front-types';
 import { refOf } from './front-variable';
 import { Writable, subscribeReadable, type Readable } from './values';
@@ -23,15 +24,20 @@ function resolveClient(clientOrFront: GuiClient | Front): GuiClient {
       'refused',
     );
   }
-  const client = 'low' in clientOrFront ? clientOrFront.low : clientOrFront;
-  if (typeof client !== 'object' || client === null) {
+  const low = tryGetLowClient(clientOrFront);
+  if (low) return low;
+  const candidate = clientOrFront as Partial<GuiClient>;
+  if (
+    typeof candidate.variables?.watch !== 'function' ||
+    typeof candidate.session?.currentTarget !== 'function'
+  ) {
     throw new ActionError(
       'invalid-argument',
       'createWaveforms requires a GuiClient or Front instance',
       'refused',
     );
   }
-  return client;
+  return clientOrFront as GuiClient;
 }
 
 /** Keeps histories for the selected signals of the current run in selection order. */

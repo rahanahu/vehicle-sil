@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
-import { BATCH_MS, ServerMessage } from '@vehicle-sil/gui-client';
+import { BATCH_MS, getLowClient } from '@vehicle-sil/gui-client/low';
+import type { ServerMessage } from '@vehicle-sil/gui-client/protocol';
 import { backoffMs } from '@vehicle-sil/gui-client/internal';
 import {
   FakeWebSockets,
@@ -7,7 +8,7 @@ import {
   webSocketExamples,
 } from '@vehicle-sil/gui-client/testing';
 import { AuthToken } from '../auth/auth-token';
-import { SOCKET_FACTORY } from './gui-client';
+import { GUI_CLIENT, GUI_FRONT, SOCKET_FACTORY } from './gui-client';
 import { ServerConnection } from './server-connection';
 import { RunInputLifetime } from './run-input-lifetime';
 
@@ -130,5 +131,24 @@ describe('ServerConnection', () => {
     fake.last().open();
     TestBed.resetTestingModule();
     expect(fake.last().closedByClient).toBe(true);
+  });
+
+  it('binds GUI_CLIENT to GUI_FRONT via getLowClient with zero double-connect and permanent seal on close', () => {
+    const front = TestBed.inject(GUI_FRONT);
+    const client = TestBed.inject(GUI_CLIENT);
+    expect(client).toBe(getLowClient(front));
+    expect('low' in front).toBe(false);
+    // autoConnect: false means no socket is opened until ServerConnection starts it.
+    expect(fake.sockets).toHaveLength(0);
+
+    TestBed.inject(ServerConnection);
+    expect(fake.sockets).toHaveLength(1);
+    fake.last().open();
+
+    // Closing the root injector calls front.close() and permanently seals the owned GuiClient.
+    TestBed.resetTestingModule();
+    expect(fake.last().closedByClient).toBe(true);
+    client.connect();
+    expect(fake.sockets).toHaveLength(1);
   });
 });

@@ -1,3 +1,5 @@
+import { createFrontWithTransport } from '../front';
+import { getLowClient } from '../front-low';
 import type { SessionView } from '../session-state';
 import { settle } from '../testing/elements-harness';
 import { FakeHttp } from '../testing/fake-http';
@@ -16,7 +18,7 @@ import {
   makeVariablesSummary,
 } from '../testing/variables-harness';
 import { userEvent } from 'vitest/browser';
-import { ActionError, createFront } from '../index';
+import { ActionError } from '../index';
 import type { Front, ValueCondition, VariableInfo } from '../index';
 import { fakeFront, viewOf } from './fake-front';
 import { scope } from './test-scope';
@@ -102,7 +104,7 @@ async function openRealFront(
   const defaultRunId = opts.runId ?? 1;
   const http = new FakeHttp();
   const sockets = new FakeWebSockets();
-  const front = createFront({
+  const front = createFrontWithTransport({
     baseUrl: 'http://127.0.0.1:8080',
     http: http.transport,
     socket: sockets.factory,
@@ -111,7 +113,7 @@ async function openRealFront(
     },
   });
   openRealFronts.push(front);
-  front.low.connect();
+  getLowClient(front).connect();
   sockets.last().open();
   const deliver = createStreamDeliver(() => sockets.last());
   await deliver(
@@ -2287,7 +2289,7 @@ describe('<vsil-meter>', () => {
   it('ignores late retired Run A watch_id values frames on both <vsil-value> and <vsil-meter> via real createFront + FakeWebSockets', async () => {
     const http = new FakeHttp();
     const sockets = new FakeWebSockets();
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: 'http://test.invalid/',
       token: 'tok',
       http: http.transport,

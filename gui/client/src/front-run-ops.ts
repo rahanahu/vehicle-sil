@@ -34,7 +34,7 @@ import {
 } from './front-types';
 import { refOf } from './front-variable';
 import type { CloseWaitHook } from './front-wait';
-import { HttpError, type HttpRequest, type HttpTransport } from './http';
+import { HttpError, type HttpRequest, type HttpTransport, attachRequestHooks } from './http';
 import {
   type CanFramesQueryParams,
   type CanJ1939MessageItem,
@@ -473,9 +473,20 @@ function sendPinnedHttp<T>(
     }
     if (settled) return;
 
-    handedOff = true;
     try {
-      ctx.http({ ...req, signal: reqAc.signal }, (outcome) => {
+      const dispatchReq = attachRequestHooks(
+        { ...req, signal: reqAc.signal },
+        {
+          beforeDispatch: () =>
+            settled
+              ? new ActionError('aborted', `${opLabel} was aborted before it was sent`, 'refused')
+              : (hooks?.preSendCheck?.() ?? null),
+          onDispatch: () => {
+            handedOff = true;
+          },
+        },
+      );
+      ctx.http(dispatchReq, (outcome) => {
         if (settled) return;
         if (!outcome.ok) {
           finishErr(actionError(outcome.error, ctx.target.run_id));

@@ -1,4 +1,5 @@
 import { clientPartsOf } from './client';
+import { getLowClient } from './front-low';
 import { isAbortSignalLike } from './variables';
 import { isRunBusy } from './front-staged';
 // Stateful, DOM-independent launch draft coordinator (`createLaunchDraft`).
@@ -45,12 +46,13 @@ import {
   type ScenariosListState,
   type SpeedLimitsInfo,
 } from './launch-draft-rules';
-import type { AppInfo, CheckResult, ScenarioFile } from './protocol';
+import type { AppInfo, CheckResult, ScenarioFile } from './protocol-public';
 import { createRunInputLifetime } from './run-input-lifetime';
-import { sameRunTarget, type RunTarget } from './session';
+import { sameRunTarget } from './session';
+import type { RunTarget } from './run-target';
 import { isRunActive } from './session-state';
 import { type ErrorSink, type Readable, Writable, rethrowLater, shallowEqual } from './values';
-import type { VariableRef } from './variables';
+import type { VariableRef } from './variable-data-types';
 
 /** Check state projection inside `LaunchDraftSnapshot`. */
 export interface LaunchDraftCheckSnapshot {
@@ -249,6 +251,7 @@ function startPatch(intent: Intent): LaunchDraftPatch {
 
 /** Creates an independent `LaunchDraft` instance bound to `front` (never closes `front` on `dispose()`). */
 export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): LaunchDraft {
+  const low = getLowClient(front);
   const onError = options?.onError ?? rethrowLater;
   let mode: LaunchFileMode = options?.mode ?? 'selector';
   const fixedFile = mode === 'fixed' ? (options?.file ?? null) : null;
@@ -273,7 +276,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   const deferCheckWhileRunning = options?.deferCheckWhileRunning ?? checkMode === 'auto';
   const loadScenarios = options?.loadScenarios ?? 'auto';
   const preferredSpeedSource = options?.preferredSpeed ?? null;
-  const lifetime = createRunInputLifetime(front.low);
+  const lifetime = createRunInputLifetime(low);
 
   const initial = options?.initial;
   let coreState: LaunchDraftCoreState = createInitialLaunchDraftState(initial, fixedFile);
@@ -357,14 +360,14 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   };
 
   const currentStatusFile = (): string | null => {
-    const raw = front.status.get().file ?? front.low.app.get()?.initial_file ?? null;
+    const raw = front.status.get().file ?? low.app.get()?.initial_file ?? null;
     return typeof raw === 'string' && raw.length > 0 ? raw : null;
   };
 
   const stagingCheck = (): CheckResult | null => {
     const file = currentSnapshot().file;
     if (!file) return null;
-    const session = front.low.session.session.get();
+    const session = low.session.session.get();
     const check = checkResult ?? (session?.file === file ? session.check : null);
     if ((check?.variant ?? null) !== coreState.selection.variant) return null;
     return check?.file && check.file !== file ? null : check;
@@ -453,8 +456,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     // Always read front.status and front.controls fresh together inside one recompute.
     const status = front.status.get();
     const controls = front.controls.get();
-    const statusFile = status.file ?? front.low.app.get()?.initial_file ?? null;
-    const inputs = planInputs(preferredSpeed, statusFile, front.low.limits.get());
+    const statusFile = status.file ?? low.app.get()?.initial_file ?? null;
+    const inputs = planInputs(preferredSpeed, statusFile, low.limits.get());
     const built = planLaunch(state, inputs);
 
     const reqKey = built.checkRequest?.key ?? null;
@@ -872,7 +875,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       );
     }
 
-    return front.low.scenarios(file, { signal: ac.signal }).then(
+    return low.scenarios(file, { signal: ac.signal }).then(
       (list) => {
         if (disposed) {
           throw new ActionError('closed', 'the launch draft was disposed', 'refused');
@@ -1194,8 +1197,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   const unsubs: (() => void)[] = [
     front.status.subscribe(onExternalUpdate),
     front.controls.subscribe(onExternalUpdate),
-    front.low.app.subscribe(onExternalUpdate),
-    front.low.limits.subscribe(onExternalUpdate),
+    low.app.subscribe(onExternalUpdate),
+    low.limits.subscribe(onExternalUpdate),
   ];
   if (preferredSpeedSource) {
     unsubs.push(
@@ -1638,7 +1641,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
     resetRun: async (target, resetOptions) => {
       const pin = lifetime.capture();
-      const sessionSource = front.low.session.session;
+      const sessionSource = low.session.session;
       const session = sessionSource.get();
       const startPaused = resetOptions?.start_paused ?? coreState.selection.start_paused;
       const signal = resetOptions?.signal;
@@ -1674,12 +1677,12 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         throw new ActionError('invalid-argument', 'invalid signal', 'refused');
       }
       const startInProgress = () =>
-        front.low.run.starting.get() || clientPartsOf(front.low)?.lifecycleGate.isActive();
+        low.run.starting.get() || clientPartsOf(low)?.lifecycleGate.isActive();
       if (startInProgress()) throw new ActionError('busy', 'start in progress', 'refused');
       const run = front.run.attach(pin.target);
       if (
         run.staged_operation !== null ||
-        sameRunTarget(clientPartsOf(front.low)?.runControl.missingParameters ?? null, pin.target)
+        sameRunTarget(clientPartsOf(low)?.runControl.missingParameters ?? null, pin.target)
       ) {
         throw new ActionError(
           'reset-parameters-unavailable',
@@ -1732,7 +1735,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         return null;
       };
       const recheck = () => {
-        const error = validatePin() ?? validateLimits(front.low.limits.get());
+        const error = validatePin() ?? validateLimits(low.limits.get());
         if (error) ac.abort(error);
       };
       const onAbort = () => ac.abort(resetError('aborted', 'reset was aborted'));
@@ -1751,13 +1754,13 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       };
       mutationListeners.add(onDraftAbort);
       const subscriptions = [
-        front.low.run.starting.subscribe((busy) => {
+        low.run.starting.subscribe((busy) => {
           if (busy) ac.abort(resetError('busy', 'concurrent start before handoff'));
         }),
         sessionSource.subscribe(recheck),
-        front.low.limits.subscribe(recheck),
+        low.limits.subscribe(recheck),
         front.status.subscribe(recheck),
-        front.low.connection.epoch.subscribe(recheck),
+        low.connection.epoch.subscribe(recheck),
       ];
       let detached = false;
       const detach = () => {
@@ -1799,7 +1802,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         if (startInProgress()) throw resetError('busy', 'start in progress');
         if (
           run.staged_operation !== null ||
-          sameRunTarget(clientPartsOf(front.low)?.runControl.missingParameters ?? null, pin.target)
+          sameRunTarget(clientPartsOf(low)?.runControl.missingParameters ?? null, pin.target)
         )
           throw resetError('reset-parameters-unavailable', 'cannot reproduce Step-0');
         if (isRunActive(sessionSource.get())) {
@@ -1861,8 +1864,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
       const initialSnap = buildSnapshot(readPreferredSpeed());
       const initialCtrl = front.controls.get().start;
-      const entryInstance = front.low.session.currentInstance();
-      const entryRunId = front.low.session.session.get()?.id ?? null;
+      const entryInstance = low.session.currentInstance();
+      const entryRunId = low.session.session.get()?.id ?? null;
       const currentBlock = startBlock(signal);
       if (currentBlock) throw currentBlock;
       if (entryRevision !== revision || before !== currentSnapshot()) {
@@ -1892,8 +1895,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
       const entryStartKey = initialSnap.startRequest.key;
       const hasSessionDrifted = (): boolean =>
-        front.low.session.currentInstance() !== entryInstance ||
-        (front.low.session.session.get()?.id ?? null) !== entryRunId;
+        low.session.currentInstance() !== entryInstance ||
+        (low.session.session.get()?.id ?? null) !== entryRunId;
       const preSendAc = new AbortController();
       let preSendAbortError: ActionError | null = null;
 
@@ -2008,12 +2011,12 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       try {
         // Attach abort listeners BEFORE commit() so synchronous re-entry inside subscribers is caught.
         mutationListeners.add(onDraftAbort);
-        stopSessionWatch = front.low.session.session.subscribe(onSessionDrift);
+        stopSessionWatch = low.session.session.subscribe(onSessionDrift);
         stopStatusWatch = front.status.subscribe(onSessionDrift);
         signal?.addEventListener('abort', onCallerAbort, { once: true });
         commit();
 
-        // Re-check all pre-send guards after commit() before calling front.stopCanMonitor().
+        // Re-check all pre-send guards after commit() before calling front.canMonitor.stop().
         checkPreSend();
         if (currentSnapshot().startRequest?.key !== entryStartKey) {
           throw new ActionError(
@@ -2024,7 +2027,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         }
 
         // Pre-send Phase A: stop external CAN monitor
-        await racePreSend(front.stopCanMonitor());
+        await racePreSend(front.canMonitor.stop());
 
         // Pre-send Phase B: wait for server controls to clear the monitor block
         const waitResult = await waitUntilMonitorCleared(monitorTimeoutMs, preSendAc.signal);

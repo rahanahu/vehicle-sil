@@ -16,15 +16,10 @@ import { MatCardModule } from '@angular/material/card';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelectChange, MatSelectModule } from '@angular/material/select';
-import {
-  ActionError,
-  CheckResult,
-  Finding,
-  errorMessage,
-  isRunActive,
-  resolveDefaultFileSelection,
-  severityRank,
-} from '@vehicle-sil/gui-client';
+import { ActionError, type CheckResult, type Finding } from '@vehicle-sil/gui-client';
+import { resolveDefaultFileSelection } from '@vehicle-sil/gui-client/ui';
+import { errorMessage, isRunActive } from '@vehicle-sil/gui-client/low';
+import { severityRank } from '@vehicle-sil/gui-client/protocol';
 import { AuthToken } from '../core/auth/auth-token';
 import { GUI_FRONT } from '../core/session/gui-client';
 import { RunCommands } from '../core/session/run-commands';

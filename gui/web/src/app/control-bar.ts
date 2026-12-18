@@ -14,13 +14,9 @@ import {
 } from '@angular/core';
 import { MatDialog, MatDialogRef } from '@angular/material/dialog';
 import { Router } from '@angular/router';
-import {
-  DraftSpeed,
-  RunTarget,
-  isRunActive,
-  isScenarioHandedOver,
-  normalizeNumberText,
-} from '@vehicle-sil/gui-client';
+import type { DraftSpeed, RunTarget } from '@vehicle-sil/gui-client';
+import { normalizeNumberText } from '@vehicle-sil/gui-client/ui';
+import { isRunActive, isScenarioHandedOver } from '@vehicle-sil/gui-client/low';
 import { MeasurePipe, formatMeasure } from './core/format/measure-pipe';
 import { ANSWER_TIMEOUT } from './core/session/gui-client';
 import { RunAction } from './core/session/run-action';

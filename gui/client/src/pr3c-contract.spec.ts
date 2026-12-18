@@ -1,12 +1,8 @@
+import { getLowClient } from './front-low';
 import { clientVariableBinder } from './client';
-import { createFront, watch } from './front';
-import {
-  createMomentary,
-  createManualInputs,
-  type FrontConnectionOptions,
-  type RangeInputLike,
-  type VariableGroupSnapshot,
-} from './index';
+import { watch, createFrontWithTransport } from './front';
+import { createMomentary } from './ui';
+import type { FrontConnectionOptions, RangeInputLike, VariableGroupSnapshot } from './index';
 import { createPanelVariableHandle } from './panel';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -374,7 +370,7 @@ describe('PR3c contract reproducers and regressions', () => {
     it('rejects a range manual-input scope belonging to another client', async () => {
       const first = await running();
       const second = await running();
-      const manual = createManualInputs(second.front);
+      const manual = second.front.createManualInputs();
       try {
         expect(() =>
           first.front.variable('Engine.throttle').bindRange(new FakeRangeInput(), { manual }),
@@ -561,7 +557,7 @@ describe('PR3c contract reproducers and regressions', () => {
       const http = new FakeHttp();
       const fake = new FakeWebSockets();
       const ac = new AbortController();
-      createFront({
+      createFrontWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         http: http.transport,
@@ -577,7 +573,7 @@ describe('PR3c contract reproducers and regressions', () => {
       // Explicit autoConnect: false defers connection
       const http2 = new FakeHttp();
       const fake2 = new FakeWebSockets();
-      const deferred = createFront({
+      const deferred = createFrontWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         http: http2.transport,
@@ -593,7 +589,7 @@ describe('PR3c contract reproducers and regressions', () => {
       const rig = await running();
       await rig.deliver(makeReadyVarsMsg('1'));
       const thr = rig.front.variable('Engine.throttle');
-      const binder = clientVariableBinder(rig.front.low)!;
+      const binder = clientVariableBinder(getLowClient(rig.front))!;
       const token = binder.beginCompoundStep();
       expect(token).not.toBeNull();
       thr.writeLatest(42);
@@ -606,9 +602,9 @@ describe('PR3c contract reproducers and regressions', () => {
     it('uses snake_case on OperationView, OperationPeer, WriteResult, QueuedWrite, and VariablesState', async () => {
       const rig = await running();
       await rig.deliver(makeReadyVarsMsg('1'));
-      expect(rig.front.low.variables.state.get().run_id).toBe('1');
-      expect(rig.front.low.variables.state.get().peers_omitted).toBe(0);
-      expect(rig.front.low.variables.state.get().variables_omitted).toBe(0);
+      expect(getLowClient(rig.front).variables.state.get().run_id).toBe('1');
+      expect(getLowClient(rig.front).variables.state.get().peers_omitted).toBe(0);
+      expect(getLowClient(rig.front).variables.state.get().variables_omitted).toBe(0);
 
       const thr = rig.front.variable('Engine.throttle');
       const p = thr.enqueue(33);
@@ -621,7 +617,7 @@ describe('PR3c contract reproducers and regressions', () => {
       const res = await appliedP;
       expect(res.run_id).toBe('1');
       expect(res.applied_at_ms).toBe(520);
-      const op = rig.front.low.variables.operations.get()[0];
+      const op = getLowClient(rig.front).variables.operations.get()[0];
       expect(op.run_id).toBe('1');
       expect(op.peers['Engine'].applied_at_ms).toBe(520);
       expect(op.peers['Engine'].applied_writes).toBeNull();
@@ -842,7 +838,7 @@ describe('PR3c contract reproducers and regressions', () => {
       const errors: unknown[] = [];
       const http = new FakeHttp();
       const fake = new FakeWebSockets();
-      const front = createFront({
+      const front = createFrontWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         http: http.transport,
@@ -850,7 +846,7 @@ describe('PR3c contract reproducers and regressions', () => {
         autoConnect: false,
         onError: (err) => errors.push(err),
       });
-      front.low.connect();
+      getLowClient(front).connect();
       const sock = fake.sockets[0];
       sock.open();
       sock.send({ ...helloMsg({ session: summary({ id: '1' }) }), stream_seq: 1 });
@@ -1030,9 +1026,11 @@ describe('PR3c contract reproducers and regressions', () => {
       const thr = rig.front.variable('Engine.throttle');
       const stop1 = thr.subscribe(() => undefined, { periodMs: 100 });
       await rig.turn();
-      const origWatch = rig.front.low.variables.watch.bind(rig.front.low.variables);
+      const origWatch = getLowClient(rig.front).variables.watch.bind(
+        getLowClient(rig.front).variables,
+      );
       const watchSpy = vi
-        .spyOn(rig.front.low.variables, 'watch')
+        .spyOn(getLowClient(rig.front).variables, 'watch')
         .mockImplementationOnce(() => {
           throw new Error('watch boom');
         })
@@ -1482,7 +1480,7 @@ describe('PR3c contract reproducers and regressions', () => {
       await rig.deliver(makeReadyVarsMsg('1'));
       const throttle = rig.front.variable('Engine.throttle');
       const group = rig.front.variables({ throttle: 'Engine.throttle' });
-      const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+      const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
       const seenViews: { writing: boolean; pending_value: unknown; display_value: unknown }[] = [];
       const stopVar = throttle.subscribe((v) => {
         seenViews.push({
@@ -1655,7 +1653,7 @@ describe('PR3c contract reproducers and regressions', () => {
       const rig = await running();
       await rig.deliver(makeReadyVarsMsg('1'));
       const throttle = rig.front.variable('Engine.throttle');
-      const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+      const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
       const stopVar = throttle.subscribe(() => undefined);
 
       try {
@@ -1767,7 +1765,10 @@ describe('PR3c contract reproducers and regressions', () => {
       await rig.deliver(makeReadyVarsMsg('1'));
       const throttle = rig.front.variable('Engine.throttle');
       const mode = rig.front.variable('Engine.mode');
-      const lowThrottle = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+      const lowThrottle = getLowClient(rig.front).variables.bind({
+        peer: 'Engine',
+        name: 'throttle',
+      });
       const stopVar = throttle.subscribe(() => undefined);
 
       try {
@@ -1918,11 +1919,11 @@ describe('PR3c contract reproducers and regressions', () => {
         await rig.deliver(makeOperationMsg(8, 'applied', true));
 
         // (e) silentView explicit write in-flight -> writeLatest(77, { signal }) -> abort() MUST NOT attribute silentView to pending
-        const binder = clientVariableBinder(rig.front.low)!;
+        const binder = clientVariableBinder(getLowClient(rig.front))!;
         const silentP = binder.enqueueExplicit(
           { Engine: { throttle: 75 } },
           {
-            pinnedTarget: rig.front.low.session.currentTarget(),
+            pinnedTarget: getLowClient(rig.front).session.currentTarget(),
             checkGate: () => null,
             silentView: true,
           },
@@ -1953,7 +1954,10 @@ describe('PR3c contract reproducers and regressions', () => {
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
         const group = rig.front.variables({ throttle: 'Engine.throttle' });
-        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         const ac = new AbortController();
         let abortedOnSending20 = false;
 
@@ -2045,7 +2049,7 @@ describe('PR3c contract reproducers and regressions', () => {
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
         const group = rig.front.variables({ throttle: 'Engine.throttle' });
-        const binder = clientVariableBinder(rig.front.low)!;
+        const binder = clientVariableBinder(getLowClient(rig.front))!;
         const ctrl = createMomentary(rig.front, 'Engine.throttle', {
           on: 50,
           off: 0,
@@ -2120,7 +2124,7 @@ describe('PR3c contract reproducers and regressions', () => {
       await rig.deliver(makeReadyVarsMsg('1'));
       const throttle = rig.front.variable('Engine.throttle');
       const group = rig.front.variables({ throttle: 'Engine.throttle' });
-      const binder = clientVariableBinder(rig.front.low)!;
+      const binder = clientVariableBinder(getLowClient(rig.front))!;
       const varLog: { writing: boolean; pending_value: unknown }[] = [];
       const grpLog: { writing: boolean; pending_value: unknown }[] = [];
       const stopVar = throttle.subscribe((v) => {
@@ -2137,7 +2141,7 @@ describe('PR3c contract reproducers and regressions', () => {
         const silentP = binder.enqueueExplicit(
           { Engine: { throttle: 75 } },
           {
-            pinnedTarget: rig.front.low.session.currentTarget(),
+            pinnedTarget: getLowClient(rig.front).session.currentTarget(),
             checkGate: () => null,
             silentView: true,
           },
@@ -2172,7 +2176,10 @@ describe('PR3c contract reproducers and regressions', () => {
           await rig.deliver(makeReadyVarsMsg('1'));
           const throttle = rig.front.variable('Engine.throttle');
           const group = rig.front.variables({ throttle: 'Engine.throttle' });
-          const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+          const lowBind = getLowClient(rig.front).variables.bind({
+            peer: 'Engine',
+            name: 'throttle',
+          });
           let triggered40 = false;
 
           const stopVar = throttle.subscribe((v) => {
@@ -2289,7 +2296,7 @@ describe('PR3c contract reproducers and regressions', () => {
           const nextSeq = () => ++streamSeq;
           const http = new FakeHttp();
           const fake = new FakeWebSockets();
-          const front = createFront({
+          const front = createFrontWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
             http: http.transport,
@@ -2342,7 +2349,7 @@ describe('PR3c contract reproducers and regressions', () => {
             }
           };
 
-          front.low.connect();
+          getLowClient(front).connect();
           const sock1 = fake.last();
           sock1.open();
           await syncSameRun(sock1);
@@ -2353,7 +2360,7 @@ describe('PR3c contract reproducers and regressions', () => {
             throttle: 'Engine.throttle',
             mode: 'Engine.mode',
           });
-          const lowBind = front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+          const lowBind = getLowClient(front).variables.bind({ peer: 'Engine', name: 'throttle' });
           const slider = new FakeRangeInput();
           const unbindSlider = throttle.bindRange(slider);
           const varLog: {
@@ -2388,7 +2395,7 @@ describe('PR3c contract reproducers and regressions', () => {
               } else if (mode === 'ws_fail_reconnect') {
                 sock1.fail();
               } else {
-                front.low.close();
+                getLowClient(front).close();
               }
             }
           });
@@ -2479,7 +2486,7 @@ describe('PR3c contract reproducers and regressions', () => {
             if (mode === 'ws_fail_reconnect') {
               await vi.advanceTimersByTimeAsync(1_000);
             } else {
-              front.low.connect();
+              getLowClient(front).connect();
             }
             const sock2 = fake.last();
             expect(sock2).not.toBe(sock1);
@@ -2570,7 +2577,7 @@ describe('PR3c contract reproducers and regressions', () => {
           const nextSeq = () => ++streamSeq;
           const http = new FakeHttp();
           const fake = new FakeWebSockets();
-          const front = createFront({
+          const front = createFrontWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
             http: http.transport,
@@ -2623,14 +2630,14 @@ describe('PR3c contract reproducers and regressions', () => {
             }
           };
 
-          front.low.connect();
+          getLowClient(front).connect();
           const sock1 = fake.last();
           sock1.open();
           await syncSameRun(sock1);
 
           const throttle = front.variable('Engine.throttle');
           const group = front.variables({ throttle: 'Engine.throttle' });
-          const lowBind = front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+          const lowBind = getLowClient(front).variables.bind({ peer: 'Engine', name: 'throttle' });
 
           let triggeredOnSending20 = false;
           const stopVar = throttle.subscribe((v) => {
@@ -2642,7 +2649,7 @@ describe('PR3c contract reproducers and regressions', () => {
             ) {
               triggeredOnSending20 = true;
               if (disconnect === 'low_close') {
-                front.low.close();
+                getLowClient(front).close();
               } else {
                 sock1.fail();
               }
@@ -2679,7 +2686,7 @@ describe('PR3c contract reproducers and regressions', () => {
             if (disconnect === 'ws_fail') {
               await vi.advanceTimersByTimeAsync(1_000);
             } else {
-              front.low.connect();
+              getLowClient(front).connect();
             }
             const sock2 = fake.last();
             expect(sock2).not.toBe(sock1);
@@ -2731,7 +2738,7 @@ describe('PR3c contract reproducers and regressions', () => {
           const nextSeq = () => ++streamSeq;
           const http = new FakeHttp();
           const fake = new FakeWebSockets();
-          const front = createFront({
+          const front = createFrontWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
             http: http.transport,
@@ -2784,14 +2791,14 @@ describe('PR3c contract reproducers and regressions', () => {
             }
           };
 
-          front.low.connect();
+          getLowClient(front).connect();
           const sock1 = fake.last();
           sock1.open();
           await syncSameRun(sock1);
 
           const throttle = front.variable('Engine.throttle');
           const group = front.variables({ throttle: 'Engine.throttle' });
-          const lowBind = front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+          const lowBind = getLowClient(front).variables.bind({ peer: 'Engine', name: 'throttle' });
 
           let triggeredOnSending20 = false;
           const stopVar = throttle.subscribe((v) => {
@@ -2805,7 +2812,7 @@ describe('PR3c contract reproducers and regressions', () => {
               if (disconnect === 'front_close') {
                 front.close();
               } else if (disconnect === 'low_close') {
-                front.low.close();
+                getLowClient(front).close();
               } else {
                 sock1.fail();
               }
@@ -2858,7 +2865,7 @@ describe('PR3c contract reproducers and regressions', () => {
             if (disconnect === 'ws_fail') {
               await vi.advanceTimersByTimeAsync(1_000);
             } else {
-              front.low.connect();
+              getLowClient(front).connect();
             }
             const sock2 = fake.last();
             expect(sock2).not.toBe(sock1);
@@ -2903,7 +2910,7 @@ describe('PR3c contract reproducers and regressions', () => {
         const nextSeq = () => ++streamSeq;
         const http = new FakeHttp();
         const fake = new FakeWebSockets();
-        const front = createFront({
+        const front = createFrontWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           http: http.transport,
@@ -2913,7 +2920,7 @@ describe('PR3c contract reproducers and regressions', () => {
             throw err;
           },
         });
-        front.low.connect();
+        getLowClient(front).connect();
         const sock1 = fake.last();
         sock1.open();
         sock1.send({ ...helloMsg({ session: summary({ id: '1' }) }), stream_seq: nextSeq() });
@@ -3068,7 +3075,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         const observedStatuses: { kind: string; value?: unknown }[] = [];
         const stop = throttle.subscribe((v) => {
           observedStatuses.push({
@@ -3159,7 +3169,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         try {
           throttle.writeLatest(10);
           const post10 = rig.http.expectOne('api/write');
@@ -3195,7 +3208,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         try {
           throttle.writeLatest(10, { atMs: 500, late: 'reject' });
           const post10 = rig.http.expectOne('api/write');
@@ -3269,7 +3285,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         try {
           throttle.writeLatest(10, { atMs: 500, late: 'reject' });
           const post10 = rig.http.expectOne('api/write');
@@ -3309,7 +3328,7 @@ describe('PR3c contract reproducers and regressions', () => {
       const rig = await running();
       await rig.deliver(makeReadyVarsMsg('1'));
       const throttle = rig.front.variable('Engine.throttle');
-      const binder = clientVariableBinder(rig.front.low)!;
+      const binder = clientVariableBinder(getLowClient(rig.front))!;
 
       // 1. writeLatest(10) -> enqueue(20) -> writeLatest(30) under Q -> W(late) -> H sends [10, 20, 30]
       throttle.writeLatest(10, { atMs: 500, late: 'reject' });
@@ -3358,7 +3377,7 @@ describe('PR3c contract reproducers and regressions', () => {
         operation: { seq: 4, state: 'late' },
       });
 
-      const lowP = rig.front.low.variables.enqueue(
+      const lowP = getLowClient(rig.front).variables.enqueue(
         { Engine: { throttle: 45 } },
         { atMs: 500, late: 'reject' },
       );
@@ -3386,7 +3405,7 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const binder = clientVariableBinder(rig.front.low)!;
+        const binder = clientVariableBinder(getLowClient(rig.front))!;
         const ac30 = new AbortController();
         let triggered = false;
         let compoundDuringCallback: symbol | null = Symbol('unset');
@@ -3458,8 +3477,11 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
-        const binder = clientVariableBinder(rig.front.low)!;
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
+        const binder = clientVariableBinder(getLowClient(rig.front))!;
         let triggered = false;
         const expectedKind = outcome === 'applied' ? 'applied' : 'failed';
 
@@ -3517,8 +3539,11 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = rig.front.low.variables.bind({ peer: 'Engine', name: 'throttle' });
-        const binder = clientVariableBinder(rig.front.low)!;
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
+        const binder = clientVariableBinder(getLowClient(rig.front))!;
         let triggered = false;
 
         const stop = throttle.subscribe((v) => {
@@ -3529,7 +3554,7 @@ describe('PR3c contract reproducers and regressions', () => {
             } else if (action === 'front-close') {
               rig.front.close();
             } else {
-              rig.front.low.close();
+              getLowClient(rig.front).close();
             }
           }
         });

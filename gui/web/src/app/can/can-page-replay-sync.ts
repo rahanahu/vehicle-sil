@@ -10,7 +10,8 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Router } from '@angular/router';
-import { CanFrame, CanJ1939MessageItem, CanQueryState } from '@vehicle-sil/gui-client';
+import type { CanFrame, CanJ1939MessageItem } from '@vehicle-sil/gui-client';
+import type { CanQueryState } from '@vehicle-sil/gui-client/can';
 import { EMPTY, Subject, map, switchMap, takeUntil } from 'rxjs';
 import {
   TimelineCompareStore,

@@ -244,17 +244,17 @@ echo "$RUN_JSON"
 
 Values arrive over WebSocket, so `curl` cannot read them. Read the value with Node.js (22 or later) and the same library as the screen.
 
-Copy the library file to the project directory (it is in `$TOOLS/client/` of the tools, and in `build/gui-client/` of the repository):
+Copy the `client/` directory (including `chunks/`) to the project directory (it is in `$TOOLS/client/` of the tools, and in `build/gui-client/` of the repository):
 
 ```sh
-cp "$TOOLS/client/vehicle-sil-gui-client.mjs" .
+cp -r "$TOOLS/client" .
 ```
 
-Save the following as `read-value.mjs` in the project directory (`connect()` extracts `#token=` from the printed URL via `parseServerUrl()`, and `{ waitForSync: true }` waits for the initial WebSocket sync):
+Save the following as `read-value.mjs` in the project directory (`connect()` extracts `#token=` from the printed URL, and `{ waitForSync: true }` waits for the initial WebSocket sync):
 
 ```js
 // Read the value of a variable once with the same library as your screen, and print it (Node 22 or later).
-import { connect, until } from './vehicle-sil-gui-client.mjs';
+import { connect, until } from './client/vehicle-sil-gui-client.mjs';
 
 const client = await connect(process.env.VEHICLE_SIL_GUI_URL, { waitForSync: true });
 const speed = client.variable('Engine.engine.speed');
@@ -422,6 +422,6 @@ For momentary controls (`true -> false`) and handling `paused` vs `running` stat
 - Add a display, a button or a rule of your own with a script: `main.js` of the template, and "The front door (`connect()`)" in [gui/client/README.md](../../gui/client/README.md#the-front-door-connect). The script uses the same connection as the parts.
 - Build with TypeScript and a framework (React, Vue, Angular and others; the parts are custom elements, so any template can contain them): "A project with a framework" in [examples/gui_starter/README.md](../../examples/gui_starter/README.md#a-project-with-a-framework) (it has a whole run through the front door and an Angular signal)
 - Show the timeline of a scenario run on your screen (one script and one tag, in any framework), or open any existing `.timeline.json` file at `/timeline/` on the running GUI server: "Putting a timeline on your own screen" in [gui-custom-screen.md](../gui-custom-screen.md#putting-a-timeline-on-your-own-screen)
-- Query live or retained CAN and J1939 history from your screen via `createCanQueryController()` or `front.low.queryCanFrames()` / `queryCanJ1939Messages()`: [Recipe 7 in `gui/client/README.md`](../../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-frontlowquerycanframes)
+- Query live or retained CAN and J1939 history from your screen via `createCanQueryController()` (`@vehicle-sil/gui-client/can`) or `getLowClient(front).queryCanFrames()` / `queryCanJ1939Messages()` (`@vehicle-sil/gui-client/low`): [Recipe 7 in `gui/client/README.md`](../../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-getlowclient)
 - Look up the served files, the CSP, the development server and the rules to follow: "Reference for your own screen" in [gui-custom-screen.md](../gui-custom-screen.md#reference-for-your-own-screen)
 - Keep the sample screens and add a part to them: "Custom panels" in [gui-screens.md](../gui-screens.md#custom-panels)

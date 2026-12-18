@@ -1,25 +1,31 @@
+import { decodeCanBatch } from './can-actions';
+import { createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
 import { createClient } from './client';
 import { actionError } from './front-actions';
 import { ActionError } from './front-types';
 import { HttpError, fetchTransport } from './http';
+import type {
+  CanCodecDecodeBatchResponse,
+  CanCodecDecodeResponse,
+  CanCodecDecodeStatus,
+  CanCodecDecodedSignal,
+  CanCodecInfo,
+  CanCodecRegisterResponse,
+  CanCodecSignalState,
+  CanCodecUnregisterResponse,
+  CanCodecsListResponse,
+} from './can-public';
+import type { CanRowDecodeSummary } from './index';
 import {
-  type CanCodecDecodeBatchResponse,
-  type CanCodecDecodeResponse,
-  type CanCodecDecodeStatus,
-  type CanCodecDecodedSignal,
-  type CanCodecInfo,
-  type CanCodecRegisterResponse,
-  type CanCodecSignalState,
-  type CanCodecUnregisterResponse,
-  type CanCodecsListResponse,
-  type CanRowDecodeSummary,
   MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
-  ProtocolError,
-  buildCanCodecsListPath,
-  createFront,
   extractCanCodecConflictDetail,
   extractCanCodecInvalidDetail,
   isCanCodecUnavailableError,
+} from './can-public';
+import {
+  ProtocolError,
+  buildCanCodecsListPath,
   readCanCodecConflictDetail,
   readCanCodecDecodeBatchResponse,
   readCanCodecDecodeResponse,
@@ -29,7 +35,7 @@ import {
   readCanCodecUnregisterResponse,
   readCanCodecsListResponse,
   readCanRowDecodeSummary,
-} from './index';
+} from './protocol-public';
 import { FakeHttp } from './testing/fake-http';
 
 const SAMPLE_CODEC_FILE: CanCodecInfo = {
@@ -359,7 +365,7 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
     it('supports decodeCanBatch on GuiClient and Front with compact CanRowDecodeSummary, codec_revision, max_signals, AbortSignal, and ActionError mapping', async () => {
       expect(MAX_CAN_CODEC_DECODE_BATCH_ITEMS).toBe(2000);
       const http = new FakeHttp();
-      const front = createFront({
+      const front = createFrontWithTransport({
         baseUrl: 'http://127.0.0.1:8765/',
         autoConnect: false,
         http: http.transport,
@@ -396,7 +402,7 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
         ProtocolError,
       );
 
-      const pLow = front.low.decodeCanBatch({
+      const pLow = getLowClient(front).decodeCanBatch({
         max_signals: 4,
         items: [
           {
@@ -418,14 +424,14 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
       expect(lowAns.items[0]?.signals[0].exact).toBe('18446744073709551615');
       expect(lowAns.items[1]).toBeNull();
 
-      const pFront = front.decodeCanBatch({ items: [] }, { timeoutMs: 2500 });
+      const pFront = decodeCanBatch(front, { items: [] }, { timeoutMs: 2500 });
       const rFront = http.expectOne('api/can-codecs/decode-batch');
       expect(rFront.request.timeoutMs).toBe(2500);
       rFront.flush({ codec_revision: 3, items: [] });
       expect(await pFront).toEqual({ codec_revision: 3, items: [] });
 
       // Server refusal maps to ActionError without polluting front.status.problem.
-      const pErr = front.decodeCanBatch({ items: [] });
+      const pErr = decodeCanBatch(front, { items: [] });
       http.expectOne('api/can-codecs/decode-batch').flush(
         {
           error: {
@@ -447,14 +453,14 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
       const preAborted = new AbortController();
       preAborted.abort();
       await expect(
-        front.decodeCanBatch({ items: [] }, { signal: preAborted.signal }),
+        decodeCanBatch(front, { items: [] }, { signal: preAborted.signal }),
       ).rejects.toMatchObject({
         name: 'ActionError',
         code: 'aborted',
         outcome: 'unknown',
       });
       const inFlight = new AbortController();
-      const pAbort = front.decodeCanBatch({ items: [] }, { signal: inFlight.signal });
+      const pAbort = decodeCanBatch(front, { items: [] }, { signal: inFlight.signal });
       const rAbort = http.expectOne('api/can-codecs/decode-batch');
       inFlight.abort();
       rAbort.flush(null, { status: 0, statusText: 'aborted' });

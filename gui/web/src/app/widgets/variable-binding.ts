@@ -11,23 +11,19 @@ import {
 } from '@angular/core';
 import {
   ActionError,
-  BoundVariable,
-  HistoryPoint,
-  Reason,
-  ValueCondition,
-  VariableAvailability,
-  VariableInfo,
-  VariableReading,
-  VariableRef,
-  VariableScalar,
-  VariableValue,
-  WriteBlock,
-  WriteStatus,
-  WriteValue,
-  VariableBinding as ClientBinding,
-  hasRange,
-  sameEditableSchema,
+  type Reason,
+  type ValueCondition,
+  type VariableAvailability,
+  type VariableInfo,
+  type VariableReading,
+  type VariableRef,
+  type VariableValue,
+  type WriteBlock,
+  type WriteStatus,
+  type WriteValue,
 } from '@vehicle-sil/gui-client';
+import { hasRange, sameEditableSchema, type HistoryPoint } from '@vehicle-sil/gui-client/ui';
+import type { BoundVariable, VariableBinding as ClientBinding } from '@vehicle-sil/gui-client/low';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT } from '../core/session/gui-client';
 import { ManualInputScreen } from '../core/session/manual-input-screen';
@@ -90,7 +86,7 @@ export interface VariableBinding {
   /** True when idle/ended and this writable `role: parameter` variable edits Stage-0 staged values. */
   readonly stagingMode: Signal<boolean>;
   /** Currently staged Step-0 value for this parameter variable, if any. */
-  readonly staged: Signal<VariableScalar | undefined>;
+  readonly staged: Signal<WriteValue | undefined>;
   /** 部品ごとに違う、要素の id の頭（aria の結びつけに使う）。 */
   readonly id: string;
   /**

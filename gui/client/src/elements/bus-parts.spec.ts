@@ -1,13 +1,9 @@
+import { getLowClient } from '../front-low';
 import { deferred, settle } from '../testing/elements-harness';
-import { ActionError, WriteError } from '../index';
-import type {
-  OperationView,
-  QueuedOperation,
-  SessionView,
-  VariableInfo,
-  VariablePeer,
-  WatchValues,
-} from '../index';
+import { ActionError } from '../index';
+import { WriteError } from '../low';
+import type { OperationView, VariableInfo, VariablePeer } from '../index';
+import type { QueuedOperation, SessionView, WatchValues } from '../low';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';
@@ -804,8 +800,8 @@ describe('<vsil-bus-gates>', () => {
     startRunning(front, [peer], r1Values);
 
     let currentWatchValues: WatchValues = r1Values;
-    const origWatch = front.low.variables.watch;
-    front.low.variables.watch = (refs, options) => {
+    const origWatch = getLowClient(front).variables.watch;
+    getLowClient(front).variables.watch = (refs, options) => {
       const w = origWatch(refs, options);
       return {
         ...w,

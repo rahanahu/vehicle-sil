@@ -1,4 +1,3 @@
-import { createLaunchDraft, createSpeedPreference } from '../index';
 import { settle } from '../testing/elements-harness';
 import { fakeFront } from './fake-front';
 import './index';
@@ -13,10 +12,10 @@ for (const parent of [false, true]) {
     it(`ignores ${kind} launch handles, then accepts same-client copies (parent=${parent})`, async () => {
       const a = fakeFront();
       const b = fakeFront();
-      const draft = createLaunchDraft(a, { mode: 'server-default' });
-      const speed = createSpeedPreference(a);
-      const own = createLaunchDraft(b, { mode: 'fixed', file: 'b.yaml' });
-      const preferred = createSpeedPreference(b);
+      const draft = a.createLaunchDraft({ mode: 'server-default' });
+      const speed = a.createSpeedPreference();
+      const own = b.createLaunchDraft({ mode: 'fixed', file: 'b.yaml' });
+      const preferred = b.createSpeedPreference();
       const host = document.createElement('vsil-session');
       host.client = b;
       const cfg = document.createElement('vsil-config-select');
@@ -95,10 +94,10 @@ it('pins a valid copy and ignores clicks re-entering from old draft disposal', a
   host.speedPreference = { ...speed };
   expect(host.draft).toBe(old);
   expect(host.speedPreference).toBe(speed);
-  const own = createLaunchDraft(a, { mode: 'fixed', file: 'a.yaml' });
-  const pref = createSpeedPreference(a);
-  const other = createLaunchDraft(b, { mode: 'fixed', file: 'b.yaml' });
-  const next = createSpeedPreference(b);
+  const own = a.createLaunchDraft({ mode: 'fixed', file: 'a.yaml' });
+  const pref = a.createSpeedPreference();
+  const other = b.createLaunchDraft({ mode: 'fixed', file: 'b.yaml' });
+  const next = b.createSpeedPreference();
   const run = document.createElement('vsil-run-controls');
   const time = document.createElement('vsil-time-controls');
   const copy = { ...own },
@@ -155,7 +154,7 @@ it('invalidates a fixed borrower before disposing the parent draft', async () =>
   host.append(run);
   document.body.append(host);
   const old = host.draft;
-  const other = createLaunchDraft(b);
+  const other = b.createLaunchDraft();
   await settle();
   const start = run.querySelector<HTMLButtonElement>('[data-action=start]')!;
   old.subscribe((s) => {
@@ -177,8 +176,8 @@ it('invalidates a fixed borrower before disposing the parent draft', async () =>
 it('never edits the previous draft when selector promotion re-enters value assignment', async () => {
   const front = fakeFront();
   const cfg = document.createElement('vsil-config-select');
-  const old = createLaunchDraft(front);
-  const next = createLaunchDraft(front, { mode: 'server-default' });
+  const old = front.createLaunchDraft();
+  const next = front.createLaunchDraft({ mode: 'server-default' });
   cfg.client = front;
   cfg.draft = old;
   document.body.append(cfg);
@@ -209,7 +208,7 @@ it('rejects a stale adapter before reading its state, including pending config e
   host.append(run);
   document.body.append(host);
   await settle();
-  const own = createLaunchDraft(front, { mode: 'fixed', file: 'own.yaml' });
+  const own = front.createLaunchDraft({ mode: 'fixed', file: 'own.yaml' });
   const stale = {
     ...own,
     get() {
@@ -272,7 +271,7 @@ it('keeps the next client preference installed during previous draft disposal', 
   });
   host.client = b;
   await settle();
-  const other = createSpeedPreference(a, { initialPreferred: 5 });
+  const other = a.createSpeedPreference({ initialPreferred: 5 });
   const copy = { ...host.speedPreference };
   expect(Reflect.set(copy.preferred, 'get', other.preferred.get)).toBe(false);
   host.draft.update({ record_can: true });
@@ -297,7 +296,7 @@ it('never exposes a new preference to a retiring draft', async () => {
   host.file = 'a.yaml';
   document.body.append(host);
   const old = host.draft;
-  const pref = createSpeedPreference(b, { initialPreferred: 5 });
+  const pref = b.createSpeedPreference({ initialPreferred: 5 });
   host.speedPreference = pref;
   const observations: boolean[] = [];
   old.subscribe((s) => {

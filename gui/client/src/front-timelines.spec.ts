@@ -1,3 +1,4 @@
+import { getLowClient } from './front-low';
 import { normalizeSameOriginTimelinePath } from './front-artifacts';
 import { ActionError } from './front-types';
 import { type CloseWaitHook, withAbortSignal } from './front-wait';
@@ -36,9 +37,9 @@ function makeTimeline(
 describe('front.timelines and low.session.timelines', () => {
   const harness = useFrontHarness();
 
-  it('exposes low.session.timelines directly, populates from hello, and preserves across intermediate session frames', async () => {
+  it('reflects low.session.timelines, populates from hello, and preserves across intermediate session frames', async () => {
     const rig = await harness.open();
-    expect(rig.front.timelines).toBe(rig.front.low.session.timelines);
+    expect(rig.front.timelines.get()).toBe(getLowClient(rig.front).session.timelines.get());
     expect(rig.front.timelines.get()).toEqual([]);
 
     const t1 = makeTimeline('1', { status: 'failed', has_can_log: true });
@@ -82,7 +83,7 @@ describe('front.timelines and low.session.timelines', () => {
     const unsubTl = rig.front.timelines.subscribe(() => {
       order.push('timelines');
     });
-    const unsubSess = rig.front.low.session.session.subscribe((s) => {
+    const unsubSess = getLowClient(rig.front).session.session.subscribe((s) => {
       if (s?.state === 'ended') {
         order.push('session');
         timelinesAtSession = rig.front.timelines.get();

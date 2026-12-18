@@ -1,17 +1,16 @@
 // The parts of one variable: show it, set it with a slider, number input, enum select, switch, or write button.
+import { tryGetLowClient } from '../front-low';
+import { ActionError, watch } from '../index';
+import { WATCH_PERIODS_MS } from '../low';
 import {
-  ActionError,
-  WATCH_PERIODS_MS,
   bindMomentary,
   createMomentary,
   hasRange,
   normalizeNumberText,
-  noteReasonOf,
-  onUiTextChange,
   parseVariableNumber,
-  uiText,
-  watch,
-} from '../index';
+} from '../ui';
+import { noteReasonOf } from '../front-variable';
+import { onUiTextChange, uiText } from './ui-text';
 import {
   BIND_RANGE_INTERNAL_SYMBOL,
   attachWriteInitiator,
@@ -25,7 +24,6 @@ import type {
   FrontVariable,
   FrontWriteOptions,
   ManualInputs,
-  MomentaryControl,
   Reason,
   RunInputPin,
   RunState,
@@ -35,6 +33,7 @@ import type {
   WriteOutcomePhase,
   WriteValue,
 } from '../index';
+import type { MomentaryControl } from '../ui';
 import type {
   SliderCommitMode,
   VsilWriteEventMap,
@@ -1082,7 +1081,8 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     };
     this.own(pinTracker.onChange(checkEdit));
     // An epoch can change without a status change. Drop stale text before the next digit.
-    this.own(ctx.client.low.session.session.subscribe(checkEdit));
+    const lowSession = tryGetLowClient(ctx.client)?.session.session;
+    if (lowSession) this.own(lowSession.subscribe(checkEdit));
     ctx.onRunBoundary(invalidateActiveEdit);
     this.own(clearBlurExpire);
 

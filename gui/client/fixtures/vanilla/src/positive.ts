@@ -1,22 +1,6 @@
-import {
-  MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
-  busGateWritesForMode,
-  caseOptionsFor,
-  computeBusGateState,
-  connect,
-  createFront,
-  createVariableEditor,
-  createWaveforms,
-  parseBusGateVariable,
-  parseServerUrl,
-  until,
-} from '@vehicle-sil/gui-client';
+import { connect, createFront, until } from '@vehicle-sil/gui-client';
 import type {
-  BusGateState,
-  CanCodecDecodeBatchResponse,
   CanWindowResult,
-  CaseOption,
-  DashboardPanelProps,
   DashboardResponse,
   Front,
   FrontQueuedOperation,
@@ -33,6 +17,18 @@ import type {
   VariableRef,
   WriteStatus,
 } from '@vehicle-sil/gui-client';
+import {
+  busGateWritesForMode,
+  caseOptionsFor,
+  computeBusGateState,
+  createVariableEditor,
+  createWaveforms,
+  parseBusGateVariable,
+} from '@vehicle-sil/gui-client/ui';
+import type { BusGateState, CaseOption } from '@vehicle-sil/gui-client/ui';
+import { MAX_CAN_CODEC_DECODE_BATCH_ITEMS, decodeCanBatch } from '@vehicle-sil/gui-client/can';
+import type { CanCodecDecodeBatchResponse } from '@vehicle-sil/gui-client/can';
+import { parseServerUrl } from '@vehicle-sil/gui-client/low';
 import '@vehicle-sil/gui-client/elements';
 import { setUiText } from '@vehicle-sil/gui-client/elements';
 import type {
@@ -65,6 +61,7 @@ import type {
   VehicleSilTimelineElement,
 } from '@vehicle-sil/gui-client/timeline';
 import { definePanel, mountPanel } from '@vehicle-sil/gui-client/panel';
+import type { DashboardPanelProps } from '@vehicle-sil/gui-client/panel';
 import { vehicleSilViteProxy } from '@vehicle-sil/gui-client/vite';
 
 export async function checkVanillaSdk(url: string): Promise<void> {
@@ -83,7 +80,7 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   };
   const queuedBatch: FrontQueuedOperation = await front.enqueueVariables(batchWrites);
   await front.writeVariables(batchWrites);
-  const decodedBatch: CanCodecDecodeBatchResponse = await front.decodeCanBatch({ items: [] });
+  const decodedBatch: CanCodecDecodeBatchResponse = await decodeCanBatch(front, { items: [] });
   const writeStatus: WriteStatus = front.variable('Engine.e.throttle').get().write_status;
   const queuedValue = writeStatus.kind === 'queued' ? writeStatus.value : null;
   void [

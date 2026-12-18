@@ -1,8 +1,9 @@
 """The client library, custom elements, baseline CSS, panel TypeScript definitions, and chunks served under vsil/.
 
-`npm run build:client` (gui/web) writes `vehicle-sil-gui-client.mjs` and `vehicle-sil-gui-elements.mjs` (plus optional
-`vehicle-sil-gui-panel.mjs`, `vehicle-sil-gui-low.mjs`, `vehicle-sil-gui-protocol.mjs`, `vehicle-sil-elements.css`,
-`panel.d.ts`, `vsil-manifest.json`, and `chunks/chunk-*.mjs` when staged), served under `vsil/` so a screen without
+`npm run build:client` (gui/web) writes `vehicle-sil-gui-client.mjs`, `vehicle-sil-gui-ui.mjs`,
+`vehicle-sil-gui-can.mjs`, `vehicle-sil-gui-low.mjs`, `vehicle-sil-gui-protocol.mjs`,
+`vehicle-sil-gui-elements.mjs`, `vehicle-sil-gui-panel.mjs`, `vehicle-sil-elements.css`,
+`panel.d.ts`, `vsil-manifest.json`, and `chunks/chunk-*.mjs`, served under `vsil/` so a screen without
 a build step needs no copy of them.
 """
 
@@ -29,10 +30,12 @@ REQUIRED_FILES = (
 # Static top-level allowlist served under vsil/, by exact filename.
 FILES = {
     "vehicle-sil-gui-client.mjs": JS,
-    "vehicle-sil-gui-elements.mjs": JS,
-    "vehicle-sil-gui-panel.mjs": JS,
+    "vehicle-sil-gui-ui.mjs": JS,
+    "vehicle-sil-gui-can.mjs": JS,
     "vehicle-sil-gui-low.mjs": JS,
     "vehicle-sil-gui-protocol.mjs": JS,
+    "vehicle-sil-gui-elements.mjs": JS,
+    "vehicle-sil-gui-panel.mjs": JS,
     "vehicle-sil-elements.css": CSS,
     "panel.d.ts": DTS,
 }

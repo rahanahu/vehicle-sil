@@ -1,6 +1,7 @@
 import { Component, computed, input, model } from '@angular/core';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
-import { CheckResult, checkSelectionGuidance } from '@vehicle-sil/gui-client';
+import type { CheckResult } from '@vehicle-sil/gui-client';
+import { checkSelectionGuidance } from '@vehicle-sil/gui-client/ui';
 import { FindingsList } from '../widgets/findings-list';
 import { checkOutcomeLabel, checkStatusLabel } from '../widgets/check-labels';
 

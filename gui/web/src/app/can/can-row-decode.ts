@@ -1,17 +1,19 @@
 import { signal } from '@angular/core';
-import {
-  CanCodecsListResponse,
-  CanDecodeBatchCandidate,
+import type {
   CanFrame,
   CanJ1939MessageItem,
   CanLatestEntry,
-  CanQueryController,
-  CanRowDecodeBatchClient,
-  CanRowDecodeCache,
   CanRowDecodeSummary,
-  MAX_DECODE_BATCH_ITEMS,
-  createCanRowDecodeCache,
 } from '@vehicle-sil/gui-client';
+import {
+  createCanRowDecodeCache,
+  MAX_DECODE_BATCH_ITEMS,
+  type CanCodecsListResponse,
+  type CanDecodeBatchCandidate,
+  type CanQueryController,
+  type CanRowDecodeBatchClient,
+  type CanRowDecodeCache,
+} from '@vehicle-sil/gui-client/can';
 import { CanTraceMode } from './can-search';
 
 export const MAX_VISIBLE_BATCH_SLICE = 120;

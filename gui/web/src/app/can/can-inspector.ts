@@ -2,15 +2,14 @@ import { NgTemplateOutlet } from '@angular/common';
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
+import type { CanFrame, CanJ1939MessageItem } from '@vehicle-sil/gui-client';
 import {
-  CanCodecDecodeResponse,
-  CanCodecDecodedSignal,
-  CanFrame,
-  CanJ1939ConstituentFrame,
-  CanJ1939MessageDetailResponse,
-  CanJ1939MessageItem,
   formatCanDataHex,
-} from '@vehicle-sil/gui-client';
+  type CanCodecDecodedSignal,
+  type CanCodecDecodeResponse,
+  type CanJ1939ConstituentFrame,
+  type CanJ1939MessageDetailResponse,
+} from '@vehicle-sil/gui-client/can';
 import {
   formatAsciiPreview,
   formatDeltaMs,

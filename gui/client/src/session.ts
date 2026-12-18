@@ -43,10 +43,8 @@ export interface Notice {
 }
 
 /** Identity of one run across all starts of the server. */
-export interface RunTarget {
-  run_id: string;
-  instance: string;
-}
+import type { RunTarget } from './run-target';
+export type { RunTarget };
 
 /** A prior session snapshot flushed with all events received before it was superseded in the same WS batch. */
 export interface SupersededSession {

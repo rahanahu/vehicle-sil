@@ -11,23 +11,9 @@ import {
 } from '@angular/core';
 import { DecimalPipe } from '@angular/common';
 import {
-  buildScenarioParamRows,
-  caseOptionsFor,
-  checkSelectionGuidance,
-  coerceSelectParamValue,
   connect,
-  createManualInputs,
-  createRunInputLifetime,
-  createSpeedPreference,
-  createWaveforms,
-  formatParamValue,
-  isRunActive,
-  isScenarioHandedOver,
-  parseScenarioParamText,
-  takeToken,
   watch,
   type AfterScenario,
-  type CaseOption,
   type CheckResult,
   type Front,
   type FrontClock,
@@ -36,20 +22,37 @@ import {
   type FrontStatus,
   type Intent,
   type ManualInputs,
-  type ParamProvenance,
-  type ParamRow,
   type RunInputLifetime,
   type RunInputPin,
   type ScenarioFile,
   type ScenarioParamValue,
-  type SessionView,
   type SpeedPreference,
   type SpeedPreferenceView,
   type VariableInfo,
+} from '@vehicle-sil/gui-client';
+import {
+  getLowClient,
+  isRunActive,
+  isScenarioHandedOver,
+  takeToken,
+  type GuiClient,
+  type SessionView,
   type VariablesState,
+} from '@vehicle-sil/gui-client/low';
+import {
+  buildScenarioParamRows,
+  caseOptionsFor,
+  checkSelectionGuidance,
+  coerceSelectParamValue,
+  createWaveforms,
+  formatParamValue,
+  parseScenarioParamText,
+  type CaseOption,
+  type ParamProvenance,
+  type ParamRow,
   type Waveforms,
   type WaveformSeries,
-} from '@vehicle-sil/gui-client';
+} from '@vehicle-sil/gui-client/ui';
 import '@vehicle-sil/gui-client/timeline';
 import {
   addNetwork,
@@ -260,16 +263,20 @@ export class Workbench {
     () => new Map(this.waveformSeries().map(({ ref, points }) => [refKey(ref), points])),
   );
   readonly inheritedHistories = signal(new Map<string, WavePoint[]>());
+  private lowClient(): GuiClient | null {
+    const front = this.front();
+    return front ? getLowClient(front) : null;
+  }
   readonly runTarget = computed(() => {
     // SessionFeed updates its authenticated target before notifying subscribers.
     this.session();
-    return this.front()?.low.session.currentTarget() ?? null;
+    return this.lowClient()?.session.currentTarget() ?? null;
   });
   readonly authenticatedInstance = computed(() => {
     // Readiness changes after hello even when the server has no session.
     this.sessionReady();
     this.session();
-    return this.front()?.low.session.currentInstance() ?? null;
+    return this.lowClient()?.session.currentInstance() ?? null;
   });
   readonly waveSession = computed(() => this.runTarget()?.run_id ?? null);
   readonly histories = computed(() =>
@@ -349,7 +356,7 @@ export class Workbench {
   private waveRevision = 0;
   private waveInstanceSeen: string | null = null;
   private readonly waveHeadPromoter = createWaveHeadPromoter({
-    currentInstance: () => this.front()?.low.session.currentInstance() ?? null,
+    currentInstance: () => this.lowClient()?.session.currentInstance() ?? null,
     pageToken,
   });
   private readonly waveEntries = new Map<string, WaveEntry>();
@@ -383,8 +390,9 @@ export class Workbench {
     this.waveChannel = channel;
     if (channel) {
       channel.onmessage = ({ data }: MessageEvent<WaveMessage>) => {
-        const target = this.front()?.low.session.currentTarget();
-        const instance = this.front()?.low.session.currentInstance() ?? this.waveInstanceSeen;
+        const low = this.lowClient();
+        const target = low?.session.currentTarget();
+        const instance = low?.session.currentInstance() ?? this.waveInstanceSeen;
         if (!data || !instance || data.instance !== instance) return;
         this.ensureWaveInstance(instance);
         if (data.kind === 'request') {
@@ -438,7 +446,7 @@ export class Workbench {
     effect((cleanup) => {
       const front = this.front();
       if (!front) return;
-      const feed = createWaveforms(front.low, { periodMs: 20, history: 600 });
+      const feed = createWaveforms(front, { periodMs: 20, history: 600 });
       this.waveformFeed.set(feed);
       const release = watch(feed.series, (series) => this.waveformSeries.set(series));
       cleanup(() => {
@@ -453,9 +461,10 @@ export class Workbench {
       const front = pageToken
         ? await connect({ baseUrl: new URL('/', location.href).href, token: pageToken })
         : await connect();
-      const speedPreference = createSpeedPreference(front);
-      const manual = createManualInputs(front);
-      const lifetime = createRunInputLifetime(front.low);
+      const low = getLowClient(front);
+      const speedPreference = front.createSpeedPreference();
+      const manual = front.createManualInputs();
+      const lifetime = front.createRunInputLifetime();
       this.inputLifetime = lifetime;
       let wasActive: boolean | undefined;
       const refreshPin = () => {
@@ -482,27 +491,27 @@ export class Workbench {
           this.status.set(value);
           refreshPin();
         }),
-        watch(front.low.connection.epoch, refreshPin),
+        watch(low.connection.epoch, refreshPin),
         watch(front.clock, (value) => this.clock.set(value)),
         watch(front.controls, (value) => this.controls.set(value)),
         watch(front.scenario, (value) => this.runScenario.set(value)),
         watch(front.timeline_url, (value) => this.timelineUrl.set(value)),
-        watch(front.low.session.session, (value) => {
+        watch(low.session.session, (value) => {
           this.session.set(value);
           refreshPin();
         }),
-        watch(front.low.session.ready, (value) => {
+        watch(low.session.ready, (value) => {
           this.sessionReady.set(value);
           refreshPin();
         }),
-        watch(front.low.variables.state, (value) => this.variables.set(value)),
-        watch(front.low.app, (value) => {
+        watch(low.variables.state, (value) => this.variables.set(value)),
+        watch(low.app, (value) => {
           this.canRecord.set(value?.variables?.available === true);
         }),
       ];
       this.destroy.onDestroy(() => releases.forEach((release) => release()));
       const { files } = await front.configs();
-      const initial = this.session()?.file ?? front.low.app.get()?.initial_file ?? '';
+      const initial = this.session()?.file ?? low.app.get()?.initial_file ?? '';
       const paths = files
         .filter(
           ({ simulation, path }) =>
@@ -854,7 +863,7 @@ export class Workbench {
   }
 
   private changeTrace(key: string, trace: WaveSelection | null) {
-    const instance = this.front()?.low.session.currentInstance() ?? this.waveInstanceSeen;
+    const instance = this.lowClient()?.session.currentInstance() ?? this.waveInstanceSeen;
     if (!instance) return;
     this.ensureWaveInstance(instance);
     const entry = { key, trace, revision: ++this.waveRevision, actor: this.waveActor };

@@ -1,4 +1,5 @@
-import { ActionError, WriteError } from './index';
+import { ActionError } from './index';
+import { WriteError } from './low';
 import type {
   BindRangeOptions,
   Front,

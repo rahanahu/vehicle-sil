@@ -1,3 +1,4 @@
+import type { AbortSignalLike } from './abort-signal';
 import {
   CAN_SUPERSEDED_ABORT,
   CanSupersededAbortError,
@@ -25,7 +26,7 @@ describe('CanConcurrencyGate', () => {
     expect(MAX_CONCURRENT_CAN_QUERIES).toBe(2);
     const gate = createCanConcurrencyGate();
 
-    const signals: AbortSignal[] = [];
+    const signals: AbortSignalLike[] = [];
     const defs = [deferred<string>(), deferred<string>(), deferred<string>()];
 
     const p1 = gate.run((sig) => {
@@ -78,7 +79,7 @@ describe('CanConcurrencyGate', () => {
       return d1.promise;
     }, callerAc.signal);
 
-    let s2!: AbortSignal;
+    let s2!: AbortSignalLike;
     const p2 = gate.run((sig) => {
       s2 = sig;
       return d2.promise;
@@ -141,9 +142,9 @@ describe('CanConcurrencyGate', () => {
     const d4 = deferred<string>();
 
     // Query #1 ignores abort completely and will resolve late after query #3 occupies its slot.
-    let s1!: AbortSignal;
-    let s2!: AbortSignal;
-    let s3!: AbortSignal;
+    let s1!: AbortSignalLike;
+    let s2!: AbortSignalLike;
+    let s3!: AbortSignalLike;
     const p1 = gate.run((sig) => {
       s1 = sig;
       return d1.promise;
@@ -197,8 +198,8 @@ describe('CanConcurrencyGate', () => {
 
     // 1. Caller abort on unresponsive transport frees slot immediately and settles without waiting for fn
     const callerAc = new AbortController();
-    let s1!: AbortSignal;
-    let s2!: AbortSignal;
+    let s1!: AbortSignalLike;
+    let s2!: AbortSignalLike;
     const p1 = gate.run((sig) => {
       s1 = sig;
       return d1.promise;
@@ -397,8 +398,8 @@ describe('CanConcurrencyGate', () => {
     const gate = createCanConcurrencyGate(2);
     const d1 = deferred<string>();
     const d2 = deferred<string>();
-    let s1!: AbortSignal;
-    let s2!: AbortSignal;
+    let s1!: AbortSignalLike;
+    let s2!: AbortSignalLike;
 
     const p1 = gate.run((sig) => {
       s1 = sig;
@@ -516,9 +517,9 @@ describe('CanConcurrencyGate', () => {
     const d1 = deferred<string>();
     const d2 = deferred<string>();
     const d3 = deferred<string>();
-    let s1!: AbortSignal;
-    let s2!: AbortSignal;
-    let s3!: AbortSignal;
+    let s1!: AbortSignalLike;
+    let s2!: AbortSignalLike;
+    let s3!: AbortSignalLike;
     let maxObservedActive = 0;
     const recordActive = () => {
       if (gate.activeCount > maxObservedActive) maxObservedActive = gate.activeCount;

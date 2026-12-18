@@ -15,7 +15,7 @@ import type {
 } from './protocol';
 import { caseOptionsFor } from './scenario-params';
 import type { WriteValue } from './variable-state';
-import type { VariableRef } from './variables';
+import type { VariableRef } from './variable-data-types';
 
 /** How a LaunchDraft determines and confirms its configuration file. */
 export type LaunchFileMode = 'selector' | 'fixed' | 'server-default';

@@ -1,14 +1,15 @@
 import { Injectable, inject } from '@angular/core';
-import { createRunInputLifetime, type RunInputPin } from '@vehicle-sil/gui-client';
-import { GUI_CLIENT, readableSignal } from './gui-client';
+import type { RunInputPin } from '@vehicle-sil/gui-client';
+import { GUI_CLIENT, GUI_FRONT, readableSignal } from './gui-client';
 
 export type { RunInputPin } from '@vehicle-sil/gui-client';
 
 /** Lifetime of the run or idle server observed at the start of a desktop input. */
 @Injectable({ providedIn: 'root' })
 export class RunInputLifetime {
+  private readonly front = inject(GUI_FRONT);
   private readonly client = inject(GUI_CLIENT);
-  private readonly lifetime = createRunInputLifetime(this.client);
+  private readonly lifetime = this.front.createRunInputLifetime();
   private readonly session = readableSignal(this.client.session.session);
   private readonly ready = readableSignal(this.client.session.ready);
   private readonly epoch = readableSignal(this.client.connection.epoch);

@@ -1,5 +1,6 @@
+import { getLowClient, registerFrontLow } from './front-low';
 import { BATCH_MS } from './connection';
-import { connect } from './front';
+import { connectWithTransport } from './front';
 import { ActionError, type AbortSignalLike } from './front-types';
 import { HttpError } from './http';
 import { createLaunchDraft, type LaunchDraft, type LaunchDraftStartOptions } from './launch-draft';
@@ -106,7 +107,7 @@ describe('createLaunchDraft', () => {
         subscribe: () => () => undefined,
       },
     });
-    const stopWatch = rig.front.low.run.starting.subscribe((starting) => {
+    const stopWatch = getLowClient(rig.front).run.starting.subscribe((starting) => {
       if (starting) unreadable = true;
     });
     const start = draft.start();
@@ -187,10 +188,10 @@ describe('createLaunchDraft', () => {
   it('reads the speed at reset entry and aborts if limits change before Stop transport', async () => {
     const rig = await harness.running(stateEvent(1, { speed: 2 }));
     const pref = createSpeedPreference(rig.front);
-    const reload = rig.front.low.loadApp();
+    const reload = getLowClient(rig.front).loadApp();
     const response = rig.http.expectOne('api/app');
     const app = harness.app() as { limits: Record<string, unknown> };
-    const unsub = rig.front.low.run.currentStopping.subscribe((stopping) => {
+    const unsub = getLowClient(rig.front).run.currentStopping.subscribe((stopping) => {
       if (stopping) response.flush({ ...app, limits: { ...app.limits, speed_max: 1.5 } });
     });
     let reset: Promise<unknown> | undefined;
@@ -291,7 +292,7 @@ describe('createLaunchDraft', () => {
     rig.http.expectNone('api/run');
   };
 
-  it('forwards AbortSignal through configs, scenarios, and connections on front and front.low', async () => {
+  it('forwards AbortSignal through configs, scenarios, and connections on front and getLowClient(front)', async () => {
     const rig = await harness.open();
     await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
 
@@ -795,7 +796,7 @@ describe('createLaunchDraft', () => {
   it('defers auto-check while running, still fetches scenarios on file switch while running, and gates idle recheck on link === online', async () => {
     const fake = new FakeWebSockets();
     const http = new FakeHttp();
-    const connectP = connect({
+    const connectP = connectWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       waitForSync: false,
@@ -1104,7 +1105,7 @@ describe('createLaunchDraft', () => {
       const rig = await harness.open();
       await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
       const draft = createLaunchDraft(rig.front, fixedDraft);
-      const unsubscribe = rig.front.low.run.starting.subscribe((starting) => {
+      const unsubscribe = getLowClient(rig.front).run.starting.subscribe((starting) => {
         if (!starting) return;
         unsubscribe();
         rig.http.expectNone('api/run');
@@ -1117,7 +1118,7 @@ describe('createLaunchDraft', () => {
         code: interruption === 'edit' ? 'draft-changed' : 'closed',
         outcome: 'refused',
       });
-      expect(rig.front.low.run.starting.get()).toBe(false);
+      expect(getLowClient(rig.front).run.starting.get()).toBe(false);
       const active = interruption === 'edit' ? draft : createLaunchDraft(rig.front, fixedDraft);
       expect(active.get().canStart).toBe(true);
       await acceptRetry(rig, active, interruption === 'edit');
@@ -1151,14 +1152,14 @@ describe('createLaunchDraft', () => {
       const draft = createLaunchDraft(rig.front, fixedDraft);
       let throwOnRead = false;
       if (stage === 'before dispatch') {
-        const getStarting = rig.front.low.run.starting.get;
+        const getStarting = getLowClient(rig.front).run.starting.get;
         // run.start acquires its lifecycle slot before reading low.run.starting.
-        vi.spyOn(rig.front.low.run.starting, 'get').mockImplementationOnce(() => {
+        vi.spyOn(getLowClient(rig.front).run.starting, 'get').mockImplementationOnce(() => {
           throwOnRead = true;
           return getStarting();
         });
       } else {
-        const unsubscribe = rig.front.low.run.starting.subscribe((starting) => {
+        const unsubscribe = getLowClient(rig.front).run.starting.subscribe((starting) => {
           if (!starting) return;
           unsubscribe();
           throwOnRead = true;
@@ -1179,7 +1180,7 @@ describe('createLaunchDraft', () => {
       rig.http.expectNone('api/run');
       await expect(start).rejects.toThrow('unavailable caller signal');
       expect(signal.removeEventListener).toHaveBeenCalledTimes(stage === 'before dispatch' ? 0 : 1);
-      expect(rig.front.low.run.starting.get()).toBe(false);
+      expect(getLowClient(rig.front).run.starting.get()).toBe(false);
       expect(draft.get().canStart).toBe(true);
       await acceptRetry(rig, draft, false);
       draft.dispose();
@@ -1235,10 +1236,10 @@ describe('createLaunchDraft', () => {
       });
       const options = kind === 'override' ? { override: { speed: 2 } } : undefined;
       expect(draft.previewStart(options?.override).startRequest?.intent.speed).toBe(2);
-      const reload = rig.front.low.loadApp();
+      const reload = getLowClient(rig.front).loadApp();
       const response = rig.http.expectOne('api/app');
       const app = harness.app() as { limits: Record<string, unknown> };
-      const unsubscribe = rig.front.low.run.starting.subscribe((starting) => {
+      const unsubscribe = getLowClient(rig.front).run.starting.subscribe((starting) => {
         if (!starting) return;
         unsubscribe();
         rig.http.expectNone('api/run');
@@ -1789,6 +1790,7 @@ describe('createLaunchDraft', () => {
         },
       },
     };
+    registerFrontLow(wrappedFront, getLowClient(rig.front));
 
     const speed = createSpeedPreference(wrappedFront, { initialPreferred: 1 });
     const draft = createLaunchDraft(wrappedFront, {
@@ -1925,6 +1927,7 @@ describe('createLaunchDraft', () => {
         },
       },
     };
+    registerFrontLow(wrappedFront, getLowClient(rig.front));
 
     const draft = createLaunchDraft(wrappedFront, {
       mode: 'fixed',
@@ -2087,7 +2090,7 @@ describe('createLaunchDraft', () => {
       await expect(initial).resolves.toMatchObject({ result: 'passed' });
 
       let fresh: ReturnType<LaunchDraft['check']> | undefined;
-      const unsubscribe = rig.front.low.run.starting.subscribe((starting) => {
+      const unsubscribe = getLowClient(rig.front).run.starting.subscribe((starting) => {
         if (!starting) return;
         unsubscribe();
         rig.http.expectNone('api/run');
@@ -2162,7 +2165,7 @@ describe('createLaunchDraft', () => {
     rig.http.expectOne(scenarioPath).flush(response);
     await initial;
     let reload: ReturnType<LaunchDraft['reloadScenarios']> | undefined;
-    const unsubscribe = rig.front.low.run.starting.subscribe((starting) => {
+    const unsubscribe = getLowClient(rig.front).run.starting.subscribe((starting) => {
       if (!starting) return;
       unsubscribe();
       rig.http.expectNone('api/run');

@@ -5,7 +5,7 @@ import { actionError, noFileError } from './front-actions';
 import { entriesOf } from './front-outside';
 import type { AbortSignalLike } from './front-types';
 import { ActionError, type ConnectEntry, type Front } from './front-types';
-import type { HttpTransport } from './http';
+import { type HttpTransport, preSendErrorOf } from './http';
 import type { DashboardResponse, ScenarioFile } from './protocol';
 import type { Readable } from './values';
 import { isAbortSignalLike } from './variables';
@@ -24,6 +24,7 @@ export interface FrontArtifactDeps {
   readonly baseUrl: string;
   readonly timeline_url: Readable<string | null>;
   readonly initialFile: () => string | null;
+  readonly isClosed: () => boolean;
 }
 
 export function normalizeSameOriginTimelinePath(rawUrl: string, baseUrl: string): string {
@@ -85,6 +86,11 @@ export function fetchFrontTimeline(
   deps: FrontArtifactDeps,
   timelineOptions?: Parameters<Front['timeline']>[0],
 ): Promise<unknown> {
+  if (deps.isClosed()) {
+    return Promise.reject(
+      new ActionError('closed', 'the client was closed before fetching the timeline', 'refused'),
+    );
+  }
   if (timelineOptions !== undefined) {
     if (
       typeof timelineOptions !== 'object' ||
@@ -173,14 +179,18 @@ export function fetchFrontTimeline(
       reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    deps.http(
-      { method: 'GET', path, ...(signal ? { signal: signal as AbortSignal } : {}) },
-      (outcome) => {
+    try {
+      deps.http({ method: 'GET', path, ...(signal ? { signal } : {}) }, (outcome) => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener('abort', onAbort);
         if (!outcome.ok) {
-          if (outcome.error.status === 0 && !outcome.error.timedOut && signal?.aborted) {
+          if (
+            preSendErrorOf(outcome.error) === undefined &&
+            outcome.error.status === 0 &&
+            !outcome.error.timedOut &&
+            signal?.aborted
+          ) {
             reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
             return;
           }
@@ -188,8 +198,14 @@ export function fetchFrontTimeline(
           return;
         }
         resolve(outcome.body);
-      },
-    );
+      });
+    } catch (error) {
+      if (!settled) {
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        reject(actionError(error));
+      }
+    }
   });
 }
 
@@ -197,6 +213,11 @@ export function fetchFrontDashboard(
   deps: FrontArtifactDeps,
   dashboardOptions?: Parameters<Front['dashboard']>[0],
 ): Promise<DashboardResponse> {
+  if (deps.isClosed()) {
+    return Promise.reject(
+      new ActionError('closed', 'the client was closed before fetching the dashboard', 'refused'),
+    );
+  }
   if (dashboardOptions !== undefined) {
     if (
       typeof dashboardOptions !== 'object' ||
@@ -242,8 +263,13 @@ export function fetchFrontDashboard(
 export function fetchFrontConnections(
   deps: FrontArtifactDeps,
   request: { network: string },
-  listOptions: { file?: string; readonly signal?: AbortSignal | undefined } = {},
+  listOptions: { file?: string; readonly signal?: AbortSignalLike | undefined } = {},
 ): Promise<ConnectEntry[]> {
+  if (deps.isClosed()) {
+    return Promise.reject(
+      new ActionError('closed', 'the client was closed before listing connections', 'refused'),
+    );
+  }
   const file = listOptions.file ?? deps.initialFile();
   if (file === null) {
     return Promise.reject(noFileError());
@@ -260,14 +286,19 @@ export function fetchFrontConnections(
 
 export function fetchFrontScenarios(
   deps: FrontArtifactDeps,
-  listOptions: { file?: string; readonly signal?: AbortSignal | undefined } = {},
+  listOptions: { file?: string; readonly signal?: AbortSignalLike | undefined } = {},
 ): Promise<ScenarioFile[]> {
+  if (deps.isClosed()) {
+    return Promise.reject(
+      new ActionError('closed', 'the client was closed before listing scenarios', 'refused'),
+    );
+  }
   const file = listOptions.file ?? deps.initialFile();
   if (file === null) {
     return Promise.reject(
       new ActionError(
         'no-file',
-        'no configuration file was given and the server has none to start with: pass { file } (a path from client.low.configs())',
+        'no configuration file was given and the server has none to start with: pass { file } (a path from front.configs())',
         'refused',
       ),
     );

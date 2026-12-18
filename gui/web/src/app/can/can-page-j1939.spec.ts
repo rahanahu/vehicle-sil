@@ -1,11 +1,9 @@
 import { HttpTestingController } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { convertToParamMap } from '@angular/router';
-import {
-  BATCH_MS,
-  CanJ1939MessageDetailResponse,
-  CanJ1939MessageItem,
-} from '@vehicle-sil/gui-client';
+import type { CanJ1939MessageItem } from '@vehicle-sil/gui-client';
+import type { CanJ1939MessageDetailResponse } from '@vehicle-sil/gui-client/can';
+import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { BehaviorSubject } from 'rxjs';
 import { GUI_CLIENT } from '../core/session/gui-client';

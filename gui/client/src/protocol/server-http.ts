@@ -2,6 +2,7 @@
  * HTTP API (`api/*`) request/response shapes and readers decided by the GUI server.
  */
 
+import type { AbortSignalLike } from '../abort-signal';
 import {
   Open,
   ProtocolError,
@@ -730,8 +731,8 @@ export interface CanLatestQueryParams {
 
 /** Per-request HTTP options for CAN query endpoints (`AbortSignal` cancellation + timeout). */
 export interface CanRequestOptions {
-  signal?: AbortSignal;
-  timeoutMs?: number;
+  signal?: AbortSignalLike | undefined;
+  timeoutMs?: number | undefined;
 }
 
 /** Retention & eviction metadata returned by CAN summary, frame query, and bucket endpoints. */

@@ -1,14 +1,15 @@
+import { exportCan } from './can-actions';
 import { createClient } from './client';
-import { createFront } from './front';
+import { createFrontWithTransport } from './front';
 import { ActionError } from './front-types';
 import { HttpError } from './http';
+import type { CanExportCreateResponse } from './can-public';
 import {
-  type CanExportCreateResponse,
   ProtocolError,
   buildCanExportDownloadPath,
   buildCanExportsPath,
   readCanExportCreateResponse,
-} from './index';
+} from './protocol-public';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 
@@ -203,7 +204,7 @@ describe('GuiClient.createCanExport & Front.exportCan', () => {
   it('Front.exportCan maps success, server refusal ActionError, and AbortSignal cancellation', async () => {
     const http = new FakeHttp();
     const sockets = new FakeWebSockets();
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:8765/',
       token: 'tok',
       autoConnect: false,
@@ -212,14 +213,14 @@ describe('GuiClient.createCanExport & Front.exportCan', () => {
     });
 
     // 1. Success
-    const pOk = front.exportCan('inst-1-1', { format: 'asc' });
+    const pOk = exportCan(front, 'inst-1-1', { format: 'asc' });
     const reqOk = http.expectOne('api/runs/inst-1-1/can/exports');
     const sample = makeExportResponse();
     reqOk.flush(sample);
     await expect(pOk).resolves.toEqual(sample);
 
     // 2. Server refusal (422 export-format-error) -> ActionError with code & detail
-    const pErr = front.exportCan('inst-1-1', { on_unsupported: 'error' });
+    const pErr = exportCan(front, 'inst-1-1', { on_unsupported: 'error' });
     http.expectOne('api/runs/inst-1-1/can/exports').fail(
       HttpError.from(422, 'Unprocessable Entity', {
         error: {
@@ -240,14 +241,14 @@ describe('GuiClient.createCanExport & Front.exportCan', () => {
     // 3. Pre-aborted signal -> rejects immediately without HTTP call
     const preAborted = new AbortController();
     preAborted.abort();
-    await expect(front.exportCan('inst-1-1', {}, { signal: preAborted.signal })).rejects.toSatisfy(
+    await expect(exportCan(front, 'inst-1-1', {}, { signal: preAborted.signal })).rejects.toSatisfy(
       (err: unknown) => err instanceof ActionError && err.code === 'aborted',
     );
     expect(http.requests).toHaveLength(0);
 
     // 4. In-flight abort -> maps HttpError aborted to ActionError('aborted')
     const ac = new AbortController();
-    const pAbort = front.exportCan('inst-1-1', {}, { signal: ac.signal });
+    const pAbort = exportCan(front, 'inst-1-1', {}, { signal: ac.signal });
     const reqAbort = http.expectOne('api/runs/inst-1-1/can/exports');
     ac.abort();
     reqAbort.fail(new HttpError(0, 'aborted', null, false));

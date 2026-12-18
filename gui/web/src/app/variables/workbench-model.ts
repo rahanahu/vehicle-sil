@@ -1,13 +1,11 @@
-import {
-  BusGateNetwork,
+import type {
   VariableInfo,
   VariablePeer,
   VariableRef,
   VariableValue,
   WriteValue,
-  discoverPeerBusGates,
-  hasRange,
 } from '@vehicle-sil/gui-client';
+import { discoverPeerBusGates, hasRange, type BusGateNetwork } from '@vehicle-sil/gui-client/ui';
 import {
   CONNECTED_VARIABLE,
   DashboardEntry,

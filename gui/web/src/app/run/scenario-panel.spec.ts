@@ -1,7 +1,9 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import { FrontResult, RunResult, ScenarioStep, ScenarioView } from '@vehicle-sil/gui-client';
+import type { FrontResult, ScenarioStep } from '@vehicle-sil/gui-client';
+import type { ScenarioView } from '@vehicle-sil/gui-client/low';
+import type { RunResult } from '@vehicle-sil/gui-client/protocol';
 import { mockRunInputLifetime } from '../testing/run-input-lifetime-mock';
 import { ResultPanel } from './result-panel';
 import { ScenarioPanel, timelinePageUrl } from './scenario-panel';

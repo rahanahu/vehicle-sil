@@ -1,21 +1,25 @@
 import { DestroyRef, Injectable, Signal, computed, inject, signal } from '@angular/core';
-import {
+import type {
   CheckResult,
-  HistoryPoint,
   OperationView,
   VariableInfo,
   VariablePeer,
   VariableReading,
   VariableRef,
-  VariableScalar,
-  VariableWatch,
-  WatchOptions,
-  WatchValues,
-  WriteOptions,
-  isRunActive,
+  WriteValue,
+} from '@vehicle-sil/gui-client';
+import {
   missingVariables,
   pendingVariablePeers,
-} from '@vehicle-sil/gui-client';
+  type HistoryPoint,
+  type WatchOptions,
+} from '@vehicle-sil/gui-client/ui';
+import {
+  isRunActive,
+  type VariableWatch,
+  type WatchValues,
+  type WriteOptions,
+} from '@vehicle-sil/gui-client/low';
 import { GUI_CLIENT, readableSignal } from './gui-client';
 import { RunCommands } from './run-commands';
 import { ServerConnection } from './server-connection';
@@ -198,12 +202,12 @@ export class EcuVariables {
   }
 
   /** Returns the staged Step-0 value for `ref`, if staged. */
-  stagedValue(ref: VariableRef): VariableScalar | undefined {
+  stagedValue(ref: VariableRef): WriteValue | undefined {
     return this.stagedParameters().get(`${ref.peer}.${ref.name}`);
   }
 
   /** Stages a single `role: parameter` value for Step 0 of the next run. */
-  stageParameter(ref: VariableRef, value: VariableScalar): void {
+  stageParameter(ref: VariableRef, value: WriteValue): void {
     this.runCommands.draft.stageParameters([{ peer: ref.peer, name: ref.name, value }]);
   }
 

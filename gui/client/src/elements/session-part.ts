@@ -1,13 +1,8 @@
 // Session provider (`<vsil-session>`) and simulation configuration selector (`<vsil-config-select>`).
 // Runtime imports come strictly from `../index` (externalized by `build-elements.mjs`).
-import {
-  createFront,
-  createLaunchDraft,
-  createSpeedPreference,
-  onUiTextChange,
-  uiText,
-  watch,
-} from '../index';
+import { getLowClient } from '../front-low';
+import { createFront, watch } from '../index';
+import { onUiTextChange, uiText } from './ui-text';
 import type {
   CreateFrontOptions,
   DraftSpeed,
@@ -402,7 +397,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
     this.#ensureOwnedSpeedPref(front);
     let entry = this.#fixedDrafts.get(file);
     if (!entry) {
-      const draft = createLaunchDraft(front, {
+      const draft = front.createLaunchDraft({
         mode: 'fixed',
         file,
         loadScenarios: 'on-demand',
@@ -607,7 +602,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       this.#syncPreferredSpeedProxy(front);
       return this.#injectedSpeedPref;
     }
-    const created = createSpeedPreference(front);
+    const created = front.createSpeedPreference();
     this.#ownedSpeedPref = created;
     this.#ownedSpeedPrefFront = front;
     this.#syncPreferredSpeedProxy(front);
@@ -637,7 +632,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
       this.#hasDirectConfigSelect();
     if (wantsSelector) this.#selectorModeEnabled = true;
     const mode = fixedFile !== null ? 'fixed' : wantsSelector ? 'selector' : 'server-default';
-    const created = createLaunchDraft(front, {
+    const created = front.createLaunchDraft({
       mode,
       ...(fixedFile !== null ? { file: fixedFile } : {}),
       ...(mode === 'selector' ? { initialFilePolicy: 'default' } : {}),
@@ -732,7 +727,7 @@ export class VsilSessionElement extends HTMLElement implements SessionHost {
   #startOwnedFront(front: Front): void {
     this.#stopOwnedAutoConnect();
     this.#ownedStarted = true;
-    const low = front.low;
+    const low = getLowClient(front);
     let appLoading = false;
     let stopped = false;
     const ensureAppLoaded = () => {

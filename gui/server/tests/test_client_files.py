@@ -193,8 +193,7 @@ def test_the_repository_is_searched_where_the_build_writes() -> None:
     assert built == REPOSITORY / "build" / "gui-client"
     script = json.loads((REPOSITORY / "gui" / "web" / "package.json").read_text(encoding="utf-8"))["scripts"][
         "build:client"]
-    for name in client_files.REQUIRED_FILES:  # npm run build:client writes the core bundles to build/gui-client
-        assert f"../../build/gui-client/{name}" in script, name
+    assert "build-client.mjs" in script and "../../build/gui-client" in script
 
 
 def test_the_files_are_found_when_they_are_built_after_the_server_started(tmp_path: Path, monkeypatch) -> None:
@@ -247,6 +246,8 @@ def test_optional_elements_css_and_panel_dts_are_served_with_strict_content_type
 
 
 NEW_JS_ENTRIES = (
+    "vehicle-sil-gui-ui.mjs",
+    "vehicle-sil-gui-can.mjs",
     "vehicle-sil-gui-panel.mjs",
     "vehicle-sil-gui-low.mjs",
     "vehicle-sil-gui-protocol.mjs",
@@ -460,3 +461,118 @@ def test_http_vsil_chunk_serving_and_security_rejections(tmp_path: Path, monkeyp
             assert b"leak = 1" not in body
 
     asyncio.run(main())
+
+
+def test_real_built_vsil_serving_and_external_zero_build_client_folder_copy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Builds the real common-chunk client outputs, verifies real GuiServer /vsil/ serving (7 .mjs + CSS +
+    panel.d.ts + registered chunks -> 200; manifest + unregistered chunk -> 404), then copies ONLY `client/`
+    into an empty external temp dir outside the repo (zero node_modules) and verifies zero-build relative
+    ESM imports from Node.js. Browser Chromium verification lives in gui/web/e2e/external-client-copy.spec.ts."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    node = shutil.which("node")
+    esbuild_dir = REPOSITORY / "gui" / "web" / "node_modules" / "esbuild"
+    if not node or not esbuild_dir.exists():
+        pytest.skip("requires node and gui/web/node_modules (esbuild)")
+
+    # 1. Run the real common-chunk builder into an isolated build output directory.
+    built_dir = tmp_path / "built-gui-client"
+    build_res = subprocess.run(
+        [node, str(REPOSITORY / "gui" / "client" / "build-client.mjs"), str(built_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    assert build_res.returncode == 0, build_res.stdout + build_res.stderr
+
+    manifest = json.loads((built_dir / client_files.MANIFEST_NAME).read_text(encoding="utf-8"))
+    chunks = manifest["chunks"]
+    assert isinstance(chunks, list) and len(chunks) >= 1
+    assert chunks == sorted(set(chunks))
+
+    # 2. Verify real GuiServer /vsil/ serves all 7 .mjs, CSS, panel.d.ts, and registered chunks (200),
+    #    while rejecting vsil-manifest.json and unregistered chunks (404).
+    _, ts = serving(built_dir, monkeypatch=monkeypatch)
+
+    async def check_vsil() -> None:
+        async with ts:
+            for name, expected_ct in client_files.FILES.items():
+                status, body, headers = await fetch(ts, f"/vsil/{name}")
+                assert status == 200, (name, body[:120])
+                assert body == (built_dir / name).read_bytes(), name
+                assert headers["Content-Type"] == expected_ct, name
+                assert headers["Content-Security-Policy"] == CSP
+                assert headers["X-Content-Type-Options"] == "nosniff"
+            for chunk_rel in chunks:
+                status, body, headers = await fetch(ts, f"/vsil/{chunk_rel}")
+                assert status == 200, (chunk_rel, body[:120])
+                assert body == (built_dir / chunk_rel).read_bytes(), chunk_rel
+                assert headers["Content-Type"] == client_files.JS, chunk_rel
+            for denied in (f"/vsil/{client_files.MANIFEST_NAME}", "/vsil/chunks/chunk-deadbeef.mjs"):
+                status, _, _ = await fetch(ts, denied)
+                assert status == 404, denied
+
+    asyncio.run(check_vsil())
+
+    # 3. Copy ONLY the public `client/` folder (7 .mjs, chunks/, CSS, panel.d.ts) into an empty external
+    #    temp dir outside the repository (zero node_modules, zero repo files).
+    ext_root = Path(tempfile.mkdtemp(prefix="vsil-ext-zero-build-"))
+    try:
+        ext_client = ext_root / "client"
+        ext_client.mkdir()
+        for name in client_files.FILES:
+            shutil.copy2(built_dir / name, ext_client / name)
+        (ext_client / "chunks").mkdir()
+        for chunk_rel in chunks:
+            shutil.copy2(built_dir / chunk_rel, ext_client / chunk_rel)
+
+        # (a) External Node.js zero-build .mjs script next to client/
+        node_script = ext_root / "external-check.mjs"
+        node_script.write_text(
+            "import * as root from './client/vehicle-sil-gui-client.mjs';\n"
+            "import { connect, createFront, ActionError } from './client/vehicle-sil-gui-client.mjs';\n"
+            "import * as ui from './client/vehicle-sil-gui-ui.mjs';\n"
+            "import * as can from './client/vehicle-sil-gui-can.mjs';\n"
+            "import * as low from './client/vehicle-sil-gui-low.mjs';\n"
+            "import * as proto from './client/vehicle-sil-gui-protocol.mjs';\n"
+            "import * as panel from './client/vehicle-sil-gui-panel.mjs';\n"
+            "const rootKeys = Object.keys(root).sort();\n"
+            "if (JSON.stringify(rootKeys) !== JSON.stringify(['ActionError', 'connect', 'createFront', 'until', 'watch'])) {\n"
+            "  throw new Error('unexpected root exports: ' + JSON.stringify(rootKeys));\n"
+            "}\n"
+            "if (ActionError !== low.ActionError) throw new Error('ActionError mismatch');\n"
+            "const f = createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });\n"
+            "try {\n"
+            "  if ('low' in f || f.low !== undefined) throw new Error('front.low present');\n"
+            "  const c = low.getLowClient(f);\n"
+            "  if (!c || typeof c.connect !== 'function') throw new Error('getLowClient failed');\n"
+            "} finally {\n"
+            "  f.close();\n"
+            "}\n"
+            "if (typeof connect !== 'function' || typeof ui.createWaveforms !== 'function' ||\n"
+            "    typeof can.createCanQueryController !== 'function' || typeof can.exportCan !== 'function' ||\n"
+            "    typeof proto.readAppInfo !== 'function' || typeof panel.definePanel !== 'function') {\n"
+            "  throw new Error('missing subpath export');\n"
+            "}\n"
+            "console.log('NODE_ZERO_BUILD_OK');\n",
+            encoding="utf-8",
+        )
+        node_res = subprocess.run(
+            [node, str(node_script)],
+            cwd=ext_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+        assert node_res.returncode == 0, node_res.stdout + node_res.stderr
+        assert node_res.stdout.strip() == "NODE_ZERO_BUILD_OK", node_res.stdout
+    finally:
+        shutil.rmtree(ext_root, ignore_errors=True)

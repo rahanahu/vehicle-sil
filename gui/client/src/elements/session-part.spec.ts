@@ -1,10 +1,13 @@
+import { createFrontWithTransport } from '../front';
+import { getLowClient } from '../front-low';
 import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
 import { helloMsg } from '../testing/front-harness';
 import { buildProtocolExample } from '../testing/protocol-fixtures';
-import { ActionError, createLaunchDraft, createSpeedPreference } from '../index';
+import { ActionError } from '../index';
+import type { LaunchDraft, SpeedPreference } from '../index';
 import type { ConfigList, CreateFrontOptions, FrontStatus } from '../index';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
@@ -57,8 +60,8 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
       const old = session.front as FakeFront;
       const borrowed = fakeFront();
       let readFront: typeof old | undefined;
-      let draft: ReturnType<typeof createLaunchDraft> | undefined;
-      let speed: ReturnType<typeof createSpeedPreference> | undefined;
+      let draft: LaunchDraft | undefined;
+      let speed: SpeedPreference | undefined;
       vi.spyOn(old, 'close').mockImplementation(() => {
         if (mode === 'remount') document.body.append(session);
         if (mode === 'transfer') session.client = borrowed;
@@ -596,7 +599,7 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
           expect(s.front).toBe(replacement);
           expect(wsOpened).toBe(inside ? 0 : 1);
           expect(wsClosed).toBe(wsOpened);
-          expect(owned.low.connection.state.get()).toBe('closed');
+          expect(getLowClient(owned).connection.state.get()).toBe('closed');
           replacement.cells.status.patch({ file: 'new.yaml' });
           await settle();
           expect(events.slice(-2)).toEqual(['other.yaml', 'new.yaml']);
@@ -631,7 +634,7 @@ describe('<vsil-session> ownership, lifecycle, and borrower invalidation', () =>
             expect(events2).toEqual([]);
             expect(appFetches).toBe(0);
             expect(wsClosed).toBe(wsOpened);
-            expect(owned2.low.connection.state.get()).toBe('closed');
+            expect(getLowClient(owned2).connection.state.get()).toBe('closed');
           }
         } finally {
           for (const fn of cleanups.splice(0)) fn();
@@ -1424,19 +1427,18 @@ describe('<vsil-config-select>', () => {
     expect(session.draft.get().file).toBe('a.yaml');
 
     // Explicit .draft sharing across two sessions on a real Front with FakeHttp + FakeWebSockets.
-    const real = await vi.importActual<typeof import('../index')>('../index');
     const example = (name: string) =>
       (buildProtocolExample(name) as { response: Record<string, unknown> }).response;
     const http = new FakeHttp();
     const sockets = new FakeWebSockets();
-    const realFront = real.createFront({
+    const realFront = createFrontWithTransport({
       baseUrl: 'http://test.invalid/',
       token: 'tok',
       http: http.transport,
       socket: sockets.factory,
       batchMs: 0,
     });
-    const sharedDraft = createLaunchDraft(realFront, {
+    const sharedDraft = realFront.createLaunchDraft({
       mode: 'selector',
       initialFilePolicy: 'default',
     });
@@ -1504,8 +1506,8 @@ describe('<vsil-config-select>', () => {
       await settle();
 
       const oldPref = session.speedPreference;
-      const two = createSpeedPreference(front, { initialPreferred: 2 });
-      const five = createSpeedPreference(front, { initialPreferred: 5 });
+      const two = front.createSpeedPreference({ initialPreferred: 2 });
+      const five = front.createSpeedPreference({ initialPreferred: 5 });
       const off =
         reentry === 'dispose'
           ? oldPref.subscribe((v) => {
@@ -1550,7 +1552,7 @@ describe('<vsil-config-select>', () => {
     frontX.cells.status.patch({ link: 'online', run: 'none', file: 'a.yaml' });
     frontY.cells.status.patch({ link: 'online', run: 'none', file: 'b.yaml' });
 
-    const externalDraft = createLaunchDraft(frontX, { mode: 'fixed', file: 'a.yaml' });
+    const externalDraft = frontX.createLaunchDraft({ mode: 'fixed', file: 'a.yaml' });
     const session = document.createElement('vsil-session');
     session.client = frontX;
     session.draft = externalDraft;

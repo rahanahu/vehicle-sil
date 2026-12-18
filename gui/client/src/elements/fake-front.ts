@@ -1,6 +1,13 @@
 // A small stand-in for the front door, for the tests of the parts: each state is a cell that the test sets, and each
 // operation is a spy. The count of subscriptions shows whether a part cleaned up.
-import { ActionError, WriteError } from '../index';
+import type { GuiClient } from '../client';
+import { registerFrontLow } from '../front-low';
+import { ActionError } from '../index';
+import { WriteError } from '../low';
+import { createLaunchDraft } from '../launch-draft';
+import { ownedManualInputs } from '../manual-inputs';
+import { createRunInputLifetime } from '../run-input-lifetime';
+import { createSpeedPreference } from '../speed-preference';
 import {
   BIND_RANGE_INTERNAL_SYMBOL,
   WRITE_INITIATOR_SYMBOL,
@@ -10,8 +17,8 @@ import {
   type ElementViewWriteMeta,
   type ElementWriteTransition,
 } from './write-errors';
+import type { AppInfo, ScenarioList } from '../protocol-public';
 import type {
-  AppInfo,
   BindRangeOptions,
   CheckResult,
   Control,
@@ -26,14 +33,11 @@ import type {
   FrontWriteOptions,
   OperationView,
   Outside,
-  QueuedOperation,
   QueuedWrite,
   RangeInputLike,
   Readable,
   RetainedTimelineSummary,
   ScenarioFile,
-  ScenarioList,
-  SessionView,
   SubscribeOptions,
   VariableGroupSnapshot,
   VariablePeer,
@@ -41,14 +45,18 @@ import type {
   VariableRefMap,
   VariableSubscribeOptions,
   VariableView,
-  VariableWatch,
   VariableWriteLatestOptions,
-  VariablesState,
-  WatchOptions,
-  WatchValues,
-  WriteOptions,
   WriteResult,
 } from '../index';
+import type {
+  QueuedOperation,
+  SessionView,
+  VariableWatch,
+  VariablesState,
+  WatchValues,
+  WriteOptions,
+} from '../low';
+import type { WatchOptions } from '../ui';
 
 function attachFakeViewMeta(view: VariableView, meta: ElementViewWriteMeta): VariableView {
   Object.defineProperty(view, WRITE_VIEW_META_SYMBOL, {
@@ -381,10 +389,16 @@ export function fakeFront(): FakeFront {
       truncated: false,
     })),
     scenarios: vi.fn<
-      (options?: { file?: string; signal?: AbortSignal }) => Promise<ScenarioFile[]>
+      (options?: {
+        file?: string;
+        signal?: import('../abort-signal').AbortSignalLike;
+      }) => Promise<ScenarioFile[]>
     >(async () => [{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }]),
     lowScenarios: vi.fn(
-      async (file: string, options?: { signal?: AbortSignal }): Promise<ScenarioList> => {
+      async (
+        file: string,
+        options?: { signal?: import('../abort-signal').AbortSignalLike },
+      ): Promise<ScenarioList> => {
         const result: ScenarioFile[] | ScenarioList = await spies.scenarios(
           options?.signal ? { file, signal: options.signal } : { file },
         );
@@ -450,51 +464,73 @@ export function fakeFront(): FakeFront {
     }
     return out;
   };
-  const front = {
-    low: {
-      connection: { state: new Cell('open'), epoch: linkEpoch },
-      connect: vi.fn(),
-      loadApp: vi.fn(async () => app.get()),
-      app,
-      scenarios: spies.lowScenarios,
-      session: {
-        session,
-        timelines,
-        ready,
-        currentTarget: () => status.get().target,
-        currentInstance: () => status.get().target?.instance ?? null,
-        runSwitchSeq: runSwitchSeq.get,
-      },
-      limits,
-      variables: {
-        state: variablesState,
-        watch: (refs: readonly VariableRef[] | 'all', options?: WatchOptions): VariableWatch => {
-          const list = refs === 'all' ? [] : refs;
-          watchCalls.push({ refs: list, options });
-          const handleValues = new Cell<WatchValues>(watchValues.get());
-          const unsub = watchValues.subscribe((vals) => handleValues.set(vals));
-          let closed = false;
-          const stop = () => {
-            if (closed) return;
-            closed = true;
-            unsub();
-            activeWatches.delete(stop);
-          };
-          activeWatches.add(stop);
-          return {
-            values: handleValues,
-            value: (ref) => handleValues.get()[ref.peer]?.[ref.name],
-            history: () => [],
-            close: stop,
-          };
-        },
-        enqueue: enqueueBatch,
-        write: (
-          writes: Record<string, Record<string, number | boolean | string>>,
-          options?: WriteOptions,
-        ) => enqueueBatch(writes, options).then((q) => q.applied()),
-      },
+  let fakeClosed = false;
+  const fakeLow = {
+    connection: { state: new Cell('open'), epoch: linkEpoch },
+    connect: vi.fn(),
+    loadApp: vi.fn(async () => app.get()),
+    app,
+    scenarios: spies.lowScenarios,
+    session: {
+      session,
+      timelines,
+      ready,
+      currentTarget: () => status.get().target,
+      currentInstance: () => status.get().target?.instance ?? null,
+      runSwitchSeq: runSwitchSeq.get,
     },
+    limits,
+    run: {
+      starting: new Cell(false),
+    },
+    variables: {
+      state: variablesState,
+      operations: new Cell([]),
+      watch: (refs: readonly VariableRef[] | 'all', options?: WatchOptions): VariableWatch => {
+        const list = refs === 'all' ? [] : refs;
+        watchCalls.push({ refs: list, options });
+        const handleValues = new Cell<WatchValues>(watchValues.get());
+        const unsub = watchValues.subscribe((vals) => handleValues.set(vals));
+        let closed = false;
+        const stop = () => {
+          if (closed) return;
+          closed = true;
+          unsub();
+          activeWatches.delete(stop);
+        };
+        activeWatches.add(stop);
+        return {
+          values: handleValues,
+          value: (ref) => handleValues.get()[ref.peer]?.[ref.name],
+          history: () => [],
+          close: stop,
+        };
+      },
+      enqueue: enqueueBatch,
+      write: (
+        writes: Record<string, Record<string, number | boolean | string>>,
+        options?: WriteOptions,
+      ) => enqueueBatch(writes, options).then((q) => q.applied()),
+    },
+  };
+  const emptyCanSnap = () => ({
+    runId: null,
+    visibility: 'unattached' as const,
+    summary: null,
+    monitor: null,
+    ringLogBacked: false,
+    serverTailEvicted: 0,
+    droppedTotal: 0,
+    frames: [],
+    latest: [],
+    latestOverflow: 0,
+    maxAtMs: null,
+    clientDropped: 0,
+    clientEvicted: 0,
+    watching: false,
+    latestSeq: 0,
+  });
+  const front = {
     status,
     clock,
     controls,
@@ -503,9 +539,36 @@ export function fakeFront(): FakeFront {
     timelines,
     peers,
     outside,
+    can: {
+      get: emptyCanSnap,
+      state: emptyCanSnap,
+      subscribe: () => () => undefined,
+      watch: () => () => undefined,
+      clear: () => undefined,
+    },
+    canMonitor: {
+      status: vi.fn(async () => ({ instance: '1', monitor: null })),
+      start: vi.fn(async () => ({ instance: '1', monitor: null })),
+      ready: vi.fn(async () => ({ instance: '1', monitor: null })),
+      stop: spies.stopCanMonitor,
+    },
+    createManualInputs: () => {
+      if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');
+      return ownedManualInputs(front as unknown as Front);
+    },
+    createLaunchDraft: (options?: import('../launch-draft').LaunchDraftOptions) => {
+      if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');
+      return createLaunchDraft(front as unknown as Front, options);
+    },
+    createSpeedPreference: (options?: import('../speed-preference').SpeedPreferenceOptions) => {
+      if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');
+      return createSpeedPreference(front as unknown as Front, options);
+    },
+    createRunInputLifetime: () => {
+      if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');
+      return createRunInputLifetime(fakeLow as unknown as GuiClient);
+    },
     sweep: vi.fn(async () => []),
-    stopCanMonitor: spies.stopCanMonitor,
-    waitCanMonitorReady: vi.fn(async () => ({ instance: '1', monitor: null })),
     saveScenario: vi.fn(async () => ({ file: 'scenarios/saved.yaml', stamp: '0'.repeat(64) })),
     configs: spies.configs,
     scenarios: spies.scenarios,
@@ -949,7 +1012,9 @@ export function fakeFront(): FakeFront {
           throw toFakeActionError(err);
         });
     },
-    close: vi.fn(),
+    close: vi.fn(() => {
+      fakeClosed = true;
+    }),
     cells: {
       status,
       linkEpoch,
@@ -989,5 +1054,6 @@ export function fakeFront(): FakeFront {
         ...[...variableMap.values()].map((v) => v.cell),
       ].reduce((sum, cell) => sum + cell.listeners.size, 0) + activeWatches.size,
   };
+  registerFrontLow(front as unknown as Front, fakeLow as unknown as GuiClient, () => fakeClosed);
   return front as unknown as FakeFront;
 }

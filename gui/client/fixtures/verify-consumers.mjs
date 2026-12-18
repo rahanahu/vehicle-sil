@@ -20,6 +20,7 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -927,23 +928,94 @@ async function main() {
           'tarball installation did not populate node_modules/@vehicle-sil/gui-client',
         );
       }
-      // Verify non-DOM root entry (@vehicle-sil/gui-client) imports cleanly in bare Node with zero DOM globals.
-      runCmd(
-        process.execPath,
-        [
-          '--input-type=module',
-          '-e',
-          `import * as pkg from '@vehicle-sil/gui-client';
+      // Verify exact 13 exports, exact 5 root runtime keys, front.low / http / socket rejections,
+      // cross-entrypoint identity across reversed import orders, and DOM-free bare Node import.
+      for (const order of ['root-first', 'low-first']) {
+        const imports =
+          order === 'low-first'
+            ? `import * as low from '@vehicle-sil/gui-client/low';\nimport * as pkg from '@vehicle-sil/gui-client';`
+            : `import * as pkg from '@vehicle-sil/gui-client';\nimport * as low from '@vehicle-sil/gui-client/low';`;
+        runCmd(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `${imports}
+import { readFileSync } from 'node:fs';
 if (typeof globalThis.window !== 'undefined' || typeof globalThis.document !== 'undefined' || typeof globalThis.HTMLElement !== 'undefined') {
   throw new Error('DOM globals unexpectedly defined in bare Node');
 }
-if (typeof pkg.createFront !== 'function' || typeof pkg.connect !== 'function') {
-  throw new Error('root entry missing createFront/connect');
-}`,
-        ],
-        vanillaStage,
-        'bare Node DOM-free root entry check',
+const manifest = JSON.parse(readFileSync('node_modules/@vehicle-sil/gui-client/package.json', 'utf8'));
+const expectedExports = ['.', './ui', './can', './low', './protocol', './elements', './elements.css', './panel', './timeline', './vite', './react', './vue', './svelte'];
+if (JSON.stringify(Object.keys(manifest.exports)) !== JSON.stringify(expectedExports)) {
+  throw new Error('unexpected exports: ' + JSON.stringify(Object.keys(manifest.exports)));
+}
+const rootKeys = Object.keys(pkg).sort();
+if (JSON.stringify(rootKeys) !== JSON.stringify(['ActionError', 'connect', 'createFront', 'until', 'watch'])) {
+  throw new Error('unexpected root keys: ' + JSON.stringify(rootKeys));
+}
+if (pkg.ActionError !== low.ActionError) {
+  throw new Error('ActionError class mismatch between . and ./low');
+}
+const f = pkg.createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });
+try {
+  if ('low' in f || f.low !== undefined) throw new Error('front.low must not exist');
+  if (typeof low.getLowClient(f).connect !== 'function') throw new Error('getLowClient failed');
+} finally {
+  f.close();
+}
+let threw = false;
+try { pkg.createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false, http: async () => { throw new Error('boom'); } }); }
+catch (err) { threw = err instanceof pkg.ActionError && err.outcome === 'refused'; }
+if (!threw) throw new Error('createFront({ http }) did not throw refused ActionError');`,
+          ],
+          vanillaStage,
+          `bare Node DOM-free & identity check (${order})`,
+        );
+      }
+
+      // Write DOM-free strict NodeNext + bundler check for '.', './low', './protocol' into vanillaStage.
+      writeFileSync(
+        join(vanillaStage, 'src', 'dom-free.ts'),
+        `import { ActionError, connect, createFront, until, watch } from '@vehicle-sil/gui-client';
+import type { Front } from '@vehicle-sil/gui-client';
+import { createClient, createFrontWithTransport, getLowClient } from '@vehicle-sil/gui-client/low';
+import type { GuiClient, HttpTransport, SocketFactory } from '@vehicle-sil/gui-client/low';
+import { PROTOCOL_VERSION, ProtocolError, readAppInfo } from '@vehicle-sil/gui-client/protocol';
+export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFactory): GuiClient {
+  // @ts-expect-error Front.low removed
+  void front.low;
+  // @ts-expect-error http rejected on root createFront
+  void createFront({ baseUrl: 'http://127.0.0.1:1/', http });
+  // @ts-expect-error socket rejected on root connect
+  void connect({ baseUrl: 'http://127.0.0.1:1/', socket });
+  void [ActionError, until, watch, createClient, createFrontWithTransport, PROTOCOL_VERSION, ProtocolError, readAppInfo];
+  return getLowClient(front);
+}
+`,
       );
+      for (const [mode, settings] of [
+        ['nodenext', { module: 'nodenext', moduleResolution: 'nodenext' }],
+        ['bundler', { module: 'preserve', moduleResolution: 'bundler' }],
+      ]) {
+        writeFileSync(
+          join(vanillaStage, `tsconfig.dom-free.${mode}.json`),
+          JSON.stringify({
+            compilerOptions: {
+              strict: true,
+              noUncheckedIndexedAccess: true,
+              exactOptionalPropertyTypes: true,
+              noEmit: true,
+              skipLibCheck: false,
+              target: 'ES2023',
+              lib: ['ES2023'],
+              types: [],
+              ...settings,
+            },
+            files: ['src/dom-free.ts'],
+          }),
+        );
+      }
       const installMs = performance.now() - tInstall;
 
       // 2. Angular stage (ngc + strictTemplates: true): isolated stage with only Angular core packages + real .tgz.
@@ -1154,6 +1226,26 @@ if (typeof pkg.createFront !== 'function' || typeof pkg.connect !== 'function') 
               ['-p', join(vanillaStage, 'tsconfig.bundler.json')],
               vanillaStage,
               'vanilla (bundler)',
+            ),
+        },
+        {
+          group: 'vanilla',
+          run: () =>
+            runNodeAsync(
+              tsc,
+              ['-p', join(vanillaStage, 'tsconfig.dom-free.nodenext.json')],
+              vanillaStage,
+              'vanilla DOM-free (nodenext)',
+            ),
+        },
+        {
+          group: 'vanilla',
+          run: () =>
+            runNodeAsync(
+              tsc,
+              ['-p', join(vanillaStage, 'tsconfig.dom-free.bundler.json')],
+              vanillaStage,
+              'vanilla DOM-free (bundler)',
             ),
         },
       ];

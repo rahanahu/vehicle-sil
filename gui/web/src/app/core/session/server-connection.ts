@@ -1,5 +1,5 @@
 import { DestroyRef, Injectable, inject } from '@angular/core';
-import { ServerMessage } from '@vehicle-sil/gui-client';
+import type { ServerMessage } from '@vehicle-sil/gui-client/protocol';
 import { Observable, share } from 'rxjs';
 import { AuthToken } from '../auth/auth-token';
 import { GUI_CLIENT, readableSignal } from './gui-client';
