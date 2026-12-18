@@ -469,13 +469,10 @@ def test_real_built_vsil_serving_and_external_zero_build_client_folder_copy(
     """Builds the real common-chunk client outputs, verifies real GuiServer /vsil/ serving (7 .mjs + CSS +
     panel.d.ts + registered chunks -> 200; manifest + unregistered chunk -> 404), then copies ONLY `client/`
     into an empty external temp dir outside the repo (zero node_modules) and verifies zero-build relative
-    ESM imports from BOTH Node.js and real headless Chromium served over plain static HTTP."""
-    import functools
-    import http.server
+    ESM imports from Node.js. Browser Chromium verification lives in gui/web/e2e/external-client-copy.spec.ts."""
     import shutil
     import subprocess
     import tempfile
-    import threading
 
     node = shutil.which("node")
     esbuild_dir = REPOSITORY / "gui" / "web" / "node_modules" / "esbuild"
@@ -577,116 +574,5 @@ def test_real_built_vsil_serving_and_external_zero_build_client_folder_copy(
         )
         assert node_res.returncode == 0, node_res.stdout + node_res.stderr
         assert node_res.stdout.strip() == "NODE_ZERO_BUILD_OK", node_res.stdout
-
-        # (b) Real headless Chromium loading an external HTML <script type="module"> served by plain static HTTP
-        playwright_dir = REPOSITORY / "gui" / "web" / "node_modules" / "playwright-core"
-        if not playwright_dir.exists():
-            pytest.skip("requires playwright-core in gui/web/node_modules for Chromium zero-build check")
-
-        (ext_root / "index.html").write_text(
-            "<!doctype html>\n"
-            "<html><head><meta charset=\"utf-8\">\n"
-            "<link rel=\"stylesheet\" href=\"./client/vehicle-sil-elements.css\">\n"
-            "</head><body>\n"
-            "<script type=\"module\">\n"
-            "  import * as root from './client/vehicle-sil-gui-client.mjs';\n"
-            "  import { connect, createFront, ActionError } from './client/vehicle-sil-gui-client.mjs';\n"
-            "  import * as ui from './client/vehicle-sil-gui-ui.mjs';\n"
-            "  import * as can from './client/vehicle-sil-gui-can.mjs';\n"
-            "  import * as low from './client/vehicle-sil-gui-low.mjs';\n"
-            "  import * as proto from './client/vehicle-sil-gui-protocol.mjs';\n"
-            "  import * as panel from './client/vehicle-sil-gui-panel.mjs';\n"
-            "  const beforeElements = customElements.get('vsil-status') === undefined;\n"
-            "  await import('./client/vehicle-sil-gui-elements.mjs');\n"
-            "  const tags = [\n"
-            "    'vsil-session', 'vsil-config-select', 'vsil-status', 'vsil-run-controls',\n"
-            "    'vsil-time-controls', 'vsil-value', 'vsil-meter', 'vsil-slider', 'vsil-number',\n"
-            "    'vsil-select', 'vsil-switch', 'vsil-momentary', 'vsil-write', 'vsil-scenario-select',\n"
-            "    'vsil-variant-select', 'vsil-case-select', 'vsil-scenario-result', 'vsil-timeline',\n"
-            "    'vsil-connect', 'vsil-outside', 'vsil-bus-gates',\n"
-            "  ];\n"
-            "  const registeredCount = tags.filter((t) => customElements.get(t) !== undefined).length;\n"
-            "  const f = createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });\n"
-            "  const hasLowProp = 'low' in f || f.low !== undefined;\n"
-            "  const lowClient = low.getLowClient(f);\n"
-            "  f.close();\n"
-            "  window.__vsilExt = {\n"
-            "    rootKeys: Object.keys(root).sort(),\n"
-            "    sameActionError: ActionError === low.ActionError,\n"
-            "    hasLowProp,\n"
-            "    gotLowClient: typeof lowClient?.connect === 'function',\n"
-            "    beforeElements,\n"
-            "    registeredCount,\n"
-            "    subpathsOk:\n"
-            "      typeof connect === 'function' &&\n"
-            "      typeof ui.createWaveforms === 'function' &&\n"
-            "      typeof can.createCanQueryController === 'function' &&\n"
-            "      typeof can.exportCan === 'function' &&\n"
-            "      typeof proto.readAppInfo === 'function' &&\n"
-            "      typeof panel.definePanel === 'function',\n"
-            "  };\n"
-            "</script>\n"
-            "</body></html>\n",
-            encoding="utf-8",
-        )
-
-        class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
-            extensions_map = {
-                **http.server.SimpleHTTPRequestHandler.extensions_map,
-                ".mjs": "text/javascript; charset=utf-8",
-                ".js": "text/javascript; charset=utf-8",
-                ".css": "text/css; charset=utf-8",
-            }
-
-            def log_message(self, format, *args):  # noqa: A002
-                return
-
-        handler = functools.partial(QuietStaticHandler, directory=str(ext_root))
-        static_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        port = static_server.server_address[1]
-        thread = threading.Thread(target=static_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        thread.start()
-        try:
-            browser_probe = (
-                "import { createRequire } from 'node:module';\n"
-                f"const fromWeb = createRequire({json.dumps(str(REPOSITORY / 'gui' / 'web' / 'package.json'))});\n"
-                "const { chromium } = fromWeb('playwright-core');\n"
-                "const browser = await chromium.launch({ headless: true });\n"
-                "try {\n"
-                "  const page = await browser.newPage();\n"
-                "  const errors = [];\n"
-                "  page.on('pageerror', (e) => errors.push(String(e)));\n"
-                "  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });\n"
-                f"  await page.goto('http://127.0.0.1:{port}/index.html', {{ waitUntil: 'networkidle' }});\n"
-                "  await page.waitForFunction(() => Boolean(window.__vsilExt), undefined, { timeout: 10_000 });\n"
-                "  const result = await page.evaluate(() => window.__vsilExt);\n"
-                "  console.log(JSON.stringify({ result, errors }));\n"
-                "} finally {\n"
-                "  await browser.close();\n"
-                "}\n"
-            )
-            br_res = subprocess.run(
-                [node, "--input-type=module", "-e", browser_probe],
-                cwd=ext_root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                stdin=subprocess.DEVNULL,
-                timeout=60,
-            )
-            assert br_res.returncode == 0, br_res.stdout + br_res.stderr
-            payload = json.loads(br_res.stdout.strip().splitlines()[-1])
-            assert payload["errors"] == [], payload["errors"]
-            res = payload["result"]
-            assert res["rootKeys"] == ["ActionError", "connect", "createFront", "until", "watch"], res
-            assert res["sameActionError"] is True, res
-            assert res["hasLowProp"] is False, res
-            assert res["gotLowClient"] is True, res
-            assert res["beforeElements"] is True, res
-            assert res["registeredCount"] == 21, res
-            assert res["subpathsOk"] is True, res
-        finally:
-            static_server.shutdown()
-            static_server.server_close()
     finally:
         shutil.rmtree(ext_root, ignore_errors=True)
