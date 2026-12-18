@@ -375,6 +375,8 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
   const guardedControls = guardReadable(controls);
   const guardedScenario = guardReadable(scenario);
   const guardedTimelineUrl = guardReadable(timeline_url);
+  const guardedTimelines = guardReadable(low.session.timelines);
+  const guardedRuntime = guardReadable(low.session.runtime);
   const guardedPeers = guardReadable(peers);
   const guardedOutside = guardReadable(outside.value);
 
@@ -530,8 +532,8 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
     controls: guardedControls,
     scenario: guardedScenario,
     timeline_url: guardedTimelineUrl,
-    timelines: low.session.timelines,
-    runtime: low.session.runtime,
+    timelines: guardedTimelines,
+    runtime: guardedRuntime,
     peers: guardedPeers,
     outside: guardedOutside,
     can: frontCan,
@@ -1501,6 +1503,13 @@ function connectInternal(
             'refused',
           ),
         );
+      }
+      if (!allowTransport) {
+        try {
+          rejectTransportFields(extraOptions as Record<string, unknown>, 'connect');
+        } catch (error) {
+          return Promise.reject(error);
+        }
       }
     }
     return open(

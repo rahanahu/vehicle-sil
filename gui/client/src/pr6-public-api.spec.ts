@@ -732,6 +732,8 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     subCalls = 0;
     front.status.subscribe(onEmit, { immediate: true });
     front.clock.subscribe(onEmit, { immediate: true });
+    front.timelines.subscribe(onEmit, { immediate: true });
+    front.runtime.subscribe(onEmit, { immediate: true });
     front.can.subscribe(onEmit, { immediate: true });
     front.variable('Engine.rpm').subscribe(onEmit, { immediate: true });
     borrowedLow.connection.state.subscribe(onEmit, { immediate: true });
@@ -824,6 +826,216 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     expect(snap.display_enum_label).toBe('ON');
     handle.writeLatest(0);
     expect(writeLatest).toHaveBeenCalledWith(0, undefined);
+  });
+
+  it('rejects prototype, non-enumerable, and Proxy http/socket fields on connect(url, extraOptions) with zero transport calls', async () => {
+    let fetchCalls = 0;
+    let wsCalls = 0;
+    let httpCalls = 0;
+    let socketCalls = 0;
+    const spyHttp = () => {
+      httpCalls += 1;
+    };
+    const spySocket = () => {
+      socketCalls += 1;
+      return { send: () => undefined, close: () => undefined };
+    };
+
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+    globalThis.fetch = (() => {
+      fetchCalls += 1;
+      return Promise.reject(new Error('unexpected global fetch'));
+    }) as unknown as typeof globalThis.fetch;
+    globalThis.WebSocket = class UnexpectedWebSocket {
+      constructor() {
+        wsCalls += 1;
+        throw new Error('unexpected global WebSocket');
+      }
+    } as unknown as typeof globalThis.WebSocket;
+
+    try {
+      const nonEnumHttp: Record<string, unknown> = {};
+      Object.defineProperty(nonEnumHttp, 'http', { value: spyHttp, enumerable: false });
+      const nonEnumSocket: Record<string, unknown> = {};
+      Object.defineProperty(nonEnumSocket, 'socket', { value: spySocket, enumerable: false });
+
+      const proxyHttp = new Proxy<Record<string, unknown>>(
+        {},
+        {
+          has: (target, prop) => prop === 'http' || prop in target,
+          get: (target, prop) => (prop === 'http' ? spyHttp : target[prop as string]),
+        },
+      );
+      const proxySocket = new Proxy<Record<string, unknown>>(
+        {},
+        {
+          has: (target, prop) => prop === 'socket' || prop in target,
+          get: (target, prop) => (prop === 'socket' ? spySocket : target[prop as string]),
+        },
+      );
+
+      const cases: unknown[] = [
+        Object.create({ http: spyHttp }),
+        Object.create({ socket: spySocket }),
+        nonEnumHttp,
+        nonEnumSocket,
+        proxyHttp,
+        proxySocket,
+      ];
+
+      for (const extra of cases) {
+        const err = await connect(
+          'http://127.0.0.1:8765/',
+          extra as unknown as Omit<ConnectOptions, 'baseUrl'>,
+        ).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(ActionError);
+        expect(err).toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+      }
+
+      // Adjacent overloads also reject prototype transport fields before any transport starts
+      const protoOpts = Object.create({ http: spyHttp, baseUrl: 'http://127.0.0.1:8765/' });
+      await expect(
+        connect(protoOpts as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+      expect(() => createFront(protoOpts as unknown as Parameters<typeof createFront>[0])).toThrow(
+        expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }),
+      );
+
+      expect(fetchCalls).toBe(0);
+      expect(wsCalls).toBe(0);
+      expect(httpCalls).toBe(0);
+      expect(socketCalls).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it('rejects mid-flight canMonitor.start({ waitReady: true }) immediately on close/owner-abort with outcome unknown, zero post-close HTTP, and zero lingering timers', async () => {
+    const makeMonitorCan = (state: 'waiting' | 'recording') => ({
+      state,
+      reason: null,
+      networks: ['CAN1'],
+      total_frames: 0,
+      kept_frames: 0,
+      oldest_seq: null,
+      latest_seq: 0,
+      dropped: {
+        total: 0,
+        queue: 0,
+        stream: 0,
+        untimed: 0,
+        buffer: 0,
+        by_network: {},
+      },
+    });
+
+    const runMidFlightCase = async (
+      mode: 'front-close' | 'owner-abort',
+      readyTimeoutMs: number,
+    ) => {
+      const http = new FakeHttp();
+      const fake = new FakeWebSockets();
+      const ownerAc = new AbortController();
+      const front = createFrontWithTransport({
+        baseUrl: 'http://127.0.0.1:1/',
+        autoConnect: false,
+        signal: ownerAc.signal,
+        http: http.transport,
+        socket: fake.factory,
+      });
+      const low = getLowClient(front);
+
+      const startP = front.canMonitor
+        .start(
+          { registry_uri: 'silkit://127.0.0.1:8500', networks: ['CAN1'] },
+          { waitReady: true, readyTimeoutMs },
+        )
+        .catch((e: unknown) => e);
+      const postReq = http.expectOne('api/can-monitor');
+
+      // Seal client while POST api/can-monitor is in flight
+      if (mode === 'front-close') {
+        front.close();
+      } else {
+        ownerAc.abort();
+      }
+
+      // Server responds with 'connecting' after client was already sealed
+      postReq.flush({
+        instance: 'x',
+        monitor: {
+          id: 'mon-1',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: null,
+          state: 'connecting',
+          error: null,
+          can: makeMonitorCan('waiting'),
+        },
+      });
+
+      // Rejects immediately without advancing timers (no 50ms poll timer, no timeoutTimer race)
+      const err = await startP;
+      expect(err).toBeInstanceOf(ActionError);
+      expect(err).toMatchObject({
+        code: 'closed',
+        outcome: 'unknown',
+        message: 'client closed while waiting for CAN monitor readiness',
+      });
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Advance well past poll and timeout horizons: 0 post-close HTTP requests, 0 WS opens
+      await vi.advanceTimersByTimeAsync(Math.max(readyTimeoutMs, 60_000));
+      expect(http.requests).toHaveLength(0);
+      expect(fake.sockets).toHaveLength(0);
+
+      // Adjacent pre-send waitCanMonitorReady on sealed client retains outcome: 'refused'
+      await expect(low.waitCanMonitorReady({ timeoutMs: 5000 })).rejects.toMatchObject({
+        code: 'closed',
+        outcome: 'refused',
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    };
+
+    await runMidFlightCase('front-close', 5000);
+    await runMidFlightCase('front-close', 15);
+    await runMidFlightCase('owner-abort', 5000);
+    await runMidFlightCase('owner-abort', 15);
+
+    // Legitimate non-closed start({ waitReady: true }) still resolves when monitor reaches recording
+    const http = new FakeHttp();
+    const fake = new FakeWebSockets();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      autoConnect: false,
+      http: http.transport,
+      socket: fake.factory,
+    });
+    try {
+      const okP = front.canMonitor.start(
+        { registry_uri: 'silkit://127.0.0.1:8500', networks: ['CAN1'] },
+        { waitReady: true, readyTimeoutMs: 5000 },
+      );
+      http.expectOne('api/can-monitor').flush({
+        instance: 'x',
+        monitor: {
+          id: 'mon-ok',
+          registry_uri: 'silkit://127.0.0.1:8500',
+          networks: ['CAN1'],
+          participant_name: null,
+          state: 'recording',
+          error: null,
+          can: makeMonitorCan('recording'),
+        },
+      });
+      const okResp = await okP;
+      expect(okResp.monitor?.id).toBe('mon-ok');
+      expect(okResp.monitor?.state).toBe('recording');
+    } finally {
+      front.close();
+    }
   });
 });
 

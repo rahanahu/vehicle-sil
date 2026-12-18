@@ -953,6 +953,13 @@ export function buildClient(options: ClientOptions): ClientParts {
       if (!startOptions?.waitReady) {
         return resp;
       }
+      if (sealed) {
+        throw new ActionError(
+          'closed',
+          'client closed while waiting for CAN monitor readiness',
+          'unknown',
+        );
+      }
       return waitCanMonitorReadyInternal(
         {
           ...(startOptions.readyTimeoutMs !== undefined
@@ -1214,6 +1221,17 @@ export function buildClient(options: ClientOptions): ClientParts {
     readyOptions?: CanMonitorReadyOptions,
     initialResponse?: CanMonitorResponse,
   ): Promise<CanMonitorResponse> {
+    if (sealed) {
+      return Promise.reject(
+        initialResponse !== undefined
+          ? new ActionError(
+              'closed',
+              'client closed while waiting for CAN monitor readiness',
+              'unknown',
+            )
+          : closedClientError(),
+      );
+    }
     let timeoutMs: number;
     try {
       timeoutMs = validateMonitorReadyTimeout(readyOptions?.timeoutMs, 'timeoutMs');

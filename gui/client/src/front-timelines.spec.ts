@@ -37,9 +37,9 @@ function makeTimeline(
 describe('front.timelines and low.session.timelines', () => {
   const harness = useFrontHarness();
 
-  it('exposes low.session.timelines directly, populates from hello, and preserves across intermediate session frames', async () => {
+  it('reflects low.session.timelines, populates from hello, and preserves across intermediate session frames', async () => {
     const rig = await harness.open();
-    expect(rig.front.timelines).toBe(getLowClient(rig.front).session.timelines);
+    expect(rig.front.timelines.get()).toBe(getLowClient(rig.front).session.timelines.get());
     expect(rig.front.timelines.get()).toEqual([]);
 
     const t1 = makeTimeline('1', { status: 'failed', has_can_log: true });
