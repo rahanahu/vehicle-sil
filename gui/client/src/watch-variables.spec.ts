@@ -2,21 +2,18 @@ import { createFrontWithTransport } from './front';
 import { getLowClient, registerFrontLow } from './front-low';
 import type { GuiClient } from './client';
 import { BATCH_MS, backoffMs } from './connection';
-import {
-  ActionError,
-  WATCH_PERIOD_MS,
-  createFront,
-  type Front,
-  type FrontClock,
-  type FrontControls,
-  type FrontStatus,
-  type VariableGroupSnapshot,
-  type VariableRef,
-  type VariableWatch,
-  type VariablesState,
-  type WatchOptions,
-  type WatchValues,
+import { ActionError, createFront } from './index';
+import { WATCH_PERIOD_MS } from './low';
+import type {
+  Front,
+  FrontClock,
+  FrontControls,
+  FrontStatus,
+  VariableGroupSnapshot,
+  VariableRef,
 } from './index';
+import type { VariableWatch, VariablesState, WatchValues } from './low';
+import type { WatchOptions } from './ui';
 import { Writable } from './values';
 import { createVariableGroup } from './watch-variables';
 import { FakeHttp } from './testing/fake-http';

@@ -1,13 +1,12 @@
 import type { AbortSignalLike } from './abort-signal';
 import type { ManualInputs } from './manual-inputs';
 import type { LaunchDraft, LaunchDraftOptions } from './launch-draft';
-import type { RunInputLifetime } from './run-input-lifetime';
 import type { SpeedPreference, SpeedPreferenceOptions } from './speed-preference';
 // Shapes of the front door (`connect()` in front.ts). Data fields use the wire's names (snake_case: the same words as
 // the launcher's `state` event and the GUI server's `allowed`); functions use JavaScript's (`forceStop`, `runUntil`).
-import type { CanSnapshot, CanWatchOptions } from './can';
+import type { CanSnapshot, CanWatchOptions } from './can-types';
 import type { J1939DaKind } from './can-j1939';
-import type { RunTarget } from './session';
+import type { RunTarget } from './run-target';
 import type {
   AfterScenario,
   CanJ1939MessageItem,
@@ -37,7 +36,7 @@ import type {
   ScenarioStatus,
   ScenarioStep,
   VariableAvailability,
-} from './protocol';
+} from './protocol-public';
 import type {
   ValueCondition,
   WriteBlock,
@@ -52,7 +51,7 @@ import type {
   VariableRef,
   VariableValue,
   WriteAppliedWaitOptions,
-} from './variables';
+} from './variable-data-types';
 import type { Readable, SubscribeOptions } from './values';
 
 import type { Reason } from './session-state';
@@ -161,6 +160,37 @@ export interface CreateFrontOptions extends PublicConnectionOptions {
   readonly signal?: AbortSignalLike | undefined;
   /** Compile-time guard: `createFront()` is synchronous; use `await connect()` to wait for initial sync. */
   readonly waitForSync?: never;
+  /** Compile-time guard: custom HTTP transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
+  readonly http?: never;
+  /** Compile-time guard: custom WebSocket transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
+  readonly socket?: never;
+}
+
+/** Snapshot taken when a user begins an input. Keep it through confirmation or release. */
+export interface RunInputPin {
+  readonly target: Readonly<RunTarget> | null;
+  readonly ready: boolean;
+}
+
+/** DOM-independent input lifetime tracker tied to one `Front`. */
+export interface RunInputLifetime {
+  capture(): RunInputPin;
+  /** Checks the original run or idle baseline and connection. Use 'point' for edits tied to a pause. */
+  isCurrent(pin: RunInputPin | null, scope?: 'run' | 'point'): pin is RunInputPin;
+  /** Checks run identity across reconnects, for operations whose contract permits it. */
+  isSameRun(pin: RunInputPin | null): pin is RunInputPin;
+}
+
+/** Options of `connect()`: transport-free `PublicConnectionOptions` plus `waitForSync`, `timeoutMs`, and `signal`. */
+export interface ConnectOptions extends PublicConnectionOptions {
+  /** URL of the GUI server (`http://127.0.0.1:<port>/`). Required in Node; optional in GUI-server-hosted browser pages. */
+  baseUrl: string;
+  /** When true (default), `connect()` waits for initial WebSocket sync (`status.link === 'online'`) before resolving. */
+  waitForSync?: boolean | undefined;
+  /** Total deadline (ms) covering `/api/app` and initial sync wait (default: `answerTimeoutMs` or 15 s). */
+  timeoutMs?: number | undefined;
+  /** Cancels `connect()` and closes the temporary `Front` before rejecting with `ActionError('aborted', ...)`. */
+  signal?: AbortSignalLike | undefined;
   /** Compile-time guard: custom HTTP transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
   readonly http?: never;
   /** Compile-time guard: custom WebSocket transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */

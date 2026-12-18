@@ -1,6 +1,8 @@
 import { createFrontWithTransport } from './front';
 import { getLowClient } from './front-low';
-import { ActionError, createFront, createVariableEditor, type Front } from './index';
+import { ActionError, createFront } from './index';
+import { createVariableEditor } from './ui';
+import type { Front } from './index';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';

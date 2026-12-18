@@ -1,8 +1,13 @@
 // Importing @vehicle-sil/gui-client/elements registers the 21 custom elements.
 // Launch and time controls require a session or explicit handles. Standalone
 // displays and writes may share connect(). The main entry stays DOM-free.
-import { DEFAULT_UI_TEXT, setUiText } from '../index';
-import type { UiTextDictionary, UiTextInput, UiTextKey, UiTextResolver } from '../index';
+import { DEFAULT_UI_TEXT, setUiText } from './ui-text';
+import type {
+  UiTextDictionary,
+  UiTextInput,
+  UiTextKey,
+  UiTextResolver,
+} from './ui-text';
 import { VsilPartElement } from './part';
 import { setReasonText } from './reasons';
 import type { ReasonText } from './reasons';

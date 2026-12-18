@@ -1,20 +1,9 @@
+import type { RunInputLifetime, RunInputPin } from './front-types';
 import { pauseStopPointOf, type PauseStopPoint } from './variable-state';
 import type { GuiClient } from './client';
-import { sameOptionalRunTarget, type ClientSession, type RunTarget } from './session';
+import { sameOptionalRunTarget, type ClientSession } from './session';
 
-/** Snapshot taken when a user begins an input. Keep it through confirmation or release. */
-export interface RunInputPin {
-  readonly target: Readonly<RunTarget> | null;
-  readonly ready: boolean;
-}
-
-export interface RunInputLifetime {
-  capture(): RunInputPin;
-  /** Checks the original run or idle baseline and connection. Use 'point' for edits tied to a pause. */
-  isCurrent(pin: RunInputPin | null, scope?: 'run' | 'point'): pin is RunInputPin;
-  /** Checks run identity across reconnects, for operations whose contract permits it. */
-  isSameRun(pin: RunInputPin | null): pin is RunInputPin;
-}
+export type { RunInputLifetime, RunInputPin };
 
 interface Origin {
   readonly session: ClientSession;

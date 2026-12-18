@@ -1,18 +1,19 @@
 // Internal write-error normalization and outcome helpers for `src/elements/*`.
 // Kept inside `src/elements/` so custom elements import runtime values solely from `../index`
 // (externalized as `./index.js` by `build-elements.mjs`) without leaking internals in `src/index.ts`.
-import { ActionError, WriteError } from '../index';
+import { ActionError } from '../index';
+import { WriteError } from '../low';
 import type {
   Front,
   FrontQueuedOperation,
   FrontWriteOptions,
   OperationPeer,
   OperationView,
-  QueuedOperation,
   VariableView,
   WriteOutcomePhase,
   WriteValue,
 } from '../index';
+import type { QueuedOperation } from '../low';
 
 /** Well-known symbol keys shared with `VariableBinder` / `front-range` across bundle boundaries. */
 export const WRITE_INITIATOR_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-initiator');

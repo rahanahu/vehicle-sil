@@ -1,7 +1,6 @@
 import { createRunInputLifetime } from './run-input-lifetime';
 import { isRunBusy } from './front-staged';
 import { getLowClient } from './front-low';
-import type { GuiClient } from './client';
 // Preferred playback speed controller outside LaunchDraft.
 // Retains the last confirmed target speed for the next launch.
 import { bindLaunchOwner } from './launch-owner';
@@ -13,7 +12,7 @@ import {
   type RealTimeLockInfo,
   type SpeedLimitsInfo,
 } from './launch-draft-rules';
-import type { Speed } from './protocol';
+import type { Speed } from './protocol-public';
 import { isRunActive } from './session-state';
 import { type ErrorSink, type Readable, Writable, rethrowLater, subscribeReadable } from './values';
 
@@ -132,9 +131,8 @@ function sameView(a: SpeedPreferenceView, b: SpeedPreferenceView): boolean {
 export function createSpeedPreference(
   front: Front,
   options?: SpeedPreferenceOptions,
-  lowClient?: GuiClient,
 ): SpeedPreference {
-  const low = lowClient ?? getLowClient(front);
+  const low = getLowClient(front);
   const onError = options?.onError ?? rethrowLater;
   const initialPreferred = options?.initialPreferred ?? null;
   if (initialPreferred !== null && !isValidDraftSpeedType(initialPreferred)) {

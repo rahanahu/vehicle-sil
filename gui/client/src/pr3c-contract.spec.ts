@@ -1,12 +1,8 @@
 import { getLowClient } from './front-low';
 import { clientVariableBinder } from './client';
 import { createFront, watch, createFrontWithTransport } from './front';
-import {
-  createMomentary,
-  type FrontConnectionOptions,
-  type RangeInputLike,
-  type VariableGroupSnapshot,
-} from './index';
+import { createMomentary } from './ui';
+import type { FrontConnectionOptions, RangeInputLike, VariableGroupSnapshot } from './index';
 import { createPanelVariableHandle } from './panel';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';

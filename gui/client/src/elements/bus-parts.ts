@@ -1,18 +1,16 @@
 // The `<vsil-bus-gates>` custom element: watches `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}`
 // and switches per-bus directional gates with one atomic multi-variable `POST /api/write` batch.
 import { tryGetLowClient } from '../front-low';
+import { ActionError } from '../index';
 import {
-  ActionError,
   BUS_GATE_MODES,
   ECU_CONNECTED_VARIABLE,
-  WATCH_PERIODS_MS,
   busGateWritesForMode,
   computeBusGateState,
   discoverBusGateNetworks,
-  launcherAnswer,
-  onUiTextChange,
-  uiText,
-} from '../index';
+} from '../ui';
+import { WATCH_PERIODS_MS, launcherAnswer } from '../low';
+import { onUiTextChange, uiText } from './ui-text';
 import {
   failedOutcome,
   failurePhaseOf,
@@ -20,26 +18,27 @@ import {
   readQueuedOnSettled,
   toActionError,
 } from './write-errors';
+import type { BusGateNetwork, BusGateTargetMode } from '../ui';
 import type {
-  BusGateNetwork,
-  BusGateTargetMode,
   Front,
   FrontQueuedOperation,
   FrontStatus,
   Link,
   OperationView,
-  QueuedOperation,
   Reason,
   RunState,
   RunTarget,
-  SessionView,
   VariableRef,
+  WriteOutcomePhase,
+} from '../index';
+import type {
+  QueuedOperation,
+  SessionView,
   VariableWatch,
   VariablesState,
   VariablesStatus,
   WatchValues,
-  WriteOutcomePhase,
-} from '../index';
+} from '../low';
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
 import { Part, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';

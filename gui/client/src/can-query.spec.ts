@@ -8,7 +8,7 @@ import {
 } from './can-query-test-helpers';
 import { createClient } from './client';
 import { HttpError, HttpRequest, HttpTransport } from './http';
-import { queryItemToCanFrame } from './index';
+import { queryItemToCanFrame } from './can-public';
 import {
   CanBucketsResponse,
   CanFramesQueryResponse,

@@ -1,6 +1,8 @@
 import { createFrontWithTransport } from './front';
 import { getLowClient } from './front-low';
-import { bindMomentary, createFront, createMomentary, type Front } from './index';
+import { bindMomentary, createMomentary } from './ui';
+import { createFront } from './index';
+import type { Front } from './index';
 import { fakeFront } from './elements/fake-front';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';

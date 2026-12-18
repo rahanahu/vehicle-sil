@@ -1,7 +1,9 @@
 import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
-import { definePanel, setUiText as setUiTextFromMain } from '../index';
-import type { DashboardPanelProps, Outside } from '../index';
+import { definePanel } from '../panel';
+import { setUiText as setUiTextFromMain } from './ui-text';
+import type { DashboardPanelProps } from '../panel';
+import type { Outside } from '../index';
 import { fakeFront, refused, viewOf } from './fake-front';
 import { setReasonText, setUiText } from './index';
 

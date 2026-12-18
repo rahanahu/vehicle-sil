@@ -1,3 +1,4 @@
+import { createFrontWithTransport } from '../front';
 import { getLowClient } from '../front-low';
 import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
@@ -1431,7 +1432,7 @@ describe('<vsil-config-select>', () => {
       (buildProtocolExample(name) as { response: Record<string, unknown> }).response;
     const http = new FakeHttp();
     const sockets = new FakeWebSockets();
-    const realFront = real.createFrontWithTransport({
+    const realFront = createFrontWithTransport({
       baseUrl: 'http://test.invalid/',
       token: 'tok',
       http: http.transport,

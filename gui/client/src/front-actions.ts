@@ -298,7 +298,7 @@ const TIMER_MAX_MS = 2_147_483_647;
 export const noFileError = (): ActionError =>
   new ActionError(
     'no-file',
-    'no configuration file was given and the server has none to start with: pass { file } (a path from client.low.configs())',
+    'no configuration file was given and the server has none to start with: pass { file } (a path from front.configs())',
     'refused',
   );
 

@@ -2,7 +2,8 @@ import { scope } from './test-scope';
 // Comprehensive browser Vitest coverage for PR #809 LaunchDraft & SpeedPreference Web Component migration (D1–D7).
 import { userEvent } from 'vitest/browser';
 import { settle } from '../testing/elements-harness';
-import type { ConfigList, ConnectEntry, RunTarget, ScenarioList } from '../index';
+import type { ConfigList, ConnectEntry, RunTarget } from '../index';
+import type { ScenarioList } from '../protocol-public';
 import { fakeFront, ok, refused } from './fake-front';
 import './index';
 

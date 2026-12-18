@@ -1,15 +1,11 @@
 import { createFrontWithTransport } from './front';
 import { getLowClient } from './front-low';
 import { clientVariableBinder } from './client';
-import {
-  ActionError,
-  HttpError,
-  bindMomentary,
-  createFront,
-  createMomentary,
-  type Front,
-  type MomentaryControl,
-} from './index';
+import { ActionError, createFront } from './index';
+import { HttpError } from './low';
+import { bindMomentary, createMomentary } from './ui';
+import type { Front } from './index';
+import type { MomentaryControl } from './ui';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';

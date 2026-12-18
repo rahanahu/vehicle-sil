@@ -5,24 +5,27 @@ import { createClient } from './client';
 import { actionError } from './front-actions';
 import { ActionError } from './front-types';
 import { HttpError, fetchTransport } from './http';
+import type {
+  CanCodecDecodeBatchResponse,
+  CanCodecDecodeResponse,
+  CanCodecDecodeStatus,
+  CanCodecDecodedSignal,
+  CanCodecInfo,
+  CanCodecRegisterResponse,
+  CanCodecSignalState,
+  CanCodecUnregisterResponse,
+  CanCodecsListResponse,
+} from './can-public';
+import type { CanRowDecodeSummary } from './index';
 import {
-  type CanCodecDecodeBatchResponse,
-  type CanCodecDecodeResponse,
-  type CanCodecDecodeStatus,
-  type CanCodecDecodedSignal,
-  type CanCodecInfo,
-  type CanCodecRegisterResponse,
-  type CanCodecSignalState,
-  type CanCodecUnregisterResponse,
-  type CanCodecsListResponse,
-  type CanRowDecodeSummary,
   MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
-  ProtocolError,
-  buildCanCodecsListPath,
-  createFront,
   extractCanCodecConflictDetail,
   extractCanCodecInvalidDetail,
   isCanCodecUnavailableError,
+} from './can-public';
+import {
+  ProtocolError,
+  buildCanCodecsListPath,
   readCanCodecConflictDetail,
   readCanCodecDecodeBatchResponse,
   readCanCodecDecodeResponse,
@@ -32,7 +35,8 @@ import {
   readCanCodecUnregisterResponse,
   readCanCodecsListResponse,
   readCanRowDecodeSummary,
-} from './index';
+} from './protocol-public';
+import { createFront } from './index';
 import { FakeHttp } from './testing/fake-http';
 
 const SAMPLE_CODEC_FILE: CanCodecInfo = {

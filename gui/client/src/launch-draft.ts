@@ -1,4 +1,4 @@
-import { clientPartsOf, type GuiClient } from './client';
+import { clientPartsOf } from './client';
 import { getLowClient } from './front-low';
 import { isAbortSignalLike } from './variables';
 import { isRunBusy } from './front-staged';
@@ -46,12 +46,13 @@ import {
   type ScenariosListState,
   type SpeedLimitsInfo,
 } from './launch-draft-rules';
-import type { AppInfo, CheckResult, ScenarioFile } from './protocol';
+import type { AppInfo, CheckResult, ScenarioFile } from './protocol-public';
 import { createRunInputLifetime } from './run-input-lifetime';
-import { sameRunTarget, type RunTarget } from './session';
+import { sameRunTarget } from './session';
+import type { RunTarget } from './run-target';
 import { isRunActive } from './session-state';
 import { type ErrorSink, type Readable, Writable, rethrowLater, shallowEqual } from './values';
-import type { VariableRef } from './variables';
+import type { VariableRef } from './variable-data-types';
 
 /** Check state projection inside `LaunchDraftSnapshot`. */
 export interface LaunchDraftCheckSnapshot {
@@ -249,12 +250,8 @@ function startPatch(intent: Intent): LaunchDraftPatch {
 }
 
 /** Creates an independent `LaunchDraft` instance bound to `front` (never closes `front` on `dispose()`). */
-export function createLaunchDraft(
-  front: Front,
-  options?: LaunchDraftOptions,
-  lowClient?: GuiClient,
-): LaunchDraft {
-  const low = lowClient ?? getLowClient(front);
+export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): LaunchDraft {
+  const low = getLowClient(front);
   const onError = options?.onError ?? rethrowLater;
   let mode: LaunchFileMode = options?.mode ?? 'selector';
   const fixedFile = mode === 'fixed' ? (options?.file ?? null) : null;

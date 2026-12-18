@@ -1,5 +1,5 @@
-// The front door of the client: `connect()` returns it. It is built from `client.low` (the client that
-// `createClient` makes; the same object is `front.low`), the launcher's `state` and the GUI server's `allowed`. It adds
+// The front door of the client: `connect()` returns it. It owns a private `GuiClient` (accessible
+// to advanced callers via `getLowClient(front)` from `@vehicle-sil/gui-client/low`), the launcher's `state` and the GUI server's `allowed`. It adds
 // to the low client and changes nothing in it. The rules of what it shows are in front-compose.ts, the operations in
 // front-actions.ts, the variable in front-variable.ts, Step-0 staging in front-staged.ts, sweeps in front-sweep.ts,
 // wait helpers in front-wait.ts, and artifact/metadata fetches in front-artifacts.ts.
@@ -22,6 +22,7 @@ import { getLowClient, registerFrontLow } from './front-low';
 import {
   type AbortSignalLike,
   ActionError,
+  type ConnectOptions,
   type CreateFrontOptions,
   type Front,
   type FrontCan,
@@ -90,25 +91,9 @@ import { type CloseWaitHook, TIMER_MAX_MS, waitUntil } from './front-wait';
 import { Readable, Writable, derived, subscribeReadable } from './values';
 import { type VariablePeer, isAbortSignalLike } from './variables';
 
-export type { UntilOptions } from './front-types';
+export type { ConnectOptions, UntilOptions } from './front-types';
 export { until, watch } from './front-wait';
 export { getLowClient } from './front-low';
-
-/** Options of `connect()`: transport-free `PublicConnectionOptions` plus `waitForSync`, `timeoutMs`, and `signal`. */
-export interface ConnectOptions extends PublicConnectionOptions {
-  /** URL of the GUI server (`http://127.0.0.1:<port>/`). Required in Node; optional in GUI-server-hosted browser pages. */
-  baseUrl: string;
-  /** When true (default), `connect()` waits for initial WebSocket sync (`status.link === 'online'`) before resolving. */
-  waitForSync?: boolean | undefined;
-  /** Total deadline (ms) covering `/api/app` and initial sync wait (default: `answerTimeoutMs` or 15 s). */
-  timeoutMs?: number | undefined;
-  /** Cancels `connect()` and closes the temporary `Front` before rejecting with `ActionError('aborted', ...)`. */
-  signal?: AbortSignalLike | undefined;
-  /** Compile-time guard: custom HTTP transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
-  readonly http?: never;
-  /** Compile-time guard: custom WebSocket transport requires `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`. */
-  readonly socket?: never;
-}
 
 /** Options of `createFrontWithTransport()` on `@vehicle-sil/gui-client/low`. */
 export interface CreateFrontWithTransportOptions extends PublicConnectionOptions {
@@ -578,15 +563,15 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
     },
     createManualInputs: () => {
       if (closed) throw closedRefusal('creating manual inputs');
-      return ownedManualInputs(front, low);
+      return ownedManualInputs(front);
     },
     createLaunchDraft: (draftOptions) => {
       if (closed) throw closedRefusal('creating a launch draft');
-      return createLaunchDraft(front, draftOptions, low);
+      return createLaunchDraft(front, draftOptions);
     },
     createSpeedPreference: (speedOptions) => {
       if (closed) throw closedRefusal('creating a speed preference');
-      return createSpeedPreference(front, speedOptions, low);
+      return createSpeedPreference(front, speedOptions);
     },
     createRunInputLifetime: () => {
       if (closed) throw closedRefusal('creating a run input lifetime');
@@ -1041,7 +1026,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
   });
 
   Object.defineProperty(front, Symbol.for('vehicle-sil.manual-factory'), {
-    value: (targetFront: Front) => ownedManualInputs(targetFront, low),
+    value: (targetFront: Front) => ownedManualInputs(targetFront),
   });
   registerFrontLow(front, low, () => closed);
   return front;

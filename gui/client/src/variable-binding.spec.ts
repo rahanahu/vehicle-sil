@@ -4,12 +4,11 @@ import { GuiClient, clientVariableBinder } from './client';
 import {
   ActionError,
   createFront,
-  createVariableEditor,
-  createWaveforms,
   until,
   watch,
-  type Front,
 } from './index';
+import { createVariableEditor, createWaveforms } from './ui';
+import type { Front } from './index';
 import { isHolding } from './session-state';
 import { FakeHttp, FakeRequest } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';

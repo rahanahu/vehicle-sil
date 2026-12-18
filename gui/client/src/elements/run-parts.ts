@@ -1,6 +1,8 @@
 // The parts of the run: status, the run buttons and the time controls.
 import { getLowClient } from '../front-low';
-import { ActionError, isSpeedWithinLimits, onUiTextChange, uiText, watch } from '../index';
+import { ActionError, watch } from '../index';
+import { isSpeedWithinLimits } from '../ui';
+import { onUiTextChange, uiText } from './ui-text';
 import type {
   DraftSpeed,
   Front,

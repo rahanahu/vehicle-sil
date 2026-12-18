@@ -3,13 +3,13 @@ import { createClient } from './client';
 import { createFront, createFrontWithTransport } from './front';
 import { ActionError } from './front-types';
 import { HttpError } from './http';
+import type { CanExportCreateResponse } from './can-public';
 import {
-  type CanExportCreateResponse,
   ProtocolError,
   buildCanExportDownloadPath,
   buildCanExportsPath,
   readCanExportCreateResponse,
-} from './index';
+} from './protocol-public';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 

@@ -2,7 +2,8 @@
 // operation is a spy. The count of subscriptions shows whether a part cleaned up.
 import type { GuiClient } from '../client';
 import { registerFrontLow } from '../front-low';
-import { ActionError, WriteError } from '../index';
+import { ActionError } from '../index';
+import { WriteError } from '../low';
 import { createLaunchDraft } from '../launch-draft';
 import { ownedManualInputs } from '../manual-inputs';
 import { createRunInputLifetime } from '../run-input-lifetime';
@@ -16,8 +17,8 @@ import {
   type ElementViewWriteMeta,
   type ElementWriteTransition,
 } from './write-errors';
+import type { AppInfo, ScenarioList } from '../protocol-public';
 import type {
-  AppInfo,
   BindRangeOptions,
   CheckResult,
   Control,
@@ -32,14 +33,11 @@ import type {
   FrontWriteOptions,
   OperationView,
   Outside,
-  QueuedOperation,
   QueuedWrite,
   RangeInputLike,
   Readable,
   RetainedTimelineSummary,
   ScenarioFile,
-  ScenarioList,
-  SessionView,
   SubscribeOptions,
   VariableGroupSnapshot,
   VariablePeer,
@@ -47,14 +45,18 @@ import type {
   VariableRefMap,
   VariableSubscribeOptions,
   VariableView,
-  VariableWatch,
   VariableWriteLatestOptions,
-  VariablesState,
-  WatchOptions,
-  WatchValues,
-  WriteOptions,
   WriteResult,
 } from '../index';
+import type {
+  QueuedOperation,
+  SessionView,
+  VariableWatch,
+  VariablesState,
+  WatchValues,
+  WriteOptions,
+} from '../low';
+import type { WatchOptions } from '../ui';
 
 function attachFakeViewMeta(view: VariableView, meta: ElementViewWriteMeta): VariableView {
   Object.defineProperty(view, WRITE_VIEW_META_SYMBOL, {
@@ -549,19 +551,15 @@ export function fakeFront(): FakeFront {
     },
     createManualInputs: () => {
       if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');
-      return ownedManualInputs(front as unknown as Front, fakeLow as unknown as GuiClient);
+      return ownedManualInputs(front as unknown as Front);
     },
     createLaunchDraft: (options?: import('../launch-draft').LaunchDraftOptions) => {
       if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');
-      return createLaunchDraft(front as unknown as Front, options, fakeLow as unknown as GuiClient);
+      return createLaunchDraft(front as unknown as Front, options);
     },
     createSpeedPreference: (options?: import('../speed-preference').SpeedPreferenceOptions) => {
       if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');
-      return createSpeedPreference(
-        front as unknown as Front,
-        options,
-        fakeLow as unknown as GuiClient,
-      );
+      return createSpeedPreference(front as unknown as Front, options);
     },
     createRunInputLifetime: () => {
       if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');

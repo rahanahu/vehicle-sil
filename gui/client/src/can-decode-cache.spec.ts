@@ -2,16 +2,18 @@ import {
   CAN_FLAG_EXTENDED,
   CAN_FLAG_FD,
   CAN_FLAG_RTR,
-  CanCodecDecodeBatchRequest,
-  CanCodecDecodeBatchResponse,
-  CanRowDecodeBatchClient,
-  CanRowDecodeSummary,
   DEFAULT_DECODE_CACHE_MAX_ENTRIES,
   MAX_DECODE_BATCH_ITEMS,
   createCanRowDecodeCache,
   j1939RowDecodeKey,
   rawCanRowDecodeKey,
-} from './index';
+} from './can-public';
+import type {
+  CanCodecDecodeBatchRequest,
+  CanCodecDecodeBatchResponse,
+  CanRowDecodeBatchClient,
+} from './can-public';
+import type { CanRowDecodeSummary } from './index';
 
 function makeSummary(name: string, val = 10): CanRowDecodeSummary {
   return {

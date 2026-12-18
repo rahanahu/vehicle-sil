@@ -1,0 +1,743 @@
+// Permanent PR6 public API, ownership, teardown, and cross-entrypoint acceptance tests.
+import * as rootEntry from './index';
+import * as lowEntry from './low';
+import * as uiEntry from './ui';
+import * as canEntry from './can-public';
+import * as protocolEntry from './protocol-public';
+import { createPanelVariableHandle } from './panel';
+import { BATCH_MS } from './connection';
+import { HttpError, WriteError, createClient, createFrontWithTransport, getLowClient } from './low';
+import {
+  ActionError,
+  connect,
+  createFront,
+  until,
+  watch,
+  type ConnectOptions,
+  type Front,
+} from './index';
+import { createWaveforms } from './ui';
+import { createCanQueryController, decodeCanBatch, exportCan } from './can-public';
+import { FakeHttp } from './testing/fake-http';
+import { FakeWebSockets } from './testing/fake-web-socket';
+import { buildProtocolExample } from './testing/protocol-fixtures';
+import {
+  ANSWER_MS,
+  alreadyRunning,
+  commandEvent,
+  defaultRuntime,
+  helloMsg,
+  launcherAllowed,
+  notRunning,
+  ok,
+  pausedState,
+  refusal,
+  serverAllowed,
+  startOk,
+  stateEvent,
+  summary,
+  timeEvent,
+  useFrontHarness,
+} from './testing/front-harness';
+
+import { makeOperationMsg, makeVarDef, makeVariablesSummary } from './testing/variables-harness';
+
+function makeVariablesPayload(
+  runId: string,
+  peers: { name: string; connected?: boolean; vars: string[] }[],
+) {
+  return {
+    type: 'variables',
+    run_id: runId,
+    variables: makeVariablesSummary(
+      peers.map((p) => ({
+        name: p.name,
+        connected: p.connected ?? true,
+        variables: p.vars.map((name) => makeVarDef(name, { min: 0, max: 100, step: 1 })),
+      })),
+    ),
+  };
+}
+
+function timeDecision(command: 'pause' | 'step' | 'resume', epoch: number, atMs?: number) {
+  return {
+    run_id: '1',
+    command: { command },
+    decision: {
+      accepted: true,
+      command,
+      id: 1,
+      seq: 60,
+      reason: null,
+      message: null,
+      time_epoch: epoch,
+      ...(atMs === undefined ? {} : { at_ms: atMs }),
+    },
+  };
+}
+
+function pausedWithTime(rev: number, ms: number, epoch = rev) {
+  return stateEvent(
+    rev,
+    {
+      paused: true,
+      paused_at_ms: ms,
+      paused_at_ns: ms * 1_000_000,
+      time_epoch: epoch,
+    },
+    { pause: ok, resume: ok, step: { ...ok, min_ms: 10, max_ms: 5000 } },
+  );
+}
+
+describe('PR6 public API surface, ownership, and entrypoints', () => {
+  const { app, event, open, running } = useFrontHarness();
+
+  it('exposes strictly 5 runtime values on root, removes Front.low, shares ActionError, and hides createFrontFromClient', () => {
+    expect(Object.keys(rootEntry).sort()).toEqual([
+      'ActionError',
+      'connect',
+      'createFront',
+      'until',
+      'watch',
+    ]);
+    expect(rootEntry.ActionError).toBe(lowEntry.ActionError);
+    expect('createFrontFromClient' in rootEntry).toBe(false);
+    expect('createFrontFromClient' in lowEntry).toBe(false);
+    expect('PROTOCOL_VERSION' in protocolEntry).toBe(true);
+    expect('Unreadable' in protocolEntry).toBe(false);
+    expect('CONTROL_EVENT' in protocolEntry).toBe(false);
+    expect('createWaveforms' in uiEntry).toBe(true);
+    expect('createCanQueryController' in canEntry).toBe(true);
+    expect('exportCan' in canEntry).toBe(true);
+    expect('decodeCanBatch' in canEntry).toBe(true);
+  });
+
+  it('rejects http and socket options on all root connect() overloads and createFront() before transport', async () => {
+    let httpCalls = 0;
+    let socketCalls = 0;
+    const spyHttp = () => {
+      httpCalls += 1;
+    };
+    const spySocket = () => {
+      socketCalls += 1;
+      return { send: () => undefined, close: () => undefined };
+    };
+
+    expect(() =>
+      createFront({ baseUrl: 'http://127.0.0.1:8765/', http: spyHttp } as unknown as Parameters<
+        typeof createFront
+      >[0]),
+    ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+
+    expect(() =>
+      createFront({ socket: spySocket } as unknown as Parameters<typeof createFront>[0]),
+    ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+
+    await expect(
+      connect({ baseUrl: 'http://127.0.0.1:8765/', http: spyHttp } as unknown as Parameters<
+        typeof connect
+      >[0]),
+    ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+    await expect(
+      connect({ baseUrl: 'http://127.0.0.1:8765/', socket: spySocket } as unknown as Parameters<
+        typeof connect
+      >[0]),
+    ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+    await expect(
+      connect('http://127.0.0.1:8765/', { http: spyHttp } as unknown as Omit<
+        ConnectOptions,
+        'baseUrl'
+      >),
+    ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+    await expect(
+      connect('http://127.0.0.1:8765/', { socket: spySocket } as unknown as Omit<
+        ConnectOptions,
+        'baseUrl'
+      >),
+    ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+    await expect(
+      connect({ waitForSync: true, http: spyHttp } as unknown as Parameters<typeof connect>[0]),
+    ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+    expect(httpCalls).toBe(0);
+    expect(socketCalls).toBe(0);
+  });
+
+  it('getLowClient returns the owned GuiClient synchronously, removes Front.low, and rejects unrelated objects', () => {
+    const http = new FakeHttp();
+    const fake = new FakeWebSockets();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      autoConnect: false,
+      http: http.transport,
+      socket: fake.factory,
+    });
+    try {
+      expect('low' in front).toBe(false);
+      expect((front as unknown as Record<string, unknown>)['low']).toBeUndefined();
+
+      const low = getLowClient(front);
+      expect(low).toBeDefined();
+      expect(getLowClient(front)).toBe(low);
+      expect(front.can.get()).toBe(front.can.state());
+      expect(front.can.get()).toBe(low.can.state());
+
+      for (const bogus of [null, undefined, 42, 'front', {}, { low }]) {
+        expect(() => getLowClient(bogus as unknown as Front)).toThrow(ActionError);
+        try {
+          getLowClient(bogus as unknown as Front);
+        } catch (err) {
+          expect(err).toBeInstanceOf(ActionError);
+          expect(err).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+        }
+      }
+    } finally {
+      front.close();
+    }
+  });
+
+  it('(a) executes full root-only custom screen flow: start -> write -> pause -> double-edit -> ManualInputs.step -> resume -> stop -> ended -> restart with distinct target, stale refusal, partial/unknown suppression, and stepAndRead', async () => {
+    const rig = await open();
+    const { front, http, deliver } = rig;
+
+    await deliver(
+      helloMsg({
+        session: null,
+        allowed: serverAllowed(1, startOk, notRunning, notRunning),
+      }),
+      { type: 'synced', run_id: null, last_seq: null },
+    );
+
+    // 1. Fresh start
+    const startP = front.run.start({}, { file: 'sim.yaml', waitUntil: 'ready' });
+    await rig.turn();
+    const runReq = http.expectOne('api/run');
+    expect(runReq.request.body).toMatchObject({ if_current: { instance: 'x', run_id: null } });
+    runReq.flush({ instance: 'x', run_id: '1' });
+    await deliver(
+      {
+        type: 'session',
+        session: summary({ id: '1', file: 'sim.yaml' }, '1'),
+      },
+      { type: 'allowed', allowed: serverAllowed(2, alreadyRunning, ok, ok) },
+      event(stateEvent(1, { time_epoch: 1 }), '1'),
+      makeVariablesPayload('1', [{ name: 'Engine', vars: ['throttle', 'rpm'] }]),
+    );
+    const run1 = await startP;
+    expect(run1.target).toEqual({ instance: 'x', run_id: '1' });
+
+    // 2. Ordinary write while running
+    const writeP = front.variable('Engine.throttle').write(30);
+    await rig.turn();
+    const wReq = http.expectOne('api/write');
+    expect(wReq.request.body).toMatchObject({
+      writes: { Engine: { throttle: 30 } },
+    });
+    wReq.flush({ run_id: '1', operation: 1, all_queued: true });
+    await deliver(makeOperationMsg(1, 'applied', true, { applied_at_ms: 100 }, '1', 'Engine'));
+    const written = await writeP;
+    expect(written.value).toBe(30);
+
+    // 3. Pause
+    const pauseP = front.time.pause();
+    await rig.turn();
+    const pauseReq = http.expectOne('api/time');
+    expect(pauseReq.request.body).toMatchObject({ command: 'pause', run_id: '1', instance: 'x' });
+    pauseReq.flush(timeDecision('pause', 2, 100));
+    await deliver(event(pausedWithTime(2, 100, 2), '1'));
+    await pauseP;
+    expect(front.status.get().run).toBe('paused');
+
+    // 4. Edit same variable twice in ManualInputs -> Step sends ONLY final value (80)
+    const manual = front.createManualInputs();
+    expect(manual.write('Engine.throttle', 55)).toBe(true);
+    expect(manual.pending('Engine.throttle')).toBe(55);
+    expect(manual.write('Engine.throttle', 80)).toBe(true);
+    expect(manual.pending('Engine.throttle')).toBe(80);
+    expect(http.requests).toHaveLength(0);
+
+    const stepP = manual.step(50);
+    await rig.turn();
+    const batchReq = http.expectOne('api/write');
+    expect(batchReq.request.body).toMatchObject({
+      writes: { Engine: { throttle: 80 } },
+    });
+    // No time request before write admission returns!
+    expect(http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
+    batchReq.flush({ run_id: '1', operation: 2, all_queued: true });
+    await rig.turn();
+    const stepReq = http.expectOne('api/time');
+    expect(stepReq.request.body).toMatchObject({ command: 'step', ms: 50, run_id: '1', instance: 'x' });
+    stepReq.flush(timeDecision('step', 3, 150));
+    await deliver(event(pausedWithTime(3, 150, 3), '1'));
+    const stepWindow = await stepP;
+    expect(stepWindow.from_ms).toBe(100);
+    expect(stepWindow.to_ms).toBe(150);
+    expect(stepWindow.delta_ms).toBe(50);
+    expect(manual.pending('Engine.throttle')).toBeNull();
+
+    // 5. Partial / unknown write admission suppresses time advancement while keeping next valid operation working
+    expect(manual.write('Engine.throttle', 90)).toBe(true);
+    const failedStepP = manual.step(50).catch((e: unknown) => e);
+    await rig.turn();
+    const failWriteReq = http.expectOne('api/write');
+    // Server reports all_queued: false (partial / unconfirmed)
+    failWriteReq.flush({ run_id: '1', operation: 3, all_queued: false });
+    const failedStepErr = await failedStepP;
+    expect(failedStepErr).toBeInstanceOf(ActionError);
+    expect(failedStepErr).toMatchObject({ outcome: 'unknown' });
+    // Time was NEVER sent!
+    expect(http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
+    // Pending edit was consumed (never auto-retried) and next valid operation works cleanly
+    expect(manual.pending('Engine.throttle')).toBeNull();
+
+    // 6. Exact interval verification via run.stepAndRead
+    const srP = run1.stepAndRead({
+      stepMs: 25,
+      read: { rpm: 'Engine.rpm' },
+    });
+    await rig.turn();
+    const srReq = http.expectOne('api/runs/1/step-and-read');
+    srReq.flush({
+      status: 'ok',
+      instance: 'x',
+      run_id: '1',
+      time_epoch: 4,
+      all_writes_applied: true,
+      time: {
+        from_ms: 150,
+        to_ms: 175,
+        delta_ms: 25,
+        from_ns: 150_000_000,
+        to_ns: 175_000_000,
+        initial_hold: false,
+      },
+      writes: {},
+      staged_writes: null,
+      operation: null,
+      readings: {
+        rpm: {
+          status: 'observed',
+          peer: 'Engine',
+          name: 'rpm',
+          value: 2400,
+          changed: true,
+          availability: 'active',
+          sample_ms: 175,
+          sample_ns: 175_000_000,
+          sample_seq: 10,
+          sample_updated: true,
+          virtual_time: true,
+          step_ns: 10_000_000,
+          step_ms: 10,
+          sample_period_ns: 10_000_000,
+          sample_period_ms: 10,
+        },
+      },
+      error: null,
+    });
+    const srRes = await srP;
+    expect(srRes.status).toBe('ok');
+    expect(srRes.time.from_ms).toBe(150);
+    expect(srRes.time.to_ms).toBe(175);
+    expect(srRes.readings.rpm).toMatchObject({ status: 'observed', value: 2400 });
+
+    // Capture a stale pin from Run 1 before resuming and stopping
+    const stalePin = manual.capture();
+
+    // 7. Resume via ManualInputs
+    const resumeP = manual.resume();
+    await rig.turn();
+    const resumeReq = http.expectOne('api/time');
+    expect(resumeReq.request.body).toMatchObject({ command: 'resume', run_id: '1', instance: 'x' });
+    resumeReq.flush(timeDecision('resume', 4));
+    await deliver(event(stateEvent(4, { time_epoch: 4 }), '1'));
+    await resumeP;
+    expect(front.status.get().run).toBe('running');
+
+    // 8. Stop Run 1 and confirm ended
+    const stopP = run1.stop();
+    await rig.turn();
+    http.expectOne('api/stop-session').flush({ instance: 'x', run_id: '1' });
+    await stopP;
+    await deliver({
+      type: 'session',
+      session: summary(
+        {
+          id: '1',
+          state: 'ended',
+          phase: 'ended',
+          launcher: {
+            pid: 1,
+            running: false,
+            mode: 'cold',
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
+          result: {
+            ok: true,
+            end: 'stopped',
+            result: 'stopped',
+            message: 'stopped by operator',
+            scenario: null,
+          },
+          allowed: serverAllowed(5, startOk, notRunning, notRunning),
+        },
+        '1',
+      ),
+    });
+    const endedStatus = await until(front.status, (s) => s.run === 'ended');
+    expect(endedStatus.result?.ok).toBe(true);
+
+    // 9. Restart new Run 2 with distinct target; old run1 handle and stale pin are refused with 0 HTTP
+    const start2P = front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
+    await rig.turn();
+    http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
+    await deliver({
+      type: 'session',
+      session: summary({ id: '2', launcher_state: stateEvent(1) }, '2'),
+    });
+    const run2 = await start2P;
+    expect(run2.target).toEqual({ instance: 'x', run_id: '2' });
+    expect(run2.target.run_id).not.toBe(run1.target.run_id);
+
+    const beforeHttpCount = http.requests.length;
+    await expect(run1.time.pause()).rejects.toMatchObject({
+      code: 'session-changed',
+      outcome: 'refused',
+    });
+    await expect(run1.variable('Engine.throttle').enqueue(10)).rejects.toMatchObject({
+      code: 'session-changed',
+      outcome: 'refused',
+    });
+    await expect(manual.step(50, stalePin)).rejects.toMatchObject({
+      code: 'session-changed',
+      outcome: 'refused',
+    });
+    expect(http.requests.length).toBe(beforeHttpCount);
+    manual.close();
+  });
+
+  it('(b) keeps independent ManualInputs scopes isolated on the same Front while shared ManualInputs batch together', async () => {
+    const rig = await running(pausedWithTime(2, 200, 2));
+    await rig.deliver(
+      makeVariablesPayload('1', [
+        { name: 'Engine', vars: ['throttle', 'torque'] },
+        { name: 'Brake', vars: ['pressure'] },
+      ]),
+    );
+
+    const screenA = rig.front.createManualInputs();
+    const screenB = rig.front.createManualInputs();
+
+    // Shared controls in screenA edit two variables together; independent screenB edits Brake.pressure
+    expect(screenA.write('Engine.throttle', 70)).toBe(true);
+    expect(screenA.write('Engine.torque', 45)).toBe(true);
+    expect(screenB.write('Brake.pressure', 25)).toBe(true);
+
+    // Separate scopes never leak pending edits
+    expect(screenA.pending('Brake.pressure')).toBeNull();
+    expect(screenB.pending('Engine.throttle')).toBeNull();
+
+    // Disposing screenB leaves screenA working cleanly and never sends Brake.pressure
+    screenB.close();
+    expect(screenB.pending('Brake.pressure')).toBeNull();
+
+    const stepP = screenA.step(20);
+    await rig.turn();
+    const wReq = rig.http.expectOne('api/write');
+    expect(wReq.request.body).toMatchObject({
+      writes: { Engine: { throttle: 70, torque: 45 } },
+    });
+    expect((wReq.request.body as { writes: Record<string, unknown> }).writes['Brake']).toBeUndefined();
+    wReq.flush({ run_id: '1', operation: 1, all_queued: true });
+    await rig.turn();
+    const stepReq = rig.http.expectOne('api/time');
+    expect(stepReq.request.body).toMatchObject({ command: 'step', ms: 20, run_id: '1', instance: 'x' });
+    stepReq.flush(timeDecision('step', 3, 220));
+    await rig.deliver(event(pausedWithTime(3, 220, 3), '1'));
+    const win = await stepP;
+    expect(win.to_ms).toBe(220);
+    screenA.close();
+  });
+
+  it('(c) shares one Front across /ui and /can, preserves ActionError vs raw HttpError separation, continues after disposing extensions, and enforces total post-close/Abort silence while keeping standalone createClient reconnectable and #822 no-resend', async () => {
+    const http = new FakeHttp();
+    const fake = new FakeWebSockets();
+    const ownerAc = new AbortController();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      signal: ownerAc.signal,
+      http: http.transport,
+      socket: fake.factory,
+      answerTimeoutMs: ANSWER_MS,
+    });
+    http.expectOne('api/app').flush(app());
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = fake.last();
+    socket.open();
+    socket.send(
+      helloMsg({
+        stream_seq: 1,
+        session: summary({ id: '1', launcher_state: stateEvent(1) }, '1'),
+        allowed: serverAllowed(1, alreadyRunning, ok, ok),
+      }),
+    );
+    socket.send({ ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]), stream_seq: 2 });
+    socket.send({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: null });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    // 1. Attach /ui waveforms and /can query controller + decodeCanBatch + exportCan on the same Front
+    const waveforms = createWaveforms(front, { periodMs: 100 });
+    waveforms.setSignals(['Engine.rpm']);
+
+    const canCtrl = createCanQueryController(front);
+    canCtrl.setRun('1');
+    const summaryP = canCtrl.refreshSummary();
+    http.expectOne('api/runs/1/can/summary').flush({
+      format: 2,
+      retention: {
+        available: true,
+        recording: true,
+        closed: false,
+        clean_close: false,
+        max_bytes: 1024,
+        retained_bytes: 128,
+        chunk_count: 1,
+        total_frames: 5,
+        retained_frames: 5,
+        dropped_frames: 0,
+        untimed_dropped: 0,
+        oldest_seq: 1,
+        latest_seq: 5,
+        oldest_at_ns: 0n,
+        latest_at_ns: 5_000_000n,
+        oldest_ms: 0,
+        latest_ms: 5,
+      },
+      networks: [],
+    });
+    expect((await summaryP)?.retention.total_frames).toBe(5);
+
+    // /can exportCan & decodeCanBatch convert failures to ActionError, while ./low keeps raw HttpError
+    const exportErrP = exportCan(front, '1', { format: 'asc' }).catch((e: unknown) => e);
+    http
+      .expectOne('api/runs/1/can/exports')
+      .flush({ error: { code: 'not-found', message: 'run not recorded' } }, { status: 404, statusText: 'Not Found' });
+    const exportErr = await exportErrP;
+    expect(exportErr).toBeInstanceOf(ActionError);
+    expect(exportErr).toMatchObject({ code: 'not-found', outcome: 'refused' });
+
+    const low = getLowClient(front);
+    const lowExportErrP = low.createCanExport('1', { format: 'asc' }).catch((e: unknown) => e);
+    http
+      .expectOne('api/runs/1/can/exports')
+      .flush({ error: { code: 'not-found', message: 'run not recorded' } }, { status: 404, statusText: 'Not Found' });
+    const lowExportErr = await lowExportErrP;
+    expect(lowExportErr).toBeInstanceOf(HttpError);
+    expect(lowExportErr).not.toBeInstanceOf(ActionError);
+
+    const decodeErrP = decodeCanBatch(front, { items: [] }).catch((e: unknown) => e);
+    http
+      .expectOne('api/can-codecs/decode-batch')
+      .flush({ error: { code: 'unavailable', message: 'codec unavailable' } }, { status: 503, statusText: 'Unavailable' });
+    expect(await decodeErrP).toBeInstanceOf(ActionError);
+
+    // 2. Dispose both /ui and /can extensions -> Front keeps working normally
+    waveforms.close();
+    canCtrl.dispose();
+
+    const cfgP = front.configs();
+    http.expectOne('api/configs').flush({ files: [{ path: 'sim.yaml', simulation: true }], truncated: false });
+    expect((await cfgP).files).toHaveLength(1);
+
+    // 3. #822: Unknown-outcome start never auto-resends
+    const front822 = createFrontWithTransport({
+      baseUrl: 'http://127.0.0.1:2/',
+      http: http.transport,
+      socket: fake.factory,
+      answerTimeoutMs: ANSWER_MS,
+    });
+    http.expectOne('api/app').flush(app());
+    await vi.advanceTimersByTimeAsync(0);
+    const sock822 = fake.last();
+    sock822.open();
+    sock822.send(helloMsg({ stream_seq: 1, session: null, allowed: serverAllowed(1, startOk) }));
+    sock822.send({ type: 'synced', stream_seq: 2, run_id: null, last_seq: null });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    const startUnknownP = front822.run.start({}, { file: 'sim.yaml' }).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    const runAttempt = http.expectOne('api/run');
+    runAttempt.flush(
+      { error: { code: 'command-timeout', message: 'run_start timed out', detail: { mutated: true } } },
+      { status: 504, statusText: 'Gateway Timeout' },
+    );
+    const startUnknownErr = await startUnknownP;
+    expect(startUnknownErr).toBeInstanceOf(ActionError);
+    expect(startUnknownErr).toMatchObject({ code: 'command-timeout', outcome: 'unknown' });
+    await vi.advanceTimersByTimeAsync(ANSWER_MS);
+    expect(http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
+    front822.close();
+
+    // 4. Unified close teardown via owner AbortSignal (plus idempotent front.close()):
+    //    ZERO new HTTP requests, ZERO WS reconnects/sends, and ZERO new subscriptions on Front AND borrowed low!
+    const socketsBeforeClose = fake.sockets.length;
+    const sentBeforeClose = socket.sent.length;
+    ownerAc.abort();
+    front.close(); // idempotent second call
+    expect(socket.closedByClient).toBe(true);
+
+    // Every factory rejects synchronously before transport
+    expect(() => front.createManualInputs()).toThrow(expect.objectContaining({ code: 'closed', outcome: 'refused' }));
+    expect(() => front.createLaunchDraft()).toThrow(expect.objectContaining({ code: 'closed', outcome: 'refused' }));
+    expect(() => front.createSpeedPreference()).toThrow(expect.objectContaining({ code: 'closed', outcome: 'refused' }));
+    expect(() => front.createRunInputLifetime()).toThrow(expect.objectContaining({ code: 'closed', outcome: 'refused' }));
+
+    // Every Front async path rejects with closed/refused and emits 0 HTTP requests
+    await expect(front.saveScenario({ file: 'a.yaml', text: 'x: 1' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.saveConfig({ file: 'sim.yaml', text: '', stamp: null })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.readConfig({ file: 'sim.yaml' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.configs()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.canMonitor.status()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(
+      front.canMonitor.start({ registry_uri: 'silkit://127.0.0.1:8500', networks: ['CAN1'] }),
+    ).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.canMonitor.ready()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.canMonitor.stop()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(exportCan(front, '1', { format: 'asc' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(decodeCanBatch(front, { items: [] })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.run.start()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.run.stop()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.time.pause()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.variable('Engine.rpm').enqueue(5)).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.enqueueVariables({ 'Engine.rpm': 5 })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+
+    // Borrowed getLowClient(front) is ALSO permanently sealed (0 reconnects, 0 HTTP sends, 0 subscriptions)
+    const borrowedLow = getLowClient(front);
+    expect(borrowedLow).toBe(low);
+    borrowedLow.connect();
+    expect(fake.sockets.length).toBe(socketsBeforeClose);
+    await expect(borrowedLow.saveScenario({ file: 'a.yaml', text: 'x: 1' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(borrowedLow.saveConfig({ file: 'sim.yaml', text: '', stamp: null })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(
+      borrowedLow.startCanMonitor({ registry_uri: 'silkit://127.0.0.1:8500', networks: ['CAN1'] }),
+    ).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(borrowedLow.stopCanMonitor()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(borrowedLow.createCanExport('1', { format: 'asc' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(borrowedLow.decodeCanBatch({ items: [] })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(borrowedLow.run.start({ file: 'sim.yaml', disable: [] })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    expect(borrowedLow.time.pause()).toEqual({ sent: false, reason: 'no-session' });
+    await expect(borrowedLow.variables.enqueue({ Engine: { rpm: 5 } })).rejects.toBeInstanceOf(WriteError);
+
+    // New subscriptions on Front and borrowed low are no-ops (even with immediate: true) and open 0 watches
+    let subCalls = 0;
+    const onEmit = () => {
+      subCalls += 1;
+    };
+    watch(front.status, onEmit); // watch invokes listener once with get(), subscribe attaches 0 listeners
+    expect(subCalls).toBe(1);
+    subCalls = 0;
+    front.status.subscribe(onEmit, { immediate: true });
+    front.clock.subscribe(onEmit, { immediate: true });
+    front.can.subscribe(onEmit, { immediate: true });
+    front.variable('Engine.rpm').subscribe(onEmit, { immediate: true });
+    borrowedLow.connection.state.subscribe(onEmit, { immediate: true });
+    borrowedLow.session.session.subscribe(onEmit, { immediate: true });
+    borrowedLow.variables.state.subscribe(onEmit, { immediate: true });
+    const closedCanWatch = borrowedLow.can.watch();
+    const closedVarWatch = borrowedLow.variables.watch([{ peer: 'Engine', name: 'rpm' }]);
+    closedCanWatch();
+    closedVarWatch.close();
+    expect(subCalls).toBe(0);
+    expect(http.requests).toHaveLength(0);
+    expect(fake.sockets.length).toBe(socketsBeforeClose);
+    expect(socket.sent.length).toBe(sentBeforeClose);
+
+    // 5. Standalone createClient() from ./low retains manual connect/close/reconnect contract
+    const standalone = createClient({
+      baseUrl: 'http://127.0.0.1:3/',
+      http: http.transport,
+      socket: fake.factory,
+    });
+    standalone.connect();
+    expect(fake.sockets.length).toBe(socketsBeforeClose + 1);
+    standalone.close();
+    standalone.connect();
+    expect(fake.sockets.length).toBe(socketsBeforeClose + 2);
+    standalone.close();
+  });
+
+  it('panel createPanelVariableHandle works with a cross-build borrowed Front without shared WeakMap or instanceof', () => {
+    const view = {
+      info: {
+        name: 'mode',
+        type: 'enum' as const,
+        role: 'input' as const,
+        writable: true,
+        builtin: false,
+        unit: '',
+        min: null,
+        max: null,
+        step: null,
+        description: '',
+        enum: [
+          { name: 'OFF', value: 0 },
+          { name: 'ON', value: 1 },
+        ],
+      },
+      value: 1,
+      display_value: 1,
+      pending_value: null,
+      text: 'ON',
+      unit: '',
+      min: null,
+      max: null,
+      step: null,
+      sample_ms: 10,
+      sample_ns: 10_000_000n,
+      sample_seq: 1n,
+      peer_connected: true,
+      stale: false,
+      note: null,
+      availability: 'active' as const,
+      can_write: true,
+      why: null,
+      writing: false,
+      problem: null,
+      condition: { kind: 'live' as const, reading: { value: 1, sampleMs: 10, simMs: 10, paused: false } },
+      block: null,
+      write_phase: 'idle' as const,
+      write_status: { kind: 'idle' as const },
+    };
+    const writeLatest = vi.fn();
+    // Plain duck-typed Front object from another module graph (not registered in frontLowBindings)
+    const foreignFront = {
+      variable: () => ({
+        get: () => view,
+        subscribe: () => () => undefined,
+        writeLatest,
+        enqueue: vi.fn(),
+        write: vi.fn(),
+        bindRange: vi.fn(() => () => undefined),
+      }),
+    } as unknown as Front;
+
+    const handle = createPanelVariableHandle(foreignFront, 'Engine.mode');
+    const snap = handle.get();
+    expect(snap.enum_label).toBe('ON');
+    expect(snap.display_enum_label).toBe('ON');
+    handle.writeLatest(0);
+    expect(writeLatest).toHaveBeenCalledWith(0, undefined);
+  });
+});
+
+// Unused import suppression check for protocol example builder if needed
+void [buildProtocolExample, defaultRuntime, launcherAllowed, refusal];

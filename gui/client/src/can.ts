@@ -15,17 +15,24 @@ import {
 } from './can-j1939';
 import { CanLatestAccumulator, CanLatestEntry, MAX_CAN_LATEST_KEYS } from './can-latest';
 import type { ConnectionState } from './connection';
-import {
+import type {
   CanDropCounts,
-  CanFramesMessage,
+  CanFrame,
   CanMonitorMeta,
   CanMonitorState,
   CanMonitorSummary,
   CanNetworkDrops,
-  CanServerLimits,
+  CanRawFrame,
+  CanSnapshot,
   CanState,
-  CanStatusMessage,
   CanSummary,
+  CanVisibilityState,
+  CanWatchOptions,
+} from './can-types';
+import {
+  CanFramesMessage,
+  CanServerLimits,
+  CanStatusMessage,
   WatchCanMessage,
   readServerMessage,
 } from './protocol';
@@ -33,12 +40,17 @@ import { ErrorSink, Readable, Writable, rethrowLater } from './values';
 
 export type {
   CanDropCounts,
+  CanFrame,
   CanMonitorMeta,
   CanMonitorState,
   CanMonitorSummary,
   CanNetworkDrops,
+  CanRawFrame,
+  CanSnapshot,
   CanState,
   CanSummary,
+  CanVisibilityState,
+  CanWatchOptions,
 };
 
 /** Default maximum number of CAN frames retained in the client-side sliding window per run. */
@@ -65,64 +77,6 @@ const DEFAULT_CAN_PERIOD_MAX = 5000;
 const RING_CHUNK_MAX = 256;
 const EMPTY_FRAMES: readonly CanFrame[] = Object.freeze([]);
 const EMPTY_FRAMES_GETTER: () => readonly CanFrame[] = () => EMPTY_FRAMES;
-
-/** Compact raw CAN frame record stored in the sliding window without eager string/J1939 allocation. */
-export interface CanRawFrame {
-  /** Monotonic 1-based server frame sequence number within the current run. */
-  readonly seq: number;
-  /** Virtual timestamp in milliseconds, or `null` when the frame has no virtual timestamp. */
-  readonly atMs: number | null;
-  /**
-   * Sequential virtual-time delta in milliseconds (`atMs - prevAtMs`) relative to the previous timed
-   * frame received in this client buffer; `null` for the first timed frame (or after `clear()`) and
-   * for untimed frames (`atMs === null`).
-   */
-  readonly deltaMs: number | null;
-  /** Index into the run's interned network table. */
-  readonly netIdx: number;
-  /** Raw CAN arbitration identifier (11-bit standard or 29-bit extended). */
-  readonly id: number;
-  /** Raw bitmask flags (`1 = extended`, `2 = rtr`, `4 = fd`). */
-  readonly flags: number;
-  /** CAN / CAN FD 4-bit Data Length Code (`0..15`). */
-  readonly dlc: number;
-  /** Compact hex payload string as sent on the wire (e.g. `"010203"`). */
-  readonly dataHex: string;
-}
-
-/** Live or replayed CAN frame held in `CanSnapshot.frames` (computed display fields are lazy). */
-export interface CanFrame {
-  /** Monotonic 1-based server frame sequence number within the current run. */
-  seq: number;
-  /** Virtual timestamp in milliseconds, or `null` when the frame has no virtual timestamp. */
-  atMs: number | null;
-  /**
-   * Sequential virtual-time delta in milliseconds (`atMs - prevAtMs`) relative to the previous timed
-   * frame received in this client buffer; `null` for the first timed frame (or after `clear()`) and
-   * for untimed frames (`atMs === null`).
-   */
-  deltaMs: number | null;
-  /** Network name resolved from the batch network table. */
-  network: string;
-  /** Raw CAN arbitration identifier (11-bit standard or 29-bit extended). */
-  id: number;
-  /** Uppercase hex CAN identifier (`0x123` for standard, `0x0CF00400` for extended). */
-  idHex: string;
-  /** True for 29-bit extended frames (`flags & 1`). */
-  extended: boolean;
-  /** True for remote transmission requests (`flags & 2`). */
-  rtr: boolean;
-  /** True for CAN FD frames (`flags & 4`). */
-  fd: boolean;
-  /** CAN / CAN FD 4-bit Data Length Code (`0..15`). */
-  dlc: number;
-  /** Compact hex payload string as sent on the wire (e.g. `"010203"`). */
-  dataHex: string;
-  /** Uppercase space-separated byte pairs for display (e.g. `"01 02 03"`). */
-  dataSpaced: string;
-  /** Stateless 29-bit SAE J1939 decode for extended frames; `null` for 11-bit standard frames. */
-  j1939: J1939Decoded | null;
-}
 
 /** Returns true if a compact raw CAN frame has the extended (29-bit) flag set. */
 export function isCanFrameExtended(frame: Pick<CanRawFrame, 'flags'>): boolean {
@@ -293,64 +247,6 @@ class CanFrameRing {
       return materialized;
     };
   }
-}
-
-/** Options passed to `ClientCan.watch()`. */
-export interface CanWatchOptions {
-  /** Requested server batching interval in milliseconds (clamped to server `limits.can.ws_period_ms_min..max`). */
-  periodMs?: number;
-  /** Optional starting sequence cursor (`>= 0`); defaults to the client's current `latestSeq`. */
-  afterSeq?: number;
-}
-
-/** High-level UI visibility state derived from connection state and server `CanSummary`. */
-export type CanVisibilityState = 'unattached' | 'not-recording' | 'waiting' | 'recording' | 'ended';
-
-/** Immutable snapshot published by `ClientCan.state()` and `ClientCan.subscribe()`. */
-export interface CanSnapshot {
-  /** Active or last session's run ID (`null` when no session exists). */
-  runId: string | null;
-  /** Derived capture visibility state for screens. */
-  visibility: CanVisibilityState;
-  /** Latest server CAN trace summary for the run (`null` when no session exists). */
-  summary: CanSummary | null;
-  /** External standalone CAN monitor metadata when attached to an external SIL Kit registry (`null` for Run sessions). */
-  monitor: CanMonitorMeta | null;
-  /**
-   * True when the server reports that this run is backed by C++ `CanRingLog` / `.canlog`
-   * (authoritative from WS `session.can.ring_log_backed` / `can_status`). When `true`,
-   * `summary.dropped.buffer` represents bounded WS-tail eviction (`serverTailEvicted`),
-   * not lost run history.
-   */
-  ringLogBacked: boolean;
-  /**
-   * Frames evicted from the server's bounded WS live-tail ring buffer while `ringLogBacked` is
-   * `true` (history remains queryable via `CanRingLog`/`.canlog`). Always `0` when
-   * `ringLogBacked` is `false` (where buffer drops are included in `droppedTotal`).
-   */
-  serverTailEvicted: number;
-  /**
-   * Effective lost/unrecorded frame count for this client: launcher queue/stream/untimed drops,
-   * canonical sequence gaps, and `clientDropped`, plus `summary.dropped.buffer` only when
-   * `ringLogBacked` is `false`.
-   */
-  droppedTotal: number;
-  /** Bounded sliding window of received CAN frames (newest last, at most `MAX_WINDOW_ROWS`). */
-  frames: readonly CanFrame[];
-  /** Incremental per-`(network, extended, id)` latest entries decoupled from ring eviction. */
-  latest: readonly CanLatestEntry[];
-  /** Unseen keys skipped once `MAX_CAN_LATEST_KEYS` distinct entries are tracked in this run. */
-  latestOverflow: number;
-  /** Highest finite virtual timestamp (`atMs`) observed in the current run, decoupled from ring eviction. */
-  maxAtMs: number | null;
-  /** Cumulative frames skipped for this slow WS client across `can_frames` batches in the current run. */
-  clientDropped: number;
-  /** Number of oldest frames evicted from the client-side ring buffer in the current run. */
-  clientEvicted: number;
-  /** Whether at least one caller currently holds an active `watch()` handle. */
-  watching: boolean;
-  /** Highest `frame_seq` observed from the server in the current run (`0` before any frames). */
-  latestSeq: number;
 }
 
 /** Public live CAN trace interface (`client.can` / `front.can`). */

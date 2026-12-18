@@ -1,4 +1,4 @@
-import type { CheckParticipant } from './protocol';
+import type { CheckParticipant } from './protocol-public';
 import { isRunActive } from './session-state';
 import type { ParticipantView, SessionView } from './session-state';
 import type {
@@ -7,7 +7,7 @@ import type {
   VariableRef,
   VariablesState,
   VariablesStatus,
-} from './variables';
+} from './variable-data-types';
 
 // Pure functions that decide the current state of one variable, and their shapes. A screen widget (slider, lamp and
 // so on) reads these shapes to know how to show the value, whether it can write, and what became of a write.

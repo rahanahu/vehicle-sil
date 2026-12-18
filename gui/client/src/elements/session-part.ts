@@ -1,7 +1,8 @@
 // Session provider (`<vsil-session>`) and simulation configuration selector (`<vsil-config-select>`).
 // Runtime imports come strictly from `../index` (externalized by `build-elements.mjs`).
 import { getLowClient } from '../front-low';
-import { createFront, onUiTextChange, uiText, watch } from '../index';
+import { createFront, watch } from '../index';
+import { onUiTextChange, uiText } from './ui-text';
 import type {
   CreateFrontOptions,
   DraftSpeed,
