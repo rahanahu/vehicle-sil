@@ -67,12 +67,15 @@ def _build_prebuilt_tools(base_dir: Path, log_dir: Path, *, windows: bool) -> tu
     (web_parent / "3rdpartylicenses.txt").write_text("MIT\n", encoding="utf-8")
 
     client_dir = base_dir / f"client-{suffix}"
-    client_dir.mkdir(parents=True)
+    (client_dir / "chunks").mkdir(parents=True)
     client = client_dir / "vehicle-sil-gui-client.mjs"
-    client.write_text("export const createClient = () => {};\n", encoding="utf-8")
-    (client_dir / "vehicle-sil-gui-elements.mjs").write_text("export {};\n", encoding="utf-8")
-    (client_dir / "vehicle-sil-elements.css").write_text("[hidden] { display: none !important; }\n", encoding="utf-8")
-    (client_dir / "panel.d.ts").write_text("export interface DashboardPanelProps {}\n", encoding="utf-8")
+    for name in pkg_common.CLIENT_BUNDLES:
+        (client_dir / name).write_text(f"// {name}\n", encoding="utf-8")
+    chunk_rel = "chunks/chunk-AbCd1234.mjs"
+    (client_dir / chunk_rel).write_text("export const shared = 1;\n", encoding="utf-8")
+    (client_dir / pkg_common.CLIENT_MANIFEST).write_text(
+        f'{{"chunks": ["{chunk_rel}"]}}\n', encoding="utf-8"
+    )
     client_pkg = client_dir / f"vehicle-sil-gui-client-{version}.tgz"
     client_pkg.write_bytes(b"tgz")
 
@@ -244,8 +247,12 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertEqual(set(pkg_common.TEMPLATE_SCHEMAS), {Path(rel).name for rel in pkg_common.ARCHIVE_SCHEMAS})
         for rel in pkg_common.PROTOCOL_SPECS:
             self.assertTrue((stage / "protocol" / rel).is_file(), rel)
-        for bundle_name in pkg_common.CLIENT_BUNDLES:
-            self.assertEqual((stage / "python" / "vehicle_sil_gui" / "client" / bundle_name).read_bytes(), (stage / "client" / bundle_name).read_bytes())
+        for rel in (*pkg_common.CLIENT_BUNDLES, pkg_common.CLIENT_MANIFEST, "chunks/chunk-AbCd1234.mjs"):
+            self.assertEqual(
+                (stage / "python" / "vehicle_sil_gui" / "client" / rel).read_bytes(),
+                (stage / "client" / rel).read_bytes(),
+                rel,
+            )
         self.assertEqual((stage / "client" / "vehicle-sil-timeline.js").read_text(encoding="utf-8"), "// fake timeline bundle\n")
 
         blob_prefix = f"https://github.com/rahanahu/vehicle-sil/blob/v{version}/"
@@ -310,10 +317,15 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         (web / "index.html").write_text("<app-root></app-root>\n", encoding="utf-8")
         (web_parent / "3rdpartylicenses.txt").write_text("MIT\n", encoding="utf-8")
         client_dir = self.dir / "client-missing"
-        client_dir.mkdir(parents=True)
+        (client_dir / "chunks").mkdir(parents=True)
         client = client_dir / "vehicle-sil-gui-client.mjs"
         for name in pkg_common.CLIENT_BUNDLES:
             (client_dir / name).write_text("export {};\n", encoding="utf-8")
+        chunk_rel = "chunks/chunk-AbCd1234.mjs"
+        (client_dir / chunk_rel).write_text("export const shared = 1;\n", encoding="utf-8")
+        (client_dir / pkg_common.CLIENT_MANIFEST).write_text(
+            f'{{"chunks": ["{chunk_rel}"]}}\n', encoding="utf-8"
+        )
         client_pkg = client_dir / f"vehicle-sil-gui-client-{version}.tgz"
         client_pkg.write_bytes(b"tgz")
         timeline = client_dir / "vehicle-sil-timeline.js"
@@ -348,6 +360,12 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             self.assertIn("panel.d.ts", str(ctx_bundle.exception))
 
             (client_dir / "panel.d.ts").write_text("export {};\n", encoding="utf-8")
+            (client_dir / chunk_rel).unlink()
+            with self.assertRaises(pkg_common.Usage) as ctx_chunk:
+                pkg_tools.tools_command(args)
+            self.assertIn(chunk_rel, str(ctx_chunk.exception))
+            (client_dir / chunk_rel).write_text("export const shared = 1;\n", encoding="utf-8")
+
             (prebuilt / "native" / "libvehicle_sil_can_log_c.so").unlink()
             with self.assertRaises(pkg_common.Usage) as ctx_native:
                 pkg_tools.tools_command(args)

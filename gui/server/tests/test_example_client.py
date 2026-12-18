@@ -294,6 +294,7 @@ def _run_node_module(bundle: Path, url: str, code: str) -> subprocess.CompletedP
     env = {k: v for k, v in os.environ.items() if k != "VEHICLE_SIL_GUI_URL"}
     env["VEHICLE_SIL_GUI_URL"] = url
     env["VEHICLE_SIL_GUI_CLIENT_URL"] = bundle.as_uri()
+    env["VEHICLE_SIL_GUI_LOW_URL"] = bundle.with_name("vehicle-sil-gui-low.mjs").as_uri()
     return subprocess.run(
         [NODE, "--input-type=module", "-e", code],
         capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL,
@@ -329,6 +330,7 @@ try {
 """
     start_and_wait_code = """
 const { connect, until } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const { getLowClient } = await import(process.env.VEHICLE_SIL_GUI_LOW_URL);
 const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
 const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
 u.hash = '';
@@ -341,7 +343,7 @@ try {
     { timeoutMs: 15_000 },
   );
   await until(
-    front.low.variables.state,
+    getLowClient(front).variables.state,
     (v) => v.status === 'ready',
     { timeoutMs: 15_000 },
   );
@@ -351,7 +353,8 @@ try {
 }
 """
     immediate_control_and_stop_code = """
-const { connect, until, webSocketFactory } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const { connect, until } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const { createFrontWithTransport, getLowClient, webSocketFactory } = await import(process.env.VEHICLE_SIL_GUI_LOW_URL);
 const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
 const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
 u.hash = '';
@@ -368,7 +371,7 @@ writer.close();
 const tPause = performance.now();
 let rawSocket = null;
 const baseSocket = webSocketFactory({ origin: u.origin });
-const front = await connect({
+const front = createFrontWithTransport({
   baseUrl: u.href,
   token,
   socket: (wsUrl, handlers) => {
@@ -376,11 +379,12 @@ const front = await connect({
     return rawSocket;
   },
 });
+await front.synced();
 await front.time.pause();
 const pauseMs = performance.now() - tPause;
 
 const errorSeen = new Promise((resolve) => {
-  const off = front.low.connection.onBatch((batch) => {
+  const off = getLowClient(front).connection.onBatch((batch) => {
     if (batch.some((m) => m && typeof m === 'object' && m.type === 'error' && m.code === 'invalid-watch')) {
       off();
       resolve(performance.now());
@@ -483,6 +487,7 @@ def test_four_stage_write_enqueue_step_and_run_until_zero_sleep_with_real_launch
     real_configs.write(configs, real_configs.examples_dir(REAL))
     code = """
 const { connect, until } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const { getLowClient } = await import(process.env.VEHICLE_SIL_GUI_LOW_URL);
 const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
 const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
 u.hash = '';
@@ -492,15 +497,16 @@ try {
     { start_paused: true },
     { file: 'forever.yaml', waitUntil: 'ready', timeoutMs: 30_000 },
   );
-  const session = front.low.session.session.get();
-  const catalog = front.low.variables.state.get();
+  const low = getLowClient(front);
+  const session = low.session.session.get();
+  const catalog = low.variables.state.get();
   if (session?.id !== run.run_id || run.status.get().state !== 'paused' ||
       session.launcherState?.holding !== true || session.launcherState.paused_at_ns !== 0n ||
       catalog.run_id !== run.run_id || catalog.status !== 'ready') {
     throw new Error('paused start completed before the target stopped at 0 ns and its catalog was ready');
   }
   await until(
-    front.low.variables.state,
+    low.variables.state,
     (v) => v.status === 'ready' && v.peers.length === 2 && v.peers.every((p) => p.connected && p.variables.length > 0),
     { timeoutMs: 30_000 },
   );

@@ -1,5 +1,26 @@
+import { connect, createFront } from '@vehicle-sil/gui-client';
+import type { Front } from '@vehicle-sil/gui-client';
+import type { HttpTransport, SocketFactory } from '@vehicle-sil/gui-client/low';
 import '@vehicle-sil/gui-client/elements';
 import '@vehicle-sil/gui-client/timeline';
+
+export function checkVanillaRootNegative(
+  front: Front,
+  http: HttpTransport,
+  socket: SocketFactory,
+): void {
+  // @ts-expect-error Front.low was removed in favor of getLowClient(front) in ./low
+  const badLow = front.low;
+  void badLow;
+  // @ts-expect-error root connect() rejects http transport injection
+  void connect({ baseUrl: 'http://127.0.0.1:8765/', http });
+  // @ts-expect-error root connect() rejects socket transport injection
+  void connect({ baseUrl: 'http://127.0.0.1:8765/', socket });
+  // @ts-expect-error root createFront() rejects http transport injection
+  void createFront({ baseUrl: 'http://127.0.0.1:8765/', http });
+  // @ts-expect-error root createFront() rejects socket transport injection
+  void createFront({ baseUrl: 'http://127.0.0.1:8765/', socket });
+}
 
 export function checkVanillaNegative(): void {
   const val = document.createElement('vsil-value');

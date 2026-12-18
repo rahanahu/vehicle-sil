@@ -4,18 +4,20 @@
 //
 //   node ../client/pack.mjs [--out <dir>] [--version <x.y.z>]
 //
-// Contents: dist/index.js (one ESM bundle), dist/elements.js (the parts, importing ./index.js), types/ (.d.ts), timeline/ (the element <vehicle-sil-timeline> of
-// gui/timeline as a script, the same as an ES module for @vehicle-sil/gui-client/timeline, and its .d.ts),
-// package.json (exports), README.md, README.ja.md,
-// LICENSE. Checked after it is made: Node imports the installed package, and the TypeScript example of
-// examples/gui_starter/README.md (and of README.ja.md), the example of the parts section of README.md and a use of the element type-check with the module
-// resolutions nodenext and bundler.
+// Contents: dist/ (the 8 common-chunk ESM entrypoints `vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`,
+// `vite.mjs`, `chunks/chunk-*.mjs`, `empty.mjs`, `vehicle-sil-elements.css`, `panel.d.ts`), types/ (.d.ts), timeline/
+// (`<vehicle-sil-timeline>` script, ESM module for @vehicle-sil/gui-client/timeline, and its .d.ts), package.json
+// (exact 13 exports), README.md, README.ja.md, LICENSE.
+// After packing, the exact current build's .tgz is installed into an external temporary directory (zero repo paths)
+// and verified for exports, DOM-free & DOM strict TypeScript types (nodenext + bundler), runtime identity across import
+// orders, README recipes, and standalone zero-build panel declarations.
 // Exit codes: 0 made, 1 failed, 2 usage error.
 import { execFile, execFileSync } from 'node:child_process';
 import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -23,10 +25,18 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { buildElements } from './build-elements.mjs';
+import {
+  ALL_ENTRY_FILES,
+  BROWSER_ENTRY_FILES,
+  ELEMENTS_CSS_FILENAME,
+  MANIFEST_FILENAME,
+  PANEL_DTS_FILENAME,
+  buildClient,
+} from './build-client.mjs';
 import { buildTimelineEsm, bundle as buildTimelineBundle } from '../timeline/build.mjs';
 
 const CLIENT = dirname(fileURLToPath(import.meta.url));
@@ -34,7 +44,233 @@ const REPOSITORY = resolve(CLIENT, '../..');
 const WEB = join(REPOSITORY, 'gui', 'web');
 const NAME = '@vehicle-sil/gui-client';
 const TIMELINE = join(REPOSITORY, 'gui', 'timeline');
-/** A screen's use of the element and headless helpers, type-checked against the package. */
+
+const EXPECTED_EXPORTS = [
+  '.',
+  './ui',
+  './can',
+  './low',
+  './protocol',
+  './elements',
+  './elements.css',
+  './panel',
+  './timeline',
+  './vite',
+  './react',
+  './vue',
+  './svelte',
+];
+
+const EXPECTED_ROOT_RUNTIME_EXPORTS = ['ActionError', 'connect', 'createFront', 'until', 'watch'];
+
+/** DOM-free strict check covering `.`, `./low`, and `./protocol` under ES2023 + `types: []` (no DOM lib). */
+const DOM_FREE_EXAMPLE = `
+import { ActionError, connect, createFront, until, watch } from '@vehicle-sil/gui-client';
+import type {
+  Front,
+  LaunchDraft,
+  ManualInputs,
+  RunHandle,
+  RunInputLifetime,
+  RunTarget,
+  SpeedPreference,
+  WriteValue,
+} from '@vehicle-sil/gui-client';
+import {
+  ActionError as LowActionError,
+  HttpError,
+  WriteError,
+  createClient,
+  createFrontWithTransport,
+  fetchTransport,
+  getLowClient,
+  parseServerUrl,
+  takeToken,
+  webSocketFactory,
+} from '@vehicle-sil/gui-client/low';
+import type { GuiClient, HttpTransport, SocketFactory } from '@vehicle-sil/gui-client/low';
+import {
+  PROTOCOL_VERSION,
+  ProtocolError,
+  buildCanExportsPath,
+  normalizeCanMonitorRegistryUri,
+  readAppInfo,
+} from '@vehicle-sil/gui-client/protocol';
+import type { AppInfo, ServerMessage } from '@vehicle-sil/gui-client/protocol';
+
+declare const customHttp: HttpTransport;
+declare const customSocket: SocketFactory;
+
+async function checkDomFree(): Promise<void> {
+  const f1: Front = await connect({ baseUrl: 'http://127.0.0.1:8765/', token: null, waitForSync: true });
+  const f2: Front = createFront({ baseUrl: 'http://127.0.0.1:8765/', autoConnect: false });
+  const f3: Front = createFrontWithTransport({
+    baseUrl: 'http://127.0.0.1:8765/',
+    autoConnect: false,
+    http: customHttp,
+    socket: customSocket,
+  });
+
+  // Four screen helper factories live on Front
+  const manual: ManualInputs = f1.createManualInputs();
+  const speed: SpeedPreference = f1.createSpeedPreference();
+  const draft: LaunchDraft = f1.createLaunchDraft({ preferredSpeed: speed.preferred });
+  const lifetime: RunInputLifetime = f1.createRunInputLifetime();
+
+  // Front.low must not exist on public Front types
+  // @ts-expect-error Front.low was removed in favor of getLowClient(front) in @vehicle-sil/gui-client/low
+  const forbiddenLow = f1.low;
+  void forbiddenLow;
+
+  // Transport injection must be rejected on root connect() and createFront()
+  // @ts-expect-error http is not allowed on root connect(options)
+  void connect({ baseUrl: 'http://127.0.0.1:8765/', http: customHttp });
+  // @ts-expect-error socket is not allowed on root connect(options)
+  void connect({ baseUrl: 'http://127.0.0.1:8765/', socket: customSocket });
+  // @ts-expect-error http is not allowed on root connect(url, options)
+  void connect('http://127.0.0.1:8765/', { http: customHttp });
+  // @ts-expect-error socket is not allowed on root connect(url, options)
+  void connect('http://127.0.0.1:8765/', { socket: customSocket });
+  // @ts-expect-error http is not allowed on root createFront(options)
+  void createFront({ baseUrl: 'http://127.0.0.1:8765/', http: customHttp });
+  // @ts-expect-error socket is not allowed on root createFront(options)
+  void createFront({ baseUrl: 'http://127.0.0.1:8765/', socket: customSocket });
+
+  const low: GuiClient = getLowClient(f2);
+  const standalone: GuiClient = createClient({
+    baseUrl: 'http://127.0.0.1:8765/',
+    http: customHttp,
+    socket: customSocket,
+  });
+  const target: RunTarget | null = f1.status.get().target;
+  const run: RunHandle | null = f1.run.current();
+  const scalar: WriteValue = 42;
+  const parsed = parseServerUrl('http://127.0.0.1:8765/#token=abc');
+  const uri: string = normalizeCanMonitorRegistryUri(':8500');
+  const exportPath: string = buildCanExportsPath('1');
+  const appInfo: AppInfo = readAppInfo({
+    vehicle_sil_gui: PROTOCOL_VERSION,
+    version: '0.13.0',
+    root: '.',
+    initial_file: null,
+    launcher: { usable: true, path: 'vehicle_sil_launch', features: [] },
+    variables: { available: true, reason: null },
+    limits: {},
+  });
+  await f1.canMonitor.status();
+  await f1.timeline();
+  await f1.timeline({ runId: '1' });
+  await f1.timeline({ url: 'api/timeline/1' });
+  // @ts-expect-error runId and url are mutually exclusive
+  await f1.timeline({ runId: '1', url: 'api/timeline/1' });
+  const stop = watch([f1.status], (s) => void s.link);
+  stop();
+  void [
+    ActionError,
+    LowActionError,
+    HttpError,
+    WriteError,
+    ProtocolError,
+    until,
+    fetchTransport,
+    takeToken,
+    webSocketFactory,
+    manual,
+    speed,
+    draft,
+    lifetime,
+    f3,
+    low,
+    standalone,
+    target,
+    run,
+    scalar,
+    parsed,
+    uri,
+    exportPath,
+    appInfo,
+    null as unknown as ServerMessage,
+  ];
+}
+void checkDomFree;
+`;
+
+/** Strict DOM consumer covering `.`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./panel`, `./timeline`, `./vite`. */
+const DOM_SUBPATHS_EXAMPLE = `
+import { ActionError, connect } from '@vehicle-sil/gui-client';
+import type { Front } from '@vehicle-sil/gui-client';
+import {
+  bindMomentary,
+  busGateWritesForMode,
+  caseOptionsFor,
+  computeBusGateState,
+  createMomentary,
+  createVariableEditor,
+  createWaveforms,
+  parseBusGateVariable,
+} from '@vehicle-sil/gui-client/ui';
+import type { BusGateState, CaseOption, VariableEditor, Waveforms } from '@vehicle-sil/gui-client/ui';
+import {
+  MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
+  createCanQueryController,
+  createCanRowDecodeCache,
+  decodeCanBatch,
+  exportCan,
+  matchesJ1939Pgn,
+  matchesRawCanId,
+} from '@vehicle-sil/gui-client/can';
+import type {
+  CanCodecDecodeBatchResponse,
+  CanExportCreateResponse,
+  CanQueryController,
+  CanRowDecodeCache,
+} from '@vehicle-sil/gui-client/can';
+import { getLowClient } from '@vehicle-sil/gui-client/low';
+import { PROTOCOL_VERSION } from '@vehicle-sil/gui-client/protocol';
+
+async function checkDomSubpaths(): Promise<void> {
+  const front: Front = await connect();
+  const waves: Waveforms = createWaveforms(front);
+  waves.setSignals(['Engine.engine.speed']);
+  const editor: VariableEditor = createVariableEditor(front, 'Engine.engine.throttle', { visible: true });
+  const btn = document.createElement('button');
+  const mom = createMomentary(front, 'Cab.cab.horn');
+  const unbind = bindMomentary(mom, btn);
+  const parsedBus = parseBusGateVariable('ecu.bus.CAN1.rx');
+  const busState: BusGateState = computeBusGateState(true, true, true, false);
+  const busWrites = busGateWritesForMode('CAN1', 'rx-cut');
+  const canQuery: CanQueryController = createCanQueryController(front);
+  const decodeCache: CanRowDecodeCache = createCanRowDecodeCache();
+  const decoded: CanCodecDecodeBatchResponse = await decodeCanBatch(front, { items: [] });
+  const exported: CanExportCreateResponse = await exportCan(front, '1', { format: 'asc' });
+  const low = getLowClient(front);
+  const checked = await front.check();
+  const cases: CaseOption[] = caseOptionsFor(checked.scenario, checked.variant);
+  unbind();
+  mom.close();
+  editor.close();
+  waves.close();
+  canQuery.dispose();
+  decodeCache.dispose();
+  void [
+    ActionError,
+    PROTOCOL_VERSION,
+    MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
+    matchesRawCanId(0x123, false, '123'),
+    matchesJ1939Pgn(0xff10, 'FF10', 'ff10'),
+    parsedBus,
+    busState,
+    busWrites,
+    decoded,
+    exported,
+    low,
+    cases,
+  ];
+}
+void checkDomSubpaths;
+`;
+
+/** A screen's use of the timeline element and headless helpers, type-checked against the package. */
 const TIMELINE_EXAMPLE = `
 import {
   TIMELINE_MESSAGES,
@@ -86,6 +322,7 @@ if (read.timeline) {
 }
 document.body.append(timeline);
 `;
+
 /** What a screen writes to use the parts, type-checked against the package. */
 const ELEMENTS_EXAMPLE = `
 import '@vehicle-sil/gui-client/elements';
@@ -242,20 +479,6 @@ void [
   slider,
 ];
 document.body.append(write);
-`;
-
-const FRONT_TYPES_EXAMPLE = `
-import { connect } from '@vehicle-sil/gui-client';
-import type { Front } from '@vehicle-sil/gui-client';
-async function checkFrontTypes() {
-  const front: Front = await connect({ waitForSync: true });
-  await front.timeline();
-  await front.timeline({ runId: '1' });
-  await front.timeline({ url: 'api/timeline/1' });
-  // @ts-expect-error runId and url are mutually exclusive
-  await front.timeline({ runId: '1', url: 'api/timeline/1' });
-}
-void checkFrontTypes;
 `;
 
 const VITE_EXAMPLE = `
@@ -465,14 +688,16 @@ declare module 'svelte/elements' {
   export interface SvelteHTMLElements extends VehicleSilSvelteElements {}
 }
 `;
+
 const fromWeb = createRequire(join(WEB, 'package.json'));
 
 const USAGE = `usage: node gui/client/pack.mjs [--out <dir>] [--version <x.y.z>]
 
 Makes the client library an npm package: <out>/vehicle-sil-gui-client-<version>.tgz (default out:
-build/gui-client; default version: that of gui/server/pyproject.toml), then installs it there and checks it:
-Node imports it, and the TypeScript example of examples/gui_starter/README.md (and of README.ja.md) type-checks
-against it with the module resolutions nodenext and bundler. Uses esbuild and TypeScript from gui/web/node_modules (npm ci there).
+build/gui-client; default version: that of gui/server/pyproject.toml), then installs that exact .tgz into
+an external temporary directory and checks exports, DOM-free and DOM strict TypeScript types (nodenext +
+bundler), runtime identity across import orders, README examples, and standalone panel declarations.
+Uses esbuild and TypeScript from gui/web/node_modules (npm ci there).
 Exit codes: 0 made, 1 failed (the message says where), 2 usage error.`;
 
 function usage(message) {
@@ -481,9 +706,10 @@ function usage(message) {
   process.exit(2);
 }
 
+class PackFailure extends Error {}
+
 function fail(message) {
-  console.error(`pack-client: FAILED: ${message}`);
-  process.exit(1);
+  throw new PackFailure(message);
 }
 
 function options(argv) {
@@ -513,6 +739,27 @@ function serverVersion() {
   const match = /^version\s*=\s*"([^"]+)"/m.exec(text);
   if (!match) fail('no version = "..." in gui/server/pyproject.toml');
   return match[1];
+}
+
+function runNpmSync(args, cwd, what) {
+  const npm = process.env['npm_execpath'];
+  try {
+    return npm && npm.endsWith('.js')
+      ? execFileSync(process.execPath, [npm, ...args], {
+          cwd,
+          encoding: 'utf8',
+          stdio: 'pipe',
+        })
+      : execFileSync('npm', args, {
+          cwd,
+          encoding: 'utf8',
+          stdio: 'pipe',
+          shell: process.platform === 'win32',
+        });
+  } catch (error) {
+    const output = `${error.stdout ?? ''}${error.stderr ?? ''}`.trim();
+    fail(`${what}: ${output || error.message}`);
+  }
 }
 
 function node(script, args, cwd, what = null) {
@@ -563,8 +810,7 @@ function addExtensions(directory) {
 }
 
 /**
- * Every ```ts example of the starter's README, English and Japanese (the Japanese page has its own comments, so both
- * are checked), except those that import from '@angular/' (they need Angular). Each is {what, code}: `what` names the block.
+ * Every ```ts example of the starter's README, English and Japanese, except those that import from '@angular/'.
  */
 function readmeExamples() {
   const examples = [];
@@ -589,9 +835,7 @@ function readmeExamples() {
 const REPO_WEB_BASE = 'https://github.com/rahanahu/vehicle-sil';
 
 /**
- * Stages a README into the npm package directory, rewriting repo-relative `../` links to absolute GitHub URLs so
- * readers on npm or from an unpacked `.tgz` never hit broken links outside `package/`. Local links (`README.ja.md`,
- * `README.md`, `#anchors`) stay relative.
+ * Stages a README into the npm package directory, rewriting repo-relative `../` links to absolute GitHub URLs.
  */
 function stageReadme(filename, packageDir) {
   const source = readFileSync(join(CLIENT, filename), 'utf8');
@@ -634,14 +878,18 @@ function stageReadme(filename, packageDir) {
 }
 
 /**
- * The ```ts examples in gui/client/README.md and README.ja.md that should stay aligned with the package types:
- * Recipes 5 & 7 and the Parts section.
+ * The ```ts examples in gui/client/README.md and README.ja.md that stay aligned with package types:
+ * ManualInputs section, Recipes 5 & 7, and the English Parts section.
  */
 function clientReadmeExamples() {
   const examples = [];
-  for (const name of ['README.md', 'README.ja.md']) {
+  for (const [name, manualRe] of [
+    ['README.md', /^### Share manual edits within one screen$/m],
+    ['README.ja.md', /^### 操作画面ごとに入力をまとめる$/m],
+  ]) {
     const text = readFileSync(join(CLIENT, name), 'utf8');
     const sections = [
+      { label: 'ManualInputs (paused manual operation)', re: manualRe },
       { label: 'Recipe 5 (front.variables)', re: /^### 5\./m },
       { label: 'Recipe 7 (CAN history query)', re: /^### 7\./m },
     ];
@@ -669,361 +917,712 @@ function fmtSec(ms) {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-/** Installs the package as a user would (node_modules/@vehicle-sil/gui-client) and uses it. */
-async function check(packageDir, checkDir, tsc) {
-  rmSync(checkDir, { recursive: true, force: true });
-  cpSync(packageDir, join(checkDir, 'node_modules', ...NAME.split('/')), { recursive: true });
-  cpSync(join(packageDir, 'dist', 'panel.d.ts'), join(checkDir, 'standalone-panel.d.ts'));
-  writeFileSync(join(checkDir, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
-  const examples = readmeExamples();
-  const others = [
-    { what: 'gui/client/pack.mjs (TIMELINE_EXAMPLE)', code: TIMELINE_EXAMPLE },
-    { what: 'gui/client/pack.mjs (ELEMENTS_EXAMPLE)', code: ELEMENTS_EXAMPLE },
-    { what: 'gui/client/pack.mjs (FRONT_TYPES_EXAMPLE)', code: FRONT_TYPES_EXAMPLE },
-    { what: 'gui/client/pack.mjs (VITE_EXAMPLE)', code: VITE_EXAMPLE },
-    { what: 'gui/client/pack.mjs (PANEL_EXAMPLE)', code: PANEL_EXAMPLE },
-    {
-      what: 'gui/client/pack.mjs (STANDALONE_PANEL_DTS_EXAMPLE)',
-      code: STANDALONE_PANEL_DTS_EXAMPLE,
-    },
-    ...clientReadmeExamples(),
-  ];
-  const blocks = [...examples, ...others];
-  const fileNames = [];
-  const labelByFile = new Map();
-  blocks.forEach(({ what, code }, index) => {
-    const fileName = `example-${index}.ts`;
-    fileNames.push(fileName);
-    labelByFile.set(fileName, what);
-    writeFileSync(join(checkDir, fileName), `export {};\n${code}`);
-  });
-  const base = {
-    strict: true,
-    noEmit: true,
-    skipLibCheck: false, // the .d.ts of the package are checked too
-    target: 'ES2022',
-    lib: ['ES2022', 'DOM'],
-    types: [],
-  };
-  const modes = [
-    ['nodenext', { module: 'nodenext', moduleResolution: 'nodenext' }],
-    ['bundler', { module: 'preserve', moduleResolution: 'bundler' }],
-  ];
-  const tTsc = performance.now();
-  const modeConfigs = modes.map(([mode, settings]) => {
-    const config = join(checkDir, `tsconfig.${mode}.json`);
-    writeFileSync(
-      config,
-      JSON.stringify({ compilerOptions: { ...base, ...settings }, files: fileNames }),
+function verifyInstalledManifest(installedPkgDir) {
+  const pkg = JSON.parse(readFileSync(join(installedPkgDir, 'package.json'), 'utf8'));
+  const exportKeys = Object.keys(pkg.exports ?? {});
+  if (
+    exportKeys.length !== EXPECTED_EXPORTS.length ||
+    exportKeys.some((key, i) => key !== EXPECTED_EXPORTS[i])
+  ) {
+    fail(
+      `installed package.json exports mismatch: got ${JSON.stringify(exportKeys)}, expected ${JSON.stringify(EXPECTED_EXPORTS)}`,
     );
-    return { mode, config };
-  });
-  const results = await Promise.allSettled(
-    modeConfigs.map(({ config }) => nodeAsync(tsc, ['-p', config], checkDir)),
-  );
-  const failures = [];
-  for (let i = 0; i < results.length; i++) {
-    const res = results[i];
-    if (res.status === 'rejected') {
-      const { mode, config } = modeConfigs[i];
-      const raw = res.reason instanceof Error ? res.reason.message : String(res.reason);
-      const attributed = raw.replace(/\b(example-\d+\.ts)\b/g, (match) => {
-        const label = labelByFile.get(match);
-        return label ? `${match} [${label}]` : match;
-      });
-      failures.push(`${mode} (${relative(REPOSITORY, tsc)} -p ${config}):\n${attributed}`);
+  }
+  for (const [subpath, target] of Object.entries(pkg.exports)) {
+    if (subpath.includes('*') || subpath.includes('internal') || subpath.includes('testing')) {
+      fail(`forbidden export subpath in package.json: ${subpath}`);
     }
-  }
-  if (failures.length > 0) {
-    fail(failures.join('\n\n'));
-  }
-  // Verify the published tsconfig.json snippet in distributed panel.d.ts against a realistic
-  // tools/current/client/ layout and the official zero-build rpm-bar.js panel via `tsc --noEmit --checkJs`.
-  const panelDtsText = readFileSync(join(packageDir, 'dist', 'panel.d.ts'), 'utf8');
-  const tsconfigLines = [];
-  let inTsconfig = false;
-  for (const line of panelDtsText.split('\n')) {
-    if (!inTsconfig) {
-      if (line === '//   {') {
-        inTsconfig = true;
-        tsconfigLines.push('{');
+    if (typeof target !== 'object' || target === null) {
+      fail(`export '${subpath}' must be an object with "types" first`);
+    }
+    const keys = Object.keys(target);
+    if (keys[0] !== 'types') {
+      fail(`export '${subpath}' must list "types" first, got ${JSON.stringify(keys)}`);
+    }
+    for (const relTarget of Object.values(target)) {
+      if (typeof relTarget !== 'string' || !existsSync(join(installedPkgDir, relTarget))) {
+        fail(`export '${subpath}' points to missing file '${relTarget}'`);
       }
-      continue;
     }
-    if (!line.startsWith('//   ')) break;
-    tsconfigLines.push(line.slice('//   '.length));
-    if (line === '//   }') break;
   }
-  if (tsconfigLines.length === 0) {
-    fail('dist/panel.d.ts has no published tsconfig.json example');
+}
+
+function buildRuntimeProbe(order) {
+  const imports =
+    order === 'low-first'
+      ? `const low = await import('${NAME}/low');\nconst root = await import('${NAME}');\n`
+      : `const root = await import('${NAME}');\nconst low = await import('${NAME}/low');\n`;
+  return `
+${imports}
+const ui = await import('${NAME}/ui');
+const can = await import('${NAME}/can');
+const protocol = await import('${NAME}/protocol');
+const panelMod = await import('${NAME}/panel');
+const viteMod = await import('${NAME}/vite');
+const tl = await import('${NAME}/timeline');
+for (const sub of ['react', 'vue', 'svelte']) await import('${NAME}/' + sub);
+
+// 1. Exact 5 runtime keys on root '.'
+const rootKeys = Object.keys(root).sort();
+const expectedRoot = ${JSON.stringify(EXPECTED_ROOT_RUNTIME_EXPORTS)};
+if (JSON.stringify(rootKeys) !== JSON.stringify(expectedRoot)) {
+  throw new Error('root exports mismatch: got ' + JSON.stringify(rootKeys) + ', expected ' + JSON.stringify(expectedRoot));
+}
+
+// 2. Cross-entrypoint identity: ActionError === across '.' and './low'
+if (root.ActionError !== low.ActionError) {
+  throw new Error('ActionError class differs between root and ./low (order=${order})');
+}
+
+// 3. Front ownership: no front.low property, getLowClient returns underlying GuiClient, independent instances
+const f1 = root.createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });
+const f2 = root.createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });
+try {
+  if ('low' in f1 || f1.low !== undefined) {
+    throw new Error('front.low must not exist on Front');
   }
-  const consumerDir = join(checkDir, 'zero-build-panel-consumer');
-  const consumerClientDir = join(consumerDir, 'tools', 'current', 'client');
-  const consumerPanelsDir = join(consumerDir, 'panels');
-  mkdirSync(consumerClientDir, { recursive: true });
-  mkdirSync(consumerPanelsDir, { recursive: true });
-  cpSync(join(packageDir, 'dist', 'panel.d.ts'), join(consumerClientDir, 'panel.d.ts'));
-  cpSync(
-    join(packageDir, 'dist', 'index.js'),
-    join(consumerClientDir, 'vehicle-sil-gui-client.mjs'),
-  );
-  cpSync(
-    join(packageDir, 'dist', 'elements.js'),
-    join(consumerClientDir, 'vehicle-sil-gui-elements.mjs'),
-  );
-  cpSync(
-    join(packageDir, 'dist', 'vehicle-sil-elements.css'),
-    join(consumerClientDir, 'vehicle-sil-elements.css'),
-  );
-  writeFileSync(join(consumerDir, 'tsconfig.json'), `${tsconfigLines.join('\n')}\n`);
-  cpSync(
-    join(REPOSITORY, 'examples', 'ecu_main', 'panels', 'rpm-bar.js'),
-    join(consumerPanelsDir, 'rpm-bar.js'),
-  );
-  writeFileSync(
-    join(consumerPanelsDir, 'availability-check.js'),
-    `/** @typedef {import('/vsil/panel.d.ts').PanelContext} PanelContext */\n` +
-      `/** @typedef {import('/vsil/panel.d.ts').PanelVariableAvailability} PanelVariableAvailability */\n` +
-      `import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';\n` +
-      `definePanel('availability-check', {\n` +
-      `  styles: 'availability-check .body { display: block; }',\n` +
-      `  /** @param {PanelContext} ctx */\n` +
-      `  mount(ctx) {\n` +
-      `    const root = document.createElement('div');\n` +
-      `    root.className = 'body';\n` +
-      `    ctx.host.append(root);\n` +
-      `    const handle = ctx.variable(0);\n` +
-      `    if (!handle) return;\n` +
-      `    /** @type {PanelVariableAvailability} */\n` +
-      `    const availability = handle.get().view.availability;\n` +
-      `    root.textContent = availability;\n` +
-      `  },\n` +
-      `});\n`,
-  );
-  node(
-    tsc,
-    ['--noEmit', '--checkJs'],
-    consumerDir,
-    'zero-build panel consumer (dist/panel.d.ts tsconfig example + examples/ecu_main/panels/rpm-bar.js)',
-  );
-  const tscMs = performance.now() - tTsc;
-  const tProbe = performance.now();
-  const probe =
-    `const m = await import('${NAME}');` +
-    "for (const name of ['createClient', 'takeToken', 'WriteError', 'parseServerUrl', 'createMomentary', 'bindMomentary', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText', 'parseBusGateVariable', 'computeBusGateState', 'busGateWritesForMode', 'discoverPeerBusGates', 'discoverBusGateNetworks']) " +
-    "if (typeof m[name] !== 'function') throw new Error('not exported: ' + name);" +
-    // Without a DOM the element's file defines only its functions that need none.
-    `const tl = await import('${NAME}/timeline');` +
-    "for (const name of ['readTimeline', 'buildModel', 'modelMetadata', 'valueAt', 'decodeJ1939Id', 'filterCanFrames', 'filterEcuEvents']) " +
-    "if (typeof tl[name] !== 'function') throw new Error('timeline not exported: ' + name);" +
-    "if (typeof tl.TIMELINE_MESSAGES !== 'object' || tl.TIMELINE_MESSAGES === null) throw new Error('timeline not exported: TIMELINE_MESSAGES');" +
-    "if (typeof globalThis.VehicleSilTimeline?.readTimeline !== 'function') throw new Error('timeline: no VehicleSilTimeline');" +
-    "const parsed = tl.readTimeline({ vehicle_sil_timeline: 2, recorded_to_ms: 100, scenario: null, variables: [{ name: 'Body.speed', type: 'real' }], steps: [], series: [{ variable: 'Body.speed', source: 'sampled', encoding: 'changes', columns: ['at_ms', 'value'], points: [[0, 10], [100, 20]] }] });" +
-    "if (!parsed.timeline) throw new Error('timeline readTimeline failed: ' + parsed.error);" +
-    'const model = tl.buildModel(parsed.timeline);' +
-    'const sample = tl.valueAt(model.vars[0]?.sampled, 50, model.recordedTo);' +
-    "if (sample?.value !== 10) throw new Error('timeline valueAt unexpected: ' + JSON.stringify(sample));" +
-    `const tlMjs = (await import('node:fs')).readFileSync(${JSON.stringify(join('node_modules', ...NAME.split('/'), 'timeline', 'vehicle-sil-timeline.mjs'))}, 'utf8');` +
-    "if (/\\bmodule\\.exports\\b/.test(tlMjs)) throw new Error('timeline ESM bundle must not contain module.exports');" +
-    // Type-only framework adapter entries resolve to a no-op ES module in Node and bundlers.
-    `for (const sub of ['react', 'vue', 'svelte']) await import('${NAME}/' + sub);` +
-    // Vite proxy helper has zero runtime dependencies and works in Node.
-    `const viteMod = await import('${NAME}/vite');` +
-    "if (typeof viteMod.vehicleSilViteProxy !== 'function') throw new Error('vite not exported: vehicleSilViteProxy');" +
-    "const px = viteMod.vehicleSilViteProxy('ws://127.0.0.1:9000');" +
-    "if (px['/ws']?.ws !== true || px['/api']?.target !== 'http://127.0.0.1:9000') throw new Error('vite proxy unexpected');" +
-    // Custom panel SDK loads cleanly in Node without DOM globals.
-    `const panelMod = await import('${NAME}/panel');` +
-    "for (const name of ['definePanel', 'mountPanel', 'createPanelVariableHandle']) " +
-    "if (typeof panelMod[name] !== 'function') throw new Error('panel not exported: ' + name);" +
-    "for (const name of ['definePanel', 'mountPanel', 'createPanelVariableHandle', 'setUiText']) " +
-    "if (typeof m[name] !== 'function') throw new Error('main entry not exported: ' + name);" +
-    // The parts need a DOM, so Node does not load them: the main entry must not pull them in, and the parts must not
-    // carry a copy of the main entry (two copies would make two connections).
-    "const fs = await import('node:fs');" +
-    `const dist = ${JSON.stringify(join('node_modules', ...NAME.split('/'), 'dist'))};` +
-    "if (fs.readFileSync(dist + '/index.js', 'utf8').includes('vsil-status')) throw new Error('the main entry contains the parts');" +
-    "const parts = fs.readFileSync(dist + '/elements.js', 'utf8');" +
-    "if (!/from\\s*[\"']\\.\\/index\\.js[\"']/.test(parts)) throw new Error('the parts do not import the main entry');" +
-    "if (parts.includes('class ActionError')) throw new Error('the parts carry a copy of the main entry');";
+  const c1 = low.getLowClient(f1);
+  const c2 = low.getLowClient(f2);
+  if (!c1 || !c2 || typeof c1.connect !== 'function' || c1 === c2) {
+    throw new Error('getLowClient did not return distinct underlying GuiClient instances');
+  }
+  let badLowErr = null;
   try {
-    execFileSync(process.execPath, ['--input-type=module', '-e', probe], {
-      cwd: checkDir,
-      stdio: 'pipe',
-    });
-  } catch (error) {
-    fail(`importing ${NAME} with Node: ${String(error.stderr ?? error).trim()}`);
+    low.getLowClient({});
+  } catch (err) {
+    badLowErr = err;
   }
-  const probeMs = performance.now() - tProbe;
-  return { tscMs, probeMs };
+  if (!(badLowErr instanceof root.ActionError) || badLowErr.code !== 'invalid-argument' || badLowErr.outcome !== 'refused') {
+    throw new Error('getLowClient({}) did not reject with invalid-argument/refused ActionError');
+  }
+} finally {
+  f1.close();
+  f2.close();
+}
+
+// 4. Root connect() and createFront() reject http/socket options before transport starts
+let transportCalls = 0;
+const spyHttp = async () => { transportCalls++; throw new Error('unexpected http call'); };
+const spySocket = () => { transportCalls++; throw new Error('unexpected socket call'); };
+for (const [label, call] of [
+  ['createFront({ http })', () => root.createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false, http: spyHttp })],
+  ['createFront({ socket })', () => root.createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false, socket: spySocket })],
+]) {
+  let caught = null;
+  try { call(); } catch (err) { caught = err; }
+  if (!(caught instanceof root.ActionError) || caught.outcome !== 'refused') {
+    throw new Error(label + ' did not throw refused ActionError: ' + String(caught));
+  }
+}
+for (const [label, call] of [
+  ['connect({ http })', () => root.connect({ baseUrl: 'http://127.0.0.1:1/', http: spyHttp })],
+  ['connect({ socket })', () => root.connect({ baseUrl: 'http://127.0.0.1:1/', socket: spySocket })],
+  ['connect(url, { http })', () => root.connect('http://127.0.0.1:1/', { http: spyHttp })],
+  ['connect(url, { socket })', () => root.connect('http://127.0.0.1:1/', { socket: spySocket })],
+]) {
+  let caught = null;
+  try { await call(); } catch (err) { caught = err; }
+  if (!(caught instanceof root.ActionError) || caught.outcome !== 'refused') {
+    throw new Error(label + ' did not reject with refused ActionError: ' + String(caught));
+  }
+}
+if (transportCalls !== 0) {
+  throw new Error('rejected http/socket option still invoked transport: ' + transportCalls);
+}
+
+// 5. Subpath runtime exports sanity
+for (const name of ['createClient', 'createFrontWithTransport', 'getLowClient', 'takeToken', 'WriteError', 'HttpError', 'parseServerUrl']) {
+  if (typeof low[name] !== 'function') throw new Error('./low missing ' + name);
+}
+for (const name of ['createWaveforms', 'createVariableEditor', 'createMomentary', 'bindMomentary', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText', 'parseBusGateVariable', 'computeBusGateState', 'busGateWritesForMode', 'discoverPeerBusGates', 'discoverBusGateNetworks']) {
+  if (typeof ui[name] !== 'function') throw new Error('./ui missing ' + name);
+}
+for (const name of ['createCanQueryController', 'createCanRowDecodeCache', 'decodeCanBatch', 'exportCan', 'matchesRawCanId', 'matchesJ1939Pgn']) {
+  if (typeof can[name] !== 'function') throw new Error('./can missing ' + name);
+}
+for (const name of ['ProtocolError', 'readAppInfo', 'buildCanExportsPath', 'normalizeCanMonitorRegistryUri']) {
+  if (typeof protocol[name] !== 'function') throw new Error('./protocol missing ' + name);
+}
+for (const name of ['definePanel', 'mountPanel', 'createPanelVariableHandle']) {
+  if (typeof panelMod[name] !== 'function') throw new Error('./panel missing ' + name);
+}
+if (typeof viteMod.vehicleSilViteProxy !== 'function') throw new Error('./vite missing vehicleSilViteProxy');
+const px = viteMod.vehicleSilViteProxy('ws://127.0.0.1:9000');
+if (px['/ws']?.ws !== true || px['/api']?.target !== 'http://127.0.0.1:9000') throw new Error('vite proxy unexpected');
+
+// 6. Timeline subpath works in DOM-free Node
+for (const name of ['readTimeline', 'buildModel', 'modelMetadata', 'valueAt', 'decodeJ1939Id', 'filterCanFrames', 'filterEcuEvents']) {
+  if (typeof tl[name] !== 'function') throw new Error('./timeline missing ' + name);
+}
+if (typeof tl.TIMELINE_MESSAGES !== 'object' || tl.TIMELINE_MESSAGES === null) throw new Error('./timeline missing TIMELINE_MESSAGES');
+const parsed = tl.readTimeline({ vehicle_sil_timeline: 2, recorded_to_ms: 100, scenario: null, variables: [{ name: 'Body.speed', type: 'real' }], steps: [], series: [{ variable: 'Body.speed', source: 'sampled', encoding: 'changes', columns: ['at_ms', 'value'], points: [[0, 10], [100, 20]] }] });
+if (!parsed.timeline) throw new Error('timeline readTimeline failed: ' + parsed.error);
+const model = tl.buildModel(parsed.timeline);
+const sample = tl.valueAt(model.vars[0]?.sampled, 50, model.recordedTo);
+if (sample?.value !== 10) throw new Error('timeline valueAt unexpected: ' + JSON.stringify(sample));
+
+// 7. No-arg connect() shares 1 connection per module graph while createFront() is independent
+{
+  const origWindow = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const origWS = globalThis.WebSocket;
+  let wsOpens = 0;
+  try {
+    globalThis.window = {
+      location: { href: 'http://127.0.0.1:8765/', hash: '', origin: 'http://127.0.0.1:8765', protocol: 'http:', host: '127.0.0.1:8765' },
+      history: { replaceState() {} },
+    };
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.endsWith('/api/app')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            vehicle_sil_gui: protocol.PROTOCOL_VERSION,
+            version: '0.13.0',
+            instance: 'inst-1',
+            root: '.',
+            initial_file: 'simulation.yaml',
+            launcher: {
+              path: '/path/to/vehicle_sil_launch',
+              usable: true,
+              problems: [],
+              version: {
+                vehicle_sil_launch: 1,
+                vehicle_sil: '0.13.0',
+                formats: { check: 2, run: 3, events: 4, describe: 1, test: 2, timeline: 2, connections: 1, control_metrics: 1 },
+                features: [],
+              },
+            },
+            variables: { available: false, reason: 'none' },
+            limits: {
+              log_lines_per_source: 2000,
+              check_timeout_s: 120,
+              speed_min: 1e-6,
+              speed_max: 1_000_000,
+              speed_default: 1,
+              step_ms_max: 1_000_000_000_000,
+              watches: 16,
+              watch_variables: 2000,
+              watch_period_ms_min: 20,
+              watch_period_ms_max: 60_000,
+              writes_per_request: 256,
+              write_at_ms_max: 1_000_000_000_000,
+              write_timeout_s: 5.0,
+              can: {
+                max_frames: 20_000,
+                max_frames_per_network: 10_000,
+                max_bytes: 8 * 1024 * 1024,
+                ws_batch_frames: 512,
+                ws_period_ms_min: 50,
+                ws_period_ms_default: 100,
+                ws_period_ms_max: 5000,
+              },
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => '{}' };
+    };
+    globalThis.WebSocket = class FakeWS {
+      constructor() {
+        wsOpens++;
+        queueMicrotask(() => {
+          this.onopen?.();
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'hello',
+              vehicle_sil_gui: protocol.PROTOCOL_VERSION,
+              version: '0.13.0',
+              instance: 'inst-1',
+              stream_seq: 1,
+              session: null,
+              allowed: {
+                start: { ok: true, reason: null, message: null, caution: null },
+                stop: { ok: false, reason: 'not-running', message: 'not running', caution: null },
+                force: { ok: false, reason: 'not-running', message: 'not running', caution: null },
+                save: { ok: true, reason: null, message: null, caution: null },
+              },
+              replay: null,
+              runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
+              timelines: [],
+            }),
+          });
+          this.onmessage?.({ data: JSON.stringify({ type: 'synced', stream_seq: 2, run_id: null, last_seq: 0 }) });
+        });
+      }
+      send() {}
+      close() {}
+    };
+    const s1 = await root.connect();
+    const s2 = await root.connect();
+    if (s1 !== s2) throw new Error('no-arg connect() did not return the same shared Front');
+    if (low.getLowClient(s1) !== low.getLowClient(s2)) throw new Error('no-arg connect() did not share one GuiClient');
+    if (wsOpens !== 1) throw new Error('no-arg connect() opened ' + wsOpens + ' sockets instead of 1');
+    const indep = root.createFront({ baseUrl: 'http://127.0.0.1:8765/', autoConnect: false });
+    if (low.getLowClient(indep) === low.getLowClient(s1)) throw new Error('createFront() must not alias shared connect()');
+    indep.close();
+    s1.close();
+  } finally {
+    if (origWindow === undefined) delete globalThis.window; else globalThis.window = origWindow;
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWS;
+  }
+}
+
+// 8. Bundle separation checks
+const fs = await import('node:fs');
+const dist = ${JSON.stringify(join('node_modules', ...NAME.split('/'), 'dist'))};
+const tlMjs = fs.readFileSync(${JSON.stringify(join('node_modules', ...NAME.split('/'), 'timeline', 'vehicle-sil-timeline.mjs'))}, 'utf8');
+if (/\\bmodule\\.exports\\b/.test(tlMjs)) throw new Error('timeline ESM bundle must not contain module.exports');
+const rootJs = fs.readFileSync(dist + '/vehicle-sil-gui-client.mjs', 'utf8');
+if (rootJs.includes('vsil-status')) throw new Error('root bundle contains custom elements');
+const partsJs = fs.readFileSync(dist + '/vehicle-sil-gui-elements.mjs', 'utf8');
+if (partsJs.includes('class ActionError')) throw new Error('elements bundle duplicates ActionError');
+`;
+}
+
+/** Installs the real .tgz into an external temp directory (zero repo paths) and verifies types + runtime. */
+async function checkInstalledTarball(tgzPath, tsc) {
+  const checkDir = mkdtempSync(join(tmpdir(), 'vsil-pack-check-'));
+  try {
+    writeFileSync(
+      join(checkDir, 'package.json'),
+      JSON.stringify({ private: true, type: 'module' }),
+    );
+    runNpmSync(
+      ['install', '--offline', '--no-audit', '--no-fund', '--no-package-lock', tgzPath],
+      checkDir,
+      'npm install packed .tgz into external temp dir',
+    );
+    const installedPkgDir = join(checkDir, 'node_modules', ...NAME.split('/'));
+    if (!existsSync(join(installedPkgDir, 'package.json'))) {
+      fail('npm install of packed .tgz did not populate node_modules/@vehicle-sil/gui-client');
+    }
+
+    verifyInstalledManifest(installedPkgDir);
+
+    cpSync(
+      join(installedPkgDir, 'dist', PANEL_DTS_FILENAME),
+      join(checkDir, 'standalone-panel.d.ts'),
+    );
+
+    // 1. DOM-free strict checks (ES2023, types: [], strict, noUncheckedIndexedAccess, exactOptionalPropertyTypes, skipLibCheck: false)
+    writeFileSync(join(checkDir, 'dom-free.ts'), `export {};\n${DOM_FREE_EXAMPLE}`);
+    writeFileSync(join(checkDir, 'dom-subpaths.ts'), `export {};\n${DOM_SUBPATHS_EXAMPLE}`);
+
+    // 2. DOM examples & README blocks
+    const examples = readmeExamples();
+    const others = [
+      { what: 'gui/client/pack.mjs (TIMELINE_EXAMPLE)', code: TIMELINE_EXAMPLE },
+      { what: 'gui/client/pack.mjs (ELEMENTS_EXAMPLE)', code: ELEMENTS_EXAMPLE },
+      { what: 'gui/client/pack.mjs (VITE_EXAMPLE)', code: VITE_EXAMPLE },
+      { what: 'gui/client/pack.mjs (PANEL_EXAMPLE)', code: PANEL_EXAMPLE },
+      {
+        what: 'gui/client/pack.mjs (STANDALONE_PANEL_DTS_EXAMPLE)',
+        code: STANDALONE_PANEL_DTS_EXAMPLE,
+      },
+      ...clientReadmeExamples(),
+    ];
+    const blocks = [...examples, ...others];
+    const exampleFileNames = [];
+    const labelByFile = new Map([
+      ['dom-free.ts', 'gui/client/pack.mjs (DOM_FREE_EXAMPLE)'],
+      ['dom-subpaths.ts', 'gui/client/pack.mjs (DOM_SUBPATHS_EXAMPLE)'],
+    ]);
+    blocks.forEach(({ what, code }, index) => {
+      const fileName = `example-${index}.ts`;
+      exampleFileNames.push(fileName);
+      labelByFile.set(fileName, what);
+      writeFileSync(join(checkDir, fileName), `export {};\n${code}`);
+    });
+
+    const modes = [
+      ['nodenext', { module: 'nodenext', moduleResolution: 'nodenext' }],
+      ['bundler', { module: 'preserve', moduleResolution: 'bundler' }],
+    ];
+    const tscRuns = [];
+    for (const [mode, settings] of modes) {
+      // Strict DOM-free check (., ./low, ./protocol)
+      const domFreeCfg = join(checkDir, `tsconfig.dom-free.${mode}.json`);
+      writeFileSync(
+        domFreeCfg,
+        JSON.stringify({
+          compilerOptions: {
+            strict: true,
+            noUncheckedIndexedAccess: true,
+            exactOptionalPropertyTypes: true,
+            noEmit: true,
+            skipLibCheck: false,
+            target: 'ES2023',
+            lib: ['ES2023'],
+            types: [],
+            ...settings,
+          },
+          files: ['dom-free.ts'],
+        }),
+      );
+      tscRuns.push({ mode: `dom-free:${mode}`, config: domFreeCfg });
+
+      // Strict DOM subpaths check (., ./ui, ./can, ./low, ./protocol)
+      const domSubpathsCfg = join(checkDir, `tsconfig.dom-subpaths.${mode}.json`);
+      writeFileSync(
+        domSubpathsCfg,
+        JSON.stringify({
+          compilerOptions: {
+            strict: true,
+            noUncheckedIndexedAccess: true,
+            exactOptionalPropertyTypes: true,
+            noEmit: true,
+            skipLibCheck: false,
+            target: 'ES2023',
+            lib: ['ES2023', 'DOM'],
+            types: [],
+            ...settings,
+          },
+          files: ['dom-subpaths.ts'],
+        }),
+      );
+      tscRuns.push({ mode: `dom-subpaths:${mode}`, config: domSubpathsCfg });
+
+      // Full examples + READMEs check
+      const examplesCfg = join(checkDir, `tsconfig.examples.${mode}.json`);
+      writeFileSync(
+        examplesCfg,
+        JSON.stringify({
+          compilerOptions: {
+            strict: true,
+            noEmit: true,
+            skipLibCheck: false,
+            target: 'ES2023',
+            lib: ['ES2023', 'DOM'],
+            types: [],
+            ...settings,
+          },
+          files: exampleFileNames,
+        }),
+      );
+      tscRuns.push({ mode: `examples:${mode}`, config: examplesCfg });
+    }
+
+    const tTsc = performance.now();
+    const results = await Promise.allSettled(
+      tscRuns.map(({ config }) => nodeAsync(tsc, ['-p', config], checkDir)),
+    );
+    const failures = [];
+    for (let i = 0; i < results.length; i++) {
+      const res = results[i];
+      if (res.status === 'rejected') {
+        const { mode, config } = tscRuns[i];
+        const raw = res.reason instanceof Error ? res.reason.message : String(res.reason);
+        const attributed = raw.replace(
+          /\b(example-\d+\.ts|dom-free\.ts|dom-subpaths\.ts)\b/g,
+          (m) => {
+            const label = labelByFile.get(m);
+            return label ? `${m} [${label}]` : m;
+          },
+        );
+        failures.push(`${mode} (${relative(REPOSITORY, tsc)} -p ${config}):\n${attributed}`);
+      }
+    }
+    if (failures.length > 0) {
+      fail(failures.join('\n\n'));
+    }
+
+    // Verify published tsconfig.json snippet in distributed panel.d.ts against a realistic tools/current/client/ layout
+    // and examples/ecu_main/panels/rpm-bar.js via `tsc --noEmit --checkJs`.
+    const panelDtsText = readFileSync(join(installedPkgDir, 'dist', PANEL_DTS_FILENAME), 'utf8');
+    const tsconfigLines = [];
+    let inTsconfig = false;
+    for (const line of panelDtsText.split('\n')) {
+      if (!inTsconfig) {
+        if (line === '//   {') {
+          inTsconfig = true;
+          tsconfigLines.push('{');
+        }
+        continue;
+      }
+      if (!line.startsWith('//   ')) break;
+      tsconfigLines.push(line.slice('//   '.length));
+      if (line === '//   }') break;
+    }
+    if (tsconfigLines.length === 0) {
+      fail('dist/panel.d.ts has no published tsconfig.json example');
+    }
+    const consumerDir = join(checkDir, 'zero-build-panel-consumer');
+    const consumerClientDir = join(consumerDir, 'tools', 'current', 'client');
+    const consumerPanelsDir = join(consumerDir, 'panels');
+    mkdirSync(consumerClientDir, { recursive: true });
+    mkdirSync(consumerPanelsDir, { recursive: true });
+    cpSync(
+      join(installedPkgDir, 'dist', PANEL_DTS_FILENAME),
+      join(consumerClientDir, PANEL_DTS_FILENAME),
+    );
+    for (const entryFile of BROWSER_ENTRY_FILES) {
+      cpSync(join(installedPkgDir, 'dist', entryFile), join(consumerClientDir, entryFile));
+    }
+    if (existsSync(join(installedPkgDir, 'dist', 'chunks'))) {
+      cpSync(join(installedPkgDir, 'dist', 'chunks'), join(consumerClientDir, 'chunks'), {
+        recursive: true,
+      });
+    }
+    cpSync(
+      join(installedPkgDir, 'dist', ELEMENTS_CSS_FILENAME),
+      join(consumerClientDir, ELEMENTS_CSS_FILENAME),
+    );
+    writeFileSync(join(consumerDir, 'tsconfig.json'), `${tsconfigLines.join('\n')}\n`);
+    cpSync(
+      join(REPOSITORY, 'examples', 'ecu_main', 'panels', 'rpm-bar.js'),
+      join(consumerPanelsDir, 'rpm-bar.js'),
+    );
+    writeFileSync(
+      join(consumerPanelsDir, 'availability-check.js'),
+      `/** @typedef {import('/vsil/panel.d.ts').PanelContext} PanelContext */\n` +
+        `/** @typedef {import('/vsil/panel.d.ts').PanelVariableAvailability} PanelVariableAvailability */\n` +
+        `import { definePanel } from '/vsil/vehicle-sil-gui-panel.mjs';\n` +
+        `definePanel('availability-check', {\n` +
+        `  styles: 'availability-check .body { display: block; }',\n` +
+        `  /** @param {PanelContext} ctx */\n` +
+        `  mount(ctx) {\n` +
+        `    const root = document.createElement('div');\n` +
+        `    root.className = 'body';\n` +
+        `    ctx.host.append(root);\n` +
+        `    const handle = ctx.variable(0);\n` +
+        `    if (!handle) return;\n` +
+        `    /** @type {PanelVariableAvailability} */\n` +
+        `    const availability = handle.get().view.availability;\n` +
+        `    root.textContent = availability;\n` +
+        `  },\n` +
+        `});\n`,
+    );
+    node(
+      tsc,
+      ['--noEmit', '--checkJs'],
+      consumerDir,
+      'zero-build panel consumer (dist/panel.d.ts tsconfig example + examples/ecu_main/panels/rpm-bar.js)',
+    );
+    const tscMs = performance.now() - tTsc;
+
+    const tProbe = performance.now();
+    for (const order of ['root-first', 'low-first']) {
+      try {
+        execFileSync(process.execPath, ['--input-type=module', '-e', buildRuntimeProbe(order)], {
+          cwd: checkDir,
+          stdio: 'pipe',
+        });
+      } catch (error) {
+        fail(`importing ${NAME} with Node (${order}): ${String(error.stderr ?? error).trim()}`);
+      }
+    }
+    const probeMs = performance.now() - tProbe;
+    return { tscMs, probeMs };
+  } finally {
+    rmSync(checkDir, { recursive: true, force: true });
+  }
 }
 
 async function main() {
   const args = options(process.argv.slice(2));
   const version = args.version ?? serverVersion();
-  const packageDir = join(args.out, 'package');
-  rmSync(packageDir, { recursive: true, force: true });
-  mkdirSync(packageDir, { recursive: true });
+  mkdirSync(args.out, { recursive: true });
+  const packageDir = mkdtempSync(join(tmpdir(), 'vsil-pack-stage-'));
+  let createdTgz = null;
+  let succeeded = false;
 
-  const tBuild = performance.now();
-  const esbuild = fromWeb('esbuild');
-  esbuild.buildSync({
-    entryPoints: [join(CLIENT, 'src', 'index.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    target: 'es2022',
-    outfile: join(packageDir, 'dist', 'index.js'),
-    logLevel: 'error',
-  });
-  // The parts import the main entry (dist/index.js) instead of copying it: the page's connection is that one's state.
-  await buildElements(join(packageDir, 'dist', 'elements.js'), './index.js');
-  esbuild.buildSync({
-    entryPoints: [join(CLIENT, 'src', 'vite.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    target: 'es2022',
-    outfile: join(packageDir, 'dist', 'vite.js'),
-    logLevel: 'error',
-  });
-  esbuild.buildSync({
-    entryPoints: [join(CLIENT, 'src', 'panel.ts')],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    target: 'es2022',
-    outfile: join(packageDir, 'dist', 'panel.js'),
-    logLevel: 'error',
-  });
-  writeFileSync(join(packageDir, 'dist', 'empty.js'), EMPTY_MODULE);
-  const tsc = fromWeb.resolve('typescript/bin/tsc');
-  const types = join(packageDir, 'types');
-  node(tsc, ['-p', join(CLIENT, 'tsconfig.package.json'), '--declarationDir', types], CLIENT);
-  addExtensions(types);
-  writeFileSync(join(types, 'elements-css.d.ts'), ELEMENTS_CSS_DTS);
-  const frameworksDir = join(types, 'frameworks');
-  mkdirSync(frameworksDir, { recursive: true });
-  writeFileSync(join(frameworksDir, 'all-contracts.d.ts'), ALL_CONTRACTS_DTS);
-  writeFileSync(join(frameworksDir, 'react.d.ts'), REACT_DTS);
-  writeFileSync(join(frameworksDir, 'vue.d.ts'), VUE_DTS);
-  writeFileSync(join(frameworksDir, 'svelte.d.ts'), SVELTE_DTS);
-  mkdirSync(join(packageDir, 'timeline'));
-  writeFileSync(
-    join(packageDir, 'timeline', 'vehicle-sil-timeline.js'),
-    await buildTimelineBundle(),
-  );
-  cpSync(
-    join(TIMELINE, 'vehicle-sil-timeline.d.ts'),
-    join(packageDir, 'timeline', 'vehicle-sil-timeline.d.ts'),
-  );
-  // Pure ES module bundle for @vehicle-sil/gui-client/timeline (no CommonJS / module.exports).
-  await buildTimelineEsm(join(packageDir, 'timeline', 'vehicle-sil-timeline.mjs'));
-
-  const manifest = {
-    name: NAME,
-    version,
-    description:
-      'Client library of the vehicle-sil GUI server: connection, run and time control, ECU variables. No dependencies; browser and Node.',
-    license: 'MIT',
-    // npm checks it against the repository that published the package (provenance of trusted publishing).
-    repository: {
-      type: 'git',
-      url: 'git+https://github.com/rahanahu/vehicle-sil.git',
-      directory: 'gui/client',
-    },
-    type: 'module',
-    exports: {
-      '.': { types: './types/index.d.ts', default: './dist/index.js' },
-      './elements': { types: './types/elements/index.d.ts', default: './dist/elements.js' },
-      './elements.css': {
-        types: './types/elements-css.d.ts',
-        style: './dist/vehicle-sil-elements.css',
-        default: './dist/vehicle-sil-elements.css',
-      },
-      './panel': { types: './types/panel.d.ts', default: './dist/panel.js' },
-      './vite': { types: './types/vite.d.ts', default: './dist/vite.js' },
-      './timeline': {
-        types: './timeline/vehicle-sil-timeline.d.ts',
-        default: './timeline/vehicle-sil-timeline.mjs',
-      },
-      './react': { types: './types/frameworks/react.d.ts', default: './dist/empty.js' },
-      './vue': { types: './types/frameworks/vue.d.ts', default: './dist/empty.js' },
-      './svelte': { types: './types/frameworks/svelte.d.ts', default: './dist/empty.js' },
-    },
-    types: './types/index.d.ts',
-    // Importing the timeline or the parts defines elements: a bundler must keep that import.
-    sideEffects: [
-      './dist/elements.js',
-      './dist/vehicle-sil-elements.css',
-      './timeline/vehicle-sil-timeline.js',
-      './timeline/vehicle-sil-timeline.mjs',
-    ],
-    files: ['dist', 'types', 'timeline', 'README.ja.md'],
-    engines: { node: '>=22' },
-  };
-  writeFileSync(join(packageDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-  stageReadme('README.md', packageDir);
-  // README.md links to the Japanese edition, so it goes along.
-  stageReadme('README.ja.md', packageDir);
-  cpSync(join(REPOSITORY, 'LICENSE'), join(packageDir, 'LICENSE'));
-  const buildMs = performance.now() - tBuild;
-
-  const checkDir = join(args.out, 'check');
-  const { tscMs, probeMs } = await check(packageDir, checkDir, tsc);
-  rmSync(checkDir, { recursive: true, force: true });
-
-  const tPack = performance.now();
-  const npm = process.env['npm_execpath'];
-  const packArgs = ['pack', '--json', '--pack-destination', args.out];
-  let packed;
   try {
-    const output = npm
-      ? execFileSync(process.execPath, [npm, ...packArgs], { cwd: packageDir, encoding: 'utf8' })
-      : execFileSync('npm', packArgs, {
-          cwd: packageDir,
-          encoding: 'utf8',
-          shell: process.platform === 'win32',
-        });
-    packed = JSON.parse(output)[0];
-  } catch (error) {
-    fail(`npm pack: ${String(error.stderr ?? error).trim()}`);
+    const tBuild = performance.now();
+    const built = await buildClient({
+      outDir: join(packageDir, 'dist'),
+      includeVite: true,
+      emitManifest: false,
+    });
+    writeFileSync(join(packageDir, 'dist', 'empty.mjs'), EMPTY_MODULE);
+
+    const tsc = fromWeb.resolve('typescript/bin/tsc');
+    const types = join(packageDir, 'types');
+    node(tsc, ['-p', join(CLIENT, 'tsconfig.package.json'), '--declarationDir', types], CLIENT);
+    addExtensions(types);
+    writeFileSync(join(types, 'elements-css.d.ts'), ELEMENTS_CSS_DTS);
+    const frameworksDir = join(types, 'frameworks');
+    mkdirSync(frameworksDir, { recursive: true });
+    writeFileSync(join(frameworksDir, 'all-contracts.d.ts'), ALL_CONTRACTS_DTS);
+    writeFileSync(join(frameworksDir, 'react.d.ts'), REACT_DTS);
+    writeFileSync(join(frameworksDir, 'vue.d.ts'), VUE_DTS);
+    writeFileSync(join(frameworksDir, 'svelte.d.ts'), SVELTE_DTS);
+
+    mkdirSync(join(packageDir, 'timeline'));
+    writeFileSync(
+      join(packageDir, 'timeline', 'vehicle-sil-timeline.js'),
+      await buildTimelineBundle(),
+    );
+    cpSync(
+      join(TIMELINE, 'vehicle-sil-timeline.d.ts'),
+      join(packageDir, 'timeline', 'vehicle-sil-timeline.d.ts'),
+    );
+    // Pure ES module bundle for @vehicle-sil/gui-client/timeline (no CommonJS / module.exports).
+    await buildTimelineEsm(join(packageDir, 'timeline', 'vehicle-sil-timeline.mjs'));
+
+    const manifest = {
+      name: NAME,
+      version,
+      description:
+        'Client library of the vehicle-sil GUI server: connection, run and time control, ECU variables. No dependencies; browser and Node.',
+      license: 'MIT',
+      // npm checks it against the repository that published the package (provenance of trusted publishing).
+      repository: {
+        type: 'git',
+        url: 'git+https://github.com/rahanahu/vehicle-sil.git',
+        directory: 'gui/client',
+      },
+      type: 'module',
+      exports: {
+        '.': {
+          types: './types/index.d.ts',
+          default: './dist/vehicle-sil-gui-client.mjs',
+        },
+        './ui': {
+          types: './types/ui.d.ts',
+          default: './dist/vehicle-sil-gui-ui.mjs',
+        },
+        './can': {
+          types: './types/can-public.d.ts',
+          default: './dist/vehicle-sil-gui-can.mjs',
+        },
+        './low': {
+          types: './types/low.d.ts',
+          default: './dist/vehicle-sil-gui-low.mjs',
+        },
+        './protocol': {
+          types: './types/protocol-public.d.ts',
+          default: './dist/vehicle-sil-gui-protocol.mjs',
+        },
+        './elements': {
+          types: './types/elements/index.d.ts',
+          default: './dist/vehicle-sil-gui-elements.mjs',
+        },
+        './elements.css': {
+          types: './types/elements-css.d.ts',
+          style: './dist/vehicle-sil-elements.css',
+          default: './dist/vehicle-sil-elements.css',
+        },
+        './panel': {
+          types: './types/panel.d.ts',
+          default: './dist/vehicle-sil-gui-panel.mjs',
+        },
+        './timeline': {
+          types: './timeline/vehicle-sil-timeline.d.ts',
+          default: './timeline/vehicle-sil-timeline.mjs',
+        },
+        './vite': {
+          types: './types/vite.d.ts',
+          default: './dist/vite.mjs',
+        },
+        './react': {
+          types: './types/frameworks/react.d.ts',
+          default: './dist/empty.mjs',
+        },
+        './vue': {
+          types: './types/frameworks/vue.d.ts',
+          default: './dist/empty.mjs',
+        },
+        './svelte': {
+          types: './types/frameworks/svelte.d.ts',
+          default: './dist/empty.mjs',
+        },
+      },
+      types: './types/index.d.ts',
+      // Importing the timeline or the parts defines elements: a bundler must keep that import.
+      sideEffects: [
+        './dist/vehicle-sil-gui-elements.mjs',
+        './dist/vehicle-sil-elements.css',
+        './timeline/vehicle-sil-timeline.js',
+        './timeline/vehicle-sil-timeline.mjs',
+      ],
+      files: ['dist', 'types', 'timeline', 'README.ja.md'],
+      engines: { node: '>=22' },
+    };
+    writeFileSync(join(packageDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    stageReadme('README.md', packageDir);
+    // README.md links to the Japanese edition, so it goes along.
+    stageReadme('README.ja.md', packageDir);
+    cpSync(join(REPOSITORY, 'LICENSE'), join(packageDir, 'LICENSE'));
+    const buildMs = performance.now() - tBuild;
+
+    const tPack = performance.now();
+    const packOutput = runNpmSync(
+      ['pack', '--json', '--pack-destination', args.out],
+      packageDir,
+      'npm pack',
+    );
+    const packed = JSON.parse(packOutput)[0];
+    const tgz = join(args.out, packed.filename);
+    createdTgz = tgz;
+
+    const files = packed.files.map((f) => f.path);
+    const requiredFiles = [
+      'package.json',
+      'README.md',
+      'README.ja.md',
+      'LICENSE',
+      ...ALL_ENTRY_FILES.map((name) => `dist/${name}`),
+      ...built.chunks.map((rel) => `dist/${rel}`),
+      `dist/${ELEMENTS_CSS_FILENAME}`,
+      `dist/${PANEL_DTS_FILENAME}`,
+      'dist/empty.mjs',
+      'types/index.d.ts',
+      'types/ui.d.ts',
+      'types/can-public.d.ts',
+      'types/low.d.ts',
+      'types/protocol-public.d.ts',
+      'types/panel.d.ts',
+      'types/vite.d.ts',
+      'types/elements/index.d.ts',
+      'types/elements/contracts.d.ts',
+      'types/elements-css.d.ts',
+      'types/frameworks/all-contracts.d.ts',
+      'types/frameworks/react.d.ts',
+      'types/frameworks/vue.d.ts',
+      'types/frameworks/svelte.d.ts',
+      'timeline/vehicle-sil-timeline.js',
+      'timeline/vehicle-sil-timeline.mjs',
+      'timeline/vehicle-sil-timeline.d.ts',
+    ];
+    for (const needed of requiredFiles) {
+      if (!files.includes(needed)) fail(`the package has no ${needed}`);
+    }
+    for (const forbidden of [
+      `dist/${MANIFEST_FILENAME}`,
+      'dist/index.js',
+      'dist/elements.js',
+      'types/internal.d.ts',
+    ]) {
+      if (files.includes(forbidden)) fail(`the package must not include ${forbidden}`);
+    }
+    if (files.some((f) => f.startsWith('types/testing/'))) {
+      fail('the package must not include types/testing/*');
+    }
+    const packMs = performance.now() - tPack;
+
+    // Install and verify the exact .tgz we just built in an external temporary directory.
+    const { tscMs, probeMs } = await checkInstalledTarball(tgz, tsc);
+    succeeded = true;
+
+    console.log(
+      `pack-client: ${relative(process.cwd(), tgz)} (${NAME} ${version}, ${files.length} files, ${built.chunks.length} chunks; ` +
+        `external .tgz Node + DOM-free/DOM nodenext/bundler checked; build ${fmtSec(buildMs)}, pack ${fmtSec(packMs)}, tsc ${fmtSec(tscMs)}, probe ${fmtSec(probeMs)})`,
+    );
+  } finally {
+    rmSync(packageDir, { recursive: true, force: true });
+    if (!succeeded && createdTgz) {
+      rmSync(createdTgz, { force: true });
+    }
   }
-  const files = packed.files.map((f) => f.path);
-  for (const needed of [
-    'package.json',
-    'README.md',
-    'README.ja.md',
-    'LICENSE',
-    'dist/index.js',
-    'dist/elements.js',
-    'dist/vehicle-sil-elements.css',
-    'dist/panel.js',
-    'dist/panel.d.ts',
-    'dist/vite.js',
-    'dist/empty.js',
-    'types/index.d.ts',
-    'types/panel.d.ts',
-    'types/vite.d.ts',
-    'types/elements/index.d.ts',
-    'types/elements/contracts.d.ts',
-    'types/elements-css.d.ts',
-    'types/frameworks/all-contracts.d.ts',
-    'types/frameworks/react.d.ts',
-    'types/frameworks/vue.d.ts',
-    'types/frameworks/svelte.d.ts',
-    'timeline/vehicle-sil-timeline.js',
-    'timeline/vehicle-sil-timeline.mjs',
-    'timeline/vehicle-sil-timeline.d.ts',
-  ]) {
-    if (!files.includes(needed)) fail(`the package has no ${needed}`);
-  }
-  const packMs = performance.now() - tPack;
-  const tgz = join(args.out, packed.filename);
-  console.log(
-    `pack-client: ${relative(process.cwd(), tgz)} (${NAME} ${version}, ${files.length} files; ` +
-      `Node + nodenext/bundler checked; build ${fmtSec(buildMs)}, tsc ${fmtSec(tscMs)}, probe ${fmtSec(probeMs)}, pack ${fmtSec(packMs)})`,
-  );
 }
 
-await main();
+try {
+  await main();
+} catch (error) {
+  console.error(`pack-client: FAILED: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}

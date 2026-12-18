@@ -107,6 +107,82 @@ def check_client_package_manifest(client_pkg: Path, version: str) -> None:
         )
 
 
+def verify_client_archive_layout(tools: Path) -> tuple[str, ...]:
+    """Verifies 2-location parity (`python/vehicle_sil_gui/client/` vs `client/`), manifest validity, and zero stale chunks."""
+    server_client = tools / "python" / "vehicle_sil_gui" / "client"
+    public_client = tools / "client"
+    try:
+        server_chunks = common.read_client_manifest_chunks(server_client)
+        public_chunks = common.read_client_manifest_chunks(public_client)
+    except ValueError as e:
+        raise StepFailed(str(e)) from None
+    if server_chunks != public_chunks:
+        raise StepFailed(
+            f"client chunk manifest differs between python/vehicle_sil_gui/client/ ({server_chunks}) "
+            f"and client/ ({public_chunks})"
+        )
+    expected_rels = (*common.CLIENT_BUNDLES, common.CLIENT_MANIFEST, *public_chunks)
+    for rel in expected_rels:
+        srv_file = server_client / rel
+        pub_file = public_client / rel
+        if srv_file.is_symlink() or not srv_file.is_file():
+            raise StepFailed(f"archive missing or symlinked python/vehicle_sil_gui/client/{rel}")
+        if pub_file.is_symlink() or not pub_file.is_file():
+            raise StepFailed(f"archive missing or symlinked client/{rel}")
+        if srv_file.read_bytes() != pub_file.read_bytes():
+            raise StepFailed(f"archive file differs between python/vehicle_sil_gui/client/{rel} and client/{rel}")
+    for label, root_dir in (("python/vehicle_sil_gui/client", server_client), ("client", public_client)):
+        chunks_dir = root_dir / "chunks"
+        actual_chunks = (
+            tuple(sorted(f"chunks/{p.name}" for p in chunks_dir.iterdir() if p.is_file()))
+            if chunks_dir.is_dir()
+            else ()
+        )
+        if actual_chunks != public_chunks:
+            raise StepFailed(
+                f"{label}/chunks/ contains {actual_chunks}, expected exact manifest list {public_chunks}"
+            )
+    return public_chunks
+
+
+def verify_external_client_copy_node(s: Step, client_dir: Path) -> None:
+    """Copies ONLY `client/` (without `.tgz` or repo files) to an empty temp dir and checks real Node ESM import identity."""
+    node = shutil.which("node")
+    if not node:
+        return
+    chunks = common.read_client_manifest_chunks(client_dir)
+    with tempfile.TemporaryDirectory(prefix="vsil-ext-client-") as tmp:
+        ext_root = Path(tmp)
+        common.stage_client_dir(client_dir, ext_root / "client", chunks)
+        probe = (
+            "import * as root from './client/vehicle-sil-gui-client.mjs';\n"
+            "import * as ui from './client/vehicle-sil-gui-ui.mjs';\n"
+            "import * as can from './client/vehicle-sil-gui-can.mjs';\n"
+            "import * as low from './client/vehicle-sil-gui-low.mjs';\n"
+            "import * as proto from './client/vehicle-sil-gui-protocol.mjs';\n"
+            "import * as panel from './client/vehicle-sil-gui-panel.mjs';\n"
+            "const rootKeys = Object.keys(root).sort();\n"
+            "if (JSON.stringify(rootKeys) !== JSON.stringify(['ActionError', 'connect', 'createFront', 'until', 'watch'])) {\n"
+            "  throw new Error('unexpected root exports: ' + JSON.stringify(rootKeys));\n"
+            "}\n"
+            "if (root.ActionError !== low.ActionError) throw new Error('ActionError identity mismatch');\n"
+            "const f = root.createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });\n"
+            "try {\n"
+            "  if ('low' in f || f.low !== undefined) throw new Error('front.low unexpectedly present');\n"
+            "  if (typeof low.getLowClient(f).connect !== 'function') throw new Error('getLowClient failed');\n"
+            "} finally {\n"
+            "  f.close();\n"
+            "}\n"
+            "if (typeof ui.createWaveforms !== 'function' || typeof can.createCanQueryController !== 'function' ||\n"
+            "    typeof proto.readAppInfo !== 'function' || typeof panel.definePanel !== 'function') {\n"
+            "  throw new Error('subpath export missing');\n"
+            "}\n"
+        )
+        script = ext_root / "check.mjs"
+        script.write_text(probe, encoding="utf-8")
+        s.run([node, str(script)], cwd=ext_root, timeout=60)
+
+
 def stop(p: subprocess.Popen) -> None:
     if p.poll() is not None:
         return
@@ -182,16 +258,45 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                 raise StepFailed(f"{path} must return a JSON object, got {type(parsed).__name__}: {raw[:300]!r}")
             return parsed
 
+        def expect_status(path: str, expected_status: int) -> None:
+            request = urllib.request.Request(
+                base + path,
+                headers={"Sec-Fetch-Mode": "navigate", "Accept": "text/html"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    actual = response.status
+            except urllib.error.HTTPError as e:
+                actual = e.code
+            if actual != expected_status:
+                raise StepFailed(f"{path}: expected HTTP {expected_status}, got HTTP {actual}")
+
+        def verify_vsil_serving() -> None:
+            server_client = tools / "python" / "vehicle_sil_gui" / "client"
+            for name in common.CLIENT_BUNDLES:
+                served = get(f"vsil/{name}", token=False)
+                expected_file = server_client / name
+                if expected_file.is_file() and served != expected_file.read_bytes():
+                    raise StepFailed(f"the GUI server does not serve the archive's vsil/{name}")
+            manifest_path = server_client / common.CLIENT_MANIFEST
+            if manifest_path.is_file():
+                try:
+                    chunks = common.read_client_manifest_chunks(server_client)
+                except ValueError as e:
+                    raise StepFailed(str(e)) from None
+                for rel in chunks:
+                    if get(f"vsil/{rel}", token=False) != (server_client / rel).read_bytes():
+                        raise StepFailed(f"the GUI server does not serve the archive's vsil/{rel}")
+            expect_status(f"vsil/{common.CLIENT_MANIFEST}", 404)
+            expect_status("vsil/chunks/chunk-deadbeef.mjs", 404)
+
         if web is not None:
             page = get("", token=False).decode("utf-8", "replace")
             if 'src="main.js"' not in page:
                 raise StepFailed(f"vehicle-sil-gui --web {web} does not serve the starter's index.html: {page[:300]!r}")
             if "/vsil/vehicle-sil-gui-elements.mjs" not in page:
                 raise StepFailed(f"vehicle-sil-gui --web {web}: the starter's index.html does not load the parts from /vsil/")
-            library = get("vsil/vehicle-sil-gui-client.mjs", token=False)
-            elements = get("vsil/vehicle-sil-gui-elements.mjs", token=False)
-            if b"createClient" not in library or b"takeToken" not in library or b"vsil-run-controls" not in elements:
-                raise StepFailed(f"vehicle-sil-gui --web {web} does not serve the client library and the parts under vsil/")
+            verify_vsil_serving()
             app = get_json_object("api/app")
             if app.get("version") != version:
                 raise StepFailed(
@@ -199,7 +304,7 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                 )
             if not app.get("launcher", {}).get("usable"):
                 raise StepFailed(f"vehicle-sil-gui --web {web}: api/app says the launcher is not usable: {app}")
-            s.notes.append(f"{Path(entry[-1]).name} --web gui_starter: page, library and parts served, api/app answered")
+            s.notes.append(f"{Path(entry[-1]).name} --web gui_starter: page, vsil/ files and chunks served, api/app answered")
             return
         app = get_json_object("api/app")
         s.write(json.dumps(app, indent=1)[:3000])
@@ -222,11 +327,8 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
             if get(f"timeline/{name}", token=False) != (tools / "python" / "vehicle_sil_gui" / "timeline" /
                                                         name).read_bytes():
                 raise StepFailed(f"the GUI server does not serve the archive's timeline/{name}")
-        # The client library and the parts, without the token: the files of the archive (a screen without a build
-        # loads them from vsil/)
-        for name in common.CLIENT_BUNDLES:
-            if get(f"vsil/{name}", token=False) != (tools / "python" / "vehicle_sil_gui" / "client" / name).read_bytes():
-                raise StepFailed(f"the GUI server does not serve the archive's vsil/{name}")
+        # The client entrypoints, CSS, panel.d.ts, and registered chunks without the token; manifest & unregistered chunks 404.
+        verify_vsil_serving()
         checked = get_json_object("api/check", {"file": "simulation.yaml"})
         if checked.get("exit_code") != 0:
             raise StepFailed(f"api/check of simulation.yaml ended with {checked.get('exit_code')}")
@@ -263,12 +365,13 @@ def verify_command(args: argparse.Namespace) -> int:
                      "python/requirements.txt", "python/requirements-control.txt",
                      "python/vehicle_sil_gui/web/index.html",
                      *(f"python/vehicle_sil_gui/timeline/{name}" for name in common.TIMELINE_PAGE),
-                     *(f"python/vehicle_sil_gui/client/{name}" for name in common.CLIENT_BUNDLES),
+                     *(f"python/vehicle_sil_gui/client/{name}" for name in (*common.CLIENT_BUNDLES, common.CLIENT_MANIFEST)),
                      "python/vehicle_sil_control/py.typed",
                      "python/vehicle_sil_control/yaml_migrate_check.py",
                      f"python/vehicle_sil_control/_native/{common.can_log_c_lib()}",
                      "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py",
-                     *(f"client/{name}" for name in common.CLIENT_BUNDLES), f"client/{common.client_package_path(version).name}",
+                     *(f"client/{name}" for name in (*common.CLIENT_BUNDLES, common.CLIENT_MANIFEST)),
+                     f"client/{common.client_package_path(version).name}",
                      *(f"client/{name}" for name in common.CLIENT_READMES),
                      *(f"client/{name}" for name in common.TIMELINE_ELEMENT),
                      "gui_starter/index.html", "gui_starter/main.js",
@@ -303,6 +406,8 @@ def verify_command(args: argparse.Namespace) -> int:
         if (tools / "bin" / common.can_log_c_lib()).exists():
             raise StepFailed(f"{top}/bin/{common.can_log_c_lib()} must not exist in bin/")
         check_client_package_manifest(tools / "client" / common.client_package_path(version).name, version)
+        verify_client_archive_layout(tools)
+        verify_external_client_copy_node(s, tools / "client")
         for name in common.CLIENT_READMES:
             in_fence = False
             for line in (tools / "client" / name).read_text(encoding="utf-8").splitlines():
@@ -735,6 +840,8 @@ __all__ = [
     "check_client_package_manifest",
     "check_socketcan_bridge_alone",
     "stop",
+    "verify_client_archive_layout",
     "verify_command",
+    "verify_external_client_copy_node",
     "verify_gui",
 ]

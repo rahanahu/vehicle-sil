@@ -193,8 +193,7 @@ def test_the_repository_is_searched_where_the_build_writes() -> None:
     assert built == REPOSITORY / "build" / "gui-client"
     script = json.loads((REPOSITORY / "gui" / "web" / "package.json").read_text(encoding="utf-8"))["scripts"][
         "build:client"]
-    for name in client_files.REQUIRED_FILES:  # npm run build:client writes the core bundles to build/gui-client
-        assert f"../../build/gui-client/{name}" in script, name
+    assert "build-client.mjs" in script and "../../build/gui-client" in script
 
 
 def test_the_files_are_found_when_they_are_built_after_the_server_started(tmp_path: Path, monkeypatch) -> None:
@@ -247,6 +246,8 @@ def test_optional_elements_css_and_panel_dts_are_served_with_strict_content_type
 
 
 NEW_JS_ENTRIES = (
+    "vehicle-sil-gui-ui.mjs",
+    "vehicle-sil-gui-can.mjs",
     "vehicle-sil-gui-panel.mjs",
     "vehicle-sil-gui-low.mjs",
     "vehicle-sil-gui-protocol.mjs",
@@ -460,3 +461,232 @@ def test_http_vsil_chunk_serving_and_security_rejections(tmp_path: Path, monkeyp
             assert b"leak = 1" not in body
 
     asyncio.run(main())
+
+
+def test_real_built_vsil_serving_and_external_zero_build_client_folder_copy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Builds the real common-chunk client outputs, verifies real GuiServer /vsil/ serving (7 .mjs + CSS +
+    panel.d.ts + registered chunks -> 200; manifest + unregistered chunk -> 404), then copies ONLY `client/`
+    into an empty external temp dir outside the repo (zero node_modules) and verifies zero-build relative
+    ESM imports from BOTH Node.js and real headless Chromium served over plain static HTTP."""
+    import functools
+    import http.server
+    import shutil
+    import subprocess
+    import tempfile
+    import threading
+
+    node = shutil.which("node")
+    esbuild_dir = REPOSITORY / "gui" / "web" / "node_modules" / "esbuild"
+    if not node or not esbuild_dir.exists():
+        pytest.skip("requires node and gui/web/node_modules (esbuild)")
+
+    # 1. Run the real common-chunk builder into an isolated build output directory.
+    built_dir = tmp_path / "built-gui-client"
+    build_res = subprocess.run(
+        [node, str(REPOSITORY / "gui" / "client" / "build-client.mjs"), str(built_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    assert build_res.returncode == 0, build_res.stdout + build_res.stderr
+
+    manifest = json.loads((built_dir / client_files.MANIFEST_NAME).read_text(encoding="utf-8"))
+    chunks = manifest["chunks"]
+    assert isinstance(chunks, list) and len(chunks) >= 1
+    assert chunks == sorted(set(chunks))
+
+    # 2. Verify real GuiServer /vsil/ serves all 7 .mjs, CSS, panel.d.ts, and registered chunks (200),
+    #    while rejecting vsil-manifest.json and unregistered chunks (404).
+    _, ts = serving(built_dir, monkeypatch=monkeypatch)
+
+    async def check_vsil() -> None:
+        async with ts:
+            for name, expected_ct in client_files.FILES.items():
+                status, body, headers = await fetch(ts, f"/vsil/{name}")
+                assert status == 200, (name, body[:120])
+                assert body == (built_dir / name).read_bytes(), name
+                assert headers["Content-Type"] == expected_ct, name
+                assert headers["Content-Security-Policy"] == CSP
+                assert headers["X-Content-Type-Options"] == "nosniff"
+            for chunk_rel in chunks:
+                status, body, headers = await fetch(ts, f"/vsil/{chunk_rel}")
+                assert status == 200, (chunk_rel, body[:120])
+                assert body == (built_dir / chunk_rel).read_bytes(), chunk_rel
+                assert headers["Content-Type"] == client_files.JS, chunk_rel
+            for denied in (f"/vsil/{client_files.MANIFEST_NAME}", "/vsil/chunks/chunk-deadbeef.mjs"):
+                status, _, _ = await fetch(ts, denied)
+                assert status == 404, denied
+
+    asyncio.run(check_vsil())
+
+    # 3. Copy ONLY the public `client/` folder (7 .mjs, chunks/, CSS, panel.d.ts) into an empty external
+    #    temp dir outside the repository (zero node_modules, zero repo files).
+    ext_root = Path(tempfile.mkdtemp(prefix="vsil-ext-zero-build-"))
+    try:
+        ext_client = ext_root / "client"
+        ext_client.mkdir()
+        for name in client_files.FILES:
+            shutil.copy2(built_dir / name, ext_client / name)
+        (ext_client / "chunks").mkdir()
+        for chunk_rel in chunks:
+            shutil.copy2(built_dir / chunk_rel, ext_client / chunk_rel)
+
+        # (a) External Node.js zero-build .mjs script next to client/
+        node_script = ext_root / "external-check.mjs"
+        node_script.write_text(
+            "import * as root from './client/vehicle-sil-gui-client.mjs';\n"
+            "import { connect, createFront, ActionError } from './client/vehicle-sil-gui-client.mjs';\n"
+            "import * as ui from './client/vehicle-sil-gui-ui.mjs';\n"
+            "import * as can from './client/vehicle-sil-gui-can.mjs';\n"
+            "import * as low from './client/vehicle-sil-gui-low.mjs';\n"
+            "import * as proto from './client/vehicle-sil-gui-protocol.mjs';\n"
+            "import * as panel from './client/vehicle-sil-gui-panel.mjs';\n"
+            "const rootKeys = Object.keys(root).sort();\n"
+            "if (JSON.stringify(rootKeys) !== JSON.stringify(['ActionError', 'connect', 'createFront', 'until', 'watch'])) {\n"
+            "  throw new Error('unexpected root exports: ' + JSON.stringify(rootKeys));\n"
+            "}\n"
+            "if (ActionError !== low.ActionError) throw new Error('ActionError mismatch');\n"
+            "const f = createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });\n"
+            "try {\n"
+            "  if ('low' in f || f.low !== undefined) throw new Error('front.low present');\n"
+            "  const c = low.getLowClient(f);\n"
+            "  if (!c || typeof c.connect !== 'function') throw new Error('getLowClient failed');\n"
+            "} finally {\n"
+            "  f.close();\n"
+            "}\n"
+            "if (typeof connect !== 'function' || typeof ui.createWaveforms !== 'function' ||\n"
+            "    typeof can.createCanQueryController !== 'function' || typeof can.exportCan !== 'function' ||\n"
+            "    typeof proto.readAppInfo !== 'function' || typeof panel.definePanel !== 'function') {\n"
+            "  throw new Error('missing subpath export');\n"
+            "}\n"
+            "console.log('NODE_ZERO_BUILD_OK');\n",
+            encoding="utf-8",
+        )
+        node_res = subprocess.run(
+            [node, str(node_script)],
+            cwd=ext_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+        assert node_res.returncode == 0, node_res.stdout + node_res.stderr
+        assert node_res.stdout.strip() == "NODE_ZERO_BUILD_OK", node_res.stdout
+
+        # (b) Real headless Chromium loading an external HTML <script type="module"> served by plain static HTTP
+        playwright_dir = REPOSITORY / "gui" / "web" / "node_modules" / "playwright-core"
+        if not playwright_dir.exists():
+            pytest.skip("requires playwright-core in gui/web/node_modules for Chromium zero-build check")
+
+        (ext_root / "index.html").write_text(
+            "<!doctype html>\n"
+            "<html><head><meta charset=\"utf-8\">\n"
+            "<link rel=\"stylesheet\" href=\"./client/vehicle-sil-elements.css\">\n"
+            "</head><body>\n"
+            "<script type=\"module\">\n"
+            "  import * as root from './client/vehicle-sil-gui-client.mjs';\n"
+            "  import { connect, createFront, ActionError } from './client/vehicle-sil-gui-client.mjs';\n"
+            "  import * as ui from './client/vehicle-sil-gui-ui.mjs';\n"
+            "  import * as can from './client/vehicle-sil-gui-can.mjs';\n"
+            "  import * as low from './client/vehicle-sil-gui-low.mjs';\n"
+            "  import * as proto from './client/vehicle-sil-gui-protocol.mjs';\n"
+            "  import * as panel from './client/vehicle-sil-gui-panel.mjs';\n"
+            "  const beforeElements = customElements.get('vsil-status') === undefined;\n"
+            "  await import('./client/vehicle-sil-gui-elements.mjs');\n"
+            "  const tags = [\n"
+            "    'vsil-session', 'vsil-config-select', 'vsil-status', 'vsil-run-controls',\n"
+            "    'vsil-time-controls', 'vsil-value', 'vsil-meter', 'vsil-slider', 'vsil-number',\n"
+            "    'vsil-select', 'vsil-switch', 'vsil-momentary', 'vsil-write', 'vsil-scenario-select',\n"
+            "    'vsil-variant-select', 'vsil-case-select', 'vsil-scenario-result', 'vsil-timeline',\n"
+            "    'vsil-connect', 'vsil-outside', 'vsil-bus-gates',\n"
+            "  ];\n"
+            "  const registeredCount = tags.filter((t) => customElements.get(t) !== undefined).length;\n"
+            "  const f = createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });\n"
+            "  const hasLowProp = 'low' in f || f.low !== undefined;\n"
+            "  const lowClient = low.getLowClient(f);\n"
+            "  f.close();\n"
+            "  window.__vsilExt = {\n"
+            "    rootKeys: Object.keys(root).sort(),\n"
+            "    sameActionError: ActionError === low.ActionError,\n"
+            "    hasLowProp,\n"
+            "    gotLowClient: typeof lowClient?.connect === 'function',\n"
+            "    beforeElements,\n"
+            "    registeredCount,\n"
+            "    subpathsOk:\n"
+            "      typeof connect === 'function' &&\n"
+            "      typeof ui.createWaveforms === 'function' &&\n"
+            "      typeof can.createCanQueryController === 'function' &&\n"
+            "      typeof can.exportCan === 'function' &&\n"
+            "      typeof proto.readAppInfo === 'function' &&\n"
+            "      typeof panel.definePanel === 'function',\n"
+            "  };\n"
+            "</script>\n"
+            "</body></html>\n",
+            encoding="utf-8",
+        )
+
+        class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
+            extensions_map = {
+                **http.server.SimpleHTTPRequestHandler.extensions_map,
+                ".mjs": "text/javascript; charset=utf-8",
+                ".js": "text/javascript; charset=utf-8",
+                ".css": "text/css; charset=utf-8",
+            }
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        handler = functools.partial(QuietStaticHandler, directory=str(ext_root))
+        static_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = static_server.server_address[1]
+        thread = threading.Thread(target=static_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            browser_probe = (
+                "import { createRequire } from 'node:module';\n"
+                f"const fromWeb = createRequire({json.dumps(str(REPOSITORY / 'gui' / 'web' / 'package.json'))});\n"
+                "const { chromium } = fromWeb('playwright-core');\n"
+                "const browser = await chromium.launch({ headless: true });\n"
+                "try {\n"
+                "  const page = await browser.newPage();\n"
+                "  const errors = [];\n"
+                "  page.on('pageerror', (e) => errors.push(String(e)));\n"
+                "  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });\n"
+                f"  await page.goto('http://127.0.0.1:{port}/index.html', {{ waitUntil: 'networkidle' }});\n"
+                "  await page.waitForFunction(() => Boolean(window.__vsilExt), undefined, { timeout: 10_000 });\n"
+                "  const result = await page.evaluate(() => window.__vsilExt);\n"
+                "  console.log(JSON.stringify({ result, errors }));\n"
+                "} finally {\n"
+                "  await browser.close();\n"
+                "}\n"
+            )
+            br_res = subprocess.run(
+                [node, "--input-type=module", "-e", browser_probe],
+                cwd=ext_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                stdin=subprocess.DEVNULL,
+                timeout=60,
+            )
+            assert br_res.returncode == 0, br_res.stdout + br_res.stderr
+            payload = json.loads(br_res.stdout.strip().splitlines()[-1])
+            assert payload["errors"] == [], payload["errors"]
+            res = payload["result"]
+            assert res["rootKeys"] == ["ActionError", "connect", "createFront", "until", "watch"], res
+            assert res["sameActionError"] is True, res
+            assert res["hasLowProp"] is False, res
+            assert res["gotLowClient"] is True, res
+            assert res["beforeElements"] is True, res
+            assert res["registeredCount"] == 21, res
+            assert res["subpathsOk"] is True, res
+        finally:
+            static_server.shutdown()
+            static_server.server_close()
+    finally:
+        shutil.rmtree(ext_root, ignore_errors=True)

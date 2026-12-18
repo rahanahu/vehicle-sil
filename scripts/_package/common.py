@@ -44,15 +44,24 @@ UV_MANAGED = ["--managed-python"] if WINDOWS else []
 TIMELINE_PAGE = ("timeline.html", "vehicle-sil-timeline.js", "page.js")
 # The element <vehicle-sil-timeline> for screens of your own, in client/ beside the client library.
 TIMELINE_ELEMENT = ("vehicle-sil-timeline.js", "vehicle-sil-timeline.d.ts")
-# The client library, parts, baseline stylesheet, and standalone panel declarations (npm run build:client), which the
-# GUI server serves under vsil/: in the server's package (vehicle_sil_gui/client, see FILES in
-# gui/server/src/vehicle_sil_gui/client_files.py) and in client/.
+# The browser ESM entrypoints, baseline stylesheet, and standalone panel declarations (`npm run build:client`),
+# served by the GUI server under vsil/ (see FILES in gui/server/src/vehicle_sil_gui/client_files.py) and copied
+# together with `vsil-manifest.json` and reachable `chunks/chunk-*.mjs` to both `python/vehicle_sil_gui/client/`
+# and `client/`.
 CLIENT_BUNDLES = (
     "vehicle-sil-gui-client.mjs",
+    "vehicle-sil-gui-ui.mjs",
+    "vehicle-sil-gui-can.mjs",
+    "vehicle-sil-gui-low.mjs",
+    "vehicle-sil-gui-protocol.mjs",
     "vehicle-sil-gui-elements.mjs",
+    "vehicle-sil-gui-panel.mjs",
     "vehicle-sil-elements.css",
     "panel.d.ts",
 )
+# Internal chunk manifest copied alongside CLIENT_BUNDLES (never served over HTTP by /vsil/).
+CLIENT_MANIFEST = "vsil-manifest.json"
+CLIENT_CHUNK_RE = re.compile(r"^chunks/chunk-[A-Za-z0-9_-]{8,16}\.mjs$")
 # The client library READMEs staged into client/ with repo-relative links rewritten to tag-pinned GitHub URLs.
 CLIENT_READMES = ("README.md", "README.ja.md")
 # Offline machine-readable GUI Server API contracts bundled under protocol/ in the tools archive.
@@ -211,6 +220,36 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
+def read_client_manifest_chunks(client_dir: Path) -> tuple[str, ...]:
+    """Reads and strictly validates `vsil-manifest.json` under `client_dir`, returning sorted chunk paths."""
+    manifest_path = client_dir / CLIENT_MANIFEST
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError(f"{CLIENT_MANIFEST} is missing or is a symbolic link in {client_dir}")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"{manifest_path} is not valid JSON: {e}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("chunks"), list):
+        raise ValueError(f"{manifest_path} must be a JSON object with a 'chunks' list")
+    chunks: list[str] = []
+    for item in data["chunks"]:
+        if not isinstance(item, str) or CLIENT_CHUNK_RE.fullmatch(item) is None:
+            raise ValueError(f"{manifest_path} contains invalid chunk entry {item!r}")
+        chunks.append(item)
+    return tuple(sorted(set(chunks)))
+
+
+def stage_client_dir(src_dir: Path, dst_dir: Path, chunks: tuple[str, ...]) -> None:
+    """Copies all CLIENT_BUNDLES, CLIENT_MANIFEST, and reachable `chunks/chunk-*.mjs` preserving `chunks/`."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for name in (*CLIENT_BUNDLES, CLIENT_MANIFEST):
+        shutil.copy2(src_dir / name, dst_dir / name)
+    if chunks:
+        (dst_dir / "chunks").mkdir(parents=True, exist_ok=True)
+        for rel in chunks:
+            shutil.copy2(src_dir / rel, dst_dir / rel)
+
+
 def copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_generated", "_native"))
 
@@ -255,6 +294,8 @@ __all__ = [
     "ARCHIVE_SCHEMAS",
     "CAN_BUS_SIMULATOR",
     "CLIENT_BUNDLES",
+    "CLIENT_CHUNK_RE",
+    "CLIENT_MANIFEST",
     "CLIENT_READMES",
     "DIST",
     "ERROR",
@@ -288,7 +329,9 @@ __all__ = [
     "names",
     "need",
     "python_versions",
+    "read_client_manifest_chunks",
     "run_json",
     "run_steps",
     "sha256_of",
+    "stage_client_dir",
 ]

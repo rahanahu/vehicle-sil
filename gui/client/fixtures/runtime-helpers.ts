@@ -1,16 +1,16 @@
 import { ActionError } from '@vehicle-sil/gui-client';
-import type {
-  Front,
-  OperationView,
-  QueuedOperation,
-  QueuedWrite,
-  VariableInfo,
-  VariableView,
-  VariablesState,
-  WatchValues,
-  WriteResult,
-} from '@vehicle-sil/gui-client';
+import type { Front, VariableInfo } from '@vehicle-sil/gui-client';
 import type { WriteOutcome, WriteQueuedInfo } from '@vehicle-sil/gui-client/elements';
+import { HttpError, createFrontWithTransport } from '@vehicle-sil/gui-client/low';
+import type {
+  HttpRequest,
+  HttpOutcome,
+  HttpTransport,
+  SocketFactory,
+  SocketHandlers,
+  SocketLike,
+} from '@vehicle-sil/gui-client/low';
+import { PROTOCOL_VERSION } from '@vehicle-sil/gui-client/protocol';
 
 export interface SmokeQueuedEvent {
   source: string;
@@ -200,182 +200,101 @@ export const SAMPLE_TIMELINE = {
   },
 };
 
-function makeCell<T>(initial: T) {
-  let current = initial;
-  const listeners = new Set<(value: T) => void>();
+function varMeta(name: string, type: string, extra: Partial<VariableInfo> = {}): VariableInfo {
   return {
-    get: () => current,
-    subscribe: (fn: (value: T) => void) => {
-      listeners.add(fn);
-      return () => {
-        listeners.delete(fn);
-      };
-    },
-    set: (next: T) => {
-      current = next;
-      for (const fn of [...listeners]) fn(next);
-    },
-  };
-}
-
-function makeView(fields: Partial<VariableView>): VariableView {
-  return {
-    info: null,
-    value: 1,
-    display_value:
-      fields.display_value !== undefined
-        ? fields.display_value
-        : fields.value !== undefined
-          ? fields.value
-          : 1,
-    pending_value: null,
-    text: '1',
+    name,
+    type,
+    role: 'input',
+    writable: true,
+    builtin: false,
     unit: '',
     min: null,
     max: null,
     step: null,
-    sample_ms: 0,
-    sample_ns: 0n,
-    sample_seq: 0n,
-    peer_connected: true,
-    stale: false,
-    note: null,
-    availability: 'active',
-    can_write: true,
-    why: null,
-    writing: false,
-    write_phase: 'idle',
-    problem: null,
-    condition: { kind: 'live', reading: { value: 1, sampleMs: 0, simMs: 0, paused: false } },
-    block: null,
-    write_status: { kind: 'idle' },
-    ...fields,
-  } as VariableView;
+    description: '',
+    enum: null,
+    ...extra,
+  };
 }
 
+/**
+ * Builds a real `Front` (via `createFrontWithTransport` from `@vehicle-sil/gui-client/low`) backed by an in-memory
+ * fake HTTP + WebSocket transport so Chromium smoke tests exercise the genuine packed library (`Front`, `GuiClient`,
+ * `getLowClient`, `LaunchDraft`, `SpeedPreference`, `ManualInputs`, `VariableBinder`, and all `<vsil-*>` elements).
+ */
 export function createSmokeFront(smoke: SmokeState): Front {
-  const ok = { ok: true, reason: null, caution: null };
-  const status = makeCell({
-    link: 'online' as const,
-    run: 'running' as const,
-    run_id: 's1' as string | null,
-    target: { instance: 'smoke', run_id: 's1' },
-    file: 'simulation.yaml',
-    result: null,
-    problem: null,
-  });
-  const clock = makeCell({
-    sim_ms: 100,
-    speed: 1 as number | 'max' | null,
-    actual_speed: 1,
-    pacing: 'on-time' as const,
-  });
-  const controls = makeCell({
-    start: ok,
-    stop: ok,
-    force_stop: {
-      ok: false,
-      reason: { code: 'not-stopping', message: 'not stopping' },
-      caution: null,
-    },
-    pause: ok,
-    resume: ok,
-    step: { ...ok, min_ms: 1, max_ms: 1000 },
-    run_until: ok,
-    speed: { ...ok, min: 0.1, max: 100, fastest: true },
-    write: ok,
-    save: ok,
-  });
-  const scenario = makeCell(null);
-  const timeline_url = makeCell<string | null>(null);
-  const runtime = makeCell(null);
-  const outside = makeCell([]);
-
-  const initialViews: Record<string, Partial<VariableView>> = {
-    'E.e.flag': { value: true, text: 'true' },
-    'E.e.throttle': { value: 50, text: '50', unit: '%', min: 0, max: 100, step: 1 },
-    'E.e.speed': { value: 42, text: '42', unit: 'km/h', min: 0, max: 200 },
-    'E.e.fault': { value: false, text: 'false' },
-    'E.e.horn': {
-      value: false,
-      text: 'false',
-      info: {
-        name: 'e.horn',
-        type: 'bool',
-        role: 'input',
-        writable: true,
-        builtin: false,
-        unit: '',
-        min: null,
-        max: null,
-        step: null,
-        description: '',
-        enum: null,
-      },
-    },
-    'E.e.enabled': {
-      value: false,
-      text: 'false',
-      info: {
-        name: 'e.enabled',
-        type: 'bool',
-        role: 'input',
-        writable: true,
-        builtin: false,
-        unit: '',
-        min: null,
-        max: null,
-        step: null,
-        description: '',
-        enum: null,
-      },
-    },
-    'E.e.mode': {
-      value: 0,
-      text: 'OFF',
-      info: {
-        name: 'e.mode',
-        type: 'enum',
-        role: 'input',
-        writable: true,
-        builtin: false,
-        unit: '',
-        min: null,
-        max: null,
-        step: null,
-        description: '',
-        enum: [
-          { name: 'OFF', value: 0 },
-          { name: 'ECO', value: 1 },
-          { name: 'SPORT', value: 2 },
-        ],
-      },
-    },
-    'E.e.rpm': {
-      value: 1000,
-      text: '1000',
-      unit: 'rpm',
-      min: 0,
-      max: 8000,
-      step: 50,
-      info: {
-        name: 'e.rpm',
-        type: 'integer',
-        role: 'input',
-        writable: true,
-        builtin: false,
-        unit: 'rpm',
-        min: 0,
-        max: 8000,
-        step: 50,
-        description: '',
-        enum: null,
-      },
+  const ok = { ok: true, reason: null, message: null, caution: null };
+  const notStopping = {
+    ok: false,
+    reason: 'not-stopping',
+    message: 'not stopping',
+    caution: null,
+  };
+  const limits = {
+    log_lines_per_source: 2000,
+    check_timeout_s: 120,
+    speed_min: 1e-6,
+    speed_max: 1_000_000,
+    speed_default: 1,
+    step_ms_max: 1_000_000_000_000,
+    watches: 16,
+    watch_variables: 2000,
+    watch_period_ms_min: 20,
+    watch_period_ms_max: 60_000,
+    writes_per_request: 256,
+    write_at_ms_max: 1_000_000_000_000,
+    write_timeout_s: 5.0,
+    can: {
+      max_frames: 20_000,
+      max_frames_per_network: 10_000,
+      max_bytes: 8 * 1024 * 1024,
+      ws_batch_frames: 512,
+      ws_period_ms_min: 50,
+      ws_period_ms_default: 100,
+      ws_period_ms_max: 5000,
     },
   };
-  const variables = new Map<string, ReturnType<typeof makeCell<VariableView>>>();
-  const variableHandles = new Map<string, unknown>();
+
+  const variableInfos: VariableInfo[] = [
+    varMeta('e.flag', 'bool'),
+    varMeta('e.throttle', 'real', { unit: '%', min: 0, max: 100, step: 1 }),
+    varMeta('e.speed', 'real', { role: 'output', writable: false, unit: 'km/h', min: 0, max: 200 }),
+    varMeta('e.fault', 'bool'),
+    varMeta('e.horn', 'bool'),
+    varMeta('e.enabled', 'bool'),
+    varMeta('e.mode', 'enum', {
+      enum: [
+        { name: 'OFF', value: 0 },
+        { name: 'ECO', value: 1 },
+        { name: 'SPORT', value: 2 },
+      ],
+    }),
+    varMeta('e.rpm', 'integer', { unit: 'rpm', min: 0, max: 8000, step: 50 }),
+    varMeta('ecu.connected', 'bool', { builtin: true }),
+    varMeta('ecu.bus.CAN1.connected', 'bool', { builtin: true }),
+    varMeta('ecu.bus.CAN1.tx', 'bool', { builtin: true }),
+    varMeta('ecu.bus.CAN1.rx', 'bool', { builtin: true }),
+  ];
+
+  const liveValues: Record<string, number | boolean | null> = {
+    'e.flag': true,
+    'e.throttle': 50,
+    'e.speed': 42,
+    'e.fault': false,
+    'e.horn': false,
+    'e.enabled': false,
+    'e.mode': 0,
+    'e.rpm': 1000,
+    'ecu.connected': true,
+    'ecu.bus.CAN1.connected': true,
+    'ecu.bus.CAN1.tx': true,
+    'ecu.bus.CAN1.rx': true,
+  };
+
   let nextSeq = 0;
+  let streamSeq = 0;
+  let sampleSeq = 1;
+  let simMs = 100;
   let sliderGate: Promise<void> | null = null;
   let releaseGate: (() => void) | null = null;
 
@@ -391,567 +310,343 @@ export function createSmokeFront(smoke: SmokeState): Front {
     release?.();
   };
 
-  const boolInfo = (name: string): VariableInfo => ({
-    name,
-    type: 'bool',
-    role: 'input',
-    writable: true,
-    builtin: true,
-    unit: '',
-    min: null,
-    max: null,
-    step: null,
-    description: '',
-    enum: null,
-  });
-  const variablesState = makeCell<VariablesState>({
-    run_id: 's1',
-    status: 'ready',
-    reason: null,
-    peers: [
-      {
-        name: 'E',
-        connected: true,
-        variables: [
-          boolInfo('ecu.connected'),
-          boolInfo('ecu.bus.CAN1.connected'),
-          boolInfo('ecu.bus.CAN1.tx'),
-          boolInfo('ecu.bus.CAN1.rx'),
-        ],
-      },
-    ],
-    availability: new Map(),
-    peers_omitted: 0,
-    variables_omitted: 0,
-  });
-  const watchValues = makeCell<WatchValues>({
-    E: {
-      'ecu.connected': { value: true, sampleMs: 100, simMs: 100, paused: false },
-      'ecu.bus.CAN1.connected': { value: true, sampleMs: 100, simMs: 100, paused: false },
-      'ecu.bus.CAN1.tx': { value: true, sampleMs: 100, simMs: 100, paused: false },
-      'ecu.bus.CAN1.rx': { value: true, sampleMs: 100, simMs: 100, paused: false },
-    },
-  });
-  const lowSession = makeCell({
-    launcher: { running: true },
-    state: 'running',
-    launcherState: { paused: false, allowed: { write: ok } },
-  });
+  let activeHandlers: SocketHandlers | null = null;
+  const activeWatches = new Map<number, string[]>();
 
-  const makeRunHandle = (instance = 'smoke', run_id = 's1') => {
-    const target = { instance, run_id };
-    const handleStatus = makeCell({
-      link: 'online' as const,
-      state: 'running' as const,
-      active: true,
-      sim_ms: 100,
+  const emitWs = (msg: unknown) => {
+    activeHandlers?.message(JSON.stringify(msg));
+  };
+
+  const pushValuesForWatch = (watchId: number, names: string[]) => {
+    const picked: Record<string, number | boolean | null> = {};
+    for (const n of names) {
+      if (Object.hasOwn(liveValues, n)) picked[n] = liveValues[n]!;
+    }
+    emitWs({
+      type: 'values',
+      watch_id: watchId,
+      run_id: 's1',
+      sim_ms: simMs,
+      sim_ns: simMs * 1_000_000,
       paused: false,
-      result: null,
-      timeline_url: null,
-      problem: null,
+      holding: false,
+      peers: {
+        E: {
+          sample_ms: simMs,
+          sample_ns: simMs * 1_000_000,
+          sample_seq: sampleSeq,
+          values: picked,
+        },
+      },
+    });
+  };
+
+  const pushAllWatches = () => {
+    sampleSeq++;
+    for (const [watchId, names] of activeWatches) {
+      pushValuesForWatch(watchId, names);
+    }
+  };
+
+  const socket: SocketFactory = (_url: string, handlers: SocketHandlers): SocketLike => {
+    activeHandlers = handlers;
+    let closed = false;
+    queueMicrotask(() => {
+      if (closed) return;
+      handlers.open();
+      const launcherAllowed = {
+        pause: ok,
+        resume: ok,
+        step: { ...ok, min_ms: 1, max_ms: 1000 },
+        run_until: ok,
+        speed: { ...ok, min: 0.1, max: 100 },
+        stop: ok,
+        write: ok,
+      };
+      emitWs({
+        type: 'hello',
+        vehicle_sil_gui: PROTOCOL_VERSION,
+        version: '0.13.0',
+        instance: 'smoke',
+        stream_seq: ++streamSeq,
+        session: {
+          id: 's1',
+          file: 'simulation.yaml',
+          state: 'running',
+          launcher: {
+            pid: 1,
+            running: true,
+            mode: 'cold',
+            process_alive: true,
+            exit_code: null,
+            signal: null,
+            silent_s: null,
+          },
+          stop: 'none',
+          phase: 'running',
+          launcher_state: {
+            rev: 1,
+            phase: 'running',
+            paused: false,
+            paused_at_ms: null,
+            paused_at_ns: null,
+            holding: false,
+            time_epoch: 1,
+            speed: 1,
+            pacing: 'on-time',
+            stop: null,
+            allowed: launcherAllowed,
+          },
+          allowed: { start: ok, stop: ok, force: notStopping, save: ok },
+          timeline_url: null,
+          intent: {},
+          variables: {
+            state: 'ready',
+            reason: null,
+            peers: [{ name: 'E', connected: true, variables: variableInfos }],
+          },
+        },
+        allowed: { start: ok, stop: ok, force: notStopping, save: ok },
+        replay: null,
+        runtime: {
+          mode: 'cold',
+          state: 'running',
+          config: 'simulation.yaml',
+          reason: null,
+          message: null,
+        },
+        timelines: [],
+      });
+      emitWs({
+        type: 'synced',
+        stream_seq: ++streamSeq,
+        run_id: 's1',
+        last_seq: 1,
+      });
     });
     return {
-      instance,
-      run_id,
-      target,
-      file: 'simulation.yaml',
-      active: true,
-      timeline_url: null,
-      staged_operation: null,
-      status: handleStatus,
-      time: {
-        pause: async () => undefined,
-        resume: async () => undefined,
-        step: async (ms: number) => ({
-          from_ms: 0,
-          to_ms: ms,
-          delta_ms: ms,
-          from_ns: 0n,
-          to_ns: BigInt(Math.round(ms * 1_000_000)),
-          initial_hold: false,
-        }),
-        runUntil: async (atMs: number) => ({
-          from_ms: 0,
-          to_ms: atMs,
-          delta_ms: atMs,
-          from_ns: 0n,
-          to_ns: BigInt(Math.round(atMs * 1_000_000)),
-          initial_hold: false,
-        }),
-        setSpeed: async () => undefined,
+      send(data: string) {
+        if (closed) return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (msg['type'] === 'watch' && typeof msg['id'] === 'number') {
+          const id = msg['id'];
+          const vars = msg['variables'];
+          const names: string[] = [];
+          if (vars === 'all') {
+            names.push(...Object.keys(liveValues));
+          } else if (Array.isArray(vars)) {
+            for (const entry of vars) {
+              if (
+                entry &&
+                typeof entry === 'object' &&
+                (entry as Record<string, unknown>)['peer'] === 'E' &&
+                typeof (entry as Record<string, unknown>)['name'] === 'string'
+              ) {
+                names.push((entry as Record<string, unknown>)['name'] as string);
+              }
+            }
+          }
+          activeWatches.set(id, names);
+          queueMicrotask(() => {
+            if (!closed && activeWatches.has(id)) pushValuesForWatch(id, names);
+          });
+        } else if (msg['type'] === 'unwatch' && typeof msg['id'] === 'number') {
+          activeWatches.delete(msg['id']);
+        }
       },
-      ready: async () => status.get(),
-      done: async () => ({ end: 'stopped', scenario: null, ok: true, message: 'done' }),
-      stop: async () => undefined,
-      forceStop: async () => undefined,
-      variable: (ref: string) => front.variable(ref),
-      enqueueVariables: async () => ({ run_id, seq: 1, applied: async () => ({}) }),
-      writeVariables: async () => ({ run_id, seq: 1, state: 'applied', done: true, peers: {} }),
-      timeline: async () => SAMPLE_TIMELINE,
+      close() {
+        closed = true;
+        activeWatches.clear();
+        if (activeHandlers === handlers) activeHandlers = null;
+      },
     };
   };
 
-  const lowApp = makeCell({
-    app: 'vehicle-sil',
-    version: '0.0.0',
-    initial_file: 'simulation.yaml',
-    features: [],
-    limits: { speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 },
+  const okOutcome = (body: unknown): HttpOutcome => ({ ok: true, body });
+  const errOutcome = (status: number, code: string, message: string): HttpOutcome => ({
+    ok: false,
+    error: new HttpError(status, code, { code, message, detail: null }),
   });
-  const lowLimits = makeCell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
-  const front = {
-    low: {
-      app: lowApp,
-      limits: lowLimits,
-      scenarios: async (file: string) => ({
-        file,
+
+  const handleHttp = async (req: HttpRequest): Promise<HttpOutcome> => {
+    const path = req.path.split('?')[0] ?? req.path;
+    if (req.method === 'GET' && path === 'api/app') {
+      return okOutcome({
+        vehicle_sil_gui: PROTOCOL_VERSION,
+        version: '0.13.0',
+        instance: 'smoke',
+        root: '/smoke',
+        initial_file: 'simulation.yaml',
+        launcher: {
+          path: '/smoke/vehicle_sil_launch',
+          usable: true,
+          problems: [],
+          version: {
+            vehicle_sil_launch: 1,
+            vehicle_sil: '0.13.0',
+            formats: {
+              check: 2,
+              run: 3,
+              events: 4,
+              describe: 1,
+              test: 2,
+              timeline: 2,
+              connections: 1,
+              control_metrics: 1,
+            },
+            features: ['control-server'],
+          },
+        },
+        variables: { available: true, reason: null },
+        limits,
+      });
+    }
+    if (req.method === 'GET' && path === 'api/configs') {
+      return okOutcome({
+        root: '/smoke',
+        files: [
+          {
+            path: 'simulation.yaml',
+            modified: '2026-01-01T00:00:00Z',
+            size: 128,
+            simulation: true,
+          },
+          {
+            path: 'bench.yaml',
+            modified: '2026-01-01T00:00:00Z',
+            size: 256,
+            simulation: true,
+          },
+        ],
+        truncated: false,
+      });
+    }
+    if (req.method === 'GET' && path === 'api/scenarios') {
+      return okOutcome({
+        file: 'simulation.yaml',
         directory: 'scenarios',
         found: true,
         scenarios: [],
         truncated: false,
-      }),
-      session: {
-        session: lowSession,
-        ready: makeCell(true),
-        currentTarget: () => status.get().target,
-        currentInstance: () => status.get().target.instance,
-        runSwitchSeq: () => 0,
-      },
-      connection: { epoch: makeCell(0) },
-      variables: {
-        state: variablesState,
-        watch: () => {
-          const local = makeCell<WatchValues>(watchValues.get());
-          const unsub = watchValues.subscribe((vals) => local.set(vals));
-          return {
-            values: local,
-            value: (ref: { peer: string; name: string }) => local.get()[ref.peer]?.[ref.name],
-            history: () => [],
-            close: () => unsub(),
-          };
-        },
-        enqueue: async (
-          writes: Record<string, Record<string, number | boolean | string>>,
-        ): Promise<QueuedOperation> => {
-          const seq = ++nextSeq;
-          const peersResult: Record<string, OperationView['peers'][string]> = {};
-          for (const [peerName, entries] of Object.entries(writes)) {
-            smoke.busWrites.push({ peer: peerName, writes: { ...entries } });
-            peersResult[peerName] = {
-              state: 'applied',
-              applied_at_ms: 100 + seq * 10,
-              late: false,
-              reason: null,
-              applied_writes: Object.keys(entries).length,
-              failed_write: null,
-            };
+      });
+    }
+    if (req.method === 'POST' && path === 'api/check') {
+      return okOutcome({
+        vehicle_sil_check: 2,
+        ok: true,
+        exit_code: 0,
+        findings: [],
+        participants: [],
+        networks: [],
+        scenario: null,
+        variant: null,
+      });
+    }
+    if (req.method === 'POST' && path === 'api/write') {
+      const payload = (req.body ?? {}) as {
+        writes?: Record<string, Record<string, number | boolean | string>>;
+      };
+      const writes = payload.writes ?? {};
+      const peerEntries = Object.entries(writes);
+      const isBusBatch = peerEntries.some(([, vars]) =>
+        Object.keys(vars).some((k) => k.startsWith('ecu.bus.')),
+      );
+      if (isBusBatch) {
+        for (const [peerName, vars] of peerEntries) {
+          smoke.busWrites.push({ peer: peerName, writes: { ...vars } });
+        }
+      } else {
+        for (const [peerName, vars] of peerEntries) {
+          for (const [varName, val] of Object.entries(vars)) {
+            smoke.writes.push({ ref: `${peerName}.${varName}`, value: val });
           }
-          const op: OperationView = {
+        }
+      }
+
+      if (writes['E'] && Object.hasOwn(writes['E'], 'e.fault')) {
+        return errOutcome(409, 'write-busy', 'too many writes');
+      }
+      if (writes['E'] && Object.hasOwn(writes['E'], 'e.throttle') && sliderGate !== null) {
+        const gate = sliderGate;
+        sliderGate = null;
+        await gate;
+      }
+
+      const seq = ++nextSeq;
+      const appliedAtMs = 100 + seq * 10;
+      const peersQueued: Record<string, unknown> = {};
+      const peersApplied: Record<string, unknown> = {};
+      for (const [peerName, vars] of peerEntries) {
+        peersQueued[peerName] = {
+          state: 'queued',
+          applied_at_ms: null,
+          late: false,
+          reason: null,
+          applied_writes: 0,
+          failed_write: null,
+        };
+        peersApplied[peerName] = {
+          state: 'applied',
+          applied_at_ms: appliedAtMs,
+          late: false,
+          reason: null,
+          applied_writes: Object.keys(vars).length,
+          failed_write: null,
+        };
+      }
+
+      setTimeout(() => {
+        emitWs({
+          type: 'operation',
+          stream_seq: ++streamSeq,
+          run_id: 's1',
+          seq,
+          state: 'queued',
+          done: false,
+          peers: peersQueued,
+        });
+        setTimeout(() => {
+          simMs = appliedAtMs;
+          for (const [, vars] of peerEntries) {
+            for (const [varName, val] of Object.entries(vars)) {
+              if (typeof val === 'number' || typeof val === 'boolean') {
+                liveValues[varName] = val;
+              }
+            }
+          }
+          emitWs({
+            type: 'operation',
+            stream_seq: ++streamSeq,
             run_id: 's1',
             seq,
             state: 'applied',
             done: true,
-            peers: peersResult,
-          };
-          return {
-            run_id: 's1',
-            seq,
-            applied: async () => {
-              const cur = watchValues.get();
-              const next: Record<
-                string,
-                Record<
-                  string,
-                  {
-                    value: number | boolean | null;
-                    sampleMs: number;
-                    simMs: number | null;
-                    paused: boolean;
-                  }
-                >
-              > = {};
-              for (const [p, map] of Object.entries(cur)) next[p] = { ...map };
-              for (const [peerName, entries] of Object.entries(writes)) {
-                next[peerName] ??= {};
-                for (const [varName, val] of Object.entries(entries)) {
-                  if (typeof val === 'boolean' || typeof val === 'number') {
-                    next[peerName]![varName] = {
-                      value: val,
-                      sampleMs: 100 + seq * 10,
-                      simMs: 100 + seq * 10,
-                      paused: false,
-                    };
-                  }
-                }
-              }
-              watchValues.set(next);
-              return op;
-            },
-          };
-        },
-      },
-    },
-    status,
-    clock,
-    controls,
-    scenario,
-    timeline_url,
-    runtime,
-    outside,
-    synced: async () => status.get(),
-    configs: async () => ({
-      root: '/smoke',
-      files: [
-        {
-          path: 'simulation.yaml',
-          modified: '2026-01-01T00:00:00Z',
-          size: 128,
-          simulation: true,
-        },
-        {
-          path: 'bench.yaml',
-          modified: '2026-01-01T00:00:00Z',
-          size: 256,
-          simulation: true,
-        },
-      ],
-      truncated: false,
-    }),
-    stopCanMonitor: async () => undefined,
-    timeline: async () => SAMPLE_TIMELINE,
-    dashboard: async () => ({ file: null, sections: [], panels: [], errors: [] }),
-    scenarios: async () => [],
-    connections: async () => [],
-    check: async () => ({ findings: [] }),
-    run: {
-      start: async () => makeRunHandle(),
-      current: () => null,
-      attach: (target: { instance: string; run_id: string }) =>
-        makeRunHandle(target.instance, target.run_id),
-      stop: async () => undefined,
-      forceStop: async () => undefined,
-    },
-    time: {
-      pause: async () => undefined,
-      resume: async () => undefined,
-      step: async (ms: number) => ({
-        from_ms: 0,
-        to_ms: ms,
-        delta_ms: ms,
-        from_ns: 0n,
-        to_ns: BigInt(Math.round(ms * 1_000_000)),
-        initial_hold: false,
-      }),
-      setSpeed: async () => undefined,
-      runUntil: async (atMs: number) => ({
-        from_ms: 0,
-        to_ms: atMs,
-        delta_ms: atMs,
-        from_ns: 0n,
-        to_ns: BigInt(Math.round(atMs * 1_000_000)),
-        initial_hold: false,
-      }),
-    },
-    variable: (ref: string) => {
-      const cached = variableHandles.get(ref);
-      if (cached) return cached;
-      const WRITE_INITIATOR_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-initiator');
-      const WRITE_VIEW_META_SYMBOL = Symbol.for('vehicle-sil.gui-client.write-view-meta');
-      const BIND_RANGE_INTERNAL_SYMBOL = Symbol.for('vehicle-sil.gui-client.bind-range-internal');
-      const extractInitiator = (
-        options: unknown,
-      ): { initiator: symbol | null; callId: symbol | null } => {
-        if (typeof options !== 'object' || options === null)
-          return { initiator: null, callId: null };
-        const raw = (options as Record<symbol, unknown>)[WRITE_INITIATOR_SYMBOL];
-        if (typeof raw === 'symbol') return { initiator: raw, callId: null };
-        if (typeof raw === 'object' && raw !== null) {
-          const tag = raw as { element?: unknown; callId?: unknown };
-          return {
-            initiator: typeof tag.element === 'symbol' ? tag.element : null,
-            callId: typeof tag.callId === 'symbol' ? tag.callId : null,
-          };
-        }
-        return { initiator: null, callId: null };
-      };
-      let cell = variables.get(ref);
-      const transitions: Record<string, unknown>[] = [];
-      let transitionSeq = 0;
-      const attachMeta = (view: VariableView): VariableView => {
-        Object.defineProperty(view, WRITE_VIEW_META_SYMBOL, {
-          value: {
-            run_id: 's1',
-            transitionSeq,
-            transitions,
-            reject: (message: string, initiator: symbol | null = null, value: unknown = '') => {
-              const tSeq = ++transitionSeq;
-              transitions.push({
-                transitionSeq: tSeq,
-                kind: 'not-applied',
-                initiator,
-                callId: null,
-                run_id: 's1',
-                seq: null,
-                peer,
-                name,
-                value,
-                at_ms: null,
-                late: false,
-                code: 'invalid-argument',
-                message,
-                operation: null,
-                error: new ActionError('invalid-argument', message, 'refused'),
-              });
-              cell!.set(
-                attachMeta({
-                  ...cell!.get(),
-                  write_phase: 'not-applied',
-                  write_status: { kind: 'invalid', message },
-                }),
-              );
-            },
-            clearInvalid: () => {
-              if (cell!.get().write_status.kind === 'invalid') {
-                cell!.set(
-                  attachMeta({
-                    ...cell!.get(),
-                    write_phase: 'idle',
-                    write_status: { kind: 'idle' },
-                  }),
-                );
-              }
-            },
-          },
-          enumerable: false,
-          configurable: true,
-          writable: false,
-        });
-        return view;
-      };
-      if (!cell) {
-        cell = makeCell(attachMeta(makeView(initialViews[ref] ?? {})));
-        variables.set(ref, cell);
-      }
-      const dot = ref.indexOf('.');
-      const peer = dot > 0 ? ref.slice(0, dot) : ref;
-      const name = dot > 0 ? ref.slice(dot + 1) : ref;
-
-      let latestInFlight = false;
-      let latestPending: { value: number | boolean | string; options?: unknown } | null = null;
-
-      const enqueue = async (
-        value: number | boolean | string,
-        options?: unknown,
-      ): Promise<QueuedWrite> => {
-        const { initiator, callId } = extractInitiator(options);
-        smoke.writes.push({ ref, value });
-        if (ref === 'E.e.fault') {
-          const err = new ActionError('write-busy', 'too many writes', 'refused');
-          const tSeq = ++transitionSeq;
-          transitions.push({
-            transitionSeq: tSeq,
-            kind: 'not-applied',
-            initiator,
-            callId,
-            run_id: 's1',
-            seq: null,
-            peer,
-            name,
-            value,
-            at_ms: null,
-            late: false,
-            code: err.code,
-            message: err.message,
-            operation: null,
-            error: err,
+            peers: peersApplied,
           });
-          cell!.set(
-            attachMeta({
-              ...cell!.get(),
-              writing: false,
-              write_phase: 'not-applied',
-              problem: { code: err.code, message: err.message },
-            }),
-          );
-          throw err;
-        }
-        cell!.set(
-          attachMeta({
-            ...cell!.get(),
-            writing: true,
-            write_phase: 'sending',
-            display_value: typeof value === 'string' ? cell!.get().display_value : value,
-          }),
-        );
-        if (ref === 'E.e.throttle' && sliderGate !== null) {
-          const gate = sliderGate;
-          sliderGate = null;
-          await gate;
-        }
-        const seq = ++nextSeq;
-        const result: WriteResult = {
-          run_id: 's1',
-          seq,
-          peer,
-          name,
-          value,
-          applied_at_ms: 100 + seq * 10,
-          late: false,
-        };
-        const qSeq = ++transitionSeq;
-        transitions.push({
-          transitionSeq: qSeq,
-          kind: 'queued',
-          initiator,
-          callId,
-          run_id: 's1',
-          seq,
-          peer,
-          name,
-          value,
-          at_ms: null,
-          late: false,
-          code: null,
-          message: null,
-          operation: null,
-          error: null,
-        });
-        cell!.set(
-          attachMeta({
-            ...cell!.get(),
-            writing: true,
-            write_phase: 'queued',
-            write_status: { kind: 'queued', seq, value },
-          }),
-        );
-        queueMicrotask(() => {
-          const aSeq = ++transitionSeq;
-          transitions.push({
-            transitionSeq: aSeq,
-            kind: 'applied',
-            initiator,
-            callId,
-            run_id: 's1',
-            seq,
-            peer,
-            name,
-            value,
-            at_ms: result.applied_at_ms,
-            late: result.late,
-            code: null,
-            message: null,
-            operation: null,
-            error: null,
-          });
-          const cur = cell!.get();
-          cell!.set(
-            attachMeta({
-              ...cur,
-              value: typeof value === 'string' ? cur.value : value,
-              display_value: typeof value === 'string' ? cur.display_value : value,
-              text: String(value),
-              writing: false,
-              write_phase: 'applied',
-              write_status: { kind: 'applied', at_ms: result.applied_at_ms, seq, value },
-            }),
-          );
-        });
-        return {
-          run_id: 's1',
-          seq,
-          peer,
-          name,
-          value,
-          applied: async () => result,
-        };
-      };
+          pushAllWatches();
+        }, 0);
+      }, 0);
 
-      const writeLatest = (value: number | boolean | string, options?: unknown): void => {
-        if (latestInFlight) {
-          latestPending = { value, options };
-          return;
-        }
-        latestInFlight = true;
-        void enqueue(value, options)
-          .catch(() => undefined)
-          .finally(() => {
-            latestInFlight = false;
-            const next = latestPending;
-            latestPending = null;
-            if (next) writeLatest(next.value, next.options);
-          });
-      };
-
-      const handle = {
-        get: cell.get,
-        subscribe: cell.subscribe,
-        enqueue,
-        write: (value: number | boolean | string, options?: unknown) =>
-          enqueue(value, options).then((q) => q.applied()),
-        writeLatest,
-        bindRange: (input: HTMLInputElement, bindOptions?: { commitOn?: 'input' | 'change' }) => {
-          const internal =
-            bindOptions && typeof bindOptions === 'object'
-              ? ((bindOptions as Record<symbol, unknown>)[BIND_RANGE_INTERNAL_SYMBOL] as
-                  | {
-                      initiator?: symbol | null;
-                      attrMin?: number | null;
-                      attrMax?: number | null;
-                      attrStep?: string | null;
-                      onSync?: (v: VariableView, locked: boolean, ranged: boolean) => void;
-                    }
-                  | undefined)
-              : undefined;
-          const sync = (v: VariableView) => {
-            const min = internal?.attrMin ?? v.min;
-            const max = internal?.attrMax ?? v.max;
-            const ranged = min !== null && max !== null && min < max;
-            input.disabled = !v.can_write || !ranged;
-            if (ranged) {
-              input.min = String(min);
-              input.max = String(max);
-              input.step = internal?.attrStep ?? (v.step === null ? 'any' : String(v.step));
-            }
-            if (typeof v.display_value === 'number' && Number.isFinite(v.display_value)) {
-              input.value = String(v.display_value);
-            }
-            internal?.onSync?.(v, false, ranged);
-          };
-          const commit = () => {
-            const val = input.valueAsNumber;
-            if (!Number.isFinite(val)) return;
-            const opts: Record<symbol, unknown> = {};
-            if (internal?.initiator) {
-              Object.defineProperty(opts, WRITE_INITIATOR_SYMBOL, {
-                value: internal.initiator,
-                enumerable: false,
-                configurable: true,
-                writable: false,
-              });
-            }
-            writeLatest(val, opts);
-          };
-          const onInput = () => {
-            if (bindOptions?.commitOn === 'input') commit();
-          };
-          const onChange = () => {
-            if (bindOptions?.commitOn !== 'input') commit();
-          };
-          input.addEventListener('input', onInput);
-          input.addEventListener('change', onChange);
-          const unsub = cell!.subscribe(sync);
-          sync(cell!.get());
-          return () => {
-            input.removeEventListener('input', onInput);
-            input.removeEventListener('change', onChange);
-            unsub();
-          };
-        },
-      };
-      variableHandles.set(ref, handle);
-      return handle;
-    },
-    close: () => undefined,
+      return okOutcome({ run_id: 's1', operation: seq, all_queued: true });
+    }
+    return errOutcome(404, 'not-found', `unhandled ${req.method} ${path}`);
   };
-  return front as unknown as Front;
+
+  const http: HttpTransport = (req, done) => {
+    void handleHttp(req).then(done);
+  };
+
+  return createFrontWithTransport({
+    baseUrl: 'http://127.0.0.1:8765/',
+    token: null,
+    autoConnect: true,
+    batchMs: 0,
+    http,
+    socket,
+  });
 }

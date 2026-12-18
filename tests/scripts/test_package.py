@@ -577,14 +577,15 @@ class PackageVerifyChecksTest(unittest.TestCase):
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(body)
-                elif self.path == "/vsil/vehicle-sil-gui-client.mjs":
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(b"export { createClient, takeToken };")
-                elif self.path == "/vsil/vehicle-sil-gui-elements.mjs":
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(b"vsil-run-controls")
+                elif self.path.startswith("/vsil/"):
+                    name = self.path.removeprefix("/vsil/")
+                    if name in pkg_common.CLIENT_BUNDLES:
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(f"// {name}\n".encode())
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
                 elif self.path == "/api/app":
                     code, body = response_holder["app"]
                     self.send_response(code)
@@ -788,19 +789,33 @@ class PackageModularizationTest(unittest.TestCase):
         (tl_dir / "page.js").write_bytes(b"// page\n")
         client_dir = tools / "python" / "vehicle_sil_gui" / "client"
         client_dir.mkdir(parents=True)
+        (client_dir / "chunks").mkdir()
         bundle_bytes = {
-            "vehicle-sil-gui-client.mjs": b"export const createClient = () => {};\n",
+            "vehicle-sil-gui-client.mjs": b"export { connect } from './chunks/chunk-AbCd1234.mjs';\n",
+            "vehicle-sil-gui-ui.mjs": b"export { createWaveforms } from './chunks/chunk-AbCd1234.mjs';\n",
+            "vehicle-sil-gui-can.mjs": b"export { exportCan } from './chunks/chunk-AbCd1234.mjs';\n",
+            "vehicle-sil-gui-low.mjs": b"export { createClient } from './chunks/chunk-AbCd1234.mjs';\n",
+            "vehicle-sil-gui-protocol.mjs": b"export const PROTOCOL_VERSION = 5;\n",
             "vehicle-sil-gui-elements.mjs": b"// elements\n",
+            "vehicle-sil-gui-panel.mjs": b"export const definePanel = () => {};\n",
             "vehicle-sil-elements.css": b"[hidden] { display: none !important; }\n",
             "panel.d.ts": b"export interface DashboardPanelProps {}\n",
         }
+        chunk_rel = "chunks/chunk-AbCd1234.mjs"
+        chunk_bytes = b"export const connect = () => {};\n"
         self.assertEqual(tuple(bundle_bytes), pkg_common.CLIENT_BUNDLES)
         for name, content in bundle_bytes.items():
             (client_dir / name).write_bytes(content)
+        (client_dir / chunk_rel).write_bytes(chunk_bytes)
+        (client_dir / pkg_common.CLIENT_MANIFEST).write_text(
+            json.dumps({"chunks": [chunk_rel]}) + "\n", encoding="utf-8"
+        )
         project.mkdir()
 
+        served_files = {**bundle_bytes, chunk_rel: chunk_bytes}
         requested_vsil: list[str] = []
         omitted: set[str] = set()
+        expose_manifest = False
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
@@ -819,10 +834,14 @@ class PackageModularizationTest(unittest.TestCase):
                 elif self.path.startswith("/vsil/"):
                     name = self.path.removeprefix("/vsil/")
                     requested_vsil.append(name)
-                    if name in bundle_bytes and name not in omitted:
+                    if expose_manifest and name == pkg_common.CLIENT_MANIFEST:
                         self.send_response(200)
                         self.end_headers()
-                        self.wfile.write(bundle_bytes[name])
+                        self.wfile.write(b"{}")
+                    elif name in served_files and name not in omitted:
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(served_files[name])
                     else:
                         self.send_response(404)
                         self.end_headers()
@@ -882,7 +901,10 @@ class PackageModularizationTest(unittest.TestCase):
                 pkg_verify.verify_gui(step, tools, project, ["vehicle-sil-gui"], "0.11.0", web=None)
             finally:
                 step.close()
-            self.assertEqual(requested_vsil, list(pkg_common.CLIENT_BUNDLES))
+            self.assertEqual(
+                requested_vsil,
+                [*pkg_common.CLIENT_BUNDLES, chunk_rel, pkg_common.CLIENT_MANIFEST, "chunks/chunk-deadbeef.mjs"],
+            )
 
             omitted.add("panel.d.ts")
             step_missing = pkg_common.Step("test", "gui-vsil-missing")
@@ -891,6 +913,77 @@ class PackageModularizationTest(unittest.TestCase):
                     pkg_verify.verify_gui(step_missing, tools, project, ["vehicle-sil-gui"], "0.11.0", web=None)
             finally:
                 step_missing.close()
+
+            omitted.clear()
+            expose_manifest = True
+            step_manifest_exposed = pkg_common.Step("test", "gui-vsil-manifest-exposed")
+            try:
+                with self.assertRaises(pkg_common.StepFailed):
+                    pkg_verify.verify_gui(step_manifest_exposed, tools, project, ["vehicle-sil-gui"], "0.11.0", web=None)
+            finally:
+                step_manifest_exposed.close()
+
+    def test_verify_client_archive_layout_checks_two_location_parity_and_stale_chunks(self) -> None:
+        import json
+
+        tools = self.dir / "tools-parity"
+        src = self.dir / "src-client"
+        (src / "chunks").mkdir(parents=True)
+        for name in pkg_common.CLIENT_BUNDLES:
+            (src / name).write_text(f"// {name}\n", encoding="utf-8")
+        chunk_rel = "chunks/chunk-1234abcd.mjs"
+        (src / chunk_rel).write_text("export const shared = 1;\n", encoding="utf-8")
+        (src / pkg_common.CLIENT_MANIFEST).write_text(json.dumps({"chunks": [chunk_rel]}) + "\n", encoding="utf-8")
+
+        pkg_common.stage_client_dir(src, tools / "python" / "vehicle_sil_gui" / "client", (chunk_rel,))
+        pkg_common.stage_client_dir(src, tools / "client", (chunk_rel,))
+        self.assertEqual(pkg_verify.verify_client_archive_layout(tools), (chunk_rel,))
+
+        # Stale unlisted chunk in client/chunks/ must fail.
+        stale = tools / "client" / "chunks" / "chunk-9999dead.mjs"
+        stale.write_text("export const stale = 1;\n", encoding="utf-8")
+        with self.assertRaises(pkg_common.StepFailed):
+            pkg_verify.verify_client_archive_layout(tools)
+        stale.unlink()
+
+        # Byte mismatch between python/vehicle_sil_gui/client/ and client/ must fail.
+        (tools / "client" / chunk_rel).write_text("export const shared = 2;\n", encoding="utf-8")
+        with self.assertRaises(pkg_common.StepFailed):
+            pkg_verify.verify_client_archive_layout(tools)
+
+    def test_verify_external_client_copy_node_with_real_build(self) -> None:
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        esbuild_dir = pkg_common.ROOT / "gui" / "web" / "node_modules" / "esbuild"
+        if not node or not esbuild_dir.exists():
+            self.skipTest("requires node and gui/web/node_modules (esbuild)")
+
+        built_dir = self.dir / "real-built-client"
+        res = subprocess.run(
+            [node, str(pkg_common.ROOT / "gui" / "client" / "build-client.mjs"), str(built_dir)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        chunks = pkg_common.read_client_manifest_chunks(built_dir)
+        self.assertGreaterEqual(len(chunks), 1)
+
+        tools = self.dir / "real-tools"
+        pkg_common.stage_client_dir(built_dir, tools / "python" / "vehicle_sil_gui" / "client", chunks)
+        pkg_common.stage_client_dir(built_dir, tools / "client", chunks)
+        self.assertEqual(pkg_verify.verify_client_archive_layout(tools), chunks)
+
+        with mock.patch.object(pkg_common, "LOG_DIR", self.dir / "logs"):
+            step = pkg_common.Step("test", "ext-client-copy")
+            try:
+                pkg_verify.verify_external_client_copy_node(step, tools / "client")
+            finally:
+                step.close()
 
 
 if __name__ == "__main__":
