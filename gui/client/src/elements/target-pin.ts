@@ -1,6 +1,7 @@
 // The core owns the run and link lifetime. These bindings preserve each DOM gesture's start point.
-import type { Front, FrontStatus, RunTarget } from '../index';
-import { watch, createRunInputLifetime, type RunInputLifetime, type RunInputPin } from '../index';
+import { tryGetLowClient } from '../front-low';
+import type { Front, FrontStatus, RunInputLifetime, RunInputPin, RunTarget } from '../index';
+import { watch } from '../index';
 import { quietly } from './part';
 
 export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): boolean {
@@ -8,7 +9,7 @@ export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): 
 }
 
 export function snapshotRunTarget(client: Front): RunTarget | null {
-  return client.low.session.currentTarget();
+  return tryGetLowClient(client)?.session.currentTarget() ?? client.status.get().target;
 }
 
 export interface StatusPinTracker extends RunInputLifetime {
@@ -17,7 +18,7 @@ export interface StatusPinTracker extends RunInputLifetime {
 }
 
 export function createStatusPinTracker(client: Front): StatusPinTracker {
-  const lifetime = createRunInputLifetime(client.low);
+  const lifetime = client.createRunInputLifetime();
   const listeners = new Set<() => void>();
   const stopWatch = watch(client.status, () => {
     for (const listener of [...listeners]) {

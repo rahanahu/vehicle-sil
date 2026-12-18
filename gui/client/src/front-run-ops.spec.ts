@@ -1,3 +1,4 @@
+import { getLowClient } from './front-low';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
 import { actionError } from './front-actions';
@@ -16,7 +17,7 @@ import {
 import { makeJ1939Item, makeQueryItem, makeRetention } from './can-query-test-helpers';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
-import { connect } from './front';
+import { connect, connectWithTransport } from './front';
 import {
   ANSWER_MS,
   helloMsg,
@@ -637,7 +638,7 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
         code: 'busy',
         outcome: 'refused',
       });
-      const secondFront = createFrontFromClient(rig.front.low);
+      const secondFront = createFrontFromClient(getLowClient(rig.front));
       const secondRun = secondFront.run.current()!;
       await expect(secondRun.stepAndRead({ stepMs: 10 })).rejects.toMatchObject({
         code: 'busy',
@@ -1214,7 +1215,7 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       // 5) In-flight stepAndRead survives WS drop AND Run A -> Run B switch, delivering result ONLY to A!
       const fakeWs = new FakeWebSockets();
       const fakeHttp = new FakeHttp();
-      const frontP = connect({
+      const frontP = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -1853,7 +1854,7 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
       let totalCloseRegistrations = 0;
       const fakeCtx = {
         target: runA.target,
-        low: rig.front.low,
+        low: getLowClient(rig.front),
         http: rig.http.transport,
         actions: { hasActiveTimeAdvance: () => false },
         snapshot: () => ({
@@ -1864,7 +1865,7 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
           incompatible: null,
           ready: true,
           instance: 'inst-1',
-          session: rig.front.low.session.session.get(),
+          session: getLowClient(rig.front).session.session.get(),
           allowed: null,
           limits: {},
           busy: new Set(),

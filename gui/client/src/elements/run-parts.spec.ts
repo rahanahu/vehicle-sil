@@ -1,3 +1,4 @@
+import { createFrontWithTransport } from '../front';
 import { scope } from './test-scope';
 import { settle } from '../testing/elements-harness';
 import { FakeHttp } from '../testing/fake-http';
@@ -873,7 +874,7 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
   it('replays real Front + fake HTTP/WS transport: A->B switch mid-press sends 0 HTTP requests to B, and fresh press sends 1 HTTP request to B', async () => {
     const http = new FakeHttp();
     const sockets = new FakeWebSockets();
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: 'http://test.invalid/',
       token: 'tok',
       http: http.transport,

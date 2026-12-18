@@ -1,6 +1,7 @@
+import { getLowClient } from './front-low';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
-import { connect } from './front';
+import { connect, connectWithTransport } from './front';
 import { makeVariable } from './front-variable';
 import { Control } from './front-types';
 import { FakeHttp } from './testing/fake-http';
@@ -97,7 +98,7 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
         { type: 'synced', run_id: '1', last_seq: null },
       );
 
-      const w1 = rig.front.low.variables.watch([{ peer: 'Engine', name: 'rpm' }], { history: 10 });
+      const w1 = getLowClient(rig.front).variables.watch([{ peer: 'Engine', name: 'rpm' }], { history: 10 });
       await rig.turn();
 
       await rig.deliver(
@@ -108,7 +109,7 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
       expect(w1.history({ peer: 'Engine', name: 'rpm' })).toEqual([{ sampleMs: 100, value: 1200 }]);
 
       // Rotate watch_id from 1 -> 2 by watching a second variable on the same 100 ms bucket.
-      const w2 = rig.front.low.variables.watch([{ peer: 'Engine', name: 'temp' }]);
+      const w2 = getLowClient(rig.front).variables.watch([{ peer: 'Engine', name: 'temp' }]);
       await rig.turn();
 
       // Deliver obsolete (watch_id=1), unknown (watch_id=999), and missing watch_id frames.
@@ -274,7 +275,7 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
       vi.useRealTimers();
       const fake = new FakeWebSockets();
       const http = new FakeHttp();
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -783,7 +784,7 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
       let idleCount = 0;
       const launcher = new Writable<Control>({ ok: true, reason: null, caution: null });
       const variable = makeVariable(
-        rig.front.low,
+        getLowClient(rig.front),
         { peer: 'Engine', name: 'rpm' },
         () => null,
         launcher,

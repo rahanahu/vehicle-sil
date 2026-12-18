@@ -2,7 +2,6 @@ import { scope } from './test-scope';
 // Comprehensive browser Vitest coverage for PR #809 LaunchDraft & SpeedPreference Web Component migration (D1–D7).
 import { userEvent } from 'vitest/browser';
 import { settle } from '../testing/elements-harness';
-import { createLaunchDraft, createSpeedPreference } from '../index';
 import type { ConfigList, ConnectEntry, RunTarget, ScenarioList } from '../index';
 import { fakeFront, ok, refused } from './fake-front';
 import './index';
@@ -300,7 +299,7 @@ describe('D3: two <vsil-session> sharing Front, explicit .draft sharing, and chi
     expect(s2.draft.get().selection.record_can).toBe(false);
 
     // Explicit sharing via `.draft` on session2 OR directly on a child element wins over parent lookup.
-    const explicitDraft = createLaunchDraft(sharedFront, {
+    const explicitDraft = sharedFront.createLaunchDraft({
       mode: 'selector',
       initialFilePolicy: 'default',
     });
@@ -314,7 +313,7 @@ describe('D3: two <vsil-session> sharing Front, explicit .draft sharing, and chi
       expect(cfg2.querySelector('select')!.value).toBe('sim-b.yaml');
 
       // Explicit `.draft` on child overrides parent session's draft.
-      const childOnlyDraft = createLaunchDraft(sharedFront, {
+      const childOnlyDraft = sharedFront.createLaunchDraft({
         mode: 'fixed',
         file: 'child-fixed.yaml',
       });
@@ -435,7 +434,7 @@ describe('D4: all 7 unconfirmed selector states + fixed-file zero-configs mode',
     front.spies.configs.mockReturnValueOnce(pending.promise);
 
     // Use initialFilePolicy: 'none' explicitly to cover 'unselected' alongside the other 6 states.
-    const draft = createLaunchDraft(front, { mode: 'selector', initialFilePolicy: 'none' });
+    const draft = front.createLaunchDraft({ mode: 'selector', initialFilePolicy: 'none' });
     try {
       const session = document.createElement('vsil-session');
       session.client = front;
@@ -769,8 +768,8 @@ describe('D7: running-edit deferred check & SpeedPreference isolation/locking', 
       speed: { ...ok(), min: 0.1, max: 100, fastest: true },
     });
 
-    const speedPref = createSpeedPreference(front);
-    const autoDraft = createLaunchDraft(front, {
+    const speedPref = front.createSpeedPreference();
+    const autoDraft = front.createLaunchDraft({
       mode: 'fixed',
       file: 'sim-a.yaml',
       checkMode: 'auto',
@@ -1069,8 +1068,8 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     const front = fakeFront();
     front.cells.status.patch({ link: 'online', run: 'none', file: 'sim-a.yaml' });
 
-    const sharedSpeed = createSpeedPreference(front);
-    const sharedDraft = createLaunchDraft(front, {
+    const sharedSpeed = front.createSpeedPreference();
+    const sharedDraft = front.createLaunchDraft({
       mode: 'fixed',
       file: 'sim-a.yaml',
       loadScenarios: 'on-demand',
@@ -1309,7 +1308,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(session.draft.get().file).toBe('sim-b.yaml');
 
     // 2. Replacing session.draft rebinds draft consumers, leaving Front-only parts untouched.
-    const customDraft = createLaunchDraft(front, { mode: 'fixed', file: 'sim-a.yaml' });
+    const customDraft = front.createLaunchDraft({ mode: 'fixed', file: 'sim-a.yaml' });
     session.draft = customDraft;
     await settle();
     expect(valueEl.querySelector('.vsil')).toBe(valueRootBefore);
@@ -1326,7 +1325,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(front.spies.start).toHaveBeenLastCalledWith({}, { file: 'sim-a.yaml' });
 
     // 3. Replacing session.speedPreference rebinds <vsil-time-controls>, leaving Front-only parts untouched.
-    const customSpeed = createSpeedPreference(front, { initialPreferred: 2 });
+    const customSpeed = front.createSpeedPreference({ initialPreferred: 2 });
     session.speedPreference = customSpeed;
     await settle();
     expect(valueEl.querySelector('.vsil')).toBe(valueRootBefore);
@@ -1373,7 +1372,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
         ],
       });
 
-      const draft = createLaunchDraft(front, {
+      const draft = front.createLaunchDraft({
         mode: 'selector',
         initialFilePolicy: 'default',
         checkMode: 'auto',
@@ -1705,7 +1704,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
       { backend: 'packet', value: 'ethY', label: 'ethY', detail: 'up', usable: true, reason: null },
     ]);
 
-    const draftX = createLaunchDraft(frontX, {
+    const draftX = frontX.createLaunchDraft({
       mode: 'server-default',
       loadScenarios: 'on-demand',
     });
@@ -1769,7 +1768,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(frontY.spies.start).not.toHaveBeenCalled();
 
     // Re-aligning session.draft to a draft owned by frontY restores all 6 elements cleanly on frontY.
-    const draftY = createLaunchDraft(frontY, {
+    const draftY = frontY.createLaunchDraft({
       mode: 'server-default',
       loadScenarios: 'on-demand',
     });
@@ -1968,7 +1967,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     const frontY = fakeFront();
     frontY.cells.status.patch({ link: 'online', run: 'none', file: 'y.yaml' });
 
-    const prefX = createSpeedPreference(frontX, { initialPreferred: 5 });
+    const prefX = frontX.createSpeedPreference({ initialPreferred: 5 });
     const session = document.createElement('vsil-session');
     session.client = frontX;
     session.speedPreference = prefX;

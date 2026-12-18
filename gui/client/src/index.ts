@@ -12,11 +12,7 @@ export type {
 } from './client';
 export type { ClientConnection, CloseInfo, ConnectionState } from './connection';
 export type { ClientSession, Notice, RunTarget } from './session';
-export {
-  createRunInputLifetime,
-  type RunInputLifetime,
-  type RunInputPin,
-} from './run-input-lifetime';
+export type { RunInputLifetime, RunInputPin } from './run-input-lifetime';
 export type { ClientRun, StopAction } from './run';
 export type {
   ClientTime,
@@ -28,9 +24,9 @@ export type {
 } from './time';
 export { ANSWER_TIMEOUT_MS } from './time';
 
-// Front door: `connect()` returns it. Built on the client above (`front.low`); the client keeps its names and shapes.
-export { connect, createFront, until, watch } from './front';
-export type { ConnectOptions, UntilOptions } from './front';
+// Front door: `connect()` returns it. Built on the client above (`getLowClient(front)`); the client keeps its names and shapes.
+export { connect, createFront, createFrontWithTransport, getLowClient, until, watch } from './front';
+export type { ConnectOptions, CreateFrontWithTransportOptions, UntilOptions } from './front';
 export { noteReasonOf } from './front-variable';
 export { ActionError } from './front-types';
 export type {
@@ -58,6 +54,8 @@ export type {
   EndKind,
   FlatVariableWrites,
   Front,
+  FrontCan,
+  FrontCanMonitor,
   FrontClock,
   FrontConnectionOptions,
   FrontControls,
@@ -77,6 +75,7 @@ export type {
   Pacing,
   PeerTimingMetadata,
   PropOf,
+  PublicConnectionOptions,
   QueryWindowOptions,
   QueuedWrite,
   RangeInputLike,
@@ -107,7 +106,6 @@ export type {
   TimeActionOptions,
   VariableGroupSnapshot,
   VariableRefMap,
-  VariableScalar,
   VariableSubscribeOptions,
   VariableView,
   VariableWrite,
@@ -639,7 +637,6 @@ export type {
   SpeedLimitsInfo,
   StagedParameterEntry,
 } from './launch-draft-rules';
-export { createLaunchDraft } from './launch-draft';
 export type {
   LaunchDraft,
   LaunchDraftCheckSnapshot,
@@ -649,7 +646,6 @@ export type {
   LaunchDraftSnapshot,
   LaunchDraftStartOptions,
 } from './launch-draft';
-export { createSpeedPreference } from './speed-preference';
 export type {
   IdleTimeLockSource,
   SpeedPreference,
@@ -660,7 +656,6 @@ export type {
 export { createWaveforms } from './waveforms';
 export type { Waveforms, WaveformSeries } from './waveforms';
 export { createVariableEditor } from './variable-editor';
-export { createManualInputs } from './manual-inputs';
 export type { ManualInputs } from './manual-inputs';
 export type { VariableEditor, VariableEditorOptions, VariableEditorState } from './variable-editor';
 export { bindMomentary, createMomentary } from './momentary';

@@ -1,5 +1,6 @@
+import { getLowClient } from './front-low';
 import { BATCH_MS } from './connection';
-import { connect, createFront, until, watch } from './front';
+import { connect, createFront, until, watch, createFrontWithTransport, connectWithTransport } from './front';
 import { ActionError } from './front-types';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -23,7 +24,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
   it('createFront makes the front at once without connecting when autoConnect: false', () => {
     const http = new FakeHttp();
     const fake = new FakeWebSockets();
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       autoConnect: false,
@@ -35,7 +36,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       expect(fake.sockets).toHaveLength(0);
       // Before the app answered, a start without a file cannot be sent
       expect(front.controls.get().start.ok).toBe(false);
-      front.low.connect();
+      getLowClient(front).connect();
       expect(fake.sockets).toHaveLength(1);
     } finally {
       front.close();
@@ -46,7 +47,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
     const http = new FakeHttp();
     const fake = new FakeWebSockets();
     const ac = new AbortController();
-    const front = createFront({
+    const front = createFrontWithTransport({
       baseUrl: 'http://127.0.0.1:1/',
       token: 'secret',
       signal: ac.signal,
@@ -65,13 +66,13 @@ describe('the front door: connect, watch, until, and initial sync', () => {
     const appReq2 = http.expectOne('api/app');
     appReq2.flush(httpExample('app').response);
     await vi.advanceTimersByTimeAsync(0);
-    expect(front.low.app.get()).not.toBeNull();
+    expect(getLowClient(front).app.get()).not.toBeNull();
 
     ac.abort();
     expect(fake.last().closedByClient).toBe(true);
 
     expect(() =>
-      createFront({
+      createFrontWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: true,
@@ -354,7 +355,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       try {
         const http = new FakeHttp();
         const fake = new FakeWebSockets();
-        const attempt = connect({
+        const attempt = connectWithTransport({
           waitForSync: true,
           answerTimeoutMs: ANSWER_MS,
           http: http.transport,
@@ -380,7 +381,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         // Explicit token overrides page token, while undefined baseUrl/token keep page defaults.
         const http2 = new FakeHttp();
         const fake2 = new FakeWebSockets();
-        const attempt2 = connect({
+        const attempt2 = connectWithTransport({
           baseUrl: undefined,
           token: 'explicit-token',
           waitForSync: false,
@@ -400,7 +401,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
     it('does not remember a failed connection with options either, and closes what it opened', async () => {
       const http = new FakeHttp();
       const fake = new FakeWebSockets();
-      const attempt = connect({
+      const attempt = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 't',
         http: http.transport,
@@ -421,7 +422,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const fake = new FakeWebSockets();
       const app = httpExample('app').response;
       let resolved = false;
-      const attempt = connect({
+      const attempt = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         http: http.transport,
         socket: fake.factory,
@@ -451,7 +452,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       // 1. Transient initial WS drop recovers on reconnect within timeoutMs
       const http1 = new FakeHttp();
       const fake1 = new FakeWebSockets();
-      const attempt1 = connect({
+      const attempt1 = connectWithTransport({
         baseUrl: 'http://127.0.0.1:8765/#token=tok',
         timeoutMs: 5_000,
         http: http1.transport,
@@ -476,7 +477,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const ac = new AbortController();
       const http2 = new FakeHttp();
       const fake2 = new FakeWebSockets();
-      const attempt2 = connect({
+      const attempt2 = connectWithTransport({
         baseUrl: 'http://127.0.0.1:8765/#token=tok',
         signal: ac.signal,
         http: http2.transport,
@@ -491,7 +492,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       // 3. Explicit waitForSync: false resolves immediately after /api/app
       const http3 = new FakeHttp();
       const fake3 = new FakeWebSockets();
-      const attempt3 = connect({
+      const attempt3 = connectWithTransport({
         baseUrl: 'http://127.0.0.1:8765/#token=tok',
         waitForSync: false,
         http: http3.transport,
@@ -510,7 +511,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const http1 = new FakeHttp();
       const fake1 = new FakeWebSockets();
       let resolved = false;
-      const attempt1 = connect('http://127.0.0.1:8765/#token=url-secret', {
+      const attempt1 = connectWithTransport('http://127.0.0.1:8765/#token=url-secret', {
         waitForSync: true,
         answerTimeoutMs: ANSWER_MS,
         http: http1.transport,
@@ -542,7 +543,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       // 2. waitForSync: true closes the connection and rejects on rejected / offline / timeout
       const http2 = new FakeHttp();
       const fake2 = new FakeWebSockets();
-      const attempt2 = connect('http://127.0.0.1:8765/#token=bad', {
+      const attempt2 = connectWithTransport('http://127.0.0.1:8765/#token=bad', {
         waitForSync: true,
         answerTimeoutMs: ANSWER_MS,
         http: http2.transport,
@@ -563,7 +564,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
 
       const http3 = new FakeHttp();
       const fake3 = new FakeWebSockets();
-      const attempt3 = connect({
+      const attempt3 = connectWithTransport({
         baseUrl: 'http://127.0.0.1:8765/#token=tok',
         waitForSync: true,
         answerTimeoutMs: ANSWER_MS,
@@ -578,7 +579,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       expect(fake3.last().closedByClient).toBe(true);
 
       // 3. Invalid connect(url, options) forms and token conflict (without leaking tokens)
-      const conflict = await connect('http://127.0.0.1:8765/#token=secret-1', {
+      const conflict = await connectWithTransport('http://127.0.0.1:8765/#token=secret-1', {
         token: 'secret-2',
         http: new FakeHttp().transport,
         socket: new FakeWebSockets().factory,
@@ -589,24 +590,24 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       expect((conflict as ActionError).message).not.toContain('secret-2');
 
       await expect(
-        connect('http://127.0.0.1:8765/', { baseUrl: 'http://127.0.0.1:9999/' } as never),
+        connectWithTransport('http://127.0.0.1:8765/', { baseUrl: 'http://127.0.0.1:9999/' } as never),
       ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
 
-      await expect(connect('http://127.0.0.1:8765/', null as never)).rejects.toMatchObject({
+      await expect(connectWithTransport('http://127.0.0.1:8765/', null as never)).rejects.toMatchObject({
         code: 'invalid-argument',
         outcome: 'refused',
       });
 
       await expect(
-        connect({ baseUrl: 'http://127.0.0.1:8765/', waitForSync: 'yes' as never }),
+        connectWithTransport({ baseUrl: 'http://127.0.0.1:8765/', waitForSync: 'yes' as never }),
       ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
 
       await expect(
-        connect({ baseUrl: 'http://127.0.0.1:8765/', wait_for_sync: true } as never),
+        connectWithTransport({ baseUrl: 'http://127.0.0.1:8765/', wait_for_sync: true } as never),
       ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
 
       expect(() =>
-        createFront({
+        createFrontWithTransport({
           baseUrl: 'http://127.0.0.1:8765/',
           waitForSync: true,
         } as unknown as Parameters<typeof createFront>[0]),
@@ -1016,7 +1017,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const fake = new FakeWebSockets();
 
       await expect(
-        connect({
+        connectWithTransport({
           base_url: 'http://127.0.0.1:1/',
           http: http.transport,
           socket: fake.factory,
@@ -1024,7 +1025,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
 
       await expect(
-        connect({
+        connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           answer_timeout_ms: 500,
           http: http.transport,
@@ -1033,7 +1034,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
 
       await expect(
-        connect({
+        connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           on_error: () => undefined,
           http: http.transport,
@@ -1045,7 +1046,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       expect(fake.sockets).toHaveLength(0);
 
       expect(() =>
-        createFront({
+        createFrontWithTransport({
           base_url: 'http://127.0.0.1:1/',
         } as unknown as Parameters<typeof createFront>[0]),
       ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
@@ -1166,7 +1167,7 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       expect(checked.scenario?.case).toBe('idle');
 
       // Re-run directly from session.intent in one call
-      const session = rig.front.low.session.session.get();
+      const session = getLowClient(rig.front).session.session.get();
       expect(session?.intent).toEqual({
         scenario: 'sub/scenarios/cases.yaml',
         case: 'full_load',
@@ -1242,13 +1243,13 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       try {
         const http1 = new FakeHttp();
         const fake1 = new FakeWebSockets();
-        const front1 = createFront({
+        const front1 = createFrontWithTransport({
           autoConnect: false,
           http: http1.transport,
           socket: fake1.factory,
         });
         expect(replacedUrls).toEqual(['/workbench/?ecu=Engine']);
-        front1.low.connect();
+        getLowClient(front1).connect();
         expect(fake1.last().url).toBe('ws://127.0.0.1:8765/ws');
         fake1.last().open();
         expect(fake1.last().greeting).toEqual([{ type: 'auth', token: 'browser-secret' }]);
@@ -1256,23 +1257,23 @@ describe('the front door: connect, watch, until, and initial sync', () => {
 
         // Subsequent zero-arg / same-origin calls read the token stored in sessionStorage; cross-origin never leaks it
         const fake2 = new FakeWebSockets();
-        const front2 = createFront({
+        const front2 = createFrontWithTransport({
           baseUrl: 'http://127.0.0.1:8765/',
           autoConnect: false,
           socket: fake2.factory,
         });
-        front2.low.connect();
+        getLowClient(front2).connect();
         fake2.last().open();
         expect(fake2.last().greeting).toEqual([{ type: 'auth', token: 'browser-secret' }]);
         front2.close();
 
         const fakeCross = new FakeWebSockets();
-        const frontCross = createFront({
+        const frontCross = createFrontWithTransport({
           baseUrl: 'http://127.0.0.1:9999/',
           autoConnect: false,
           socket: fakeCross.factory,
         });
-        frontCross.low.connect();
+        getLowClient(frontCross).connect();
         fakeCross.last().open();
         expect(fakeCross.last().greeting).toEqual([{ type: 'auth', token: '' }]);
         frontCross.close();

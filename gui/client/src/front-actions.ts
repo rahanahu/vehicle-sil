@@ -253,12 +253,12 @@ interface QueuedCheck {
    */
   key: string | null;
   /** The signal of each caller (null: one that cannot abort). */
-  callers: (AbortSignal | null)[];
+  callers: (AbortSignalLike | null)[];
   promise: Promise<CheckResult>;
   /** Settles after physical HTTP work (or skip) for this slot is done, so the next queued check can start. */
   done: Promise<void>;
   /** Registers an additional shared caller signal so aborting all callers while queued aborts immediately. */
-  addCaller(signal: AbortSignal | null): Promise<CheckResult>;
+  addCaller(signal: AbortSignalLike | null): Promise<CheckResult>;
   /** Called by dispose(): settles immediately with refused (before handoff) or unknown (after handoff). */
   cancelOnClose(): void;
 }
@@ -759,7 +759,7 @@ export class FrontActions {
    */
   check(
     intent: Intent = {},
-    options: { file?: string; text?: string; signal?: AbortSignal; fresh?: boolean } = {},
+    options: { file?: string; text?: string; signal?: AbortSignalLike; fresh?: boolean } = {},
   ): Promise<CheckResult> {
     const request =
       options.text === undefined
@@ -799,6 +799,11 @@ export class FrontActions {
 
   /** Reads a configuration file as it is saved. Its failure is the caller's: it is not kept for `status.problem`. */
   readConfig(options: { file?: string } = {}): Promise<ConfigText> {
+    if (this.disposed) {
+      return Promise.reject(
+        new ActionError('closed', 'the client was closed before reading the configuration', 'refused'),
+      );
+    }
     const named = options.file ?? this.src.initialFile();
     if (named === null) return Promise.reject(noFileError());
     return this.src.low.config(named).catch((error: unknown) => {
@@ -808,6 +813,11 @@ export class FrontActions {
 
   /** Saves a text as a configuration file. Its failure is the caller's: it is not kept for `status.problem`. */
   saveConfig(options: { file?: string; text: string; stamp: string | null }): Promise<SavedConfig> {
+    if (this.disposed) {
+      return Promise.reject(
+        new ActionError('closed', 'the client was closed before saving the configuration', 'refused'),
+      );
+    }
     const file = options.file ?? this.src.initialFile();
     if (file === null) return Promise.reject(noFileError());
     return this.src.low
@@ -841,10 +851,10 @@ export class FrontActions {
   /** The line of the checks: one is sent after the answer to the one before. `key` null: nothing is shared. */
   private enqueue(
     key: string | null,
-    initialSignal: AbortSignal | null,
-    run: (httpSignal: AbortSignal) => Promise<CheckResult>,
+    initialSignal: AbortSignalLike | null,
+    run: (httpSignal: AbortSignalLike) => Promise<CheckResult>,
   ): Promise<CheckResult> {
-    const callers: (AbortSignal | null)[] = [initialSignal];
+    const callers: (AbortSignalLike | null)[] = [initialSignal];
     const httpAc = new AbortController();
     let handedOff = false;
     let settled = false;
@@ -899,7 +909,7 @@ export class FrontActions {
       }
     };
 
-    const watchCaller = (sig: AbortSignal | null) => {
+    const watchCaller = (sig: AbortSignalLike | null) => {
       if (!sig || settled || handedOff) return;
       const onAbort = () => checkAllAbortedWhileQueued();
       sig.addEventListener('abort', onAbort, { once: true });

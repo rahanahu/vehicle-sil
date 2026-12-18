@@ -1,3 +1,4 @@
+import { getLowClient } from './front-low';
 import {
   CAN_WATCH_PERIOD_MS,
   CanFeed,
@@ -9,7 +10,7 @@ import {
 } from './can';
 import { clearJ1939DecodeCache, getJ1939DecodeCacheSize } from './can-j1939';
 import { createClient } from './client';
-import { createFront } from './front';
+import { createFront, createFrontWithTransport } from './front';
 import type { CanSummary } from './protocol';
 import { FakeWebSockets } from './testing/fake-web-socket';
 
@@ -425,12 +426,12 @@ describe('ClientCan / CanFeed', () => {
     vi.useFakeTimers();
     try {
       const sockets = new FakeWebSockets();
-      const front = createFront({
+      const front = createFrontWithTransport({
         baseUrl: 'http://127.0.0.1:8765/',
         token: 'tok',
         socket: sockets.factory,
       });
-      front.low.connect();
+      getLowClient(front).connect();
       const sock = sockets.last();
       sock.open();
 

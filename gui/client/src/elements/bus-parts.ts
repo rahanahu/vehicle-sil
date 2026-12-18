@@ -1,5 +1,6 @@
 // The `<vsil-bus-gates>` custom element: watches `ecu.connected` and `ecu.bus.<net>.{connected,tx,rx}`
 // and switches per-bus directional gates with one atomic multi-variable `POST /api/write` batch.
+import { tryGetLowClient } from '../front-low';
 import {
   ActionError,
   BUS_GATE_MODES,
@@ -272,8 +273,9 @@ export class VsilBusGatesElement extends Part {
     const writeBridge = readFrontElementWriteBridge(client);
     const pendingSettledUnsubs = new Set<() => void>();
 
-    const varsApi = client.low?.variables;
-    const sessionApi = client.low?.session;
+    const low = tryGetLowClient(client);
+    const varsApi = low?.variables;
+    const sessionApi = low?.session;
     const sessionReadable = sessionApi?.session;
     const currentInstance = (): string | null =>
       client.status.get().target?.instance ??

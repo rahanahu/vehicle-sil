@@ -33,6 +33,8 @@ import {
   keepLastWindow,
   normalizePositiveInt,
 } from './can-query-engine';
+import { tryGetLowClient } from './front-low';
+import { ActionError, type Front } from './front-types';
 import { HttpError, errorMessage } from './http';
 import type {
   CanBucketItem,
@@ -1940,8 +1942,32 @@ class CanQueryControllerImpl implements CanQueryController {
  * Creates a platform-agnostic headless CAN scrollback & query controller backed by `client`.
  */
 export function createCanQueryController(
-  client: CanQueryClient,
+  clientOrFront: CanQueryClient | Front,
   options?: CanQueryControllerOptions,
 ): CanQueryController {
-  return new CanQueryControllerImpl(client, options);
+  if (typeof clientOrFront !== 'object' || clientOrFront === null) {
+    throw new ActionError(
+      'invalid-argument',
+      'createCanQueryController requires a Front or CanQueryClient instance',
+      'refused',
+    );
+  }
+  const low = tryGetLowClient(clientOrFront);
+  const client: CanQueryClient = low ?? (clientOrFront as CanQueryClient);
+  if (
+    typeof client.getCanSummary !== 'function' ||
+    typeof client.queryCanFrames !== 'function' ||
+    typeof client.getCanBuckets !== 'function'
+  ) {
+    throw new ActionError(
+      'invalid-argument',
+      'createCanQueryController requires a Front or CanQueryClient instance',
+      'refused',
+    );
+  }
+  const resolvedOptions: CanQueryControllerOptions | undefined =
+    low && options?.liveFeed === undefined
+      ? { ...(options ?? {}), liveFeed: (clientOrFront as Front).can }
+      : options;
+  return new CanQueryControllerImpl(client, resolvedOptions);
 }

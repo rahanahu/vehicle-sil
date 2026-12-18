@@ -1,5 +1,7 @@
 import { createRunInputLifetime } from './run-input-lifetime';
 import { isRunBusy } from './front-staged';
+import { getLowClient } from './front-low';
+import type { GuiClient } from './client';
 // Preferred playback speed controller outside LaunchDraft.
 // Retains the last confirmed target speed for the next launch.
 import { bindLaunchOwner } from './launch-owner';
@@ -130,7 +132,9 @@ function sameView(a: SpeedPreferenceView, b: SpeedPreferenceView): boolean {
 export function createSpeedPreference(
   front: Front,
   options?: SpeedPreferenceOptions,
+  lowClient?: GuiClient,
 ): SpeedPreference {
+  const low = lowClient ?? getLowClient(front);
   const onError = options?.onError ?? rethrowLater;
   const initialPreferred = options?.initialPreferred ?? null;
   if (initialPreferred !== null && !isValidDraftSpeedType(initialPreferred)) {
@@ -143,9 +147,9 @@ export function createSpeedPreference(
 
   // Only a live clock sample can replace the idle setting. The view and
   // its preferred-only projection share that target across notifications.
-  const lifetime = createRunInputLifetime(front.low);
+  const lifetime = createRunInputLifetime(low);
   const validTarget = (speed: unknown) => {
-    const { speed_min, speed_max } = front.low.limits.get();
+    const { speed_min, speed_max } = low.limits.get();
     return isValidDraftSpeedType(speed) &&
       isSpeedWithinLimits(speed, {
         min: speed_min,
@@ -164,12 +168,12 @@ export function createSpeedPreference(
       : null;
   let observed = observation(currentSpeed());
   let last = lifetime.capture();
-  let epoch = front.low.connection.epoch.get();
+  let epoch = low.connection.epoch.get();
   const freshEnd = () =>
     last.ready &&
-    epoch === front.low.connection.epoch.get() &&
+    epoch === low.connection.epoch.get() &&
     !lifetime.isSameRun(last) &&
-    front.low.session.ready.get();
+    low.session.ready.get();
   const preferredWritable = new Writable<DraftSpeed | null>(
     currentSpeed() ?? initialPreferred,
     Object.is,
@@ -181,7 +185,7 @@ export function createSpeedPreference(
   let disposed = false;
 
   const computeLimits = (active: boolean): SpeedLimitsInfo => {
-    const lowLimits = front.low.limits.get();
+    const lowLimits = low.limits.get();
     if (active) {
       const speedCtrl = front.controls.get().speed;
       return Object.freeze({
@@ -202,7 +206,7 @@ export function createSpeedPreference(
   const computeView = (): SpeedPreferenceView => {
     const active = isRunBusy(front.status.get().run);
     const limits = computeLimits(active);
-    const session = front.low.session.session.get();
+    const session = low.session.session.get();
     const liveSession = session !== null && isRunActive(session) ? session : null;
 
     let realTimeLock: SpeedPreferenceRealTimeLock | null = null;
@@ -298,7 +302,7 @@ export function createSpeedPreference(
     if (disposed) return;
     const fresh = freshEnd();
     last = lifetime.capture();
-    epoch = front.low.connection.epoch.get();
+    epoch = low.connection.epoch.get();
     const sample = currentSpeed();
     const same = observed && lifetime.isCurrent(observed.pin);
     if (isRunBusy(front.status.get().run)) {
@@ -311,7 +315,7 @@ export function createSpeedPreference(
     // run. Only consume the final state once, never from a replay.
     const final =
       (same || fresh) && front.status.get().link === 'online'
-        ? validTarget(front.low.session.session.get()?.launcherState?.speed)
+        ? validTarget(low.session.session.get()?.launcherState?.speed)
         : null;
     observed = null;
     commitTarget(final ?? preferredWritable.get());
@@ -320,8 +324,8 @@ export function createSpeedPreference(
   const unsubs: (() => void)[] = [
     front.status.subscribe(recompute),
     front.controls.subscribe(recompute),
-    front.low.limits.subscribe(recompute),
-    front.low.session.session.subscribe(onClockOrSessionChange),
+    low.limits.subscribe(recompute),
+    low.session.session.subscribe(onClockOrSessionChange),
     front.clock.subscribe(onClockOrSessionChange),
   ];
 
@@ -330,8 +334,7 @@ export function createSpeedPreference(
     if (disposed || front.status.get().link !== 'online') return preferredWritable.get();
     if (isRunBusy(front.status.get().run)) return currentSpeed() ?? preferredWritable.get();
     return freshEnd() || (observed && lifetime.isCurrent(observed.pin))
-      ? (validTarget(front.low.session.session.get()?.launcherState?.speed) ??
-          preferredWritable.get())
+      ? (validTarget(low.session.session.get()?.launcherState?.speed) ?? preferredWritable.get())
       : preferredWritable.get();
   };
   const readonlyPreferred: Readable<DraftSpeed | null> = Object.freeze({
@@ -400,7 +403,7 @@ export function createSpeedPreference(
       // An explicit idle edit wins even inside the notification ending this run.
       observed = null;
       last = lifetime.capture();
-      epoch = front.low.connection.epoch.get();
+      epoch = low.connection.epoch.get();
       if (!Object.is(preferredWritable.get(), value)) commitTarget(value);
     },
 

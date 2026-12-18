@@ -1,4 +1,5 @@
 // The parts of one variable: show it, set it with a slider, number input, enum select, switch, or write button.
+import { tryGetLowClient } from '../front-low';
 import {
   ActionError,
   WATCH_PERIODS_MS,
@@ -1082,7 +1083,8 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     };
     this.own(pinTracker.onChange(checkEdit));
     // An epoch can change without a status change. Drop stale text before the next digit.
-    this.own(ctx.client.low.session.session.subscribe(checkEdit));
+    const lowSession = tryGetLowClient(ctx.client)?.session.session;
+    if (lowSession) this.own(lowSession.subscribe(checkEdit));
     ctx.onRunBoundary(invalidateActiveEdit);
     this.own(clearBlurExpire);
 

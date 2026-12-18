@@ -1,3 +1,5 @@
+import { createFrontWithTransport } from '../front';
+import { getLowClient } from '../front-low';
 import { scope } from './test-scope';
 // Real-Front + real Chromium browser verification of PR 5b U1 (6 write elements + <vsil-bus-gates>)
 // and U2 (<vsil-momentary> release guarantee & release_unconfirmed).
@@ -95,7 +97,7 @@ async function openRig(
   const peers = opts.peers ?? DEFAULT_PEERS;
   const http = new FakeHttp();
   const sockets = new FakeWebSockets();
-  const front = createFront({
+  const front = createFrontWithTransport({
     baseUrl: 'http://127.0.0.1:8080',
     http: http.transport,
     socket: sockets.factory,
@@ -104,7 +106,7 @@ async function openRig(
     },
   });
   openFronts.push(front);
-  front.low.connect();
+  getLowClient(front).connect();
   sockets.last().open();
   let nextMicroSeq = 1;
   const rawDeliver = async (...messages: Record<string, unknown>[]) => {

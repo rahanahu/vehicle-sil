@@ -1,3 +1,4 @@
+import type { AbortSignalLike } from './abort-signal';
 import { ServerProblem, readServerProblem } from './protocol';
 import { parseProtocolJson } from './protocol/index';
 
@@ -8,11 +9,11 @@ export interface HttpRequest {
   /** Body of a POST (sent as JSON). */
   body?: unknown;
   /** How long to wait for the answer (ms). Omitted: the transport's default (DEFAULT_TIMEOUT_MS for fetchTransport). */
-  timeoutMs?: number;
+  timeoutMs?: number | undefined;
   /** Forwarded to fetch() as `keepalive` so a request sent during `pagehide` can outlive the page. */
-  keepalive?: boolean;
+  keepalive?: boolean | undefined;
   /** Aborts an in-flight request when triggered. */
-  signal?: AbortSignal;
+  signal?: AbortSignalLike | undefined;
 }
 
 /** Default time to wait for an answer (ms). A check (`api/check`) waits for the server's check limit plus this. */
@@ -91,21 +92,44 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Structural fetch response accepted by `fetchTransport()` without requiring `lib.dom.d.ts`. */
+export interface FetchResponseLike {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly statusText: string;
+  text?(): Promise<string>;
+  json(): Promise<unknown>;
+}
+
+/** Structural fetch init options passed by `fetchTransport()` (compatible with standard DOM `RequestInit`). */
+export interface FetchInitLike {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  redirect?: 'error' | 'follow' | 'manual';
+  keepalive?: boolean;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  signal?: any;
+}
+
+/** Structural fetch function accepted by `fetchTransport()` (compatible with `globalThis.fetch`). */
+export type FetchLike = (input: string, init?: FetchInitLike) => Promise<FetchResponseLike>;
+
 /** Options of fetchTransport. */
 export interface FetchTransportOptions {
   /** URL of the server (`http://127.0.0.1:<port>/`). Request paths are relative to it. */
   baseUrl: string;
   /** The token (what follows `#token=` in the URL the server printed), if required. A function is called for each request. */
-  token?: string | null | (() => string | null);
+  token?: string | null | (() => string | null) | undefined;
   /**
    * Origin to send with POST. Browsers add it themselves (a value given here is not used). Outside the browser (Node
    * and so on), pass the server's own origin (the origin of baseUrl).
    */
-  origin?: string;
+  origin?: string | undefined;
   /** The fetch to use (default globalThis.fetch). */
-  fetch?: typeof fetch;
+  fetch?: FetchLike | undefined;
   /** Default time to wait for an answer (ms; a request's timeoutMs takes precedence). */
-  timeoutMs?: number;
+  timeoutMs?: number | undefined;
 }
 
 /**
@@ -113,7 +137,8 @@ export interface FetchTransportOptions {
  * redirects (so the token is never sent elsewhere). After the timeout, fails with an HttpError of status 0.
  */
 export function fetchTransport(options: FetchTransportOptions): HttpTransport {
-  const send = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const send: FetchLike =
+    options.fetch ?? ((input, init) => globalThis.fetch(input, init as RequestInit));
   const rawToken = options.token;
   const token: () => string | null =
     typeof rawToken === 'function' ? rawToken : () => rawToken ?? null;
@@ -187,7 +212,7 @@ export function fetchTransport(options: FetchTransportOptions): HttpTransport {
       }
       fail(null);
     }, timeoutMs);
-    const init: RequestInit = {
+    const init: FetchInitLike = {
       method: request.method,
       headers,
       redirect: 'error',

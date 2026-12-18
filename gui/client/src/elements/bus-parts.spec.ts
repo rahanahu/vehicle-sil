@@ -1,3 +1,4 @@
+import { getLowClient } from '../front-low';
 import { deferred, settle } from '../testing/elements-harness';
 import { ActionError, WriteError } from '../index';
 import type {
@@ -804,8 +805,8 @@ describe('<vsil-bus-gates>', () => {
     startRunning(front, [peer], r1Values);
 
     let currentWatchValues: WatchValues = r1Values;
-    const origWatch = front.low.variables.watch;
-    front.low.variables.watch = (refs, options) => {
+    const origWatch = getLowClient(front).variables.watch;
+    getLowClient(front).variables.watch = (refs, options) => {
       const w = origWatch(refs, options);
       return {
         ...w,

@@ -1,3 +1,4 @@
+import type { AbortSignalLike } from './abort-signal';
 import { CanFrame, CanSnapshot } from './can';
 import { createCanRowDecodeCache } from './can-decode-cache';
 import { CanQueryClient, createCanQueryController } from './can-query';
@@ -707,7 +708,7 @@ describe('createCanQueryController — J1939 paging, detail, and mode transition
   it('tracks symmetric j1939Mode transitions, j1939Refreshing during silent refreshes, cancelJ1939(), and returnToLive()', async () => {
     const pending: {
       params: Record<string, unknown>;
-      signal: AbortSignal | undefined;
+      signal: AbortSignalLike | undefined;
       resolve: (resp: CanJ1939MessagesResponse) => void;
       reject: (err: unknown) => void;
     }[] = [];
@@ -938,7 +939,7 @@ describe('CanQueryController effectiveTotalFrames, setJ1939LiveFollow (B-B2), an
       const seenJ1939Decode: (string | undefined)[] = [];
       const pendingJ1939: {
         params: Record<string, unknown>;
-        signal?: AbortSignal;
+        signal?: AbortSignalLike;
         resolve: (v: CanJ1939MessagesResponse) => void;
       }[] = [];
 
@@ -1226,7 +1227,7 @@ describe('CanQueryController effectiveTotalFrames, setJ1939LiveFollow (B-B2), an
       };
 
       const pending: {
-        signal?: AbortSignal;
+        signal?: AbortSignalLike;
         resolve: (v: CanJ1939MessagesResponse) => void;
         reject: (e: unknown) => void;
       }[] = [];

@@ -1,6 +1,8 @@
-import { clientErrorSink } from './client';
+import type { AbortSignalLike } from './abort-signal';
+import { clientErrorSink, type GuiClient } from './client';
 import { actionError, guardedTimeOptions } from './front-actions';
 import { onItsWay } from './front-compose';
+import { getLowClient } from './front-low';
 import {
   ActionError,
   type Front,
@@ -24,7 +26,7 @@ type InputRef = string | VariableRef;
 
 export interface ManualInputs {
   /** Aborts any queued immediate editor writes on screen close. */
-  readonly signal: AbortSignal;
+  readonly signal: AbortSignalLike;
   /** Notifies when a local edit is buffered/discarded or `busy` changes. */
   readonly changes: Readable<number>;
   /** True while this screen's Step or Resume is in flight, including its write admission. */
@@ -74,8 +76,8 @@ export function createManualInputs(front: Front): ManualInputs {
   return (factory ?? ownedManualInputs)(front);
 }
 
-export function ownedManualInputs(front: Front): ManualInputs {
-  const { low } = front;
+export function ownedManualInputs(front: Front, lowClient?: GuiClient): ManualInputs {
+  const low = lowClient ?? getLowClient(front);
   const lifetime = createRunInputLifetime(low);
   const changes = new Writable<number>(0, Object.is, clientErrorSink(low));
   // Advancing consumes the draft. Its local batch belongs only to that call,

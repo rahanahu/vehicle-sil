@@ -1,3 +1,5 @@
+import { createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
 import { ActionError, createFront, createVariableEditor, type Front } from './index';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';
 import { FakeHttp } from './testing/fake-http';
@@ -53,7 +55,7 @@ describe('createVariableEditor', () => {
     vi.useFakeTimers();
     http = new FakeHttp();
     sockets = new FakeWebSockets();
-    front = createFront({
+    front = createFrontWithTransport({
       baseUrl: 'http://localhost:8080',
       http: http.transport,
       socket: sockets.factory,
@@ -61,7 +63,7 @@ describe('createVariableEditor', () => {
         throw error;
       },
     });
-    front.low.connect();
+    getLowClient(front).connect();
     sockets.last().open();
     deliver = createStreamDeliver(() => sockets.last());
   });

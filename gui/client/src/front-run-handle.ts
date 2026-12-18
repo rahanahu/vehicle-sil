@@ -524,7 +524,9 @@ class RunHandleImpl implements RunHandle {
     this.status = {
       get: getStatus,
       subscribe: (listener: (value: RunHandleStatus) => void, options?: SubscribeOptions) =>
-        subscribeReadable(
+        this.registry.deps.isClosed()
+          ? () => undefined
+          : subscribeReadable(
           {
             get: getStatus,
             subscribeRaw: (fn) => {
@@ -1439,7 +1441,7 @@ class RunHandleImpl implements RunHandle {
         subOptions?: VariableSubscribeOptions,
       ) => {
         const validated = validateFrontSubscribeOptions(subOptions);
-        if (validated.signal?.aborted) {
+        if (this.registry.deps.isClosed() || validated.signal?.aborted) {
           return () => undefined;
         }
         // If already replaced or unknown-attached, open ZERO upstream subscriptions and never leak another run's values.

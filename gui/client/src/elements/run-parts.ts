@@ -1,4 +1,5 @@
 // The parts of the run: status, the run buttons and the time controls.
+import { getLowClient } from '../front-low';
 import { ActionError, isSpeedWithinLimits, onUiTextChange, uiText, watch } from '../index';
 import type {
   DraftSpeed,
@@ -702,7 +703,7 @@ export class VsilTimeControlsElement extends Part {
     const idle = () => ['none', 'ended', 'crashed'].includes(client.status.get().run);
 
     const ownSpeedLimits = () => {
-      const lowLimits = client.low.limits.get();
+      const lowLimits = getLowClient(client).limits.get();
       if (!idle()) {
         const speedCtrl = client.controls.get().speed;
         return {
@@ -736,7 +737,9 @@ export class VsilTimeControlsElement extends Part {
     // Displays authoritative `effective` speed and exposes `data-preferred` for operator preference visibility.
     const showSpeed = () => {
       if (speedFrontMismatch) {
-        const ownSpeed = idle() ? client.low.limits.get().speed_default : client.clock.get().speed;
+        const ownSpeed = idle()
+          ? getLowClient(client).limits.get().speed_default
+          : client.clock.get().speed;
         const text = ownSpeed === null ? '' : String(ownSpeed);
         if (text !== '' && !speeds.includes(text)) {
           addSpeed(text);
@@ -1090,7 +1093,7 @@ export class VsilTimeControlsElement extends Part {
       };
       syncMismatchSpeed();
       this.own(watch(client.clock, syncMismatchSpeed));
-      this.own(watch(client.low.limits, syncMismatchSpeed));
+      this.own(watch(getLowClient(client).limits, syncMismatchSpeed));
       this.own(watch(client.status, syncMismatchSpeed));
     } else {
       this.own(

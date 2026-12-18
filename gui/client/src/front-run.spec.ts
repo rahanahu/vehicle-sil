@@ -1,4 +1,6 @@
-import { connect } from './front';
+import type { AbortSignalLike } from './abort-signal';
+import { getLowClient } from './front-low';
+import { connect, connectWithTransport } from './front';
 import { ActionError } from './front-types';
 import { HttpError, HttpTransport, fetchTransport } from './http';
 import { FakeHttp } from './testing/fake-http';
@@ -868,7 +870,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           });
         }) as typeof globalThis.fetch,
       });
-      const frontWithFetch = await connect({
+      const frontWithFetch = await connectWithTransport({
         baseUrl: 'https://127.0.0.1:8765/',
         token: 'tok',
         waitForSync: false,
@@ -1260,7 +1262,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       try {
         // 1. Sync close inside low.run.starting subscriber
         const rig1 = await syncIdle();
-        const unsub1 = rig1.front.low.run.starting.subscribe((starting) => {
+        const unsub1 = getLowClient(rig1.front).run.starting.subscribe((starting) => {
           if (starting) rig1.front.close();
         });
         await expect(rig1.front.run.start({}, { file: 'sim.yaml' })).rejects.toMatchObject({
@@ -1268,7 +1270,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           outcome: 'refused',
         });
         unsub1();
-        expect(rig1.front.low.run.starting.get()).toBe(false);
+        expect(getLowClient(rig1.front).run.starting.get()).toBe(false);
         rig1.http.expectNone('api/run');
 
         // 2. Sync close inside front.status subscriber (triggered by problem === null / busy change)
@@ -1284,7 +1286,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           outcome: 'refused',
         });
         unsub2();
-        expect(rig2.front.low.run.starting.get()).toBe(false);
+        expect(getLowClient(rig2.front).run.starting.get()).toBe(false);
         rig2.http.expectNone('api/run');
 
         // 3. Sync close inside front.controls subscriber (triggered by busy('start'))
@@ -1297,7 +1299,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           outcome: 'refused',
         });
         unsub3();
-        expect(rig3.front.low.run.starting.get()).toBe(false);
+        expect(getLowClient(rig3.front).run.starting.get()).toBe(false);
         rig3.http.expectNone('api/run');
 
         // 4. Re-entrant start() inside front.controls subscriber rejects 'busy' with only 1 send
@@ -1386,11 +1388,11 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
     it('B1.3/B1.3c: start() and stop() settle immediately as closed/unknown on front.close() after handoff to unresponsive transports, reset low.run state, and ignore late errors', async () => {
       // Case 1: unresponsive api/run transport
       const fake1 = new FakeWebSockets();
-      let startSignal: AbortSignal | undefined;
+      let startSignal: AbortSignalLike | undefined;
       let startDone: Parameters<HttpTransport>[1] | undefined;
       let startSent = 0;
       const front1 = await (async () => {
-        const p = connect({
+        const p = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 't',
           waitForSync: false,
@@ -1423,25 +1425,25 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       const starting = front1.run.start({}, { file: 'sim.yaml' });
       expect(startSent).toBe(1);
       expect(startSignal?.aborted).toBe(false);
-      expect(front1.low.run.starting.get()).toBe(true);
+      expect(getLowClient(front1).run.starting.get()).toBe(true);
 
       front1.close();
       expect(startSignal?.aborted).toBe(true);
       await expect(starting).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
-      expect(front1.low.run.starting.get()).toBe(false);
-      expect(front1.low.run.error.get()).toBeNull();
+      expect(getLowClient(front1).run.starting.get()).toBe(false);
+      expect(getLowClient(front1).run.error.get()).toBeNull();
 
       // Late transport error callback after close MUST NOT mutate low.run.error.
       startDone?.({ ok: false, error: new HttpError(500, 'late error', null) });
-      expect(front1.low.run.error.get()).toBeNull();
-      expect(front1.low.run.starting.get()).toBe(false);
+      expect(getLowClient(front1).run.error.get()).toBeNull();
+      expect(getLowClient(front1).run.starting.get()).toBe(false);
 
       // Case 2: unresponsive api/stop-session transport
       const fake2 = new FakeWebSockets();
-      let stopSignal: AbortSignal | undefined;
+      let stopSignal: AbortSignalLike | undefined;
       let stopDone: Parameters<HttpTransport>[1] | undefined;
       let stopSent = 0;
-      const front2 = await connect({
+      const front2 = await connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 't',
         waitForSync: false,
@@ -1475,18 +1477,18 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       const stopping = front2.run.stop();
       expect(stopSent).toBe(1);
       expect(stopSignal?.aborted).toBe(false);
-      expect(front2.low.run.stopping.get()).toBe('stop');
+      expect(getLowClient(front2).run.stopping.get()).toBe('stop');
 
       front2.close();
       expect(stopSignal?.aborted).toBe(true);
       await expect(stopping).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
-      expect(front2.low.run.stopping.get()).toBeNull();
-      expect(front2.low.run.error.get()).toBeNull();
+      expect(getLowClient(front2).run.stopping.get()).toBeNull();
+      expect(getLowClient(front2).run.error.get()).toBeNull();
 
       // Late transport error callback after close MUST NOT mutate low.run.error.
       stopDone?.({ ok: false, error: new HttpError(500, 'late stop error', null) });
-      expect(front2.low.run.error.get()).toBeNull();
-      expect(front2.low.run.stopping.get()).toBeNull();
+      expect(getLowClient(front2).run.error.get()).toBeNull();
+      expect(getLowClient(front2).run.stopping.get()).toBeNull();
     });
 
     describe('external review Finding 1: fix stop/forceStop target before waitForSync on reconnect', () => {
@@ -1498,7 +1500,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           if (req.path === 'api/stop-session') stopSends += 1;
           http.transport(req, done);
         };
-        const connectP = connect({
+        const connectP = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,
@@ -1524,7 +1526,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         oldSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
         await vi.advanceTimersByTimeAsync(100);
         expect(front.status.get().link).toBe('online');
-        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
+        expect(getLowClient(front).session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
 
         // Drop WS #1 and open reconnect WS #2 (before hello + synced -> link === 'connecting')
         oldSocket.close(1006, 'drop');
@@ -1533,7 +1535,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         expect(newSocket).not.toBe(oldSocket);
         newSocket.open();
         expect(front.status.get().link).toBe('connecting');
-        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
+        expect(getLowClient(front).session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
 
         return {
           front,
@@ -1677,7 +1679,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         );
         await vi.advanceTimersByTimeAsync(100);
         expect(ctx.front.status.get().link).toBe('connecting');
-        expect(ctx.front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '2' });
+        expect(getLowClient(ctx.front).session.currentTarget()).toEqual({ instance: 'x', run_id: '2' });
 
         // Caller now clicks stop() / forceStop() for Run B before synced completes
         const stop2 = ctx.front.run.stop();
@@ -1744,7 +1746,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             }
             http.transport(req, done);
           };
-          const connectP = connect({
+          const connectP = connectWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
             waitForSync: false,
@@ -1829,7 +1831,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             }
             http.transport(req, done);
           };
-          const connectP = connect({
+          const connectP = connectWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
             waitForSync: false,
@@ -1937,7 +1939,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
               if (req.path === 'api/stop-session') sentBodies.push(req.body);
               http.transport(req, done);
             };
-            const connectP = connect({
+            const connectP = connectWithTransport({
               baseUrl: 'http://127.0.0.1:1/',
               token: 'secret',
               waitForSync: false,
@@ -1954,7 +1956,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             const socket = fake.last();
             socket.open();
             expect(front.status.get().link).toBe('connecting');
-            expect(front.low.session.currentTarget()).toBeNull();
+            expect(getLowClient(front).session.currentTarget()).toBeNull();
 
             let stopStatus: (() => void) | undefined;
             if (mode === 'subscriber') {
@@ -2043,7 +2045,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
             if (req.path !== 'api/app') sentPaths.push(req.path);
             http.transport(req, done);
           };
-          const connectP = connect({
+          const connectP = connectWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
             waitForSync: false,
@@ -2096,7 +2098,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         // Positive control: [hello(null), synced(null)] without session(A) still rejects not-running
         const http = new FakeHttp();
         const fake = new FakeWebSockets();
-        const connectP = connect({
+        const connectP = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,

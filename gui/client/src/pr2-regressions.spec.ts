@@ -1,6 +1,7 @@
+import { getLowClient } from './front-low';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
-import { connect } from './front';
+import { connect, connectWithTransport } from './front';
 import { actionError } from './front-actions';
 import { ActionError } from './front-types';
 import { HttpError, HttpRequest, HttpTransport, fetchTransport } from './http';
@@ -436,7 +437,7 @@ describe('PR2 regressions', () => {
         http.transport(req, done);
       };
 
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -494,7 +495,7 @@ describe('PR2 regressions', () => {
         http.transport(req, done);
       };
 
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -758,7 +759,7 @@ describe('PR2 regressions', () => {
         run_id: '2',
         result: null,
       });
-      expect(rig.front.low.session.currentTarget()).toEqual({ run_id: '2', instance: 'x' });
+      expect(getLowClient(rig.front).session.currentTarget()).toEqual({ run_id: '2', instance: 'x' });
     });
   });
 
@@ -780,7 +781,7 @@ describe('PR2 regressions', () => {
         { type: 'synced', run_id: '1', last_seq: null },
       );
 
-      const w1 = rig.front.low.variables.watch([{ peer: 'Engine', name: 'rpm' }], { history: 10 });
+      const w1 = getLowClient(rig.front).variables.watch([{ peer: 'Engine', name: 'rpm' }], { history: 10 });
       await rig.turn();
 
       await rig.deliver(
@@ -791,7 +792,7 @@ describe('PR2 regressions', () => {
       expect(w1.history({ peer: 'Engine', name: 'rpm' })).toEqual([{ sampleMs: 100, value: 1200 }]);
 
       // Rotate watch_id from 1 to 2 by subscribing to a second variable
-      const w2 = rig.front.low.variables.watch([{ peer: 'Engine', name: 'temp' }]);
+      const w2 = getLowClient(rig.front).variables.watch([{ peer: 'Engine', name: 'temp' }]);
       await rig.turn();
 
       // Deliver obsolete (watch_id=1) and completely unknown (watch_id=999) values frames
@@ -911,7 +912,7 @@ describe('PR2 regressions', () => {
       vi.useRealTimers();
       const fake = new FakeWebSockets();
       const http = new FakeHttp();
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -1026,7 +1027,7 @@ describe('PR2 regressions', () => {
     it('4.1b preserves exact 2^53 + 1 precision (9007199254740993n) for paused_at_ns / sim_ns in WS JSON parsing', async () => {
       const rig = await open();
       const rawBatches: unknown[] = [];
-      rig.front.low.connection.onBatch((b) => rawBatches.push(...b));
+      getLowClient(rig.front).connection.onBatch((b) => rawBatches.push(...b));
 
       await rig.deliver(
         makeVarHello({

@@ -135,7 +135,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         run_id: null,
         last_seq: null,
       });
-      const wait = rig.front.waitCanMonitorReady({ timeoutMs: 2000 });
+      const wait = rig.front.canMonitor.ready({ timeoutMs: 2000 });
       await rig.deliver({
         type: 'can_status',
         stream_seq: 10,

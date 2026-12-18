@@ -1,7 +1,8 @@
+import { getLowClient } from './front-low';
 import { createLaunchDraft } from './launch-draft';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
-import { connect, createFront } from './front';
+import { connect, createFront, createFrontWithTransport, connectWithTransport } from './front';
 import { ActionError } from './front-types';
 import type { HttpTransport } from './http';
 import { createFrontFromClient } from './internal';
@@ -226,7 +227,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
 
       // 5. Low-level GuiClient.run.start preserves its existing contract without requiring if_current.
       await rig.deliver(endSessionMsg('2', true));
-      const lowAckP = rig.front.low.run.start({ file: 'sim.yaml', disable: [] });
+      const lowAckP = getLowClient(rig.front).run.start({ file: 'sim.yaml', disable: [] });
       const lowReq = rig.http.expectOne('api/run');
       expect(lowReq.request.body).toEqual({ file: 'sim.yaml', disable: [] });
       lowReq.flush({ instance: 'inst-A', run_id: '3' });
@@ -747,7 +748,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       async (source) => {
         const rig = await open();
         await syncIdle(rig);
-        const other = createFrontFromClient(rig.front.low);
+        const other = createFrontFromClient(getLowClient(rig.front));
         try {
           const pending = rig.front.run
             .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
@@ -757,7 +758,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
             type: 'session',
             session: summary({ launcher_state: pausedAt(1, 0) }, 'r1'),
           });
-          const stop = source === 'low' ? rig.front.low.run.stop() : other.run.stop();
+          const stop = source === 'low' ? getLowClient(rig.front).run.stop() : other.run.stop();
           rig.http
             .expectOne('api/stop-session')
             .flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
@@ -797,14 +798,14 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       );
       await expect(draft.resetRun(target)).rejects.toMatchObject({ code: 'busy' });
       rig.http.verify();
-      const stop = rig.front.low.run.stop();
+      const stop = getLowClient(rig.front).run.stop();
       rig.http.expectOne('api/stop-session').flush(null, { status: 0, statusText: 'no answer' });
       await expect(stop).rejects.toBeDefined();
       // A second, rejected start cannot clear the first run's Stop.
-      const unsub = rig.front.low.run.starting.subscribe((busy) => {
+      const unsub = getLowClient(rig.front).run.starting.subscribe((busy) => {
         if (busy) return;
         unsub();
-        void rig.front.low.run.start({ file: 'other.yaml', disable: [] }).catch(() => undefined);
+        void getLowClient(rig.front).run.start({ file: 'other.yaml', disable: [] }).catch(() => undefined);
         rig.http.expectOne('api/run').flush(null, { status: 409, statusText: 'Conflict' });
       });
       req.flush(target);
@@ -817,7 +818,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
     it('honors cancellation from a currentStopping observer before stop transport', async () => {
       const rig = await running();
       const abort = new AbortController();
-      const unsubscribe = rig.front.low.run.currentStopping.subscribe((value) => {
+      const unsubscribe = getLowClient(rig.front).run.currentStopping.subscribe((value) => {
         if (value) abort.abort();
       });
       await expect(rig.front.run.current()!.stop({ signal: abort.signal })).rejects.toMatchObject({
@@ -883,11 +884,11 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         await rig.deliver(catalog === 'ready' ? vars : stop());
         expect(completed).toBe(false);
         await rig.deliver(catalog === 'ready' ? stop() : vars);
-        expect(rig.front.low.variables.state.get()).toMatchObject({
+        expect(getLowClient(rig.front).variables.state.get()).toMatchObject({
           status: catalog,
           run_id: 'r1',
         });
-        expect(rig.front.low.session.session.get()?.launcherState?.paused_at_ns).toBe(0n);
+        expect(getLowClient(rig.front).session.session.get()?.launcherState?.paused_at_ns).toBe(0n);
         expect((await pending).target).toEqual({ instance: 'inst-1', run_id: 'r1' });
         rig.http.expectNone('api/time');
         rig.http.expectNone('api/stop-session');
@@ -1005,7 +1006,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
     it('settles connect() with timeoutMs/signal on unresponsive /api/app transport and closes temporary Front', async () => {
       const fake = new FakeWebSockets();
       const ac = new AbortController();
-      const pAbort = connect({
+      const pAbort = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'tok',
         signal: ac.signal,
@@ -1020,7 +1021,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       expect(fake.last().closedByClient).toBe(true);
 
       const fake2 = new FakeWebSockets();
-      const pTimeout = connect({
+      const pTimeout = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'tok',
         timeoutMs: 250,
@@ -1035,7 +1036,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
 
       // createFront defaults autoConnect: true and rejects waitForSync.
       expect(() =>
-        createFront({ baseUrl: 'http://127.0.0.1:1/', waitForSync: false } as never),
+        createFrontWithTransport({ baseUrl: 'http://127.0.0.1:1/', waitForSync: false } as never),
       ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
     });
 
@@ -1053,7 +1054,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       const app = httpExample('app').response;
       const http = new FakeHttp();
       const fake = new FakeWebSockets();
-      const connectP = connect({
+      const connectP = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'tok',
         batchMs: 0,
@@ -1567,7 +1568,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
           { type: 'synced', run_id: 'r1', last_seq: 1 },
         );
         let injected = false;
-        const off = rig.front.low.run.starting.subscribe((starting) => {
+        const off = getLowClient(rig.front).run.starting.subscribe((starting) => {
           if (!injected && starting) {
             injected = true;
             rig.socket.send(
@@ -1594,7 +1595,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         const rig = await open();
         await syncIdle(rig, 'inst-1');
         let injected = false;
-        const off = rig.front.low.run.starting.subscribe((starting) => {
+        const off = getLowClient(rig.front).run.starting.subscribe((starting) => {
           if (!injected && starting) {
             injected = true;
             rig.socket.send(
@@ -1652,7 +1653,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         },
         removeEventListener: () => undefined,
       };
-      const front1 = createFront({
+      const front1 = createFrontWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         http: http1.transport,
@@ -1667,7 +1668,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       const http2 = new FakeHttp();
       const fake2 = new FakeWebSockets();
       const ac = new AbortController();
-      const front2 = createFront({
+      const front2 = createFrontWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         http: http2.transport,
@@ -1992,7 +1993,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       const typeCheckConnectBaseUrlGuard = () => {
         const optsWithBaseUrl = { baseUrl: 'http://127.0.0.1:2/', waitForSync: false };
         // @ts-expect-error baseUrl is forbidden in connect(serverUrl, options)
-        void connect('http://127.0.0.1:1/', optsWithBaseUrl);
+        void connectWithTransport('http://127.0.0.1:1/', optsWithBaseUrl);
       };
       expect(typeof typeCheckConnectBaseUrlGuard).toBe('function');
 
@@ -2009,7 +2010,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
           { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
         );
         let injected = false;
-        const off = rig.front.low.run.stopping.subscribe((stopping) => {
+        const off = getLowClient(rig.front).run.stopping.subscribe((stopping) => {
           if (!injected && stopping === 'stop') {
             injected = true;
             rig.socket.send({
@@ -2041,7 +2042,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
           { type: 'synced', stream_seq: 2, run_id: 'r1', last_seq: 1 },
         );
         let injected = false;
-        const off = rig.front.low.run.stopping.subscribe((stopping) => {
+        const off = getLowClient(rig.front).run.stopping.subscribe((stopping) => {
           if (!injected && stopping === 'stop') {
             injected = true;
             rig.socket.send(
@@ -2262,7 +2263,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
     const openRaw = async (extraOpts: { batchMs?: number } = {}) => {
       const fake = new FakeWebSockets();
       const http = new FakeHttp();
-      const promise = connect({
+      const promise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,

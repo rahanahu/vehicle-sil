@@ -8,6 +8,7 @@
 // `bindMomentary` is a thin optional DOM adapter wiring Pointer, Keyboard, and page-exit events to a MomentaryControl.
 import { clientErrorSink, clientVariableBinder } from './client';
 import { sameData } from './front-compose';
+import { tryGetLowClient } from './front-low';
 import {
   ActionError,
   type Front,
@@ -421,6 +422,7 @@ export function createMomentary(
   ref: string | VariableRef,
   options?: MomentaryOptions,
 ): MomentaryControl {
+  const low = tryGetLowClient(front);
   if (
     typeof front !== 'object' ||
     front === null ||
@@ -428,8 +430,8 @@ export function createMomentary(
     !front.status ||
     typeof front.status.get !== 'function' ||
     typeof front.status.subscribe !== 'function' ||
-    !front.low?.variables ||
-    typeof front.low.variables.enqueue !== 'function'
+    !low?.variables ||
+    typeof low.variables.enqueue !== 'function'
   ) {
     throw new ActionError(
       'invalid-argument',
@@ -441,7 +443,7 @@ export function createMomentary(
   const named = validateRef(ref);
   const opts = validateMomentaryOptions(options);
   const variable = front.variable(typeof ref === 'string' ? ref : named);
-  const errorSink = clientErrorSink(front.low) ?? rethrowLater;
+  const errorSink = clientErrorSink(low) ?? rethrowLater;
 
   const sources = new Set<string | symbol>();
   let closed = false;
@@ -455,7 +457,7 @@ export function createMomentary(
   let problem: Reason | null = null;
 
   const readTarget = (): RunTarget | null => {
-    const sessionApi = front.low.session;
+    const sessionApi = low.session;
     if (typeof sessionApi?.currentTarget === 'function') {
       const target = sessionApi.currentTarget();
       return target ? { instance: target.instance, run_id: target.run_id } : null;
@@ -557,7 +559,7 @@ export function createMomentary(
   };
 
   const enqueueThroughBinder = (value: WriteValue, targetCopy: RunTarget): Promise<unknown> => {
-    const binder = clientVariableBinder(front.low);
+    const binder = clientVariableBinder(low);
     const grouped: Record<string, Record<string, WriteValue>> = {
       [named.peer]: { [named.name]: value },
     };
@@ -582,8 +584,8 @@ export function createMomentary(
     const gate = checkLinkGate();
     if (gate) return Promise.reject(gate);
     return targetCopy.instance
-      ? front.low.variables.enqueue(grouped, { instance: targetCopy.instance })
-      : front.low.variables.enqueue(grouped);
+      ? low.variables.enqueue(grouped, { instance: targetCopy.instance })
+      : low.variables.enqueue(grouped);
   };
 
   const sendOff = (pinned: RunTarget | null = activeTarget): void => {
@@ -853,7 +855,7 @@ export function createMomentary(
     opts.periodMs !== undefined ? { periodMs: opts.periodMs } : undefined,
   );
   const stopStatus = front.status.subscribe(onLifecycleEvent);
-  const stopSession = front.low.session?.session?.subscribe?.(onLifecycleEvent);
+  const stopSession = low.session?.session?.subscribe?.(onLifecycleEvent);
 
   // Reflect any state already established by subscribing to the variable.
   syncLifecycle();
@@ -865,10 +867,10 @@ export function createMomentary(
     pendingOff = false;
     unknownOnActive = false;
     const status = front.status.get();
-    const connState = front.low.connection?.state?.get?.();
-    const sessionReady = front.low.session?.ready?.get?.();
-    const varsSession = front.low.variables.state?.get?.()?.run_id ?? null;
-    const binder = clientVariableBinder(front.low);
+    const connState = low.connection?.state?.get?.();
+    const sessionReady = low.session?.ready?.get?.();
+    const varsSession = low.variables.state?.get?.()?.run_id ?? null;
+    const binder = clientVariableBinder(low);
     const sameTarget = pinned !== null && sameRunTarget(pinned, readTarget());
     const linkOpenAndReady =
       status.link === 'online' &&
@@ -896,7 +898,7 @@ export function createMomentary(
         const keepaliveOpts = pinned.instance
           ? { instance: pinned.instance, keepalive: true }
           : { keepalive: true };
-        void front.low.variables
+        void low.variables
           .enqueue({ [named.peer]: { [named.name]: opts.off } }, keepaliveOpts)
           .then(
             () => {

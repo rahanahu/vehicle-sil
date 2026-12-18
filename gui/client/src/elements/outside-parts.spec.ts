@@ -1,3 +1,4 @@
+import { createFrontWithTransport } from '../front';
 import { scope } from './test-scope';
 import { ActionError, createFront } from '../index';
 import type { CheckResult, ConnectEntry, Finding, Outside } from '../index';
@@ -665,7 +666,7 @@ describe('<vsil-connect>', () => {
         const fileB = 'simulation.yaml';
         const http = new FakeHttp();
         const sockets = new FakeWebSockets();
-        const front = createFront({
+        const front = createFrontWithTransport({
           baseUrl: 'http://test.invalid/',
           token: 'tok',
           http: http.transport,

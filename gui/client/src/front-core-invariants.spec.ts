@@ -1,6 +1,7 @@
+import { getLowClient } from './front-low';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
-import { connect } from './front';
+import { connect, connectWithTransport } from './front';
 import { actionError } from './front-actions';
 import { ActionError } from './front-types';
 import { HttpError, HttpRequest, HttpTransport } from './http';
@@ -89,7 +90,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
     it('preserves > 2^53 bigint precision on WS paused_at_ns, sim_ns, sample_ns, sample_seq', async () => {
       const rig = await open();
       const rawBatches: unknown[] = [];
-      rig.front.low.connection.onBatch((b) => rawBatches.push(...b));
+      getLowClient(rig.front).connection.onBatch((b) => rawBatches.push(...b));
 
       await rig.deliver(
         makeVarHello({
@@ -110,7 +111,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
       rig.socket.sendText(valuesText);
       await vi.advanceTimersByTimeAsync(BATCH_MS);
 
-      expect(rig.front.low.session.session.get()?.launcherState?.paused_at_ns).toBe(
+      expect(getLowClient(rig.front).session.session.get()?.launcherState?.paused_at_ns).toBe(
         9007199254740993n,
       );
       const parsedValues = rawBatches.find(
@@ -406,7 +407,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         http.transport(req, done);
       };
 
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -478,7 +479,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
           if (req.path === 'api/stop-session') stopSendsA += 1;
           httpA.transport(req, done);
         };
-        const connectA = connect({
+        const connectA = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,
@@ -537,7 +538,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
           if (req.path === 'api/stop-session') stopSendsB += 1;
           httpB.transport(req, done);
         };
-        const connectB = connect({
+        const connectB = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,
@@ -580,7 +581,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         http.transport(req, done);
       };
 
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -646,7 +647,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         http.transport(req, done);
       };
 
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -712,7 +713,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         http.transport(req, done);
       };
 
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -783,7 +784,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
           if (req.path === 'api/stop-session') stopSends += 1;
           http.transport(req, done);
         };
-        const connectP = connect({
+        const connectP = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,
@@ -817,9 +818,9 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         await expect(syncStop).rejects.toMatchObject({ code: 'starting', outcome: 'refused' });
         expect(runSends).toBe(0);
         expect(stopSends).toBe(0);
-        expect(front.low.run.starting.get()).toBe(false);
-        expect(front.low.run.stopping.get()).toBeNull();
-        expect(front.low.run.stopWhileStarting.get()).toBe(false);
+        expect(getLowClient(front).run.starting.get()).toBe(false);
+        expect(getLowClient(front).run.stopping.get()).toBeNull();
+        expect(getLowClient(front).run.stopWhileStarting.get()).toBe(false);
 
         await Promise.resolve();
         await Promise.resolve();
@@ -1007,7 +1008,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         target: { instance: 'x', run_id: '2' },
         result: null,
       });
-      expect(rig.front.low.session.currentTarget()).toEqual({ run_id: '2', instance: 'x' });
+      expect(getLowClient(rig.front).session.currentTarget()).toEqual({ run_id: '2', instance: 'x' });
     });
 
     it('L1: untargeted stop() before start() while connecting does NOT future-reserve onto the subsequent start()', async () => {
@@ -1124,7 +1125,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
     it('① same-run-reconnect: delayed matching state on oldSocket never resolves new step() on newSocket; newSocket resolves once', async () => {
       const fake = new FakeWebSockets();
       const http = new FakeHttp();
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -1223,7 +1224,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         throw new Error(`unexpected ${req.path}`);
       };
 
-      const connectPromise = connect({
+      const connectPromise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -1311,7 +1312,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         throw new Error(`unexpected ${req.path}`);
       };
 
-      const front = await connect({
+      const front = await connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -1460,7 +1461,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         if (req.path === 'api/check') checkSends += 1;
         http.transport(req, done);
       };
-      const connectP = connect({
+      const connectP = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -1870,7 +1871,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
           if (req.path === 'api/time') timeSends += 1;
           http.transport(req, done);
         };
-        const connectP = connect({
+        const connectP = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,
@@ -2126,7 +2127,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
           }
           http.transport(req, done);
         };
-        const connectP = connect({
+        const connectP = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,
@@ -2152,7 +2153,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         oldSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
         await vi.advanceTimersByTimeAsync(BATCH_MS);
         expect(front.status.get().link).toBe('online');
-        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
+        expect(getLowClient(front).session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
 
         // Drop WS #1 and open reconnect WS #2 (link === 'connecting', target still Run A)
         oldSocket.close(1006, 'drop');
@@ -2161,7 +2162,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         expect(newSocket).not.toBe(oldSocket);
         newSocket.open();
         expect(front.status.get().link).toBe('connecting');
-        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
+        expect(getLowClient(front).session.currentTarget()).toEqual({ instance: 'x', run_id: '1' });
 
         // Queue all 4 ops while connecting on Run A
         const stopP = front.run.stop().catch((e: unknown) => e);
@@ -2184,7 +2185,7 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         );
         await vi.advanceTimersByTimeAsync(BATCH_MS);
         expect(front.status.get().link).toBe('connecting');
-        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: '2' });
+        expect(getLowClient(front).session.currentTarget()).toEqual({ instance: 'x', run_id: '2' });
         expect(opSends).toBe(0);
 
         return {

@@ -1,5 +1,5 @@
 import { BATCH_MS } from './connection';
-import { connect, createFront } from './front';
+import { connect, createFront, createFrontWithTransport, connectWithTransport } from './front';
 import { FakeHttp } from './testing/fake-http';
 import { FakeSocket, FakeWebSockets } from './testing/fake-web-socket';
 import {
@@ -82,7 +82,7 @@ describe('the front door: live watch and batch period options', () => {
     ): Promise<Rig & { sockets: FakeWebSockets }> {
       const sockets = new FakeWebSockets();
       const http = new FakeHttp();
-      const promise = connect({
+      const promise = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -133,7 +133,7 @@ describe('the front door: live watch and batch period options', () => {
         { watchPeriodMs: '20' as unknown as number },
       ]) {
         await expect(
-          connect({
+          connectWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             http: http.transport,
             socket: fake.factory,
@@ -141,7 +141,7 @@ describe('the front door: live watch and batch period options', () => {
           }),
         ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
         expect(() =>
-          createFront({
+          createFrontWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             http: http.transport,
             socket: fake.factory,
@@ -152,7 +152,7 @@ describe('the front door: live watch and batch period options', () => {
 
       for (const unknown of [{ batch_ms: 16 }, { watch_period_ms: 20 }]) {
         await expect(
-          connect({
+          connectWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             http: http.transport,
             socket: fake.factory,

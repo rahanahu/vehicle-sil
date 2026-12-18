@@ -1,8 +1,9 @@
+import { getLowClient } from './front-low';
 import { onItsWay } from './front-compose';
 import * as publicIndex from './index';
 import { actionError } from './front-actions';
 import { clientVariableBinder } from './client';
-import { connect } from './front';
+import { connect, connectWithTransport } from './front';
 import { ActionError, type Front } from './front-types';
 import { noteOf, noteReasonOf, writeFailure } from './front-variable';
 import { HttpError, type HttpTransport } from './http';
@@ -577,7 +578,7 @@ describe('the front door: a variable', () => {
       });
       expect(variable.get().problem?.code).toBe('rejected');
 
-      const binder = rig.front.low.variables.bind({ peer: 'Engine', name: 'engine.offset' });
+      const binder = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'engine.offset' });
       binder.write(33);
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 24 });
       await rig.deliver({
@@ -863,7 +864,7 @@ describe('the front door: a variable', () => {
     it('never shadows subsequent FrontVariable / enqueueVariables writes behind a settled VariableBinder status, and yields back on a newer binder edit', async () => {
       const rig = await withVariable(pausedState(1));
 
-      const binding = rig.front.low.variables.bind(
+      const binding = getLowClient(rig.front).variables.bind(
         { peer: 'Engine', name: 'engine.offset' },
         { visible: true },
       );
@@ -1346,7 +1347,7 @@ describe('the front door: a variable', () => {
         if (req.path === 'api/write') writeSends += 1;
         http.transport(req, done);
       };
-      const connectP = connect({
+      const connectP = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -1374,7 +1375,7 @@ describe('the front door: a variable', () => {
         socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
         await vi.advanceTimersByTimeAsync(100);
         expect(front.status.get().link).toBe('online');
-        expect(front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+        expect(getLowClient(front).session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
       }
 
       return {
@@ -1405,7 +1406,7 @@ describe('the front door: a variable', () => {
       );
       await vi.advanceTimersByTimeAsync(100);
       expect(ctx.front.status.get().link).toBe('connecting');
-      expect(ctx.front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+      expect(getLowClient(ctx.front).session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
 
       return { ...ctx, newSocket };
     }
@@ -1460,7 +1461,7 @@ describe('the front door: a variable', () => {
         });
         await vi.advanceTimersByTimeAsync(100);
         expect(ctx.front.status.get().link).toBe('connecting');
-        expect(ctx.front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-2' });
+        expect(getLowClient(ctx.front).session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-2' });
 
         // Legitimate write targeting Run B invoked after observing session(x-2)
         const freshP = invokeWrite(ctx.front, kind, 600);
@@ -1596,7 +1597,7 @@ describe('the front door: a variable', () => {
       {
         const ctx = await setupSpiedClient({ initialSync: false });
         expect(ctx.front.status.get().link).toBe('connecting');
-        expect(ctx.front.low.session.currentTarget()).toBeNull();
+        expect(getLowClient(ctx.front).session.currentTarget()).toBeNull();
 
         const p = ctx.front.variable('Engine.rpm').enqueue(540);
         expect(ctx.getWriteSends()).toBe(0);
@@ -1755,7 +1756,7 @@ describe('the front door: a variable', () => {
         }
         http.transport(req, done);
       };
-      const connectP = connect({
+      const connectP = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -1802,7 +1803,7 @@ describe('the front door: a variable', () => {
       );
       await vi.advanceTimersByTimeAsync(0);
       expect(ctx.front.status.get().link).toBe('connecting');
-      expect(ctx.front.low.session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+      expect(getLowClient(ctx.front).session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
       return { ...ctx, ws2 };
     }
 
@@ -1936,11 +1937,11 @@ describe('the front door: a variable', () => {
       'RC-02 (%s): post-connect offline drop refuses unconditionally with 0 HTTP POSTs even when currentInstance() is set',
       async (kind) => {
         const ctx = await setupBatchZeroClient();
-        expect(ctx.front.low.session.currentInstance()).toBe('x');
+        expect(getLowClient(ctx.front).session.currentInstance()).toBe('x');
         ctx.socket.close(1006, 'drop');
         await vi.advanceTimersByTimeAsync(0);
         expect(ctx.front.status.get().link).toBe('offline');
-        expect(ctx.front.low.session.currentInstance()).toBe('x');
+        expect(getLowClient(ctx.front).session.currentInstance()).toBe('x');
 
         await expect(invokeWrite(ctx.front, kind, 500)).rejects.toMatchObject({
           code: 'offline',
@@ -2014,7 +2015,7 @@ describe('the front door: a variable', () => {
 
     it('X1: serializes latest/explicit writes per key in monotonic entrySeq order, supersedes older unsent latest, and allows disjoint-key concurrency', async () => {
       const ctx = await setupBatchZeroClient();
-      const binding = ctx.front.low.variables.bind({ peer: 'Engine', name: 'rpm' });
+      const binding = getLowClient(ctx.front).variables.bind({ peer: 'Engine', name: 'rpm' });
       const vRpm = ctx.front.variable('Engine.rpm');
       const vPedal = ctx.front.variable('Brake.pedal');
 
@@ -2113,7 +2114,7 @@ describe('the front door: a variable', () => {
 
     it('FrontVariable.subscribe opens only 1 upstream VariableWatch and unsubscribed get() is reference-stable without bind()', async () => {
       const ctx = await setupBatchZeroClient();
-      const bindSpy = vi.spyOn(ctx.front.low.variables, 'bind');
+      const bindSpy = vi.spyOn(getLowClient(ctx.front).variables, 'bind');
       const v = ctx.front.variable('Engine.rpm');
 
       const g1 = v.get();
@@ -2163,7 +2164,7 @@ describe('the front door: a variable', () => {
           if (req.path === 'api/write') sentBodies.push(req.body);
           http.transport(req, done);
         };
-        const connectP = connect({
+        const connectP = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,
@@ -2180,7 +2181,7 @@ describe('the front door: a variable', () => {
         const socket = fake.last();
         socket.open();
         expect(front.status.get().link).toBe('connecting');
-        expect(front.low.session.currentTarget()).toBeNull();
+        expect(getLowClient(front).session.currentTarget()).toBeNull();
 
         let switched = false;
         const stopStatus = front.status.subscribe((s) => {
@@ -2240,7 +2241,7 @@ describe('the front door: a variable', () => {
           if (req.path === 'api/write') sentBodies.push(req.body);
           http.transport(req, done);
         };
-        const connectP = connect({
+        const connectP = connectWithTransport({
           baseUrl: 'http://127.0.0.1:1/',
           token: 'secret',
           waitForSync: false,
@@ -2257,7 +2258,7 @@ describe('the front door: a variable', () => {
         const socket = fake.last();
         socket.open();
         expect(front.status.get().link).toBe('connecting');
-        expect(front.low.session.currentTarget()).toBeNull();
+        expect(getLowClient(front).session.currentTarget()).toBeNull();
 
         const v = front.variable('Engine.rpm');
         const p =
@@ -2311,7 +2312,7 @@ describe('the front door: a variable', () => {
             if (req.path === 'api/write') sentBodies.push(req.body);
             http.transport(req, done);
           };
-          const connectP = connect({
+          const connectP = connectWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
             waitForSync: false,
@@ -2376,7 +2377,7 @@ describe('the front door: a variable', () => {
         {
           const http = new FakeHttp();
           const fake = new FakeWebSockets();
-          const connectP = connect({
+          const connectP = connectWithTransport({
             baseUrl: 'http://127.0.0.1:1/',
             token: 'secret',
             waitForSync: false,
@@ -2424,14 +2425,14 @@ describe('the front door: a variable', () => {
 
     it('C3A-R2-3: live WS resync setting ready=false while open blocks VariableBinder.evaluateFinalGate with 0 HTTP POSTs and offline/refused', async () => {
       const ctx = await setupBatchZeroClient();
-      const binder = clientVariableBinder(ctx.front.low)!;
+      const binder = clientVariableBinder(getLowClient(ctx.front))!;
 
       // Deliver WS { type: 'resync' }: connection.state stays 'open' and connectionEpoch/target stay unchanged,
       // while session.ready flips to false (status.link === 'connecting').
       ctx.socket.send({ type: 'resync' });
       await vi.advanceTimersByTimeAsync(0);
-      expect(ctx.front.low.connection.state.get()).toBe('open');
-      expect(ctx.front.low.session.ready.get()).toBe(false);
+      expect(getLowClient(ctx.front).connection.state.get()).toBe('open');
+      expect(getLowClient(ctx.front).session.ready.get()).toBe(false);
       expect(ctx.front.status.get().link).toBe('connecting');
 
       const res = await binder
@@ -2480,7 +2481,7 @@ describe('the front door: a variable', () => {
         }
         http.transport(req, done);
       };
-      const connectP = connect({
+      const connectP = connectWithTransport({
         baseUrl: 'http://127.0.0.1:1/',
         token: 'secret',
         waitForSync: false,
@@ -2557,7 +2558,7 @@ describe('the front door: a variable', () => {
       expect(v.get().write_status.kind).toBe('no-answer');
       expect(v.get().writing).toBe(false);
       expect(
-        clientVariableBinder(ctx.front.low)!.pending({ peer: 'Engine', name: 'rpm' }),
+        clientVariableBinder(getLowClient(ctx.front))!.pending({ peer: 'Engine', name: 'rpm' }),
       ).toBeNull();
       unsub();
       ctx.front.close();
@@ -2678,7 +2679,7 @@ describe('the front door: a variable', () => {
 
     it('RC-05 wire-order partial rejection: {"Engine.10": 1, "Engine.2": 2} indexes applied_writes=1 by Object.keys(grouped.Engine) (Mutant 3b-2 target)', async () => {
       const ctx = await setupRun(stateEvent(1));
-      const binder = clientVariableBinder(ctx.front.low)!;
+      const binder = clientVariableBinder(getLowClient(ctx.front))!;
       const v10 = ctx.front.variable('Engine.10');
       const v2 = ctx.front.variable('Engine.2');
 
@@ -2731,7 +2732,7 @@ describe('the front door: a variable', () => {
 
     it('RC-05 applied_writes edge cases (0, null, -1, >=n, 1.5) and uncertain peer states enforce strict failedOutcome & lossless phase', async () => {
       const ctx = await setupRun(stateEvent(1));
-      const binder = clientVariableBinder(ctx.front.low)!;
+      const binder = clientVariableBinder(getLowClient(ctx.front))!;
 
       const cases: readonly {
         seq: number;
@@ -2876,7 +2877,7 @@ describe('the front door: a variable', () => {
       expect(v.get().write_status).toEqual({ kind: 'queued', seq: 90, value: 55 });
 
       // 3. VariableBinder (binding.write / slider) stays passively queued while paused (never fails run-paused)
-      const binding = ctx.front.low.variables.bind({ peer: 'Engine', name: '2' });
+      const binding = getLowClient(ctx.front).variables.bind({ peer: 'Engine', name: '2' });
       binding.write(33);
       ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 91 });
       await vi.advanceTimersByTimeAsync(0);
@@ -3075,7 +3076,7 @@ describe('the front door: a variable', () => {
         await expect(wait50).resolves.toMatchObject({ seq: 110, applied_at_ms: 50 });
 
         // onItsWay uses paused_at_ns & time_epoch (sub-ms 9_999_999n < 10_000_000n stays onItsWay=true)
-        const session = ctx.front.low.session.session.get()!;
+        const session = getLowClient(ctx.front).session.session.get()!;
         expect(
           onItsWay({
             ...session,
@@ -3335,7 +3336,7 @@ describe('the front door: a variable', () => {
 
       // onItsWay() direct check + Front derived stores on run_until(1e305)
       const hugeSession = {
-        ...ctx.front.low.session.session.get()!,
+        ...getLowClient(ctx.front).session.session.get()!,
         lastCommand: {
           id: 1,
           name: 'run_until',
@@ -3347,7 +3348,7 @@ describe('the front door: a variable', () => {
           timeEpoch: 1,
         },
         launcherState: {
-          ...ctx.front.low.session.session.get()!.launcherState!,
+          ...getLowClient(ctx.front).session.session.get()!.launcherState!,
           paused: true,
           holding: false,
           paused_at_ms: 10,

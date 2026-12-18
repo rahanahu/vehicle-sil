@@ -1,3 +1,5 @@
+import { createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
 import { clientVariableBinder } from './client';
 import {
   ActionError,
@@ -216,7 +218,7 @@ describe('createMomentary', () => {
     sinkErrors = [];
     http = new FakeHttp();
     sockets = new FakeWebSockets();
-    front = createFront({
+    front = createFrontWithTransport({
       baseUrl: 'http://localhost:8080',
       autoConnect: false,
       http: http.transport,
@@ -225,7 +227,7 @@ describe('createMomentary', () => {
         sinkErrors.push(error);
       },
     });
-    front.low.connect();
+    getLowClient(front).connect();
     sockets.last().open();
     deliver = createStreamDeliver(() => sockets.last());
   });
@@ -909,7 +911,7 @@ describe('createMomentary', () => {
     expect(ctrlA.state.get().writing).toBe(false);
 
     // Subcase B: Run 1 'on' resolves late after Run 2 has already become active
-    const binder = clientVariableBinder(front.low)!;
+    const binder = clientVariableBinder(getLowClient(front))!;
     let resolveLateOn!: () => void;
     const origEnqueue = binder.enqueueExplicit.bind(binder);
     const enqueueSpy = vi.spyOn(binder, 'enqueueExplicit').mockImplementationOnce(
@@ -1197,7 +1199,7 @@ describe('createMomentary', () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      const binder = clientVariableBinder(front.low);
+      const binder = clientVariableBinder(getLowClient(front));
       expect(binder).toBeDefined();
       const tok = binder!.beginCompoundStep();
       expect(tok).not.toBeNull();
@@ -1219,7 +1221,7 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
     vi.useFakeTimers();
     http = new FakeHttp();
     sockets = new FakeWebSockets();
-    front = createFront({
+    front = createFrontWithTransport({
       baseUrl: 'http://localhost:8080',
       autoConnect: false,
       http: http.transport,
@@ -1228,7 +1230,7 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
         throw error;
       },
     });
-    front.low.connect();
+    getLowClient(front).connect();
     sockets.last().open();
     deliver = createStreamDeliver(() => sockets.last());
   });
@@ -1565,7 +1567,7 @@ describe('bindMomentary (Node-safe EventTarget tests)', () => {
 
   it('C3A-R2-6: prevents keepalive OFF after refused ON, preserves unknownOnActive across refused retry press, and handles close() while !canOff', async () => {
     await deliver(hello(1), synced(1));
-    const binder = clientVariableBinder(front.low)!;
+    const binder = clientVariableBinder(getLowClient(front))!;
 
     // 1) Refused ON (409) while held -> releaseAll({ keepalive: true }) & release(source, { keepalive: true }) send 0 OFFs and keep release_unconfirmed: false
     {

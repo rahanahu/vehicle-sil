@@ -1,3 +1,5 @@
+import { createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
 import { bindMomentary, createFront, createMomentary, type Front } from './index';
 import { fakeFront } from './elements/fake-front';
 import { FakeHttp } from './testing/fake-http';
@@ -43,7 +45,7 @@ describe('bindMomentary (Chromium real DOM)', () => {
     vi.useFakeTimers();
     http = new FakeHttp();
     sockets = new FakeWebSockets();
-    front = createFront({
+    front = createFrontWithTransport({
       baseUrl: 'http://localhost:8080',
       http: http.transport,
       socket: sockets.factory,
@@ -51,7 +53,7 @@ describe('bindMomentary (Chromium real DOM)', () => {
         throw error;
       },
     });
-    front.low.connect();
+    getLowClient(front).connect();
     sockets.last().open();
     deliver = createStreamDeliver(() => sockets.last());
   });

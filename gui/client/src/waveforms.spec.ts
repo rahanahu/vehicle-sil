@@ -1,3 +1,5 @@
+import { createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
 import {
   ActionError,
   createFront,
@@ -44,7 +46,7 @@ describe('createWaveforms', () => {
     vi.useFakeTimers();
     http = new FakeHttp();
     sockets = new FakeWebSockets();
-    front = createFront({
+    front = createFrontWithTransport({
       baseUrl: 'http://localhost:8080',
       http: http.transport,
       socket: sockets.factory,
@@ -52,7 +54,7 @@ describe('createWaveforms', () => {
         throw error;
       },
     });
-    client = front.low;
+    client = getLowClient(front);
     client.connect();
     sockets.last().open();
     deliver = createStreamDeliver(() => sockets.last());
