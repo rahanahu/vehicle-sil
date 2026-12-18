@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// The smallest client of the GUI server (vehicle-sil-gui) that uses the client library (gui/client). Plain JavaScript
-// that loads the library bundled into one file (ESM). It does what run.mjs does, but leaves connecting, reconnecting
-// and applying the summary and events to the library: it checks, starts a run, waits for the end while it reads the
-// state changes, and prints the result.
+// The smallest client of the GUI server (vehicle-sil-gui) that uses the low-level client library (gui/client /low).
+// Plain JavaScript that loads the built ESM low-level entry (with its sibling chunks/ directory). It does what run.mjs
+// does, but leaves connecting, reconnecting and applying the summary and events to the library: it checks, starts a
+// run, waits for the end while it reads the state changes, and prints the result.
 //
-//   (cd gui/web && npm run build:client)   # builds build/gui-client/vehicle-sil-gui-client.mjs
+//   (cd gui/web && npm run build:client)   # builds build/gui-client/vehicle-sil-gui-low.mjs (+ chunks/)
 //   VEHICLE_SIL_GUI_URL='<URL the server printed (with #token=)>' node examples/gui_client/run-with-library.mjs simulation.yaml --stop-at-ms 1000
 //
 // Pass the URL in the environment variable (on the command line, the token would show in the process list to other
-// users of the computer and stay in the shell history). The URL may also be the first argument. VEHICLE_SIL_GUI_CLIENT
-// overrides where the library file is.
+// users of the computer and stay in the shell history). The URL may also be the first argument. VEHICLE_SIL_GUI_LOW
+// (or VEHICLE_SIL_GUI_CLIENT) overrides where the low-level library file is.
 //
 // Exit codes: 0 the result is passed, 1 failed (check errors, a failed run, a server error, a timeout), 2 usage error.
 
@@ -53,10 +53,11 @@ if (typeof WebSocket === "undefined")
   usage(`Node ${process.versions.node} has no WebSocket: use Node 22 or later`);
 
 const library =
+  process.env.VEHICLE_SIL_GUI_LOW ??
   process.env.VEHICLE_SIL_GUI_CLIENT ??
   fileURLToPath(
     new URL(
-      "../../build/gui-client/vehicle-sil-gui-client.mjs",
+      "../../build/gui-client/vehicle-sil-gui-low.mjs",
       import.meta.url,
     ),
   );
