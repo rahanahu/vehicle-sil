@@ -258,11 +258,17 @@ export class WriteTracker {
       if (flight.linkEpoch === nextL) continue;
       this.inFlight.delete(flight);
       flight.reject(
-        new WriteError(
-          'no-answer',
-          'the WebSocket connection dropped before the answer to the write came: look at the values before writing again',
-          'disconnected',
-        ),
+        flight.dispatched
+          ? new WriteError(
+              'no-answer',
+              'the WebSocket connection dropped before the answer to the write came: look at the values before writing again',
+              'disconnected',
+            )
+          : new WriteError(
+              'refused',
+              'the WebSocket connection dropped before the write was sent',
+              'disconnected',
+            ),
       );
     }
     for (const tracker of [...this.trackers]) {
@@ -307,10 +313,15 @@ export class WriteTracker {
       if (force || flight.session !== session) {
         this.inFlight.delete(flight);
         flight.reject(
-          new WriteError(
-            'no-answer',
-            `the run ${flight.session} is over (another one has started): the result of the write did not come`,
-          ),
+          flight.dispatched
+            ? new WriteError(
+                'no-answer',
+                `the run ${flight.session} is over (another one has started): the result of the write did not come`,
+              )
+            : new WriteError(
+                'refused',
+                `the run ${flight.session} is over (another one has started): the write was not sent`,
+              ),
         );
       }
     }
@@ -794,6 +805,8 @@ export class WriteTracker {
       const request: HttpRequest = attachRequestHooks(
         { method: 'POST', path: 'api/write', body },
         {
+          beforeDispatch: () =>
+            this.inFlight.has(flight) ? null : new HttpError(0, 'aborted', null),
           onDispatch: () => {
             flight.dispatched = true;
           },

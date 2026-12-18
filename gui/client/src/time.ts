@@ -1,4 +1,4 @@
-import { HttpTransport, errorMessage } from './http';
+import { HttpError, HttpTransport, attachRequestHooks, errorMessage } from './http';
 import { ServerMessage, TimeCommand, TimeCommandName } from './protocol';
 import { sameRunTarget, type RunTarget } from './session';
 import { CommandView, SessionView, TimeView, isRunActive } from './session-state';
@@ -202,39 +202,53 @@ export class TimeControl implements ClientTime {
     this.pending.set(pending);
     clearTimeout(this.answerTimer);
     this.answerTimer = setTimeout(() => this.giveUp(pending), this.answerTimeoutMs);
-    this.transport(
+    let refusedBeforeDispatch = false;
+    const request = attachRequestHooks(
       { method: 'POST', path: 'api/time', body: { ...command, id, ...target } },
-      (outcome) => {
-        if (this.awaitingHttp.get() === pending) this.awaitingHttp.set(null);
-        if (outcome.ok) {
+      {
+        beforeDispatch: () => {
           if (
+            this.awaitingHttp.get() === pending &&
             this.pending.get() === pending &&
-            typeof outcome.body === 'object' &&
-            outcome.body !== null &&
-            'decision' in outcome.body &&
-            (outcome.body as { decision?: unknown }).decision !== undefined
+            sameRunTarget(this.currentTarget(), target)
           ) {
-            clearTimeout(this.answerTimer);
-            this.pending.set(null);
+            return null;
           }
-          return;
-        }
-        if (this.pending.get() !== pending) return;
-        clearTimeout(this.answerTimer);
-        this.pending.set(null); // Not sent: no launcher answer will come
-        if (!sameRunTarget(this.currentTarget(), target)) return;
-        this.failureValue.set({
-          target,
-          report: {
-            kind: 'server',
-            message: errorMessage(outcome.error),
-            command: pending.command,
-            session: target.run_id,
-          },
-        });
+          refusedBeforeDispatch = true;
+          return new HttpError(0, 'aborted', null);
+        },
       },
     );
-    return { sent: true };
+    this.transport(request, (outcome) => {
+      if (this.awaitingHttp.get() === pending) this.awaitingHttp.set(null);
+      if (outcome.ok) {
+        if (
+          this.pending.get() === pending &&
+          typeof outcome.body === 'object' &&
+          outcome.body !== null &&
+          'decision' in outcome.body &&
+          (outcome.body as { decision?: unknown }).decision !== undefined
+        ) {
+          clearTimeout(this.answerTimer);
+          this.pending.set(null);
+        }
+        return;
+      }
+      if (this.pending.get() !== pending) return;
+      clearTimeout(this.answerTimer);
+      this.pending.set(null); // Not sent: no launcher answer will come
+      if (!sameRunTarget(this.currentTarget(), target)) return;
+      this.failureValue.set({
+        target,
+        report: {
+          kind: 'server',
+          message: errorMessage(outcome.error),
+          command: pending.command,
+          session: target.run_id,
+        },
+      });
+    });
+    return refusedBeforeDispatch ? { sent: false, reason: 'no-session' } : { sent: true };
   }
 
   /** Stops the wait timer and stops waiting for the answer (when the client closes). */

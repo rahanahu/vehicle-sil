@@ -2406,6 +2406,380 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
       globalThis.WebSocket = origWebSocket;
     }
   });
+
+  it('guards WriteTracker and TimeControl pre-dispatch against settled flights on standalone close, serialization close, and WS drop in token()', async () => {
+    const baseUrl = 'http://127.0.0.1:8000/';
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+
+    const makeRunningHello = (streamSeq = 1) =>
+      helloMsg({
+        stream_seq: streamSeq,
+        session: summary(
+          { id: '1', launcher_state: stateEvent(1, { time_epoch: 1 }, { pause: ok }) },
+          '1',
+        ),
+        allowed: serverAllowed(1, alreadyRunning, ok, ok),
+      });
+
+    try {
+      // 1. Standalone createClient(): client.close() inside token() during variables.write / variables.enqueue
+      //    -> 0 POST /api/write, WriteError refused/closed, 0 leaked timers, and reconnect + subsequent write works.
+      for (const method of ['write', 'enqueue'] as const) {
+        const posts: string[] = [];
+        let armed = false;
+        const sockets: {
+          open: () => void;
+          receive: (msg: unknown) => void;
+          drop: () => void;
+        }[] = [];
+
+        globalThis.WebSocket = class FakeWs {
+          onopen: (() => void) | null = null;
+          onmessage: ((e: { data: string }) => void) | null = null;
+          onclose: ((e: { code: number; reason: string; wasClean: boolean }) => void) | null = null;
+          readyState = 0;
+          constructor() {
+            sockets.push({
+              open: () => {
+                this.readyState = 1;
+                this.onopen?.();
+              },
+              receive: (msg: unknown) => {
+                this.onmessage?.({ data: JSON.stringify(msg) });
+              },
+              drop: () => {
+                this.readyState = 3;
+                this.onclose?.({ code: 1006, reason: 'dropped', wasClean: false });
+              },
+            });
+          }
+          send() {
+            return undefined;
+          }
+          close() {
+            this.readyState = 3;
+          }
+        } as unknown as typeof globalThis.WebSocket;
+
+        globalThis.fetch = (async (u: string | URL | Request) => {
+          const pathname = new URL(String(u)).pathname;
+          posts.push(pathname);
+          return new Response(JSON.stringify({ run_id: '1', operation: 1, all_queued: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as typeof globalThis.fetch;
+
+        const client = createClient({
+          baseUrl,
+          batchMs: 0,
+          token: () => {
+            if (armed) {
+              armed = false;
+              client.close();
+            }
+            return 'tok';
+          },
+        });
+        try {
+          client.connect();
+          const ws1 = sockets.at(-1)!;
+          ws1.open();
+          ws1.receive(makeRunningHello(1));
+          ws1.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          ws1.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
+          await vi.advanceTimersByTimeAsync(0);
+
+          armed = true;
+          const err = await client.variables[method]({ Engine: { rpm: 99 } }).catch(
+            (e: unknown) => e,
+          );
+          expect(posts, `standalone ${method} close in token`).toEqual([]);
+          expect(err, `standalone ${method} err`).toBeInstanceOf(WriteError);
+          expect(err, `standalone ${method} shape`).toMatchObject({
+            kind: 'refused',
+            code: 'closed',
+            message: 'the client was closed before the write was sent',
+          });
+          expect(vi.getTimerCount(), `standalone ${method} timers`).toBe(0);
+
+          // Standalone client.connect() still works after close()
+          client.connect();
+          const ws2 = sockets.at(-1)!;
+          expect(sockets.length).toBe(2);
+          ws2.open();
+          ws2.receive(makeRunningHello(1));
+          ws2.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          ws2.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
+          await vi.advanceTimersByTimeAsync(0);
+
+          const queued = await client.variables.enqueue({ Engine: { rpm: 100 } });
+          expect(queued.seq).toBe(1);
+          expect(posts, `standalone ${method} after reconnect`).toEqual(['/api/write']);
+        } finally {
+          client.close();
+        }
+        expect(vi.getTimerCount(), `standalone ${method} final timers`).toBe(0);
+      }
+
+      // 2. Standalone createClient(): client.close() inside toJSON() or getter during variables.write
+      //    -> 0 POST /api/write, WriteError refused/closed, 0 leaked timers.
+      for (const trigger of ['toJSON', 'getter'] as const) {
+        const posts: string[] = [];
+        let wsOpen!: () => void;
+        let wsReceive!: (msg: unknown) => void;
+
+        globalThis.WebSocket = class FakeWs {
+          onopen: (() => void) | null = null;
+          onmessage: ((e: { data: string }) => void) | null = null;
+          readyState = 0;
+          constructor() {
+            wsOpen = () => {
+              this.readyState = 1;
+              this.onopen?.();
+            };
+            wsReceive = (msg: unknown) => {
+              this.onmessage?.({ data: JSON.stringify(msg) });
+            };
+          }
+          send() {
+            return undefined;
+          }
+          close() {
+            this.readyState = 3;
+          }
+        } as unknown as typeof globalThis.WebSocket;
+
+        globalThis.fetch = (async (u: string | URL | Request) => {
+          posts.push(new URL(String(u)).pathname);
+          return new Response(JSON.stringify({ run_id: '1', operation: 1, all_queued: true }), {
+            status: 200,
+          });
+        }) as typeof globalThis.fetch;
+
+        const client = createClient({ baseUrl, batchMs: 0, token: () => 'tok' });
+        try {
+          client.connect();
+          wsOpen();
+          wsReceive(makeRunningHello(1));
+          wsReceive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          wsReceive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
+          await vi.advanceTimersByTimeAsync(0);
+
+          const payload =
+            trigger === 'toJSON'
+              ? {
+                  Engine: {
+                    rpm: {
+                      toJSON() {
+                        client.close();
+                        return 99;
+                      },
+                    } as unknown as number,
+                  },
+                }
+              : {
+                  Engine: {
+                    get rpm() {
+                      client.close();
+                      return 99;
+                    },
+                  },
+                };
+
+          const err = await client.variables.write(payload).catch((e: unknown) => e);
+          expect(posts, `standalone ${trigger} close`).toEqual([]);
+          expect(err, `standalone ${trigger} err`).toBeInstanceOf(WriteError);
+          expect(err, `standalone ${trigger} shape`).toMatchObject({
+            kind: 'refused',
+            code: 'closed',
+            message: 'the client was closed before the write was sent',
+          });
+          expect(vi.getTimerCount(), `standalone ${trigger} timers`).toBe(0);
+        } finally {
+          client.close();
+        }
+      }
+
+      // 3. createFront(): ws.onclose() synchronously inside token() during front.variable('Engine.rpm').write(77)
+      //    -> 0 POST /api/write, disconnected/refused, 0 leaked timers; post-dispatch ws.onclose() -> 1 POST, unknown.
+      {
+        const posts: string[] = [];
+        let dropInToken = false;
+        let lastWs!: {
+          open: () => void;
+          receive: (msg: unknown) => void;
+          drop: () => void;
+        };
+
+        globalThis.WebSocket = class FakeWs {
+          onopen: (() => void) | null = null;
+          onmessage: ((e: { data: string }) => void) | null = null;
+          onclose: ((e: { code: number; reason: string; wasClean: boolean }) => void) | null = null;
+          readyState = 0;
+          constructor() {
+            lastWs = {
+              open: () => {
+                this.readyState = 1;
+                this.onopen?.();
+              },
+              receive: (msg: unknown) => {
+                this.onmessage?.({ data: JSON.stringify(msg) });
+              },
+              drop: () => {
+                this.readyState = 3;
+                this.onclose?.({ code: 1006, reason: 'dropped', wasClean: false });
+              },
+            };
+          }
+          send() {
+            return undefined;
+          }
+          close() {
+            this.readyState = 3;
+          }
+        } as unknown as typeof globalThis.WebSocket;
+
+        const pendingFetchResolvers: ((r: Response) => void)[] = [];
+        globalThis.fetch = (async (u: string | URL | Request) => {
+          const pathname = new URL(String(u)).pathname;
+          if (pathname === '/api/app') {
+            return new Response(JSON.stringify(app()), { status: 200 });
+          }
+          posts.push(pathname);
+          return new Promise<Response>((resolve) => {
+            pendingFetchResolvers.push(resolve);
+          });
+        }) as typeof globalThis.fetch;
+
+        const front = createFront({
+          baseUrl,
+          batchMs: 0,
+          token: () => {
+            if (dropInToken) {
+              dropInToken = false;
+              lastWs.drop();
+            }
+            return 'tok';
+          },
+        });
+        try {
+          lastWs.open();
+          lastWs.receive(makeRunningHello(1));
+          lastWs.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          lastWs.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
+          await vi.advanceTimersByTimeAsync(0);
+          expect(front.status.get().link).toBe('online');
+
+          dropInToken = true;
+          const err = await front
+            .variable('Engine.rpm')
+            .write(77)
+            .catch((e: unknown) => e);
+          expect(posts).toEqual([]);
+          expect(err).toBeInstanceOf(ActionError);
+          expect(err).toMatchObject({ code: 'disconnected', outcome: 'refused' });
+          // Only the WebSocket reconnect timer (1) may exist — zero HTTP timeout timers leaked
+          expect(vi.getTimerCount()).toBe(1);
+
+          // Reconnect and verify post-dispatch WS drop still reports unknown after 1 POST /api/write
+          await vi.advanceTimersByTimeAsync(1_000);
+          lastWs.open();
+          lastWs.receive(makeRunningHello(1));
+          lastWs.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          lastWs.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
+          await vi.advanceTimersByTimeAsync(0);
+          expect(front.status.get().link).toBe('online');
+
+          const postWriteP = front
+            .variable('Engine.rpm')
+            .write(78)
+            .catch((e: unknown) => e);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(posts).toEqual(['/api/write']);
+          lastWs.drop();
+          const postErr = await postWriteP;
+          expect(postErr).toBeInstanceOf(ActionError);
+          expect(postErr).toMatchObject({ code: 'disconnected', outcome: 'unknown' });
+        } finally {
+          for (const resolve of pendingFetchResolvers) {
+            resolve(new Response(JSON.stringify({ run_id: '1', operation: 1 }), { status: 200 }));
+          }
+          await vi.advanceTimersByTimeAsync(0);
+          front.close();
+        }
+        expect(vi.getTimerCount()).toBe(0);
+      }
+
+      // 4. Adjacent TimeControl.send(): standalone createClient().close() inside token() -> 0 POST /api/time, 0 timers
+      {
+        const posts: string[] = [];
+        let armed = false;
+        let wsOpen!: () => void;
+        let wsReceive!: (msg: unknown) => void;
+
+        globalThis.WebSocket = class FakeWs {
+          onopen: (() => void) | null = null;
+          onmessage: ((e: { data: string }) => void) | null = null;
+          readyState = 0;
+          constructor() {
+            wsOpen = () => {
+              this.readyState = 1;
+              this.onopen?.();
+            };
+            wsReceive = (msg: unknown) => {
+              this.onmessage?.({ data: JSON.stringify(msg) });
+            };
+          }
+          send() {
+            return undefined;
+          }
+          close() {
+            this.readyState = 3;
+          }
+        } as unknown as typeof globalThis.WebSocket;
+
+        globalThis.fetch = (async (u: string | URL | Request) => {
+          posts.push(new URL(String(u)).pathname);
+          return new Response(JSON.stringify({ run_id: '1', command: { command: 'pause' } }), {
+            status: 200,
+          });
+        }) as typeof globalThis.fetch;
+
+        const client = createClient({
+          baseUrl,
+          batchMs: 0,
+          token: () => {
+            if (armed) {
+              armed = false;
+              client.close();
+            }
+            return 'tok';
+          },
+        });
+        try {
+          client.connect();
+          wsOpen();
+          wsReceive(makeRunningHello(1));
+          wsReceive({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 1 });
+          await vi.advanceTimersByTimeAsync(0);
+
+          armed = true;
+          const res = client.time.pause();
+          expect(res).toEqual({ sent: false, reason: 'no-session' });
+          expect(posts).toEqual([]);
+          expect(client.time.state.get().sending).toBeNull();
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          client.close();
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
 });
 
 // Unused import suppression check for protocol example builder if needed
