@@ -1008,7 +1008,10 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         target: { instance: 'x', run_id: '2' },
         result: null,
       });
-      expect(getLowClient(rig.front).session.currentTarget()).toEqual({ run_id: '2', instance: 'x' });
+      expect(getLowClient(rig.front).session.currentTarget()).toEqual({
+        run_id: '2',
+        instance: 'x',
+      });
     });
 
     it('L1: untargeted stop() before start() while connecting does NOT future-reserve onto the subsequent start()', async () => {

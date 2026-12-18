@@ -2,7 +2,7 @@ import { createFrontWithTransport } from './front';
 import { getLowClient, registerFrontLow } from './front-low';
 import type { GuiClient } from './client';
 import { BATCH_MS, backoffMs } from './connection';
-import { ActionError, createFront } from './index';
+import { ActionError } from './index';
 import { WATCH_PERIOD_MS } from './low';
 import type {
   Front,
@@ -270,7 +270,9 @@ describe('watchVariables', () => {
     // Throwing listener on immediate: true cleans up its watch and listeners before rethrowing
     watchSpy.mockRestore();
     let closeCount = 0;
-    const realWatch = getLowClient(rig.front).variables.watch.bind(getLowClient(rig.front).variables);
+    const realWatch = getLowClient(rig.front).variables.watch.bind(
+      getLowClient(rig.front).variables,
+    );
     vi.spyOn(getLowClient(rig.front).variables, 'watch').mockImplementation((refs, opts) => {
       const w = realWatch(refs, opts);
       return {
@@ -741,10 +743,7 @@ describe('watchVariables', () => {
         };
       },
     } as unknown as Front;
-    registerFrontLow(
-      stubFront,
-      (stubFront as unknown as { low: GuiClient }).low,
-    );
+    registerFrontLow(stubFront, (stubFront as unknown as { low: GuiClient }).low);
 
     const snaps: VariableGroupSnapshot<{
       rpm: string;
@@ -1204,10 +1203,7 @@ describe('watchVariables', () => {
       clock: { get: () => ({ sim_ms: null }), subscribe: () => () => undefined },
       variable: () => ({}),
     } as unknown as Front;
-    registerFrontLow(
-      brokenFront,
-      (brokenFront as unknown as { low: GuiClient }).low,
-    );
+    registerFrontLow(brokenFront, (brokenFront as unknown as { low: GuiClient }).low);
 
     expect(() =>
       createVariableGroup(brokenFront, { a: 'Engine.rpm' }).subscribe(() => undefined, {

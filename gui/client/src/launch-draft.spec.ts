@@ -1,6 +1,6 @@
 import { getLowClient, registerFrontLow } from './front-low';
 import { BATCH_MS } from './connection';
-import { connect, connectWithTransport } from './front';
+import { connectWithTransport } from './front';
 import { ActionError, type AbortSignalLike } from './front-types';
 import { HttpError } from './http';
 import { createLaunchDraft, type LaunchDraft, type LaunchDraftStartOptions } from './launch-draft';

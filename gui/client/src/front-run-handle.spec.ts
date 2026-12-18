@@ -2,7 +2,7 @@ import { getLowClient } from './front-low';
 import { createLaunchDraft } from './launch-draft';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
-import { connect, createFront, createFrontWithTransport, connectWithTransport } from './front';
+import { createFrontWithTransport, connectWithTransport } from './front';
 import { ActionError } from './front-types';
 import type { HttpTransport } from './http';
 import { createFrontFromClient } from './internal';
@@ -805,7 +805,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       const unsub = getLowClient(rig.front).run.starting.subscribe((busy) => {
         if (busy) return;
         unsub();
-        void getLowClient(rig.front).run.start({ file: 'other.yaml', disable: [] }).catch(() => undefined);
+        void getLowClient(rig.front)
+          .run.start({ file: 'other.yaml', disable: [] })
+          .catch(() => undefined);
         rig.http.expectOne('api/run').flush(null, { status: 409, statusText: 'Conflict' });
       });
       req.flush(target);

@@ -1,5 +1,5 @@
 import { BATCH_MS } from './connection';
-import { connect, createFront, createFrontWithTransport, connectWithTransport } from './front';
+import { connect, createFrontWithTransport, connectWithTransport } from './front';
 import { FakeHttp } from './testing/fake-http';
 import { FakeSocket, FakeWebSockets } from './testing/fake-web-socket';
 import {

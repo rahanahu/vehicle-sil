@@ -10,7 +10,7 @@ import {
 } from './can';
 import { clearJ1939DecodeCache, getJ1939DecodeCacheSize } from './can-j1939';
 import { createClient } from './client';
-import { createFront, createFrontWithTransport } from './front';
+import { createFrontWithTransport } from './front';
 import type { CanSummary } from './protocol';
 import { FakeWebSockets } from './testing/fake-web-socket';
 

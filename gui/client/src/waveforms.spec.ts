@@ -1,6 +1,6 @@
 import { createFrontWithTransport } from './front';
 import { getLowClient } from './front-low';
-import { ActionError, createFront } from './index';
+import { ActionError } from './index';
 import { createWaveforms } from './ui';
 import type { Front, VariableRef } from './index';
 import type { GuiClient } from './low';

@@ -17,7 +17,7 @@ import {
 import { makeJ1939Item, makeQueryItem, makeRetention } from './can-query-test-helpers';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
-import { connect, connectWithTransport } from './front';
+import { connectWithTransport } from './front';
 import {
   ANSWER_MS,
   helloMsg,

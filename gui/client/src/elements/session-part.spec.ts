@@ -1427,7 +1427,6 @@ describe('<vsil-config-select>', () => {
     expect(session.draft.get().file).toBe('a.yaml');
 
     // Explicit .draft sharing across two sessions on a real Front with FakeHttp + FakeWebSockets.
-    const real = await vi.importActual<typeof import('../index')>('../index');
     const example = (name: string) =>
       (buildProtocolExample(name) as { response: Record<string, unknown> }).response;
     const http = new FakeHttp();

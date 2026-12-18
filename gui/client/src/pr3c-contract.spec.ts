@@ -1,6 +1,6 @@
 import { getLowClient } from './front-low';
 import { clientVariableBinder } from './client';
-import { createFront, watch, createFrontWithTransport } from './front';
+import { watch, createFrontWithTransport } from './front';
 import { createMomentary } from './ui';
 import type { FrontConnectionOptions, RangeInputLike, VariableGroupSnapshot } from './index';
 import { createPanelVariableHandle } from './panel';
@@ -1026,7 +1026,9 @@ describe('PR3c contract reproducers and regressions', () => {
       const thr = rig.front.variable('Engine.throttle');
       const stop1 = thr.subscribe(() => undefined, { periodMs: 100 });
       await rig.turn();
-      const origWatch = getLowClient(rig.front).variables.watch.bind(getLowClient(rig.front).variables);
+      const origWatch = getLowClient(rig.front).variables.watch.bind(
+        getLowClient(rig.front).variables,
+      );
       const watchSpy = vi
         .spyOn(getLowClient(rig.front).variables, 'watch')
         .mockImplementationOnce(() => {
@@ -1763,7 +1765,10 @@ describe('PR3c contract reproducers and regressions', () => {
       await rig.deliver(makeReadyVarsMsg('1'));
       const throttle = rig.front.variable('Engine.throttle');
       const mode = rig.front.variable('Engine.mode');
-      const lowThrottle = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+      const lowThrottle = getLowClient(rig.front).variables.bind({
+        peer: 'Engine',
+        name: 'throttle',
+      });
       const stopVar = throttle.subscribe(() => undefined);
 
       try {
@@ -1949,7 +1954,10 @@ describe('PR3c contract reproducers and regressions', () => {
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
         const group = rig.front.variables({ throttle: 'Engine.throttle' });
-        const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         const ac = new AbortController();
         let abortedOnSending20 = false;
 
@@ -2168,7 +2176,10 @@ describe('PR3c contract reproducers and regressions', () => {
           await rig.deliver(makeReadyVarsMsg('1'));
           const throttle = rig.front.variable('Engine.throttle');
           const group = rig.front.variables({ throttle: 'Engine.throttle' });
-          const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+          const lowBind = getLowClient(rig.front).variables.bind({
+            peer: 'Engine',
+            name: 'throttle',
+          });
           let triggered40 = false;
 
           const stopVar = throttle.subscribe((v) => {
@@ -3064,7 +3075,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         const observedStatuses: { kind: string; value?: unknown }[] = [];
         const stop = throttle.subscribe((v) => {
           observedStatuses.push({
@@ -3155,7 +3169,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         try {
           throttle.writeLatest(10);
           const post10 = rig.http.expectOne('api/write');
@@ -3191,7 +3208,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         try {
           throttle.writeLatest(10, { atMs: 500, late: 'reject' });
           const post10 = rig.http.expectOne('api/write');
@@ -3265,7 +3285,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         try {
           throttle.writeLatest(10, { atMs: 500, late: 'reject' });
           const post10 = rig.http.expectOne('api/write');
@@ -3454,7 +3477,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         const binder = clientVariableBinder(getLowClient(rig.front))!;
         let triggered = false;
         const expectedKind = outcome === 'applied' ? 'applied' : 'failed';
@@ -3513,7 +3539,10 @@ describe('PR3c contract reproducers and regressions', () => {
         const rig = await running();
         await rig.deliver(makeReadyVarsMsg('1'));
         const throttle = rig.front.variable('Engine.throttle');
-        const lowBind = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'throttle' });
+        const lowBind = getLowClient(rig.front).variables.bind({
+          peer: 'Engine',
+          name: 'throttle',
+        });
         const binder = clientVariableBinder(getLowClient(rig.front))!;
         let triggered = false;
 

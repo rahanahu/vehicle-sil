@@ -49,7 +49,7 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
 | Rules that the library does not enforce for you | "[Rules for building a screen](#rules-for-building-a-screen)" |
 | Using the API without a screen | "[Use from tools without a screen](#use-from-tools-without-a-screen)" |
 | Opening an existing local timeline file in the browser | Open `/timeline/` on the running GUI server (`--web` included) and use **Open a file** (see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)") |
-| Querying live or retained CAN and J1939 history via the SDK | `createCanQueryController()` (`@vehicle-sil/gui-client/can`) and `getLowClient(front).queryCanFrames()` / `queryCanJ1939Messages()` (`@vehicle-sil/gui-client/low`) (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-frontlowquerycanframes)) |
+| Querying live or retained CAN and J1939 history via the SDK | `createCanQueryController()` (`@vehicle-sil/gui-client/can`) and `getLowClient(front).queryCanFrames()` / `queryCanJ1939Messages()` (`@vehicle-sil/gui-client/low`) (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-getlowclient)) |
 | Control `reason.code`, `caution.code`, and `--time-policy` | "[Control reason codes, caution codes, and `--time-policy`](#control-reason-codes-caution-codes-and---time-policy)" |
 
 ### Get the library

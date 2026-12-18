@@ -6,7 +6,7 @@ import { scope } from './test-scope';
 // Zero fakeFront() mocks for write lifecycle: all write state derives from real createFront + VariableBinder + bindRange + createMomentary.
 import { userEvent } from 'vitest/browser';
 import { settle } from '../testing/elements-harness';
-import { ActionError, createFront } from '../index';
+import { ActionError } from '../index';
 import type { Front } from '../index';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';

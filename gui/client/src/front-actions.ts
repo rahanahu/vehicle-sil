@@ -801,7 +801,11 @@ export class FrontActions {
   readConfig(options: { file?: string } = {}): Promise<ConfigText> {
     if (this.disposed) {
       return Promise.reject(
-        new ActionError('closed', 'the client was closed before reading the configuration', 'refused'),
+        new ActionError(
+          'closed',
+          'the client was closed before reading the configuration',
+          'refused',
+        ),
       );
     }
     const named = options.file ?? this.src.initialFile();
@@ -815,7 +819,11 @@ export class FrontActions {
   saveConfig(options: { file?: string; text: string; stamp: string | null }): Promise<SavedConfig> {
     if (this.disposed) {
       return Promise.reject(
-        new ActionError('closed', 'the client was closed before saving the configuration', 'refused'),
+        new ActionError(
+          'closed',
+          'the client was closed before saving the configuration',
+          'refused',
+        ),
       );
     }
     const file = options.file ?? this.src.initialFile();

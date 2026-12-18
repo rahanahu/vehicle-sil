@@ -179,23 +179,20 @@ export function fetchFrontTimeline(
       reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    deps.http(
-      { method: 'GET', path, ...(signal ? { signal } : {}) },
-      (outcome) => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener('abort', onAbort);
-        if (!outcome.ok) {
-          if (outcome.error.status === 0 && !outcome.error.timedOut && signal?.aborted) {
-            reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
-            return;
-          }
-          reject(actionError(outcome.error));
+    deps.http({ method: 'GET', path, ...(signal ? { signal } : {}) }, (outcome) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      if (!outcome.ok) {
+        if (outcome.error.status === 0 && !outcome.error.timedOut && signal?.aborted) {
+          reject(new ActionError('aborted', 'the timeline request was aborted', 'unknown'));
           return;
         }
-        resolve(outcome.body);
-      },
-    );
+        reject(actionError(outcome.error));
+        return;
+      }
+      resolve(outcome.body);
+    });
   });
 }
 

@@ -1,6 +1,13 @@
 import { getLowClient } from './front-low';
 import { BATCH_MS } from './connection';
-import { connect, createFront, until, watch, createFrontWithTransport, connectWithTransport } from './front';
+import {
+  connect,
+  createFront,
+  until,
+  watch,
+  createFrontWithTransport,
+  connectWithTransport,
+} from './front';
 import { ActionError } from './front-types';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -590,10 +597,14 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       expect((conflict as ActionError).message).not.toContain('secret-2');
 
       await expect(
-        connectWithTransport('http://127.0.0.1:8765/', { baseUrl: 'http://127.0.0.1:9999/' } as never),
+        connectWithTransport('http://127.0.0.1:8765/', {
+          baseUrl: 'http://127.0.0.1:9999/',
+        } as never),
       ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
 
-      await expect(connectWithTransport('http://127.0.0.1:8765/', null as never)).rejects.toMatchObject({
+      await expect(
+        connectWithTransport('http://127.0.0.1:8765/', null as never),
+      ).rejects.toMatchObject({
         code: 'invalid-argument',
         outcome: 'refused',
       });

@@ -1,7 +1,7 @@
 import { getLowClient } from './front-low';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
-import { connect, connectWithTransport } from './front';
+import { connectWithTransport } from './front';
 import { makeVariable } from './front-variable';
 import { Control } from './front-types';
 import { FakeHttp } from './testing/fake-http';
@@ -98,7 +98,9 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
         { type: 'synced', run_id: '1', last_seq: null },
       );
 
-      const w1 = getLowClient(rig.front).variables.watch([{ peer: 'Engine', name: 'rpm' }], { history: 10 });
+      const w1 = getLowClient(rig.front).variables.watch([{ peer: 'Engine', name: 'rpm' }], {
+        history: 10,
+      });
       await rig.turn();
 
       await rig.deliver(

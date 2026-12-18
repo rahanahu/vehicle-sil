@@ -1,6 +1,6 @@
 import { exportCan } from './can-actions';
 import { createClient } from './client';
-import { createFront, createFrontWithTransport } from './front';
+import { createFrontWithTransport } from './front';
 import { ActionError } from './front-types';
 import { HttpError } from './http';
 import type { CanExportCreateResponse } from './can-public';

@@ -36,7 +36,6 @@ import {
   readCanCodecsListResponse,
   readCanRowDecodeSummary,
 } from './protocol-public';
-import { createFront } from './index';
 import { FakeHttp } from './testing/fake-http';
 
 const SAMPLE_CODEC_FILE: CanCodecInfo = {

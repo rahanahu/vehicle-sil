@@ -1,12 +1,7 @@
 import { createFrontWithTransport } from './front';
 import { getLowClient } from './front-low';
 import { GuiClient, clientVariableBinder } from './client';
-import {
-  ActionError,
-  createFront,
-  until,
-  watch,
-} from './index';
+import { ActionError, until, watch } from './index';
 import { createVariableEditor, createWaveforms } from './ui';
 import type { Front } from './index';
 import { isHolding } from './session-state';

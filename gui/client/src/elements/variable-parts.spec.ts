@@ -18,7 +18,7 @@ import {
   makeVariablesSummary,
 } from '../testing/variables-harness';
 import { userEvent } from 'vitest/browser';
-import { ActionError, createFront } from '../index';
+import { ActionError } from '../index';
 import type { Front, ValueCondition, VariableInfo } from '../index';
 import { fakeFront, viewOf } from './fake-front';
 import { scope } from './test-scope';

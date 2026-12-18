@@ -609,8 +609,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   const onError = options.onError ?? reportToConsole;
   const origin = options.origin ?? defaultOrigin(baseUrl);
   let sealed = false;
-  const closedClientError = () =>
-    new ActionError('closed', 'the client was closed', 'refused');
+  const closedClientError = () => new ActionError('closed', 'the client was closed', 'refused');
   const rawHttp = options.http ?? fetchTransport({ baseUrl, token, origin });
   const http: HttpTransport = (request, done) => {
     if (sealed) {
@@ -843,8 +842,7 @@ export function buildClient(options: ClientOptions): ClientParts {
         sealed
           ? Promise.reject(new WriteError('closed', 'the client was closed', 'closed'))
           : variables.write(writes, writeOptions),
-      bind: (ref, bindOptions) =>
-        sealed ? closedBinding(ref) : binder.bind(ref, bindOptions),
+      bind: (ref, bindOptions) => (sealed ? closedBinding(ref) : binder.bind(ref, bindOptions)),
       [RUN_EPOCH]: () => variables.runEpoch(),
     } as InternalClientVariables,
     can: {
@@ -975,50 +973,56 @@ export function buildClient(options: ClientOptions): ClientParts {
       sealed
         ? Promise.reject(closedClientError())
         : canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanSummaryPath(runId),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanRunSummary,
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanSummaryPath(runId),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanRunSummary,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     queryCanFrames: (runId, params, reqOptions) =>
       sealed
         ? Promise.reject(closedClientError())
         : canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanFramesQueryPath(runId, params),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanFramesQuery,
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanFramesQueryPath(runId, params),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanFramesQuery,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     getCanBuckets: (runId, params, reqOptions) =>
       sealed
         ? Promise.reject(closedClientError())
         : canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanBucketsQueryPath(runId, params),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanBuckets,
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanBucketsQueryPath(runId, params),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanBuckets,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     getCanLatest: (runId, paramsOrOptions, reqOptions) => {
       if (sealed) return Promise.reject(closedClientError());
       const callerSignal = reqOptions?.signal ?? paramsOrOptions?.signal;
@@ -1041,34 +1045,38 @@ export function buildClient(options: ClientOptions): ClientParts {
       sealed
         ? Promise.reject(closedClientError())
         : canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanJ1939MessagesPath(runId, params),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanJ1939Messages,
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanJ1939MessagesPath(runId, params),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanJ1939Messages,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     getCanJ1939MessageDetail: (runId, seq, reqOptions) =>
       sealed
         ? Promise.reject(closedClientError())
         : canConcurrencyGate.run(
-        (signal) =>
-          call(
-            {
-              method: 'GET',
-              path: buildCanJ1939MessageDetailPath(runId, seq),
-              signal,
-              ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
-            },
-            readCanJ1939MessageDetail,
+            (signal) =>
+              call(
+                {
+                  method: 'GET',
+                  path: buildCanJ1939MessageDetailPath(runId, seq),
+                  signal,
+                  ...(reqOptions?.timeoutMs !== undefined
+                    ? { timeoutMs: reqOptions.timeoutMs }
+                    : {}),
+                },
+                readCanJ1939MessageDetail,
+              ),
+            reqOptions?.signal,
           ),
-        reqOptions?.signal,
-      ),
     listCanCodecs: (network, reqOptions) =>
       call(
         {

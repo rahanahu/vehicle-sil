@@ -1,7 +1,7 @@
 import { getLowClient } from './front-low';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
-import { connect, connectWithTransport } from './front';
+import { connectWithTransport } from './front';
 import { actionError } from './front-actions';
 import { ActionError } from './front-types';
 import { HttpError, HttpRequest, HttpTransport, fetchTransport } from './http';
@@ -759,7 +759,10 @@ describe('PR2 regressions', () => {
         run_id: '2',
         result: null,
       });
-      expect(getLowClient(rig.front).session.currentTarget()).toEqual({ run_id: '2', instance: 'x' });
+      expect(getLowClient(rig.front).session.currentTarget()).toEqual({
+        run_id: '2',
+        instance: 'x',
+      });
     });
   });
 
@@ -781,7 +784,9 @@ describe('PR2 regressions', () => {
         { type: 'synced', run_id: '1', last_seq: null },
       );
 
-      const w1 = getLowClient(rig.front).variables.watch([{ peer: 'Engine', name: 'rpm' }], { history: 10 });
+      const w1 = getLowClient(rig.front).variables.watch([{ peer: 'Engine', name: 'rpm' }], {
+        history: 10,
+      });
       await rig.turn();
 
       await rig.deliver(

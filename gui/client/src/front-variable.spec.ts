@@ -3,7 +3,7 @@ import { onItsWay } from './front-compose';
 import * as publicIndex from './index';
 import { actionError } from './front-actions';
 import { clientVariableBinder } from './client';
-import { connect, connectWithTransport } from './front';
+import { connectWithTransport } from './front';
 import { ActionError, type Front } from './front-types';
 import { noteOf, noteReasonOf, writeFailure } from './front-variable';
 import { HttpError, type HttpTransport } from './http';
@@ -578,7 +578,10 @@ describe('the front door: a variable', () => {
       });
       expect(variable.get().problem?.code).toBe('rejected');
 
-      const binder = getLowClient(rig.front).variables.bind({ peer: 'Engine', name: 'engine.offset' });
+      const binder = getLowClient(rig.front).variables.bind({
+        peer: 'Engine',
+        name: 'engine.offset',
+      });
       binder.write(33);
       rig.http.expectOne('api/write').flush({ run_id: '1', operation: 24 });
       await rig.deliver({
@@ -1375,7 +1378,10 @@ describe('the front door: a variable', () => {
         socket.send({ type: 'synced', stream_seq: 2, run_id: 'x-1', last_seq: 1 });
         await vi.advanceTimersByTimeAsync(100);
         expect(front.status.get().link).toBe('online');
-        expect(getLowClient(front).session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+        expect(getLowClient(front).session.currentTarget()).toEqual({
+          instance: 'x',
+          run_id: 'x-1',
+        });
       }
 
       return {
@@ -1406,7 +1412,10 @@ describe('the front door: a variable', () => {
       );
       await vi.advanceTimersByTimeAsync(100);
       expect(ctx.front.status.get().link).toBe('connecting');
-      expect(getLowClient(ctx.front).session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+      expect(getLowClient(ctx.front).session.currentTarget()).toEqual({
+        instance: 'x',
+        run_id: 'x-1',
+      });
 
       return { ...ctx, newSocket };
     }
@@ -1461,7 +1470,10 @@ describe('the front door: a variable', () => {
         });
         await vi.advanceTimersByTimeAsync(100);
         expect(ctx.front.status.get().link).toBe('connecting');
-        expect(getLowClient(ctx.front).session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-2' });
+        expect(getLowClient(ctx.front).session.currentTarget()).toEqual({
+          instance: 'x',
+          run_id: 'x-2',
+        });
 
         // Legitimate write targeting Run B invoked after observing session(x-2)
         const freshP = invokeWrite(ctx.front, kind, 600);
@@ -1803,7 +1815,10 @@ describe('the front door: a variable', () => {
       );
       await vi.advanceTimersByTimeAsync(0);
       expect(ctx.front.status.get().link).toBe('connecting');
-      expect(getLowClient(ctx.front).session.currentTarget()).toEqual({ instance: 'x', run_id: 'x-1' });
+      expect(getLowClient(ctx.front).session.currentTarget()).toEqual({
+        instance: 'x',
+        run_id: 'x-1',
+      });
       return { ...ctx, ws2 };
     }
 

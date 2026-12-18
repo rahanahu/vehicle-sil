@@ -13,7 +13,7 @@ import {
   formatCanDataHex,
   formatCanIdHexCached,
 } from './can-j1939';
-import { CanLatestAccumulator, CanLatestEntry, MAX_CAN_LATEST_KEYS } from './can-latest';
+import { CanLatestAccumulator, MAX_CAN_LATEST_KEYS } from './can-latest';
 import type { ConnectionState } from './connection';
 import type {
   CanDropCounts,

@@ -1,6 +1,6 @@
 import type { AbortSignalLike } from './abort-signal';
 import { getLowClient } from './front-low';
-import { connect, connectWithTransport } from './front';
+import { connectWithTransport } from './front';
 import { ActionError } from './front-types';
 import { HttpError, HttpTransport, fetchTransport } from './http';
 import { FakeHttp } from './testing/fake-http';
@@ -1679,7 +1679,10 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
         );
         await vi.advanceTimersByTimeAsync(100);
         expect(ctx.front.status.get().link).toBe('connecting');
-        expect(getLowClient(ctx.front).session.currentTarget()).toEqual({ instance: 'x', run_id: '2' });
+        expect(getLowClient(ctx.front).session.currentTarget()).toEqual({
+          instance: 'x',
+          run_id: '2',
+        });
 
         // Caller now clicks stop() / forceStop() for Run B before synced completes
         const stop2 = ctx.front.run.stop();

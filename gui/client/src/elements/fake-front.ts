@@ -389,7 +389,10 @@ export function fakeFront(): FakeFront {
       truncated: false,
     })),
     scenarios: vi.fn<
-      (options?: { file?: string; signal?: import('../abort-signal').AbortSignalLike }) => Promise<ScenarioFile[]>
+      (options?: {
+        file?: string;
+        signal?: import('../abort-signal').AbortSignalLike;
+      }) => Promise<ScenarioFile[]>
     >(async () => [{ path: 'scenarios/a.yaml', name: 'a.yaml', title: null }]),
     lowScenarios: vi.fn(
       async (
@@ -1051,10 +1054,6 @@ export function fakeFront(): FakeFront {
         ...[...variableMap.values()].map((v) => v.cell),
       ].reduce((sum, cell) => sum + cell.listeners.size, 0) + activeWatches.size,
   };
-  registerFrontLow(
-    front as unknown as Front,
-    fakeLow as unknown as GuiClient,
-    () => fakeClosed,
-  );
+  registerFrontLow(front as unknown as Front, fakeLow as unknown as GuiClient, () => fakeClosed);
   return front as unknown as FakeFront;
 }

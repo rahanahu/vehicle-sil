@@ -1455,8 +1455,7 @@ export function createFrontWithTransport(
 /** Internal test-only helper allowing fake transport injection into `open()`. Never exported publicly. */
 export function connectWithTransport(
   optionsOrUrl:
-    | (Omit<InternalConnectWithTransportOptions, 'baseUrl'> & { baseUrl?: string })
-    | string,
+    (Omit<InternalConnectWithTransportOptions, 'baseUrl'> & { baseUrl?: string }) | string,
   extraOptions?: Omit<InternalConnectWithTransportOptions, 'baseUrl'> & {
     readonly baseUrl?: never;
   },

@@ -1,7 +1,7 @@
 import { createFrontWithTransport } from './front';
 import { getLowClient } from './front-low';
 import { clientVariableBinder } from './client';
-import { ActionError, createFront } from './index';
+import { ActionError } from './index';
 import { HttpError } from './low';
 import { bindMomentary, createMomentary } from './ui';
 import type { Front } from './index';

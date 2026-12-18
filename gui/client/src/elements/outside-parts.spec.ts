@@ -1,6 +1,6 @@
 import { createFrontWithTransport } from '../front';
 import { scope } from './test-scope';
-import { ActionError, createFront } from '../index';
+import { ActionError } from '../index';
 import type { CheckResult, ConnectEntry, Finding, Outside } from '../index';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';

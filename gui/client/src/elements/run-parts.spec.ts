@@ -12,7 +12,7 @@ import {
 } from '../testing/front-harness';
 import { buildProtocolExample } from '../testing/protocol-fixtures';
 import { userEvent } from 'vitest/browser';
-import { ActionError, createFront } from '../index';
+import { ActionError } from '../index';
 import { fakeFront, ok, refused } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';

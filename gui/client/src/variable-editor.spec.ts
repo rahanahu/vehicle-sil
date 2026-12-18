@@ -1,6 +1,6 @@
 import { createFrontWithTransport } from './front';
 import { getLowClient } from './front-low';
-import { ActionError, createFront } from './index';
+import { ActionError } from './index';
 import { createVariableEditor } from './ui';
 import type { Front } from './index';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN } from './variables';

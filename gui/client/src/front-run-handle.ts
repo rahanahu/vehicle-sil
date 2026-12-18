@@ -527,47 +527,47 @@ class RunHandleImpl implements RunHandle {
         this.registry.deps.isClosed()
           ? () => undefined
           : subscribeReadable(
-          {
-            get: getStatus,
-            subscribeRaw: (fn) => {
-              if (this.statusSubCount === 0) {
-                this.statusSubCount = 1;
-                try {
-                  this.statusUpstreamUnsubs = [
-                    this.registry.deps.status.subscribe(refreshStatus),
-                    this.registry.deps.clock.subscribe(refreshStatus),
-                    this.registry.deps.timelineUrl.subscribe(refreshStatus),
-                    this.registry.revision.subscribe(refreshStatus),
-                  ];
-                  const initial = this.computeStatus();
-                  this.statusPeeked = initial;
-                  this.statusCell.set(initial);
-                } catch (err) {
-                  this.teardownStatusUpstream();
-                  throw err;
-                }
-              } else {
-                this.statusSubCount += 1;
-              }
-              let done = false;
-              const off = this.statusCell.subscribe((val) => {
-                if (done || val === null) return;
-                fn(val);
-              });
-              return () => {
-                if (done) return;
-                done = true;
-                off();
-                this.statusSubCount -= 1;
-                if (this.statusSubCount === 0) {
-                  this.teardownStatusUpstream();
-                }
-              };
-            },
-          },
-          listener,
-          options,
-        ),
+              {
+                get: getStatus,
+                subscribeRaw: (fn) => {
+                  if (this.statusSubCount === 0) {
+                    this.statusSubCount = 1;
+                    try {
+                      this.statusUpstreamUnsubs = [
+                        this.registry.deps.status.subscribe(refreshStatus),
+                        this.registry.deps.clock.subscribe(refreshStatus),
+                        this.registry.deps.timelineUrl.subscribe(refreshStatus),
+                        this.registry.revision.subscribe(refreshStatus),
+                      ];
+                      const initial = this.computeStatus();
+                      this.statusPeeked = initial;
+                      this.statusCell.set(initial);
+                    } catch (err) {
+                      this.teardownStatusUpstream();
+                      throw err;
+                    }
+                  } else {
+                    this.statusSubCount += 1;
+                  }
+                  let done = false;
+                  const off = this.statusCell.subscribe((val) => {
+                    if (done || val === null) return;
+                    fn(val);
+                  });
+                  return () => {
+                    if (done) return;
+                    done = true;
+                    off();
+                    this.statusSubCount -= 1;
+                    if (this.statusSubCount === 0) {
+                      this.teardownStatusUpstream();
+                    }
+                  };
+                },
+              },
+              listener,
+              options,
+            ),
     };
 
     this.time = {

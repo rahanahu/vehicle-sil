@@ -49,7 +49,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | ライブラリが代行しないルール | 「[画面を作るときのルール](#画面を作るときのルール)」 |
 | 画面なしで API を使う方法 | 「[画面のないツールから使う](#画面のないツールから使う)」 |
 | 既存のローカルタイムラインファイルをブラウザで開く | 起動中の GUI サーバーの `/timeline/`（`--web` 時も利用可）を開き、**ファイルを開く** で読み込む（「[自分の画面に時間の軸を置く](#自分の画面に時間の軸を置く)」） |
-| SDK からライブまたは保持済み CAN・J1939 履歴を照会する | `createCanQueryController()`（`@vehicle-sil/gui-client/can`）および `getLowClient(front).queryCanFrames()`・`queryCanJ1939Messages()`（`@vehicle-sil/gui-client/low`）（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollerfrontlowquerycanframes)） |
+| SDK からライブまたは保持済み CAN・J1939 履歴を照会する | `createCanQueryController()`（`@vehicle-sil/gui-client/can`）および `getLowClient(front).queryCanFrames()`・`queryCanJ1939Messages()`（`@vehicle-sil/gui-client/low`）（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollergetlowclient)） |
 | 操作の `reason.code`・`caution.code` と `--time-policy` | 「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」 |
 
 ### ライブラリを入手する

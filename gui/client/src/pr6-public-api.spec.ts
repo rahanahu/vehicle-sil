@@ -24,19 +24,16 @@ import { buildProtocolExample } from './testing/protocol-fixtures';
 import {
   ANSWER_MS,
   alreadyRunning,
-  commandEvent,
   defaultRuntime,
   helloMsg,
   launcherAllowed,
   notRunning,
   ok,
-  pausedState,
   refusal,
   serverAllowed,
   startOk,
   stateEvent,
   summary,
-  timeEvent,
   useFrontHarness,
 } from './testing/front-harness';
 
@@ -271,7 +268,12 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     batchReq.flush({ run_id: '1', operation: 2, all_queued: true });
     await rig.turn();
     const stepReq = http.expectOne('api/time');
-    expect(stepReq.request.body).toMatchObject({ command: 'step', ms: 50, run_id: '1', instance: 'x' });
+    expect(stepReq.request.body).toMatchObject({
+      command: 'step',
+      ms: 50,
+      run_id: '1',
+      instance: 'x',
+    });
     stepReq.flush(timeDecision('step', 3, 150));
     await deliver(event(pausedWithTime(3, 150, 3), '1'));
     const stepWindow = await stepP;
@@ -455,11 +457,18 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     expect(wReq.request.body).toMatchObject({
       writes: { Engine: { throttle: 70, torque: 45 } },
     });
-    expect((wReq.request.body as { writes: Record<string, unknown> }).writes['Brake']).toBeUndefined();
+    expect(
+      (wReq.request.body as { writes: Record<string, unknown> }).writes['Brake'],
+    ).toBeUndefined();
     wReq.flush({ run_id: '1', operation: 1, all_queued: true });
     await rig.turn();
     const stepReq = rig.http.expectOne('api/time');
-    expect(stepReq.request.body).toMatchObject({ command: 'step', ms: 20, run_id: '1', instance: 'x' });
+    expect(stepReq.request.body).toMatchObject({
+      command: 'step',
+      ms: 20,
+      run_id: '1',
+      instance: 'x',
+    });
     stepReq.flush(timeDecision('step', 3, 220));
     await rig.deliver(event(pausedWithTime(3, 220, 3), '1'));
     const win = await stepP;
@@ -490,7 +499,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
         allowed: serverAllowed(1, alreadyRunning, ok, ok),
       }),
     );
-    socket.send({ ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]), stream_seq: 2 });
+    socket.send({
+      ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]),
+      stream_seq: 2,
+    });
     socket.send({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: null });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
 
@@ -530,7 +542,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     const exportErrP = exportCan(front, '1', { format: 'asc' }).catch((e: unknown) => e);
     http
       .expectOne('api/runs/1/can/exports')
-      .flush({ error: { code: 'not-found', message: 'run not recorded' } }, { status: 404, statusText: 'Not Found' });
+      .flush(
+        { error: { code: 'not-found', message: 'run not recorded' } },
+        { status: 404, statusText: 'Not Found' },
+      );
     const exportErr = await exportErrP;
     expect(exportErr).toBeInstanceOf(ActionError);
     expect(exportErr).toMatchObject({ code: 'not-found', outcome: 'refused' });
@@ -539,7 +554,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     const lowExportErrP = low.createCanExport('1', { format: 'asc' }).catch((e: unknown) => e);
     http
       .expectOne('api/runs/1/can/exports')
-      .flush({ error: { code: 'not-found', message: 'run not recorded' } }, { status: 404, statusText: 'Not Found' });
+      .flush(
+        { error: { code: 'not-found', message: 'run not recorded' } },
+        { status: 404, statusText: 'Not Found' },
+      );
     const lowExportErr = await lowExportErrP;
     expect(lowExportErr).toBeInstanceOf(HttpError);
     expect(lowExportErr).not.toBeInstanceOf(ActionError);
@@ -547,7 +565,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     const decodeErrP = decodeCanBatch(front, { items: [] }).catch((e: unknown) => e);
     http
       .expectOne('api/can-codecs/decode-batch')
-      .flush({ error: { code: 'unavailable', message: 'codec unavailable' } }, { status: 503, statusText: 'Unavailable' });
+      .flush(
+        { error: { code: 'unavailable', message: 'codec unavailable' } },
+        { status: 503, statusText: 'Unavailable' },
+      );
     expect(await decodeErrP).toBeInstanceOf(ActionError);
 
     // 2. Dispose both /ui and /can extensions -> Front keeps working normally
@@ -555,7 +576,9 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     canCtrl.dispose();
 
     const cfgP = front.configs();
-    http.expectOne('api/configs').flush({ files: [{ path: 'sim.yaml', simulation: true }], truncated: false });
+    http
+      .expectOne('api/configs')
+      .flush({ files: [{ path: 'sim.yaml', simulation: true }], truncated: false });
     expect((await cfgP).files).toHaveLength(1);
 
     // 3. #822: Unknown-outcome start never auto-resends
@@ -577,7 +600,13 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     await vi.advanceTimersByTimeAsync(0);
     const runAttempt = http.expectOne('api/run');
     runAttempt.flush(
-      { error: { code: 'command-timeout', message: 'run_start timed out', detail: { mutated: true } } },
+      {
+        error: {
+          code: 'command-timeout',
+          message: 'run_start timed out',
+          detail: { mutated: true },
+        },
+      },
       { status: 504, statusText: 'Gateway Timeout' },
     );
     const startUnknownErr = await startUnknownP;
@@ -596,46 +625,102 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
     expect(socket.closedByClient).toBe(true);
 
     // Every factory rejects synchronously before transport
-    expect(() => front.createManualInputs()).toThrow(expect.objectContaining({ code: 'closed', outcome: 'refused' }));
-    expect(() => front.createLaunchDraft()).toThrow(expect.objectContaining({ code: 'closed', outcome: 'refused' }));
-    expect(() => front.createSpeedPreference()).toThrow(expect.objectContaining({ code: 'closed', outcome: 'refused' }));
-    expect(() => front.createRunInputLifetime()).toThrow(expect.objectContaining({ code: 'closed', outcome: 'refused' }));
+    expect(() => front.createManualInputs()).toThrow(
+      expect.objectContaining({ code: 'closed', outcome: 'refused' }),
+    );
+    expect(() => front.createLaunchDraft()).toThrow(
+      expect.objectContaining({ code: 'closed', outcome: 'refused' }),
+    );
+    expect(() => front.createSpeedPreference()).toThrow(
+      expect.objectContaining({ code: 'closed', outcome: 'refused' }),
+    );
+    expect(() => front.createRunInputLifetime()).toThrow(
+      expect.objectContaining({ code: 'closed', outcome: 'refused' }),
+    );
 
     // Every Front async path rejects with closed/refused and emits 0 HTTP requests
-    await expect(front.saveScenario({ file: 'a.yaml', text: 'x: 1' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(front.saveConfig({ file: 'sim.yaml', text: '', stamp: null })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(front.readConfig({ file: 'sim.yaml' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.saveScenario({ file: 'a.yaml', text: 'x: 1' })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(
+      front.saveConfig({ file: 'sim.yaml', text: '', stamp: null }),
+    ).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.readConfig({ file: 'sim.yaml' })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
     await expect(front.configs()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(front.canMonitor.status()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.canMonitor.status()).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
     await expect(
       front.canMonitor.start({ registry_uri: 'silkit://127.0.0.1:8500', networks: ['CAN1'] }),
     ).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(front.canMonitor.ready()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(front.canMonitor.stop()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(exportCan(front, '1', { format: 'asc' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(decodeCanBatch(front, { items: [] })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.canMonitor.ready()).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(front.canMonitor.stop()).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(exportCan(front, '1', { format: 'asc' })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(decodeCanBatch(front, { items: [] })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
     await expect(front.run.start()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
     await expect(front.run.stop()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
     await expect(front.time.pause()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(front.variable('Engine.rpm').enqueue(5)).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(front.enqueueVariables({ 'Engine.rpm': 5 })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(front.variable('Engine.rpm').enqueue(5)).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(front.enqueueVariables({ 'Engine.rpm': 5 })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
 
     // Borrowed getLowClient(front) is ALSO permanently sealed (0 reconnects, 0 HTTP sends, 0 subscriptions)
     const borrowedLow = getLowClient(front);
     expect(borrowedLow).toBe(low);
     borrowedLow.connect();
     expect(fake.sockets.length).toBe(socketsBeforeClose);
-    await expect(borrowedLow.saveScenario({ file: 'a.yaml', text: 'x: 1' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(borrowedLow.saveConfig({ file: 'sim.yaml', text: '', stamp: null })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(borrowedLow.saveScenario({ file: 'a.yaml', text: 'x: 1' })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(
+      borrowedLow.saveConfig({ file: 'sim.yaml', text: '', stamp: null }),
+    ).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
     await expect(
       borrowedLow.startCanMonitor({ registry_uri: 'silkit://127.0.0.1:8500', networks: ['CAN1'] }),
     ).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(borrowedLow.stopCanMonitor()).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(borrowedLow.createCanExport('1', { format: 'asc' })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(borrowedLow.decodeCanBatch({ items: [] })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
-    await expect(borrowedLow.run.start({ file: 'sim.yaml', disable: [] })).rejects.toMatchObject({ code: 'closed', outcome: 'refused' });
+    await expect(borrowedLow.stopCanMonitor()).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(borrowedLow.createCanExport('1', { format: 'asc' })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(borrowedLow.decodeCanBatch({ items: [] })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
+    await expect(borrowedLow.run.start({ file: 'sim.yaml', disable: [] })).rejects.toMatchObject({
+      code: 'closed',
+      outcome: 'refused',
+    });
     expect(borrowedLow.time.pause()).toEqual({ sent: false, reason: 'no-session' });
-    await expect(borrowedLow.variables.enqueue({ Engine: { rpm: 5 } })).rejects.toBeInstanceOf(WriteError);
+    await expect(borrowedLow.variables.enqueue({ Engine: { rpm: 5 } })).rejects.toBeInstanceOf(
+      WriteError,
+    );
 
     // New subscriptions on Front and borrowed low are no-ops (even with immediate: true) and open 0 watches
     let subCalls = 0;
@@ -712,7 +797,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
       why: null,
       writing: false,
       problem: null,
-      condition: { kind: 'live' as const, reading: { value: 1, sampleMs: 10, simMs: 10, paused: false } },
+      condition: {
+        kind: 'live' as const,
+        reading: { value: 1, sampleMs: 10, simMs: 10, paused: false },
+      },
       block: null,
       write_phase: 'idle' as const,
       write_status: { kind: 'idle' as const },
