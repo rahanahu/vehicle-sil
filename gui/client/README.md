@@ -4,7 +4,7 @@
 
 Zero-dependency TypeScript client library and custom elements for the `vehicle-sil-gui` server. Runs in browsers and Node.js 22+.
 
-Use this page for onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and embedding the 21 `vsil-*` custom elements across Vanilla JS/TS, Angular, React, Vue, and Svelte. For the low-level `createClient()` API, `variables.bind()`, full export tables, wire-adjacent details, and contributor tests, see [docs/gui-client-low-level.md](../../docs/gui-client-low-level.md).
+Use this page for onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and embedding the `vsil-*` custom elements across Vanilla JS/TS, Angular, React, Vue, and Svelte. For the low-level `createClient()` API, `variables.bind()`, full export tables, wire-adjacent details, and contributor tests, see [docs/gui-client-low-level.md](../../docs/gui-client-low-level.md).
 
 **Desktop input.** Use a mouse, a keyboard, or both. Touch, multitouch, pen input and combinations involving them are unsupported. They can still trigger actions, including writes or a stop on a replacement run.
 
@@ -19,7 +19,7 @@ In a closed shadow tree, let keyboard events reach the control. If a host hides 
 - [The front door (`connect()`)](#the-front-door-connect)
 - [Recipes](#recipes)
 - [Parts (custom elements)](#parts-custom-elements)
-- [Framework setup (5 frameworks)](#framework-setup-5-frameworks)
+- [Framework setup](#framework-setup)
 - [Migrating from v0.12.0](#migrating-from-v0120)
 - [Low-level API and see also](#low-level-api-and-see-also)
 
@@ -57,7 +57,7 @@ Where to find the built artifacts:
 | `panel.d.ts`                           | `<tools>/client/panel.d.ts`                           | `npm run build:client` -> `build/gui-client/panel.d.ts`                          |
 | `vehicle-sil-gui-client-<version>.tgz` | `<tools>/client/vehicle-sil-gui-client-<version>.tgz` | `npm run pack:client` -> `build/gui-client/vehicle-sil-gui-client-<version>.tgz` |
 
-Package subpaths (`package.json` `exports`, 13 entrypoints):
+Package subpaths (`package.json` `exports`):
 
 | Import path                            | Purpose                                                                                                                                                                                                                                                                                                                                                                             |
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -66,7 +66,7 @@ Package subpaths (`package.json` `exports`, 13 entrypoints):
 | `@vehicle-sil/gui-client/can`          | Historical/run CAN log analysis, decoding, and export (`createCanQueryController`, `createCanRowDecodeCache`, `decodeCanBatch`, `exportCan`, `CanLatestAccumulator`, scrollback/bucket/latest helpers, J1939 helpers, `matchesRawCanId`, `matchesJ1939Pgn`, codec error helpers); borrows `Front` and preserves `ActionError` translation                                           |
 | `@vehicle-sil/gui-client/low`          | DOM-free low-level `createClient`, `createFrontWithTransport`, `getLowClient`, same `ActionError`, raw `HttpError`/`WriteError`, `parseServerUrl`, `takeToken`, `fetchTransport`, `webSocketFactory`, session-state helpers, timeout/batch constants, and direct `GuiClient` request types                                                                                          |
 | `@vehicle-sil/gui-client/protocol`     | DOM-free curated public wire surface (`PROTOCOL_VERSION`, `PHASES`, `ProtocolError`, public wire types, `read*`/`build*` helpers, `normalizeCanMonitorRegistryUri`, `severityRank`)                                                                                                                                                                                                 |
-| `@vehicle-sil/gui-client/elements`     | Registers the 21 `vsil-*` custom elements; exports `setReasonText`, `setUiText`, `DEFAULT_UI_TEXT`, element classes, `VsilElementContracts`, and write-event detail types (`WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`)                                                                                                                                       |
+| `@vehicle-sil/gui-client/elements`     | Registers the `vsil-*` custom elements; exports `setReasonText`, `setUiText`, `DEFAULT_UI_TEXT`, element classes, `VsilElementContracts`, and write-event detail types (`WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`)                                                                                                                                          |
 | `@vehicle-sil/gui-client/elements.css` | Optional zero-build baseline stylesheet (`[hidden]`, `:host([hidden])`, `.tabnum`, default `<vsil-*>` spacing, distinct `.vsil-caution` vs error styling, `@media (forced-colors: active)`); also served at `/vsil/vehicle-sil-elements.css`                                                                                                                                        |
 | `@vehicle-sil/gui-client/vite`         | Zero-dependency `vehicleSilViteProxy(targetOrOptions?)` returning a Vite `server.proxy` map forwarding `/api`, `/ws` (`ws: true`), `/vsil`, `/timeline`, `/panels`, and `/can-exports` to `vehicle-sil-gui`                                                                                                                                                                         |
 | `@vehicle-sil/gui-client/panel`        | Hot-reload-safe custom panel helpers (`definePanel`, `mountPanel`, `createPanelVariableHandle`) and `PanelVariableHandle` (`get()` snapshot with `display_value`, `display_enum_label`, `enum_label`, `items`, `write_phase`, `problem`; `writeLatest()`, `enqueue()`, `write()`, `bindRange()`) types (standalone `/vsil/panel.d.ts` also bundled)                                 |
@@ -590,7 +590,7 @@ For inline/batch signal decoding behind one revision-fenced LRU cache, combine t
 
 ## Parts (custom elements)
 
-`@vehicle-sil/gui-client/elements` defines 21 light-DOM custom elements. Pair them with the optional baseline stylesheet (`/vsil/vehicle-sil-elements.css` or `@vehicle-sil/gui-client/elements.css`) for `[hidden]`, `.tabnum`, spacing, `.vsil-caution` vs error styling, 6-phase `[data-write-status]` / `[data-release-unconfirmed="true"]`, and `forced-colors` support. Every HTML attribute has a matching camelCase JS property (including boolean `noUnit`, `startPaused`, `recordCan`, `recordEvents`, `freeRun`, `allowWhilePaused`, falsy `value={false}` / `value={0}`, and numeric `stepMs` / `periodMs` / `watchPeriodMs`) so they bind cleanly in plain HTML and in Angular, React, Vue, and Svelte templates.
+`@vehicle-sil/gui-client/elements` defines the light-DOM custom elements. Pair them with the optional baseline stylesheet (`/vsil/vehicle-sil-elements.css` or `@vehicle-sil/gui-client/elements.css`) for `[hidden]`, `.tabnum`, spacing, `.vsil-caution` vs error styling, 6-phase `[data-write-status]` / `[data-release-unconfirmed="true"]`, and `forced-colors` support. Every HTML attribute has a matching camelCase JS property (including boolean `noUnit`, `startPaused`, `recordCan`, `recordEvents`, `freeRun`, `allowWhilePaused`, falsy `value={false}` / `value={0}`, and numeric `stepMs` / `periodMs` / `watchPeriodMs`) so they bind cleanly in plain HTML and in Angular, React, Vue, and Svelte templates.
 
 | Element                  | What it shows or does                                                                                                                                                                                                                                                                                                                                                             | Attributes / JS properties                                                                                                                                                                                                                                                      | Custom events                            |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
@@ -645,7 +645,7 @@ For inline/batch signal decoding behind one revision-fenced LRU cache, combine t
 `<vsil-timeline>` fetches the timeline JSON through the authenticated client (`client.timeline()`, falling back to `src` only on custom `Front` implementations without `timeline()`) and sets `data` and `hidden` on the `<vehicle-sil-timeline>` inside it (adding a default element if you omit one). When `timeline_url` becomes `null` (or the element disconnects), it aborts any in-flight fetch, sets `data = null` and removes `src` to release memory, hides the child, and sets `data-timeline="none"`. When a timeline is present, it sets `data-timeline="shown"` if `<vehicle-sil-timeline>` is defined; otherwise it sets `data-timeline="missing-element"`, logs a one-time `console.warn`, and flips to `shown` automatically once `<vehicle-sil-timeline>` is defined. Load the timeline script separately (`<script src="/timeline/vehicle-sil-timeline.js">` or `import '@vehicle-sil/gui-client/timeline'`).
 
 ```ts
-import '@vehicle-sil/gui-client/elements'; // defines the 21 parts
+import '@vehicle-sil/gui-client/elements'; // defines the parts
 import { setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
 
 setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
@@ -702,9 +702,9 @@ While idle, use `owner.speedPreference.setPreferred(2)` for the next run. During
 
 `<vsil-connect network="ETH_EXT">` fetches `connections()` lazily when opened (never on page load or Tab focus), updates `LaunchDraft` (`setConnect()`), schedules canonical `check()`, and reverts unlisted targets to `none` with `data-reverted`. Set `time_policy` from script via `session.draft.update({ time_policy: 'free' })`. `<vsil-outside>` renders `client.outside` rows (both external `--connect` bridges and `role: bridge` participants from `check.raw.time_lock.because`) with `data-network`, `data-condition`, `data-role`, and `data-nothing-received`.
 
-## Framework setup (5 frameworks)
+## Framework setup
 
-All 5 environments below are compiled and smoke-tested against the real packed `.tgz` in CI (`npm --prefix gui/web run verify:consumers`).
+All environments below are compiled and smoke-tested against the real packed `.tgz` in CI (`npm --prefix gui/web run verify:consumers`).
 
 ### Vanilla JS / TypeScript
 
@@ -868,7 +868,7 @@ export class ThrottleScreenComponent {
 
 ### React 18 and 19
 
-Import `@vehicle-sil/gui-client/react` once (for example in `src/main.tsx` or `src/env.d.ts`) to register JSX types for all 21 `vsil-*` parts and `<vehicle-sil-timeline>`.
+Import `@vehicle-sil/gui-client/react` once (for example in `src/main.tsx` or `src/env.d.ts`) to register JSX types for all `vsil-*` parts and `<vehicle-sil-timeline>`.
 
 ```tsx
 import { useEffect, useRef } from 'react';
@@ -1182,9 +1182,9 @@ speed.dispose();
 void lifetime;
 ```
 
-### 2. Purpose-split subpaths (13 package entrypoints)
+### 2. Purpose-split subpaths
 
-Imports outside the 5 root runtime values move to dedicated subpaths across the 13 `package.json` `exports`: `.`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./elements.css`, `./panel`, `./timeline`, `./vite`, `./react`, `./vue`, and `./svelte`.
+Imports outside the 5 root runtime values move to dedicated subpaths across the `package.json` `exports`: `.`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./elements.css`, `./panel`, `./timeline`, `./vite`, `./react`, `./vue`, and `./svelte`.
 
 Before (v0.12.0):
 

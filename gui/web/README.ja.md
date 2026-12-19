@@ -46,7 +46,7 @@ Windows でも同じコマンドで動かす想定です。Node.js は Windows �
 | `npm run test:protocol-contract` | `../../build/gui-protocol/` に生成した OpenAPI 3.1・WebSocket JSON Schema に対して `../client` のビルダーとリーダーを検証する（`scripts/verify-gui.py` が実行）                   |
 | `npm run test:timeline`          | `../../build/gui-timeline/` と `../timeline/src/styles.ts` を生成したあと、時間の軸の要素（`../timeline/src/`）の型の検査（`tsc`）と単体テスト（Node のテストランナー）を実行する |
 | `npm run bundle:timeline`        | `../timeline/build.mjs` で `../timeline/src/` と `../timeline/timeline.css` から `../timeline/src/styles.ts` と完結した `../../build/gui-timeline/` を生成する                    |
-| `npm run build:client`           | ブラウザ向け 7 つの ESM 入口・共通 `chunks/`・CSS・`panel.d.ts` をまとめる                                                                                                        |
+| `npm run build:client`           | ブラウザ向けの ESM 入口・共通 `chunks/`・CSS・`panel.d.ts` をまとめる                                                                                                             |
 | `npm run pack:client`            | クライアントのライブラリを、型つきの npm のパッケージにする                                                                                                                       |
 | `npm run lint`                   | ESLint（angular-eslint）。警告も失敗にする                                                                                                                                        |
 | `npm run format:check`           | Prettier の書式の検査（`../client` と `../timeline` も。設定は `../.prettierrc`）                                                                                                 |
@@ -410,7 +410,7 @@ effect(() => localStorage.setItem('selected', this.selected() ?? '')); // 外へ
 - セッションの要約とランチャーのイベントは、部分ごとに読む。ランチャーから来る部分やサーバーが上限で縮めた部分が読めなくても、全体を捨てない。
 - 読めない部分は既定の値（`null`、空）にして、その名前を `unreadable` に入れ、帯に「一部を表示できません」と表示する。
 - 全体を読めないとするのは、要約の芯（`id`、`state`、`launcher`、`stop`）かイベントの芯（`seq`、`event`）が読めないときだけ（`hello` と `session` なら、再接続して受け直す）。
-- ライブラリの `protocol.spec.ts` が 60 件の共通プロトコルフィクスチャ（`gui/client/src/testing/protocol-fixtures.ts`）を読ませ、`protocol-contract.spec.ts` がフィクスチャと 60 件の Python 実サーバー出力の両方を生成スキーマと突き合わせる。形が変わったら、型・読み取り関数・フィクスチャを合わせる。`protocol/launcher.spec.ts`（および `testing/launcher-reach.ts`）は、ランチャーのオブジェクトのキーのうち読み取り関数が返さないものを一覧にしている。ランチャーがキーを足すと、そのキーを読むか一覧に足すまで落ちる。
+- ライブラリの `protocol.spec.ts` が共通プロトコルフィクスチャ（`gui/client/src/testing/protocol-fixtures.ts`）を読ませ、`protocol-contract.spec.ts` がフィクスチャと Python 実サーバー出力の両方を生成スキーマと突き合わせる。形が変わったら、型・読み取り関数・フィクスチャを合わせる。`protocol/launcher.spec.ts`（および `testing/launcher-reach.ts`）は、ランチャーのオブジェクトのキーのうち読み取り関数が返さないものを一覧にしている。ランチャーがキーを足すと、そのキーを読むか一覧に足すまで落ちる。
 
 ### テストの書き方
 

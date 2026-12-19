@@ -224,7 +224,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 ### 時間のコマンド（`api/time`）
 
-機械可読の契約定義: `openapi.yaml`（`run_id` と `instance` を必須とする `POST /api/time`、`TimeCommandAck`、`POST /api/can-monitor`、`/api/runs/{run_id}/can/{summary,frames,buckets,latest}`、`ErrorResponse` を含む全 24 個の `/api/*` HTTP エンドポイント）と `schemas/ws-command-event.schema.json`（非同期に届く WebSocket の `command` イベント）、あわせて `schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/cli-json.schema.json`。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフラインで `build/gui-protocol/` へ生成され（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
+機械可読の契約定義: `openapi.yaml`（OpenAPI 3.1.0。すべての `/api/*` HTTP 操作を収録します。例: `run_id` と `instance` を必須とする `POST /api/time`、`TimeCommandAck`、`POST /api/can-monitor`、`/api/runs/{run_id}/can/{summary,frames,buckets,latest}`、`ErrorResponse`）と `schemas/ws-command-event.schema.json`（非同期に届く WebSocket の `command` イベント）、あわせて `schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/cli-json.schema.json`。これらすべてのスキーマは `gui/server/src/vehicle_sil_gui/contracts/` と `server.route_specs()` からサーバーを起動せずにオフラインで `build/gui-protocol/` へ生成され（`uv run python -m vehicle_sil_gui.openapi --write` / `--check`、または `--stdout [TARGET]`）、ビルド済みツールアーカイブの `protocol/` にも同梱されます。
 
 本文は次のいずれかのコマンドに、必須の `instance` と `run_id`、および下の任意の `id` を合わせたものです。
 
@@ -1089,11 +1089,11 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 
 ## 通信例の JSON 生成
 
-上の表で参照している 61 件の HTTP・WebSocket 通信例 JSON（`ws-can.json` を含む）は Git には追跡せず、サーバーのテスト（`gui/server/tests/test_protocol_examples.py`）が Events v4 準拠のスタブランチャー（`gui/server/tests/stub_launcher.py`、`serve [--once]`）、契約バリデーター（`gui/server/tests/fake_runtime.py`）、Pydantic 型モデル、およびオフライン生成の `openapi.yaml` と Draft 2020-12 スキーマ（`schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/ws-command-event.schema.json`、`schemas/cli-json.schema.json`）に対して実行時に生成・検証します。
+上の表で参照している HTTP・WebSocket 通信例 JSON（`ws-can.json` を含む）は Git には追跡せず、サーバーのテスト（`gui/server/tests/test_protocol_examples.py`）が Events v4 準拠のスタブランチャー（`gui/server/tests/stub_launcher.py`、`serve [--once]`）、契約バリデーター（`gui/server/tests/fake_runtime.py`）、Pydantic 型モデル、およびオフライン生成の `openapi.yaml` と Draft 2020-12 スキーマ（`schemas/ws-server.schema.json`、`schemas/ws-client.schema.json`、`schemas/ws-command-event.schema.json`、`schemas/cli-json.schema.json`）に対して実行時に生成・検証します。
 
 - スキーマの `build/gui-protocol/` への書き出しには `uv run python -m vehicle_sil_gui.openapi --write`（決定論の確認には `--check`）を使います。
-- 61 件の正規化済み JSON 例を `build/gui-protocol/examples/` へ書き出すには `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` を実行します。
-- `scripts/verify-gui.py` は両方の書き出しを行い、61 件の実サーバー出力と TypeScript フィクスチャ（`gui/client/src/testing/protocol-fixtures.ts`）をクライアントライブラリのパーサー（`gui/client/src/protocol/`）と生成スキーマに対して `npm --prefix gui/web run test:protocol-contract` で突き合わせます。
+- 正規化済みの JSON 例を `build/gui-protocol/examples/` へ書き出すには `VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES=build/gui-protocol/examples uv run pytest -n 4 gui/server/tests/test_protocol_examples.py` を実行します。
+- `scripts/verify-gui.py` は両方の書き出しを行い、実サーバー出力のすべてと TypeScript フィクスチャ（`gui/client/src/testing/protocol-fixtures.ts`）をクライアントライブラリのパーサー（`gui/client/src/protocol/`）と生成スキーマに対して `npm --prefix gui/web run test:protocol-contract` で突き合わせます。
 - プロセス ID、時刻、インスタンス、この PC のパス、実行ごとに変わる数は、決まった値に置き換えてあります（`t_ms` は `seq × 10`、`"<instance>-<n>"` 形式の実行 ID は書き出し JSON 例では `"<n>"` に正規化しています）。
 
 ## 関連するドキュメント

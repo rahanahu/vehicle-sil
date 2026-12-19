@@ -585,7 +585,7 @@ const EMPTY_MODULE =
 const ELEMENTS_CSS_DTS =
   '// Side-effect stylesheet entry for @vehicle-sil/gui-client/elements.css.\nexport {};\n';
 
-const ALL_CONTRACTS_DTS = `// Single source of truth combining all 21 vsil-* parts and <vehicle-sil-timeline>.
+const ALL_CONTRACTS_DTS = `// Single source of truth combining all vsil-* parts and <vehicle-sil-timeline>.
 import type { VsilElementContracts } from '../elements/contracts.js';
 import type { VehicleSilTimelineContract } from '../../timeline/vehicle-sil-timeline.js';
 

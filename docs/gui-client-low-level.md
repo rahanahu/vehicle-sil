@@ -2,7 +2,7 @@
 
 [日本語](ja/gui-client-low-level.md)
 
-Low-level reference for `@vehicle-sil/gui-client/low`: `createClient()`, `createFrontWithTransport()`, `getLowClient()`, `GuiClient`, wire-adjacent ECU variable watches and writes, widget binding (`bind`), lifecycle details, and contributor tests. For onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and the 21 custom elements (`@vehicle-sil/gui-client/elements`) across all 5 frameworks, start with [gui/client/README.md](../gui/client/README.md).
+Low-level reference for `@vehicle-sil/gui-client/low`: `createClient()`, `createFrontWithTransport()`, `getLowClient()`, `GuiClient`, wire-adjacent ECU variable watches and writes, widget binding (`bind`), lifecycle details, and contributor tests. For onboarding, choosing between `connect()` and `createFront()`, high-level recipes, and the custom elements (`@vehicle-sil/gui-client/elements`) across the supported frameworks, start with [gui/client/README.md](../gui/client/README.md).
 
 Each front door (`connect()` / `createFront()` / `createFrontWithTransport()`) owns one `GuiClient`, which same-graph callers can look up via `getLowClient(front)` from `@vehicle-sil/gui-client/low` (`Front` does not expose `.low`). Use this low-level API when you need direct access to raw events, logs, findings, participant state, custom transports, multi-variable atomic `enqueue()` / `write()`, or `variables.bind()`.
 
@@ -25,7 +25,7 @@ Each front door (`connect()` / `createFront()` / `createFrontWithTransport()`) o
 | `src/can-public.ts` | `@vehicle-sil/gui-client/can` | CAN log query, decode, and export helpers (`createCanQueryController`, `createCanRowDecodeCache`, `exportCan`, `decodeCanBatch`, scrollback/latest/J1939 helpers) |
 | `src/low.ts` | `@vehicle-sil/gui-client/low` | DOM-free low-level client (`createClient`, `createFrontWithTransport`, `getLowClient`, `ActionError`, `HttpError`, `WriteError`, transports, `takeToken`, session helpers) |
 | `src/protocol-public.ts` | `@vehicle-sil/gui-client/protocol` | DOM-free curated public wire constants (`PROTOCOL_VERSION`, `PHASES`), `ProtocolError`, and public `read*`/`build*` helpers & wire types |
-| `src/elements/index.ts` | `@vehicle-sil/gui-client/elements` | The 21 `vsil-*` custom elements, `DEFAULT_UI_TEXT`, `setUiText`, `setReasonText`, and element/event types (`VsilElementContracts`, `WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`). Needs a DOM (`./elements.css` provides the baseline stylesheet) |
+| `src/elements/index.ts` | `@vehicle-sil/gui-client/elements` | The `vsil-*` custom elements, `DEFAULT_UI_TEXT`, `setUiText`, `setReasonText`, and element/event types (`VsilElementContracts`, `WriteQueuedInfo`, `WriteOutcome`, `WriteSuccess`, `WriteFailure`). Needs a DOM (`./elements.css` provides the baseline stylesheet) |
 | `src/panel.ts` | `@vehicle-sil/gui-client/panel` | Dashboard custom panel helpers (`definePanel`, `mountPanel`, `createPanelVariableHandle`, `PanelContext`, `DashboardPanelProps`) |
 | `src/vite.ts` | `@vehicle-sil/gui-client/vite` | Zero-dependency Vite dev proxy helper (`vehicleSilViteProxy`, `DEFAULT_VEHICLE_SIL_GUI_TARGET`, `VEHICLE_SIL_PROXY_PATHS`) |
 | `../timeline/vehicle-sil-timeline.js` (`timeline/vehicle-sil-timeline.mjs`) | `@vehicle-sil/gui-client/timeline` | The `<vehicle-sil-timeline>` element (when a DOM is present), named headless analysis exports (`readTimeline`, `readFaults`, `buildModel`, `modelMetadata`, `valueAt`, `isFaultActiveAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`), and element/event/model types ("Putting a timeline on your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#putting-a-timeline-on-your-own-screen)) |
@@ -630,7 +630,7 @@ The tools (TypeScript, ESLint, Prettier, Vitest, esbuild) are the ones in `node_
 | Command | What it does |
 | --- | --- |
 | `npm run test:client` | Type check (`tsc -p ../client`) and unit tests (Vitest; the library runs on Node, without Angular; the parts in `src/elements` run in a headless Chromium) |
-| `npm run build:client` | Bundles the 7 browser ESM entrypoints, shared `chunks/`, `vehicle-sil-elements.css`, and `panel.d.ts` (esbuild) |
+| `npm run build:client` | Bundles the browser ESM entrypoints, shared `chunks/`, `vehicle-sil-elements.css`, and `panel.d.ts` (esbuild) |
 | `npm run pack:client` | Builds `@vehicle-sil/gui-client` `.tgz` (`gui/client/pack.mjs`), checks Node import and `nodenext`/`bundler` TypeScript examples |
 | `npm run verify:consumers` | Unpacks the real `.tgz` into isolated consumer projects for Vanilla TS, Angular, React 18/19, Vue 3, and Svelte 5 (type checks + negative `@ts-expect-error` checks + Chromium runtime smoke) |
 | `npm run test:timeline` | Verifies `<vehicle-sil-timeline>` bundle sync and viewer unit tests |
@@ -639,13 +639,13 @@ The tools (TypeScript, ESLint, Prettier, Vitest, esbuild) are the ones in `node_
 
 The browser tests of the parts need Playwright's Chromium (`npx playwright install --only-shell chromium` in `gui/web`; `scripts/doctor.py` says whether it starts). They run headless; to watch them, run `npx vitest --config ../client/vitest.config.mjs --project browser --browser.headless=false` in `gui/web`.
 
-The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.ts` via `testing/protocol-examples.ts`) instead of building server notifications by hand, and `protocol-contract.spec.ts` cross-checks both those fixtures and the 61 real Python-exported examples against the generated schemas.
+The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.ts` via `testing/protocol-examples.ts`) instead of building server notifications by hand, and `protocol-contract.spec.ts` cross-checks both those fixtures and the real Python-exported examples against the generated schemas.
 
 ## See also
 
 | To find | Document |
 | --- | --- |
-| Onboarding, `connect()` front door, recipes, 21 custom elements, v0.12.0 migration, and 5-framework setup | [gui/client/README.md](../gui/client/README.md) |
+| Onboarding, `connect()` front door, recipes, the custom elements, v0.12.0 migration, and framework setup | [gui/client/README.md](../gui/client/README.md) |
 | Which way to add your own code to the GUI: a custom panel, your own screen or a tool | "Build your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#build-your-own-screen) |
 | How to build your own screen and have the GUI server serve it | [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | The server API (HTTP and WebSocket shapes, versioning and compatibility rules, authentication) | [gui/protocol/README.md](../gui/protocol/README.md) |

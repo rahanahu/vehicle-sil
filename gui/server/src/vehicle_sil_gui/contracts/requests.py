@@ -187,7 +187,7 @@ def parse_time_command_request(body: Mapping[str, Any]) -> tuple[dict[str, Any],
     return cmd, run_id, inst
 
 
-# ------------------------------------------------------------ HTTP Request Models (24 endpoints)
+# ------------------------------------------------------------ HTTP Request Models
 
 
 class ConfigSaveRequest(ContractModel):
