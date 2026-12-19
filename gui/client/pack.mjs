@@ -38,6 +38,16 @@ import {
   buildClient,
 } from './build-client.mjs';
 import { buildTimelineEsm, bundle as buildTimelineBundle } from '../timeline/build.mjs';
+import {
+  attributeDiagnostics,
+  collectReadmeExamples,
+  stageVanillaReadmeBlocks,
+  summarizeInventory,
+  verifyHtmlElementBlocks,
+  verifyJsonAndFragmentBlocks,
+  verifyNegativeMigrationBlocks,
+  verifyZeroBuildJsBlocks,
+} from './readme-examples.mjs';
 
 const CLIENT = dirname(fileURLToPath(import.meta.url));
 const REPOSITORY = resolve(CLIENT, '../..');
@@ -809,29 +819,6 @@ function addExtensions(directory) {
   }
 }
 
-/**
- * Every ```ts example of the starter's README, English and Japanese, except those that import from '@angular/'.
- */
-function readmeExamples() {
-  const examples = [];
-  for (const name of ['README.md', 'README.ja.md']) {
-    const path = join(REPOSITORY, 'examples', 'gui_starter', name);
-    if (!existsSync(path)) continue;
-    const blocks = [...readFileSync(path, 'utf8').matchAll(/```ts\n([\s\S]*?)```/g)];
-    if (blocks.length === 0)
-      fail(`examples/gui_starter/${name} has no \`\`\`ts example to check the types with`);
-    blocks.forEach((block, index) => {
-      if (block[1].includes("'@angular/")) return;
-      examples.push({
-        what: `examples/gui_starter/${name}, \`\`\`ts block ${index + 1}`,
-        code: block[1],
-      });
-    });
-  }
-  if (examples.length === 0) fail('examples/gui_starter/README.md is missing');
-  return examples;
-}
-
 const REPO_WEB_BASE = 'https://github.com/rahanahu/vehicle-sil';
 
 /**
@@ -875,42 +862,6 @@ function stageReadme(filename, packageDir) {
     }
   }
   writeFileSync(join(packageDir, filename), rewritten);
-}
-
-/**
- * The ```ts examples in gui/client/README.md and README.ja.md that stay aligned with package types:
- * ManualInputs section, Recipes 5 & 7, and the English Parts section.
- */
-function clientReadmeExamples() {
-  const examples = [];
-  for (const [name, manualRe] of [
-    ['README.md', /^### Share manual edits within one screen$/m],
-    ['README.ja.md', /^### 操作画面ごとに入力をまとめる$/m],
-  ]) {
-    const text = readFileSync(join(CLIENT, name), 'utf8');
-    const sections = [
-      { label: 'ManualInputs (paused manual operation)', re: manualRe },
-      { label: 'Recipe 5 (front.variables)', re: /^### 5\./m },
-      { label: 'Recipe 7 (CAN history query)', re: /^### 7\./m },
-    ];
-    for (const { label, re } of sections) {
-      const heading = re.exec(text);
-      if (!heading) fail(`gui/client/${name} has no "${label}" section`);
-      const match = /```ts\n([\s\S]*?)```/.exec(text.slice(heading.index));
-      if (!match) fail(`gui/client/${name} ${label} has no \`\`\`ts example to check`);
-      examples.push({ what: `gui/client/${name}, ${label}`, code: match[1] });
-    }
-  }
-  const enText = readFileSync(join(CLIENT, 'README.md'), 'utf8');
-  const parts = /^## Parts \(custom elements\)$/m.exec(enText);
-  if (!parts) fail('gui/client/README.md has no "## Parts (custom elements)" section');
-  const partsMatch = /```ts\n([\s\S]*?)```/.exec(enText.slice(parts.index));
-  if (!partsMatch) fail('the parts section of gui/client/README.md has no ```ts example to check');
-  examples.push({
-    what: 'gui/client/README.md, "## Parts (custom elements)" ```ts block',
-    code: partsMatch[1],
-  });
-  return examples;
 }
 
 function fmtSec(ms) {
@@ -1212,9 +1163,20 @@ async function checkInstalledTarball(tgzPath, tsc) {
     writeFileSync(join(checkDir, 'dom-free.ts'), `export {};\n${DOM_FREE_EXAMPLE}`);
     writeFileSync(join(checkDir, 'dom-subpaths.ts'), `export {};\n${DOM_SUBPATHS_EXAMPLE}`);
 
-    // 2. DOM examples & README blocks
-    const examples = readmeExamples();
-    const others = [
+    // 2. Built-in contract examples + exhaustive README examples (zero blind skips).
+    const readmeInventory = collectReadmeExamples(REPOSITORY);
+    const ts = fromWeb('typescript');
+    verifyJsonAndFragmentBlocks(
+      readmeInventory.byCategory['json-data'],
+      readmeInventory.byCategory['ts-style-fragment'],
+      ts,
+    );
+
+    const stagedVanilla = stageVanillaReadmeBlocks(
+      readmeInventory.byCategory['vanilla-ts'],
+      checkDir,
+    );
+    const builtIns = [
       { what: 'gui/client/pack.mjs (TIMELINE_EXAMPLE)', code: TIMELINE_EXAMPLE },
       { what: 'gui/client/pack.mjs (ELEMENTS_EXAMPLE)', code: ELEMENTS_EXAMPLE },
       { what: 'gui/client/pack.mjs (VITE_EXAMPLE)', code: VITE_EXAMPLE },
@@ -1223,15 +1185,13 @@ async function checkInstalledTarball(tgzPath, tsc) {
         what: 'gui/client/pack.mjs (STANDALONE_PANEL_DTS_EXAMPLE)',
         code: STANDALONE_PANEL_DTS_EXAMPLE,
       },
-      ...clientReadmeExamples(),
     ];
-    const blocks = [...examples, ...others];
-    const exampleFileNames = [];
+    const exampleFileNames = [...stagedVanilla.files];
     const labelByFile = new Map([
       ['dom-free.ts', 'gui/client/pack.mjs (DOM_FREE_EXAMPLE)'],
       ['dom-subpaths.ts', 'gui/client/pack.mjs (DOM_SUBPATHS_EXAMPLE)'],
     ]);
-    blocks.forEach(({ what, code }, index) => {
+    builtIns.forEach(({ what, code }, index) => {
       const fileName = `example-${index}.ts`;
       exampleFileNames.push(fileName);
       labelByFile.set(fileName, what);
@@ -1286,7 +1246,7 @@ async function checkInstalledTarball(tgzPath, tsc) {
       );
       tscRuns.push({ mode: `dom-subpaths:${mode}`, config: domSubpathsCfg });
 
-      // Full examples + READMEs check
+      // Full built-in examples + all vanilla-ts README blocks check
       const examplesCfg = join(checkDir, `tsconfig.examples.${mode}.json`);
       writeFileSync(
         examplesCfg,
@@ -1316,7 +1276,8 @@ async function checkInstalledTarball(tgzPath, tsc) {
       if (res.status === 'rejected') {
         const { mode, config } = tscRuns[i];
         const raw = res.reason instanceof Error ? res.reason.message : String(res.reason);
-        const attributed = raw.replace(
+        const withReadmeLines = attributeDiagnostics(raw, stagedVanilla.fileMap);
+        const attributed = withReadmeLines.replace(
           /\b(example-\d+\.ts|dom-free\.ts|dom-subpaths\.ts)\b/g,
           (m) => {
             const label = labelByFile.get(m);
@@ -1329,6 +1290,27 @@ async function checkInstalledTarball(tgzPath, tsc) {
     if (failures.length > 0) {
       fail(failures.join('\n\n'));
     }
+
+    // Verify zero-build JS README blocks, HTML custom-element README blocks, and negative v0.12.0 migration blocks.
+    const runNode = (script, args, cwd) => node(script, args, cwd);
+    verifyZeroBuildJsBlocks(readmeInventory.byCategory['zero-build-js'], {
+      installedPkgDir,
+      checkDir,
+      tsc,
+      runNode,
+    });
+    verifyHtmlElementBlocks(readmeInventory.byCategory['html-elements'], {
+      installedPkgDir,
+      checkDir,
+      tsc,
+      runNode,
+    });
+    verifyNegativeMigrationBlocks(readmeInventory.byCategory['negative-migration'], {
+      installedPkgDir,
+      checkDir,
+      tsc,
+      runNode,
+    });
 
     // Verify published tsconfig.json snippet in distributed panel.d.ts against a realistic tools/current/client/ layout
     // and examples/ecu_main/panels/rpm-bar.js via `tsc --noEmit --checkJs`.
@@ -1416,7 +1398,7 @@ async function checkInstalledTarball(tgzPath, tsc) {
       }
     }
     const probeMs = performance.now() - tProbe;
-    return { tscMs, probeMs };
+    return { tscMs, probeMs, readmeSummary: summarizeInventory(readmeInventory) };
   } finally {
     rmSync(checkDir, { recursive: true, force: true });
   }
@@ -1605,12 +1587,12 @@ async function main() {
     const packMs = performance.now() - tPack;
 
     // Install and verify the exact .tgz we just built in an external temporary directory.
-    const { tscMs, probeMs } = await checkInstalledTarball(tgz, tsc);
+    const { tscMs, probeMs, readmeSummary } = await checkInstalledTarball(tgz, tsc);
     succeeded = true;
 
     console.log(
       `pack-client: ${relative(process.cwd(), tgz)} (${NAME} ${version}, ${files.length} files, ${built.chunks.length} chunks; ` +
-        `external .tgz Node + DOM-free/DOM nodenext/bundler checked; build ${fmtSec(buildMs)}, pack ${fmtSec(packMs)}, tsc ${fmtSec(tscMs)}, probe ${fmtSec(probeMs)})`,
+        `external .tgz Node + DOM-free/DOM nodenext/bundler + ${readmeSummary}; build ${fmtSec(buildMs)}, pack ${fmtSec(packMs)}, tsc ${fmtSec(tscMs)}, probe ${fmtSec(probeMs)})`,
     );
   } finally {
     rmSync(packageDir, { recursive: true, force: true });

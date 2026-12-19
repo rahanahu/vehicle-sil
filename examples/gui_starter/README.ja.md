@@ -133,7 +133,7 @@ try {
 }
 ```
 
-- `npm run pack:client` は、この例と、以下のほかの `ts` の例（Angular を import するものを除く）を、作ったパッケージの型で検査します（`nodenext` と `bundler` の両方のモジュール解決で）。型だけを検査し、呼び出しは実行しません。
+- `npm run pack:client` はこの例と以下の Vanilla `ts` の例を、作ったパッケージの型で検査します（`nodenext` と `bundler` の両方）。さらに `npm run verify:consumers` は以下の Angular の例も `ngc`（`strictTemplates: true`）で検査します。いずれも型だけを検査し、呼び出しは実行しません。
 - 正面の口だけで、一時停止開始（`waitUntil: 'ready'` が手動の待機ループなしでステップ 0 の一時停止と変数一覧の完了を待ちます）、入力のキュー登録、ステップ、出力の観測、再開、一時停止、停止、再実行ができます（`session.front` を使用します）:
 
 ```ts

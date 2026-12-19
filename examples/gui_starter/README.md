@@ -133,7 +133,7 @@ try {
 }
 ```
 
-- `npm run pack:client` type-checks this example, and the other `ts` examples below (except the one that imports from Angular), against the types of the package it built, with both `nodenext` and `bundler` module resolution. It checks the types only: it does not run the calls.
+- `npm run pack:client` type-checks this example and the other Vanilla `ts` examples below against the built package types (`nodenext` and `bundler`), and `npm run verify:consumers` also checks the Angular example below with `ngc` (`strictTemplates: true`). They check types only and do not execute the calls.
 - Through the front door only, a screen starts paused (`waitUntil: 'ready'` waits for the step-0 hold and variable catalog without a manual status loop), enqueues an input, steps, observes output, resumes, pauses, stops, and can rerun using `session.front`:
 
 ```ts

@@ -118,6 +118,8 @@ import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
 // --web で配信するページでは<vsil-session> 配下の部品とは session.front を共有する。
 // Node.js ではサーバー表示 URL をそのまま渡す（例: connect(serverUrl)）か { baseUrl, token } を渡す。
 const client = await connect();
+const startButton = document.querySelector<HTMLButtonElement>('#start')!;
+const banner = document.querySelector<HTMLElement>('#banner')!;
 
 const stop = watch([client.status, client.controls], (status, controls) => {
   startButton.disabled = !controls.start.ok;
@@ -173,6 +175,10 @@ try {
 `"ECU.variable"`（最初のドットで分割）または `{ peer, name }`（ECU 名にドットを含むとき）で指定します。
 
 ```ts
+import { connect } from '@vehicle-sil/gui-client';
+
+const client = await connect();
+const slider = document.querySelector<HTMLInputElement>('#throttle')!;
 const throttle = client.variable('Engine.engine.throttle');
 
 // 購読単位でポーリング周期を任意指定できる（20..60_000 ms）
@@ -292,6 +298,7 @@ export function controls(front: Front) {
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // --no-auth のときは null
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const checked = await client.check();
@@ -316,6 +323,7 @@ try {
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // --no-auth のときは null
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const run = await client.run.start(
@@ -339,6 +347,7 @@ try {
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // --no-auth のときは null
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const run = await client.run.start(
@@ -372,19 +381,19 @@ try {
 
 ### 4. 手動操作の記録を再生して手動へ引き継ぐ（`recording()` + `end_ms` + `after_scenario: 'pause'`）
 
-書き込みが反映された実行を終了した後に `client.recording()` を呼ぶと、終了仮想時刻のトップレベル `end_ms` が確定したシナリオ YAML（`vehicle_sil_scenario: 2`）が得られます（実行中に呼ぶと `end_ms` は省かれ、最後の `set` 手順で終了します）。その YAML を設定ファイルの隣の `scenarios/` に置いて `after_scenario: 'pause'` で再生すると、ECU を再起動せず同じ実行のまま手動操作へ引き継げます。
+書き込みが反映された実行を終了した後に `client.recording()` を呼ぶと、終了仮想時刻のトップレベル `end_ms` が確定したシナリオ YAML（`vehicle_sil_scenario: 2`）が得られます（実行中に呼ぶと `end_ms` は省かれ、最後の `set` 手順で終了します）。その YAML を `client.saveScenario(...)` で設定ファイルの隣の `scenarios/` に保存し、`after_scenario: 'pause'` で再生すると、ECU を再起動せず同じ実行のまま手動操作へ引き継げます。
 
 ```ts
-import { writeFileSync } from 'node:fs';
 import { connect, until } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // --no-auth のときは null
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   // 1. 記録元の実行終了後、確定 end_ms 付きシナリオ YAML を取得する
   const rec = await client.recording();
   if (!rec?.yaml || rec.writes === 0) throw new Error('No applied writes recorded');
   console.log(`recorded ${rec.writes} writes, end_ms=${rec.end_ms}`);
-  writeFileSync('scenarios/recorded.yaml', rec.yaml, 'utf8');
+  await client.saveScenario({ file: 'scenarios/recorded.yaml', text: rec.yaml, overwrite: true });
 
   // 2. サーバーの一覧から保存済みシナリオを取得し、一時停止引き継ぎ付きで再生する
   const list = await client.scenarios();
@@ -509,6 +518,7 @@ import { connect } from '@vehicle-sil/gui-client';
 import { bindMomentary, createMomentary } from '@vehicle-sil/gui-client/ui';
 
 const client = await connect();
+const button = document.querySelector<HTMLButtonElement>('#horn')!;
 
 // Option A: press-and-hold momentary control (pointer capture, keyboard, page-exit, serialization, paused release)
 const hornControl = createMomentary(client, 'Cab.cab.horn', {
@@ -923,7 +933,7 @@ import {
   type VariableGroupSnapshot,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/react';
-import '@vehicle-sil/gui-client/timeline';
+import { readTimeline, type TimelineDocument } from '@vehicle-sil/gui-client/timeline';
 
 const SIGNALS = {
   speed: 'Engine.engine.speed',
@@ -967,7 +977,7 @@ export function LiveAndTimelineBench() {
   const status = useSyncExternalStore(front.status.subscribe, front.status.get);
   const timelineUrl = useSyncExternalStore(front.timeline_url.subscribe, front.timeline_url.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
-  const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+  const [timelineDoc, setTimelineDoc] = useState<TimelineDocument | null>(null);
   const [runHistory, setRunHistory] = useState<string[]>([]);
 
   useEffect(() => {
@@ -994,7 +1004,10 @@ export function LiveAndTimelineBench() {
     const ac = new AbortController();
     void front
       .timeline({ url: timelineUrl, signal: ac.signal })
-      .then(setTimelineDoc)
+      .then((raw) => {
+        const parsed = readTimeline(raw);
+        setTimelineDoc(parsed.timeline ?? null);
+      })
       .catch(() => undefined);
     return () => ac.abort();
   }, [front, timelineUrl]);

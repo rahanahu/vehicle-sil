@@ -118,6 +118,8 @@ import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
 // In a page served by --web, use session.front for parts grouped under <vsil-session>.
 // In Node.js, pass the printed URL directly (e.g. connect(serverUrl)) or { baseUrl, token }.
 const client = await connect();
+const startButton = document.querySelector<HTMLButtonElement>('#start')!;
+const banner = document.querySelector<HTMLElement>('#banner')!;
 
 const stop = watch([client.status, client.controls], (status, controls) => {
   startButton.disabled = !controls.start.ok;
@@ -173,6 +175,10 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
 Pass `"ECU.variable"` (split at the first dot) or `{ peer, name }` (when the ECU name contains a dot).
 
 ```ts
+import { connect } from '@vehicle-sil/gui-client';
+
+const client = await connect();
+const slider = document.querySelector<HTMLInputElement>('#throttle')!;
 const throttle = client.variable('Engine.engine.throttle');
 
 // Subscribe with an optional per-subscriber polling period (20..60_000 ms)
@@ -292,6 +298,7 @@ For the full lifecycle, pair `front.run.start({ start_paused: true }, { waitUnti
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // or null for --no-auth
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const checked = await client.check();
@@ -316,6 +323,7 @@ Use `start_paused: true` with `waitUntil: 'ready'` when you need the new run's a
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // or null for --no-auth
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const run = await client.run.start(
@@ -339,6 +347,7 @@ Because `enqueue()` waits until the ECU has actually queued the command (`WAIT_F
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // or null for --no-auth
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const run = await client.run.start(
@@ -372,19 +381,19 @@ How far to run: a write with `atMs` is applied in the first step of the ECU that
 
 ### 4. Record manual writes and replay with handover (`recording()` + `end_ms` + `after_scenario: 'pause'`)
 
-After stopping a run that applied variable writes, `client.recording()` returns scenario YAML (`vehicle_sil_scenario: 2`) with a finalized top-level `end_ms` equal to the recorded run's end virtual time (mid-run calls omit `end_ms` so replay ends at the last `set` step). Save that YAML under `scenarios/` next to the configuration file and replay it with `after_scenario: 'pause'` to inspect or continue manually on the same run without restarting ECUs.
+After stopping a run that applied variable writes, `client.recording()` returns scenario YAML (`vehicle_sil_scenario: 2`) with a finalized top-level `end_ms` equal to the recorded run's end virtual time (mid-run calls omit `end_ms` so replay ends at the last `set` step). Save that YAML under `scenarios/` next to the configuration file via `client.saveScenario(...)` and replay it with `after_scenario: 'pause'` to inspect or continue manually on the same run without restarting ECUs.
 
 ```ts
-import { writeFileSync } from 'node:fs';
 import { connect, until } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // or null for --no-auth
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   // 1. After a recorded run has ended, export its scenario YAML (includes finalized end_ms)
   const rec = await client.recording();
   if (!rec?.yaml || rec.writes === 0) throw new Error('No applied writes recorded');
   console.log(`recorded ${rec.writes} writes, end_ms=${rec.end_ms}`);
-  writeFileSync('scenarios/recorded.yaml', rec.yaml, 'utf8');
+  await client.saveScenario({ file: 'scenarios/recorded.yaml', text: rec.yaml, overwrite: true });
 
   // 2. Discover the saved scenario via the server and replay it with handover to manual pause
   const list = await client.scenarios();
@@ -509,6 +518,7 @@ import { connect } from '@vehicle-sil/gui-client';
 import { bindMomentary, createMomentary } from '@vehicle-sil/gui-client/ui';
 
 const client = await connect();
+const button = document.querySelector<HTMLButtonElement>('#horn')!;
 
 // Option A: press-and-hold momentary control (pointer capture, keyboard, page-exit, serialization, paused release)
 const hornControl = createMomentary(client, 'Cab.cab.horn', {
@@ -923,7 +933,7 @@ import {
   type VariableGroupSnapshot,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/react';
-import '@vehicle-sil/gui-client/timeline';
+import { readTimeline, type TimelineDocument } from '@vehicle-sil/gui-client/timeline';
 
 const SIGNALS = {
   speed: 'Engine.engine.speed',
@@ -967,7 +977,7 @@ export function LiveAndTimelineBench() {
   const status = useSyncExternalStore(front.status.subscribe, front.status.get);
   const timelineUrl = useSyncExternalStore(front.timeline_url.subscribe, front.timeline_url.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
-  const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+  const [timelineDoc, setTimelineDoc] = useState<TimelineDocument | null>(null);
   const [runHistory, setRunHistory] = useState<string[]>([]);
 
   useEffect(() => {
@@ -994,7 +1004,10 @@ export function LiveAndTimelineBench() {
     const ac = new AbortController();
     void front
       .timeline({ url: timelineUrl, signal: ac.signal })
-      .then(setTimelineDoc)
+      .then((raw) => {
+        const parsed = readTimeline(raw);
+        setTimelineDoc(parsed.timeline ?? null);
+      })
       .catch(() => undefined);
     return () => ac.abort();
   }, [front, timelineUrl]);
