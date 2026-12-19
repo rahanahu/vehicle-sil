@@ -29,9 +29,9 @@
 | `src/panel.ts` | `@vehicle-sil/gui-client/panel` | ダッシュボード用カスタムパネル補助（`definePanel`、`mountPanel`、`createPanelVariableHandle`、`PanelContext`、`DashboardPanelProps`） |
 | `src/vite.ts` | `@vehicle-sil/gui-client/vite` | ゼロ依存の Vite 開発プロキシ補助（`vehicleSilViteProxy`、`DEFAULT_VEHICLE_SIL_GUI_TARGET`、`VEHICLE_SIL_PROXY_PATHS`） |
 | `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`readFaults`、`buildModel`、`modelMetadata`、`valueAt`、`isFaultActiveAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
-| `types/frameworks/react.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
-| `types/frameworks/vue.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
-| `types/frameworks/svelte.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/svelte` | `AllElementContracts` から導出された Svelte 5 向け型専用の `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし） |
+| `types/frameworks/react.d.ts`（`dist/empty.mjs`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
+| `types/frameworks/vue.d.ts`（`dist/empty.mjs`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
+| `types/frameworks/svelte.d.ts`（`dist/empty.mjs`） | `@vehicle-sil/gui-client/svelte` | `AllElementContracts` から導出された Svelte 5 向け型専用の `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし） |
 | `src/testing/index.ts`（リポジトリ内のみ） | `@vehicle-sil/gui-client/testing` | テスト用ヘルパー（`FakeWebSockets`、`FakeHttp`、プロトコルフィクスチャ / 例の読み込み、`sessionViewFrom`） |
 | `src/internal.ts`（リポジトリ内のみ） | `@vehicle-sil/gui-client/internal` | **互換の保証外**。内部のクラスとパーサー。アプリでは使わない |
 
@@ -92,7 +92,7 @@
 | 種類 | 名前 |
 | --- | --- |
 | 型 | `ClientSession`（`session`、`currentTarget`、`runSwitchSeq`、`currentInstance`、`ready`、`allowed`、`runtime`、`timelines`、`lastEventAt`、`notices`、`rejected`、`incompatible`、`onMessages`、`report`、`dismissNotice`） |
-| 型 | `Notice`、`SessionView`、`ParticipantView`、`LauncherView`、`LogLine`、`LogSource`、`TimeView`、`CommandView`、`RunOutcome`、`LauncherAnswer` |
+| 型 | `Notice`、`SessionView`、`ScenarioView`、`ParticipantView`、`LauncherView`、`LogLine`、`LogSource`、`TimeView`、`CommandView`、`RunOutcome`、`LauncherAnswer` |
 | 関数 | `runOutcome`、`phaseIndex`、`isHolding`、`isLauncherAlive`、`isLauncherFinishing`、`isRunActive`、`isSessionRunning`、`isScenarioHandedOver`、`isScenarioRunning`、`launcherAnswer` |
 
 `ClientSession.allowed` は、GUI サーバーがいま受けるものです（`start`、`stop`、`force`、`save`。それぞれ `ok`、理由のコード `reason`、文 `message`。サーバーが言うまでは `null`）。`SessionView.launcherState` は、ランチャーの最後の `state` イベントです（実行の状態と、いま受けるもの。`rev` の大きい方が勝ちます。届くまでは `null`）。`launcherAnswer(launcherState, name)` は、1 つの操作（`write`、`pause` など）について、それが言うことを読みます: `reason`（受けるなら `null`）と `caution`。まだ言っていないランチャー（`state` がまだない、その操作の項目がない）は、受けないものとします（`unsupported`）。正面の口の `controls` と `variables.bind` は、これでランチャーを読みます。
@@ -145,7 +145,8 @@
 
 | 種類 | 名前 |
 | --- | --- |
-| 型（`./low`。`Can*` は `.` と `./can` にも公開） | `ClientCan`（`state()`、`subscribe()`、`watch()`、`clear()`）、`CanSnapshot`、`CanFrame`、`CanRawFrame`、`CanWatchOptions`、`CanVisibilityState`、`CanSummary`、`CanDropCounts`、`CanNetworkDrops`、`CanState`、`CanMonitorStartOptions`、`CanMonitorReadyOptions` |
+| 型（`./low`。`Can*` は `.` と `./can` にも公開） | `ClientCan`（`state()`、`subscribe()`、`watch()`、`clear()`）、`CanSnapshot`、`CanFrame`、`CanRawFrame`、`CanWatchOptions`、`CanVisibilityState`、`CanSummary`、`CanDropCounts`、`CanNetworkDrops`、`CanState` |
+| 型（`.`、`./low`） | `CanMonitorStartOptions`、`CanMonitorReadyOptions` |
 | 型（`./can`） | `CanQueryController`、`CanQueryClient`、`CanQueryControllerOptions`、`CanQueryState`、`CanQueryProgress`、`CanQueryMode`、`CanQueryFetchOptions`、`CanFramePredicate`、`CanBucketsLoadOptions`、`CanLatestLoadOptions`、`CanRowDecodeCache`、`CanRowDecodeCacheSink`、`CanRowDecodeCacheSnapshot`、`CanRowDecodeBatchClient`、`CanRowDecodeSummary`、`CanRowDecodedSignalSummary`、`CanDecodeMode`、`CanLatestEntry`、`CanPayloadDiff` |
 | 関数・クラス（`./can`） | `createCanQueryController`、`createCanRowDecodeCache`、`decodeCanBatch`、`exportCan`、`CanLatestAccumulator`、`createLazyCanFrame`、`decodeCanRawFrameJ1939`、`formatCanRawFrameData`、`formatCanRawFrameId`、`isCanFrameExtended`、`isCanFrameFd`、`isCanFrameRtr`、`decodeJ1939Id`、`decodeJ1939Cached`、`formatCanDataHex`、`formatCanIdHex`、`formatCanIdHexCached`、`matchesRawCanId`、`matchesJ1939Pgn`、`parseCanHexId`（`J1939Decoded`、`J1939DaKind`） |
 | 定数（`./can`） | `CAN_WATCH_PERIOD_MS`（`100`）、`MAX_WINDOW_ROWS`（`4_000`）、`MAX_CLIENT_CAN_FRAMES`（`4_000`）、`J1939_DECODE_CACHE_CAPACITY`（`2_048`）、`CAN_FLAG_EXTENDED`、`CAN_FLAG_RTR`、`CAN_FLAG_FD`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT`、`DEFAULT_CAN_MAX_PREDICATE_PAGES`、`DEFAULT_CAN_MAX_SCAN_HOPS`、`DEFAULT_J1939_LIVE_REFRESH_MS`（`250`）、`DEFAULT_DECODE_CACHE_MAX_ENTRIES`（`8_192`）、`MAX_DECODE_BATCH_ITEMS`（`500`）、`MAX_CAN_CODEC_DECODE_BATCH_ITEMS`（`2_000`）、`MAX_CAN_LATEST_KEYS` |
@@ -212,7 +213,7 @@
 | エラーの形 | `ServerProblem` |
 | 指摘 | `Finding`、`Severity` |
 | ランチャーのキーと通信量 | `FromLauncher`、`LauncherFields`、`RunTraffic`、`TrafficNetwork`、`TrafficParticipant`、`TrafficUnplaced`、`ParticipantRole`、`OutsideState` |
-| セッションのコピーの `SessionView.scenario` | `ScenarioView` |
+| セッションのコピーの `SessionView.scenario`（`@vehicle-sil/gui-client/low`） | `ScenarioView` |
 
 ### 自作画面の波形・変数編集・シナリオ補助・カスタムパネル
 
@@ -620,7 +621,7 @@ throttle.close();
 - 自分のファイルのほかは import しない（`eslint.config.js` が止める。動的な `import()` も、テスト用のヘルパーのほかでは止める。`tsconfig.json` の `rootDir` で、`src/` の外も止まる）。
 - ブラウザにしかないもの（`window`、`document`、`localStorage` など）を使わない。必要なものは設定（`ClientOptions`）で受け取る。
 - 人に見せる文（`TimeFailure.message` など）は英語。画面の言葉にするのはラッパーの役目（`kind` などの機械が読むフィールドから作る）。
-- 公開 API を追加したら、ルート `src/index.ts` は 5 ランタイム export のまま維持し、用途別に `./ui`・`./can`・`./low`・`./protocol` へ追加したうえで、上の「[公開 API](#公開-api)」の表と [gui/client/README.ja.md](../../gui/client/README.ja.md)・[ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) を合わせる。
+- 公開 API を追加したら、ルート `src/index.ts` は 5 ランタイム export のまま維持し、用途別に `./ui`・`./can`・`./low`・`./protocol`・`./elements`・`./panel`・`./vite` へ追加したうえで、上の「[公開 API](#公開-api)」の表と [gui/client/README.ja.md](../../gui/client/README.ja.md)・[ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) を合わせる。
 
 ## テスト
 

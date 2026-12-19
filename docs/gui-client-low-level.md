@@ -29,9 +29,9 @@ Each front door (`connect()` / `createFront()` / `createFrontWithTransport()`) o
 | `src/panel.ts` | `@vehicle-sil/gui-client/panel` | Dashboard custom panel helpers (`definePanel`, `mountPanel`, `createPanelVariableHandle`, `PanelContext`, `DashboardPanelProps`) |
 | `src/vite.ts` | `@vehicle-sil/gui-client/vite` | Zero-dependency Vite dev proxy helper (`vehicleSilViteProxy`, `DEFAULT_VEHICLE_SIL_GUI_TARGET`, `VEHICLE_SIL_PROXY_PATHS`) |
 | `../timeline/vehicle-sil-timeline.js` (`timeline/vehicle-sil-timeline.mjs`) | `@vehicle-sil/gui-client/timeline` | The `<vehicle-sil-timeline>` element (when a DOM is present), named headless analysis exports (`readTimeline`, `readFaults`, `buildModel`, `modelMetadata`, `valueAt`, `isFaultActiveAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`), and element/event/model types ("Putting a timeline on your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#putting-a-timeline-on-your-own-screen)) |
-| `types/frameworks/react.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/react` | Type-only React 18/19 JSX intrinsic element declarations derived from `AllElementContracts` (no runtime dependency on `react`) |
-| `types/frameworks/vue.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/vue` | Type-only Vue 3 `GlobalComponents` declarations derived from `AllElementContracts` (no runtime dependency on `vue`) |
-| `types/frameworks/svelte.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/svelte` | Type-only Svelte 5 `SvelteHTMLElements` declarations derived from `AllElementContracts` (no runtime dependency on `svelte`) |
+| `types/frameworks/react.d.ts` (`dist/empty.mjs`) | `@vehicle-sil/gui-client/react` | Type-only React 18/19 JSX intrinsic element declarations derived from `AllElementContracts` (no runtime dependency on `react`) |
+| `types/frameworks/vue.d.ts` (`dist/empty.mjs`) | `@vehicle-sil/gui-client/vue` | Type-only Vue 3 `GlobalComponents` declarations derived from `AllElementContracts` (no runtime dependency on `vue`) |
+| `types/frameworks/svelte.d.ts` (`dist/empty.mjs`) | `@vehicle-sil/gui-client/svelte` | Type-only Svelte 5 `SvelteHTMLElements` declarations derived from `AllElementContracts` (no runtime dependency on `svelte`) |
 | `src/testing/index.ts` (repository only) | `@vehicle-sil/gui-client/testing` | Test helpers (`FakeWebSockets`, `FakeHttp`, protocol fixture/example loaders, `sessionViewFrom`) |
 | `src/internal.ts` (repository only) | `@vehicle-sil/gui-client/internal` | **No compatibility guarantee.** Internal classes and parsers; do not use them in apps |
 
@@ -92,7 +92,7 @@ Exported from `@vehicle-sil/gui-client/low`.
 | Kind | Name |
 | --- | --- |
 | Type | `ClientSession` (`session`, `currentTarget`, `runSwitchSeq`, `currentInstance`, `ready`, `allowed`, `runtime`, `timelines`, `lastEventAt`, `notices`, `rejected`, `incompatible`, `onMessages`, `report`, `dismissNotice`) |
-| Type | `Notice`, `SessionView`, `ParticipantView`, `LauncherView`, `LogLine`, `LogSource`, `TimeView`, `CommandView`, `RunOutcome`, `LauncherAnswer` |
+| Type | `Notice`, `SessionView`, `ScenarioView`, `ParticipantView`, `LauncherView`, `LogLine`, `LogSource`, `TimeView`, `CommandView`, `RunOutcome`, `LauncherAnswer` |
 | Function | `runOutcome`, `phaseIndex`, `isHolding`, `isLauncherAlive`, `isLauncherFinishing`, `isRunActive`, `isSessionRunning`, `isScenarioHandedOver`, `isScenarioRunning`, `launcherAnswer` |
 
 `ClientSession.allowed` is what the GUI server accepts now (`start`, `stop`, `force` and `save`, each with `ok`, a `reason` code and a `message`; `null` until the server says). `SessionView.launcherState` is the launcher's last `state` event (where the run stands and what it accepts; the larger `rev` wins; `null` until one arrives). `launcherAnswer(launcherState, name)` reads what it says of one operation (`write`, `pause`, ...): `reason` (`null` when the launcher accepts it) and `caution`. A launcher that has not said (no `state` yet, or no entry for the operation) does not accept it (`unsupported`). The front door's `controls` and `variables.bind` read the launcher with it.
@@ -145,7 +145,8 @@ Exported from `@vehicle-sil/gui-client/low` (shared variable data types `Variabl
 
 | Kind | Name |
 | --- | --- |
-| Type (`./low`; `Can*` also on `.` and `./can`) | `ClientCan` (`state()`, `subscribe()`, `watch()`, `clear()`), `CanSnapshot`, `CanFrame`, `CanRawFrame`, `CanWatchOptions`, `CanVisibilityState`, `CanSummary`, `CanDropCounts`, `CanNetworkDrops`, `CanState`, `CanMonitorStartOptions`, `CanMonitorReadyOptions` |
+| Type (`./low`; `Can*` also on `.` and `./can`) | `ClientCan` (`state()`, `subscribe()`, `watch()`, `clear()`), `CanSnapshot`, `CanFrame`, `CanRawFrame`, `CanWatchOptions`, `CanVisibilityState`, `CanSummary`, `CanDropCounts`, `CanNetworkDrops`, `CanState` |
+| Type (`.`, `./low`) | `CanMonitorStartOptions`, `CanMonitorReadyOptions` |
 | Type (`./can`) | `CanQueryController`, `CanQueryClient`, `CanQueryControllerOptions`, `CanQueryState`, `CanQueryProgress`, `CanQueryMode`, `CanQueryFetchOptions`, `CanFramePredicate`, `CanBucketsLoadOptions`, `CanLatestLoadOptions`, `CanRowDecodeCache`, `CanRowDecodeCacheSink`, `CanRowDecodeCacheSnapshot`, `CanRowDecodeBatchClient`, `CanRowDecodeSummary`, `CanRowDecodedSignalSummary`, `CanDecodeMode`, `CanLatestEntry`, `CanPayloadDiff` |
 | Function & class (`./can`) | `createCanQueryController`, `createCanRowDecodeCache`, `decodeCanBatch`, `exportCan`, `CanLatestAccumulator`, `createLazyCanFrame`, `decodeCanRawFrameJ1939`, `formatCanRawFrameData`, `formatCanRawFrameId`, `isCanFrameExtended`, `isCanFrameFd`, `isCanFrameRtr`, `decodeJ1939Id`, `decodeJ1939Cached`, `formatCanDataHex`, `formatCanIdHex`, `formatCanIdHexCached`, `matchesRawCanId`, `matchesJ1939Pgn`, `parseCanHexId` (`J1939Decoded`, `J1939DaKind`) |
 | Constant (`./can`) | `CAN_WATCH_PERIOD_MS` (`100`), `MAX_WINDOW_ROWS` (`4_000`), `MAX_CLIENT_CAN_FRAMES` (`4_000`), `J1939_DECODE_CACHE_CAPACITY` (`2_048`), `CAN_FLAG_EXTENDED`, `CAN_FLAG_RTR`, `CAN_FLAG_FD`, `DEFAULT_CAN_QUERY_PAGE_SIZE`, `DEFAULT_CAN_SCAN_LIMIT_CHUNKS`, `DEFAULT_CAN_BUCKET_COUNT`, `DEFAULT_CAN_MAX_PREDICATE_PAGES`, `DEFAULT_CAN_MAX_SCAN_HOPS`, `DEFAULT_J1939_LIVE_REFRESH_MS` (`250`), `DEFAULT_DECODE_CACHE_MAX_ENTRIES` (`8_192`), `MAX_DECODE_BATCH_ITEMS` (`500`), `MAX_CAN_CODEC_DECODE_BATCH_ITEMS` (`2_000`), `MAX_CAN_LATEST_KEYS` |
@@ -212,7 +213,7 @@ Exported from `@vehicle-sil/gui-client/protocol` (common high-level result, conf
 | Error shape | `ServerProblem` |
 | Findings | `Finding`, `Severity` |
 | The launcher's keys and traffic | `FromLauncher`, `LauncherFields`, `RunTraffic`, `TrafficNetwork`, `TrafficParticipant`, `TrafficUnplaced`, `ParticipantRole`, `OutsideState` |
-| `SessionView.scenario` of the session copy | `ScenarioView` |
+| `SessionView.scenario` of the session copy (`@vehicle-sil/gui-client/low`) | `ScenarioView` |
 
 ### Live waveforms, variable editing, scenario helpers, and panels
 
@@ -620,7 +621,7 @@ If you create it with `{ history: 600 }`, `history()` returns the points, oldest
 - Import nothing outside this library's own files (`eslint.config.js` blocks it; it also blocks dynamic `import()` except in the test helpers; `rootDir` in `tsconfig.json` blocks anything outside `src/`).
 - Do not use anything that exists only in the browser (`window`, `document`, `localStorage` and so on). Take what you need through the options (`ClientOptions`).
 - Human-readable text (such as `TimeFailure.message`) is in English. Turning it into the screen's language is the wrapper's job (built from machine-readable fields such as `kind`).
-- When you add to the public API, keep root `src/index.ts` at its 5 runtime exports, export purpose-specific helpers from `./ui`, `./can`, `./low`, or `./protocol`, update the [Public API](#public-api) tables above, and update [gui/client/README.md](../gui/client/README.md) and [Build your own screen for the browser GUI](howto/gui-screen.md) to match.
+- When you add to the public API, keep root `src/index.ts` at its 5 runtime exports, export purpose-specific helpers from `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./panel`, or `./vite`, update the [Public API](#public-api) tables above, and update [gui/client/README.md](../gui/client/README.md) and [Build your own screen for the browser GUI](howto/gui-screen.md) to match.
 
 ## Tests
 
