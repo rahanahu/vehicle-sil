@@ -2,7 +2,7 @@
 
 [English](../gui-client-low-level.md)
 
-`@vehicle-sil/gui-client/low` の低水準リファレンスです。`createClient()`、`createFrontWithTransport()`、`getLowClient()`、`GuiClient`、プロトコルに近い ECU 変数の watch・書き込み、コンポーネント向け `bind`、ライフサイクルの詳細、開発者向けテスト手順をまとめています。入門手順、`connect()` と `createFront()` の選び方、高水準レシピ、5 フレームワーク対応の 21 部品（`@vehicle-sil/gui-client/elements`）については、まず [gui/client/README.ja.md](../../gui/client/README.ja.md) を参照してください。
+`@vehicle-sil/gui-client/low` の低水準リファレンスです。`createClient()`、`createFrontWithTransport()`、`getLowClient()`、`GuiClient`、プロトコルに近い ECU 変数の watch・書き込み、コンポーネント向け `bind`、ライフサイクルの詳細、開発者向けテスト手順をまとめています。入門手順、`connect()` と `createFront()` の選び方、高水準レシピ、各フレームワーク対応の部品（`@vehicle-sil/gui-client/elements`）については、まず [gui/client/README.ja.md](../../gui/client/README.ja.md) を参照してください。
 
 各正面の口（`connect()` / `createFront()` / `createFrontWithTransport()`）は 1 つの `GuiClient` を所有し、同一モジュール群の呼び出し元は `@vehicle-sil/gui-client/low` の `getLowClient(front)` で参照できます（`Front` に `.low` プロパティはありません）。生のイベント、ログ、指摘、participant の状態、通信差し替え、複数変数の同時 `enqueue()` / `write()`、あるいは `variables.bind()` が必要なときに、この低水準 API を使います。
 
@@ -25,7 +25,7 @@
 | `src/can-public.ts` | `@vehicle-sil/gui-client/can` | CAN ログ照会・デコード・エクスポート補助（`createCanQueryController`、`createCanRowDecodeCache`、`exportCan`、`decodeCanBatch`、履歴・最新値・J1939 補助） |
 | `src/low.ts` | `@vehicle-sil/gui-client/low` | DOM 非依存の低水準クライアント（`createClient`、`createFrontWithTransport`、`getLowClient`、`ActionError`、`HttpError`、`WriteError`、トランスポート、`takeToken`、セッション補助） |
 | `src/protocol-public.ts` | `@vehicle-sil/gui-client/protocol` | DOM 非依存の公開ワイヤ定数（`PROTOCOL_VERSION`、`PHASES`）、`ProtocolError`、公開 `read*`/`build*` 関数とワイヤ型 |
-| `src/elements/index.ts` | `@vehicle-sil/gui-client/elements` | 21 個の `vsil-*` カスタム要素、`DEFAULT_UI_TEXT`、`setUiText`、`setReasonText`、要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM が要ります（ベースライン CSS は `./elements.css`） |
+| `src/elements/index.ts` | `@vehicle-sil/gui-client/elements` | `vsil-*` カスタム要素、`DEFAULT_UI_TEXT`、`setUiText`、`setReasonText`、要素・イベント型（`VsilElementContracts`、`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）。DOM が要ります（ベースライン CSS は `./elements.css`） |
 | `src/panel.ts` | `@vehicle-sil/gui-client/panel` | ダッシュボード用カスタムパネル補助（`definePanel`、`mountPanel`、`createPanelVariableHandle`、`PanelContext`、`DashboardPanelProps`） |
 | `src/vite.ts` | `@vehicle-sil/gui-client/vite` | ゼロ依存の Vite 開発プロキシ補助（`vehicleSilViteProxy`、`DEFAULT_VEHICLE_SIL_GUI_TARGET`、`VEHICLE_SIL_PROXY_PATHS`） |
 | `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`readFaults`、`buildModel`、`modelMetadata`、`valueAt`、`isFaultActiveAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
@@ -630,7 +630,7 @@ throttle.close();
 | コマンド | 内容 |
 | --- | --- |
 | `npm run test:client` | 型の検査（`tsc -p ../client`）と単体テスト（Vitest。ライブラリは Node の上で Angular なしに動く。`src/elements` の部品はヘッドレスの Chromium で動く） |
-| `npm run build:client` | ブラウザ向け 7 つの ESM 入口・共通 `chunks/`・`vehicle-sil-elements.css`・`panel.d.ts` をまとめる（esbuild） |
+| `npm run build:client` | ブラウザ向けの ESM 入口・共通 `chunks/`・`vehicle-sil-elements.css`・`panel.d.ts` をまとめる（esbuild） |
 | `npm run pack:client` | `@vehicle-sil/gui-client` の `.tgz` を作成し（`gui/client/pack.mjs`）、Node からの import と `nodenext`/`bundler` の TypeScript 例を検査する |
 | `npm run verify:consumers` | 実 `.tgz` を隔離展開し、Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5 の型検査（`@ts-expect-error` 負例含む）と Chromium 実マウントスモークを実行する |
 | `npm run test:timeline` | `<vehicle-sil-timeline>` バンドルの同期とビューアー単体テストを検証する |
@@ -639,13 +639,13 @@ throttle.close();
 
 部品の試験には Playwright の Chromium が要ります（`gui/web` で `npx playwright install --only-shell chromium`。起動できるかは `scripts/doctor.py` が答えます）。ヘッドレスで動きます。画面で見るには、`gui/web` で `npx vitest --config ../client/vitest.config.mjs --project browser --browser.headless=false` を実行します。
 
-単体テストは、サーバーの通知を手書きせず共通のプロトコルフィクスチャ（`testing/protocol-examples.ts` 経由の `testing/protocol-fixtures.ts`）を流し、`protocol-contract.spec.ts` がフィクスチャと 61 件の Python 実サーバー出力の両方を生成スキーマに対して突き合わせます。
+単体テストは、サーバーの通知を手書きせず共通のプロトコルフィクスチャ（`testing/protocol-examples.ts` 経由の `testing/protocol-fixtures.ts`）を流し、`protocol-contract.spec.ts` がフィクスチャと Python 実サーバー出力の両方を生成スキーマに対して突き合わせます。
 
 ## 関連するドキュメント
 
 | 知りたいこと | ドキュメント |
 | --- | --- |
-| 入門、正面の口 `connect()`、レシピ、21 部品、v0.12.0 からの移行、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
+| 入門、正面の口 `connect()`、レシピ、部品、v0.12.0 からの移行、フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
 | GUI に自分のコードを足す道（カスタムパネル、自分の画面、ツール）の使い分け | [docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面を作る) の「自分の画面を作る」 |
 | 自分の画面を作り、GUI サーバーに配信させる手順 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | サーバーの API（HTTP と WebSocket の形、バージョンと互換のルール、認証） | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) |

@@ -31,9 +31,10 @@ export function exportCan(
       new ActionError('closed', 'the client was closed before the CAN export was sent', 'refused'),
     );
   }
+  // Nothing has been sent yet: the server cannot have acted on it
   if (options?.signal?.aborted) {
     return Promise.reject(
-      new ActionError('aborted', 'the CAN export request was aborted', 'unknown'),
+      new ActionError('aborted', 'the CAN export request was aborted', 'refused'),
     );
   }
   return low.createCanExport(runId, request, options).catch((error: unknown) => {
@@ -74,9 +75,10 @@ export function decodeCanBatch(
       ),
     );
   }
+  // Nothing has been sent yet: the server cannot have acted on it
   if (options?.signal?.aborted) {
     return Promise.reject(
-      new ActionError('aborted', 'the CAN batch decode request was aborted', 'unknown'),
+      new ActionError('aborted', 'the CAN batch decode request was aborted', 'refused'),
     );
   }
   return low.decodeCanBatch(request, options).catch((error: unknown) => {

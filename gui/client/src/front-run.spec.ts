@@ -839,7 +839,7 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       preAborted.abort();
       await expect(
         rig.front.timeline({ runId: '1', signal: preAborted.signal }),
-      ).rejects.toMatchObject({ code: 'aborted', outcome: 'unknown' });
+      ).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
       rig.http.verify();
 
       // In-flight abort with FakeHttp

@@ -242,7 +242,8 @@ describe('GuiClient.createCanExport & Front.exportCan', () => {
     const preAborted = new AbortController();
     preAborted.abort();
     await expect(exportCan(front, 'inst-1-1', {}, { signal: preAborted.signal })).rejects.toSatisfy(
-      (err: unknown) => err instanceof ActionError && err.code === 'aborted',
+      (err: unknown) =>
+        err instanceof ActionError && err.code === 'aborted' && err.outcome === 'refused',
     );
     expect(http.requests).toHaveLength(0);
 

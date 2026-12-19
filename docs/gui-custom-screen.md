@@ -58,14 +58,14 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
 
 | Form | Location in the prebuilt tools | Command to build it in the repository (run in `gui/web`) |
 |---|---|---|
-| Bundled file (`vehicle-sil-gui-client.mjs`) | `client/` | `npm run build:client` (creates `build/gui-client/vehicle-sil-gui-client.mjs`) |
-| The parts (`vehicle-sil-gui-elements.mjs`, which imports the file above) | `client/` | `npm run build:client` (creates `build/gui-client/vehicle-sil-gui-elements.mjs`) |
+| Common-chunk ES modules (`vehicle-sil-gui-client.mjs`, the other public entrypoints, and `chunks/`) | `client/` | `npm run build:client` (creates them in `build/gui-client/`) |
+| The parts (`vehicle-sil-gui-elements.mjs`, which shares the chunks with the entrypoints above) | `client/` | `npm run build:client` (creates `build/gui-client/vehicle-sil-gui-elements.mjs`) |
 | npm package (`vehicle-sil-gui-client-<version>.tgz`) | `client/` (the releases page and the npm registry have the same file) | `npm run pack:client` (creates `build/gui-client/vehicle-sil-gui-client-<version>.tgz`) |
 
-- **From the GUI server**: the server serves the bundled file and the parts as `/vsil/vehicle-sil-gui-client.mjs` and `/vsil/vehicle-sil-gui-elements.mjs`, so a screen without a build needs no copy of them (`<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">`, `import { connect } from '/vsil/vehicle-sil-gui-client.mjs'`). Load both from `/vsil/` or both from copies, never one of each: the parts import the client library by its file name, and a second copy of it makes a second connection. See "[Files served under `vsil/`](#files-served-under-vsil)".
-- **Bundled `client/` directory**: for a tool that runs outside a page (Node 22 or later), or a screen that is not served by the GUI server. Copy the entire `client/` folder (including its `chunks/` subdirectory of shared ESM chunks) next to your script or HTML and import `./client/vehicle-sil-gui-client.mjs` with a relative path.
+- **From the GUI server**: the server serves the public entrypoints (such as `/vsil/vehicle-sil-gui-client.mjs` and `/vsil/vehicle-sil-gui-elements.mjs`) and their shared chunks under `/vsil/chunks/`, so a screen without a build imports from `/vsil/` and needs no manual file copying (`<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">`, `import { connect } from '/vsil/vehicle-sil-gui-client.mjs'`). Load everything from `/vsil/` or everything from one copy of `client/`, never a mix: each location has its own module graph, so a second copy of the library makes a second connection. See "[Files served under `vsil/`](#files-served-under-vsil)".
+- **`client/` directory**: for a tool that runs outside a page (Node 22 or later), or a screen that is not served by the GUI server. Copy the entire `client/` folder as a unit, keeping its relative layout including the `chunks/` subdirectory of shared ESM chunks, next to your script or HTML and import `./client/vehicle-sil-gui-client.mjs` with a relative path. Copying a single entrypoint `.mjs` file alone does not work, because it imports the shared chunks relatively.
 - **Package**: run `npm install @vehicle-sil/gui-client@<version>` in your project, with the version of your GUI server, then import it as `@vehicle-sil/gui-client`. `npm install <that .tgz>` and `npm install <its URL>` also work. On the npm registry, the dist-tag `latest` is the newest release and `next` the newest pre-release (after a release, `next` is older than `latest`: install a version by its number); both are the file that the release carries.
-  - It contains the 8 common-chunk ESM entrypoints (`dist/vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`, `dist/vite.mjs`, `dist/chunks/chunk-*.mjs`, `dist/empty.mjs`, `dist/vehicle-sil-elements.css`, `dist/panel.d.ts`), the types (`types/`, including type-only `./react`, `./vue`, and `./svelte` framework adapters), `<vehicle-sil-timeline>` (`timeline/`), a `package.json` with the 13 `exports`, the README and the LICENSE, and has no dependencies. Its version is the same as the GUI server's.
+  - It contains the common-chunk ESM entrypoints (`dist/vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`, `dist/vite.mjs`, `dist/chunks/chunk-*.mjs`, `dist/empty.mjs`, `dist/vehicle-sil-elements.css`, `dist/panel.d.ts`), the types (`types/`, including type-only `./react`, `./vue`, and `./svelte` framework adapters), `<vehicle-sil-timeline>` (`timeline/`), a `package.json` with the `exports` map, the README and the LICENSE, and has no dependencies. Its version is the same as the GUI server's.
   - Its types use the browser types (`DOM` in `lib`: `WebSocket` and others).
   - Before it finishes, `npm run pack:client` installs the package it built, imports it from Node, and type-checks the TypeScript examples with both `nodenext` and `bundler` module resolution (`npm run verify:consumers` further checks the real `.tgz` across Vanilla TS, Angular, React 18/19, Vue 3, and Svelte 5).
   - `--out <dir>` changes the output location and `--version <version>` the version (`node gui/client/pack.mjs --help`).
@@ -118,11 +118,11 @@ The server serves the client library and the parts to a screen of your own, with
 |---|---|
 | `GET /vsil/vehicle-sil-gui-client.mjs` | The high-level root client library (`text/javascript`). |
 | `GET /vsil/vehicle-sil-gui-{ui,can,low,protocol,panel}.mjs` | Additional public entrypoints (`ui`, `can`, `low`, `protocol`, `panel`) sharing common ESM chunks under `/vsil/chunks/`. |
-| `GET /vsil/vehicle-sil-gui-elements.mjs` | The 21 `<vsil-*>` custom elements, sharing common ESM chunks with the client entrypoints above. |
+| `GET /vsil/vehicle-sil-gui-elements.mjs` | The `<vsil-*>` custom elements, sharing common ESM chunks with the client entrypoints above. |
 | `GET /vsil/vehicle-sil-elements.css` | Optional zero-build baseline stylesheet for `<vsil-*>` elements (`text/css`; `[hidden]`, `.tabnum`, caution/error states, `forced-colors`). |
 | `GET /vsil/panel.d.ts` | Standalone TypeScript declaration file (`text/plain`) for zero-build custom panels using `definePanel` / `PanelVariableHandle`. |
-| Any other name under `vsil/` (other files of the directory, another letter case, `..` and encoded paths) | 404. Only the 9 allowlisted static names above and manifest-registered `chunks/chunk-*.mjs` files are served, and no path is built from the request. |
-| The files are not built (in the repository, `build/gui-client/`) | 404 that names the two core bundle files (`vehicle-sil-gui-client.mjs` and `vehicle-sil-gui-elements.mjs`) and says what to run (`npm ci && npm run build:client` in `gui/web` of the repository; unpack the tools archive again). The server looks again at each request, so a build made after it started is found. At the first such request it also writes the same on stderr, with the two places it looked. The tools archive has the files inside the GUI. |
+| Any other name under `vsil/` (other files of the directory, another letter case, `..` and encoded paths) | 404. Only the allowlisted static names above and manifest-registered `chunks/chunk-*.mjs` files are served, and no path is built from the request. |
+| The files are not built (in the repository, `build/gui-client/`) | 404 that names the two core entrypoint files (`vehicle-sil-gui-client.mjs` and `vehicle-sil-gui-elements.mjs`) and says what to run (`npm ci && npm run build:client` in `gui/web` of the repository; unpack the tools archive again). The server looks again at each request, so a build made after it started is found. At the first such request it also writes the same on stderr, with the two places it looked. The tools archive has the files inside the GUI. |
 
 ### CSP restrictions
 
@@ -294,6 +294,19 @@ Control and variable parts render reason text in `<small class="vsil-why">` and 
 }
 ```
 
+The baseline stylesheet (`vehicle-sil-elements.css`, or `@vehicle-sil/gui-client/elements.css` from npm) also dims a variable part whose I/O exists but is not currently used by the ECU (`data-availability="inactive"`). Only the value and the controls of `<vsil-value>`, `<vsil-meter>`, `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-write>` are dimmed (`opacity: 0.65`), by a `:where(...)` rule with zero specificity and no `!important`. An ON `<vsil-switch>` stays opaque and uses grayscale to keep the white label legible. The controls stay operable. Notes, alerts, and focus rings are not dimmed, and the dimming does not stack with `data-stale`, a pending write (`sending` / `queued`), a disabled control, or `forced-colors`. It ends when the part returns to `active` or `unknown`. Any ordinary unlayered selector overrides it regardless of stylesheet order, for example `vsil-value output { opacity: 0.4; }`. To turn the dimming off:
+
+```css
+/* Turn off the baseline dimming of inactive variables */
+:is(vsil-value, vsil-meter, vsil-slider, vsil-number, vsil-select, vsil-switch, vsil-write)
+  :is(output, meter, input, select, button, .vsil-unit) {
+  opacity: 1;
+}
+vsil-switch button {
+  filter: none;
+}
+```
+
 ### Putting a timeline on your own screen
 
 The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your own: the chart of the steps and values, the failure and the tables, as the timeline page shows them. It is a standard custom element, so it works in plain HTML and in frameworks (Angular below is the tested model; for React, see "[In React](#in-react)"). Load one script and place one tag:
@@ -433,7 +446,7 @@ export function RunTimeline(props: { src: string; onCursor: (ms: number | null) 
 
 Note on CAN frames inside `<vehicle-sil-timeline>`: its synchronized CAN drawer toggles between **Raw CAN** and **J1939 frames** (`mode: 'j1939'`). Both modes stay stateless 1-frame = 1-row views; when J1939 Transport Protocol frames (PGN `0xEC00` / `0xEB00`) are present in **J1939 frames** mode, the drawer shows a 1-line notice directing you to `/can` or `.canlog` queries for reassembled multi-frame J1939 messages.
 
-For full 5-framework setup examples—including a React 19 `createFront()` + `front.variables()` alias-map + `<vehicle-sil-timeline>` recipe—see "[Framework setup (5 frameworks)](../gui/client/README.md#framework-setup-5-frameworks)" in `gui/client/README.md`.
+For full framework setup examples—including a React 19 `createFront()` + `front.variables()` alias-map + `<vehicle-sil-timeline>` recipe—see "[Framework setup](../gui/client/README.md#framework-setup)" in `gui/client/README.md`.
 
 ### Screen template (`gui_starter`)
 
@@ -451,7 +464,7 @@ For full 5-framework setup examples—including a React 19 `createFront()` + `fr
 | File | Contents |
 |---|---|
 | `run.mjs` | Written with only the standard `fetch` and `WebSocket`, without the library. |
-| `run-with-library.mjs` | Uses the bundled library file. |
+| `run-with-library.mjs` | Uses the low-level entrypoint of the client library (`vehicle-sil-gui-low.mjs` with its sibling `chunks/` directory). |
 | `front.mjs` | Uses the front door of the library (`connect()`, `status`) to start a run and wait for its result. |
 | `variables.mjs` | Reads and writes ECU variables with the library. |
 
@@ -578,7 +591,7 @@ On variable writes (`front.variable(ref).get().why.code` / `state.allowed.write`
 | [gui.md](gui.md) | Starting and configuring the GUI server, CLI arguments, security, time control, scenarios, and ECU variables |
 | [gui-screens.md](gui-screens.md) | The sample screens (Run, Variables, Network design, CAN), dashboard files, and custom panels |
 | [Build your own screen for the browser GUI](howto/gui-screen.md) | How to build a screen that shows one variable, starting from the screen template |
-| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 21 parts, 5 frameworks) |
+| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, the `vsil-*` parts, framework setup) |
 | [gui-client-low-level.md](gui-client-low-level.md) | Low-level `createClient()` API, full exports, `variables.bind()`, and lifecycle |
 | [gui/protocol/README.md](../gui/protocol/README.md) | The server's HTTP and WebSocket API |
 | [examples/gui_starter/README.md](../examples/gui_starter/README.md) | How to use the screen template |

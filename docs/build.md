@@ -192,9 +192,9 @@ The archive contains the items below. The `README.md` in the archive describes t
 | `vehicle_sil_socketcan_bridge` (Linux archive only) | The SocketCAN bridge ([socketcan-bridge.md](socketcan-bridge.md)): a CAN adapter or `vcan0` of this computer. It needs no privileges; `vehicle_sil_launch run --connect CAN=can0` starts it. |
 | GUI server and screens | — |
 | Python client of the Control API | With the gRPC stubs, and `python/vehicle_sil_control/_native/` (`libvehicle_sil_can_log_c.so` on Linux, `vehicle_sil_can_log_c.dll` on Windows) for offline `.canlog` queries and `--codec` decoding. |
-| GUI client library | A single ES module, and an npm package with types. |
+| GUI client library | Common-chunk ES modules (`client/` including `client/chunks/`, copied as a unit when used outside the GUI server), and an npm package with types. |
 | Template for your own screen (`gui_starter/`) | Use it with `vehicle-sil-gui --web gui_starter simulation.yaml`. |
-| JSON Schemas (`schema/`, 9 files) | `simulation.schema.json`, `scenario.schema.json`, `scenario-template.schema.json`, `codec.schema.json`, `run-request.schema.json`, `dashboard.schema.json`, `project.schema.json`, `timeline.schema.json`, and `control-metrics.schema.json`. |
+| JSON Schemas (`schema/`) | `simulation.schema.json`, `scenario.schema.json`, `scenario-template.schema.json`, `codec.schema.json`, `run-request.schema.json`, `dashboard.schema.json`, `project.schema.json`, `timeline.schema.json`, and `control-metrics.schema.json`. |
 | GUI Server API contracts (`protocol/`) | Offline `openapi.yaml` and Draft 2020-12 JSON Schemas under `protocol/schemas/` (`ws-server`, `ws-client`, `ws-command-event`, `cli-json`). |
 | Official user-facing agent skills (`skills/`) | `vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`, and `vehicle-sil-gui` for AI coding agents ([ai-workflow.md](ai-workflow.md)). |
 | License notices | `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `licenses/`. |

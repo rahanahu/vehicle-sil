@@ -1,6 +1,6 @@
 """The example clients of the GUI server's interface, run with Node against the GUI server and the stand-in launcher:
 examples/gui_client/run.mjs (plain JavaScript, no library) and run-with-library.mjs (the client library gui/client,
-bundled into one ESM file by `npm run build:client` in gui/web). Each checks the file, starts a run, reads what
+built as common-chunk ES modules by `npm run build:client` in gui/web). Each checks the file, starts a run, reads what
 comes and waits for the end. front.mjs does the same through the front door of the library (connect(), status). variables.mjs (the library again) writes a variable of an ECU before the first step,
 steps, and checks what it reads while the simulation stands still: against the stand-in launcher with its stand-in for
 the control server, and, when there is one (VEHICLE_SIL_GUI_LAUNCHER), against the real launcher and the ecu_main

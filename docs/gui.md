@@ -699,7 +699,7 @@ Directories and tests for developing the GUI itself.
 | Screen tests | `scripts/verify-web.py` (`verify-gui.py` calls it) |
 | A test that runs the minimal example `examples/gui_client/` with the stub launcher | `scripts/verify-gui.py` |
 | Library tests | The `client` stage of `verify-web.py` |
-| Bundling the library into one file | The `bundle` stage of `verify-web.py` |
+| Building the client library (common-chunk ES modules) | The `bundle` stage of `verify-web.py` |
 | Package | The `package` stage of `verify-web.py` |
 | Build and unit tests of the timeline page and element `gui/timeline` (`build/gui-timeline/`) | The `timeline` stage of `verify-web.py` (the browser tests of the page: `--e2e-grep 'timeline page'`; of the element: `--e2e-grep 'timeline element'`; with the GUI: `--e2e-grep 'timeline'`). `npm run bundle:timeline` (also run by `npm run build` and `npm run test:timeline`) writes `build/gui-timeline/` and `gui/timeline/src/styles.ts` |
 | Serving the screen template `examples/gui_starter` with `--web` and running it in a browser | The end-to-end test `starter.spec.ts` |
@@ -746,7 +746,7 @@ If the launcher has a Control Server, the screen end-to-end tests also check tha
 | [gui-custom-screen.md](gui-custom-screen.md) | Building your own screen (`--web`), served files, CSP, token, `--time-policy` reason codes, and screen rules |
 | [external-api.md](external-api.md) | Tag-pinned index of external API specs, OpenAPI/JSON Schemas, manuals, and runnable examples |
 | [Build your own screen for the browser GUI](howto/gui-screen.md) | How to build a screen that shows one variable, starting from the screen template |
-| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, 17 parts, 5 frameworks) |
+| [gui/client/README.md](../gui/client/README.md) | The client library (`connect()`, recipes, the `vsil-*` parts, framework setup) |
 | [gui-client-low-level.md](gui-client-low-level.md) | Low-level `createClient()` API, full exports, `variables.bind()`, and lifecycle |
 | [gui/protocol/README.md](../gui/protocol/README.md) | The server's HTTP and WebSocket API |
 | [gui/web/README.md](../gui/web/README.md) | Developing the sample screens |

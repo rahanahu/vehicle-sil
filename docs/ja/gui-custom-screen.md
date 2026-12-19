@@ -58,14 +58,14 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 
 | 形 | ビルド済みのツールでの場所 | リポジトリで作るコマンド（`gui/web` で実行） |
 |---|---|---|
-| 1 つにまとめたファイル（`vehicle-sil-gui-client.mjs`） | `client/` | `npm run build:client`（`build/gui-client/vehicle-sil-gui-client.mjs` ができます） |
-| 部品（`vehicle-sil-gui-elements.mjs`。上のファイルを import します） | `client/` | `npm run build:client`（`build/gui-client/vehicle-sil-gui-elements.mjs` ができます） |
+| 共通チャンクの ES モジュール（`vehicle-sil-gui-client.mjs`、ほかの公開入口、`chunks/`） | `client/` | `npm run build:client`（`build/gui-client/` にできます） |
+| 部品（`vehicle-sil-gui-elements.mjs`。上の入口と共通チャンクを共有します） | `client/` | `npm run build:client`（`build/gui-client/vehicle-sil-gui-elements.mjs` ができます） |
 | npm のパッケージ（`vehicle-sil-gui-client-<version>.tgz`） | `client/`（リリースのページと npm のレジストリにも同じファイルがあります） | `npm run pack:client`（`build/gui-client/vehicle-sil-gui-client-<version>.tgz` ができます） |
 
-- **GUI サーバーから**: サーバーは、1 つにまとめたファイルと部品を `/vsil/vehicle-sil-gui-client.mjs` と `/vsil/vehicle-sil-gui-elements.mjs` で配ります。ビルドなしの画面は、写さずに使えます（`<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">`、`import { connect } from '/vsil/vehicle-sil-gui-client.mjs'`）。2 つとも `/vsil/` から読むか、2 つとも写しを読むかのどちらかにして、片方ずつは使いません。部品は client ライブラリをファイル名で import するので、写しが 2 つあると接続が 2 本になります。「[`vsil/` で配るファイル](#vsil-で配るファイル)」を見てください。
-- **`client/` ディレクトリ一式**: 画面の外で動かすツール（Node 22 以上）や、GUI サーバーが配信しない画面のためのものです。共通 ESM チャンク（`chunks/` サブディレクトリ）を含め `client/` フォルダ一式をスクリプトや HTML の隣にコピーし、`./client/vehicle-sil-gui-client.mjs` のように相対パスで import します。
+- **GUI サーバーから**: サーバーは、公開入口（`/vsil/vehicle-sil-gui-client.mjs` や `/vsil/vehicle-sil-gui-elements.mjs` など）と、それらが共有する `/vsil/chunks/` の共通チャンクを配ります。ビルドなしの画面は `/vsil/` から直接 import でき、ファイルを手作業でコピーする必要はありません（`<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">`、`import { connect } from '/vsil/vehicle-sil-gui-client.mjs'`）。すべてを `/vsil/` から読むか、すべてを 1 組の `client/` の写しから読むかのどちらかにして、混ぜません。場所ごとにモジュールの集まりが別になるので、ライブラリの写しが 2 つあると接続が 2 本になります。「[`vsil/` で配るファイル](#vsil-で配るファイル)」を見てください。
+- **`client/` ディレクトリ一式**: 画面の外で動かすツール（Node 22 以上）や、GUI サーバーが配信しない画面のためのものです。共通 ESM チャンク（`chunks/` サブディレクトリ）を含め、相対的な配置を保ったまま `client/` フォルダ一式をスクリプトや HTML の隣にコピーし、`./client/vehicle-sil-gui-client.mjs` のように相対パスで import します。入口の `.mjs` を 1 つだけコピーしても、共通チャンクを相対パスで import するため動きません。
 - **パッケージ**: 自分のプロジェクトで、GUI サーバーと同じ版を `npm install @vehicle-sil/gui-client@<version>` でインストールすると、`@vehicle-sil/gui-client` として import できます。`npm install <that .tgz>` や `npm install <its URL>` でもインストールできます。npm のレジストリでは、dist-tag の `latest` が最新のリリース、`next` が最新のプレリリースで（正式版の後は `next` が `latest` より古いので、版は番号で指定します）、どちらもリリースに添付したファイルと同じです。
-  - 中身は、8 本の共通チャンク ESM 入口（`dist/vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`、`dist/vite.mjs`、`dist/chunks/chunk-*.mjs`、`dist/empty.mjs`、`dist/vehicle-sil-elements.css`、`dist/panel.d.ts`）、型（`types/`。型専用の `./react`・`./vue`・`./svelte` フレームワークアダプタを含む）、`<vehicle-sil-timeline>`（`timeline/`）、13 個の `exports` を書いた `package.json`、README、LICENSE で、依存はありません。バージョンは GUI サーバーと同じです。
+  - 中身は、共通チャンク ESM 入口（`dist/vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`、`dist/vite.mjs`、`dist/chunks/chunk-*.mjs`、`dist/empty.mjs`、`dist/vehicle-sil-elements.css`、`dist/panel.d.ts`）、型（`types/`。型専用の `./react`・`./vue`・`./svelte` フレームワークアダプタを含む）、`<vehicle-sil-timeline>`（`timeline/`）、`exports` を書いた `package.json`、README、LICENSE で、依存はありません。バージョンは GUI サーバーと同じです。
   - 型は、ブラウザの型（`lib` の `DOM`。`WebSocket` など）を使います。
   - `npm run pack:client` は、作ったパッケージをインストールした形で Node から import し、TypeScript の例を型の解決 `nodenext` と `bundler` で検査してから終わります（さらに `npm run verify:consumers` が実 `.tgz` を Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5 で検証します）。
   - `--out <dir>` で置き場所を、`--version <version>` でバージョンを変えられます（`node gui/client/pack.mjs --help`）。
@@ -118,10 +118,10 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 |---|---|
 | `GET /vsil/vehicle-sil-gui-client.mjs` | 高水準ルート client ライブラリ（`text/javascript`）。 |
 | `GET /vsil/vehicle-sil-gui-{ui,can,low,protocol,panel}.mjs` | 追加の公開入口（`ui`・`can`・`low`・`protocol`・`panel`）。`/vsil/chunks/` 配下の共通 ESM チャンクを共有します。 |
-| `GET /vsil/vehicle-sil-gui-elements.mjs` | 21 個の `<vsil-*>` カスタム要素。上の各入口と共通 ESM チャンクを共有します。 |
+| `GET /vsil/vehicle-sil-gui-elements.mjs` | `<vsil-*>` カスタム要素。上の各入口と共通 ESM チャンクを共有します。 |
 | `GET /vsil/vehicle-sil-elements.css` | ゼロビルド画面向けの任意ベースライン CSS（`text/css`、`[hidden]`・`.tabnum`・注意／エラー状態・`forced-colors` 対応）。 |
 | `GET /vsil/panel.d.ts` | `definePanel` / `PanelVariableHandle` を使うゼロビルドのカスタムパネル向け TypeScript 型定義ファイル（`text/plain`）。 |
-| `vsil/` の下のほかの名前（ディレクトリの別のファイル、大文字小文字の違い、`..` や符号化したパス） | 404。配るのは上の 9 個の静的ファイルとマニフェスト登録済みの `chunks/chunk-*.mjs` だけで、リクエストからパスを組み立てません。 |
+| `vsil/` の下のほかの名前（ディレクトリの別のファイル、大文字小文字の違い、`..` や符号化したパス） | 404。配るのは上の静的ファイルとマニフェスト登録済みの `chunks/chunk-*.mjs` だけで、リクエストからパスを組み立てません。 |
 | ファイルがビルドされていない（リポジトリでは `build/gui-client/`） | 中核の 2 ファイル（`vehicle-sil-gui-client.mjs` と `vehicle-sil-gui-elements.mjs`）の名前と、すること（リポジトリでは `gui/web` で `npm ci && npm run build:client`、ビルド済みのツールの圧縮ファイルでは展開し直す）を書いた 404。サーバーはリクエストのたびに探し直すので、起動した後に作ったビルドも見つかります。最初にそのリクエストを受けたときに、標準エラーにも同じことを、探した 2 つの場所とともに 1 回だけ書きます。ビルド済みのツールの圧縮ファイルでは、GUI の中にあります。 |
 
 ### CSP による制限
@@ -294,6 +294,19 @@ panel.addEventListener('vsil-write-result', (event) => {
 }
 ```
 
+ベースライン CSS（`vehicle-sil-elements.css`。npm では `@vehicle-sil/gui-client/elements.css`）は、I/O はあるが ECU が今は使っていない変数の部品（`data-availability="inactive"`）も薄く表示します。薄くするのは `<vsil-value>`・`<vsil-meter>`・`<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>` の値と操作部分だけで（`opacity: 0.65`）、詳細度 0 の `:where(...)` で書かれ `!important` は使いません。ON の `<vsil-switch>` は白い文字を読みやすくするため、不透明のままグレースケールで表示します。操作はそのままできます。注記・警告・フォーカスの輪郭は薄くならず、`data-stale`・書き込みの保留中（`sending` / `queued`）・無効な操作部分・`forced-colors` とは重ねて薄くなりません。部品が `active` か `unknown` に戻れば元に戻ります。レイヤーなしのふつうのセレクターなら、スタイルシートの順序に関係なく上書きできます（例: `vsil-value output { opacity: 0.4; }`）。薄表示をやめるには:
+
+```css
+/* 基準スタイルによる inactive の変数の薄表示をやめる */
+:is(vsil-value, vsil-meter, vsil-slider, vsil-number, vsil-select, vsil-switch, vsil-write)
+  :is(output, meter, input, select, button, .vsil-unit) {
+  opacity: 1;
+}
+vsil-switch button {
+  filter: none;
+}
+```
+
 ### 自分の画面に時間の軸を置く
 
 要素 `<vehicle-sil-timeline>` は、時間の軸のファイルを自分の画面に描きます。手順と値の図、失敗、表を、時間の軸のページと同じに出します。標準のカスタム要素なので、素の HTML でもフレームワークでも使えます（試験で確かめている手本は下の Angular。React は「[React で使う](#react-で使う)」）。スクリプトを 1 つ読み、タグを 1 つ置きます。
@@ -433,7 +446,7 @@ export function RunTimeline(props: { src: string; onCursor: (ms: number | null) 
 
 `<vehicle-sil-timeline>` 内の CAN フレーム表示についての補足: 同期 CAN ドロワーのモード切替は **Raw CAN** と **J1939 フレーム**（`mode: 'j1939'`）の 2 つで、どちらも 1 フレーム＝1 行のステートレス表示です。**J1939 フレーム** モードで J1939 トランスポートプロトコル（PGN `0xEC00` / `0xEB00`）のフレームが含まれる場合は、生の `0xEC00` / `0xEB00` フレーム単位表示であること（再構成済みメッセージは `/can` または `.canlog` クエリで確認できること）を 1 行バナーで案内します。
 
-React 19 での `createFront()` + `front.variables()` エイリアスマップ + `<vehicle-sil-timeline>` 連携レシピを含む 5 フレームワーク全体（Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5）の完全な設定例は [gui/client/README.ja.md](../../gui/client/README.ja.md#5-フレームワークでのセットアップ) の「5 フレームワークでのセットアップ」にあります。
+React 19 での `createFront()` + `front.variables()` エイリアスマップ + `<vehicle-sil-timeline>` 連携レシピを含む各フレームワーク（Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5）の完全な設定例は [gui/client/README.ja.md](../../gui/client/README.ja.md#フレームワークごとのセットアップ) の「フレームワークごとのセットアップ」にあります。
 
 ### 画面のテンプレート（`gui_starter`）
 
@@ -451,7 +464,7 @@ React 19 での `createFront()` + `front.variables()` エイリアスマップ +
 | ファイル | 内容 |
 |---|---|
 | `run.mjs` | ライブラリを使わず、標準の `fetch` と `WebSocket` だけで書いたものです。 |
-| `run-with-library.mjs` | ライブラリを 1 つにまとめたファイルを使うものです。 |
+| `run-with-library.mjs` | ライブラリの低水準入口（`vehicle-sil-gui-low.mjs`。隣の `chunks/` ディレクトリも使います）を使うものです。 |
 | `front.mjs` | ライブラリの正面の口（`connect()`、`status`）で実行を開始し、結果を待ちます。 |
 | `variables.mjs` | ライブラリで ECU の変数を読み書きします。 |
 
@@ -578,7 +591,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 | [gui.md](gui.md) | GUI サーバーの起動と設定、起動引数、セキュリティ、時間の操作、シナリオ、ECU の変数 |
 | [gui-screens.md](gui-screens.md) | サンプルの画面（「実行」「変数」「ネットワークの設計」「CAN」）、ダッシュボードのファイル、カスタムパネル |
 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) | 画面のテンプレートから、変数を 1 つ表示する画面を作る手順 |
-| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、21 部品、5 フレームワーク） |
+| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、`vsil-*` 部品、フレームワークごとの設定） |
 | [gui-client-low-level.md](gui-client-low-level.md) | 低水準 `createClient()` API、公開エクスポート全一覧、`variables.bind()`、ライフサイクル |
 | [gui/protocol/README.md](../../gui/protocol/README.ja.md) | サーバーの HTTP と WebSocket の API |
 | [examples/gui_starter/README.md](../../examples/gui_starter/README.ja.md) | 画面のテンプレートの使い方 |

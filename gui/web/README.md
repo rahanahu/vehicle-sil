@@ -46,7 +46,7 @@ Run these in `gui/web/`. Each reports success or failure through its exit code.
 | `npm run test:protocol-contract` | Validates `../client` request/frame builders and readers against generated OpenAPI 3.1 and WebSocket JSON Schemas in `../../build/gui-protocol/` (run by `scripts/verify-gui.py`)     |
 | `npm run test:timeline`          | Builds `../../build/gui-timeline/` and `../timeline/src/styles.ts`, then runs the type check (`tsc`) and unit tests of the timeline element (`../timeline/src/`) (Node's test runner) |
 | `npm run bundle:timeline`        | Builds `../timeline/src/styles.ts` and the self-contained `../../build/gui-timeline/` directory from `../timeline/src/` and `../timeline/timeline.css` via `../timeline/build.mjs`    |
-| `npm run build:client`           | Bundles the 7 browser ESM entrypoints, shared `chunks/`, CSS, and `panel.d.ts`                                                                                                        |
+| `npm run build:client`           | Bundles the browser ESM entrypoints, shared `chunks/`, CSS, and `panel.d.ts`                                                                                                          |
 | `npm run pack:client`            | Packs the client library as a typed npm package                                                                                                                                       |
 | `npm run lint`                   | ESLint (angular-eslint). Warnings also fail                                                                                                                                           |
 | `npm run format:check`           | Checks Prettier formatting (`../client` and `../timeline` too; settings in `../.prettierrc`)                                                                                          |
@@ -67,7 +67,7 @@ Run these in `gui/web/`. Each reports success or failure through its exit code.
 
 Run `scripts/verify-web.py` from the top of the repository. It runs the following in order and prints only a summary:
 
-`npm ci`, formatting, lint, unit tests, unit tests of the client library, comparison of the translation files, build, bundling the library (`bundle`), the package (`package`), end-to-end tests.
+`npm ci`, formatting, lint, unit tests, unit tests of the client library, comparison of the translation files, build, building the client library (`bundle`), the package (`package`), end-to-end tests.
 
 While you work on the end-to-end tests, narrow the run with these options:
 
@@ -410,7 +410,7 @@ To pass locally while a translation is unfinished, add `--allow-untranslated` (C
 - Parse session summaries and launcher events part by part. If a part that comes from the launcher, or a part that the server shrank to a limit, cannot be read, do not discard the whole.
 - Set an unreadable part to its default (`null`, empty), add its name to `unreadable`, and show "Some parts cannot be shown" in the bar.
 - Treat the whole as unreadable only when the core of a summary (`id`, `state`, `launcher`, `stop`) or of an event (`seq`, `event`) cannot be read (for `hello` and `session`, reconnect and receive again).
-- The library's `protocol.spec.ts` feeds it all 60 canonical protocol fixtures (`gui/client/src/testing/protocol-fixtures.ts`), and `protocol-contract.spec.ts` cross-checks both those fixtures and the 60 real Python-exported examples against the generated schemas. When a shape changes, update the types, parsers, and fixtures to match. `protocol/launcher.spec.ts` (and `testing/launcher-reach.ts`) lists the keys of the launcher's objects that the parsers do not return; a key the launcher adds makes it fail until you read the key or add it to the list.
+- The library's `protocol.spec.ts` feeds it every canonical protocol fixture (`gui/client/src/testing/protocol-fixtures.ts`), and `protocol-contract.spec.ts` cross-checks both those fixtures and the real Python-exported examples against the generated schemas. When a shape changes, update the types, parsers, and fixtures to match. `protocol/launcher.spec.ts` (and `testing/launcher-reach.ts`) lists the keys of the launcher's objects that the parsers do not return; a key the launcher adds makes it fail until you read the key or add it to the list.
 
 ### Writing tests
 

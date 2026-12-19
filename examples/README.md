@@ -150,7 +150,7 @@ Read this to build your own tool on the same API as the GUI ([gui/protocol](../g
 |---|---|
 | `run.mjs` | Uses only the standard `fetch` and `WebSocket` of Node 22 or later. |
 | `time-and-stop.mjs` | Uses only standard `fetch` and `WebSocket` of Node 22 or later: sends `{instance, run_id}` on `POST api/time` and `POST api/stop-session`, correlates numeric `id` between HTTP 200 and WebSocket `command` events (`accepted: true`/`false`), and reconnects with `after_stream_seq`. |
-| `run-with-library.mjs` | Uses the client library ([gui/client](../gui/client/README.md)) bundled into one file. |
+| `run-with-library.mjs` | Uses the client library ([gui/client](../gui/client/README.md)) through its low-level entrypoint (`vehicle-sil-gui-low.mjs` with its sibling `chunks/` directory). |
 | `variables.mjs` | Reads and writes ECU variables with the same library: starts paused, writes one variable before the first step, advances, pauses and checks the value. Needs a launcher with a Control Server. |
 
 It is not part of the CMake build (`scripts/verify-gui.py` runs it against a stand-in launcher that replays the output of the real one, and checks it). For how to use it, see "Use from tools without a screen" in [docs/gui-custom-screen.md](../docs/gui-custom-screen.md#use-from-tools-without-a-screen).

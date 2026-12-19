@@ -21,7 +21,7 @@ Start from the files shipped inside the prebuilt tools directory (`tools/current
 | Artifact | Purpose |
 |---|---|
 | `tools/current/gui_starter/` | Zero-build starter screen (`index.html`, `main.js`, `style.css`, `README.md`, `README.ja.md`). Copy it as a starting point and run `vehicle-sil-gui --web <dir> simulation.yaml`. |
-| `tools/current/client/README.md` (`README.ja.md`) | Full API reference, the 21 `<vsil-*>` custom elements, recipes, and Angular/React/Vue/Svelte/Vite setup. |
+| `tools/current/client/README.md` (`README.ja.md`) | Full API reference, the `<vsil-*>` custom elements, recipes, and Angular/React/Vue/Svelte/Vite setup. |
 | `tools/current/client/*.mjs`, `chunks/`, `vehicle-sil-elements.css`, `panel.d.ts`, `vehicle-sil-timeline.js` (`.d.ts`) | Built browser/Node ESM entrypoints, shared chunks, optional baseline CSS, standalone TypeScript declarations for custom panels (`definePanel`), and `<vehicle-sil-timeline>`. |
 | `tools/current/client/vehicle-sil-gui-client-*.tgz` | npm package with full TypeScript types (`npm install <path>.tgz`). |
 | `tools/current/protocol/openapi.yaml`, `tools/current/protocol/schemas/*.schema.json` | Offline machine-readable HTTP/WebSocket/CLI-JSON API contracts (needed only when talking to the server without `@vehicle-sil/gui-client`). |
@@ -41,7 +41,7 @@ Discover exact ECU participant names, variable names, ranges, enum items, and bu
 
 **Package surface**:
 - **5 root runtime exports** from `@vehicle-sil/gui-client` (DOM-free): `connect`, `createFront`, `watch`, `until`, `ActionError`.
-- **13 entrypoints**: `.`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./elements.css`, `./panel`, `./timeline`, `./vite`, `./react`, `./vue`, `./svelte`.
+- **Entrypoints** (`package.json` `exports`): `.`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./elements.css`, `./panel`, `./timeline`, `./vite`, `./react`, `./vue`, `./svelte`.
 
 ## 3. Ready-made `<vsil-*>` parts vs custom controls (`ManualInputs`)
 

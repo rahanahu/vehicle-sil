@@ -4,7 +4,7 @@
 
 `vehicle-sil-gui` サーバー向けの依存ゼロ TypeScript クライアントライブラリおよびカスタム要素集です。ブラウザと Node.js 22 以上で動作します。
 
-このページでは、導入手順、`connect()` と `createFront()` の使い分け、高水準レシピ、および 5 フレームワーク（Vanilla JS/TS・Angular・React・Vue・Svelte）での 21 種の `vsil-*` 部品の使い方を扱います。低水準の `createClient()` API、`variables.bind()`、公開エクスポート全一覧、プロトコルに近い詳細、開発者向けテストは [docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md) を参照してください。
+このページでは、導入手順、`connect()` と `createFront()` の使い分け、高水準レシピ、および各フレームワーク（Vanilla JS/TS・Angular・React・Vue・Svelte）での `vsil-*` 部品の使い方を扱います。低水準の `createClient()` API、`variables.bind()`、公開エクスポート全一覧、プロトコルに近い詳細、開発者向けテストは [docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md) を参照してください。
 
 **対応する入力**　マウス、キーボード、両者の併用に対応します。タッチ、マルチタッチ、ペン、およびこれらを含む複合操作は保証対象外です。入力自体は遮断しないため、交代後の実行に書込みや停止要求が届くことがあります。
 
@@ -19,7 +19,7 @@
 - [正面の口（`connect()`）](#正面の口connect)
 - [レシピ](#レシピ)
 - [部品（custom element）](#部品custom-element)
-- [5 フレームワークでのセットアップ](#5-フレームワークでのセットアップ)
+- [フレームワークごとのセットアップ](#フレームワークごとのセットアップ)
 - [v0.12.0 からの移行](#v0120-からの移行)
 - [低水準 API と関連ドキュメント](#低水準-api-と関連ドキュメント)
 
@@ -57,7 +57,7 @@ import { connect } from './client/vehicle-sil-gui-client.mjs';
 | `panel.d.ts`                           | `<tools>/client/panel.d.ts`                           | `npm run build:client` -> `build/gui-client/panel.d.ts`                          |
 | `vehicle-sil-gui-client-<version>.tgz` | `<tools>/client/vehicle-sil-gui-client-<version>.tgz` | `npm run pack:client` -> `build/gui-client/vehicle-sil-gui-client-<version>.tgz` |
 
-パッケージのサブパス（`package.json` の `exports`、全 13 入口）:
+パッケージのサブパス（`package.json` の `exports`）:
 
 | import パス                            | 用途                                                                                                                                                                                                                                                                                                                                                             |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -66,7 +66,7 @@ import { connect } from './client/vehicle-sil-gui-client.mjs';
 | `@vehicle-sil/gui-client/can`          | 実行履歴 CAN ログ解析・デコード・エクスポート（`createCanQueryController`、`createCanRowDecodeCache`、`decodeCanBatch`、`exportCan`、`CanLatestAccumulator`、スクロールバック/バケット/最新値補助、J1939 補助、`matchesRawCanId`、`matchesJ1939Pgn`、コーデックエラー補助）。`Front` を借りて `ActionError` 変換を保持                                           |
 | `@vehicle-sil/gui-client/low`          | DOM 非依存の低水準入口（`createClient`、`createFrontWithTransport`、`getLowClient`、同一 `ActionError`、生の `HttpError`/`WriteError`、`parseServerUrl`、`takeToken`、`fetchTransport`、`webSocketFactory`、セッション状態補助、タイムアウト/バッチ定数、`GuiClient` 直接呼び出し型）                                                                            |
 | `@vehicle-sil/gui-client/protocol`     | DOM 非依存の公開プロトコル面（`PROTOCOL_VERSION`、`PHASES`、`ProtocolError`、公開ワイヤ型、`read*`/`build*` 補助、`normalizeCanMonitorRegistryUri`、`severityRank`）                                                                                                                                                                                             |
-| `@vehicle-sil/gui-client/elements`     | 21 種の `vsil-*` カスタム要素を登録し、`setReasonText`、`setUiText`、`DEFAULT_UI_TEXT`、要素クラス、`VsilElementContracts`、書き込みイベント詳細型（`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）を公開                                                                                                                                    |
+| `@vehicle-sil/gui-client/elements`     | `vsil-*` カスタム要素を登録し、`setReasonText`、`setUiText`、`DEFAULT_UI_TEXT`、要素クラス、`VsilElementContracts`、書き込みイベント詳細型（`WriteQueuedInfo`、`WriteOutcome`、`WriteSuccess`、`WriteFailure`）を公開                                                                                                                                            |
 | `@vehicle-sil/gui-client/elements.css` | 任意のゼロビルド・ベースライン CSS（`[hidden]`、`:host([hidden])`、`.tabnum`、`<vsil-*>` 既定レイアウト、`.vsil-caution` とエラー表示の区別、`@media (forced-colors: active)`）。`/vsil/vehicle-sil-elements.css` としても配信                                                                                                                                   |
 | `@vehicle-sil/gui-client/vite`         | 依存ゼロの `vehicleSilViteProxy(targetOrOptions?)`。`/api`、`/ws`（`ws: true`）、`/vsil`、`/timeline`、`/panels`、`/can-exports` を `vehicle-sil-gui` へ転送する Vite の `server.proxy` マップを返す                                                                                                                                                             |
 | `@vehicle-sil/gui-client/panel`        | ホットリロード対応のカスタムパネル登録ヘルパー（`definePanel`、`mountPanel`、`createPanelVariableHandle`）と `PanelVariableHandle`（`display_value`・`display_enum_label`・`enum_label`・`items`・`write_phase`・`problem` を持つ `get()` スナップショット、`writeLatest()`、`enqueue()`、`write()`、`bindRange()`）の型（単体 `/vsil/panel.d.ts` も同梱）       |
@@ -590,7 +590,7 @@ if (runId) {
 
 ## 部品（custom element）
 
-`@vehicle-sil/gui-client/elements` は、`connect()` の上に作られたライト DOM カスタム要素を 21 個定義します。任意のベースライン CSS（`/vsil/vehicle-sil-elements.css` または `@vehicle-sil/gui-client/elements.css`）を併用すると `[hidden]`・`.tabnum`・間隔・`.vsil-caution` とエラー表示の区別・6 区分 `[data-write-status]` / `[data-release-unconfirmed="true"]`・`forced-colors` に対応します。すべての HTML 属性に対応する camelCase JS プロパティ（真偽値 `noUnit`、`startPaused`、`recordCan`、`recordEvents`、`freeRun`、`allowWhilePaused`、falsy 値 `value={false}` / `value={0}`、数値 `stepMs` / `periodMs` / `watchPeriodMs` を含む）を備えているため、素の HTML でも Angular・React・Vue・Svelte のテンプレートでもそのままバインドできます。
+`@vehicle-sil/gui-client/elements` は、`connect()` の上に作られたライト DOM カスタム要素を定義します。任意のベースライン CSS（`/vsil/vehicle-sil-elements.css` または `@vehicle-sil/gui-client/elements.css`）を併用すると `[hidden]`・`.tabnum`・間隔・`.vsil-caution` とエラー表示の区別・6 区分 `[data-write-status]` / `[data-release-unconfirmed="true"]`・`forced-colors` に対応します。`data-availability="inactive"` の変数の部品は、値と操作部分も薄く表示します（操作はそのままでき、stale・書き込みの保留中・無効・`forced-colors` の状態とは重ねて薄くなりません）。ON の `<vsil-switch>` は白文字が読めるよう不透明のままグレースケールになります。やめるには `vsil-switch button` に `filter: none` を、`:is(vsil-value, vsil-meter, vsil-slider, vsil-number, vsil-select, vsil-switch, vsil-write) :is(output, meter, input, select, button, .vsil-unit)` に `opacity: 1` を指定します。詳しくは「[部品のスタイリングと書き込みイベントの購読](../../docs/ja/gui-custom-screen.md#部品のスタイリングと書き込みイベントの購読)」を見てください。すべての HTML 属性に対応する camelCase JS プロパティ（真偽値 `noUnit`、`startPaused`、`recordCan`、`recordEvents`、`freeRun`、`allowWhilePaused`、falsy 値 `value={false}` / `value={0}`、数値 `stepMs` / `periodMs` / `watchPeriodMs` を含む）を備えているため、素の HTML でも Angular・React・Vue・Svelte のテンプレートでもそのままバインドできます。
 
 | 要素                     | 表示・動作                                                                                                                                                                                                                                                                                                                                                                                        | 属性 / JS プロパティ                                                                                                                                                                                                                                                                      | カスタムイベント                         |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
@@ -645,7 +645,7 @@ if (runId) {
 `<vsil-timeline>` は認証付きクライアントの `client.timeline()` でタイムライン JSON を取得し（`timeline()` を持たない独自 `Front` 実装時のみ `src` へフォールバック）、内部の `<vehicle-sil-timeline>` の `data` と `hidden` を管理します（中身が空なら既定要素を追加）。`timeline_url` が `null` になったとき（または要素が切断されたとき）は進行中の取得を中断して `data = null`・`src` 除去でメモリを解放し、要素を隠して `data-timeline="none"` を設定します。タイムライン表示時に `<vehicle-sil-timeline>` が定義済みなら `data-timeline="shown"`、未定義なら `data-timeline="missing-element"` を付けて 1 回だけ `console.warn` を出し、後から定義された時点で自動的に `shown` へ切り替えます。タイムラインのスクリプト自体はページ側で読み込みます（`<script src="/timeline/vehicle-sil-timeline.js">` または `import '@vehicle-sil/gui-client/timeline'`）。
 
 ```ts
-import '@vehicle-sil/gui-client/elements'; // 21 個の部品を定義する
+import '@vehicle-sil/gui-client/elements'; // 部品を定義する
 import { setReasonText, setUiText } from '@vehicle-sil/gui-client/elements';
 
 setReasonText((reason) => (reason.code === 'busy' ? 'Wait a moment.' : null));
@@ -702,9 +702,9 @@ SPA で編集を維持するには、画面切替で破棄されない位置に�
 
 `<vsil-connect network="ETH_EXT">` は選択を開いたときにだけ `connections()` を呼び（ページ読込や Tab 移動では呼ばない）、選択を `LaunchDraft`（`setConnect()`）へ反映して正規化 `check()` を実行し、一覧から消えた接続先は `none` へ戻して `data-reverted` を付けます。`time_policy` はスクリプトから `session.draft.update({ time_policy: 'free' })`で設定します。`<vsil-outside>` は `client.outside` の各行（外部 `--connect` ブリッジおよび `check.raw.time_lock.because` 由来の `role: bridge` 参加者）を `data-network`、`data-condition`、`data-role`、`data-nothing-received` 付きで描画します。
 
-## 5 フレームワークでのセットアップ
+## フレームワークごとのセットアップ
 
-以下の 5 環境はすべて、CI で実 `.tgz` パッケージに対してコンパイルおよび実行スモーク検証されています（`npm --prefix gui/web run verify:consumers`）。
+以下の各環境はすべて、CI で実 `.tgz` パッケージに対してコンパイルおよび実行スモーク検証されています（`npm --prefix gui/web run verify:consumers`）。
 
 ### Vanilla JS / TypeScript
 
@@ -868,7 +868,7 @@ export class ThrottleScreenComponent {
 
 ### React 18・19
 
-`@vehicle-sil/gui-client/react` を 1 回 import（`src/main.tsx` や `src/env.d.ts` など）すると、21 種の `vsil-*` 部品と `<vehicle-sil-timeline>` の JSX 型が登録されます。
+`@vehicle-sil/gui-client/react` を 1 回 import（`src/main.tsx` や `src/env.d.ts` など）すると、`vsil-*` 部品と `<vehicle-sil-timeline>` の JSX 型が登録されます。
 
 ```tsx
 import { useEffect, useRef } from 'react';
@@ -1182,9 +1182,9 @@ speed.dispose();
 void lifetime;
 ```
 
-### 2. 目的別サブパス（全 13 エントリポイント）
+### 2. 目的別サブパス
 
-ルート 5 値以外の import は、`package.json` の `exports` に定義された 13 の入口（`.`、`./ui`、`./can`、`./low`、`./protocol`、`./elements`、`./elements.css`、`./panel`、`./timeline`、`./vite`、`./react`、`./vue`、`./svelte`）へ分割されました。
+ルート 5 値以外の import は、`package.json` の `exports` に定義された入口（`.`、`./ui`、`./can`、`./low`、`./protocol`、`./elements`、`./elements.css`、`./panel`、`./timeline`、`./vite`、`./react`、`./vue`、`./svelte`）へ分割されました。
 
 Before (v0.12.0):
 

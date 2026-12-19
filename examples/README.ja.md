@@ -150,7 +150,7 @@ GUI と同じ API（[gui/protocol](../gui/protocol/README.ja.md)）で、自分�
 |---|---|
 | `run.mjs` | Node 22 以上の標準の `fetch` と `WebSocket` だけを使います。 |
 | `time-and-stop.mjs` | Node 22 以上の標準の `fetch` と `WebSocket` だけを使い、`POST api/time` と `POST api/stop-session` に `{instance, run_id}` を送り、数値の `id` で HTTP 200 と WebSocket の `command` イベント（`accepted: true`/`false`）を対応づけ、`after_stream_seq` で再接続します。 |
-| `run-with-library.mjs` | クライアントのライブラリ（[gui/client](../gui/client/README.ja.md)）を 1 つにまとめたファイルを使います。 |
+| `run-with-library.mjs` | クライアントのライブラリ（[gui/client](../gui/client/README.ja.md)）の低水準入口（`vehicle-sil-gui-low.mjs`。隣の `chunks/` ディレクトリも使います）を使います。 |
 | `variables.mjs` | 同じライブラリで ECU の変数を読み書きします（止めて始め、最初のステップの前に 1 つ書き込み、進めて止めて、値を確認する。Control Server を持つランチャーが必要です）。 |
 
 CMake には入っていません（`scripts/verify-gui.py` が、流し直すランチャーを相手に動かして確認します）。使い方は [docs/ja/gui-custom-screen.md](../docs/ja/gui-custom-screen.md#画面のないツールから使う) の「画面のないツールから使う」にあります。
