@@ -74,6 +74,7 @@ from .preflight import (
     PROTOBUF_REQUIRED,
     StartupError,
     at_least,
+    environment,
     python_steps,
     repository,
 )
@@ -203,7 +204,7 @@ def _stubs_directory(explicit: str | None) -> tuple[Path, bool]:
                                required="stubs of this version's proto/vehicle_sil/control/v1/control.proto",
                                steps=python_steps("stale-stubs"), code="stubs-missing")
         return path, False
-    repo = repository()
+    repo = repository() if environment() == "repository" else None
     if repo is None:
         raise StartupError(f"no Control API stubs: outside the vehicle-sil repository {STUBS_VARIABLE} must name "
                            "the stubs made from this version's proto file (they are not assumed to be in the "
@@ -252,17 +253,38 @@ def _import_stubs(stubs: Path, made: bool, explicit: str | None) -> tuple[Any, A
     return pb, rpc
 
 
+class _ProbeChannel:
+    """Minimal gRPC channel stand-in so check_stubs() can verify ControlServiceStub binds every required RPC."""
+
+    def _method(self, *_args: object, **_kwargs: object) -> Callable[..., None]:
+        return lambda *_a, **_kw: None
+
+    unary_unary = _method
+    unary_stream = _method
+    stream_unary = _method
+    stream_stream = _method
+
+
 def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
     """Refuses stubs that lack a call or a field this server uses (stubs of another vehicle-sil version)."""
     missing: list[str] = []
     file_desc = getattr(pb, "DESCRIPTOR", None)
     services = getattr(file_desc, "services_by_name", None) or {}
     service = services.get("ControlService")
-    if service is None or not hasattr(rpc, "ControlServiceStub"):
+    stub_cls = getattr(rpc, "ControlServiceStub", None)
+    if service is None or not callable(stub_cls):
         missing.append("service ControlService")
     else:
         methods = {m.name for m in service.methods}
         missing.extend(f"rpc {name}" for name in REQUIRED_RPCS if name not in methods)
+        try:
+            stub = stub_cls(_ProbeChannel())
+        except Exception as e:
+            missing.append(f"ControlServiceStub ({type(e).__name__}: {e})")
+        else:
+            for name in REQUIRED_RPCS:
+                if not callable(getattr(stub, name, None)):
+                    missing.append(f"ControlServiceStub.{name}")
     messages = getattr(file_desc, "message_types_by_name", None) or {}
     for message, fields in REQUIRED_FIELDS.items():
         desc = messages.get(message)
@@ -272,8 +294,11 @@ def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
         missing.extend(f"{message}.{f}" for f in fields if f not in desc.fields_by_name)
     if missing:
         shown = ", ".join(missing[:8]) + (f" and {len(missing) - 8} more" if len(missing) > 8 else "")
+        target = ("vehicle_sil.control.v1.control_pb2_grpc"
+                  if all(item.startswith("ControlServiceStub") for item in missing)
+                  else "vehicle_sil.control.v1.control_pb2")
         raise StartupError(f"the Control API stubs of {where} are of another version: they lack {shown}",
-                           target="vehicle_sil.control.v1.control_pb2", detected="stubs without " + missing[0],
+                           target=target, detected="stubs without " + missing[0],
                            required="stubs of this version's proto/vehicle_sil/control/v1/control.proto",
                            steps=python_steps("stale-stubs"), code="stubs-stale")
 
@@ -327,7 +352,12 @@ class GrpcSource:
             ("grpc.enable_http_proxy", 0),
             ("grpc.max_receive_message_length", MAX_MESSAGE),
         ])
-        self._stub = library.rpc.ControlServiceStub(self._channel)
+        try:
+            self._stub = library.rpc.ControlServiceStub(self._channel)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self._channel.close()
+            raise
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sink: Sink | None = None
         self._thread: threading.Thread | None = None

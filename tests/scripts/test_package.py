@@ -823,7 +823,7 @@ class PackageModularizationTest(unittest.TestCase):
             "vehicle-sil-gui-ui.mjs": b"export { createWaveforms } from './chunks/chunk-AbCd1234.mjs';\n",
             "vehicle-sil-gui-can.mjs": b"export { exportCan } from './chunks/chunk-AbCd1234.mjs';\n",
             "vehicle-sil-gui-low.mjs": b"export { createClient } from './chunks/chunk-AbCd1234.mjs';\n",
-            "vehicle-sil-gui-protocol.mjs": b"export const PROTOCOL_VERSION = 5;\n",
+            "vehicle-sil-gui-protocol.mjs": b"export const PROTOCOL_VERSION = 6;\n",
             "vehicle-sil-gui-elements.mjs": b"// elements\n",
             "vehicle-sil-gui-panel.mjs": b"export const definePanel = () => {};\n",
             "vehicle-sil-elements.css": b"[hidden] { display: none !important; }\n",

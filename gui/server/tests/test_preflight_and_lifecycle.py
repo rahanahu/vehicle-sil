@@ -561,3 +561,273 @@ def test_offline_vehicle_sil_control_cli_stays_stdlib_only() -> None:
     )
     assert r.returncode == 0, r.stderr
     assert "timeline" in r.stdout.lower()
+
+
+# ------------------------------------------------------------ Regression tests (B1-B3, R2, R3)
+
+
+def test_b1_check_stubs_verifies_rpc_stub_methods_and_grpc_source_init_closes_channel(
+    tmp_path: Path, control_stubs: Path,
+) -> None:
+    """Stale control_pb2_grpc.py with valid control_pb2.py fails preflight; GrpcSource.__init__ closes channel on stub error."""
+    # 1. Valid control_pb2.py paired with stale control_pb2_grpc.py (missing RPCs on ControlServiceStub) fails control.load()
+    stale_dir = tmp_path / "stale_rpc_stubs"
+    pkg_dir = stale_dir / "vehicle_sil" / "control" / "v1"
+    pkg_dir.mkdir(parents=True)
+    for rel in (
+        Path("vehicle_sil/__init__.py"),
+        Path("vehicle_sil/control/__init__.py"),
+        Path("vehicle_sil/control/v1/__init__.py"),
+        Path("vehicle_sil/control/v1/control_pb2.py"),
+    ):
+        src = control_stubs / rel
+        if src.is_file():
+            (stale_dir / rel).write_bytes(src.read_bytes())
+    (pkg_dir / "control_pb2_grpc.py").write_text(
+        "class ControlServiceStub:\n    def __init__(self, channel):\n        self.ListPeers = channel.unary_unary('/x')\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "VEHICLE_SIL_CONTROL_STUBS": str(stale_dir)}
+    probe = subprocess.run(
+        [
+            sys.executable, "-c",
+            "from vehicle_sil_gui import control\n"
+            "from vehicle_sil_gui.preflight import StartupError\n"
+            "try:\n"
+            "    control.load()\n"
+            "except StartupError as e:\n"
+            "    print(e.code)\n"
+            "    print(e)\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit(1)\n",
+        ],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=scaled(20),
+    )
+    assert probe.returncode == 0, (probe.stdout, probe.stderr)
+    assert probe.stdout.splitlines()[0] == "stubs-stale"
+    assert "ControlServiceStub.Watch" in probe.stdout
+
+    # 2. ControlServiceStub constructor error is also caught by check_stubs as stubs-stale
+    lib = control.load()
+
+    class _BoomStub:
+        def __init__(self, _channel):
+            raise RuntimeError("stub init broken")
+
+    with pytest.raises(StartupError) as e_boom:
+        control.check_stubs(lib.pb, SimpleNamespace(ControlServiceStub=_BoomStub), where="boom")
+    assert e_boom.value.code == "stubs-stale" and "stub init broken" in str(e_boom.value)
+
+    # 3. GrpcSource.__init__ closes its channel if ControlServiceStub(channel) raises
+    closed_channels: list[bool] = []
+
+    class _FakeChannel:
+        def close(self) -> None:
+            closed_channels.append(True)
+
+    fake_grpc = SimpleNamespace(insecure_channel=lambda _addr, options=None: _FakeChannel())
+    fake_lib = control.Library(grpc=fake_grpc, pb=lib.pb, rpc=SimpleNamespace(ControlServiceStub=_BoomStub))
+    with pytest.raises(RuntimeError, match="stub init broken"):
+        control.GrpcSource(fake_lib, "127.0.0.1:50051", "secret-tok")
+    assert closed_channels == [True]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts & chmod")
+def test_b2_embedded_gui_server_refuses_unusable_launcher_before_listening(tmp_path: Path) -> None:
+    """Embedded GuiServer refuses already-probed unusable launchers in __init__ and unprobed unusable launchers in app.on_startup."""
+    from aiohttp import web
+
+    no_ctrl = ",".join(f for f in REQUIRED_FEATURES if f != "control-server")
+    bad_launcher = tmp_path / "non_control_launch"
+    bad_launcher.write_text(
+        f"#!{sys.executable}\nimport os, runpy\n"
+        f"os.environ['REPLAY_FEATURES'] = {no_ctrl!r}\n"
+        f"runpy.run_path({str(REPLAY)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    bad_launcher.chmod(0o755)
+
+    async def scenario() -> None:
+        # 1. Already-probed unusable non-control launcher raises StartupError in GuiServer.__init__
+        probed_bad = Launcher(bad_launcher)
+        await probed_bad.probe()
+        assert not probed_bad.usable
+        with pytest.raises(StartupError) as e1:
+            GuiServer(Options(root=tmp_path, launcher=probed_bad, port=0, token="tok"))
+        assert e1.value.code == "launcher" and "control-server" in str(e1.value)
+
+        # 2. Already-probed missing launcher (stamp=None, problems non-empty) raises StartupError in GuiServer.__init__
+        probed_missing = Launcher(tmp_path / "does_not_exist")
+        await probed_missing.probe()
+        assert not probed_missing.usable and probed_missing.stamp is None
+        with pytest.raises(StartupError) as e2:
+            GuiServer(Options(root=tmp_path, launcher=probed_missing, port=0, token="tok"))
+        assert e2.value.code == "launcher"
+
+        # 3. Unprobed unusable non-control launcher raises StartupError in AppRunner.setup() before SockSite.start()
+        unprobed_bad = Launcher(bad_launcher)
+        srv = GuiServer(Options(root=tmp_path, launcher=unprobed_bad, port=0, token="tok"))
+        runner = web.AppRunner(srv.app(), access_log=None, handle_signals=False)
+        try:
+            with pytest.raises(StartupError) as e3:
+                await runner.setup()
+            assert e3.value.code == "launcher" and "control-server" in str(e3.value)
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_b3_nested_unpacked_tools_and_launcher_not_found_and_prerelease_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Unpacked tools under a repo checkout classify as 'tools', LauncherNotFound renders StartupError, and prereleases below min fail."""
+    # 1. Nested unpacked tools inside a repository checkout
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "proto" / "vehicle_sil" / "control" / "v1").mkdir(parents=True)
+    (fake_repo / "proto" / "vehicle_sil" / "control" / "v1" / "control.proto").write_text("syntax = \"proto3\";\n", encoding="utf-8")
+    nested_tools = fake_repo / "build" / "stage" / "vehicle-sil-tools"
+    nested_pkg = nested_tools / "python" / "vehicle_sil_gui"
+    nested_pkg.mkdir(parents=True)
+    (nested_tools / "python" / "requirements.txt").write_text("grpcio==1.85.1\n", encoding="utf-8")
+
+    monkeypatch.setattr(preflight, "_package_dir", lambda: nested_pkg)
+    assert preflight.tools_directory() == nested_tools.resolve()
+    assert preflight.repository() == fake_repo.resolve()
+    assert preflight.environment() == "tools"
+    py_steps = "\n".join(preflight.python_steps("dependencies"))
+    l_steps = "\n".join(preflight.launcher_steps())
+    assert "uv sync" not in py_steps and "cmake --preset" not in l_steps
+    assert "requirements.txt" in py_steps and "tools archive" in l_steps
+
+    # control._stubs_directory(None) in nested tools refuses without trying grpc_tools or suggesting uv sync
+    with pytest.raises(StartupError) as e_stubs:
+        control._stubs_directory(None)
+    assert e_stubs.value.code == "stubs-missing"
+    assert "uv sync" not in str(e_stubs.value)
+    assert "tools archive" in str(e_stubs.value)
+
+    # 2. Missing launcher in unpacked tools renders structured StartupError without hardcoded repo build/ path
+    monkeypatch.delenv("VEHICLE_SIL_LAUNCH", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(control, "load", lambda: object())
+    rc = cli_app.main(["--no-browser", "--root", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert rc == 2 and captured.out == ""
+    assert "vehicle-sil-gui: error: the GUI server cannot start:" in captured.err
+    assert "module or executable: vehicle_sil_launch" in captured.err
+    assert "detected: not found;" in captured.err
+    assert f"python: {sys.executable}" in captured.err
+    assert "tools archive" in captured.err
+    assert "build/<preset>-control" not in captured.err
+    assert "uv sync" not in captured.err
+
+    # 3. Prerelease version comparison in preflight.at_least and control._load
+    assert preflight.at_least("1.85.0rc1", "1.85.0") is False
+    assert preflight.at_least("1.85.0a1", "1.85.0") is False
+    assert preflight.at_least("1.85.0.dev0", "1.85.0") is False
+    assert preflight.at_least("7.35.1rc2", "7.35.1") is False
+    assert preflight.at_least("1.85.0", "1.85.0") is True
+    assert preflight.at_least("1.85.0.post1", "1.85.0") is True
+    assert preflight.at_least("1.85.1rc1", "1.85.0") is True
+
+    real_import = control.importlib.import_module
+    monkeypatch.setattr(
+        control.importlib, "import_module",
+        lambda name: SimpleNamespace(__version__="1.85.0rc1") if name == "grpc" else real_import(name),
+    )
+    with pytest.raises(StartupError) as e_pre:
+        control._load(None)
+    assert e_pre.value.code == "old-module" and "1.85.0rc1" in str(e_pre.value)
+
+
+def test_r2_control_stubs_fixture_fails_unconditionally_when_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """conftest.control_stubs unconditionally calls pytest.fail (never pytest.skip) when stub generation fails."""
+    import conftest as conftest_mod
+
+    monkeypatch.delenv("VEHICLE_SIL_GUI_REQUIRE_CONTROL", raising=False)
+    monkeypatch.setattr(conftest_mod, "_default_control_stubs", lambda: None)
+    monkeypatch.setattr(conftest_mod, "_SESSION_STUBS_ERROR", ImportError("missing grpc_tools"))
+    with pytest.raises(pytest.fail.Exception, match="grpcio and grpcio-tools are required"):
+        conftest_mod.control_stubs.__wrapped__()
+
+
+def test_r3_fatal_on_lost_preserves_cause_during_ending_and_closing_and_blocks_stray_synced() -> None:
+    """Fatal on_lost before was_ready preserves primary reason during ending/_closing; terminal FAILED ignores stray on_synced/on_peers."""
+
+    class _NoopSource:
+        def start(self, _sink) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        # 1. Fatal on_lost while ending=True before was_ready preserves primary cause
+        sent1: list[dict] = []
+        v1 = Variables("r1", sent1.extend, ending=lambda: True)
+        v1.connect(_NoopSource())
+        v1.on_lost("UNAUTHENTICATED: bad token", fatal=True)
+        assert v1.state == "failed"
+        assert v1.has_values is False
+        assert v1.reason == "UNAUTHENTICATED: bad token"
+
+        # Stray on_synced() / on_peers() after FAILED must NOT revive state to READY
+        v1.on_peers([PeerInfo("Engine", "e1", True, [])], [])
+        v1.on_synced()
+        assert v1.state == "failed"
+        assert v1.has_values is False
+        assert v1.peers == {}
+
+        # 2. Fatal on_lost while _closing=True (before _closed=True) and before was_ready preserves primary cause and emits WS message on close
+        sent2: list[dict] = []
+        v2 = Variables("r2", sent2.extend, ending=lambda: True)
+        v2.connect(_NoopSource())
+
+        async def _in_flight_final_read() -> None:
+            while not v2._closing:
+                await asyncio.sleep(0)
+            assert v2._closing and not v2._closed
+            v2.on_lost("PERMISSION_DENIED: wrong run", fatal=True)
+
+        v2._last_read = asyncio.create_task(_in_flight_final_read())
+        await v2.close()
+        assert v2.state == "failed"
+        assert v2.has_values is False
+        assert v2.reason == "PERMISSION_DENIED: wrong run"
+        assert any(
+            m["type"] == "variables"
+            and m["variables"]["state"] == "failed"
+            and m["variables"]["reason"] == "PERMISSION_DENIED: wrong run"
+            for m in sent2
+        ), sent2
+
+        # 3. Failed connect() (source.start raises) blocks stray callbacks even before fail()
+        sent3: list[dict] = []
+
+        class _QueuedThenRaises:
+            def __init__(self) -> None:
+                self.sink = None
+
+            def start(self, sink) -> None:
+                self.sink = sink
+                raise RuntimeError("thread start failed")
+
+            async def close(self) -> None:
+                return None
+
+        src3 = _QueuedThenRaises()
+        v3 = Variables("r3", sent3.extend)
+        with pytest.raises(RuntimeError, match="thread start failed"):
+            v3.connect(src3)
+        assert v3.source is None
+        assert src3.sink is not None
+        src3.sink.on_peers([PeerInfo("Engine", "e1", True, [])], [])
+        src3.sink.on_synced()
+        assert v3.state != "ready" and v3.has_values is False and v3.peers == {}
+        v3.fail("thread start failed")
+        src3.sink.on_synced()
+        assert v3.state == "failed" and v3.has_values is False
+        await v3.close()
+
+    asyncio.run(scenario())

@@ -435,7 +435,7 @@ def test_step_and_read_variables_off_pure_step_and_not_ready_refusal() -> None:
                 StepAndReadErrorDetail.model_validate(err["error"]["detail"])
                 assert err["error"]["detail"]["mutated"] is False
 
-            # Pure time step with all empty -> allowed even when variables.state == "off"
+            # Pure time step with all empty -> allowed even when variables.state == "connecting"
             req_task = asyncio.create_task(
                 env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
             )

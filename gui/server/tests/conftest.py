@@ -335,14 +335,12 @@ def _default_control_stubs() -> Path | None:
 @pytest.fixture(scope="session")
 def control_stubs() -> Path:
     """The gRPC stubs of the Control API, made once for the tests that use the stand-in for the launcher's control
-    server (fake_control.py). Skips when grpcio-tools is not installed (`uv sync` installs it); fails instead
-    when VEHICLE_SIL_GUI_REQUIRE_CONTROL is 1 (scripts/verify-gui.py sets it)."""
+    server (fake_control.py). Fails whenever grpcio or grpcio-tools is unavailable (`uv sync` installs both)."""
     out = _default_control_stubs()
     if out is None:
-        # scripts/verify-gui.py asks for these tests: there, missing packages are a failure, not a skip.
-        if os.environ.get("VEHICLE_SIL_GUI_REQUIRE_CONTROL") == "1":
-            pytest.fail(f"grpcio and grpcio-tools are needed for the tests of the variables ({_SESSION_STUBS_ERROR}): uv sync")
-        pytest.skip(f"grpcio or grpcio-tools is not installed ({_SESSION_STUBS_ERROR}): uv sync")
+        pytest.fail(
+            f"grpcio and grpcio-tools are required for control API tests ({_SESSION_STUBS_ERROR}): run `uv sync`"
+        )
     return out
 
 

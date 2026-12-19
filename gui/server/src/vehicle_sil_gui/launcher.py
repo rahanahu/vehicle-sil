@@ -266,7 +266,7 @@ def candidates(explicit: str | None) -> list[Path]:
         raise LauncherNotFound(f"{LAUNCHER_NAME} was found in the current directory ({in_cwd}), not taken from "
                                "there: give its path with --launcher <path> if it is the one to use")
     raise LauncherNotFound(f"{LAUNCHER_NAME} is not on PATH: give its path with --launcher <path> or "
-                           f"{ENV_VARIABLE}=<path> (it is built in build/<preset>-control/tools/launch/)")
+                           f"{ENV_VARIABLE}=<path>")
 
 
 def find(explicit: str | None) -> Path:

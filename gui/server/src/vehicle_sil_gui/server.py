@@ -472,6 +472,8 @@ class GuiServer:
     def __init__(self, options: Options):
         if options.auth and not options.token:
             raise ValueError("Options.token must be non-empty when auth is enabled")
+        if (options.launcher.stamp is not None or options.launcher.problems) and not options.launcher.usable:
+            raise options.launcher.startup_error()
         self.o = options
         # The same check as the command line's, before anything is made: grpcio, protobuf and the stubs
         # (preflight.StartupError with the whole diagnostic when they cannot be used).
@@ -593,6 +595,13 @@ class GuiServer:
         # MAX_BODY for every body (see _body), except routes whose RouteSpec declares a larger max_body
         app = web.Application(client_max_size=max(spec.max_body for spec in API_ROUTES),
                               middlewares=[self._headers, self._guard])
+
+        async def _check_launcher(_app: web.Application) -> None:
+            await self.o.launcher.probe()
+            if not self.o.launcher.usable:
+                raise self.o.launcher.startup_error()
+
+        app.on_startup.append(_check_launcher)
         for spec in API_ROUTES:
             bound = getattr(self, spec.handler)
             if spec.method == "GET":

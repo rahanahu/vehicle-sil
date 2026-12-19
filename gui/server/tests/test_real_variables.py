@@ -23,19 +23,49 @@ LAUNCHER = os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")
 EXAMPLES = examples_dir(LAUNCHER)
 
 
+def _launcher_control_error() -> str | None:
+    if not LAUNCHER or not Path(LAUNCHER).is_file():
+        return None
+    try:
+        version = subprocess.run([LAUNCHER, "version", "--json"], capture_output=True, text=True, timeout=30)
+    except OSError as exc:
+        return f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} cannot run version --json: {exc}"
+    if version.returncode != 0:
+        return f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} version --json failed (exit {version.returncode})"
+    try:
+        data = json.loads(version.stdout)
+    except ValueError as exc:
+        return f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} version --json returned invalid JSON: {exc}"
+    features = data.get("features") if isinstance(data, dict) else None
+    if not isinstance(features, list) or "control-server" not in features:
+        return (
+            f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} has no 'control-server' feature "
+            "(mandatory for GUI; build with -DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON)"
+        )
+    return None
+
+
+CONTROL_ERROR = _launcher_control_error()
+
+
 def _reason() -> str | None:
+    if CONTROL_ERROR is not None:
+        return None  # do not skip: fail explicitly via _require_control_launcher
     if not LAUNCHER or not Path(LAUNCHER).is_file():
         return "no real launcher: scripts/verify-gui.py --launcher <path>"
     if not usable(EXAMPLES):
         return f"no ecu_main example executables in {EXAMPLES}"
-    version = subprocess.run([LAUNCHER, "version", "--json"], capture_output=True, text=True, timeout=30)
-    if "control-server" not in json.loads(version.stdout).get("features", []):
-        return "the launcher has no control-server: build it with -DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON"
     return None
 
 
 REASON = _reason()
 pytestmark = pytest.mark.skipif(REASON is not None, reason=REASON or "")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_control_launcher() -> None:
+    if CONTROL_ERROR is not None:
+        pytest.fail(CONTROL_ERROR)
 THROTTLE = {"peer": "Engine", "name": "engine.throttle"}
 SPEED = {"peer": "Engine", "name": "engine.speed"}
 
@@ -271,6 +301,7 @@ def test_real_run_lifecycle_paused_start_and_fast_max_speed_flush(tmp_path: Path
     run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
+
 def test_the_recorded_writes_pass_the_launchers_check_and_play_back(tmp_path: Path) -> None:
     """GET api/recording is a scenario the real launcher takes: check --scenario passes, and a run with it passes
     (through the GUI server, as the screen saves it into scenarios/ and runs it)."""
@@ -468,6 +499,7 @@ def test_real_hot_execution_status_and_cold_fallback_runtime_and_allowed(tmp_pat
         await ws.close()
 
     run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
+
 
 
 def test_real_hot_pre_prepare_and_run_without_prepare_idle_projects_ready(tmp_path: Path) -> None:
@@ -1118,5 +1150,31 @@ def test_real_run_snapshot_paused_and_ended_preserves_present_peers(tmp_path: Pa
         await ws.close()
 
     run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts & chmod")
+def test_non_control_launcher_fails_instead_of_skipping(tmp_path: Path) -> None:
+    """Real variable suites fail (never silently skip) when VEHICLE_SIL_GUI_LAUNCHER lacks control-server."""
+    from conftest import REPLAY, scaled
+    from vehicle_sil_gui.launcher import REQUIRED_FEATURES
+
+    no_ctrl = ",".join(f for f in REQUIRED_FEATURES if f != "control-server")
+    bad_launcher = tmp_path / "non_control_launch"
+    bad_launcher.write_text(
+        f"#!{sys.executable}\nimport os, runpy\n"
+        f"os.environ['REPLAY_FEATURES'] = {no_ctrl!r}\n"
+        f"runpy.run_path({str(REPLAY)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    bad_launcher.chmod(0o755)
+    env = {**os.environ, "VEHICLE_SIL_GUI_LAUNCHER": str(bad_launcher)}
+    tests_dir = Path(__file__).resolve().parent
+    for test_file in ("test_real_variables.py", "test_real_step_coordinator.py"):
+        r = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-x", str(tests_dir / test_file)],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=scaled(30),
+        )
+        assert r.returncode == 1, (test_file, r.returncode, r.stdout, r.stderr)
+        assert "control-server" in r.stdout + r.stderr
 
 

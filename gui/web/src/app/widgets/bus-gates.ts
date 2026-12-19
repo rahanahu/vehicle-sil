@@ -108,7 +108,7 @@ const MODE_LABELS: Readonly<Record<BusGateTargetMode, string>> = {
 
 const RUN_STOP_STATES = new Set<RunState>(['none', 'starting', 'ended', 'crashed']);
 const OFFLINE_LINKS = new Set<Link>(['offline', 'rejected', 'incompatible']);
-const INACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['unknown', 'failed', 'ended']);
+const ACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['connecting', 'ready']);
 const EMPTY_REASON_LINE: ReasonLine = { text: '', english: false };
 
 function pendingModeOf(write: RowWriteState | undefined): BusGateTargetMode | null {
@@ -1000,7 +1000,7 @@ export class BusGates {
     const activeBucket =
       OFFLINE_LINKS.has(status.link) ||
       RUN_STOP_STATES.has(status.run) ||
-      INACTIVE_VAR_STATUSES.has(varsState.status) ||
+      !ACTIVE_VAR_STATUSES.has(varsState.status) ||
       session?.state === 'ended' ||
       session?.state === 'crashed'
         ? 'inactive'

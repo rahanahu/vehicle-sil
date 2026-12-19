@@ -9,6 +9,7 @@ a credentials file.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -80,10 +81,12 @@ def tools_directory(anchor: Path | None = None) -> Path | None:
 
 def environment() -> str:
     """'repository', 'tools' (an unpacked tools archive) or 'external' (installed some other way)."""
-    if repository() is not None:
-        return "repository"
-    if tools_directory() is not None:
+    tools = tools_directory()
+    repo = repository()
+    if tools is not None and (repo is None or len(tools.parts) >= len(repo.parts)):
         return "tools"
+    if repo is not None:
+        return "repository"
     return "external"
 
 
@@ -161,12 +164,41 @@ def version_tuple(text: str) -> tuple[int, ...] | None:
     return tuple(out) if out else None
 
 
+_PRE_STAGES = {"dev": -4, "a": -3, "alpha": -3, "b": -2, "beta": -2, "c": -1, "rc": -1, "pre": -1, "preview": -1}
+_VER_HEAD_RE = re.compile(r"^\s*v?(\d+(?:\.\d+)*)(.*)$", re.IGNORECASE)
+_VER_SUFFIX_RE = re.compile(r"^[\._-]?(post|dev|alpha|beta|preview|pre|rc|a|b|c)[\._-]?(\d*)", re.IGNORECASE)
+
+
+def _version_key(text: str) -> tuple[tuple[int, ...], tuple[int, int]] | None:
+    """Sortable (release_tuple, stage_pair) with PEP 440 prerelease < final < post ordering; None if unparseable."""
+    head = text.split("+", 1)[0].strip()
+    m = _VER_HEAD_RE.match(head)
+    if m is None:
+        return None
+    nums = tuple(int(p) for p in m.group(1).split("."))
+    rest = m.group(2).strip()
+    if not rest:
+        return nums, (0, 0)
+    sm = _VER_SUFFIX_RE.match(rest)
+    if sm is None:
+        return nums, (-5, 0)
+    tag = sm.group(1).lower()
+    num = int(sm.group(2)) if sm.group(2) else 0
+    stage = 1 if tag == "post" else _PRE_STAGES[tag]
+    return nums, (stage, num)
+
+
 def at_least(found: str, required: str) -> bool:
-    have, need = version_tuple(found), version_tuple(required)
+    have, need = _version_key(found), _version_key(required)
     if have is None or need is None:
         return False
-    width = max(len(have), len(need))
-    return have + (0,) * (width - len(have)) >= need + (0,) * (width - len(need))
+    have_nums, have_stage = have
+    need_nums, need_stage = need
+    width = max(len(have_nums), len(need_nums))
+    return (have_nums + (0,) * (width - len(have_nums)), have_stage) >= (
+        need_nums + (0,) * (width - len(need_nums)),
+        need_stage,
+    )
 
 
 def import_failure(exc: BaseException) -> StartupError:

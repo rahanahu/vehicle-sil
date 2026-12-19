@@ -679,7 +679,7 @@ ECU が宣言した変数（[control-api.md](control-api.md) の「ECU の変数
 | ネットワークを外につなぐ | 見本の画面は、つなぐ先を選ぶだけで、いつも実時間を保ちます（`time_policy` を送りません）。自作の画面は送れます（gui/protocol/README.ja.md の「ネットワークを外につなぐ」）。 |
 | Windows | 起動と照合だけを確認しています（`scripts/package.py verify`）。 |
 
-- **gRPC のスタブ**: GUI サーバーには、ビルド済みのツールの `vehicle-sil-gui`（スタブを同梱）か、リポジトリの中で動かす GUI サーバー（`uv sync` の後の `uv run vehicle-sil-gui`）が必要です。gRPC のスタブを、リポジトリの `proto/` から `grpcio-tools` で作る（なければ `python -m vehicle_sil_control.generate` が作ったものを使う）ためです。
+- **gRPC のスタブ**: GUI サーバーには、ビルド済みのツールの `vehicle-sil-gui`（スタブを同梱）か、リポジトリの中で動かす GUI サーバー（`uv sync` の後の `uv run vehicle-sil-gui`）が必要です。リポジトリの中では、gRPC のスタブを `proto/` から `grpcio-tools` で作るためです。
   - リポジトリの外にインストールした GUI サーバーでは、スタブを自分で作って `VEHICLE_SIL_CONTROL_STUBS` で渡します（`PYTHONPATH` と同じく、そこに置いたコードを GUI サーバーが読み込みます。自分のディレクトリだけを指定します）。
   - スタブは、Python のパッケージ（`vehicle-sil-gui`）には入っていません（ビルド済みのツールには入っています）。
 - **Windows**: 実行中のランチャーの止め方（Ctrl+Break、`taskkill`）と一時ファイルの権限は、動かして確認していません。Windows はコンソールを閉じると約 5 秒でプロセスを終了させるので、`--stop-timeout` を待たずに終わります（ランチャーには標準入力の終わりが届きます）。

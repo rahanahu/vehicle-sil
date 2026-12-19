@@ -26,7 +26,7 @@ from aiohttp import web
 from . import __version__, control, launcher as launcher_module
 from .contracts import PROTOCOL
 from .paths import ConfigRoot, PathRejected
-from .preflight import StartupError
+from .preflight import StartupError, launcher_steps
 from .project import PROJECT_FILE, load_project
 from .run_manager import END_BUDGET_S, RUNNER_SHUTDOWN_S
 from .server import CHECK_TIMEOUT_S, GuiServer, Options
@@ -224,7 +224,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         candidates = launcher_module.candidates(args.launcher)
     except launcher_module.LauncherNotFound as e:
-        return usage_error(str(e))
+        print(StartupError(str(e), target=launcher_module.LAUNCHER_NAME, detected="not found",
+                           required=f"{launcher_module.LAUNCHER_NAME} of vehicle-sil {__version__}",
+                           steps=launcher_steps(), code="launcher"), file=sys.stderr, flush=True)
+        return EXIT_USAGE
     try:
         return asyncio.run(_choose_and_serve(args, config_root.root, initial, candidates, web_dir))
     except KeyboardInterrupt:
