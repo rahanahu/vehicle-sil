@@ -251,7 +251,7 @@ API と WebSocket の URL は、先頭に `/` を付けずに書きます（`api
 - 画面は、`core/session/` のラッパー（`ServerConnection`、`ServerInfo`、`SimulationTime`、`RunCommands`、`EcuVariables`）の signal とメソッドを使い、`HttpClient` や WebSocket を自分で持たない。自分の画面を作るときと同じものだけを使うためである（docs/howto/gui-screen.md）。
 - ライブラリの HTTP は、ラッパーが `HttpClient` で送る（interceptor がトークンを付ける）。
 - ライブラリの状態は `Readable`（`get()` と `subscribe()`）。ラッパーは `readableSignal`（`core/session/gui-client.ts`）で signal にする。
-- ライブラリが足りないときは、ラッパーで近道を作らず、ライブラリの公開のエントリーポイント（`@vehicle-sil/gui-client`）に追加する。
+- ライブラリが足りないときは、ラッパーで近道を作らず、用途に合った公開エントリーポイント（`@vehicle-sil/gui-client` の `./ui`・`./can`・`./low`・`./protocol`・`./panel`。ルートの `@vehicle-sil/gui-client` は 5 ランタイム export に保つ）に追加する。
 - 本番のコードは、`@vehicle-sil/gui-client/internal`（互換の保証の外）と `/testing` を import しない（lint で止まる。テストは使ってよい）。
 - 購読が投げたものは、Angular の `ErrorHandler` へ渡る。
 
@@ -405,7 +405,7 @@ effect(() => localStorage.setItem('selected', this.selected() ?? '')); // 外へ
 
 ### サーバーとの間の型
 
-- サーバーとの間でやりとりする形は、クライアントのライブラリの `gui/client/src/protocol/` にだけ、型と読み取り関数（`read*`）で書く。ランチャーが決める形は `launcher.ts`、サーバーが決める形は `server.ts` に置く。画面は `@vehicle-sil/gui-client` から import する。形のリファレンスは `gui/protocol/README.ja.md` と `build/gui-protocol/` に生成されるスキーマ。
+- サーバーとの間でやりとりする形は、クライアントのライブラリの `gui/client/src/protocol/` にだけ、型と読み取り関数（`read*`）で書く。ランチャーが決める形は `launcher.ts`、サーバーが決める形は `server.ts` に置く。画面はワイヤ型と `read*` 関数を `@vehicle-sil/gui-client/protocol` から（高水準の `Front` 型は `@vehicle-sil/gui-client` から）import する。形のリファレンスは `gui/protocol/README.ja.md` と `build/gui-protocol/` に生成されるスキーマ。
 - 届いた JSON は、読み取り関数を通してから使う（ライブラリが HTTP のレスポンスと WebSocket の通知を読む）。知らないフィールド、知らない通知とイベントは無視して通す。
 - セッションの要約とランチャーのイベントは、部分ごとに読む。ランチャーから来る部分やサーバーが上限で縮めた部分が読めなくても、全体を捨てない。
 - 読めない部分は既定の値（`null`、空）にして、その名前を `unreadable` に入れ、帯に「一部を表示できません」と表示する。

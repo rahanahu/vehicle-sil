@@ -12,7 +12,7 @@ A screen of your own for the GUI server (`vehicle-sil-gui`) to serve, made of pa
 
 The parts, baseline CSS, and library are not in this directory: the page loads them from the GUI server (`/vsil/vehicle-sil-elements.css`, `/vsil/vehicle-sil-gui-elements.mjs`, and `/vsil/vehicle-sil-gui-client.mjs`).
 
-Use a mouse and keyboard for this screen. Touch, multitouch, pen and mixed input involving these devices are unsupported and can still send commands. If the run changes while you hold a control, release it and make a new selection. The custom **Throttle to 100 % (while running)** button demonstrates an in-run direct API write pinned to the active run (`client.run.current()?.target`) on click; while paused, it disables with guidance to use the **Throttle** slider (`<vsil-slider>`) to stage edits for **Step** / **Resume**. Use `<vsil-write>` when you want a built-in button that pins on press and participates in paused staging.
+Use a mouse and keyboard for this screen. Touch, multitouch, pen and mixed input involving these devices are unsupported and can still send commands. If the run changes while you hold a control, release it and make a new selection. The custom **Throttle to 100 % (while running)** button demonstrates an in-run direct API write (`throttle.write(100, { target: run.target })`) pinned to the active run on click; while paused, a direct `write()` that waits for ECU application would be refused (`run-paused`), so the button disables and directs you to the **Throttle** slider (`<vsil-slider>`), which stages unsent edits locally in the session's `ManualInputs` until **Step** or **Resume** sends the batch (as do `<vsil-number>`, `<vsil-select>`, and `<vsil-switch>`). By contrast, `<vsil-write>` pins the active run on press and immediately queues its value on the ECU (`variable.enqueue(value)`, `data-write-status="queued"`) rather than staging locally in `ManualInputs`; while paused, that queued write takes effect when **Step** or **Resume** next advances virtual time.
 
 ## Run it (first steps)
 
@@ -88,7 +88,7 @@ There are 3 layers, and you use only as many as you need:
 | `<vsil-value>` | A value with its unit; a bool shows as `on` and `off` text (a lamp, with CSS) | `variable`, `on`, `off`, `quiet` |
 | `<vsil-slider>` | A number in the variable's range, written when the knob is released | `variable`, `quiet` |
 | `<vsil-momentary>` | Press-and-hold button writing `on` while held and `off` on release / blur / unload | `variable`, `on`, `off`, `allow-while-paused`, `label`, `quiet` |
-| `<vsil-write>` | A button that writes one value | `variable`, `value`, `label` |
+| `<vsil-write>` | A button that pins the run on press and immediately queues one value on the ECU (applies on the next step when paused) | `variable`, `value`, `label` |
 | `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>` | The scenario and case of the next run, and its steps, parameters and result | none |
 | `<vsil-timeline>` | The timeline of the scenario run, in the `<vehicle-sil-timeline>` that you put inside it (it adds one when there is none). Its attributes (`compact`, `hide`, `lang`) are yours. The page loads the element's script: `<script src="/timeline/vehicle-sil-timeline.js">`. | none |
 

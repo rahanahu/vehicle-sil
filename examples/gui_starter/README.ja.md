@@ -12,7 +12,7 @@ GUI サーバー（`vehicle-sil-gui`）に配信させる自分の画面です�
 
 部品、ベースライン CSS、ライブラリはこのディレクトリにありません。画面が GUI サーバーから読み込みます（`/vsil/vehicle-sil-elements.css`、`/vsil/vehicle-sil-gui-elements.mjs`、`/vsil/vehicle-sil-gui-client.mjs`）。
 
-この画面はマウスとキーボードで操作してください。タッチ、マルチタッチ、ペン、これらを含む複合操作は保証対象外で、操作が実行される場合もあります。押している間に実行が替わったら、いったん離して操作し直してください。独自ボタン **Throttle to 100 % (while running)** は、クリック時に現在の実行（`client.run.current()?.target`）へ固定して即時書込みを行う実行中専用操作の例です。一時停止中は無効になり、**Step** / **Resume** 向けの値設定には **Throttle** スライダー（`<vsil-slider>`）を使うよう案内します。押した時点の実行に固定し一時停止中の保留入力にも参加させたいときは `<vsil-write>` を使います。
+この画面はマウスとキーボードで操作してください。タッチ、マルチタッチ、ペン、これらを含む複合操作は保証対象外で、操作が実行される場合もあります。押している間に実行が替わったら、いったん離して操作し直してください。独自ボタン **Throttle to 100 % (while running)** は、クリック時に現在の実行（`run.target`）へ固定して直接書込み（`throttle.write(100, { target: run.target })`）を行う実行中専用操作の例です。一時停止中は ECU 適用待ちの直接 `write()` が `run-paused` で拒否されるためボタンを無効化し、セッションの `ManualInputs` に未送信値をローカル保留して **Step** / **Resume** 時に一括送信する **Throttle** スライダー（`<vsil-slider>`。`<vsil-number>`・`<vsil-select>`・`<vsil-switch>` も同様）へ案内します。一方 `<vsil-write>` は押下時点の実行に固定したうえで `ManualInputs` のローカル保留には入らず即座に ECU キューへ登録（`variable.enqueue(value)`、`data-write-status="queued"`）し、一時停止中は次の **Step** または **Resume** で仮想時間が進んだときに適用されます。
 
 ## 実行する（最初の手順）
 
@@ -88,7 +88,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 | `<vsil-value>` | 単位つきの値。bool は `on` と `off` の文字で出ます（CSS でランプにできます）。 | `variable`、`on`、`off`、`quiet` |
 | `<vsil-slider>` | 変数の範囲の数。つまみを離したときに書き込みます。 | `variable`、`quiet` |
 | `<vsil-momentary>` | 押している間 `on` を書き込み、離したとき・フォーカス喪失・ページ離脱時に `off` を書き込むボタン | `variable`、`on`、`off`、`allow-while-paused`、`label`、`quiet` |
-| `<vsil-write>` | 1 つの値を書き込むボタン | `variable`、`value`、`label` |
+| `<vsil-write>` | 押下時の実行に固定して 1 つの値を即時キュー登録するボタン（一時停止中は次の時間進行で適用） | `variable`、`value`、`label` |
 | `<vsil-scenario-select>`、`<vsil-case-select>`、`<vsil-scenario-result>` | 次の実行のシナリオとケース、その手順・パラメーター・結果 | なし |
 | `<vsil-timeline>` | シナリオの実行の時間の軸。中に置いた `<vehicle-sil-timeline>` に出します（なければ 1 つ足します）。その属性（`compact`、`hide`、`lang`）は自分で決めます。要素のスクリプトはページが読みます: `<script src="/timeline/vehicle-sil-timeline.js">` | なし |
 

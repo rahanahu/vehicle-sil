@@ -132,6 +132,17 @@ async function checkDomFree(): Promise<void> {
   const forbiddenLow = f1.low;
   void forbiddenLow;
 
+  // Subpath-only runtime helpers must not appear on root @vehicle-sil/gui-client types
+  // @ts-expect-error setUiText is exported only from @vehicle-sil/gui-client/elements
+  type NoRootSetUiText = typeof import('@vehicle-sil/gui-client').setUiText;
+  // @ts-expect-error setReasonText is exported only from @vehicle-sil/gui-client/elements
+  type NoRootSetReasonText = typeof import('@vehicle-sil/gui-client').setReasonText;
+  // @ts-expect-error DEFAULT_UI_TEXT is exported only from @vehicle-sil/gui-client/elements
+  type NoRootDefaultUiText = typeof import('@vehicle-sil/gui-client').DEFAULT_UI_TEXT;
+  // @ts-expect-error definePanel is exported only from @vehicle-sil/gui-client/panel
+  type NoRootDefinePanel = typeof import('@vehicle-sil/gui-client').definePanel;
+  void (0 as unknown as [NoRootSetUiText?, NoRootSetReasonText?, NoRootDefaultUiText?, NoRootDefinePanel?]);
+
   // Transport injection must be rejected on root connect() and createFront()
   // @ts-expect-error http is not allowed on root connect(options)
   void connect({ baseUrl: 'http://127.0.0.1:8765/', http: customHttp });

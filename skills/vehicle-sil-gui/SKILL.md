@@ -45,7 +45,7 @@ Discover exact ECU participant names, variable names, ranges, enum items, and bu
 
 ## 3. Ready-made `<vsil-*>` parts vs custom controls (`ManualInputs`)
 
-Prefer `<vsil-*>` custom elements inside `<vsil-session>` (`<vsil-status>`, `<vsil-run-controls>`, `<vsil-time-controls>`, `<vsil-value>`, `<vsil-slider>`, `<vsil-momentary>`, `<vsil-write>`, `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>`, `<vsil-timeline>`) whenever they fit. For custom JS alongside them, reuse `const front = document.querySelector('vsil-session').front` rather than opening a second connection.
+Prefer `<vsil-*>` custom elements inside `<vsil-session>` (`<vsil-status>`, `<vsil-run-controls>`, `<vsil-time-controls>`, `<vsil-value>`, `<vsil-slider>`, `<vsil-momentary>`, `<vsil-write>`, `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>`, `<vsil-timeline>`) whenever they fit. Inside `<vsil-session>`, the 4 ordinary input parts (`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`) share `ManualInputs` paused local staging (`data-unsent`) with `<vsil-time-controls>` **Step** / **Resume**, whereas `<vsil-write>` and `<vsil-bus-gates>` pin the run on press and queue immediately on the ECU via `enqueue` / `enqueueVariables` (`data-write-status="queued"`, applied on the next virtual-time advance). For custom JS alongside them, reuse `const front = document.querySelector('vsil-session').front` rather than opening a second connection.
 
 When building **custom UI controls** on a screen (numeric inputs, presets, toggles, **Step**, and **Resume**), create **one** `front.createManualInputs()` per control panel and route all ordinary edits/presets and time advances on that panel through it:
 

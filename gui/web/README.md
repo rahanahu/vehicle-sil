@@ -251,7 +251,7 @@ A service exposes only read-only signals (`asReadonly()`) and methods that chang
 - Screens use the signals and methods of the wrappers in `core/session/` (`ServerConnection`, `ServerInfo`, `SimulationTime`, `RunCommands`, `EcuVariables`) and do not hold an `HttpClient` or WebSocket of their own. This keeps them on the same API you use to build your own screen (docs/howto/gui-screen.md).
 - The wrapper sends the library's HTTP requests with `HttpClient` (an interceptor adds the token).
 - The library's state is a `Readable` (`get()` and `subscribe()`). The wrapper turns it into a signal with `readableSignal` (`core/session/gui-client.ts`).
-- If the library lacks something, do not build a shortcut in the wrapper; add it to the library's public entry point (`@vehicle-sil/gui-client`).
+- If the library lacks something, do not build a shortcut in the wrapper; add it to the appropriate public `@vehicle-sil/gui-client` entry point (`./ui`, `./can`, `./low`, `./protocol`, or `./panel`, keeping root `@vehicle-sil/gui-client` at its 5 runtime exports).
 - Production code does not import `@vehicle-sil/gui-client/internal` (no compatibility guarantee) or `/testing` (lint stops it; tests may use them).
 - Whatever a subscription throws goes to Angular's `ErrorHandler`.
 
@@ -405,7 +405,7 @@ To pass locally while a translation is unfinished, add `--allow-untranslated` (C
 
 ### Types shared with the server
 
-- The shapes exchanged with the server are written only in the client library's `gui/client/src/protocol/`, as types and parsers (`read*`): the shapes the launcher decides in `launcher.ts`, those the server decides in `server.ts`. Screens import them from `@vehicle-sil/gui-client`. The reference for the shapes is `gui/protocol/README.md` and the generated schemas in `build/gui-protocol/`.
+- The shapes exchanged with the server are written only in the client library's `gui/client/src/protocol/`, as types and parsers (`read*`): the shapes the launcher decides in `launcher.ts`, those the server decides in `server.ts`. Screens import wire shapes and `read*` parsers from `@vehicle-sil/gui-client/protocol` (and high-level `Front` types from `@vehicle-sil/gui-client`). The reference for the shapes is `gui/protocol/README.md` and the generated schemas in `build/gui-protocol/`.
 - Use received JSON only after it has gone through a parser (the library parses HTTP responses and WebSocket notifications). Ignore and pass on unknown fields, notifications and events.
 - Parse session summaries and launcher events part by part. If a part that comes from the launcher, or a part that the server shrank to a limit, cannot be read, do not discard the whole.
 - Set an unreadable part to its default (`null`, empty), add its name to `unreadable`, and show "Some parts cannot be shown" in the bar.

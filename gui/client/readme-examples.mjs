@@ -204,6 +204,8 @@ function deriveNegativeMigrationSpec(block) {
       }
       specs.push({
         kind: 'ts-import-removed',
+        specifier: mod,
+        symbol: name,
         pattern: new RegExp(`TS2305.*['"]${name}['"]`),
         description: `TS2305 rejecting removed export '${name}' from '${mod}'`,
       });
@@ -908,6 +910,21 @@ export function verifyNegativeMigrationBlocks(blocks, { installedPkgDir, checkDi
           throw new Error(
             `${block.file}:${block.fenceLine}: negative v0.12.0 migration block did not produce expected diagnostic (${spec.description}); got:\n${output}`,
           );
+        }
+        if (spec.kind === 'ts-import-removed' && spec.specifier === PKG_NAME) {
+          const probe = `const mod = await import(${JSON.stringify(spec.specifier)}); if (${JSON.stringify(spec.symbol)} in mod) throw new Error('unexpectedly exported');`;
+          try {
+            execFileSync(process.execPath, ['--input-type=module', '-e', probe], {
+              cwd: checkDir,
+              encoding: 'utf8',
+              stdio: 'pipe',
+            });
+          } catch (err) {
+            const out = `${err.stdout ?? ''}${err.stderr ?? ''}`.trim() || err.message;
+            throw new Error(
+              `${block.file}:${block.fenceLine}: runtime check failed for removed root export '${spec.symbol}' on '${spec.specifier}': ${out}`,
+            );
+          }
         }
       }
     }
