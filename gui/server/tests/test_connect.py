@@ -168,7 +168,7 @@ def test_a_run_compares_its_targets_right_before_the_launcher_starts(tmp_path: P
         launcher_path = stand_in(tmp_path, broken)
         launcher = Launcher(launcher_path)
         await launcher.probe()
-        server = GuiServer(Options(root=root, launcher=launcher, port=0, token="test-token", variables=False))
+        server = GuiServer(Options(root=root, launcher=launcher, port=0, token="test-token"))
         test_server = TestServer(server.app(), host="127.0.0.1")
         await test_server.start_server()
         assert test_server.port is not None
@@ -176,16 +176,16 @@ def test_a_run_compares_its_targets_right_before_the_launcher_starts(tmp_path: P
         server.origins = {f"http://127.0.0.1:{test_server.port}"}
         gui = Gui(proc=None, port=test_server.port, token="test-token",
                   url=f"http://127.0.0.1:{test_server.port}/#token=test-token", stderr=tmp_path / ".err")
-        orig_no_vars = server.runs._no_variables
+        orig_launch = server.runs._launch_run
         entered = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_no_vars():
+        async def slow_launch(*args, **kwargs):
             entered.set()
             await release.wait()
-            return await orig_no_vars()
+            return await orig_launch(*args, **kwargs)
 
-        server.runs._no_variables = slow_no_vars  # type: ignore[method-assign]
+        server.runs._launch_run = slow_launch  # type: ignore[method-assign]
         try:
             async with aiohttp.ClientSession() as http:
                 c = Client(gui, http)
@@ -253,7 +253,7 @@ def test_a_run_whose_file_changes_during_its_check_connects_nothing(tmp_path: Pa
     async def main() -> None:
         launcher = Launcher(stand_in(tmp_path))
         await launcher.probe()
-        server = GuiServer(Options(root=root, launcher=launcher, port=0, token="test-token", variables=False))
+        server = GuiServer(Options(root=root, launcher=launcher, port=0, token="test-token"))
         test_server = TestServer(server.app(), host="127.0.0.1")
         await test_server.start_server()
         assert test_server.port is not None
@@ -261,16 +261,16 @@ def test_a_run_whose_file_changes_during_its_check_connects_nothing(tmp_path: Pa
         server.origins = {f"http://127.0.0.1:{test_server.port}"}
         gui = Gui(proc=None, port=test_server.port, token="test-token",
                   url=f"http://127.0.0.1:{test_server.port}/#token=test-token", stderr=tmp_path / ".err")
-        orig_no_vars = server.runs._no_variables
+        orig_launch = server.runs._launch_run
         entered = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_no_vars():
+        async def slow_launch(*args, **kwargs):
             entered.set()
             await release.wait()
-            return await orig_no_vars()
+            return await orig_launch(*args, **kwargs)
 
-        server.runs._no_variables = slow_no_vars  # type: ignore[method-assign]
+        server.runs._launch_run = slow_launch  # type: ignore[method-assign]
         try:
             async with aiohttp.ClientSession() as http:
                 c = Client(gui, http)
@@ -404,7 +404,7 @@ def test_file_only_metadata_fail_closed_and_sha256_toctou(tmp_path: Path) -> Non
         launcher = Launcher(launcher_script)
         await launcher.probe()
         assert launcher.usable, launcher.problems
-        server = GuiServer(Options(root=root, launcher=launcher, port=0, token="test-token", variables=False))
+        server = GuiServer(Options(root=root, launcher=launcher, port=0, token="test-token"))
         test_server = TestServer(server.app(), host="127.0.0.1")
         await test_server.start_server()
         assert test_server.port is not None
@@ -412,14 +412,14 @@ def test_file_only_metadata_fail_closed_and_sha256_toctou(tmp_path: Path) -> Non
         server.origins = {f"http://127.0.0.1:{test_server.port}"}
         gui = Gui(proc=None, port=test_server.port, token="test-token",
                   url=f"http://127.0.0.1:{test_server.port}/#token=test-token", stderr=tmp_path / ".err")
-        orig_no_vars = server.runs._no_variables
+        orig_launch = server.runs._launch_run
         entered = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_no_vars():
+        async def slow_launch(*args, **kwargs):
             entered.set()
             await release.wait()
-            return await orig_no_vars()
+            return await orig_launch(*args, **kwargs)
 
         try:
             async with aiohttp.ClientSession() as http:
@@ -434,7 +434,7 @@ def test_file_only_metadata_fail_closed_and_sha256_toctou(tmp_path: Path) -> Non
                 st_before = cfg.stat()
                 edited_text = original_text.replace("ETH_EXT", "CAN_NEW")
                 assert len(edited_text.encode("utf-8")) == len(original_text.encode("utf-8"))
-                server.runs._no_variables = slow_no_vars  # type: ignore[method-assign]
+                server.runs._launch_run = slow_launch  # type: ignore[method-assign]
                 starting = asyncio.ensure_future(c.post("api/run", {"file": "sim.yaml", "connect": {"ETH_EXT": "fake0"}}))
                 try:
                     try:

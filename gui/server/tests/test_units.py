@@ -305,9 +305,11 @@ def test_a_different_events_format_is_reported_but_passed_on(tmp_path: Path) -> 
     from vehicle_sil_gui.runtime import ServeRunHandle, ServeRuntime, _Resident
 
     async def main() -> None:
-        rt = ServeRuntime(Launcher(Path("vehicle_sil_launch")), cwd=tmp_path)
+        launcher = Launcher(Path("vehicle_sil_launch"))
+        launcher.usable = True
+        rt = ServeRuntime(launcher, cwd=tmp_path)
         proc = SimpleNamespace(returncode=None, pid=1234, stdin=None, stdout=None, stderr=None)
-        res = _Resident(config="a.yaml", want_control=False, proc=proc, credentials=None, token=None)  # type: ignore[arg-type]
+        res = _Resident(config="a.yaml", proc=proc, credentials=None, token=None)  # type: ignore[arg-type]
         handle = ServeRunHandle(res, command_id=1, on_finished=lambda _: None)
         res.pending_run = handle
 
@@ -1520,9 +1522,9 @@ def test_the_intent_becomes_a_request_file_and_the_launchers_arguments(tmp_path:
     # The arguments are the launcher's side only: the intent is not among them
     assert check_command(launcher, "f.yaml", request)[1:] == ["check", "--json", "--request", str(request), "--",
                                                               "f.yaml"]
-    assert serve_command(launcher, "f.yaml")[1:] == ["serve", "--", "f.yaml"]
-    assert serve_command(launcher, "f.yaml", once=True)[1:] == ["serve", "--once", "--", "f.yaml"]
     credentials = tmp_path / "c.txt"
+    assert serve_command(launcher, "f.yaml", credentials)[1:] == [
+        "serve", "--control", "0", "--control-credentials", str(credentials), "--", "f.yaml"]
     assert serve_command(launcher, "f.yaml", credentials, once=True)[1:] == [
         "serve", "--once", "--control", "0", "--control-credentials", str(credentials),
         "--", "f.yaml"]
@@ -1758,11 +1760,13 @@ def test_serve_runtime_projected_status_covers_all_cpp_launcher_states(tmp_path:
     from types import SimpleNamespace
     from vehicle_sil_gui.runtime import ServeRuntime, _Resident
 
-    rt = ServeRuntime(Launcher(Path("vehicle_sil_launch")), cwd=tmp_path)
+    launcher = Launcher(Path("vehicle_sil_launch"))
+    launcher.usable = True
+    rt = ServeRuntime(launcher, cwd=tmp_path)
     assert rt.status() == {"mode": "hot", "state": "idle", "config": None, "reason": None, "message": None}
 
     fake_proc = SimpleNamespace(returncode=None, pid=1234, stdin=None, stdout=None, stderr=None)
-    res = _Resident(config="a.yaml", want_control=False, proc=fake_proc, credentials=None, token=None)  # type: ignore[arg-type]
+    res = _Resident(config="a.yaml", proc=fake_proc, credentials=None, token=None)  # type: ignore[arg-type]
     rt._resident = res
 
     for cpp_state, expected_state, expected_cfg in (
@@ -1795,7 +1799,7 @@ def test_serve_runtime_projected_status_covers_all_cpp_launcher_states(tmp_path:
 
     # Active Cold resident (once=True) exposes execution_status() while keeping mode="cold" and resident_pid=None.
     cold_res = _Resident(
-        config="a.yaml", want_control=False, proc=fake_proc, credentials=None, token=None, once=True,  # type: ignore[arg-type]
+        config="a.yaml", proc=fake_proc, credentials=None, token=None, once=True,  # type: ignore[arg-type]
     )
     cold_res.execution_status = {
         "launcher_state": "running",

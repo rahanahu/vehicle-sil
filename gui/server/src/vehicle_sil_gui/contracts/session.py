@@ -79,7 +79,7 @@ class VariablePeer(ContractModel):
 
 
 class VariablesSummary(ContractModel):
-    state: Literal["off", "connecting", "ready", "failed", "ended"]
+    state: Literal["connecting", "ready", "failed", "ended"]
     reason: StrictStr | None
     peers: list[VariablePeer]
     peers_omitted: NonNegInt

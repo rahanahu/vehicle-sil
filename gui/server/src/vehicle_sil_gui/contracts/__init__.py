@@ -1,4 +1,4 @@
-"""Single-source-of-truth Pydantic v2 wire contracts for the GUI server (`vehicle_sil_gui: 5`).
+"""Single-source-of-truth Pydantic v2 wire contracts for the GUI server (`vehicle_sil_gui: 6`).
 
 Zero `aiohttp` imports and zero I/O. Provides `OmitOnly` + `ContractJsonSchemaGenerator`,
 strictly typed HTTP, WebSocket, CLI (`--json`), and Events v4 models,
@@ -33,7 +33,7 @@ from .base import (
     EVENTS_FORMAT,
     ExactLiteral1,
     ExactLiteral2,
-    ExactLiteral5,
+    ExactLiteral6,
     ExactLiteralFalse,
     ExactLiteralTrue,
     FiniteFloat,
@@ -301,7 +301,6 @@ from .responses import (
     StepWriteStatus,
     StopSessionResponse,
     VariableAvailabilityState,
-    VariablesAvailability,
     WaitingReadingWire,
     WriteResponse,
     WriteScalarValue,
@@ -511,7 +510,7 @@ __all__ = [
     "ErrorResponse",
     "ExactLiteral1",
     "ExactLiteral2",
-    "ExactLiteral5",
+    "ExactLiteral6",
     "ExactLiteralFalse",
     "ExactLiteralTrue",
     "FindingEvent",
@@ -668,7 +667,6 @@ __all__ = [
     "VariableRef",
     "VariableRefInput",
     "VariableSpec",
-    "VariablesAvailability",
     "VariablesSummary",
     "WS_CLIENT_MESSAGE_ADAPTER",
     "WS_SERVER_MESSAGE_ADAPTER",

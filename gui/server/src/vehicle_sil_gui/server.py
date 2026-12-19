@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from aiohttp import web
 from pydantic import ValidationError
 
-from . import client_files, timelines
+from . import client_files, control, timelines
 from .can_codec import CanCodecService, MAX_CODEC_BODY, MAX_DECODE_BATCH_BODY
 from .can_monitor import CanMonitorManager
 from .can_trace import CAN_LIMITS, CanLimits, parse_can_decode_param
@@ -435,12 +435,12 @@ class Options:
     silent_after_s: float = SILENT_AFTER_S
     keep_runs: int = 4
     limits: Limits = field(default_factory=Limits)
-    variables: bool = True  # start the launcher's control server and read the ECUs' variables from it
     variable_limits: VariableLimits = field(default_factory=VariableLimits)
     can_limits: CanLimits = field(default_factory=lambda: CAN_LIMITS)
-    # (address, token) -> the source of a run's variables; None: the launcher's control server over gRPC
-    # (control.GrpcSource). The tests put a stand-in here.
-    source: Callable[[str, str], Source] | None = None
+    # Internal to the tests: (address, token) or (address, token, run_id) -> a stand-in source of a run's
+    # variables. None (always outside the tests): the launcher's control server over gRPC (control.GrpcSource),
+    # whose library control.load() checks when the server is made (preflight.StartupError when it cannot be used).
+    source: Callable[..., Source] | None = None
     save: bool = True  # POST api/config saves a text (not --no-save)
     # It also saves a text that changes the commands that run, and makes new files (--allow-command-changes)
     command_changes_allowed: bool = False
@@ -450,6 +450,22 @@ class Options:
     can_codec_registry_factory: Callable[[], Any] | None = None  # injectable factory for CanCodecService tests
 
 
+def _test_source_factory(source: Callable[..., Source]) -> control.SourceFactory:
+    """A stand-in of the tests as the server's factory: it may take (address, token) or (address, token, run_id)."""
+    import inspect
+
+    try:
+        params = inspect.signature(source).parameters.values()
+        takes_run = sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params) >= 3 or any(
+            p.kind is p.VAR_POSITIONAL for p in params)
+    except (TypeError, ValueError):
+        takes_run = False
+
+    def make(address: str, token: str | None, run_id: str | None) -> Source:
+        return source(address, token or "", run_id) if takes_run else source(address, token or "")
+    return make
+
+
 class GuiServer:
     """Composition root wiring HTTP transport, security middleware, `ConfigService`, `RunManager`, and `WsGateway`."""
 
@@ -457,6 +473,10 @@ class GuiServer:
         if options.auth and not options.token:
             raise ValueError("Options.token must be non-empty when auth is enabled")
         self.o = options
+        # The same check as the command line's, before anything is made: grpcio, protobuf and the stubs
+        # (preflight.StartupError with the whole diagnostic when they cannot be used).
+        source_factory = (control.source_factory(control.load()) if options.source is None
+                          else _test_source_factory(options.source))
         self.instance = secrets.token_hex(8)
         # The panel modules are served under panels/<key>/ (a module cannot be imported with a header): this key
         # is not the token, gives only the reading of panel modules, and is told only with GET api/dashboard.
@@ -486,10 +506,9 @@ class GuiServer:
             silent_after_s=options.silent_after_s,
             keep_runs=options.keep_runs,
             limits=options.limits,
-            variables=options.variables,
             variable_limits=options.variable_limits,
             can_limits=options.can_limits,
-            source=options.source,
+            source_factory=source_factory,
             save=options.save,
             command_changes_allowed=options.command_changes_allowed,
             auth=options.auth,

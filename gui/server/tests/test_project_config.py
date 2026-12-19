@@ -291,7 +291,8 @@ def test_cli_config_argument_takes_precedence_over_project_simulation(
     async def fake_serve(_args, _root, initial, _launcher, _web_dir) -> int:
         seen.append(initial)
         return 0
-    monkeypatch.setattr(cli, "serve", fake_serve)
+    from vehicle_sil_gui import cli_app
+    monkeypatch.setattr(cli_app, "serve", fake_serve)
     rc = cli.main(["--root", str(root), "--launcher", str(REPLAY), "--no-browser", str(root / "explicit.yaml")])
     assert rc == 0 and seen == ["explicit.yaml"]
     async def talk(c: Client) -> None:

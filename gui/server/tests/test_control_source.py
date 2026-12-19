@@ -905,7 +905,6 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
 
     async def main_e2e() -> None:
         v = Variables("run-1", lambda _msgs: None)
-        v.expect()
         grpc_src = control.GrpcSource(lib, f"127.0.0.1:{port}", None)
         v.connect(grpc_src)
         try:
@@ -965,7 +964,6 @@ def test_read_snapshot_settle_fallback_does_not_blacklist_too_large_or_fake_paus
     async def main() -> None:
         source = control.GrpcSource(library(), server.address, None)
         v = Variables("run-1", lambda _msgs: None)
-        v.expect()
         v.connect(source)
         try:
             for _ in range(100):

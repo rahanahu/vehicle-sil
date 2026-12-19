@@ -38,35 +38,21 @@ async def start(c: Client, file: str = "forever.yaml", **body) -> tuple:
     return ws, s_body["session"]
 
 
-def test_a_launcher_without_a_control_server_has_no_variables_and_says_why(tmp_path: Path) -> None:
-    async def talk(c: Client) -> None:
-        _, app = await c.get("api/app")
-        assert app["variables"]["available"] is False and "without a control server" in app["variables"]["reason"]
-        ws, session = await start(c)
-        assert session["variables"]["state"] == "off" and session["variables"]["reason"] == app["variables"]["reason"]
-        assert session["variables"]["peers"] == []
-        await ws.send({"type": "watch", "id": 1, "variables": "all", "period_ms": 20})
-        target = {"run_id": session["id"], "instance": app["instance"]}
-        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
-        assert (status, body["error"]["code"]) == (400, "unsupported")
-        await c.post("api/stop-session", {**target, "force": False})
-        got = await ws.until(is_ended)
-        # Told once, right after the run's first session message.
-        got = [m for m in got if m["type"] not in ("allowed", "runtime")]  # (the start's `starting` comes first)
-        assert [m["type"] for m in got[:2]] == ["session", "variables"] and got[1]["variables"]["state"] == "off"
-        assert not [m for m in got[2:] if m["type"] in ("values", "variables", "operation", "error")]
-        assert "variables" not in got[-1]["session"]  # the session messages never carry them
-        _, body = await c.get("api/session")
-        assert body["session"]["variables"]["state"] == "off"
-        status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
-        assert (status, body["error"]["code"]) == (409, "not-running")
-    run_stub_gui(talk, tmp_path)
+def test_a_launcher_without_a_control_server_is_rejected_at_startup(tmp_path: Path) -> None:
+    from conftest import gui_server
+    from vehicle_sil_gui.launcher import REQUIRED_FEATURES
+    without_ctrl = ",".join(f for f in REQUIRED_FEATURES if f != "control-server")
+    with gui_server(tmp_path, env={"REPLAY_FEATURES": without_ctrl}, expect_start=False) as gui:
+        assert gui.proc.returncode == 2
+        err = gui.stderr_text()
+        assert "control-server" in err and "to fix it:" in err
+        assert "linux-gcc-control" in err or "windows-mingw-control" in err
 
 
 def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
     async def talk(c: Client) -> None:
         _, app = await c.get("api/app")
-        assert app["variables"] == {"available": True, "reason": None}
+        assert "variables" not in app
         instance = app["instance"]
         ws, session = await start(c, start_paused=True)
         assert session["variables"]["state"] in ("connecting", "ready")
@@ -246,7 +232,7 @@ def test_trouble_with_the_control_server_leaves_the_run_alone(tmp_path: Path, co
         status, body = await c.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 1}}})
         assert (status, body["error"]["code"]) == (409, "not-running")
         _, app = await c.get("api/app")
-        assert app["variables"]["available"] is True
+        assert "variables" not in app
     run_stub_gui(talk, tmp_path, env={**control_env, "REPLAY_CONTROL": trouble})
 
 
@@ -390,7 +376,7 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             run_id = started["run_id"]
             target = {"run_id": run_id, "instance": started["instance"]}
             run = app.runtime.runs[0]
-            run.emit("control_server", address=addr, tls=False)
+            run.emit("control_server", address=addr, tls=False, credentials=True)
             await sock.until(lambda m: m["type"] == "variables" and m["variables"]["state"] == "ready")
 
             # Hold Engine in SENT so its WaitOperation(WAIT_FOR_QUEUED) hangs; Body must still succeed concurrently!
@@ -587,27 +573,35 @@ def test_a_run_that_stands_before_its_first_step_is_resumed_from_the_screen(tmp_
 # ---------------------------------------------------------------- without the variables
 
 
-def test_no_variables_when_the_server_is_told_so_or_cannot_load_the_stubs(
-    tmp_path: Path, control_env, monkeypatch: pytest.MonkeyPatch,
+def test_no_variables_flag_and_missing_stubs_are_rejected_at_startup(
+    tmp_path: Path, control_env: dict, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from conftest import gui_server
     from vehicle_sil_gui import control
+    from vehicle_sil_gui.launcher import Launcher
+    from vehicle_sil_gui.preflight import StartupError
+    from vehicle_sil_gui.server import GuiServer, Options
+
+    # 1. --no-variables is completely removed (exit 2 as unknown argument, zero stdout).
+    with gui_server(tmp_path, args=("--no-variables",), expect_start=False) as gui:
+        assert gui.proc.returncode == 2
+        assert "unrecognized arguments: --no-variables" in gui.stderr_text()
+
+    # 2. Explicit VEHICLE_SIL_CONTROL_STUBS pointing to an empty directory fails startup (exit 2, no fallback).
     empty = tmp_path / "no-stubs"
     empty.mkdir()
-    for variables_on, env, why in ((False, control_env, "without variables"),
-                                   (True, {**control_env, "VEHICLE_SIL_CONTROL_STUBS": str(empty)}, "has no ")):
-        monkeypatch.setattr(control, "_library", None)
-        async def talk(c: Client) -> None:
-            _, app = await c.get("api/app")
-            assert app["variables"]["available"] is False and why in app["variables"]["reason"]
-            ws, session = await start(c, file="simulation.yaml", start_paused=True, stop_at_ms=1000)
-            assert session["variables"] == {**session["variables"], "state": "off",
-                                            "reason": app["variables"]["reason"]}
-            # Without the control server the launcher stands still after its first step, as before.
-            await ws.until_stands(0)
-            await c.post("api/time", {"command": "resume", "run_id": session["id"], "instance": app["instance"]})
-            got = await ws.until(is_ended)
-            assert got[-1]["session"]["result"]["result"] == "passed"
-        run_stub_gui(talk, tmp_path, env=env, variables=variables_on)
+    with gui_server(tmp_path, env={**control_env, "VEHICLE_SIL_CONTROL_STUBS": str(empty)},
+                    expect_start=False) as gui:
+        assert gui.proc.returncode == 2
+        err = gui.stderr_text()
+        assert "VEHICLE_SIL_CONTROL_STUBS" in err and "has no " in err
+
+    # 3. Embedded GuiServer(Options(...)) runs the same preflight when no test source factory is injected.
+    monkeypatch.setenv("VEHICLE_SIL_CONTROL_STUBS", str(empty))
+    monkeypatch.setattr(control, "_loaded", None)
+    with pytest.raises(StartupError) as exc:
+        GuiServer(Options(root=tmp_path, launcher=Launcher(tmp_path / "vehicle_sil_launch"), port=0, token="t"))
+    assert exc.value.code == "stubs-missing" and "VEHICLE_SIL_CONTROL_STUBS" in str(exc.value)
 
 
 def test_a_watch_before_the_auth_is_not_taken(tmp_path: Path) -> None:
@@ -658,7 +652,7 @@ def test_the_stubs_the_server_makes_are_removed_as_soon_as_they_are_imported(tmp
     monkeypatch.delenv("VEHICLE_SIL_CONTROL_STUBS", raising=False)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     before = list(sys.path)
-    assert control._load().pb.DESCRIPTOR.name.endswith("control.proto")  # made from the repository's proto file
+    assert control._load(None).pb.DESCRIPTOR.name.endswith("control.proto")  # made from the repository's proto file
     assert list(tmp_path.iterdir()) == [] and sys.path == before
 
 
@@ -678,12 +672,13 @@ def test_fake_control_makes_and_removes_stubs_when_env_is_unset(tmp_path: Path, 
 
 def test_stubs_directory_outside_repository_without_env_is_unavailable(monkeypatch) -> None:
     from vehicle_sil_gui import control
+    from vehicle_sil_gui.preflight import StartupError
 
     monkeypatch.delenv("VEHICLE_SIL_CONTROL_STUBS", raising=False)
     monkeypatch.setattr(control, "repository", lambda: None)
-    with pytest.raises(control.Unavailable) as exc:
-        control._stubs_directory()
-    assert "does not run from the vehicle-sil repository" in str(exc.value)
+    with pytest.raises(StartupError) as exc:
+        control._stubs_directory(None)
+    assert exc.value.code == "stubs-missing" and "outside the vehicle-sil repository" in str(exc.value)
 
 
 def test_variables_ending_predicate_before_result_arrives() -> None:
@@ -720,7 +715,6 @@ def test_variables_ending_predicate_before_result_arrives() -> None:
         sess.feed_event({"event": "phase", "seq": 1, "t_ms": 1, "phase": "running"}, 40)
         sent: list[dict] = []
         v = Variables(sess.id, sent.extend, ending=lambda: _variables_ending(sess))
-        v.expect()
         v.on_peers([PeerInfo("Engine", "1", True, [])], [])
         v.on_time(TimeInfo(10_000_000, False, True, False))
         v.on_synced()
@@ -784,7 +778,6 @@ def test_fake_control_flushes_ended_time_when_stopped(control_env: dict) -> None
                         ended_event.set()
 
         v = Variables(1, emit, ending=lambda: False)
-        v.expect()
         assert v.state == "connecting"
         src = control.GrpcSource(control.load(), addr, None)
         v.connect(src)
@@ -845,7 +838,6 @@ def test_builtin_metadata_propagates_across_grpc_source_and_variables(control_en
                     ready.set()
 
         v = Variables("r-builtin", emit)
-        v.expect()
         v.connect(control.GrpcSource(control.load(), addr, None))
         async with asyncio.timeout(scaled(5.0)):
             await ready.wait()
@@ -918,7 +910,6 @@ def test_ecu_bus_gate_builtins_schema_watch_and_batched_write(control_env: dict)
                     applied.set()
 
         v = Variables("r-bus-gates", emit)
-        v.expect()
         v.connect(control.GrpcSource(control.load(), addr, None))
         try:
             async with asyncio.timeout(scaled(5.0)):
@@ -1067,7 +1058,6 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
     async def verify_ws_order() -> None:
         async with in_process_gui(
             root,
-            variables=True,
             source=lambda _addr, _tok: sources.append(_FastEndingSource()) or sources[-1],
         ) as app:
             c = app.client
@@ -1165,7 +1155,6 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
         # 1. Single shared budget (no 2x duplicate final_task when last_read already timed out).
         sent: list[dict] = []
         v = Variables("r-hung", sent.extend, limits=VariableLimits(read_timeout_s=0.12), ending=lambda: True)
-        v.expect()
         src = _HungSnapshotSource()
         v.connect(src)
         v.on_peers(await src.read_peers(0.1), [])
@@ -1190,7 +1179,6 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
             ending=lambda: True,
             on_before_end=lambda var: flushed_on_cancel.append(var.state),
         )
-        v_cancel.expect()
         src_cancel = _HungSnapshotSource()
         v_cancel.connect(src_cancel)
         v_cancel.on_peers(await src_cancel.read_peers(0.1), [])
@@ -1225,7 +1213,6 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
             ending=lambda: True,
             on_before_end=lambda var: flushed_uncancel.append(var.state),
         )
-        v_stuck.expect()
         src_stuck = _UncancellableHungSource()
         v_stuck.connect(src_stuck)
         v_stuck.on_peers(await src_stuck.read_peers(0.1), [])
@@ -1259,7 +1246,6 @@ def test_ws_gateway_flush_watches_isolates_per_watch_exception() -> None:
         gw = WsGateway(runs, auth=False)  # type: ignore[arg-type]
 
         v = Variables("run-iso", lambda _msgs: None)
-        v.expect()
         v.on_peers(
             [
                 PeerInfo(
@@ -1324,7 +1310,6 @@ def test_ended_on_lost_then_close_preserves_watch_stamp_and_blocks_post_ended_va
             flushed.append((var.state, var._epoch, var.state_version))
 
         v = Variables("run-lost-close", emitted.extend, ending=lambda: True, on_before_end=on_before_end)
-        v.expect()
         v.on_peers([
             PeerInfo(
                 name="Engine",
@@ -1423,7 +1408,6 @@ def test_ended_on_lost_then_close_preserves_watch_stamp_and_blocks_post_ended_va
     async def verify_ws_no_post_ended_values() -> None:
         async with in_process_gui(
             root,
-            variables=True,
             source=lambda _addr, _tok: sources.append(_StreamEndsBeforeCloseSource()) or sources[-1],
         ) as app:
             c = app.client
@@ -1514,7 +1498,6 @@ def test_ws_gateway_flush_watches_drops_deferred_even_when_stamp_matches() -> No
         gw = WsGateway(runs, auth=False)  # type: ignore[arg-type]
 
         v = Variables("run-drop", lambda _msgs: None)
-        v.expect()
         v.on_peers(
             [
                 PeerInfo(
@@ -1554,8 +1537,6 @@ def test_ws_gateway_flush_watches_drops_deferred_even_when_stamp_matches() -> No
 def test_running_never_exposes_ready_with_empty_peers(tmp_path: Path, control_env: dict) -> None:
     async def talk(c: Client) -> None:
         _, app = await c.get("api/app")
-        if not app["variables"]["available"]:
-            pytest.skip(app["variables"]["reason"])
         ws = await c.ws()
         await ws.until(is_synced)
         status, started = await c.post("api/run", {"file": "forever.yaml", "speed": 1})
@@ -1642,7 +1623,6 @@ def test_variables_snapshot_projection_quarantine_trivial_standing_and_on_launch
         wakes = [0]
         src = _SnapshotMetadataSource()
         v = Variables("run-1", lambda _msgs: None, on_wake=lambda: wakes.__setitem__(0, wakes[0] + 1))
-        v.expect()
         v.connect(src)
         v.on_peers([
             PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output", "availability": "active"}],
@@ -1784,7 +1764,6 @@ def test_watch_with_zero_connected_peers_emits_paused_false() -> None:
         # 1. Mixed cluster: targeted watch covering only disconnected peer -> paused=False
         src_mixed = _ZeroConnectedSource({"Engine": ListSample("e1", 10_000_000, 1, [1200]), "Dropped": None})
         v1 = Variables("r1", lambda _msgs: None)
-        v1.expect()
         v1.connect(src_mixed)
         v1.on_peers([
             PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
@@ -1807,7 +1786,6 @@ def test_watch_with_zero_connected_peers_emits_paused_false() -> None:
         # 2. All peers disconnected: both targeted and "all" watches emit paused=False
         src_none = _ZeroConnectedSource({"Dropped": None})
         v2 = Variables("r2", lambda _msgs: None)
-        v2.expect()
         v2.connect(src_none)
         v2.on_peers([
             PeerInfo("Dropped", "d1", False, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
@@ -1886,7 +1864,6 @@ def test_snapshot_availability_isolated_from_watch_order_and_incarnation() -> No
         src.peer_availability["Engine"] = {"io.lamp": "inactive", "rpm": "inactive"}
         src.peer_incarnation["Engine"] = "e1"
         v = Variables("run-av", sent.extend)
-        v.expect()
         v.connect(src)
         v.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v.on_synced()
@@ -2023,7 +2000,6 @@ def test_variables_on_time_advances_epoch_after_inconsistent_read() -> None:
     async def scenario() -> None:
         src = _Src()
         v = Variables("run-inconsistent", lambda _m: None)
-        v.expect()
         v.connect(src)
         v.on_peers([PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True)], [])
         v.on_synced()
@@ -2085,7 +2061,6 @@ def test_variables_ended_snapshot_ignores_mismatched_read_availability() -> None
     async def scenario() -> None:
         src = _Src()
         v = Variables("run-ended-av", lambda _m: None)
-        v.expect()
         v.connect(src)
         v.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v.on_synced()
@@ -2167,7 +2142,6 @@ def test_variables_refresh_reresolves_peers_after_acquiring_reading_lock() -> No
     async def scenario() -> None:
         src = _QueuedSource()
         v = Variables("run-lock-reresolve", lambda _m: None)
-        v.expect()
         v.connect(src)
         v.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v.on_synced()
@@ -2245,7 +2219,6 @@ def test_variables_snapshot_none_sample_does_not_leak_future_or_post_hold_sample
         # Case A: holding=True, epoch=0 GetSnapshot(sample=None) in flight while step-0 on_samples(0ms) arrives.
         src = _GatedNullSampleSource()
         v = Variables("run-none-sample", lambda _m: None)
-        v.expect()
         v.connect(src)
         v.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v.on_synced()
@@ -2360,7 +2333,6 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
     async def scenario() -> None:
         src = _SplitChunkSource()
         v = Variables("run-multichunk", lambda _m: None)
-        v.expect()
         v.connect(src)
         v.on_peers([
             PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
@@ -2406,7 +2378,6 @@ def test_variables_multichunk_inconsistent_future_sample_not_promoted_by_trivial
             src_ok.logger_time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
             src_ok.logger_sample = None if sample_ns is None else ListSample("l1", sample_ns, 1, [42])
             v_ok = Variables(f"run-nonvt-{label}", lambda _m: None)
-            v_ok.expect()
             v_ok.connect(src_ok)
             v_ok.on_peers([
                 PeerInfo("Engine", "e1", True, [{"name": "rpm", "type": "integer", "role": "output"}], virtual_time=True),
@@ -2477,7 +2448,6 @@ def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is
         # Case A: _last is None, in-flight paused(10ms/e1) read while on_time(20ms, running, e2) arrives.
         src = _GatedSource()
         v = Variables("run-watch-mono", lambda _m: None)
-        v.expect()
         v.connect(src)
         v.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v.on_synced()
@@ -2503,7 +2473,6 @@ def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is
         # directly to paused(20ms/e2) -> bumps _epoch and rejects stale standing read.
         v_jump = Variables("run-watch-jump", lambda _m: None)
         src_jump = _GatedSource()
-        v_jump.expect()
         v_jump.connect(src_jump)
         v_jump.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v_jump.on_time(TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1))
@@ -2525,7 +2494,6 @@ def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is
         # Case C: _last is None, in-flight paused(10ms/e1) read while on_time(ended=True) arrives.
         v_end = Variables("run-watch-end", lambda _m: None)
         src_end = _GatedSource()
-        v_end.expect()
         v_end.connect(src_end)
         v_end.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v_end.on_synced()
@@ -2548,7 +2516,6 @@ def test_variables_on_time_and_watch_time_reject_stale_paused_reads_when_last_is
         # Case D: legacy resume at same (10ms, e0) where self.time is still paused=True is accepted cleanly.
         v_leg = Variables("run-watch-legacy", lambda _m: None)
         src_leg = _GatedSource()
-        v_leg.expect()
         v_leg.connect(src_leg)
         v_leg.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
         v_leg.on_synced()
@@ -2610,7 +2577,6 @@ def test_variables_quarantine_monotonicity_and_partial_watch_end_read() -> None:
     async def scenario() -> None:
         src = _Src()
         v = Variables("run-mono-quarantine", lambda _m: None)
-        v.expect()
         v.connect(src)
         v.on_peers([
             PeerInfo("Engine", "e1", True, schema, virtual_time=True),
@@ -2653,7 +2619,6 @@ def test_variables_quarantine_monotonicity_and_partial_watch_end_read() -> None:
         src2 = _Src()
         src2.time = TimeInfo(10_000_000, True, True, False, holding=False, time_epoch=1)
         src2.peer_settled = {"Engine": True, "Stuck": False}
-        v2.expect()
         v2.connect(src2)
         v2.on_peers([
             PeerInfo("Engine", "e1", True, schema, virtual_time=True),
@@ -2686,7 +2651,6 @@ def test_variables_quarantine_monotonicity_and_partial_watch_end_read() -> None:
             "Dashboard": ListSample("d1", 30_000_000, 3, [300]),
         }
         src3.peer_settled = {"Engine": False, "Dashboard": False}
-        v3.expect()
         v3.connect(src3)
         v3.on_peers([
             PeerInfo("Engine", "e1", True, schema, virtual_time=True),
@@ -2752,7 +2716,6 @@ def test_read_chunks_too_large_bisection_uses_single_monotonic_deadline(monkeypa
         # 1. Successful bisection shrinks timeout on retry round to remaining deadline.
         src = _BisectSource(advance_s=0.4)
         v = Variables("run-bisect-shrink", lambda _m: None)
-        v.expect()
         v.connect(src)
         v.on_peers([
             PeerInfo("A", "A-1", True, schema, virtual_time=True),
@@ -2767,7 +2730,6 @@ def test_read_chunks_too_large_bisection_uses_single_monotonic_deadline(monkeypa
         # 2. Exhausted deadline before bisection retry raises SourceError("timeout") without issuing another RPC.
         src2 = _BisectSource(advance_s=1.2)
         v2 = Variables("run-bisect-expire", lambda _m: None)
-        v2.expect()
         v2.connect(src2)
         v2.on_peers([
             PeerInfo("A", "A-1", True, schema, virtual_time=True),

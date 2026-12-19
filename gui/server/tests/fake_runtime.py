@@ -579,18 +579,17 @@ class FakeRuntime:
     def execution_status(self) -> dict | None:
         return None
 
-    def has_reusable_resident(self, config: str, *, want_control: bool = True) -> bool:
+    def has_reusable_resident(self, config: str) -> bool:
         return False
 
     async def prepare(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                       enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),
-                      want_control: bool = True,
                       cached_hot_decision: Callable[[], Awaitable[HotDecision | None]] | None = None) -> dict:
         return self.status()
 
     async def inspect_config(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                              enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),
-                             want_control: bool = True, need_metadata: bool = True,
+                             need_metadata: bool = True,
                              allow_prepare_on_resident: bool = True) -> ConfigInspection:
         return ConfigInspection(hot=HotDecision(False, "fake-runtime"))
 
@@ -629,8 +628,7 @@ async def in_process_gui(
     runtime: FakeRuntime | None = None,
     features: Sequence[str] = DEFAULT_FEATURES,
     check_fn: Callable[[list[str], Path, Path | None, bytes | None], Awaitable[tuple[int, dict]]] | None = None,
-    variables: bool | None = None,
-    source: Callable[[str, str], object] | None = None,
+    source: Callable[..., object] | None = None,
     variable_limits: object | None = None,
     can_limits: object | None = None,
     can_codec_registry_factory: Callable[[], object] | None = None,
@@ -642,7 +640,6 @@ async def in_process_gui(
     from conftest import BoundTestServer
 
     fake_runtime = runtime or FakeRuntime()
-    use_variables = (source is not None) if variables is None else variables
     async def fake_check(argv: list[str], request: Path, descriptions: Path | None = None,
                          text: bytes | None = None) -> tuple[int, dict]:
         if check_fn is not None:
@@ -668,7 +665,6 @@ async def in_process_gui(
         token=token,
         stop_timeout_s=stop_timeout_s,
         silent_after_s=silent_after_s,
-        variables=use_variables,
         source=source,
         runtime=fake_runtime,
         check_runner=fake_check,

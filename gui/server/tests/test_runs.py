@@ -60,7 +60,7 @@ def test_stop_time_survives_an_overlong_check_event(tmp_path: Path) -> None:
 
 # The features that every launcher of this GUI's version has and that the server requires at its start.
 REQUIRED = ("events,stdin-commands,request,time-commands,stdin-run-until,state,"
-            "speed,start-paused,scenario,manual-participants")
+            "speed,start-paused,scenario,manual-participants,control-server")
 
 
 def is_time(**fields) -> Callable[[dict], bool]:
@@ -94,7 +94,7 @@ def test_a_run_that_passes(tmp_path: Path) -> None:
         assert all(not alive(pid) for pid in started_pids(got))
         status, body = await c.get("api/session")
         assert without_variables(body["session"]) == end
-        assert body["session"]["variables"]["state"] == "off"
+        assert body["session"]["variables"]["state"] in ("ended", "ready")
     run_stub_gui(main, tmp_path, env={"REPLAY_NO_SLEEPERS": "0"})
 
 

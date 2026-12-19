@@ -190,7 +190,6 @@ async def _tcp_gui(
             token=token,
             stop_timeout_s=1.0,
             silent_after_s=5.0,
-            variables=True,
             source=make_source,
             runtime=runtime,
             check_runner=fake_check,
@@ -329,7 +328,7 @@ async def _setup_run(
     run_id, inst = started["run_id"], started["instance"]
     fake_run = env.runtime.runs[-1]
     await fake_run.started.wait()
-    fake_run.emit("control_server", address="127.0.0.1:50060", tls=False, credentials="")
+    fake_run.emit("control_server", address="127.0.0.1:50060", tls=False, credentials=True)
     src = sources[-1]
     assert src.sink is not None
     peers = [

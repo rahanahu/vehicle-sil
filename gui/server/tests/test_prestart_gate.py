@@ -66,7 +66,6 @@ async def _start_gui(root: Path, runtime: FakeRuntime, limits: Limits):
         launcher=FakeLauncher(),
         port=0,
         token=token,
-        variables=False,
         limits=limits,
         runtime=runtime,
         check_runner=fake_check,
@@ -512,12 +511,13 @@ def test_zero_flushed_event_prestart_drop_watermark(tmp_path: Path) -> None:
             assert "stream_seq" not in dropped_msgs[0]
             assert dropped_msgs[0]["log"] == {"Engine": 1}
 
-            vars_msg = next(m for m in sock.received if m.get("type") == "variables" and m.get("run_id") == run_id)
-            vars_sseq = vars_msg["stream_seq"]
-            # Zero event messages were flushed; the first post-variables frame is no-result at vars_sseq + 1.
+            vars_msgs = [m for m in sock.received if m.get("type") == "variables" and m.get("run_id") == run_id]
+            vars_sseq = vars_msgs[0]["stream_seq"]
+            last_vars_sseq = vars_msgs[-1]["stream_seq"]
+            # Zero event messages were flushed; the first post-variables frame is no-result right after final variables.
             assert not any(m.get("type") == "event" and m.get("run_id") == run_id for m in sock.received)
             no_result = next(m for m in sock.received if m.get("type") == "error" and m["code"] == "no-result")
-            assert no_result["stream_seq"] == vars_sseq + 1
+            assert no_result["stream_seq"] == last_vars_sseq + 1
 
             at_vars = server.ws.snapshot(run_id, vars_sseq)
             assert any(m.get("type") == "dropped" and m["log"] == {"Engine": 1} for m in at_vars)

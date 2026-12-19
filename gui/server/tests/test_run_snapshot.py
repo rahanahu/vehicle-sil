@@ -120,7 +120,7 @@ def test_run_snapshot_all_status_branches_and_query_validation() -> None:
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             # Start run (variables start in state="connecting")
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200, started
@@ -163,15 +163,11 @@ def test_run_snapshot_all_status_branches_and_query_validation() -> None:
             assert code == 409 and err["error"]["code"] == "variables-not-ready"
             assert err["error"]["detail"] == {"state": "failed"}
 
-            # variables.state == "off" -> 409 variables-not-ready
-            env.server.runs.current.variables.set_off("disabled")
-            code, err = await env.client.get(f"api/runs/{run_id}/snapshot")
-            assert code == 409 and err["error"]["code"] == "variables-not-ready"
-            assert err["error"]["detail"] == {"state": "off"}
+            # Restore connecting so fake_run.emit("control_server", ...) below can connect.
+            env.server.runs.current.variables._set_state("connecting", None, tell=False)
 
             # Bring variables to ready
-            env.server.runs.current.variables.expect()
-            fake_run.emit("control_server", address="127.0.0.1:50051", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50051", tls=False, credentials=True)
             assert len(sources) == 1
             src = sources[0]
             assert src.sink is not None
@@ -301,13 +297,13 @@ def test_run_snapshot_holding_not_settled_disconnected_and_ended_cache_zero_grpc
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200, started
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50052", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50052", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
 
@@ -440,13 +436,13 @@ def test_run_snapshot_returns_not_paused_when_run_resumes_mid_refresh() -> None:
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50053", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50053", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -481,13 +477,13 @@ def test_run_snapshot_peer_removed_during_refresh_returns_missing() -> None:
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50054", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50054", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -535,13 +531,13 @@ def test_run_snapshot_grpc_ended_before_session_ended_returns_ended_state() -> N
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50055", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50055", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -588,13 +584,13 @@ def test_run_snapshot_fresh_not_holding_beats_stale_launcher_holding() -> None:
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50056", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50056", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -635,13 +631,13 @@ def test_run_snapshot_single_observation_point_during_inflight_stop_advance() ->
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50057", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50057", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -712,13 +708,13 @@ def test_run_snapshot_rpc_failure_returns_502_504_and_never_synthesizes_old_cach
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50058", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50058", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -780,13 +776,13 @@ def test_run_snapshot_slow_ecu_settled_with_older_sample_stays_observed() -> Non
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50059", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50059", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -832,7 +828,7 @@ def test_run_snapshot_inflight_read_after_unsettle_does_not_overwrite_new_launch
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
@@ -840,7 +836,7 @@ def test_run_snapshot_inflight_read_after_unsettle_does_not_overwrite_new_launch
             instance = session_body["instance"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50060", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50060", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -905,13 +901,13 @@ def test_run_snapshot_stale_launcher_paused_false_does_not_override_authoritativ
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50061", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50061", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -960,13 +956,13 @@ def test_run_snapshot_ended_returns_unavailable_when_final_read_fails_despite_wa
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50062", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50062", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             schema = [
@@ -1029,13 +1025,13 @@ def test_run_snapshot_prior_running_ws_refresh_does_not_affect_paused_snapshot()
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50063", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50063", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -1084,13 +1080,13 @@ def test_run_snapshot_non_interference_with_ws_reading_lock_and_live_cache() -> 
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50064", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50064", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -1165,13 +1161,13 @@ def test_run_snapshot_split_chunk_partial_failure_too_large_and_epoch_mismatch()
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50065", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50065", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -1261,13 +1257,13 @@ def test_run_snapshot_zero_peer_active_run_and_explicit_empty_read_api_contract(
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50066", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50066", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             # 0 peers synced
@@ -1318,13 +1314,13 @@ def test_run_snapshot_same_incarnation_reconnect_sample_none_returns_waiting_not
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50067", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50067", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -1372,13 +1368,13 @@ def test_run_snapshot_mid_read_disconnect_and_end_transitions() -> None:
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50068", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50068", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -1490,13 +1486,13 @@ def test_run_snapshot_split_mixed_ended_same_time_epoch_returns_409_and_uses_fin
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50069", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50069", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -1587,13 +1583,13 @@ def test_run_snapshot_stopping_non_ended_read_last_does_not_freeze_stale_ended_s
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50070", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50070", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output", "availability": "active"}]
@@ -1683,13 +1679,13 @@ def test_run_snapshot_incarnation_schema_mismatch_and_unprojectable_availability
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50071", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50071", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             schema = [
@@ -1742,13 +1738,13 @@ def test_run_snapshot_non_virtual_peer_not_judged_by_virtual_clock() -> None:
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50072", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50072", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             src.sink.on_peers([
@@ -1796,13 +1792,13 @@ def test_run_snapshot_reverse_order_watch_connected_and_availability(control_env
                 sources.append(src)
                 return src
 
-            async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+            async with in_process_gui(CONFIGS, source=make_source) as env:
                 st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
                 assert st == 200
                 run_id = started["run_id"]
                 fake_run = env.runtime.runs[-1]
                 await fake_run.started.wait()
-                fake_run.emit("control_server", address=addr, tls=False, credentials="")
+                fake_run.emit("control_server", address=addr, tls=False, credentials=True)
                 assert env.server.runs.current is not None
                 v = env.server.runs.current.variables
                 for _ in range(100):
@@ -1885,13 +1881,13 @@ def test_run_snapshot_ended_final_read_failure_returns_snapshot_unavailable_zero
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50073", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50073", tls=False, credentials=True)
             src = sources[0]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -2028,14 +2024,14 @@ def test_run_snapshot_split_ended_failure_mixed_ended_and_disconnect_discard() -
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             # 1. Split final read with partial chunk failure -> 409 snapshot-unavailable (0 RPCs after end).
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50074", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50074", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -2101,7 +2097,7 @@ def test_run_snapshot_split_ended_failure_mixed_ended_and_disconnect_discard() -
             run_id2 = started2["run_id"]
             fake_run2 = env.runtime.runs[-1]
             await fake_run2.started.wait()
-            fake_run2.emit("control_server", address="127.0.0.1:50075", tls=False, credentials="")
+            fake_run2.emit("control_server", address="127.0.0.1:50075", tls=False, credentials=True)
             src2 = sources[-1]
             assert src2.sink is not None
             src2.sink.on_peers([
@@ -2178,13 +2174,13 @@ def test_run_snapshot_disconnected_peer_never_leaks_mutable_watch_sample(case: s
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50076", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50076", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -2289,13 +2285,13 @@ def test_run_snapshot_ended_normal_disconnect_order_and_no_mutable_connected_fal
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50077", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50077", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -2438,13 +2434,13 @@ def test_run_snapshot_partial_get_straddling_run_end_respects_final_snapshot_fre
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50078", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50078", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -2530,13 +2526,13 @@ def test_run_snapshot_ended_mid_run_disconnect_with_declared_availability_does_n
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml"})
             assert st == 200
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50079", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50079", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             av_schema = [
@@ -2619,13 +2615,13 @@ def test_run_snapshot_missing_peer_zero_rpc_syntax_400_and_known_omission_409() 
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200, started
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50080", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50080", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -2728,14 +2724,14 @@ def test_run_snapshot_all_unknown_locally_ended_never_fabricates_paused() -> Non
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             # --- Case 1: Hub ends first with the SAME time_epoch as stale launcher_state(paused=True) ---
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200, started
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50081", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50081", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -2800,7 +2796,7 @@ def test_run_snapshot_all_unknown_locally_ended_never_fabricates_paused() -> Non
             run_id2 = started2["run_id"]
             fake_run2 = env.runtime.runs[-1]
             await fake_run2.started.wait()
-            fake_run2.emit("control_server", address="127.0.0.1:50082", tls=False, credentials="")
+            fake_run2.emit("control_server", address="127.0.0.1:50082", tls=False, credentials=True)
             src2 = sources[-1]
             assert src2.sink is not None
             src2.sink.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
@@ -2855,13 +2851,13 @@ def test_run_snapshot_all_unknown_legacy_launcher_without_time_epoch() -> None:
             sources.append(src)
             return src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200, started
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50083", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50083", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             schema = [{"name": "rpm", "type": "integer", "role": "output"}]
@@ -2993,7 +2989,7 @@ def test_run_snapshot_all_unknown_end_paths_final_snapshot_phase_result_exit_clo
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address=f"127.0.0.1:{port}", tls=False, credentials="")
+            fake_run.emit("control_server", address=f"127.0.0.1:{port}", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             src.sink.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
@@ -3010,7 +3006,7 @@ def test_run_snapshot_all_unknown_end_paths_final_snapshot_phase_result_exit_clo
             assert src.calls == []
             return run_id, fake_run, src
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             # 1. final_snapshot frozen while wt.ended=False, ls.phase='running', session.state='running'.
             run_id1, fake_run1, src1 = await start_paused_run(env, 50084)
             src1.time = TimeInfo(10 * MS, False, False, True, holding=False, time_epoch=2)
@@ -3175,14 +3171,14 @@ def test_run_snapshot_all_unknown_legacy_launcher_step_advance_beats_stale_watch
 
         schema = [{"name": "rpm", "type": "integer", "role": "output"}]
 
-        async with in_process_gui(CONFIGS, variables=True, source=make_source) as env:
+        async with in_process_gui(CONFIGS, source=make_source) as env:
             # --- Case 1: Initial hold 0ms -> same-ts hold release -> step 20ms while wt is still stale at (0ms, holding=True) ---
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200, started
             run_id = started["run_id"]
             fake_run = env.runtime.runs[-1]
             await fake_run.started.wait()
-            fake_run.emit("control_server", address="127.0.0.1:50089", tls=False, credentials="")
+            fake_run.emit("control_server", address="127.0.0.1:50089", tls=False, credentials=True)
             src = sources[-1]
             assert src.sink is not None
             src.sink.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])
@@ -3237,7 +3233,7 @@ def test_run_snapshot_all_unknown_legacy_launcher_step_advance_beats_stale_watch
             run_id2 = started2["run_id"]
             fake_run2 = env.runtime.runs[-1]
             await fake_run2.started.wait()
-            fake_run2.emit("control_server", address="127.0.0.1:50090", tls=False, credentials="")
+            fake_run2.emit("control_server", address="127.0.0.1:50090", tls=False, credentials=True)
             src2 = sources[-1]
             assert src2.sink is not None
             src2.sink.on_peers([PeerInfo("Engine", "e1", True, schema, virtual_time=True)], [])

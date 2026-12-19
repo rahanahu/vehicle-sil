@@ -29,6 +29,7 @@ from vehicle_sil_control.protocol import (
 )
 
 from . import __version__, process
+from .preflight import StartupError, launcher_steps
 
 LAUNCHER_NAME = "vehicle_sil_launch"
 ENV_VARIABLE = "VEHICLE_SIL_LAUNCH"
@@ -36,10 +37,11 @@ ENV_VARIABLE = "VEHICLE_SIL_LAUNCH"
 # is how this server gives the launcher everything that the browser chose. `time-commands`, `stdin-run-until` and
 # `state`: the time commands (with their `id`) that the server writes to the launcher's input, and the `state` event
 # that says what it accepts now. `speed` and `start-paused`: the run's speed and its start paused; `scenario` and
-# `manual-participants`: the scenario runs and the manual participants.
+# `manual-participants`: the scenario runs and the manual participants. `control-server`: run --control and the
+# control_server event, where the ECUs' variables are read and written (the GUI server has no mode without them).
 # Every launcher of the same version has all of them, so the server does not ask per run; a launcher without one is refused when the server starts (and when the launcher is replaced).
 REQUIRED_FEATURES = ("events", "stdin-commands", "request", "time-commands", "stdin-run-until", "state",
-                     "speed", "start-paused", "scenario", "manual-participants")
+                     "speed", "start-paused", "scenario", "manual-participants", "control-server")
 VERSION_TIMEOUT_S = 10
 # Shared numeric bounds (SPEED_MIN, SPEED_MAX, STEP_MS_MAX) are imported from vehicle_sil_control.protocol
 # and verified against schema/simulation.schema.json and schema/run-request.schema.json by unit tests.
@@ -166,22 +168,34 @@ class Launcher:
         try:
             code, out, err = await process.run_to_end(self.prefix + ["version", "--json"], cwd=None,
                                                       timeout_s=VERSION_TIMEOUT_S, track=self.track)
-        except (OSError, TimeoutError) as e:
-            what = "did not answer in time" if isinstance(e, TimeoutError) else f"cannot be started ({e})"
+        except TimeoutError:
             self._set(None, [{"code": "launcher-version",
-                              "message": f"{self.path} version --json {what}: check that it is "
-                                         f"{LAUNCHER_NAME} and that it runs"}])
+                              "message": f"{self.path} version --json did not answer in {VERSION_TIMEOUT_S} s: "
+                                         f"check that it is {LAUNCHER_NAME} and that it runs"}])
+            return
+        except OSError as e:
+            self._set(None, [{"code": "launcher-not-executable",
+                              "message": f"{self.path} cannot be started ({e.strerror or e}): it is not an "
+                                         f"executable {LAUNCHER_NAME} for this computer (or this user may not run "
+                                         "it)"}])
             return
         try:
             version = json.loads(out)
-        except ValueError:
+        except (ValueError, RecursionError):
             version = None
-        if code != 0 or not isinstance(version, dict) or version.get("vehicle_sil_launch") != 1:
-            last = err.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+        last = err.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+        if code != 0:
             self._set(None, [{"code": "launcher-version",
-                              "message": f"{self.path} version --json did not write the version object "
-                                         f"(exit code {code}{': ' + last[0] if last[0] else ''}): this "
-                                         f"{LAUNCHER_NAME} is older than this GUI"}])
+                              "message": f"{self.path} version --json failed (exit code {code}"
+                                         f"{': ' + last[0] if last[0] else ''}): this {LAUNCHER_NAME} is older "
+                                         "than this GUI, or not a launcher"}])
+            return
+        if not isinstance(version, dict) or version.get("vehicle_sil_launch") != 1 \
+                or not isinstance(version.get("features"), list):
+            self._set(None, [{"code": "launcher-malformed",
+                              "message": f"{self.path} version --json did not write the version object of "
+                                         f"{LAUNCHER_NAME} (vehicle_sil_launch: 1 with its features): it is not "
+                                         "a launcher of this GUI"}])
             return
         self.version = version
         theirs = version.get("vehicle_sil")
@@ -203,25 +217,75 @@ class Launcher:
         self.usable = not problems
 
 
-def find(explicit: str | None) -> Path:
-    """--launcher, then the environment variable, then PATH. Raises LauncherNotFound with what to do."""
+    def startup_error(self) -> StartupError:
+        """Why this launcher cannot be used, as the one diagnostic of a GUI server that does not start."""
+        codes = {p.get("code") for p in self.problems}
+        theirs = (self.version or {}).get("vehicle_sil") if isinstance(self.version, dict) else None
+        if "launcher-version-mismatch" in codes:
+            detected, required = f"vehicle-sil {theirs}", f"vehicle-sil {__version__}"
+        elif "missing-feature" in codes:
+            missing = [f for f in REQUIRED_FEATURES if f not in self.features]
+            detected = f"features without {', '.join(missing)}"
+            required = f"features {', '.join(REQUIRED_FEATURES)}"
+        else:
+            detected, required = None, f"{LAUNCHER_NAME} of vehicle-sil {__version__}"
+        why = "; ".join(p["message"] for p in self.problems) or f"{self.path} cannot be used"
+        return StartupError(f"the launcher cannot be used: {why}", target=str(self.path), detected=detected,
+                            required=required, steps=launcher_steps(), code="launcher")
+
+
+def candidates(explicit: str | None) -> list[Path]:
+    """--launcher, else the environment variable (one launcher, used or refused as it is), else every
+    vehicle_sil_launch on PATH in PATH's order. Raises LauncherNotFound with what to do."""
     for given, origin in ((explicit, "--launcher"), (os.environ.get(ENV_VARIABLE), ENV_VARIABLE)):
         if given:
             path = Path(given).expanduser()
             if not path.is_file():
                 raise LauncherNotFound(f"{origin} {given}: no such file: give the path of {LAUNCHER_NAME}")
-            return path.resolve()
-    found = shutil.which(LAUNCHER_NAME)
-    if not found:
-        raise LauncherNotFound(f"{LAUNCHER_NAME} is not on PATH: give its path with --launcher <path> or "
-                               f"{ENV_VARIABLE}=<path> (it is built in build/<preset>/tools/launch/)")
-    path = Path(found).resolve()
-    if path.parent == Path.cwd().resolve():
-        # Windows looks in the current directory before PATH (and a "." on PATH does it anywhere): a folder
-        # received from someone could start its own program here.
-        raise LauncherNotFound(f"{LAUNCHER_NAME} was found in the current directory ({path}), not taken from "
+            return [path.resolve()]
+    cwd = Path.cwd().resolve()
+    found: list[Path] = []
+    in_cwd: Path | None = None
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        hit = shutil.which(LAUNCHER_NAME, path=entry)
+        if not hit:
+            continue
+        path = Path(hit).resolve()
+        if path.parent == cwd:
+            # Windows looks in the current directory before PATH (and a "." on PATH does it anywhere): a folder
+            # received from someone could start its own program here.
+            in_cwd = path
+            continue
+        if path not in found:
+            found.append(path)
+    if found:
+        return found
+    if in_cwd is not None:
+        raise LauncherNotFound(f"{LAUNCHER_NAME} was found in the current directory ({in_cwd}), not taken from "
                                "there: give its path with --launcher <path> if it is the one to use")
-    return path
+    raise LauncherNotFound(f"{LAUNCHER_NAME} is not on PATH: give its path with --launcher <path> or "
+                           f"{ENV_VARIABLE}=<path> (it is built in build/<preset>-control/tools/launch/)")
+
+
+def find(explicit: str | None) -> Path:
+    """The first of candidates() (without asking it what it can do)."""
+    return candidates(explicit)[0]
+
+
+async def choose(paths: Sequence[Path]) -> Launcher:
+    """The first of the candidates whose `version --json` says it is usable by this GUI (same version, every
+    required feature); when none is, the first one, with its problems."""
+    first: Launcher | None = None
+    for path in paths:
+        launcher = Launcher(path)
+        await launcher.probe()
+        if launcher.usable:
+            return launcher
+        first = first or launcher
+    assert first is not None, "choose() needs at least one candidate"
+    return first
 
 
 # ---------------------------------------------------------------- the command lines
@@ -304,16 +368,15 @@ def connections_command(launcher: Launcher, file: str, network: str) -> list[str
     return launcher.prefix + ["connections", "--json", "--network", network, "--", file]
 
 
-def serve_command(launcher: Launcher, file: str, control_credentials: Path | None = None,
+def serve_command(launcher: Launcher, file: str, control_credentials: Path,
                   *, once: bool = False, external_registry_uri: str | None = None) -> list[str]:
-    """Builds the `vehicle_sil_launch serve` (or `serve --once`) invocation."""
+    """Builds the `vehicle_sil_launch serve` (or `serve --once`) invocation: always with its control server."""
     argv = launcher.prefix + ["serve"]
     if once:
         argv.append("--once")
     if external_registry_uri is not None:
         argv += ["--external-registry", external_registry_uri]
-    if control_credentials is not None:
-        argv += ["--control", "0", "--control-credentials", str(control_credentials)]
+    argv += ["--control", "0", "--control-credentials", str(control_credentials)]
     return argv + ["--", file]
 
 

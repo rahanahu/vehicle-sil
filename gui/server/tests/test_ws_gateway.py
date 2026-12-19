@@ -86,7 +86,6 @@ def _make_gateway_and_run():
         lambda _msgs: None,
         on_wake=lambda: ws_holder[0].wake_watches() if ws_holder else None,
     )
-    v.expect()
     v.connect(src)
     v.on_peers(
         [PeerInfo("Engine", "1", True, [{"name": "rpm", "type": "integer", "role": "output"}])],

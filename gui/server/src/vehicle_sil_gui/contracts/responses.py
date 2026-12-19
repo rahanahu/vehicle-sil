@@ -11,7 +11,7 @@ from .base import (
     CanDlc,
     CanId,
     ContractModel,
-    ExactLiteral5,
+    ExactLiteral6,
     FiniteFloat,
     FiniteNumber,
     NonEmptyStr,
@@ -50,11 +50,6 @@ class LauncherInfo(ContractModel):
     version: LauncherVersionInfo | None
 
 
-class VariablesAvailability(ContractModel):
-    available: StrictBool
-    reason: StrictStr | None
-
-
 class CanServerLimits(ContractModel):
     max_frames: PosInt
     max_frames_per_network: PosInt
@@ -83,13 +78,12 @@ class ServerLimits(ContractModel):
 
 
 class AppResponse(ContractModel):
-    vehicle_sil_gui: ExactLiteral5
+    vehicle_sil_gui: ExactLiteral6
     version: NonEmptyStr
     instance: NonEmptyStr
     root: StrictStr
     initial_file: StrictStr | None
     launcher: LauncherInfo
-    variables: VariablesAvailability
     limits: ServerLimits
 
 

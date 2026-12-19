@@ -184,7 +184,7 @@ def test_run_manager_and_ws_gateway_operate_independently(tmp_path: Path) -> Non
         launcher = FakeLauncher()
         configs = ConfigService(root, launcher, check_runner=fake_check)
         runtime = FakeRuntime()
-        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime, variables=False)
+        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime)
         ws = WsGateway(runs, auth=False)
         runs.bind_hub(ws.hub, ws.wake_watches)
 
@@ -559,7 +559,7 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
         stub_src = _StubSource()
         runs = RunManager(
             instance="inst-1", launcher=launcher, configs=configs, runtime=runtime,
-            variables=True, source=lambda _addr, _tok: stub_src,
+            source_factory=lambda _addr, _tok, _run_id: stub_src,
         )
         ws = WsGateway(runs, auth=False)
         runs.bind_hub(ws.hub, ws.wake_watches)
@@ -799,7 +799,7 @@ def test_config_inspection_reuse_and_fallbacks(tmp_path: Path, monkeypatch: pyte
             self.reusable = False
             self.inspect_calls: list[dict] = []
 
-        def has_reusable_resident(self, config: str, *, want_control: bool = True) -> bool:
+        def has_reusable_resident(self, config: str) -> bool:
             return self.reusable
 
         async def inspect_config(
@@ -810,7 +810,6 @@ def test_config_inspection_reuse_and_fallbacks(tmp_path: Path, monkeypatch: pyte
             disable: tuple[str, ...] = (),
             enable: tuple[str, ...] = (),
             manual: tuple[str, ...] = (),
-            want_control: bool = True,
             need_metadata: bool = True,
             allow_prepare_on_resident: bool = True,
         ) -> ConfigInspection:
@@ -820,7 +819,6 @@ def test_config_inspection_reuse_and_fallbacks(tmp_path: Path, monkeypatch: pyte
                 "disable": disable,
                 "enable": enable,
                 "manual": manual,
-                "want_control": want_control,
                 "need_metadata": need_metadata,
             })
             return ConfigInspection(
@@ -863,7 +861,7 @@ def test_config_inspection_reuse_and_fallbacks(tmp_path: Path, monkeypatch: pyte
         launcher = FakeLauncher()
         configs = ConfigService(root, launcher, check_runner=fake_check)
         runtime = SpyRuntime()
-        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime, variables=False)
+        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime)
         ws = WsGateway(runs, auth=False)
         runs.bind_hub(ws.hub, ws.wake_watches)
 
@@ -1130,7 +1128,6 @@ def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> 
             token="tok",
             runtime=FakeRuntime(),
             check_runner=fake_check,
-            variables=True,
             source=lambda _addr, _tok: stub_src,
         ))
         ts = BoundTestServer(server)

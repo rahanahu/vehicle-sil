@@ -264,7 +264,6 @@ def test_real_launcher_if_time_epoch_cas_rejection(tmp_path: Path) -> None:
                 port=0,
                 token="real-cas-token",
                 stop_timeout_s=2.0,
-                variables=True,
             )
         )
         test_server = BoundTestServer(server)

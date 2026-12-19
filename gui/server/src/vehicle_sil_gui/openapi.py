@@ -1,4 +1,4 @@
-"""Offline deterministic OpenAPI 3.1.0 and Draft 2020-12 JSON Schema exporter (`vehicle_sil_gui: 5`).
+"""Offline deterministic OpenAPI 3.1.0 and Draft 2020-12 JSON Schema exporter (`vehicle_sil_gui: 6`).
 
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
@@ -60,7 +60,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all `/api/*` HTTP operations of GUI protocol 5 (`vehicle_sil_gui: 5`). "
+    "OpenAPI 3.1.0 schema covering all `/api/*` HTTP operations of GUI protocol 6 (`vehicle_sil_gui: 6`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -142,7 +142,7 @@ ERROR_DESCRIPTIONS: dict[int, str] = {
     422: "Configuration or scenario check failed, file is not valid UTF-8, CAN/J1939 codec definition is invalid/unsupported, or CAN export encountered an unrepresentable frame (`check-failed`, `config-unreadable`, `invalid-scenario`, `invalid-codec`, `export-format-error`).",
     500: "Internal server error or request-file write failure (`internal`, `request-file`).",
     502: "Launcher start/output failure or Control Server RPC failure (`launcher-start`, `launcher-output`, `write-failed`, `snapshot-failed`; `api/run` run-start `launcher-output` includes `detail: {mutated, command: \"run\", reason}`, covering explicit refusal, pre-send `serve --once` closure (reason \"not-sent\"), and post-send failures; post-registration `write-failed` includes `detail: {operation, state: \"sent\"}`; step-phase `snapshot-failed` includes `StepAndReadErrorDetail`).",
-    503: "Server is shutting down, launcher is unusable, native CAN codec library is unavailable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `check-busy`, `write-busy`, `too-many-connections`, `codec-unavailable`).",
+    503: "Server is shutting down, launcher is unusable, the run's Control Server credentials file cannot be created, native CAN codec library is unavailable, or queue/connection limit reached (`shutting-down`, `launcher-unusable`, `control-credentials`, `check-busy`, `write-busy`, `too-many-connections`, `codec-unavailable`).",
     504: "Launcher check, run-start confirmation, Control Server wait/read, coordinated step, or awaited time command timed out (`check-timeout`, `write-timeout`, `snapshot-timeout`, `step-timeout`, `command-timeout`; post-registration `write-timeout` includes `detail: {operation, state: \"sent\"}`; `step-timeout` and step-phase `snapshot-timeout` include `StepAndReadErrorDetail`; `command-timeout` includes `detail: {mutated: true, ..., command, reason: \"command-timeout\"}`).",
 }
 
@@ -444,9 +444,9 @@ def build_ws_server_schema() -> dict[str, Any]:
     raw = WS_SERVER_MESSAGE_ADAPTER.json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket server-to-client message (Protocol v5)",
+        "title": "vehicle-sil GUI WebSocket server-to-client message (Protocol v6)",
         "description": (
-            "Draft 2020-12 JSON Schema for every server-to-client WebSocket frame on `/ws` (Protocol v5). "
+            "Draft 2020-12 JSON Schema for every server-to-client WebSocket frame on `/ws` (Protocol v6). "
             "Behavioral invariants documented in `gui/protocol/README.md`: `hello.stream_seq` is the stream head; "
             "replayed log events carry `stream_seq <= hello.stream_seq`; live frames after `synced` have strictly "
             "increasing `stream_seq`; `values`, `can_frames`, `dropped`, and `resync` never carry `stream_seq`; "
@@ -461,10 +461,10 @@ def build_ws_client_schema() -> dict[str, Any]:
     raw = WS_CLIENT_MESSAGE_ADAPTER.json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket client-to-server message (Protocol v5)",
+        "title": "vehicle-sil GUI WebSocket client-to-server message (Protocol v6)",
         "description": (
             "Draft 2020-12 JSON Schema for every client-to-server WebSocket frame on `/ws` (`auth`, `watch`, "
-            "`unwatch`, `watch_can`, `unwatch_can`) in GUI protocol 5 (`vehicle_sil_gui: 5`)."
+            "`unwatch`, `watch_can`, `unwatch_can`) in GUI protocol 6 (`vehicle_sil_gui: 6`)."
         ),
         **raw,
     })
@@ -475,10 +475,10 @@ def build_ws_command_event_schema() -> dict[str, Any]:
     raw = WsCommandEventMessage.model_json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket command event message (Protocol v5)",
+        "title": "vehicle-sil GUI WebSocket command event message (Protocol v6)",
         "description": (
             "Validates a GUI server WebSocket `event` message carrying a launcher `command` event "
-            "(Events v4 / Protocol v5). Enforces accepted vs. refused conditional rules (accepted events "
+            "(Events v4 / Protocol v6). Enforces accepted vs. refused conditional rules (accepted events "
             "require a non-empty command, `reason: null`, forbid `asked_run`, and allow `ms` only for `step`; "
             "refused events forbid `ms` and `at_ms`)."
         ),
@@ -491,7 +491,7 @@ def build_cli_json_schema() -> dict[str, Any]:
     raw = CliReadyMessage.model_json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil-gui --json readiness message (Protocol v5)",
+        "title": "vehicle-sil-gui --json readiness message (Protocol v6)",
         "description": (
             "Draft 2020-12 JSON Schema for the single JSON object printed to stdout by `vehicle-sil-gui --json` "
             "once the HTTP/WebSocket server is listening."

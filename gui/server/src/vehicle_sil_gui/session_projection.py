@@ -41,8 +41,9 @@ SCENARIO_STEP_FIELDS = (
 MAX_CALL_STACK_FRAMES = 64
 MAX_CALL_STACK_PARAMS = 256
 MAX_SCENARIO_PARAMS = 256
-# The summary's `variables` of a run without any (variables.Variables.summary makes the others).
-NO_VARIABLES = {"state": "off", "reason": None, "peers": [], "peers_omitted": 0, "variables_omitted": 0,
+# The summary's `variables` of a run whose Variables are not attached yet (variables.Variables.summary makes the
+# others): every run has a control server, connecting until it is read.
+NO_VARIABLES = {"state": "connecting", "reason": None, "peers": [], "peers_omitted": 0, "variables_omitted": 0,
                 "operations": [], "operations_from_seq": 0, "operations_open_omitted": 0}
 
 

@@ -3,7 +3,7 @@
 Owns:
 - `current`, `_runs`, `_starting`, `_starts_in_flight`/`_started`, `_prepares_in_flight`/`_prepared`
 - `_next_session_id`, `_stream_seq`, `_closing`, `_hurry`
-- `Timelines`, `LauncherRuntime` (`ServeRuntime`), `_library`/`_no_library`/`_library_lock`
+- `Timelines`, `LauncherRuntime` (`ServeRuntime`), and the server's one `Source` factory (made at startup)
 - `facts()`, `run_facts()`, `allowed()` (sole owner — no circular callbacks from `Session`)
 - `Run.silence_task` and `_RunSink` event/finish/cleanup delivery
 
@@ -86,7 +86,7 @@ from .run_state import (
 )
 from .runtime import HotDecision, LauncherRuntime, RunHandle, RunSpec, ServeRuntime
 from .session import SILENT_AFTER_S, Limits, Session, _Staging
-from .source import Source, SourceError
+from .source import SourceError
 from .step_coordinator import StepCoordinator
 from .time_command_waiters import ADVANCING_TIME_COMMANDS, TimeCommandWaiters, build_time_command_decision
 from .variables_state import SnapshotProjectionError, _time_is_holding
@@ -152,10 +152,9 @@ class RunManager:
         silent_after_s: float = SILENT_AFTER_S,
         keep_runs: int = TIMELINES_KEPT,
         limits: Limits | None = None,
-        variables: bool = True,
         variable_limits: VariableLimits | None = None,
         can_limits: CanLimits | None = None,
-        source: Callable[[str, str], Source] | None = None,
+        source_factory: control.SourceFactory | None = None,
         save: bool = True,
         command_changes_allowed: bool = False,
         auth: bool = True,
@@ -172,10 +171,13 @@ class RunManager:
         self._check_timeout_s = check_timeout_s
         self._silent_after_s = silent_after_s
         self._limits = limits or Limits()
-        self._variables_enabled = variables
         self._variable_limits = variable_limits or VariableLimits()
         self._can_limits = can_limits or CAN_LIMITS
-        self._source = source
+        # Every run's source of variables: made once, closing over the gRPC library that the server checked when
+        # it started (control.load() raises preflight.StartupError when it cannot be used).
+        self._source_factory: control.SourceFactory = (
+            source_factory if source_factory is not None else control.source_factory(control.load())
+        )
         self._save = save
         self._command_changes_allowed = command_changes_allowed
         self._auth = auth
@@ -201,9 +203,6 @@ class RunManager:
         self._stream_seq = 0
         self._hurry = asyncio.Event()
         self._closing = False
-        self._library: control.Library | None = None
-        self._no_library: str | None = None  # why the gRPC library cannot be used, once known
-        self._library_lock = asyncio.Lock()
         self._hub: Hub = hub if hub is not None else Hub(lambda *_: [], next_stream_seq=self.next_stream_seq)
         self._on_variables_changed = on_variables_changed
         self._on_variables_ending = on_variables_ending
@@ -328,13 +327,11 @@ class RunManager:
         await self.launcher.probe()
         self.runtime.sync_launcher()
         self._push_allowed()  # the probe may have made the launcher usable or not
-        why_not = await self._no_variables()
         return build_app_payload(
             instance=self.instance,
             root=self._configs.root.root,
             initial_file=self._initial_file,
             launcher_info=self.launcher.info(),
-            why_no_variables=why_not,
             limits=self._limits,
             check_timeout_s=self._check_timeout_s,
             variable_limits=self._variable_limits,
@@ -375,7 +372,7 @@ class RunManager:
 
     @staticmethod
     def _require_variables_ready(run: Run, run_id: str) -> None:
-        if run.variables.state in ("off", "connecting", "failed"):
+        if run.variables.state in ("connecting", "failed"):
             raise Refused(
                 409,
                 "variables-not-ready",
@@ -831,7 +828,6 @@ class RunManager:
                         session.can_trace.ring_log_backed
                         and run is not None
                         and run.variables.source is None
-                        and self._variables_enabled
                         and run.variables.state == "connecting"
                     )
                     else "unsupported-backend"
@@ -1086,15 +1082,6 @@ class RunManager:
                 "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
-        why_not = await self._no_variables()
-        self.not_closing()
-        if self._can_monitor_active():
-            raise Refused(
-                409,
-                "can-monitor-active",
-                "an external CAN monitor is active: disconnect it before starting a simulation",
-            )
-        want_control = why_not is None
         disable = tuple(req.disable or ())
         enable = tuple(req.enable or ())
         manual = tuple(req.manual or ())
@@ -1114,7 +1101,6 @@ class RunManager:
             disable=disable,
             enable=enable,
             manual=manual,
-            want_control=want_control,
             cached_hot_decision=cached_hot_decision,
         )
         if self._can_monitor_active():
@@ -1166,9 +1152,33 @@ class RunManager:
             if self._starts_in_flight == 0:
                 self._started.set()
 
+    async def _run_credentials(self) -> tuple[Path, str]:
+        """The run's control server credentials file, made before anything else of the start: when it cannot be made
+        (the temporary directory is full, not writable), the start is refused (503) before the launcher is asked
+        anything, the run is registered or the last run is replaced. A run never starts without its control server."""
+        try:
+            credentials, token = await process.run_thread_reclaimable(
+                control.credentials_file, lambda pair: control.remove(pair[0]),
+            )
+        except OSError as e:
+            raise Refused(503, "control-credentials",
+                          f"the file with the run's control server credentials could not be made in the temporary "
+                          f"directory ({e.strerror or type(e).__name__}): free space there, or set TMPDIR to a "
+                          "directory that this user can write; no run was started",
+                          {"reason": "credentials-file", "mutated": False}) from None
+        if self._closing:
+            control.remove(credentials)
+            self.not_closing()
+        return credentials, token
+
     async def _start(self, req: RunRequest, body: dict, finish_starting: Callable[[], None]) -> dict:
-        resolved = await self._resolve_run_intent(req, body)
-        run, sink = await self._launch_run(resolved)
+        credentials, token = await self._run_credentials()
+        try:
+            resolved = await self._resolve_run_intent(req, body)
+            run, sink = await self._launch_run(resolved, credentials, token)
+        except BaseException:
+            control.remove(credentials)
+            raise
         if req.requires_step0:
             run.variables.requires_step0 = True
         passed_check: dict | None = None
@@ -1194,18 +1204,12 @@ class RunManager:
         await self.ensure_usable()
         scenario = await self._configs.resolve_scenario(config, body.get("scenario"))
         need_metadata = needs_run_metadata(list(req.disable or ()), list(req.manual or ()), req.connect or {})
-        want_control_hint = (
-            self._variables_enabled
-            and control.FEATURE in self.launcher.features
-            and (self._source is not None or self._no_library is None)
-        )
         resolved = await self._configs.resolve_run(
             config,
             req,
             scenario,
             need_metadata=need_metadata,
-            want_control=want_control_hint,
-            force_live_inspect=self.runtime.has_reusable_resident(config.relative, want_control=want_control_hint),
+            force_live_inspect=self.runtime.has_reusable_resident(config.relative),
             inspect_fn=self.runtime.inspect_config,
         )
         resolved.intent.setdefault("speed", SPEED_DEFAULT)
@@ -1222,21 +1226,11 @@ class RunManager:
             resolved.checked_version,
         )
 
-    async def _launch_run(self, r: _ResolvedRun) -> tuple[Run, _RunSink]:
-        why_not = await self._no_variables()
+    async def _launch_run(self, r: _ResolvedRun, credentials: Path, token: str) -> tuple[Run, _RunSink]:
+        """credentials: the run's (the caller removes the file when this raises)."""
         self.not_closing()
         async with contextlib.AsyncExitStack() as stack:
-            credentials: Path | None = None
-            token: str | None = None
             timeline: Path | None = None
-            if why_not is None:
-                try:
-                    credentials, token = await process.run_thread_reclaimable(
-                        control.credentials_file, lambda pair: control.remove(pair[0]),
-                    )
-                    stack.callback(lambda: control.remove(credentials))
-                except OSError as e:
-                    why_not = f"the file with the control server's credentials could not be made ({e})"
             if should_record_timeline(r.scenario, r.intent):
                 timeline = await process.run_thread_reclaimable(
                     self.timelines.new_file, remove_timeline_with_sidecar,
@@ -1261,12 +1255,13 @@ class RunManager:
                     abort()
 
             stack.callback(abort_handle)
-            run_credentials, run_token = credentials, token
-            if handle.control_token is not None:
+            run_credentials: Path | None = credentials
+            run_token = token
+            if handle.control_token is not None:  # a persistent launcher: its own control server and token
                 control.remove(run_credentials)
-                credentials = run_credentials = None
+                run_credentials = None
                 run_token = handle.control_token
-            run, sink = self._build_run(r, handle, why_not, run_credentials, run_token, timeline, request)
+            run, sink = self._build_run(r, handle, run_credentials, run_token, timeline, request)
             self._runs.add(run)
             stack.callback(self._runs.discard, run)
             handle.start(sink)
@@ -1277,7 +1272,6 @@ class RunManager:
         self,
         r: _ResolvedRun,
         handle: RunHandle,
-        why_not: str | None,
         credentials: Path | None,
         token: str | None,
         timeline: Path | None,
@@ -1300,9 +1294,8 @@ class RunManager:
             ),
             on_wake=lambda: None if session.discarded else self._on_variables_changed(),
         )
-        variables.expect() if why_not is None else variables.set_off(why_not)
-        session.variables = variables.summary
-        recording = build_recording_for_run(why_not, r.scenario)
+        session.variables = variables.summary  # connecting until the run's control server is read
+        recording = build_recording_for_run(r.scenario)
         preflight_timing = extract_preflight_timing(r.intent)
         run = Run(session, handle, variables, features=tuple(self.launcher.features), credentials=credentials,
                   token=token, recording=recording, timeline=timeline, request=request,
@@ -1580,7 +1573,6 @@ class RunManager:
             launcher_state=run.session.launcher_state if run is not None else None,
             scenario=run.session.scenario if run is not None else None,
             scenario_handed_over=run.session.scenario_handed_over if run is not None else False,
-            features=run.features if run is not None else (),
         )
         assert run is not None
         self.step_coord.reject_if_active("write", run_id=run.session.id)
@@ -1611,22 +1603,6 @@ class RunManager:
         return {"run_id": run_id, "operation": seq, "all_queued": all_queued}
 
     # ------------------------------------------------------------ variables, events, helpers
-
-    async def _no_variables(self) -> str | None:
-        """Why a run started now would have no variables (None: it would have them). The launcher is probed."""
-        if not self._variables_enabled:
-            return "the GUI server was started without variables"
-        if control.FEATURE not in self.launcher.features:
-            return "this launcher was built without a control server, so the variables of the ECUs cannot be read"
-        if self._source is not None:
-            return None
-        async with self._library_lock:
-            if self._library is None and self._no_library is None:
-                try:
-                    self._library = await asyncio.to_thread(control.load)  # imports gRPC: not on the loop
-                except control.Unavailable as e:
-                    self._no_library = str(e)
-        return self._no_library
 
     @staticmethod
     def _launcher_refuses(run: Run, name: str) -> tuple[str, str] | None:
@@ -1690,29 +1666,35 @@ class RunManager:
             log.warning("the credentials file %s of run %s could not be removed: remove it by hand (its token is "
                         "of no use after the run)", run.credentials, run.session.id)
 
-    async def _close_variables(self, run: Run) -> None:
+    async def _close_variables(self, run: Run, *, end_reason: str | None = None) -> None:
         self._remove_credentials(run)
         try:
             async with asyncio.timeout(VARIABLES_CLOSE_S):
-                await run.variables.close()
+                await run.variables.close(end_reason=end_reason)
         except TimeoutError:
             log.warning("the connection to the control server of run %s did not close in time", run.session.id)
 
     def _control_started(self, run: Run, event: dict) -> None:
+        """The run's control server listens: its source is made and started within one failure boundary. An event
+        of another run, an address that is not loopback, TLS or missing credentials, a source that cannot be made
+        or whose reader cannot start: the variables fail with the reason (a partial source is closed), never stay
+        connecting for ever nor read as ready."""
         self._remove_credentials(run)
         variables = run.variables
         if variables.state != "connecting" or variables.source is not None or variables.closed:
             return
         try:
-            address = validate_control_started(event)
-            if self._source is not None:
-                source = self._source(address, run.token or "")
-            else:
-                source = control.GrpcSource(self._library, address, run.token, run_id=run.handle.run_id)
+            address = validate_control_started(event, run_id=run.handle.run_id, token=run.token)
+            source = self._source_factory(address, run.token, run.handle.run_id)
         except Exception as e:
             variables.fail(f"{e}: the variables of this run are not read")
             return
-        variables.connect(source)
+        try:
+            variables.connect(source)
+        except Exception as e:
+            variables.fail(f"reading the run's control server could not start ({type(e).__name__}: {e}): the "
+                           "variables of this run are not read")
+            return
         if _variables_ending(run.session):
             variables.read_last()
 

@@ -950,7 +950,6 @@ class ConfigService:
         scenario: str | None,
         *,
         need_metadata: bool,
-        want_control: bool,
         force_live_inspect: bool,
         inspect_fn: Callable[..., Awaitable[ConfigInspection]],
     ) -> ResolvedRunIntent:
@@ -982,7 +981,6 @@ class ConfigService:
                 disable=raw_disable,
                 enable=raw_enable,
                 manual=raw_manual,
-                want_control=want_control,
                 need_metadata=need_metadata,
             )
             verified_after = await self._store_verified_inspection(
@@ -1023,7 +1021,6 @@ class ConfigService:
                 base = await inspect_fn(
                     config.relative,
                     variant=req.variant,
-                    want_control=want_control,
                     need_metadata=True,
                     allow_prepare_on_resident=False,
                 )

@@ -359,7 +359,7 @@ FAKE_SERVE_SCRIPT = textwrap.dedent("""\
                     seq += 1
                 else:
                     emit({"event": "control_server", "seq": seq, "t_ms": t_ms, "run": run_id,
-                          "address": f"127.0.0.1:{40000 + run_counter}", "tls": False})
+                          "address": f"127.0.0.1:{40000 + run_counter}", "tls": False, "credentials": True})
                     seq += 1
             emit({"event": "time", "seq": seq, "t_ms": t_ms + 20, "run": run_id, "sim_ms": 0})
             seq += 1
@@ -586,7 +586,7 @@ async def _serve_gui(
 
     launcher = FakeLauncher(features=features, path=script)
     _FakeControlSource.created.clear()
-    resolved_source = source if source is not None else ((lambda addr, tok: _FakeControlSource(addr, tok)) if variables else None)
+    resolved_source = source if source is not None else (lambda addr, tok: _FakeControlSource(addr, tok))
     server = GuiServer(Options(
         root=root,
         launcher=launcher,
@@ -596,7 +596,6 @@ async def _serve_gui(
         silent_after_s=silent_after_s,
         check_timeout_s=check_timeout_s,
         external_registry_uri=external_registry_uri,
-        variables=variables,
         source=resolved_source,
         check_runner=check_runner or fake_check,
     ))
@@ -803,7 +802,7 @@ def test_hot_cold_auto_switch_all_five_reasons(tmp_path: Path) -> None:
                 os.environ.pop("VEHICLE_SIL_TRACE", None)
 
             # 2. fixed-registry via check --file-only --json (never spawns serve)
-            fixed_prep = await rt_check.prepare("fixed.yaml", want_control=False)
+            fixed_prep = await rt_check.prepare("fixed.yaml")
             assert fixed_prep["mode"] == "cold" and fixed_prep["reason"] == "fixed-registry"
             assert rt_check.resident_starts == 0
 
@@ -1061,7 +1060,7 @@ def test_serve_shutdown_during_spawn_leaks_nothing(tmp_path: Path) -> None:
         orig_creds = control.credentials_file
         control.credentials_file = blocking_creds  # type: ignore[assignment]
         try:
-            prep_task = asyncio.create_task(rt.prepare("a.yaml", want_control=True))
+            prep_task = asyncio.create_task(rt.prepare("a.yaml"))
             await asyncio.wait_for(entered.wait(), timeout=scaled(5.0))
             hurry = asyncio.Event()
             shut_task = asyncio.create_task(rt.shutdown(hurry, 1.0))
@@ -1594,7 +1593,7 @@ def test_cancelling_prepare_mid_send_prepare_clears_pending_prepare(tmp_path: Pa
                 async def on_run_cleanup(self) -> None: pass
 
             os.environ["FAKE_SERVE_BEHAVIOR"] = "normal"
-            handle = await rt.start_run(RunSpec(config="a.yaml", request=req_file, hot_decision=HotDecision(True)))
+            handle = await rt.start_run(RunSpec(config="a.yaml", request=req_file, credentials=tmp_path / "creds.txt", hot_decision=HotDecision(True)))
             assert handle.mode == "hot"
             sink = _NoopSink()
             handle.start(sink)
@@ -1651,7 +1650,7 @@ def test_cancelling_prepare_mid_spawn_closes_resident_and_restores_idle(tmp_path
         control.credentials_file = blocking_creds  # type: ignore[assignment]
         control.remove = tracking_remove  # type: ignore[assignment]
         try:
-            prep_task = asyncio.create_task(rt.prepare("a.yaml", want_control=True))
+            prep_task = asyncio.create_task(rt.prepare("a.yaml"))
             await asyncio.wait_for(entered.wait(), timeout=scaled(5.0))
             assert rt.status()["state"] == "preparing"
             prep_task.cancel()
@@ -1695,7 +1694,7 @@ def test_cancelling_start_run_mid_wait_clears_pending_and_closes_resident(tmp_pa
         req_file = tmp_path / "req.json"
         req_file.write_text('{"vehicle_sil_run_request":1}\n', encoding="utf-8")
         try:
-            await rt.prepare("a.yaml", want_control=False)
+            await rt.prepare("a.yaml")
             res = rt._resident
             assert res is not None
             run_sent = asyncio.Event()
@@ -1708,7 +1707,7 @@ def test_cancelling_start_run_mid_wait_clears_pending_and_closes_resident(tmp_pa
                 return result
 
             res.proc.stdin.write = track_write  # type: ignore[method-assign]
-            task = asyncio.create_task(rt.start_run(RunSpec(config="a.yaml", request=req_file)))
+            task = asyncio.create_task(rt.start_run(RunSpec(config="a.yaml", request=req_file, credentials=tmp_path / "creds.txt")))
             await asyncio.wait_for(run_sent.wait(), timeout=scaled(5.0))
             assert res.pending_run is not None
             task.cancel()
@@ -2383,7 +2382,7 @@ def test_prepare_reuses_check_inspection_cache_and_keeps_resident_prepare(tmp_pa
                 cb_calls += 1
                 return HotDecision(True)
 
-            await rt.prepare("a.yaml", want_control=False, cached_hot_decision=_hot_cb)
+            await rt.prepare("a.yaml", cached_hot_decision=_hot_cb)
             assert cb_calls == 0
             assert rt.resident_starts == 1
             assert counts() == (0, 3)
@@ -2420,7 +2419,7 @@ def test_prepare_reuses_check_inspection_cache_and_keeps_resident_prepare(tmp_pa
 
             # 7. Fail-closed TOCTOU (hot -> cold): if cached_hot_decision returns hot=True for fixed.yaml,
             #    serve prepare rejects it and resets the resident cleanly without leaking preparing state.
-            st_toctou = await rt.prepare("fixed.yaml", want_control=False, cached_hot_decision=_hot_cb)
+            st_toctou = await rt.prepare("fixed.yaml", cached_hot_decision=_hot_cb)
             assert cb_calls == 1
             assert st_toctou["state"] == "cold" and st_toctou["reason"] == "fixed-registry"
             assert rt.resident_pid is None
@@ -2428,7 +2427,7 @@ def test_prepare_reuses_check_inspection_cache_and_keeps_resident_prepare(tmp_pa
 
             # 8. Pre-launch guard (manual override) short-circuits before invoking cached_hot_decision.
             st_manual = await rt.prepare(
-                "a.yaml", manual=("Engine",), want_control=False, cached_hot_decision=_hot_cb,
+                "a.yaml", manual=("Engine",), cached_hot_decision=_hot_cb,
             )
             assert cb_calls == 1
             assert st_manual["state"] == "cold" and st_manual["reason"] == "manual-participants"
@@ -2788,8 +2787,8 @@ def test_post_send_exit_write_error_and_single_run_report_unknown_without_resend
             orig_ensure = rt._ensure_resident
             write_attempts = 0
 
-            async def patch_write_once(config: str, *, want_control: bool):
-                r = await orig_ensure(config, want_control=want_control)
+            async def patch_write_once(config: str):
+                r = await orig_ensure(config)
                 if r is res and r.proc.stdin is not None:
                     def fail_write(_data: bytes) -> None:
                         nonlocal write_attempts
@@ -2932,8 +2931,8 @@ def test_pre_send_failures_preserve_single_run_fallback_and_block_during_shutdow
             orig_ensure = rt._ensure_resident
             resident_write_calls = 0
 
-            async def close_stdin_before_send(config: str, *, want_control: bool):
-                r = await orig_ensure(config, want_control=want_control)
+            async def close_stdin_before_send(config: str):
+                r = await orig_ensure(config)
                 if r is res and r.proc.stdin is not None:
                     def spy_write(data: bytes) -> None:
                         nonlocal resident_write_calls
@@ -2974,7 +2973,7 @@ def test_pre_send_failures_preserve_single_run_fallback_and_block_during_shutdow
         launcher = FakeLauncher(features=DEFAULT_FEATURES, path=script)
         rt3 = ServeRuntime(launcher, cwd=root, escalate_wait_s=0.1)
         try:
-            await rt3.prepare("a.yaml", want_control=False)
+            await rt3.prepare("a.yaml")
             res3 = rt3._resident
             assert res3 is not None and res3.proc.stdin is not None
             res3.proc.stdin.close()
@@ -2994,7 +2993,7 @@ def test_pre_send_failures_preserve_single_run_fallback_and_block_during_shutdow
             rt3._close_resident_shielded = close_then_begin_shutdown  # type: ignore[method-assign]
             rt3._start_once = spy_once  # type: ignore[method-assign]
             with pytest.raises(Refused) as exc_info:
-                await rt3.start_run(RunSpec(config="a.yaml", request=req_file, hot_decision=HotDecision(True)))
+                await rt3.start_run(RunSpec(config="a.yaml", request=req_file, credentials=tmp_path / "creds.txt", hot_decision=HotDecision(True)))
             assert exc_info.value.status == 503 and exc_info.value.code == "shutting-down"
             assert once_called is False
             assert _run_receive_counts(log_path3) == (0, 0, 0)
@@ -3072,7 +3071,6 @@ def test_resident_stdout_demux_strict_command_id_and_refusal_matching() -> None:
         fake_proc = SimpleNamespace(pid=1234, returncode=None, stdin=None)
         resident = _Resident(
             config="a.yaml",
-            want_control=False,
             proc=fake_proc,  # type: ignore[arg-type]
             credentials=None,
             token=None,

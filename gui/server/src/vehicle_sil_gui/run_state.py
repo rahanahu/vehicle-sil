@@ -166,7 +166,6 @@ def build_app_payload(
     root: Path,
     initial_file: str | None,
     launcher_info: dict,
-    why_no_variables: str | None,
     limits: Limits,
     check_timeout_s: float,
     variable_limits: VariableLimits,
@@ -177,7 +176,6 @@ def build_app_payload(
         "vehicle_sil_gui": PROTOCOL, "version": __version__, "instance": instance,
         "root": str(root), "initial_file": initial_file,
         "launcher": launcher_info,
-        "variables": {"available": why_no_variables is None, "reason": why_no_variables},
         "limits": {"log_lines_per_source": limits.log_lines_per_source,
                    "check_timeout_s": check_timeout_s, "speed_min": SPEED_MIN, "speed_max": SPEED_MAX,
                    "speed_default": SPEED_DEFAULT,
@@ -247,15 +245,10 @@ def extract_preflight_timing(intent: dict) -> dict:
     return {k: intent[k] for k in ("stop_at_ms", "late_tolerance_ms") if k in intent}
 
 
-def build_recording_for_run(why_not: str | None, scenario: str | None) -> Recording:
-    if why_not is None and scenario is None:
+def build_recording_for_run(scenario: str | None) -> Recording:
+    if scenario is None:
         return Recording()
-    reason = (
-        "this run plays a scenario: its writes are the scenario's own"
-        if scenario is not None
-        else f"this run has no variables to write: {why_not}"
-    )
-    return Recording(available=False, reason=reason)
+    return Recording(available=False, reason="this run plays a scenario: its writes are the scenario's own")
 
 
 def extract_passed_check_names(passed_check: dict) -> list[str] | None:
@@ -371,7 +364,6 @@ def validate_write_target(
     launcher_state: dict | None,
     scenario: str | None,
     scenario_handed_over: bool,
-    features: tuple[str, ...],
 ) -> None:
     meant = body.get("run_id") if isinstance(body, dict) else None
     if not isinstance(meant, str) or not meant:
@@ -396,11 +388,8 @@ def validate_write_target(
                                     "variables cannot be written while it runs (the scenario must give the "
                                     "same result every time); read them, or start a run without a scenario "
                                     "to write")
-    if said is not None and said[0] != "no-control-server":
+    if said is not None:
         raise Refused(409, said[0], said[1])
-    if control.FEATURE not in features:
-        raise Refused(400, "unsupported", "the launcher of this run was built without a control server: "
-                                          "its ECUs' variables cannot be written")
 
 
 def has_run_active_event(messages: list[dict]) -> bool:
@@ -412,8 +401,15 @@ def has_run_active_event(messages: list[dict]) -> bool:
     )
 
 
-def validate_control_started(event: dict) -> str:
+def validate_control_started(event: dict, *, run_id: str | None = None, token: str | None = None) -> str:
+    """The address of the run's control server from its control_server event: of this run, on 127.0.0.1, without
+    TLS, asking for the credentials this GUI server gave it (token). ValueError says what is wrong."""
+    if run_id is not None and event.get("run") != run_id:
+        raise ValueError(f"the launcher's control_server event is of another run ({event.get('run')!r}, not "
+                         f"{run_id!r})")
     address = control.check_address(event.get("address"))
     if event.get("tls") is True:
         raise ValueError("the launcher's control server asks for TLS, which this GUI server did not ask for")
+    if token and event.get("credentials") is not True:
+        raise ValueError("the launcher's control server does not ask for the credentials this GUI server gave it")
     return address

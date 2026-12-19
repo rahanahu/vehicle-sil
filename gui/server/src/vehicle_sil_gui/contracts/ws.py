@@ -13,7 +13,7 @@ from .base import (
     DEFAULT_PERIOD_MS_MAX,
     DEFAULT_PERIOD_MS_MIN,
     DEFAULT_WATCH_VARIABLES,
-    ExactLiteral5,
+    ExactLiteral6,
     ExactLiteralFalse,
     FiniteFloat,
     NonEmptyStr,
@@ -131,7 +131,7 @@ class ReplayInfo(ContractModel):
 
 class WsHelloMessage(ContractModel):
     type: Literal["hello"]
-    vehicle_sil_gui: ExactLiteral5
+    vehicle_sil_gui: ExactLiteral6
     version: NonEmptyStr
     instance: NonEmptyStr
     stream_seq: NonNegInt
@@ -289,7 +289,7 @@ WS_CLIENT_MESSAGE_ADAPTER: TypeAdapter[WsClientMessage] = TypeAdapter(WsClientMe
 
 
 class CliReadyMessage(ContractModel):
-    vehicle_sil_gui: ExactLiteral5
+    vehicle_sil_gui: ExactLiteral6
     url: NonEmptyStr
     port: Annotated[StrictInt, Field(ge=1, le=65535)]
     pid: Annotated[StrictInt, Field(ge=1)]

@@ -52,7 +52,7 @@ def test_start_once_closing_reaps_killed_process_and_closes_pipes(
         monkeypatch.setattr(process, "start", start_then_close)
 
         with pytest.raises(Refused) as exc_info:
-            await rt._start_once(RunSpec(config="a.yaml", request=req))
+            await rt._start_once(RunSpec(config="a.yaml", request=req, credentials=tmp_path / "creds.txt"))
         assert exc_info.value.code == "shutting-down"
         assert len(spawned) == 1
         assert spawned[0].returncode is not None
@@ -88,7 +88,7 @@ def test_spawn_resident_closing_and_exception_reap_process_and_close_pipes(
         monkeypatch.setattr(process, "start", start_then_close)
 
         with pytest.raises(Refused) as exc_info:
-            await rt1._spawn_process("a.yaml", once=False, want_control=True)
+            await rt1._spawn_process("a.yaml", once=False)
         assert exc_info.value.code == "shutting-down"
         assert len(spawned1) == 1
         assert spawned1[0].returncode is not None
@@ -118,7 +118,7 @@ def test_spawn_resident_closing_and_exception_reap_process_and_close_pipes(
         monkeypatch.setattr(runtime_mod, "_Resident", boom_resident)
 
         with pytest.raises(RuntimeError, match="boom before resident handoff"):
-            await rt2._spawn_process("a.yaml", once=False, want_control=True)
+            await rt2._spawn_process("a.yaml", once=False)
         assert len(spawned2) == 1
         assert spawned2[0].returncode is not None
         assert _transport_closing(spawned2[0]) is True
@@ -155,7 +155,7 @@ def test_shutdown_waits_for_cancelled_kill_and_close_cleanup_task(
         monkeypatch.setattr(process, "start", start_then_close)
         monkeypatch.setattr(process, "wait_bounded", gated_wait_bounded)
 
-        start_task = asyncio.create_task(rt._start_once(RunSpec(config="a.yaml", request=req)))
+        start_task = asyncio.create_task(rt._start_once(RunSpec(config="a.yaml", request=req, credentials=tmp_path / "creds.txt")))
         await asyncio.wait_for(wait_entered.wait(), timeout=5.0)
 
         # Cancel caller mid-reap: the detached cleanup task stays tracked on rt._cleanup_tasks.
@@ -185,7 +185,7 @@ def test_prepare_fallback_close_resident_survives_cancellation(
     async def main() -> None:
         rt = ServeRuntime(Launcher(Path("vehicle_sil_launch")), cwd=tmp_path, escalate_wait_s=0.1)
         proc = await process.start(_sleep_proc_argv(), cwd=tmp_path)
-        resident = _Resident(config="a.yaml", want_control=False, proc=proc, credentials=None, token=None)
+        resident = _Resident(config="a.yaml", proc=proc, credentials=None, token=None)
         rt._residents.add(resident)
         rt._resident = resident
 
@@ -216,7 +216,7 @@ def test_prepare_fallback_close_resident_survives_cancellation(
         monkeypatch.setattr(rt, "_send_prepare", fake_send_prepare)
         monkeypatch.setattr(rt, "_close_resident", gated_close)
 
-        task = asyncio.create_task(rt.prepare("a.yaml", want_control=False))
+        task = asyncio.create_task(rt.prepare("a.yaml"))
         await asyncio.wait_for(entered.wait(), timeout=5.0)
         assert resident.ending is True
         task.cancel()
@@ -251,7 +251,7 @@ def test_start_run_fallback_close_resident_survives_cancellation(
     async def main() -> None:
         rt = ServeRuntime(Launcher(Path("vehicle_sil_launch")), cwd=tmp_path, escalate_wait_s=0.1)
         proc = await process.start(_sleep_proc_argv(), cwd=tmp_path)
-        resident = _Resident(config="a.yaml", want_control=False, proc=proc, credentials=None, token=None)
+        resident = _Resident(config="a.yaml", proc=proc, credentials=None, token=None)
         rt._residents.add(resident)
         rt._resident = resident
 
@@ -278,7 +278,7 @@ def test_start_run_fallback_close_resident_survives_cancellation(
         monkeypatch.setattr(rt, "_start_run_on_resident", fake_start_on_resident)
         monkeypatch.setattr(rt, "_close_resident", gated_close)
 
-        spec = RunSpec(config="a.yaml", request=req, hot_decision=HotDecision(True))
+        spec = RunSpec(config="a.yaml", request=req, credentials=tmp_path / "creds.txt", hot_decision=HotDecision(True))
         task = asyncio.create_task(rt.start_run(spec))
         await asyncio.wait_for(entered.wait(), timeout=5.0)
         assert resident.ending is True
@@ -302,7 +302,7 @@ def test_await_resident_ready_hot_failure_cancel_does_not_double_close_or_block(
     async def main() -> None:
         rt = ServeRuntime(Launcher(Path("vehicle_sil_launch")), cwd=tmp_path, escalate_wait_s=0.1)
         proc = await process.start(_sleep_proc_argv(), cwd=tmp_path)
-        resident = _Resident(config="a.yaml", want_control=False, proc=proc, credentials=None, token=None)
+        resident = _Resident(config="a.yaml", proc=proc, credentials=None, token=None)
         resident.startup_error = "startup refused"
         resident.ready_or_ended.set()
         rt._residents.add(resident)
@@ -365,7 +365,7 @@ def test_post_write_shutting_down_carries_structured_mutated_detail(
         for refused, expected_mutated in ((False, True), (True, False)):
             rt = ServeRuntime(Launcher(Path("vehicle_sil_launch")), cwd=tmp_path, escalate_wait_s=0.1)
             proc = await process.start(_sleep_proc_argv(), cwd=tmp_path)
-            resident = _Resident(config="a.yaml", want_control=False, proc=proc, credentials=None, token=None)
+            resident = _Resident(config="a.yaml", proc=proc, credentials=None, token=None)
             rt._residents.add(resident)
             rt._resident = resident
 
@@ -381,7 +381,7 @@ def test_post_write_shutting_down_carries_structured_mutated_detail(
 
             waker = asyncio.create_task(_wake_while_closing())
             with pytest.raises(Refused) as exc_info:
-                await rt._start_run_on_resident(resident, RunSpec(config="a.yaml", request=req))
+                await rt._start_run_on_resident(resident, RunSpec(config="a.yaml", request=req, credentials=tmp_path / "creds.txt"))
             await waker
             assert exc_info.value.status == 503
             assert exc_info.value.code == "shutting-down"
@@ -412,7 +412,6 @@ def test_post_write_shutting_down_carries_structured_mutated_detail(
                 proc = await process.start(_sleep_proc_argv(), cwd=tmp_path)
                 resident = _Resident(
                     config="a.yaml",
-                    want_control=False,
                     proc=proc,
                     credentials=None,
                     token=None,
@@ -442,7 +441,7 @@ def test_post_write_shutting_down_carries_structured_mutated_detail(
                     mp.setattr(rt, "_spawn_process", fake_spawn)
                     mp.setattr(rt, "_start_run_on_resident", fake_start_on_resident)
                     mp.setattr(rt, "_close_resident_shielded", close_and_mark_closing)
-                    spec = RunSpec(config="a.yaml", request=req, hot_decision=HotDecision(True))
+                    spec = RunSpec(config="a.yaml", request=req, credentials=tmp_path / "creds.txt", hot_decision=HotDecision(True))
                     with pytest.raises(Refused) as exc_info:
                         if entry == "start_run":
                             await rt.start_run(spec)

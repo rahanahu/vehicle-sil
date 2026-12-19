@@ -234,7 +234,7 @@ def test_hot_can_send_turns_false_immediately_on_result_while_cold_stays_true(tm
         hot_stdin = _FakeStdin()
         hot_proc = SimpleNamespace(returncode=None, pid=1111, stdin=hot_stdin, stdout=None, stderr=None)
         hot_res = _Resident(
-            config="a.yaml", want_control=False, proc=hot_proc, credentials=None, token=None, once=False,  # type: ignore[arg-type]
+            config="a.yaml", proc=hot_proc, credentials=None, token=None, once=False,  # type: ignore[arg-type]
         )
         hot_res.hello = {"event": "hello", "vehicle_sil_events": 4, "launcher": "inst-hot"}
         hot_handle = ServeRunHandle(hot_res, command_id=1, on_finished=lambda _: None)
@@ -274,7 +274,7 @@ def test_hot_can_send_turns_false_immediately_on_result_while_cold_stays_true(tm
         cold_stdin = _FakeStdin()
         cold_proc = SimpleNamespace(returncode=None, pid=2222, stdin=cold_stdin, stdout=None, stderr=None)
         cold_res = _Resident(
-            config="a.yaml", want_control=False, proc=cold_proc, credentials=None, token=None, once=True,  # type: ignore[arg-type]
+            config="a.yaml", proc=cold_proc, credentials=None, token=None, once=True,  # type: ignore[arg-type]
         )
         cold_res.hello = {"event": "hello", "vehicle_sil_events": 4, "launcher": "inst-cold"}
         cold_handle = ServeRunHandle(cold_res, command_id=1, on_finished=lambda _: None)

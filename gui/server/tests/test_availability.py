@@ -78,7 +78,6 @@ def make(*peers: PeerInfo, limits: Limits | None = None) -> tuple[Variables, Sou
     """Variables that are ready, with these peers (default: Engine of incarnation a), and what they sent."""
     sent: list[dict] = []
     v = Variables(7, sent.extend, limits=limits)
-    v.expect()
     source = Source()
     v.connect(source)
     v.on_peers(list(peers) or [PeerInfo("Engine", "a", True, ENGINE)], [])
@@ -234,7 +233,6 @@ def test_before_the_variables_are_ready_and_at_the_end_the_summary_says_it() -> 
     async def main(loop: Clock) -> None:
         sent: list[dict] = []
         v = Variables(7, sent.extend)
-        v.expect()
         v.connect(Source())
         v.on_peers([PeerInfo("Engine", "a", True, ENGINE)], [])
         v.on_availability("Engine", "a", DECIDED)  # with the first peers, before the summary that names them

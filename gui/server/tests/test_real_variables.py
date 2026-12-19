@@ -60,7 +60,7 @@ def test_write_before_the_start_and_read_while_it_stands_still(tmp_path: Path) -
             _, app = await c.get("api/app")
             assert app["version"] == __version__
             assert app["launcher"]["version"]["vehicle_sil"] == __version__
-            assert app["variables"] == {"available": True, "reason": None}
+            assert "variables" not in app
             ws = await c.ws()
             await ws.until(is_synced)
             status, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
@@ -352,8 +352,6 @@ def test_real_hot_runs_reuse_resident_and_isolate_variables(tmp_path: Path) -> N
     write(configs, EXAMPLES)
     async def talk(c: Client) -> None:
         _, app = await c.get("api/app")
-        if not app["variables"]["available"]:
-            pytest.skip(app["variables"]["reason"])
         ws = await c.ws()
         await ws.until(is_synced)
 
@@ -491,7 +489,7 @@ def test_real_hot_pre_prepare_and_run_without_prepare_idle_projects_ready(tmp_pa
         # 1. Pre-prepare serve resident status -> Unprepared with eligible=False, reason=None, run.ok=True -> Hot ready.
         rt_direct = ServeRuntime(launcher, cwd=configs)
         try:
-            res = await rt_direct._spawn_process("simulation.yaml", once=False, want_control=False)
+            res = await rt_direct._spawn_process("simulation.yaml", once=False)
             assert res is not None
             pre_status = rt_direct.execution_status()
             assert pre_status is not None
@@ -515,7 +513,6 @@ def test_real_hot_pre_prepare_and_run_without_prepare_idle_projects_ready(tmp_pa
             port=0,
             token="test-token",
             stop_timeout_s=2.0,
-            variables=False,
         ))
         test_server = BoundTestServer(server)
         await test_server.start_server()
@@ -614,7 +611,6 @@ def test_real_hot_external_stop_does_not_escalate_on_graceful_api_stop(tmp_path:
             stop_timeout_s=2.0,
             participant_start_timeout_ms=10000,
             participant_stop_timeout_ms=10000,
-            variables=False,
         ))
         test_server = BoundTestServer(server)
         await test_server.start_server()
@@ -717,16 +713,15 @@ def test_real_hot_post_result_drain_stop_is_noop_without_spurious_problem(tmp_pa
             port=0,
             token="test-token",
             stop_timeout_s=2.0,
-            variables=False,
         ))
         entered = asyncio.Event()
         release = asyncio.Event()
         orig_close = server.runs._close_variables
 
-        async def gated_close(run_obj) -> None:
+        async def gated_close(run_obj, **kwargs) -> None:
             entered.set()
             await release.wait()
-            await orig_close(run_obj)
+            await orig_close(run_obj, **kwargs)
 
         server.runs._close_variables = gated_close  # type: ignore[method-assign]
         test_server = BoundTestServer(server)

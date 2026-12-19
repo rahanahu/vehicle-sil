@@ -129,7 +129,6 @@ class Scripted:
 def make(limits: Limits | None = None, ending=lambda: False, secret: str | None = None):
     sent: list[dict] = []
     v = Variables(7, sent.extend, limits=limits, ending=ending, secret=secret)
-    v.expect()
     source = Scripted()
     v.connect(source)
     v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
@@ -847,18 +846,16 @@ def test_states_at_the_end_of_a_run() -> None:
         assert v.state == "failed" and "s3cr3t" not in v.reason and "<token>" in v.reason
         await v.close()
         assert v.state == "failed" and "s3cr3t" not in json.dumps(sent)
-        # the control server never started
+        # the control server never started -> failed with cause
         sent = []
         v = Variables(1, sent.extend)
-        v.expect()
         await v.close()
-        assert (v.state, v.reason) == ("off", "the run ended before its control server started")
-        # no variables at all: nothing is told at the end
+        assert (v.state, v.reason) == ("failed", "the run ended before its control server started")
+        # pre-address failure preserves primary end_reason
         sent = []
         v = Variables(1, sent.extend)
-        v.set_off("no control server")
-        await v.close()
-        assert sent == [] and v.summary()["state"] == "off"
+        await v.close(end_reason="the run ended before its control server started (check failed)")
+        assert (v.state, v.reason) == ("failed", "the run ended before its control server started (check failed)")
     asyncio.run(main())
 
 
@@ -905,7 +902,6 @@ def test_a_peer_that_is_another_process_now_loses_its_values(monkeypatch) -> Non
                 second_variables.set()
 
         v = Variables(7, emit)
-        v.expect()
         source = Scripted()
         v.connect(source)
         v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])
@@ -1429,7 +1425,6 @@ def test_ready_waits_for_expected_peers_and_flushes_on_run_active(monkeypatch: p
     async def make_empty(expected: int = 2) -> tuple[Variables, Scripted, list[dict]]:
         sent: list[dict] = []
         v = Variables(7, sent.extend)
-        v.expect()
         v.set_expected_peers(expected)
         src = Scripted()
         v.connect(src)
@@ -1494,7 +1489,6 @@ def test_merge_snapshot_reads_settled_and_on_wake_transitions() -> None:
     async def main() -> None:
         nonlocal wakes
         v = Variables("run-wake", lambda _msgs: None, on_wake=on_wake)
-        v.expect()
         src = Scripted()
         v.connect(src)
         # Before READY: paused time does not spuriously wake (on_synced wakes via variables message).
@@ -1552,7 +1546,6 @@ def test_pre_start_hold_values_sets_holding_flag_and_post_step0_omits_it() -> No
     async def main() -> None:
         nonlocal wakes
         v = Variables("run-hold", lambda _msgs: None, on_wake=on_wake)
-        v.expect()
         src = Scripted()
         v.connect(src)
         v.on_peers([PeerInfo("Engine", "a", True, SCHEMA)], [])

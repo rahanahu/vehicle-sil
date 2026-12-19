@@ -44,7 +44,7 @@ def test_session_and_variables_preserve_reexports_and_monkeypatch_anchors() -> N
         assert hasattr(session, sym), f"missing session.{sym}"
 
     for sym in (
-        "AT_MS_MAX", "OFF", "CONNECTING", "READY", "FAILED", "ENDED", "NS_PER_MS",
+        "AT_MS_MAX", "CONNECTING", "READY", "FAILED", "ENDED", "NS_PER_MS",
         "INT64_MIN", "INT64_MAX", "EXACT", "TYPES", "ROLES", "FINAL", "FORGOTTEN_OPEN",
         "STANDING_READ_S", "READ_FAILURES", "TOLD_TOGETHER_S", "INITIAL_PEERS_GRACE_S",
         "Limits", "Rejected", "cut", "_Read", "_Peer", "Watch", "check_watch",

@@ -128,7 +128,6 @@ async def in_process_stub_gui(
     check_timeout_s: float | None = None,
     silent_after_s: float | None = None,
     keep_runs: int = 4,
-    variables: bool = True,
     save: bool = True,
     command_changes_allowed: bool = False,
     auth: bool = True,
@@ -192,7 +191,6 @@ async def in_process_stub_gui(
             check_timeout_s=CHECK_TIMEOUT_S if check_timeout_s is None else check_timeout_s,
             silent_after_s=SILENT_AFTER_S if silent_after_s is None else silent_after_s,
             keep_runs=keep_runs,
-            variables=variables,
             save=save,
             command_changes_allowed=command_changes_allowed,
             auth=auth,
@@ -530,7 +528,7 @@ class Socket:
             at = states[-1].get("paused_at_ms") if states else None
             return bool(states) and states[-1].get("paused") is True and isinstance(at, int) and \
                 all(states[-1].get(k) == v for k, v in fields.items()) and (sim_ms is None or at == sim_ms) and \
-                any(e["event"] == "time" and e.get("sim_ms") == at for e in seen)
+                (states[-1].get("holding") is True or any(e["event"] == "time" and e.get("sim_ms") == at for e in seen))
         return [] if stands() else await self.until(stands, timeout)
 
     async def close(self) -> None:

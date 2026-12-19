@@ -21,7 +21,6 @@ from .variables_state import (
     INT64_MAX,
     INT64_MIN,
     NS_PER_MS,
-    OFF,
     READY,
     Limits,
     Rejected,
@@ -93,8 +92,8 @@ def validate_write_payload(
         raise Rejected(400, "invalid-field", message) from None
     writes, at_ms, late = req.writes, req.at_ms, req.late
     if state != READY or not source_present:
-        why = {OFF: "this run has no variables", CONNECTING: "the variables are not read yet: wait for the "
-               "state ready", ENDED: "the run has ended"}.get(state, "the variables cannot be reached")
+        why = {CONNECTING: "the variables are not read yet: wait for the state ready",
+               ENDED: "the run has ended"}.get(state, "the variables cannot be reached")
         raise Rejected(409, "variables-not-ready", f"{why}{': ' + reason if reason else ''}")
     out = []
     for peer_name, variables in writes.items():

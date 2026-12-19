@@ -154,10 +154,19 @@ class ServeRuntime:
             return resident.proc.pid
         return None
 
-    def has_reusable_resident(self, config: str, *, want_control: bool = True) -> bool:
-        """Whether an idle persistent `serve` resident can handle `prepare` for this config and control mode."""
+    def has_reusable_resident(self, config: str) -> bool:
+        """Whether an idle persistent `serve` resident of the current launcher can handle `prepare` for this config."""
         resident = self._resident
-        return resident is not None and not resident.once and resident.is_reusable(config, want_control)
+        return resident is not None and not resident.once and self._reusable(resident, config)
+
+    def _reusable(self, resident: _Resident, config: str) -> bool:
+        """An idle resident of this config, started from the launcher file as it is now (a launcher replaced since,
+        which the next probe checks again, is not reused)."""
+        return (
+            self._launcher.usable
+            and resident.is_reusable(config)
+            and resident.launcher_stamp == self._launcher.stamp
+        )
 
     def execution_status(self) -> dict | None:
         for resident in (self._active_resident, self._resident):
@@ -184,7 +193,15 @@ class ServeRuntime:
 
     def _projected_status(self) -> dict:
         resident = self._resident
-        resident_active = resident is not None and not resident.once and resident.is_visible_for_status()
+        resident_active = (
+            resident is not None
+            and not resident.once
+            and resident.is_visible_for_status()
+            and (
+                resident.current_run is not None
+                or (self._launcher.usable and resident.launcher_stamp == self._launcher.stamp)
+            )
+        )
         return project_runtime_status(
             resetting=self._resetting,
             resetting_config=self._resetting_config,
@@ -217,6 +234,25 @@ class ServeRuntime:
             self._sync_status()
 
     def sync_launcher(self) -> None:
+        resident = self._resident
+        if (
+            resident is not None
+            and not resident.once
+            and not resident.ending
+            and resident.current_run is None
+            and resident.pending_run is None
+            and not self._lock.locked()
+            and (not self._launcher.usable or resident.launcher_stamp != self._launcher.stamp)
+        ):
+            resident.ending = True
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self._track_cleanup_task(
+                    asyncio.create_task(self._close_resident(resident, self._hurry, self._escalate_wait_s))
+                )
         self._sync_status(notify=False)
 
     def status(self) -> dict:
@@ -348,7 +384,6 @@ class ServeRuntime:
         disable: tuple[str, ...] = (),
         enable: tuple[str, ...] = (),
         manual: tuple[str, ...] = (),
-        want_control: bool = True,
         need_metadata: bool = True,
         allow_prepare_on_resident: bool = True,
         cached_hot_decision: Callable[[], Awaitable[HotDecision | None]] | None = None,
@@ -369,7 +404,7 @@ class ServeRuntime:
             ), None
 
         resident = self._resident
-        if allow_prepare_on_resident and resident is not None and resident.is_reusable(config, want_control):
+        if allow_prepare_on_resident and resident is not None and self._reusable(resident, config):
             prev_preparing = self._preparing_config
             self._preparing_config = config
             self._sync_status()
@@ -413,7 +448,6 @@ class ServeRuntime:
         disable: tuple[str, ...] = (),
         enable: tuple[str, ...] = (),
         manual: tuple[str, ...] = (),
-        want_control: bool = True,
         need_metadata: bool = True,
         allow_prepare_on_resident: bool = True,
     ) -> ConfigInspection:
@@ -428,7 +462,6 @@ class ServeRuntime:
                 disable=disable,
                 enable=enable,
                 manual=manual,
-                want_control=want_control,
                 need_metadata=need_metadata,
                 allow_prepare_on_resident=allow_prepare_on_resident,
             )
@@ -445,7 +478,6 @@ class ServeRuntime:
         disable: tuple[str, ...] = (),
         enable: tuple[str, ...] = (),
         manual: tuple[str, ...] = (),
-        want_control: bool = True,
         cached_hot_decision: Callable[[], Awaitable[HotDecision | None]] | None = None,
     ) -> dict:
         if self._closing:
@@ -463,7 +495,6 @@ class ServeRuntime:
                 disable=disable,
                 enable=enable,
                 manual=manual,
-                want_control=want_control,
                 need_metadata=False,
                 cached_hot_decision=cached_hot_decision,
             )
@@ -486,7 +517,7 @@ class ServeRuntime:
                 self._preparing_config = config
                 self._sync_status()
             try:
-                resident = await self._ensure_resident(config, want_control=want_control)
+                resident = await self._ensure_resident(config)
                 if self._closing:
                     raise Refused(503, "shutting-down", "the GUI server is stopping")
                 if resident is None:
@@ -696,12 +727,7 @@ class ServeRuntime:
     async def _start_once(self, spec: RunSpec) -> RunHandle:
         if self._closing:
             raise Refused(503, "shutting-down", "the GUI server is stopping")
-        resident = await self._spawn_process(
-            spec.config,
-            once=True,
-            want_control=spec.credentials is not None,
-            credentials=spec.credentials,
-        )
+        resident = await self._spawn_process(spec.config, once=True, credentials=spec.credentials)
         assert resident is not None
         try:
             if self._closing:
@@ -726,7 +752,11 @@ class ServeRuntime:
         async with self._lock:
             if self._closing:
                 raise Refused(503, "shutting-down", "the GUI server is stopping")
-            want_control = spec.credentials is not None
+            if spec.credentials is None:
+                # Every run has its control server: no run is started without the run's credentials (and so never
+                # a serve --once without --control).
+                raise Refused(503, "control-credentials", "the run has no control server credentials: no run was "
+                                                          "started")
             if spec.hot_decision is not None:
                 decision = spec.hot_decision
             else:
@@ -736,7 +766,6 @@ class ServeRuntime:
                     disable=spec.disable,
                     enable=spec.enable,
                     manual=spec.manual,
-                    want_control=want_control,
                     need_metadata=False,
                 )
                 decision = inspection.hot
@@ -750,7 +779,7 @@ class ServeRuntime:
                 return await self._start_once(spec)
 
             self._cold_status = None
-            resident = await self._ensure_resident(spec.config, want_control=want_control)
+            resident = await self._ensure_resident(spec.config)
             if self._closing:
                 raise Refused(503, "shutting-down", "the GUI server is stopping")
             if resident is None:
@@ -775,18 +804,18 @@ class ServeRuntime:
             self._sync_status()
             return outcome.handle
 
-    async def _ensure_resident(self, config: str, *, want_control: bool) -> _Resident | None:
+    async def _ensure_resident(self, config: str) -> _Resident | None:
         if self._closing:
             raise Refused(503, "shutting-down", "the GUI server is stopping")
         resident = self._resident
-        if resident is not None and resident.is_reusable(config, want_control):
+        if resident is not None and self._reusable(resident, config):
             return resident
         if resident is not None:
             await self._reset_resident(resident, config)
             if self._closing:
                 raise Refused(503, "shutting-down", "the GUI server is stopping")
 
-        return await self._spawn_process(config, once=False, want_control=want_control)
+        return await self._spawn_process(config, once=False)
 
     async def _create_hot_credentials(self, config: str) -> tuple[Path, str] | None:
         try:
@@ -853,7 +882,6 @@ class ServeRuntime:
         config: str,
         *,
         once: bool,
-        want_control: bool,
         credentials: Path | None = None,
     ) -> _Resident | None:
         if self._closing:
@@ -866,13 +894,17 @@ class ServeRuntime:
         proc: asyncio.subprocess.Process | None = None
         resident: _Resident | None = None
         try:
-            if not once and want_control:
+            if not once:
                 created = await self._create_hot_credentials(config)
                 if created is None:
                     return None
                 owned_credentials, token = created
+            elif credentials is None:
+                raise Refused(503, "control-credentials", "the run has no control server credentials: no run was "
+                                                          "started")
 
             cmd_credentials = credentials if once else owned_credentials
+            assert cmd_credentials is not None
             argv = with_participant_timeouts(
                 serve_command(
                     self._launcher,
@@ -906,11 +938,11 @@ class ServeRuntime:
                 self.resident_starts += 1
             resident = _Resident(
                 config=config,
-                want_control=want_control,
                 proc=proc,
                 credentials=owned_credentials,
                 token=token,
                 once=once,
+                launcher_stamp=self._launcher.stamp,
             )
             owned_credentials = None
             proc = None
