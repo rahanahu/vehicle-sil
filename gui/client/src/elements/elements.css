@@ -121,6 +121,14 @@ vsil-scenario-result > .vsil {
     )
 ) {
   opacity: 0.65;
+
+  /* Fading the green ON button washes out its white label on light pages. */
+  @media (forced-colors: none) {
+    &:where(button[role='switch'][aria-checked='true']) {
+      opacity: 1;
+      filter: grayscale(1);
+    }
+  }
 }
 
 /* Momentary pressed feedback */

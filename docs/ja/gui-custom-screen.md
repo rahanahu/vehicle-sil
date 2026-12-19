@@ -294,13 +294,16 @@ panel.addEventListener('vsil-write-result', (event) => {
 }
 ```
 
-ベースライン CSS（`vehicle-sil-elements.css`。npm では `@vehicle-sil/gui-client/elements.css`）は、I/O はあるが ECU が今は使っていない変数の部品（`data-availability="inactive"`）も薄く表示します。薄くするのは `<vsil-value>`・`<vsil-meter>`・`<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>` の値と操作部分だけで（`opacity: 0.65`）、詳細度 0 の `:where(...)` で書かれ `!important` は使いません。操作はそのままできます。注記・警告・フォーカスの輪郭は薄くならず、`data-stale`・書き込みの保留中（`sending` / `queued`）・無効な操作部分・`forced-colors` とは重ねて薄くなりません。部品が `active` か `unknown` に戻れば元に戻ります。レイヤーなしのふつうのセレクターなら、スタイルシートの順序に関係なく上書きできます（例: `vsil-value output { opacity: 0.4; }`）。薄表示をやめるには:
+ベースライン CSS（`vehicle-sil-elements.css`。npm では `@vehicle-sil/gui-client/elements.css`）は、I/O はあるが ECU が今は使っていない変数の部品（`data-availability="inactive"`）も薄く表示します。薄くするのは `<vsil-value>`・`<vsil-meter>`・`<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>` の値と操作部分だけで（`opacity: 0.65`）、詳細度 0 の `:where(...)` で書かれ `!important` は使いません。ON の `<vsil-switch>` は白い文字を読みやすくするため、不透明のままグレースケールで表示します。操作はそのままできます。注記・警告・フォーカスの輪郭は薄くならず、`data-stale`・書き込みの保留中（`sending` / `queued`）・無効な操作部分・`forced-colors` とは重ねて薄くなりません。部品が `active` か `unknown` に戻れば元に戻ります。レイヤーなしのふつうのセレクターなら、スタイルシートの順序に関係なく上書きできます（例: `vsil-value output { opacity: 0.4; }`）。薄表示をやめるには:
 
 ```css
 /* 基準スタイルによる inactive の変数の薄表示をやめる */
 :is(vsil-value, vsil-meter, vsil-slider, vsil-number, vsil-select, vsil-switch, vsil-write)
   :is(output, meter, input, select, button, .vsil-unit) {
   opacity: 1;
+}
+vsil-switch button {
+  filter: none;
 }
 ```
 

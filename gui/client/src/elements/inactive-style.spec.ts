@@ -143,6 +143,22 @@ describe('baseline dimming of inactive variables (elements.css)', () => {
     }
   });
 
+  it('keeps the white ON label opaque and grays only the inactive switch', async () => {
+    const front = fakeFront();
+    const part = await mount('vsil-switch', front, 'E.e.switch');
+    const button = part.querySelector('button')!;
+    setView(front, 'vsil-switch', { availability: 'inactive', value: true });
+    expect(button.getAttribute('aria-checked')).toBe('true');
+    expect(opacity(button)).toBe('1');
+    expect(getComputedStyle(button).filter).toBe('grayscale(1)');
+
+    setView(front, 'vsil-switch', { availability: 'active', value: true });
+    expect(getComputedStyle(button).filter).toBe('none');
+    setView(front, 'vsil-switch', { availability: 'inactive', value: false });
+    expect(getComputedStyle(button).filter).toBe('none');
+    expect(opacity(button)).toBe(DIM);
+  });
+
   it('keeps inactive controls operable by pointer and keyboard', async () => {
     const front = fakeFront();
     const parts = await mountAll(front);
@@ -292,8 +308,10 @@ describe('baseline dimming of inactive variables (elements.css)', () => {
     const parts = await mountAll(front);
     for (const tag of TAGS) setView(front, tag, { availability: 'inactive' });
     expect(opacity(parts['vsil-value'].querySelector('output')!)).toBe(DIM);
+    setView(front, 'vsil-switch', { availability: 'inactive', value: true });
     await emulateMedia([{ name: 'forced-colors', value: 'active' }]);
     expect(matchMedia('(forced-colors: active)').matches).toBe(true);
+    expect(getComputedStyle(parts['vsil-switch'].querySelector('button')!).filter).toBe('none');
     for (const tag of TAGS) {
       expect(leaves(parts[tag]).map(opacity), tag).toEqual(leaves(parts[tag]).map(() => '1'));
     }
@@ -309,12 +327,16 @@ describe('baseline dimming of inactive variables (elements.css)', () => {
       why: { code: 'not-running', message: 'not running' },
     });
     expect(opacity(parts['vsil-value'].querySelector('output')!)).toBe(DIM);
+    setView(front, 'vsil-switch', { availability: 'inactive', value: true });
     // The snippet given to page authors (keep in sync with the user guide)
     extraStyles.push(
       addStyle(`
 :is(vsil-value, vsil-meter, vsil-slider, vsil-number, vsil-select, vsil-switch, vsil-write)
   :is(output, meter, input, select, button, .vsil-unit) {
   opacity: 1;
+}
+vsil-switch button {
+  filter: none;
 }`),
     );
     for (const tag of TAGS) {
@@ -324,6 +346,8 @@ describe('baseline dimming of inactive variables (elements.css)', () => {
       expect(leaves(parts[tag]).map(opacity), tag).toEqual(want);
     }
     expect(opacity(parts['vsil-slider'].querySelector('input')!)).toBe('0.55');
+
+    expect(getComputedStyle(parts['vsil-switch'].querySelector('button')!).filter).toBe('none');
 
     // A rule of the page with a single type selector also wins, in either order
     extraStyles.pop()!.remove();
