@@ -12,16 +12,16 @@ A screen of your own for the GUI server (`vehicle-sil-gui`) to serve, made of pa
 
 The parts, baseline CSS, and library are not in this directory: the page loads them from the GUI server (`/vsil/vehicle-sil-elements.css`, `/vsil/vehicle-sil-gui-elements.mjs`, and `/vsil/vehicle-sil-gui-client.mjs`).
 
-Use a mouse and keyboard for this screen. Touch, multitouch, pen and mixed input involving these devices are unsupported and can still send commands. If the run changes while you hold a control, release it and make a new selection. The custom **Throttle to 100 %** example demonstrates a direct API call. It selects a run on click. Use `<vsil-write>` to bind a value to the run at press time.
+Use a mouse and keyboard for this screen. Touch, multitouch, pen and mixed input involving these devices are unsupported and can still send commands. If the run changes while you hold a control, release it and make a new selection. The custom **Throttle to 100 % (while running)** button demonstrates an in-run direct API write pinned to the active run (`client.run.current()?.target`) on click; while paused, it disables with guidance to use the **Throttle** slider (`<vsil-slider>`) to stage edits for **Step** / **Resume**. Use `<vsil-write>` when you want a built-in button that pins on press and participates in paused staging.
 
-## Run it
+## Run it (first steps)
 
-Pass this directory to the GUI server with `--web`.
+Pass a copy of this directory (or the starter directory itself) to `vehicle-sil-gui --web`.
 
-| Use | Command |
+| Use | Commands |
 |---|---|
-| Prebuilt tools | `vehicle-sil-gui --web <tools>/gui_starter simulation.live.yaml` |
-| Repository | Build the library files once, then start the server (the commands below). |
+| Prebuilt tools (`tools/current`) | Run from your project directory (the one with `simulation.live.yaml`): `export PATH="$PWD/tools/current/bin:$PATH"`, then `cp -r tools/current/gui_starter my-screen`, then `vehicle-sil-gui --web my-screen simulation.live.yaml` (or pass `--web tools/current/gui_starter` directly to try it as is). |
+| Repository | Build the `/vsil/` client bundle once, then start the server (commands below). |
 
 In the repository, run this from the root:
 
@@ -31,21 +31,33 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
   --web examples/gui_starter build/<preset>/examples/ecu_main/simulation.live.yaml
 ```
 
-### Verify the screen
+### Verify the lifecycle on screen
 
-The browser opens the URL that the server printed (with `#token=`) and shows this screen.
+The browser opens the URL that the server printed (including `#token=...`) and shows "My vehicle-sil screen".
 
-| Action | What happens |
+| Lifecycle step | Action | What appears on screen |
+|---|---|---|
+| Open | Load the printed `#token=...` URL | `<vsil-status>` says `ready`. Variables report they are unavailable (no run). **Throttle to 100 % (while running)** is disabled (`Start a run to send a direct write.`). |
+| Launch | Click **Start** (or check **Start paused** first, then click **Start**) | `<vsil-status>` shows `running` with virtual time (or `paused` at `0 ms` when started paused). The slider and live values come alive. |
+| Input & observe (running) | Move **Throttle**, then click **Throttle to 100 % (while running)** | Releasing the slider writes immediately and changes **Engine speed** (`<vsil-value>` and the custom `<meter>`). Clicking **Throttle to 100 % (while running)** directly writes `100`, moves the slider to `100`, and raises the meter. |
+| Input & observe (paused) | Click **Pause**, move **Throttle** to `40`, then click **Step** and **Resume** | While paused, **Throttle to 100 % (while running)** disables with inline guidance to use the **Throttle** slider for **Step** / **Resume** (clicking it sends nothing and keeps `40` staged). **Step** applies `40` and advances by the step size; **Resume** continues and re-enables direct write. |
+| Stop | Click **Stop** | `<vsil-status>` says `The run was stopped by a stop request without errors`. Inputs disable, values dim as the last values of the ended run, and any custom button error clears. |
+| Rerun | Click **Start** again (or pick a scenario under **Scenario** and click **Start**) | A fresh run starts with live values. With a scenario, the run finishes on its own, shows `passed` / `failed` per step, and reveals `<vsil-timeline>`. |
+
+Variables appear when the launcher has a Control Server. In the example ECUs, `Engine.engine.throttle` drives `Engine.engine.speed`.
+
+### Replace one variable with your own ECU
+
+Change the `variable` attributes in `index.html` (and the variable names in `main.js`) to `<Participant>.<variable>`, split at the first dot (for example, `Engine.engine.throttle` is participant `Engine`, variable `engine.throttle`). To list your configuration's participant and variable names, see [Step 2 in the custom screen guide](../../docs/howto/gui-screen.md#step-2-find-the-name-of-the-variable-to-show).
+
+### When it does not work
+
+| Symptom | What to check |
 |---|---|
-| Open the screen | The status line at the top says `ready`. The variables say they are not available now (no run). |
-| Click **Start** | The status line says `running` and the virtual time (`running 2820 ms`). The slider and the values come alive. |
-| Move the **Throttle** slider | The value is written when you release the knob. **Engine speed** changes. |
-| Click **Throttle to 100 %** (your own button) | The slider moves to 100 and the meter under "Your own script" follows. Before a run, the button shows why it was refused. |
-| Click **Pause**, **Step**, then **Resume** | The status line says `paused` and the time; **Step** moves it by 10 ms (the field next to it); **Resume** goes on. |
-| Click **Stop** | The status line says `The run was stopped by a stop request without errors`. The slider is disabled, and the values say they are the last ones of a run that has ended. |
-| Pick a scenario under **Scenario** and click **Start** | The run ends by itself. The result says `passed` (or `failed`) with each step, and the timeline of the run appears. |
-
-Variables appear when the launcher has a Control Server. In the example ECUs, the throttle drives `Engine.engine.speed`.
+| `missing or wrong token` banner | Open the exact URL the server printed, including `#token=...` (or start with `--no-auth` on a trusted local machine). |
+| Blank screen or browser console CSP error | The server enforces `script-src 'self'`: keep custom JS in an external file such as `main.js` and bind clicks with `addEventListener`, never inline `<script>` or `onclick="..."`. |
+| `there is no index.html in it` or `it has package.json` | Pass `--web` the directory containing `index.html` (for a framework app, its built `dist/` folder, not the project root). |
+| `this variable is not in the current run` or `-` | Check `<Participant>.<variable>` spelling with `vehicle_sil_launch check --json <config>` and confirm the launcher was built with a Control Server. |
 
 ## Make it your own screen
 
@@ -53,7 +65,7 @@ Copy the starter to another directory and build your screen there.
 
 | Use | Command to copy |
 |---|---|
-| Prebuilt tools | `cp -r <tools>/gui_starter my-screen` |
+| Prebuilt tools (`tools/current`) | `cp -r tools/current/gui_starter my-screen` |
 | Repository | `cp -r examples/gui_starter my-screen` |
 
 Then start the server with `--web my-screen`. It takes the directory that contains `index.html`; for the serving rules (which files are served, CSP, token), see "Reference for your own screen" in [docs/gui-custom-screen.md](../../docs/gui-custom-screen.md#reference-for-your-own-screen).
@@ -89,7 +101,7 @@ Use `const session = document.querySelector('vsil-session')` in `main.js`. The p
 | In `main.js` | What it shows |
 |---|---|
 | `watch(client.variable('Engine.engine.speed'), fn)` | A value drawn your own way (a meter). `fn` runs now and on every change. |
-| `await client.variable('Engine.engine.throttle').write(100)` | An operation of your own: a Promise that rejects with an `ActionError` (a sentence in `message`, and `outcome`: `refused` or `unknown`). |
+| `watch([client.status, throttle], renderFloor)` + `throttle.write(100, { target: run.target })` | An in-run direct operation of your own: stays disabled with inline slider guidance while paused or idle, pins writes to the active run (`run.target`), clears stale errors on stop/replacement, and catches `ActionError` (`outcome`: `refused` or `unknown`). |
 
 Add `<vsil-config-select>` under the same session to choose a file. Custom buttons can use `session.draft.check()` and `session.draft.start()` with the same settings.
 
@@ -103,7 +115,7 @@ The library comes as a typed npm package (`.tgz`) with the parts. Run `npm insta
 
 | Source | Location |
 |---|---|
-| Prebuilt tools | `<tools>/client/vehicle-sil-gui-client-<version>.tgz` |
+| Prebuilt tools (`tools/current`) | `tools/current/client/vehicle-sil-gui-client-<version>.tgz` |
 | Releases page | The same file |
 | npm registry | The same file, as `@vehicle-sil/gui-client` |
 | Repository | Run `npm run pack:client` in `gui/web`. It creates `build/gui-client/vehicle-sil-gui-client-<version>.tgz`. |
@@ -122,10 +134,10 @@ try {
 ```
 
 - `npm run pack:client` type-checks this example, and the other `ts` examples below (except the one that imports from Angular), against the types of the package it built, with both `nodenext` and `bundler` module resolution. It checks the types only: it does not run the calls.
-- Through the front door only, a screen starts, pauses, steps, resumes and stops a run, writes an input and reads an output (using `session.front`). A write while the run is paused is applied by the next step, so the example sends it without waiting, steps, and then waits for it. `until` waits for a state of `status`:
+- Through the front door only, a screen starts paused (`waitUntil: 'ready'` waits for the step-0 hold and variable catalog without a manual status loop), enqueues an input, steps, observes output, resumes, pauses, stops, and can rerun using `session.front`:
 
 ```ts
-import { ActionError, until } from '@vehicle-sil/gui-client';
+import { ActionError } from '@vehicle-sil/gui-client';
 
 import '@vehicle-sil/gui-client/elements';
 const front = document.querySelector('vsil-session')!.front;
@@ -133,14 +145,13 @@ await front.synced();
 let run: Awaited<ReturnType<typeof front.run.start>> | undefined;
 let unsubscribe = () => {};
 try {
-  run = await front.run.start({ start_paused: true }); // resolves when the server has accepted the start, not when the run is up
-  await until(front.status, (status) => status.run === 'paused', { timeoutMs: 30_000 });
-  unsubscribe = front.variable('Engine.engine.speed').subscribe((view) => console.log(view.text, view.unit)); // values arrive while you subscribe
-  const queued = await front.variable('Engine.engine.throttle').enqueue(60); // resolves once queued by the ECU
-  await front.time.step(100); // resolves when 100 ms of simulated time have passed and the run is paused again
+  run = await front.run.start({ start_paused: true }, { waitUntil: 'ready', timeoutMs: 30_000 });
+  unsubscribe = run.variable('Engine.engine.speed').subscribe((view) => console.log(view.text, view.unit));
+  const queued = await run.variable('Engine.engine.throttle').enqueue(60); // resolves once queued by the ECU
+  await run.time.step(100); // resolves when 100 ms of simulated time have passed and the run is paused again
   await queued.applied();
-  await front.time.resume();
-  await front.time.pause(); // pause again when you like; `resume()` goes on
+  await run.time.resume();
+  await run.time.pause(); // pause again when you like; `resume()` goes on
 } catch (error) {
   if (error instanceof ActionError) console.log(error.code, error.message, error.outcome);
   else throw error;
@@ -151,21 +162,17 @@ try {
 ```
 
 - `front.clock` has `sim_ms`, the virtual time in ms; it is `null` before a run (the type is `number | null`), so check for `null` before you show it.
-- To play a scenario, choose one of the scenario files next to the start-up file (`scenarios()` takes `{ file }` for another configuration file; give the same `file` to `run.start`) and wait for the end of the run. A run with a scenario refuses writes (`scenario-running`), so this example writes nothing:
+- To play a scenario, choose one of the scenario files next to the start-up file (`scenarios()` takes `{ file }` for another configuration file; give the same `file` to `run.start`) and await `run.done()`. A run with a scenario refuses writes (`scenario-running`), so this example writes nothing:
 
 ```ts
-import { until } from '@vehicle-sil/gui-client';
-
 import '@vehicle-sil/gui-client/elements';
 const front = document.querySelector('vsil-session')!.front;
 await front.synced();
 const [scenario] = await front.scenarios(); // the list is empty if there are none
 if (scenario) {
-  await front.run.start({ scenario: scenario.path }); // when it resolves, `status` already shows this run, not an earlier one that ended
-  const status = await until(front.status, (s) => s.run === 'ended' || s.run === 'crashed', {
-    timeoutMs: 600_000,
-  });
-  console.log(status.result?.ok, status.result?.message);
+  const run = await front.run.start({ scenario: scenario.path });
+  const result = await run.done({ timeoutMs: 600_000 });
+  console.log(result.ok, result.message);
 }
 ```
 

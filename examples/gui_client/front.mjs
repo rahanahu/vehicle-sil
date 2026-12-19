@@ -6,6 +6,7 @@
 // from vehicle-sil-gui-low.mjs): the front door takes the "which state is this, and what may I press now" work off the
 // screen.
 //
+//   # Repository: build once, or set VEHICLE_SIL_GUI_CLIENT=tools/current/client/vehicle-sil-gui-client.mjs
 //   (cd gui/web && npm run build:client)   # builds build/gui-client/vehicle-sil-gui-client.mjs
 //   VEHICLE_SIL_GUI_URL='<URL the server printed (with #token=)>' node examples/gui_client/front.mjs simulation.yaml --stop-at-ms 1000
 //
@@ -61,14 +62,11 @@ const library =
   );
 if (!existsSync(library))
   usage(`no ${library}: build it with "npm run build:client" in gui/web`);
-const { ActionError, connect, until, watch } = await import(
+const { ActionError, connect, watch } = await import(
   pathToFileURL(library).href
 );
 
 const [file] = args;
-const printed = new URL(process.env.VEHICLE_SIL_GUI_URL);
-const token = new URLSearchParams(printed.hash.slice(1)).get("token") ?? "";
-printed.hash = "";
 
 let front = null;
 
@@ -79,8 +77,9 @@ function finish(code, message) {
 }
 
 async function main() {
-  // In Node, pass the server's URL and token. In a browser page the server served, connect() needs no options
-  front = await connect({ baseUrl: printed.href, token });
+  // connect() extracts #token= from the printed URL and waits for initial WebSocket sync (status.link === "online").
+  // In a browser page served by vehicle-sil-gui, connect() takes no options.
+  front = await connect(process.env.VEHICLE_SIL_GUI_URL, { timeoutMs: 15_000 });
 
   // The state of the run, one line per change. watch() calls now and on every change; the return value stops it
   watch(front.status, (status) => {
@@ -88,11 +87,6 @@ async function main() {
       `status: link ${status.link}, run ${status.run}` +
         (status.problem ? `, problem ${status.problem.code}` : ""),
     );
-  });
-
-  // Wait until the connection is in step with the server: the controls are those of the run, not a guess
-  await until(front.status, (status) => status.link === "online", {
-    timeoutMs: 15_000,
   });
 
   // controls say, before the call, whether a button would work (and why not, in the server's words)

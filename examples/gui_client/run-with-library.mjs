@@ -4,6 +4,7 @@
 // does, but leaves connecting, reconnecting and applying the summary and events to the library: it checks, starts a
 // run, waits for the end while it reads the state changes, and prints the result.
 //
+//   # Repository: build once, or set VEHICLE_SIL_GUI_LOW=tools/current/client/vehicle-sil-gui-low.mjs
 //   (cd gui/web && npm run build:client)   # builds build/gui-client/vehicle-sil-gui-low.mjs (+ chunks/)
 //   VEHICLE_SIL_GUI_URL='<URL the server printed (with #token=)>' node examples/gui_client/run-with-library.mjs simulation.yaml --stop-at-ms 1000
 //
@@ -63,17 +64,15 @@ const library =
   );
 if (!existsSync(library))
   usage(`no ${library}: build it with "npm run build:client" in gui/web`);
-const { createClient, errorMessage } = await import(
+const { createClient, errorMessage, parseServerUrl } = await import(
   pathToFileURL(library).href
 );
 
 const [file] = args;
-const printed = new URL(process.env.VEHICLE_SIL_GUI_URL);
-const token = new URLSearchParams(printed.hash.slice(1)).get("token") ?? "";
-printed.hash = "";
+const { baseUrl, token } = parseServerUrl(process.env.VEHICLE_SIL_GUI_URL);
 
 // In Node, the library sends the server's own Origin
-const client = createClient({ baseUrl: printed.href, token });
+const client = createClient({ baseUrl, token });
 
 function finish(code, message) {
   if (message) console.log(message);
