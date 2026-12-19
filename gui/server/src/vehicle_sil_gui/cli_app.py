@@ -267,7 +267,17 @@ async def serve(args: argparse.Namespace, root: Path, initial: str | None, launc
                                keep_runs=args.keep_runs, save=not args.no_save,
                                command_changes_allowed=args.allow_command_changes, auth=not args.no_auth))
     runner = web.AppRunner(server.app(), access_log=None, handle_signals=False, shutdown_timeout=RUNNER_SHUTDOWN_S)
-    await runner.setup()
+    try:
+        await runner.setup()
+    except StartupError as e:
+        sock.close()
+        await runner.cleanup()
+        print(e, file=sys.stderr, flush=True)
+        return EXIT_USAGE
+    except BaseException:
+        sock.close()
+        await runner.cleanup()
+        raise
     stop = asyncio.Event()
     restore_exc = install_exception_handler(asyncio.get_running_loop())
     signals = install_signal_handlers(stop, server)

@@ -35,7 +35,7 @@ from vehicle_sil_gui.refusal import Refused
 from vehicle_sil_gui.runtime import ServeRuntime
 from vehicle_sil_gui.runtime_protocol import RunSpec
 from vehicle_sil_gui.server import GuiServer, Options
-from vehicle_sil_gui.source import PeerInfo, SnapshotInfo, TimeInfo
+from vehicle_sil_gui.source import OperationInfo, PeerInfo, SnapshotInfo, SourceError, TimeInfo
 from vehicle_sil_gui.variables import Variables
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -831,3 +831,258 @@ def test_r3_fatal_on_lost_preserves_cause_during_ending_and_closing_and_blocks_s
         await v3.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("status_name", "details"),
+    [
+        ("UNAUTHENTICATED", "bad run token"),
+        ("PERMISSION_DENIED", "wrong run"),
+        ("UNAVAILABLE", "control server aborted"),
+    ],
+)
+def test_f1_real_grpc_abort_during_close_final_read_never_promotes_to_ready(
+    control_env: dict, status_name: str, details: str,
+) -> None:
+    """Real gRPC Watch+ListPeers abort during close()->_ensure_final_read() ends as failed (never ready/ended)."""
+    import threading
+    from concurrent import futures
+
+    lib = control.load()
+    grpc, pb, rpc = lib.grpc, lib.pb, lib.rpc
+    status_code = getattr(grpc.StatusCode, status_name)
+
+    list_peers_arrived = threading.Event()
+    watch_aborting = threading.Event()
+
+    class _AbortOnFinalReadServicer(rpc.ControlServiceServicer):
+        def Watch(self, request, context):
+            yield pb.Update(
+                peer=pb.PeerInfo(
+                    participant="Engine",
+                    incarnation="1",
+                    connected=True,
+                    has_agent=True,
+                )
+            )
+            list_peers_arrived.wait(timeout=scaled(5.0))
+            watch_aborting.set()
+            context.abort(status_code, details)
+
+        def ListPeers(self, request, context):
+            list_peers_arrived.set()
+            watch_aborting.wait(timeout=scaled(5.0))
+            context.abort(status_code, details)
+
+    grpc_server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+    rpc.add_ControlServiceServicer_to_server(_AbortOnFinalReadServicer(), grpc_server)
+    port = grpc_server.add_insecure_port("127.0.0.1:0")
+    grpc_server.start()
+
+    async def scenario() -> None:
+        sent: list[dict] = []
+        v = Variables("r-f1-grpc", sent.extend, ending=lambda: True, expected_peers=2)
+        src = control.GrpcSource(lib, f"127.0.0.1:{port}", "secret-run-token")
+        v.connect(src)
+        try:
+            async with asyncio.timeout(scaled(5.0)):
+                while "Engine" not in v.peers:
+                    await asyncio.sleep(0.005)
+            assert v.state == "connecting"
+            assert v.was_ready is False
+
+            await v.close()
+            assert v.state == "failed"
+            assert v.was_ready is False
+            assert v.has_values is False
+            reason = v.reason or ""
+            assert "before the variables were read" not in reason
+            if status_name == "UNAVAILABLE":
+                assert "cannot be reached" in reason or (status_name in reason and details in reason), reason
+            else:
+                assert status_name in reason and details in reason, reason
+            assert "secret-run-token" not in reason
+
+            ws_states = [m["variables"]["state"] for m in sent if m["type"] == "variables"]
+            assert "ready" not in ws_states, sent
+            assert "ended" not in ws_states, sent
+            assert ws_states and ws_states[-1] == "failed", sent
+        finally:
+            await v.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        grpc_server.stop(0)
+
+
+def test_f1_stray_callbacks_during_closing_and_adjacent_final_read_paths() -> None:
+    """Blocks stray on_synced/on_peers/on_run_active during _closing after fatal on_lost; preserves adjacent normal paths."""
+
+    class _GatedPeersSource:
+        def __init__(self, *, peers_result: list[PeerInfo] | Exception) -> None:
+            self.peers_result = peers_result
+            self.entered_read_peers = asyncio.Event()
+            self.release_read_peers = asyncio.Event()
+            self.snapshot_calls = 0
+
+        def start(self, _sink) -> None:
+            return None
+
+        async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+            self.entered_read_peers.set()
+            await self.release_read_peers.wait()
+            if isinstance(self.peers_result, Exception):
+                raise self.peers_result
+            return list(self.peers_result)
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            self.snapshot_calls += 1
+            return SnapshotInfo(
+                TimeInfo(10_000_000, False, False, True),
+                {name: None for name in peers},
+                False,
+                settled=True,
+            )
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        engine = PeerInfo("Engine", "e1", True, [])
+        body = PeerInfo("Body", "b1", True, [])
+
+        # 1. Stray on_synced / on_peers / on_run_active / on_operations during _closing=True after fatal on_lost
+        sent1: list[dict] = []
+        src1 = _GatedPeersSource(peers_result=SourceError("refused", "PERMISSION_DENIED: wrong run"))
+        v1 = Variables("r-stray", sent1.extend, ending=lambda: True, expected_peers=2)
+        v1.connect(src1)
+        v1.on_peers([engine], [])
+        assert v1.state == "connecting" and not v1.was_ready
+
+        close_task1 = asyncio.create_task(v1.close())
+        await src1.entered_read_peers.wait()
+        assert v1._closing and not v1._closed
+
+        v1.on_lost("PERMISSION_DENIED: wrong run", fatal=True)
+        v1.on_synced()
+        v1.on_peers([body], [])
+        v1.on_run_active()
+        v1.on_operations([OperationInfo(seq=1, targets=(), done=True)])
+        assert v1.state == "connecting"
+        assert v1.was_ready is False
+        assert "Body" not in v1.peers
+        assert v1.operations == {}
+
+        src1.release_read_peers.set()
+        await close_task1
+        assert v1.state == "failed"
+        assert v1.was_ready is False
+        assert v1.has_values is False
+        assert v1.reason == "PERMISSION_DENIED: wrong run"
+        ws1 = [m["variables"]["state"] for m in sent1 if m["type"] == "variables"]
+        assert "ready" not in ws1 and "ended" not in ws1 and ws1[-1] == "failed", sent1
+
+        # 2. Adjacent path: non-fatal on_lost while ending=True, _closing=False, and _last_read awaiting read_peers()
+        sent2: list[dict] = []
+        src2 = _GatedPeersSource(peers_result=[engine, body])
+        v2 = Variables("r-end-lost", sent2.extend, ending=lambda: True, expected_peers=2)
+        v2.connect(src2)
+        v2.on_peers([engine], [])
+        v2.read_last()
+        await src2.entered_read_peers.wait()
+
+        v2.on_lost("UNAVAILABLE: dropped", fatal=False)
+        src2.release_read_peers.set()
+        assert v2._last_read is not None
+        await v2._last_read
+        await v2.close()
+        assert v2.state == "failed"
+        assert v2.was_ready is False
+        assert v2.has_values is False
+        assert v2.reason == "UNAVAILABLE: dropped until the run ended"
+        ws2 = [m["variables"]["state"] for m in sent2 if m["type"] == "variables"]
+        assert "ready" not in ws2 and "ended" not in ws2 and ws2[-1] == "failed", sent2
+
+        # 3. Legitimate path A: 1-of-2 peer promotion during close() when read_peers() succeeds without loss
+        sent3: list[dict] = []
+        src3 = _GatedPeersSource(peers_result=[engine])
+        src3.release_read_peers.set()
+        v3 = Variables("r-promote-ok", sent3.extend, ending=lambda: True, expected_peers=2)
+        v3.connect(src3)
+        v3.on_peers([engine], [])
+        await v3.close()
+        assert v3.state == "ended"
+        assert v3.was_ready is True
+        assert v3.has_values is True
+        assert v3.reason is None
+        assert src3.snapshot_calls >= 1
+
+        # 4. Legitimate path B: connecting -> ready -> transient UNAVAILABLE -> reconnect -> ready -> ended
+        sent4: list[dict] = []
+        src4 = _GatedPeersSource(peers_result=[engine])
+        src4.release_read_peers.set()
+        ending4 = [False]
+        v4 = Variables("r-reconnect", sent4.extend, ending=lambda: ending4[0], expected_peers=1)
+        v4.connect(src4)
+        v4.on_peers([engine], [])
+        v4.on_synced()
+        assert v4.state == "ready"
+        v4.on_lost("UNAVAILABLE: transient drop", fatal=False)
+        assert v4.state == "connecting"
+        v4.on_peers([engine], [])
+        v4.on_synced()
+        assert v4.state == "ready" and v4.reason is None
+        ending4[0] = True
+        await v4.close()
+        assert v4.state == "ended"
+        assert v4.was_ready is True
+        assert v4.has_values is True
+        assert v4.reason is None
+        ws4 = [m["variables"]["state"] for m in sent4 if m["type"] == "variables"]
+        assert ws4 == ["ready", "connecting", "ready", "ended"], sent4
+
+    asyncio.run(scenario())
+
+
+def test_cli_serve_handles_startup_error_during_runner_setup_and_closes_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """TOCTOU launcher hot-swap between cli_app.serve() probe() and runner.setup() exits 2 cleanly and closes sock."""
+    bound_socks: list[object] = []
+    real_bind = cli_app.bind
+
+    def record_bind(port: int):
+        s = real_bind(port)
+        bound_socks.append(s)
+        return s
+
+    class _HotSwappedLauncher(FakeLauncher):
+        def __init__(self) -> None:
+            super().__init__()
+            self._probes = 0
+
+        async def probe(self) -> None:
+            self._probes += 1
+            if self._probes == 1:
+                self.usable = True
+                self.problems = []
+            else:
+                self.usable = False
+                self.version["features"] = [f for f in self.version["features"] if f != "control-server"]
+                self.problems = [{"code": "launcher-missing-feature", "message": "missing feature control-server"}]
+
+    monkeypatch.setattr(cli_app, "bind", record_bind)
+    monkeypatch.setattr(control, "load", lambda: object())
+    launcher = _HotSwappedLauncher()
+    args = cli.parse_args(["--no-browser", "--json", "--port", "0"])
+    rc = asyncio.run(cli_app.serve(args, tmp_path, None, launcher, None))
+    captured = capsys.readouterr()
+
+    assert rc == cli_app.EXIT_USAGE
+    assert launcher._probes == 2
+    assert captured.out == ""
+    assert "vehicle-sil-gui: error: the GUI server cannot start:" in captured.err
+    assert "control-server" in captured.err
+    assert len(bound_socks) == 1
+    assert bound_socks[0].fileno() == -1

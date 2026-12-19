@@ -234,7 +234,7 @@ class Variables:
         self._run_active = True
         if self.state == READY:
             self.flush_schema()
-        elif self.state == CONNECTING and self._synced:
+        elif self.state == CONNECTING and self._synced and not self._source_inactive():
             if self.peers:
                 self._enter_ready()
             elif self._ready_timer is None and not self._closed:
@@ -246,8 +246,13 @@ class Variables:
             self._ready_timer = None
 
     def _source_inactive(self) -> bool:
-        """True once variables reached a terminal state or a previously attached source failed to start."""
-        return self._closed or self.state in (ENDED, FAILED) or (self._had_source and self.source is None)
+        """True once variables reached a terminal/fatal state or a previously attached source failed to start."""
+        return (
+            self._closed
+            or self.state in (ENDED, FAILED)
+            or self._fatal_reason is not None
+            or (self._had_source and self.source is None)
+        )
 
     def _enter_ready(self) -> None:
         self._cancel_ready_timer()
@@ -979,7 +984,12 @@ class Variables:
         return read_stands(read, self._epoch)
 
     def _can_promote_for_final_read(self) -> bool:
-        return self.state == CONNECTING and not self.was_ready and self._lost is None
+        return (
+            self.state == CONNECTING
+            and not self.was_ready
+            and self._fatal_reason is None
+            and self._lost is None
+        )
 
     async def _ensure_final_read(self, budget_s: float | None = None) -> None:
         """Reads any not-yet-synced peer schemas and the final committed snapshot before closing."""
@@ -993,14 +1003,36 @@ class Variables:
             need_peers = not self.peers or (self._expected_peers > 0 and len(self.peers) < self._expected_peers)
             if self._can_promote_for_final_read():
                 self._cancel_ready_timer()
+                read_peers_failed = False
                 if need_peers:
                     try:
                         known = await source.read_peers(flush_timeout)
+                    except SourceError as exc:
+                        known = []
+                        read_peers_failed = True
+                        if self._lost is None and self._fatal_reason is None:
+                            cleaned = self._clean(str(exc))
+                            if exc.kind == "refused":
+                                self._fatal_reason = cleaned
+                            else:
+                                self._lost = cleaned
                     except Exception:
                         known = []
-                    if not self._closed and self.source is source and known:
+                        read_peers_failed = True
+                    if (
+                        not self._closed
+                        and self.source is source
+                        and known
+                        and (self._can_promote_for_final_read() or self.state == READY)
+                    ):
                         self.on_peers(known, [])
-                if self.state == CONNECTING and not self._closed and (self.peers or self._synced):
+                if (
+                    not read_peers_failed
+                    and self._can_promote_for_final_read()
+                    and not self._closed
+                    and self.source is source
+                    and (self.peers or self._synced)
+                ):
                     self._enter_ready()
             elif self.state == READY and need_peers:
                 try:
@@ -1156,7 +1188,12 @@ class Variables:
         self._clear_settle_quarantine()
 
     def on_operations(self, operations: list[OperationInfo]) -> None:
-        if self._closed or self.state == FAILED or (self._had_source and self.source is None):
+        if (
+            self._closed
+            or self.state == FAILED
+            or self._fatal_reason is not None
+            or (self._had_source and self.source is None)
+        ):
             return
         messages = []
         for op in operations:
@@ -1288,11 +1325,15 @@ class Variables:
             cleaned = self._clean(reason)
             if self._fatal_reason is None:
                 self._fatal_reason = cleaned
+            if self._lost is None:
+                self._lost = cleaned
             if self._closing:
                 return
             self._set_state(FAILED, self._fatal_reason)
             return
         if ending:
+            if not self.was_ready and self._lost is None:
+                self._lost = self._clean(reason)
             if self._closing:
                 return
             if self._last_read is not None and not self._last_read.done():
