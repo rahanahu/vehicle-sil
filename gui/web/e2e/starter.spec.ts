@@ -253,7 +253,7 @@ test.describe('forever.yaml with control server', () => {
     expect(errors).toEqual([]);
   });
 
-  test('the direct-write button clears errors on stop and pins writes across run replacement', async ({
+  test('the direct-write button keeps errors on pause, clears on resume and stop, and pins writes across run replacement', async ({
     page,
   }) => {
     test.setTimeout(120_000);
@@ -277,11 +277,11 @@ test.describe('forever.yaml with control server', () => {
     const slider = page.locator('vsil-slider input');
     const sliderOutput = page.locator('vsil-slider output');
 
-    // Run 1: inject one /api/write failure, verify honest error display, then verify Stop clears it
-    let failOnce = true;
+    // Run 1: inject /api/write failures; Pause keeps the error, Resume clears it, Stop clears it
+    let failuresLeft = 2;
     await page.route('**/api/write', async (route) => {
-      if (failOnce && route.request().method() === 'POST') {
-        failOnce = false;
+      if (failuresLeft > 0 && route.request().method() === 'POST') {
+        failuresLeft -= 1;
         await route.fulfill({
           status: 500,
           contentType: 'application/json',
@@ -297,6 +297,22 @@ test.describe('forever.yaml with control server', () => {
     await button('Start').click();
     await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
     await expect(floor).toHaveAttribute('aria-disabled', 'false');
+    await expect.poll(() => runIds.length).toBeGreaterThanOrEqual(1);
+    await floor.click();
+    await expect(floorError).toContainText('simulated direct write failure');
+    await expect(sliderOutput).not.toHaveText('100 %');
+
+    await button('Pause').click();
+    await expect(status).toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    await expect(floorError).toContainText('simulated direct write failure');
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await expect(floor).toHaveAttribute('data-reason', 'run-paused');
+
+    await button('Resume').click();
+    await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
+    await expect(floorError).toHaveText('');
+    await expect(floor).toHaveAttribute('aria-disabled', 'false');
+
     await floor.click();
     await expect(floorError).toContainText('simulated direct write failure');
     await expect(sliderOutput).not.toHaveText('100 %');
@@ -343,6 +359,7 @@ test.describe('forever.yaml with control server', () => {
     await button('Start').click();
     await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
     await expect(floor).toHaveAttribute('aria-disabled', 'false');
+    await expect.poll(() => runIds.length).toBeGreaterThanOrEqual(2);
     const run2Id = runIds.at(-1);
     expect(run2Id).toBeTruthy();
 
@@ -357,6 +374,7 @@ test.describe('forever.yaml with control server', () => {
     await button('Start').click();
     await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
     await expect(floor).toHaveAttribute('aria-disabled', 'false');
+    await expect.poll(() => runIds.length).toBeGreaterThanOrEqual(3);
     const run3Id = runIds.at(-1);
     expect(run3Id).toBeTruthy();
     expect(run3Id).not.toBe(run2Id);

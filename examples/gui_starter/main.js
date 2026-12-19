@@ -86,7 +86,9 @@ function renderFloor(status, view) {
   }
   if (status.run !== lastRunState) {
     lastRunState = status.run;
-    failure.textContent = '';
+    if (endedOrStopping || status.run === 'running') {
+      failure.textContent = '';
+    }
     if (endedOrStopping) {
       activeAttempt += 1;
       pending = false;

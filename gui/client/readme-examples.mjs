@@ -455,7 +455,6 @@ export function attributeDiagnostics(rawOutput, fileMap) {
   if (!rawOutput || fileMap.size === 0) return rawOutput;
 
   // Strip ANSI color codes (emitted by ngc / svelte-check even on non-TTY pipes) before path matching.
-  // eslint-disable-next-line no-control-regex
   const cleanOutput = rawOutput.replace(/\x1b\[[0-9;]*m/g, '');
 
   // Build lookup by both exact normalized key and basename for resilience across relative/absolute compiler paths.
@@ -741,6 +740,11 @@ function verifySingleHtmlElementBlock(block, idx, { installedPkgDir, checkDir, t
     '  _tag: T,',
     "  _attrs: Partial<Contracts[T]['attrs']>,",
     '): void {}',
+    'function checkGlobalOrContractAttr<T extends keyof Contracts, K extends string>(',
+    '  _tag: T,',
+    '  _key: K,',
+    "  _val: K extends keyof Contracts[T]['attrs'] ? Contracts[T]['attrs'][K] : string,",
+    '): void {}',
   ];
   const lineLookup = new Map();
 
@@ -773,15 +777,18 @@ function verifySingleHtmlElementBlock(block, idx, { installedPkgDir, checkDir, t
     const tagLine = block.codeStartLine + beforeTag.split('\n').length - 1;
 
     const attrEntries = [];
+    const globalAttrChecks = [];
     const attrRe = /([a-zA-Z][a-zA-Z0-9:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
     for (const am of attrChunk.matchAll(attrRe)) {
       const attrName = am[1].toLowerCase();
       const attrVal = am[2] ?? am[3] ?? am[4] ?? '';
-      if (
-        GLOBAL_HTML_ATTRS.has(attrName) ||
-        attrName.startsWith('data-') ||
-        attrName.startsWith('aria-')
-      ) {
+      if (attrName.startsWith('data-') || attrName.startsWith('aria-')) {
+        continue;
+      }
+      if (GLOBAL_HTML_ATTRS.has(attrName)) {
+        globalAttrChecks.push(
+          `checkGlobalOrContractAttr(${JSON.stringify(tag)}, ${JSON.stringify(attrName)}, ${JSON.stringify(attrVal)});`,
+        );
         continue;
       }
       attrEntries.push(`${JSON.stringify(attrName)}: ${JSON.stringify(attrVal)}`);
@@ -789,6 +796,10 @@ function verifySingleHtmlElementBlock(block, idx, { installedPkgDir, checkDir, t
     const stmt = `checkElement(${JSON.stringify(tag)}, { ${attrEntries.join(', ')} });`;
     lines.push(stmt);
     lineLookup.set(lines.length, tagLine);
+    for (const checkStmt of globalAttrChecks) {
+      lines.push(checkStmt);
+      lineLookup.set(lines.length, tagLine);
+    }
   }
 
   if (!foundTag) {

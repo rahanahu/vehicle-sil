@@ -24,7 +24,7 @@ Start from the files shipped inside the prebuilt tools directory (`tools/current
 | `tools/current/client/README.md` (`README.ja.md`) | Full API reference, the 21 `<vsil-*>` custom elements, recipes, and Angular/React/Vue/Svelte/Vite setup. |
 | `tools/current/client/*.mjs`, `chunks/`, `vehicle-sil-elements.css`, `panel.d.ts`, `vehicle-sil-timeline.js` (`.d.ts`) | Built browser/Node ESM entrypoints, shared chunks, optional baseline CSS, standalone TypeScript declarations for custom panels (`definePanel`), and `<vehicle-sil-timeline>`. |
 | `tools/current/client/vehicle-sil-gui-client-*.tgz` | npm package with full TypeScript types (`npm install <path>.tgz`). |
-| `tools/current/protocol/openapi.yaml`, `schemas/*.schema.json` | Offline machine-readable HTTP/WebSocket/CLI-JSON API contracts (needed only when talking to the server without `@vehicle-sil/gui-client`). |
+| `tools/current/protocol/openapi.yaml`, `tools/current/protocol/schemas/*.schema.json` | Offline machine-readable HTTP/WebSocket/CLI-JSON API contracts (needed only when talking to the server without `@vehicle-sil/gui-client`). |
 | `tools/current/bin/vehicle-sil-gui` | GUI server launcher (`--web <dir>`, `--port <n>`, `--no-browser`, `--no-save`, `--no-auth`, `--dev-origin <origin>`, `--json`). |
 
 Discover exact ECU participant names, variable names, ranges, enum items, and built-in bus gates (`ecu.connected`, `ecu.bus.<net>.*`) with `vehicle_sil_launch check simulation.yaml --json` (see `vehicle-sil-scenarios`) before hardcoding variable refs.
@@ -96,10 +96,10 @@ if (front.run.current()) {
 
 // Start paused at virtual time 0 and wait for confirmed pause + variable catalog readiness.
 const run = await front.run.start({ start_paused: true }, { waitUntil: 'ready' });
-await front.time.pause();
 await inputs.step(10, inputs.capture()); // or run.time.step(10) when no ManualInputs owns the panel
 await inputs.resume(inputs.capture());
 await front.time.setSpeed(5); // or 'max'
+await front.time.pause();
 ```
 
 - **Teardown**: Call `inputs.close()` (and every unsubscribe function returned by `watch()`) when removing a screen or component. **Never call `front.close()` on a shared or borrowed `Front`** (such as `session.front`); call `close()` only on a dedicated handle returned by `connect(serverUrl, ...)` or `createFront(...)` that your code owns.
