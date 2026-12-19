@@ -20,6 +20,7 @@
 - [レシピ](#レシピ)
 - [部品（custom element）](#部品custom-element)
 - [5 フレームワークでのセットアップ](#5-フレームワークでのセットアップ)
+- [v0.12.0 からの移行](#v0120-からの移行)
 - [低水準 API と関連ドキュメント](#低水準-api-と関連ドキュメント)
 
 ## 入手とインポート
@@ -117,6 +118,8 @@ import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
 // --web で配信するページでは<vsil-session> 配下の部品とは session.front を共有する。
 // Node.js ではサーバー表示 URL をそのまま渡す（例: connect(serverUrl)）か { baseUrl, token } を渡す。
 const client = await connect();
+const startButton = document.querySelector<HTMLButtonElement>('#start')!;
+const banner = document.querySelector<HTMLElement>('#banner')!;
 
 const stop = watch([client.status, client.controls], (status, controls) => {
   startButton.disabled = !controls.start.ok;
@@ -172,6 +175,10 @@ try {
 `"ECU.variable"`（最初のドットで分割）または `{ peer, name }`（ECU 名にドットを含むとき）で指定します。
 
 ```ts
+import { connect } from '@vehicle-sil/gui-client';
+
+const client = await connect();
+const slider = document.querySelector<HTMLInputElement>('#throttle')!;
 const throttle = client.variable('Engine.engine.throttle');
 
 // 購読単位でポーリング周期を任意指定できる（20..60_000 ms）
@@ -190,7 +197,7 @@ console.log(result.applied_at_ms, result.late);
 stop();
 ```
 
-`subscribe()` に渡る `view` は `VariableView` です。変数の定義 `info`（`VariableInfo | null` — `type`、`role`、`writable`、`builtin`、`description`、`enum` 等。未検出時は `null`）、値とその文字列、単位と範囲、読んだ時刻、書き込めるか（書き込めないならその理由）を持ちます。実行の全 participant と変数一覧を列挙するときは `front.peers`（または `@vehicle-sil/gui-client/low` の `getLowClient(front).variables.state`）を読みます。
+`subscribe()` に渡る `view` は `VariableView` です。変数の定義 `info`（`VariableInfo | null` — `type`、`role`、`writable`、`builtin`、`description`、`enum` 等。未検出時は `null`）、`value` と統合済みの `display_value`（`pending -> sending -> queued -> 確定値`。書き込み中にカスタム入力欄が一瞬古い `value` に戻るのを防げます）、`text`、単位と範囲、読んだ時刻、`condition` / `stale` / `note` / `peer_connected` / `availability`、書き込めるか（書き込めないならその理由）を持ちます。一時停止点では `view.condition.kind === 'paused'` となり `view.stale` が `false` のまま非 null の `view.note`（`'the value at the paused time'`）が入るため、`view.note !== null` だけで古い値と判定せず `condition.kind`（`'live' || 'paused'`）を確認してください。書き込み状態は、表示やバッジには 6 段階の文字列 `view.write_phase`（`'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown'`）を使い、詳細が必要な場合は構造化オブジェクト `view.write_status`（`WriteStatus`: `{ kind, seq?, value?, at_ms?, code?, message? }`）を参照してください。実行の全 participant と変数一覧を列挙するときは `front.peers`（または `@vehicle-sil/gui-client/low` の `getLowClient(front).variables.state`）を読みます。
 
 **4 段階書き込み API（`enqueue()` + `applied()` / `write()`）**:
 
@@ -220,7 +227,7 @@ stop();
 - **バス別ゲート補助関数（`@vehicle-sil/gui-client/ui`）**: `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES`、`busGateVariableName(network, axis)`、`parseBusGateVariable(name)`（`ecu.bus.` より後ろで `lastIndexOf('.')` を使うためドットを含む `<net>` 名も正しく解析）、`isBusGateVariableName(name)`、`discoverPeerBusGates(peers)`、`discoverBusGateNetworks(peers, filter?)`、`computeBusGateState(ecuConnected, busConnected, busTx, busRx)`、`busGateWritesForMode(network, targetMode)`（および型 `BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter`）により、ECU ごと・バスごとの方向別ゲート（`ecu.bus.<net>.{connected,tx,rx}`）を発見し、1 回の原子的な複数変数 `POST /api/write` バッチで切り替えられます:
   - `'rx-cut'`（`{ connected: true, tx: true, rx: false }`、ラベル `Cut RX (TX safe)`）は、`TX` を有効に保ったまま受信フレームだけを遮断するため、受信タイムアウト試験で送信側の `TxConfirmation` メールボックス詰まりを防げます。ほかのモードは `'connected'`（`connected=true, tx=true, rx=true`）、`'tx-cut'`（`connected=true, tx=false, rx=true`）、`'disconnected'`（`connected=false, tx=true, rx=true`）です。
   - `computeBusGateState()` は 3 値の `effectiveTx` / `effectiveRx` を計算し、親ゲート `ecu.connected === false` で全バスが遮断されている間は `overriddenByEcu: true` を設定する一方、`mode` には配下の `ecu.bus.<net>.*` の設定をそのまま残すため、UI 側でバス設定を隠さずに親による上書き警告を出せます。
-- **カスタムダッシュボードパネル（`@vehicle-sil/gui-client/panel`、`definePanel`、`mountPanel`、`PanelVariableHandle`、`/vsil/panel.d.ts`）**: `gui/web` が `panels/*.js` から読み込むカスタムパネル要素には `{ front: Front, options: Options, variables: readonly VariableRef[] }`（`DashboardPanelProps`）が渡されます。`definePanel(tag, impl)`（または `mountPanel(host, impl)`）で登録するとモジュール再読込時に `customElements.get(tag)` が定義済みでも `NotSupportedError` にならず安全に差し替えられ、`PanelVariableHandle`（`get()` スナップショットの `enum_label`・`display_enum_label`・`items`・`write_phase`・`can_write`・`problem`、`subscribe(fn, { periodMs?, immediate?, signal? })`、`writeLatest()`、`enqueue()`、`write()`、`bindRange()`）で変数を扱えます。ゼロビルドのパネルは `/vsil/vehicle-sil-gui-client.mjs` から `definePanel` を import し、`/vsil/panel.d.ts` をエディター型補完に利用できます。
+- **カスタムダッシュボードパネル（`@vehicle-sil/gui-client/panel`、`definePanel`、`mountPanel`、`PanelVariableHandle`、`/vsil/panel.d.ts`）**: `gui/web` が `panels/*.js` から読み込むカスタムパネル要素には `{ front: Front, options: Options, variables: readonly VariableRef[] }`（`DashboardPanelProps`）が渡されます。`definePanel(tag, impl)`（または `mountPanel(host, impl)`）で登録するとモジュール再読込時に `customElements.get(tag)` が定義済みでも `NotSupportedError` にならず安全に差し替えられ、`PanelVariableHandle`（`get()` スナップショットの `enum_label`・`display_enum_label`・`items`・`write_phase`・`can_write`・`problem`、`subscribe(fn, { periodMs?, immediate?, signal? })`、`writeLatest()`、`enqueue()`、`write()`、`bindRange()`）で変数を扱えます。ゼロビルドのパネルは `/vsil/vehicle-sil-gui-panel.mjs` から `definePanel` を import し、`/vsil/panel.d.ts` をエディター型補完に利用できます。
 - **ヘッドレス・タイムライン解析とオフライン比較（`@vehicle-sil/gui-client/timeline`）**: `@vehicle-sil/gui-client/timeline` を import すると DOM がある環境では `<vehicle-sil-timeline>` を定義しつつ、DOM のない Node.js でも動く純粋関数 `readTimeline`、`buildModel`、`modelMetadata`、`valueAt`、`diffTimelines`、`earliestDivergenceMs`、`isWallClockVariable`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`（および `TimelineDocument`、`TimelineModel`、`TimelineVariable`、`TimelineCanFrame`、`TimelineEcuEvent`、`TimelineDiffOptions`、`TimelineDiffResult`、`TimelineScenarioFailureDiff`、`TimelineStepDiff`、`TimelineStepConditionDiff`、`TimelineStepWriteDiff`、`TimelineStepCanEvidenceDiff`、`TimelineStepCanSignalDiff`、`WALL_CLOCK_VARIABLES`、`VehicleSilTimelineElement` 等の型）を名前付きで公開します。`diffTimelines(before, after, options?)` は Python の `diff_timelines()` と同等の規則で 2 本のタイムライン（JSON 文字列またはパース済みオブジェクト、形式 2・3 対応）を比較し（`{ atol?, rtol?, variables?, participants?, excludeWallClock?, maxVariables?, maxEvents?, maxCan?, maxFaults? }`）、系列比較では既定（`excludeWallClock: true`）で `<Participant>.peer.speed` と `<Participant>.peer.app_time_max_us`（`isWallClockVariable(fullName)` で判定）を除外します。さらに `variables.items[]` には比較終端 `commonEndMs` 時点の `finalBefore` / `finalAfter` と区別して `[0, commonEndMs]` 内の最終観測値・時刻（`lastBefore` / `lastBeforeMs`、`lastAfter` / `lastAfterMs`）を返し、`variables`・`participants`・`excludeWallClock` フィルタにかかわらず、ステップ外のシナリオ失敗（`scenarioFailureDiff`）および各ステップの記録済み判定根拠（`stepDiffs[]` の `beforeKind`、`beforeText` / `afterText`、`conditionDiffs`、`writeDiffs`、`beforeFailureWrite` / `afterFailureWrite` と変数名、`canEvidenceDiff` と `signalDiffs`）を比較します。`atol`/`rtol` は観測値・仮想時刻・書き込み値のみに適用し、期待条件・識別子・件数・状態・デコード済み CAN 信号文字列は厳密比較します（`boolean` と `number` を区別し、`-0` を `0` に正規化し、`writes[].point` と `can_evidence.{seq, first_seq, last_seq}` は比較対象外。安全整数範囲 `-(2^53 - 1) .. (2^53 - 1)` で Python・TypeScript 完全一致）。`earliestDivergenceMs(diff, options?)` は変数系列・変更されたステップ判定根拠・ステップ外失敗・Fault・イベント・インライン CAN 差分を横断して最初期の有限非負仮想時刻（ms）を返します（`diff.identical === true` のとき、または記録終端差や追加/削除変数など時刻付き乖離がないときは `null`）。`<vehicle-sil-timeline>` では `compareSrc` / `compare-src`、`compareData`、`compareFileName` / `compare-file-name`、`divergenceAt` / `divergence-at`（読み取り専用ゲッター `loadedTimeline` / `loadedCompareTimeline`、および `compareload` / `compareerror` イベント）による基準比較表示に対応し、`compact="false"` を指定するとコンパクト表示を無効化して属性を除去し（`compact = false` と同等）、`lang`（`'en' | 'ja'` または `messages` の言語キー）は HTML 属性と JS プロパティの両方で指定できます。`<vehicle-sil-timeline>` 内の CAN フレームドロワーは **Raw CAN** と **J1939 フレーム**（`mode: 'j1939'`、1 フレーム＝1 行）を切り替えられ、J1939 TP フレーム（`0xEC00` / `0xEB00`）が含まれる場合は生のフレーム単位表示であることを示す 1 行バナーを表示します。
 - **CAN 照会・スクロールバック・J1939 再構成・行デコードキャッシュ（`@vehicle-sil/gui-client/can`）**: `getLowClient(front)`（`getCanSummary`、`queryCanFrames`、`getCanBuckets`、`getCanLatest`、`queryCanJ1939Messages`、`getCanJ1939MessageDetail`）でライブ `CanRingLog` または保持されている `.canlog` 履歴（C++ で再構成された J1939 単一フレーム / BAM / RTS/CTS メッセージおよび構成フレーム詳細を含む）を HTTP 照会でき、`createCanQueryController(front, options?)`（`MAX_WINDOW_ROWS` = `4_000`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT`）でウィンドウ表示・ページング・ID 別最新値・J1939 再構成ページングを管理できます。`CanQueryState` は対称な J1939 スクロールバック状態 `j1939Mode`（`'live' | 'scrollback'`）と、`silent: true` ライブ更新中も `true` になる `j1939Refreshing`（完了・エラー・`cancelJ1939()`・`returnToLive()` で解除）を公開します。またライブ実行の開始直後に `refreshSummary()` が 0 フレームのライブ要約を受け取った場合は、`summaryFormat` と `networkSummaries` を更新しつつ `state().retention` を `null` のまま保つため、ライブ WS フレーム数が `0` で隠されることがありません（記録終了済みの 0 フレーム要約は `retention` に反映され、順序逆転した古い応答は無視されます）。ライブテール側も `MAX_CLIENT_CAN_FRAMES`（`4_000`）件で上限管理され、`createLazyCanFrame`、`decodeJ1939Cached`、`formatCanIdHexCached`（`J1939_DECODE_CACHE_CAPACITY` = `2_048`）に加え、正規の 3 規則 16 進前方一致マッチャー `matchesRawCanId(id, extended, query)` と `matchesJ1939Pgn(pgn, pgnHex, query)` を利用できます。REST のインライン行デコード要約（`?decode=summary`）と WebSocket ライブテールの一括デコード（`POST api/can-codecs/decode-batch`）を `/can` と同じリビジョン管理付き有界 LRU キャッシュへ統合するには、`createCanRowDecodeCache(options?: { maxEntries?: number; onError?: (error: unknown) => void }): CanRowDecodeCache`（`DEFAULT_DECODE_CACHE_MAX_ENTRIES = 8_192`、`MAX_DECODE_BATCH_ITEMS = 500`）を使います。`cache.syncCodecs(list)` でコーデック世代を同期し、`cache.ingestFramesResponse(resp)` / `cache.ingestLatestResponse(resp)` / `cache.ingestJ1939Response(resp)` で REST 応答を取り込み、未キャッシュ行を `await cache.ensureBatch(candidates, front, { maxSignals? })` で解決して `cache.getFrame(frame)` / `cache.getJ1939Message(item)`（キー関数は `canFrameRowDecodeKey` / `j1939ItemRowDecodeKey`）で参照し、不要時に `cache.clear()` / `cache.dispose()` を呼びます。
 - **CAN/J1939 ランタイム信号コーデック（`@vehicle-sil/gui-client/can` の `decodeCanBatch` と `@vehicle-sil/gui-client/low` の `GuiClient`）**: ネットワークごとの YAML/DBC/JSON シグナル定義は `getLowClient(front)` で管理し、一括デコードは `decodeCanBatch(front, ...)` を呼びます（全メソッドとも `CanRequestOptions` `{ signal?, timeoutMs? }` に対応）:
@@ -276,7 +283,13 @@ export function controls(front: Front) {
 
 実行中の通常入力はそのまま送信します。一時停止中は `inputs.changes` を購読して未送信値を再描画します。受信値、未送信値、サーバー受付済みの適用待ちは別の状態です。同じ画面の `inputs.step(ms)` と `inputs.resume()` は変更分を一括送信し、全対象の受付を確認してから進めます。受付後の適用を待つ必要はありません。
 
-他の画面で時間が進む、切断する、Run が替わる、画面を破棄する、のいずれかで古い編集を破棄します。一部拒否や受付不明の場合は進行を中止し、自動再送しません。受付済みの値が次の進行で適用されることがあります。再入力の前に操作結果を確認してください。瞬時押下、Step-0 パラメータ、明示的な `enqueue`・`write`・`front.time.step`・`stepAndRead` はこの保留処理を使いません。
+| 呼び出し                           | 一時停止中                                                                                      | 実行中                                                            | 送信タイミング                                                      |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `inputs.write(ref, value, pin?)`   | この `ManualInputs` スコープ内に保留する（Step-0 の `parameter` 変数は即送信）                  | 最新値として即時送信する（`writeLatest`）                         | 同じスコープの `inputs.step(ms, pin?)` または `inputs.resume(pin?)` |
+| `inputs.stage(ref, value, pin?)`   | 保留して `'staged'`（または `'refused'`）を返す                                                 | 送信せず `'running'` を返す（即時入力経路を続ける呼び出し元向け） | 同じスコープの `inputs.step(ms, pin?)` または `inputs.resume(pin?)` |
+| `front.variable(ref).write(value)` | `{ allowPausedWait: true }` がなければ即座に `ActionError('run-paused', ..., 'refused')` で拒否 | 即座に送信して ECU 適用まで待つ                                   | 直接 API 呼び出し（`ManualInputs` をバイパス）                      |
+
+全体のライフサイクルは、`front.run.start({ start_paused: true }, { waitUntil: 'ready' })` から 1 画面につき 1 つの `ManualInputs`（[Angular の画面スコープサービス例](#angular) を参照）へつなぎ、`run.stepAndRead(...)` または `front.variables(...)` で観測し、`run.stop()` で停止、`front.run.start(...)` で再実行します。他の画面で時間が進む、切断する、Run が替わる、画面を破棄する、のいずれかで古い編集を破棄します。一部拒否や受付不明の場合は進行を中止し、自動再送しません。受付済みの値が次の進行で適用されることがあります。再入力の前に操作結果を確認してください。瞬時押下、Step-0 パラメータ、明示的な `enqueue`・`write`・`front.time.step`・`stepAndRead` はこの保留処理を使いません。
 
 ### 1. 実行開始前に変数を発見する（`client.check()`）
 
@@ -285,6 +298,7 @@ export function controls(front: Front) {
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // --no-auth のときは null
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const checked = await client.check();
@@ -309,6 +323,7 @@ try {
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // --no-auth のときは null
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const run = await client.run.start(
@@ -332,6 +347,7 @@ try {
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // --no-auth のときは null
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const run = await client.run.start(
@@ -365,19 +381,19 @@ try {
 
 ### 4. 手動操作の記録を再生して手動へ引き継ぐ（`recording()` + `end_ms` + `after_scenario: 'pause'`）
 
-書き込みが反映された実行を終了した後に `client.recording()` を呼ぶと、終了仮想時刻のトップレベル `end_ms` が確定したシナリオ YAML（`vehicle_sil_scenario: 2`）が得られます（実行中に呼ぶと `end_ms` は省かれ、最後の `set` 手順で終了します）。その YAML を設定ファイルの隣の `scenarios/` に置いて `after_scenario: 'pause'` で再生すると、ECU を再起動せず同じ実行のまま手動操作へ引き継げます。
+書き込みが反映された実行を終了した後に `client.recording()` を呼ぶと、終了仮想時刻のトップレベル `end_ms` が確定したシナリオ YAML（`vehicle_sil_scenario: 2`）が得られます（実行中に呼ぶと `end_ms` は省かれ、最後の `set` 手順で終了します）。その YAML を `client.saveScenario(...)` で設定ファイルの隣の `scenarios/` に保存し、`after_scenario: 'pause'` で再生すると、ECU を再起動せず同じ実行のまま手動操作へ引き継げます。
 
 ```ts
-import { writeFileSync } from 'node:fs';
 import { connect, until } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // --no-auth のときは null
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   // 1. 記録元の実行終了後、確定 end_ms 付きシナリオ YAML を取得する
   const rec = await client.recording();
   if (!rec?.yaml || rec.writes === 0) throw new Error('No applied writes recorded');
   console.log(`recorded ${rec.writes} writes, end_ms=${rec.end_ms}`);
-  writeFileSync('scenarios/recorded.yaml', rec.yaml, 'utf8');
+  await client.saveScenario({ file: 'scenarios/recorded.yaml', text: rec.yaml, overwrite: true });
 
   // 2. サーバーの一覧から保存済みシナリオを取得し、一時停止引き継ぎ付きで再生する
   const list = await client.scenarios();
@@ -502,6 +518,7 @@ import { connect } from '@vehicle-sil/gui-client';
 import { bindMomentary, createMomentary } from '@vehicle-sil/gui-client/ui';
 
 const client = await connect();
+const button = document.querySelector<HTMLButtonElement>('#horn')!;
 
 // Option A: press-and-hold momentary control (pointer capture, keyboard, page-exit, serialization, paused release)
 const hornControl = createMomentary(client, 'Cab.cab.horn', {
@@ -589,7 +606,7 @@ if (runId) {
 | `<vsil-select>`          | enum 変数の宣言済み選択肢から選ぶドロップダウン（選択肢が無いときは `data-reason="no-enum"`）。ネイティブ選択中の対象固定に対応                                                                                                                                                                                                                                                                   | `variable`、`period-ms`（`periodMs`）、`quiet`、`client`（prop）                                                                                                                                                                                                                          | `vsil-write-queued`、`vsil-write-result` |
 | `<vsil-switch>`          | boolean 変数用のアクセシブルなトグルボタン（`role="switch"`、値確定時はホスト要素へ `data-on="true"` / `"false"` を設定）。押下〜`click` の対象固定に対応                                                                                                                                                                                                                                         | `variable`、`period-ms`（`periodMs`）、`on`、`off`、`quiet`、`client`（prop）                                                                                                                                                                                                             | `vsil-write-queued`、`vsil-write-result` |
 | `<vsil-momentary>`       | `createMomentary` / `bindMomentary` を直接使う押しボタン。主ボタン押下や非リピート `Space`/`Enter` で `on` を書き込み、解放・フォーカス喪失・非表示・アンマウント・`pagehide`（ベストエフォート `keepalive: true`）で `off` を書き込み、解除を保証できない場合は `data-release-unconfirmed="true"` を表示（`vsil-write-queued` / `vsil-write-result` は発火しない）                               | `variable`、`on`、`off`、`allow-while-paused`（`allowWhilePaused`）、`label`、`quiet`、`period-ms`（`periodMs`）、`client`（prop）                                                                                                                                                        | —                                        |
-| `<vsil-write>`           | 1 つの値を書き込むボタン（すでに同値なら無効）。押下〜`click` の対象固定に対応                                                                                                                                                                                                                                                                                                                    | `variable`、`period-ms`（`periodMs`）、`value`（`string \| number \| boolean \| null`）、`label`、`quiet`、`client`（prop）                                                                                                                                                               | `vsil-write-queued`、`vsil-write-result` |
+| `<vsil-write>`           | `enqueue()` で 1 つの値を即時キュー登録するボタン（すでに同値なら無効）。押下〜`click` の対象固定に対応し、`ManualInputs` の一時停止ローカル保留は経由しない                                                                                                                                                                                                                                      | `variable`、`period-ms`（`periodMs`）、`value`（`string \| number \| boolean \| null`）、`label`、`quiet`、`client`（prop）                                                                                                                                                               | `vsil-write-queued`、`vsil-write-result` |
 | `<vsil-scenario-select>` | 次の実行のシナリオ選択（`LaunchDraft` と同期）                                                                                                                                                                                                                                                                                                                                                    | `file`、`draft`（prop）、`client`（prop）                                                                                                                                                                                                                                                 | —                                        |
 | `<vsil-variant-select>`  | 構成ファイルのバリアント選択（`data-variants`: `none` または `available`、`LaunchDraft` と同期）                                                                                                                                                                                                                                                                                                  | `file`、`draft`（prop）、`client`（prop）                                                                                                                                                                                                                                                 | —                                        |
 | `<vsil-case-select>`     | 選んだシナリオに複数ケースがあるときのケース選択（現在の `variant` に合わない `only` 付きケースを無効化、`LaunchDraft` と同期）                                                                                                                                                                                                                                                                   | `file`、`draft`（prop）、`client`（prop）                                                                                                                                                                                                                                                 | —                                        |
@@ -651,7 +668,7 @@ if (controls) {
 - **要素単位のポーリング周期（`period-ms` / `periodMs`）と `file` 指定**: 変数部品 7 種（`<vsil-value>`、`<vsil-meter>`、`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`）、`<vsil-momentary>`、および `<vsil-bus-gates>` は `period-ms` / `periodMs`（`20..60_000` ms）を受け取り、マウント中だけポーリング周期を短縮できます。`<vsil-bus-gates>` は表示対象を絞り込む任意の `peer` / `network` 属性・プロパティも受け付けます。`<vsil-run-controls>`、`<vsil-scenario-select>`、`<vsil-variant-select>`、`<vsil-case-select>`、`<vsil-connect>` は属性・プロパティの `file` で起動時・現在ファイル以外の構成ファイルを指定できます。`<vsil-slider>` と `<vsil-number>` は `step`・`min`・`max` の属性とプロパティで変数のメタデータを上書きできます（`<vsil-number>` は内部に `<input type="text" inputmode="decimal" autocomplete="off">` を描画します）。`<vsil-switch>` は boolean 値が確定している間ホスト要素に `data-on="true"` または `data-on="false"` を設定します（`null` の間は除去されます）。
 - **ライト DOM と `data-*` スタイル属性**: shadow DOM は使わず `<span class="vsil">` 内に描画します。`[aria-disabled="true"]`、`[data-link]`、`[data-run]`、`[data-pacing]`、`[data-stale="true"]`、`[data-can-write]`、`[data-availability="inactive"]`、`[data-on]`（`<vsil-switch>` の `'true'`/`'false'`）、`[data-pressed]`（`<vsil-momentary>` の `'true'`/`'false'`）、`[data-error]`、`[data-variants]`（`<vsil-variant-select>`: `none` または `available`）、`[data-cases]`（`<vsil-case-select>`: `none` または `available`）、`[data-timeline]`（`<vsil-timeline>`: `none`、`shown`、または `missing-element`）、`[data-status]` と `[data-case]`（`<vsil-scenario-result>`、手順は `data-status`）、`[data-reason]`、`[data-caution]`、`[data-write-status]` で見た目を付けられます。`<vsil-bus-gates>` ではホスト要素に `data-empty`、`data-can-write`、`data-write-status` が付き、各行 `li.vsil-bus-row` には `data-peer`、`data-network`、`data-mode`、`data-effective-tx`、`data-effective-rx`、`data-ecu-disconnected`、`data-can-write`、`data-reason`、`data-write-status` が付きます。
 - **書き込みライフサイクルイベント（`vsil-write-queued` と `vsil-write-result`）と 6 区分 `data-write-status`**: `<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`、`<vsil-bus-gates>` は 6 区分の `data-write-status`（`idle | sending | queued | applied | not-applied | unknown`、同一変数キーの全要素で共有同期し実行の切り替わりで自動リセット）を持ち、バブリング・composed（`bubbles: true, composed: true`）の小文字カスタムイベントを 2 つ、起動元要素のみから発火します（切断・再バインド後は発火しません）。
-  - 一時停止中の通常編集は `data-unsent` で識別し、実測値を併記します。Step・再開時は画面単位で一括送信するため、個別の要素を起点とする下記のイベントは発生しません。
+  - 一時停止中、`ManualInputs` を共有する 4 種の通常入力部品（`<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`）は編集を `data-unsent` としてローカル保留して実測値を併記し、`<vsil-time-controls>` の Step・再開が画面単位で一括送信します（単一要素を起点としないため下記の要素別イベントは発火しません）。一方 `<vsil-write>` と `<vsil-bus-gates>` は一時停止中も即座に `enqueue` / `enqueueVariables` を送出します（`data-write-status="queued"`、キュー到達時に `vsil-write-queued`、仮想時間進行後に `vsil-write-result` を発火）。
   - `vsil-write-queued`: `CustomEvent<WriteQueuedInfo>`（`{ run_id, seq, peer, name, value }`）— 書き込みが ECU キューへ到達したとき（`<vsil-bus-gates>` では `name: "ecu.bus.<network>"`、`value` に目標 `BusGateTargetMode` が入ります）。
   - `vsil-write-result`: `CustomEvent<WriteOutcome>` — 成功時は `WriteSuccess`（`{ ok: true, run_id, seq, peer, name, value, applied_at_ms, late }`）、失敗時は `WriteFailure`（`{ ok: false, phase: 'not-applied' | 'unknown', peer, name, value, error: ActionError, seq? }`）。
   - 注意: `<vsil-momentary>` は `createMomentary` / `bindMomentary` を直接ラップするため、`vsil-write-queued` および `vsil-write-result` を**発火しません**。状態は `data-pressed`、`data-can-write`、`data-reason`、`data-release-unconfirmed`、`data-write-status`（`idle | sending | queued | applied | not-applied | unknown`）で参照してください。
@@ -660,7 +677,7 @@ if (controls) {
 
 ### 文言と次の実行
 
-`setReasonText(fn)` で英語の理由文を差し替えられます（`fn(reason)` が文字列を返すと置き換わり、`null`/`undefined` で英語のまま。`setReasonText(null)` で解除）。静的 UI ラベル（`start`、`stop`、`pause`、`resume`、`step`、`run-until`、`ready`、`apply`、`writing`、`bridge-role` 等）は `setUiText(dictOrFn | null)`（`@vehicle-sil/gui-client` と `@vehicle-sil/gui-client/elements` の両方から公開）で差し替えられ、ESM の import・マウント順によらずマウント済みの `<vsil-*>` 要素を即時再描画します（`setUiText(null)` で英語既定へ復帰）。`<vsil-value>`・`<vsil-meter>`・`<vsil-number>`・`<vsil-slider>`・`<vsil-switch>`・`<vsil-select>`・`<vsil-write>`・`<vsil-momentary>` では `quiet="<code1>,<code2>"`（カンマまたは空白区切り）または `quiet="all"` / `quiet="*"` を指定すると、スクリーンリーダー向けに `aria-describedby` の文言を DOM へ残したまま追加の非バリデーション注記を視覚的に隠せます。未指定時の既定 `QUIET` 集合（書き込み不可理由・操作ボタンの `not-running`、`offline`、`connecting`、`already-running`、`paused`、`not-paused`、`not-stopping`、`already-stopping`、`starting`、および `<vsil-write>` の `already`）は変わりません:
+`@vehicle-sil/gui-client/elements` から公開される `setReasonText(fn)` と `setUiText(dictOrFn | null)`（および `DEFAULT_UI_TEXT`）で組込み要素の文言を差し替えられます。`setReasonText(fn)` は英語の理由文を置き換え（`fn(reason)` が文字列を返すと置き換わり、`null`/`undefined` で英語のまま。`setReasonText(null)` で解除）、`setUiText(dictOrFn | null)` は静的 UI ラベル（`start`、`stop`、`pause`、`resume`、`step`、`run-until`、`ready`、`apply`、`writing`、`bridge-role` 等）を上書きして、ESM の import・マウント順によらずマウント済みの `<vsil-*>` 要素を即時再描画します（`setUiText(null)` で英語既定へ復帰）。`<vsil-value>`・`<vsil-meter>`・`<vsil-number>`・`<vsil-slider>`・`<vsil-switch>`・`<vsil-select>`・`<vsil-write>`・`<vsil-momentary>` では `quiet="<code1>,<code2>"`（カンマまたは空白区切り）または `quiet="all"` / `quiet="*"` を指定すると、スクリーンリーダー向けに `aria-describedby` の文言を DOM へ残したまま追加の非バリデーション注記を視覚的に隠せます。未指定時の既定 `QUIET` 集合（書き込み不可理由・操作ボタンの `not-running`、`offline`、`connecting`、`already-running`、`paused`、`not-paused`、`not-stopping`、`already-stopping`、`starting`、および `<vsil-write>` の `already`）は変わりません:
 
 | 分類                                 | `quiet` に指定できるコード                                                                                                                                                                             | 既定 `QUIET`（`quiet` 未指定時の自動非表示）                                           |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
@@ -759,6 +776,96 @@ export class BenchComponent {
 }
 ```
 
+**画面スコープの `ManualInputs` サービス（公開 API のみ）**
+
+1 つのカスタム Angular 画面に複数の入力コントロール（スロットル入力欄や 100% プリセットボタンなど）と Step・再開ボタンがある場合、画面コンポーネントの `providers` に `@Injectable()` サービスを 1 つ登録して全員で同じ `ManualInputs` を共有します。`DestroyRef.onDestroy()` では自分の `ManualInputs` だけを `close()` し、**借りている `Front` の `close()` は絶対に呼びません**。
+
+```ts
+import { Component, DestroyRef, Injectable, InjectionToken, inject, signal } from '@angular/core';
+import { watch } from '@vehicle-sil/gui-client';
+import type {
+  Front,
+  ManualInputs,
+  RunInputPin,
+  StepWindow,
+  VariableValue,
+  WriteValue,
+} from '@vehicle-sil/gui-client';
+
+export const VSIL_FRONT = new InjectionToken<Front>('VSIL_FRONT');
+
+@Injectable()
+export class ManualInputScreen {
+  private readonly front = inject(VSIL_FRONT);
+  private readonly inputs: ManualInputs = this.front.createManualInputs();
+  private readonly throttle = 'Engine.engine.throttle';
+
+  readonly measured = signal<VariableValue | null>(null);
+  readonly unsent = signal<WriteValue | null>(null);
+  readonly busy = signal(false);
+
+  constructor() {
+    const stop = watch(
+      [this.front.variable(this.throttle), this.inputs.changes],
+      (view, _change) => {
+        this.measured.set(view.value);
+        this.unsent.set(this.inputs.pending(this.throttle));
+        this.busy.set(this.inputs.busy);
+      },
+    );
+    inject(DestroyRef).onDestroy(() => {
+      stop();
+      // この画面の ManualInputs のみ閉じる。借りた Front は絶対に閉じない。
+      this.inputs.close();
+    });
+  }
+
+  beginEdit(): (value: number) => boolean {
+    const pin: RunInputPin = this.inputs.capture();
+    return (value) => this.inputs.write(this.throttle, value, pin);
+  }
+
+  applyPreset(value: number): boolean {
+    return this.inputs.write(this.throttle, value);
+  }
+
+  beginStep(ms: number): () => Promise<StepWindow> {
+    const pin: RunInputPin = this.inputs.capture();
+    return () => this.inputs.step(ms, pin);
+  }
+
+  beginResume(): () => Promise<void> {
+    const pin: RunInputPin = this.inputs.capture();
+    return () => this.inputs.resume(pin);
+  }
+}
+
+@Component({
+  selector: 'app-throttle-screen',
+  standalone: true,
+  providers: [ManualInputScreen],
+  template: `
+    <p>Measured: {{ screen.measured() ?? '—' }} / Unsent: {{ screen.unsent() ?? '—' }}</p>
+    <button type="button" [disabled]="screen.busy()" (click)="screen.applyPreset(100)">100%</button>
+    <button type="button" [disabled]="screen.busy()" (click)="step()">Step 10 ms</button>
+    <button type="button" [disabled]="screen.busy()" (click)="resume()">Resume</button>
+  `,
+})
+export class ThrottleScreenComponent {
+  protected readonly screen = inject(ManualInputScreen);
+
+  protected step(): void {
+    const run = this.screen.beginStep(10);
+    void run().catch(() => undefined);
+  }
+
+  protected resume(): void {
+    const run = this.screen.beginResume();
+    void run().catch(() => undefined);
+  }
+}
+```
+
 ### React 18・19
 
 `@vehicle-sil/gui-client/react` を 1 回 import（`src/main.tsx` や `src/env.d.ts` など）すると、21 種の `vsil-*` 部品と `<vehicle-sil-timeline>` の JSX 型が登録されます。
@@ -826,7 +933,7 @@ import {
   type VariableGroupSnapshot,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/react';
-import '@vehicle-sil/gui-client/timeline';
+import { readTimeline, type TimelineDocument } from '@vehicle-sil/gui-client/timeline';
 
 const SIGNALS = {
   speed: 'Engine.engine.speed',
@@ -870,7 +977,7 @@ export function LiveAndTimelineBench() {
   const status = useSyncExternalStore(front.status.subscribe, front.status.get);
   const timelineUrl = useSyncExternalStore(front.timeline_url.subscribe, front.timeline_url.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
-  const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+  const [timelineDoc, setTimelineDoc] = useState<TimelineDocument | null>(null);
   const [runHistory, setRunHistory] = useState<string[]>([]);
 
   useEffect(() => {
@@ -897,7 +1004,10 @@ export function LiveAndTimelineBench() {
     const ac = new AbortController();
     void front
       .timeline({ url: timelineUrl, signal: ac.signal })
-      .then(setTimelineDoc)
+      .then((raw) => {
+        const parsed = readTimeline(raw);
+        setTimelineDoc(parsed.timeline ?? null);
+      })
       .catch(() => undefined);
     return () => ac.abort();
   }, [front, timelineUrl]);
@@ -1031,6 +1141,251 @@ function onWriteResult(event: CustomEvent<WriteOutcome>) {
     onvsil-write-result={onWriteResult}
   ></vsil-write>
 </vsil-session>
+```
+
+## v0.12.0 からの移行
+
+v0.13.0 ではルート入口を絞り、補助 API を目的別サブパスへ分割し、画面状態の所有権を `Front` に統一しました。後方互換シム（`front.low`、`pageIntent`、v0.13 途中版で一時的に存在した `ensurePaused` / `intentFor` など）は削除されています。以下の Before / After で既存コードを置き換えてください。
+
+### 1. ルートの 5 ランタイム export、`Front` の 4 つの画面ヘルパー、一時停止開始の統一
+
+ルート `@vehicle-sil/gui-client` のランタイム export は厳密に 5 個（`ActionError`、`connect`、`createFront`、`until`、`watch`）です。画面用ファクトリ 4 つは `Front` 上のメソッド（`front.createManualInputs()`、`front.createLaunchDraft()`、`front.createSpeedPreference()`、`front.createRunInputLifetime()`）へ移りました。`pageIntent` / `intentFor` は `LaunchDraft` へ、`ensurePaused` は `front.run.start({ start_paused: true }, { waitUntil: 'ready' })` へ置き換えてください。
+
+Before (v0.12.0):
+
+```text
+import { pageIntent } from '@vehicle-sil/gui-client/elements';
+pageIntent.update({ variant: 'winter', start_paused: true });
+const run = await front.run.ensurePaused({ timeoutMs: 30_000 });
+```
+
+After (v0.13.0):
+
+```ts
+import { connect } from '@vehicle-sil/gui-client';
+
+const front = await connect();
+const speed = front.createSpeedPreference();
+const draft = front.createLaunchDraft({ preferredSpeed: speed.preferred });
+const inputs = front.createManualInputs();
+const lifetime = front.createRunInputLifetime();
+draft.update({ variant: 'winter', start_paused: true });
+
+const run = await front.run.start(
+  { start_paused: true },
+  { waitUntil: 'ready', timeoutMs: 30_000 },
+);
+console.log(run.run_id, run.status.get().state);
+inputs.close();
+draft.dispose();
+speed.dispose();
+void lifetime;
+```
+
+### 2. 目的別サブパス（全 13 エントリポイント）
+
+ルート 5 値以外の import は、`package.json` の `exports` に定義された 13 の入口（`.`、`./ui`、`./can`、`./low`、`./protocol`、`./elements`、`./elements.css`、`./panel`、`./timeline`、`./vite`、`./react`、`./vue`、`./svelte`）へ分割されました。
+
+Before (v0.12.0):
+
+```text
+import {
+  createMomentary,
+  createCanQueryController,
+  createClient,
+  PROTOCOL_VERSION,
+  setUiText,
+} from '@vehicle-sil/gui-client';
+```
+
+After (v0.13.0):
+
+```ts
+import { ActionError, connect, createFront, until, watch } from '@vehicle-sil/gui-client';
+import { createMomentary } from '@vehicle-sil/gui-client/ui';
+import { createCanQueryController } from '@vehicle-sil/gui-client/can';
+import { createClient } from '@vehicle-sil/gui-client/low';
+import { PROTOCOL_VERSION } from '@vehicle-sil/gui-client/protocol';
+import { setUiText } from '@vehicle-sil/gui-client/elements';
+
+void [
+  ActionError,
+  connect,
+  createFront,
+  until,
+  watch,
+  createMomentary,
+  createCanQueryController,
+  createClient,
+  PROTOCOL_VERSION,
+  setUiText,
+];
+```
+
+### 3. `front.low` の削除とトランスポート注入の `./low` への移動
+
+`Front` から `front.low` が削除され、ルート `connect()` / `createFront()` は `http` / `socket` オプションを拒否します。`getLowClient(front)` と `createFrontWithTransport(...)` を `@vehicle-sil/gui-client/low` から import してください。
+
+Before (v0.12.0):
+
+```text
+import { createFront } from '@vehicle-sil/gui-client';
+
+const front = createFront({ baseUrl: 'http://127.0.0.1:8765/', http, socket });
+front.low.connect();
+void front.low.loadApp();
+```
+
+After (v0.13.0):
+
+```ts
+import { createFrontWithTransport, getLowClient } from '@vehicle-sil/gui-client/low';
+import type { HttpTransport, SocketFactory } from '@vehicle-sil/gui-client/low';
+
+export function createInjected(http: HttpTransport, socket: SocketFactory) {
+  const front = createFrontWithTransport({
+    baseUrl: 'http://127.0.0.1:8765/',
+    autoConnect: false,
+    http,
+    socket,
+  });
+  const low = getLowClient(front);
+  low.connect();
+  void low.loadApp().catch(() => undefined);
+  return front;
+}
+```
+
+### 4. 接続の所有権（1 `Front` = 1 `GuiClient`）
+
+ブラウザで引数なしの `connect()` を呼ぶとページ共有の単一 `Front` が返ります。URL やオプション付き（`connect(url, opts)` / `createFront(...)`）は独立した `Front` を作るため、生成した所有者が `close()` します。`Front` を**借りる**だけのコンポーネント・サービス・カスタムパネルは自分のハンドル（`inputs.close()`、`stop()`）だけを閉じ、`front.close()` は絶対に呼ばないでください。
+
+Before (v0.12.0):
+
+```text
+// 共有 Front を借りたコンポーネントが破棄時にページ全体の接続を閉じてしまう。
+export function cleanup(front: Front) {
+  front.close();
+}
+```
+
+After (v0.13.0):
+
+```ts
+import type { Front } from '@vehicle-sil/gui-client';
+
+export function mountBorrowed(front: Front): () => void {
+  const inputs = front.createManualInputs();
+  const stop = front.status.subscribe(() => undefined);
+  return () => {
+    stop();
+    inputs.close();
+    // Front を借りている場合は front.close() を呼ばない。
+  };
+}
+```
+
+### 5. ゼロビルドコピー（`chunks/` を含む `client/` 一式）とカスタムパネル
+
+ブラウザ向けバンドルは `chunks/` 配下の共通 ESM モジュールを共有します。単一の `.mjs` ファイルだけをコピーせず、`chunks/` を含む `client/` フォルダ一式を HTML / スクリプトの隣へコピーしてください（`vehicle-sil-gui --web` 配信時は `/vsil/` から直接読めます）。カスタムダッシュボードパネルの `definePanel` は `/vsil/vehicle-sil-gui-client.mjs` ではなく `/vsil/vehicle-sil-gui-panel.mjs` から import します。
+
+Before (v0.12.0):
+
+```text
+// vehicle-sil-gui-client.mjs だけのコピーは共通チャンクの import に失敗する。
+cp tools/current/client/vehicle-sil-gui-client.mjs ./public/
+// ルートのバンドルから definePanel を import している:
+import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+```
+
+After (v0.13.0):
+
+```text
+# chunks/ を含む client/ フォルダ一式をコピーする
+cp -r tools/current/client ./public/client
+```
+
+```js
+// vehicle-sil-gui が配信するカスタムパネル
+import { definePanel } from '/vsil/vehicle-sil-gui-panel.mjs';
+```
+
+### 6. 一時停止中の手動入力の `ManualInputs` 保留と `stepAndRead()` での確認
+
+一時停止中に `inputs.write(ref, value, pin?)`（または `inputs.stage(ref, value, pin?)`）で行った通常入力は、同じ画面の `inputs.step(ms, pin?)` / `inputs.resume(pin?)` が呼ばれるまで `ManualInputs` に保留されます。ステップ後の値確認では、`step()` 完了直後にライブ watch が同期描画されていると仮定せず、`run.stepAndRead(...)` を使ってください。
+
+Before (v0.12.0):
+
+```text
+await front.variable('Engine.engine.throttle').write(50);
+await front.time.step(20);
+console.log(front.variable('Engine.engine.speed').get().value); // まだステップ前の値の可能性がある
+```
+
+After (v0.13.0):
+
+```ts
+import type { RunHandle } from '@vehicle-sil/gui-client';
+
+export async function stepThrottleAndRead(run: RunHandle) {
+  const result = await run.stepAndRead({
+    writes: { 'Engine.engine.throttle': 50 },
+    stepMs: 20,
+    read: { speed: 'Engine.engine.speed' },
+  });
+  if (result.readings.speed.status === 'observed') {
+    console.log(result.time.to_ms, result.readings.speed.value);
+  }
+  return result;
+}
+```
+
+### 7. 部分受付と `outcome === 'unknown'`
+
+`ActionError` で `error.outcome === 'unknown'` になった場合や、`stepAndRead()` が `result.status === 'partial'`（または `all_writes_applied === false`）を返した場合、一部の対象 ECU がすでに書き込みを受け付け・適用している可能性があります。無条件の再送や自動進行はせず、先に `error.operation`、`result.writes`、`front.status.get()`、`run.readSnapshot(...)` で現在状態を確認してください。
+
+Before (v0.12.0):
+
+```text
+try {
+  await front.variable('Engine.engine.throttle').write(50);
+} catch {
+  await front.variable('Engine.engine.throttle').write(50); // 危険な盲目的リトライ
+}
+```
+
+After (v0.13.0):
+
+```ts
+import { ActionError } from '@vehicle-sil/gui-client';
+import type { RunHandle } from '@vehicle-sil/gui-client';
+
+export async function writeSafely(run: RunHandle): Promise<void> {
+  try {
+    const result = await run.stepAndRead({
+      writes: { 'Engine.engine.throttle': 50 },
+      stepMs: 20,
+      read: { throttle: 'Engine.engine.throttle' },
+    });
+    if (result.status === 'partial' || !result.all_writes_applied) {
+      console.warn(
+        'Partial result; inspect per-variable state before retrying:',
+        result.writes,
+        result.error,
+      );
+    }
+  } catch (error) {
+    if (error instanceof ActionError && error.outcome === 'unknown') {
+      console.warn(
+        'Outcome unknown; inspect current snapshot/operation:',
+        error.code,
+        error.operation,
+      );
+      return;
+    }
+    throw error;
+  }
+}
 ```
 
 ## 低水準 API と関連ドキュメント

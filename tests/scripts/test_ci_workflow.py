@@ -192,8 +192,17 @@ class WorkflowInvariants(unittest.TestCase):
         workbench_step = next(s for s in gui_steps if s.get("name") == "Workbench (build and browser tests)")
         self.assertIn("scripts/verify-web.py --skip-install --workbench", workbench_step["run"])
         gui_all_runs = "\n".join(str(s.get("run", "")) for s in gui_steps)
-        for doc_cmd in ("npm run format:check", "npm --prefix gui/web run test:timeline", "npm --prefix gui/web run pack:client"):
+        for doc_cmd in (
+            "npm run format:check",
+            "npm --prefix gui/web run test:timeline",
+            "npm --prefix gui/web run pack:client",
+            "node gui/client/fixtures/verify-consumers.mjs --no-install --skip-runtime",
+        ):
             self.assertIn(doc_cmd, gui_all_runs)
+        fixture_cache = next(s for s in gui_steps if s.get("id") == "consumer-fixture-modules")
+        fixture_install = next(s for s in gui_steps if s.get("name") == "Install consumer fixture packages")
+        self.assertIn("needs.changes.outputs.gui_pack_docs == 'true'", fixture_cache["if"])
+        self.assertIn("needs.changes.outputs.gui_pack_docs == 'true'", fixture_install["if"])
 
         self.assertEqual(JOBS["gui"]["env"]["VEHICLE_SIL_LOG_ARTIFACT"], "logs-gui")
         self.assertEqual(JOBS["gui-e2e"]["env"]["VEHICLE_SIL_LOG_ARTIFACT"], "logs-gui-e2e")
@@ -508,11 +517,20 @@ class ChangesTruthTable(unittest.TestCase):
             ("GUI manual / protocol README runs gui-server + timeline test", "pull_request",
              ["docs/gui.md", "docs/gui-custom-screen.md", "gui/protocol/README.md"],
              exp(docs_only="true", gui="true", gui_server="true", gui_docs="true")),
-            ("GUI web README runs format check only", "pull_request",
+            ("GUI web README (EN) runs pack + README framework consumer checks", "pull_request",
              ["gui/web/README.md"],
-             exp(docs_only="true", gui="true")),
-            ("GUI starter/client READMEs run pack:client", "pull_request",
+             exp(docs_only="true", gui="true", gui_pack_docs="true")),
+            ("GUI web README (JA) runs pack + README framework consumer checks", "pull_request",
+             ["gui/web/README.ja.md"],
+             exp(docs_only="true", gui="true", gui_pack_docs="true")),
+            ("GUI starter/client READMEs (EN) run pack + README framework consumer checks", "pull_request",
              ["examples/gui_starter/README.md", "gui/client/README.md"],
+             exp(docs_only="true", gui="true", gui_pack_docs="true")),
+            ("GUI client README (JA) runs pack + README framework consumer checks", "pull_request",
+             ["gui/client/README.ja.md"],
+             exp(docs_only="true", gui="true", gui_pack_docs="true")),
+            ("GUI starter README (JA) runs pack + README framework consumer checks", "pull_request",
+             ["examples/gui_starter/README.ja.md"],
              exp(docs_only="true", gui="true", gui_pack_docs="true")),
             ("mixed docs_only: GUI manual + control guide + starter README", "pull_request",
              ["docs/gui.md", "docs/howto/first-ecu.md", "examples/gui_starter/README.md"],
@@ -654,6 +672,22 @@ class ChangesTruthTable(unittest.TestCase):
             with self.subTest(gui_client_ref=rel):
                 self.assertEqual(actuals[rel]["gui"], "true", f"{rel} must trigger gui")
                 self.assertEqual(actuals[rel]["gui_server"], "true", f"{rel} must trigger gui-server")
+
+        # 4. Every README in gui/client/readme-examples.mjs CHECKED_READMES must trigger gui_pack_docs on docs-only PRs.
+        readme_mod = (ROOT / "gui" / "client" / "readme-examples.mjs").read_text(encoding="utf-8")
+        m_checked = re.search(r"export const CHECKED_READMES = \[(.*?)\];", readme_mod, re.DOTALL)
+        self.assertIsNotNone(m_checked, "CHECKED_READMES missing in gui/client/readme-examples.mjs")
+        assert m_checked is not None
+        checked_readmes = re.findall(r"'([^']+\.md)'", m_checked.group(1))
+        self.assertGreaterEqual(len(checked_readmes), 6)
+        readme_actuals = dict(
+            zip(checked_readmes, self.evaluate_many([("pull_request", [p]) for p in checked_readmes]), strict=True)
+        )
+        for rel in checked_readmes:
+            with self.subTest(checked_readme=rel):
+                self.assertEqual(readme_actuals[rel]["docs_only"], "true", rel)
+                self.assertEqual(readme_actuals[rel]["gui"], "true", f"{rel} must trigger gui")
+                self.assertEqual(readme_actuals[rel]["gui_pack_docs"], "true", f"{rel} must trigger gui_pack_docs")
 
     def test_changes_pairwise_monotonicity_and_filter_consistency(self):
         # One representative per distinct routing equivalence class (16 classes -> 120 pairs).

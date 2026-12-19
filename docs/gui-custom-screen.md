@@ -51,6 +51,8 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
 | Opening an existing local timeline file in the browser | Open `/timeline/` on the running GUI server (`--web` included) and use **Open a file** (see "[Putting a timeline on your own screen](#putting-a-timeline-on-your-own-screen)") |
 | Querying live or retained CAN and J1939 history via the SDK | `createCanQueryController()` (`@vehicle-sil/gui-client/can`) and `getLowClient(front).queryCanFrames()` / `queryCanJ1939Messages()` (`@vehicle-sil/gui-client/low`) (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-getlowclient)) |
 | Control `reason.code`, `caution.code`, and `--time-policy` | "[Control reason codes, caution codes, and `--time-policy`](#control-reason-codes-caution-codes-and---time-policy)" |
+| Sharing `ManualInputs` across inputs, Step, and Resume (including Angular service) | "[Share manual edits within one screen](../gui/client/README.md#share-manual-edits-within-one-screen)" and "[Angular](../gui/client/README.md#angular)" in `gui/client/README.md` |
+| Migrating existing v0.12.0 code to v0.13.0 | "[Migrating from v0.12.0](../gui/client/README.md#migrating-from-v0120)" in `gui/client/README.md` |
 
 ### Get the library
 
@@ -63,7 +65,7 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
 - **From the GUI server**: the server serves the bundled file and the parts as `/vsil/vehicle-sil-gui-client.mjs` and `/vsil/vehicle-sil-gui-elements.mjs`, so a screen without a build needs no copy of them (`<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">`, `import { connect } from '/vsil/vehicle-sil-gui-client.mjs'`). Load both from `/vsil/` or both from copies, never one of each: the parts import the client library by its file name, and a second copy of it makes a second connection. See "[Files served under `vsil/`](#files-served-under-vsil)".
 - **Bundled `client/` directory**: for a tool that runs outside a page (Node 22 or later), or a screen that is not served by the GUI server. Copy the entire `client/` folder (including its `chunks/` subdirectory of shared ESM chunks) next to your script or HTML and import `./client/vehicle-sil-gui-client.mjs` with a relative path.
 - **Package**: run `npm install @vehicle-sil/gui-client@<version>` in your project, with the version of your GUI server, then import it as `@vehicle-sil/gui-client`. `npm install <that .tgz>` and `npm install <its URL>` also work. On the npm registry, the dist-tag `latest` is the newest release and `next` the newest pre-release (after a release, `next` is older than `latest`: install a version by its number); both are the file that the release carries.
-  - It contains the bundled ESM (`dist/index.js`, `dist/elements.js`), the types (`types/`, including type-only `./react`, `./vue`, and `./svelte` framework adapters), `<vehicle-sil-timeline>` (`timeline/`), a `package.json` with `exports`, the README and the LICENSE, and has no dependencies. Its version is the same as the GUI server's.
+  - It contains the 8 common-chunk ESM entrypoints (`dist/vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`, `dist/vite.mjs`, `dist/chunks/chunk-*.mjs`, `dist/empty.mjs`, `dist/vehicle-sil-elements.css`, `dist/panel.d.ts`), the types (`types/`, including type-only `./react`, `./vue`, and `./svelte` framework adapters), `<vehicle-sil-timeline>` (`timeline/`), a `package.json` with the 13 `exports`, the README and the LICENSE, and has no dependencies. Its version is the same as the GUI server's.
   - Its types use the browser types (`DOM` in `lib`: `WebSocket` and others).
   - Before it finishes, `npm run pack:client` installs the package it built, imports it from Node, and type-checks the TypeScript examples with both `nodenext` and `bundler` module resolution (`npm run verify:consumers` further checks the real `.tgz` across Vanilla TS, Angular, React 18/19, Vue 3, and Svelte 5).
   - `--out <dir>` changes the output location and `--version <version>` the version (`node gui/client/pack.mjs --help`).
@@ -119,7 +121,7 @@ The server serves the client library and the parts to a screen of your own, with
 | `GET /vsil/vehicle-sil-gui-elements.mjs` | The 21 `<vsil-*>` custom elements, sharing common ESM chunks with the client entrypoints above. |
 | `GET /vsil/vehicle-sil-elements.css` | Optional zero-build baseline stylesheet for `<vsil-*>` elements (`text/css`; `[hidden]`, `.tabnum`, caution/error states, `forced-colors`). |
 | `GET /vsil/panel.d.ts` | Standalone TypeScript declaration file (`text/plain`) for zero-build custom panels using `definePanel` / `PanelVariableHandle`. |
-| Any other name under `vsil/` (other files of the directory, another letter case, `..` and encoded paths) | 404. Only these four names are served, and no path is built from the request. |
+| Any other name under `vsil/` (other files of the directory, another letter case, `..` and encoded paths) | 404. Only the 9 allowlisted static names above and manifest-registered `chunks/chunk-*.mjs` files are served, and no path is built from the request. |
 | The files are not built (in the repository, `build/gui-client/`) | 404 that names the two core bundle files (`vehicle-sil-gui-client.mjs` and `vehicle-sil-gui-elements.mjs`) and says what to run (`npm ci && npm run build:client` in `gui/web` of the repository; unpack the tools archive again). The server looks again at each request, so a build made after it started is found. At the first such request it also writes the same on stderr, with the two places it looked. The tools archive has the files inside the GUI. |
 
 ### CSP restrictions
@@ -163,7 +165,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 - If neither the URL nor sessionStorage has a token, `takeToken` returns `null`, so the screen tells the user to open the URL the server printed.
 - When the screen's router rewrites the URL, `#token=` is lost, so call `takeToken` before routing starts.
 - Do not put the token in a URL query, in logs or on the screen.
-- If the token is rejected, open the screen again from the new URL the server printed.
+- If the token is rejected, open the screen again from the new URL the server printed. Pasting a new `#token=...` URL into an already-open tab on the same port only changes the URL fragment without reloading, so open it in a new tab or reload the page after pasting.
 
 ### Use a development server
 
@@ -245,7 +247,7 @@ The meanings of `condition.kind` are below. For the meanings of the values of `b
 
 ### Styling parts and subscribing to write events
 
-`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` emit bubbling, composed custom events (`vsil-write-queued` and `vsil-write-result`) and update `data-write-status` (`idle`, `sending`, `queued`, `applied`, `failed`) so your page can log write outcomes, show toasts, or style pending and failed writes without replacing the parts:
+`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` emit bubbling, composed custom events (`vsil-write-queued` and `vsil-write-result`) and update `data-write-status` (`idle`, `sending`, `queued`, `applied`, `not-applied`, `unknown`) so your page can log write outcomes, show toasts, or style pending and failed writes without replacing the parts:
 
 ```js
 // Subscribe directly on a part or on a parent container (both events bubble and are composed).
@@ -285,7 +287,8 @@ Control and variable parts render reason text in `<small class="vsil-why">` and 
   outline: 1px solid light-dark(#1b7a3d, #6ee7a0);
   outline-offset: 2px;
 }
-[data-write-status='failed'] {
+[data-write-status='not-applied'],
+[data-write-status='unknown'] {
   outline: 1px solid light-dark(#b00020, #ff8a80);
   outline-offset: 2px;
 }
@@ -308,7 +311,7 @@ The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your o
 | Repository | `build/gui-timeline/vehicle-sil-timeline.js` and `.d.ts` (built by `npm --prefix gui/web run bundle:timeline`). The smallest page is `build/gui-timeline/example.html` |
 
 - **Opening an existing local timeline file**: when `vehicle-sil-gui` is running (including with `--web`), you can also open `http://127.0.0.1:<port>/timeline/` directly in the browser and use **Open a file** (or drag-and-drop, and **Compare baseline…**) to inspect any saved `.timeline.json` file without a token.
-- The run of a GUI server: `src` is `/` and top-level `timeline_url` of the session summary (`front.timelineUrl` / `session.timelineUrl` in the library), or fetch the JSON directly with `await front.timeline()`. Without a script, put the element inside `<vsil-timeline>` (a part of the client library, as in `examples/gui_starter/index.html`): it fetches the timeline JSON through the authenticated client (`client.timeline()`) and assigns `data` (and `hidden`) on the inner `<vehicle-sil-timeline>`, aborts in-flight fetches and clears `data = null` when `client.timelineUrl` becomes `null`, and sets `data-timeline="missing-element"` with a one-time console warning if `<vehicle-sil-timeline>` has not been defined yet (switching to `shown` once defined). Other attributes remain yours.
+- The run of a GUI server: `src` is `/` and top-level `timeline_url` of the session summary (`front.timeline_url` / `session.timelineUrl` in the library), or fetch the JSON directly with `await front.timeline()`. Without a script, put the element inside `<vsil-timeline>` (a part of the client library, as in `examples/gui_starter/index.html`): it fetches the timeline JSON through the authenticated client (`client.timeline()`) and assigns `data` (and `hidden`) on the inner `<vehicle-sil-timeline>`, aborts in-flight fetches and clears `data = null` when `client.timeline_url` becomes `null`, and sets `data-timeline="missing-element"` with a one-time console warning if `<vehicle-sil-timeline>` has not been defined yet (switching to `shown` once defined). Other attributes remain yours.
 - Token: the element sends its `token` property, else the token that the GUI's screens keep in the tab (`takeToken` of the library keeps it there), with `Authorization: Bearer`. Without a token the server answers 401, and the element says so.
 - `src` must be on the page's own server (the same origin). The element does not follow a redirect, so that the token and the headers do not go to another address: it says that the address redirected. For a file from elsewhere, fetch it yourself and give it to `data`.
 - The element works even under a CSP that allows no inline style (`style-src 'self'`; the GUI server's is less strict): its CSS is a constructable style sheet, not a `<style>` element.

@@ -8,7 +8,7 @@
 
 | 知りたいこと | 節 |
 | --- | --- |
-| パッケージのエントリーポイント（`src/index.ts`、`./elements`、`./timeline`、フレームワーク型アダプタ、`testing`、`internal`） | [エントリーポイント](#エントリーポイント) |
+| パッケージのエントリーポイント（`src/index.ts`、`./ui`、`./can`、`./low`、`./protocol`、`./elements`、`./panel`、`./vite`、`./timeline`、フレームワーク型アダプタ、`testing`、`internal`） | [エントリーポイント](#エントリーポイント) |
 | 公開エクスポートのグループ別全一覧 | [公開 API](#公開-api) |
 | `createClient()` での接続、`Readable`、タイムアウト、`raw` キー、通信差し替え | [基本の使い方](#基本の使い方) |
 | 値の watch、4 段階 `enqueue()` / `write()`、仮想時間連動ウォッチドッグ | [ECU の変数](#ecu-の変数) |
@@ -29,37 +29,43 @@
 | `src/panel.ts` | `@vehicle-sil/gui-client/panel` | ダッシュボード用カスタムパネル補助（`definePanel`、`mountPanel`、`createPanelVariableHandle`、`PanelContext`、`DashboardPanelProps`） |
 | `src/vite.ts` | `@vehicle-sil/gui-client/vite` | ゼロ依存の Vite 開発プロキシ補助（`vehicleSilViteProxy`、`DEFAULT_VEHICLE_SIL_GUI_TARGET`、`VEHICLE_SIL_PROXY_PATHS`） |
 | `../timeline/vehicle-sil-timeline.js`（`timeline/vehicle-sil-timeline.mjs`） | `@vehicle-sil/gui-client/timeline` | `<vehicle-sil-timeline>` 要素（DOM がある環境）、名前付きヘッドレス解析関数（`readTimeline`、`readFaults`、`buildModel`、`modelMetadata`、`valueAt`、`isFaultActiveAt`、`decodeJ1939Id`、`filterCanFrames`、`filterEcuEvents`、`TIMELINE_MESSAGES`）、および要素・イベント・モデル型（[docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」） |
-| `types/frameworks/react.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
-| `types/frameworks/vue.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
-| `types/frameworks/svelte.d.ts`（`dist/empty.js`） | `@vehicle-sil/gui-client/svelte` | `AllElementContracts` から導出された Svelte 5 向け型専用の `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし） |
+| `types/frameworks/react.d.ts`（`dist/empty.mjs`） | `@vehicle-sil/gui-client/react` | `AllElementContracts` から導出された React 18/19 向け型専用の JSX 要素宣言（`react` への実行時依存なし） |
+| `types/frameworks/vue.d.ts`（`dist/empty.mjs`） | `@vehicle-sil/gui-client/vue` | `AllElementContracts` から導出された Vue 3 向け型専用の `GlobalComponents` 宣言（`vue` への実行時依存なし） |
+| `types/frameworks/svelte.d.ts`（`dist/empty.mjs`） | `@vehicle-sil/gui-client/svelte` | `AllElementContracts` から導出された Svelte 5 向け型専用の `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし） |
 | `src/testing/index.ts`（リポジトリ内のみ） | `@vehicle-sil/gui-client/testing` | テスト用ヘルパー（`FakeWebSockets`、`FakeHttp`、プロトコルフィクスチャ / 例の読み込み、`sessionViewFrom`） |
 | `src/internal.ts`（リポジトリ内のみ） | `@vehicle-sil/gui-client/internal` | **互換の保証外**。内部のクラスとパーサー。アプリでは使わない |
 
 - `testing` と `internal` は公開 npm パッケージに含まれません。
-- 公開 API は狭く保ちます（追加は互換を保ち、削除は互換を壊すため）。公開エントリーポイントに足りないものがあるときは、`internal` に頼らず `src/index.ts` へ追加するかを決めます。
+- 公開 API は狭く保ちます（追加は互換を保ち、削除は互換を壊すため）。公開エントリーポイントに足りないものがあるときは、`internal` に頼らず、ルート `src/index.ts` を 5 ランタイム export に保ったまま用途別の公開サブパス（`./ui`、`./can`、`./low`、`./protocol`、`./elements`、`./panel`、`./vite`）のどこへ追加するかを決めます。
 
 ## 公開 API
 
-`src/index.ts` が公開する名前をグループごとに挙げます。括弧の中はそのオブジェクトの主なメンバーです。
+公開パッケージの各エントリーポイント（`@vehicle-sil/gui-client` と目的別サブパス）が公開する名前をグループごとに挙げます。括弧の中はそのオブジェクトの主なメンバーです。
 
 ### クライアント
 
+`@vehicle-sil/gui-client/low` から公開されます。
+
 | 種類 | 名前 |
 | --- | --- |
-| 関数（`@vehicle-sil/gui-client/low`） | `createClient(options)`、`createFrontWithTransport(options?)`、`getLowClient(front)` |
+| 関数 | `createClient(options)`、`createFrontWithTransport(options?)`、`getLowClient(front)` |
 | 型 | `ClientOptions`（`baseUrl`、`token`、`origin`、`http`、`socket`、`answerTimeoutMs`、`batchMs`、`watchPeriodMs`、`onError`） |
 | 型 | `GuiClient`（`connection`、`session`、`run`、`time`、`variables`、`can`、`app`、`limits`、`connect()`、`close()`、`loadApp()`、`configs()`、`config(file)`、`check()`、`describe()`、`saveConfig()`、`saveScenario()`、`prepare()`、`connections()`、`dashboard(file)`、`scenarios(file)`、`recording()`、`canMonitor()`、`startCanMonitor()`、`waitCanMonitorReady()`、`stopCanMonitor()`、`getCanSummary()`、`queryCanFrames()`、`getCanBuckets()`、`getCanLatest()`、`queryCanJ1939Messages()`、`getCanJ1939MessageDetail()`、`listCanCodecs()`、`registerCanCodec()`、`unregisterCanCodec()`、`decodeCanRow()`、`decodeCanBatch()`、`createCanExport()`） |
 | 定数 | `DEFAULT_LIMITS` |
 
 ### 正面の口
 
+`@vehicle-sil/gui-client` から公開されます（`ActionError` は同一クラスとして `@vehicle-sil/gui-client/low` からも再公開されます）。
+
 | 種類 | 名前 |
 | --- | --- |
 | 関数 | `connect(serverUrlOrOptions?, options?)`、`createFront(options?)`、`watch(source, fn)`、`until(source, test, options?)` |
 | クラス | `ActionError`（`code`、`message`、`outcome`、`findings`） |
-| 型 | `ConnectOptions`（公開接続設定 + `waitForSync`、`http`/`socket` 不可）、`CreateFrontOptions`、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`status`、`clock`、`controls`、`scenario`、`timeline_url`、`timelines`、`runtime`、`outside`、`can`、`canMonitor.{status,start,ready,stop}`、`createManualInputs()`、`createLaunchDraft()`、`createSpeedPreference()`、`createRunInputLifetime()`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`variables()`、`enqueueVariables()`、`writeVariables()`、`scenarios()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`（`run_id` を含む）、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FlatVariableWrites`、`FrontQueuedOperation`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
+| 型 | `ConnectOptions`（公開接続設定 + `waitForSync`、`http`/`socket` 不可）、`CreateFrontOptions`、`UntilOptions`（`timeoutMs`、`signal`、`failIf`）、`Front`（`status`、`clock`、`controls`、`scenario`、`peers`、`timeline_url`、`timelines`、`runtime`、`outside`、`can`、`canMonitor.{status,start,ready,stop}`、`createManualInputs()`、`createLaunchDraft()`、`createSpeedPreference()`、`createRunInputLifetime()`、`sweep()`、`synced()`、`timeline()`、`dashboard()`、`prepare()`、`configs()`、`recording()`、`run`、`time`、`variable()`、`variables()`、`enqueueVariables()`、`writeVariables()`、`scenarios()`、`saveScenario()`、`connections()`、`check()`、`readConfig()`、`describeAgain()`、`saveConfig()`、`close()`）、`FrontStatus`（`run_id` を含む）、`FrontResult`、`FrontClock`、`FrontControls`、`Control`、`Reason`、`FrontScenario`、`FrontRun`（`start()`、`ready()`、`done()`、`stop()`、`forceStop()`）、`FrontTime`、`FrontVariable`、`FlatVariableWrites`、`FrontQueuedOperation`、`FrontWriteOptions`、`QueuedWrite`、`WriteResult`、`VariableView`（`info` を含む）、`Intent`、`Outside`、`ConnectEntry`、`ConnectTarget`、`ConnectListError`、`Link`、`RunState`、`EndKind`、`Pacing`、`OperationName`、`RuntimeStatus` |
 
 ### トークン
+
+`@vehicle-sil/gui-client/low` から公開されます。
 
 | 種類 | 名前 |
 | --- | --- |
@@ -71,6 +77,8 @@
 
 ### 接続（読むだけ）
 
+`@vehicle-sil/gui-client/low` から公開されます。
+
 | 種類 | 名前 |
 | --- | --- |
 | 型 | `ClientConnection`（`state`、`epoch`、`failures`、`lastClose`、`tryAgainReason`、`onBatch`、`onUnreadable`） |
@@ -79,10 +87,12 @@
 
 ### セッションのコピー
 
+`@vehicle-sil/gui-client/low` から公開されます。
+
 | 種類 | 名前 |
 | --- | --- |
 | 型 | `ClientSession`（`session`、`currentTarget`、`runSwitchSeq`、`currentInstance`、`ready`、`allowed`、`runtime`、`timelines`、`lastEventAt`、`notices`、`rejected`、`incompatible`、`onMessages`、`report`、`dismissNotice`） |
-| 型 | `Notice`、`SessionView`、`ParticipantView`、`LauncherView`、`LogLine`、`LogSource`、`TimeView`、`CommandView`、`RunOutcome`、`LauncherAnswer` |
+| 型 | `Notice`、`SessionView`、`ScenarioView`、`ParticipantView`、`LauncherView`、`LogLine`、`LogSource`、`TimeView`、`CommandView`、`RunOutcome`、`LauncherAnswer` |
 | 関数 | `runOutcome`、`phaseIndex`、`isHolding`、`isLauncherAlive`、`isLauncherFinishing`、`isRunActive`、`isSessionRunning`、`isScenarioHandedOver`、`isScenarioRunning`、`launcherAnswer` |
 
 `ClientSession.allowed` は、GUI サーバーがいま受けるものです（`start`、`stop`、`force`、`save`。それぞれ `ok`、理由のコード `reason`、文 `message`。サーバーが言うまでは `null`）。`SessionView.launcherState` は、ランチャーの最後の `state` イベントです（実行の状態と、いま受けるもの。`rev` の大きい方が勝ちます。届くまでは `null`）。`launcherAnswer(launcherState, name)` は、1 つの操作（`write`、`pause` など）について、それが言うことを読みます: `reason`（受けるなら `null`）と `caution`。まだ言っていないランチャー（`state` がまだない、その操作の項目がない）は、受けないものとします（`unsupported`）。正面の口の `controls` と `variables.bind` は、これでランチャーを読みます。
@@ -95,6 +105,8 @@
 
 ### 実行の操作
 
+`@vehicle-sil/gui-client/low` から公開されます。
+
 | 種類 | 名前 |
 | --- | --- |
 | 型 | `ClientRun`（`starting`、`stopping`、`currentStopping`、`stopWhileStarting`、`error`、`start`、`stop`、`forceStop`） |
@@ -103,6 +115,8 @@
 `currentStopping` は現在のセッションまたは開始を対象とする応答待ちの停止だけを示し、`stopping` は前の実行の停止も含みます。停止と強制停止は、把握しているセッションとインスタンスを対象にします。確認画面は確認時の `RunTarget` を `front.run.forceStop(target)` に渡せます。対象が変わった場合や新しい開始が応答待ちの場合は断ります。このクライアントの開始中に停止を頼んだ場合は開始の応答を待ちます。応答が失われた場合は停止を送らず、その旨をエラーで知らせます。再試行する前に現在の実行を確認してください。同じクライアントからの重複した開始は断ります。
 
 ### 時間
+
+`@vehicle-sil/gui-client/low` から公開されます。
 
 | 種類 | 名前 |
 | --- | --- |
@@ -113,6 +127,8 @@
 `front.time` と `client.time` は、把握している実行 ID とサーバーの識別子をコマンドに付けます。実行が切り替わった場合、サーバーはランチャーに送る前にコマンドを拒否します。画面は操作ボタンを描画した時点の `RunTarget` を `front.time` に渡せ、その対象が現在の実行と一致しなければクライアントが操作を拒否します。
 
 ### ECU の変数の API
+
+`@vehicle-sil/gui-client/low` から公開されます（共通変数データ型 `VariableInfo`、`VariablePeer`、`VariableReading`、`VariableRef`、`VariableValue`、`OperationView`、`OperationPeer`、`WriteWaitOptions`、`WriteAppliedWaitOptions` は `@vehicle-sil/gui-client` からも型公開されます）。
 
 | 種類 | 名前 |
 | --- | --- |
@@ -125,37 +141,45 @@
 
 ### ライブ CAN トレース（`client.can`）とサーバー側 CAN 照会（`createCanQueryController`）
 
+`ClientCan` は `@vehicle-sil/gui-client/low` から公開され（共通のライブ CAN 型は `@vehicle-sil/gui-client` と `@vehicle-sil/gui-client/can` からも公開）、照会コントローラー・デコードキャッシュ・一括デコード・エクスポート・フレーム/J1939 補助は `@vehicle-sil/gui-client/can` から公開されます（`normalizeCanMonitorRegistryUri` は `@vehicle-sil/gui-client/protocol`）。
+
 | 種類 | 名前 |
 | --- | --- |
-| 型 | `ClientCan`（`state()`、`subscribe()`、`watch()`、`clear()`）、`CanSnapshot`、`CanFrame`、`CanRawFrame`、`CanWatchOptions`、`CanVisibilityState`、`CanSummary`、`CanDropCounts`、`CanNetworkDrops`、`CanState` |
-| 型（照会コントローラー・デコードキャッシュ） | `CanQueryController`、`CanQueryClient`、`CanQueryControllerOptions`、`CanQueryState`、`CanQueryProgress`、`CanQueryMode`、`CanQueryFetchOptions`、`CanFramePredicate`、`CanBucketsLoadOptions`、`CanLatestLoadOptions`、`CanRowDecodeCache`、`CanRowDecodeCacheOptions`、`CanRowDecodeBatchClient`、`CanRowDecodeSummary`、`CanRowDecodedSignalSummary`、`CanDecodeMode`、`CanMonitorStartOptions`、`CanMonitorReadyOptions` |
-| 関数 | `createCanQueryController`、`createCanRowDecodeCache`、`normalizeCanMonitorRegistryUri`、`createLazyCanFrame`、`decodeCanRawFrameJ1939`、`formatCanRawFrameData`、`formatCanRawFrameId`、`isCanFrameExtended`、`isCanFrameFd`、`isCanFrameRtr`、`decodeJ1939Id`、`decodeJ1939Cached`、`formatCanDataHex`、`formatCanIdHex`、`formatCanIdHexCached`、`parseCanHexId`（`J1939Decoded`、`J1939DaKind`） |
-| 定数 | `CAN_WATCH_PERIOD_MS`（`100`）、`MAX_WINDOW_ROWS`（`4_000`）、`MAX_CLIENT_CAN_FRAMES`（`4_000`）、`J1939_DECODE_CACHE_CAPACITY`（`2_048`）、`CAN_FLAG_EXTENDED`、`CAN_FLAG_RTR`、`CAN_FLAG_FD`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT`、`DEFAULT_CAN_MAX_PREDICATE_PAGES`、`DEFAULT_J1939_LIVE_REFRESH_MS`（`250`）、`DEFAULT_DECODE_CACHE_MAX_ENTRIES`（`8_192`）、`MAX_DECODE_BATCH_ITEMS`（`500`）、`DEFAULT_DECODE_MAX_SIGNALS`（`6`） |
+| 型（`./low`。`Can*` は `.` と `./can` にも公開） | `ClientCan`（`state()`、`subscribe()`、`watch()`、`clear()`）、`CanSnapshot`、`CanFrame`、`CanRawFrame`、`CanWatchOptions`、`CanVisibilityState`、`CanSummary`、`CanDropCounts`、`CanNetworkDrops`、`CanState` |
+| 型（`.`、`./low`） | `CanMonitorStartOptions`、`CanMonitorReadyOptions` |
+| 型（`./can`） | `CanQueryController`、`CanQueryClient`、`CanQueryControllerOptions`、`CanQueryState`、`CanQueryProgress`、`CanQueryMode`、`CanQueryFetchOptions`、`CanFramePredicate`、`CanBucketsLoadOptions`、`CanLatestLoadOptions`、`CanRowDecodeCache`、`CanRowDecodeCacheSink`、`CanRowDecodeCacheSnapshot`、`CanRowDecodeBatchClient`、`CanRowDecodeSummary`、`CanRowDecodedSignalSummary`、`CanDecodeMode`、`CanLatestEntry`、`CanPayloadDiff` |
+| 関数・クラス（`./can`） | `createCanQueryController`、`createCanRowDecodeCache`、`decodeCanBatch`、`exportCan`、`CanLatestAccumulator`、`createLazyCanFrame`、`decodeCanRawFrameJ1939`、`formatCanRawFrameData`、`formatCanRawFrameId`、`isCanFrameExtended`、`isCanFrameFd`、`isCanFrameRtr`、`decodeJ1939Id`、`decodeJ1939Cached`、`formatCanDataHex`、`formatCanIdHex`、`formatCanIdHexCached`、`matchesRawCanId`、`matchesJ1939Pgn`、`parseCanHexId`（`J1939Decoded`、`J1939DaKind`） |
+| 定数（`./can`） | `CAN_WATCH_PERIOD_MS`（`100`）、`MAX_WINDOW_ROWS`（`4_000`）、`MAX_CLIENT_CAN_FRAMES`（`4_000`）、`J1939_DECODE_CACHE_CAPACITY`（`2_048`）、`CAN_FLAG_EXTENDED`、`CAN_FLAG_RTR`、`CAN_FLAG_FD`、`DEFAULT_CAN_QUERY_PAGE_SIZE`、`DEFAULT_CAN_SCAN_LIMIT_CHUNKS`、`DEFAULT_CAN_BUCKET_COUNT`、`DEFAULT_CAN_MAX_PREDICATE_PAGES`、`DEFAULT_CAN_MAX_SCAN_HOPS`、`DEFAULT_J1939_LIVE_REFRESH_MS`（`250`）、`DEFAULT_DECODE_CACHE_MAX_ENTRIES`（`8_192`）、`MAX_DECODE_BATCH_ITEMS`（`500`）、`MAX_CAN_CODEC_DECODE_BATCH_ITEMS`（`2_000`）、`MAX_CAN_LATEST_KEYS` |
 
 `client.can`（`createCanQueryController` とともに `/can` ライブ CAN モニター画面の基盤となっています）は、`watch()` が有効な間だけ `watch_can` / `unwatch_can` で遅延購読し、実行ごとに遅延整形のコンパクトなレコードを 4,000 行のスライディングウィンドウに保持し、WebSocket 更新の `ring_log_backed`・`kept_frames`・`oldest_seq` を `CanSnapshot`（`ringLogBacked`、`serverTailEvicted`、`droppedTotal`）へそのまま投影して、再接続や実行切り替え後も自動で再購読します。`createCanQueryController` はこのライブ末尾とキャンセル可能な REST ページング（`GET /api/runs/{run_id}/can/{summary,frames,buckets,latest,j1939/messages,j1939/messages/{seq}}` に対する `getCanSummary`、`queryCanFrames`、`getCanBuckets`、`getCanLatest`、`queryCanJ1939Messages`、`getCanJ1939MessageDetail`）、疎スキャン継続（`scan_limited`）、複合 `(at_ns, seq)` カーソルによる J1939 再構成メッセージページングとオンデマンド構成フレーム詳細取得、空ページをまたぐ継続カーソル管理付きの上限付きクライアント側述語走査（`predicate`、`maxPredicatePages`）、時間バケット密度表示、時刻ジャンプ（`jumpToTime` / `jumpJ1939ToTime`。任意の `contextBefore` によるフォーカス前コンテキスト取得を含む）、および保持済み記録全体の ID 別最新値要約を実行中・完了後をまたいで組み合わせます。
 
 ### 変数とコンポーネントの接続（`bind`）
 
+`client.variables.bind` とその接続型・`isWriteError`・`DROPPED_MESSAGE` は `@vehicle-sil/gui-client/low` から公開され、状態組み立て・数値検証用の純粋関数は `@vehicle-sil/gui-client/ui` から公開されます（`ValueCondition`、`WriteBlock`、`WriteOutcomePhase`、`WriteStatus`、`WriteValue` は `.`・`./low`・`./ui` から型公開されます）。
+
 | 種類 | 名前 |
 | --- | --- |
-| メソッド | `client.variables.bind(ref, options)` |
-| 型 | `BindOptions`（`periodMs`、`history`、`needsRange`、`needsValue`、`visible`） |
-| 型 | `VariableBinding`（`ref`、`state`、`history()`、`write(value)`、`reject(message)`、`clearInvalid()`、`setVisible(visible)`、`close()`） |
-| 型 | `BoundVariable`（`ref`、`info`、`reading`、`availability`、`condition`、`block`、`launcherReason`（`Reason`）、`writeStatus`、`pending`） |
-| 型 | `ValueCondition`、`WriteBlock`、`WriteStatus`、`WriteValue`、`NumberValidationProblem`、`NumberValidationResult` |
-| 関数 | `isWriteError`、`hasRange`、`sameEditableSchema`、`normalizeNumberText`、`validateVariableNumber`、`parseVariableNumber` |
-| 関数 | `valueCondition`（`ConditionInput`）、`writeBlock`（`WriteBlockInput`） |
-| 定数 | `DROPPED_MESSAGE` |
+| メソッド（`./low`） | `client.variables.bind(ref, options)` |
+| 型（`./low`） | `BindOptions`（`periodMs`、`history`、`needsRange`、`needsValue`、`visible`）、`VariableBinding`（`ref`、`state`、`history()`、`write(value)`、`reject(message)`、`clearInvalid()`、`setVisible(visible)`、`close()`）、`BoundVariable`（`ref`、`info`、`reading`、`availability`、`condition`、`block`、`launcherReason`（`Reason`）、`writeStatus`、`pending`） |
+| 型（`.`、`./low`、`./ui`） | `ValueCondition`、`WriteBlock`、`WriteOutcomePhase`、`WriteStatus`、`WriteValue` |
+| 型（`./ui`） | `NumberValidationProblem`、`NumberValidationResult`、`ConditionInput`、`WriteBlockInput` |
+| 関数（`./low`） | `isWriteError` |
+| 関数（`./ui`） | `hasRange`、`sameEditableSchema`、`normalizeNumberText`、`validateVariableNumber`、`parseVariableNumber`、`valueCondition`、`writeBlock` |
+| 定数（`./low`） | `DROPPED_MESSAGE` |
 
 `valueCondition`、`writeBlock`、`hasRange`、`sameEditableSchema`、`normalizeNumberText`、`validateVariableNumber`、`parseVariableNumber` は、`bind` や数値入力部品が状態の組み立てと送信前検証に使う純粋な関数です。
 
 ### `Readable`（読み取り専用の値）
+
+`@vehicle-sil/gui-client` と `@vehicle-sil/gui-client/low` から型公開されます。
 
 | 種類 | 名前 |
 | --- | --- |
 | 型 | `Readable<T>`（`get()`、`subscribe(fn)`） |
 
 ### 差し替え用の API
+
+`@vehicle-sil/gui-client/low` から公開されます。
 
 | 種類 | 名前 |
 | --- | --- |
@@ -168,13 +192,13 @@
 
 | 種類 | 名前 |
 | --- | --- |
-| クラス | `HttpError`（`status`、`statusText`、`problem`、`timedOut`） |
-| クラス | `ProtocolError` |
-| 関数 | `errorMessage` |
+| クラス（`@vehicle-sil/gui-client/low`） | `HttpError`（`status`、`statusText`、`problem`、`timedOut`） |
+| クラス（`@vehicle-sil/gui-client/protocol`） | `ProtocolError` |
+| 関数（`@vehicle-sil/gui-client/low`） | `errorMessage` |
 
 ### サーバーの API の型と読み取り
 
-`gui/protocol` が決める形の型と、サーバーの API を自分で読むときに使う読み取り関数です。
+`@vehicle-sil/gui-client/protocol` から公開されます（主要な高水準の結果・設定・ダッシュボード・シナリオ型は `@vehicle-sil/gui-client` からも型公開されます）。`gui/protocol` が決める形の型と、サーバーの API を自分で読むときに使う読み取り関数です。
 
 | 対象 | 名前 |
 | --- | --- |
@@ -189,17 +213,20 @@
 | エラーの形 | `ServerProblem` |
 | 指摘 | `Finding`、`Severity` |
 | ランチャーのキーと通信量 | `FromLauncher`、`LauncherFields`、`RunTraffic`、`TrafficNetwork`、`TrafficParticipant`、`TrafficUnplaced`、`ParticipantRole`、`OutsideState` |
-| セッションのコピーの `SessionView.scenario` | `ScenarioView` |
+| セッションのコピーの `SessionView.scenario`（`@vehicle-sil/gui-client/low`） | `ScenarioView` |
 
 ### 自作画面の波形・変数編集・シナリオ補助・カスタムパネル
 
+波形・変数編集・モーメンタリ・シナリオ・起動ドラフト・バスゲート補助は `@vehicle-sil/gui-client/ui` から、カスタムダッシュボードパネルの登録補助と型は `@vehicle-sil/gui-client/panel` から公開されます。
+
 | 種類 | 名前 |
 | --- | --- |
-| 関数 | `createWaveforms(clientOrFront, options?)`、`createVariableEditor(front, ref, options?)` |
-| 関数（シナリオ補助） | `checkSelectionGuidance`、`caseOptionsFor`、`buildScenarioParamRows`、`parseScenarioParamText`、`controlKindFor`、`coerceSelectParamValue`、`normalizeProvenance`、`formatParamValue`、`isParamRecord` |
-| 関数（バスゲート補助） | `busGateVariableName`、`parseBusGateVariable`、`isBusGateVariableName`、`discoverPeerBusGates`、`discoverBusGateNetworks`、`computeBusGateState`、`busGateWritesForMode` |
-| 定数（バスゲート補助） | `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES` |
-| 型 | `Waveforms`、`WaveformSeries`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`CaseOption`、`ParamControlKind`、`ParamProvenance`、`ParamRow`、`SelectionGuidance`、`BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter`、`DashboardPanelProps` |
+| 関数（`./ui`） | `createWaveforms(clientOrFront, options?)`、`createVariableEditor(front, ref, options?)`、`createMomentary(front, ref, options?)`、`bindMomentary(control, element, options?)` |
+| 関数（シナリオ補助、`./ui`） | `checkSelectionGuidance`、`caseOptionsFor`、`buildScenarioParamRows`、`parseScenarioParamText`、`controlKindFor`、`coerceSelectParamValue`、`normalizeProvenance`、`formatParamValue`、`isParamRecord` |
+| 関数（バスゲート補助、`./ui`） | `busGateVariableName`、`parseBusGateVariable`、`isBusGateVariableName`、`discoverPeerBusGates`、`discoverBusGateNetworks`、`computeBusGateState`、`busGateWritesForMode` |
+| 定数（バスゲート補助、`./ui`） | `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES` |
+| 型（`./ui`） | `Waveforms`、`WaveformSeries`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`MomentaryControl`、`MomentaryOptions`、`MomentaryState`、`BindMomentaryOptions`、`CaseOption`、`ParamControlKind`、`ParamProvenance`、`ParamRow`、`SelectionGuidance`、`BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter` |
+| 関数・型（`./panel`） | `definePanel`、`mountPanel`、`createPanelVariableHandle`、`DashboardPanelProps`、`PanelContext`、`PanelVariableHandle`、`PanelVariableSnapshot` |
 
 `createWaveforms` は `Front` と `GuiClient` のどちらでも受け取り、選択順に各信号の履歴を返します。`setSignals()` には `"ECU.variable"` 文字列または `VariableRef` を渡せます。選択を変更しても共通の信号の履歴を保持し、実行が替わると履歴を消します。既定は信号ごとに 600 点です。点の描画と別タブ間の同期は画面で行います。
 
@@ -594,7 +621,7 @@ throttle.close();
 - 自分のファイルのほかは import しない（`eslint.config.js` が止める。動的な `import()` も、テスト用のヘルパーのほかでは止める。`tsconfig.json` の `rootDir` で、`src/` の外も止まる）。
 - ブラウザにしかないもの（`window`、`document`、`localStorage` など）を使わない。必要なものは設定（`ClientOptions`）で受け取る。
 - 人に見せる文（`TimeFailure.message` など）は英語。画面の言葉にするのはラッパーの役目（`kind` などの機械が読むフィールドから作る）。
-- 公開 API を追加したら、`src/index.ts` と上の「[公開 API](#公開-api)」の表に追加し、[gui/client/README.ja.md](../../gui/client/README.ja.md) と [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) を合わせる。
+- 公開 API を追加したら、ルート `src/index.ts` は 5 ランタイム export のまま維持し、用途別に `./ui`・`./can`・`./low`・`./protocol`・`./elements`・`./panel`・`./vite` へ追加したうえで、上の「[公開 API](#公開-api)」の表と [gui/client/README.ja.md](../../gui/client/README.ja.md)・[ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) を合わせる。
 
 ## テスト
 
@@ -603,7 +630,7 @@ throttle.close();
 | コマンド | 内容 |
 | --- | --- |
 | `npm run test:client` | 型の検査（`tsc -p ../client`）と単体テスト（Vitest。ライブラリは Node の上で Angular なしに動く。`src/elements` の部品はヘッドレスの Chromium で動く） |
-| `npm run build:client` | 1 つの ESM のファイルにまとめ、部品はそれを import する 2 つ目のファイルにまとめる（esbuild） |
+| `npm run build:client` | ブラウザ向け 7 つの ESM 入口・共通 `chunks/`・`vehicle-sil-elements.css`・`panel.d.ts` をまとめる（esbuild） |
 | `npm run pack:client` | `@vehicle-sil/gui-client` の `.tgz` を作成し（`gui/client/pack.mjs`）、Node からの import と `nodenext`/`bundler` の TypeScript 例を検査する |
 | `npm run verify:consumers` | 実 `.tgz` を隔離展開し、Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5 の型検査（`@ts-expect-error` 負例含む）と Chromium 実マウントスモークを実行する |
 | `npm run test:timeline` | `<vehicle-sil-timeline>` バンドルの同期とビューアー単体テストを検証する |
@@ -618,7 +645,7 @@ throttle.close();
 
 | 知りたいこと | ドキュメント |
 | --- | --- |
-| 入門、正面の口 `connect()`、レシピ、17 部品、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
+| 入門、正面の口 `connect()`、レシピ、21 部品、v0.12.0 からの移行、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
 | GUI に自分のコードを足す道（カスタムパネル、自分の画面、ツール）の使い分け | [docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面を作る) の「自分の画面を作る」 |
 | 自分の画面を作り、GUI サーバーに配信させる手順 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | サーバーの API（HTTP と WebSocket の形、バージョンと互換のルール、認証） | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) |

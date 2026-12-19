@@ -535,7 +535,7 @@ sections:
   });
   ```
 
-- TypeScript のカスタムパネルでは、`import type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'` で型を付けられます。ゼロビルドの JavaScript パネルをローカルの `tsc --noEmit --checkJs` で型検査するには、`tsconfig.json` で `/vsil/panel.d.ts` と `/vsil/vehicle-sil-gui-client.mjs` の両方を `./tools/current/client/panel.d.ts` へ割り当ててください（`panel.d.ts` 先頭の `tsconfig.json` 例を参照）。
+- TypeScript のカスタムパネルでは、`import type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'` で型を付けられます。ゼロビルドの JavaScript パネルをローカルの `tsc --noEmit --checkJs` で型検査するには、`tsconfig.json` で `/vsil/panel.d.ts` と `/vsil/vehicle-sil-gui-panel.mjs` の両方を `./tools/current/client/panel.d.ts` へ割り当ててください（`panel.d.ts` 先頭の `tsconfig.json` 例を参照）。
 - パネルは自分で何も import せずに、`front`（例: `front.variable(ref)`）または `client`（`client.variables.watch(...)`、`client.variables.write(...)`）を直接使うこともできます。
 - `definePanel` / `mountPanel` を使う場合、`PanelVariableHandle.subscribe()` と `ctx.signal` は要素がページから外れたり再読み込みされたりするときに自動解除されます。生の custom element で `client.variables.watch(...)` を直接使う場合は、`disconnectedCallback` で `close()` してください。
 - モジュールを読み込めない、`panel:` の名前の要素が定義されていない、要素を作れないときは、その場所に理由を表示します（ほかのコンポーネントは描きます）。

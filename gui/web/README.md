@@ -46,7 +46,7 @@ Run these in `gui/web/`. Each reports success or failure through its exit code.
 | `npm run test:protocol-contract` | Validates `../client` request/frame builders and readers against generated OpenAPI 3.1 and WebSocket JSON Schemas in `../../build/gui-protocol/` (run by `scripts/verify-gui.py`)     |
 | `npm run test:timeline`          | Builds `../../build/gui-timeline/` and `../timeline/src/styles.ts`, then runs the type check (`tsc`) and unit tests of the timeline element (`../timeline/src/`) (Node's test runner) |
 | `npm run bundle:timeline`        | Builds `../timeline/src/styles.ts` and the self-contained `../../build/gui-timeline/` directory from `../timeline/src/` and `../timeline/timeline.css` via `../timeline/build.mjs`    |
-| `npm run build:client`           | Bundles the client library and the parts into two ESM files                                                                                                                           |
+| `npm run build:client`           | Bundles the 7 browser ESM entrypoints, shared `chunks/`, CSS, and `panel.d.ts`                                                                                                        |
 | `npm run pack:client`            | Packs the client library as a typed npm package                                                                                                                                       |
 | `npm run lint`                   | ESLint (angular-eslint). Warnings also fail                                                                                                                                           |
 | `npm run format:check`           | Checks Prettier formatting (`../client` and `../timeline` too; settings in `../.prettierrc`)                                                                                          |
@@ -56,7 +56,7 @@ Run these in `gui/web/`. Each reports success or failure through its exit code.
 | `npm run i18n:extract`           | Writes the text to translate to `build/i18n/messages.json` (`build/` at the top of the repository)                                                                                    |
 
 - `npm start` forwards `/api/` and `/ws` to the GUI server (127.0.0.1:8765) (`proxy.conf.mjs`; the port comes from the environment variable `GUI_PORT`).
-- `npm run build:client` writes `../../build/gui-client/vehicle-sil-gui-client.mjs` and `vehicle-sil-gui-elements.mjs` (the parts, which import the first). The GUI server serves both under `/vsil/`. It uses the esbuild that comes with the Angular build tools.
+- `npm run build:client` writes `../../build/gui-client/vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`, shared `chunks/chunk-*.mjs`, `vehicle-sil-elements.css`, and `panel.d.ts` (all served by the GUI server under `/vsil/`). It uses the esbuild that comes with the Angular build tools.
 - `npm run pack:client` writes `../../build/gui-client/vehicle-sil-gui-client-<version>.tgz`, then installs it to check it (`../client/pack.mjs`).
 - `npm run lint` also lints `../client` and `../timeline`, each with its own `eslint.config.js` (plain ESLint, not angular-eslint).
 - `npm run e2e` and `npm run e2e:real` need `npm run build` first.
@@ -251,7 +251,7 @@ A service exposes only read-only signals (`asReadonly()`) and methods that chang
 - Screens use the signals and methods of the wrappers in `core/session/` (`ServerConnection`, `ServerInfo`, `SimulationTime`, `RunCommands`, `EcuVariables`) and do not hold an `HttpClient` or WebSocket of their own. This keeps them on the same API you use to build your own screen (docs/howto/gui-screen.md).
 - The wrapper sends the library's HTTP requests with `HttpClient` (an interceptor adds the token).
 - The library's state is a `Readable` (`get()` and `subscribe()`). The wrapper turns it into a signal with `readableSignal` (`core/session/gui-client.ts`).
-- If the library lacks something, do not build a shortcut in the wrapper; add it to the library's public entry point (`@vehicle-sil/gui-client`).
+- If the library lacks something, do not build a shortcut in the wrapper; add it to the appropriate public `@vehicle-sil/gui-client` entry point (`./ui`, `./can`, `./low`, `./protocol`, or `./panel`, keeping root `@vehicle-sil/gui-client` at its 5 runtime exports).
 - Production code does not import `@vehicle-sil/gui-client/internal` (no compatibility guarantee) or `/testing` (lint stops it; tests may use them).
 - Whatever a subscription throws goes to Angular's `ErrorHandler`.
 
@@ -405,7 +405,7 @@ To pass locally while a translation is unfinished, add `--allow-untranslated` (C
 
 ### Types shared with the server
 
-- The shapes exchanged with the server are written only in the client library's `gui/client/src/protocol/`, as types and parsers (`read*`): the shapes the launcher decides in `launcher.ts`, those the server decides in `server.ts`. Screens import them from `@vehicle-sil/gui-client`. The reference for the shapes is `gui/protocol/README.md` and the generated schemas in `build/gui-protocol/`.
+- The shapes exchanged with the server are written only in the client library's `gui/client/src/protocol/`, as types and parsers (`read*`): the shapes the launcher decides in `launcher.ts`, those the server decides in `server.ts`. Screens import wire shapes and `read*` parsers from `@vehicle-sil/gui-client/protocol` (and high-level `Front` types from `@vehicle-sil/gui-client`). The reference for the shapes is `gui/protocol/README.md` and the generated schemas in `build/gui-protocol/`.
 - Use received JSON only after it has gone through a parser (the library parses HTTP responses and WebSocket notifications). Ignore and pass on unknown fields, notifications and events.
 - Parse session summaries and launcher events part by part. If a part that comes from the launcher, or a part that the server shrank to a limit, cannot be read, do not discard the whole.
 - Set an unreadable part to its default (`null`, empty), add its name to `unreadable`, and show "Some parts cannot be shown" in the bar.

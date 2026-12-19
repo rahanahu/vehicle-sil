@@ -287,6 +287,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         win_sha_raw = (self.win_dist / f"{top_win}.zip.sha256").read_bytes()
         self.assertTrue(b"\r" not in win_sha_raw and win_sha_raw.endswith(b"\n"))
 
+        self.assertIn("vehicle-sil-gui", pkg_common.USER_SKILLS)
+        self.assertEqual(len(pkg_common.USER_SKILLS), 5)
         for names, top in ((lin_names, top_lin), (win_names, top_win)):
             for skill in pkg_common.USER_SKILLS:
                 self.assertIn(f"{top}/skills/{skill}/SKILL.md", names)
@@ -506,6 +508,7 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         with zipfile.ZipFile(out_dir / f"{top}.zip") as zf:
             names = set(zf.namelist())
         self.assertIn(f"{top}/.gitignore", names)
+        self.assertIn("vehicle-sil-gui", pkg_common.USER_SKILLS)
         for skill in pkg_common.USER_SKILLS:
             self.assertIn(f"{top}/.agents/skills/{skill}/SKILL.md", names)
 

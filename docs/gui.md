@@ -125,7 +125,7 @@ Click **Start** at the top of the Run screen.
 
 ### Step 3: Watch and write variables
 
-Open **Variables** in the navigation. The template has a dashboard file (`simulation.live.dashboard.yaml`), so the screen shows the throttle of `Engine` (`Engine.engine.throttle`) as a slider and the engine speed (`Engine.engine.speed`) as a chart. Move the **Throttle** slider from 20 % to 40 %.
+Open **Variables** in the navigation. The template has a dashboard file (`simulation.live.dashboard.yaml`), so the screen shows the throttle of `Engine` (`Engine.engine.throttle`) as a slider and the engine speed (`Engine.engine.speed`) as a chart. Move the **Throttle** slider from 20 % to 40 % (when using your own ECUs, replace `Engine.engine.throttle` with your `<Participant>.<variable>` name).
 
 #### Verify the variables
 
@@ -155,7 +155,7 @@ Below the slider, the screen shows the virtual time at which the write was appli
 | Step | **Virtual time** advances by 100 ms (for example, from 10.175 s to 10.275 s), and the card shows "The last step advanced 100 ms (the launcher rounds a step up to whole time steps)." |
 | Resume | The state returns to **Running**, and **Virtual time** advances. |
 
-You can write on the Variables screen while paused. A write is applied in the next step, so until you step or resume, the widget shows **Accepted. Waiting for the ECU to apply it in a step**. To set a value before the first step, select **Start paused** before you start (see "[Time control](#time-control)").
+You can edit values on the Variables screen while paused. Ordinary edits stay buffered locally for that screen until you press **Step** or **Resume** (only direct queued writes such as `enqueue()` wait as **Accepted** in the ECU queue before the next step). To set a value before the first step, select **Start paused** before you start (see "[Time control](#time-control)").
 
 ### Step 5: Stop the run and exit
 

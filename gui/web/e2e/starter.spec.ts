@@ -123,7 +123,7 @@ test.describe('forever.yaml with control server', () => {
     }
   });
 
-  test('the starter runs and stops, writes and shows variables, and reports a refused operation of its own', async ({
+  test('the starter runs, pauses, steps, resumes, stops, and keeps the in-run direct-write button honest', async ({
     page,
   }) => {
     test.setTimeout(120_000);
@@ -136,6 +136,10 @@ test.describe('forever.yaml with control server', () => {
     });
     const sockets: string[] = [];
     page.on('websocket', (socket) => sockets.push(socket.url()));
+    const writePosts: string[] = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().endsWith('/api/write')) writePosts.push(req.url());
+    });
     await page.goto(server.url);
     const status = page.locator('vsil-status');
     await expect(status).toHaveAttribute('data-link', 'online');
@@ -149,32 +153,89 @@ test.describe('forever.yaml with control server', () => {
       'fastest',
     ]);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const floor = page.locator('#floor');
+    const floorNote = page.locator('#floor-note');
+    const floorError = page.locator('#floor-error');
 
-    // Nothing runs: the button of its own is refused, and says so next to itself (the parts keep to their own words)
-    await button('Throttle to 100 %').click();
-    await expect(page.locator('#floor-error')).toHaveText(/\w+/);
+    // Before a run: the in-run direct-write button is visibly disabled with an honest reason and sends no write
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await expect(floor).toHaveAttribute('data-reason', 'not-running');
+    await expect(floorNote).toBeVisible();
+    await expect(floorNote).toHaveText(/Start a run/i);
+    await floor.click({ force: true });
+    await expect(floorError).toHaveText('');
+    expect(writePosts).toHaveLength(0);
 
     await button('Start').click();
     await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
-    await expect(page.locator('#floor-error')).toHaveText(/\w+/); // still the old sentence: it is the script's to clear
 
-    // A part writes: the slider. The fake ECU raises the warning above 50, which another part shows
+    // (a) In-run direct write success + built-in slider/lamp/display parts
     const slider = page.locator('vsil-slider input');
+    const sliderOutput = page.locator('vsil-slider output');
     const warning = page.locator('vsil-value[variable="Engine.engine.warning"]');
     await expect(slider).toBeEnabled();
+    await expect(floor).toHaveAttribute('aria-disabled', 'false');
+    await expect(floorNote).toBeHidden();
     await expect(warning).toHaveAttribute('data-on', 'false');
     await slider.fill('70');
     await expect(warning).toHaveAttribute('data-on', 'true');
     await slider.fill('30');
     await expect(warning).toHaveAttribute('data-on', 'false');
-    // The button of its own writes through the same connection, and the parts show it
-    await button('Throttle to 100 %').click();
+
+    // The in-run direct-write button writes 100 through the same connection, and the parts show it
+    await floor.click();
     await expect(slider).toHaveValue('100');
+    await expect(sliderOutput).toHaveText('100 %');
     await expect(warning).toHaveAttribute('data-on', 'true');
-    await expect(page.locator('#floor-error')).toHaveText('');
+    await expect(floorError).toHaveText('');
     // The display of its own
     await expect(page.locator('#rpm-text')).toHaveText(/^\d+ rpm$/);
     await expect(page.locator('#rpm')).toHaveAttribute('data-stale', 'false');
+
+    // (b) Paused state: direct write disables with slider guidance, preserves staged slider edit (40), sends no write
+    await button('Pause').click();
+    await expect(status).toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    // At a confirmed pause point with a sample, `note` explains the paused time while `stale` remains false
+    await expect(page.locator('#rpm')).toHaveAttribute('data-stale', 'false');
+    await expect(page.locator('#rpm-note')).toHaveText(/\S/);
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await expect(floor).toHaveAttribute('data-reason', 'run-paused');
+    await expect(floorNote).toBeVisible();
+    await expect(floorNote).toContainText(/Paused/i);
+    await expect(floorNote).toContainText(/slider/i);
+    await expect(floorNote).toContainText(/Step|Resume/i);
+
+    await slider.fill('40');
+    await expect(slider).toHaveValue('40');
+    await expect(sliderOutput).toHaveText('100 %'); // staged for Step / Resume, not sent yet
+
+    const writesBeforePausedClick = writePosts.length;
+    await floor.click({ force: true });
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await expect(floor).toHaveAttribute('data-reason', 'run-paused');
+    await expect(floorError).toHaveText('');
+    await expect(slider).toHaveValue('40'); // staged slider edit is preserved
+    await expect(sliderOutput).toHaveText('100 %'); // 100 was not sent or queued
+    expect(writePosts).toHaveLength(writesBeforePausedClick);
+
+    // (c) Next valid operation after Step (applies staged 40) and Resume (re-enables direct write to 100)
+    await button('Step').click();
+    await expect(sliderOutput).toHaveText('40 %', { timeout: RUN_TIMEOUT });
+    await expect(warning).toHaveAttribute('data-on', 'false');
+    await expect(status).toHaveAttribute('data-run', 'paused');
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await expect(floor).toHaveAttribute('data-reason', 'run-paused');
+
+    await button('Resume').click();
+    await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
+    await expect(floor).toHaveAttribute('aria-disabled', 'false');
+    await expect(floorNote).toBeHidden();
+    await floor.click();
+    await expect(slider).toHaveValue('100');
+    await expect(sliderOutput).toHaveText('100 %');
+    await expect(warning).toHaveAttribute('data-on', 'true');
+    await expect(floorError).toHaveText('');
+
     // A part writes: the button
     await button('Cut engine from the bus').click();
     await expect(button('Cut engine from the bus')).toHaveAttribute('aria-disabled', 'true');
@@ -183,10 +244,153 @@ test.describe('forever.yaml with control server', () => {
     await expect(status).not.toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
     await expect(slider).toBeDisabled();
     await expect(status).toHaveAttribute('data-run', 'ended');
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await expect(floor).toHaveAttribute('data-reason', 'not-running');
+    await expect(floorError).toHaveText('');
     // What is not a live value any more is marked (style.css dims it), also in the display of its own
     await expect(page.locator('#rpm')).toHaveAttribute('data-stale', 'true');
     expect(sockets).toHaveLength(1);
     expect(errors).toEqual([]);
+  });
+
+  test('the direct-write button keeps errors on pause, clears on resume and stop, and pins writes across run replacement', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+
+    const runIds: string[] = [];
+    page.on('response', async (res) => {
+      if (res.request().method() === 'POST' && res.url().endsWith('/api/run') && res.ok()) {
+        const body = (await res.json()) as { run_id?: string };
+        if (body.run_id) runIds.push(body.run_id);
+      }
+    });
+
+    await page.goto(server.url);
+    const status = page.locator('vsil-status');
+    await expect(status).toHaveAttribute('data-link', 'online');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const floor = page.locator('#floor');
+    const floorError = page.locator('#floor-error');
+    const slider = page.locator('vsil-slider input');
+    const sliderOutput = page.locator('vsil-slider output');
+
+    // Run 1: inject /api/write failures; Pause keeps the error, Resume clears it, Stop clears it
+    let failuresLeft = 2;
+    await page.route('**/api/write', async (route) => {
+      if (failuresLeft > 0 && route.request().method() === 'POST') {
+        failuresLeft -= 1;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: { code: 'internal', message: 'simulated direct write failure' },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await button('Start').click();
+    await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
+    await expect(floor).toHaveAttribute('aria-disabled', 'false');
+    await expect.poll(() => runIds.length).toBeGreaterThanOrEqual(1);
+    await floor.click();
+    await expect(floorError).toContainText('simulated direct write failure');
+    await expect(sliderOutput).not.toHaveText('100 %');
+
+    await button('Pause').click();
+    await expect(status).toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    await expect(floorError).toContainText('simulated direct write failure');
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await expect(floor).toHaveAttribute('data-reason', 'run-paused');
+
+    await button('Resume').click();
+    await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
+    await expect(floorError).toHaveText('');
+    await expect(floor).toHaveAttribute('aria-disabled', 'false');
+
+    await floor.click();
+    await expect(floorError).toContainText('simulated direct write failure');
+    await expect(sliderOutput).not.toHaveText('100 %');
+
+    await button('Stop').click();
+    await expect(status).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
+    await expect(floorError).toHaveText('');
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await page.unroute('**/api/write');
+
+    // Run 2 -> Run 3 replacement: hold Run 2's in-flight /api/write until Run 3 is active, then fail it
+    const writeTargets: (string | undefined)[] = [];
+    let holdNextWrite = true;
+    let resolveHeldArrived!: () => void;
+    const heldArrived = new Promise<void>((resolve) => {
+      resolveHeldArrived = resolve;
+    });
+    let releaseHeldWrite!: () => void;
+    const holdGate = new Promise<void>((resolve) => {
+      releaseHeldWrite = resolve;
+    });
+
+    await page.route('**/api/write', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON() as { run_id?: string };
+        writeTargets.push(body?.run_id);
+        if (holdNextWrite) {
+          holdNextWrite = false;
+          resolveHeldArrived();
+          await holdGate;
+          await route.fulfill({
+            status: 409,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: { code: 'session-changed', message: 'stale run write rejected' },
+            }),
+          });
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await button('Start').click();
+    await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
+    await expect(floor).toHaveAttribute('aria-disabled', 'false');
+    await expect.poll(() => runIds.length).toBeGreaterThanOrEqual(2);
+    const run2Id = runIds.at(-1);
+    expect(run2Id).toBeTruthy();
+
+    await floor.click();
+    await heldArrived;
+    await expect(floor).toHaveAttribute('aria-disabled', 'true');
+    await expect(floor).toHaveAttribute('data-reason', 'sending');
+
+    // Stop Run 2 and start Run 3 while Run 2's write is still in flight
+    await button('Stop').click();
+    await expect(status).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
+    await button('Start').click();
+    await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
+    await expect(floor).toHaveAttribute('aria-disabled', 'false');
+    await expect.poll(() => runIds.length).toBeGreaterThanOrEqual(3);
+    const run3Id = runIds.at(-1);
+    expect(run3Id).toBeTruthy();
+    expect(run3Id).not.toBe(run2Id);
+
+    // Release Run 2's stale write failure: Run 3 must show no stale error and still accept writes for Run 3
+    releaseHeldWrite();
+    await floor.click();
+    await expect(slider).toHaveValue('100');
+    await expect(sliderOutput).toHaveText('100 %');
+    await expect(floorError).toHaveText('');
+    expect(writeTargets).toEqual([run2Id, run3Id]);
+
+    await button('Stop').click();
+    await expect(status).toHaveAttribute('data-run', 'ended', { timeout: RUN_TIMEOUT });
+    await page.unroute('**/api/write');
+    expect(pageErrors).toEqual([]);
   });
 });
 

@@ -20,6 +20,7 @@ In a closed shadow tree, let keyboard events reach the control. If a host hides 
 - [Recipes](#recipes)
 - [Parts (custom elements)](#parts-custom-elements)
 - [Framework setup (5 frameworks)](#framework-setup-5-frameworks)
+- [Migrating from v0.12.0](#migrating-from-v0120)
 - [Low-level API and see also](#low-level-api-and-see-also)
 
 ## Installing and importing
@@ -117,6 +118,8 @@ import { ActionError, connect, watch } from '@vehicle-sil/gui-client';
 // In a page served by --web, use session.front for parts grouped under <vsil-session>.
 // In Node.js, pass the printed URL directly (e.g. connect(serverUrl)) or { baseUrl, token }.
 const client = await connect();
+const startButton = document.querySelector<HTMLButtonElement>('#start')!;
+const banner = document.querySelector<HTMLElement>('#banner')!;
 
 const stop = watch([client.status, client.controls], (status, controls) => {
   startButton.disabled = !controls.start.ok;
@@ -172,6 +175,10 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
 Pass `"ECU.variable"` (split at the first dot) or `{ peer, name }` (when the ECU name contains a dot).
 
 ```ts
+import { connect } from '@vehicle-sil/gui-client';
+
+const client = await connect();
+const slider = document.querySelector<HTMLInputElement>('#throttle')!;
 const throttle = client.variable('Engine.engine.throttle');
 
 // Subscribe with an optional per-subscriber polling period (20..60_000 ms)
@@ -190,7 +197,7 @@ console.log(result.applied_at_ms, result.late);
 stop();
 ```
 
-The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`VariableInfo | null` — `type`, `role`, `writable`, `builtin`, `description`, `enum`, etc., or `null` if not yet discovered), the value and its text, the unit and range, the time it was read, and whether (and why not) it can be written. To enumerate all peers and variables of a run, read `front.peers` (or `getLowClient(front).variables.state` from `@vehicle-sil/gui-client/low`).
+The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`VariableInfo | null` — `type`, `role`, `writable`, `builtin`, `description`, `enum`, etc., or `null` if not yet discovered), `value` and coalesced `display_value` (`pending -> sending -> queued -> confirmed value`, useful so custom inputs do not briefly snap back to the old `value` while a write is in flight), `text`, the unit and range, the time it was read, `condition` / `stale` / `note` / `peer_connected` / `availability`, and whether (and why not) it can be written. While paused at a confirmed stop point, `view.condition.kind === 'paused'` sets a non-null `view.note` (`'the value at the paused time'`) while `view.stale` remains `false`, so check `condition.kind` (`'live' || 'paused'`) rather than treating `view.note !== null` alone as stale. For write state, `view.write_phase` is the 6-phase string (`'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown'`) suited for badges/text, whereas `view.write_status` is the structured `WriteStatus` object (`{ kind, seq?, value?, at_ms?, code?, message? }`). To enumerate all peers and variables of a run, read `front.peers` (or `getLowClient(front).variables.state` from `@vehicle-sil/gui-client/low`).
 
 **Four-stage write API (`enqueue()` + `applied()` / `write()`)**:
 
@@ -220,7 +227,7 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
 - **Per-bus gate helpers (`@vehicle-sil/gui-client/ui`)**: `ECU_CONNECTED_VARIABLE`, `ECU_BUS_PREFIX`, `BUS_GATE_MODES`, `busGateVariableName(network, axis)`, `parseBusGateVariable(name)` (uses `lastIndexOf('.')` after `ecu.bus.` so dotted `<net>` names work), `isBusGateVariableName(name)`, `discoverPeerBusGates(peers)`, `discoverBusGateNetworks(peers, filter?)`, `computeBusGateState(ecuConnected, busConnected, busTx, busRx)`, and `busGateWritesForMode(network, targetMode)` (with types `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, and `BusGateFilter`) discover and control per-ECU/per-bus directional gates (`ecu.bus.<net>.{connected,tx,rx}`) via atomic multi-variable `POST /api/write` batches:
   - `'rx-cut'` (`{ connected: true, tx: true, rx: false }`, labeled `Cut RX (TX safe)`) blocks incoming frames while keeping `TX` active so receive-timeout tests do not stall sender `TxConfirmation` mailboxes. The other modes are `'connected'` (`connected=true, tx=true, rx=true`), `'tx-cut'` (`connected=true, tx=false, rx=true`), and `'disconnected'` (`connected=false, tx=true, rx=true`).
   - `computeBusGateState()` computes 3-valued `effectiveTx` / `effectiveRx`, sets `overriddenByEcu: ecuConnected === false` when the parent ECU-wide gate cuts all buses, and keeps `mode` reflecting the underlying `ecu.bus.<net>.*` configuration so UIs can warn about the parent override without hiding the per-bus setting.
-- **Custom dashboard panels (`@vehicle-sil/gui-client/panel`, `definePanel`, `mountPanel`, `PanelVariableHandle`, `/vsil/panel.d.ts`)**: custom panel elements loaded by `gui/web` from `panels/*.js` receive `{ front: Front, options: Options, variables: readonly VariableRef[] }` (`DashboardPanelProps`). Register panels with `definePanel(tag, impl)` (or `mountPanel(host, impl)`) so hot-reloading a module never throws `NotSupportedError` when `customElements.get(tag)` is already defined, and read/write bound variables through `PanelVariableHandle` (`get()` snapshot with `enum_label`, `display_enum_label`, `items`, `write_phase`, `can_write`, `problem`; `subscribe(fn, { periodMs?, immediate?, signal? })`, `writeLatest()`, `enqueue()`, `write()`, `bindRange()`). Zero-build panels can import `definePanel` from `/vsil/vehicle-sil-gui-client.mjs` and reference `/vsil/panel.d.ts` for editor types.
+- **Custom dashboard panels (`@vehicle-sil/gui-client/panel`, `definePanel`, `mountPanel`, `PanelVariableHandle`, `/vsil/panel.d.ts`)**: custom panel elements loaded by `gui/web` from `panels/*.js` receive `{ front: Front, options: Options, variables: readonly VariableRef[] }` (`DashboardPanelProps`). Register panels with `definePanel(tag, impl)` (or `mountPanel(host, impl)`) so hot-reloading a module never throws `NotSupportedError` when `customElements.get(tag)` is already defined, and read/write bound variables through `PanelVariableHandle` (`get()` snapshot with `enum_label`, `display_enum_label`, `items`, `write_phase`, `can_write`, `problem`; `subscribe(fn, { periodMs?, immediate?, signal? })`, `writeLatest()`, `enqueue()`, `write()`, `bindRange()`). Zero-build panels import `definePanel` from `/vsil/vehicle-sil-gui-panel.mjs` and reference `/vsil/panel.d.ts` for editor types.
 - **Headless timeline analysis and offline diffing (`@vehicle-sil/gui-client/timeline`)**: importing `@vehicle-sil/gui-client/timeline` defines `<vehicle-sil-timeline>` when a DOM is present and exports pure functions that also run in DOM-less Node.js: `readTimeline`, `buildModel`, `modelMetadata`, `valueAt`, `diffTimelines`, `earliestDivergenceMs`, `isWallClockVariable`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, and `TIMELINE_MESSAGES` (along with `TimelineDocument`, `TimelineModel`, `TimelineVariable`, `TimelineCanFrame`, `TimelineEcuEvent`, `TimelineDiffOptions`, `TimelineDiffResult`, `TimelineScenarioFailureDiff`, `TimelineStepDiff`, `TimelineStepConditionDiff`, `TimelineStepWriteDiff`, `TimelineStepCanEvidenceDiff`, `TimelineStepCanSignalDiff`, `WALL_CLOCK_VARIABLES`, `VehicleSilTimelineElement`, and related types). `diffTimelines(before, after, options?)` compares two timelines (JSON string or parsed document, format 2 or 3) with Python `diff_timelines()` semantics (`{ atol?, rtol?, variables?, participants?, excludeWallClock?, maxVariables?, maxEvents?, maxCan?, maxFaults? }`), excluding `<Participant>.peer.speed` and `<Participant>.peer.app_time_max_us` from series comparisons by default (`excludeWallClock: true`, checked via `isWallClockVariable(fullName)`). Regardless of `variables` / `participants` / `excludeWallClock` filters, it reports both `finalBefore` / `finalAfter` at `commonEndMs` and `lastBefore` / `lastBeforeMs` / `lastAfter` / `lastAfterMs` (last observed value and timestamp within `[0, commonEndMs]`) on `variables.items[]`, and also compares out-of-step scenario failures (`scenarioFailureDiff`) and recorded step verdict evidence (`stepDiffs[]` with `beforeKind`, `beforeText` / `afterText`, `conditionDiffs`, `writeDiffs`, `beforeFailureWrite` / `afterFailureWrite` + variable names, and `canEvidenceDiff` + `signalDiffs`), applying `atol`/`rtol` only to observed values, virtual timestamps, and write values while comparing expected conditions, identifiers, counts, states, and decoded CAN signal strings strictly (distinguishing `boolean` vs `number`, normalizing `-0` to `0`, ignoring `writes[].point` and `can_evidence.{seq, first_seq, last_seq}`, with Python/TypeScript exact integer parity across `-(2^53 - 1) .. (2^53 - 1)`). `earliestDivergenceMs(diff, options?)` returns the earliest finite non-negative virtual timestamp (in ms) across variable series, changed step verdict evidence, out-of-step scenario failures, faults, events, and inline CAN diffs (or `null` when `diff.identical === true` or only non-timed differences such as recording end-time mismatch or added/removed variables exist). On `<vehicle-sil-timeline>`, baseline comparison is supported via `compareSrc` / `compare-src`, `compareData`, `compareFileName` / `compare-file-name`, and `divergenceAt` / `divergence-at` (with read-only getters `loadedTimeline` / `loadedCompareTimeline` and `compareload` / `compareerror` events), setting `compact="false"` disables compact mode and removes the attribute (matching `compact = false`), and `lang` (`'en' | 'ja'` or a language key in `messages`) is supported as both an HTML attribute and a JS property. Inside `<vehicle-sil-timeline>`, the CAN frames drawer switches between **Raw CAN** and **J1939 frames** (`mode: 'j1939'`, 1 frame = 1 row) and shows a 1-line notice banner when raw J1939 TP frames (`0xEC00` / `0xEB00`) are present.
 - **CAN query, scrollback, J1939 reconstruction, and row decode cache (`@vehicle-sil/gui-client/can`)**: use `getLowClient(front)` (`getCanSummary`, `queryCanFrames`, `getCanBuckets`, `getCanLatest`, `queryCanJ1939Messages`, `getCanJ1939MessageDetail`) to query live `CanRingLog` or retained `.canlog` history (including C++-reconstructed J1939 single-frame, BAM, and RTS/CTS messages and constituent frames) over HTTP, or wrap them with `createCanQueryController(front, options?)` (`MAX_WINDOW_ROWS` = `4_000`, `DEFAULT_CAN_QUERY_PAGE_SIZE`, `DEFAULT_CAN_SCAN_LIMIT_CHUNKS`, `DEFAULT_CAN_BUCKET_COUNT`). `CanQueryState` tracks symmetric J1939 scrollback and silent-refresh state via `j1939Mode` (`'live' | 'scrollback'`) and `j1939Refreshing` (`boolean`, active during `queryJ1939Latest()` including `silent: true` refreshes, cleared on completion, error, `cancelJ1939()`, or `returnToLive()`). On startup of a live run, `refreshSummary()` updates `summaryFormat` and `networkSummaries` while keeping `state().retention === null` on an initial 0-frame live summary so live WS frame counters are never shadowed at `0` (closed/ended 0-frame summaries still populate `retention`, and stale out-of-order regressions are ignored). Live-tail buffers also cap at `MAX_CLIENT_CAN_FRAMES` (`4_000`), with `createLazyCanFrame`, `decodeJ1939Cached`, `formatCanIdHexCached` (`J1939_DECODE_CACHE_CAPACITY` = `2_048`), and the canonical 3-rule hex prefix matchers `matchesRawCanId(id, extended, query)` and `matchesJ1939Pgn(pgn, pgnHex, query)` avoiding eager formatting and duplicate matching logic. To unify REST inline row summaries (`?decode=summary`) and WebSocket live-tail batch decodes (`POST api/can-codecs/decode-batch`) behind one revision-fenced LRU cache (the same cache used by `/can`), call `createCanRowDecodeCache(options?: { maxEntries?: number; onError?: (error: unknown) => void }): CanRowDecodeCache` (`DEFAULT_DECODE_CACHE_MAX_ENTRIES = 8_192`, `MAX_DECODE_BATCH_ITEMS = 500`): call `cache.syncCodecs(list)`, ingest REST pages via `cache.ingestFramesResponse(resp)` / `cache.ingestLatestResponse(resp)` / `cache.ingestJ1939Response(resp)`, fetch uncached live misses via `await cache.ensureBatch(candidates, front, { maxSignals? })`, read summaries via `cache.getFrame(frame)` / `cache.getJ1939Message(item)` (or keyed with `canFrameRowDecodeKey` / `j1939ItemRowDecodeKey`), and clean up with `cache.clear()` / `cache.dispose()`.
 - **CAN/J1939 runtime signal codecs (`decodeCanBatch` in `@vehicle-sil/gui-client/can` & `GuiClient` in `@vehicle-sil/gui-client/low`)**: manage per-network YAML/DBC/JSON signal definitions on `getLowClient(front)` and decode batches via `decodeCanBatch(front, ...)` (all methods accept `CanRequestOptions`: `{ signal?, timeoutMs? }`):
@@ -276,7 +283,13 @@ export function controls(front: Front) {
 
 Ordinary edits send immediately while running. Subscribe to `inputs.changes` to redraw unsent edits while paused. Keep measurements, local edits and server-queued writes distinct. This screen's `inputs.step(ms)` and `inputs.resume()` send only the last edit per variable and wait for every target to accept the batch. Application can follow the time command.
 
-Edits expire on another screen's progress, disconnect, run change or disposal. A partial refusal or uncertain admission halts progress without automatic retries. An accepted subset can still take effect on the next advance. Check the operation before editing again. Momentary actions, Step-0 parameters and explicit `enqueue`, `write`, `front.time.step` and `stepAndRead` calls bypass this buffer.
+| Call                               | While paused                                                                                            | While running                                                                         | Flushed by                                                         |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `inputs.write(ref, value, pin?)`   | Buffers locally in this `ManualInputs` scope (for Step-0 `parameter` variables, sends immediately)      | Sends an immediate latest-value write (`writeLatest`)                                 | `inputs.step(ms, pin?)` or `inputs.resume(pin?)` of the same scope |
+| `inputs.stage(ref, value, pin?)`   | Buffers locally and returns `'staged'` (or `'refused'`)                                                 | Returns `'running'` without sending (for callers continuing an immediate editor path) | `inputs.step(ms, pin?)` or `inputs.resume(pin?)` of the same scope |
+| `front.variable(ref).write(value)` | Refused immediately with `ActionError('run-paused', ..., 'refused')` unless `{ allowPausedWait: true }` | Sends immediately and waits for ECU application                                       | Direct API call (bypasses `ManualInputs`)                          |
+
+For the full lifecycle, pair `front.run.start({ start_paused: true }, { waitUntil: 'ready' })` with one `ManualInputs` scope per screen (see the [Angular screen-scoped service example](#angular)), observe results with `run.stepAndRead(...)` or `front.variables(...)`, stop with `run.stop()`, and start a fresh run with `front.run.start(...)`. Edits expire on another screen's progress, disconnect, run change or disposal. A partial refusal or uncertain admission halts progress without automatic retries. An accepted subset can still take effect on the next advance. Check the operation before editing again. Momentary actions, Step-0 parameters and explicit `enqueue`, `write`, `front.time.step` and `stepAndRead` calls bypass this buffer.
 
 ### 1. Discover variables before starting a run (`client.check()`)
 
@@ -285,6 +298,7 @@ Edits expire on another screen's progress, disconnect, run change or disposal. A
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // or null for --no-auth
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const checked = await client.check();
@@ -309,6 +323,7 @@ Use `start_paused: true` with `waitUntil: 'ready'` when you need the new run's a
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // or null for --no-auth
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const run = await client.run.start(
@@ -332,6 +347,7 @@ Because `enqueue()` waits until the ECU has actually queued the command (`WAIT_F
 ```ts
 import { connect } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // or null for --no-auth
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   const run = await client.run.start(
@@ -365,19 +381,19 @@ How far to run: a write with `atMs` is applied in the first step of the ECU that
 
 ### 4. Record manual writes and replay with handover (`recording()` + `end_ms` + `after_scenario: 'pause'`)
 
-After stopping a run that applied variable writes, `client.recording()` returns scenario YAML (`vehicle_sil_scenario: 2`) with a finalized top-level `end_ms` equal to the recorded run's end virtual time (mid-run calls omit `end_ms` so replay ends at the last `set` step). Save that YAML under `scenarios/` next to the configuration file and replay it with `after_scenario: 'pause'` to inspect or continue manually on the same run without restarting ECUs.
+After stopping a run that applied variable writes, `client.recording()` returns scenario YAML (`vehicle_sil_scenario: 2`) with a finalized top-level `end_ms` equal to the recorded run's end virtual time (mid-run calls omit `end_ms` so replay ends at the last `set` step). Save that YAML under `scenarios/` next to the configuration file via `client.saveScenario(...)` and replay it with `after_scenario: 'pause'` to inspect or continue manually on the same run without restarting ECUs.
 
 ```ts
-import { writeFileSync } from 'node:fs';
 import { connect, until } from '@vehicle-sil/gui-client';
 
+const token = '<printed-token>'; // or null for --no-auth
 const client = await connect({ baseUrl: 'http://127.0.0.1:8765/', token });
 try {
   // 1. After a recorded run has ended, export its scenario YAML (includes finalized end_ms)
   const rec = await client.recording();
   if (!rec?.yaml || rec.writes === 0) throw new Error('No applied writes recorded');
   console.log(`recorded ${rec.writes} writes, end_ms=${rec.end_ms}`);
-  writeFileSync('scenarios/recorded.yaml', rec.yaml, 'utf8');
+  await client.saveScenario({ file: 'scenarios/recorded.yaml', text: rec.yaml, overwrite: true });
 
   // 2. Discover the saved scenario via the server and replay it with handover to manual pause
   const list = await client.scenarios();
@@ -502,6 +518,7 @@ import { connect } from '@vehicle-sil/gui-client';
 import { bindMomentary, createMomentary } from '@vehicle-sil/gui-client/ui';
 
 const client = await connect();
+const button = document.querySelector<HTMLButtonElement>('#horn')!;
 
 // Option A: press-and-hold momentary control (pointer capture, keyboard, page-exit, serialization, paused release)
 const hornControl = createMomentary(client, 'Cab.cab.horn', {
@@ -589,7 +606,7 @@ For inline/batch signal decoding behind one revision-fenced LRU cache, combine t
 | `<vsil-select>`          | Dropdown choosing an enum variable's value from its declared enum options (`data-reason="no-enum"` when none) with run-target pinning across native popups                                                                                                                                                                                                                        | `variable`, `period-ms` (`periodMs`), `quiet`, `client` (prop)                                                                                                                                                                                                                  | `vsil-write-queued`, `vsil-write-result` |
 | `<vsil-switch>`          | Accessible toggle button (`role="switch"`) for a boolean variable (sets host `data-on="true"` or `"false"` when known) with press-to-click target pinning                                                                                                                                                                                                                         | `variable`, `period-ms` (`periodMs`), `on`, `off`, `quiet`, `client` (prop)                                                                                                                                                                                                     | `vsil-write-queued`, `vsil-write-result` |
 | `<vsil-momentary>`       | Press-and-hold button backed directly by `createMomentary` / `bindMomentary`: writes `on` on primary pointer press or non-repeat `Space`/`Enter`, writes `off` on release/blur/hide/unmount/`pagehide` (best-effort `keepalive: true`), and marks `data-release-unconfirmed="true"` when release cannot be confirmed; does **not** emit `vsil-write-queued` / `vsil-write-result` | `variable`, `on`, `off`, `allow-while-paused` (`allowWhilePaused`), `label`, `quiet`, `period-ms` (`periodMs`), `client` (prop)                                                                                                                                                 | —                                        |
-| `<vsil-write>`           | Button writing one value (disabled when variable already equals value) with press-to-click target pinning                                                                                                                                                                                                                                                                         | `variable`, `period-ms` (`periodMs`), `value` (`string \| number \| boolean \| null`), `label`, `quiet`, `client` (prop)                                                                                                                                                        | `vsil-write-queued`, `vsil-write-result` |
+| `<vsil-write>`           | Button queuing one value immediately via `enqueue()` (disabled when variable already equals value) with press-to-click target pinning; bypasses `ManualInputs` paused staging                                                                                                                                                                                                     | `variable`, `period-ms` (`periodMs`), `value` (`string \| number \| boolean \| null`), `label`, `quiet`, `client` (prop)                                                                                                                                                        | `vsil-write-queued`, `vsil-write-result` |
 | `<vsil-scenario-select>` | Scenario selector for the next run (bound to `LaunchDraft`)                                                                                                                                                                                                                                                                                                                       | `file`, `draft` (prop), `client` (prop)                                                                                                                                                                                                                                         | —                                        |
 | `<vsil-variant-select>`  | Variant selector for the configuration file (`data-variants`: `none` or `available`, bound to `LaunchDraft`)                                                                                                                                                                                                                                                                      | `file`, `draft` (prop), `client` (prop)                                                                                                                                                                                                                                         | —                                        |
 | `<vsil-case-select>`     | Case selector for the next run's scenario when it defines multiple cases (disables cases restricted by the active `variant` via `only`, bound to `LaunchDraft`)                                                                                                                                                                                                                   | `file`, `draft` (prop), `client` (prop)                                                                                                                                                                                                                                         | —                                        |
@@ -651,7 +668,7 @@ Inject the original `draft` or `speedPreference` for the active `Front`. A shall
 - **Per-element polling period (`period-ms` / `periodMs`) and `file` override**: all 7 variable parts (`<vsil-value>`, `<vsil-meter>`, `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`), `<vsil-momentary>`, and `<vsil-bus-gates>` accept `period-ms` / `periodMs` (`20..60_000` ms) to request a faster polling cadence while mounted. `<vsil-bus-gates>` also accepts optional `peer` and `network` filters to narrow which ECU/network rows appear. `<vsil-run-controls>`, `<vsil-scenario-select>`, `<vsil-variant-select>`, `<vsil-case-select>`, and `<vsil-connect>` accept `file` (attribute and property) to target a specific configuration file instead of the server's start-up/current file. `<vsil-slider>` and `<vsil-number>` accept `step`, `min`, and `max` attributes and properties to override the variable's declared metadata (`<vsil-number>` renders `<input type="text" inputmode="decimal" autocomplete="off">`). `<vsil-switch>` sets `data-on="true"` or `data-on="false"` on its host element whenever the boolean value is known (and removes `data-on` when `null`).
 - **Light DOM and `data-*` styling hooks**: parts draw inside a `<span class="vsil">` with no shadow DOM. Style them via `[aria-disabled="true"]`, `[data-link]`, `[data-run]`, `[data-pacing]`, `[data-stale="true"]`, `[data-can-write]`, `[data-availability="inactive"]`, `[data-on]` (`<vsil-switch>` `'true'`/`'false'`), `[data-pressed]` (`<vsil-momentary>` `'true'`/`'false'`), `[data-error]`, `[data-variants]` (`<vsil-variant-select>`: `none` or `available`), `[data-cases]` (`<vsil-case-select>`: `none` or `available`), `[data-timeline]` (`<vsil-timeline>`: `none`, `shown`, or `missing-element`), `[data-status]` and `[data-case]` (`<vsil-scenario-result>`, plus `data-status` on its steps), `[data-reason]`, `[data-caution]`, and `[data-write-status]`. On `<vsil-bus-gates>`, the host carries `data-empty`, `data-can-write`, and `data-write-status`, while each `li.vsil-bus-row` carries `data-peer`, `data-network`, `data-mode`, `data-effective-tx`, `data-effective-rx`, `data-ecu-disconnected`, `data-can-write`, `data-reason`, and `data-write-status`.
 - **Write lifecycle events (`vsil-write-queued` & `vsil-write-result`) and 6-phase `data-write-status`**: `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` expose `data-write-status` (`idle | sending | queued | applied | not-applied | unknown`, synchronized across all elements bound to the same variable key and reset automatically across run boundaries) and dispatch two bubbling, composed (`bubbles: true, composed: true`) lowercase custom events solely from the initiating element (never fired after disconnect or rebind):
-  - At a confirmed pause, ordinary edits use `data-unsent` and show the measured value separately. Step and Resume submit a screen batch. No single element initiated that batch, so it emits neither per-element event.
+  - At a confirmed pause, the 4 `ManualInputs`-backed input parts (`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`) stage local edits with `data-unsent` and show the measured value separately; `<vsil-time-controls>` Step and Resume submit that screen batch (emitting neither per-element event because no single input initiated the batch). By contrast, `<vsil-write>` and `<vsil-bus-gates>` send `enqueue` / `enqueueVariables` immediately even while paused (`data-write-status="queued"`, emitting `vsil-write-queued` on queue arrival and `vsil-write-result` when virtual time advances).
   - `vsil-write-queued`: `CustomEvent<WriteQueuedInfo>` (`{ run_id, seq, peer, name, value }`) when the write reaches the ECU queue (`<vsil-bus-gates>` sets `name: "ecu.bus.<network>"` and `value` to the target `BusGateTargetMode`).
   - `vsil-write-result`: `CustomEvent<WriteOutcome>` — either `WriteSuccess` (`{ ok: true, run_id, seq, peer, name, value, applied_at_ms, late }`) or `WriteFailure` (`{ ok: false, phase: 'not-applied' | 'unknown', peer, name, value, error: ActionError, seq? }`).
   - Note: `<vsil-momentary>` wraps `createMomentary` / `bindMomentary` directly and does **not** dispatch `vsil-write-queued` or `vsil-write-result`; observe its state via `data-pressed`, `data-can-write`, `data-reason`, `data-release-unconfirmed`, and `data-write-status` (`idle | sending | queued | applied | not-applied | unknown`).
@@ -660,7 +677,7 @@ Inject the original `draft` or `speedPreference` for the active `Front`. A shall
 
 ### Words and the next run
 
-`setReasonText(fn)` replaces English reason sentences (`fn(reason)` returns a string, or `null`/`undefined` to keep English; `setReasonText(null)` resets). `setUiText(dictOrFn | null)` (exported from both `@vehicle-sil/gui-client` and `@vehicle-sil/gui-client/elements`) overrides built-in static UI labels (`start`, `stop`, `pause`, `resume`, `step`, `run-until`, `ready`, `apply`, `writing`, `bridge-role`, etc.) and reactively re-renders already-mounted `<vsil-*>` elements regardless of ESM import/mount order (`setUiText(null)` restores English defaults). On `<vsil-value>`, `<vsil-meter>`, `<vsil-number>`, `<vsil-slider>`, `<vsil-switch>`, `<vsil-select>`, `<vsil-write>`, and `<vsil-momentary>`, set `quiet="<code1>,<code2>"` (comma- and/or whitespace-separated) or `quiet="all"` / `quiet="*"` to visually hide additional non-validation notes while keeping the `aria-describedby` text in the DOM for screen readers. When `quiet` is omitted, the default `QUIET` set remains unchanged (`not-running`, `offline`, `connecting`, `already-running`, `paused`, `not-paused`, `not-stopping`, `already-stopping`, `starting` on write-blocking reasons and control buttons, plus `already` on `<vsil-write>`):
+`setReasonText(fn)` and `setUiText(dictOrFn | null)` (both exported from `@vehicle-sil/gui-client/elements`, alongside `DEFAULT_UI_TEXT`) customize built-in element text: `setReasonText(fn)` replaces English reason sentences (`fn(reason)` returns a string, or `null`/`undefined` to keep English; `setReasonText(null)` resets), and `setUiText(dictOrFn | null)` overrides built-in static UI labels (`start`, `stop`, `pause`, `resume`, `step`, `run-until`, `ready`, `apply`, `writing`, `bridge-role`, etc.) and reactively re-renders already-mounted `<vsil-*>` elements regardless of ESM import/mount order (`setUiText(null)` restores English defaults). On `<vsil-value>`, `<vsil-meter>`, `<vsil-number>`, `<vsil-slider>`, `<vsil-switch>`, `<vsil-select>`, `<vsil-write>`, and `<vsil-momentary>`, set `quiet="<code1>,<code2>"` (comma- and/or whitespace-separated) or `quiet="all"` / `quiet="*"` to visually hide additional non-validation notes while keeping the `aria-describedby` text in the DOM for screen readers. When `quiet` is omitted, the default `QUIET` set remains unchanged (`not-running`, `offline`, `connecting`, `already-running`, `paused`, `not-paused`, `not-stopping`, `already-stopping`, `starting` on write-blocking reasons and control buttons, plus `already` on `<vsil-write>`):
 
 | Category                                    | Accepted `quiet` codes                                                                                                                                                                                 | Default `QUIET` (hidden when `quiet` omitted)                                             |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
@@ -759,6 +776,96 @@ export class BenchComponent {
 }
 ```
 
+**Screen-scoped `ManualInputs` service (public API only)**
+
+When one custom Angular screen has multiple input controls (such as a throttle field and a 100% preset button) plus Step and Resume buttons, provide one screen-scoped `@Injectable()` service on that screen component so every control shares the same `ManualInputs`. It closes its own `ManualInputs` in `DestroyRef.onDestroy()` and **never calls `front.close()`** on the borrowed `Front`.
+
+```ts
+import { Component, DestroyRef, Injectable, InjectionToken, inject, signal } from '@angular/core';
+import { watch } from '@vehicle-sil/gui-client';
+import type {
+  Front,
+  ManualInputs,
+  RunInputPin,
+  StepWindow,
+  VariableValue,
+  WriteValue,
+} from '@vehicle-sil/gui-client';
+
+export const VSIL_FRONT = new InjectionToken<Front>('VSIL_FRONT');
+
+@Injectable()
+export class ManualInputScreen {
+  private readonly front = inject(VSIL_FRONT);
+  private readonly inputs: ManualInputs = this.front.createManualInputs();
+  private readonly throttle = 'Engine.engine.throttle';
+
+  readonly measured = signal<VariableValue | null>(null);
+  readonly unsent = signal<WriteValue | null>(null);
+  readonly busy = signal(false);
+
+  constructor() {
+    const stop = watch(
+      [this.front.variable(this.throttle), this.inputs.changes],
+      (view, _change) => {
+        this.measured.set(view.value);
+        this.unsent.set(this.inputs.pending(this.throttle));
+        this.busy.set(this.inputs.busy);
+      },
+    );
+    inject(DestroyRef).onDestroy(() => {
+      stop();
+      // Close this screen's ManualInputs only; never close the borrowed Front.
+      this.inputs.close();
+    });
+  }
+
+  beginEdit(): (value: number) => boolean {
+    const pin: RunInputPin = this.inputs.capture();
+    return (value) => this.inputs.write(this.throttle, value, pin);
+  }
+
+  applyPreset(value: number): boolean {
+    return this.inputs.write(this.throttle, value);
+  }
+
+  beginStep(ms: number): () => Promise<StepWindow> {
+    const pin: RunInputPin = this.inputs.capture();
+    return () => this.inputs.step(ms, pin);
+  }
+
+  beginResume(): () => Promise<void> {
+    const pin: RunInputPin = this.inputs.capture();
+    return () => this.inputs.resume(pin);
+  }
+}
+
+@Component({
+  selector: 'app-throttle-screen',
+  standalone: true,
+  providers: [ManualInputScreen],
+  template: `
+    <p>Measured: {{ screen.measured() ?? '—' }} / Unsent: {{ screen.unsent() ?? '—' }}</p>
+    <button type="button" [disabled]="screen.busy()" (click)="screen.applyPreset(100)">100%</button>
+    <button type="button" [disabled]="screen.busy()" (click)="step()">Step 10 ms</button>
+    <button type="button" [disabled]="screen.busy()" (click)="resume()">Resume</button>
+  `,
+})
+export class ThrottleScreenComponent {
+  protected readonly screen = inject(ManualInputScreen);
+
+  protected step(): void {
+    const run = this.screen.beginStep(10);
+    void run().catch(() => undefined);
+  }
+
+  protected resume(): void {
+    const run = this.screen.beginResume();
+    void run().catch(() => undefined);
+  }
+}
+```
+
 ### React 18 and 19
 
 Import `@vehicle-sil/gui-client/react` once (for example in `src/main.tsx` or `src/env.d.ts`) to register JSX types for all 21 `vsil-*` parts and `<vehicle-sil-timeline>`.
@@ -826,7 +933,7 @@ import {
   type VariableGroupSnapshot,
 } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/react';
-import '@vehicle-sil/gui-client/timeline';
+import { readTimeline, type TimelineDocument } from '@vehicle-sil/gui-client/timeline';
 
 const SIGNALS = {
   speed: 'Engine.engine.speed',
@@ -870,7 +977,7 @@ export function LiveAndTimelineBench() {
   const status = useSyncExternalStore(front.status.subscribe, front.status.get);
   const timelineUrl = useSyncExternalStore(front.timeline_url.subscribe, front.timeline_url.get);
   const [snap, setSnap] = useState<VariableGroupSnapshot<typeof SIGNALS> | null>(null);
-  const [timelineDoc, setTimelineDoc] = useState<unknown>(null);
+  const [timelineDoc, setTimelineDoc] = useState<TimelineDocument | null>(null);
   const [runHistory, setRunHistory] = useState<string[]>([]);
 
   useEffect(() => {
@@ -897,7 +1004,10 @@ export function LiveAndTimelineBench() {
     const ac = new AbortController();
     void front
       .timeline({ url: timelineUrl, signal: ac.signal })
-      .then(setTimelineDoc)
+      .then((raw) => {
+        const parsed = readTimeline(raw);
+        setTimelineDoc(parsed.timeline ?? null);
+      })
       .catch(() => undefined);
     return () => ac.abort();
   }, [front, timelineUrl]);
@@ -1031,6 +1141,251 @@ Import `@vehicle-sil/gui-client/svelte` for `svelte-check` element and event typ
     onvsil-write-result={onWriteResult}
   ></vsil-write>
 </vsil-session>
+```
+
+## Migrating from v0.12.0
+
+v0.13.0 narrows the root entry point, splits helpers by purpose, moves screen state ownership onto `Front`, and removes backward-compatibility shims (`front.low`, `pageIntent`, and pre-v0.13 helpers such as `ensurePaused` / `intentFor`). Use the before/after rewrites below to update existing code.
+
+### 1. Root 5 runtime exports, 4 screen factories on `Front`, and unified paused start
+
+The root `@vehicle-sil/gui-client` entry exports strictly 5 runtime values (`ActionError`, `connect`, `createFront`, `until`, `watch`). The 4 screen factories live on `Front`: `front.createManualInputs()`, `front.createLaunchDraft()`, `front.createSpeedPreference()`, and `front.createRunInputLifetime()`. Replace `pageIntent` / `intentFor` with `LaunchDraft` and replace `ensurePaused` with `front.run.start({ start_paused: true }, { waitUntil: 'ready' })`.
+
+Before (v0.12.0):
+
+```text
+import { pageIntent } from '@vehicle-sil/gui-client/elements';
+pageIntent.update({ variant: 'winter', start_paused: true });
+const run = await front.run.ensurePaused({ timeoutMs: 30_000 });
+```
+
+After (v0.13.0):
+
+```ts
+import { connect } from '@vehicle-sil/gui-client';
+
+const front = await connect();
+const speed = front.createSpeedPreference();
+const draft = front.createLaunchDraft({ preferredSpeed: speed.preferred });
+const inputs = front.createManualInputs();
+const lifetime = front.createRunInputLifetime();
+draft.update({ variant: 'winter', start_paused: true });
+
+const run = await front.run.start(
+  { start_paused: true },
+  { waitUntil: 'ready', timeoutMs: 30_000 },
+);
+console.log(run.run_id, run.status.get().state);
+inputs.close();
+draft.dispose();
+speed.dispose();
+void lifetime;
+```
+
+### 2. Purpose-split subpaths (13 package entrypoints)
+
+Imports outside the 5 root runtime values move to dedicated subpaths across the 13 `package.json` `exports`: `.`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./elements.css`, `./panel`, `./timeline`, `./vite`, `./react`, `./vue`, and `./svelte`.
+
+Before (v0.12.0):
+
+```text
+import {
+  createMomentary,
+  createCanQueryController,
+  createClient,
+  PROTOCOL_VERSION,
+  setUiText,
+} from '@vehicle-sil/gui-client';
+```
+
+After (v0.13.0):
+
+```ts
+import { ActionError, connect, createFront, until, watch } from '@vehicle-sil/gui-client';
+import { createMomentary } from '@vehicle-sil/gui-client/ui';
+import { createCanQueryController } from '@vehicle-sil/gui-client/can';
+import { createClient } from '@vehicle-sil/gui-client/low';
+import { PROTOCOL_VERSION } from '@vehicle-sil/gui-client/protocol';
+import { setUiText } from '@vehicle-sil/gui-client/elements';
+
+void [
+  ActionError,
+  connect,
+  createFront,
+  until,
+  watch,
+  createMomentary,
+  createCanQueryController,
+  createClient,
+  PROTOCOL_VERSION,
+  setUiText,
+];
+```
+
+### 3. `front.low` removal and transport injection in `./low`
+
+`front.low` is removed from `Front`, and custom `http` / `socket` transport options are rejected on root `connect()` / `createFront()`. Import `getLowClient(front)` and `createFrontWithTransport(...)` from `@vehicle-sil/gui-client/low`.
+
+Before (v0.12.0):
+
+```text
+import { createFront } from '@vehicle-sil/gui-client';
+
+const front = createFront({ baseUrl: 'http://127.0.0.1:8765/', http, socket });
+front.low.connect();
+void front.low.loadApp();
+```
+
+After (v0.13.0):
+
+```ts
+import { createFrontWithTransport, getLowClient } from '@vehicle-sil/gui-client/low';
+import type { HttpTransport, SocketFactory } from '@vehicle-sil/gui-client/low';
+
+export function createInjected(http: HttpTransport, socket: SocketFactory) {
+  const front = createFrontWithTransport({
+    baseUrl: 'http://127.0.0.1:8765/',
+    autoConnect: false,
+    http,
+    socket,
+  });
+  const low = getLowClient(front);
+  low.connect();
+  void low.loadApp().catch(() => undefined);
+  return front;
+}
+```
+
+### 4. Connection ownership (1 `Front` owns 1 `GuiClient`)
+
+In browsers, no-arg `connect()` returns the single page-shared `Front`. Passing a URL or options (`connect(url, opts)` / `createFront(...)`) creates an independent `Front` that its owner must close. Components, services, and custom panels that **borrow** a `Front` must close only their own handles (`inputs.close()`, `stop()`) and never call `front.close()`.
+
+Before (v0.12.0):
+
+```text
+// Component borrowing a shared Front closed the whole page connection on unmount.
+export function cleanup(front: Front) {
+  front.close();
+}
+```
+
+After (v0.13.0):
+
+```ts
+import type { Front } from '@vehicle-sil/gui-client';
+
+export function mountBorrowed(front: Front): () => void {
+  const inputs = front.createManualInputs();
+  const stop = front.status.subscribe(() => undefined);
+  return () => {
+    stop();
+    inputs.close();
+    // Do NOT call front.close() when borrowing Front.
+  };
+}
+```
+
+### 5. Zero-build copy (`client/` including `chunks/`) and custom panels
+
+Browser bundles share common ESM modules under `chunks/`. Never copy a single `.mjs` file alone: copy the entire `client/` folder (including `chunks/`) next to your HTML or Node.js script, or load directly from `/vsil/` when served by `vehicle-sil-gui --web`. Custom dashboard panels import `definePanel` from `/vsil/vehicle-sil-gui-panel.mjs`, not `/vsil/vehicle-sil-gui-client.mjs`.
+
+Before (v0.12.0):
+
+```text
+// Copying only vehicle-sil-gui-client.mjs breaks shared chunk imports.
+cp tools/current/client/vehicle-sil-gui-client.mjs ./public/
+// Panel importing definePanel from the root client bundle:
+import { definePanel } from '/vsil/vehicle-sil-gui-client.mjs';
+```
+
+After (v0.13.0):
+
+```text
+# Copy the whole client/ folder including chunks/
+cp -r tools/current/client ./public/client
+```
+
+```js
+// Custom panel served by vehicle-sil-gui
+import { definePanel } from '/vsil/vehicle-sil-gui-panel.mjs';
+```
+
+### 6. Paused manual edits in `ManualInputs` and post-step reads with `stepAndRead()`
+
+While paused, ordinary edits recorded through `inputs.write(ref, value, pin?)` (or `inputs.stage(ref, value, pin?)`) stay buffered in that screen's `ManualInputs` until that same screen calls `inputs.step(ms, pin?)` or `inputs.resume(pin?)`. For deterministic post-step verification, prefer `run.stepAndRead(...)` instead of assuming live watch callbacks have already rendered when `step()` resolves.
+
+Before (v0.12.0):
+
+```text
+await front.variable('Engine.engine.throttle').write(50);
+await front.time.step(20);
+console.log(front.variable('Engine.engine.speed').get().value); // may still show pre-step sample
+```
+
+After (v0.13.0):
+
+```ts
+import type { RunHandle } from '@vehicle-sil/gui-client';
+
+export async function stepThrottleAndRead(run: RunHandle) {
+  const result = await run.stepAndRead({
+    writes: { 'Engine.engine.throttle': 50 },
+    stepMs: 20,
+    read: { speed: 'Engine.engine.speed' },
+  });
+  if (result.readings.speed.status === 'observed') {
+    console.log(result.time.to_ms, result.readings.speed.value);
+  }
+  return result;
+}
+```
+
+### 7. Partial acceptance and `outcome === 'unknown'`
+
+When an operation rejects with `ActionError` where `error.outcome === 'unknown'`, or when `stepAndRead()` resolves with `result.status === 'partial'` (or `all_writes_applied === false`), some target ECUs may already have queued or applied writes. Never blindly resend or auto-advance: inspect `error.operation`, `result.writes`, `front.status.get()`, or `run.readSnapshot(...)` first.
+
+Before (v0.12.0):
+
+```text
+try {
+  await front.variable('Engine.engine.throttle').write(50);
+} catch {
+  await front.variable('Engine.engine.throttle').write(50); // unsafe blind retry
+}
+```
+
+After (v0.13.0):
+
+```ts
+import { ActionError } from '@vehicle-sil/gui-client';
+import type { RunHandle } from '@vehicle-sil/gui-client';
+
+export async function writeSafely(run: RunHandle): Promise<void> {
+  try {
+    const result = await run.stepAndRead({
+      writes: { 'Engine.engine.throttle': 50 },
+      stepMs: 20,
+      read: { throttle: 'Engine.engine.throttle' },
+    });
+    if (result.status === 'partial' || !result.all_writes_applied) {
+      console.warn(
+        'Partial result; inspect per-variable state before retrying:',
+        result.writes,
+        result.error,
+      );
+    }
+  } catch (error) {
+    if (error instanceof ActionError && error.outcome === 'unknown') {
+      console.warn(
+        'Outcome unknown; inspect current snapshot/operation:',
+        error.code,
+        error.operation,
+      );
+      return;
+    }
+    throw error;
+  }
+}
 ```
 
 ## Low-level API and see also

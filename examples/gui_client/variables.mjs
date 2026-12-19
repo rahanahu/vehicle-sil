@@ -4,6 +4,7 @@
 // reads and checks the value at the paused time, then runs to the end. It checks its own result (exit code 0 if as
 // expected).
 //
+//   # Repository: build once, or set VEHICLE_SIL_GUI_LOW=tools/current/client/vehicle-sil-gui-low.mjs
 //   (cd gui/web && npm run build:client)   # builds build/gui-client/vehicle-sil-gui-low.mjs (+ chunks/)
 //   VEHICLE_SIL_GUI_URL='<URL the server printed (with #token=)>' node examples/gui_client/variables.mjs simulation.yaml
 //
@@ -89,16 +90,14 @@ const library =
   );
 if (!existsSync(library))
   usage(`no ${library}: build it with "npm run build:client" in gui/web`);
-const { createClient, errorMessage } = await import(
+const { createClient, errorMessage, parseServerUrl } = await import(
   pathToFileURL(library).href
 );
 
 const [file] = args;
-const printed = new URL(process.env.VEHICLE_SIL_GUI_URL);
-const token = new URLSearchParams(printed.hash.slice(1)).get("token") ?? "";
-printed.hash = "";
+const { baseUrl, token } = parseServerUrl(process.env.VEHICLE_SIL_GUI_URL);
 
-const client = createClient({ baseUrl: printed.href, token });
+const client = createClient({ baseUrl, token });
 const problems = [];
 
 function expect(ok, what) {
@@ -232,24 +231,12 @@ async function main() {
     history: 1000,
   });
 
-  // Write before the start: advancing only after every peer has received it (queued) applies it in the step at time 0
+  // Write before the start: enqueue() resolves once every target ECU has queued the write, so advancing applies it at time 0
   await until(client.session.session, (s) => accepts(s, 'step'));
-  const written = client.variables.write({
+  const queued = await client.variables.enqueue({
     [write.peer]: { [write.name]: write.value },
   });
-  written.catch(() => undefined); // awaited below
-  let seq = null;
-  await Promise.race([
-    until(client.variables.operations, (ops) => {
-      const last = ops[ops.length - 1];
-      seq = last?.seq ?? null;
-      return last !== undefined && last.state !== "sent";
-    }),
-    written, // throws here if refused
-  ]);
-  console.log(
-    `write: operation ${seq} is ${client.variables.operations.get().at(-1)?.state}`,
-  );
+  console.log(`write: operation ${queued.seq} is queued`);
   if (
     !(await sendTimeCommand(
       () => client.time.step(stepMs),
@@ -258,7 +245,7 @@ async function main() {
   ) {
     await finish(1, `${problems.length} not as expected`);
   }
-  const operation = await written;
+  const operation = await queued.applied();
   const applied = operation.peers[write.peer];
   expect(
     applied?.applied_at_ms === 0,

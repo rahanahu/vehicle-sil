@@ -51,6 +51,8 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | 既存のローカルタイムラインファイルをブラウザで開く | 起動中の GUI サーバーの `/timeline/`（`--web` 時も利用可）を開き、**ファイルを開く** で読み込む（「[自分の画面に時間の軸を置く](#自分の画面に時間の軸を置く)」） |
 | SDK からライブまたは保持済み CAN・J1939 履歴を照会する | `createCanQueryController()`（`@vehicle-sil/gui-client/can`）および `getLowClient(front).queryCanFrames()`・`queryCanJ1939Messages()`（`@vehicle-sil/gui-client/low`）（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollergetlowclient)） |
 | 操作の `reason.code`・`caution.code` と `--time-policy` | 「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」 |
+| 入力・Step・再開で `ManualInputs` を共有（Angular サービス例含む） | `gui/client/README.ja.md` の「[操作画面ごとに入力をまとめる](../../gui/client/README.ja.md#操作画面ごとに入力をまとめる)」と「[Angular](../../gui/client/README.ja.md#angular)」 |
+| v0.12.0 コードから v0.13.0 への移行 | `gui/client/README.ja.md` の「[v0.12.0 からの移行](../../gui/client/README.ja.md#v0120-からの移行)」 |
 
 ### ライブラリを入手する
 
@@ -63,7 +65,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 - **GUI サーバーから**: サーバーは、1 つにまとめたファイルと部品を `/vsil/vehicle-sil-gui-client.mjs` と `/vsil/vehicle-sil-gui-elements.mjs` で配ります。ビルドなしの画面は、写さずに使えます（`<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">`、`import { connect } from '/vsil/vehicle-sil-gui-client.mjs'`）。2 つとも `/vsil/` から読むか、2 つとも写しを読むかのどちらかにして、片方ずつは使いません。部品は client ライブラリをファイル名で import するので、写しが 2 つあると接続が 2 本になります。「[`vsil/` で配るファイル](#vsil-で配るファイル)」を見てください。
 - **`client/` ディレクトリ一式**: 画面の外で動かすツール（Node 22 以上）や、GUI サーバーが配信しない画面のためのものです。共通 ESM チャンク（`chunks/` サブディレクトリ）を含め `client/` フォルダ一式をスクリプトや HTML の隣にコピーし、`./client/vehicle-sil-gui-client.mjs` のように相対パスで import します。
 - **パッケージ**: 自分のプロジェクトで、GUI サーバーと同じ版を `npm install @vehicle-sil/gui-client@<version>` でインストールすると、`@vehicle-sil/gui-client` として import できます。`npm install <that .tgz>` や `npm install <its URL>` でもインストールできます。npm のレジストリでは、dist-tag の `latest` が最新のリリース、`next` が最新のプレリリースで（正式版の後は `next` が `latest` より古いので、版は番号で指定します）、どちらもリリースに添付したファイルと同じです。
-  - 中身は、1 つにまとめた ESM（`dist/index.js`、`dist/elements.js`）、型（`types/`。型専用の `./react`・`./vue`・`./svelte` フレームワークアダプタを含む）、`<vehicle-sil-timeline>`（`timeline/`）、`exports` を書いた `package.json`、README、LICENSE で、依存はありません。バージョンは GUI サーバーと同じです。
+  - 中身は、8 本の共通チャンク ESM 入口（`dist/vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`、`dist/vite.mjs`、`dist/chunks/chunk-*.mjs`、`dist/empty.mjs`、`dist/vehicle-sil-elements.css`、`dist/panel.d.ts`）、型（`types/`。型専用の `./react`・`./vue`・`./svelte` フレームワークアダプタを含む）、`<vehicle-sil-timeline>`（`timeline/`）、13 個の `exports` を書いた `package.json`、README、LICENSE で、依存はありません。バージョンは GUI サーバーと同じです。
   - 型は、ブラウザの型（`lib` の `DOM`。`WebSocket` など）を使います。
   - `npm run pack:client` は、作ったパッケージをインストールした形で Node から import し、TypeScript の例を型の解決 `nodenext` と `bundler` で検査してから終わります（さらに `npm run verify:consumers` が実 `.tgz` を Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5 で検証します）。
   - `--out <dir>` で置き場所を、`--version <version>` でバージョンを変えられます（`node gui/client/pack.mjs --help`）。
@@ -119,7 +121,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | `GET /vsil/vehicle-sil-gui-elements.mjs` | 21 個の `<vsil-*>` カスタム要素。上の各入口と共通 ESM チャンクを共有します。 |
 | `GET /vsil/vehicle-sil-elements.css` | ゼロビルド画面向けの任意ベースライン CSS（`text/css`、`[hidden]`・`.tabnum`・注意／エラー状態・`forced-colors` 対応）。 |
 | `GET /vsil/panel.d.ts` | `definePanel` / `PanelVariableHandle` を使うゼロビルドのカスタムパネル向け TypeScript 型定義ファイル（`text/plain`）。 |
-| `vsil/` の下のほかの名前（ディレクトリの別のファイル、大文字小文字の違い、`..` や符号化したパス） | 404。配るのはこの 4 つの名前だけで、リクエストからパスを組み立てません。 |
+| `vsil/` の下のほかの名前（ディレクトリの別のファイル、大文字小文字の違い、`..` や符号化したパス） | 404。配るのは上の 9 個の静的ファイルとマニフェスト登録済みの `chunks/chunk-*.mjs` だけで、リクエストからパスを組み立てません。 |
 | ファイルがビルドされていない（リポジトリでは `build/gui-client/`） | 中核の 2 ファイル（`vehicle-sil-gui-client.mjs` と `vehicle-sil-gui-elements.mjs`）の名前と、すること（リポジトリでは `gui/web` で `npm ci && npm run build:client`、ビルド済みのツールの圧縮ファイルでは展開し直す）を書いた 404。サーバーはリクエストのたびに探し直すので、起動した後に作ったビルドも見つかります。最初にそのリクエストを受けたときに、標準エラーにも同じことを、探した 2 つの場所とともに 1 回だけ書きます。ビルド済みのツールの圧縮ファイルでは、GUI の中にあります。 |
 
 ### CSP による制限
@@ -163,7 +165,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 - URL にも sessionStorage にもなければ `takeToken` は `null` を返すので、「サーバーが表示した URL から開く」と表示します。
 - 画面のルーティング（router）が URL を書き換えると `#token=` が消えるので、ルーティングを開始する前に呼びます。
 - トークンを URL の query、ログ、画面の表示に出さないでください。
-- トークンを拒否されたら、サーバーが新しく表示した URL から開き直します。
+- トークンを拒否されたら、サーバーが新しく表示した URL から開き直します。同じポートで既に開いているタブへ新しい `#token=...` URL を貼り付けてもハッシュ変更だけで再読込されないため、新しいタブで開くか、貼り付け後にページを再読み込みしてください。
 
 ### 開発サーバーを使う
 
@@ -245,7 +247,7 @@ headers: {
 
 ### 部品のスタイリングと書き込みイベントの購読
 
-`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`、`<vsil-bus-gates>` は、バブリング・composed のカスタムイベント（`vsil-write-queued` と `vsil-write-result`）を発火し、`data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を更新します。部品を書き換えずに書き込み結果のログ記録・トースト表示・保留中や失敗時の装飾を行えます。
+`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>`、`<vsil-bus-gates>` は、バブリング・composed のカスタムイベント（`vsil-write-queued` と `vsil-write-result`）を発火し、`data-write-status`（`idle`、`sending`、`queued`、`applied`、`not-applied`、`unknown`）を更新します。部品を書き換えずに書き込み結果のログ記録・トースト表示・保留中や失敗時の装飾を行えます。
 
 ```js
 // 部品に直接、または親コンテナで購読できる（両イベントともバブリング・composed）。
@@ -285,7 +287,8 @@ panel.addEventListener('vsil-write-result', (event) => {
   outline: 1px solid light-dark(#1b7a3d, #6ee7a0);
   outline-offset: 2px;
 }
-[data-write-status='failed'] {
+[data-write-status='not-applied'],
+[data-write-status='unknown'] {
   outline: 1px solid light-dark(#b00020, #ff8a80);
   outline-offset: 2px;
 }
@@ -308,7 +311,7 @@ panel.addEventListener('vsil-write-result', (event) => {
 | リポジトリ | `build/gui-timeline/vehicle-sil-timeline.js` と `.d.ts`（`npm --prefix gui/web run bundle:timeline` で生成）。最小のページは `build/gui-timeline/example.html` |
 
 - **既存のローカルタイムラインファイルを開く**: `vehicle-sil-gui` が起動中であれば（`--web` 配信時も含む）、ブラウザで `http://127.0.0.1:<port>/timeline/` を直接開き、**ファイルを開く**（またはドラッグ＆ドロップ、**基準と比較…**）で保存済みの `.timeline.json` をトークンなしで閲覧できます。
-- GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timelineUrl` / `session.timelineUrl`）で、`await front.timeline()` で JSON を直接取得することもできます。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が認証付きクライアント（`client.timeline()`）でタイムライン JSON を取得して内部の `<vehicle-sil-timeline>` の `data`（と `hidden`）に設定し、`client.timelineUrl` が `null` になると進行中の取得を中断して `data = null` で解放します。`<vehicle-sil-timeline>` が未定義のときは `data-timeline="missing-element"` を付けて 1 回だけコンソール警告を出します（定義されると `shown` へ自動更新）。ほかの属性は自分で決められます。
+- GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timeline_url` / `session.timelineUrl`）で、`await front.timeline()` で JSON を直接取得することもできます。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が認証付きクライアント（`client.timeline()`）でタイムライン JSON を取得して内部の `<vehicle-sil-timeline>` の `data`（と `hidden`）に設定し、`client.timeline_url` が `null` になると進行中の取得を中断して `data = null` で解放します。`<vehicle-sil-timeline>` が未定義のときは `data-timeline="missing-element"` を付けて 1 回だけコンソール警告を出します（定義されると `shown` へ自動更新）。ほかの属性は自分で決められます。
 - トークン: 要素は、プロパティの `token`、なければ GUI の画面がタブに持つトークン（ライブラリの `takeToken` がそこに置きます）を、`Authorization: Bearer` で送ります。トークンがないとサーバーは 401 を返し、要素がそう言います。
 - `src` は、ページと同じサーバー（同じ出どころ）を指す必要があります。要素は転送をたどりません（トークンとヘッダーを別のアドレスへ送らないため）。転送されたときは、そう言います。ほかの所のファイルは、自分で取得して `data` に渡します。
 - 要素は、インラインのスタイルを許さない CSP（`style-src 'self'`。GUI サーバーのものはこれより緩い）の下でも動きます。CSS は `<style>` の要素ではなく、組み立てたスタイルシート（constructable stylesheet）で入れます。

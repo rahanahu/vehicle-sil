@@ -1207,6 +1207,48 @@ describe('<vsil-number>', () => {
     expect(front.spies['step']).toHaveBeenCalledTimes(1);
   });
 
+  it('queues <vsil-write> immediately while paused instead of staging in ManualInputs', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      run: 'paused',
+      run_id: '1',
+      target: { instance: 'test', run_id: '1' },
+    });
+    front.cells.session.set({
+      launcherState: { paused: true, paused_at_ns: 100n, time_epoch: 1, holding: false },
+    } as unknown as SessionView);
+    const num = await mount('vsil-number', front, { variable: 'Engine.throttle' });
+    const wr = await mount('vsil-write', front, { variable: 'Engine.cut', value: 'true' });
+    const time = document.createElement('vsil-time-controls');
+    time.setAttribute('label-step', 'Advance');
+    const throttleVar = front.variableMap.get('Engine.throttle')!;
+    const cutVar = front.variableMap.get('Engine.cut')!;
+    throttleVar.cell.set(viewOf({ value: 10, text: '10', info: infoOf({ min: 0, max: 100 }) }));
+    cutVar.cell.set(viewOf({ value: false, text: 'off', info: infoOf({ type: 'bool' }) }));
+    scope(front).append(num, wr, time);
+    await settle();
+
+    const input = num.querySelector('input')!;
+    input.value = '40';
+    input.dispatchEvent(new Event('input'));
+    num.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(num.dataset['unsent']).toBe('true');
+    expect(throttleVar.enqueue).not.toHaveBeenCalled();
+
+    wr.querySelector('button')!.click();
+    await settle();
+    expect(wr.dataset['unsent']).toBeUndefined();
+    expect(cutVar.enqueue).toHaveBeenCalledTimes(1);
+    expect(cutVar.enqueue.mock.calls[0]![0]).toBe(true);
+
+    [...time.querySelectorAll('button')]
+      .find((button) => button.textContent === 'Advance')!
+      .click();
+    await settle();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+    expect(front.enqueueBatch.mock.calls[0]![0]).toEqual({ Engine: { throttle: 40 } });
+  });
+
   it('retains the last paused edit locally without sending it', async () => {
     const front = fakeFront();
     front.cells.status.patch({

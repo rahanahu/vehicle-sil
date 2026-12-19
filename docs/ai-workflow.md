@@ -6,7 +6,7 @@ This guide explains how to use AI coding agents with `vehicle-sil` to author con
 
 ## Official user-facing skills
 
-`vehicle-sil` ships four model- and tool-neutral agent skills for ECU development, integration, and testing:
+`vehicle-sil` ships five model- and tool-neutral agent skills for ECU development, integration, testing, and custom operator panels:
 
 | Skill | File | Purpose |
 |---|---|---|
@@ -14,18 +14,19 @@ This guide explains how to use AI coding agents with `vehicle-sil` to author con
 | `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `can_evidence`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline` (`summary`, `window`, `can`, `j1939`, `--codec`, `export`). |
 | `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`, `CanCodecRegistry`) or the `--json` Control CLI (including live `can` and `j1939`). |
 | `vehicle-sil-ecu` | [SKILL.md](../skills/vehicle-sil-ecu/SKILL.md) | Author C++20 ECUs against `vehicle_sil::Ecu` / `ecu_main()` across J1939, raw CAN, LIN, and raw Ethernet, using typed YAML Codec v1 messages, J1939 protocol parts, and `vehicle_sil_add_ecu()` / `vehicle_sil::j1939_parts`. |
+| `vehicle-sil-gui` | [SKILL.md](../skills/vehicle-sil-gui/SKILL.md) | Build custom browser operator panels, screens, dashboard panels, and Node.js GUI client tools with `vehicle-sil-gui --web`, `<vsil-*>` elements, `@vehicle-sil/gui-client` (`Front`, `ManualInputs`, `stepAndRead`), and CSP-safe delivery. |
 
 ### Installing skills in a project
 
 What each distribution includes:
 
-- **Project template (`vehicle-sil-template-<version>.zip`)**: Already includes the four official skills as real files under `.agents/skills/vehicle-sil-*` and matching JSON Schemas under `schema/`. Agents that read `.agents/skills/` (such as Codex, Copilot, and Gemini CLI) discover them automatically.
-- **Prebuilt tools archive (`vehicle-sil-tools-<version>-<platform>`)**: Includes the same four skills under `skills/vehicle-sil-*` and JSON Schemas under `schema/`. Copy `skills/vehicle-sil-*` into your existing project's `.agents/skills/` directory.
+- **Project template (`vehicle-sil-template-<version>.zip`)**: Already includes the five official skills as real files under `.agents/skills/vehicle-sil-*` and matching JSON Schemas under `schema/`. Agents that read `.agents/skills/` (such as Codex, Copilot, and Gemini CLI) discover them automatically.
+- **Prebuilt tools archive (`vehicle-sil-tools-<version>-<platform>`)**: Includes the same five skills under `skills/vehicle-sil-*` and JSON Schemas under `schema/`. Copy `skills/vehicle-sil-*` into your existing project's `.agents/skills/` directory.
 - **Claude Code**: Link each skill directory under `.claude/skills/` instead of keeping a separate copy:
 
 ```sh
 mkdir -p .claude/skills
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu vehicle-sil-gui; do
   ln -s "../../.agents/skills/$s" ".claude/skills/$s"
 done
 ```
@@ -38,11 +39,11 @@ Review any local modifications first, then sync the official skills from the new
 
 ```sh
 T="tools/current"
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu vehicle-sil-gui; do
   diff -ru ".agents/skills/$s" "$T/skills/$s" || true
 done
 mkdir -p .agents/skills
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu vehicle-sil-gui; do
   rm -rf ".agents/skills/$s" && cp -R "$T/skills/$s" ".agents/skills/$s"
 done
 ```
@@ -52,7 +53,7 @@ On Windows PowerShell:
 ```powershell
 $T = "tools\current"
 New-Item -ItemType Directory -Force ".agents\skills" | Out-Null
-foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu") {
+foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu", "vehicle-sil-gui") {
   if (Test-Path ".agents\skills\$s") { Remove-Item -Recurse -Force ".agents\skills\$s" }
   Copy-Item -Recurse -Force "$T\skills\$s" ".agents\skills\$s"
 }

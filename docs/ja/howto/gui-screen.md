@@ -18,11 +18,11 @@
 | `curl` | ブラウザなしで確かめるときに使います。 |
 | Node.js | 22 以上。ブラウザなしで値を読むときだけ使います（手順 4 の最後）。 |
 
-コマンドは、テンプレートのプロジェクトのディレクトリ（`simulation.yaml` のある所）で実行します。ビルド済みのツールのディレクトリを次の変数に設定し、その `bin` を `PATH` に入れておきます（新しいシェルでは、もう一度実行します）。
+コマンドは、テンプレートのプロジェクトのディレクトリ（`simulation.yaml` のある所）で実行します。`python3 get_tools.py` は展開済みの `tools/vehicle-sil-tools-<version>-<platform>/` へのリンク `tools/current` を作成するため、これを変数に設定して `bin` を `PATH` に入れます（新しいシェルでは、もう一度実行します）。
 
 ```sh
-TOOLS=tools/vehicle-sil-tools-<version>-linux-x86_64   # <version> は tools/ の下のディレクトリの名前のもの
-export PATH="$PWD/$TOOLS/bin:$PATH"                    # vehicle-sil-gui と vehicle_sil_launch
+TOOLS=tools/current                    # get_tools.py が作るリンク（または tools/vehicle-sil-tools-<version>-<platform>）
+export PATH="$PWD/$TOOLS/bin:$PATH"    # vehicle-sil-gui と vehicle_sil_launch
 ```
 
 リポジトリをビルドして使う場合は、次のように読み替えます。
@@ -66,7 +66,11 @@ vehicle-sil-gui --web my-screen simulation.live.yaml   # ブラウザを開く�
 
 ### 確認
 
-端末に URL が表示され、ブラウザに「My vehicle-sil screen」という画面が開きます（ブラウザを開かないときは、`--no-browser` を付けて起動します）。「Start」を押すと、画面の一番上の行が、仮想時間つきの `running` になります。
+端末に URL が表示され、ブラウザに「My vehicle-sil screen」という画面が開きます（ブラウザを開かないときは、`--no-browser` を付けて起動します）。テンプレートの画面だけで一連のライフサイクルをすぐ確認できます。
+
+1. **開始**: **Start** を押すと画面の一番上の行が仮想時間つきの `running` になります（**Start paused** をオンにしてから **Start** を押すと `0 ms` で一時停止開始します）。
+2. **入力と観測**: **Throttle** スライダー（`<vsil-slider>`）を動かすと **Engine speed**（`<vsil-value>` と独自 `<meter>`）が変わります。実行中に **Throttle to 100 % (while running)** を押すと `100` が直接書き込まれます。一時停止中はこの直接書込みボタンが無効になり、**Step** や **Resume** 向けの保留入力には **Throttle** スライダーを使うよう案内が表示されます。
+3. **停止と再実行**: **Stop** を押すと値が終了時の表示（薄表示）に切り替わり、そのままもう一度 **Start** を押すとサーバーを再起動せずに新しい実行を始められます。
 
 ```text
 http://127.0.0.1:36917/#token=<起動のたびに変わるトークン>
@@ -93,7 +97,9 @@ curl -s "$BASE/" | grep '<title>'
 |---|---|---|
 | `there is no index.html in it` と表示して、終了コード 2 で終わる | 渡したディレクトリに `index.html` がありません。 | `index.html` のあるディレクトリを渡します。 |
 | `it has package.json, so it is the project and not its build` と表示して、終了コード 2 で終わる | ビルドの出力でなく、プロジェクトのディレクトリを渡しています。 | ビルドの出力のディレクトリ（`dist/` など）を渡します。 |
-| `missing or wrong token: send Authorization: Bearer <token>, the token in the URL the server printed (#token=...)` という文が 1 つ表示される | トークン認証が有効なサーバーに対して `#token=` のない URL を開いています（文はページで 1 回だけ、`<vsil-status>` に出ます。ページに `<vsil-status>` がなければ最初の部品に出ます。どの部品にも `data-error` が付きます）。 | 端末に表示された URL を、`#token=` の後ろまで含めて開きます（信頼できるローカル環境でトークン認証が不要な場合は `--no-auth` で起動します）。 |
+| `missing or wrong token: send Authorization: Bearer <token>, the token in the URL the server printed (#token=...)` という文が 1 つ表示される | トークン認証が有効なサーバーに対して `#token=` のない URL を開いています（文はページで 1 回だけ、`<vsil-status>` に出ます。ページに `<vsil-status>` がなければ最初の部品に出ます。どの部品にも `data-error` が付きます）。 | 端末に表示された URL を、`#token=` の後ろまで含めて開きます（同じポートの既存タブへ新しい `#token=...` URL を貼り付けた場合はハッシュ変更だけで再読込されないため、新しいタブで開くか貼り付け後に再読み込みしてください。信頼できるローカル環境のみ `--no-auth` で起動できます）。 |
+| 画面が真っ白・ブラウザコンソールに CSP エラーが出る | インライン `<script>` や `onclick="..."` を使っています（`vehicle-sil-gui` は `script-src 'self'` を強制します）。 | 独自コードは外部ファイル（`main.js` など）に置いて `<script type="module" src="main.js"></script>` で読み込み、イベントは `addEventListener` で登録します。 |
+| 値が `-` のまま、または `this variable is not in the current run` と出る | 実行を開始していないか、`<Participant>.<variable>` の名前が構成と一致していないか、ランチャーに Control Server がありません。 | **Start** を押し、[手順 2](#手順-2-表示する変数の名前を調べる) で変数名を確認し、Control Server つきのランチャーを使っているか確認します。 |
 
 ## 手順 2: 表示する変数の名前を調べる
 
@@ -181,7 +187,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 
 以下の例では `const owner = document.querySelector("vsil-session")` とします。停止中に次回の目標速度を `owner.speedPreference.setPreferred("max")` で指定します。
 
-このページにはスクリプトがないので、`main.js` はもう使いません。`main.js` と `style.css` は消してかまいません（テンプレートにあるのは、「自分のスクリプト」と独自テーマの上書き見本としてです。その README を見てください）。`/vsil/vehicle-sil-elements.css` を読み込むと `[hidden]`・`.tabnum`・間隔・`.vsil-caution` とエラー表示の区別・`forced-colors` の既定スタイルが入り、テンプレートの `style.css` のように `data-*` 属性で上書き・差し替えできます。
+このページにはスクリプトがないので、`main.js` はもう使いません。`main.js` と `style.css` は消してかまいません（テンプレートの `main.js` を残す場合は、`index.html` と `main.js` の両方で `<Participant>.<variable>` を書き換えます。`<vsil-slider>` の一時停止時保留入力と実行中専用の直接書込みを共存させる方法は `examples/gui_starter/README.ja.md` を参照してください）。`/vsil/vehicle-sil-elements.css` を読み込むと `[hidden]`・`.tabnum`・間隔・`.vsil-caution` とエラー表示の区別・`forced-colors` の既定スタイルが入り、テンプレートの `style.css` のように `data-*` 属性で上書き・差し替えできます。
 
 このページの細かい点です。
 
@@ -190,7 +196,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 | 名前 | この実行にない名前は、ページのエラーにはなりません。部品が「this variable is not in the current run: check the names (ECU and variable)」と表示します。 |
 | 接続は 1 本 | 部品と `main.js` は親の `<vsil-session>` の `front` を使います。別途 `connect()` を呼ぶと接続が 2 本になることがあります。断られた開始、停止、時間の操作は `<vsil-status>` に出ます。断られた変数の書き込みは、その変数を出している部品（たとえばスライダー）の所と、自分のスクリプトが受ける `ActionError` に出ます。 |
 | ボタンが使えない理由 | 今は仕事をできない部品（実行がないときの「Stop」）は `aria-disabled="true"` になり、理由のコードが `data-reason` に入ります。文はスクリーンリーダーが読み、空の説明や自明な `QUIET` 理由（`not-running`、`offline`、`connecting`、`already-running`、`paused`、`not-paused`、`not-stopping`、`already-stopping`、`starting`）は `hidden` が付いてレイアウトを乱しません。`.vsil-why` や `.vsil-note` に CSS を当てるときは `:not([hidden])` を使ってください（[gui-custom-screen.md](../gui-custom-screen.md#部品のスタイリングと書き込みイベントの購読) の「部品のスタイリングと書き込みイベントの購読」）。 |
-| 書き込みイベントと状態 | `<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>`・`<vsil-bus-gates>` はバブリングする `vsil-write-queued` / `vsil-write-result` カスタムイベントを発火し、CSS 向けに `data-write-status`（`idle`、`sending`、`queued`、`applied`、`failed`）を設定します（`examples/gui_starter/style.css` 参照）。 |
+| 書き込みイベントと状態 | `<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>`・`<vsil-bus-gates>` はバブリングする `vsil-write-queued` / `vsil-write-result` カスタムイベントを発火し、CSS 向けに `data-write-status`（`idle`、`sending`、`queued`、`applied`、`not-applied`、`unknown`）を設定します（`examples/gui_starter/style.css` 参照）。 |
 
 ## 手順 4: 配信して確認する
 
@@ -209,6 +215,7 @@ vehicle-sil-gui --web my-screen simulation.live.yaml   # ブラウザを開く�
 | 開いた直後 | 一番上の行は `ready`。`Engine.engine.speed: -` と、変数がいまは使えない（実行がない）という文。 |
 | 「Start」を押す | 一番上の行は `running` と仮想時間。`Engine.engine.speed: 1200 rpm` |
 | 「Stop」を押す | 一番上の行は `The run was stopped by a stop request without errors`。`Engine.engine.speed: 1200 rpm` と、「the last value of the run that has ended」 |
+| もう一度「Start」を押す（再実行） | `vehicle-sil-gui` を再起動せずに同じサーバー上で新しい実行が始まり、`Engine.engine.speed` が再びライブ値になります。 |
 
 ### ブラウザなしで確かめる（API と Node.js）
 

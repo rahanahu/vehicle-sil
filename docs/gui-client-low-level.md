@@ -8,7 +8,7 @@ Each front door (`connect()` / `createFront()` / `createFrontWithTransport()`) o
 
 | To find | See |
 | --- | --- |
-| Package entry points (`src/index.ts`, `./elements`, `./timeline`, framework adapters, `testing`, `internal`) | [Entry points](#entry-points) |
+| Package entry points (`src/index.ts`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./panel`, `./vite`, `./timeline`, framework adapters, `testing`, `internal`) | [Entry points](#entry-points) |
 | Complete list of public exports by group | [Public API](#public-api) |
 | Connecting with `createClient()`, `Readable`, timeouts, `raw` keys, and custom transports | [Basic usage](#basic-usage) |
 | Watching values, four-stage `enqueue()` / `write()`, and the virtual-time watchdog | [ECU variables](#ecu-variables) |
@@ -29,37 +29,43 @@ Each front door (`connect()` / `createFront()` / `createFrontWithTransport()`) o
 | `src/panel.ts` | `@vehicle-sil/gui-client/panel` | Dashboard custom panel helpers (`definePanel`, `mountPanel`, `createPanelVariableHandle`, `PanelContext`, `DashboardPanelProps`) |
 | `src/vite.ts` | `@vehicle-sil/gui-client/vite` | Zero-dependency Vite dev proxy helper (`vehicleSilViteProxy`, `DEFAULT_VEHICLE_SIL_GUI_TARGET`, `VEHICLE_SIL_PROXY_PATHS`) |
 | `../timeline/vehicle-sil-timeline.js` (`timeline/vehicle-sil-timeline.mjs`) | `@vehicle-sil/gui-client/timeline` | The `<vehicle-sil-timeline>` element (when a DOM is present), named headless analysis exports (`readTimeline`, `readFaults`, `buildModel`, `modelMetadata`, `valueAt`, `isFaultActiveAt`, `decodeJ1939Id`, `filterCanFrames`, `filterEcuEvents`, `TIMELINE_MESSAGES`), and element/event/model types ("Putting a timeline on your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#putting-a-timeline-on-your-own-screen)) |
-| `types/frameworks/react.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/react` | Type-only React 18/19 JSX intrinsic element declarations derived from `AllElementContracts` (no runtime dependency on `react`) |
-| `types/frameworks/vue.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/vue` | Type-only Vue 3 `GlobalComponents` declarations derived from `AllElementContracts` (no runtime dependency on `vue`) |
-| `types/frameworks/svelte.d.ts` (`dist/empty.js`) | `@vehicle-sil/gui-client/svelte` | Type-only Svelte 5 `SvelteHTMLElements` declarations derived from `AllElementContracts` (no runtime dependency on `svelte`) |
+| `types/frameworks/react.d.ts` (`dist/empty.mjs`) | `@vehicle-sil/gui-client/react` | Type-only React 18/19 JSX intrinsic element declarations derived from `AllElementContracts` (no runtime dependency on `react`) |
+| `types/frameworks/vue.d.ts` (`dist/empty.mjs`) | `@vehicle-sil/gui-client/vue` | Type-only Vue 3 `GlobalComponents` declarations derived from `AllElementContracts` (no runtime dependency on `vue`) |
+| `types/frameworks/svelte.d.ts` (`dist/empty.mjs`) | `@vehicle-sil/gui-client/svelte` | Type-only Svelte 5 `SvelteHTMLElements` declarations derived from `AllElementContracts` (no runtime dependency on `svelte`) |
 | `src/testing/index.ts` (repository only) | `@vehicle-sil/gui-client/testing` | Test helpers (`FakeWebSockets`, `FakeHttp`, protocol fixture/example loaders, `sessionViewFrom`) |
 | `src/internal.ts` (repository only) | `@vehicle-sil/gui-client/internal` | **No compatibility guarantee.** Internal classes and parsers; do not use them in apps |
 
 - `testing` and `internal` are not included in the published npm package.
-- The public API is kept small because adding to it preserves compatibility while removing breaks it. If the public entry point lacks something you need, decide whether to add it to `src/index.ts` instead of reaching into `internal`.
+- The public API is kept small because adding to it preserves compatibility while removing breaks it. If the public entry points lack something you need, keep root `src/index.ts` at its 5 runtime exports and decide which purpose-specific public subpath (`./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./panel`, or `./vite`) to add it to instead of reaching into `internal`.
 
 ## Public API
 
-The names that `src/index.ts` exports, by group. Parentheses list the main members of the object.
+The names exported across the public package entry points (`@vehicle-sil/gui-client` and its purpose-split subpaths), by group. Parentheses list the main members of the object.
 
 ### Client
 
+Exported from `@vehicle-sil/gui-client/low`.
+
 | Kind | Name |
 | --- | --- |
-| Function (`@vehicle-sil/gui-client/low`) | `createClient(options)`, `createFrontWithTransport(options?)`, `getLowClient(front)` |
+| Function | `createClient(options)`, `createFrontWithTransport(options?)`, `getLowClient(front)` |
 | Type | `ClientOptions` (`baseUrl`, `token`, `origin`, `http`, `socket`, `answerTimeoutMs`, `batchMs`, `watchPeriodMs`, `onError`) |
 | Type | `GuiClient` (`connection`, `session`, `run`, `time`, `variables`, `can`, `app`, `limits`, `connect()`, `close()`, `loadApp()`, `configs()`, `config(file)`, `check()`, `describe()`, `saveConfig()`, `saveScenario()`, `prepare()`, `connections()`, `dashboard(file)`, `scenarios(file)`, `recording()`, `canMonitor()`, `startCanMonitor()`, `waitCanMonitorReady()`, `stopCanMonitor()`, `getCanSummary()`, `queryCanFrames()`, `getCanBuckets()`, `getCanLatest()`, `queryCanJ1939Messages()`, `getCanJ1939MessageDetail()`, `listCanCodecs()`, `registerCanCodec()`, `unregisterCanCodec()`, `decodeCanRow()`, `decodeCanBatch()`, `createCanExport()`) |
 | Constant | `DEFAULT_LIMITS` |
 
 ### Front door
 
+Exported from `@vehicle-sil/gui-client` (`ActionError` is also re-exported as the identical class from `@vehicle-sil/gui-client/low`).
+
 | Kind | Name |
 | --- | --- |
 | Function | `connect(serverUrlOrOptions?, options?)`, `createFront(options?)`, `watch(source, fn)`, `until(source, test, options?)` |
 | Class | `ActionError` (`code`, `message`, `outcome`, `findings`) |
-| Type | `ConnectOptions` (public connection options + `waitForSync`, no `http`/`socket`), `CreateFrontOptions`, `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`status`, `clock`, `controls`, `scenario`, `timeline_url`, `timelines`, `runtime`, `outside`, `can`, `canMonitor.{status,start,ready,stop}`, `createManualInputs()`, `createLaunchDraft()`, `createSpeedPreference()`, `createRunInputLifetime()`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `variables()`, `enqueueVariables()`, `writeVariables()`, `scenarios()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus` (includes `run_id`), `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FlatVariableWrites`, `FrontQueuedOperation`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
+| Type | `ConnectOptions` (public connection options + `waitForSync`, no `http`/`socket`), `CreateFrontOptions`, `UntilOptions` (`timeoutMs`, `signal`, `failIf`), `Front` (`status`, `clock`, `controls`, `scenario`, `peers`, `timeline_url`, `timelines`, `runtime`, `outside`, `can`, `canMonitor.{status,start,ready,stop}`, `createManualInputs()`, `createLaunchDraft()`, `createSpeedPreference()`, `createRunInputLifetime()`, `sweep()`, `synced()`, `timeline()`, `dashboard()`, `prepare()`, `configs()`, `recording()`, `run`, `time`, `variable()`, `variables()`, `enqueueVariables()`, `writeVariables()`, `scenarios()`, `saveScenario()`, `connections()`, `check()`, `readConfig()`, `describeAgain()`, `saveConfig()`, `close()`), `FrontStatus` (includes `run_id`), `FrontResult`, `FrontClock`, `FrontControls`, `Control`, `Reason`, `FrontScenario`, `FrontRun` (`start()`, `ready()`, `done()`, `stop()`, `forceStop()`), `FrontTime`, `FrontVariable`, `FlatVariableWrites`, `FrontQueuedOperation`, `FrontWriteOptions`, `QueuedWrite`, `WriteResult`, `VariableView` (includes `info`), `Intent`, `Outside`, `ConnectEntry`, `ConnectTarget`, `ConnectListError`, `Link`, `RunState`, `EndKind`, `Pacing`, `OperationName`, `RuntimeStatus` |
 
 ### Token
+
+Exported from `@vehicle-sil/gui-client/low`.
 
 | Kind | Name |
 | --- | --- |
@@ -71,6 +77,8 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 
 ### Connection (read-only)
 
+Exported from `@vehicle-sil/gui-client/low`.
+
 | Kind | Name |
 | --- | --- |
 | Type | `ClientConnection` (`state`, `epoch`, `failures`, `lastClose`, `tryAgainReason`, `onBatch`, `onUnreadable`) |
@@ -79,10 +87,12 @@ The names that `src/index.ts` exports, by group. Parentheses list the main membe
 
 ### Session copy
 
+Exported from `@vehicle-sil/gui-client/low`.
+
 | Kind | Name |
 | --- | --- |
 | Type | `ClientSession` (`session`, `currentTarget`, `runSwitchSeq`, `currentInstance`, `ready`, `allowed`, `runtime`, `timelines`, `lastEventAt`, `notices`, `rejected`, `incompatible`, `onMessages`, `report`, `dismissNotice`) |
-| Type | `Notice`, `SessionView`, `ParticipantView`, `LauncherView`, `LogLine`, `LogSource`, `TimeView`, `CommandView`, `RunOutcome`, `LauncherAnswer` |
+| Type | `Notice`, `SessionView`, `ScenarioView`, `ParticipantView`, `LauncherView`, `LogLine`, `LogSource`, `TimeView`, `CommandView`, `RunOutcome`, `LauncherAnswer` |
 | Function | `runOutcome`, `phaseIndex`, `isHolding`, `isLauncherAlive`, `isLauncherFinishing`, `isRunActive`, `isSessionRunning`, `isScenarioHandedOver`, `isScenarioRunning`, `launcherAnswer` |
 
 `ClientSession.allowed` is what the GUI server accepts now (`start`, `stop`, `force` and `save`, each with `ok`, a `reason` code and a `message`; `null` until the server says). `SessionView.launcherState` is the launcher's last `state` event (where the run stands and what it accepts; the larger `rev` wins; `null` until one arrives). `launcherAnswer(launcherState, name)` reads what it says of one operation (`write`, `pause`, ...): `reason` (`null` when the launcher accepts it) and `caution`. A launcher that has not said (no `state` yet, or no entry for the operation) does not accept it (`unsupported`). The front door's `controls` and `variables.bind` read the launcher with it.
@@ -95,6 +105,8 @@ Compare generations within one client to check whether an input is still current
 
 ### Run control
 
+Exported from `@vehicle-sil/gui-client/low`.
+
 | Kind | Name |
 | --- | --- |
 | Type | `ClientRun` (`starting`, `stopping`, `currentStopping`, `stopWhileStarting`, `error`, `start`, `stop`, `forceStop`) |
@@ -103,6 +115,8 @@ Compare generations within one client to check whether an input is still current
 `currentStopping` reports only pending stops of the current session or current start; `stopping` includes stops for earlier runs. Stop and force stop target the known session and instance. A confirmation dialog can pass the captured `RunTarget` to `front.run.forceStop(target)`; the action is refused if the target has changed or a new start is pending. A stop requested during this client's start waits for its answer; if that answer is lost, the stop is not sent and the error says so. Check the current session before retrying. Overlapping starts on one client are rejected.
 
 ### Time
+
+Exported from `@vehicle-sil/gui-client/low`.
 
 | Kind | Name |
 | --- | --- |
@@ -113,6 +127,8 @@ Compare generations within one client to check whether an input is still current
 Both `front.time` and `client.time` send commands with the known run ID and server instance. If the run is replaced, the server rejects the command before sending it to a launcher. A screen can pass the `RunTarget` it captured when rendering a control to `front.time`; the client rejects the action if that target no longer matches the current run.
 
 ### ECU variable API
+
+Exported from `@vehicle-sil/gui-client/low` (shared variable data types `VariableInfo`, `VariablePeer`, `VariableReading`, `VariableRef`, `VariableValue`, `OperationView`, `OperationPeer`, `WriteWaitOptions`, and `WriteAppliedWaitOptions` are also exported as types from `@vehicle-sil/gui-client`).
 
 | Kind | Name |
 | --- | --- |
@@ -125,37 +141,45 @@ Both `front.time` and `client.time` send commands with the known run ID and serv
 
 ### Live CAN trace (`client.can`) and server-backed CAN queries (`createCanQueryController`)
 
+`ClientCan` is exported from `@vehicle-sil/gui-client/low` (shared live CAN types are also exported from `@vehicle-sil/gui-client` and `@vehicle-sil/gui-client/can`); the query controller, decode cache, batch decode, export, and frame/J1939 helpers below are exported from `@vehicle-sil/gui-client/can` (`normalizeCanMonitorRegistryUri` is in `@vehicle-sil/gui-client/protocol`).
+
 | Kind | Name |
 | --- | --- |
-| Type | `ClientCan` (`state()`, `subscribe()`, `watch()`, `clear()`), `CanSnapshot`, `CanFrame`, `CanRawFrame`, `CanWatchOptions`, `CanVisibilityState`, `CanSummary`, `CanDropCounts`, `CanNetworkDrops`, `CanState` |
-| Type (query controller & decode cache) | `CanQueryController`, `CanQueryClient`, `CanQueryControllerOptions`, `CanQueryState`, `CanQueryProgress`, `CanQueryMode`, `CanQueryFetchOptions`, `CanFramePredicate`, `CanBucketsLoadOptions`, `CanLatestLoadOptions`, `CanRowDecodeCache`, `CanRowDecodeCacheOptions`, `CanRowDecodeBatchClient`, `CanRowDecodeSummary`, `CanRowDecodedSignalSummary`, `CanDecodeMode`, `CanMonitorStartOptions`, `CanMonitorReadyOptions` |
-| Function | `createCanQueryController`, `createCanRowDecodeCache`, `normalizeCanMonitorRegistryUri`, `createLazyCanFrame`, `decodeCanRawFrameJ1939`, `formatCanRawFrameData`, `formatCanRawFrameId`, `isCanFrameExtended`, `isCanFrameFd`, `isCanFrameRtr`, `decodeJ1939Id`, `decodeJ1939Cached`, `formatCanDataHex`, `formatCanIdHex`, `formatCanIdHexCached`, `parseCanHexId` (`J1939Decoded`, `J1939DaKind`) |
-| Constant | `CAN_WATCH_PERIOD_MS` (`100`), `MAX_WINDOW_ROWS` (`4_000`), `MAX_CLIENT_CAN_FRAMES` (`4_000`), `J1939_DECODE_CACHE_CAPACITY` (`2_048`), `CAN_FLAG_EXTENDED`, `CAN_FLAG_RTR`, `CAN_FLAG_FD`, `DEFAULT_CAN_QUERY_PAGE_SIZE`, `DEFAULT_CAN_SCAN_LIMIT_CHUNKS`, `DEFAULT_CAN_BUCKET_COUNT`, `DEFAULT_CAN_MAX_PREDICATE_PAGES`, `DEFAULT_J1939_LIVE_REFRESH_MS` (`250`), `DEFAULT_DECODE_CACHE_MAX_ENTRIES` (`8_192`), `MAX_DECODE_BATCH_ITEMS` (`500`), `DEFAULT_DECODE_MAX_SIGNALS` (`6`) |
+| Type (`./low`; `Can*` also on `.` and `./can`) | `ClientCan` (`state()`, `subscribe()`, `watch()`, `clear()`), `CanSnapshot`, `CanFrame`, `CanRawFrame`, `CanWatchOptions`, `CanVisibilityState`, `CanSummary`, `CanDropCounts`, `CanNetworkDrops`, `CanState` |
+| Type (`.`, `./low`) | `CanMonitorStartOptions`, `CanMonitorReadyOptions` |
+| Type (`./can`) | `CanQueryController`, `CanQueryClient`, `CanQueryControllerOptions`, `CanQueryState`, `CanQueryProgress`, `CanQueryMode`, `CanQueryFetchOptions`, `CanFramePredicate`, `CanBucketsLoadOptions`, `CanLatestLoadOptions`, `CanRowDecodeCache`, `CanRowDecodeCacheSink`, `CanRowDecodeCacheSnapshot`, `CanRowDecodeBatchClient`, `CanRowDecodeSummary`, `CanRowDecodedSignalSummary`, `CanDecodeMode`, `CanLatestEntry`, `CanPayloadDiff` |
+| Function & class (`./can`) | `createCanQueryController`, `createCanRowDecodeCache`, `decodeCanBatch`, `exportCan`, `CanLatestAccumulator`, `createLazyCanFrame`, `decodeCanRawFrameJ1939`, `formatCanRawFrameData`, `formatCanRawFrameId`, `isCanFrameExtended`, `isCanFrameFd`, `isCanFrameRtr`, `decodeJ1939Id`, `decodeJ1939Cached`, `formatCanDataHex`, `formatCanIdHex`, `formatCanIdHexCached`, `matchesRawCanId`, `matchesJ1939Pgn`, `parseCanHexId` (`J1939Decoded`, `J1939DaKind`) |
+| Constant (`./can`) | `CAN_WATCH_PERIOD_MS` (`100`), `MAX_WINDOW_ROWS` (`4_000`), `MAX_CLIENT_CAN_FRAMES` (`4_000`), `J1939_DECODE_CACHE_CAPACITY` (`2_048`), `CAN_FLAG_EXTENDED`, `CAN_FLAG_RTR`, `CAN_FLAG_FD`, `DEFAULT_CAN_QUERY_PAGE_SIZE`, `DEFAULT_CAN_SCAN_LIMIT_CHUNKS`, `DEFAULT_CAN_BUCKET_COUNT`, `DEFAULT_CAN_MAX_PREDICATE_PAGES`, `DEFAULT_CAN_MAX_SCAN_HOPS`, `DEFAULT_J1939_LIVE_REFRESH_MS` (`250`), `DEFAULT_DECODE_CACHE_MAX_ENTRIES` (`8_192`), `MAX_DECODE_BATCH_ITEMS` (`500`), `MAX_CAN_CODEC_DECODE_BATCH_ITEMS` (`2_000`), `MAX_CAN_LATEST_KEYS` |
 
 `client.can` (backing the `/can` live CAN monitor screen together with `createCanQueryController`) subscribes lazily via `watch_can` / `unwatch_can` only while `watch()` is active, maintains a 4,000-row sliding window of compact lazy-formatted records per run, projects authoritative `ring_log_backed`, `kept_frames`, and `oldest_seq` from WebSocket updates into `CanSnapshot` (`ringLogBacked`, `serverTailEvicted`, `droppedTotal`), and automatically re-watches across reconnects and run switches. `createCanQueryController` pairs that live tail with cancellable REST paging (`getCanSummary`, `queryCanFrames`, `getCanBuckets`, `getCanLatest`, `queryCanJ1939Messages`, `getCanJ1939MessageDetail` against `GET /api/runs/{run_id}/can/{summary,frames,buckets,latest,j1939/messages,j1939/messages/{seq}}`), sparse-scan continuation (`scan_limited`), composite `(at_ns, seq)` J1939 message paging and on-demand constituent frame detail, bounded client-side predicate scanning (`predicate`, `maxPredicatePages`) with continuation cursor tracking across empty pages, density buckets, time jumps (`jumpToTime` / `jumpJ1939ToTime`, with optional `contextBefore` pre-focus context), and full-recording per-ID latest summaries across live and completed runs.
 
 ### Binding variables to widgets (`bind`)
 
+`client.variables.bind` and its binding types/`isWriteError`/`DROPPED_MESSAGE` are exported from `@vehicle-sil/gui-client/low`; the pure state and number-validation helpers are exported from `@vehicle-sil/gui-client/ui` (`ValueCondition`, `WriteBlock`, `WriteOutcomePhase`, `WriteStatus`, and `WriteValue` are exported as types from `.`, `./low`, and `./ui`).
+
 | Kind | Name |
 | --- | --- |
-| Method | `client.variables.bind(ref, options)` |
-| Type | `BindOptions` (`periodMs`, `history`, `needsRange`, `needsValue`, `visible`) |
-| Type | `VariableBinding` (`ref`, `state`, `history()`, `write(value)`, `reject(message)`, `clearInvalid()`, `setVisible(visible)`, `close()`) |
-| Type | `BoundVariable` (`ref`, `info`, `reading`, `availability`, `condition`, `block`, `launcherReason` (a `Reason`), `writeStatus`, `pending`) |
-| Type | `ValueCondition`, `WriteBlock`, `WriteStatus`, `WriteValue`, `NumberValidationProblem`, `NumberValidationResult` |
-| Function | `isWriteError`, `hasRange`, `sameEditableSchema`, `normalizeNumberText`, `validateVariableNumber`, `parseVariableNumber` |
-| Function | `valueCondition` (`ConditionInput`), `writeBlock` (`WriteBlockInput`) |
-| Constant | `DROPPED_MESSAGE` |
+| Method (`./low`) | `client.variables.bind(ref, options)` |
+| Type (`./low`) | `BindOptions` (`periodMs`, `history`, `needsRange`, `needsValue`, `visible`), `VariableBinding` (`ref`, `state`, `history()`, `write(value)`, `reject(message)`, `clearInvalid()`, `setVisible(visible)`, `close()`), `BoundVariable` (`ref`, `info`, `reading`, `availability`, `condition`, `block`, `launcherReason` (a `Reason`), `writeStatus`, `pending`) |
+| Type (`.`, `./low`, `./ui`) | `ValueCondition`, `WriteBlock`, `WriteOutcomePhase`, `WriteStatus`, `WriteValue` |
+| Type (`./ui`) | `NumberValidationProblem`, `NumberValidationResult`, `ConditionInput`, `WriteBlockInput` |
+| Function (`./low`) | `isWriteError` |
+| Function (`./ui`) | `hasRange`, `sameEditableSchema`, `normalizeNumberText`, `validateVariableNumber`, `parseVariableNumber`, `valueCondition`, `writeBlock` |
+| Constant (`./low`) | `DROPPED_MESSAGE` |
 
 `valueCondition`, `writeBlock`, `hasRange`, `sameEditableSchema`, `normalizeNumberText`, `validateVariableNumber`, and `parseVariableNumber` are the pure functions that `bind` and numeric editors build their state and pre-write validation with.
 
 ### `Readable` (read-only value)
+
+Exported as a type from `@vehicle-sil/gui-client` and `@vehicle-sil/gui-client/low`.
 
 | Kind | Name |
 | --- | --- |
 | Type | `Readable<T>` (`get()`, `subscribe(fn)`) |
 
 ### APIs for substitution
+
+Exported from `@vehicle-sil/gui-client/low`.
 
 | Kind | Name |
 | --- | --- |
@@ -168,13 +192,13 @@ Both `front.time` and `client.time` send commands with the known run ID and serv
 
 | Kind | Name |
 | --- | --- |
-| Class | `HttpError` (`status`, `statusText`, `problem`, `timedOut`) |
-| Class | `ProtocolError` |
-| Function | `errorMessage` |
+| Class (`@vehicle-sil/gui-client/low`) | `HttpError` (`status`, `statusText`, `problem`, `timedOut`) |
+| Class (`@vehicle-sil/gui-client/protocol`) | `ProtocolError` |
+| Function (`@vehicle-sil/gui-client/low`) | `errorMessage` |
 
 ### Server API types and parsing
 
-Types for the shapes that `gui/protocol` defines, and the parsers to use when you read the server API yourself.
+Exported from `@vehicle-sil/gui-client/protocol` (common high-level result, configuration, dashboard, and scenario types are also re-exported as types from `@vehicle-sil/gui-client`). Types for the shapes that `gui/protocol` defines, and the parsers to use when you read the server API yourself.
 
 | Subject | Name |
 | --- | --- |
@@ -189,17 +213,20 @@ Types for the shapes that `gui/protocol` defines, and the parsers to use when yo
 | Error shape | `ServerProblem` |
 | Findings | `Finding`, `Severity` |
 | The launcher's keys and traffic | `FromLauncher`, `LauncherFields`, `RunTraffic`, `TrafficNetwork`, `TrafficParticipant`, `TrafficUnplaced`, `ParticipantRole`, `OutsideState` |
-| `SessionView.scenario` of the session copy | `ScenarioView` |
+| `SessionView.scenario` of the session copy (`@vehicle-sil/gui-client/low`) | `ScenarioView` |
 
 ### Live waveforms, variable editing, scenario helpers, and panels
 
+Widget, momentary, scenario, launch-draft, and bus-gate helpers are exported from `@vehicle-sil/gui-client/ui`; custom dashboard panel helpers and types are exported from `@vehicle-sil/gui-client/panel`.
+
 | Kind | Name |
 | --- | --- |
-| Function | `createWaveforms(clientOrFront, options?)`, `createVariableEditor(front, ref, options?)` |
-| Function (scenario helpers) | `checkSelectionGuidance`, `caseOptionsFor`, `buildScenarioParamRows`, `parseScenarioParamText`, `controlKindFor`, `coerceSelectParamValue`, `normalizeProvenance`, `formatParamValue`, `isParamRecord` |
-| Function (bus-gate helpers) | `busGateVariableName`, `parseBusGateVariable`, `isBusGateVariableName`, `discoverPeerBusGates`, `discoverBusGateNetworks`, `computeBusGateState`, `busGateWritesForMode` |
-| Constant (bus-gate helpers) | `ECU_CONNECTED_VARIABLE`, `ECU_BUS_PREFIX`, `BUS_GATE_MODES` |
-| Type | `Waveforms`, `WaveformSeries`, `VariableEditor`, `VariableEditorOptions` (`periodMs`, `visible`), `VariableEditorState`, `CaseOption`, `ParamControlKind`, `ParamProvenance`, `ParamRow`, `SelectionGuidance`, `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, `BusGateFilter`, `DashboardPanelProps` |
+| Function (`./ui`) | `createWaveforms(clientOrFront, options?)`, `createVariableEditor(front, ref, options?)`, `createMomentary(front, ref, options?)`, `bindMomentary(control, element, options?)` |
+| Function (scenario helpers, `./ui`) | `checkSelectionGuidance`, `caseOptionsFor`, `buildScenarioParamRows`, `parseScenarioParamText`, `controlKindFor`, `coerceSelectParamValue`, `normalizeProvenance`, `formatParamValue`, `isParamRecord` |
+| Function (bus-gate helpers, `./ui`) | `busGateVariableName`, `parseBusGateVariable`, `isBusGateVariableName`, `discoverPeerBusGates`, `discoverBusGateNetworks`, `computeBusGateState`, `busGateWritesForMode` |
+| Constant (bus-gate helpers, `./ui`) | `ECU_CONNECTED_VARIABLE`, `ECU_BUS_PREFIX`, `BUS_GATE_MODES` |
+| Type (`./ui`) | `Waveforms`, `WaveformSeries`, `VariableEditor`, `VariableEditorOptions` (`periodMs`, `visible`), `VariableEditorState`, `MomentaryControl`, `MomentaryOptions`, `MomentaryState`, `BindMomentaryOptions`, `CaseOption`, `ParamControlKind`, `ParamProvenance`, `ParamRow`, `SelectionGuidance`, `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, `BusGateFilter` |
+| Function & type (`./panel`) | `definePanel`, `mountPanel`, `createPanelVariableHandle`, `DashboardPanelProps`, `PanelContext`, `PanelVariableHandle`, `PanelVariableSnapshot` |
 
 `createWaveforms` accepts either a `Front` or a `GuiClient` and returns live histories in selection order; `setSignals()` accepts `"ECU.variable"` strings or `VariableRef` objects. Signals shared by two selections keep their history, and a new run clears the histories. It keeps up to 600 points per signal by default. The screen draws the points and handles cross-tab synchronization.
 
@@ -594,7 +621,7 @@ If you create it with `{ history: 600 }`, `history()` returns the points, oldest
 - Import nothing outside this library's own files (`eslint.config.js` blocks it; it also blocks dynamic `import()` except in the test helpers; `rootDir` in `tsconfig.json` blocks anything outside `src/`).
 - Do not use anything that exists only in the browser (`window`, `document`, `localStorage` and so on). Take what you need through the options (`ClientOptions`).
 - Human-readable text (such as `TimeFailure.message`) is in English. Turning it into the screen's language is the wrapper's job (built from machine-readable fields such as `kind`).
-- When you add to the public API, add it to `src/index.ts` and to the [Public API](#public-api) tables above, and update [gui/client/README.md](../gui/client/README.md) and [Build your own screen for the browser GUI](howto/gui-screen.md) to match.
+- When you add to the public API, keep root `src/index.ts` at its 5 runtime exports, export purpose-specific helpers from `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./panel`, or `./vite`, update the [Public API](#public-api) tables above, and update [gui/client/README.md](../gui/client/README.md) and [Build your own screen for the browser GUI](howto/gui-screen.md) to match.
 
 ## Tests
 
@@ -603,7 +630,7 @@ The tools (TypeScript, ESLint, Prettier, Vitest, esbuild) are the ones in `node_
 | Command | What it does |
 | --- | --- |
 | `npm run test:client` | Type check (`tsc -p ../client`) and unit tests (Vitest; the library runs on Node, without Angular; the parts in `src/elements` run in a headless Chromium) |
-| `npm run build:client` | Bundles into one ESM file, and the parts into a second one that imports it (esbuild) |
+| `npm run build:client` | Bundles the 7 browser ESM entrypoints, shared `chunks/`, `vehicle-sil-elements.css`, and `panel.d.ts` (esbuild) |
 | `npm run pack:client` | Builds `@vehicle-sil/gui-client` `.tgz` (`gui/client/pack.mjs`), checks Node import and `nodenext`/`bundler` TypeScript examples |
 | `npm run verify:consumers` | Unpacks the real `.tgz` into isolated consumer projects for Vanilla TS, Angular, React 18/19, Vue 3, and Svelte 5 (type checks + negative `@ts-expect-error` checks + Chromium runtime smoke) |
 | `npm run test:timeline` | Verifies `<vehicle-sil-timeline>` bundle sync and viewer unit tests |
@@ -618,7 +645,7 @@ The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.
 
 | To find | Document |
 | --- | --- |
-| Onboarding, `connect()` front door, recipes, 17 custom elements, and 5-framework setup | [gui/client/README.md](../gui/client/README.md) |
+| Onboarding, `connect()` front door, recipes, 21 custom elements, v0.12.0 migration, and 5-framework setup | [gui/client/README.md](../gui/client/README.md) |
 | Which way to add your own code to the GUI: a custom panel, your own screen or a tool | "Build your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#build-your-own-screen) |
 | How to build your own screen and have the GUI server serve it | [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | The server API (HTTP and WebSocket shapes, versioning and compatibility rules, authentication) | [gui/protocol/README.md](../gui/protocol/README.md) |

@@ -186,7 +186,7 @@ run の起動、最初のステップより前の書き込み、一時停止と�
 | `simulation.dashboard.yaml` | `simulation.yaml` 用の GUI「変数」画面の配置です。 |
 | `vehicle-sil.yaml` | プロジェクト単位の GUI 既定設定（プロジェクトルート相対の `simulation` と `paths.*`、任意）です。 |
 | `schema/` | シミュレーション・シナリオ・シナリオテンプレート・ダッシュボード・実行要求・プロジェクト・CAN/J1939 コーデック YAML（`vehicle_sil_codec: 1`。正準 JSON コーデックは `schema_version: 1`）ファイル用の JSON Schema です。 |
-| `.agents/skills/` | AI コーディングエージェント向けの利用者公式スキル（`vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`、`vehicle-sil-ecu`）です。 |
+| `.agents/skills/` | AI コーディングエージェント向けの利用者公式スキル（`vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`、`vehicle-sil-ecu`、`vehicle-sil-gui`）です。 |
 | `get_tools.py` | ツール（`vehicle_sil_launch` と GUI）をバージョン・SHA-256 検証付きで `tools/` にダウンロードし、`tools/current` を更新します（任意の `--setup-venv` 対応）。 |
 
 `schema/` があるので、YAML の言語サーバーを使うエディターで、キーの補完と説明、形式の検査が使えます。各 YAML の 1 行目の `# yaml-language-server: $schema=...` がスキーマを指しています。自分で追加する YAML にも、同じ 1 行を書きます。

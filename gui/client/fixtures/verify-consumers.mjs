@@ -27,6 +27,16 @@ import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  attributeDiagnostics,
+  collectReadmeExamples,
+  stageVanillaReadmeBlocks,
+  summarizeInventory,
+  verifyHtmlElementBlocks,
+  verifyJsonAndFragmentBlocks,
+  verifyNegativeMigrationBlocks,
+  verifyZeroBuildJsBlocks,
+} from '../readme-examples.mjs';
 
 const FIXTURES = dirname(fileURLToPath(import.meta.url));
 const CLIENT = resolve(FIXTURES, '..');
@@ -114,18 +124,50 @@ async function runBoundedPool(tasks, concurrency) {
 }
 
 function parseArgs(argv) {
-  const opts = { tgz: null, install: true };
+  const opts = { tgz: null, install: true, skipRuntime: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--tgz') {
       opts.tgz = argv[++i] ? resolve(argv[i]) : fail('--tgz needs a path');
     } else if (arg === '--no-install') {
       opts.install = false;
+    } else if (arg === '--skip-runtime') {
+      opts.skipRuntime = true;
     } else {
       fail(`unknown argument: ${arg}`);
     }
   }
   return opts;
+}
+
+function stageFrameworkReadmeBlocks(blocks, stageDir, relSubdir, ext, prefix) {
+  const targetDir = join(stageDir, relSubdir);
+  mkdirSync(targetDir, { recursive: true });
+  const files = [];
+  const fileMap = new Map();
+  blocks.forEach((block, idx) => {
+    const baseName = `${prefix}${String(idx).padStart(2, '0')}${ext}`;
+    const relName = `${relSubdir.replaceAll('\\', '/')}/${baseName}`;
+    writeFileSync(join(targetDir, baseName), `${block.code}\n`);
+    files.push(relName);
+    fileMap.set(relName, {
+      file: block.file,
+      fenceLine: block.fenceLine,
+      codeStartLine: block.codeStartLine,
+      lineOffset: 0,
+      heading: block.heading,
+    });
+  });
+  return { files, fileMap };
+}
+
+async function runAttributedNodeAsync(script, args, cwd, label, fileMap) {
+  try {
+    return await runNodeAsync(script, args, cwd, label);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    throw new ConsumerFailure(attributeDiagnostics(raw, fileMap));
+  }
 }
 
 function findTarball(explicit) {
@@ -1016,6 +1058,60 @@ export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFa
           }),
         );
       }
+      // Exhaustive README extraction & classification across all tracked READMEs.
+      const readmeInventory = collectReadmeExamples(REPO);
+      const ts = fromWeb('typescript');
+      verifyJsonAndFragmentBlocks(
+        readmeInventory.byCategory['json-data'],
+        readmeInventory.byCategory['ts-style-fragment'],
+        ts,
+      );
+
+      // Stage README vanilla-ts blocks into vanillaStage (nodenext + bundler) and verify zero-build/HTML/negative blocks.
+      const vanillaReadme = stageVanillaReadmeBlocks(
+        readmeInventory.byCategory['vanilla-ts'],
+        vanillaStage,
+        'src/readme',
+      );
+      for (const [mode, settings] of [
+        ['nodenext', { module: 'nodenext', moduleResolution: 'nodenext' }],
+        ['bundler', { module: 'preserve', moduleResolution: 'bundler' }],
+      ]) {
+        writeFileSync(
+          join(vanillaStage, `tsconfig.readme.${mode}.json`),
+          JSON.stringify({
+            compilerOptions: {
+              strict: true,
+              noEmit: true,
+              skipLibCheck: false,
+              target: 'ES2023',
+              lib: ['ES2023', 'DOM'],
+              types: [],
+              ...settings,
+            },
+            files: vanillaReadme.files,
+          }),
+        );
+      }
+      const runNodeRaw = (script, args, cwd) => runNode(script, args, cwd, 'readme-aux');
+      verifyZeroBuildJsBlocks(readmeInventory.byCategory['zero-build-js'], {
+        installedPkgDir: unpackedPkg,
+        checkDir: vanillaStage,
+        tsc,
+        runNode: runNodeRaw,
+      });
+      verifyHtmlElementBlocks(readmeInventory.byCategory['html-elements'], {
+        installedPkgDir: unpackedPkg,
+        checkDir: vanillaStage,
+        tsc,
+        runNode: runNodeRaw,
+      });
+      verifyNegativeMigrationBlocks(readmeInventory.byCategory['negative-migration'], {
+        installedPkgDir: unpackedPkg,
+        checkDir: vanillaStage,
+        tsc,
+        runNode: runNodeRaw,
+      });
       const installMs = performance.now() - tInstall;
 
       // 2. Angular stage (ngc + strictTemplates: true): isolated stage with only Angular core packages + real .tgz.
@@ -1037,6 +1133,23 @@ export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFa
         ]),
       );
       installTarballIntoStage(angularStage, unpackedPkg);
+      const angularReadme = stageFrameworkReadmeBlocks(
+        readmeInventory.byCategory['angular-ts'],
+        angularStage,
+        'src/readme',
+        '.ts',
+        'readme-angular-',
+      );
+      const angularBaseTsconfig = JSON.parse(
+        readFileSync(join(angularStage, 'tsconfig.json'), 'utf8'),
+      );
+      writeFileSync(
+        join(angularStage, 'tsconfig.readme.json'),
+        JSON.stringify({
+          ...angularBaseTsconfig,
+          files: angularReadme.files,
+        }),
+      );
 
       // 3. React 18 & React 19 stages.
       const react18Stage = join(stageRoot, 'react18');
@@ -1046,6 +1159,23 @@ export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFa
         join(react18Stage, 'node_modules'),
       );
       installTarballIntoStage(react18Stage, unpackedPkg);
+      const react18Readme = stageFrameworkReadmeBlocks(
+        readmeInventory.byCategory['react-tsx'],
+        react18Stage,
+        'src/readme',
+        '.tsx',
+        'readme-react18-',
+      );
+      const react18BaseTsconfig = JSON.parse(
+        readFileSync(join(react18Stage, 'tsconfig.json'), 'utf8'),
+      );
+      writeFileSync(
+        join(react18Stage, 'tsconfig.readme.json'),
+        JSON.stringify({
+          compilerOptions: react18BaseTsconfig.compilerOptions,
+          files: react18Readme.files,
+        }),
+      );
 
       const react19Stage = join(stageRoot, 'react19');
       copyFixtureSources(join(FIXTURES, 'react', 'v19'), react19Stage);
@@ -1054,6 +1184,23 @@ export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFa
         join(react19Stage, 'node_modules'),
       );
       installTarballIntoStage(react19Stage, unpackedPkg);
+      const react19Readme = stageFrameworkReadmeBlocks(
+        readmeInventory.byCategory['react-tsx'],
+        react19Stage,
+        'src/readme',
+        '.tsx',
+        'readme-react19-',
+      );
+      const react19BaseTsconfig = JSON.parse(
+        readFileSync(join(react19Stage, 'tsconfig.json'), 'utf8'),
+      );
+      writeFileSync(
+        join(react19Stage, 'tsconfig.readme.json'),
+        JSON.stringify({
+          compilerOptions: react19BaseTsconfig.compilerOptions,
+          files: react19Readme.files,
+        }),
+      );
 
       // 4. Vue 3 stage.
       const vueStage = join(stageRoot, 'vue');
@@ -1062,6 +1209,21 @@ export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFa
       linkNodeModules(join(vueFixtureDir, 'node_modules'), join(vueStage, 'node_modules'));
       installTarballIntoStage(vueStage, unpackedPkg);
       const vueTsc = join(vueFixtureDir, 'node_modules', 'vue-tsc', 'bin', 'vue-tsc.js');
+      const vueReadme = stageFrameworkReadmeBlocks(
+        readmeInventory.byCategory['vue-sfc'],
+        vueStage,
+        'src/readme',
+        '.vue',
+        'ReadmeVue',
+      );
+      const vueBaseTsconfig = JSON.parse(readFileSync(join(vueStage, 'tsconfig.json'), 'utf8'));
+      writeFileSync(
+        join(vueStage, 'tsconfig.readme.json'),
+        JSON.stringify({
+          compilerOptions: vueBaseTsconfig.compilerOptions,
+          include: ['src/readme/*.vue'],
+        }),
+      );
 
       // 5. Svelte 5 stage.
       const svelteStage = join(stageRoot, 'svelte');
@@ -1075,6 +1237,23 @@ export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFa
         'svelte-check',
         'bin',
         'svelte-check',
+      );
+      const svelteReadme = stageFrameworkReadmeBlocks(
+        readmeInventory.byCategory['svelte-sfc'],
+        svelteStage,
+        'src/readme',
+        '.svelte',
+        'ReadmeSvelte',
+      );
+      const svelteBaseTsconfig = JSON.parse(
+        readFileSync(join(svelteStage, 'tsconfig.json'), 'utf8'),
+      );
+      writeFileSync(
+        join(svelteStage, 'tsconfig.readme.json'),
+        JSON.stringify({
+          compilerOptions: svelteBaseTsconfig.compilerOptions,
+          include: ['src/readme/**/*.svelte'],
+        }),
       );
 
       // Run all 10 isolated consumer type-checks in a bounded pool (longest-first to minimize tail latency).
@@ -1248,6 +1427,88 @@ export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFa
               'vanilla DOM-free (bundler)',
             ),
         },
+        {
+          group: 'vanilla',
+          run: () =>
+            runAttributedNodeAsync(
+              tsc,
+              ['-p', join(vanillaStage, 'tsconfig.readme.nodenext.json')],
+              vanillaStage,
+              'README vanilla (nodenext)',
+              vanillaReadme.fileMap,
+            ),
+        },
+        {
+          group: 'vanilla',
+          run: () =>
+            runAttributedNodeAsync(
+              tsc,
+              ['-p', join(vanillaStage, 'tsconfig.readme.bundler.json')],
+              vanillaStage,
+              'README vanilla (bundler)',
+              vanillaReadme.fileMap,
+            ),
+        },
+        {
+          group: 'angular',
+          run: () =>
+            runAttributedNodeAsync(
+              ngc,
+              ['-p', join(angularStage, 'tsconfig.readme.json')],
+              angularStage,
+              'README angular (ngc strictTemplates)',
+              angularReadme.fileMap,
+            ),
+        },
+        {
+          group: 'react',
+          run: () =>
+            runAttributedNodeAsync(
+              tsc,
+              ['-p', join(react18Stage, 'tsconfig.readme.json')],
+              react18Stage,
+              'README react 18',
+              react18Readme.fileMap,
+            ),
+        },
+        {
+          group: 'react',
+          run: () =>
+            runAttributedNodeAsync(
+              tsc,
+              ['-p', join(react19Stage, 'tsconfig.readme.json')],
+              react19Stage,
+              'README react 19',
+              react19Readme.fileMap,
+            ),
+        },
+        {
+          group: 'vue',
+          run: () =>
+            runAttributedNodeAsync(
+              vueTsc,
+              ['-p', join(vueStage, 'tsconfig.readme.json'), '--noEmit'],
+              vueStage,
+              'README vue 3 (vue-tsc)',
+              vueReadme.fileMap,
+            ),
+        },
+        {
+          group: 'svelte',
+          run: () =>
+            runAttributedNodeAsync(
+              svelteCheck,
+              [
+                '--workspace',
+                join(svelteStage, 'src', 'readme'),
+                '--tsconfig',
+                '../../tsconfig.readme.json',
+              ],
+              svelteStage,
+              'README svelte 5 (svelte-check)',
+              svelteReadme.fileMap,
+            ),
+        },
       ];
       const concurrency = Math.max(1, Math.min(availableParallelism(), 4));
       const checkResults = await runBoundedPool(
@@ -1272,6 +1533,15 @@ export function checkDomFree(front: Front, http: HttpTransport, socket: SocketFa
         const ms = groupTimings.get(group).totalMs;
         phaseTimings.push(`${group} ${fmtSec(ms)}`);
         console.log(`verify-consumers: type-check ok (${detail}; ${fmtSec(ms)})`);
+      }
+
+      console.log(`verify-consumers: README examples ok (${summarizeInventory(readmeInventory)})`);
+
+      if (opts.skipRuntime) {
+        console.log(
+          `verify-consumers: 5 environments type-checked (fixtures + READMEs, runtime skipped; ${relative(REPO, tgz)}; ${phaseTimings.join(', ')})`,
+        );
+        return;
       }
 
       // 6. Real Playwright Chromium runtime mount smoke tests from the real packed .tgz.

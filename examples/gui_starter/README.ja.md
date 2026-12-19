@@ -12,16 +12,16 @@ GUI サーバー（`vehicle-sil-gui`）に配信させる自分の画面です�
 
 部品、ベースライン CSS、ライブラリはこのディレクトリにありません。画面が GUI サーバーから読み込みます（`/vsil/vehicle-sil-elements.css`、`/vsil/vehicle-sil-gui-elements.mjs`、`/vsil/vehicle-sil-gui-client.mjs`）。
 
-この画面はマウスとキーボードで操作してください。タッチ、マルチタッチ、ペン、これらを含む複合操作は保証対象外で、操作が実行される場合もあります。押している間に実行が替わったら、いったん離して操作し直してください。独自ボタン **Throttle to 100 %** は API の直接呼出しの例で、クリック時に対象が決まります。押した時点の実行に固定するには `<vsil-write>` を使います。
+この画面はマウスとキーボードで操作してください。タッチ、マルチタッチ、ペン、これらを含む複合操作は保証対象外で、操作が実行される場合もあります。押している間に実行が替わったら、いったん離して操作し直してください。独自ボタン **Throttle to 100 % (while running)** は、クリック時に現在の実行（`run.target`）へ固定して直接書込み（`throttle.write(100, { target: run.target })`）を行う実行中専用操作の例です。一時停止中は ECU 適用待ちの直接 `write()` が `run-paused` で拒否されるためボタンを無効化し、セッションの `ManualInputs` に未送信値をローカル保留して **Step** / **Resume** 時に一括送信する **Throttle** スライダー（`<vsil-slider>`。`<vsil-number>`・`<vsil-select>`・`<vsil-switch>` も同様）へ案内します。一方 `<vsil-write>` は押下時点の実行に固定したうえで `ManualInputs` のローカル保留には入らず即座に ECU キューへ登録（`variable.enqueue(value)`、`data-write-status="queued"`）し、一時停止中は次の **Step** または **Resume** で仮想時間が進んだときに適用されます。
 
-## 実行する
+## 実行する（最初の手順）
 
-`--web` でこのディレクトリを渡して、GUI サーバーを起動します。
+このディレクトリ（またはコピー先）を `--web` で `vehicle-sil-gui` に渡して起動します。
 
 | 使うもの | コマンド |
 |---|---|
-| ビルド済みのツール | `vehicle-sil-gui --web <tools>/gui_starter simulation.live.yaml` |
-| リポジトリ | ライブラリのファイルを 1 回ビルドしてから、サーバーを起動します（下のコマンド）。 |
+| ビルド済みのツール（`tools/current`） | プロジェクトのディレクトリ（`simulation.live.yaml` のある場所）で `export PATH="$PWD/tools/current/bin:$PATH"` を実行し、`cp -r tools/current/gui_starter my-screen` のあと `vehicle-sil-gui --web my-screen simulation.live.yaml` を実行します（コピーせず試すときは `--web tools/current/gui_starter`）。 |
+| リポジトリ | `/vsil/` 用のライブラリを 1 回ビルドしてから、サーバーを起動します（下のコマンド）。 |
 
 リポジトリでは、ルートで次を実行します。
 
@@ -31,21 +31,33 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
   --web examples/gui_starter build/<preset>/examples/ecu_main/simulation.live.yaml
 ```
 
-### 確認
+### 画面で一連の操作を確認する
 
-ブラウザが開き、サーバーが表示した URL（`#token=` つき）でこの画面が表示されます。
+ブラウザが開き、サーバーが表示した URL（`#token=...` つき）で「My vehicle-sil screen」が表示されます。
 
-| 操作 | 起きること |
+| 流れ | 操作 | 画面に現れること |
+|---|---|---|
+| 開く | 表示された `#token=...` つきの URL を開く | `<vsil-status>` に `ready` と出ます。変数は実行がないため利用不可と表示され、**Throttle to 100 % (while running)** は無効（`Start a run to send a direct write.`）になります。 |
+| 開始 | **Start** を押す（または **Start paused** をオンにしてから **Start** を押す） | `<vsil-status>` が仮想時間つきの `running`（一時停止開始時は `0 ms` で `paused`）になり、スライダーとライブ値が動き出します。 |
+| 入力・観測（実行中） | **Throttle** スライダーを動かし、**Throttle to 100 % (while running)** を押す | つまみを離すと即時書込みされ、**Engine speed**（`<vsil-value>` と独自 `<meter>`）が変わります。独自ボタンを押すと `100` が直接書き込まれ、スライダーとメーターが追従します。 |
+| 入力・観測（一時停止中） | **Pause** を押し、**Throttle** を `40` に動かしてから **Step** と **Resume** を押す | 一時停止中、**Throttle to 100 % (while running)** は無効になり、**Throttle** スライダーで **Step** / **Resume** 向けの値を設定するよう案内が出ます（押しても書込みは送られず、保留中の `40` も維持されます）。**Step** で `40` が適用されて進み、**Resume** で再開すると直接書込みが再び有効になります。 |
+| 停止 | **Stop** を押す | `<vsil-status>` に `The run was stopped by a stop request without errors` と出ます。入力は無効化され、値は終了時の値として薄く表示され、独自ボタンのエラーも消えます。 |
+| 再実行 | もう一度 **Start** を押す（または **Scenario** でシナリオを選んで **Start** を押す） | 新しい実行がライブ値で始まります。シナリオ実行では自動で終わり、`passed` / `failed` と各ステップ結果、`<vsil-timeline>` が表示されます。 |
+
+変数は、ランチャーが Control Server を持つときに出ます。例の ECU では `Engine.engine.throttle` が `Engine.engine.speed` を動かします。
+
+### 自分の ECU の変数 1 つに差し替える
+
+`index.html` の `variable` 属性（および `main.js` 内の変数名）を `<Participant>.<variable>`（最初のドットで区切り。例: `Engine.engine.throttle` は participant `Engine` の `engine.throttle`）に書き換えます。自分の構成の participant 名と変数名の一覧は、[ガイドの手順 2](../../docs/ja/howto/gui-screen.md#手順-2-表示する変数の名前を調べる) で調べられます。
+
+### 動かないときの確認点
+
+| 症状 | 確認すること |
 |---|---|
-| 画面を開く | 一番上の状態の行に `ready` と出ます。変数は、いまは使えない（実行がない）と言います。 |
-| 「Start」を押す | 状態の行が `running` と仮想時間（`running 2820 ms`）になります。スライダーと値が動き出します。 |
-| 「Throttle」のスライダーを動かす | つまみを離したときに値を書き込みます。「Engine speed」が変わります。 |
-| 「Throttle to 100 %」（自分のボタン）を押す | スライダーが 100 になり、「Your own script」のメーターがそれに続きます。実行がないときは、断られた理由が出ます。 |
-| 「Pause」、「Step」、「Resume」を順に押す | 状態の行が `paused` と時間になります。「Step」は 10 ms（隣の欄）進め、「Resume」で続きます。 |
-| 「Stop」を押す | 状態の行が `The run was stopped by a stop request without errors` になります。スライダーは使えなくなり、値は、終わった実行の最後の値だと言います。 |
-| 「Scenario」でシナリオを選んで「Start」を押す | 実行は自分で終わります。結果が `passed`（か `failed`）と各ステップで出て、実行の時間の軸が現れます。 |
-
-変数は、ランチャーが Control Server を持つときに出ます。例の ECU では、スロットルが `Engine.engine.speed` を動かします。
+| `missing or wrong token` の警告が出る | 端末に表示された `#token=...` まで含む URL を開きます（同じポートの既存タブへ新しい `#token=...` URL を貼り付けた場合は再読込されないため、新しいタブで開くか貼り付け後に再読み込みしてください。信頼できるローカル環境のみ `--no-auth` が使えます）。 |
+| 画面が真っ白・ブラウザコンソールに CSP エラー | サーバーは `script-src 'self'` を強制します。スクリプトは `main.js` のような外部ファイルに置き、インライン `<script>` や `onclick="..."` は使わず `addEventListener` で登録します。 |
+| `there is no index.html in it` / `it has package.json` | `--web` には `index.html` のあるディレクトリ（フレームワーク製ならプロジェクト直下ではなくビルド後の `dist/`）を渡します。 |
+| `this variable is not in the current run` や `-` のまま | `vehicle_sil_launch check --json <設定ファイル>` で `<Participant>.<variable>` の綴りを確認し、Control Server つきのランチャーを使っているか確かめます。 |
 
 ## 自分の画面にする
 
@@ -53,7 +65,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 
 | 使うもの | コピーするコマンド |
 |---|---|
-| ビルド済みのツール | `cp -r <tools>/gui_starter my-screen` |
+| ビルド済みのツール（`tools/current`） | `cp -r tools/current/gui_starter my-screen` |
 | リポジトリ | `cp -r examples/gui_starter my-screen` |
 
 そのうえで `--web my-screen` を付けてサーバーを起動します。渡すのは `index.html` のあるディレクトリです。配信のルール（配信するファイル、CSP、トークン）は [docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md#自分の画面のリファレンス) の「自分の画面のリファレンス」にあります。
@@ -76,7 +88,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 | `<vsil-value>` | 単位つきの値。bool は `on` と `off` の文字で出ます（CSS でランプにできます）。 | `variable`、`on`、`off`、`quiet` |
 | `<vsil-slider>` | 変数の範囲の数。つまみを離したときに書き込みます。 | `variable`、`quiet` |
 | `<vsil-momentary>` | 押している間 `on` を書き込み、離したとき・フォーカス喪失・ページ離脱時に `off` を書き込むボタン | `variable`、`on`、`off`、`allow-while-paused`、`label`、`quiet` |
-| `<vsil-write>` | 1 つの値を書き込むボタン | `variable`、`value`、`label` |
+| `<vsil-write>` | 押下時の実行に固定して 1 つの値を即時キュー登録するボタン（一時停止中は次の時間進行で適用） | `variable`、`value`、`label` |
 | `<vsil-scenario-select>`、`<vsil-case-select>`、`<vsil-scenario-result>` | 次の実行のシナリオとケース、その手順・パラメーター・結果 | なし |
 | `<vsil-timeline>` | シナリオの実行の時間の軸。中に置いた `<vehicle-sil-timeline>` に出します（なければ 1 つ足します）。その属性（`compact`、`hide`、`lang`）は自分で決めます。要素のスクリプトはページが読みます: `<script src="/timeline/vehicle-sil-timeline.js">` | なし |
 
@@ -89,7 +101,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 | `main.js` の中 | 見せること |
 |---|---|
 | `watch(client.variable('Engine.engine.speed'), fn)` | 自分の流儀で描く値（メーター）。`fn` はいま呼ばれ、変わるたびに呼ばれます。 |
-| `await client.variable('Engine.engine.throttle').write(100)` | 自分の操作。通らなければ `ActionError` で reject する Promise です（文は `message`、`outcome` は `refused` か `unknown`）。 |
+| `watch([client.status, throttle], renderFloor)` + `throttle.write(100, { target: run.target })` | 実行中専用の直接操作。一時停止中や未実行時はスライダー案内付きで無効化し、現在の実行（`run.target`）へ固定して書き込み、停止・切替時に古いエラーを消し、`ActionError`（`outcome` は `refused` か `unknown`）を扱います。 |
 
 設定ファイルの選択には同じ親の中に `<vsil-config-select>` を置きます。独自のボタンで同じ設定を使うには `session.draft.check()` と `session.draft.start()` を使います。
 
@@ -103,7 +115,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 
 | 入手元 | 場所 |
 |---|---|
-| ビルド済みのツール | `<tools>/client/vehicle-sil-gui-client-<version>.tgz` |
+| ビルド済みのツール（`tools/current`） | `tools/current/client/vehicle-sil-gui-client-<version>.tgz` |
 | Releases のページ | 同じファイル |
 | npm のレジストリ | 同じファイル（`@vehicle-sil/gui-client`） |
 | リポジトリ | `gui/web` で `npm run pack:client` を実行します。`build/gui-client/vehicle-sil-gui-client-<version>.tgz` ができます。 |
@@ -121,11 +133,11 @@ try {
 }
 ```
 
-- `npm run pack:client` は、この例と、以下のほかの `ts` の例（Angular を import するものを除く）を、作ったパッケージの型で検査します（`nodenext` と `bundler` の両方のモジュール解決で）。型だけを検査し、呼び出しは実行しません。
-- 正面の口だけで、画面は、実行の開始、一時停止、ステップ、再開、停止、入力の書き込み、出力の読み取りができます（`session.front` を使用します）。一時停止中の書き込みは、次のステップで適用されます。そのため、例は、書き込みを待たずに送り、ステップしてから、書き込みを待ちます。`until` は `status` がある状態になるのを待ちます:
+- `npm run pack:client` はこの例と以下の Vanilla `ts` の例を、作ったパッケージの型で検査します（`nodenext` と `bundler` の両方）。さらに `npm run verify:consumers` は以下の Angular の例も `ngc`（`strictTemplates: true`）で検査します。いずれも型だけを検査し、呼び出しは実行しません。
+- 正面の口だけで、一時停止開始（`waitUntil: 'ready'` が手動の待機ループなしでステップ 0 の一時停止と変数一覧の完了を待ちます）、入力のキュー登録、ステップ、出力の観測、再開、一時停止、停止、再実行ができます（`session.front` を使用します）:
 
 ```ts
-import { ActionError, until } from '@vehicle-sil/gui-client';
+import { ActionError } from '@vehicle-sil/gui-client';
 
 import '@vehicle-sil/gui-client/elements';
 const front = document.querySelector('vsil-session')!.front;
@@ -133,14 +145,13 @@ await front.synced();
 let run: Awaited<ReturnType<typeof front.run.start>> | undefined;
 let unsubscribe = () => {};
 try {
-  run = await front.run.start({ start_paused: true }); // サーバーが開始を受けたときに解決します。実行が立ち上がったときではありません
-  await until(front.status, (status) => status.run === 'paused', { timeoutMs: 30_000 });
-  unsubscribe = front.variable('Engine.engine.speed').subscribe((view) => console.log(view.text, view.unit)); // 値は購読している間に届きます
-  const queued = await front.variable('Engine.engine.throttle').enqueue(60); // ECU キューへの到達で解決します
-  await front.time.step(100); // 100 ms 進んで、再び一時停止したときに解決します
+  run = await front.run.start({ start_paused: true }, { waitUntil: 'ready', timeoutMs: 30_000 });
+  unsubscribe = run.variable('Engine.engine.speed').subscribe((view) => console.log(view.text, view.unit));
+  const queued = await run.variable('Engine.engine.throttle').enqueue(60); // ECU キューへの到達で解決します
+  await run.time.step(100); // 100 ms 進んで、再び一時停止したときに解決します
   await queued.applied();
-  await front.time.resume();
-  await front.time.pause(); // 好きなときにまた一時停止できます。`resume()` で続けます
+  await run.time.resume();
+  await run.time.pause(); // 好きなときにまた一時停止できます。`resume()` で続けます
 } catch (error) {
   if (error instanceof ActionError) console.log(error.code, error.message, error.outcome);
   else throw error;
@@ -151,21 +162,17 @@ try {
 ```
 
 - `front.clock` の `sim_ms` は仮想時間（ms）で、実行の前は `null` です（型は `number | null`）。表示する前に `null` を確かめます。
-- シナリオを再生するには、起動時のファイルの隣のシナリオから 1 つ選び（別の設定ファイルには `scenarios()` に `{ file }` を渡し、`run.start` にも同じ `file` を渡します）、実行の終わりを待ちます。シナリオのある実行は書き込みを断る（`scenario-running`）ので、この例は何も書きません:
+- シナリオを再生するには、起動時のファイルの隣のシナリオから 1 つ選び（別の設定ファイルには `scenarios()` に `{ file }` を渡し、`run.start` にも同じ `file` を渡します）、`run.done()` で実行の終わりを待ちます。シナリオのある実行は書き込みを断る（`scenario-running`）ので、この例は何も書きません:
 
 ```ts
-import { until } from '@vehicle-sil/gui-client';
-
 import '@vehicle-sil/gui-client/elements';
 const front = document.querySelector('vsil-session')!.front;
 await front.synced();
 const [scenario] = await front.scenarios(); // なければ一覧は空です
 if (scenario) {
-  await front.run.start({ scenario: scenario.path }); // 解決したとき、`status` はこの実行を示しています（前に終わった実行ではありません）
-  const status = await until(front.status, (s) => s.run === 'ended' || s.run === 'crashed', {
-    timeoutMs: 600_000,
-  });
-  console.log(status.result?.ok, status.result?.message);
+  const run = await front.run.start({ scenario: scenario.path });
+  const result = await run.done({ timeoutMs: 600_000 });
+  console.log(result.ok, result.message);
 }
 ```
 

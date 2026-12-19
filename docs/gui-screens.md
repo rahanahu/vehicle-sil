@@ -531,7 +531,7 @@ The screen loads all the modules in `panels:`, then creates an element with the 
   });
   ```
 
-- TypeScript custom panels can import `type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'`. Zero-build JavaScript panels can run local `tsc --noEmit --checkJs` against `/vsil/panel.d.ts` by mapping both `/vsil/panel.d.ts` and `/vsil/vehicle-sil-gui-client.mjs` to `./tools/current/client/panel.d.ts` in `tsconfig.json` (see the ready-to-use `tsconfig.json` example at the top of `panel.d.ts`).
+- TypeScript custom panels can import `type { DashboardPanelProps, PanelVariableHandle } from '@vehicle-sil/gui-client/panel'`. Zero-build JavaScript panels can run local `tsc --noEmit --checkJs` against `/vsil/panel.d.ts` by mapping both `/vsil/panel.d.ts` and `/vsil/vehicle-sil-gui-panel.mjs` to `./tools/current/client/panel.d.ts` in `tsconfig.json` (see the ready-to-use `tsconfig.json` example at the top of `panel.d.ts`).
 - The panel can also use `front` (for example `front.variable(ref)`) or `client` (`client.variables.watch(...)`, `client.variables.write(...)`) directly without importing anything.
 - When using `definePanel` / `mountPanel`, `PanelVariableHandle.subscribe()` and `ctx.signal` are cleaned up automatically when the element leaves the page or reloads; raw custom elements using `client.variables.watch(...)` directly must `close()` the watch in `disconnectedCallback`.
 - If a module cannot be loaded, no element named in `panel:` is defined, or the element cannot be created, the reason appears in that place (the other widgets are drawn).

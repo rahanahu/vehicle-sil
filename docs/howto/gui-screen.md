@@ -18,11 +18,11 @@ Use a mouse and keyboard for this screen. Touch, multitouch, pen and mixed input
 | `curl` | To verify without a browser. |
 | Node.js | 22 or later. Only to read a value without a browser (the last part of step 4). |
 
-Run the commands in the template project directory (the one that contains `simulation.yaml`). Set this variable to the directory of the prebuilt tools, and put its `bin` directory in `PATH` (again in every new shell):
+Run the commands in the template project directory (the one that contains `simulation.yaml`). `python3 get_tools.py` links `tools/current` to the unpacked `tools/vehicle-sil-tools-<version>-<platform>/` directory; set `TOOLS` to it and put its `bin` directory in `PATH` (again in every new shell):
 
 ```sh
-TOOLS=tools/vehicle-sil-tools-<version>-linux-x86_64   # <version>: as in the directory name under tools/
-export PATH="$PWD/$TOOLS/bin:$PATH"                    # vehicle-sil-gui and vehicle_sil_launch
+TOOLS=tools/current                    # symlink created by get_tools.py (or set tools/vehicle-sil-tools-<version>-<platform>)
+export PATH="$PWD/$TOOLS/bin:$PATH"    # vehicle-sil-gui and vehicle_sil_launch
 ```
 
 If you use a repository build, use these replacements:
@@ -66,7 +66,11 @@ vehicle-sil-gui --web my-screen simulation.live.yaml   # opens a browser (add --
 
 ### Verify the template screen
 
-The terminal prints a URL, and the browser opens a screen titled "My vehicle-sil screen". To start the server without opening a browser, add `--no-browser`. Click **Start**: the line at the top of the screen changes to `running` with the virtual time.
+The terminal prints a URL, and the browser opens a screen titled "My vehicle-sil screen". To start the server without opening a browser, add `--no-browser`. You can trace the full run lifecycle right away on the template screen:
+
+1. **Launch**: click **Start** (the top status line changes to `running` with virtual time) — or check **Start paused** before clicking **Start** to hold at `0 ms`.
+2. **Input & observe**: move the **Throttle** slider (`<vsil-slider>`) and watch **Engine speed** (`<vsil-value>` and the custom `<meter>`) update. While running, clicking **Throttle to 100 % (while running)** sends an immediate direct write (`100`). While paused, that direct-write button disables with guidance to use the **Throttle** slider instead, which stages edits until you click **Step** or **Resume**.
+3. **Stop & rerun**: click **Stop** (values dim as the last values of the ended run), then click **Start** again to start a fresh run on the same server.
 
 ```text
 http://127.0.0.1:36917/#token=<a token that changes at every start>
@@ -93,7 +97,9 @@ When you are done, stop the GUI server with Ctrl+C. From another terminal, `kill
 |---|---|---|
 | `there is no index.html in it`, and the exit code is 2 | The directory you passed has no `index.html`. | Pass a directory that contains `index.html`. |
 | `it has package.json, so it is the project and not its build`, and the exit code is 2 | You passed the project directory, not its build output. | Pass the build output directory (such as `dist/`). |
-| One sentence, `missing or wrong token: send Authorization: Bearer <token>, the token in the URL the server printed (#token=...)` | You opened a URL without `#token=` against a server with token authentication enabled (the sentence appears once on the page: in `<vsil-status>`, or in the first part when the page has none; every part carries `data-error`). | Open the URL that the terminal printed, including everything after `#token=` (or start the server with `--no-auth` in a trusted local environment). |
+| One sentence, `missing or wrong token: send Authorization: Bearer <token>, the token in the URL the server printed (#token=...)` | You opened a URL without `#token=` against a server with token authentication enabled (the sentence appears once on the page: in `<vsil-status>`, or in the first part when the page has none; every part carries `data-error`). | Open the URL that the terminal printed, including everything after `#token=` (if pasting a new `#token=...` URL into an already-open tab on the same port, open a new tab or reload after pasting because fragment-only changes do not reload the page; or start with `--no-auth` in a trusted local environment). |
+| Blank screen or browser console CSP error | The page uses an inline `<script>` or `onclick="..."` handler (`vehicle-sil-gui` enforces `script-src 'self'`). | Put custom code in an external file (such as `main.js`) loaded with `<script type="module" src="main.js"></script>` and bind handlers with `addEventListener`. |
+| A value stays `-` or says `this variable is not in the current run` | No run has started, the `<Participant>.<variable>` name does not match the configuration, or the launcher has no Control Server. | Click **Start**, check the variable names in [Step 2](#step-2-find-the-name-of-the-variable-to-show), and confirm the launcher includes a Control Server. |
 
 ## Step 2: Find the name of the variable to show
 
@@ -181,7 +187,7 @@ All the parts and their attributes are in "Parts" in [gui/client/README.md](../.
 
 Use `const owner = document.querySelector("vsil-session")` in these examples. While idle, set the next target speed with `owner.speedPreference.setPreferred("max")`.
 
-The page has no script, so `main.js` is no longer used and you can delete `main.js` and `style.css` (the template has them as the model for "a script of your own" and for customizing the theme; see its README). Linking `/vsil/vehicle-sil-elements.css` gives sensible defaults for `[hidden]`, `.tabnum`, spacing, `.vsil-caution` vs error styling, and `forced-colors`, and you can override or replace it using the `data-*` attributes shown in the template's `style.css`.
+The page has no script, so `main.js` is no longer used and you can delete `main.js` and `style.css` (if you keep `main.js` from the template, replace `<Participant>.<variable>` in both `index.html` and `main.js`; see `examples/gui_starter/README.md` for how `main.js` handles in-run direct writes alongside `<vsil-slider>` paused staging). Linking `/vsil/vehicle-sil-elements.css` gives sensible defaults for `[hidden]`, `.tabnum`, spacing, `.vsil-caution` vs error styling, and `forced-colors`, and you can override or replace it using the `data-*` attributes shown in the template's `style.css`.
 
 Some details of this page:
 
@@ -190,7 +196,7 @@ Some details of this page:
 | Names | A name that is not in this run does not make an error in the page: the part shows "this variable is not in the current run: check the names (ECU and variable)". |
 | One connection | The parts and `main.js` use the enclosing `<vsil-session>` element’s `front`. Calling `connect()` separately can open a second connection. A refused start, stop or time operation shows in `<vsil-status>`. A refused write of a variable shows next to the part that shows that variable (the slider, for example), and in the `ActionError` that your own script receives. |
 | Why a button cannot be used | A part that cannot do its job now (**Stop** with no run) has `aria-disabled="true"` and the code of the reason in `data-reason`. The sentence is read by a screen reader; empty descriptions and self-evident `QUIET` reasons (`not-running`, `offline`, `connecting`, `already-running`, `paused`, `not-paused`, `not-stopping`, `already-stopping`, `starting`) carry `hidden` so they do not clutter the layout. When styling `.vsil-why` or `.vsil-note`, use `:not([hidden])` (see "[Styling parts and subscribing to write events](../gui-custom-screen.md#styling-parts-and-subscribing-to-write-events)" in `gui-custom-screen.md`). |
-| Write events and status | `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` dispatch bubbling `vsil-write-queued` and `vsil-write-result` custom events and set `data-write-status` (`idle`, `sending`, `queued`, `applied`, `failed`) for CSS styling (see `examples/gui_starter/style.css`). |
+| Write events and status | `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-write>`, and `<vsil-bus-gates>` dispatch bubbling `vsil-write-queued` and `vsil-write-result` custom events and set `data-write-status` (`idle`, `sending`, `queued`, `applied`, `not-applied`, `unknown`) for CSS styling (see `examples/gui_starter/style.css`). |
 
 ## Step 4: Serve the screen and verify it
 
@@ -209,6 +215,7 @@ The browser opens the "Engine speed" screen.
 | Right after opening | The top line says `ready`. `Engine.engine.speed: -`, with a sentence that the variables are not available now (no run). |
 | Click **Start** | The top line says `running` and the virtual time. `Engine.engine.speed: 1200 rpm` |
 | Click **Stop** | The top line says `The run was stopped by a stop request without errors`. `Engine.engine.speed: 1200 rpm` and "the last value of the run that has ended" |
+| Click **Start** again (rerun) | A new run starts on the same GUI server without restarting `vehicle-sil-gui`, and `Engine.engine.speed` becomes live again. |
 
 ### Verify without a browser (the API and Node.js)
 
