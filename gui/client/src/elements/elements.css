@@ -95,6 +95,34 @@ vsil-scenario-result > .vsil {
   opacity: 0.6;
 }
 
+/* Inactive variables (the ECU has the I/O but is not using it now): dim only the value and the controls, which stay
+ * operable. Notes, alerts and focus rings keep full strength; a disabled control keeps its own dimming, and
+ * a part that stale or a pending write already dims is not dimmed again. Zero specificity (:where) so that any
+ * ordinary page rule overrides it. */
+:where(
+  :is(
+      vsil-value,
+      vsil-meter,
+      vsil-slider,
+      vsil-number,
+      vsil-select,
+      vsil-switch,
+      vsil-write
+    )[data-availability='inactive']:not(
+      [data-stale='true'],
+      [data-write-status='sending'],
+      [data-write-status='queued']
+    )
+    > .vsil
+    :is(output, meter, input, select, button, .vsil-unit):not(
+      :focus-visible,
+      :disabled,
+      [aria-disabled='true']
+    )
+) {
+  opacity: 0.65;
+}
+
 /* Momentary pressed feedback */
 vsil-momentary[data-pressed='true'] button,
 .vsil button[data-pressed='true'],
@@ -228,6 +256,23 @@ vsil-outside li[data-role='bridge'] .vsil-role {
     opacity: 1;
     border-color: GrayText;
     color: GrayText;
+  }
+
+  /* Keep the user's system colors at full contrast: inactive is information only, not a disabled state */
+  :where(
+    :is(
+        vsil-value,
+        vsil-meter,
+        vsil-slider,
+        vsil-number,
+        vsil-select,
+        vsil-switch,
+        vsil-write
+      )[data-availability='inactive']
+      > .vsil
+      :is(output, meter, input, select, button, .vsil-unit)
+  ) {
+    opacity: 1;
   }
 
   .vsil button:focus-visible,

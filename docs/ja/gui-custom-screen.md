@@ -294,6 +294,16 @@ panel.addEventListener('vsil-write-result', (event) => {
 }
 ```
 
+ベースライン CSS（`vehicle-sil-elements.css`。npm では `@vehicle-sil/gui-client/elements.css`）は、I/O はあるが ECU が今は使っていない変数の部品（`data-availability="inactive"`）も薄く表示します。薄くするのは `<vsil-value>`・`<vsil-meter>`・`<vsil-slider>`・`<vsil-number>`・`<vsil-select>`・`<vsil-switch>`・`<vsil-write>` の値と操作部分だけで（`opacity: 0.65`）、詳細度 0 の `:where(...)` で書かれ `!important` は使いません。操作はそのままできます。注記・警告・フォーカスの輪郭は薄くならず、`data-stale`・書き込みの保留中（`sending` / `queued`）・無効な操作部分・`forced-colors` とは重ねて薄くなりません。部品が `active` か `unknown` に戻れば元に戻ります。レイヤーなしのふつうのセレクターなら、スタイルシートの順序に関係なく上書きできます（例: `vsil-value output { opacity: 0.4; }`）。薄表示をやめるには:
+
+```css
+/* 基準スタイルによる inactive の変数の薄表示をやめる */
+:is(vsil-value, vsil-meter, vsil-slider, vsil-number, vsil-select, vsil-switch, vsil-write)
+  :is(output, meter, input, select, button, .vsil-unit) {
+  opacity: 1;
+}
+```
+
 ### 自分の画面に時間の軸を置く
 
 要素 `<vehicle-sil-timeline>` は、時間の軸のファイルを自分の画面に描きます。手順と値の図、失敗、表を、時間の軸のページと同じに出します。標準のカスタム要素なので、素の HTML でもフレームワークでも使えます（試験で確かめている手本は下の Angular。React は「[React で使う](#react-で使う)」）。スクリプトを 1 つ読み、タグを 1 つ置きます。

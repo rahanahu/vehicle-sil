@@ -294,6 +294,16 @@ Control and variable parts render reason text in `<small class="vsil-why">` and 
 }
 ```
 
+The baseline stylesheet (`vehicle-sil-elements.css`, or `@vehicle-sil/gui-client/elements.css` from npm) also dims a variable part whose I/O exists but is not currently used by the ECU (`data-availability="inactive"`). Only the value and the controls of `<vsil-value>`, `<vsil-meter>`, `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-write>` are dimmed (`opacity: 0.65`), by a `:where(...)` rule with zero specificity and no `!important`. The controls stay operable. Notes, alerts, and focus rings are not dimmed, and the dimming does not stack with `data-stale`, a pending write (`sending` / `queued`), a disabled control, or `forced-colors`. It ends when the part returns to `active` or `unknown`. Any ordinary unlayered selector overrides it regardless of stylesheet order, for example `vsil-value output { opacity: 0.4; }`. To turn the dimming off:
+
+```css
+/* Turn off the baseline dimming of inactive variables */
+:is(vsil-value, vsil-meter, vsil-slider, vsil-number, vsil-select, vsil-switch, vsil-write)
+  :is(output, meter, input, select, button, .vsil-unit) {
+  opacity: 1;
+}
+```
+
 ### Putting a timeline on your own screen
 
 The element `<vehicle-sil-timeline>` draws a timeline file on a screen of your own: the chart of the steps and values, the failure and the tables, as the timeline page shows them. It is a standard custom element, so it works in plain HTML and in frameworks (Angular below is the tested model; for React, see "[In React](#in-react)"). Load one script and place one tag:
