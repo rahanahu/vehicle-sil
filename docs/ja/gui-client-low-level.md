@@ -594,7 +594,7 @@ throttle.close();
 - 自分のファイルのほかは import しない（`eslint.config.js` が止める。動的な `import()` も、テスト用のヘルパーのほかでは止める。`tsconfig.json` の `rootDir` で、`src/` の外も止まる）。
 - ブラウザにしかないもの（`window`、`document`、`localStorage` など）を使わない。必要なものは設定（`ClientOptions`）で受け取る。
 - 人に見せる文（`TimeFailure.message` など）は英語。画面の言葉にするのはラッパーの役目（`kind` などの機械が読むフィールドから作る）。
-- 公開 API を追加したら、`src/index.ts` と上の「[公開 API](#公開-api)」の表に追加し、[gui/client/README.ja.md](../../gui/client/README.ja.md) と [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) を合わせる。
+- 公開 API を追加したら、ルート `src/index.ts` は 5 ランタイム export のまま維持し、用途別に `./ui`・`./can`・`./low`・`./protocol` へ追加したうえで、上の「[公開 API](#公開-api)」の表と [gui/client/README.ja.md](../../gui/client/README.ja.md)・[ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) を合わせる。
 
 ## テスト
 
@@ -603,7 +603,7 @@ throttle.close();
 | コマンド | 内容 |
 | --- | --- |
 | `npm run test:client` | 型の検査（`tsc -p ../client`）と単体テスト（Vitest。ライブラリは Node の上で Angular なしに動く。`src/elements` の部品はヘッドレスの Chromium で動く） |
-| `npm run build:client` | 1 つの ESM のファイルにまとめ、部品はそれを import する 2 つ目のファイルにまとめる（esbuild） |
+| `npm run build:client` | ブラウザ向け 7 つの ESM 入口・共通 `chunks/`・`vehicle-sil-elements.css`・`panel.d.ts` をまとめる（esbuild） |
 | `npm run pack:client` | `@vehicle-sil/gui-client` の `.tgz` を作成し（`gui/client/pack.mjs`）、Node からの import と `nodenext`/`bundler` の TypeScript 例を検査する |
 | `npm run verify:consumers` | 実 `.tgz` を隔離展開し、Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5 の型検査（`@ts-expect-error` 負例含む）と Chromium 実マウントスモークを実行する |
 | `npm run test:timeline` | `<vehicle-sil-timeline>` バンドルの同期とビューアー単体テストを検証する |
@@ -618,7 +618,7 @@ throttle.close();
 
 | 知りたいこと | ドキュメント |
 | --- | --- |
-| 入門、正面の口 `connect()`、レシピ、17 部品、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
+| 入門、正面の口 `connect()`、レシピ、21 部品、v0.12.0 からの移行、5 フレームワーク設定 | [gui/client/README.ja.md](../../gui/client/README.ja.md) |
 | GUI に自分のコードを足す道（カスタムパネル、自分の画面、ツール）の使い分け | [docs/ja/gui-custom-screen.md](gui-custom-screen.md#自分の画面を作る) の「自分の画面を作る」 |
 | 自分の画面を作り、GUI サーバーに配信させる手順 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
 | サーバーの API（HTTP と WebSocket の形、バージョンと互換のルール、認証） | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) |

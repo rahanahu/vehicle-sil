@@ -594,7 +594,7 @@ If you create it with `{ history: 600 }`, `history()` returns the points, oldest
 - Import nothing outside this library's own files (`eslint.config.js` blocks it; it also blocks dynamic `import()` except in the test helpers; `rootDir` in `tsconfig.json` blocks anything outside `src/`).
 - Do not use anything that exists only in the browser (`window`, `document`, `localStorage` and so on). Take what you need through the options (`ClientOptions`).
 - Human-readable text (such as `TimeFailure.message`) is in English. Turning it into the screen's language is the wrapper's job (built from machine-readable fields such as `kind`).
-- When you add to the public API, add it to `src/index.ts` and to the [Public API](#public-api) tables above, and update [gui/client/README.md](../gui/client/README.md) and [Build your own screen for the browser GUI](howto/gui-screen.md) to match.
+- When you add to the public API, keep root `src/index.ts` at its 5 runtime exports, export purpose-specific helpers from `./ui`, `./can`, `./low`, or `./protocol`, update the [Public API](#public-api) tables above, and update [gui/client/README.md](../gui/client/README.md) and [Build your own screen for the browser GUI](howto/gui-screen.md) to match.
 
 ## Tests
 
@@ -603,7 +603,7 @@ The tools (TypeScript, ESLint, Prettier, Vitest, esbuild) are the ones in `node_
 | Command | What it does |
 | --- | --- |
 | `npm run test:client` | Type check (`tsc -p ../client`) and unit tests (Vitest; the library runs on Node, without Angular; the parts in `src/elements` run in a headless Chromium) |
-| `npm run build:client` | Bundles into one ESM file, and the parts into a second one that imports it (esbuild) |
+| `npm run build:client` | Bundles the 7 browser ESM entrypoints, shared `chunks/`, `vehicle-sil-elements.css`, and `panel.d.ts` (esbuild) |
 | `npm run pack:client` | Builds `@vehicle-sil/gui-client` `.tgz` (`gui/client/pack.mjs`), checks Node import and `nodenext`/`bundler` TypeScript examples |
 | `npm run verify:consumers` | Unpacks the real `.tgz` into isolated consumer projects for Vanilla TS, Angular, React 18/19, Vue 3, and Svelte 5 (type checks + negative `@ts-expect-error` checks + Chromium runtime smoke) |
 | `npm run test:timeline` | Verifies `<vehicle-sil-timeline>` bundle sync and viewer unit tests |
@@ -618,7 +618,7 @@ The unit tests feed the canonical protocol fixtures (`testing/protocol-fixtures.
 
 | To find | Document |
 | --- | --- |
-| Onboarding, `connect()` front door, recipes, 17 custom elements, and 5-framework setup | [gui/client/README.md](../gui/client/README.md) |
+| Onboarding, `connect()` front door, recipes, 21 custom elements, v0.12.0 migration, and 5-framework setup | [gui/client/README.md](../gui/client/README.md) |
 | Which way to add your own code to the GUI: a custom panel, your own screen or a tool | "Build your own screen" in [docs/gui-custom-screen.md](gui-custom-screen.md#build-your-own-screen) |
 | How to build your own screen and have the GUI server serve it | [Build your own screen for the browser GUI](howto/gui-screen.md) |
 | The server API (HTTP and WebSocket shapes, versioning and compatibility rules, authentication) | [gui/protocol/README.md](../gui/protocol/README.md) |
