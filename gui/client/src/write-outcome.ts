@@ -4,12 +4,13 @@
 import type { WriteOutcomePhase } from './variable-state';
 import type { OperationPeer, OperationView } from './variables-types';
 
-/** Server 503 error codes guaranteed to be pre-send refusals on `POST /api/write` (zero side effects). */
+/** Server 503 error codes guaranteed to be pre-send refusals (zero side effects). */
 export const PRE_SEND_503_CODES: ReadonlySet<string> = new Set([
   'shutting-down',
   'check-busy',
   'write-busy',
   'launcher-unusable',
+  'control-credentials',
   'too-many-connections',
   'codec-unavailable',
 ]);

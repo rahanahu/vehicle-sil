@@ -145,6 +145,48 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
       await forceP;
     });
 
+    it('classifies pre-dispatch 503 control-credentials as refused with no retry and allows a subsequent start', async () => {
+      const rig = await open();
+      await rig.deliver(helloMsg({ allowed: serverAllowed(1, startOk, notRunning) }), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
+
+      const failedStart = rig.front.run
+        .start({}, { file: 'sim.yaml', waitUntil: 'accepted' })
+        .catch((e: unknown) => e as ActionError);
+      const req1 = rig.http.expectOne('api/run');
+      req1.flush(
+        {
+          error: {
+            code: 'control-credentials',
+            message: 'credentials file could not be created; no run was started',
+            detail: { reason: 'credentials-file', mutated: false },
+          },
+        },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+
+      const err = await failedStart;
+      expect(err).toBeInstanceOf(ActionError);
+      expect(err).toMatchObject({
+        code: 'control-credentials',
+        outcome: 'refused',
+        detail: { reason: 'credentials-file', mutated: false },
+      });
+      rig.http.expectNone('api/run');
+      expect(rig.front.controls.get().start.ok).toBe(true);
+
+      // Next valid operation: once TMPDIR/space is fixed, a new start succeeds cleanly.
+      const retryStart = rig.front.run.start({}, { file: 'sim.yaml', waitUntil: 'accepted' });
+      const req2 = rig.http.expectOne('api/run');
+      req2.flush({ instance: 'x', run_id: '1' });
+      await rig.deliver({ type: 'session', session: summary({}, '1') });
+      const handle = await retryStart;
+      expect(handle.target).toEqual({ instance: 'x', run_id: '1' });
+    });
+
     it('turns force_stop on after a stop has been asked for', async () => {
       const rig = await running();
       const stop = rig.front.run.stop();

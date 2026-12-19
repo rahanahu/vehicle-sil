@@ -924,6 +924,7 @@ function makeWsRun(opts: {
     },
     ev('run_start', { id: 1 }),
     ev('check', { check }),
+    ev('control_server', { address: '127.0.0.1:8511', tls: false, credentials: true }),
     ev('registry', { uri: 'silkit://127.0.0.1:8510' }),
     ev('participant', {
       name: 'Engine',

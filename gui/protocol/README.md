@@ -315,6 +315,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 502 | `write-failed` | `api/write`: the write did not reach the Control Server, or the connection broke before every target ECU queued it (once an operation number was assigned, `detail` holds `{operation, state: "sent"}`) |
 | 502 | `snapshot-failed` | `GET api/runs/<run_id>/snapshot`, `POST api/runs/<run_id>/step-and-read`: the Control Server could not serve the authoritative snapshot read (unavailable, refused, or single-peer payload too large), or declared variable availability could not be projected (on `step-and-read`, `detail` carries `StepAndReadErrorDetail` with `mutated`, any assigned `operation`, and confirmed window when post-step) |
 | 503 | `launcher-unusable` | The launcher cannot be used (the reason is in `launcher.problems` of `api/app`) |
+| 503 | `control-credentials` | `POST api/run`: the temporary file for the run's Control Server credentials could not be created (no space, or a temporary directory that cannot be written: set `TMPDIR`); no run was started (`detail` holds `{reason: "credentials-file", mutated: false}`) |
 | 503 | `check-busy` | Too many checks (and lists of `api/connections`, and saves) waiting, or waiting too long |
 | 503 | `write-busy` | `api/write`: 32 writes are already in flight, or an earlier write held submission for longer than `limits.write_timeout_s`, so this write was not sent |
 | 503 | `shutting-down` | The server is shutting down |
