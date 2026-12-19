@@ -449,7 +449,7 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
       });
       expect(front.status.get().problem?.code).not.toBe('codec-unavailable');
 
-      // Pre-aborted and in-flight AbortSignal map to ActionError('aborted').
+      // Pre-aborted (nothing sent: refused) and in-flight (sent: unknown) AbortSignal map to ActionError('aborted').
       const preAborted = new AbortController();
       preAborted.abort();
       await expect(
@@ -457,8 +457,9 @@ describe('CAN/J1939 runtime signal codec protocol & client APIs', () => {
       ).rejects.toMatchObject({
         name: 'ActionError',
         code: 'aborted',
-        outcome: 'unknown',
+        outcome: 'refused',
       });
+      http.expectNone('api/can-codecs/decode-batch');
       const inFlight = new AbortController();
       const pAbort = decodeCanBatch(front, { items: [] }, { signal: inFlight.signal });
       const rAbort = http.expectOne('api/can-codecs/decode-batch');

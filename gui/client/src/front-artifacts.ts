@@ -165,9 +165,10 @@ export function fetchFrontTimeline(
   }
 
   const signal: AbortSignalLike | undefined = timelineOptions?.signal;
+  // Nothing has been sent yet: the server cannot have acted on it
   if (signal?.aborted) {
     return Promise.reject(
-      new ActionError('aborted', 'the timeline request was aborted', 'unknown'),
+      new ActionError('aborted', 'the timeline request was aborted', 'refused'),
     );
   }
   return new Promise<unknown>((resolve, reject) => {
