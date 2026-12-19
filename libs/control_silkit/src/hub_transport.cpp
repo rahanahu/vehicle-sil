@@ -338,6 +338,8 @@ struct HubTransport::State
         {
             // The hub closes the link of an earlier session of this participant (Link::close()).
             link->connection = hub->agent_connected(std::move(peer), link);
+            link->info.connection_id = link->connection;
+            link->info.has_map_problems = hub->connection_has_map_problems(link->connection);
         }
         catch (const std::exception&)
         {
@@ -540,19 +542,32 @@ struct HubTransport::State
         {
             if (const auto link = find(ready->session))
             {
-                {
-                    const std::lock_guard lock(sender->mutex);
-                    link->ready = true;
-                }
+                bool is_current = false;
                 {
                     const std::lock_guard lock(mutex);
-                    link->info.ready = true;
-                    if (const auto it = current.find(link->info.participant); it != current.end() && it->second == link->session)
+                    if (const auto it = current.find(link->info.participant);
+                        it != current.end() && it->second == link->session)
                     {
-                        names[link->info.participant].ready = true;
+                        is_current = true;
                     }
                 }
-                changed.notify_all();
+                if (is_current)
+                {
+                    {
+                        const std::lock_guard lock(sender->mutex);
+                        link->ready = true;
+                    }
+                    {
+                        const std::lock_guard lock(mutex);
+                        if (const auto it = current.find(link->info.participant);
+                            it != current.end() && it->second == link->session)
+                        {
+                            link->info.ready = true;
+                            names[link->info.participant].ready = true;
+                        }
+                    }
+                    changed.notify_all();
+                }
             }
             else
             {
@@ -757,38 +772,79 @@ HelloReport HubTransport::wait_for_hellos(const std::vector<std::string>& partic
             link->probe();
         }
         std::unique_lock lock(s.mutex);
+        std::vector<control::StartCatalogRow> rows;
+        rows.reserve(participants.size());
         for (std::size_t i = 0; i < participants.size(); ++i)
         {
-            const auto it = s.names.find(participants[i]);
-            if (it != s.names.end() && it->second.state == LinkState::Connected && it->second.ready)
+            const std::string& name = participants[i];
+            const auto name_it = s.names.find(name);
+            const auto curr_it = s.current.find(name);
+            std::shared_ptr<State::Link> active_link;
+            if (curr_it != s.current.end())
             {
-                report.connected.push_back(participants[i]);
+                if (const auto sess_it = s.sessions.find(curr_it->second); sess_it != s.sessions.end())
+                {
+                    active_link = sess_it->second;
+                }
             }
-            else if (it != s.names.end() && it->second.state == LinkState::Connected && !finished[i])
+            if (active_link != nullptr && active_link->info.state == LinkState::Connected && active_link->info.ready &&
+                !finished[i])
             {
-                report.missing.push_back(participants[i]); // said hello, has not answered yet
+                report.connected.push_back(name);
+                if (active_link->info.has_map_problems)
+                {
+                    rows.push_back(control::StartCatalogRow{name, 0, "catalog-invalid"});
+                }
+                else
+                {
+                    rows.push_back(control::StartCatalogRow{name, active_link->connection, {}});
+                }
             }
-            else if (it != s.names.end() && it->second.state == LinkState::VersionMismatch)
+            else if (active_link != nullptr && active_link->info.state == LinkState::Connected && !finished[i])
             {
-                report.mismatched.push_back(participants[i]);
+                report.missing.push_back(name); // said hello, has not answered yet
+                rows.push_back(control::StartCatalogRow{name, 0, "not-confirmed"});
             }
-            else if (it != s.names.end() || finished[i])
+            else if (name_it != s.names.end() && name_it->second.state == LinkState::VersionMismatch)
             {
-                report.ended.push_back(participants[i]);
+                report.mismatched.push_back(name);
+                rows.push_back(control::StartCatalogRow{name, 0, "incompatible"});
+            }
+            else if (name_it != s.names.end() || finished[i])
+            {
+                report.ended.push_back(name);
+                rows.push_back(control::StartCatalogRow{name, 0, "ended"});
             }
             else
             {
-                report.missing.push_back(participants[i]);
+                report.missing.push_back(name);
+                rows.push_back(control::StartCatalogRow{name, 0, "missing"});
             }
         }
-        if (report.missing.empty())
+        const bool is_done = report.missing.empty();
+        if (!is_done)
         {
-            return report;
+            report.cancelled = cancelled && cancelled();
         }
-        report.cancelled = cancelled && cancelled();
         const auto now = std::chrono::steady_clock::now();
-        if (report.cancelled || now >= deadline)
+        if (is_done || report.cancelled || now >= deadline)
         {
+            if (report.cancelled)
+            {
+                for (auto& row : rows)
+                {
+                    if (row.connection == 0 && (row.reason == "missing" || row.reason == "not-confirmed"))
+                    {
+                        row.reason = "cancelled";
+                    }
+                }
+            }
+            report.catalog.rows = std::move(rows);
+            report.links.reserve(s.names.size());
+            for (const auto& [name, info] : s.names)
+            {
+                report.links.push_back(info);
+            }
             return report;
         }
         s.changed.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(10)));

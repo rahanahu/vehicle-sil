@@ -253,3 +253,44 @@ TEST_CASE(control_convert_builtin_variable_matches_ecu_and_monitor_prefixes)
         CHECK(!wire.builtin());
     }
 }
+
+TEST_CASE(control_convert_peer_connection_id_and_start_catalog)
+{
+    PeerInfo agent;
+    agent.participant = "Engine";
+    agent.incarnation = "inc-1";
+    agent.connected = true;
+    agent.connection_id = 42;
+    v1::PeerInfo agent_wire;
+    peer_to_proto("Engine", &agent, nullptr, agent_wire);
+    CHECK(agent_wire.has_agent());
+    CHECK(agent_wire.connected());
+    CHECK_EQ(agent_wire.connection_id(), std::uint64_t{42});
+
+    // SIL-Kit-only placeholder row (agent == nullptr) carries connection_id == 0.
+    v1::PeerInfo placeholder_wire;
+    placeholder_wire.set_connection_id(99);
+    peer_to_proto("Synthetic", nullptr, nullptr, placeholder_wire);
+    CHECK(!placeholder_wire.has_agent());
+    CHECK_EQ(placeholder_wire.connection_id(), std::uint64_t{0});
+
+    // StartCatalog populated and empty conversions.
+    StartCatalog cat;
+    cat.rows = {StartCatalogRow{"Engine", 42, ""}, StartCatalogRow{"Dash", 0, "not-confirmed"}};
+    v1::Update update;
+    to_proto(cat, *update.mutable_initial());
+    CHECK(update.has_initial());
+    CHECK_EQ(update.initial().rows_size(), 2);
+    CHECK(update.initial().rows(0).peer() == "Engine");
+    CHECK_EQ(update.initial().rows(0).connection(), std::uint64_t{42});
+    CHECK(update.initial().rows(0).reason().empty());
+    CHECK(update.initial().rows(1).peer() == "Dash");
+    CHECK_EQ(update.initial().rows(1).connection(), std::uint64_t{0});
+    CHECK(update.initial().rows(1).reason() == "not-confirmed");
+
+    // Empty expected set E preserves Update.initial message presence.
+    v1::Update empty_update;
+    to_proto(StartCatalog{}, *empty_update.mutable_initial());
+    CHECK(empty_update.has_initial());
+    CHECK_EQ(empty_update.initial().rows_size(), 0);
+}

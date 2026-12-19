@@ -88,6 +88,27 @@ struct PeerInfo
     SimDuration step{};
     /// PeerHello::sample_period of its incarnation (0: every step).
     SimDuration sample_period{};
+    /// Hub's non-zero ConnectionId assigned when this peer's agent connected (changes on every
+    /// reconnect, including same-incarnation reconnects). Retained across disconnect alongside
+    /// `incarnation` while `connected` becomes false.
+    ConnectionId connection_id = 0;
+};
+
+/// One expected target row of a run's frozen StartCatalog.
+/// Invariant: on success, `connection != 0 && reason.empty()`; on failure, `connection == 0 && !reason.empty()`.
+struct StartCatalogRow
+{
+    std::string peer;
+    ConnectionId connection = 0; ///< non-zero Hub ConnectionId on success; 0 on failure
+    std::string reason;          ///< "" on success; canonical failure code on failure
+};
+
+/// Immutable startup confirmation catalog for the run's expected control agents (E).
+/// An empty `rows` vector represents a valid empty expected set E (distinguished from
+/// not-yet-published by `std::shared_ptr<const StartCatalog>` presence).
+struct StartCatalog
+{
+    std::vector<StartCatalogRow> rows;
 };
 
 /// One write of a client: a variable of a peer.
@@ -222,7 +243,11 @@ struct AvailabilitySnapshot
     /// empty for a variable that does not report availability.
     std::vector<std::optional<SimTime>> since;
 };
-using Update = std::variant<PeerUpdate, ValuesUpdate, EventUpdate, OperationUpdate, AvailabilityUpdate>;
+struct StartCatalogUpdate
+{
+    std::shared_ptr<const StartCatalog> catalog;
+};
+using Update = std::variant<PeerUpdate, ValuesUpdate, EventUpdate, OperationUpdate, AvailabilityUpdate, StartCatalogUpdate>;
 
 /// The latest sample of a peer, as Hub::latest_of() reads it.
 struct LatestValues
@@ -277,6 +302,9 @@ struct SubscriptionOptions
     /// a peer connects as a new incarnation (the states its variables start with) and whenever
     /// its states change. Off unless asked for.
     bool availability = false;
+    /// Opt-in: deliver the run's frozen StartCatalog once (via a dedicated slot, never mixed into
+    /// the bounded event FIFO). Off unless asked for.
+    bool start_catalog = false;
     /// Bound of the unread events and of the unread operation updates (each). Beyond it the
     /// oldest event, or the operation that changed longest ago, is dropped and counted. Peers,
     /// values and the availability keep one entry per peer. Must be > 0.
@@ -314,12 +342,15 @@ private:
     void drop_values(const std::string& peer);
     /// The peer's entry is replaced by `update`, or removed for none.
     void put_availability(const std::string& peer, std::optional<AvailabilityUpdate> update);
+    /// Sets the single dedicated slot for the run's frozen StartCatalog and wakes poll().
+    void put_start_catalog(std::shared_ptr<const StartCatalog> catalog);
 
     SubscriptionOptions options_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     bool closed_ = false;
     std::map<std::string, PeerUpdate> peers_;
+    std::shared_ptr<const StartCatalog> pending_start_catalog_;
     std::map<std::uint64_t, std::pair<std::uint64_t, OperationResult>> operations_; ///< seq -> (change order, latest)
     std::map<std::uint64_t, std::uint64_t> change_index_; ///< change order -> seq
     std::uint64_t change_order_ = 0;
@@ -422,6 +453,16 @@ public:
     void agent_availability(ConnectionId connection, SimTime time, std::uint64_t version,
                             std::vector<Availability> states);
     void agent_events(ConnectionId connection, const std::vector<Event>& events, std::uint64_t agent_dropped = 0);
+    /// Whether the active connection `connection` had variable-map problems when its schema was
+    /// built in agent_connected(). False if unknown or without map problems.
+    [[nodiscard]] bool connection_has_map_problems(ConnectionId connection) const;
+
+    /// Publishes the run's frozen StartCatalog once (idempotent: a second call is ignored and
+    /// returns false). Serialized with subscribe() under the Hub mutex; wakes waiting opt-in
+    /// subscriptions immediately via their condition variable.
+    bool publish_start_catalog(StartCatalog catalog);
+    /// Returns the published StartCatalog, or nullptr if not yet published.
+    [[nodiscard]] std::shared_ptr<const StartCatalog> start_catalog() const;
 
     // ---- client side ----------------------------------------------------------------------
 
@@ -594,6 +635,7 @@ private:
     {
         std::string participant;
         std::string incarnation;
+        bool has_map_problems = false;
     };
 
     [[nodiscard]] static OperationResult view(const Operation& op);
@@ -637,6 +679,7 @@ private:
     /// leaves operations_ (forget_finished()) only once finished.
     std::set<std::uint64_t> open_;
     std::vector<std::weak_ptr<Subscription>> subscriptions_;
+    std::shared_ptr<const StartCatalog> start_catalog_;
     ValuesTap values_tap_;
     AvailabilityTap availability_tap_;
     EventsTap events_tap_;

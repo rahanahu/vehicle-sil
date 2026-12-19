@@ -342,9 +342,9 @@ void docs(const Options& o)
     const Captured version = launch(o, {"version", "--json"});
     expect_code(version, 0, "version --json");
     require(contains(version.standard_output, "\"can-monitor\""), "version --json lists can-monitor");
-    // A build with the control server lists three more features, last; the docs show a build without.
+    // A build with the control server lists four more features, last; the docs show a build without.
     std::string features = version.standard_output;
-    replace_all(features, ",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\"\n", "\n");
+    replace_all(features, ",\n    \"control-server\",\n    \"scenario-control\",\n    \"scenario-time\",\n    \"initial-control-v1\"\n", "\n");
     const std::string expectedVersionDoc = block_after(o.docs, "<!-- vehicle_sil_launch version --json -->");
     expect_text(without_versions(features), without_versions(expectedVersionDoc), "version --json");
     for (const std::vector<std::string>& args :

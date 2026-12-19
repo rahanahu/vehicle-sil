@@ -28,11 +28,16 @@
 #include "silkit_test_util.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/control/wire.hpp"
+#include "vehicle_sil/control_silkit/agent_transport.hpp"
 #include "vehicle_sil/control_silkit/hub_transport.hpp"
 #include "vehicle_sil/core/participant_runtime.hpp"
 #include "vehicle_sil/core/simulation_controller.hpp"
 
+#include <silkit/SilKit.hpp>
+#include <silkit/config/IParticipantConfiguration.hpp>
 #include <silkit/services/can/ICanController.hpp>
+#include <silkit/services/pubsub/all.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -3386,5 +3391,564 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         CHECK(events.frames.back().at >= SimTime{90ms});
         CHECK_EQ(events.queue_drops, std::uint64_t{0});
         CHECK_EQ(events.untimed_drops, std::uint64_t{0});
+    }
+}
+
+namespace {
+
+/// Minimal autonomous SIL Kit control wire agent for HubTransport StartCatalog tests:
+/// controls Hello, Ready (delayed / suppressed), stale Ready, version mismatch, and final step.
+struct RawWireAgent
+{
+    static constexpr const char* kMediaType = "application/vnd.vehicle-sil.control";
+    static constexpr const char* kHelloTopic = "vehicle_sil.control.hello";
+    static constexpr const char* kStepTopic = "vehicle_sil.control.step";
+    static constexpr const char* kSubmittedTopic = "vehicle_sil.control.submitted";
+    static constexpr const char* kCommandTopic = "vehicle_sil.control.command";
+
+    std::unique_ptr<SilKit::IParticipant> participant;
+    SilKit::Services::PubSub::IDataPublisher* hello_pub = nullptr;
+    SilKit::Services::PubSub::IDataPublisher* step_pub = nullptr;
+    SilKit::Services::PubSub::IDataPublisher* submitted_pub = nullptr;
+    std::atomic<bool> answer_probes{false};
+    std::atomic<std::uint64_t> active_session{0};
+    std::atomic<int> probes_seen{0};
+
+    RawWireAgent(const std::string& silkit_name, const std::string& registry_uri)
+    {
+        participant = SilKit::CreateParticipant(
+            SilKit::Config::ParticipantConfigurationFromString(vehicle_sil::default_participant_configuration(registry_uri)),
+            silkit_name, registry_uri);
+        hello_pub = participant->CreateDataPublisher(kHelloTopic, {kHelloTopic, kMediaType}, 1);
+        step_pub = participant->CreateDataPublisher(kStepTopic, {kStepTopic, kMediaType}, 0);
+        submitted_pub = participant->CreateDataPublisher(kSubmittedTopic, {kSubmittedTopic, kMediaType}, 0);
+        participant->CreateDataSubscriber(
+            kCommandTopic, {kCommandTopic, kMediaType},
+            [this](SilKit::Services::PubSub::IDataSubscriber*, const SilKit::Services::PubSub::DataMessageEvent& ev) {
+                const auto msg = vehicle_sil::control::wire::addressed({ev.data.data(), ev.data.size()});
+                if (!msg || msg->kind != vehicle_sil::control::wire::Kind::Probe)
+                {
+                    return;
+                }
+                if (msg->session == active_session.load(std::memory_order_acquire))
+                {
+                    probes_seen.fetch_add(1, std::memory_order_acq_rel);
+                    if (answer_probes.load(std::memory_order_acquire))
+                    {
+                        send_ready(msg->session);
+                    }
+                }
+            });
+    }
+
+    void send_hello(const std::string& participant_name, std::uint64_t session,
+                    std::optional<std::uint16_t> override_version = std::nullopt)
+    {
+        active_session.store(session, std::memory_order_release);
+        vehicle_sil::control::wire::Hello h;
+        h.participant = participant_name;
+        h.session = session;
+        vehicle_sil::control::VariableInfo v;
+        v.name = "v";
+        v.type = vehicle_sil::control::ValueType::Real;
+        v.causality = vehicle_sil::control::Causality::Input;
+        h.schema = {std::move(v)};
+        vehicle_sil::control::wire::Bytes bytes;
+        std::string err;
+        CHECK(vehicle_sil::control::wire::encode_hello(h, bytes, err));
+        if (override_version)
+        {
+            bytes[4] = static_cast<std::uint8_t>(*override_version);
+            bytes.push_back(0x55);
+        }
+        hello_pub->Publish({bytes.data(), bytes.size()});
+    }
+
+    void send_ready(std::uint64_t session)
+    {
+        vehicle_sil::control::wire::Bytes bytes;
+        vehicle_sil::control::wire::encode_session(vehicle_sil::control::wire::Kind::Ready, session, bytes);
+        submitted_pub->Publish({bytes.data(), bytes.size()});
+    }
+
+    void send_final(std::uint64_t session)
+    {
+        vehicle_sil::control::wire::Bytes bytes;
+        vehicle_sil::control::wire::encode_step(
+            session, SimTime{}, true, {}, {}, nullptr, nullptr, vehicle_sil::control::wire::kMaxMessageBytes, bytes,
+            [this](const vehicle_sil::control::wire::Bytes& msg) { step_pub->Publish({msg.data(), msg.size()}); });
+    }
+};
+
+} // namespace
+
+TEST_CASE(start_catalog_hub_transport_freeze_delayed_suppressed_reconnect_and_map_problems)
+{
+    vehicle_sil::unit::InProcessRegistry registry;
+    control::Hub hub;
+    // Unfit variable map on BadMap -> map_problems -> catalog-invalid even after Ready.
+    control::VariableMap bad_map;
+    control::VariableMapping mv;
+    mv.name = "mapped_x";
+    mv.from = "nonexistent_var";
+    bad_map.push_back(mv);
+    hub.set_variable_map("BadMap", bad_map);
+
+    SimulationControllerOptions ctrlOpts;
+    ctrlOpts.registry_uri = registry.uri;
+    ctrlOpts.required_participants = {"Dummy"};
+    ctrlOpts.time_control = TimeControlOptions{.step = 10ms};
+    SimulationController controller(ctrlOpts);
+    control_silkit::HubTransport transport(hub, controller.runtime());
+
+    RawWireAgent quiet("QuietAgent", registry.uri);
+    RawWireAgent old_wire("OldWireAgent", registry.uri);
+    RawWireAgent bad_agent("BadMapAgent", registry.uri);
+    RawWireAgent ended_agent("EndedAgent", registry.uri);
+    RawWireAgent reconn_agent("ReconnAgent", registry.uri);
+    RawWireAgent slow_agent("SlowAgent", registry.uri);
+
+    // 1. Suppressed Ready (Hello-only) -> deadline -> "not-confirmed" with connection == 0.
+    quiet.answer_probes.store(false, std::memory_order_release);
+    quiet.send_hello("Quiet", 101);
+    CHECK(vehicle_sil::unit::eventually([&] { return hub.peers().size() == 1; }, 20s));
+    {
+        const auto rep = transport.wait_for_hellos({"Quiet", "Absent"}, std::chrono::steady_clock::now() + 150ms);
+        CHECK(rep.connected.empty());
+        CHECK((rep.missing == std::vector<std::string>{"Quiet", "Absent"}));
+        CHECK_EQ(rep.catalog.rows.size(), std::size_t{2});
+        CHECK(rep.catalog.rows[0].peer == "Quiet");
+        CHECK_EQ(rep.catalog.rows[0].connection, control::ConnectionId{0});
+        CHECK(rep.catalog.rows[0].reason == "not-confirmed");
+        CHECK(rep.catalog.rows[1].peer == "Absent");
+        CHECK_EQ(rep.catalog.rows[1].connection, control::ConnectionId{0});
+        CHECK(rep.catalog.rows[1].reason == "missing");
+    }
+
+    // 2. Cancelled wait marks still-missing / not-confirmed rows as "cancelled".
+    {
+        const auto rep = transport.wait_for_hellos({"Quiet", "Absent"}, std::chrono::steady_clock::now() + 5s,
+                                                   [] { return true; });
+        CHECK(rep.cancelled);
+        CHECK_EQ(rep.catalog.rows.size(), std::size_t{2});
+        CHECK_EQ(rep.catalog.rows[0].connection, control::ConnectionId{0});
+        CHECK(rep.catalog.rows[0].reason == "cancelled");
+        CHECK_EQ(rep.catalog.rows[1].connection, control::ConnectionId{0});
+        CHECK(rep.catalog.rows[1].reason == "cancelled");
+    }
+
+    // 3. Delayed Ready: answers Probe while wait_for_hellos is waiting -> freezes exact non-zero ConnectionId.
+    {
+        std::thread releaser([&] {
+            std::this_thread::sleep_for(40ms);
+            quiet.answer_probes.store(true, std::memory_order_release);
+            quiet.send_ready(101);
+        });
+        const auto rep = transport.wait_for_hellos({"Quiet"}, std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(15s));
+        releaser.join();
+        CHECK((rep.connected == std::vector<std::string>{"Quiet"}));
+        CHECK_EQ(rep.catalog.rows.size(), std::size_t{1});
+        CHECK(rep.catalog.rows[0].connection != 0);
+        CHECK(rep.catalog.rows[0].reason.empty());
+        const auto peer_it = std::find_if(rep.links.begin(), rep.links.end(),
+                                          [](const control_silkit::LinkInfo& l) { return l.participant == "Quiet"; });
+        CHECK(peer_it != rep.links.end() && peer_it->ready && peer_it->connection_id == rep.catalog.rows[0].connection);
+    }
+
+    // 4. Incompatible version, ended agent, and map_problems -> canonical failure reasons.
+    old_wire.send_hello("OldWire", 201, static_cast<std::uint16_t>(control::wire::kVersion - 1));
+    bad_agent.answer_probes.store(true, std::memory_order_release);
+    bad_agent.send_hello("BadMap", 301);
+    ended_agent.answer_probes.store(true, std::memory_order_release);
+    ended_agent.send_hello("Ended", 401);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const auto ls = transport.links();
+            bool has_old = false;
+            bool has_bad = false;
+            bool has_ended_conn = false;
+            for (const auto& l : ls)
+            {
+                if (l.participant == "OldWire" && l.state == control_silkit::LinkState::VersionMismatch) has_old = true;
+                if (l.participant == "BadMap" && l.ready) has_bad = true;
+                if (l.participant == "Ended" && l.ready) has_ended_conn = true;
+            }
+            return has_old && has_bad && has_ended_conn;
+        },
+        20s));
+    ended_agent.send_final(401);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& l : transport.links())
+            {
+                if (l.participant == "Ended" && l.state == control_silkit::LinkState::Ended) return true;
+            }
+            return false;
+        },
+        20s));
+    {
+        const auto rep = transport.wait_for_hellos({"OldWire", "Ended", "BadMap"},
+                                                   std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(15s));
+        CHECK((rep.mismatched == std::vector<std::string>{"OldWire"}));
+        CHECK((rep.ended == std::vector<std::string>{"Ended"}));
+        CHECK((rep.connected == std::vector<std::string>{"BadMap"}));
+        CHECK_EQ(rep.catalog.rows.size(), std::size_t{3});
+        CHECK(rep.catalog.rows[0].peer == "OldWire");
+        CHECK_EQ(rep.catalog.rows[0].connection, control::ConnectionId{0});
+        CHECK(rep.catalog.rows[0].reason == "incompatible");
+        CHECK(rep.catalog.rows[1].peer == "Ended");
+        CHECK_EQ(rep.catalog.rows[1].connection, control::ConnectionId{0});
+        CHECK(rep.catalog.rows[1].reason == "ended");
+        CHECK(rep.catalog.rows[2].peer == "BadMap");
+        CHECK_EQ(rep.catalog.rows[2].connection, control::ConnectionId{0});
+        CHECK(rep.catalog.rows[2].reason == "catalog-invalid");
+    }
+
+    // 5. Reconnect BEFORE freeze: stale Ready from old session is ignored; freezes NEW ConnectionId.
+    //    Reconnect AFTER freeze: frozen catalog & links keep the confirmed ConnectionId (never patched!).
+    reconn_agent.answer_probes.store(true, std::memory_order_release);
+    reconn_agent.send_hello("Reconn", 501);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& l : transport.links())
+            {
+                if (l.participant == "Reconn" && l.ready) return true;
+            }
+            return false;
+        },
+        20s));
+    control::ConnectionId conn1 = 0;
+    for (const auto& l : transport.links())
+    {
+        if (l.participant == "Reconn") conn1 = l.connection_id;
+    }
+    CHECK(conn1 != 0);
+
+    // Replace Reconn with session 502 (suppressing Ready first), while Slow has not yet connected.
+    reconn_agent.answer_probes.store(false, std::memory_order_release);
+    reconn_agent.send_hello("Reconn", 502);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& l : transport.links())
+            {
+                if (l.participant == "Reconn" && l.connection_id != conn1 && !l.ready) return true;
+            }
+            return false;
+        },
+        20s));
+    // Stale Ready for session 501 must NOT mark session 502 ready!
+    reconn_agent.send_ready(501);
+    {
+        const auto not_ready_yet = transport.wait_for_hellos({"Reconn"}, std::chrono::steady_clock::now() + 100ms);
+        CHECK(not_ready_yet.connected.empty());
+        CHECK_EQ(not_ready_yet.catalog.rows[0].connection, control::ConnectionId{0});
+        CHECK(not_ready_yet.catalog.rows[0].reason == "not-confirmed");
+    }
+
+    // Now allow session 502 and Slow to answer Ready while wait_for_hellos runs.
+    std::thread finish_reconn([&] {
+        std::this_thread::sleep_for(30ms);
+        reconn_agent.answer_probes.store(true, std::memory_order_release);
+        reconn_agent.send_ready(502);
+        slow_agent.answer_probes.store(true, std::memory_order_release);
+        slow_agent.send_hello("Slow", 601);
+    });
+    const auto frozen = transport.wait_for_hellos({"Reconn", "Slow"},
+                                                  std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(15s));
+    finish_reconn.join();
+    CHECK((frozen.connected == std::vector<std::string>{"Reconn", "Slow"}));
+    CHECK_EQ(frozen.catalog.rows.size(), std::size_t{2});
+    const control::ConnectionId conn2 = frozen.catalog.rows[0].connection;
+    CHECK(conn2 != 0 && conn2 != conn1);
+    CHECK(frozen.catalog.rows[0].reason.empty());
+    CHECK(frozen.catalog.rows[1].connection != 0);
+    CHECK(frozen.catalog.rows[1].reason.empty());
+
+    // Reconnect AFTER freeze -> Hub moves to conn3, but frozen catalog & frozen links stay on conn2!
+    reconn_agent.send_hello("Reconn", 503);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            for (const auto& p : hub.peers())
+            {
+                if (p.participant == "Reconn" && p.connected && p.connection_id != conn2) return true;
+            }
+            return false;
+        },
+        20s));
+    CHECK_EQ(frozen.catalog.rows[0].connection, conn2);
+    const auto frozen_link = std::find_if(frozen.links.begin(), frozen.links.end(),
+                                          [](const control_silkit::LinkInfo& l) { return l.participant == "Reconn"; });
+    CHECK(frozen_link != frozen.links.end() && frozen_link->connection_id == conn2);
+}
+
+TEST_CASE(start_catalog_run_start_window_publishes_once_before_hold_and_handles_empty_e_abort_and_exit)
+{
+    using namespace vehicle_sil::runner::detail;
+
+    // 1. Empty E (describe: false) publishes present StartCatalog{rows=[]} BEFORE initial hold completes.
+    {
+        StartBoundaryDirectory dir;
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        ParticipantConfig member;
+        member.name = "Plain";
+        member.manual = true;
+        member.describe = false;
+        check.config->participants.push_back(member);
+        check.participants.emplace_back();
+
+        RunChoices choices;
+        choices.start_paused = true;
+        RunPlan plan = plan_run(check, nullptr, dir.path, choices);
+        plan.control_server = true;
+        plan.holds_before_start = true;
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({}, {});
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+
+        auto sub = control.hub().subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+        CHECK(sub->poll(0, 0ms).empty());
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Plain"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms};
+        ctrlOpts.stop_at = 20ms;
+        SimulationController controller(ctrlOpts);
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+        {
+            Command pause_cmd;
+            pause_cmd.name = "pause";
+            CHECK(controls.time().apply(pause_cmd, "api").accepted);
+        }
+
+        ParticipantRuntime peer(
+            vehicle_sil::unit::coordinated_options("Plain", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer.set_step_handler([](SimTime, SimDuration) {});
+
+        std::atomic<bool> saw_empty_catalog_before_release{false};
+        std::thread joiner([&] { peer.start(vehicle_sil::test::scaled_timeout(30s)); });
+        std::thread observer([&] {
+            // Wait until initial holding is active; StartCatalog MUST already be published & delivered.
+            if (vehicle_sil::unit::eventually([&] { return controls.state().holding; }, 20s))
+            {
+                const auto updates = sub->poll(0, vehicle_sil::test::scaled_timeout(5s));
+                for (const auto& u : updates)
+                {
+                    if (const auto* sc = std::get_if<control::StartCatalogUpdate>(&u))
+                    {
+                        if (sc->catalog != nullptr && sc->catalog->rows.empty())
+                        {
+                            saw_empty_catalog_before_release.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+                Command resume_cmd;
+                resume_cmd.name = "resume";
+                static_cast<void>(controls.time().apply(resume_cmd, "api"));
+            }
+        });
+
+        CHECK(start.wait_for_start(controller, transport));
+        observer.join();
+        joiner.join();
+        CHECK(saw_empty_catalog_before_release.load(std::memory_order_acquire));
+        CHECK(control.hub().start_catalog() != nullptr);
+        CHECK(control.hub().start_catalog()->rows.empty());
+        controller.stop("done");
+        peer.stop("done");
+    }
+
+    // 2. Startup abort (before_start throws) MUST NOT publish a successful catalog.
+    {
+        StartBoundaryDirectory dir;
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        ParticipantConfig member;
+        member.name = "Plain";
+        member.manual = true;
+        member.describe = false;
+        check.config->participants.push_back(member);
+        check.participants.emplace_back();
+
+        RunChoices choices;
+        RunPlan plan = plan_run(check, nullptr, dir.path, choices);
+        plan.control_server = true;
+        RunObservers observers;
+        observers.before_start = [](const std::shared_ptr<control::Hub>&) { throw std::runtime_error("abort before start"); };
+        StopRequests stops;
+        RunControls controls(stops);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({}, {});
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"Plain"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms};
+        SimulationController controller(ctrlOpts);
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        ParticipantRuntime peer(
+            vehicle_sil::unit::coordinated_options("Plain", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer.set_step_handler([](SimTime, SimDuration) {});
+
+        std::thread joiner([&] {
+            try
+            {
+                peer.start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        CHECK(!start.wait_for_start(controller, transport));
+        CHECK(start.before_start_failed());
+        CHECK(control.hub().start_catalog() == nullptr);
+        peer.request_stop("done");
+        joiner.join();
+        peer.stop("done");
+    }
+
+    // 3. Required ECU with control: control-connection-only drop during initial hold leaves hold active
+    //    (Hub announces connected=false), while required participant exit during initial hold triggers
+    //    existing Launcher startup abort (wait_for_start returns false).
+    {
+        StartBoundaryDirectory dir;
+        CheckReport check;
+        check.file = "sim.yaml";
+        check.config.emplace();
+        ParticipantConfig ecuCfg;
+        ecuCfg.name = "CtrlEcu";
+        ecuCfg.manual = true;
+        ecuCfg.describe = true;
+        check.config->participants.push_back(ecuCfg);
+        ParticipantResult ecuRes;
+        ecuRes.status = ParticipantStatus::Described;
+        ecuRes.ecu.emplace();
+        ecuRes.ecu->description.control = ControlOffer{"silkit", static_cast<int>(control::wire::kVersion)};
+        check.participants.push_back(ecuRes);
+
+        RunChoices choices;
+        choices.start_paused = true;
+        RunPlan plan = plan_run(check, nullptr, dir.path, choices);
+        plan.control_server = true;
+        plan.holds_before_start = true;
+        RunObservers observers;
+        StopRequests stops;
+        RunControls controls(stops);
+        controls.set_time_lock({});
+        RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+        RunOutcome outcome = planned_outcome(plan);
+        RunOutput output(ctx);
+        RunControl control(ctx, output);
+        RunSamples samples({}, {});
+        RunCanRecorder can_recorder;
+        RunParticipants participants(ctx, output, outcome, plan.base);
+        RunFaultSimulator fault_sim(ctx, output);
+        RunNotes notes(ctx, participants);
+        RunScenario scenario(ctx, output, control, samples, can_recorder);
+        RunRecorder recorder(ctx, control, samples, can_recorder);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions ctrlOpts;
+        ctrlOpts.registry_uri = registry.uri;
+        ctrlOpts.required_participants = {"CtrlEcu"};
+        ctrlOpts.time_control = TimeControlOptions{.step = 10ms};
+        SimulationController controller(ctrlOpts);
+        control_silkit::HubTransport transport(control.hub(), controller.runtime());
+        controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+        {
+            Command pause_cmd;
+            pause_cmd.name = "pause";
+            CHECK(controls.time().apply(pause_cmd, "api").accepted);
+        }
+
+        auto peer = std::make_unique<ParticipantRuntime>(
+            vehicle_sil::unit::coordinated_options("CtrlEcu", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+        control::Agent agent;
+        double val = 0.0;
+        agent.input("p", &val, {.parameter = true});
+        auto agent_transport = std::make_unique<control_silkit::AgentTransport>(
+            agent, *peer, control_silkit::AgentTransportOptions{.last_word_wait = 500ms});
+
+        std::thread joiner([&] {
+            try
+            {
+                peer->start(vehicle_sil::test::scaled_timeout(30s));
+            }
+            catch (const std::exception&)
+            {
+            }
+        });
+        std::atomic<bool> hold_survived_control_drop{false};
+        std::thread killer([&] {
+            // Wait for initial holding; StartCatalog must already contain CtrlEcu with non-zero ConnectionId.
+            if (!vehicle_sil::unit::eventually([&] { return controls.state().holding; }, 20s))
+            {
+                return;
+            }
+            const auto cat = control.hub().start_catalog();
+            CHECK(cat != nullptr && cat->rows.size() == 1);
+            CHECK(cat->rows[0].peer == "CtrlEcu");
+            const auto confirmed_conn = cat->rows[0].connection;
+            CHECK(confirmed_conn != 0);
+            CHECK(cat->rows[0].reason.empty());
+
+            // Control-connection-only drop: destroy AgentTransport while ParticipantRuntime stays alive.
+            agent_transport.reset();
+            CHECK(vehicle_sil::unit::eventually(
+                [&] {
+                    const auto ps = control.hub().peers();
+                    return ps.size() == 1 && !ps[0].connected && ps[0].connection_id == confirmed_conn;
+                },
+                20s));
+            // Hold MUST still be active (control-connection-only drop does not abort the launcher).
+            std::this_thread::sleep_for(60ms);
+            hold_survived_control_drop.store(controls.state().holding, std::memory_order_release);
+
+            // Now simulate required ECU failure/exit during initial hold -> triggers Launcher startup abort!
+            peer->report_failure("simulated exit during hold");
+        });
+
+        CHECK(!start.wait_for_start(controller, transport));
+        killer.join();
+        joiner.join();
+        peer->stop("done");
+        CHECK(hold_survived_control_drop.load(std::memory_order_acquire));
     }
 }

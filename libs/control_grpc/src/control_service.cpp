@@ -454,6 +454,7 @@ public:
             o.operation_clients_excluded.assign(request->operation_clients_excluded().begin(),
                                                 request->operation_clients_excluded().end());
             o.availability = request->availability();
+            o.start_catalog = request->start_catalog();
             o.capacity = std::min<std::size_t>(request->capacity() == 0 ? options_.default_watch_capacity : request->capacity(),
                                                options_.max_watch_capacity);
             const bool watch_time = request->time() && monitor_ != nullptr;
@@ -554,7 +555,7 @@ public:
                 {
                     bool sent = true;
                     // One branch below per kind of hub update: a new kind must get one.
-                    static_assert(std::variant_size_v<Update> == 5, "a new kind of control::Update needs a branch here");
+                    static_assert(std::variant_size_v<Update> == 6, "a new kind of control::Update needs a branch here");
                     if (const auto* p = std::get_if<PeerUpdate>(&update))
                     {
                         if (p->removed)
@@ -596,6 +597,14 @@ public:
                         else if (const auto* op = std::get_if<OperationUpdate>(&update))
                         {
                             detail::to_proto(op->operation, *out.mutable_operation());
+                        }
+                        else if (const auto* sc = std::get_if<StartCatalogUpdate>(&update))
+                        {
+                            auto* out_sc = out.mutable_initial();
+                            if (sc->catalog)
+                            {
+                                detail::to_proto(*sc->catalog, *out_sc);
+                            }
                         }
                         sent = write(out);
                     }

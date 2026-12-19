@@ -144,6 +144,9 @@ message PeerInfo {
   sint64 step_ns = 9;
   // Variable sampling period of this peer's agent in nanoseconds (0: every step, or no agent).
   sint64 sample_period_ns = 10;
+  // Hub's non-zero ConnectionId for this peer's agent connection (0 for SIL-Kit-only placeholder
+  // rows where has_agent is false). Changes on every reconnect, including same-incarnation reconnects.
+  uint64 connection_id = 11;
 }
 
 message ListPeersRequest {}
@@ -269,6 +272,20 @@ message WatchRequest {
   // address of its connection>" and changes with the connection, so only a fixed name is useful
   // here; the one fixed name now is "scenario".
   repeated string operation_clients_excluded = 9;
+  // Opt-in: deliver the run's frozen StartCatalog (Update.initial) once when available.
+  // Callers with false never receive Update.initial.
+  bool start_catalog = 10;
+}
+
+// Frozen startup confirmation catalog for the run's expected control agents (E), computed once
+// by the runner's start window before initial hold / step 0.
+message StartCatalog {
+  message Row {
+    string peer = 1;
+    uint64 connection = 2; // non-zero Hub ConnectionId on success; 0 on failure
+    string reason = 3;     // "" on success; canonical failure code on failure
+  }
+  repeated Row rows = 1; // empty rows with message presence = valid empty expected set E
 }
 
 message Update {
@@ -282,6 +299,7 @@ message Update {
     bool initial_done = 8; // the current peers and values (and time, simulation and availability) have been sent
     SimulationState simulation = 9;
     PeerAvailability availability = 10; // only when the request asked for it
+    StartCatalog initial = 11;          // only when WatchRequest.start_catalog is true; delivered at most once
   }
   // Updates dropped for this watch so far: events and changes of operations, and states of the
   // simulation, that the server could not hold while the client was slow (failures and the end are

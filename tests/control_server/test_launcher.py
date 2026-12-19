@@ -933,7 +933,10 @@ class LauncherTest(unittest.TestCase):
 
     def test_version_lists_scenario_control_and_scenario_time(self):
         out = self.run_launcher("version", "--json")
-        self.assertEqual(json.loads(out.stdout)["features"][-3:], ["control-server", "scenario-control", "scenario-time"])
+        self.assertEqual(
+            json.loads(out.stdout)["features"][-4:],
+            ["control-server", "scenario-control", "scenario-time", "initial-control-v1"],
+        )
 
     def run_launcher(self, *arguments):
         return subprocess.run([LAUNCH, *arguments], capture_output=True, text=True, timeout=scaled(120))
