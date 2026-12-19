@@ -31,6 +31,9 @@ button {
 [role='alert'] {
   color: light-dark(#b00020, #ff8a80);
 }
+#floor-error:not(:empty) {
+  margin-left: 0.4rem;
+}
 /* A lamp: <vsil-value variable="..." on="..." off="..."> of a bool variable sets data-on */
 vsil-value[data-on] {
   display: inline-block;
@@ -62,7 +65,11 @@ vsil-value[data-on='true'] {
   outline: 1px solid light-dark(#1b7a3d, #6ee7a0);
   outline-offset: 2px;
 }
-[data-write-status='failed'] {
+[data-write-status='not-applied'] {
   outline: 1px solid light-dark(#b00020, #ff8a80);
+  outline-offset: 2px;
+}
+[data-write-status='unknown'] {
+  outline: 1px dashed light-dark(#9a6700, #f5c400);
   outline-offset: 2px;
 }
