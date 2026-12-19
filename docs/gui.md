@@ -699,7 +699,7 @@ Directories and tests for developing the GUI itself.
 | Screen tests | `scripts/verify-web.py` (`verify-gui.py` calls it) |
 | A test that runs the minimal example `examples/gui_client/` with the stub launcher | `scripts/verify-gui.py` |
 | Library tests | The `client` stage of `verify-web.py` |
-| Bundling the library into one file | The `bundle` stage of `verify-web.py` |
+| Building the client library (common-chunk ES modules) | The `bundle` stage of `verify-web.py` |
 | Package | The `package` stage of `verify-web.py` |
 | Build and unit tests of the timeline page and element `gui/timeline` (`build/gui-timeline/`) | The `timeline` stage of `verify-web.py` (the browser tests of the page: `--e2e-grep 'timeline page'`; of the element: `--e2e-grep 'timeline element'`; with the GUI: `--e2e-grep 'timeline'`). `npm run bundle:timeline` (also run by `npm run build` and `npm run test:timeline`) writes `build/gui-timeline/` and `gui/timeline/src/styles.ts` |
 | Serving the screen template `examples/gui_starter` with `--web` and running it in a browser | The end-to-end test `starter.spec.ts` |

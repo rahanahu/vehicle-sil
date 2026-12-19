@@ -67,7 +67,7 @@ Run these in `gui/web/`. Each reports success or failure through its exit code.
 
 Run `scripts/verify-web.py` from the top of the repository. It runs the following in order and prints only a summary:
 
-`npm ci`, formatting, lint, unit tests, unit tests of the client library, comparison of the translation files, build, bundling the library (`bundle`), the package (`package`), end-to-end tests.
+`npm ci`, formatting, lint, unit tests, unit tests of the client library, comparison of the translation files, build, building the client library (`bundle`), the package (`package`), end-to-end tests.
 
 While you work on the end-to-end tests, narrow the run with these options:
 

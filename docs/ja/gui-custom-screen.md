@@ -58,12 +58,12 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 
 | 形 | ビルド済みのツールでの場所 | リポジトリで作るコマンド（`gui/web` で実行） |
 |---|---|---|
-| 1 つにまとめたファイル（`vehicle-sil-gui-client.mjs`） | `client/` | `npm run build:client`（`build/gui-client/vehicle-sil-gui-client.mjs` ができます） |
-| 部品（`vehicle-sil-gui-elements.mjs`。上のファイルを import します） | `client/` | `npm run build:client`（`build/gui-client/vehicle-sil-gui-elements.mjs` ができます） |
+| 共通チャンクの ES モジュール（`vehicle-sil-gui-client.mjs`、ほかの公開入口、`chunks/`） | `client/` | `npm run build:client`（`build/gui-client/` にできます） |
+| 部品（`vehicle-sil-gui-elements.mjs`。上の入口と共通チャンクを共有します） | `client/` | `npm run build:client`（`build/gui-client/vehicle-sil-gui-elements.mjs` ができます） |
 | npm のパッケージ（`vehicle-sil-gui-client-<version>.tgz`） | `client/`（リリースのページと npm のレジストリにも同じファイルがあります） | `npm run pack:client`（`build/gui-client/vehicle-sil-gui-client-<version>.tgz` ができます） |
 
-- **GUI サーバーから**: サーバーは、1 つにまとめたファイルと部品を `/vsil/vehicle-sil-gui-client.mjs` と `/vsil/vehicle-sil-gui-elements.mjs` で配ります。ビルドなしの画面は、写さずに使えます（`<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">`、`import { connect } from '/vsil/vehicle-sil-gui-client.mjs'`）。2 つとも `/vsil/` から読むか、2 つとも写しを読むかのどちらかにして、片方ずつは使いません。部品は client ライブラリをファイル名で import するので、写しが 2 つあると接続が 2 本になります。「[`vsil/` で配るファイル](#vsil-で配るファイル)」を見てください。
-- **`client/` ディレクトリ一式**: 画面の外で動かすツール（Node 22 以上）や、GUI サーバーが配信しない画面のためのものです。共通 ESM チャンク（`chunks/` サブディレクトリ）を含め `client/` フォルダ一式をスクリプトや HTML の隣にコピーし、`./client/vehicle-sil-gui-client.mjs` のように相対パスで import します。
+- **GUI サーバーから**: サーバーは、公開入口（`/vsil/vehicle-sil-gui-client.mjs` や `/vsil/vehicle-sil-gui-elements.mjs` など）と、それらが共有する `/vsil/chunks/` の共通チャンクを配ります。ビルドなしの画面は `/vsil/` から直接 import でき、ファイルを手作業でコピーする必要はありません（`<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">`、`import { connect } from '/vsil/vehicle-sil-gui-client.mjs'`）。すべてを `/vsil/` から読むか、すべてを 1 組の `client/` の写しから読むかのどちらかにして、混ぜません。場所ごとにモジュールの集まりが別になるので、ライブラリの写しが 2 つあると接続が 2 本になります。「[`vsil/` で配るファイル](#vsil-で配るファイル)」を見てください。
+- **`client/` ディレクトリ一式**: 画面の外で動かすツール（Node 22 以上）や、GUI サーバーが配信しない画面のためのものです。共通 ESM チャンク（`chunks/` サブディレクトリ）を含め、相対的な配置を保ったまま `client/` フォルダ一式をスクリプトや HTML の隣にコピーし、`./client/vehicle-sil-gui-client.mjs` のように相対パスで import します。入口の `.mjs` を 1 つだけコピーしても、共通チャンクを相対パスで import するため動きません。
 - **パッケージ**: 自分のプロジェクトで、GUI サーバーと同じ版を `npm install @vehicle-sil/gui-client@<version>` でインストールすると、`@vehicle-sil/gui-client` として import できます。`npm install <that .tgz>` や `npm install <its URL>` でもインストールできます。npm のレジストリでは、dist-tag の `latest` が最新のリリース、`next` が最新のプレリリースで（正式版の後は `next` が `latest` より古いので、版は番号で指定します）、どちらもリリースに添付したファイルと同じです。
   - 中身は、共通チャンク ESM 入口（`dist/vehicle-sil-gui-{client,ui,can,low,protocol,elements,panel}.mjs`、`dist/vite.mjs`、`dist/chunks/chunk-*.mjs`、`dist/empty.mjs`、`dist/vehicle-sil-elements.css`、`dist/panel.d.ts`）、型（`types/`。型専用の `./react`・`./vue`・`./svelte` フレームワークアダプタを含む）、`<vehicle-sil-timeline>`（`timeline/`）、`exports` を書いた `package.json`、README、LICENSE で、依存はありません。バージョンは GUI サーバーと同じです。
   - 型は、ブラウザの型（`lib` の `DOM`。`WebSocket` など）を使います。
@@ -451,7 +451,7 @@ React 19 での `createFront()` + `front.variables()` エイリアスマップ +
 | ファイル | 内容 |
 |---|---|
 | `run.mjs` | ライブラリを使わず、標準の `fetch` と `WebSocket` だけで書いたものです。 |
-| `run-with-library.mjs` | ライブラリを 1 つにまとめたファイルを使うものです。 |
+| `run-with-library.mjs` | ライブラリの低水準入口（`vehicle-sil-gui-low.mjs`。隣の `chunks/` ディレクトリも使います）を使うものです。 |
 | `front.mjs` | ライブラリの正面の口（`connect()`、`status`）で実行を開始し、結果を待ちます。 |
 | `variables.mjs` | ライブラリで ECU の変数を読み書きします。 |
 

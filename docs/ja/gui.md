@@ -707,7 +707,7 @@ GUI 自体を開発するときの、ディレクトリとテストです。
 | 画面のテスト | `scripts/verify-web.py`（`verify-gui.py` が呼びます） |
 | 最小の例 `examples/gui_client/` を、スタブランチャーで動かすテスト | `scripts/verify-gui.py` |
 | ライブラリのテスト | `verify-web.py` の `client` の手順 |
-| ライブラリを 1 つにまとめる | `verify-web.py` の `bundle` の手順 |
+| ライブラリ（共通チャンクの ES モジュール）をビルドする | `verify-web.py` の `bundle` の手順 |
 | パッケージ | `verify-web.py` の `package` の手順 |
 | 時間の軸のページと要素 `gui/timeline`（`build/gui-timeline/`）のビルドと単体テスト | `verify-web.py` の `timeline` の手順（ページのブラウザのテストは `--e2e-grep 'timeline page'`、要素は `--e2e-grep 'timeline element'`、GUI からも開くものは `--e2e-grep 'timeline'`）。`npm run bundle:timeline`（`npm run build` や `npm run test:timeline` でも実行）が `build/gui-timeline/` と `gui/timeline/src/styles.ts` を出力します |
 | 画面のテンプレート `examples/gui_starter` を `--web` で配信してブラウザで動かす | e2e の `starter.spec.ts` |
