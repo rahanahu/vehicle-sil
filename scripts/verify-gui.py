@@ -132,6 +132,46 @@ def clean_lines(text: str) -> list[str]:
     return verify_common.clean_lines(text, LINE_CHARS)
 
 
+def launcher_control_error(launcher: Path) -> str | None:
+    """Return an error message if `launcher` cannot run `version --json` or lacks `control-server`, else None."""
+    windows = os.name == "nt" or sys.platform in ("msys", "cygwin")
+    preset = "windows-mingw-control" if windows else "linux-gcc-control"
+    build_hint = (
+        f"build a Control Server launcher with `cmake --preset {preset} && cmake --build --preset {preset}`"
+        + (" (in MSYS2 UCRT64)" if windows else "")
+    )
+    try:
+        proc = subprocess.run(
+            [str(launcher), "version", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except OSError as exc:
+        return f"--launcher {launcher}: cannot execute ({exc.strerror or exc}); {build_hint}"
+    except subprocess.TimeoutExpired:
+        return f"--launcher {launcher}: 'version --json' timed out; {build_hint}"
+    if proc.returncode != 0:
+        return f"--launcher {launcher}: 'version --json' failed (exit {proc.returncode}); {build_hint}"
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return f"--launcher {launcher}: 'version --json' returned invalid JSON; {build_hint}"
+    features = payload.get("features") if isinstance(payload, dict) else None
+    if not isinstance(features, list) or not all(isinstance(f, str) for f in features):
+        return f"--launcher {launcher}: 'version --json' did not report a features list; {build_hint}"
+    if "control-server" not in features:
+        reported = ", ".join(features) if features else "none"
+        return (
+            f"--launcher {launcher}: built without the Control Server (missing required feature 'control-server'; "
+            f"reported features: {reported}); {build_hint}"
+        )
+    return None
+
+
 def stale_launcher_source(launcher: Path, root: Path | None = None) -> Path | None:
     """Return the newest source file under libs/ or tools/launch/ newer than `launcher`, or None."""
     base_root = ROOT if root is None else root
@@ -292,8 +332,8 @@ def main() -> int:
         "  scripts/verify-gui.py -k security        # only the server tests whose names match\n"
         "  scripts/verify-gui.py --skip-install --skip-e2e   # passed on to verify-web.py\n"
         "  scripts/verify-gui.py --no-wait          # do not wait for ninja, ctest or the VM\n"
-        "  scripts/verify-gui.py --launcher build/linux-gcc-release/tools/launch/vehicle_sil_launch\n"
-        "                                           # also against the real launcher and the example ECUs\n"
+        "  scripts/verify-gui.py --launcher build/linux-gcc-control/tools/launch/vehicle_sil_launch\n"
+        "                                           # also against the real control-enabled launcher and example ECUs\n"
         "  scripts/verify-gui.py --skip-server --skip-web --no-sync --launcher <path> --real-spec e2e/real/scenario.spec.ts\n"
         "                                           # only one real-launcher E2E spec",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -311,9 +351,10 @@ def main() -> int:
                         help="run the protocol contract step even with --skip-web (reuses the server step's protocol "
                         "example export; not with -k, TEST targets, or --skip-contract)")
     parser.add_argument("--launcher", metavar="PATH",
-                        help="a real vehicle_sil_launch (build/<preset>/tools/launch/vehicle_sil_launch, with the "
-                        "ecu_main example built next to it): also run the tests against it (default: "
-                        "VEHICLE_SIL_GUI_LAUNCHER; without either they are skipped)")
+                        help="a real vehicle_sil_launch built with the Control Server "
+                        "(build/linux-gcc-control/tools/launch/vehicle_sil_launch, with the ecu_main example built "
+                        "next to it): also run the tests against it (default: VEHICLE_SIL_GUI_LAUNCHER; without "
+                        "either they are skipped)")
     parser.add_argument("--skip-install", action="store_true", help="passed on to verify-web.py (keep node_modules)")
     parser.add_argument("--skip-e2e", action="store_true", help="passed on to verify-web.py (no browser tests)")
     parser.add_argument("--e2e-dev", action="store_true",
@@ -364,7 +405,9 @@ def main() -> int:
     if launcher is not None:
         launcher_path = Path(launcher)
         if not launcher_path.is_file():
-            die_usage(f"--launcher {launcher}: no such file (build/<preset>/tools/launch/vehicle_sil_launch)")
+            die_usage(f"--launcher {launcher}: no such file (build/linux-gcc-control/tools/launch/vehicle_sil_launch)")
+        if (launcher_err := launcher_control_error(launcher_path)) is not None:
+            die_usage(launcher_err)
         stale = stale_launcher_source(launcher_path)
         if stale is not None:
             print(

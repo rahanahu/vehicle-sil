@@ -467,6 +467,7 @@ class VerifyGuiFilteringTest(unittest.TestCase):
         with (
             mock.patch.object(verify_gui_mod, "LOG_DIR", self.log_dir),
             mock.patch.object(verify_gui_mod.shutil, "which", side_effect=fake_which),
+            mock.patch.object(verify_gui_mod, "launcher_control_error", return_value=None),
             mock.patch.object(verify_gui_mod, "run_step", side_effect=fake_run_step),
             mock.patch.object(verify_gui_mod, "wait_until_quiet", side_effect=lambda _p, _s=0: waited_steps.append(f"before:{len(ran)}")),
             mock.patch.object(verify_gui_mod.verify_common, "install_sigterm_handler"),
@@ -594,6 +595,69 @@ class VerifyGuiFilteringTest(unittest.TestCase):
             mc_lib.write_bytes(b"lib")
             os.utime(mc_lib, (1_700_000_100, 1_700_000_100))
             self.assertEqual(verify_gui_mod.can_log_c_build_commands("/fake/cmake"), [])
+
+    def test_launcher_control_probing_rejects_non_control_and_broken_launchers(self) -> None:
+        # Accepts a launcher that advertises control-server.
+        ok_proc = subprocess.CompletedProcess([], 0, stdout='{"features": ["events", "control-server"]}\n', stderr="")
+        with mock.patch.object(verify_gui_mod.subprocess, "run", return_value=ok_proc):
+            self.assertIsNone(verify_gui_mod.launcher_control_error(self.launcher))
+
+        # Rejects non-control launcher with OS-appropriate preset recovery guidance.
+        no_ctrl = subprocess.CompletedProcess([], 0, stdout='{"features": ["events"]}\n', stderr="")
+        with (
+            mock.patch.object(verify_gui_mod.subprocess, "run", return_value=no_ctrl),
+            mock.patch.object(verify_gui_mod.os, "name", "posix"),
+            mock.patch.object(verify_gui_mod.sys, "platform", "linux"),
+        ):
+            msg_linux = verify_gui_mod.launcher_control_error(self.launcher)
+            self.assertIsNotNone(msg_linux)
+            assert msg_linux is not None
+            self.assertIn("control-server", msg_linux)
+            self.assertIn("linux-gcc-control", msg_linux)
+        with (
+            mock.patch.object(verify_gui_mod.subprocess, "run", return_value=no_ctrl),
+            mock.patch.object(verify_gui_mod.os, "name", "nt"),
+        ):
+            msg_win = verify_gui_mod.launcher_control_error(self.launcher)
+            self.assertIsNotNone(msg_win)
+            assert msg_win is not None
+            self.assertIn("windows-mingw-control", msg_win)
+            self.assertIn("MSYS2 UCRT64", msg_win)
+
+        # Rejects non-executable, non-zero exit, invalid JSON, and missing features list.
+        with mock.patch.object(verify_gui_mod.subprocess, "run", side_effect=PermissionError(13, "Permission denied")):
+            err_perm = verify_gui_mod.launcher_control_error(self.launcher)
+            self.assertIsNotNone(err_perm)
+            assert err_perm is not None
+            self.assertIn("cannot execute", err_perm)
+        for label, proc, expected in (
+            ("nonzero", subprocess.CompletedProcess([], 3, stdout="", stderr="boom"), "exit 3"),
+            ("bad_json", subprocess.CompletedProcess([], 0, stdout="not-json", stderr=""), "invalid JSON"),
+            ("no_features", subprocess.CompletedProcess([], 0, stdout='{"version": 1}', stderr=""), "features list"),
+        ):
+            with self.subTest(label=label), mock.patch.object(verify_gui_mod.subprocess, "run", return_value=proc):
+                err = verify_gui_mod.launcher_control_error(self.launcher)
+                self.assertIsNotNone(err)
+                assert err is not None
+                self.assertIn(expected, err)
+
+        # End-to-end main(): non-control --launcher fails with usage exit code 2 before running any step.
+        ran: list[str] = []
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(verify_gui_mod, "LOG_DIR", self.log_dir),
+            mock.patch.object(verify_gui_mod.shutil, "which", return_value="/fake/tool"),
+            mock.patch.object(verify_gui_mod.subprocess, "run", return_value=no_ctrl),
+            mock.patch.object(verify_gui_mod, "run_step", side_effect=lambda step, *a, **kw: ran.append(step.name)),
+            mock.patch.object(sys, "argv", ["scripts/verify-gui.py", "--skip-web", "--no-sync", "--launcher", str(self.launcher)]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                verify_gui_mod.main()
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(ran, [])
+        self.assertIn("missing required feature 'control-server'", err.getvalue())
 
 
 if __name__ == "__main__":

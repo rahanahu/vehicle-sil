@@ -126,21 +126,32 @@ def test_no_control_server(root: Path) -> None:
     web(root)
     build(root, "linux-gcc-debug")
     build(root, "linux-gcc-release", age_s=10)
-    said = planned(root, {"linux-gcc-debug": ["events"], "linux-gcc-release": None})
+    said = planned(root, {"linux-gcc-debug": ["events"], "linux-gcc-release": None}, kind=run_gui.Missing)
     check(isinstance(said, str) and "run-gui: no " + NAME + " with the Control Server under build/" in said,
           f"launchers without the Control Server: it says so ({said})")
-    check(f"  build/linux-gcc-debug/tools/launch/{NAME}: built without the Control Server\n" in said and
+    check(f"  build/linux-gcc-debug/tools/launch/{NAME}: built without the Control Server (missing feature 'control-server')\n" in said and
           f"  build/linux-gcc-release/tools/launch/{NAME}: 'version --json' failed\n" in said,
           f"it lists what it found and why each does not do ({said})")
-    check("cmake --build --preset" in said and "--launcher" in said, f"it says how to build one, or to pass one anyway ({said})")
-    # Given by hand, such a launcher is taken, with a warning.
-    result = planned(root, {"linux-gcc-debug": ["events"]}, "--launcher", str(root / "build" / "linux-gcc-debug" / "tools" / "launch" / NAME))
-    check(isinstance(result, tuple) and len(result[1]) == 2 and result[1][1].startswith("warning: ") and
-          "built without the Control Server" in result[1][1], f"--launcher without the Control Server: a warning ({result})")
-    result_win = planned(root, {"linux-gcc-debug": ["events"]}, "--launcher",
-                         str(root / "build" / "linux-gcc-debug" / "tools" / "launch" / NAME), windows=True)
-    check(isinstance(result_win, tuple) and len(result_win[1]) == 2 and "windows-mingw-control" in result_win[1][1],
-          f"--launcher without the Control Server on Windows names windows-mingw-control ({result_win})")
+    check("cmake --build --preset linux-gcc-control" in said and "--launcher" not in said,
+          f"it says how to build a control launcher and gives no --launcher fallback ({said})")
+    # Explicit --launcher without control-server is rejected with Usage (exit 2), never warned and continued.
+    debug_launcher = str(root / "build" / "linux-gcc-debug" / "tools" / "launch" / NAME)
+    rejected = planned(root, {"linux-gcc-debug": ["events"]}, "--launcher", debug_launcher, kind=run_gui.Usage)
+    check(isinstance(rejected, str) and "built without the Control Server" in rejected
+          and "missing required feature 'control-server'" in rejected
+          and "cmake --preset linux-gcc-control" in rejected and "warning:" not in rejected,
+          f"--launcher without the Control Server is Usage on Linux ({rejected})")
+    rejected_win = planned(root, {"linux-gcc-debug": ["events"]}, "--launcher", debug_launcher, windows=True,
+                           kind=run_gui.Usage)
+    check(isinstance(rejected_win, str) and "windows-mingw-control" in rejected_win
+          and "MSYS2 UCRT64" in rejected_win and "uv's managed Windows CPython" in rejected_win,
+          f"--launcher without the Control Server on Windows names windows-mingw-control ({rejected_win})")
+    # Explicit --launcher whose version --json fails is also rejected with Usage (exit 2).
+    broken_launcher = str(root / "build" / "linux-gcc-release" / "tools" / "launch" / NAME)
+    rejected_broken = planned(root, {"linux-gcc-release": None}, "--launcher", broken_launcher, kind=run_gui.Usage)
+    check(isinstance(rejected_broken, str) and "'version --json' failed" in rejected_broken
+          and "cmake --preset linux-gcc-control" in rejected_broken,
+          f"--launcher with broken version --json is Usage ({rejected_broken})")
 
 
 def test_example_not_built(root: Path) -> None:
@@ -228,12 +239,27 @@ def test_command_line(root: Path) -> None:
     with contextlib.redirect_stderr(err):
         code = run_gui.main(["--dry-run"], root, probe=lambda launcher: None, uv=lambda: "/bin/uv")
     check(code == 1 and "nothing is built yet" in err.getvalue(), f"nothing built: exit code 1 ({code}: {err.getvalue()})")
-    # main() with everything there and --dry-run: the command on stderr, nothing started.
+    # Auto-discovery with only non-control builds exits 1 (Missing); explicit --launcher without control exits 2 (Usage).
     web(root)
+    debug_l = build(root, "linux-gcc-debug")
+    err_miss, out_miss = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_miss), contextlib.redirect_stderr(err_miss):
+        code_miss = run_gui.main(["--dry-run"], root, probe=lambda launcher: ["events"], uv=lambda: "/bin/uv")
+    check(code_miss == 1 and out_miss.getvalue() == "" and "missing feature 'control-server'" in err_miss.getvalue(),
+          f"auto-discovery without control exits 1 with empty stdout ({code_miss}: {err_miss.getvalue()})")
+    err_explicit, out_explicit = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_explicit), contextlib.redirect_stderr(err_explicit):
+        code_explicit = run_gui.main(["--dry-run", "--launcher", str(debug_l)], root,
+                                     probe=lambda launcher: ["events"], uv=lambda: "/bin/uv")
+    check(code_explicit == 2 and out_explicit.getvalue() == ""
+          and "built without the Control Server" in err_explicit.getvalue(),
+          f"explicit --launcher without control exits 2 with empty stdout ({code_explicit}: {err_explicit.getvalue()})")
+    # main() with everything there and --dry-run: the command on stderr, nothing started.
     build(root, "linux-gcc-control")
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        code = run_gui.main(["--dry-run"], root, probe=lambda launcher: ALL, uv=lambda: "/bin/uv")
+        code = run_gui.main(["--dry-run"], root, probe=lambda launcher: ALL if "control" in str(launcher) else ["events"],
+                            uv=lambda: "/bin/uv")
     check(code == 0 and "run-gui: would run: /bin/uv run --project " in err.getvalue() and
           "run-gui: launcher build/linux-gcc-control/tools/launch/" in err.getvalue(), f"--dry-run ({code}: {err.getvalue()})")
     # --no-auth is forwarded to vehicle-sil-gui only when given.
@@ -311,17 +337,61 @@ def test_bridges_of_the_build_go_on_path(root: Path) -> None:
 
 
 def test_features_of(root: Path) -> None:
+    feats, reason = run_gui.probe_launcher(root / "no-such-launcher")
+    check(feats is None and reason is not None and "cannot execute" in reason,
+          f"a launcher that cannot be run reports cannot execute ({feats}, {reason})")
     check(run_gui.features_of(root / "no-such-launcher") is None, "a launcher that cannot be run has no features")
     if os.name == "nt":
         return  # (a made-up launcher is a shell script)
     fake = root / "vehicle_sil_launch"
+    fake.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake.chmod(0o644)
+    feats, reason = run_gui.probe_launcher(fake)
+    check(feats is None and reason is not None and "cannot execute" in reason,
+          f"non-executable launcher reports cannot execute ({feats}, {reason})")
     fake.write_text('#!/bin/sh\necho \'{"vehicle_sil_launch": 1, "features": ["events", "control-server"]}\'\n', encoding="utf-8")
     fake.chmod(0o755)
     check(run_gui.features_of(fake) == ["events", "control-server"], "the features of version --json")
     fake.write_text("#!/bin/sh\necho nonsense\n", encoding="utf-8")
-    check(run_gui.features_of(fake) is None, "output that is not the version's JSON: no features")
+    feats, reason = run_gui.probe_launcher(fake)
+    check(feats is None and reason is not None and "invalid JSON" in reason,
+          f"output that is not the version's JSON reports invalid JSON ({feats}, {reason})")
     fake.write_text("#!/bin/sh\nexit 4\n", encoding="utf-8")
-    check(run_gui.features_of(fake) is None, "a launcher that fails: no features")
+    feats, reason = run_gui.probe_launcher(fake)
+    check(feats is None and reason is not None and "exit 4" in reason,
+          f"a launcher that fails reports exit code ({feats}, {reason})")
+    # Linux-runnable os.name == 'nt' branch check: main() uses subprocess.Popen instead of os.execve.
+    web(root)
+    build(root, "windows-mingw-control")
+    popen_called: list[bool] = []
+
+    class NtServer:
+        def __init__(self, command, env):
+            popen_called.append(True)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def wait(self):
+            return 0
+
+    real_name, real_popen, real_execve = run_gui.os.name, run_gui.subprocess.Popen, run_gui.os.execve
+    real_plan = run_gui.plan
+    planned_args = real_plan(arguments(), root, probe=lambda launcher: ALL, uv=lambda: "/bin/uv", cwd=root, windows=True)
+    run_gui.os.name = "nt"
+    run_gui.plan = lambda *a, **kw: planned_args
+    run_gui.subprocess.Popen = NtServer
+    run_gui.os.execve = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("execve must not run on nt"))
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc_nt = run_gui.main([], root, probe=lambda launcher: ALL, uv=lambda: "/bin/uv")
+    finally:
+        run_gui.os.name, run_gui.plan = real_name, real_plan
+        run_gui.subprocess.Popen, run_gui.os.execve = real_popen, real_execve
+    check(rc_nt == 0 and popen_called == [True], f"os.name=='nt' spawns via Popen ({rc_nt}, {popen_called})")
 
 
 def main() -> int:

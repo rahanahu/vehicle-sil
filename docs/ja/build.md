@@ -19,7 +19,7 @@ vehicle-sil 自体のビルド方法と、自分の CMake プロジェクトに 
 | CMake 3.21 以上、Ninja | すべてのビルド | ディストリビューションのパッケージ | MSYS2 のパッケージ |
 | Git | クローンと、SIL Kit へのパッチの適用 | ディストリビューションのパッケージ | MSYS2 のパッケージ |
 | Python 3.11 以上と PyYAML | テストとサンプルのビルド、型付きメッセージの生成 | [uv](https://docs.astral.sh/uv/) でのインストールを勧めます。 | MSYS2 のパッケージ |
-| Python 3.11 以上と grpcio、grpcio-tools、protobuf | Control API の Python クライアント | uv でのインストールを勧めます。 | MSYS2 のパッケージ |
+| Python 3.11 以上と grpcio、grpcio-tools、protobuf | Control API の Python クライアントとブラウザー GUI サーバー | uv でのインストールを勧めます。 | MSYS2 のパッケージ（CTest 用）／uv 管理の標準 Windows 版 CPython（GUI と Control API 用） |
 
 Control Server をビルドし、gRPC を FetchContent で取り込むときは、CMake 3.28 以上が必要です（[dependencies.md](dependencies.md) の「gRPC と Protocol Buffers」）。
 
@@ -46,6 +46,7 @@ Python のバージョンと依存パッケージは、リポジトリ直下の 
 uv sync                        # すべて（既定の dev グループ）
 uv sync --only-group codegen   # 型付きメッセージの生成だけ（PyYAML）
 uv sync --only-group control   # Control API のクライアントだけ（grpcio、grpcio-tools、protobuf）
+uv sync --only-group gui       # ブラウザー GUI サーバーとテスト（grpcio、protobuf、grpcio-tools を含む）
 ```
 
 `--only-group` は、ほかのグループのパッケージを `.venv` から削除します。たとえば `uv sync --only-group control` の後は、型付きメッセージの生成に `.venv` を使えません。迷ったら `uv sync` にします。
@@ -113,7 +114,7 @@ ctest --preset linux-gcc-debug
 | `linux-gcc-static` | Release で `VEHICLE_SIL_STATIC=ON`（下の「1 つの実行ファイルにする（`VEHICLE_SIL_STATIC`）」） | 静的な libstdc++（Fedora は `libstdc++-static`） |
 | `linux-gcc-control` | GCC の Debug で `VEHICLE_SIL_BUILD_CONTROL_SERVER=ON`、`VEHICLE_SIL_FAULT_INJECTION=ON`（テスト専用） | gRPC が PC になければ、CMake 3.28 以上と、最初の configure のときの Git とネットワーク |
 
-`linux-gcc-control` は、Control Server とそのテストもビルドします（[control-api.md](control-api.md) の「ビルド」）。gRPC が見つからなければ、固定したバージョンを FetchContent で取り込んでビルドします。Python のクライアントのテストは、grpcio と grpcio-tools のある Python（`uv sync`）があるときだけ登録します。
+`linux-gcc-control` は、Control Server とそのテストもビルドします（[control-api.md](control-api.md) の「ビルド」）。ブラウザー GUI（`vehicle-sil-gui` と `scripts/run-gui.py`）には Control Server つきのビルド（Linux は `linux-gcc-control`、Windows MSYS2 UCRT64 は `windows-mingw-control`）が必須です。GUI を経由しないランチャーの既定プリセットは変更していません。gRPC が見つからなければ、固定したバージョンを FetchContent で取り込んでビルドします。Python のクライアントのテストは、grpcio と grpcio-tools のある Python（`uv sync`）があるときだけ登録します。
 
 `scripts/verify.py --linux` は `CMakePresets.json` で既定に指定した 5 つのプリセット（`linux-gcc-debug`、`linux-gcc-release`、`linux-clang-debug`、`linux-clang-asan`、`linux-clang-tsan`）を実行し、`linux-gcc-static`、`linux-gcc-asan`、`linux-gcc-tsan`、`linux-gcc-control` は含みません。これらは名前を指定して実行するか、`--all-linux` で Linux のプリセットをすべて実行します。
 
@@ -190,7 +191,7 @@ MSYS2 を入れずにスタンドアロン UCRT64 MinGW-w64 GCC・CMake・Ninja�
 | `vehicle_sil_can_bus_simulator` | 簡易 CAN ネットワークシミュレーターです（[simulation-run.md](simulation-run.md#can-選択通信障害注入)）。`vehicle_sil_launch` の隣にあり、`faults` ルールを含む実行で `vehicle_sil_launch` が起動します。 |
 | `vehicle_sil_ethernet_bridge` | Ethernet のブリッジです（[ethernet-bridge.md](ethernet-bridge.md)）。`vehicle_sil_launch` の隣にあり、`vehicle_sil_launch run --connect` がそこで見つけます。`npcap`（Windows）と `pcap`（Linux）のバックエンドには Npcap か libpcap が要ります。アーカイブには入っていないので、自分でインストールします。 |
 | `vehicle_sil_socketcan_bridge`（Linux のアーカイブだけ） | SocketCAN のブリッジです（[socketcan-bridge.md](socketcan-bridge.md)）。この PC の CAN アダプターか `vcan0` につなぎます。特権は要りません。`vehicle_sil_launch run --connect CAN=can0` で起動します。 |
-| GUI サーバーと画面 | — |
+| GUI サーバーと画面 | アーカイブ同梱の `vehicle_sil_launch`（Control Server つき）、ハッシュ付き `python/requirements.txt`（`grpcio` と `protobuf` を含む）、および生成済み gRPC スタブ `python/vehicle_sil_control/_generated/` で動きます（コンパイラや `grpcio-tools` は不要です）。 |
 | Control API の Python クライアント | gRPC のスタブと、オフラインの `.canlog` クエリや `--codec` デコード用の `python/vehicle_sil_control/_native/`（Linux は `libvehicle_sil_can_log_c.so`、Windows は `vehicle_sil_can_log_c.dll`）を含みます。 |
 | GUI のクライアントのライブラリ | 共通チャンクの ES モジュール（`client/chunks/` を含む `client/` 一式。GUI サーバーの外で使うときは一式をそのままコピーします）と、型つきの npm のパッケージです。 |
 | 自分の画面のテンプレート（`gui_starter/`） | `vehicle-sil-gui --web gui_starter simulation.yaml` で使います。 |

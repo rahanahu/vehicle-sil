@@ -95,7 +95,13 @@ def _build_prebuilt_tools(base_dir: Path, log_dir: Path, *, windows: bool) -> tu
             if "--package" in cmd and "vehicle-sil-control" in cmd:
                 stdout = "grpcio==1.85.1 \\\n    --hash=sha256:aaa\nprotobuf==7.36.2 \\\n    --hash=sha256:bbb\npyyaml==6.0.3 \\\n    --hash=sha256:eee\n"
             elif "--package" in cmd and "vehicle-sil-gui" in cmd:
-                stdout = "aiohttp==3.14.5 \\\n    --hash=sha256:ccc\ngrpcio==1.85.1 \\\n    --hash=sha256:aaa\n"
+                stdout = (
+                    "aiohttp==3.14.5 \\\n    --hash=sha256:ccc\n"
+                    "grpcio==1.85.1 \\\n    --hash=sha256:aaa\n"
+                    "protobuf==7.36.2 \\\n    --hash=sha256:bbb\n"
+                    "pydantic==2.14.4 \\\n    --hash=sha256:fff\n"
+                    "pyyaml==6.0.3 \\\n    --hash=sha256:eee\n"
+                )
             else:
                 stdout = "grpcio-tools==1.85.1 \\\n    --hash=sha256:ddd\n"
         elif prog == "uv" and len(cmd) >= 2 and cmd[1] == "run":
@@ -110,6 +116,7 @@ def _build_prebuilt_tools(base_dir: Path, log_dir: Path, *, windows: bool) -> tu
                 gen_dir = Path(cmd[out_idx]) / "vehicle_sil" / "control" / "v1"
                 gen_dir.mkdir(parents=True, exist_ok=True)
                 (gen_dir / "control_pb2.py").write_text("# stub\n", encoding="utf-8")
+                (gen_dir / "control_pb2_grpc.py").write_text("# grpc stub\n", encoding="utf-8")
         elif prog == f"vehicle_sil_launch{exe}" and "version" in cmd:
             stdout = f'{{"vehicle_sil": "{version}", "features": ["control-server"]}}\n'
         elif prog == f"vehicle_sil_can_bus_simulator{exe}" and "--version" in cmd:
@@ -198,6 +205,18 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         grpc_extra = data["project"]["optional-dependencies"]["grpc"]
         self.assertTrue(any(dep.startswith("grpcio>=") for dep in grpc_extra) and any(dep.startswith("protobuf>=") for dep in grpc_extra))
 
+        gui_data = tomllib.loads((ROOT / "gui" / "server" / "pyproject.toml").read_text(encoding="utf-8"))
+        gui_deps = gui_data["project"]["dependencies"]
+        self.assertTrue(any(dep.startswith("grpcio>=") for dep in gui_deps), gui_deps)
+        self.assertTrue(any(dep.startswith("protobuf>=") for dep in gui_deps), gui_deps)
+        self.assertNotIn("optional-dependencies", gui_data["project"])
+
+        root_data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        gui_group = root_data["dependency-groups"]["gui"]
+        self.assertIn("vehicle-sil-gui", gui_group)
+        self.assertFalse(any("[variables]" in dep for dep in gui_group), gui_group)
+        self.assertTrue(any(dep.startswith("grpcio-tools>=") for dep in gui_group), gui_group)
+
         vp = self._load_verify_python_module()
         bounds = vp.lower_bounds()
         self.assertIn("grpcio", bounds)
@@ -225,9 +244,17 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         version = pkg_version.project_version()
         stage, recorded = self.linux_stage, self.linux_recorded
 
+        # GUI requirements export omits removed --extra variables, includes grpcio+protobuf, and excludes grpcio-tools.
+        gui_exports = [c for c in recorded if Path(c[0]).name == "uv" and "export" in c and "vehicle-sil-gui" in c]
+        self.assertEqual(len(gui_exports), 1, gui_exports)
+        self.assertNotIn("--extra", gui_exports[0])
+        self.assertNotIn("variables", gui_exports[0])
+        gui_reqs = (stage / "python" / "requirements.txt").read_text(encoding="utf-8")
+        self.assertTrue(all(x in gui_reqs for x in ("aiohttp==3.14.5", "grpcio==1.85.1", "protobuf==7.36.2")))
+        self.assertNotIn("grpcio-tools", gui_reqs)
+
         # Control requirements exclude GUI-only aiohttp, include pyyaml + grpc extras.
         self.assertTrue(any(Path(c[0]).name == "uv" and "export" in c and "vehicle-sil-control" in c and "grpc" in c and "yaml" in c for c in recorded))
-        self.assertIn("aiohttp==3.14.5", (stage / "python" / "requirements.txt").read_text(encoding="utf-8"))
         ctl_reqs = (stage / "python" / "requirements-control.txt").read_text(encoding="utf-8")
         self.assertTrue(all(x in ctl_reqs for x in ("grpcio==1.85.1", "protobuf==7.36.2", "pyyaml==6.0.3")) and "aiohttp" not in ctl_reqs)
 
@@ -274,6 +301,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             lin_names = {m.name for m in members}
             self.assertEqual([m.name for m in members if m.issym() or m.islnk()], [])
         self.assertIn(f"{top_lin}/bin/vehicle_sil_can_bus_simulator", lin_names)
+        self.assertIn(f"{top_lin}/python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py", lin_names)
+        self.assertIn(f"{top_lin}/python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2_grpc.py", lin_names)
         self.assertIn(f"{top_lin}/python/vehicle_sil_control/_native/libvehicle_sil_can_log_c.so", lin_names)
         self.assertNotIn(f"{top_lin}/bin/libvehicle_sil_can_log_c.so", lin_names)
 
@@ -282,6 +311,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             win_names = set(zf.namelist())
             self.assertEqual([i.filename for i in zf.infolist() if (i.external_attr >> 16) & 0o170000 == 0o120000], [])
         self.assertIn(f"{top_win}/bin/vehicle_sil_can_bus_simulator.exe", win_names)
+        self.assertIn(f"{top_win}/python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py", win_names)
+        self.assertIn(f"{top_win}/python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2_grpc.py", win_names)
         self.assertIn(f"{top_win}/python/vehicle_sil_control/_native/vehicle_sil_can_log_c.dll", win_names)
         self.assertNotIn(f"{top_win}/bin/vehicle_sil_can_log_c.dll", win_names)
         win_sha_raw = (self.win_dist / f"{top_win}.zip.sha256").read_bytes()
@@ -482,6 +513,155 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             win_env.pop("PYTHONPATH", None)
             p_win = subprocess.run(["cmd", "/c", str(self.win_stage / "bin" / "vehicle-sil-control.cmd"), "--token", "", "timeline", "--help"], cwd=self.dir, env=win_env, capture_output=True, text=True)
             self.assertEqual(p_win.returncode, 0, p_win.stderr)
+
+    def test_gui_wrappers_stubs_uv_failure_and_recovery(self) -> None:
+        # Unpacked GUI wrappers never suggest repo-only `uv sync`, preserve caller VEHICLE_SIL_CONTROL_STUBS,
+        # and document unpacked-tools recovery for uv, Linux/cmd venvs, MSYS2, and stub/launcher mismatch.
+        for tmpl in (pkg_templates.SH_WRAPPER, pkg_templates.CMD_WRAPPER):
+            self.assertNotIn("uv sync", tmpl)
+            self.assertIn("requirements.txt", tmpl)
+            self.assertIn("--require-hashes", tmpl)
+            self.assertIn("re-unpack", tmpl)
+        self.assertIn('if not defined VEHICLE_SIL_CONTROL_STUBS set "VEHICLE_SIL_CONTROL_STUBS=%VSIL_TOOLS%\\python\\vehicle_sil_control\\_generated"', pkg_templates.CMD_WRAPPER)
+        self.assertIn(r"venv\Scripts\python.exe", pkg_templates.CMD_WRAPPER)
+        self.assertIn("VEHICLE_SIL_PYTHON=venv\\Scripts\\python.exe", pkg_templates.CMD_WRAPPER)
+        self.assertIn(":uv_failed", pkg_templates.CMD_WRAPPER)
+        self.assertIn("pacman -S mingw-w64-ucrt-x86_64-uv", pkg_templates.SH_WRAPPER)
+        self.assertIn("VEHICLE_SIL_PYTHON=venv/bin/python", pkg_templates.SH_WRAPPER)
+
+        if os.name == "nt":
+            return
+
+        wrapper = self.linux_stage / "bin" / "vehicle-sil-gui"
+        sh_exe = shutil.which("sh") or "/bin/sh"
+        expected_stubs = str(self.linux_stage / "python" / "vehicle_sil_control" / "_generated")
+        fake_bin = self.dir / "gui-fake-bin"
+        fake_bin.mkdir()
+        call_log = self.dir / "gui-wrapper-calls.log"
+        fake_uv = fake_bin / "uv"
+        fake_uv.write_text(
+            f'#!/bin/sh\nlog="{call_log.as_posix()}"\n'
+            'printf "UV|STUBS=%s|LAUNCH=%s|PYTHONPATH=%s|ARGS=%s\\n" '
+            '"${VEHICLE_SIL_CONTROL_STUBS:-}" "${VEHICLE_SIL_LAUNCH:-}" "${PYTHONPATH:-}" "$*" >> "$log"\n'
+            'if [ "${FAKE_UV_FAIL:-0}" = "1" ]; then\n'
+            '  echo "error: simulated uv network failure" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            'exit 0\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        fake_uv.chmod(0o755)
+        uv_env = {"PATH": f"{fake_bin}:/usr/bin:/bin"}
+
+        # 1. With uv: defaults VEHICLE_SIL_CONTROL_STUBS to bundled _generated, preserves caller override.
+        call_log.write_text("", encoding="utf-8")
+        p_ok = subprocess.run([sh_exe, str(wrapper), "--help"], cwd=self.dir, env=uv_env, capture_output=True, text=True)
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        lines = call_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn(f"|STUBS={expected_stubs}|", lines[1])
+        self.assertIn("-m vehicle_sil_gui --help", lines[1])
+
+        custom_stubs = str(self.dir / "custom-stubs")
+        call_log.write_text("", encoding="utf-8")
+        p_custom = subprocess.run(
+            [sh_exe, str(wrapper), "--help"],
+            cwd=self.dir,
+            env={**uv_env, "VEHICLE_SIL_CONTROL_STUBS": custom_stubs},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_custom.returncode, 0, p_custom.stderr)
+        self.assertIn(f"|STUBS={custom_stubs}|", call_log.read_text(encoding="utf-8"))
+
+        # 2. When uv stops before Python starts: preserves uv stderr, exits 2, empty stdout, prints unpacked recovery.
+        call_log.write_text("", encoding="utf-8")
+        p_uv_fail = subprocess.run(
+            [sh_exe, str(wrapper)],
+            cwd=self.dir,
+            env={**uv_env, "FAKE_UV_FAIL": "1"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_uv_fail.returncode, 2)
+        self.assertEqual(p_uv_fail.stdout, "")
+        self.assertIn("error: simulated uv network failure", p_uv_fail.stderr)
+        self.assertIn("uv failed before starting Python (exit 1;", p_uv_fail.stderr)
+        self.assertIn("--require-hashes", p_uv_fail.stderr)
+        self.assertIn("VEHICLE_SIL_PYTHON=venv/bin/python", p_uv_fail.stderr)
+        self.assertIn("re-unpack", p_uv_fail.stderr)
+        self.assertNotIn("uv sync", p_uv_fail.stderr)
+        self.assertEqual(len(call_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # 3. Simulated MSYS2 shell (fake cygpath) with missing uv and failing uv.
+        msys_bin = self.dir / "msys-bin"
+        msys_bin.mkdir()
+        fake_cygpath = msys_bin / "cygpath"
+        fake_cygpath.write_text('#!/bin/sh\nprintf "C:%s\\n" "$2"\n', encoding="utf-8", newline="\n")
+        fake_cygpath.chmod(0o755)
+        p_msys_no_uv = subprocess.run(
+            [sh_exe, str(wrapper)],
+            cwd=self.dir,
+            env={"PATH": f"{msys_bin}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_msys_no_uv.returncode, 2)
+        self.assertEqual(p_msys_no_uv.stdout, "")
+        self.assertIn("pacman -S mingw-w64-ucrt-x86_64-uv", p_msys_no_uv.stderr)
+        self.assertNotIn("uv sync", p_msys_no_uv.stderr)
+
+        call_log.write_text("", encoding="utf-8")
+        p_msys_uv_fail = subprocess.run(
+            [sh_exe, str(wrapper)],
+            cwd=self.dir,
+            env={"PATH": f"{msys_bin}:{fake_bin}:/usr/bin:/bin", "FAKE_UV_FAIL": "1"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_msys_uv_fail.returncode, 2)
+        self.assertIn("error: simulated uv network failure", p_msys_uv_fail.stderr)
+        self.assertIn("--managed-python", call_log.read_text(encoding="utf-8"))
+        self.assertIn("pacman -S mingw-w64-ucrt-x86_64-uv", p_msys_uv_fail.stderr)
+
+        # 4. Linux without uv: unusable VEHICLE_SIL_PYTHON exits 2 with unpacked venv guidance; usable Python runs -m vehicle_sil_gui.
+        no_uv_env = {"PATH": "/usr/bin:/bin"}
+        p_bad_py = subprocess.run(
+            [sh_exe, str(wrapper)],
+            cwd=self.dir,
+            env={**no_uv_env, "VEHICLE_SIL_PYTHON": str(self.dir / "missing-python")},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_bad_py.returncode, 2)
+        self.assertEqual(p_bad_py.stdout, "")
+        self.assertIn("--require-hashes", p_bad_py.stderr)
+        self.assertIn("VEHICLE_SIL_PYTHON=venv/bin/python", p_bad_py.stderr)
+        self.assertNotIn("uv sync", p_bad_py.stderr)
+
+        fake_py = self.dir / "fake-py311"
+        fake_py.write_text(
+            f'#!/bin/sh\nlog="{call_log.as_posix()}"\n'
+            'if [ "${3:-}" = "-c" ]; then exit 0; fi\n'
+            'printf "PY|STUBS=%s|ARGS=%s\\n" "${VEHICLE_SIL_CONTROL_STUBS:-}" "$*" >> "$log"\n'
+            'exit 0\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        fake_py.chmod(0o755)
+        call_log.write_text("", encoding="utf-8")
+        p_good_py = subprocess.run(
+            [sh_exe, str(wrapper), "--help"],
+            cwd=self.dir,
+            env={**no_uv_env, "VEHICLE_SIL_PYTHON": str(fake_py)},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_good_py.returncode, 0, p_good_py.stderr)
+        py_out = call_log.read_text(encoding="utf-8")
+        self.assertIn(f"PY|STUBS={expected_stubs}|", py_out)
+        self.assertIn("-m vehicle_sil_gui --help", py_out)
 
     def test_template_zip_dotfiles_and_lf_checksums_under_windows_text_mode(self) -> None:
         version = pkg_version.project_version()

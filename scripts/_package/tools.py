@@ -255,10 +255,15 @@ def tools_command(args: argparse.Namespace) -> int:
         shutil.rmtree(python_dir, ignore_errors=True)
         shutil.rmtree(protocol_dir, ignore_errors=True)
         python_dir.mkdir(parents=True)
-        # What the GUI server and the client need, with gRPC; then what the stubs are made with.
+        # What the GUI server and the client need (gRPC/protobuf are mandatory GUI dependencies); then stub generation.
         export = ["uv", "export", "--frozen", "--no-dev", "--no-emit-workspace", "--no-header", "--quiet"]
-        requirements = s.run(export + ["--package", "vehicle-sil-gui", "--extra", "variables"],
+        requirements = s.run(export + ["--package", "vehicle-sil-gui"],
                              cwd=common.ROOT, capture=True).stdout
+        for required_pkg in ("aiohttp", "grpcio", "protobuf", "pydantic", "pyyaml"):
+            if not re.search(rf"(?mi)^{re.escape(required_pkg)}==", requirements):
+                raise StepFailed(f"exported GUI requirements.txt is missing required package {required_pkg}")
+        if re.search(r"(?mi)^grpcio-tools==", requirements):
+            raise StepFailed("exported GUI requirements.txt must not include build-time grpcio-tools")
         (python_dir / "requirements.txt").write_text(
             "# The Python packages of the GUI server (vehicle_sil_gui) and of the Control API client\n"
             "# (vehicle_sil_control), pinned with hashes: uv run --with-requirements requirements.txt ...\n"
@@ -280,7 +285,15 @@ def tools_command(args: argparse.Namespace) -> int:
         s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *common.UV_MANAGED, "--python", common.python_versions(),
                "--with-requirements", build / "generator-requirements.txt", "python", "-P", "-m", "vehicle_sil_control.generate",
                "--out", python_dir / "_generated"], cwd=build, env=env)
-        gui_env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(common.ROOT / "gui" / "server" / "src"), str(common.ROOT / "python")]))
+        for stub_name in ("control_pb2.py", "control_pb2_grpc.py"):
+            stub_path = python_dir / "_generated" / "vehicle_sil" / "control" / "v1" / stub_name
+            if not stub_path.is_file():
+                raise StepFailed(f"generated Control API stubs missing {stub_name} under {python_dir / '_generated'}")
+        gui_env = dict(
+            os.environ,
+            PYTHONPATH=os.pathsep.join([str(common.ROOT / "gui" / "server" / "src"), str(common.ROOT / "python")]),
+            VEHICLE_SIL_CONTROL_STUBS=str(python_dir / "_generated"),
+        )
         s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *common.UV_MANAGED, "--python", common.python_versions(),
                "--with-requirements", python_dir / "requirements.txt", "python", "-P", "-m", "vehicle_sil_gui.openapi",
                "--write", "--out", protocol_dir], cwd=build, env=gui_env)

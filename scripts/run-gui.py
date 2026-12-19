@@ -12,8 +12,8 @@ With the directories of the build's bridges first on PATH, so that --connect and
 For each thing that is missing it prints the commands that make it. Ctrl+C stops the server.
 
 Exit codes: 1 something is not built or not installed (the commands to run are on stderr), 2 usage error (an
-argument, or a --launcher or a configuration that is not there); otherwise the GUI server's (0 when it was
-stopped). Requires Python 3.11+ (standard library only).
+argument, or a --launcher that is missing, unusable, or built without the Control Server, or a configuration that is
+not there); otherwise the GUI server's (0 when it was stopped). Requires Python 3.11+ (standard library only).
 
 Known limit on Windows: Ctrl+C stops everything, but ending only this process (a tool's terminate(), "End
 task") leaves uv, the GUI server and a running simulation behind. A tool stops the whole process tree
@@ -105,15 +105,37 @@ def _external_registry_uri_error(uri: str) -> str | None:
     return None
 
 
-def features_of(launcher: Path) -> list[str] | None:
-    """The features of `<launcher> version --json`, or None if it cannot be run or says something else."""
+def probe_launcher(launcher: Path) -> tuple[list[str] | None, str | None]:
+    """Run `<launcher> version --json` and return `(features, None)` or `(None, reason)`."""
     try:
         proc = subprocess.run([str(launcher), "version", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, encoding="utf-8", errors="replace", timeout=30)
-        features = json.loads(proc.stdout).get("features") if proc.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
-        return None
-    return [f for f in features if isinstance(f, str)] if isinstance(features, list) else None
+    except OSError as e:
+        return None, f"cannot execute ({e.strerror or e})"
+    except subprocess.TimeoutExpired:
+        return None, "'version --json' timed out"
+    if proc.returncode != 0:
+        return None, f"'version --json' failed (exit {proc.returncode})"
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return None, "'version --json' returned invalid JSON"
+    features = payload.get("features") if isinstance(payload, dict) else None
+    if not isinstance(features, list):
+        return None, "'version --json' did not report its features"
+    return [f for f in features if isinstance(f, str)], None
+
+
+def features_of(launcher: Path) -> list[str] | None:
+    """The features of `<launcher> version --json`, or None if it cannot be run or says something else."""
+    return probe_launcher(launcher)[0]
+
+
+def _probe_with_reason(launcher: Path, probe: Probe) -> tuple[list[str] | None, str | None]:
+    if probe is features_of:
+        return probe_launcher(launcher)
+    features = probe(launcher)
+    return (features, None) if features is not None else (None, "'version --json' failed")
 
 
 def shown(path: Path, root: Path) -> str:
@@ -130,7 +152,8 @@ def build_commands(windows: bool = WINDOWS) -> str:
                 "  cmake --build --preset windows-mingw-control\n"
                 "(in the MSYS2 UCRT64 shell. The Control Server needs gRPC: CMake takes an installed one, "
                 "'pacman -S mingw-w64-ucrt-x86_64-grpc'; where it finds none, the first build downloads and "
-                "builds gRPC, which takes a while)")
+                "builds gRPC, which takes a while. For the GUI Python environment on Windows, use uv's managed "
+                "Windows CPython, not MSYS2's MinGW Python)")
     return ("  cmake --preset linux-gcc-control\n"
             "  cmake --build --preset linux-gcc-control\n"
             "(the Control Server needs gRPC: CMake takes an installed one; where it finds none, the first build "
@@ -142,18 +165,19 @@ def find_launcher(root: Path, probe: Probe = features_of, name: str = LAUNCHER, 
     found = sorted(root.glob(f"build/*/tools/launch/{name}"), key=lambda p: p.stat().st_mtime, reverse=True)
     without: list[str] = []
     for launcher in found:
-        features = probe(launcher)
+        features, detail = _probe_with_reason(launcher, probe)
         if features is not None and CONTROL in features:
             return launcher
-        without.append(f"  {shown(launcher, root)}: " +
-                       ("built without the Control Server" if features is not None else "'version --json' failed"))
+        without.append(f"  {shown(launcher, root)}: " + (
+            f"built without the Control Server (missing feature '{CONTROL}')"
+            if features is not None else (detail or "'version --json' failed")
+        ))
     if not found:
-        raise Missing(f"no {name} under build/: nothing is built yet. Build with the Control Server (the GUI reads "
-                      f"and writes the ECUs' variables through it), then run this again:\n{build_commands(windows)}")
-    raise Missing(f"no {name} with the Control Server under build/ (the GUI reads and writes the ECUs' variables "
-                  "through it). Found:\n" + "\n".join(without) + "\nBuild one with the Control Server, then run this "
-                  f"again:\n{build_commands(windows)}\nTo use one of the above anyway (the screen then says that "
-                  "variables are unavailable), pass it with --launcher.")
+        raise Missing(f"no {name} under build/: nothing is built yet. Build with the Control Server (the GUI requires "
+                      f"it to control runs and ECU variables), then run this again:\n{build_commands(windows)}")
+    raise Missing(f"no {name} with the Control Server under build/ (the GUI requires the '{CONTROL}' feature). "
+                  "Found:\n" + "\n".join(without) + "\nBuild one with the Control Server, then run this "
+                  f"again:\n{build_commands(windows)}")
 
 
 def find_config(launcher: Path, root: Path) -> Path:
@@ -226,19 +250,35 @@ def plan(args: argparse.Namespace, root: Path = ROOT, probe: Probe = features_of
         launcher = Path(args.launcher).resolve()
         if windows and not launcher.is_file() and launcher.with_name(launcher.name + ".exe").is_file():
             launcher = launcher.with_name(launcher.name + ".exe")  # (the name as the docs of Linux write it)
-        features = probe(launcher) if launcher.is_file() else None
-        if features is None:
-            usage = usage or not launcher.is_file()
-            problems.append(f"--launcher {args.launcher}: " + ("no such file" if not launcher.is_file() else
-                            "'version --json' did not say its features") + ". Give the path of a built "
-                            "vehicle_sil_launch (build/<preset>/tools/launch/), or leave --launcher out to let "
-                            "this script look under build/")
+        if not launcher.is_file():
+            usage = True
+            problems.append(
+                f"--launcher {args.launcher}: no such file. Give the path of a vehicle_sil_launch built with the "
+                "Control Server (or leave --launcher out to let this script look under build/):\n"
+                f"{build_commands(windows)}"
+            )
             launcher = None
-        elif CONTROL not in features:
-            preset = "windows-mingw-control" if windows else "linux-gcc-control"
-            notes.append(f"warning: {shown(launcher, root)} is built without the Control Server: the screen will "
-                         f"say that variables are unavailable (build with the preset {preset}, or with "
-                         "-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON)")
+        else:
+            features, detail = _probe_with_reason(launcher, probe)
+            if features is None:
+                usage = True
+                reason = detail or "'version --json' did not report its features"
+                problems.append(
+                    f"--launcher {args.launcher}: {reason}. "
+                    "Give a working vehicle_sil_launch built with the Control Server (or leave --launcher out to "
+                    f"let this script look under build/):\n{build_commands(windows)}"
+                )
+                launcher = None
+            elif CONTROL not in features:
+                usage = True
+                reported = ", ".join(features) if features else "none"
+                problems.append(
+                    f"--launcher {args.launcher}: built without the Control Server (missing required feature "
+                    f"'{CONTROL}'; reported features: {reported}). The GUI requires a launcher built with the "
+                    "Control Server; build one and pass it with --launcher (or omit --launcher to look under "
+                    f"build/):\n{build_commands(windows)}"
+                )
+                launcher = None
     else:
         try:
             launcher = find_launcher(root, probe, windows=windows)
@@ -316,7 +356,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, help="the GUI server's port on 127.0.0.1 (default: a free one)")
     parser.add_argument("--no-browser", action="store_true", help="do not open the browser (the URL is still printed)")
     parser.add_argument("--json", action="store_true", help="the GUI server prints the URL as one JSON line "
-                        '({"vehicle_sil_gui": 5, "url": ..., "port": ..., "pid": ..., "instance": ...}) '
+                        '({"vehicle_sil_gui": 6, "url": ..., "port": ..., "pid": ..., "instance": ...}) '
                         "instead of the bare URL")
     parser.add_argument("--no-auth", action="store_true", help="disable GUI server token authentication "
                         "(any local process on this computer can use the GUI API)")

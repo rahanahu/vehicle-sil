@@ -1289,13 +1289,14 @@ dev = [
     { name = "pytest-xdist" },
     { name = "pyyaml" },
     { name = "vehicle-sil-control" },
-    { name = "vehicle-sil-gui", extra = ["variables"] },
+    { name = "vehicle-sil-gui" },
 ]
 gui = [
+    { name = "grpcio-tools" },
     { name = "jsonschema" },
     { name = "pytest" },
     { name = "pytest-xdist" },
-    { name = "vehicle-sil-gui", extra = ["variables"] },
+    { name = "vehicle-sil-gui" },
 ]
 schema = [
     { name = "jsonschema" },
@@ -1321,13 +1322,14 @@ dev = [
     { name = "pytest-xdist", specifier = ">=3.8.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "vehicle-sil-control", editable = "python" },
-    { name = "vehicle-sil-gui", extras = ["variables"], editable = "gui/server" },
+    { name = "vehicle-sil-gui", editable = "gui/server" },
 ]
 gui = [
+    { name = "grpcio-tools", specifier = ">=1.85.0" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
-    { name = "vehicle-sil-gui", extras = ["variables"], editable = "gui/server" },
+    { name = "vehicle-sil-gui", editable = "gui/server" },
 ]
 schema = [
     { name = "jsonschema", specifier = ">=4.26.0" },
@@ -1340,27 +1342,22 @@ version = "0.12.0"
 source = { editable = "gui/server" }
 dependencies = [
     { name = "aiohttp" },
+    { name = "grpcio" },
+    { name = "protobuf" },
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "vehicle-sil-control" },
 ]
 
-[package.optional-dependencies]
-variables = [
-    { name = "grpcio" },
-    { name = "protobuf" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.5" },
-    { name = "grpcio", marker = "extra == 'variables'", specifier = ">=1.85.0" },
-    { name = "protobuf", marker = "extra == 'variables'", specifier = ">=7.35.1" },
+    { name = "grpcio", specifier = ">=1.85.0" },
+    { name = "protobuf", specifier = ">=7.35.1" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "vehicle-sil-control", editable = "python" },
 ]
-provides-extras = ["variables"]
 
 [[package]]
 name = "yarl"

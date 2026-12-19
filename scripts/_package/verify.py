@@ -231,6 +231,11 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                 raise StepFailed(f"vehicle-sil-gui ended (exit code {p.wait()}) before it said where it listens")
             if line.startswith("{"):
                 info = json.loads(line)
+        proto_ver = info.get("vehicle_sil_gui")
+        if type(proto_ver) is not int or proto_ver < 6:
+            raise StepFailed(
+                f"vehicle-sil-gui reported unsupported protocol version {proto_ver!r} (expected >= 6): {info}"
+            )
         base = f"http://127.0.0.1:{info['port']}/"
         token = info["url"].split("#token=", 1)[1]
         headers = {"Authorization": f"Bearer {token}"}
@@ -298,24 +303,44 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                 raise StepFailed(f"vehicle-sil-gui --web {web}: the starter's index.html does not load the parts from /vsil/")
             verify_vsil_serving()
             app = get_json_object("api/app")
+            if app.get("vehicle_sil_gui") != proto_ver:
+                raise StepFailed(
+                    f"vehicle-sil-gui --web {web}: api/app protocol {app.get('vehicle_sil_gui')!r} != ready {proto_ver!r}"
+                )
+            if "variables" in app:
+                raise StepFailed(
+                    f"vehicle-sil-gui --web {web}: api/app unexpectedly includes removed 'variables' field: {app}"
+                )
             if app.get("version") != version:
                 raise StepFailed(
                     f"vehicle-sil-gui --web {web}: api/app says version {app.get('version')!r}, expected {version!r}"
                 )
-            if not app.get("launcher", {}).get("usable"):
-                raise StepFailed(f"vehicle-sil-gui --web {web}: api/app says the launcher is not usable: {app}")
+            launcher = app.get("launcher") or {}
+            launcher_features = (launcher.get("version") or {}).get("features") or []
+            if not launcher.get("usable") or "control-server" not in launcher_features:
+                raise StepFailed(
+                    f"vehicle-sil-gui --web {web}: api/app launcher is not control-capable: {launcher}"
+                )
             s.notes.append(f"{Path(entry[-1]).name} --web gui_starter: page, vsil/ files and chunks served, api/app answered")
             return
         app = get_json_object("api/app")
         s.write(json.dumps(app, indent=1)[:3000])
+        if app.get("vehicle_sil_gui") != proto_ver:
+            raise StepFailed(
+                f"the GUI server api/app protocol {app.get('vehicle_sil_gui')!r} != ready {proto_ver!r}: {app}"
+            )
+        if "variables" in app:
+            raise StepFailed(f"api/app unexpectedly includes removed 'variables' field: {app}")
         if app.get("version") != version:
             raise StepFailed(f"the GUI server says version {app.get('version')!r}, expected {version!r}: {app}")
-        launcher = app.get("launcher", {})
-        if not launcher.get("usable") or Path(launcher.get("path", "")).resolve() != (
-                tools / "bin" / f"vehicle_sil_launch{common.EXE}").resolve():
-            raise StepFailed(f"the GUI server does not use the archive's launcher: {launcher}")
-        if not app.get("variables", {}).get("available"):
-            raise StepFailed(f"the GUI server cannot read the variables: {app.get('variables')}")
+        launcher = app.get("launcher") or {}
+        launcher_features = (launcher.get("version") or {}).get("features") or []
+        if (
+            not launcher.get("usable")
+            or Path(launcher.get("path", "")).resolve() != (tools / "bin" / f"vehicle_sil_launch{common.EXE}").resolve()
+            or "control-server" not in launcher_features
+        ):
+            raise StepFailed(f"the GUI server does not use the archive's control-capable launcher: {launcher}")
         page = get("").decode("utf-8", "replace")
         if "<app-root" not in page:
             raise StepFailed("the GUI server does not serve the built screen (no <app-root> in its page)")
@@ -332,8 +357,77 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
         checked = get_json_object("api/check", {"file": "simulation.yaml"})
         if checked.get("exit_code") != 0:
             raise StepFailed(f"api/check of simulation.yaml ended with {checked.get('exit_code')}")
-        s.notes.append(f"{Path(entry[-1]).name}: launcher usable, variables available, screen, timeline page "
-                       "and vsil/ files served, check passed")
+        # Live control-capable smoke: start paused, verify variables reach ready (never 'off'), write before
+        # step 0, step 500 ms, read back updated Engine speed, and stop cleanly.
+        started = get_json_object("api/run", {"file": "simulation.yaml", "start_paused": True, "speed": "max"})
+        run_id = started.get("run_id")
+        instance = started.get("instance")
+        if not isinstance(run_id, str) or not run_id or not isinstance(instance, str) or not instance:
+            raise StepFailed(f"api/run did not return run_id/instance: {started}")
+        try:
+            ready_deadline = time.monotonic() + 60
+            last_sess: dict | None = None
+            while True:
+                sess_resp = get_json_object("api/session")
+                sess = sess_resp.get("session")
+                last_sess = sess if isinstance(sess, dict) else None
+                if last_sess is not None and last_sess.get("id") == run_id:
+                    variables = last_sess.get("variables") or {}
+                    vstate = variables.get("state")
+                    if vstate == "off":
+                        raise StepFailed(f"api/session reported removed variables state 'off': {variables}")
+                    if vstate in ("failed", "ended") or last_sess.get("state") == "ended":
+                        raise StepFailed(
+                            f"control smoke run ended or failed before ready: state={last_sess.get('state')}, "
+                            f"variables={variables}"
+                        )
+                    lstate = last_sess.get("launcher_state") or {}
+                    peers = variables.get("peers") or []
+                    engine_connected = any(
+                        isinstance(peer, dict) and peer.get("name") == "Engine" and peer.get("connected") is True
+                        for peer in peers
+                    )
+                    if vstate == "ready" and lstate.get("paused_at_ns") is not None and engine_connected:
+                        break
+                if time.monotonic() >= ready_deadline:
+                    raise StepFailed(
+                        f"control smoke run {run_id} did not become paused+ready within 60 s: {last_sess}"
+                    )
+                time.sleep(0.05)
+            stepped = get_json_object(
+                f"api/runs/{run_id}/step-and-read",
+                {
+                    "instance": instance,
+                    "step_ms": 500,
+                    "writes": {"Engine": {"engine.throttle": 50}},
+                    "read": {
+                        "throttle": "Engine.engine.throttle",
+                        "speed": "Engine.engine.speed",
+                    },
+                },
+            )
+            readings = stepped.get("readings") or {}
+            throttle = readings.get("throttle") or {}
+            speed = readings.get("speed") or {}
+            speed_val = speed.get("value")
+            if (
+                stepped.get("status") != "ok"
+                or stepped.get("all_writes_applied") is not True
+                or throttle.get("status") != "observed"
+                or throttle.get("value") != 50
+                or speed.get("status") != "observed"
+                or not isinstance(speed_val, (int, float))
+                or isinstance(speed_val, bool)
+                or speed_val < 1700
+            ):
+                raise StepFailed(f"api/runs/{run_id}/step-and-read control smoke failed: {stepped}")
+        finally:
+            try:
+                get_json_object("api/stop-session", {"instance": instance, "run_id": run_id})
+            except (StepFailed, OSError):
+                pass
+        s.notes.append(f"{Path(entry[-1]).name}: protocol v{proto_ver}, control launcher usable, screen, timeline page, "
+                       "vsil/ files, check and live write/step/read smoke passed")
     finally:
         stop(p)
 
@@ -370,6 +464,7 @@ def verify_command(args: argparse.Namespace) -> int:
                      "python/vehicle_sil_control/yaml_migrate_check.py",
                      f"python/vehicle_sil_control/_native/{common.can_log_c_lib()}",
                      "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py",
+                     "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2_grpc.py",
                      *(f"client/{name}" for name in (*common.CLIENT_BUNDLES, common.CLIENT_MANIFEST)),
                      f"client/{common.client_package_path(version).name}",
                      *(f"client/{name}" for name in common.CLIENT_READMES),
@@ -798,6 +893,15 @@ def verify_command(args: argparse.Namespace) -> int:
             )
         finally:
             shutil.rmtree(native_dir, ignore_errors=True)
+        # GUI requirements include mandatory gRPC + protobuf with hashes and exclude build-time grpcio-tools.
+        gui_reqs = (tools / "python" / "requirements.txt").read_text(encoding="utf-8")
+        for required_gui_pkg in ("aiohttp", "grpcio", "protobuf", "pydantic", "pyyaml"):
+            if not re.search(rf"(?mi)^{re.escape(required_gui_pkg)}==", gui_reqs):
+                raise StepFailed(f"python/requirements.txt is missing required GUI package {required_gui_pkg}")
+        if re.search(r"(?mi)^grpcio-tools==", gui_reqs):
+            raise StepFailed("python/requirements.txt must not include build-time grpcio-tools")
+        if "--hash=sha256:" not in gui_reqs:
+            raise StepFailed("python/requirements.txt is missing sha256 hashes")
         # Control requirements include gRPC + PyYAML (for .yaml codecs / migrate-check) and must not pull GUI-only packages.
         control_reqs = (tools / "python" / "requirements-control.txt").read_text(encoding="utf-8")
         for gui_only in ("aiohttp", "pydantic"):

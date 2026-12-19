@@ -5,12 +5,20 @@ from __future__ import annotations
 
 SH_WRAPPER = r"""#!/bin/sh
 # vehicle-sil-gui: the browser GUI's server (docs/gui.md of vehicle-sil) with the vehicle_sil_launch of these
-# tools. Its Python packages are pinned in python/requirements.txt: with uv, `uv run` installs them (once, in its
-# cache); without uv, install them into a Python 3.11+ yourself and name it with VEHICLE_SIL_PYTHON (Linux).
+# tools. Its Python packages (including grpcio and protobuf) are pinned in python/requirements.txt, and matching
+# gRPC stubs are bundled under python/vehicle_sil_control/_generated: with uv, `uv run` installs the packages
+# (once, in its cache); without uv, install them into a Python 3.11+ venv and set VEHICLE_SIL_PYTHON (Linux).
 set -e
-self=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+invoked="$0"
+case "$invoked" in
+  */*) ;;
+  *) invoked=$(command -v -- "$0" 2>/dev/null || printf '%s' "$0") ;;
+esac
+self=$(readlink -f -- "$invoked" 2>/dev/null || printf '%s' "$invoked")
 tools=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
 python_dir="$tools/python"
+stubs_dir="$python_dir/vehicle_sil_control/_generated"
+reqs="$python_dir/requirements.txt"
 launch="$tools/bin/vehicle_sil_launch"
 uv_python=""
 if [ -f "$launch.exe" ]; then launch="$launch.exe"; fi
@@ -18,27 +26,39 @@ if command -v cygpath >/dev/null 2>&1; then
   # MSYS2: the launcher and the Python are Windows programs. uv's own CPython, not MSYS2's MinGW Python, for
   # which PyPI has no wheels of these packages.
   python_dir=$(cygpath -w "$python_dir")
+  stubs_dir=$(cygpath -w "$stubs_dir")
+  reqs=$(cygpath -w "$reqs")
   launch=$(cygpath -w "$launch")
   uv_python="--managed-python"
 fi
 export VEHICLE_SIL_LAUNCH="$launch"
-export VEHICLE_SIL_CONTROL_STUBS="$python_dir/vehicle_sil_control/_generated"
+if [ -z "${VEHICLE_SIL_CONTROL_STUBS:-}" ]; then
+  export VEHICLE_SIL_CONTROL_STUBS="$stubs_dir"
+fi
 export PYTHONPATH="$python_dir"
 if command -v uv >/dev/null 2>&1; then
+  rc=0
+  uv run --quiet --no-project --no-build $uv_python --python '@PYTHON@' \
+    --with-requirements "$reqs" python -X utf8 -P -c "" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "vehicle-sil-gui: uv failed before starting Python (exit $rc; tools=$tools, requirements=$reqs, stubs=$VEHICLE_SIL_CONTROL_STUBS, launcher=$VEHICLE_SIL_LAUNCH)." >&2
+    if [ -n "$uv_python" ]; then
+      echo "vehicle-sil-gui: use this matching unpacked tools directory and wrapper with uv and the bundled requirements ('$reqs'); in MSYS2 install uv with  pacman -S mingw-w64-ucrt-x86_64-uv  (PyPI has no MinGW wheels). If bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive." >&2
+    else
+      echo "vehicle-sil-gui: use this matching unpacked tools directory and wrapper with uv and the bundled requirements ('$reqs'), or without uv create a Python 3.11+ venv with  python3 -m venv venv && venv/bin/python -m pip install --require-hashes -r \"$reqs\"  and set VEHICLE_SIL_PYTHON=venv/bin/python. If bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive." >&2
+    fi
+    exit 2
+  fi
   exec uv run --quiet --no-project --no-build $uv_python --python '@PYTHON@' \
-    --with-requirements "$python_dir/requirements.txt" python -X utf8 -P -m vehicle_sil_gui "$@"
+    --with-requirements "$reqs" python -X utf8 -P -m vehicle_sil_gui "$@"
 fi
 if [ -n "$uv_python" ]; then
-  echo "vehicle-sil-gui: uv is not installed in this MSYS2 shell. Install it with  pacman -S mingw-w64-ucrt-x86_64-uv" \
-       "(MSYS2's Python cannot install the GUI server's packages: PyPI has no MinGW wheels of them)." >&2
+  echo "vehicle-sil-gui: uv is not installed in this MSYS2 shell (tools=$tools, requirements=$reqs, stubs=$VEHICLE_SIL_CONTROL_STUBS, launcher=$VEHICLE_SIL_LAUNCH). Install it with  pacman -S mingw-w64-ucrt-x86_64-uv  (MSYS2's Python cannot install the GUI server's packages: PyPI has no MinGW wheels of them); use this matching unpacked tools directory and wrapper, and re-unpack matching tools if stubs or launcher do not match." >&2
   exit 2
 fi
 python=${VEHICLE_SIL_PYTHON:-python3}
-if ! "$python" -X utf8 -P -c 'import aiohttp, pydantic, yaml' 2>/dev/null; then
-  echo "vehicle-sil-gui: uv is not installed, and $python (VEHICLE_SIL_PYTHON) is not a Python 3.11+ that has the" \
-       "GUI server's packages. Install uv (https://docs.astral.sh/uv/), or install the packages into a virtual" \
-       "environment with  python3 -m venv <dir> && <dir>/bin/python -m pip install --require-hashes -r" \
-       "'$python_dir/requirements.txt'  and set VEHICLE_SIL_PYTHON=<dir>/bin/python" >&2
+if ! "$python" -X utf8 -P -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+  echo "vehicle-sil-gui: uv is not installed, and $python (VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (tools=$tools, requirements=$reqs, stubs=$VEHICLE_SIL_CONTROL_STUBS, launcher=$VEHICLE_SIL_LAUNCH). Use this matching unpacked tools directory and wrapper with uv (https://docs.astral.sh/uv/) and the bundled requirements, or create a Python 3.11+ venv with  python3 -m venv venv && venv/bin/python -m pip install --require-hashes -r \"$reqs\"  and set VEHICLE_SIL_PYTHON=venv/bin/python. If bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive." >&2
   exit 2
 fi
 exec "$python" -X utf8 -P -m vehicle_sil_gui "$@"
@@ -46,24 +66,31 @@ exec "$python" -X utf8 -P -m vehicle_sil_gui "$@"
 
 CMD_WRAPPER = r"""@echo off
 rem vehicle-sil-gui: the browser GUI's server (docs/gui.md of vehicle-sil) with the vehicle_sil_launch of these
-rem tools. Its Python packages are pinned in python\requirements.txt: with uv, "uv run" installs them (once, in its
-rem cache); without uv, install them into a Python 3.11+ yourself and name it with VEHICLE_SIL_PYTHON.
+rem tools. Its Python packages (including grpcio and protobuf) are pinned in python\requirements.txt, and matching
+rem gRPC stubs are bundled under python\vehicle_sil_control\_generated: with uv, "uv run" installs the packages
+rem (once, in its cache); without uv, install them into a Python 3.11+ venv and name it with VEHICLE_SIL_PYTHON.
 setlocal
 set "ERRORLEVEL="
-set "VSIL_TOOLS=%~dp0.."
+for %%I in ("%~dp0..") do set "VSIL_TOOLS=%%~fI"
 set "VEHICLE_SIL_LAUNCH=%VSIL_TOOLS%\bin\vehicle_sil_launch.exe"
-set "VEHICLE_SIL_CONTROL_STUBS=%VSIL_TOOLS%\python\vehicle_sil_control\_generated"
+if not defined VEHICLE_SIL_CONTROL_STUBS set "VEHICLE_SIL_CONTROL_STUBS=%VSIL_TOOLS%\python\vehicle_sil_control\_generated"
 set "PYTHONPATH=%VSIL_TOOLS%\python"
 where uv >nul 2>nul || goto no_uv
+uv run --quiet --no-project --no-build --managed-python --python "@PYTHON@" --with-requirements "%VSIL_TOOLS%\python\requirements.txt" python -X utf8 -P -c ""
+if errorlevel 1 goto uv_failed
 uv run --quiet --no-project --no-build --managed-python --python "@PYTHON@" --with-requirements "%VSIL_TOOLS%\python\requirements.txt" python -X utf8 -P -m vehicle_sil_gui %*
 exit /b %ERRORLEVEL%
+:uv_failed
+echo vehicle-sil-gui: uv failed before starting Python (tools=%VSIL_TOOLS%, requirements=%VSIL_TOOLS%\python\requirements.txt, stubs=%VEHICLE_SIL_CONTROL_STUBS%, launcher=%VEHICLE_SIL_LAUNCH%). 1>&2
+echo vehicle-sil-gui: use this matching unpacked tools directory and wrapper with uv and the bundled requirements, or without uv use a Windows Python 3.11+ (python.org, not MSYS2's) venv:  python -m venv venv  then  venv\Scripts\python.exe -m pip install --require-hashes -r "%VSIL_TOOLS%\python\requirements.txt"  and set VEHICLE_SIL_PYTHON=venv\Scripts\python.exe (if bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive). 1>&2
+exit /b 2
 :no_uv
 if not defined VEHICLE_SIL_PYTHON set "VEHICLE_SIL_PYTHON=python"
-"%VEHICLE_SIL_PYTHON%" -X utf8 -P -c "import aiohttp, pydantic, yaml" 2>nul || goto no_packages
+"%VEHICLE_SIL_PYTHON%" -X utf8 -P -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul || goto no_python
 "%VEHICLE_SIL_PYTHON%" -X utf8 -P -m vehicle_sil_gui %*
 exit /b %ERRORLEVEL%
-:no_packages
-echo vehicle-sil-gui: uv is not installed, and %VEHICLE_SIL_PYTHON% (VEHICLE_SIL_PYTHON) is not a Python 3.11+ that has the GUI server's packages. Install uv (https://docs.astral.sh/uv/), or, with a Windows Python (python.org, not MSYS2's), install the packages into a virtual environment with  python -m venv DIR  and  DIR\Scripts\python -m pip install --require-hashes -r "%VSIL_TOOLS%\python\requirements.txt"  and set VEHICLE_SIL_PYTHON=DIR\Scripts\python.exe 1>&2
+:no_python
+echo vehicle-sil-gui: uv is not installed, and %VEHICLE_SIL_PYTHON% (VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (tools=%VSIL_TOOLS%, requirements=%VSIL_TOOLS%\python\requirements.txt, stubs=%VEHICLE_SIL_CONTROL_STUBS%, launcher=%VEHICLE_SIL_LAUNCH%). Use this matching unpacked tools directory and wrapper with uv (https://docs.astral.sh/uv/) and the bundled requirements, or with a Windows Python 3.11+ (python.org, not MSYS2's) create a venv with  python -m venv venv  then  venv\Scripts\python.exe -m pip install --require-hashes -r "%VSIL_TOOLS%\python\requirements.txt"  and set VEHICLE_SIL_PYTHON=venv\Scripts\python.exe (if bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive). 1>&2
 exit /b 2
 """
 

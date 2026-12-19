@@ -5,6 +5,7 @@
 #   uv sync                       every group (dev, the default group)
 #   uv sync --only-group codegen  only what the J1939 code generator needs
 #   uv sync --only-group control  only the Control API client
+#   uv sync --only-group gui      only the browser GUI server and its tests
 #   (--only-group takes the other groups' packages out of .venv)
 #
 # The lower bounds are the oldest versions the tests are run with (scripts/verify-python.py installs
@@ -24,7 +25,7 @@ codegen = ["pyyaml>=6.0.3"]
 # python/vehicle_sil_control: the client and CLI, and the generation of its gRPC stubs.
 control = ["vehicle-sil-control", "grpcio>=1.85.0", "grpcio-tools>=1.85.0", "protobuf>=7.35.1"]
 # gui/server: the browser GUI's server (vehicle-sil-gui, a member of this workspace) and its tests.
-gui = ["vehicle-sil-gui[variables]", "jsonschema>=4.26.0", "pytest>=9.2.0", "pytest-xdist>=3.8.0"]
+gui = ["vehicle-sil-gui", "grpcio-tools>=1.85.0", "jsonschema>=4.26.0", "pytest>=9.2.0", "pytest-xdist>=3.8.0"]
 # tests/schema: the JSON Schemas of the configuration and of a scenario (schema/) against the examples and the launcher.
 schema = ["jsonschema>=4.26.0", "pyyaml>=6.0.3"]
 dev = [
