@@ -54,7 +54,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 
 | 症状 | 確認すること |
 |---|---|
-| `missing or wrong token` の警告が出る | 端末に表示された `#token=...` まで含む URL を開きます（信頼できるローカル環境のみ `--no-auth` が使えます）。 |
+| `missing or wrong token` の警告が出る | 端末に表示された `#token=...` まで含む URL を開きます（同じポートの既存タブへ新しい `#token=...` URL を貼り付けた場合は再読込されないため、新しいタブで開くか貼り付け後に再読み込みしてください。信頼できるローカル環境のみ `--no-auth` が使えます）。 |
 | 画面が真っ白・ブラウザコンソールに CSP エラー | サーバーは `script-src 'self'` を強制します。スクリプトは `main.js` のような外部ファイルに置き、インライン `<script>` や `onclick="..."` は使わず `addEventListener` で登録します。 |
 | `there is no index.html in it` / `it has package.json` | `--web` には `index.html` のあるディレクトリ（フレームワーク製ならプロジェクト直下ではなくビルド後の `dist/`）を渡します。 |
 | `this variable is not in the current run` や `-` のまま | `vehicle_sil_launch check --json <設定ファイル>` で `<Participant>.<variable>` の綴りを確認し、Control Server つきのランチャーを使っているか確かめます。 |

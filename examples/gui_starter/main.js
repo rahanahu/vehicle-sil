@@ -6,15 +6,21 @@ import '/vsil/vehicle-sil-gui-elements.mjs';
 const client = document.querySelector('vsil-session').front;
 
 // A value shown your own way. watch() calls the function now and on every change; the view has the value, its text and
-// unit, whether it is stale, and a sentence (`note`) when it is not a live value.
+// unit, whether it is stale, its condition, and a sentence (`note`) when it is not a live value. While paused, `note`
+// is 'the value at the paused time' even though `stale` is false, so check `condition.kind` instead of `note !== null`.
 const meter = document.getElementById('rpm');
 const text = document.getElementById('rpm-text');
 const note = document.getElementById('rpm-note');
 watch(client.variable('Engine.engine.speed'), (view) => {
+  const current =
+    !view.stale &&
+    (view.condition.kind === 'live' || view.condition.kind === 'paused') &&
+    view.peer_connected !== false &&
+    view.availability !== 'inactive';
   meter.value = typeof view.value === 'number' ? view.value : 0;
   text.textContent = view.text === '' ? '-' : `${view.text}${view.unit ? ` ${view.unit}` : ''}`;
   note.textContent = view.note ?? '';
-  meter.dataset.stale = String(view.stale || view.note !== null); // style.css dims what is not live
+  meter.dataset.stale = String(!current); // style.css dims waiting, stale, disconnected, inactive, and ended values
 });
 
 // An in-run direct operation of your own. It writes 100 immediately while the run is running (it does not stage edits

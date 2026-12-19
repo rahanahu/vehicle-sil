@@ -97,7 +97,7 @@ curl -s "$BASE/" | grep '<title>'
 |---|---|---|
 | `there is no index.html in it` と表示して、終了コード 2 で終わる | 渡したディレクトリに `index.html` がありません。 | `index.html` のあるディレクトリを渡します。 |
 | `it has package.json, so it is the project and not its build` と表示して、終了コード 2 で終わる | ビルドの出力でなく、プロジェクトのディレクトリを渡しています。 | ビルドの出力のディレクトリ（`dist/` など）を渡します。 |
-| `missing or wrong token: send Authorization: Bearer <token>, the token in the URL the server printed (#token=...)` という文が 1 つ表示される | トークン認証が有効なサーバーに対して `#token=` のない URL を開いています（文はページで 1 回だけ、`<vsil-status>` に出ます。ページに `<vsil-status>` がなければ最初の部品に出ます。どの部品にも `data-error` が付きます）。 | 端末に表示された URL を、`#token=` の後ろまで含めて開きます（信頼できるローカル環境でトークン認証が不要な場合は `--no-auth` で起動します）。 |
+| `missing or wrong token: send Authorization: Bearer <token>, the token in the URL the server printed (#token=...)` という文が 1 つ表示される | トークン認証が有効なサーバーに対して `#token=` のない URL を開いています（文はページで 1 回だけ、`<vsil-status>` に出ます。ページに `<vsil-status>` がなければ最初の部品に出ます。どの部品にも `data-error` が付きます）。 | 端末に表示された URL を、`#token=` の後ろまで含めて開きます（同じポートの既存タブへ新しい `#token=...` URL を貼り付けた場合はハッシュ変更だけで再読込されないため、新しいタブで開くか貼り付け後に再読み込みしてください。信頼できるローカル環境のみ `--no-auth` で起動できます）。 |
 | 画面が真っ白・ブラウザコンソールに CSP エラーが出る | インライン `<script>` や `onclick="..."` を使っています（`vehicle-sil-gui` は `script-src 'self'` を強制します）。 | 独自コードは外部ファイル（`main.js` など）に置いて `<script type="module" src="main.js"></script>` で読み込み、イベントは `addEventListener` で登録します。 |
 | 値が `-` のまま、または `this variable is not in the current run` と出る | 実行を開始していないか、`<Participant>.<variable>` の名前が構成と一致していないか、ランチャーに Control Server がありません。 | **Start** を押し、[手順 2](#手順-2-表示する変数の名前を調べる) で変数名を確認し、Control Server つきのランチャーを使っているか確認します。 |
 

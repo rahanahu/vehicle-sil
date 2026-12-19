@@ -197,7 +197,7 @@ console.log(result.applied_at_ms, result.late);
 stop();
 ```
 
-`subscribe()` に渡る `view` は `VariableView` です。変数の定義 `info`（`VariableInfo | null` — `type`、`role`、`writable`、`builtin`、`description`、`enum` 等。未検出時は `null`）、値とその文字列、単位と範囲、読んだ時刻、書き込めるか（書き込めないならその理由）を持ちます。実行の全 participant と変数一覧を列挙するときは `front.peers`（または `@vehicle-sil/gui-client/low` の `getLowClient(front).variables.state`）を読みます。
+`subscribe()` に渡る `view` は `VariableView` です。変数の定義 `info`（`VariableInfo | null` — `type`、`role`、`writable`、`builtin`、`description`、`enum` 等。未検出時は `null`）、`value` と統合済みの `display_value`（`pending -> sending -> queued -> 確定値`。書き込み中にカスタム入力欄が一瞬古い `value` に戻るのを防げます）、`text`、単位と範囲、読んだ時刻、`condition` / `stale` / `note` / `peer_connected` / `availability`、書き込めるか（書き込めないならその理由）を持ちます。一時停止点では `view.condition.kind === 'paused'` となり `view.stale` が `false` のまま非 null の `view.note`（`'the value at the paused time'`）が入るため、`view.note !== null` だけで古い値と判定せず `condition.kind`（`'live' || 'paused'`）を確認してください。書き込み状態は、表示やバッジには 6 段階の文字列 `view.write_phase`（`'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown'`）を使い、詳細が必要な場合は構造化オブジェクト `view.write_status`（`WriteStatus`: `{ kind, seq?, value?, at_ms?, code?, message? }`）を参照してください。実行の全 participant と変数一覧を列挙するときは `front.peers`（または `@vehicle-sil/gui-client/low` の `getLowClient(front).variables.state`）を読みます。
 
 **4 段階書き込み API（`enqueue()` + `applied()` / `write()`）**:
 

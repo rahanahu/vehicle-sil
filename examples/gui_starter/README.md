@@ -54,7 +54,7 @@ Change the `variable` attributes in `index.html` (and the variable names in `mai
 
 | Symptom | What to check |
 |---|---|
-| `missing or wrong token` banner | Open the exact URL the server printed, including `#token=...` (or start with `--no-auth` on a trusted local machine). |
+| `missing or wrong token` banner | Open the exact URL the server printed, including `#token=...` (pasting a new `#token=...` URL into an already-open tab on the same port does not reload the page, so open a new tab or reload after pasting; or start with `--no-auth` on a trusted local machine). |
 | Blank screen or browser console CSP error | The server enforces `script-src 'self'`: keep custom JS in an external file such as `main.js` and bind clicks with `addEventListener`, never inline `<script>` or `onclick="..."`. |
 | `there is no index.html in it` or `it has package.json` | Pass `--web` the directory containing `index.html` (for a framework app, its built `dist/` folder, not the project root). |
 | `this variable is not in the current run` or `-` | Check `<Participant>.<variable>` spelling with `vehicle_sil_launch check --json <config>` and confirm the launcher was built with a Control Server. |

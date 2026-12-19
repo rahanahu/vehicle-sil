@@ -195,6 +195,9 @@ test.describe('forever.yaml with control server', () => {
     // (b) Paused state: direct write disables with slider guidance, preserves staged slider edit (40), sends no write
     await button('Pause').click();
     await expect(status).toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    // At a confirmed pause point with a sample, `note` explains the paused time while `stale` remains false
+    await expect(page.locator('#rpm')).toHaveAttribute('data-stale', 'false');
+    await expect(page.locator('#rpm-note')).toHaveText(/\S/);
     await expect(floor).toHaveAttribute('aria-disabled', 'true');
     await expect(floor).toHaveAttribute('data-reason', 'run-paused');
     await expect(floorNote).toBeVisible();

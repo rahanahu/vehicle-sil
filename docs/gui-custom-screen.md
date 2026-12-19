@@ -165,7 +165,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 - If neither the URL nor sessionStorage has a token, `takeToken` returns `null`, so the screen tells the user to open the URL the server printed.
 - When the screen's router rewrites the URL, `#token=` is lost, so call `takeToken` before routing starts.
 - Do not put the token in a URL query, in logs or on the screen.
-- If the token is rejected, open the screen again from the new URL the server printed.
+- If the token is rejected, open the screen again from the new URL the server printed. Pasting a new `#token=...` URL into an already-open tab on the same port only changes the URL fragment without reloading, so open it in a new tab or reload the page after pasting.
 
 ### Use a development server
 

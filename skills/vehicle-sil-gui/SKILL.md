@@ -33,7 +33,7 @@ Discover exact ECU participant names, variable names, ranges, enum items, and bu
 
 | Mode | How to load | Important rules |
 |---|---|---|
-| Zero-build served by `vehicle-sil-gui --web <dir>` | `<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">` and `import { connect, watch, ActionError } from '/vsil/vehicle-sil-gui-client.mjs'` (optional `<link rel="stylesheet" href="/vsil/vehicle-sil-elements.css">`) | Nothing to copy. Always open the printed server URL including `#token=...` (unless started with `--no-auth`). Never mix `/vsil/` modules with copied `.mjs` files—two copies create two connections. |
+| Zero-build served by `vehicle-sil-gui --web <dir>` | `<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">` and `import { connect, watch, ActionError } from '/vsil/vehicle-sil-gui-client.mjs'` (optional `<link rel="stylesheet" href="/vsil/vehicle-sil-elements.css">`) | Nothing to copy. Always open the printed server URL including `#token=...` (unless started with `--no-auth`). Never mix `/vsil/` modules with copied `.mjs` files—two copies create two connections. If an already-open tab on the same port shows `rejected`, pasting a new `http://127.0.0.1:<port>/#token=...` URL only changes `#hash` without reloading—open it in a new tab or reload after pasting so `takeToken` runs. |
 | External static HTML or Node.js 22+ outside `--web` | Reference `tools/current/client/` directly, or copy the **entire** `client/` folder including `chunks/` next to your HTML/script, then `import { connect } from './client/vehicle-sil-gui-client.mjs'` | Never import `chunks/chunk-*.mjs` directly. When upgrading, replace the entire `client/` folder from the same build. |
 | npm / framework build (Angular, Vite, React, Vue, Svelte) | `npm install tools/current/client/vehicle-sil-gui-client-*.tgz` (or `@vehicle-sil/gui-client@<version>`) | Use `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` with `--dev-origin http://127.0.0.1:<port>` during development. |
 
@@ -103,7 +103,7 @@ await front.time.setSpeed(5); // or 'max'
 ```
 
 - **Teardown**: Call `inputs.close()` (and every unsubscribe function returned by `watch()`) when removing a screen or component. **Never call `front.close()` on a shared or borrowed `Front`** (such as `session.front`); call `close()` only on a dedicated handle returned by `connect(serverUrl, ...)` or `createFront(...)` that your code owns.
-- **Desktop input**: For press-and-hold or button controls using `inputs.capture()`, capture the pin at press/edit start and pass that pin on commit so a run replacement mid-gesture cannot hit the new run.
+- **Desktop input**: Capture `inputs.capture()` (or `lifetime.capture()` on a `RunInputLifetime`) at gesture start (`pointerdown` / `keydown`) rather than `click`, and pass that pin on commit so a run replacement mid-gesture cannot hit the new run. For `<form>` text inputs, keep the captured pin across input `blur` until `submit` completes (clicking a Submit button blurs the input first), and return early on custom preset buttons when `aria-disabled="true"` or the control is not editable.
 
 ## 5. Honest observation and failure handling
 
@@ -116,14 +116,22 @@ const stopStatus = watch([front.status, front.clock], (status, clock) => {
 });
 
 const stopVar = watch(front.variable('Engine.engine.speed'), (view) => {
-  const live = !view.stale && view.note === null && view.availability !== 'inactive';
+  // While paused, view.condition.kind === 'paused' sets view.note ('the value at the paused time')
+  // while view.stale stays false—never treat view.note !== null alone as stale.
+  const current =
+    !view.stale &&
+    (view.condition.kind === 'live' || view.condition.kind === 'paused') &&
+    view.peer_connected !== false &&
+    view.availability !== 'inactive';
   valueEl.textContent = view.text === '' ? '-' : `${view.text}${view.unit ? ` ${view.unit}` : ''}`;
   noteEl.textContent = view.note ?? (view.availability === 'inactive' ? 'inactive' : '');
-  valueEl.dataset.live = String(live);
+  valueEl.dataset.live = String(current);
 });
 ```
 
-- **Check all `VariableView` flags**: `view.value`, `view.text`, `view.unit`, `view.stale`, `view.availability` (`'unknown' | 'active' | 'inactive'`), and `view.note` (plus `view.can_write`, `view.why`, and `view.write_status` for writable controls).
+- **Check all `VariableView` flags**: `view.value`, `view.display_value`, `view.text`, `view.unit`, `view.stale`, `view.condition`, `view.peer_connected`, `view.availability` (`'unknown' | 'active' | 'inactive'`), and `view.note` (plus `view.can_write`, `view.why`, `view.write_phase`, and `view.write_status` for writable controls).
+- **`write_phase` vs `write_status`**: Render `view.write_phase` (`'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown'`) for status text or badges. `view.write_status` is the detailed `WriteStatus` object (`{ kind, seq?, value?, at_ms?, code?, message? }`)—converting it directly to a string produces `[object Object]`.
+- **Syncing custom input controls**: Use `view.display_value` (`pending -> sending -> queued -> confirmed value`) instead of `view.value` so controls do not briefly snap back to the old value while an in-run write is in flight. If you track a local "currently typing" flag, reset it when virtual time advances or the run changes so unsubmitted digits do not linger across steps.
 - **Exact stop-point assertions in scripts/tests**: Do not assume `watch()` DOM callbacks have fired on the microtask when `step()` resolves. For deterministic reads at a stop point (with optional atomic writes), use `run.stepAndRead`:
 
 ```js
