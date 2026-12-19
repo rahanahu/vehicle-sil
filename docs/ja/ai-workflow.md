@@ -6,7 +6,7 @@
 
 ## 利用者向けの公式スキル
 
-`vehicle-sil` には、ECU 開発・統合・テストの利用者向けとして、モデルや製品に中立な 4 つの公式スキルが含まれています。
+`vehicle-sil` には、ECU 開発・統合・テスト・カスタム操作画面の利用者向けとして、モデルや製品に中立な 5 つの公式スキルが含まれています。
 
 | スキル | ファイル | 用途 |
 |---|---|---|
@@ -14,18 +14,19 @@
 | `vehicle-sil-debug` | [SKILL.md](../../skills/vehicle-sil-debug/SKILL.md) | `failure`・`can_evidence`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline`（`summary`、`window`、`can`、`j1939`、`--codec`、`export`）での段階調査。 |
 | `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`write_and_apply`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`、`CanCodecRegistry`）または `--json` Control CLI（ライブ `can` / `j1939` を含む）による対話プローブ。 |
 | `vehicle-sil-ecu` | [SKILL.md](../../skills/vehicle-sil-ecu/SKILL.md) | `vehicle_sil::Ecu` / `ecu_main()` を使った J1939・生 CAN・LIN・生 Ethernet の C++20 ECU 実装、型付き YAML Codec v1、J1939 プロトコル部品、`vehicle_sil_add_ecu()` / `vehicle_sil::j1939_parts` の利用。 |
+| `vehicle-sil-gui` | [SKILL.md](../../skills/vehicle-sil-gui/SKILL.md) | `vehicle-sil-gui --web`、`<vsil-*>` 要素、`@vehicle-sil/gui-client`（`Front`、`ManualInputs`、`stepAndRead`）、CSP 対応配信を使ったカスタムブラウザ操作画面・パネル・Node.js クライアントツールの構築。 |
 
 ### プロジェクトへの導入
 
 各配布物に含まれる内容は次のとおりです。
 
-- **プロジェクトテンプレート（`vehicle-sil-template-<version>.zip`）**: 上記 4 つの公式スキルが実体ファイルとして `.agents/skills/vehicle-sil-*` に、対応する JSON Schema が `schema/` にあらかじめ同梱されています。`.agents/skills/` に対応するエージェント（Codex、Copilot、Gemini CLI など）は自動で読み込みます。
-- **ビルド済みツールアーカイブ（`vehicle-sil-tools-<version>-<platform>`）**: 同じ 4 つのスキルが `skills/vehicle-sil-*` に、JSON Schema が `schema/` に入っています。既存プロジェクトの `.agents/skills/` へ `skills/vehicle-sil-*` をコピーして使います。
+- **プロジェクトテンプレート（`vehicle-sil-template-<version>.zip`）**: 上記 5 つの公式スキルが実体ファイルとして `.agents/skills/vehicle-sil-*` に、対応する JSON Schema が `schema/` にあらかじめ同梱されています。`.agents/skills/` に対応するエージェント（Codex、Copilot、Gemini CLI など）は自動で読み込みます。
+- **ビルド済みツールアーカイブ（`vehicle-sil-tools-<version>-<platform>`）**: 同じ 5 つのスキルが `skills/vehicle-sil-*` に、JSON Schema が `schema/` に入っています。既存プロジェクトの `.agents/skills/` へ `skills/vehicle-sil-*` をコピーして使います。
 - **Claude Code**: 別コピーを持たず、`.claude/skills/` からリンクします。
 
 ```sh
 mkdir -p .claude/skills
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu vehicle-sil-gui; do
   ln -s "../../.agents/skills/$s" ".claude/skills/$s"
 done
 ```
@@ -38,11 +39,11 @@ done
 
 ```sh
 T="tools/current"
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu vehicle-sil-gui; do
   diff -ru ".agents/skills/$s" "$T/skills/$s" || true
 done
 mkdir -p .agents/skills
-for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu; do
+for s in vehicle-sil-scenarios vehicle-sil-debug vehicle-sil-probe vehicle-sil-ecu vehicle-sil-gui; do
   rm -rf ".agents/skills/$s" && cp -R "$T/skills/$s" ".agents/skills/$s"
 done
 ```
@@ -52,7 +53,7 @@ Windows PowerShell の場合:
 ```powershell
 $T = "tools\current"
 New-Item -ItemType Directory -Force ".agents\skills" | Out-Null
-foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu") {
+foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe", "vehicle-sil-ecu", "vehicle-sil-gui") {
   if (Test-Path ".agents\skills\$s") { Remove-Item -Recurse -Force ".agents\skills\$s" }
   Copy-Item -Recurse -Force "$T\skills\$s" ".agents\skills\$s"
 }

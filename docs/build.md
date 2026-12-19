@@ -196,7 +196,7 @@ The archive contains the items below. The `README.md` in the archive describes t
 | Template for your own screen (`gui_starter/`) | Use it with `vehicle-sil-gui --web gui_starter simulation.yaml`. |
 | JSON Schemas (`schema/`, 9 files) | `simulation.schema.json`, `scenario.schema.json`, `scenario-template.schema.json`, `codec.schema.json`, `run-request.schema.json`, `dashboard.schema.json`, `project.schema.json`, `timeline.schema.json`, and `control-metrics.schema.json`. |
 | GUI Server API contracts (`protocol/`) | Offline `openapi.yaml` and Draft 2020-12 JSON Schemas under `protocol/schemas/` (`ws-server`, `ws-client`, `ws-command-event`, `cli-json`). |
-| Official user-facing agent skills (`skills/`) | `vehicle-sil-scenarios`, `vehicle-sil-debug`, and `vehicle-sil-probe` for AI coding agents ([ai-workflow.md](ai-workflow.md)). |
+| Official user-facing agent skills (`skills/`) | `vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`, and `vehicle-sil-gui` for AI coding agents ([ai-workflow.md](ai-workflow.md)). |
 | License notices | `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `licenses/`. |
 
 The Vector XL CAN Bridge is not in the archive, because it cannot be built without the Vector XL Driver Library (see "[Build](bridges.md#build)" in bridges.md).

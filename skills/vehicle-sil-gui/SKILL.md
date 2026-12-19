@@ -1,0 +1,149 @@
+---
+name: vehicle-sil-gui
+description: >-
+  Build custom browser operator panels, control screens, dashboard panels, and
+  Node.js GUI client tools on top of a distributed vehicle-sil package
+  (tools/current/, vehicle-sil-gui, @vehicle-sil/gui-client). Use when creating
+  or editing custom HTML/JS/framework screens served via vehicle-sil-gui --web,
+  using <vsil-*> custom elements or connect() / Front / ManualInputs /
+  stepAndRead, handling CSP rules, paused-mode edits, run lifecycle, stale or
+  missing variable states, and ActionError outcomes.
+---
+
+# Vehicle-SIL Custom GUI and Client Tools
+
+Build custom browser operator screens and GUI automation scripts on `@vehicle-sil/gui-client` and `vehicle-sil-gui` without reinventing WebSocket ordering, reconnect state machines, write mutexes, or pause polling.
+
+## 1. Public artifacts in the distribution
+
+Start from the files shipped inside the prebuilt tools directory (`tools/current/`):
+
+| Artifact | Purpose |
+|---|---|
+| `tools/current/gui_starter/` | Zero-build starter screen (`index.html`, `main.js`, `style.css`, `README.md`, `README.ja.md`). Copy it as a starting point and run `vehicle-sil-gui --web <dir> simulation.yaml`. |
+| `tools/current/client/README.md` (`README.ja.md`) | Full API reference, the 21 `<vsil-*>` custom elements, recipes, and Angular/React/Vue/Svelte/Vite setup. |
+| `tools/current/client/*.mjs`, `chunks/`, `vehicle-sil-elements.css`, `panel.d.ts`, `vehicle-sil-timeline.js` (`.d.ts`) | Built browser/Node ESM entrypoints, shared chunks, optional baseline CSS, standalone TypeScript declarations for custom panels (`definePanel`), and `<vehicle-sil-timeline>`. |
+| `tools/current/client/vehicle-sil-gui-client-*.tgz` | npm package with full TypeScript types (`npm install <path>.tgz`). |
+| `tools/current/protocol/openapi.yaml`, `schemas/*.schema.json` | Offline machine-readable HTTP/WebSocket/CLI-JSON API contracts (needed only when talking to the server without `@vehicle-sil/gui-client`). |
+| `tools/current/bin/vehicle-sil-gui` | GUI server launcher (`--web <dir>`, `--port <n>`, `--no-browser`, `--no-save`, `--no-auth`, `--dev-origin <origin>`, `--json`). |
+
+Discover exact ECU participant names, variable names, ranges, enum items, and built-in bus gates (`ecu.connected`, `ecu.bus.<net>.*`) with `vehicle_sil_launch check simulation.yaml --json` (see `vehicle-sil-scenarios`) before hardcoding variable refs.
+
+## 2. Choose the delivery mode and CSP rules
+
+| Mode | How to load | Important rules |
+|---|---|---|
+| Zero-build served by `vehicle-sil-gui --web <dir>` | `<script type="module" src="/vsil/vehicle-sil-gui-elements.mjs">` and `import { connect, watch, ActionError } from '/vsil/vehicle-sil-gui-client.mjs'` (optional `<link rel="stylesheet" href="/vsil/vehicle-sil-elements.css">`) | Nothing to copy. Always open the printed server URL including `#token=...` (unless started with `--no-auth`). Never mix `/vsil/` modules with copied `.mjs` files—two copies create two connections. |
+| External static HTML or Node.js 22+ outside `--web` | Reference `tools/current/client/` directly, or copy the **entire** `client/` folder including `chunks/` next to your HTML/script, then `import { connect } from './client/vehicle-sil-gui-client.mjs'` | Never import `chunks/chunk-*.mjs` directly. When upgrading, replace the entire `client/` folder from the same build. |
+| npm / framework build (Angular, Vite, React, Vue, Svelte) | `npm install tools/current/client/vehicle-sil-gui-client-*.tgz` (or `@vehicle-sil/gui-client@<version>`) | Use `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` with `--dev-origin http://127.0.0.1:<port>` during development. |
+
+**CSP constraint**: `vehicle-sil-gui` serves screen files with `script-src 'self'`. Inline `<script>` blocks and inline event attributes (`onclick="..."`) are blocked—put all JavaScript in external module files (such as `main.js`). Inline `<style>` / `style="..."` are allowed (`style-src 'self' 'unsafe-inline'`).
+
+**Package surface**:
+- **5 root runtime exports** from `@vehicle-sil/gui-client` (DOM-free): `connect`, `createFront`, `watch`, `until`, `ActionError`.
+- **13 entrypoints**: `.`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./elements.css`, `./panel`, `./timeline`, `./vite`, `./react`, `./vue`, `./svelte`.
+
+## 3. Ready-made `<vsil-*>` parts vs custom controls (`ManualInputs`)
+
+Prefer `<vsil-*>` custom elements inside `<vsil-session>` (`<vsil-status>`, `<vsil-run-controls>`, `<vsil-time-controls>`, `<vsil-value>`, `<vsil-slider>`, `<vsil-momentary>`, `<vsil-write>`, `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>`, `<vsil-timeline>`) whenever they fit. For custom JS alongside them, reuse `const front = document.querySelector('vsil-session').front` rather than opening a second connection.
+
+When building **custom UI controls** on a screen (numeric inputs, presets, toggles, **Step**, and **Resume**), create **one** `front.createManualInputs()` per control panel and route all ordinary edits/presets and time advances on that panel through it:
+
+```js
+import { ActionError, watch } from '/vsil/vehicle-sil-gui-client.mjs';
+
+const front = document.querySelector('vsil-session').front;
+const inputs = front.createManualInputs();
+const throttleRef = 'Engine.engine.throttle';
+
+// Edit or preset: buffers locally while paused; sends via writeLatest while running.
+const pin = inputs.capture();
+inputs.write(throttleRef, 50, pin); // returns false if refused
+
+// Show unsent local edits separately from measured ECU readings.
+const stopDraft = watch(inputs.changes, () => {
+  const pending = inputs.pending(throttleRef);
+  draftLabel.textContent = pending === null ? '' : `Pending: ${pending}`;
+  stepButton.disabled = inputs.busy;
+});
+
+// Step or Resume sends the latest staged value per variable once, confirms queueing,
+// and clears the draft automatically on advance, disconnect, or run replacement.
+async function onStep(stepMs) {
+  try {
+    await inputs.step(stepMs, inputs.capture());
+  } catch (error) {
+    handleActionError(error);
+  }
+}
+```
+
+Key `ManualInputs` rules:
+- Use `inputs.write(ref, value, pin)` (or `inputs.stage(ref, value, pin)` returning `'running' | 'staged' | 'refused'`) for ordinary edits/presets. Do not create separate `ManualInputs` instances on the same control panel.
+- Read unsent local edits with `inputs.pending(ref)` and subscribe to `inputs.changes` (not `watch(inputs, ...)`). Drafts clear automatically on time advance, disconnect, run replacement, or `inputs.close()`, so nothing carries over into the next run.
+- Direct `front.variable(ref).write(value)` is an immediate in-run write that waits for application and is **refused while paused** (`ActionError` with `code: 'run-paused'`, `outcome: 'refused'`). Do not use `variable.write()` for a control meant to stage or work while paused.
+- For programmatic paused writes outside a manual UI panel, use `const q = await variable.enqueue(value, { atMs })` -> `await run.time.step(ms)` (or `runUntil`) -> `await q.applied()`, or `run.stepAndRead(...)`.
+
+## 4. Run lifecycle, stepping, and cleanup
+
+Start a fresh run cleanly, drive virtual time, and tear down screen scopes without closing a shared `Front`:
+
+```js
+// Stop an active run before starting a new one (start() refuses with 'already-running').
+if (front.run.current()) {
+  await front.run.stop();
+}
+
+// Start paused at virtual time 0 and wait for confirmed pause + variable catalog readiness.
+const run = await front.run.start({ start_paused: true }, { waitUntil: 'ready' });
+await front.time.pause();
+await inputs.step(10, inputs.capture()); // or run.time.step(10) when no ManualInputs owns the panel
+await inputs.resume(inputs.capture());
+await front.time.setSpeed(5); // or 'max'
+```
+
+- **Teardown**: Call `inputs.close()` (and every unsubscribe function returned by `watch()`) when removing a screen or component. **Never call `front.close()` on a shared or borrowed `Front`** (such as `session.front`); call `close()` only on a dedicated handle returned by `connect(serverUrl, ...)` or `createFront(...)` that your code owns.
+- **Desktop input**: For press-and-hold or button controls using `inputs.capture()`, capture the pin at press/edit start and pass that pin on commit so a run replacement mid-gesture cannot hit the new run.
+
+## 5. Honest observation and failure handling
+
+Never display disconnected, stale, or missing readings as live values:
+
+```js
+const stopStatus = watch([front.status, front.clock], (status, clock) => {
+  statusEl.textContent = `${status.link} / ${status.run} / ${clock.sim_ms ?? '-'} ms`;
+  problemEl.textContent = status.problem?.message ?? '';
+});
+
+const stopVar = watch(front.variable('Engine.engine.speed'), (view) => {
+  const live = !view.stale && view.note === null && view.availability !== 'inactive';
+  valueEl.textContent = view.text === '' ? '-' : `${view.text}${view.unit ? ` ${view.unit}` : ''}`;
+  noteEl.textContent = view.note ?? (view.availability === 'inactive' ? 'inactive' : '');
+  valueEl.dataset.live = String(live);
+});
+```
+
+- **Check all `VariableView` flags**: `view.value`, `view.text`, `view.unit`, `view.stale`, `view.availability` (`'unknown' | 'active' | 'inactive'`), and `view.note` (plus `view.can_write`, `view.why`, and `view.write_status` for writable controls).
+- **Exact stop-point assertions in scripts/tests**: Do not assume `watch()` DOM callbacks have fired on the microtask when `step()` resolves. For deterministic reads at a stop point (with optional atomic writes), use `run.stepAndRead`:
+
+```js
+const res = await run.stepAndRead({
+  writes: { 'Engine.engine.throttle': 50 },
+  stepMs: 10,
+  read: { rpm: 'Engine.engine.speed' },
+});
+if (res.readings.rpm?.status === 'observed') {
+  console.log(res.time.to_ms, res.readings.rpm.value);
+}
+```
+
+- **Handle `ActionError` by `outcome`**: Always show `error.message` to the operator and branch on `error.outcome`:
+  - `error.outcome === 'refused'`: the server or client rejected the command before any side effect; safe to fix inputs and let the user try again.
+  - `error.outcome === 'unknown'`: the command may already have taken effect (disconnect, timeout, or interrupted reply). **Never auto-retry or auto-advance**; inspect `front.status.get()`, `front.clock.get()`, `error.operation`, and current readings first.
+
+## 6. Related skills and post-run analysis
+
+- `vehicle-sil-scenarios`: discover variables with `check --json` and author `simulation.yaml` / YAML scenarios.
+- `vehicle-sil-probe`: drive simulations headlessly from Python (`Launch`/`Serve`, `Control`).
+- `vehicle-sil-debug`: inspect recorded `.timeline.json` and `.canlog` traces offline after a run ends.
+- `vehicle-sil-ecu`: author C++20 ECUs and typed YAML Codec v1 definitions.

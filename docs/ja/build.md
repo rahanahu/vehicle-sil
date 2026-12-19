@@ -196,7 +196,7 @@ MSYS2 を入れずにスタンドアロン UCRT64 MinGW-w64 GCC・CMake・Ninja�
 | 自分の画面のテンプレート（`gui_starter/`） | `vehicle-sil-gui --web gui_starter simulation.yaml` で使います。 |
 | JSON Schema（`schema/`、9 ファイル） | `simulation.schema.json`、`scenario.schema.json`、`scenario-template.schema.json`、`codec.schema.json`、`run-request.schema.json`、`dashboard.schema.json`、`project.schema.json`、`timeline.schema.json`、`control-metrics.schema.json`。 |
 | GUI サーバー API 契約（`protocol/`） | オフラインの `openapi.yaml` と `protocol/schemas/` 配下の Draft 2020-12 JSON Schema（`ws-server`、`ws-client`、`ws-command-event`、`cli-json`）。 |
-| 利用者向け公式エージェントスキル（`skills/`） | AI コーディングエージェント向けの `vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`（[ai-workflow.md](ai-workflow.md)）。 |
+| 利用者向け公式エージェントスキル（`skills/`） | AI コーディングエージェント向けの `vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`、`vehicle-sil-ecu`、`vehicle-sil-gui`（[ai-workflow.md](ai-workflow.md)）。 |
 | ライセンスの表示 | `LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/`。 |
 
 Vector XL の CAN のブリッジはアーカイブに入っていません。Vector の XL Driver Library がないとビルドできないためです（[bridges.md](bridges.md) の「ビルド」）。

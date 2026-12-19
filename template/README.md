@@ -186,7 +186,7 @@ For scripts that start a run, write values before the first step, pause and step
 | `simulation.dashboard.yaml` | The layout of the **Variables** screen of the GUI for `simulation.yaml`. |
 | `vehicle-sil.yaml` | Optional project-level GUI defaults (`simulation` and `paths.*` under the project root). |
 | `schema/` | JSON Schemas for the simulation, scenario, scenario-template, dashboard, run-request, project, and CAN/J1939 codec YAML (`vehicle_sil_codec: 1`; canonical JSON codecs use `schema_version: 1`) files. |
-| `.agents/skills/` | Official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`) for AI coding agents. |
+| `.agents/skills/` | Official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`, `vehicle-sil-gui`) for AI coding agents. |
 | `get_tools.py` | Downloads the tools (`vehicle_sil_launch` and the GUI) to `tools/`, maintains `tools/current`, optionally sets up `.venv` (`--setup-venv`), and checks the version and SHA-256. |
 
 Because `schema/` is there, editors that use a YAML language server offer completion and descriptions of keys, and check the format. The first line of each YAML file, `# yaml-language-server: $schema=...`, points to its schema. Write the same line in YAML files that you add.

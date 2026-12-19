@@ -97,6 +97,7 @@ USER_SKILLS: tuple[str, ...] = (
     "vehicle-sil-debug",
     "vehicle-sil-probe",
     "vehicle-sil-ecu",
+    "vehicle-sil-gui",
 )
 
 
