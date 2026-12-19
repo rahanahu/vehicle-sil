@@ -327,7 +327,7 @@ describe('TimeControl', () => {
     await sendStep(time);
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       stream_seq: 0,
       instance: 'restarted',
       allowed: defaultAllowed,
@@ -355,7 +355,7 @@ describe('TimeControl', () => {
     const sentId = await sendStep(time);
     const hello = (seq: number, id: number | null) => ({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       stream_seq: seq,
       instance: '0123456789abcdef',
       allowed: defaultAllowed,

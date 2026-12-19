@@ -258,7 +258,7 @@ const client = createClient({
   batchMs: 100, // 0..1000 ms (default 100); 0 flushes each turn on a microtask
   watchPeriodMs: 100, // 20..60_000 ms (default 100); default interval for variable watches
 });
-await client.loadApp(); // the server's information (the start-up file, the limits, whether variables are available)
+await client.loadApp(); // the server's information (the start-up file, the limits, the version)
 client.connect();
 const stop = client.session.session.subscribe((session) => {
   if (session?.result) console.log(session.result.result);
@@ -341,15 +341,14 @@ watch.close();
 
 | `status` | Meaning |
 | --- | --- |
-| `unknown` | Not known yet |
-| `off` | This run has no variables |
+| `unknown` | No run (`run_id` is `null`), or not heard about this run yet |
 | `connecting` | Connecting |
 | `ready` | Variables can be read and written |
 | `failed` | Could not connect, or was refused |
 | `ended` | The run ended (values are the last ones) |
 
-- For `off`, `connecting` and `failed`, `reason` gives the reason, as text from the server (not localized).
-- Before you start a run, `variables` in `client.app` (`available`, `reason`) tells whether variables are available.
+- For `connecting` and `failed`, `reason` gives the reason, as text from the server (not localized).
+- Every run of a protocol 6 GUI server has a Control Server, so `client.app` no longer has `variables` and there is no `off`. A run whose ECUs declare no variables is `ready` with empty `peers`. An unknown `status` (such as `off` from an older server) never counts as `ready`.
 - The variable definitions are `peers[].variables[]` (`type`, `role`, `writable`, `builtin`, `unit`, `min`, `max`, `step`, `description`, `enum`). `builtin: true` identifies automatic variables added by vehicle-sil (`ecu.connected`, `peer.*`, `j1939.*`, `can.*`, `lin.*`, `eth.*`), matching `check().participants[].variables[].builtin`.
 
 ### Read values (`watch`)
@@ -516,7 +515,7 @@ Switch on `condition.kind`.
 | `stale` | A value that may be stale (the reason is in `why`) |
 | `ended` | The last value read in a run that ended |
 
-The `status` of `unavailable` is one of: not running, this run has no variables, connecting, cannot connect. The values of `why` for `stale`:
+The `status` of `unavailable` is one of: not running (or not heard about the run yet), connecting, cannot connect. The values of `why` for `stale`:
 
 | `why` | Meaning |
 | --- | --- |

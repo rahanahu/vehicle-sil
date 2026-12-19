@@ -42,12 +42,12 @@ export interface VariablePeer {
 }
 
 /**
- * State of the variable API. unknown: not heard from the server yet; off: this run has no variables (reason says
- * why); connecting: connecting to the launcher's Control Server (also while reconnecting after a drop; reason says
- * why); ready: values can be read and written; failed: could not connect (reason says why); ended: the run has ended
- * (the values are the last ones).
+ * State of the variable API. unknown: no run (run_id null), or not heard from the server about this run yet;
+ * connecting: connecting to the launcher's Control Server (also while reconnecting after a drop; reason says why);
+ * ready: values can be read and written; failed: could not connect (reason says why); ended: the run has ended (the
+ * values are the last ones). Any other string (for example `'off'` from an older server) is never treated as ready.
  */
-export type VariablesStatus = Open<'unknown' | 'off' | 'connecting' | 'ready' | 'failed' | 'ended'>;
+export type VariablesStatus = Open<'unknown' | 'connecting' | 'ready' | 'failed' | 'ended'>;
 
 /** List and state of the variables (of the current run). */
 export interface VariablesState {

@@ -203,15 +203,15 @@ vehicle-sil-gui: open the URL above (it has the token); Ctrl+C stops the server
 | 機能 | 必要なもの |
 |---|---|
 | GUI サーバーの起動 | Python 3.11 以上と [uv](https://docs.astral.sh/uv/) |
-| シミュレーションの照合と実行 | `version --json` の `features` に `events`、`stdin-commands`、`request`、`time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants` がある `vehicle_sil_launch`（同じ版の vehicle-sil のランチャーなら、すべてあります。[simulation-events.md](simulation-events.md) の「プログラムから使う」） |
+| シミュレーションの照合と実行 | `version --json` の `features` に `events`、`stdin-commands`、`request`、`time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants`、`control-server` がある `vehicle_sil_launch`（Control Server 付きでビルドした同じ版の vehicle-sil のランチャーなら、すべてあります。[simulation-events.md](simulation-events.md) の「プログラムから使う」） |
 | 時間の操作 | `features` の `time-commands`、`speed`、`start-paused`（すべて必須。上を参照） |
-| ECU の変数の読み書き | Control Server を持つランチャー（`features` に `control-server`。`-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON` でビルドしたもの。[control-api.md](control-api.md)）と、GUI サーバーの Python の gRPC（`grpcio`、`protobuf`。`uv sync` がインストールします） |
+| ECU の変数の読み書き（GUI サーバーの起動に必須） | Control Server を持つランチャー（`features` に `control-server`。`-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON` でビルドしたもの。たとえばプリセット `linux-gcc-control`、`windows-mingw-control`。[control-api.md](control-api.md)）、GUI サーバーの Python の gRPC（`grpcio`、`protobuf`。`uv sync` がインストールします）、同じ `proto/` から作った gRPC のスタブ（ビルド済みのツールに同梱） |
 | 実行するシミュレーション | 設定ファイルと、そこに書いた ECU の実行ファイル（ランチャーが照合と実行で起動します） |
 | 画面 | サンプルの画面のビルド（`gui/web` の `npm run build` の出力）か、自分の画面のビルド（`--web`） |
 | ブラウザー | デスクトップのブラウザー。新しい版の Chromium 系（Chrome、Edge。試験はこれで回します）。Firefox でも動くはずです。画面と時間の軸が使う機能には、Chrome か Edge の 123 以降（`light-dark()`）、Firefox の 121 以降（`:has()`）が要ります |
 
 - ビルド済みのツール（README の「[クイックスタート](../../README.ja.md#クイックスタート)」）には、Python 以外の全部（Control Server を持つランチャー、GUI サーバー、ビルドした画面、gRPC のスタブ）が入っています。必要なのは Python 3.11 以上だけで、uv があれば、Python とパッケージも uv がインストールします。Windows では `uv`（`mingw-w64-ucrt-x86_64-uv` または Windows 版 `uv`）を使い、PyPI のビルド済み wheel（`aiohttp`、`pydantic-core`、`grpcio`）が動く標準 Windows 版 Python で実行してください。MSYS2 の `mingw-w64-ucrt-x86_64-python` には GUI のパッケージをインストールできません（[build.md](build.md) の「Windows の Python と `uv` の使い分け」）。
-- 変数の読み書きに必要なもののどちらかがなくても、ほかの機能はそのまま使えます。変数だけが「使えない」になり、理由を表示します。
+- どれかがないと、GUI サーバーは起動しません。待ち受け、ブラウザーを開く、実行を始めるより前に、起動できない理由、対象のモジュールまたは実行ファイル、見つかった版と必要な版、使った Python、次に実行する手順（[build.md](build.md)）を標準エラーに一度表示し、終了コード 2 で終わります。変数なしで動くモードはもうありません（`--no-variables` は削除しました）。
 - 画面を使うだけなら Node.js は不要です。画面のビルドには、`gui/web/package.json` が定め `gui/web/.npmrc`（`engine-strict=true`）が強制する Node.js `^24.15.0 || ^26.0.0`（`gui/web/.nvmrc`: `24`）と npm `>= 11.12.1` が必要です（[gui/web/README.md](../../gui/web/README.ja.md)）。
 
 ## 起動の引数と終了コード
@@ -230,14 +230,13 @@ vehicle-sil-gui [options] [<configuration file>]
 | `--external-registry <uri>` | 各実行を起動済みのループバック SIL Kit registry（`silkit://<loopback-host>:<port>`。ポートは 1 から 65535、パスなし。`--dashboard-uri` を付けた公式 `sil-kit-registry` など）へ接続する（「[Vector SIL Kit Dashboard で GUI の実行を観測する](#vector-sil-kit-dashboard-で-gui-の実行を観測する)」） |
 | `--web <dir>` | 自分の画面を配信する: そのビルドの出力のディレクトリ（`index.html` があること）。既定はサンプルの画面（「[`--web` で配信するファイル](gui-custom-screen.md#--web-で配信するファイル)」） |
 | `--dev-origin <origin>` | 画面の開発サーバー（`ng serve`、Vite など。`http://127.0.0.1:<port>` の形だけ）からのリクエストも受け付ける（「[開発サーバーを使う](gui-custom-screen.md#開発サーバーを使う)」） |
-| `--json` | URL の代わりに `{"vehicle_sil_gui": 5, "url": ..., "port": ..., "pid": ..., "instance": ...}` を 1 行で表示する（ツールから起動するとき。`--no-auth` のときは `"auth": false` も入り、`url`/`dev_url` に `#token=...` は付かない） |
+| `--json` | URL の代わりに `{"vehicle_sil_gui": 6, "url": ..., "port": ..., "pid": ..., "instance": ...}` を 1 行で表示する（ツールから起動するとき。`--no-auth` のときは `"auth": false` も入り、`url`/`dev_url` に `#token=...` は付かない） |
 | `--keep-runs <n>` | サーバーが保持する完了済みシナリオのタイムラインファイル数（既定 4、最小 1）。上限超過時は過去の成功 run より失敗 run を優先して残す |
 | `--stop-timeout <seconds>` | 終了するとき、実行中のシミュレーションが止まるのを待ち、ランチャーにシグナルを送るまでの時間。既定ではランチャーの終了を待つ |
 | `--participant-start-timeout-ms <ms>` | 起動時に必須 participant を待つ実時間（既定 30000 ms） |
 | `--participant-stop-timeout-ms <ms>` | ランチャーが participant の停止を段階ごとに待つ実時間（既定 10000 ms） |
 | `--check-timeout <seconds>` | 照合（各 ECU の `--describe` を含む）の時間の上限（既定 120）。過ぎたら照合を止める |
 | `--silent-after <seconds>` | 実行中のランチャーがこの時間より長く何も出力しなければ（ハートビートも来なければ）、画面に通知する（既定 5。1 以上） |
-| `--no-variables` | ランチャーの Control Server を起動しない（ECU の変数を読み書きしない） |
 | `--no-save` | 画面は構成ファイルを保存しない。見るだけに使うとき、またはトークンがほかの人に見えうるときに（「[セキュリティ](#セキュリティ)」） |
 | `--allow-command-changes` | 実行されるコマンドを変える編集と新しいファイルも、画面が保存する。そのとき、トークンを持つ人は、あなたとして任意のコマンドを実行できる（「[セキュリティ](#セキュリティ)」）。`--no-save` と一緒には使えない |
 | `--no-auth` | HTTP API と WebSocket のトークン認証を無効にする（標準エラーに警告を出し、URL から `#token=...` を省く）。同じ PC 上の任意のローカルプロセスがシミュレーションの操作や `--root` 下の構成の編集を行えるようになる。`127.0.0.1`、`Host`、`Origin`、CSP、`--root` の検査はそのまま残る（「[セキュリティ](#セキュリティ)」） |
@@ -246,7 +245,7 @@ vehicle-sil-gui [options] [<configuration file>]
 |---|---|
 | 0 | 止めた（Ctrl+C、SIGTERM） |
 | 1 | 動いている間の失敗 |
-| 2 | 引数のエラーか、ランチャーやポートを使えない |
+| 2 | 引数のエラー（削除した `--no-variables` など知らないオプションを含む）、必要なもの（gRPC、protobuf、一致する gRPC のスタブ、`control-server` を持つランチャー）がない、またはランチャーやポートを使えない |
 
 ### 起動したときの動作
 
@@ -457,9 +456,8 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 - 止めた状態で始めると、全員がそろったところで仮想時間 0 に止まり、再開かステップ実行を待ちます。
 - 速度は前の実行のものが選ばれていますが、「止めた状態で始める」は前の実行から引き継ぎません（気づかずに止まったまま始まらないように）。
-- 変数を読み書きできる実行（ランチャーが Control Server を持つ）では、最初のステップの前（時刻 0 のステップが走る前）で止まります（ランチャーのルール。[control-api.md](control-api.md) の「始まる前に書く」）。この間に書き込んだ変数は、時刻 0 のステップで反映されます。
+- GUI サーバーの実行はどれも変数を読み書きできるので、最初のステップの前（時刻 0 のステップが走る前）で止まります（ランチャーのルール。[control-api.md](control-api.md) の「始まる前に書く」）。この間に書き込んだ変数は、時刻 0 のステップで反映されます。
 - ランチャーは、最初のステップの前で止まっている間は `time` のイベントを出力しませんが、再開とステップ実行を受け付けます（ランチャーの `state` のイベントの `holding`。ライブラリでは `isHolding(session)`）。
-- `--no-variables` で起動したときと、Control Server を持たないランチャーでは、時刻 0 のステップの後に止まります。
 
 ### 一時停止、再開、ステップ実行
 
@@ -521,7 +519,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 - シナリオは止めた状態では開始できず（「止めた状態で始める」は押せなくなります）、「一時停止して手動操作へ引き継ぐ」と「停止時刻（仮想時間 ms、任意）」は併用できません。
 - 一時停止、ステップ実行、速度の変更、停止は、シナリオのない実行と同じです（シナリオの結果は変わりません）。GUI はこれらをランチャーの標準入力のコマンドで送ります。Control Server のクライアントの時間の呼び出しも、同じ答えになります。
 - 引き継ぎが起きるのは、シナリオが `passed` で完了したときだけです。シナリオの失敗、途中での「停止」、`stop_at_ms` 到達、未完了や異常終了では決して引き継がれず、書き込み制限が維持され、引き継ぎ表示も出ません。
-- ランチャーに Control Server があれば（`features` に `control-server`）、「変数」の画面で値を見られます（再生中は書き込むコンポーネントが押せず「シナリオの実行中は書けません（見るだけです）」と表示され、引き継ぎ成立後に書けるようになります）。Control Server のないランチャーでは、シナリオの実行を含めてどの実行にも変数はなく、「変数」の画面はほかの実行と同じく理由を表示します。
+- 「変数」の画面で値を見られます（再生中は書き込むコンポーネントが押せず「シナリオの実行中は書けません（見るだけです）」と表示され、引き継ぎ成立後に書けるようになります）。
 - サーバーの API は `GET api/scenarios?file=<configuration file>` と、`api/check`・`api/run` の `variant`・`scenario`・`case`・`params`・`after_scenario`・`record`・`record_after_fail_ms`・`record_events`・`record_can`・`can_max_bytes`、セッション要約の `session.intent`（[gui/protocol/README.md](../../gui/protocol/README.ja.md#シナリオ) の「シナリオ」）、および実行中・完了後の CAN リング照会・ASC 書き出しを行う `GET /api/runs/{run_id}/can/{summary,frames,buckets,latest,j1939/messages,j1939/messages/{seq}}` と `POST /api/runs/{run_id}/can/exports` です。ライブラリでは `front.scenarios({ file })`（その下の 1 回の呼び出しが `getLowClient(front).scenarios(file)`）、`Intent` の `variant`・`scenario`・`case`・`params`・`after_scenario`・`record`・`record_after_fail_ms`・`record_events`・`record_can`・`can_max_bytes`、正面の口の `scenario`（`case`・`params`・`handed_over`・`over_at_ms` を持つ `FrontScenario`）、`session.intent`、`isScenarioHandedOver` / `isScenarioRunning`（`@vehicle-sil/gui-client/low`）、さらに CAN・J1939 履歴照会用の `createCanQueryController()`（`@vehicle-sil/gui-client/can`）および `getLowClient(front).getCanSummary()`・`queryCanFrames()`・`getCanBuckets()`・`getCanLatest()`・`queryCanJ1939Messages()`・`getCanJ1939MessageDetail()` があります（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollergetlowclient)）。
 
 ### シナリオの実行の時間の軸
@@ -633,8 +631,8 @@ ECU が宣言した変数（[control-api.md](control-api.md) の「ECU の変数
 
 | 項目 | 内容 |
 |---|---|
-| 開始 | ランチャーが Control Server を持てば、GUI サーバーはランチャー（`serve --once`。常駐するランチャーなら `serve`）を `--control 0 --control-credentials <file>` 付きで起動し、ランチャーのイベント `control_server` が通知したアドレスへ接続します。 |
-| 状態 | 変数の機能の状態（`off`、`connecting`、`ready`、`failed`、`ended`）と理由は、要約の `variables` と `variables` の通知で届きます。 |
+| 開始 | GUI サーバーはランチャー（`serve --once`。常駐するランチャーなら `serve`）を `--control 0 --control-credentials <file>` 付きで起動し、ランチャーのイベント `control_server` が通知したアドレスへ接続します。 |
+| 状態 | 変数の機能の状態（`connecting`、`ready`、`failed`、`ended`）と理由は、要約の `variables` と `variables` の通知で届きます。実行がないときは要約がなく、クライアントのライブラリは `unknown` とします。ECU が変数を宣言しない実行は、一覧が空の `ready` です。 |
 | 一覧 | participant ごとの変数（名前、型、役割、単位、範囲、刻み幅、説明、列挙の項目、書き込めるか）です。 |
 | 値 | 画面が変数を選んで watch すると、選んだ間隔（20 ms 以上）で最後の値が `stream_seq` の外の遅延 `values` フレーム（`{watch_id, run_id, sim_ms, paused, peers}`）として届きます。 |
 | 書き込み | `POST api/write` に、書き込み先の必須の `instance` と `run_id` を付けて送り、`{run_id, operation}` を受け取ります。 |
@@ -677,11 +675,11 @@ ECU が宣言した変数（[control-api.md](control-api.md) の「ECU の変数
 | コンポーネントの並べ替え | 変数の画面でコンポーネントを並べ替えて保存することはできません。並べ方はダッシュボードのファイルに書きます。 |
 | 変数の値 | GUI サーバーが読んだ時点の最後の値で、全部の値の記録ではありません（速いシミュレーションでは、間の値は届きません）。 |
 | 終了の後に残る値 | 最後に読めた値で、ランチャーが Control Server を閉じるのが早ければ、終了時の値より少し古いことがあります。 |
-| リポジトリの外にインストールした GUI サーバー | 任意の依存 `vehicle-sil-gui[variables]`（grpcio、protobuf）だけでは変数を使えません。 |
+| リポジトリの外にインストールした GUI サーバー | `vehicle-sil-gui`（grpcio、protobuf に依存）を入れただけでは足りません。一致する gRPC のスタブ（下記）も必要で、なければ起動しません。 |
 | ネットワークを外につなぐ | 見本の画面は、つなぐ先を選ぶだけで、いつも実時間を保ちます（`time_policy` を送りません）。自作の画面は送れます（gui/protocol/README.ja.md の「ネットワークを外につなぐ」）。 |
 | Windows | 起動と照合だけを確認しています（`scripts/package.py verify`）。 |
 
-- **gRPC のスタブ**: 変数の読み書きは、ビルド済みのツールの `vehicle-sil-gui`（スタブを同梱）か、リポジトリの中で動かす GUI サーバー（`uv sync` の後の `uv run vehicle-sil-gui`）が前提です。gRPC のスタブを、リポジトリの `proto/` から `grpcio-tools` で作る（なければ `python -m vehicle_sil_control.generate` が作ったものを使う）ためです。
+- **gRPC のスタブ**: GUI サーバーには、ビルド済みのツールの `vehicle-sil-gui`（スタブを同梱）か、リポジトリの中で動かす GUI サーバー（`uv sync` の後の `uv run vehicle-sil-gui`）が必要です。gRPC のスタブを、リポジトリの `proto/` から `grpcio-tools` で作る（なければ `python -m vehicle_sil_control.generate` が作ったものを使う）ためです。
   - リポジトリの外にインストールした GUI サーバーでは、スタブを自分で作って `VEHICLE_SIL_CONTROL_STUBS` で渡します（`PYTHONPATH` と同じく、そこに置いたコードを GUI サーバーが読み込みます。自分のディレクトリだけを指定します）。
   - スタブは、Python のパッケージ（`vehicle-sil-gui`）には入っていません（ビルド済みのツールには入っています）。
 - **Windows**: 実行中のランチャーの止め方（Ctrl+Break、`taskkill`）と一時ファイルの権限は、動かして確認していません。Windows はコンソールを閉じると約 5 秒でプロセスを終了させるので、`--stop-timeout` を待たずに終わります（ランチャーには標準入力の終わりが届きます）。
@@ -724,8 +722,7 @@ GUI 自体を開発するときの、ディレクトリとテストです。
 | 決定論的なシナリオのスタブランチャー（`gui/server/tests/stub_launcher.py`） | `gui/server/tests/configs/` の設定ファイルに対する `vehicle_sil_launch`（`version --json`、`check --json`、`connections --json`、`serve`、`serve --once`）の軽量な代役で、サブプロセスと Playwright の e2e テストが使います。 |
 | 故障注入 | 設定ファイルの `# replay-fault:` の行（または `REPLAY_FAULT`）で、プロトコル、プロセス、タイミングの異常（壊れた行、異常終了、遅れ、標準入力を読まない、止まらないなど）を注入します。 |
 
-- スタブランチャーは、既定では Control Server を持たないランチャーの代わりです（変数は「使えない」になります）。
-- 変数のテストは、`REPLAY_FEATURES` に `control-server` を追加し、偽の Control Server（`gui/server/tests/fake_control.py`。gRPC）を起動させて行います。変数の `--describe` の出力は、偽の Control Server の値の作り方に合わせています。`REPLAY_VARIABLES=more` で、コンポーネントの種類がそろう変数を追加します。
+- スタブランチャーは、GUI サーバーが必要とするとおり `control-server` を広告し、偽の Control Server（`gui/server/tests/fake_control.py`。gRPC）を起動します。`REPLAY_FEATURES` を指定するテストも `control-server` を残します。持たないスタブは、GUI サーバーが起動を断ることの確認にだけ使います。変数の `--describe` の出力は、偽の Control Server の値の作り方に合わせています。`REPLAY_VARIABLES=more` で、コンポーネントの種類がそろう変数を追加します。
 - GUI サーバーの中の変数の取得元（`vehicle_sil_gui/source.py` の `Source`）は差し替えられ、順序のテスト（`test_variable_units.py`）は、決めたとおりに応答する取得元を使います。
 - スタブランチャーでも GUI を動かせます。
 
@@ -741,10 +738,10 @@ GUI 自体を開発するときの、ディレクトリとテストです。
 |---|---|
 | `gui/server/tests/test_real_launcher.py` | 本物のランチャーの Events v4（`serve` と `serve --once`）および `check --json` の契約が GUI サーバーと一通り動くか |
 | `test_real_text_check.py` | 保存していない構成ファイルの文の照合とコマンドの比較（`--text-from-stdin`、`--write-descriptions`、`--compare-commands`）が本物のランチャーで動くか |
-| `test_real_variables.py`（Control Server を持つランチャーのとき） | 変数の読み書きと、保存したシナリオが本物の照合を通って実行できること、例 `examples/gui_client/variables.mjs` |
+| `test_real_variables.py` | 変数の読み書きと、保存したシナリオが本物の照合を通って実行できること、例 `examples/gui_client/variables.mjs` |
 | 画面の e2e（`gui/web/e2e/real/`） | 変数の画面で Engine のスロットルに書き込んで回転数が変わること、例のダッシュボードのファイルのとおりに並び、カスタムパネルが回転数を表示すること |
 
-ランチャーに Control Server があれば、画面の e2e は、シナリオの実行中に値が見え、書き込むコンポーネントが理由を表示して書き込まず、一時停止、再開、停止ができることも確認します。
+画面の e2e は、シナリオの実行中に値が見え、書き込むコンポーネントが理由を表示して書き込まず、一時停止、再開、停止ができることも確認します。
 
 ## 関連するドキュメント
 

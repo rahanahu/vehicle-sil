@@ -108,7 +108,7 @@ const MODE_LABELS: Readonly<Record<BusGateTargetMode, string>> = {
 
 const RUN_STOP_STATES = new Set<RunState>(['none', 'starting', 'ended', 'crashed']);
 const OFFLINE_LINKS = new Set<Link>(['offline', 'rejected', 'incompatible']);
-const INACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['unknown', 'off', 'failed', 'ended']);
+const INACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['unknown', 'failed', 'ended']);
 const EMPTY_REASON_LINE: ReasonLine = { text: '', english: false };
 
 function pendingModeOf(write: RowWriteState | undefined): BusGateTargetMode | null {

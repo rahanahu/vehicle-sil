@@ -113,11 +113,6 @@ export interface AppInfo {
     /** Live CAN trace buffer and WebSocket streaming limits. */
     can: CanServerLimits;
   };
-  /**
-   * Whether variables could be read and written if a run started now (the launcher has a Control Server and the GUI
-   * server has gRPC), and why not (shown in English, unchanged).
-   */
-  variables: { available: boolean; reason: string | null };
 }
 
 export const readAppInfo = (value: unknown): AppInfo => {
@@ -129,7 +124,6 @@ export const readAppInfo = (value: unknown): AppInfo => {
   const launcherVersion = field(launcher, lp, 'version', nullable(object));
   const limits = field(f, path, 'limits', object);
   const lim = `${path}.limits`;
-  const variables = field(f, path, 'variables', object);
   return {
     version: field(f, path, 'version', string),
     instance: field(f, path, 'instance', string),
@@ -161,10 +155,6 @@ export const readAppInfo = (value: unknown): AppInfo => {
         'can',
         optional(readCanServerLimits, { ...DEFAULT_CAN_SERVER_LIMITS }),
       ),
-    },
-    variables: {
-      available: field(variables, `${path}.variables`, 'available', boolean),
-      reason: field(variables, `${path}.variables`, 'reason', nullable(string)),
     },
   };
 };

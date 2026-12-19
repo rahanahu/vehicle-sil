@@ -408,8 +408,9 @@ export class MockGuiServer {
 
   private variablesSummary() {
     if (this.runId === null || this.runState === 'none') {
+      // Protocol 6 has no `off`: a run that is not running yet is still connecting to its Control Server
       return {
-        state: 'off',
+        state: 'connecting',
         reason: null,
         peers: [],
         peers_omitted: 0,
@@ -502,7 +503,7 @@ export class MockGuiServer {
   private sendHello(ws: WebSocket): void {
     this.sendSeq(ws, {
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '0.13.0',
       instance: this.instance,
       runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
@@ -726,7 +727,7 @@ export class MockGuiServer {
 
     if (path === '/api/app' && req.method === 'GET') {
       this.sendJson(res, 200, {
-        vehicle_sil_gui: 5,
+        vehicle_sil_gui: 6,
         version: '0.13.0',
         instance: this.instance,
         root: '/mock',
@@ -767,7 +768,6 @@ export class MockGuiServer {
             ],
           },
         },
-        variables: { available: true, reason: null },
         limits: {
           log_lines_per_source: 2000,
           check_timeout_s: 120,

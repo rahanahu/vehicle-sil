@@ -195,15 +195,15 @@ While a scenario runs, you cannot write variables. For the detailed rules, see "
 | Feature | Requirement |
 |---|---|
 | Starting the GUI server | Python 3.11 or later and [uv](https://docs.astral.sh/uv/) |
-| Checking and running a simulation | A `vehicle_sil_launch` whose `features` in `version --json` include `events`, `stdin-commands`, `request`, `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario` and `manual-participants` (every launcher of the same vehicle-sil version has them; see [simulation-events.md](simulation-events.md)) |
+| Checking and running a simulation | A `vehicle_sil_launch` whose `features` in `version --json` include `events`, `stdin-commands`, `request`, `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario`, `manual-participants` and `control-server` (every launcher of the same vehicle-sil version built with the Control Server has them; see [simulation-events.md](simulation-events.md)) |
 | Time control | `time-commands`, `speed` and `start-paused` in `features` (all required, see above) |
-| Reading and writing ECU variables | A launcher with a Control Server (`control-server` in `features`; built with `-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON`; see [control-api.md](control-api.md)), and Python gRPC for the GUI server (`grpcio`, `protobuf`; `uv sync` installs them) |
+| Reading and writing ECU variables (required to start the GUI server) | A launcher with a Control Server (`control-server` in `features`; built with `-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON`, for example with the presets `linux-gcc-control` or `windows-mingw-control`; see [control-api.md](control-api.md)), Python gRPC for the GUI server (`grpcio`, `protobuf`; `uv sync` installs them), and gRPC stubs generated from the same `proto/` (bundled in the prebuilt tools) |
 | A simulation to run | A configuration file and the ECU executables it lists (the launcher starts them for check and run) |
 | Screens | A build of the sample screens (the output of `npm run build` in `gui/web`) or a build of your own screen (`--web`) |
 | Browser | A desktop browser: a current Chromium-based one (Chrome, Edge), which the tests use; Firefox should work too. The features that the screens and the timeline use need Chrome or Edge 123 or later (`light-dark()`), or Firefox 121 or later (`:has()`) |
 
 - The prebuilt tools (see "[Quick start](../README.md#quick-start)" in the README) contain everything except Python: a launcher with a Control Server, the GUI server, the built screens and the gRPC stubs. You need only Python 3.11 or later; if you have uv, uv installs Python and the packages too. On Windows, use `uv` (`mingw-w64-ucrt-x86_64-uv` or Windows `uv`) so the GUI runs on a standard Windows Python with prebuilt PyPI wheels (`aiohttp`, `pydantic-core`, `grpcio`); MSYS2's `mingw-w64-ucrt-x86_64-python` cannot install the GUI packages (see "[Windows Python and `uv` matrix](build.md#windows-python-and-uv-matrix)" in build.md).
-- If either requirement for reading and writing variables is missing, everything else still works. Only the variables show **Not available**, with the reason.
+- If one of these is missing, the GUI server does not start. Before it listens, opens a browser or starts a run, it prints once on stderr why it cannot start, the module or executable concerned, the version found and the version needed, the Python it used, and what to run next (see [build.md](build.md)), and exits with exit code 2. There is no longer a mode without variables (`--no-variables` was removed).
 - Using the screens needs no Node.js. Building them does: Node.js `^24.15.0 || ^26.0.0` (`gui/web/.nvmrc`: `24`) and npm `>= 11.12.1` as specified in `gui/web/package.json` and enforced by `gui/web/.npmrc` (`engine-strict=true`; see [gui/web/README.md](../gui/web/README.md)).
 
 ## Arguments and exit codes
@@ -222,14 +222,13 @@ vehicle-sil-gui [options] [<configuration file>]
 | `--external-registry <uri>` | Connect each run to a user-started loopback SIL Kit registry at `silkit://<loopback-host>:<port>` (port 1 to 65535, no path), such as official `sil-kit-registry` started with `--dashboard-uri` (see "[Observing GUI runs in Vector SIL Kit Dashboard](#observing-gui-runs-in-vector-sil-kit-dashboard)") |
 | `--web <dir>` | Serve your own screen: its build output directory (must contain `index.html`). Default: the sample screens (see "[Files served with `--web`](gui-custom-screen.md#files-served-with---web)") |
 | `--dev-origin <origin>` | Also accept requests from the screen's development server (`ng serve`, Vite and others; only of the form `http://127.0.0.1:<port>`) (see "[Use a development server](gui-custom-screen.md#use-a-development-server)") |
-| `--json` | Print `{"vehicle_sil_gui": 5, "url": ..., "port": ..., "pid": ..., "instance": ...}` on one line instead of the URL (when a tool starts the GUI; with `--no-auth`, also `"auth": false` and no `#token=...` in `url`/`dev_url`) |
+| `--json` | Print `{"vehicle_sil_gui": 6, "url": ..., "port": ..., "pid": ..., "instance": ...}` on one line instead of the URL (when a tool starts the GUI; with `--no-auth`, also `"auth": false` and no `#token=...` in `url`/`dev_url`) |
 | `--keep-runs <n>` | Number of completed scenario timeline files kept on the server (default 4; minimum 1). Failed runs are kept ahead of older passing runs. |
 | `--stop-timeout <seconds>` | On exit, how long to wait for a running simulation to stop before signaling the launcher. By default the server waits for the launcher to finish |
 | `--participant-start-timeout-ms <ms>` | Wall-clock wait for required participants during startup (default 30000 ms) |
 | `--participant-stop-timeout-ms <ms>` | Launcher’s wall-clock wait per participant shutdown stage (default 10000 ms) |
 | `--check-timeout <seconds>` | The time limit of a check (including `--describe` of each ECU) (default 120). After that, the check is stopped |
 | `--silent-after <seconds>` | If the running launcher prints nothing (not even a heartbeat) for longer than this, notify the screen (default 5; 1 or more) |
-| `--no-variables` | Do not start the launcher's Control Server (no reading or writing of ECU variables) |
 | `--no-save` | The screen saves no configuration file. Use it when the GUI is only for looking, or others may see the token (see "[Security](#security)") |
 | `--allow-command-changes` | The screen also saves an edit that changes the commands that run, and new files. Then anyone with the token can run any command as you (see "[Security](#security)"). Not together with `--no-save` |
 | `--no-auth` | Disable token authentication for HTTP API and WebSocket connections (prints a warning on stderr and omits `#token=...` from the URL). Any local process on this computer can control simulations and edit configurations under `--root`; `127.0.0.1`, `Host`, `Origin`, CSP and `--root` checks still apply (see "[Security](#security)") |
@@ -238,7 +237,7 @@ vehicle-sil-gui [options] [<configuration file>]
 |---|---|
 | 0 | Stopped (Ctrl+C, SIGTERM) |
 | 1 | Failure while running |
-| 2 | Argument error, or the launcher or the port cannot be used |
+| 2 | Argument error (an unknown option such as the removed `--no-variables` included), a missing requirement (gRPC, protobuf, matching gRPC stubs, a launcher with `control-server`), or the launcher or the port cannot be used |
 
 ### What happens at startup
 
@@ -449,9 +448,8 @@ The launcher advances time; the GUI only passes commands and shows the results. 
 
 - A run started paused stops at virtual time 0 once all participants have joined, and waits for resume or step.
 - The speed of the previous run stays selected, but **Start paused** is not carried over from the previous run (so a run never starts paused without you noticing).
-- In a run that can read and write variables (the launcher has a Control Server), the run holds before the first step, that is, before the step at time 0 runs. This is a launcher rule; see "Write before the start (`--start-paused`)" in [control-api.md](control-api.md#write-before-the-start---start-paused). Variables written meanwhile are applied in the step at time 0.
+- Every run of the GUI server can read and write variables, so the run holds before the first step, that is, before the step at time 0 runs. This is a launcher rule; see "Write before the start (`--start-paused`)" in [control-api.md](control-api.md#write-before-the-start---start-paused). Variables written meanwhile are applied in the step at time 0.
 - While held before the first step, the launcher writes no `time` events, but it accepts resume and step (`holding` in the launcher's `state` event; `isHolding(session)` in the library).
-- When started with `--no-variables`, and with a launcher without a Control Server, the run holds after the step at time 0.
 
 ### Pause, resume and step
 
@@ -513,7 +511,7 @@ Select and run a scenario ([scenario.md](scenario.md); a file that sets ECU vari
 - A scenario cannot start paused (**Start paused** is disabled), and **Pause and hand over to manual control** cannot be combined with **Stop at (virtual ms)**.
 - Pause, step, speed changes and stop work as in a run without a scenario (the scenario result does not change). The GUI sends them as commands on the launcher's stdin; a Control Server client's time calls get the same answers.
 - Handover happens only when the scenario completes with `passed`. A failed scenario, an early **Stop**, a `stop_at_ms` limit, or an incomplete/crashed run never hands over to manual control: writes remain locked and no handover badge appears.
-- If the launcher has a Control Server (`control-server` in `features`), the Variables screen shows the values (writing widgets are disabled during replay and show "Cannot write while a scenario runs (view only)", then unlock after a passed handover). With a launcher without a Control Server, no run has variables, a scenario run included, and the Variables screen shows the reason as for any run.
+- The Variables screen shows the values (writing widgets are disabled during replay and show "Cannot write while a scenario runs (view only)", then unlock after a passed handover).
 - The server API is `GET api/scenarios?file=<configuration file>`, `variant`, `scenario`, `case`, `params`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, and `can_max_bytes` of `api/check` and `api/run`, and `session.intent` of the session summary (see "Scenarios" in [gui/protocol/README.md](../gui/protocol/README.md#scenarios)), plus `GET /api/runs/{run_id}/can/{summary,frames,buckets,latest,j1939/messages,j1939/messages/{seq}}` and `POST /api/runs/{run_id}/can/exports` for live/post-run CAN ring queries and ASC export; in the library, `front.scenarios({ file })` (`getLowClient(front).scenarios(file)` is the one-shot call under it), `variant`, `scenario`, `case`, `params`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, and `can_max_bytes` of `Intent`, `scenario` (`FrontScenario` with `case`, `params`, `handed_over`, and `over_at_ms`), `session.intent`, `isScenarioHandedOver` / `isScenarioRunning` (`@vehicle-sil/gui-client/low`), and for CAN/J1939 history queries `createCanQueryController()` (`@vehicle-sil/gui-client/can`) and `getLowClient(front).getCanSummary()` / `queryCanFrames()` / `getCanBuckets()` / `getCanLatest()` / `queryCanJ1939Messages()` / `getCanJ1939MessageDetail()` (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-getlowclient)).
 
 ### Timeline of a scenario run
@@ -625,8 +623,8 @@ The GUI reads and writes the variables that ECUs declare (see "ECU variables" in
 
 | Item | Details |
 |---|---|
-| Start | If the launcher has a Control Server, the GUI server starts the launcher (`serve --once`, or `serve` for a persistent launcher) with `--control 0 --control-credentials <file>` and connects to the address that the launcher's `control_server` event reports. |
-| State | The state of the variable feature (`off`, `connecting`, `ready`, `failed`, `ended`) and its reason arrive in `variables` of the summary and in the `variables` notification. |
+| Start | The GUI server starts the launcher (`serve --once`, or `serve` for a persistent launcher) with `--control 0 --control-credentials <file>` and connects to the address that the launcher's `control_server` event reports. |
+| State | The state of the variable feature (`connecting`, `ready`, `failed`, `ended`) and its reason arrive in `variables` of the summary and in the `variables` notification. Without a run there is no summary; the client library then reports `unknown`. A run whose ECUs declare no variables is `ready` with an empty list. |
 | List | The variables of each participant (name, type, role, unit, range, value increment, description, enum items, whether writable). |
 | Values | When the screen watches selected variables, their last values arrive at the chosen period (20 ms or more) as delayed `values` frames carrying `{watch_id, run_id, sim_ms, paused, peers}` outside `stream_seq`. |
 | Writes | Sent to `POST api/write` with the required target `instance` and `run_id`, returning `{run_id, operation}`. |
@@ -669,11 +667,11 @@ If you need to inspect short pulses or verify exact step-by-step waveforms, reco
 | Rearranging widgets | You cannot rearrange widgets on the Variables screen and save the result. Write the layout in a dashboard file. |
 | Variable values | The last value at the time the GUI server read it, not a record of every value (in a fast simulation, the values in between do not arrive). |
 | Values that remain after the end | The last values read. If the launcher closes the Control Server early, they may be slightly older than the values at the end. |
-| A GUI server installed outside the repository | The optional dependency `vehicle-sil-gui[variables]` (grpcio, protobuf) alone is not enough for variables. |
+| A GUI server installed outside the repository | Installing `vehicle-sil-gui` (which depends on grpcio and protobuf) is not enough: the GUI server also needs matching gRPC stubs (below) and does not start without them. |
 | Connecting a network outside | The sample screens choose only where to connect, and always keep real time: they do not send `time_policy`. A screen of your own can send it (see "Connecting a network outside" in gui/protocol/README.md). |
 | Windows | Only starting and checking are verified (`scripts/package.py verify`). |
 
-- **gRPC stubs**: reading and writing variables assumes the `vehicle-sil-gui` of the prebuilt tools (which bundles the stubs), or a GUI server run inside the repository (`uv run vehicle-sil-gui` after `uv sync`). The reason: the gRPC stubs are generated from the repository's `proto/` with `grpcio-tools` (or, failing that, the ones that `python -m vehicle_sil_control.generate` made are used).
+- **gRPC stubs**: the GUI server needs the `vehicle-sil-gui` of the prebuilt tools (which bundles the stubs), or a GUI server run inside the repository (`uv run vehicle-sil-gui` after `uv sync`). The reason: the gRPC stubs are generated from the repository's `proto/` with `grpcio-tools` (or, failing that, the ones that `python -m vehicle_sil_control.generate` made are used).
   - With a GUI server installed outside the repository, generate the stubs yourself and pass them in `VEHICLE_SIL_CONTROL_STUBS` (as with `PYTHONPATH`, the GUI server loads the code placed there; name only a directory of your own).
   - The stubs are not in the Python package (`vehicle-sil-gui`); they are in the prebuilt tools.
 - **Windows**: how a running launcher is stopped (Ctrl+Break, `taskkill`) and the permissions of the temporary files have not been verified in practice. When you close the console, Windows ends the processes in about 5 seconds, so the server exits without waiting for `--stop-timeout` (the launcher sees the end of stdin).
@@ -716,8 +714,7 @@ Instead of starting the C++ launcher in every test, the GUI test suite uses an i
 | Deterministic scenario launcher stub (`gui/server/tests/stub_launcher.py`) | A lightweight stand-in for `vehicle_sil_launch` (`version --json`, `check --json`, `connections --json`, `serve` and `serve --once`) over the configuration files in `gui/server/tests/configs/`, used by subprocess and Playwright end-to-end tests. |
 | Fault injection | A `# replay-fault:` line in the configuration file (or `REPLAY_FAULT`) injects protocol, process, or timing faults (broken lines, abnormal exit, lateness, not reading stdin, not stopping and so on). |
 
-- By default, the stub launcher stands in for a launcher without a Control Server (variables show **Not available**).
-- Variable tests add `control-server` to `REPLAY_FEATURES` and have it start a fake Control Server (`gui/server/tests/fake_control.py`; gRPC). The `--describe` output of the variables matches how the fake Control Server produces values. `REPLAY_VARIABLES=more` adds variables that cover every widget kind.
+- The stub launcher advertises `control-server` and starts a fake Control Server (`gui/server/tests/fake_control.py`; gRPC), as the GUI server requires. Tests that set `REPLAY_FEATURES` keep `control-server` in it; a stub without it is used only to check that the GUI server refuses to start. The `--describe` output of the variables matches how the fake Control Server produces values. `REPLAY_VARIABLES=more` adds variables that cover every widget kind.
 - The GUI server's source of variables (`Source` in `vehicle_sil_gui/source.py`) can be replaced; the ordering tests (`test_variable_units.py`) use a source that answers as scripted.
 - You can also run the GUI with the stub launcher.
 
@@ -733,10 +730,10 @@ Instead of starting the C++ launcher in every test, the GUI test suite uses an i
 |---|---|
 | `gui/server/tests/test_real_launcher.py` | That the real launcher's Events v4 (`serve` and `serve --once`) and `check --json` contract work end-to-end with the GUI server |
 | `test_real_text_check.py` | Unsaved configuration text check and command comparison (`--text-from-stdin`, `--write-descriptions`, `--compare-commands`) with the real launcher |
-| `test_real_variables.py` (with a launcher that has a Control Server) | Reading and writing variables, that a saved scenario passes the real check and runs, and the example `examples/gui_client/variables.mjs` |
+| `test_real_variables.py` | Reading and writing variables, that a saved scenario passes the real check and runs, and the example `examples/gui_client/variables.mjs` |
 | Screen end-to-end tests (`gui/web/e2e/real/`) | That writing the Engine throttle on the Variables screen changes the engine speed, that the example dashboard file's layout is followed, and that the custom panel shows the engine speed |
 
-If the launcher has a Control Server, the screen end-to-end tests also check that values are visible while a scenario runs, that writing widgets show the reason and do not write, and that pause, resume and stop work.
+The screen end-to-end tests also check that values are visible while a scenario runs, that writing widgets show the reason and do not write, and that pause, resume and stop work.
 
 ## See also
 

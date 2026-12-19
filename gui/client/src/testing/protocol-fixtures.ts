@@ -48,6 +48,7 @@ const LAUNCHER_FEATURES = [
   'scenario-control',
   'scenario-time',
   'can-live',
+  'control-server',
 ] as const;
 
 const CONTROL_SILKIT = { transport: 'silkit', wire_version: 2, wire_revision: 1 };
@@ -211,13 +212,15 @@ function makeCanSummary(
   };
 }
 
-function makeVariablesOff(state: 'off' | 'ended' = 'off'): JsonObject {
+// Variables of a run whose ECUs declare no variables (or before any arrived). Protocol v6 has no `off` state: every
+// GUI-server run has a Control Server.
+function makeVariablesEmpty(
+  state: 'connecting' | 'ready' | 'failed' | 'ended' = 'ready',
+  reason: string | null = null,
+): JsonObject {
   return {
     state,
-    reason:
-      state === 'off'
-        ? 'this launcher was built without a control server, so the variables of the ECUs cannot be read'
-        : null,
+    reason,
     peers: [],
     peers_omitted: 0,
     variables_omitted: 0,
@@ -783,7 +786,7 @@ function makeSessionSummary(opts?: {
     allowed: makeAllowed(opts?.allowedMode ?? (running ? 'running' : 'idle')),
     can: opts?.can ?? makeCanSummary('off'),
     ...(opts?.includeVariables
-      ? { variables: opts.variables ?? makeVariablesOff(running ? 'off' : 'ended') }
+      ? { variables: opts.variables ?? makeVariablesEmpty(running ? 'ready' : 'ended') }
       : {}),
   };
 }
@@ -796,7 +799,7 @@ const makeHello = (opts?: {
   runtime?: JsonObject;
 }): JsonObject => ({
   type: 'hello',
-  vehicle_sil_gui: 5,
+  vehicle_sil_gui: 6,
   version: '<version>',
   instance: INSTANCE,
   stream_seq: opts?.streamSeq ?? 0,
@@ -917,7 +920,7 @@ function makeWsRun(opts: {
       type: 'variables',
       stream_seq: nextStream(),
       run_id: '1',
-      variables: makeVariablesOff('off'),
+      variables: makeVariablesEmpty('ready'),
     },
     ev('run_start', { id: 1 }),
     ev('check', { check }),
@@ -1210,7 +1213,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
   // 37 HTTP examples
   app: () =>
     httpEx('The server, the launcher it found, and the limits.', 'GET', 'api/app', 200, {
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '<version>',
       instance: INSTANCE,
       root: '/path/to/root',
@@ -1234,11 +1237,6 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           },
           features: [...LAUNCHER_FEATURES],
         },
-      },
-      variables: {
-        available: false,
-        reason:
-          'this launcher was built without a control server, so the variables of the ECUs cannot be read',
       },
       limits: {
         log_lines_per_source: 2000,
@@ -1686,7 +1684,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           check: makeStandardCheck({ file: 'ignore-stop.yaml', stopAtMs: null }),
           result: null,
         }),
-        variables: makeVariablesOff('off'),
+        variables: makeVariablesEmpty('ready'),
       },
       allowed: makeAllowed('running'),
       runtime: makeRuntime('cold'),
@@ -1695,7 +1693,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
   'session-ended': () =>
     httpEx('The summary after the run ended.', 'GET', 'api/session', 200, {
       instance: INSTANCE,
-      session: { ...makePassSessionEnded(), variables: makeVariablesOff('ended') },
+      session: { ...makePassSessionEnded(), variables: makeVariablesEmpty('ended') },
       allowed: makeAllowed('idle'),
       runtime: makeRuntime('cold'),
     }),
@@ -1847,7 +1845,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
       [
         makeHello({
           streamSeq: 20,
-          session: { ...makePassSessionEnded(), variables: makeVariablesOff('ended') },
+          session: { ...makePassSessionEnded(), variables: makeVariablesEmpty('ended') },
           replay: { after_stream_seq: null },
         }),
         {
@@ -2069,7 +2067,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           type: 'variables',
           stream_seq: nextStream(),
           run_id: '1',
-          variables: makeVariablesOff('off'),
+          variables: makeVariablesEmpty('ready'),
         },
         ev('run_start', { id: 1 }),
         ev('check', { check: makeStandardCheck({ file: 'forever.yaml', disable: ['Logger'] }) }),
@@ -2268,7 +2266,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           type: 'variables',
           stream_seq: nextStream(),
           run_id: '1',
-          variables: makeVariablesOff('off'),
+          variables: makeVariablesEmpty('ready'),
         },
         ev('run_start', { id: 1 }),
         ev('check', { check: controlTroubleCheck }),
@@ -2459,7 +2457,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           type: 'variables',
           stream_seq: 3,
           run_id: '1',
-          variables: { ...makeVariablesOff('off'), state: 'connecting', reason: null },
+          variables: makeVariablesEmpty('connecting'),
         },
         { type: 'variables', stream_seq: 4, run_id: '1', variables: makeVariablesReady('active') },
         {
@@ -2529,27 +2527,19 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           type: 'variables',
           stream_seq: 1,
           run_id: '1',
-          variables: { ...makeVariablesOff('off'), state: 'connecting', reason: null },
+          variables: makeVariablesEmpty('connecting'),
         },
         {
           type: 'variables',
           stream_seq: 2,
           run_id: '1',
-          variables: {
-            ...makeVariablesOff('off'),
-            state: 'connecting',
-            reason: 'the control server cannot be reached',
-          },
+          variables: makeVariablesEmpty('connecting', 'the control server cannot be reached'),
         },
         {
           type: 'variables',
           stream_seq: 3,
           run_id: '1',
-          variables: {
-            ...makeVariablesOff('off'),
-            state: 'failed',
-            reason: 'the control server cannot be reached',
-          },
+          variables: makeVariablesEmpty('failed', 'the control server cannot be reached'),
         },
       ],
     ),
@@ -2563,7 +2553,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           type: 'variables',
           stream_seq: 1,
           run_id: '1',
-          variables: { ...makeVariablesOff('off'), state: 'connecting', reason: null },
+          variables: makeVariablesEmpty('connecting'),
         },
         { type: 'variables', stream_seq: 2, run_id: '1', variables: makeVariablesReady('unknown') },
         {
@@ -2607,7 +2597,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
             file: 'flood.yaml',
             last_seq: 2143,
             last_t_ms: 21_430,
-            variables: makeVariablesOff('ended'),
+            variables: makeVariablesEmpty('ended'),
           },
           replay: { after_stream_seq: 20 },
         }),

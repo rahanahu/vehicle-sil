@@ -866,7 +866,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       });
     }
 
-    it.each(['ready', 'off'] as const)(
+    it.each(['ready'] as const)(
       'requires both a real stop point and the same catalog (%s)',
       async (catalog) => {
         const rig = await open();
@@ -896,6 +896,31 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         rig.http.expectNone('api/stop-session');
       },
     );
+
+    it('never takes a legacy variables state `off` as a ready catalog (protocol 6 has no `off`)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+      let completed = false;
+      const pending = rig.front.run
+        .start({ start_paused: true }, { file: 'sim.yaml', waitUntil: 'ready' })
+        .then((handle) => {
+          completed = true;
+          return handle;
+        });
+      await registerPausedStart(rig);
+      await rig.deliver(event(pausedAt(2, 0, 1, { holding: true }), 'r1'), varsMsg('r1', 'off'));
+      expect(getLowClient(rig.front).variables.state.get()).toMatchObject({
+        status: 'off',
+        run_id: 'r1',
+      });
+      expect(completed).toBe(false);
+      // The same run's real catalog still completes the wait
+      await rig.deliver(varsMsg('r1', 'ready'));
+      expect((await pending).target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+      expect(completed).toBe(true);
+      rig.http.expectNone('api/time');
+      rig.http.expectNone('api/stop-session');
+    });
 
     it.each([
       'offline',

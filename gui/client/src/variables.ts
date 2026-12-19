@@ -236,7 +236,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     instanceChanged: boolean,
   ): () => void {
     if (instance !== null) this.instanceId = instance;
-    return this.prepareEnter(sessionId, instanceChanged, sessionId === null ? 'off' : 'unknown');
+    return this.prepareEnter(sessionId, instanceChanged, 'unknown');
   }
 
   /**
@@ -336,7 +336,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
                 notifyOperations = this.prepareOperations(currentOps, listed, sameIdentity);
               }
               const next = readVariables(variables, id);
-              if (next.status === 'ended' || next.status === 'off' || next.status === 'failed') {
+              if (next.status === 'ended' || next.status === 'failed') {
                 this.watches.clearAwaitingRefresh();
               }
               this.stateValue.set(next);
@@ -359,7 +359,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
               }
             }
           } else {
-            this.enter(null, false, 'off');
+            this.enter(null, false, 'unknown');
             if (!hadFreshRegistration) {
               this.watches.invalidateAskedBuckets();
             }
@@ -399,7 +399,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
           }
           this.watches.ensureRegistered();
           const next = readVariables(details, id);
-          if (next.status === 'ended' || next.status === 'off' || next.status === 'failed') {
+          if (next.status === 'ended' || next.status === 'failed') {
             this.watches.clearAwaitingRefresh();
           }
           this.stateValue.set(next);

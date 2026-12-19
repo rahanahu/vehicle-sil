@@ -85,7 +85,8 @@ const FRONT_SUBSCRIBE_OPTION_FIELDS = new Set(['periodMs', 'signal', 'immediate'
 const WHY_BLOCKED: Record<Exclude<WriteBlock, 'launcher'>, string> = {
   'read-only': 'this variable is an output of the ECU: it cannot be written',
   disconnected: 'the connection to the GUI server is down: wait until it is back',
-  'not-ready': 'the variables are not available now (no run, or the run has no Control Server)',
+  'not-ready':
+    'the variables are not available now (no run, or the variables of the run are not ready)',
   ended: 'the run has ended: start a new one to write again',
   missing: 'this variable is not in the current run: check the names (ECU and variable)',
   'peer-disconnected': 'the ECU is not connected to the Control Server now',
@@ -115,7 +116,8 @@ export function noteReasonOf(condition: ValueCondition): Reason | null {
     case 'unavailable':
       return {
         code: 'unavailable',
-        message: 'the variables are not available now (no run, or the run has no Control Server)',
+        message:
+          'the variables are not available now (no run, or the variables of the run are not ready)',
       };
     case 'stale':
       return {

@@ -459,7 +459,7 @@ describe('<vsil-bus-gates>', () => {
     expect(row.dataset['reason']).toBe('ended');
 
     front.cells.status.patch({ run: 'none' });
-    front.cells.variablesState.patch({ status: 'off', run_id: null, peers: [] });
+    front.cells.variablesState.patch({ status: 'unknown', run_id: null, peers: [] });
     expect(part.dataset['empty']).toBe('true');
     expect(part.querySelectorAll('li.vsil-bus-row')).toHaveLength(0);
   });

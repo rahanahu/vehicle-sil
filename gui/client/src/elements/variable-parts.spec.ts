@@ -344,7 +344,7 @@ describe('<vsil-value>', () => {
         expectedKind: 'unavailable',
         expectedCode: 'unavailable',
         expectedEnglish:
-          'the variables are not available now (no run, or the run has no Control Server)',
+          'the variables are not available now (no run, or the variables of the run are not ready)',
       },
       {
         condition: { kind: 'stale', reading, why: 'connection' },

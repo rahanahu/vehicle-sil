@@ -17,8 +17,9 @@
 //   --expect <peer> <variable>=<value>   the variable to check after advancing
 //   --step <ms>                          the virtual time to advance (default 500)
 //
-// Variables are unavailable if the launcher has no Control Server (`vehicle_sil_launch version --json` lists no
-// control-server in features) or the GUI server has no gRPC. Then the example prints why and exits with code 1.
+// The GUI server (protocol 6) starts only with gRPC and a launcher that has a Control Server, so every run has
+// variables. If the run cannot connect to its Control Server (variables state failed or ended before ready), the
+// example prints why and exits with code 1.
 //
 // Exit codes: 0 everything as expected, 1 a value not as expected, variables unavailable, a server error or a timeout,
 // 2 usage error.
@@ -178,10 +179,6 @@ async function main() {
       1,
       `the launcher cannot be used: ${app.launcher.problems.map((p) => p.message).join("; ")}`,
     );
-  // Whether variables are available is known before the start
-  if (!app.variables.available)
-    await finish(1, `no variables: ${app.variables.reason}`);
-
   client.session.rejected.subscribe(
     (rejected) => rejected && finish(1, "the server refused the token"),
   );

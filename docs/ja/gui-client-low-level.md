@@ -258,7 +258,7 @@ const client = createClient({
   batchMs: 100, // 0..1000 ms（既定 100）。0 は各ターンをマイクロタスクで即時フラッシュ
   watchPeriodMs: 100, // 20..60_000 ms（既定 100）。変数 watch の既定間隔
 });
-await client.loadApp(); // サーバーの情報（起動時のファイル、範囲、変数を使えるか）
+await client.loadApp(); // サーバーの情報（起動時のファイル、範囲、バージョン）
 client.connect();
 const stop = client.session.session.subscribe((session) => {
   if (session?.result) console.log(session.result.result);
@@ -341,15 +341,14 @@ watch.close();
 
 | `status` | 意味 |
 | --- | --- |
-| `unknown` | まだ聞いていない |
-| `off` | この実行に変数はない |
+| `unknown` | 実行がない（`run_id` が `null`）、またはこの実行のことをまだ聞いていない |
 | `connecting` | 接続している途中 |
 | `ready` | 読み書きできる |
 | `failed` | 接続できなかった、拒否された |
 | `ended` | 実行が終わった（値は最後のもの） |
 
-- `off`、`connecting`、`failed` の理由は `reason`（サーバーの英語の文）です。
-- 実行を始める前に使えるかは、`client.app` の `variables`（`available`、`reason`）でわかります。
+- `connecting`、`failed` の理由は `reason`（サーバーの英語の文）です。
+- プロトコル 6 の GUI サーバーの実行はどれも Control Server を持つので、`client.app` に `variables` はなく、`off` もありません。ECU が変数を宣言しない実行は、`peers` が空の `ready` です。知らない `status`（古いサーバーの `off` など）は `ready` とみなしません。
 - 変数の定義は `peers[].variables[]`（`type`、`role`、`writable`、`builtin`、`unit`、`min`、`max`、`step`、`description`、`enum`）です。`builtin: true` は vehicle-sil が自動追加した変数（`ecu.connected`、`peer.*`、`j1939.*`、`can.*`、`lin.*`、`eth.*`）を示し、`check().participants[].variables[].builtin` と一致します。
 
 ### 値を読む（`watch`）
@@ -516,7 +515,7 @@ throttle.close();
 | `stale` | 古いかもしれない値（理由は `why`） |
 | `ended` | 終わった実行の、最後に読めた値 |
 
-`unavailable` の `status` は、実行していない、この実行に変数はない、接続している途中、接続できない、のどれかです。`stale` の `why` は次のとおりです。
+`unavailable` の `status` は、実行していない（またはその実行のことをまだ聞いていない）、接続している途中、接続できない、のどれかです。`stale` の `why` は次のとおりです。
 
 | `why` | 意味 |
 | --- | --- |

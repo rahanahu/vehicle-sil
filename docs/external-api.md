@@ -6,13 +6,13 @@ Entry index for external tools, scripts, and custom screens that integrate with 
 
 ## GUI Server API (HTTP and WebSocket)
 
-Protocol v5 (`vehicle_sil_gui: 5`) requires both `instance` and `run_id` uniformly on `POST /api/stop-session`, `POST /api/time`, and `POST /api/write`.
+Protocol v6 (`vehicle_sil_gui: 6`) requires both `instance` and `run_id` uniformly on `POST /api/stop-session`, `POST /api/time`, and `POST /api/write`. Version 6 removed `api/app.variables` and the variable state `off`: the GUI server starts only with gRPC, matching stubs and a launcher with `control-server` (see "Versioning and compatibility" in the protocol specification).
 
 Every `/api/*` request sends `Authorization: Bearer <token>`, where the token is the part after `#token=` of the URL that `vehicle-sil-gui` prints (the `url` of `--json`); the WebSocket sends it in its first message (`auth`). A server started with `--no-auth` needs neither. A `POST` and the WebSocket also send `Origin` (the server's own origin). For a `curl` check in CI (`GET /api/dashboard`), see "Dashboard files" in [gui-screens.md](gui-screens.md#dashboard-files).
 
 | Resource | Path | Contents |
 |---|---|---|
-| Protocol specification | [gui/protocol/README.md](../gui/protocol/README.md) | Authoritative HTTP and WebSocket Protocol v5 (`vehicle_sil_gui: 5`) spec: auth, Origin, run targeting (`instance` + `run_id`), `/api/time`, `/api/stop-session`, `/api/write`, reconnect replay, behavioral ordering invariants, and limits |
+| Protocol specification | [gui/protocol/README.md](../gui/protocol/README.md) | Authoritative HTTP and WebSocket Protocol v6 (`vehicle_sil_gui: 6`) spec: auth, Origin, run targeting (`instance` + `run_id`), `/api/time`, `/api/stop-session`, `/api/write`, reconnect replay, behavioral ordering invariants, and limits |
 | OpenAPI 3.1.0 (covering all `/api/*` HTTP operations) | `build/gui-protocol/openapi.yaml` (generated) | Offline-generated machine-readable contract for all `/api/*` HTTP operations (for example `TimeCommandRequest` with required `run_id` and `instance`, `TimeCommandAck`, `ScenarioSaveRequest`/`ScenarioSaveResponse`, `CanMonitorStartRequest`/`CanMonitorResponse`, `ErrorResponse`, status codes, `/api/runs/{run_id}/can/{summary,frames,buckets,latest,j1939/messages,exports}`, and `/api/can-codecs*`); also bundled as `protocol/openapi.yaml` in the prebuilt tools archive |
 | WebSocket server frames schema | `build/gui-protocol/schemas/ws-server.schema.json` (generated) | Draft 2020-12 JSON Schema for every server-to-client WebSocket frame (`hello`, `synced`, `session`, `event`, `allowed`, `runtime`, `variables`, `values`, `operation`, `availability`, `dropped`, `resync`, `error`, `can_status`, `can_frames`) |
 | WebSocket client frames schema | `build/gui-protocol/schemas/ws-client.schema.json` (generated) | Draft 2020-12 JSON Schema for every client-to-server WebSocket frame (`auth`, `watch`, `unwatch`, `watch_can`, `unwatch_can`) |

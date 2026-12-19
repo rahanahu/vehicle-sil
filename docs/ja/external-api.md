@@ -6,13 +6,13 @@ GUI サーバー API、ランチャー CLI / イベント、Control API、およ
 
 ## GUI サーバー API（HTTP と WebSocket）
 
-プロトコル v5（`vehicle_sil_gui: 5`）では `POST /api/stop-session`、`POST /api/time`、`POST /api/write` のすべてで `instance` と `run_id` の両方を必須としています。
+プロトコル v6（`vehicle_sil_gui: 6`）では `POST /api/stop-session`、`POST /api/time`、`POST /api/write` のすべてで `instance` と `run_id` の両方を必須としています。バージョン 6 では `api/app.variables` と変数の状態 `off` を削除しました。GUI サーバーは gRPC、一致するスタブ、`control-server` を持つランチャーがそろったときだけ起動します（プロトコル仕様の「バージョンと互換性」）。
 
 `/api/*` へのすべての要求は `Authorization: Bearer <token>` を送ります。トークンは、`vehicle-sil-gui` が表示する URL（`--json` の `url`）の `#token=` の後の部分です。WebSocket では最初のメッセージ（`auth`）で送ります。`--no-auth` で起動したサーバーには、どちらも要りません。`POST` と WebSocket は `Origin`（サーバー自身の origin）も送ります。CI で `curl` を使う確認（`GET /api/dashboard`）は、[gui-screens.md](gui-screens.md#ダッシュボードのファイル) の「ダッシュボードのファイル」にあります。
 
 | リソース | パス | 内容 |
 |---|---|---|
-| プロトコル仕様 | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) | HTTP・WebSocket プロトコル v5（`vehicle_sil_gui: 5`）の正本仕様: 認証・Origin・実行の対象指定（`instance` + `run_id`）・`/api/time`・`/api/stop-session`・`/api/write`・再接続リプレイ・順序などの振る舞い不変条件・上限 |
+| プロトコル仕様 | [gui/protocol/README.ja.md](../../gui/protocol/README.ja.md) | HTTP・WebSocket プロトコル v6（`vehicle_sil_gui: 6`）の正本仕様: 認証・Origin・実行の対象指定（`instance` + `run_id`）・`/api/time`・`/api/stop-session`・`/api/write`・再接続リプレイ・順序などの振る舞い不変条件・上限 |
 | OpenAPI 3.1.0（すべての `/api/*` HTTP 操作を収録） | `build/gui-protocol/openapi.yaml`（生成物） | すべての `/api/*` HTTP 操作を網羅するオフライン生成の機械可読契約（例: `run_id` と `instance` を必須とする `TimeCommandRequest`、`TimeCommandAck`、`ScenarioSaveRequest`/`ScenarioSaveResponse`、`CanMonitorStartRequest`/`CanMonitorResponse`、`ErrorResponse`、ステータスコード、`/api/runs/{run_id}/can/{summary,frames,buckets,latest,j1939/messages,exports}`、および `/api/can-codecs*`）。ビルド済みツールアーカイブでは `protocol/openapi.yaml` として同梱 |
 | WebSocket サーバーフレームスキーマ | `build/gui-protocol/schemas/ws-server.schema.json`（生成物） | サーバーからクライアントへのすべての WebSocket フレーム（`hello`、`synced`、`session`、`event`、`allowed`、`runtime`、`variables`、`values`、`operation`、`availability`、`dropped`、`resync`、`error`、`can_status`、`can_frames`）の Draft 2020-12 JSON Schema |
 | WebSocket クライアントフレームスキーマ | `build/gui-protocol/schemas/ws-client.schema.json`（生成物） | クライアントからサーバーへのすべての WebSocket フレーム（`auth`、`watch`、`unwatch`、`watch_can`、`unwatch_can`）の Draft 2020-12 JSON Schema |

@@ -568,7 +568,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 | `unsupported` | クライアント | `pause`、`resume`、`step`、`run_until`、`speed`（および変数の `write`） | この実行の `state` イベントがランチャーからまだ届いていない、または `state.allowed` にその操作の項目がない。 |
 | `refused` | クライアント（フォールバック） | 任意 | サーバーまたはランチャーの `allowed` が `reason` コードなしで `ok: false` を返した場合のフォールバック。 |
 
-変数の書き込み（`front.variable(ref).get().why.code` / `state.allowed.write`）では、ランチャーが `scenario-running`（`after_scenario: 'pause'` で合格引き継ぎされるまでのシナリオ実行中）と `no-control-server`（実行に Control Server がない）も返します。不正な引数でコマンドを送った場合はランチャーから `out-of-range`、`missing-argument`、`not-a-time-command` で拒否されることもあります（[simulation-events.md](simulation-events.md#理由のコード) の「理由のコード」）。
+変数の書き込み（`front.variable(ref).get().why.code` / `state.allowed.write`）では、ランチャーが `scenario-running`（`after_scenario: 'pause'` で合格引き継ぎされるまでのシナリオ実行中）と `no-control-server`（ランチャーの実行に Control Server がない。GUI サーバーが始める実行は必ず持つので、画面には通常届きません）も返します。不正な引数でコマンドを送った場合はランチャーから `out-of-range`、`missing-argument`、`not-a-time-command` で拒否されることもあります（[simulation-events.md](simulation-events.md#理由のコード) の「理由のコード」）。
 
 **`controls.*.caution.code`（`ok` が `true` だが事前に知らせるべき注意があるとき）:**
 

@@ -319,7 +319,7 @@ describe('watchVariables', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 5,
+        vehicle_sil_gui: 6,
         version: '0.1.0',
         instance: 'x',
         stream_seq: streamSeq++,
@@ -469,7 +469,7 @@ describe('watchVariables', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 5,
+        vehicle_sil_gui: 6,
         version: '0.1.0',
         instance: 'x',
         stream_seq: streamSeq++,
@@ -895,7 +895,7 @@ describe('watchVariables', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 5,
+        vehicle_sil_gui: 6,
         version: '0.1.0',
         instance: 'x',
         stream_seq: streamSeq++,

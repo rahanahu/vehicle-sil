@@ -1006,7 +1006,6 @@ export class VariablesPage {
     }
     const status = this.variables.status();
     const reason = this.variables.reason();
-    const app = this.info.variables();
     const session = this.server.session();
     // 書けるかどうかはランチャーが言う。client が読んだまま（launcherAnswer。部品の bind と同じ値）を写す
     const write = launcherAnswer(session?.launcherState ?? null, 'write').reason;
@@ -1068,16 +1067,7 @@ export class VariablesPage {
         }
         return null;
       case 'ended':
-        if (this.variables.isShowingOtherConfig()) {
-          if (app && !app.available) {
-            return {
-              text: $localize`このランチャーか GUI サーバーでは、ECU の変数を読み書きできません:`,
-              english: app.reason,
-              tone: 'warn',
-            };
-          }
-          return null;
-        }
+        if (this.variables.isShowingOtherConfig()) return null;
         return {
           text: $localize`実行は終わりました。最後に読めた値を出しています。書くことはできません。`,
           english: reason,
@@ -1096,21 +1086,7 @@ export class VariablesPage {
           tone: 'warn',
         };
       default:
-        // 実行がない、またはこの実行に変数がない: 始めても使えないなら、その理由を出す
-        if (app && !app.available) {
-          return {
-            text: $localize`このランチャーか GUI サーバーでは、ECU の変数を読み書きできません:`,
-            english: app.reason,
-            tone: 'warn',
-          };
-        }
-        if (this.variables.session() !== null && status === 'off') {
-          return {
-            text: $localize`この実行では、ECU の変数を読み書きできません:`,
-            english: reason,
-            tone: 'warn',
-          };
-        }
+        // 実行がない、またはこの実行の変数の状態をまだ聞いていない（unknown）。知らない状態も準備完了として扱わない
         return null;
     }
   });

@@ -34,9 +34,9 @@ describe('the condition of a value and whether it can be written', () => {
   const base = { status: 'ready', known: true, connected: true, peerConnected: true } as const;
 
   it('tells a value that is missing, waited for, live, of a stopped time, old or the last of a run', () => {
-    expect(valueCondition({ ...base, status: 'off', known: false, reading: undefined }).kind).toBe(
-      'unavailable',
-    );
+    expect(
+      valueCondition({ ...base, status: 'unknown', known: false, reading: undefined }).kind,
+    ).toBe('unavailable');
     expect(valueCondition({ ...base, known: false, reading: undefined }).kind).toBe('missing');
     expect(valueCondition({ ...base, reading: undefined }).kind).toBe('waiting');
     expect(valueCondition({ ...base, reading }).kind).toBe('live');
@@ -193,11 +193,14 @@ describe('the condition of a value and whether it can be written', () => {
       ),
     ).toBe(false);
     expect(
-      sameCondition({ kind: 'unavailable', status: 'off' }, { kind: 'unavailable', status: 'off' }),
+      sameCondition(
+        { kind: 'unavailable', status: 'unknown' },
+        { kind: 'unavailable', status: 'unknown' },
+      ),
     ).toBe(true);
     expect(
       sameCondition(
-        { kind: 'unavailable', status: 'off' },
+        { kind: 'unavailable', status: 'unknown' },
         { kind: 'unavailable', status: 'failed' },
       ),
     ).toBe(false);
@@ -284,7 +287,7 @@ describe('the condition of a value and whether it can be written', () => {
       { peer: 'Pump', name: 'pump.actual_outpu' },
     ];
 
-    // Not authoritative yet -> never warn during startup, connection wait, off, or failed
+    // Not authoritative yet -> never warn during startup, connection wait, or failed (nor for a legacy `off`)
     for (const status of ['unknown', 'connecting', 'off', 'failed'] as const) {
       expect(missingVariables(typoRefs, { ...baseState, status })).toEqual([]);
     }

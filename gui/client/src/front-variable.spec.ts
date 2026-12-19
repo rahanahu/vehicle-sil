@@ -1026,7 +1026,7 @@ describe('the front door: a variable', () => {
         [{ kind: 'waiting' }, 'waiting'],
         [{ kind: 'missing' }, 'missing'],
         [{ kind: 'ended', reading }, 'ended'],
-        [{ kind: 'unavailable', status: 'off' }, 'unavailable'],
+        [{ kind: 'unavailable', status: 'unknown' }, 'unavailable'],
         [{ kind: 'stale', reading, why: 'connection' }, 'stale-connection'],
         [{ kind: 'stale', reading, why: 'reconnecting' }, 'stale-reconnecting'],
         [{ kind: 'stale', reading, why: 'peer' }, 'stale-peer'],

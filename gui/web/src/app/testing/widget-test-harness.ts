@@ -95,7 +95,7 @@ export function engineProtocol(schema: object[]) {
     instance = 'x',
   ) => ({
     type: 'hello',
-    vehicle_sil_gui: 5,
+    vehicle_sil_gui: 6,
     version: '0.1.0',
     instance,
     runtime: RUNTIME,

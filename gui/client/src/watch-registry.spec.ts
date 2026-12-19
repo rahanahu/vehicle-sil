@@ -585,7 +585,7 @@ describe('WatchRegistry (O(1) 3,000-key bounds, watch_id gating, re-entrancy, he
         run_id: null,
         last_seq: null,
       });
-      expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'off' });
+      expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'unknown' });
       expect(watchMessages().slice(countBeforeNull)).toHaveLength(0);
 
       // Next session starts -> each period bucket is re-registered ONCE (never skipped by stale askedKey).

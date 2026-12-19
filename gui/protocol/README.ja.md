@@ -18,7 +18,7 @@ GUI サーバー（`gui/server`）の HTTP と WebSocket の API の、公開す
 
 ## バージョンと互換性
 
-API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバーは `GET api/app` のレスポンス、WebSocket の `hello`、`--json` で起動したときの 1 行に書きます。
+API のバージョンは `vehicle_sil_gui`（今は 6）です。サーバーは `GET api/app` のレスポンス、WebSocket の `hello`、`--json` で起動したときの 1 行に書きます。
 
 | 変更 | バージョン | 読む側がすること |
 |---|---|---|
@@ -27,6 +27,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 
 - 無視するか通すものは、知らないフィールド、知らない `type`、知らないイベント（`event`）、知らない `code` と、値の集合が増えうるフィールド（`phase`、`state`、`result` など）の知らない値です。
 - バージョンが違うときは、待っても直らないので再接続しません。ライブラリは `api/app` で `ProtocolError`、`hello` で `session.incompatible` を立てて止まります。
+- **バージョン 6（5 から）**: GUI サーバーは常に gRPC と `control-server` を持つランチャーで動くので、`api/app` に `variables`（`available`、`reason`）はなく、変数の `state` に `off` はありません。`--no-variables` もなくなりました。バージョン 5 のクライアントとバージョン 6 のサーバーは互いに拒否します。両方を一緒に更新してください。
 - **受信し直すもの**: WebSocket のメッセージが JSON として読めない、または `hello` と `session` の要約の中心のフィールド（`id`、`state`、`launcher`、`stop`）が読めないときは、何が抜けたかわからないので、再接続して `hello` から受信し直します。要約を正とします。続けて起きるたびに、再接続するまでの間隔を延ばします。
 - ランチャーのイベント（`event` の中身）は、ランチャーの `serve [--once]` の Events v4 ストリーム（`hello` の `vehicle_sil_events: 4`）の形そのままです（[docs/simulation-events.md](../../docs/ja/simulation-events.md)）。
 - ランチャーのオブジェクト（要約と `api/check` のチェックと実行の結果、指摘、ランチャーのイベント）は、キーをすべて中継します。クライアントのライブラリは、画面に要るキーに型を付け、ランチャーのオブジェクト全体を `raw` に残します（[docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md#ランチャーのキーraw) の「ランチャーのキー（`raw`）」）。
@@ -79,7 +80,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 
 | リクエスト | レスポンス | 例 |
 |---|---|---|
-| `GET api/app` | サーバーとランチャーの情報、変数を読み書きできるか、上限 | `app.json` |
+| `GET api/app` | サーバーとランチャーの情報、上限 | `app.json` |
 | `GET api/configs` | root の下の `.yaml` / `.yml` の一覧 | `configs.json` |
 | `GET api/config?file=<configuration file>` | ファイルの文と、そのバイト列の SHA-256: `{file, text, stamp}`（下の「構成ファイルの文」） | `config.json` |
 | `POST api/check` `{file, vehicle_sil_run_request, disable, enable, manual, record, record_after_fail_ms, record_events, record_can, can_max_bytes, scenario, case, after_scenario, variant, params, strict, connect, time_policy, speed, start_paused, stop_at_ms, late_tolerance_ms}` | `{file, disable, manual, scenario, exit_code, check}` | `check-*.json` |
@@ -117,7 +118,7 @@ API のバージョンは `vehicle_sil_gui`（今は 5）です。サーバー�
 | `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | 選択した Raw CAN フレームまたは再構成 J1939 メッセージを該当バスの登録済みコーデックでデコードする（`codec_revision` を含む `CanCodecDecodeResponse`） | — |
 | `POST api/can-codecs/decode-batch` `{items: [{kind: "raw" \| "j1939", ...}, ...], max_signals?: 1..64}` | 最大 2,000 件の Raw CAN フレーム／再構成 J1939 メッセージの行要約を入力順のまま単一 C ABI バッチで一括デコードする（`{codec_revision, items: [CanRowDecodeSummary \| null, ...]}`） | — |
 
-- `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、変数を読み書きできるか（`variables`: `available`、できない理由 `reason`）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
+- `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
 - `api/write` は下の「ECU の変数」、`api/runs/<run_id>/can/exports` は下の「保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）」、`api/can-monitor` は下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」、`api/can-codecs*` は下の「ランタイム CAN／J1939 信号デコード（`api/can-codecs*`）」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
@@ -328,7 +329,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 - `api/check`（`text` なし）と `api/run` は実行意図のフィールドを共有します: `file`、`$schema`、`vehicle_sil_run_request`、`scenario`、`case`、`after_scenario`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`disable`、`enable`、`manual`、`strict`、`connect`、`time_policy`、`speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`。加えて `api/run` は GUI 専用の `reset_from_current`、`requires_step0`、`if_current`（`{instance, run_id}`）を受け付けます（`api/check` では 400 `invalid-field` で拒否）。`text` があるとき、`api/check` が受けるのは `file`、`$schema`、`vehicle_sil_run_request`、`variant`、`strict`、`text` だけです。`api/describe` は `file` と `variant` を受けます。`POST api/config` は `file`、`text`、`stamp` を受けます（`stamp` は必須で、`null` でもよい）。`POST api/scenario` は `file`、`text`、任意の `overwrite` を受けます。`api/connections` は `file` と `network` を受けます。ほかのフィールド（打ち間違い、実行をする側のキー）と `null` は 400 `invalid-field` で、メッセージに未知のフィールドをすべてと、そのリクエストが受けるフィールドの一覧が入ります。フィールドが気づかれずに無視されることはありません。
 - `invalid-field` の対象: `speed`、`start_paused`、`stop_at_ms`、`late_tolerance_ms`、`if_current`（`api/run` 上の不正値、および `api/check` への指定）、`after_scenario`（`scenario` なしの `"pause"` や `stop_at_ms` との併用も含む）、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`、`variant`、`params`、`enable`、`strict`、`connect`、`time_policy`、`network`、`force`、`disable`、`manual`（同じ名前を 2 度も）、`api/stop-session`・`api/time`・`api/write` の `run_id` と `instance`、`api/time` の `command`、`ms`、`at_ms`、`value`、`id`、`if_time_epoch`、`wait`、`wait_timeout_ms`、`api/write` の `writes`、`at_ms`、`late` と、変数の型か範囲に合わない値です。変数の値のときは、`detail` に `{peer, name}` が入ります。
-- `unsupported` の対象: `control-server` を持たないのに `api/write` を送った場合、または `can-monitor` を持たないのに `POST api/can-monitor` を送った場合。（サーバーは起動時に `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants` を必須として確かめるので、`api/time` にこの場合はありません。）
+- `unsupported` の対象: `can-monitor` を持たないのに `POST api/can-monitor` を送った場合。（`control-server` を持たないランチャーでは、サーバーが起動しません。）（サーバーは起動時に `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants` を必須として確かめるので、`api/time` にこの場合はありません。）
 
 例のファイルは次のとおりです。ほかのコードは、GUI サーバーのテストの中で確認します。
 
@@ -545,7 +546,7 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 
 ## ECU の変数
 
-ランチャーが Control Server を持つとき（`api/app` の `variables.available`）、GUI サーバーは実行ごとにその Control Server に接続し、ECU が宣言した変数を読み書きします。持たないランチャー、gRPC のない GUI サーバー、`--no-variables` では、`variables.state` が `off` で、理由が `reason` にあります。例は `ws-variables.json`（一覧、watch、始まる前の書き込み、ステップ実行、終わり）と `ws-variables-failed.json`（接続できない）です。
+GUI サーバーは、gRPC、一致する生成スタブ、`features` に `control-server` を持つランチャーがそろったときだけ起動します。実行ごとにランチャーの Control Server に接続し、ECU が宣言した変数を読み書きします。実行がないときは要約がなく（`session` が `null`）、クライアントのライブラリは `run_id: null`、状態 `unknown` とします。例は `ws-variables.json`（一覧、watch、始まる前の書き込み、ステップ実行、終わり）と `ws-variables-failed.json`（接続できない）です。
 
 ### 状態と一覧（要約の `variables`、`variables` の通知）
 
@@ -554,7 +555,7 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 | フィールド | 内容 |
 |---|---|
 | `state` | 変数の機能の状態（下の表）。値は増えることがある |
-| `reason` | `off`、`connecting`、`failed` の理由（人向けの英語の文。なければ `null`） |
+| `reason` | `connecting`、`failed` の理由（人向けの英語の文。なければ `null`） |
 | `peers` | `[{"name", "connected", "variables": [...]}]`。Control Server が知っている participant（変数のないものも） |
 | `peers[].variables[]` | `{"name", "type", "role", "writable", "builtin", "unit", "min", "max", "step", "description", "enum", "availability"}` |
 | `peers_omitted`、`variables_omitted` | 上限を超えたので入れていない participant と変数の数 |
@@ -564,12 +565,12 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 
 | `state` | 意味 |
 |---|---|
-| `off` | この実行に変数はない |
 | `connecting` | Control Server に接続しようとしている（切断されて再接続している間も） |
 | `ready` | 読み書きできる |
 | `failed` | 接続できなかった、拒否された |
 | `ended` | 実行が終わった。最後に読めた値が残っている |
 
+- ECU が変数を宣言しない実行は、一覧が空の `ready` です。読む側は、知らない `state`（バージョン 5 の `off` など）を `ready` とみなしません。
 - `reason` は、`ended` では、実行の終わりより前に接続が切断されていたとき（値が終わりのものより古いかもしれない）だけ入ります。
 - `peers[].connected` は、その ECU がいま接続しているかです。
 - `type` は `bool`、`integer`、`real`、`enum` です。
@@ -877,11 +878,11 @@ GUI サーバーは、サーバー単位・ネットワーク（バス）単位�
 | 操作 | 扱い |
 |---|---|
 | 止めた状態で始める（`start_paused: true`） | ランチャーが断る: 422 `check-failed`（`api/run`）、`usage` の結果（`api/check`） |
-| 変数を読む | ランチャーの `features` に `control-server` があれば読める |
+| 変数を読む | 読める |
 | `api/write` | 引き継ぎ成立（`handed_over: true`）までは 409 `scenario-running` で拒否する |
 | 時間のコマンド（`api/time`）と停止 | ふつうの実行と同じ |
 
-- `control-server` があれば、サーバーは `--control` を付けます（書き込みはランチャーも再生中は拒否し、引き継ぎ成立後に許可します）。なければ、`--control` を付けず、変数の状態は `off` で、`reason` に理由が入ります。
+- サーバーは常に `--control` を付けます（書き込みはランチャーも再生中は拒否し、引き継ぎ成立後に許可します）。
 - 時間のコマンドと停止は、ランチャーの標準入力に書きます。Control Server がシナリオの実行中にクライアントに対して拒否する `Pause`、`Step`、`SetSpeed` などとは別で、ランチャーは受け付けます。
 
 ### シナリオのイベントと要約
@@ -924,7 +925,7 @@ GUI サーバーは、実行ごとに、自分を通した書き込み（`api/wr
 
 | フィールド | 内容 |
 |---|---|
-| `available` | この実行で覚えているか（変数のない実行と、シナリオの実行では `false`。`reason` が理由） |
+| `available` | この実行で覚えているか（シナリオの実行では `false`。`reason` が理由） |
 | `reason` | `available` が `false` の理由か、`yaml` が `null` の理由（まだ反映された書き込みがない、など） |
 | `writes` | YAML に入れた値の数 |
 | `steps` | 手順（`set`）の数 |

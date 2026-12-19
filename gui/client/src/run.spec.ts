@@ -81,7 +81,7 @@ describe('RunControl', () => {
     const summary = runningSummary(id);
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '0.7.0',
       instance,
       stream_seq: 1,
@@ -186,7 +186,7 @@ describe('RunControl', () => {
     const summary = runningSummary('1');
     const hello = (instance: string) => ({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '0.7.0',
       instance,
       stream_seq: 1,
@@ -470,7 +470,7 @@ describe('RunControl', () => {
     const summary = runningSummary('1');
     sock2.send({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '0.7.0',
       instance: 'test-instance',
       stream_seq: 1,
