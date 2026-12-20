@@ -20,6 +20,7 @@ import {
   GET_SETTLED,
   InternalQueuedOperation,
   ON_SETTLED,
+  OperationPeer,
   OperationView,
   QueuedOperation,
   REQUIRE_ALL_QUEUED,
@@ -187,6 +188,60 @@ function peerStepMs(session: SessionView | null, peerName: string, timeStepMs: n
 
 function isSettledPeerState(state: string | undefined): boolean {
   return state !== undefined && state !== 'sent' && state !== 'queued' && state !== 'disconnected';
+}
+
+function peerStateRank(state: string): number {
+  if (isSettledPeerState(state)) return 3;
+  if (state === 'queued' || state === 'disconnected') return 2;
+  if (state === 'sent') return 1;
+  return 0;
+}
+
+function opStateRank(state: string): number {
+  if (state === 'queued') return 2;
+  if (state === 'sent') return 1;
+  return 0;
+}
+
+/**
+ * Monotonically merges two views of the same `(run_id, seq)` operation without rewinding `done: true`
+ * to `done: false`, rewinding a settled/more-progressed peer state to an earlier state, or dropping
+ * known peer entries. Prefers `preferred` (WebSocket) on ties.
+ */
+function mergeOperationView(
+  preferred: OperationView | undefined | null,
+  fallback: OperationView | undefined | null,
+): OperationView | null {
+  if (!preferred) return fallback ?? null;
+  if (!fallback) return preferred;
+  const peers: Record<string, OperationPeer> = {};
+  const names = new Set([...Object.keys(fallback.peers), ...Object.keys(preferred.peers)]);
+  for (const name of names) {
+    const a = preferred.peers[name];
+    const b = fallback.peers[name];
+    if (!a) {
+      peers[name] = b!;
+    } else if (!b) {
+      peers[name] = a;
+    } else {
+      peers[name] = peerStateRank(a.state) >= peerStateRank(b.state) ? a : b;
+    }
+  }
+  const done = preferred.done || fallback.done;
+  const state = preferred.done
+    ? preferred.state
+    : fallback.done
+      ? fallback.state
+      : opStateRank(preferred.state) >= opStateRank(fallback.state)
+        ? preferred.state
+        : fallback.state;
+  return {
+    run_id: preferred.run_id,
+    seq: preferred.seq,
+    state,
+    done,
+    peers,
+  };
 }
 
 export interface WriteTrackerHost {
@@ -411,9 +466,12 @@ export class WriteTracker {
         latest = operations.find((o) => o.seq === tracker.seq && o.run_id === tracker.session);
       }
       if (latest) {
-        tracker.lastOperation = latest;
-        if (latest.done) {
-          this.settleTracker(tracker, latest);
+        const merged = mergeOperationView(latest, tracker.lastOperation);
+        if (merged) {
+          tracker.lastOperation = merged;
+          if (merged.done) {
+            this.settleTracker(tracker, merged);
+          }
         }
       }
     }
@@ -920,13 +978,18 @@ export class WriteTracker {
             return;
           }
           const opSeq = seq as number;
+          const rawAnswerOp =
+            isObject(answer) && answer['operation_record'] !== undefined
+              ? readOperation(answer['operation_record'], answered)
+              : null;
+          const answerOp = rawAnswerOp && rawAnswerOp.seq === opSeq ? rawAnswerOp : null;
           const linkChanged = this.currentLinkEpoch() !== flight.linkEpoch;
           const runChanged =
             answered !== flight.session ||
             this.host.getState().run_id !== flight.session ||
             this.host.getEpoch() !== flight.epoch;
           if (linkChanged || runChanged) {
-            const knownOp: OperationView = {
+            const knownOp: OperationView = answerOp ?? {
               run_id: answered,
               seq: opSeq,
               state: 'unknown',
@@ -952,54 +1015,47 @@ export class WriteTracker {
             preArrivedSnapshot?.get(opSeq) ??
             this.findOperation(flight.session, opSeq) ??
             summary?.operations.find((o) => o.seq === opSeq && o.run_id === flight.session);
-          if (already?.done && already.state !== 'applied') {
-            reject(failedWriteError(already));
+          const known = mergeOperationView(already, answerOp);
+          if (known?.done && known.state !== 'applied') {
+            reject(failedWriteError(known));
             return;
           }
           if (
             options?.[REQUIRE_ALL_QUEUED] &&
             (!isObject(answer) || answer['all_queued'] !== true)
           ) {
-            const answerOp =
-              !already && isObject(answer) && isObject(answer['peers'])
-                ? readOperation(
-                    {
-                      seq: opSeq,
-                      state: typeof answer['status'] === 'string' ? answer['status'] : 'unknown',
-                      done: false,
-                      peers: answer['peers'],
-                    },
-                    answered,
-                  )
-                : null;
             reject(
               new WriteError(
                 'no-answer',
                 `not all targets confirmed receipt of write ${opSeq}; some values may still take effect`,
                 'write-not-queued',
-                already ??
-                  answerOp ?? {
-                    run_id: answered,
+                known ?? {
+                  run_id: answered,
+                  seq: opSeq,
+                  state: 'unknown',
+                  done: false,
+                  peers: {},
+                },
+              ),
+            );
+            return;
+          }
+          const lostErr = !known?.done && summary ? lost(opSeq, summary) : null;
+          const initialSettled: OperationView | WriteError | null = known?.done
+            ? known
+            : lostErr
+              ? new WriteError(
+                  lostErr.kind,
+                  lostErr.message,
+                  lostErr.code,
+                  known ?? {
+                    run_id: flight.session,
                     seq: opSeq,
                     state: 'unknown',
                     done: false,
                     peers: {},
                   },
-              ),
-            );
-            return;
-          }
-          const lostErr = !already?.done && summary ? lost(opSeq, summary) : null;
-          const initialSettled: OperationView | WriteError | null = already?.done
-            ? already
-            : lostErr
-              ? new WriteError(lostErr.kind, lostErr.message, lostErr.code, {
-                  run_id: flight.session,
-                  seq: opSeq,
-                  state: 'unknown',
-                  done: false,
-                  peers: {},
-                })
+                )
               : null;
           const activeSessionView = this.host.clock?.session.get() ?? null;
           const sameSessionView =
@@ -1018,7 +1074,7 @@ export class WriteTracker {
             enqueueClock,
             anchorSimMs,
             defaultTimeoutMs: flight.defaultTimeoutMs,
-            lastOperation: already ?? null,
+            lastOperation: known ?? null,
             settled: initialSettled,
             waiters: new Set(),
             doneListeners: new Set(),

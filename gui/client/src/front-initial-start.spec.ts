@@ -1194,4 +1194,942 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
       }
     });
   });
+
+  describe('PR #830 follow-up: order-independent WriteResponse operation_record diagnostics (Finding 2)', () => {
+    const twoPeers = () => [
+      makePeer('Engine', [makeVar('k_p', { type: 'real', min: 0, max: 10 })]),
+      makePeer('Receiver', [makeVar('k_p', { type: 'real', min: 0, max: 10 })]),
+    ];
+
+    const partialOpRecord = (seq: number) => ({
+      seq,
+      state: 'queued',
+      done: false,
+      peers: {
+        Engine: {
+          state: 'queued',
+          applied_at_ms: null,
+          late: false,
+          reason: null,
+          applied_writes: null,
+          failed_write: null,
+        },
+        Receiver: {
+          state: 'rejected',
+          applied_at_ms: null,
+          late: false,
+          reason: 'queue full',
+          applied_writes: 0,
+          failed_write: 0,
+        },
+      },
+    });
+
+    const fullRejectOpRecord = (seq: number) => ({
+      seq,
+      state: 'rejected',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'rejected',
+          applied_at_ms: null,
+          late: false,
+          reason: 'param locked',
+          applied_writes: 0,
+          failed_write: 0,
+        },
+        Receiver: {
+          state: 'rejected',
+          applied_at_ms: null,
+          late: false,
+          reason: 'queue full',
+          applied_writes: 0,
+          failed_write: 0,
+        },
+      },
+    });
+
+    async function stageTwoPeerRun(rig: Awaited<ReturnType<typeof open>>, runId: string) {
+      await syncIdle(rig);
+      const startP: Promise<ActionError> = rig.front.run
+        .start({}, { file: 'sim.yaml', parameters: { 'Engine.k_p': 2, 'Receiver.k_p': 3 } })
+        .then(
+          () => {
+            throw new Error(`expected start for ${runId} to reject`);
+          },
+          (e: unknown) => e as ActionError,
+        );
+      rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: runId });
+      await rig.deliver(
+        { type: 'session', session: summary({ phase: 'waiting' }, runId) },
+        event(holdingState(2, 1), runId),
+        makeVarsMsg(runId, { state: 'ready', initial: { state: 'ready' }, peers: twoPeers() }),
+      );
+      await rig.turn();
+      return { startP, writeReq: rig.http.expectOne('api/write') };
+    }
+
+    it('preserves identical per-ECU partial-receipt diagnostics on both HTTP-first and WS-first arrival', async () => {
+      // 1. HTTP-first partial receipt
+      let httpFirstErr: ActionError;
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const { startP, writeReq } = await stageTwoPeerRun(rig, 'r-part-http');
+        const opRecord = partialOpRecord(31);
+        writeReq.flush({
+          run_id: 'r-part-http',
+          operation: 31,
+          all_queued: false,
+          operation_record: opRecord,
+        });
+        httpFirstErr = await startP;
+        expect(httpFirstErr).toMatchObject({
+          code: 'write-not-queued',
+          outcome: 'unknown',
+          detail: { run_id: 'r-part-http', stage: 'stage', seq: 31 },
+          operation: {
+            run_id: 'r-part-http',
+            seq: 31,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: {
+                state: 'queued',
+                applied_at_ms: null,
+                late: false,
+                reason: null,
+                applied_writes: null,
+                failed_write: null,
+              },
+              Receiver: {
+                state: 'rejected',
+                applied_at_ms: null,
+                late: false,
+                reason: 'queue full',
+                applied_writes: 0,
+                failed_write: 0,
+              },
+            },
+          },
+        });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+      }
+
+      // 2. WS-first partial receipt
+      let wsFirstErr: ActionError;
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const { startP, writeReq } = await stageTwoPeerRun(rig, 'r-part-ws');
+        const opRecord = partialOpRecord(31);
+        await rig.deliver({ type: 'operation', run_id: 'r-part-ws', ...opRecord });
+        writeReq.flush({
+          run_id: 'r-part-ws',
+          operation: 31,
+          all_queued: false,
+          operation_record: opRecord,
+        });
+        wsFirstErr = await startP;
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+      }
+
+      expect({ ...httpFirstErr.operation, run_id: 'X' }).toEqual({
+        ...wsFirstErr.operation,
+        run_id: 'X',
+      });
+    });
+
+    it('merges WS and HTTP operation_record monotonically without ever rewinding newer WS state', async () => {
+      // 1. WS already progressed to done=true (Engine=applied, Receiver=rejected -> mixed) BEFORE older HTTP reply (Engine=queued, done=false)
+      {
+        const rig = await open();
+        const { startP, writeReq } = await stageTwoPeerRun(rig, 'r-mono-part');
+        await rig.deliver({
+          type: 'operation',
+          run_id: 'r-mono-part',
+          seq: 41,
+          state: 'mixed',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
+            Receiver: {
+              state: 'rejected',
+              applied_at_ms: null,
+              late: false,
+              reason: 'queue full',
+              applied_writes: 0,
+              failed_write: 0,
+            },
+          },
+        });
+        writeReq.flush({
+          run_id: 'r-mono-part',
+          operation: 41,
+          all_queued: false,
+          operation_record: partialOpRecord(41),
+        });
+        const err = await startP;
+        expect(err).toMatchObject({
+          code: 'mixed',
+          outcome: 'unknown',
+          operation: {
+            seq: 41,
+            state: 'mixed',
+            done: true,
+            peers: {
+              Engine: { state: 'applied', applied_at_ms: 0, applied_writes: 1 },
+              Receiver: {
+                state: 'rejected',
+                reason: 'queue full',
+                applied_writes: 0,
+                failed_write: 0,
+              },
+            },
+          },
+        });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+      }
+
+      // 2. All-queued write where WS already delivered done=true applied BEFORE older HTTP operation_record (queued, done=false)
+      {
+        const rig = await open();
+        await syncIdle(rig);
+        const startP = rig.front.run.start(
+          { start_paused: true },
+          { file: 'sim.yaml', parameters: { 'Engine.k_p': 5 }, waitUntil: 'ready' },
+        );
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-mono-ok' });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'waiting' }, 'r-mono-ok') },
+          event(holdingState(2, 1), 'r-mono-ok'),
+          makeVarsMsg('r-mono-ok', { state: 'ready', initial: { state: 'ready' } }),
+        );
+        await rig.turn();
+        const wReq = rig.http.expectOne('api/write');
+        await rig.deliver({
+          type: 'operation',
+          run_id: 'r-mono-ok',
+          seq: 42,
+          state: 'applied',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
+          },
+        });
+        wReq.flush({
+          run_id: 'r-mono-ok',
+          operation: 42,
+          all_queued: true,
+          operation_record: {
+            seq: 42,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: {
+                state: 'queued',
+                applied_at_ms: null,
+                late: false,
+                reason: null,
+                applied_writes: null,
+                failed_write: null,
+              },
+            },
+          },
+        });
+        const handle = await startP;
+        expect(handle.staged_operation?.seq).toBe(42);
+        const applied = await handle.staged_operation!.applied();
+        expect(applied).toMatchObject({
+          seq: 42,
+          state: 'applied',
+          done: true,
+          peers: { Engine: { state: 'applied', applied_at_ms: 0, applied_writes: 1 } },
+        });
+      }
+
+      // 3. Earlier WS `sent` frame followed by newer HTTP `operation_record` (Engine=queued, Receiver=rejected) upgrades monotonically
+      {
+        const rig = await open();
+        const { startP, writeReq } = await stageTwoPeerRun(rig, 'r-mono-upgrade');
+        await rig.deliver({
+          type: 'operation',
+          run_id: 'r-mono-upgrade',
+          seq: 43,
+          state: 'sent',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'sent',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+            Receiver: {
+              state: 'sent',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        });
+        writeReq.flush({
+          run_id: 'r-mono-upgrade',
+          operation: 43,
+          all_queued: false,
+          operation_record: partialOpRecord(43),
+        });
+        const err = await startP;
+        expect(err).toMatchObject({
+          code: 'write-not-queued',
+          operation: {
+            seq: 43,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: { state: 'queued' },
+              Receiver: {
+                state: 'rejected',
+                reason: 'queue full',
+                applied_writes: 0,
+                failed_write: 0,
+              },
+            },
+          },
+        });
+        rig.http.expectNone('api/time');
+      }
+    });
+
+    it('handles full rejection (HTTP-first & WS-first), lost HTTP reply, evicted operation_record, and all_queued=true + operation_record', async () => {
+      // 1. Full rejection HTTP-first and WS-first produce identical diagnostics, 0 Resume, 0 stop
+      const runFullReject = async (order: 'http-first' | 'ws-first') => {
+        const rig = await open();
+        const runId = `r-fullrej-${order}`;
+        const { startP, writeReq } = await stageTwoPeerRun(rig, runId);
+        const rec = fullRejectOpRecord(51);
+        if (order === 'ws-first') {
+          await rig.deliver({ type: 'operation', run_id: runId, ...rec });
+        }
+        writeReq.flush({
+          run_id: runId,
+          operation: 51,
+          all_queued: false,
+          operation_record: rec,
+        });
+        const err = await startP;
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        return err;
+      };
+      const rejHttp = await runFullReject('http-first');
+      const rejWs = await runFullReject('ws-first');
+      expect(rejHttp).toMatchObject({
+        code: 'rejected',
+        outcome: 'unknown',
+        operation: {
+          seq: 51,
+          state: 'rejected',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'rejected',
+              reason: 'param locked',
+              applied_writes: 0,
+              failed_write: 0,
+            },
+            Receiver: {
+              state: 'rejected',
+              reason: 'queue full',
+              applied_writes: 0,
+              failed_write: 0,
+            },
+          },
+        },
+      });
+      expect({ ...rejHttp.operation, run_id: 'X' }).toEqual({ ...rejWs.operation, run_id: 'X' });
+
+      // 2. Lost HTTP reply (transport error) -> no-answer, 0 Resume, no fabricated confirmation
+      {
+        const rig = await open();
+        const { startP, writeReq } = await stageTwoPeerRun(rig, 'r-lost-http');
+        writeReq.fail(new HttpError(0, 'network error', null));
+        const err = await startP;
+        expect(err).toMatchObject({
+          code: 'no-answer',
+          outcome: 'unknown',
+          detail: { run_id: 'r-lost-http', stage: 'stage' },
+          operation: null,
+        });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+      }
+
+      // 3. Evicted operation_record (omitted and absent from WS) or mismatched seq -> unknown with peers:{}, 0 Resume, no fabricated confirmation
+      for (const extra of [{}, { operation_record: { ...partialOpRecord(999), seq: 999 } }]) {
+        const rig = await open();
+        const runId = 'operation_record' in extra ? 'r-bad-seq' : 'r-evicted';
+        const { startP, writeReq } = await stageTwoPeerRun(rig, runId);
+        writeReq.flush({ run_id: runId, operation: 52, all_queued: false, ...extra });
+        const err = await startP;
+        expect(err).toMatchObject({
+          code: 'write-not-queued',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'stage', seq: 52 },
+          operation: {
+            run_id: runId,
+            seq: 52,
+            state: 'unknown',
+            done: false,
+            peers: {},
+          },
+        });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+      }
+
+      // 4. All queued (all_queued: true + valid seq + operation_record) -> succeeds cleanly through Resume + apply
+      {
+        const rig = await open();
+        await syncIdle(rig);
+        const startP = rig.front.run.start(
+          {},
+          { file: 'sim.yaml', parameters: { 'Engine.k_p': 2, 'Receiver.k_p': 3 } },
+        );
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-allq-rec' });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'waiting' }, 'r-allq-rec') },
+          event(holdingState(2, 1), 'r-allq-rec'),
+          makeVarsMsg('r-allq-rec', {
+            state: 'ready',
+            initial: { state: 'ready' },
+            peers: twoPeers(),
+          }),
+        );
+        await rig.turn();
+        rig.http.expectOne('api/write').flush({
+          run_id: 'r-allq-rec',
+          operation: 53,
+          all_queued: true,
+          operation_record: {
+            seq: 53,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: {
+                state: 'queued',
+                applied_at_ms: null,
+                late: false,
+                reason: null,
+                applied_writes: null,
+                failed_write: null,
+              },
+              Receiver: {
+                state: 'queued',
+                applied_at_ms: null,
+                late: false,
+                reason: null,
+                applied_writes: null,
+                failed_write: null,
+              },
+            },
+          },
+        });
+        await rig.turn();
+        rig.http.expectOne('api/time').flush(timeDecisionAck('r-allq-rec', 'resume', 2));
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+            'r-allq-rec',
+          ),
+          {
+            type: 'operation',
+            run_id: 'r-allq-rec',
+            seq: 53,
+            state: 'applied',
+            done: true,
+            peers: {
+              Engine: {
+                state: 'applied',
+                applied_at_ms: 0,
+                late: false,
+                reason: null,
+                applied_writes: 1,
+                failed_write: null,
+              },
+              Receiver: {
+                state: 'applied',
+                applied_at_ms: 0,
+                late: false,
+                reason: null,
+                applied_writes: 1,
+                failed_write: null,
+              },
+            },
+          },
+        );
+        const handle = await startP;
+        expect(handle.run_id).toBe('r-allq-rec');
+        expect(handle.staged_operation?.seq).toBe(53);
+      }
+    });
+  });
+
+  describe('PR #830 follow-up: parameterized start absolute deadline on accepted and ready (Finding 3)', () => {
+    function spySignalListeners(ac: AbortController) {
+      let added = 0;
+      let removed = 0;
+      const origAdd = ac.signal.addEventListener.bind(ac.signal);
+      const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+      ac.signal.addEventListener = ((...args: Parameters<AbortSignal['addEventListener']>) => {
+        added += 1;
+        return origAdd(...args);
+      }) as AbortSignal['addEventListener'];
+      ac.signal.removeEventListener = ((
+        ...args: Parameters<AbortSignal['removeEventListener']>
+      ) => {
+        removed += 1;
+        return origRemove(...args);
+      }) as AbortSignal['removeEventListener'];
+      return () => ({ added, removed });
+    }
+
+    async function advanceToResumeSent(
+      rig: Awaited<ReturnType<typeof open>>,
+      runId: string,
+      opts: { waitUntil: 'accepted' | 'ready'; timeoutMs: number; signal?: AbortSignal },
+    ) {
+      await syncIdle(rig);
+      const t0 = Date.now();
+      const startP = rig.front.run.start(
+        {},
+        {
+          file: 'sim.yaml',
+          parameters: { 'Engine.k_p': 3 },
+          timeoutMs: opts.timeoutMs,
+          waitUntil: opts.waitUntil,
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        },
+      );
+      rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: runId });
+      await rig.deliver(
+        { type: 'session', session: summary({ phase: 'waiting' }, runId) },
+        event(holdingState(2, 1), runId),
+        makeVarsMsg(runId, { state: 'ready', initial: { state: 'ready' } }),
+      );
+      await rig.turn();
+      rig.http.expectOne('api/write').flush({
+        run_id: runId,
+        operation: 71,
+        all_queued: true,
+        operation_record: {
+          seq: 71,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'queued',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        },
+      });
+      await rig.turn();
+      const resumeReq = rig.http.expectOne('api/time');
+      return { t0, startP, resumeReq };
+    }
+
+    const appliedOpMsg = (runId: string, seq = 71) => ({
+      type: 'operation' as const,
+      run_id: runId,
+      seq,
+      state: 'applied',
+      done: true,
+      peers: {
+        Engine: {
+          state: 'applied',
+          applied_at_ms: 0,
+          late: false,
+          reason: null,
+          applied_writes: 1,
+          failed_write: null,
+        },
+      },
+    });
+
+    it.each(['accepted', 'ready'] as const)(
+      'enforces absolute deadline before Resume response and after Resume response (before applied) on waitUntil=%s',
+      async (waitUntil) => {
+        // 1. Deadline exceeded BEFORE Resume response -> timeout, resume_outcome: 'unknown' (never 'refused'), 0 leaked timers/listeners
+        {
+          const rig = await open();
+          const baselineTimers = vi.getTimerCount();
+          const ac = new AbortController();
+          const counts = spySignalListeners(ac);
+          const { startP } = await advanceToResumeSent(rig, `r-dl-pre-res-${waitUntil}`, {
+            waitUntil,
+            timeoutMs: 500,
+            signal: ac.signal,
+          });
+          const caught = startP.catch((e: unknown) => e as ActionError);
+          await vi.advanceTimersByTimeAsync(500);
+          const err = await caught;
+          expect(err).toMatchObject({
+            code: 'timeout',
+            outcome: 'unknown',
+            detail: {
+              run_id: `r-dl-pre-res-${waitUntil}`,
+              stage: 'resume',
+              seq: 71,
+              resume_outcome: 'unknown',
+              apply_outcome: 'unknown',
+            },
+            operation: { seq: 71, state: 'queued', peers: { Engine: { state: 'queued' } } },
+          });
+          rig.http.expectNone('api/time');
+          rig.http.expectNone('api/stop-session');
+          expect(vi.getTimerCount()).toBe(baselineTimers);
+          expect(counts().removed).toBe(counts().added);
+        }
+
+        // 2. Deadline exceeded AFTER Resume response, BEFORE applied (even while simMs keeps advancing / watchdog liveness resets!)
+        {
+          const rig = await open();
+          const baselineTimers = vi.getTimerCount();
+          const ac = new AbortController();
+          const counts = spySignalListeners(ac);
+          const runId = `r-dl-post-res-${waitUntil}`;
+          const { startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+            waitUntil,
+            timeoutMs: 500,
+            signal: ac.signal,
+          });
+          const caught = startP.catch((e: unknown) => e as ActionError);
+          await vi.advanceTimersByTimeAsync(150);
+          resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+          await rig.deliver(
+            event(
+              stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+              runId,
+            ),
+          );
+          // Advance simMs midway (which resets queued.applied()'s liveness watchdog!) and pass absolute 500ms deadline
+          await vi.advanceTimersByTimeAsync(200);
+          await rig.deliver(event({ event: 'time', sim_ms: 10 }, runId));
+          await vi.advanceTimersByTimeAsync(200);
+          const err = await caught;
+          expect(err).toMatchObject({
+            code: 'timeout',
+            outcome: 'unknown',
+            detail: {
+              run_id: runId,
+              stage: 'apply',
+              seq: 71,
+              resume_outcome: 'sent',
+              apply_outcome: 'timeout',
+            },
+            operation: { seq: 71, state: 'queued', peers: { Engine: { state: 'queued' } } },
+          });
+          rig.http.expectNone('api/time');
+          rig.http.expectNone('api/stop-session');
+          expect(vi.getTimerCount()).toBe(baselineTimers);
+          expect(counts().removed).toBe(counts().added);
+        }
+      },
+    );
+
+    it.each(['accepted', 'ready'] as const)(
+      'rejects with timeout (preserving applied op and resume_outcome=sent) when event-loop stall pushes Resume or applied resolution past deadline on waitUntil=%s',
+      async (waitUntil) => {
+        // 1. applied arrives, then event-loop stall pushes Resume response past 500ms (Promise beats timer!)
+        {
+          const rig = await open();
+          const baselineTimers = vi.getTimerCount();
+          const runId = `r-stall-res-${waitUntil}`;
+          const { t0, startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+            waitUntil,
+            timeoutMs: 500,
+          });
+          const caught = startP.catch((e: unknown) => e as ActionError);
+          await rig.deliver(
+            event(
+              stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+              runId,
+            ),
+            appliedOpMsg(runId, 71),
+          );
+          vi.setSystemTime(t0 + 600);
+          resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+          const err = await caught;
+          expect(err).toMatchObject({
+            code: 'timeout',
+            outcome: 'unknown',
+            detail: {
+              run_id: runId,
+              stage: 'resume',
+              seq: 71,
+              resume_outcome: 'sent',
+              apply_outcome: 'applied',
+            },
+            operation: {
+              seq: 71,
+              state: 'applied',
+              done: true,
+              peers: { Engine: { state: 'applied', applied_at_ms: 0, applied_writes: 1 } },
+            },
+          });
+          rig.http.expectNone('api/time');
+          rig.http.expectNone('api/stop-session');
+          expect(vi.getTimerCount()).toBe(baselineTimers);
+        }
+
+        // 2. Resume resolves before deadline, then event-loop stall pushes applied notification past 500ms (Promise beats timer!)
+        {
+          const rig = await open();
+          const baselineTimers = vi.getTimerCount();
+          const runId = `r-stall-apply-${waitUntil}`;
+          const { t0, startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+            waitUntil,
+            timeoutMs: 500,
+          });
+          const caught = startP.catch((e: unknown) => e as ActionError);
+          resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+          await rig.deliver(
+            event(
+              stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+              runId,
+            ),
+          );
+          await rig.turn();
+          vi.setSystemTime(t0 + 600);
+          await rig.deliver(appliedOpMsg(runId, 71));
+          const err = await caught;
+          expect(err).toMatchObject({
+            code: 'timeout',
+            outcome: 'unknown',
+            detail: {
+              run_id: runId,
+              stage: 'apply',
+              seq: 71,
+              resume_outcome: 'sent',
+              apply_outcome: 'applied',
+            },
+            operation: {
+              seq: 71,
+              state: 'applied',
+              done: true,
+              peers: { Engine: { state: 'applied', applied_at_ms: 0, applied_writes: 1 } },
+            },
+          });
+          rig.http.expectNone('api/time');
+          rig.http.expectNone('api/stop-session');
+          expect(vi.getTimerCount()).toBe(baselineTimers);
+        }
+      },
+    );
+
+    it('succeeds just before deadline on both accepted and ready (and accepted allows quick post-apply run completion without applying ready active-run checks)', async () => {
+      for (const waitUntil of ['accepted', 'ready'] as const) {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const runId = `r-just-in-time-${waitUntil}`;
+        const { t0, startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+          waitUntil,
+          timeoutMs: 500,
+        });
+        const rem = t0 + 500 - Date.now();
+        await vi.advanceTimersByTimeAsync(Math.max(1, rem - 50));
+        resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+            runId,
+          ),
+          appliedOpMsg(runId, 71),
+        );
+        const handle = await startP;
+        expect(handle.run_id).toBe(runId);
+        expect(handle.staged_operation?.seq).toBe(71);
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+      }
+
+      // Parameterized `accepted` start where run ends quickly right after `applied` within deadline -> succeeds!
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const runId = 'r-quick-end-accepted';
+        const { startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+          waitUntil: 'accepted',
+          timeoutMs: 500,
+        });
+        await vi.advanceTimersByTimeAsync(100);
+        resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+            runId,
+          ),
+        );
+        await rig.turn();
+        await rig.deliver(appliedOpMsg(runId, 71), {
+          type: 'session',
+          session: summary(
+            {
+              state: 'ended',
+              phase: 'ended',
+              result: { ok: true, exit_code: 0, outcome: 'passed', message: 'quick run done' },
+              launcher: {
+                mode: 'cold',
+                pid: 1,
+                running: false,
+                process_alive: false,
+                exit_code: 0,
+                signal: null,
+                silent_s: null,
+              },
+            },
+            runId,
+          ),
+        });
+        const handle = await startP;
+        expect(handle.run_id).toBe(runId);
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+      }
+    });
+
+    it('handles abort and close races around Resume/applied without recording failure or leaking timers/listeners, and preserves non-parameter accepted early return', async () => {
+      // 1. Abort while waiting for applied after Resume -> code:'aborted', not recorded, 0 leaked timers/listeners
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const ac = new AbortController();
+        const counts = spySignalListeners(ac);
+        const runId = 'r-abort-apply';
+        const { startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+          waitUntil: 'accepted',
+          timeoutMs: 500,
+          signal: ac.signal,
+        });
+        const caught = startP.catch((e: unknown) => e as ActionError);
+        resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+            runId,
+          ),
+        );
+        await rig.turn();
+        ac.abort();
+        const err = await caught;
+        expect(err).toMatchObject({
+          code: 'aborted',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'apply', seq: 71, resume_outcome: 'sent' },
+        });
+        expect(rig.front.status.get().problem).toBeNull();
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+        expect(counts().removed).toBe(counts().added);
+      }
+
+      // 1b. Abort while Resume is still in flight (after dispatch) -> code:'aborted', resume_outcome:'unknown' (never 'refused'), 0 leaked timers/listeners
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const ac = new AbortController();
+        const counts = spySignalListeners(ac);
+        const runId = 'r-abort-resume';
+        const { startP } = await advanceToResumeSent(rig, runId, {
+          waitUntil: 'accepted',
+          timeoutMs: 500,
+          signal: ac.signal,
+        });
+        const caught = startP.catch((e: unknown) => e as ActionError);
+        ac.abort();
+        const err = await caught;
+        expect(err).toMatchObject({
+          code: 'aborted',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'resume', seq: 71, resume_outcome: 'unknown' },
+        });
+        expect(rig.front.status.get().problem).toBeNull();
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+        expect(counts().removed).toBe(counts().added);
+      }
+
+      // 2. close() while waiting for applied after Resume -> code:'closed', not recorded, 0 leaked timers
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const runId = 'r-close-apply';
+        const { startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+          waitUntil: 'accepted',
+          timeoutMs: 500,
+        });
+        const caught = startP.catch((e: unknown) => e as ActionError);
+        resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+            runId,
+          ),
+        );
+        await rig.turn();
+        rig.front.close();
+        const err = await caught;
+        expect(err).toMatchObject({
+          code: 'closed',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'apply', seq: 71, resume_outcome: 'sent' },
+        });
+        expect(rig.front.status.get().problem?.code).not.toBe('closed');
+        expect(vi.getTimerCount()).toBeLessThanOrEqual(baselineTimers);
+      }
+
+      // 3. Non-parameter `accepted` start preserves early return (manual participant / initial still pending)
+      {
+        const rig = await open();
+        await syncIdle(rig);
+        const startP = rig.front.run.start(
+          { manual: ['Driver'] },
+          { file: 'sim.yaml', waitUntil: 'accepted', timeoutMs: 500 },
+        );
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-nonparam-acc' });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'waiting' }, 'r-nonparam-acc') },
+          makeVarsMsg('r-nonparam-acc', { state: 'connecting', initial: { state: 'pending' } }),
+        );
+        const handle = await startP;
+        expect(handle.run_id).toBe('r-nonparam-acc');
+        rig.http.expectNone('api/write');
+        rig.http.expectNone('api/time');
+      }
+    });
+  });
 });

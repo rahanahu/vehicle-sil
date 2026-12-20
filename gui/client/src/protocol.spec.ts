@@ -1247,4 +1247,70 @@ describe('the readers refuse what they cannot read', () => {
     });
     expect(sessionEndedMixed?.type === 'session' && sessionEndedMixed.timelines).toEqual([valid]);
   });
+
+  it('decodes optional operation_record on POST api/write responses and rejects malformed ones', () => {
+    // Omitted operation_record (e.g., evicted from server history)
+    const omitted = readWriteResponse({ run_id: 'r1', operation: 5, all_queued: true });
+    expect(omitted).toEqual({ run_id: 'r1', operation: 5, all_queued: true });
+    expect('operation_record' in omitted).toBe(false);
+
+    // Present operation_record with full per-ECU fields
+    const opRecord = {
+      seq: 5,
+      state: 'queued',
+      done: false,
+      peers: {
+        Engine: {
+          state: 'queued',
+          applied_at_ms: null,
+          late: false,
+          reason: null,
+          applied_writes: null,
+          failed_write: null,
+        },
+        Receiver: {
+          state: 'rejected',
+          applied_at_ms: null,
+          late: false,
+          reason: 'queue full',
+          applied_writes: 0,
+          failed_write: 0,
+        },
+      },
+    };
+    const present = readWriteResponse({
+      run_id: 'r1',
+      operation: 5,
+      all_queued: false,
+      operation_record: opRecord,
+    });
+    expect(present).toEqual({
+      run_id: 'r1',
+      operation: 5,
+      all_queued: false,
+      operation_record: opRecord,
+    });
+
+    // Malformed operation_record throws ProtocolError
+    for (const bad of [
+      null,
+      'queued',
+      42,
+      {},
+      { seq: '5', state: 'queued', done: false, peers: {} },
+      { seq: 5, state: 123, done: false, peers: {} },
+      { seq: 5, state: 'queued', done: 'false', peers: {} },
+      { seq: 5, state: 'queued', done: false, peers: 'not-an-object' },
+      { seq: 5, state: 'queued', done: false, peers: { Engine: { state: 99 } } },
+    ]) {
+      expect(() =>
+        readWriteResponse({
+          run_id: 'r1',
+          operation: 5,
+          all_queued: false,
+          operation_record: bad,
+        }),
+      ).toThrow(ProtocolError);
+    }
+  });
 });

@@ -92,7 +92,7 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 | `POST api/connections` `{file, network}` | `{file, network, exit_code, connections}`: そのネットワークを、このコンピューターでどこにつなげるか（下の「ネットワークを外につなぐ」） | `connections.json` |
 | `POST api/stop-session` `{run_id, instance, force}` | 対象の `{instance, run_id}`、または 409 `session-changed` | `stop*.json` |
 | `POST api/time` `{command, ms?, at_ms?, value?, id?, if_time_epoch?, wait?, wait_timeout_ms?, run_id, instance}` | `{run_id, command}`（`wait: true` のときはランチャーの採否結果 `decision` を含む `{run_id, command, decision}`） | `time.json` |
-| `POST api/write` `{run_id, instance, writes, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation, all_queued}`（最終結果は WebSocket の `operation`） | `write.json` |
+| `POST api/write` `{run_id, instance, writes, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation, all_queued, operation_record?}`（最終結果は WebSocket の `operation`） | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」、`timelines` は保持中の `RetainedTimelineSummary` 一覧・古い順） | `session-*.json` |
 | `GET api/runs/<run_id>/snapshot`（任意の `?instance=<id>&peer=<name>`） | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: 一時停止中の実行（走行中は `409 not-paused`、読取り中の時刻・世代・スキーマ遷移は `409 snapshot-inconsistent`、Control Server RPC または Availability 射影の失敗は `502 snapshot-failed` / `504 snapshot-timeout`、正しい形式の未知 `?peer=` 参照は `status: "missing"`・空の `values`/`availability` で全未知時は gRPC 0 回、空文字・不正形式は `400 invalid-field`）または直近終了 1 Run の凍結最終スナップショット（gRPC 0 回、完全な最終読取りを取得できなかった場合は `409 snapshot-unavailable`）の権威変数スナップショット | — |
 | `POST api/runs/<run_id>/step-and-read` `{instance, step_ms?, run_until_ms?, writes?, at_ms?, late?, read?, staged_operation_seq?, timeout_ms?}` | `{status, instance, run_id, time_epoch, all_writes_applied, time, writes, readings, staged_writes, operation, error}`: 単一 HTTP 往復での複合書込み・`if_time_epoch` CAS 付き時間進行・停止確定・スナップショット読取り・書込み結果照合（`read` はエイリアスに対し `"<peer>.<variable>"` 文字列と `{peer, name}` オブジェクトの両形式を受理しドット付き peer 名を分割せず保持。正しい形式の未知参照は `status: "missing"` で全未知時は `GetSnapshot` RPC 0 回、不正構文は `400 invalid-field`、`staged_operation_seq` は `uint64` 範囲 `1..18446744073709551615`。`time` は厳密 6 キー `{from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold}`。`writes` と `staged_writes` は peer ネスト `{peer: {var: StepWriteOutcomeWire}}` で、先行書込み項目が未知のフォールバックは変数キー `""` を使用。未キューの `sent` は `status: "unknown"`（応答 `status: "partial"`・`error.outcome: "unknown"`）、キュー済みの `queued` は `status: "queued"` に射影。非キュー単一スロット排他により競合操作は `409 step-in-progress`・`detail.mutated: false` で即拒否） | — |
@@ -679,7 +679,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 
 ### 書き込み（`api/write`、`operation`）
 
-`POST api/write` `{"run_id": <run id>, "instance": <server instance>, "writes": {"<peer>": {"<name>": <value>}}, "at_ms": <integer>, "late": "reject" | "apply"}` → `{"run_id", "operation", "all_queued"}`
+`POST api/write` `{"run_id": <run id>, "instance": <server instance>, "writes": {"<peer>": {"<name>": <value>}}, "at_ms": <integer>, "late": "reject" | "apply"}` → `{"run_id", "operation", "all_queued", "operation_record"?}`
 
 | フィールド | 内容 |
 |---|---|
@@ -696,7 +696,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 - **`late`**: `reject` は、反映せず、結果が `late` になります。`apply` は、次のステップで反映し、結果の `late` が `true` になります。
 - 1 回のリクエストの書き込みは、participant ごとに、同じステップでまとめて反映されます。ランチャーへの操作登録は届いた順に直列で行い、各 ECU のキュー到達待ちは並列に行うため、応答しない ECU がほかの ECU への書き込みを塞ぎません。
 - レスポンスは、すべての対象 ECU が `sent` を抜けた時点（`queued` または確定、`WAIT_FOR_QUEUED`）で返ります。反映されたかは `operation` の通知で届き、レスポンスより先に届くこともあります。
-- `all_queued` は応答時点ですべての対象 ECU が `queued` または `applied` と確認できたときに `true` です。受付（`all_queued: true` と有効な `operation` 番号）と適用（最初のステップでの `applied`）は別です。`all_queued` が `false`、`operation` 欠落、または応答消失のときは一部の対象に受付済みの値が残っている可能性があるため、自動再開・自動再送・自動停止はせず、状態と `operation` を確認して実行を停止し、新しい実行でやり直してください。
+- `all_queued` は応答時点ですべての対象 ECU が `queued` または `applied` と確認できたときに `true` です。`operation_record`（省略可）は応答時点でサーバーが保持している `OperationRecord` スナップショット（`{seq, state, done, peers}`、履歴から追い出された等で使えない場合は省略）を載せ、HTTP 応答と WebSocket の `operation` の到着順によらず ECU ごとの受付・拒否診断を単調結合で保持できるようにします（より進んだ WebSocket 状態を巻き戻さない）。受付（`all_queued: true` と有効な `operation` 番号）と適用（最初のステップでの `applied`）は別です。`all_queued` が `false`、`operation` 欠落、または応答消失のときは一部の対象に受付済みの値が残っている可能性があるため、自動再開・自動再送・自動停止はせず、状態と `operation` を確認して実行を停止し、新しい実行でやり直してください。
 - 初期パラメーター設定中に別タブや外部クライアントから同じ実行の時間を並行操作する場合の順序は保証されません。
 
 止まっている間の書き込みは、次のようになります。

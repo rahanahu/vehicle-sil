@@ -3216,9 +3216,11 @@ export class RunHandleRegistry {
               ? Math.max(1, remReadinessResume)
               : undefined;
 
-        // Register applied watcher BEFORE sending Resume, with a linked AbortController so
-        // refusing Resume cleans up the watcher immediately with ZERO leaked listeners/timers!
+        // Register applied watcher BEFORE sending Resume, with a linked AbortController and a single
+        // absolute wall-clock deadline timer so refusing Resume, abort, or absolute deadline expiry
+        // cleans up immediately with ZERO leaked listeners/timers!
         const applyAc = new AbortController();
+        let deadlineExpired = false;
         const forwardAbort = () => applyAc.abort();
         if (signal) {
           if (signal.aborted) applyAc.abort();
@@ -3234,6 +3236,63 @@ export class RunHandleRegistry {
               : {}),
         });
         appliedPromise.catch(() => undefined);
+
+        // Enforce the single absolute wall-clock deadline directly (`queued.applied()` uses a
+        // virtual-time watchdog that suspends while paused and scales/resets on speed/simMs).
+        const deadlineTimer = setTimeout(
+          () => {
+            deadlineExpired = true;
+            applyAc.abort();
+          },
+          Math.min(Math.max(1, remReadinessResume), TIMER_MAX_MS),
+        );
+        (deadlineTimer as { unref?: () => void }).unref?.();
+
+        const checkPostResumeBoundary = (
+          stage: 'resume' | 'apply',
+          op: OperationView,
+        ): ActionError | null => {
+          const detail: Record<string, unknown> = {
+            ...makeLifecycleDetail(ackTarget, stage, op.seq),
+            resume_outcome: 'sent',
+            apply_outcome: op.done ? op.state : 'unknown',
+          };
+          if (this.deps.isClosed()) {
+            return new ActionError(
+              'closed',
+              'the client was closed before start completed',
+              'unknown',
+              [],
+              detail,
+              op,
+            );
+          }
+          if (signal?.aborted) {
+            return new ActionError(
+              'aborted',
+              'start was aborted before completion',
+              'unknown',
+              [],
+              detail,
+              op,
+            );
+          }
+          if (deadlineExpired || Date.now() >= readinessDeadline!) {
+            return this.deps.actions.record(
+              new ActionError(
+                'timeout',
+                stage === 'resume'
+                  ? 'start timed out after resuming Step-0 staging'
+                  : 'start timed out after Step-0 parameters applied',
+                'unknown',
+                [],
+                detail,
+                op,
+              ),
+            );
+          }
+          return null;
+        };
 
         const resumePreSendGate = (): ActionError | null => {
           const res = this.evaluateFreshStart(
@@ -3265,47 +3324,77 @@ export class RunHandleRegistry {
         };
 
         let failStage: 'resume' | 'apply' = 'resume';
+        let postBoundaryErr: ActionError | null;
         try {
-          await withAbortSignal(
-            this.deps.actions.resume(
-              guardedTimeOptions(
-                {
-                  target: ackTarget,
-                  ...(signal !== undefined ? { signal } : {}),
-                  ...(resumeTimeoutMs !== undefined ? { timeoutMs: resumeTimeoutMs } : {}),
-                },
-                resumePreSendGate,
+          try {
+            await withAbortSignal(
+              this.deps.actions.resume(
+                guardedTimeOptions(
+                  {
+                    target: ackTarget,
+                    ...(signal !== undefined ? { signal } : {}),
+                    ...(resumeTimeoutMs !== undefined ? { timeoutMs: resumeTimeoutMs } : {}),
+                  },
+                  resumePreSendGate,
+                ),
               ),
-            ),
-            signal,
-          );
-          failStage = 'apply';
-          await appliedPromise;
-        } catch (err) {
-          if (failStage === 'resume') {
+              signal,
+            );
+          } catch (err) {
             // Clean up applied watcher immediately when Resume failed or was refused before sending.
             applyAc.abort();
+            throw err;
           }
+          failStage = 'apply';
+          postBoundaryErr = checkPostResumeBoundary(
+            'resume',
+            readLatestOperation(queued, ackTarget.run_id),
+          );
+          if (postBoundaryErr) {
+            applyAc.abort();
+          } else {
+            const appliedOp = await appliedPromise;
+            postBoundaryErr = checkPostResumeBoundary('apply', appliedOp);
+          }
+        } catch (err) {
           const ae = actionError(err, ackTarget.run_id);
           const latestOp = ae.operation ?? readLatestOperation(queued, ackTarget.run_id);
+          const closed = this.deps.isClosed() || ae.code === 'closed';
+          const callerAborted =
+            !closed && (signal?.aborted === true || (ae.code === 'aborted' && !deadlineExpired));
+          const applyTimedOut =
+            !closed &&
+            !callerAborted &&
+            failStage === 'apply' &&
+            deadlineExpired &&
+            ae.code === 'aborted';
+          const code = closed
+            ? 'closed'
+            : callerAborted
+              ? 'aborted'
+              : applyTimedOut
+                ? 'timeout'
+                : ae.code;
+          const message = closed
+            ? 'the client was closed before start completed'
+            : callerAborted
+              ? 'start was aborted before completion'
+              : applyTimedOut
+                ? 'start timed out waiting for Step-0 parameters to apply'
+                : ae.message;
           const detail: Record<string, unknown> = {
             ...makeLifecycleDetail(ackTarget, failStage, latestOp.seq),
             resume_outcome: failStage === 'resume' ? ae.outcome : 'sent',
-            apply_outcome:
-              failStage === 'apply' ? ae.code : latestOp.done ? latestOp.state : 'unknown',
+            apply_outcome: latestOp.done
+              ? latestOp.state
+              : failStage === 'apply'
+                ? code
+                : 'unknown',
           };
-          const wrapped = new ActionError(
-            ae.code,
-            ae.message,
-            'unknown',
-            ae.findings,
-            detail,
-            latestOp,
-          );
-          throw ae.code === 'closed' || ae.code === 'aborted'
-            ? wrapped
-            : this.deps.actions.record(wrapped);
+          const wrapped = new ActionError(code, message, 'unknown', ae.findings, detail, latestOp);
+          throw closed || callerAborted ? wrapped : this.deps.actions.record(wrapped);
         } finally {
+          clearTimeout(deadlineTimer);
           if (signal) {
             try {
               signal.removeEventListener('abort', forwardAbort);
@@ -3313,6 +3402,9 @@ export class RunHandleRegistry {
               // Ignore removeEventListener errors during cleanup.
             }
           }
+        }
+        if (postBoundaryErr) {
+          throw postBoundaryErr;
         }
       }
     }
