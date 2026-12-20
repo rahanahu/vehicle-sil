@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -350,7 +351,14 @@ class ServeError(LaunchError):
     ) -> None:
         super().__init__(message)
         self.reason = reason
-        self.findings: List[dict] = [dict(f) for f in findings] if findings else []
+        self.findings: List[dict] = [copy.deepcopy(dict(f)) for f in findings] if findings else []
+
+
+def _event_with_copied_findings(event: dict) -> dict:
+    copied = dict(event)
+    if "findings" in copied:
+        copied["findings"] = copy.deepcopy(copied["findings"])
+    return copied
 
 
 def _refusal_findings(event: Mapping[str, Any]) -> Optional[List[Mapping[str, Any]]]:
@@ -578,7 +586,7 @@ class RunHandle:
     def _record_scenario_start(self, event: dict) -> None:
         sid = event.get("scenario_id")
         if isinstance(sid, int) and not isinstance(sid, bool):
-            self._scenario_starts[sid] = event
+            self._scenario_starts[sid] = _event_with_copied_findings(event)
 
     def _record_scenario_result(self, event: dict) -> None:
         sid = event.get("scenario_id")
@@ -592,7 +600,10 @@ class RunHandle:
         start_ev = self._scenario_starts.get(scenario_id)
         raw_findings = start_ev.get("findings") if isinstance(start_ev, Mapping) else None
         if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes)):
-            result_ev["findings"] = [dict(f) if isinstance(f, Mapping) else f for f in raw_findings]
+            result_ev["findings"] = [
+                copy.deepcopy(dict(f)) if isinstance(f, Mapping) else copy.deepcopy(f)
+                for f in raw_findings
+            ]
         else:
             result_ev["findings"] = []
         return result_ev
@@ -696,7 +707,7 @@ class RunHandle:
             with self._serve._changed:
                 while True:
                     if slot.reply is not None:
-                        start_event = slot.reply
+                        start_event = _event_with_copied_findings(slot.reply) if not wait else slot.reply
                         temp_to_delete = temp_scenario_path
                         temp_scenario_path = None
                         break
@@ -1311,8 +1322,13 @@ class Serve:
         if event.get("event") == "result" and event.get("run") is not None:
             settled_attribution = _capture_timeline_attribution(event.get("result"))
         if self._on_event is not None:
+            cb_event = (
+                _event_with_copied_findings(event)
+                if event.get("event") in ("scenario_start", "command", "prepare") and "findings" in event
+                else dict(event)
+            )
             try:
-                self._on_event(dict(event))
+                self._on_event(cb_event)
             except Exception:
                 sys.excepthook(*sys.exc_info())
         with self._changed:
@@ -1360,7 +1376,7 @@ class Serve:
                     if slot is not None and (
                         event.get("command") is None or event.get("command") == slot.kind
                     ):
-                        slot.refusal = event
+                        slot.refusal = _event_with_copied_findings(event) if "findings" in event else event
                     slot = None
             elif etype == "result" and run_id is None:
                 self._startup_result = event
@@ -1385,7 +1401,7 @@ class Serve:
                             and slot.kind == "run_scenario"
                             and slot.run_id == run_id
                         ):
-                            slot.refusal = event
+                            slot.refusal = _event_with_copied_findings(event) if "findings" in event else event
                         slot = None
                 elif etype == "scenario_start":
                     handle._record_scenario_start(event)

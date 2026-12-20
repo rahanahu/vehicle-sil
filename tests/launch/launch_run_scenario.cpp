@@ -1425,6 +1425,93 @@ void dynamic_scenarios(const Options& o)
             const auto [status, lines] = once.finish();
             require(status && status->code == 0, "strict refusal does not mark run failed, exits 0");
         }
+
+        // 6e. Multi-finding parity (mixed-absent + samples: as_sent, and all-absent Note + Warning):
+        //     dynamic non-strict AND strict refusal must include scenario_samples_findings and match
+        //     check --json finding order (Errors -> Warnings -> Notes, then file, then line).
+        {
+            const auto require_order = [](const std::string& text, const std::string& first, const std::string& second,
+                                          const std::string& label) {
+                const auto p1 = text.find(first);
+                const auto p2 = text.find(second);
+                require(p1 != std::string::npos && p2 != std::string::npos && p1 < p2,
+                        label + ": expected '" + first + "' before '" + second + "':\n" + text);
+            };
+
+            const std::string mixedSamplesYaml =
+                "vehicle_sil_scenario: 2\n"
+                "samples: as_sent\n"
+                "steps:\n"
+                "  - set: { Body.level: 35, Body.body.heater: 1 }\n"
+                "  - expect: { Body.level: 0 }\n";
+            write_file(diagDir / "mixed_samples.yaml", mixedSamplesYaml);
+
+            const std::string allAbsentYaml =
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - expect: { Body.body.heater: 1 }\n";
+            write_file(diagDir / "all_absent.yaml", allAbsentYaml);
+
+            const Captured chkMixedSamples = launch(
+                o, {"check", "sim.yaml", "--variant", "small", "--scenario", "mixed_samples.yaml", "--strict", "--json"},
+                diagDir);
+            expect_code(chkMixedSamples, 1, "check --strict mixed_samples.yaml");
+            require_order(lf(chkMixedSamples.standard_output), "\"code\": \"scenario-mixed-absent\"",
+                          "\"code\": \"scenario-samples-as-sent\"", "check --strict mixed_samples.yaml");
+
+            const Captured chkAllAbsent = launch(
+                o, {"check", "sim.yaml", "--variant", "small", "--scenario", "all_absent.yaml", "--strict", "--json"},
+                diagDir);
+            expect_code(chkAllAbsent, 1, "check --strict all_absent.yaml");
+            require_order(lf(chkAllAbsent.standard_output), "\"code\": \"scenario-nothing-checked\"",
+                          "\"code\": \"scenario-step-skipped\"", "check --strict all_absent.yaml");
+
+            // Dynamic non-strict: both multi-finding scenarios preserve full sorted findings in scenario_start.
+            {
+                Live once(o, diagDir, {"serve", "--once", "--variant", "small", "--allow-scenarios", "--speed", "max", "sim.yaml"});
+                once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+
+                once.write("{\"command\":\"run_scenario\",\"id\":1,\"scenario\":\"mixed_samples.yaml\"}\n");
+                const std::string msStart = once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
+                require_order(msStart, "\"code\":\"scenario-mixed-absent\"", "\"code\":\"scenario-samples-as-sent\"",
+                              "dynamic non-strict mixed_samples.yaml");
+                once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+
+                once.write("{\"command\":\"run_scenario\",\"id\":2,\"scenario\":\"all_absent.yaml\"}\n");
+                const std::string aaStart = once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":2"});
+                require_order(aaStart, "\"code\":\"scenario-nothing-checked\"", "\"code\":\"scenario-step-skipped\"",
+                              "dynamic non-strict all_absent.yaml");
+                once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2"});
+
+                once.write("{\"command\":\"stop\",\"id\":3}\n");
+                const auto [status, lines] = once.finish();
+                require(status && status->code == 0, "dynamic non-strict multi-finding parity exits 0");
+            }
+
+            // Dynamic strict: refusal retains scenario_samples_findings and sorts Warnings before Notes.
+            {
+                Live once(o, diagDir, {"serve", "--once", "--variant", "small", "--allow-scenarios", "--strict", "--speed", "max", "sim.yaml"});
+                once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+
+                once.write("{\"command\":\"run_scenario\",\"id\":1,\"scenario\":\"mixed_samples.yaml\"}\n");
+                const std::string msRef = once.wait_for({"\"event\":\"command\"", "\"id\":1"});
+                require(contains(msRef, "\"accepted\":false") && contains(msRef, "\"reason\":\"scenario-check-failed\""),
+                        "dynamic strict mixed_samples.yaml refused:\n" + msRef);
+                require_order(msRef, "\"code\":\"scenario-mixed-absent\"", "\"code\":\"scenario-samples-as-sent\"",
+                              "dynamic strict mixed_samples.yaml");
+
+                once.write("{\"command\":\"run_scenario\",\"id\":2,\"scenario\":\"all_absent.yaml\"}\n");
+                const std::string aaRef = once.wait_for({"\"event\":\"command\"", "\"id\":2"});
+                require(contains(aaRef, "\"accepted\":false") && contains(aaRef, "\"reason\":\"scenario-check-failed\""),
+                        "dynamic strict all_absent.yaml refused:\n" + aaRef);
+                require_order(aaRef, "\"code\":\"scenario-nothing-checked\"", "\"code\":\"scenario-step-skipped\"",
+                              "dynamic strict all_absent.yaml");
+
+                once.write("{\"command\":\"stop\",\"id\":3}\n");
+                const auto [status, lines] = once.finish();
+                require(status && status->code == 0, "dynamic strict multi-finding parity exits 0");
+            }
+        }
         log("CHECK mixed absent parity across check/run/test/dynamic (strict + non-strict) -> ok");
     }
 }

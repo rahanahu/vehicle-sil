@@ -11,6 +11,7 @@
 
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/runner/detail/runner.hpp"
+#include "vehicle_sil/config/check.hpp"
 #include "vehicle_sil/core/registry_uri.hpp"
 #include "vehicle_sil/launch/control_metrics_format.hpp"
 #include "vehicle_sil/launch/probe.hpp"
@@ -479,32 +480,45 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             context.dynamic = true;
 
             out.findings_file = file_label;
+            const auto add_findings = [&out, &file_label](std::vector<config::Finding>&& src) {
+                for (config::Finding& f : src)
+                {
+                    if (f.file.empty())
+                    {
+                        f.file = file_label;
+                    }
+                    out.findings.push_back(std::move(f));
+                }
+            };
             scenario::ScenarioRead read = scenario::read_scenario(text, catalog, context);
             if (!read.usage_errors.empty())
             {
-                out.findings = std::move(read.usage_errors);
+                add_findings(std::move(read.usage_errors));
+                config::sort_findings(out.findings);
                 out.error = out.findings.front().message;
                 return out;
             }
-            out.findings = std::move(read.findings);
-            const auto first_blocking = [strict](const std::vector<config::Finding>& findings,
-                                                 std::size_t from) -> const config::Finding* {
-                const config::Finding* warning = nullptr;
-                for (std::size_t i = from; i < findings.size(); ++i)
+            add_findings(std::move(read.findings));
+            if (read.scenario)
+            {
+                add_findings(scenario::scenario_samples_findings(*checked_ptr, *read.scenario, version()));
+            }
+            config::sort_findings(out.findings);
+            const auto first_blocking = [strict](const std::vector<config::Finding>& findings) -> const config::Finding* {
+                for (const config::Finding& f : findings)
                 {
-                    const config::Finding& f = findings[i];
                     if (f.severity == config::Severity::Error)
                     {
                         return &f;
                     }
-                    if (strict && f.severity == config::Severity::Warning && warning == nullptr)
+                    if (strict && f.severity == config::Severity::Warning)
                     {
-                        warning = &f;
+                        return &f;
                     }
                 }
-                return warning;
+                return nullptr;
             };
-            if (const config::Finding* blocking = first_blocking(out.findings, 0); blocking != nullptr)
+            if (const config::Finding* blocking = first_blocking(out.findings); blocking != nullptr)
             {
                 out.error = blocking->message;
                 return out;
@@ -512,16 +526,6 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             if (!read.scenario)
             {
                 out.error = "the dynamic scenario could not be read";
-                return out;
-            }
-            std::vector<config::Finding> sample_findings =
-                scenario::scenario_samples_findings(*checked_ptr, *read.scenario, version());
-            const std::size_t sample_start = out.findings.size();
-            out.findings.insert(out.findings.end(), std::make_move_iterator(sample_findings.begin()),
-                                std::make_move_iterator(sample_findings.end()));
-            if (const config::Finding* blocking = first_blocking(out.findings, sample_start); blocking != nullptr)
-            {
-                out.error = blocking->message;
                 return out;
             }
             if (current_sim_ms)
