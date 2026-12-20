@@ -1842,7 +1842,15 @@ test('Workbench rejects unsafe large integer scenario params without silent roun
     await scenario.selectOption('scenarios/u07_params.yaml');
     const caseSelect = page.getByTestId('workbench-case-select');
     await expect(caseSelect).toBeVisible();
+    const startBtn = page.getByRole('button', { name: 'Start', exact: true });
+    const checkBtn = page.getByRole('button', { name: 'Check run settings', exact: true });
+    const caseCheckDone = page.waitForResponse(
+      (res) => res.url().endsWith('/api/check') && res.request().method() === 'POST',
+    );
     await caseSelect.selectOption('base');
+    await caseCheckDone;
+    await expect(page.getByTestId('workbench-guidance')).toHaveCount(0);
+    await expect(startBtn).toBeEnabled();
     await page.getByRole('button', { name: 'Scenario', exact: true }).click();
     await expect(page.getByTestId('workbench-params')).toBeVisible();
 
@@ -1860,8 +1868,6 @@ test('Workbench rejects unsafe large integer scenario params without silent roun
     const countInput = page.getByTestId('workbench-param-input-count');
     const freeInput = page.getByTestId('workbench-param-input-free_param');
     const pickSelect = page.getByTestId('workbench-param-input-pick');
-    const startBtn = page.getByRole('button', { name: 'Start', exact: true });
-    const checkBtn = page.getByRole('button', { name: 'Check run settings', exact: true });
 
     // Unsafe integer on untyped numeric default disables Check and Start with 0 requests
     await countInput.fill('9007199254740993');

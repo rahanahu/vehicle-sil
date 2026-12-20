@@ -747,7 +747,6 @@ export class Workbench {
       const result = await front.check(this.intent(), { file, signal: controller.signal });
       if (
         controller.signal.aborted ||
-        !this.validParams() ||
         file !== this.selectedFile() ||
         variant !== this.selectedVariant() ||
         scenario !== this.selectedScenario() ||
