@@ -152,7 +152,11 @@ class Launch:
         if request is not None:
             os.fspath(request)
         if timeline is not None:
-            os.fspath(timeline)
+            raw_tl = os.fspath(timeline)
+            if not isinstance(raw_tl, str):
+                raise TypeError("timeline must be a str or os.PathLike[str]")
+            if "\x00" in raw_tl:
+                raise ValueError("timeline must not contain NUL bytes")
         intent_dict = _build_run_intent(
             request=request,
             intent=intent,
@@ -310,7 +314,7 @@ class Launch:
         return self._run.control(**options)
 
     def timeline(self) -> "Timeline":
-        """Load the recorded `Timeline` for this run (requires `timeline=<path>`)."""
+        """Load and verify the recorded `Timeline` attributed to this run (delegates to `RunHandle.timeline()`)."""
         return self._run.timeline()
 
     def send(self, command: Mapping[str, Any]) -> None:

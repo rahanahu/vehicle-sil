@@ -831,6 +831,7 @@ class Timeline:
         extra_top_keys: Mapping[str, Any] | None = None,
         present_optional_keys: frozenset[str] | None = None,
         avail_gaps_by_var: Mapping[str, tuple[_DroppedGap, ...]] | None = None,
+        require_sidecar_hash: bool = False,
     ) -> None:
         """Create a Timeline from pre-validated data; prefer ``Timeline.load`` or ``Timeline.from_dict``."""
         fmt_val = raw.get("vehicle_sil_timeline", TIMELINE_FORMAT)
@@ -885,6 +886,7 @@ class Timeline:
             if (self._can_log is not None and source_path is not None)
             else None
         )
+        self._require_sidecar_hash: bool = bool(require_sidecar_hash)
         self._can_log_reader: CanLogReader | None = None
 
         self._file: str | None = raw.get("file") if isinstance(raw.get("file"), str) else None
@@ -930,6 +932,14 @@ class Timeline:
             return None
         if self._can_log_reader is None:
             assert self._can_log is not None
+            if self._require_sidecar_hash and (
+                "bytes" not in self._can_log or "sha256" not in self._can_log
+            ):
+                raise TimelineError(
+                    f"unverified CAN log sidecar {self._can_log_path}: "
+                    f"timeline can_log metadata is missing 'bytes'/'sha256' digest "
+                    f"required to verify run ownership"
+                )
             try:
                 self._can_log_reader = open_and_verify_can_log(self._can_log_path, self._can_log)
             except CanLogError as exc:
@@ -937,8 +947,43 @@ class Timeline:
         return self._can_log_reader
 
     @classmethod
+    def _from_verified_bytes(
+        cls,
+        raw_bytes: bytes | bytearray,
+        *,
+        source_path: pathlib.Path | None,
+        require_sidecar_hash: bool = True,
+    ) -> Timeline:
+        """Decode and validate an already-verified UTF-8 timeline JSON byte buffer without re-opening disk."""
+        label = str(source_path) if source_path is not None else "<bytes>"
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise TimelineError(f"timeline file {label} is not valid UTF-8: {exc}") from exc
+        if isinstance(raw_bytes, bytearray):
+            raw_bytes.clear()
+        raw_bytes = b""
+        try:
+            data = json.loads(text, parse_constant=_reject_json_constant)
+        except TimelineError:
+            raise
+        except json.JSONDecodeError as exc:
+            raise TimelineError(f"timeline file {label} is not valid JSON: {exc}") from exc
+        text = ""
+        return cls._from_dict_internal(
+            data,
+            source_path=source_path,
+            require_sidecar_hash=require_sidecar_hash,
+        )
+
+    @classmethod
     def load(cls, path: _PathLike) -> Timeline:
-        """Load and validate a strict RFC 8259 timeline JSON file from ``path``."""
+        """Load and validate a strict RFC 8259 timeline JSON file from ``path``.
+
+        Explicit offline loading remains compatible with older recordings (without run-result
+        ``timeline_content`` or ``can_log`` ``bytes``/``sha256`` digests) and makes no claim
+        of attribution to a specific simulation run.
+        """
         file_path = pathlib.Path(path)
         try:
             text = file_path.read_text(encoding="utf-8")
@@ -952,7 +997,7 @@ class Timeline:
             raise
         except json.JSONDecodeError as exc:
             raise TimelineError(f"timeline file {file_path} is not valid JSON: {exc}") from exc
-        return cls._from_dict_internal(data, source_path=file_path)
+        return cls._from_dict_internal(data, source_path=file_path, require_sidecar_hash=False)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Timeline:
@@ -964,10 +1009,16 @@ class Timeline:
         ``TimelineError`` if ``vehicle_sil_timeline`` is not in ``SUPPORTED_TIMELINE_FORMATS``
         or required structural fields are missing or malformed.
         """
-        return cls._from_dict_internal(data, source_path=None)
+        return cls._from_dict_internal(data, source_path=None, require_sidecar_hash=False)
 
     @classmethod
-    def _from_dict_internal(cls, data: Mapping[str, Any], *, source_path: pathlib.Path | None) -> Timeline:
+    def _from_dict_internal(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        source_path: pathlib.Path | None,
+        require_sidecar_hash: bool = False,
+    ) -> Timeline:
         if not isinstance(data, Mapping):
             raise TimelineError(f"timeline payload must be a JSON object, got {type(data).__name__}")
         if "vehicle_sil_timeline" not in data:
@@ -1697,6 +1748,7 @@ class Timeline:
             avail_gaps_by_var={
                 k: tuple(sorted(v, key=lambda g: g.from_ms)) for k, v in avail_gaps_by_var.items()
             },
+            require_sidecar_hash=require_sidecar_hash,
         )
 
     @property

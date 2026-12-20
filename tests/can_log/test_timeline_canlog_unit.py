@@ -736,6 +736,137 @@ class TimelineCanLogSidecarTest(unittest.TestCase):
                     with self.assertRaises(TimelineError, msg=f"canlog can_j1939_messages({bad_pgn!r})"):
                         tl_canlog.can_j1939_messages(pgn_prefix=bad_pgn)
 
+    def test_run_attributed_sidecar_verification_same_size_swap_and_zero_frame_distinction(self) -> None:
+        """Run-attributed Timeline requires can_log bytes+sha256, rejects pre-first-read swaps, and distinguishes 0-frame CAN runs."""
+        from unittest import mock
+
+        from vehicle_sil_control import can_log as can_log_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            tl_path = tmp_dir / "attr.timeline.json"
+            canlog_path = tmp_dir / "attr.timeline.canlog"
+
+            # 1. Valid Run A .canlog vs same-size, same-retention Run B .canlog (only frame payload differs!).
+            frames_a = [
+                _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x18F00400, extended=True, dlc=8, data=b"\x11" * 8),
+                _RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x18F00400, extended=True, dlc=8, data=b"\x22" * 8),
+            ]
+            frames_b = [
+                _RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x18F00400, extended=True, dlc=8, data=b"\xAA" * 8),
+                _RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x18F00400, extended=True, dlc=8, data=b"\xBB" * 8),
+            ]
+            write_test_canlog(canlog_path, ["J1939_CAN"], [frames_a])
+            bytes_a = canlog_path.read_bytes()
+            sha_a = hashlib.sha256(bytes_a).hexdigest()
+
+            alt_canlog = tmp_dir / "alt.canlog"
+            write_test_canlog(alt_canlog, ["J1939_CAN"], [frames_b])
+            bytes_b = alt_canlog.read_bytes()
+            self.assertEqual(len(bytes_a), len(bytes_b))
+            self.assertNotEqual(bytes_a, bytes_b)
+
+            can_meta_a = {
+                "format": 1,
+                "max_bytes": 67108864,
+                "total_frames": 2,
+                "retained_frames": 2,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 1,
+                "latest_seq": 2,
+                "oldest_ms": 10.0,
+                "latest_ms": 20.0,
+                "bytes": len(bytes_a),
+                "sha256": sha_a,
+            }
+            raw_json_a = json.dumps(_minimal_timeline(recorded_to_ms=30, can_log=can_meta_a)).encode("utf-8")
+            tl_path.write_bytes(raw_json_a)
+
+            # Valid Run-attributed Timeline opens .canlog lazily on CAN query and closes cleanly on __exit__.
+            with Timeline._from_verified_bytes(bytearray(raw_json_a), source_path=tl_path, require_sidecar_hash=True) as tl_ok:
+                self.assertIsNone(tl_ok._can_log_reader)
+                self.assertEqual(tl_ok.stats()["total"], 0)
+                self.assertIsNone(tl_ok._can_log_reader)
+                items = tl_ok.can_frames()["items"]
+                self.assertEqual([it["data"] for it in items], ["11" * 8, "22" * 8])
+                self.assertIsNotNone(tl_ok._can_log_reader)
+            self.assertIsNone(tl_ok._can_log_reader)
+
+            # Pre-first-CAN-read swap of .canlog to same-size, same-retention Run B .canlog:
+            # Non-CAN JSON queries still succeed, while CAN read rejects via SHA-256 mismatch!
+            with Timeline._from_verified_bytes(bytearray(raw_json_a), source_path=tl_path, require_sidecar_hash=True) as tl_swapped:
+                os.replace(alt_canlog, canlog_path)
+                self.assertEqual(tl_swapped.stats()["total"], 0)
+                self.assertEqual(tl_swapped.events()["total"], 0)
+                self.assertEqual(tl_swapped.window(from_ms=0.0, to_ms=30.0, include_can=False)["series"], [])
+                with self.assertRaisesRegex(TimelineError, "mismatched CAN log sidecar"):
+                    tl_swapped.can_frames()
+
+            # 2. Missing bytes/sha256 in can_log: Run-attributed handle rejects with "unverified CAN log sidecar"
+            #    without touching native CanLogReader, while offline Timeline.load() stays legacy-compatible!
+            write_test_canlog(canlog_path, ["J1939_CAN"], [frames_a])
+            legacy_meta = {k: v for k, v in can_meta_a.items() if k not in ("bytes", "sha256")}
+            raw_legacy = json.dumps(_minimal_timeline(recorded_to_ms=30, can_log=legacy_meta)).encode("utf-8")
+            tl_path.write_bytes(raw_legacy)
+
+            with mock.patch.object(can_log_mod, "CanLogReader", side_effect=AssertionError("must not open unverified sidecar")):
+                with Timeline._from_verified_bytes(bytearray(raw_legacy), source_path=tl_path, require_sidecar_hash=True) as tl_unver:
+                    self.assertEqual(tl_unver.stats()["total"], 0)
+                    with self.assertRaisesRegex(TimelineError, "unverified CAN log sidecar"):
+                        tl_unver.can_frames()
+
+            with Timeline.load(tl_path) as tl_offline:
+                self.assertEqual(len(tl_offline.can_frames()["items"]), 2)
+
+            # 3. Genuine 0-frame CAN run (valid .canlog with 0 frames + bytes/sha256) succeeds and is
+            #    distinct from missing, incomplete, unverified, and mismatched sidecars.
+            tl_zero_path = tmp_dir / "zero.timeline.json"
+            can_zero_path = tmp_dir / "zero.timeline.canlog"
+            write_test_canlog(can_zero_path, ["J1939_CAN"], [])
+            zero_bytes = can_zero_path.read_bytes()
+            zero_meta = {
+                "format": 1,
+                "max_bytes": 67108864,
+                "total_frames": 0,
+                "retained_frames": 0,
+                "dropped_frames": 0,
+                "untimed_dropped": 0,
+                "oldest_seq": 0,
+                "latest_seq": 0,
+                "oldest_ms": None,
+                "latest_ms": None,
+                "bytes": len(zero_bytes),
+                "sha256": hashlib.sha256(zero_bytes).hexdigest(),
+            }
+            raw_zero = json.dumps(_minimal_timeline(recorded_to_ms=30, can_log=zero_meta)).encode("utf-8")
+            tl_zero_path.write_bytes(raw_zero)
+            with Timeline._from_verified_bytes(bytearray(raw_zero), source_path=tl_zero_path, require_sidecar_hash=True) as tl_zero:
+                self.assertEqual(tl_zero.can_frames()["items"], [])
+                self.assertEqual(tl_zero.can_summary()["retention"]["total_frames"], 0)
+
+            # Unclean-close 0-frame sidecar -> incomplete/corrupted.
+            write_test_canlog(can_zero_path, ["J1939_CAN"], [], write_footer=False)
+            with Timeline._from_verified_bytes(bytearray(raw_zero), source_path=tl_zero_path, require_sidecar_hash=True) as tl_zero_bad:
+                with self.assertRaisesRegex(TimelineError, "incomplete or corrupted CAN log sidecar"):
+                    tl_zero_bad.can_frames()
+
+            # Missing 0-frame sidecar -> missing sibling (never treated as 0 frames).
+            can_zero_path.unlink()
+            with Timeline._from_verified_bytes(bytearray(raw_zero), source_path=tl_zero_path, require_sidecar_hash=True) as tl_zero_miss:
+                with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar"):
+                    tl_zero_miss.can_frames()
+
+            # 4. Undeclared can_log with stale .canlog beside it: never probed or opened.
+            tl_undecl_path = tmp_dir / "undecl_attr.timeline.json"
+            write_test_canlog(tmp_dir / "undecl_attr.timeline.canlog", ["J1939_CAN"], [frames_a])
+            raw_undecl = json.dumps(_minimal_timeline(recorded_to_ms=30)).encode("utf-8")
+            tl_undecl_path.write_bytes(raw_undecl)
+            with mock.patch.object(can_log_mod, "CanLogReader", side_effect=AssertionError("must not probe undeclared .canlog")):
+                with Timeline._from_verified_bytes(bytearray(raw_undecl), source_path=tl_undecl_path, require_sidecar_hash=True) as tl_u:
+                    self.assertIsNone(tl_u.can_log_path)
+                    self.assertEqual(tl_u.can_frames()["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
