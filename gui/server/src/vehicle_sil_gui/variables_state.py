@@ -31,6 +31,14 @@ TYPES = ("bool", "integer", "real", "enum")
 ROLES = ("input", "output", "parameter")
 FINAL = frozenset({"applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown"})
 FORGOTTEN_OPEN = 100_000  # numbers kept of open operations that were forgotten (they get their end with the run)
+INITIAL_CATALOG_REASON_MAP: dict[str, str] = {
+    "missing": "missing-agent",
+    "not-confirmed": "not-confirmed",
+    "incompatible": "incompatible",
+    "ended": "ended",
+    "cancelled": "ended",
+    "catalog-invalid": "catalog-invalid",
+}
 
 
 @dataclass(frozen=True)
@@ -110,14 +118,17 @@ class _Read:
 
 
 class _Peer:
-    __slots__ = ("name", "incarnation", "connected", "connection_epoch", "simulation_state", "virtual_time",
-                 "step_ns", "sample_period_ns", "variables", "index", "types", "slots",
+    __slots__ = ("name", "incarnation", "connected", "connection_id", "has_agent", "connection_epoch",
+                 "simulation_state", "virtual_time", "step_ns", "sample_period_ns", "variables", "index", "types",
+                 "slots", "raw_var_count", "schema_limit_hit", "schema_invalid",
                  "sample", "decoded", "version", "read", "declared", "states")
 
     def __init__(self, name: str):
         self.name = name
         self.incarnation = ""
         self.connected = False
+        self.connection_id = 0
+        self.has_agent = False
         self.connection_epoch = 0
         self.simulation_state = ""
         self.virtual_time: bool | None = None
@@ -127,6 +138,9 @@ class _Peer:
         self.index: dict[str, dict] = {}  # by name
         self.types: list[str] = []  # of every variable the source has for it, in the source's order
         self.slots: list[dict | None] = []  # the summary's variable of each of those (None: left out)
+        self.raw_var_count = 0
+        self.schema_limit_hit = False
+        self.schema_invalid = False
         self.sample: Sample | None = None
         self.decoded: dict[str, object] | None = None  # the sample's values by name (made when first asked for)
         self.version = 0  # counts the samples taken
@@ -209,11 +223,40 @@ def apply_peer_schema(peer: _Peer, variables: list[dict], *, room: int, limits: 
     before = (peer.types, [v["name"] if v is not None else None for v in peer.slots])
     peer.variables, peer.index, peer.types, peer.slots = [], {}, [], []
     peer.decoded = None
+    peer.raw_var_count = len(variables)
+    peer.schema_limit_hit = False
+    peer.schema_invalid = False
+    seen_names: set[str] = set()
     for v in variables:
-        entry = normalize_variable(v, limits) if len(peer.variables) < room else None
-        if entry is not None and entry["name"] in peer.index:
+        if not isinstance(v, dict):
+            peer.schema_invalid = True
+            peer.types.append("")
+            peer.slots.append(None)
+            continue
+        name = v.get("name")
+        type_ = v.get("type")
+        items = v.get("enum") or []
+        valid_name = isinstance(name, str) and len(name) > 0
+        valid_type = type_ in TYPES
+        valid_items = isinstance(items, (list, tuple))
+        is_dup = valid_name and name in seen_names
+        if valid_name:
+            seen_names.add(name)
+        if not valid_name or not valid_type or not valid_items or is_dup:
+            peer.schema_invalid = True
             entry = None
-        peer.types.append(v.get("type") if v.get("type") in TYPES else "")
+        else:
+            over_name = len(name) > limits.name_chars
+            over_enum = len(items) > limits.enum_items
+            over_room = len(peer.variables) >= room
+            if over_name or over_enum or over_room:
+                peer.schema_limit_hit = True
+                entry = None
+            else:
+                entry = normalize_variable(v, limits)
+                if entry is None:
+                    peer.schema_invalid = True
+        peer.types.append(type_ if valid_type else "")
         peer.slots.append(entry)
         if entry is not None:
             peer.variables.append(entry)
@@ -223,6 +266,20 @@ def apply_peer_schema(peer: _Peer, variables: list[dict], *, room: int, limits: 
         peer.sample, peer.read = None, None
         peer.version += 1
     return changed
+
+
+def peer_schema_complete(peer: _Peer) -> bool:
+    """True iff `peer`'s normalized schema preserves every incoming variable 1:1 with known types and no omissions."""
+    if peer.schema_invalid or peer.schema_limit_hit:
+        return False
+    n = peer.raw_var_count
+    if len(peer.slots) != n or len(peer.types) != n or len(peer.variables) != n or len(peer.index) != n:
+        return False
+    if any(slot is None for slot in peer.slots):
+        return False
+    if any(t not in TYPES for t in peer.types):
+        return False
+    return True
 
 
 def show_peer_availability(peer: _Peer) -> None:

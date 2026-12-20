@@ -39,11 +39,17 @@ def _launcher_control_error() -> str | None:
     except ValueError as exc:
         return f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} version --json returned invalid JSON: {exc}"
     features = data.get("features") if isinstance(data, dict) else None
-    if not isinstance(features, list) or "control-server" not in features:
+    if not isinstance(features, list):
         return (
-            f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} has no 'control-server' feature "
+            f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} reported invalid features list "
             "(mandatory for GUI; build with -DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON)"
         )
+    for required_feature in ("control-server", "initial-control-v1"):
+        if required_feature not in features:
+            return (
+                f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} has no {required_feature!r} feature "
+                "(mandatory for GUI; build with -DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON)"
+            )
     return None
 
 

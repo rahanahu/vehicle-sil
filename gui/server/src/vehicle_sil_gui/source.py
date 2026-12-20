@@ -35,6 +35,20 @@ class TimeInfo:
     time_epoch: int = 0  # monotonic epoch incremented on accepted state-changing time/ownership commands
 
 
+@dataclass(frozen=True, order=True)
+class StartCatalogRow:
+    """One required/scenario target participant from the C++ run-start catalog confirmation (`StartCatalog.Row`)."""
+    peer: str
+    connection: int  # non-zero with empty reason: confirmed; 0 with non-empty reason: failed
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class StartCatalogInfo:
+    """Run-level frozen start catalog sent once per Watch (`Update.initial`)."""
+    rows: tuple[StartCatalogRow, ...] = ()
+
+
 @dataclass(frozen=True)
 class PeerInfo:
     """A participant as the source knows it. variables: in the order of its samples, each {"name", "type" (bool,
@@ -49,6 +63,8 @@ class PeerInfo:
     virtual_time: bool | None = None
     step_ns: int | None = None
     sample_period_ns: int | None = None
+    connection_id: int = 0  # Hub connection ID (0 for synthetic / SIL-Kit-only placeholder rows)
+    has_agent: bool | None = None  # True when a Control Agent has connected (None in legacy test stand-ins)
 
 
 class Sample(Protocol):
@@ -131,6 +147,8 @@ class Sink(Protocol):
     def on_samples(self, samples: dict[str, Sample]) -> None: ...
     def on_operations(self, operations: list[OperationInfo]) -> None: ...
     def on_time(self, time: TimeInfo) -> None: ...
+    def on_initial_catalog(self, catalog: StartCatalogInfo) -> None: ...
+    def on_protocol_error(self, reason: str) -> None: ...
     def on_synced(self) -> None: ...
     def on_dropped(self) -> None: ...
     def on_availability(self, peer: str, incarnation: str, states: list[str]) -> None:

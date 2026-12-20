@@ -11,7 +11,7 @@ from .base import (
     CanDlc,
     CanId,
     ContractModel,
-    ExactLiteral6,
+    ExactLiteral7,
     FiniteFloat,
     FiniteNumber,
     NonEmptyStr,
@@ -78,7 +78,7 @@ class ServerLimits(ContractModel):
 
 
 class AppResponse(ContractModel):
-    vehicle_sil_gui: ExactLiteral6
+    vehicle_sil_gui: ExactLiteral7
     version: NonEmptyStr
     instance: NonEmptyStr
     root: StrictStr

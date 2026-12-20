@@ -33,12 +33,13 @@ gone past where it stood or has ended (the time does not go back, so that news i
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from typing import Any
 
 from .source import (AVAILABILITY, OperationInfo, PeerInfo, Sample, SnapshotInfo, Source, SourceError,
-                     TimeInfo)
+                     StartCatalogInfo, TimeInfo)
 from .variables_ops import (
     build_closed_write_operation,
     build_sent_operation,
@@ -58,6 +59,7 @@ from .variables_state import (
     FAILED,
     FINAL,
     FORGOTTEN_OPEN,
+    INITIAL_CATALOG_REASON_MAP,
     INT64_MAX,
     INT64_MIN,
     NS_PER_MS,
@@ -87,6 +89,7 @@ from .variables_state import (
     merge_snapshot_reads_detailed,
     normalize_variable,
     peer_rank as _peer_rank,
+    peer_schema_complete,
     plan_watch,
     project_merged_snapshot_peer,
     read_stands,
@@ -103,7 +106,6 @@ __all__ = [
     "FAILED",
     "FINAL",
     "FORGOTTEN_OPEN",
-    "INITIAL_PEERS_GRACE_S",
     "INT64_MAX",
     "INT64_MIN",
     "Limits",
@@ -133,7 +135,6 @@ MAX_SETTLE_ATTEMPTS = 3  # consecutive unsettled reads at one (now_ns, time_epoc
 READ_FAILURES = 3  # reads in a row that gave nothing, before the summary says so (state ready, with a reason)
 TOLD_TOGETHER_S = 0.05  # the changes of the summary, and of the availability, of this long are told in one message
 CLOSE_PARTIAL_S = 2.0  # at the run's end, for a source that could not start to be closed
-INITIAL_PEERS_GRACE_S = 0.5  # fallback wait when synced arrives before any expected ECU joins the control server
 
 log = logging.getLogger("vehicle_sil_gui")
 
@@ -141,7 +142,7 @@ log = logging.getLogger("vehicle_sil_gui")
 class Variables:
     def __init__(self, run_id: str, emit: Callable[[list[dict]], object], *, limits: Limits | None = None,
                  ending: Callable[[], bool] = lambda: False, secret: str | None = None,
-                 expected_peers: int = 0,
+                 final_read_peers_hint: int = 0,
                  on_before_end: Callable[[Variables], object] | None = None,
                  on_wake: Callable[[], object] | None = None):
         """emit(messages) sends messages to every screen. ending() says whether the run is ending (then a lost
@@ -154,11 +155,29 @@ class Variables:
         self._written_inputs: set[tuple[str, str]] = set()
         self.requires_step0 = False
         self._secret = secret
-        self._expected_peers = max(0, expected_peers)
+        self._final_read_peers_hint = max(0, final_read_peers_hint)
         self._on_before_end = on_before_end
         self._on_wake = on_wake
         self._synced = False
-        self._run_active = False
+        self._had_synced_stream = False
+        # Immutable run-level startup catalog record (pending / StartCatalog / irreversible failure).
+        self._initial_catalog: StartCatalogInfo | None = None
+        self._initial_failure: tuple[str, str | None, str | None] | None = None
+        self._protocol_invalid = False
+        self._max_conn_seen: dict[str, int] = {}
+        self._dead_conn_max: dict[str, int] = {}
+        self._peer_limit_omitted: set[str] = set()
+        self._last_published_initial: dict = {"state": "pending"}
+        # Atomic drain batching (for GrpcSource._take() and reentrant on_* handlers).
+        self._batch_depth = 0
+        self._batch_ops: list[dict] = []
+        self._batch_schema_now = False
+        self._batch_schema_soon = False
+        self._batch_avail_soon = False
+        self._batch_wake = False
+        self._batch_read_last = False
+        self._batch_reconcile_peers: bool | None = None
+        self._batch_flush_before_end = False
         # Every run has its control server: connecting until its address comes and the source has the peers.
         self.state = CONNECTING
         self.reason: str | None = None
@@ -192,7 +211,6 @@ class Variables:
         self._read_failures = 0  # reads in a row that gave nothing
         self.was_ready = False
         self._schema_timer: asyncio.TimerHandle | None = None
-        self._ready_timer: asyncio.TimerHandle | None = None
         self._availability_timer: asyncio.TimerHandle | None = None
         self._availability_changed: set[str] = set()  # peers whose availability is not told yet
         # The latest availability the source told of each peer, with its incarnation, also of an incarnation that
@@ -220,30 +238,14 @@ class Variables:
 
     # ------------------------------------------------------------ the state
 
-    def set_expected_peers(self, count: int) -> None:
-        """Number of described control-capable participants expected to join before ready is exposed."""
-        self._expected_peers = max(0, count)
+    def set_final_read_peers_hint(self, count: int) -> None:
+        """Hint used strictly by `_ensure_final_read` to detect missing peers when a short run ends."""
+        self._final_read_peers_hint = max(0, count)
 
     def flush_schema(self) -> None:
         """Immediately sends any debounced schema update if a schema timer is pending."""
         if self._schema_timer is not None and not self._closed:
             self._tell_schema()
-
-    def on_run_active(self) -> None:
-        """Called when the launcher transitions into active running/state so pending peer updates flush immediately."""
-        self._run_active = True
-        if self.state == READY:
-            self.flush_schema()
-        elif self.state == CONNECTING and self._synced and not self._source_inactive():
-            if self.peers:
-                self._enter_ready()
-            elif self._ready_timer is None and not self._closed:
-                self._ready_timer = asyncio.get_running_loop().call_later(INITIAL_PEERS_GRACE_S, self._enter_ready)
-
-    def _cancel_ready_timer(self) -> None:
-        if self._ready_timer is not None:
-            self._ready_timer.cancel()
-            self._ready_timer = None
 
     def _source_inactive(self) -> bool:
         """True once variables reached a terminal/fatal state or a previously attached source failed to start."""
@@ -254,10 +256,169 @@ class Variables:
             or (self._had_source and self.source is None)
         )
 
-    def _enter_ready(self) -> None:
-        self._cancel_ready_timer()
-        if self.state == CONNECTING and not self._source_inactive():
-            self._set_state(READY, None)
+    @contextlib.contextmanager
+    def batch(self) -> Iterator[None]:
+        """Applies coalesced drain events atomically before publishing summary or firing callbacks once."""
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0:
+                self._flush_batch()
+
+    def _flush_batch(self) -> None:
+        new_initial = self._recompute_initial()
+        schema_now = self._batch_schema_now
+        schema_soon = self._batch_schema_soon
+        avail_soon = self._batch_avail_soon
+        batch_ops = self._batch_ops
+        batch_wake = self._batch_wake
+        batch_read_last = self._batch_read_last
+        batch_reconcile_peers = self._batch_reconcile_peers
+        flush_before_end = self._batch_flush_before_end
+
+        self._batch_ops = []
+        self._batch_schema_now = False
+        self._batch_schema_soon = False
+        self._batch_avail_soon = False
+        self._batch_wake = False
+        self._batch_read_last = False
+        self._batch_reconcile_peers = None
+        self._batch_flush_before_end = False
+
+        if new_initial != self._last_published_initial and new_initial["state"] in ("ready", "failed"):
+            # Once initial is already ready, an ended TimeInfo while still READY is immediately followed by the
+            # terminal ENDED frame; avoid emitting a redundant full-schema `ready` frame just before `ended`.
+            if not (
+                self._last_published_initial.get("state") == "ready"
+                and new_initial.get("code") == "ended"
+                and self.state == READY
+            ):
+                schema_now = True
+
+        if flush_before_end and not self._closed:
+            self._flush_before_end()
+
+        if not self._closed:
+            if schema_now:
+                self._tell_schema(soon=False)
+            elif schema_soon:
+                self._tell_schema(soon=True)
+            elif avail_soon:
+                self._tell_availability(soon=True)
+            if batch_ops:
+                self._emit(batch_ops)
+
+        if batch_read_last and not self._closed and not self._closing and self.state not in (ENDED, FAILED):
+            self.read_last()
+        if batch_reconcile_peers is not None and not self._source_inactive():
+            self._start_reconcile(peers=batch_reconcile_peers)
+        if (
+            batch_wake
+            and self.state == READY
+            and not self._closed
+            and self._on_wake is not None
+            and self.time is not None
+            and self.time.paused
+            and not self.time.ended
+        ):
+            self._on_wake()
+
+    def _fail_initial(self, code: str, peer: str | None, reason: str | None) -> None:
+        """Latches the first irreversible startup-catalog failure for this Run."""
+        if self._initial_failure is None:
+            cleaned = self._clean(reason) if reason is not None else None
+            self._initial_failure = (code, peer, cleaned)
+
+    def _confirmed_targets(self) -> dict[str, int]:
+        if self._protocol_invalid or self._initial_catalog is None:
+            return {}
+        return {
+            row.peer: row.connection
+            for row in self._initial_catalog.rows
+            if row.connection > 0 and not row.reason
+        }
+
+    def _evaluate_initial(self) -> dict:
+        """Derives the Run's startup-catalog readiness without mutating state."""
+        if self._initial_failure is not None:
+            code, peer, reason = self._initial_failure
+            return {"state": "failed", "code": code, "peer": peer, "reason": reason}
+        if self.state == FAILED:
+            return {"state": "failed", "code": "connection-changed", "peer": None, "reason": self.reason}
+        if self.state == ENDED or (self.time is not None and self.time.ended):
+            return {"state": "failed", "code": "ended", "peer": None, "reason": self.reason or "the run has ended"}
+        catalog = self._initial_catalog
+        if catalog is None:
+            return {"state": "pending"}
+
+        # Pass 1: any confirmed failure overrides pending (deterministic sorted target order).
+        for row in catalog.rows:
+            if row.connection == 0:
+                code = INITIAL_CATALOG_REASON_MAP[row.reason]
+                return {"state": "failed", "code": code, "peer": row.peer, "reason": self._clean(row.reason)}
+            if len(row.peer) > self.limits.name_chars or row.peer in self._peer_limit_omitted:
+                return {
+                    "state": "failed",
+                    "code": "catalog-limit",
+                    "peer": row.peer,
+                    "reason": f"peer {row.peer!r} exceeded GUI server catalog limits",
+                }
+            if (
+                self._max_conn_seen.get(row.peer, 0) > row.connection
+                or self._dead_conn_max.get(row.peer, 0) >= row.connection
+            ):
+                return {
+                    "state": "failed",
+                    "code": "connection-changed",
+                    "peer": row.peer,
+                    "reason": f"peer {row.peer!r} disconnected or changed control connection",
+                }
+            peer = self.peers.get(row.peer)
+            if peer is not None and peer.connection_id == row.connection:
+                if not peer.connected or not peer.has_agent:
+                    return {
+                        "state": "failed",
+                        "code": "connection-changed",
+                        "peer": row.peer,
+                        "reason": f"peer {row.peer!r} is no longer connected on its confirmed control connection",
+                    }
+                if peer.schema_limit_hit:
+                    return {
+                        "state": "failed",
+                        "code": "catalog-limit",
+                        "peer": row.peer,
+                        "reason": f"peer {row.peer!r} variables exceeded GUI server catalog limits",
+                    }
+                if not peer_schema_complete(peer):
+                    return {
+                        "state": "failed",
+                        "code": "catalog-invalid",
+                        "peer": row.peer,
+                        "reason": f"peer {row.peer!r} variable schema is incomplete or invalid",
+                    }
+
+        # Pass 2: wait while Watch is not synced or any confirmed target has not arrived yet.
+        if not self._synced or self.state != READY:
+            return {"state": "pending"}
+        for row in catalog.rows:
+            peer = self.peers.get(row.peer)
+            if (
+                peer is None
+                or peer.connection_id != row.connection
+                or not peer.connected
+                or not peer.has_agent
+            ):
+                return {"state": "pending"}
+        return {"state": "ready"}
+
+    def _recompute_initial(self) -> dict:
+        """Evaluates `initial` and latches any newly confirmed irreversible failure."""
+        result = self._evaluate_initial()
+        if result["state"] == "failed" and self._initial_failure is None:
+            self._initial_failure = (result["code"], result["peer"], result["reason"])
+        return result
 
     def connect(self, source: Source) -> None:
         """Starts reading the source. When it cannot start (its reader thread, say), the source is closed again and
@@ -279,12 +440,10 @@ class Variables:
             log.exception("closing a source that could not start")
 
     def fail(self, reason: str) -> None:
-        self._cancel_ready_timer()
+        self._fail_initial("ended" if self._ending() else "connection-changed", None, reason)
         self._set_state(FAILED, reason)
 
     def _set_state(self, state: str, reason: str | None, tell: bool = True) -> None:
-        if state != CONNECTING:
-            self._cancel_ready_timer()
         reason = self._clean(reason) if reason is not None else None
         if (state, reason) == (self.state, self.reason):
             return
@@ -292,7 +451,10 @@ class Variables:
         self.was_ready = self.was_ready or state == READY
         self.state_version += 1
         if tell:
-            self._tell_schema()
+            if self._batch_depth > 0:
+                self._batch_schema_now = True
+            else:
+                self._tell_schema()
 
     def _clean(self, text: str) -> str:
         return clean_text(text, secret=self._secret, limit=self.limits.reason_chars)
@@ -309,6 +471,8 @@ class Variables:
         return build_variables_summary(
             state=self.state,
             reason=self.reason,
+            initial=self._evaluate_initial(),
+            confirmed_targets=self._confirmed_targets(),
             peers=self.peers,
             peers_omitted=self.peers_omitted,
             variables_omitted=self.variables_omitted,
@@ -333,7 +497,9 @@ class Variables:
             self._schema_timer = asyncio.get_running_loop().call_later(TOLD_TOGETHER_S, self._tell_schema)
             return
         self._availability_changed.clear()  # the summary has every variable's availability
-        self._emit([self.message()])
+        msg = self.message()
+        self._last_published_initial = msg["variables"]["initial"]
+        self._emit([msg])
 
     def _tell_availability(self, soon: bool = False) -> None:
         """Sends the availability of the peers whose availability changed: of each, the states of all its variables
@@ -357,84 +523,166 @@ class Variables:
 
     # ------------------------------------------------------------ from the source (on the event loop)
 
+    def on_initial_catalog(self, catalog: StartCatalogInfo) -> None:
+        """Records the Run's frozen StartCatalog from Watch (`Update.initial`)."""
+        with self.batch():
+            if self._source_inactive():
+                return
+            seen_peers: set[str] = set()
+            for row in catalog.rows:
+                if not isinstance(row.peer, str) or not row.peer:
+                    self._protocol_invalid = True
+                    self._initial_catalog = None
+                    self._fail_initial("protocol", None, "empty peer name in start catalog")
+                    return
+                if row.peer in seen_peers:
+                    self._protocol_invalid = True
+                    self._initial_catalog = None
+                    self._fail_initial("protocol", row.peer, f"duplicate peer {row.peer!r} in start catalog")
+                    return
+                seen_peers.add(row.peer)
+                if type(row.connection) is not int or row.connection < 0:
+                    self._protocol_invalid = True
+                    self._initial_catalog = None
+                    self._fail_initial("protocol", row.peer, f"invalid connection id for {row.peer!r}")
+                    return
+                if not isinstance(row.reason, str):
+                    self._protocol_invalid = True
+                    self._initial_catalog = None
+                    self._fail_initial("protocol", row.peer, f"invalid reason for {row.peer!r}")
+                    return
+                if (row.connection != 0 and row.reason != "") or (row.connection == 0 and row.reason == ""):
+                    self._protocol_invalid = True
+                    self._initial_catalog = None
+                    self._fail_initial(
+                        "protocol",
+                        row.peer,
+                        f"inconsistent start catalog row for {row.peer!r}",
+                    )
+                    return
+                if row.connection == 0 and row.reason not in INITIAL_CATALOG_REASON_MAP:
+                    self._protocol_invalid = True
+                    self._initial_catalog = None
+                    self._fail_initial(
+                        "protocol",
+                        row.peer,
+                        f"unknown start catalog reason {row.reason!r} for {row.peer!r}",
+                    )
+                    return
+
+            normalized = StartCatalogInfo(rows=tuple(sorted(catalog.rows, key=lambda r: r.peer)))
+            if self._protocol_invalid:
+                return
+            if self._initial_catalog is None:
+                self._initial_catalog = normalized
+            elif self._initial_catalog != normalized:
+                self._protocol_invalid = True
+                self._initial_catalog = None
+                self._fail_initial("protocol", None, "conflicting start catalog received")
+
+    def on_protocol_error(self, reason: str) -> None:
+        with self.batch():
+            if self._source_inactive():
+                return
+            self._protocol_invalid = True
+            self._initial_catalog = None
+            self._fail_initial("protocol", None, reason)
+
     def on_peers(self, peers: list[PeerInfo], removed: list[str]) -> None:
-        if self._source_inactive():
-            return
-        self._per_call = None  # other peers or variables: what fits one answer is found again
-        for name in removed:
-            self.peers.pop(name, None)
-            self._too_large.discard(name)
-            self._awaiting_live_sample.pop(name, None)
-            self._told_availability.pop(name, None)
-            self._unsettled_attempts.pop(name, None)
-            self._quarantined_peers.discard(name)
-            if self._since_lost is not None:
-                self._since_lost.discard(name)
-        for info in peers:
-            if not isinstance(info.name, str) or not 0 < len(info.name) <= self.limits.name_chars:
-                continue
-            peer = self.peers.get(info.name)
-            was_existing = peer is not None
-            was_connected = peer.connected if peer is not None else False
-            prev_sim_state = peer.simulation_state if peer is not None else ""
-            if peer is None:
-                if len(self.peers) >= self.limits.peers:
+        with self.batch():
+            if self._source_inactive():
+                return
+            self._per_call = None  # other peers or variables: what fits one answer is found again
+            for name in removed:
+                old_peer = self.peers.pop(name, None)
+                if old_peer is not None and old_peer.connection_id > 0:
+                    self._dead_conn_max[name] = max(self._dead_conn_max.get(name, 0), old_peer.connection_id)
+                self._peer_limit_omitted.discard(name)
+                self._too_large.discard(name)
+                self._awaiting_live_sample.pop(name, None)
+                self._told_availability.pop(name, None)
+                self._unsettled_attempts.pop(name, None)
+                self._quarantined_peers.discard(name)
+                if self._since_lost is not None:
+                    self._since_lost.discard(name)
+            for info in peers:
+                if not isinstance(info.name, str) or len(info.name) == 0:
                     continue
-                peer = self.peers[info.name] = _Peer(info.name)
-            same_incarnation = was_existing and peer.incarnation == info.incarnation
-            if peer.incarnation != info.incarnation:  # another process under the name: its values are not these
-                peer.sample, peer.decoded, peer.read = None, None, None
-                # nor its availability: it starts from what it declares, or from what the source told of it already
-                told = self._told_availability.get(info.name)
-                peer.states = list(told[1]) if told is not None and told[0] == info.incarnation else None
-                peer.version += 1
-                self._too_large.discard(peer.name)
-                self._awaiting_live_sample.pop(peer.name, None)
-                self._unsettled_attempts.pop(peer.name, None)
-                self._quarantined_peers.discard(peer.name)
-            peer.incarnation, peer.connected = info.incarnation, info.connected
-            peer.simulation_state = info.simulation_state
-            peer.virtual_time = info.virtual_time
-            peer.step_ns = info.step_ns
-            peer.sample_period_ns = info.sample_period_ns
-            self._take_schema(peer, info.variables)
-            # A schema update can overtake the receipt. Only a name that was
-            # actually sent can make replay unsafe, not an unrelated ECU joining.
-            if self._written_inputs and any(
-                v.get("role") == "parameter" and isinstance(v.get("name"), str)
-                and (info.name, v["name"]) in self._written_inputs
-                for v in info.variables
-            ):
-                self.requires_step0 = True
-            pure_sim_state_update = (
-                same_incarnation
-                and was_connected
-                and info.connected
-                and info.simulation_state != prev_sim_state
-            )
-            if same_incarnation and not pure_sim_state_update:
-                self._live_sample_gen += 1
-                self._awaiting_live_sample[peer.name] = self._live_sample_gen
-                peer.connection_epoch += 1
-            elif was_existing and (not same_incarnation or was_connected != info.connected):
-                peer.connection_epoch += 1
-            peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
-                             for v in info.variables]
-            show_peer_availability(peer)
-            if self._since_lost is not None:
-                self._since_lost.add(info.name)
-        self.peers_omitted, self.variables_omitted = update_omitted_counts(self._seen, self.peers, peers, removed)
-        self.schema_version += 1
-        if self.state in (READY, ENDED):
-            self._tell_schema(soon=True)
-        elif self.state == CONNECTING and self._synced:
-            if not self.peers:
-                if not self._run_active:
-                    self._cancel_ready_timer()
-            elif len(self.peers) >= self._expected_peers:
-                self._enter_ready()
-            elif self._ready_timer is None and not self._closed:
-                self._ready_timer = asyncio.get_running_loop().call_later(TOLD_TOGETHER_S, self._enter_ready)
+                if len(info.name) > self.limits.name_chars:
+                    self._peer_limit_omitted.add(info.name)
+                    continue
+                peer = self.peers.get(info.name)
+                was_existing = peer is not None
+                was_connected = peer.connected if peer is not None else False
+                prev_sim_state = peer.simulation_state if peer is not None else ""
+                prev_conn_id = peer.connection_id if peer is not None else 0
+                if peer is None:
+                    if len(self.peers) >= self.limits.peers:
+                        self._peer_limit_omitted.add(info.name)
+                        continue
+                    peer = self.peers[info.name] = _Peer(info.name)
+                self._peer_limit_omitted.discard(info.name)
+                info_conn_id = info.connection_id if type(info.connection_id) is int and info.connection_id >= 0 else 0
+                info_has_agent = (
+                    info.has_agent
+                    if info.has_agent is not None
+                    else (bool(info.incarnation) or info.connected or info_conn_id > 0)
+                )
+                if prev_conn_id > 0 and info_conn_id != prev_conn_id:
+                    self._dead_conn_max[info.name] = max(self._dead_conn_max.get(info.name, 0), prev_conn_id)
+                if info_conn_id > 0:
+                    self._max_conn_seen[info.name] = max(self._max_conn_seen.get(info.name, 0), info_conn_id)
+                    if not info.connected or not info_has_agent:
+                        self._dead_conn_max[info.name] = max(self._dead_conn_max.get(info.name, 0), info_conn_id)
+                same_incarnation = was_existing and peer.incarnation == info.incarnation
+                if peer.incarnation != info.incarnation:  # another process under the name: its values are not these
+                    peer.sample, peer.decoded, peer.read = None, None, None
+                    # nor its availability: it starts from what it declares, or from what the source told of it already
+                    told = self._told_availability.get(info.name)
+                    peer.states = list(told[1]) if told is not None and told[0] == info.incarnation else None
+                    peer.version += 1
+                    self._too_large.discard(peer.name)
+                    self._awaiting_live_sample.pop(peer.name, None)
+                    self._unsettled_attempts.pop(peer.name, None)
+                    self._quarantined_peers.discard(peer.name)
+                peer.incarnation, peer.connected = info.incarnation, info.connected
+                peer.connection_id = info_conn_id
+                peer.has_agent = info_has_agent
+                peer.simulation_state = info.simulation_state
+                peer.virtual_time = info.virtual_time
+                peer.step_ns = info.step_ns
+                peer.sample_period_ns = info.sample_period_ns
+                self._take_schema(peer, info.variables)
+                # A schema update can overtake the receipt. Only a name that was
+                # actually sent can make replay unsafe, not an unrelated ECU joining.
+                if self._written_inputs and any(
+                    v.get("role") == "parameter" and isinstance(v.get("name"), str)
+                    and (info.name, v["name"]) in self._written_inputs
+                    for v in info.variables
+                ):
+                    self.requires_step0 = True
+                pure_sim_state_update = (
+                    same_incarnation
+                    and was_connected
+                    and info.connected
+                    and prev_conn_id == info_conn_id
+                    and info.simulation_state != prev_sim_state
+                )
+                if same_incarnation and not pure_sim_state_update:
+                    self._live_sample_gen += 1
+                    self._awaiting_live_sample[peer.name] = self._live_sample_gen
+                    peer.connection_epoch += 1
+                elif was_existing and (not same_incarnation or was_connected != info.connected or prev_conn_id != info_conn_id):
+                    peer.connection_epoch += 1
+                peer.declared = [v.get("availability") if v.get("availability") in AVAILABILITY else None
+                                 for v in info.variables]
+                show_peer_availability(peer)
+                if self._since_lost is not None:
+                    self._since_lost.add(info.name)
+            self.peers_omitted, self.variables_omitted = update_omitted_counts(self._seen, self.peers, peers, removed)
+            self.schema_version += 1
+            if self.state in (READY, ENDED):
+                self._batch_schema_soon = True
 
     def _take_schema(self, peer: _Peer, variables: list[dict]) -> None:
         room = self.limits.variables - sum(len(p.variables) for p in self.peers.values() if p is not peer)
@@ -448,22 +696,23 @@ class Variables:
         """The availability of every variable of a peer now (source.Sink). Dropped when it is of another
         incarnation than the peer's now (of the process before it, or of one not told yet), when it does not fit
         the schema, and for a peer none of whose variables report."""
-        if self._source_inactive():
-            return
-        states = [s if s in AVAILABILITY else "active" for s in states]
-        self._told_availability[name] = (incarnation, states)
-        peer = self.peers.get(name)
-        if peer is None or incarnation != peer.incarnation or len(states) != len(peer.declared) \
-                or all(d is None for d in peer.declared):
-            return
-        before = peer.availability()
-        peer.states = list(states)
-        if peer.availability() == before:  # sent again, unchanged
-            return
-        show_peer_availability(peer)
-        if self.state in (READY, ENDED):
-            self._availability_changed.add(name)
-            self._tell_availability(soon=True)
+        with self.batch():
+            if self._source_inactive():
+                return
+            states = [s if s in AVAILABILITY else "active" for s in states]
+            self._told_availability[name] = (incarnation, states)
+            peer = self.peers.get(name)
+            if peer is None or incarnation != peer.incarnation or len(states) != len(peer.declared) \
+                    or all(d is None for d in peer.declared):
+                return
+            before = peer.availability()
+            peer.states = list(states)
+            if peer.availability() == before:  # sent again, unchanged
+                return
+            show_peer_availability(peer)
+            if self.state in (READY, ENDED):
+                self._availability_changed.add(name)
+                self._batch_avail_soon = True
 
     def on_samples(self, samples: dict[str, Sample]) -> None:
         """Samples the source tells by itself (the control server is not asked to). They are the peers' latest
@@ -1000,11 +1249,14 @@ class Variables:
             flush_timeout = min(self.limits.read_timeout_s, 1.0)
             if budget_s is not None:
                 flush_timeout = min(flush_timeout, max(0.01, budget_s))
-            need_peers = not self.peers or (self._expected_peers > 0 and len(self.peers) < self._expected_peers)
+            need_peers = not self.peers or (
+                self._final_read_peers_hint > 0 and len(self.peers) < self._final_read_peers_hint
+            )
             if self._can_promote_for_final_read():
-                self._cancel_ready_timer()
                 read_peers_failed = False
                 if need_peers:
+                    start_gen = self._connection_gen
+                    start_schema = self.schema_version
                     try:
                         known = await source.read_peers(flush_timeout)
                     except SourceError as exc:
@@ -1019,13 +1271,23 @@ class Variables:
                     except Exception:
                         known = []
                         read_peers_failed = True
+                    stale = (
+                        self._closed
+                        or self.source is not source
+                        or self._connection_gen != start_gen
+                        or self.schema_version != start_schema
+                        or self._last_read_ended
+                        or self.state in (ENDED, FAILED)
+                        or self._fatal_reason is not None
+                    )
                     if (
-                        not self._closed
-                        and self.source is source
+                        not stale
                         and known
                         and (self._can_promote_for_final_read() or self.state == READY)
                     ):
-                        self.on_peers(known, [])
+                        missing = [p for p in known if p.name not in self.peers]
+                        if missing:
+                            self.on_peers(missing, [])
                 if (
                     not read_peers_failed
                     and self._can_promote_for_final_read()
@@ -1033,14 +1295,28 @@ class Variables:
                     and self.source is source
                     and (self.peers or self._synced)
                 ):
-                    self._enter_ready()
+                    # Final-read promotion NEVER publishes initial.ready.
+                    self._fail_initial("ended", None, "the run ended before startup catalog completed")
+                    self._set_state(READY, None)
             elif self.state == READY and need_peers:
+                start_gen = self._connection_gen
+                start_schema = self.schema_version
                 try:
                     known = await source.read_peers(flush_timeout)
                 except Exception:
                     known = []
-                if not self._closed and self.source is source and any(p.name not in self.peers for p in known):
-                    self.on_peers(known, [])
+                stale = (
+                    self._closed
+                    or self.source is not source
+                    or self.state != READY
+                    or self._connection_gen != start_gen
+                    or self.schema_version != start_schema
+                    or self._last_read_ended
+                )
+                if not stale:
+                    missing = [p for p in known if p.name not in self.peers]
+                    if missing:
+                        self.on_peers(missing, [])
             if not self._closed and self.source is source and self.state == READY:
                 if self._schema_timer is not None:
                     self._tell_schema()
@@ -1093,36 +1369,38 @@ class Variables:
         was last read standing at, or has ended, ends `paused` whether or not the next read works: the time does
         not go back, so such news is not older than that read. (News of that very time, not paused, may be older,
         and says nothing.)"""
-        if self._source_inactive():
-            return
-        if time == self.time:
-            return
-        self.time = time
-        self._news = True
-        if self._last is not None:
-            if (
-                time.ended
-                or time.now_ns > self._last[1]
-                or (self._last[2] and time.running)
-                or time.time_epoch > self._last[3]
-            ):
-                self._last = None
+        with self.batch():
+            if self._source_inactive():
+                return
+            if time == self.time:
+                return
+            self.time = time
+            self._news = True
+            if self._last is not None:
+                if (
+                    time.ended
+                    or time.now_ns > self._last[1]
+                    or (self._last[2] and time.running)
+                    or time.time_epoch > self._last[3]
+                ):
+                    self._last = None
+                    self._epoch += 1
+            elif time.ended or not time.paused:
                 self._epoch += 1
-        elif time.ended or not time.paused:
-            self._epoch += 1
-        if self._settle_key is not None:
-            sk_ns, sk_epoch = self._settle_key
-            if time.ended:
-                self._clear_settle_quarantine()
-            elif not time.paused:
-                if (time.time_epoch, time.now_ns) >= (sk_epoch, sk_ns):
+            if self._settle_key is not None:
+                sk_ns, sk_epoch = self._settle_key
+                if time.ended:
                     self._clear_settle_quarantine()
-            elif (time.time_epoch, time.now_ns) > (sk_epoch, sk_ns):
-                self._clear_settle_quarantine()
-        if time.ended:
-            self.read_last()
-        elif time.paused and self.state == READY and not self._closed and self._on_wake is not None:
-            self._on_wake()
+                elif not time.paused:
+                    if (time.time_epoch, time.now_ns) >= (sk_epoch, sk_ns):
+                        self._clear_settle_quarantine()
+                elif (time.time_epoch, time.now_ns) > (sk_epoch, sk_ns):
+                    self._clear_settle_quarantine()
+            if time.ended:
+                self._fail_initial("ended", None, "the simulation has ended")
+                self._batch_read_last = True
+            elif time.paused and self.state == READY and not self._closed:
+                self._batch_wake = True
 
     def on_launcher_state(
         self,
@@ -1188,27 +1466,25 @@ class Variables:
         self._clear_settle_quarantine()
 
     def on_operations(self, operations: list[OperationInfo]) -> None:
-        if (
-            self._closed
-            or self.state == FAILED
-            or self._fatal_reason is not None
-            or (self._had_source and self.source is None)
-        ):
-            return
-        messages = []
-        for op in operations:
-            prev = self.operations.get(op.seq)
-            if prev is not None and prev["done"]:
-                continue
-            if prev is None and op.seq <= self._forgotten_max and op.seq not in self._forgotten_open:
-                continue
-            entry = self._merge_operation(prev, op)
-            if prev == entry:
-                continue
-            self._keep_operation(entry)
-            messages.append({"type": "operation", "run_id": self.run_id, **entry})
-        if messages:
-            self._emit(messages)
+        with self.batch():
+            if (
+                self._closed
+                or self.state == FAILED
+                or self._fatal_reason is not None
+                or (self._had_source and self.source is None)
+            ):
+                return
+            for op in operations:
+                prev = self.operations.get(op.seq)
+                if prev is not None and prev["done"]:
+                    continue
+                if prev is None and op.seq <= self._forgotten_max and op.seq not in self._forgotten_open:
+                    continue
+                entry = self._merge_operation(prev, op)
+                if prev == entry:
+                    continue
+                self._keep_operation(entry)
+                self._batch_ops.append({"type": "operation", "run_id": self.run_id, **entry})
 
     def _merge_operation(self, prev: dict | None, op: OperationInfo) -> dict:
         return merge_operation(prev, op, self._clean)
@@ -1230,30 +1506,32 @@ class Variables:
 
     def on_synced(self) -> None:
         """The source has sent what there is now: the peers, their values, the time."""
-        if self._source_inactive():
-            return
-        self._synced = True
-        again = self._since_lost is not None
-        if again:  # connected again: a peer that was not told this time is gone
-            gone = [name for name in self.peers if name not in self._since_lost]
-            self._since_lost = None
-            if gone:
-                self.on_peers([], gone)
-        if self.state == CONNECTING and not again and not self.peers and self._expected_peers > 0:
-            if self._run_active and self._ready_timer is None:
-                self._ready_timer = asyncio.get_running_loop().call_later(INITIAL_PEERS_GRACE_S, self._enter_ready)
-            return
-        self._cancel_ready_timer()
-        self._set_state(READY, None)
-        if self.time is not None and self.time.ended:
-            self.read_last()
-        if again and any(not e["done"] for e in self.operations.values()):
-            self._start_reconcile(peers=False)  # what became of the operations while it was not connected
+        with self.batch():
+            if self._source_inactive():
+                return
+            self._synced = True
+            self._had_synced_stream = True
+            again = self._since_lost is not None
+            if again:  # connected again: a peer that was not told this time is gone
+                gone = [name for name in self.peers if name not in self._since_lost]
+                self._since_lost = None
+                if gone:
+                    self.on_peers([], gone)
+            self._set_state(READY, None)
+            if self.time is not None and self.time.ended:
+                self._batch_read_last = True
+            if again and any(not e["done"] for e in self.operations.values()):
+                if self._batch_reconcile_peers is None:
+                    self._batch_reconcile_peers = False  # what became of the operations while it was not connected
 
     def on_dropped(self) -> None:
         """The source could not hold every change for this server: the peers and the operations still open are
-        read again."""
-        self._start_reconcile(peers=True)
+        read again, and startup catalog correlation is safely invalidated."""
+        with self.batch():
+            if self._source_inactive():
+                return
+            self._fail_initial("connection-changed", None, "control stream dropped updates")
+            self._batch_reconcile_peers = True
 
     def _start_reconcile(self, peers: bool) -> None:
         if self._source_inactive() or (self._reconciling is not None and not self._reconciling.done()):
@@ -1262,18 +1540,34 @@ class Variables:
 
     async def _reconcile(self, peers: bool) -> None:
         source, timeout = self.source, self.limits.read_timeout_s
+        start_gen = self._connection_gen
+        start_schema = self.schema_version
         try:
             if peers and source is not None:
                 known = await source.read_peers(timeout)
-                if self._closed or self.source is not source or self.state != READY:
+                if (
+                    self._closed
+                    or self._closing
+                    or self.source is not source
+                    or self.state != READY
+                    or self._connection_gen != start_gen
+                    or self.schema_version != start_schema
+                    or (self.time is not None and self.time.ended)
+                    or self._ending()
+                ):
                     return
                 names = {p.name for p in known}
                 self.on_peers(known, [name for name in self.peers if name not in names])
             for seq in [seq for seq, e in self.operations.items() if not e["done"]]:
-                if self._closed or self.source is not source or source is None:
+                if (
+                    self._closed
+                    or self.source is not source
+                    or source is None
+                    or self._connection_gen != start_gen
+                ):
                     return
                 op = await source.read_operation(seq, timeout)
-                if self._closed or self.source is not source:
+                if self._closed or self.source is not source or self._connection_gen != start_gen:
                     return
                 if op is not None:
                     self.on_operations([op])
@@ -1298,55 +1592,73 @@ class Variables:
         return "the run ended before the variables were read"
 
     def _finish_ended_on_lost(self) -> None:
+        self._fail_initial("ended", None, self._lost or self._fatal_reason or "the run has ended")
         if self.was_ready:
-            if self._schema_timer is not None:
+            if self._batch_depth > 0:
+                self._set_state(ENDED, None, tell=False)
+                self._batch_flush_before_end = True
+                self._batch_schema_now = True
+            else:
+                if self._schema_timer is not None:
+                    self._tell_schema()
+                elif self._availability_timer is not None:
+                    self._tell_availability()
+                self._set_state(ENDED, None, tell=False)
+                self._flush_before_end()
                 self._tell_schema()
-            elif self._availability_timer is not None:
-                self._tell_availability()
-            self._set_state(ENDED, None, tell=False)
-            self._flush_before_end()
-            self._tell_schema()
         else:
             self._set_state(FAILED, self._unread_reason())
 
     def on_lost(self, reason: str, fatal: bool) -> None:
         """The connection to the source ended. The source connects again by itself unless fatal."""
-        if self._source_inactive():
-            return
-        self._cancel_ready_timer()
-        self._synced = False
-        self._epoch += 1
-        self._connection_gen += 1
-        self._since_lost = set()
-        ending = (self.time is not None and self.time.ended) or self._ending()
-        for peer in self.peers.values():
-            peer.connected = False
-        if fatal and not self.was_ready:
-            cleaned = self._clean(reason)
-            if self._fatal_reason is None:
-                self._fatal_reason = cleaned
-            if self._lost is None:
-                self._lost = cleaned
-            if self._closing:
+        with self.batch():
+            if self._source_inactive():
                 return
-            self._set_state(FAILED, self._fatal_reason)
-            return
-        if ending:
-            if not self.was_ready and self._lost is None:
+            self._synced = False
+            self._epoch += 1
+            self._connection_gen += 1
+            self._since_lost = set()
+            ending = (self.time is not None and self.time.ended) or self._ending()
+            for peer in self.peers.values():
+                peer.connected = False
+            if ending:
+                self._fail_initial("ended", None, reason)
+            elif fatal or self._had_synced_stream or self._initial_catalog is not None:
+                self._fail_initial("connection-changed", None, reason)
+            else:
+                # Initial pre-sync transient reconnect before StartCatalog: stay pending and clear pre-sync
+                # connection observations so the fresh Watch stream establishes startup state cleanly.
+                for peer in self.peers.values():
+                    peer.connection_id = 0
+                self._max_conn_seen.clear()
+                self._dead_conn_max.clear()
+                self._peer_limit_omitted.clear()
+            if fatal and not self.was_ready:
+                cleaned = self._clean(reason)
+                if self._fatal_reason is None:
+                    self._fatal_reason = cleaned
+                if self._lost is None:
+                    self._lost = cleaned
+                if self._closing:
+                    return
+                self._set_state(FAILED, self._fatal_reason)
+                return
+            if ending:
+                if not self.was_ready and self._lost is None:
+                    self._lost = self._clean(reason)
+                if self._closing:
+                    return
+                if self._last_read is not None and not self._last_read.done():
+                    self._lost_at_end = True
+                    return
+                self._finish_ended_on_lost()
+            elif fatal:
+                self._set_state(FAILED, reason)
+            else:
                 self._lost = self._clean(reason)
-            if self._closing:
-                return
-            if self._last_read is not None and not self._last_read.done():
-                self._lost_at_end = True
-                return
-            self._finish_ended_on_lost()
-        elif fatal:
-            self._set_state(FAILED, reason)
-        else:
-            self._lost = self._clean(reason)
-            if self._closing:
-                return
-            self._set_state(CONNECTING, reason + ": connecting again")
+                if self._closing:
+                    return
+                self._set_state(CONNECTING, reason + ": connecting again")
 
     # ------------------------------------------------------------ the end of the run
 
@@ -1450,6 +1762,7 @@ class Variables:
         before = self.summary()
         for peer in self.peers.values():
             peer.connected = False
+        self._fail_initial("ended", None, end_reason or self.reason or self._fatal_reason or "the run has ended")
         if self.was_ready:
             lost = self.state not in (READY, ENDED)
             self._set_state(ENDED, "the connection to the run's control server was lost before the run ended: the "
@@ -1488,7 +1801,6 @@ class Variables:
         if reconciling is not None and reconciling is not current and not reconciling.done():
             reconciling.cancel()
             cancelled_tasks.append(reconciling)
-        self._cancel_ready_timer()
 
         last_read, self._last_read = self._last_read, None
         want_final_read = (

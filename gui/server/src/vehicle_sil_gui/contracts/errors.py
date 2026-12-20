@@ -14,7 +14,7 @@ _M = TypeVar("_M", bound=ContractModel)
 
 
 class ErrorCode(StrEnum):
-    """Stable lowercase-hyphenated error codes across HTTP and WebSocket protocol v6."""
+    """Stable lowercase-hyphenated error codes across HTTP and WebSocket protocol v7."""
 
     http_status: int | None
 

@@ -232,9 +232,9 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
             if line.startswith("{"):
                 info = json.loads(line)
         proto_ver = info.get("vehicle_sil_gui")
-        if type(proto_ver) is not int or proto_ver < 6:
+        if type(proto_ver) is not int or proto_ver < 7:
             raise StepFailed(
-                f"vehicle-sil-gui reported unsupported protocol version {proto_ver!r} (expected >= 6): {info}"
+                f"vehicle-sil-gui reported unsupported protocol version {proto_ver!r} (expected >= 7): {info}"
             )
         base = f"http://127.0.0.1:{info['port']}/"
         token = info["url"].split("#token=", 1)[1]
@@ -317,7 +317,11 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                 )
             launcher = app.get("launcher") or {}
             launcher_features = (launcher.get("version") or {}).get("features") or []
-            if not launcher.get("usable") or "control-server" not in launcher_features:
+            if (
+                not launcher.get("usable")
+                or "control-server" not in launcher_features
+                or "initial-control-v1" not in launcher_features
+            ):
                 raise StepFailed(
                     f"vehicle-sil-gui --web {web}: api/app launcher is not control-capable: {launcher}"
                 )
@@ -339,6 +343,7 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
             not launcher.get("usable")
             or Path(launcher.get("path", "")).resolve() != (tools / "bin" / f"vehicle_sil_launch{common.EXE}").resolve()
             or "control-server" not in launcher_features
+            or "initial-control-v1" not in launcher_features
         ):
             raise StepFailed(f"the GUI server does not use the archive's control-capable launcher: {launcher}")
         page = get("").decode("utf-8", "replace")
@@ -374,8 +379,12 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                 if last_sess is not None and last_sess.get("id") == run_id:
                     variables = last_sess.get("variables") or {}
                     vstate = variables.get("state")
+                    initial = variables.get("initial") if isinstance(variables.get("initial"), dict) else {}
+                    initial_state = initial.get("state")
                     if vstate == "off":
                         raise StepFailed(f"api/session reported removed variables state 'off': {variables}")
+                    if initial_state == "failed":
+                        raise StepFailed(f"control smoke run initial catalog failed: {initial}")
                     if vstate in ("failed", "ended") or last_sess.get("state") == "ended":
                         raise StepFailed(
                             f"control smoke run ended or failed before ready: state={last_sess.get('state')}, "
@@ -384,10 +393,18 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
                     lstate = last_sess.get("launcher_state") or {}
                     peers = variables.get("peers") or []
                     engine_connected = any(
-                        isinstance(peer, dict) and peer.get("name") == "Engine" and peer.get("connected") is True
+                        isinstance(peer, dict)
+                        and peer.get("name") == "Engine"
+                        and peer.get("connected") is True
+                        and peer.get("step0_eligible") is True
                         for peer in peers
                     )
-                    if vstate == "ready" and lstate.get("paused_at_ns") is not None and engine_connected:
+                    if (
+                        vstate == "ready"
+                        and initial_state == "ready"
+                        and lstate.get("paused_at_ns") is not None
+                        and engine_connected
+                    ):
                         break
                 if time.monotonic() >= ready_deadline:
                     raise StepFailed(
@@ -518,7 +535,11 @@ def verify_command(args: argparse.Namespace) -> int:
         env = dict(os.environ, PATH=common.minimal_path())
         p = s.run([launch, "version", "--json"], env=env, capture=True)
         info = json.loads(p.stdout)
-        if info.get("vehicle_sil") != version or "control-server" not in info.get("features", []):
+        if (
+            info.get("vehicle_sil") != version
+            or "control-server" not in info.get("features", [])
+            or "initial-control-v1" not in info.get("features", [])
+        ):
             raise StepFailed(f"the archive's launcher is not vehicle-sil {version} with its control server: {info}")
         s.notes.append(f"PATH={env['PATH']}")
         s.notes.append(check_can_bus_simulator_alone(s, tools / "bin" / common.CAN_BUS_SIMULATOR, version))

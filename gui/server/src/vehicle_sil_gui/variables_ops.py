@@ -5,7 +5,7 @@ Contains only deterministic functions with no asyncio or I/O.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import math
 
 from pydantic import ValidationError
@@ -222,6 +222,8 @@ def build_variables_summary(
     *,
     state: str,
     reason: str | None,
+    initial: dict,
+    confirmed_targets: Mapping[str, int],
     peers: dict[str, _Peer],
     peers_omitted: int,
     variables_omitted: int,
@@ -240,11 +242,18 @@ def build_variables_summary(
         else:
             left_out = max(left_out, entry["seq"])
     return {
-        "state": state, "reason": reason,
+        "state": state, "reason": reason, "initial": initial,
         "peers": [
             {
                 "name": p.name,
                 "connected": p.connected,
+                "step0_eligible": bool(
+                    p.connected
+                    and p.has_agent
+                    and p.virtual_time is True
+                    and p.connection_id > 0
+                    and confirmed_targets.get(p.name) == p.connection_id
+                ),
                 "virtual_time": p.virtual_time,
                 "step_ns": p.step_ns,
                 "sample_period_ns": p.sample_period_ns,

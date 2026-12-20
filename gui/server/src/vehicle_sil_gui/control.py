@@ -78,9 +78,22 @@ from .preflight import (
     python_steps,
     repository,
 )
-from .source import AVAILABILITY, OperationInfo, PeerInfo, Sink, SnapshotInfo, Source, SourceError, TargetInfo, TimeInfo
+from .source import (
+    AVAILABILITY,
+    OperationInfo,
+    PeerInfo,
+    Sink,
+    SnapshotInfo,
+    Source,
+    SourceError,
+    StartCatalogInfo,
+    StartCatalogRow,
+    TargetInfo,
+    TimeInfo,
+)
 
 FEATURE = "control-server"  # of vehicle_sil_launch version --json: run --control and the event below
+INITIAL_CONTROL_FEATURE = "initial-control-v1"  # connection_id + opt-in StartCatalog on Watch
 EVENT = "control_server"  # {"address", "tls", "credentials"}: where the run's control server listens
 RECONNECT_MIN_S, RECONNECT_MAX_S = 0.2, 2.0
 MAX_MESSAGE = 64 * 1024 * 1024  # one peer with the most variables the launcher takes
@@ -93,9 +106,12 @@ SYNC_TIMEOUT_S = 10.0  # for the control server to send what there is, once conn
 REQUIRED_RPCS = ("ListPeers", "Write", "GetOperation", "WaitOperation", "Watch", "GetSnapshot")
 REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "PeerInfo": ("participant", "incarnation", "connected", "schema", "has_agent", "virtual_time", "step_ns",
-                 "sample_period_ns", "simulation_state"),
-    "WatchRequest": ("values", "events", "operations", "time", "availability", "operation_clients_excluded"),
-    "Update": ("dropped", "peer", "removed_peer", "operation", "availability", "time", "initial_done", "values"),
+                 "sample_period_ns", "simulation_state", "connection_id"),
+    "WatchRequest": ("values", "events", "operations", "time", "availability", "operation_clients_excluded",
+                     "start_catalog"),
+    "Update": ("dropped", "peer", "removed_peer", "operation", "availability", "time", "initial_done", "values",
+               "initial"),
+    "StartCatalog": ("rows",),
     "PeerValues": ("peer", "incarnation", "snapshot", "settled", "connected", "virtual_time", "availability"),
     "GetSnapshotRequest": ("peers", "settle_timeout_ms"),
     "GetSnapshotReply": ("time", "values", "consistent", "settled"),
@@ -104,6 +120,13 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "WaitOperationRequest": ("seq", "until", "timeout_ms"),
     "Operation": ("seq", "done", "targets"),
 }
+
+# Wire-schema invariants pinned for initial-control-v1 (field number, protobuf FieldDescriptor.TYPE_*, repeated).
+_PB_TYPE_UINT64 = 4
+_PB_TYPE_BOOL = 8
+_PB_TYPE_STRING = 9
+_PB_TYPE_MESSAGE = 11
+_PB_LABEL_REPEATED = 3
 
 log = logging.getLogger("vehicle_sil_gui")
 
@@ -453,6 +476,73 @@ def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
             missing.append(f"message {message}")
             continue
         missing.extend(f"{message}.{f}" for f in fields if f not in desc.fields_by_name)
+
+    def _check_field(
+        msg_desc: Any,
+        msg_name: str,
+        field_name: str,
+        *,
+        number: int,
+        field_type: int,
+        repeated: bool = False,
+        oneof: str | None = None,
+        message_name: str | None = None,
+    ) -> Any:
+        if msg_desc is None:
+            return None
+        fdesc = getattr(msg_desc, "fields_by_name", {}).get(field_name)
+        if fdesc is None:
+            return None
+        if hasattr(fdesc, "is_repeated"):
+            is_repeated = bool(fdesc.is_repeated)
+        else:
+            is_repeated = getattr(fdesc, "label", None) == _PB_LABEL_REPEATED
+        actual_oneof = getattr(getattr(fdesc, "containing_oneof", None), "name", None)
+        actual_msg_type = getattr(fdesc, "message_type", None)
+        actual_msg_name = getattr(actual_msg_type, "name", None)
+        if (
+            getattr(fdesc, "number", None) != number
+            or getattr(fdesc, "type", None) != field_type
+            or is_repeated != repeated
+            or (oneof is not None and actual_oneof != oneof)
+            or (message_name is not None and actual_msg_name != message_name)
+        ):
+            missing.append(f"{msg_name}.{field_name} (wire schema mismatch)")
+            return None
+        return actual_msg_type
+
+    _check_field(messages.get("PeerInfo"), "PeerInfo", "connection_id", number=11, field_type=_PB_TYPE_UINT64)
+    _check_field(messages.get("WatchRequest"), "WatchRequest", "start_catalog", number=10, field_type=_PB_TYPE_BOOL)
+    _check_field(
+        messages.get("Update"),
+        "Update",
+        "initial",
+        number=11,
+        field_type=_PB_TYPE_MESSAGE,
+        oneof="kind",
+        message_name="StartCatalog",
+    )
+    row_desc = _check_field(
+        messages.get("StartCatalog"),
+        "StartCatalog",
+        "rows",
+        number=1,
+        field_type=_PB_TYPE_MESSAGE,
+        repeated=True,
+        message_name="Row",
+    )
+    if row_desc is not None:
+        row_fields = getattr(row_desc, "fields_by_name", None) or {}
+        for fname in ("peer", "connection", "reason"):
+            if fname not in row_fields:
+                missing.append(f"StartCatalog.Row.{fname}")
+        _check_field(row_desc, "StartCatalog.Row", "peer", number=1, field_type=_PB_TYPE_STRING)
+        _check_field(row_desc, "StartCatalog.Row", "connection", number=2, field_type=_PB_TYPE_UINT64)
+        _check_field(row_desc, "StartCatalog.Row", "reason", number=3, field_type=_PB_TYPE_STRING)
+    elif messages.get("StartCatalog") is not None and "rows" in getattr(messages["StartCatalog"], "fields_by_name", {}):
+        # rows mismatch already recorded above
+        pass
+
     if missing:
         shown = ", ".join(missing[:8]) + (f" and {len(missing) - 8} more" if len(missing) > 8 else "")
         target = ("vehicle_sil.control.v1.control_pb2_grpc"
@@ -490,15 +580,6 @@ def _is_valid_uint64(value: object) -> bool:
 class GrpcSource:
     def __init__(self, library: Library, address: str, token: str | None, *, run_id: str | None = None):
         self._grpc, self._pb = library.grpc, library.pb
-        req_desc = getattr(getattr(self._pb, "GetSnapshotRequest", None), "DESCRIPTOR", None)
-        self._supports_settle_timeout = (
-            req_desc is not None and "settle_timeout_ms" in req_desc.fields_by_name
-        )
-        pv_desc = getattr(getattr(self._pb, "PeerValues", None), "DESCRIPTOR", None)
-        pv_fields = pv_desc.fields_by_name if pv_desc is not None else {}
-        self._supports_peer_settled = "settled" in pv_fields
-        self._supports_peer_connected = "connected" in pv_fields
-        self._supports_peer_virtual_time = "virtual_time" in pv_fields
         self._peer_var_names: dict[tuple[str, str], list[str]] = {}
         self._address = address
         self._token = token
@@ -535,11 +616,12 @@ class GrpcSource:
         # read by the reader, taken by the loop (under _lock)
         self._peers: dict[str, object] = {}
         self._disconnected: dict[str, object] = {}  # peers that observed connected=False before _take()
-        self._peer_states: dict[str, tuple[str, bool, str]] = {}  # per-stream (incarnation, connected, simulation_state)
+        self._peer_states: dict[str, tuple[str, bool, str, int]] = {}  # per-stream (incarnation, connected, sim_state, conn_id)
         self._removed: set[str] = set()
         self._values: dict[str, object] = {}
         self._operations: dict[int, object] = {}
         self._availability: dict[str, object] = {}  # the latest PeerAvailability of each peer
+        self._initial_catalogs: list[StartCatalogInfo] = []  # immutable StartCatalog slot(s); preserves conflicts in one drain
         self._time = None
         self._synced = False
         self._dropped = False
@@ -612,7 +694,7 @@ class GrpcSource:
 
     async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
         deadline = time.monotonic() + timeout_s
-        if settle and self._supports_settle_timeout:
+        if settle:
             # Cap settle_timeout_ms strictly below timeout_s so short-timeout callers retain margin for
             # the server's settle timeout response and immediate settle_timeout_ms=0 fallback.
             settle_timeout_ms = min(500, max(1, int(timeout_s * 500)))
@@ -645,7 +727,7 @@ class GrpcSource:
             )
         samples = {v.peer: _Snapshot(v.incarnation, v.snapshot) if v.HasField("snapshot") else None
                    for v in reply.values}
-        settled = getattr(reply, "settled", reply.consistent)
+        settled = bool(reply.settled)
         peer_settled: dict[str, bool] = {}
         peer_availability: dict[str, dict[str, str]] = {}
         peer_availability_invalid: set[str] = set()
@@ -654,12 +736,10 @@ class GrpcSource:
         peer_virtual_time: dict[str, bool | None] = {}
         for v in reply.values:
             peer_incarnation[v.peer] = v.incarnation
-            if self._supports_peer_connected:
-                peer_connected[v.peer] = bool(v.connected)
-            if self._supports_peer_virtual_time:
-                peer_virtual_time[v.peer] = bool(v.virtual_time) if v.incarnation else None
-            peer_settled[v.peer] = (bool(v.settled) or bool(settled)) if self._supports_peer_settled else bool(settled)
-            raw_av = getattr(v, "availability", ())
+            peer_connected[v.peer] = bool(v.connected)
+            peer_virtual_time[v.peer] = bool(v.virtual_time) if v.incarnation else None
+            peer_settled[v.peer] = bool(v.settled) or settled
+            raw_av = v.availability
             if raw_av:
                 var_names = self._peer_var_names.get((v.peer, v.incarnation))
                 if var_names is None or len(var_names) != len(raw_av):
@@ -1037,6 +1117,8 @@ class GrpcSource:
             values, self._values = self._values, {}
             operations, self._operations = self._operations, {}
             availability, self._availability = self._availability, {}
+            initial_catalogs = getattr(self, "_initial_catalogs", [])
+            self._initial_catalogs = []
             time_, self._time = self._time, None
             synced, self._synced = self._synced, False
             dropped, self._dropped = self._dropped, False
@@ -1047,32 +1129,45 @@ class GrpcSource:
                 self._taken_flag = True
                 self._cond.notify_all()
             return
+        batch_ctx = getattr(sink, "batch", None)
+        cm = batch_ctx() if callable(batch_ctx) else contextlib.nullcontext()
         try:
-            if disconnected:
-                # Preserve intermediate connected=False transitions coalesced with connected=True in one batch.
-                reconnected = [
-                    self._peer(p)
-                    for name, p in disconnected.items()
-                    if name in peers and peers[name].connected
-                ]
-                if reconnected:
-                    sink.on_peers(reconnected, [])
-            if peers or removed:
-                sink.on_peers([self._peer(p) for p in peers.values()], sorted(removed))
-            for a in availability.values():  # after the peers: the incarnation it is of may be one of them
-                sink.on_availability(a.peer, a.incarnation, [self._state(s) for s in a.states])
-            if operations:
-                sink.on_operations([self._operation(o) for _, o in sorted(operations.items())])
-            if values:
-                sink.on_samples({name: _Snapshot(v.incarnation, v.snapshot) for name, v in values.items()})
-            if time_ is not None:
-                sink.on_time(_time(time_))
-            if synced:
-                sink.on_synced()
-            if dropped:
-                sink.on_dropped()
-            if lost is not None:
-                sink.on_lost(self._clean(lost[0]), lost[1])
+            with cm:
+                if disconnected:
+                    # Preserve intermediate disconnect/dead-connection transitions coalesced with a newer update
+                    # (reconnect, synthetic placeholder row, or removal) in the same drain.
+                    prior = [
+                        self._peer(p)
+                        for name, p in disconnected.items()
+                        if (
+                            name not in peers
+                            or peers[name].connected
+                            or int(peers[name].connection_id) != int(p.connection_id)
+                        )
+                    ]
+                    if prior:
+                        sink.on_peers(prior, [])
+                if peers or removed:
+                    sink.on_peers([self._peer(p) for p in peers.values()], sorted(removed))
+                for a in availability.values():  # after the peers: the incarnation it is of may be one of them
+                    sink.on_availability(a.peer, a.incarnation, [self._state(s) for s in a.states])
+                if initial_catalogs:
+                    on_initial = getattr(sink, "on_initial_catalog", None)
+                    if callable(on_initial):
+                        for catalog in initial_catalogs:
+                            on_initial(catalog)
+                if operations:
+                    sink.on_operations([self._operation(o) for _, o in sorted(operations.items())])
+                if values:
+                    sink.on_samples({name: _Snapshot(v.incarnation, v.snapshot) for name, v in values.items()})
+                if time_ is not None:
+                    sink.on_time(_time(time_))
+                if synced:
+                    sink.on_synced()
+                if dropped:
+                    sink.on_dropped()
+                if lost is not None:
+                    sink.on_lost(self._clean(lost[0]), lost[1])
         except Exception:
             log.exception("taking what the control server sent")
         finally:
@@ -1093,39 +1188,23 @@ class GrpcSource:
                       "builtin": bool(v.builtin), "availability": self._declared(v)}
                      for v in p.schema]
         self._peer_var_names[(p.participant, p.incarnation)] = [v.name for v in p.schema]
-        p_desc = getattr(p, "DESCRIPTOR", None)
-        p_fields = p_desc.fields_by_name if p_desc is not None else {}
-        has_agent = bool(getattr(p, "has_agent", False))
-        if "virtual_time" in p_fields:
-            virtual_time: bool | None = bool(p.virtual_time) if has_agent else None
-        else:
-            raw_vt = getattr(p, "virtual_time", None)
-            virtual_time = bool(raw_vt) if raw_vt is not None else None
-        if "step_ns" in p_fields:
-            raw_step = int(p.step_ns)
-            step_ns: int | None = raw_step if has_agent and raw_step > 0 else None
-        else:
-            raw_step = getattr(p, "step_ns", None)
-            step_ns = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step >= 0 else None
-        if "sample_period_ns" in p_fields:
-            raw_period = int(p.sample_period_ns)
-            sample_period_ns: int | None = raw_period if has_agent and raw_period >= 0 else None
-        else:
-            raw_period = getattr(p, "sample_period_ns", None)
-            sample_period_ns = (
-                int(raw_period)
-                if isinstance(raw_period, int) and not isinstance(raw_period, bool) and raw_period >= 0
-                else None
-            )
+        has_agent = bool(p.has_agent)
+        virtual_time: bool | None = bool(p.virtual_time) if has_agent else None
+        raw_step = int(p.step_ns)
+        step_ns: int | None = raw_step if has_agent and raw_step > 0 else None
+        raw_period = int(p.sample_period_ns)
+        sample_period_ns: int | None = raw_period if has_agent and raw_period >= 0 else None
         return PeerInfo(
             p.participant,
             p.incarnation,
-            p.connected,
+            bool(p.connected),
             variables,
-            simulation_state=getattr(p, "simulation_state", "") or "",
+            simulation_state=p.simulation_state or "",
             virtual_time=virtual_time,
             step_ns=step_ns,
             sample_period_ns=sample_period_ns,
+            connection_id=int(p.connection_id),
+            has_agent=has_agent,
         )
 
     def _declared(self, v) -> str | None:
@@ -1211,6 +1290,7 @@ class GrpcSource:
                     time=True,
                     availability=True,
                     operation_clients_excluded=[SCENARIO_CLIENT],
+                    start_catalog=True,
                 )
                 call = self._stub.Watch(request, metadata=self._metadata)
                 with self._cond:
@@ -1282,29 +1362,45 @@ class GrpcSource:
                 elif kind == "peer":
                     name = update.peer.participant
                     prev = self._peer_states.get(name)
-                    sim_state = getattr(update.peer, "simulation_state", "") or ""
-                    curr = (update.peer.incarnation, bool(update.peer.connected), sim_state)
+                    sim_state = update.peer.simulation_state or ""
+                    conn_id = int(update.peer.connection_id)
+                    curr = (update.peer.incarnation, bool(update.peer.connected), sim_state, conn_id)
+                    prev_peer = self._peers.get(name)
                     self._peer_states[name] = curr
                     self._peers[name] = update.peer
                     self._removed.discard(name)
+                    if prev is not None:
+                        prev_conn_id = prev[3]
+                        if prev_conn_id > 0 and prev_conn_id != conn_id and prev_peer is not None:
+                            prev_disc = self._disconnected.get(name)
+                            if prev_disc is None or prev_conn_id > int(prev_disc.connection_id):
+                                self._disconnected[name] = prev_peer
                     if not update.peer.connected:
-                        self._disconnected[name] = update.peer
+                        prev_disc = self._disconnected.get(name)
+                        if prev_disc is None or conn_id >= int(prev_disc.connection_id):
+                            self._disconnected[name] = update.peer
                         self._values.pop(name, None)
                     elif prev is not None:
-                        prev_inc, prev_conn, prev_sim = prev
+                        prev_inc, prev_conn, prev_sim, prev_conn_id = prev
                         pure_sim_state = (
                             prev_inc == curr[0]
                             and prev_conn
+                            and prev_conn_id == curr[3]
                             and name not in self._disconnected
                             and prev_sim != curr[2]
                         )
                         if not pure_sim_state:
-                            # Incarnation change, F -> T reconnect, or unchanged-state Hub link replacement:
+                            # Incarnation change, F -> T reconnect, or same-incarnation Hub link replacement:
                             # discard any buffered pre-reconnect values from earlier in this batch.
                             self._values.pop(name, None)
                 elif kind == "removed_peer":
-                    self._peers.pop(update.removed_peer, None)
-                    self._disconnected.pop(update.removed_peer, None)
+                    old_peer = self._peers.pop(update.removed_peer, None)
+                    prev_disc = self._disconnected.get(update.removed_peer)
+                    if old_peer is not None and int(old_peer.connection_id) > 0:
+                        if prev_disc is None or int(old_peer.connection_id) >= int(prev_disc.connection_id):
+                            self._disconnected[update.removed_peer] = old_peer
+                    elif prev_disc is not None and int(prev_disc.connection_id) == 0:
+                        self._disconnected.pop(update.removed_peer, None)
                     self._peer_states.pop(update.removed_peer, None)
                     self._values.pop(update.removed_peer, None)
                     self._availability.pop(update.removed_peer, None)
@@ -1316,6 +1412,21 @@ class GrpcSource:
                         self._dropped = True
                 elif kind == "availability":
                     self._availability[update.availability.peer] = update.availability
+                elif kind == "initial":
+                    catalog = StartCatalogInfo(
+                        rows=tuple(
+                            StartCatalogRow(r.peer, int(r.connection), r.reason)
+                            for r in update.initial.rows
+                        )
+                    )
+                    if not self._initial_catalogs:
+                        self._initial_catalogs.append(catalog)
+                    elif (
+                        len(self._initial_catalogs) == 1
+                        and sorted(catalog.rows, key=lambda r: (r.peer, r.connection, r.reason))
+                        != sorted(self._initial_catalogs[0].rows, key=lambda r: (r.peer, r.connection, r.reason))
+                    ):
+                        self._initial_catalogs.append(catalog)
                 elif kind == "time":
                     self._time = update.time
                 elif kind == "initial_done":
@@ -1331,6 +1442,6 @@ def _time(t) -> TimeInfo:
         t.paused,
         t.running,
         t.ended,
-        holding=bool(getattr(t, "holding", False)),
-        time_epoch=int(getattr(t, "time_epoch", 0) or 0),
+        holding=bool(t.holding),
+        time_epoch=int(t.time_epoch),
     )

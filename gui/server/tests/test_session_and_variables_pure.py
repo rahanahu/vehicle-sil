@@ -46,7 +46,7 @@ def test_session_and_variables_preserve_reexports_and_monkeypatch_anchors() -> N
     for sym in (
         "AT_MS_MAX", "CONNECTING", "READY", "FAILED", "ENDED", "NS_PER_MS",
         "INT64_MIN", "INT64_MAX", "EXACT", "TYPES", "ROLES", "FINAL", "FORGOTTEN_OPEN",
-        "STANDING_READ_S", "READ_FAILURES", "TOLD_TOGETHER_S", "INITIAL_PEERS_GRACE_S",
+        "STANDING_READ_S", "READ_FAILURES", "TOLD_TOGETHER_S",
         "Limits", "Rejected", "cut", "_Read", "_Peer", "Watch", "check_watch",
         "_is_count", "_peer_rank", "_finite_or_none", "_check_value", "Variables", "asyncio",
     ):

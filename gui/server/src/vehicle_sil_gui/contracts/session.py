@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationInfo, field_validator
 
@@ -69,9 +69,43 @@ class VariableSpec(ContractModel):
     availability: Literal["active", "inactive", "unknown"]
 
 
+InitialCatalogCode = Literal[
+    "missing-agent",
+    "not-confirmed",
+    "incompatible",
+    "ended",
+    "catalog-limit",
+    "catalog-invalid",
+    "connection-changed",
+    "protocol",
+]
+
+
+class InitialCatalogPending(ContractModel):
+    state: Literal["pending"]
+
+
+class InitialCatalogReady(ContractModel):
+    state: Literal["ready"]
+
+
+class InitialCatalogFailed(ContractModel):
+    state: Literal["failed"]
+    code: InitialCatalogCode
+    peer: StrictStr | None
+    reason: StrictStr | None
+
+
+InitialCatalogSummary = Annotated[
+    Union[InitialCatalogPending, InitialCatalogReady, InitialCatalogFailed],
+    Field(discriminator="state"),
+]
+
+
 class VariablePeer(ContractModel):
     name: NonEmptyStr
     connected: StrictBool
+    step0_eligible: StrictBool
     virtual_time: StrictBool | None = None
     step_ns: NonNegInt | None = None
     sample_period_ns: NonNegInt | None = None
@@ -81,6 +115,7 @@ class VariablePeer(ContractModel):
 class VariablesSummary(ContractModel):
     state: Literal["connecting", "ready", "failed", "ended"]
     reason: StrictStr | None
+    initial: InitialCatalogSummary
     peers: list[VariablePeer]
     peers_omitted: NonNegInt
     variables_omitted: NonNegInt

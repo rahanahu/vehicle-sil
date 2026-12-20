@@ -597,10 +597,20 @@ class VerifyGuiFilteringTest(unittest.TestCase):
             self.assertEqual(verify_gui_mod.can_log_c_build_commands("/fake/cmake"), [])
 
     def test_launcher_control_probing_rejects_non_control_and_broken_launchers(self) -> None:
-        # Accepts a launcher that advertises control-server.
-        ok_proc = subprocess.CompletedProcess([], 0, stdout='{"features": ["events", "control-server"]}\n', stderr="")
+        # Accepts a launcher that advertises control-server and initial-control-v1.
+        ok_proc = subprocess.CompletedProcess(
+            [], 0, stdout='{"features": ["events", "control-server", "initial-control-v1"]}\n', stderr="",
+        )
         with mock.patch.object(verify_gui_mod.subprocess, "run", return_value=ok_proc):
             self.assertIsNone(verify_gui_mod.launcher_control_error(self.launcher))
+
+        # Rejects launcher missing initial-control-v1 even when control-server is present.
+        no_init = subprocess.CompletedProcess([], 0, stdout='{"features": ["events", "control-server"]}\n', stderr="")
+        with mock.patch.object(verify_gui_mod.subprocess, "run", return_value=no_init):
+            msg_no_init = verify_gui_mod.launcher_control_error(self.launcher)
+            self.assertIsNotNone(msg_no_init)
+            assert msg_no_init is not None
+            self.assertIn("initial-control-v1", msg_no_init)
 
         # Rejects non-control launcher with OS-appropriate preset recovery guidance.
         no_ctrl = subprocess.CompletedProcess([], 0, stdout='{"features": ["events"]}\n', stderr="")

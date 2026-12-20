@@ -235,6 +235,12 @@ def test_no_control_server(root: Path) -> None:
     check(isinstance(rejected_win, str) and "windows-mingw-control" in rejected_win
           and "MSYS2 UCRT64" in rejected_win and "uv's managed Windows CPython" in rejected_win,
           f"--launcher without the Control Server on Windows names windows-mingw-control ({rejected_win})")
+    # Explicit --launcher without initial-control-v1 is also rejected with Usage (exit 2).
+    no_init = [f for f in ALL if f != "initial-control-v1"]
+    rejected_no_init = planned(root, {"linux-gcc-debug": ver(no_init)}, "--launcher", debug_launcher,
+                               kind=run_gui.Usage)
+    check(isinstance(rejected_no_init, str) and "initial-control-v1" in rejected_no_init,
+          f"--launcher without initial-control-v1 is Usage ({rejected_no_init})")
     # Explicit --launcher whose version --json fails is also rejected with Usage (exit 2).
     broken_launcher = str(root / "build" / "linux-gcc-release" / "tools" / "launch" / NAME)
     rejected_broken = planned(root, {"linux-gcc-release": None}, "--launcher", broken_launcher, kind=run_gui.Usage)

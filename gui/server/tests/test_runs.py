@@ -60,7 +60,7 @@ def test_stop_time_survives_an_overlong_check_event(tmp_path: Path) -> None:
 
 # The features that every launcher of this GUI's version has and that the server requires at its start.
 REQUIRED = ("events,stdin-commands,request,time-commands,stdin-run-until,state,"
-            "speed,start-paused,scenario,manual-participants,control-server")
+            "speed,start-paused,scenario,manual-participants,control-server,initial-control-v1")
 
 
 def is_time(**fields) -> Callable[[dict], bool]:
