@@ -9051,6 +9051,120 @@ os.replace(tmp, summary_path)
                     self.assertEqual(res4["scenario_id"], 4)
                     self.assertEqual(res4["findings"], [{"code": "absent-variable", "message": "fresh-next"}])
 
+        # 4. Concurrent request_stop(force=True) refusal findings isolation (both idle and escalate modes):
+        #    leader mutating its caught ServeError.findings must NEVER corrupt a concurrent follower.
+        for mode in ("idle", "escalate"):
+            with self.subTest(concurrent_stop_refusal_mode=mode):
+                stop_seen = threading.Event()
+                release_refusal = threading.Event()
+                leader_mutated = threading.Event()
+                follower_waiting = threading.Event()
+                follower_tid = [0]
+
+                def conc_handler(proc: _FakeProcess, cmd: dict, _mode=mode) -> None:
+                    c = cmd["command"]
+                    cid = cmd.get("id")
+                    if c == "run":
+                        proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-cstop", "id": cid})
+                    elif c == "stop":
+                        if _mode == "escalate" and not cmd.get("force"):
+                            proc.stdout.push_event({
+                                "event": "command", "seq": 11, "t_ms": 2, "run": "r-cstop", "id": cid,
+                                "command": "stop", "accepted": True,
+                            })
+                        elif cmd.get("force"):
+                            stop_seen.set()
+
+                            def send_refusal(_cid=cid) -> None:
+                                release_refusal.wait(timeout=scaled(5.0))
+                                proc.stdout.push_event({
+                                    "event": "command", "seq": 12, "t_ms": 3, "run": "r-cstop", "id": _cid,
+                                    "command": "stop", "accepted": False, "reason": "busy",
+                                    "message": "force stop refused",
+                                    "findings": [{"code": "stop-info", "message": "orig", "nested": {"v": 1}}],
+                                })
+
+                            threading.Thread(target=send_refusal, daemon=True).start()
+                        else:
+                            proc.stdout.push_event({
+                                "event": "result", "seq": 13, "t_ms": 4, "run": "r-cstop", "launcher_ends": False,
+                                "status": {"launcher_state": "ready"},
+                                "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                            }, raw=True)
+
+                with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                                side_effect=lambda argv, **kw: _FakeProcess(argv, conc_handler)):
+                    with Serve("/fake/launch", "sim.yaml") as runner:
+                        run = runner.start()
+                        if mode == "escalate":
+                            run.request_stop(force=False, timeout=scaled(5.0))
+
+                        leader_exc: list[ServeError] = []
+                        follower_exc: list[ServeError] = []
+
+                        def leader() -> None:
+                            try:
+                                run.request_stop(force=True, timeout=scaled(5.0))
+                            except ServeError as exc:
+                                leader_exc.append(exc)
+                                exc.findings[0]["message"] = "CORRUPTED_BY_LEADER"
+                                exc.findings[0]["nested"]["v"] = 999
+                                exc.findings.append({"code": "injected", "message": "poison"})
+                                with runner._changed:
+                                    leader_mutated.set()
+                                    runner._changed.notify_all()
+
+                        def follower() -> None:
+                            follower_tid[0] = threading.get_ident()
+                            try:
+                                run.request_stop(force=True, timeout=scaled(5.0))
+                            except ServeError as exc:
+                                follower_exc.append(exc)
+
+                        orig_wait = runner._changed.wait
+
+                        def gate_follower_wakeup(timeout=None):
+                            if threading.get_ident() == follower_tid[0] and run._stop_state == "pending":
+                                follower_waiting.set()
+                                res = orig_wait(timeout)
+                                # Release _changed while waiting so leader can exit finally: and mutate findings.
+                                dl = time.monotonic() + scaled(5.0)
+                                while not leader_mutated.is_set():
+                                    left = dl - time.monotonic()
+                                    if left <= 0:
+                                        break
+                                    orig_wait(left)
+                                return res
+                            return orig_wait(timeout)
+
+                        with mock.patch.object(runner._changed, "wait", side_effect=gate_follower_wakeup):
+                            t_lead = threading.Thread(target=leader)
+                            t_lead.start()
+                            self.assertTrue(stop_seen.wait(timeout=scaled(5.0)))
+                            t_fol = threading.Thread(target=follower)
+                            t_fol.start()
+                            self.assertTrue(follower_waiting.wait(timeout=scaled(5.0)))
+                            release_refusal.set()
+                            t_lead.join(timeout=scaled(5.0))
+                            t_fol.join(timeout=scaled(5.0))
+
+                        self.assertEqual(len(leader_exc), 1)
+                        self.assertEqual(len(follower_exc), 1)
+                        self.assertIsNot(leader_exc[0], run._stop_error)
+                        self.assertIsNot(follower_exc[0], run._stop_error)
+                        self.assertIsNot(leader_exc[0], follower_exc[0])
+                        self.assertEqual(
+                            follower_exc[0].findings,
+                            [{"code": "stop-info", "message": "orig", "nested": {"v": 1}}],
+                        )
+                        # Settle cleanly before closing Serve.
+                        runner._process.stdout.push_event({
+                            "event": "result", "seq": 14, "t_ms": 5, "run": "r-cstop", "launcher_ends": False,
+                            "status": {"launcher_state": "ready"},
+                            "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                        }, raw=True)
+                        self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()

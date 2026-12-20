@@ -1509,7 +1509,7 @@ class RunHandle:
                         self._stop_error = None
                     else:
                         self._stop_state = "unknown"
-                        self._stop_error = exc
+                        self._stop_error = _copy_serve_error(exc)
                     self._stop_generation += 1
                     self._serve._changed.notify_all()
                 settled_stop = True
@@ -1551,7 +1551,7 @@ class RunHandle:
                         self._stop_generation += 1
                         self._serve._changed.notify_all()
                         settled_stop = True
-                        raise err
+                        raise _copy_serve_error(err)
                     if self._serve._ended:
                         self._stop_state = "unknown"
                         self._reap_error_reported = True
@@ -1567,7 +1567,7 @@ class RunHandle:
                         self._stop_generation += 1
                         self._serve._changed.notify_all()
                         settled_stop = True
-                        raise err
+                        raise _copy_serve_error(err)
                     left = _remaining(deadline)
                     if left <= 0:
                         self._stop_state = "unknown"
@@ -1582,7 +1582,7 @@ class RunHandle:
                         self._stop_generation += 1
                         self._serve._changed.notify_all()
                         settled_stop = True
-                        raise err
+                        raise _copy_serve_error(err)
                     self._serve._changed.wait(_wait_arg(left))
         finally:
             with self._serve._changed:
