@@ -289,6 +289,59 @@ std::string Reader::example_variable() const
     return "Engine.engine.speed";
 }
 
+std::optional<control::Value> Reader::untyped_value_of(const YamlNode& node, const std::string& lhs_text,
+                                                       const std::string& what, std::optional<std::size_t> variable,
+                                                       bool write, StepReadState* state)
+{
+    const std::size_t line = node.location.line;
+    const std::string pre = what + " of " + lhs_text;
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
+    if (!is_scalar_value(node))
+    {
+        error_at("scenario-value", node, pre + " must be a value, not " + shown_value(node));
+        return std::nullopt;
+    }
+    bool b = false;
+    if (plain_bool(node, b))
+    {
+        return control::Value{b};
+    }
+    std::int64_t i = 0;
+    if (whole_number(node, i))
+    {
+        if (write && state != nullptr && variable.has_value())
+        {
+            note_base(*state, *variable, static_cast<double>(i), line, true);
+        }
+        return control::Value{i};
+    }
+    double d = 0.0;
+    if (plain_number(node, d))
+    {
+        if (write && state != nullptr && variable.has_value())
+        {
+            note_base(*state, *variable, d, line, true);
+        }
+        return control::Value{d};
+    }
+    std::string s;
+    if (plain_string(node, s))
+    {
+        if (s.empty())
+        {
+            error_at("scenario-value", node, pre + " must be a non-empty value, not " + shown_value(node));
+            return std::nullopt;
+        }
+        return control::Value{std::int64_t{0}};
+    }
+    error_at("scenario-value", node,
+             pre + " must be a valid scalar value, not " + shown_value(node) + overflow_hint(node));
+    return std::nullopt;
+}
+
 std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t variable, const std::string& what,
                                                bool write, StepReadState* state)
 {
@@ -296,52 +349,7 @@ std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t
     const std::size_t line = node.location.line;
     if (is_standalone() || info_of(variable) == nullptr)
     {
-        const std::string pre = what + " of " + v.text;
-        if (has_contract_error_at(node))
-        {
-            return std::nullopt;
-        }
-        if (!is_scalar_value(node))
-        {
-            error_at("scenario-value", node, pre + " must be a value, not " + shown_value(node));
-            return std::nullopt;
-        }
-        bool b = false;
-        if (plain_bool(node, b))
-        {
-            return control::Value{b};
-        }
-        std::int64_t i = 0;
-        if (whole_number(node, i))
-        {
-            if (write && state != nullptr)
-            {
-                note_base(*state, variable, static_cast<double>(i), line, true);
-            }
-            return control::Value{i};
-        }
-        double d = 0.0;
-        if (plain_number(node, d))
-        {
-            if (write && state != nullptr)
-            {
-                note_base(*state, variable, d, line, true);
-            }
-            return control::Value{d};
-        }
-        std::string s;
-        if (plain_string(node, s))
-        {
-            if (s.empty())
-            {
-                error_at("scenario-value", node, pre + " must be a non-empty value, not " + shown_value(node));
-                return std::nullopt;
-            }
-            return control::Value{std::int64_t{0}};
-        }
-        error_at("scenario-value", node,
-                 pre + " must be a valid scalar value, not " + shown_value(node) + overflow_hint(node));
-        return std::nullopt;
+        return untyped_value_of(node, v.text, what, variable, write, state);
     }
     const control::VariableInfo& info = *info_of(variable);
     const std::string pre = what + " of " + v.text + " (" + type_name(v.type) + ")";

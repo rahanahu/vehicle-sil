@@ -533,6 +533,10 @@ private:
     void report_skip(const ScenarioStep& step, const StepReadState& state, std::string message);
     std::string example_variable() const;
 
+    std::optional<control::Value> untyped_value_of(const YamlNode& node, const std::string& lhs_text,
+                                                   const std::string& what,
+                                                   std::optional<std::size_t> variable = std::nullopt,
+                                                   bool write = false, StepReadState* state = nullptr);
     std::optional<control::Value> value_of(const YamlNode& node, std::size_t variable, const std::string& what,
                                            bool write, StepReadState* state = nullptr);
     bool in_range(double value, std::size_t variable) const;
@@ -688,9 +692,9 @@ private:
     void read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action);
     bool read_condition_tolerance(const YamlNode& node, double& tolerance_out);
     std::optional<control::Availability> read_condition_availability(const YamlNode& node, const std::string& lhs_text);
-    bool read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variable, const std::string& what,
-                           const std::string& prefix, StepReadState& state, std::optional<std::size_t>& rhs_out,
-                           std::string& rhs_text_out);
+    bool read_rhs_variable(const YamlNode& var_node, std::optional<std::size_t> lhs_variable,
+                           const std::string& lhs_text, const std::string& what, const std::string& prefix,
+                           StepReadState& state, std::optional<std::size_t>& rhs_out, std::string& rhs_text_out);
 
     std::string step_text(const ScenarioStep& step, const StepReadState& state) const;
     void check_same_time_order(const ScenarioStep& step, std::optional<std::int64_t> time, std::int64_t length);

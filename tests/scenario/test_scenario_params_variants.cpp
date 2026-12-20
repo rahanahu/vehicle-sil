@@ -1015,4 +1015,108 @@ TEST_CASE(scenario_absent_lhs_condition_syntax_and_strict_verdict)
         CHECK(has_finding(disabledTypo, Severity::Error, "unknown-key", 3, "'variabl'"));
         CHECK(!check_passed(disabledTypo, true));
     }
+
+    // 4. P2-02: Type-independent comparison errors under absent LHS match standalone (static & dynamic)
+    //    while preserving valid numeric, enum, bool, all-absent, and mixed-absent controls.
+    {
+        ScenarioContext dynCtx = ctx;
+        dynCtx.dynamic = true;
+        struct InvalidCase
+        {
+            const char* cond;
+            const char* needle;
+        };
+        const InvalidCase invalidCases[] = {
+            {"{ gt: Door.level }", "gt of Body.boost must be a number"},
+            {"{ near: true, tolerance: 1 }", "near of Body.boost must be a number"},
+            {"{ eq: { variable: Body.boost } }", "eq of Body.boost compares Body.boost with itself"},
+            {"{ variable: Body.boost }", "the value of Body.boost compares Body.boost with itself"},
+            {"{ eq: \"\" }", "eq of Body.boost must be a non-empty value"},
+        };
+        for (const InvalidCase& tc : invalidCases)
+        {
+            const std::string yaml =
+                kHead + "  - expect: { Body.boost: " + tc.cond + " }\n  - expect: { Body.level: 0 }\n";
+            const ScenarioRead standalone = check_scenario_standalone(yaml);
+            CHECK_EQ(error_count(standalone), std::size_t{1});
+            CHECK(has_finding(standalone, Severity::Error, "scenario-value", 3, tc.needle));
+            for (const ScenarioContext* runCtx : {&ctx, &dynCtx})
+            {
+                const ScenarioRead r = read_scenario(yaml, cat, *runCtx);
+                CHECK(!r.scenario.has_value());
+                CHECK_EQ(error_count(r), std::size_t{1});
+                CHECK(has_finding(r, Severity::Error, "scenario-value", 3, tc.needle));
+                CHECK(!check_passed(r, false));
+                CHECK(!check_passed(r, true));
+            }
+        }
+
+        // Malformed ref map under absent LHS still validates unknown RHS variable name.
+        const ScenarioRead malformedMissing = read_scenario(
+            kHead +
+                "  - expect: { Body.boost: { eq: { variable: Door.missing, extra: true } } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!malformedMissing.scenario.has_value());
+        CHECK(has_finding(malformedMissing, Severity::Error, "unknown-key", 3, "'extra'"));
+        CHECK(has_finding(malformedMissing, Severity::Error, "scenario-variable", 3, "Door.missing"));
+        CHECK(!check_passed(malformedMissing, true));
+
+        // Shared paths: wait_until and ramp beside-expect apply the same rules.
+        const ScenarioRead waitBareVar = read_scenario(
+            kHead +
+                "  - wait_until: { Body.boost: { gt: Door.level } }\n"
+                "    timeout_ms: 100\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!waitBareVar.scenario.has_value());
+        CHECK_EQ(error_count(waitBareVar), std::size_t{1});
+        CHECK(has_finding(waitBareVar, Severity::Error, "scenario-value", 3, "gt of Body.boost must be a number"));
+        CHECK(!check_passed(waitBareVar, true));
+
+        const ScenarioRead besideSelf = read_scenario(
+            kHead +
+                "  - ramp: { Body.level: { from: 0, to: 10, over_ms: 40 } }\n"
+                "    expect: { Body.boost: { variable: Body.boost } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!besideSelf.scenario.has_value());
+        CHECK_EQ(error_count(besideSelf), std::size_t{1});
+        CHECK(has_finding(besideSelf, Severity::Error, "scenario-value", 4,
+                          "the value of Body.boost compares Body.boost with itself"));
+        CHECK(!check_passed(besideSelf, true));
+
+        // Controls: valid numeric gt, enum name, and bool stay all-absent Note (strict passes; successor runs).
+        for (const char* validCond : {"{ gt: 5 }", "{ eq: running }", "{ eq: true }"})
+        {
+            const ScenarioRead r = read_scenario(
+                kHead + "  - expect: { Body.boost: " + validCond + " }\n  - expect: { Body.level: 0 }\n", cat, ctx);
+            CHECK(r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{0});
+            CHECK(has_finding(r, Severity::Note, "scenario-step-skipped", 3));
+            CHECK(!has_finding(r, Severity::Warning, "scenario-mixed-absent", 3));
+            CHECK(check_passed(r, true));
+            World w;
+            const ScenarioRun run = w.run(*r.scenario);
+            CHECK(run.status == ScenarioStatus::Passed);
+            CHECK(run.steps[0].status == StepStatus::Skipped);
+            CHECK(run.steps[1].status == StepStatus::Passed);
+        }
+
+        // Control: { gt: { variable: Door.level } } stays mixed Warning (normal skips & runs successor; strict rejects).
+        const ScenarioRead gtMixed = read_scenario(
+            kHead + "  - expect: { Body.boost: { gt: { variable: Door.level } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(gtMixed.scenario.has_value());
+        CHECK_EQ(error_count(gtMixed), std::size_t{0});
+        CHECK(has_finding(gtMixed, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(!has_finding(gtMixed, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(check_passed(gtMixed, false));
+        CHECK(!check_passed(gtMixed, true));
+        World wGtMixed;
+        const ScenarioRun runGtMixed = wGtMixed.run(*gtMixed.scenario);
+        CHECK(runGtMixed.status == ScenarioStatus::Passed);
+        CHECK(runGtMixed.steps[0].status == StepStatus::Skipped);
+        CHECK(runGtMixed.steps[1].status == StepStatus::Passed);
+    }
 }
