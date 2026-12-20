@@ -3436,8 +3436,6 @@ class TimelineAttributionUnitTest(unittest.TestCase):
         self,
         result_payload: dict,
         *,
-        timeline_arg: str | pathlib.Path | None = None,
-        cwd: str | pathlib.Path | None = None,
         use_launch: bool = False,
         hold_before_result: threading.Event | None = None,
         crash_without_result: bool = False,
@@ -3566,6 +3564,22 @@ class TimelineAttributionUnitTest(unittest.TestCase):
                         "result": "setup_failed",
                         "timeline": None,
                         "findings": [{"severity": "error", "code": "setup", "message": "cannot set up the simulation: the control server cannot be started"}],
+                    },
+                    "no-timeline",
+                ),
+                (
+                    "setup_failed_unrelated_path_mentions_timeline",
+                    tl_a,
+                    {
+                        "result": "setup_failed",
+                        "timeline": None,
+                        "findings": [
+                            {
+                                "severity": "error",
+                                "code": "setup",
+                                "message": "cannot set up the simulation: cannot write the log /tmp/timeline_test/engine.log: check --log-dir",
+                            }
+                        ],
                     },
                     "no-timeline",
                 ),
@@ -3901,17 +3915,19 @@ class TimelineAttributionUnitTest(unittest.TestCase):
                             with self.assertRaises(TimelineError):
                                 run.timeline()
 
-            # NUL bytes in cwd or timeline rejected before spawning/sending.
+            # NUL bytes or bytes-typed cwd or timeline rejected before spawning/sending.
             with mock.patch("vehicle_sil_control.serve.subprocess.Popen") as popen_mock:
                 with self.assertRaises(ValueError):
                     Serve("/fake/launch", "sim.yaml", cwd="bad\x00dir")
+                with self.assertRaises(TypeError):
+                    Serve("/fake/launch", "sim.yaml", cwd=b"/tmp")  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
                     Launch("/fake/launch", "sim.yaml", timeline="bad\x00.json")
                 popen_mock.assert_not_called()
 
     def test_r2_single_open_zero_reopen_and_mid_read_swap_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = pathlib.Path(tmp)
+            tmp_dir = pathlib.Path(tmp).resolve()
             tl_path = tmp_dir / "pinned.timeline.json"
             alt_path = tmp_dir / "replacement.tmp"
             raw_a = json.dumps(_make_valid_timeline_dict(tag="pinned-A", value=10.0)).encode("utf-8")
@@ -3920,52 +3936,103 @@ class TimelineAttributionUnitTest(unittest.TestCase):
             digest_a = _write_timeline_bytes(tl_path, raw_a)
             alt_path.write_bytes(raw_b)
 
-            h = self._run_with_result({"result": "passed", "timeline": str(tl_path), "timeline_content": digest_a})
-            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h)):
+            for simulated_os_name in (os.name, "nt"):
+                with self.subTest(simulated_os_name=simulated_os_name):
+                    _write_timeline_bytes(tl_path, raw_a)
+                    alt_path.write_bytes(raw_b)
+                    h = self._run_with_result({"result": "passed", "timeline": str(tl_path), "timeline_content": digest_a})
+                    with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h)):
+                        with Serve("/fake/launch", "sim.yaml") as runner:
+                            run = runner.start(timeline=tl_path)
+                            run.wait()
+
+                            real_os_open = os.open
+                            real_builtins_open = open
+                            real_path_open = pathlib.Path.open
+                            os_open_hits: list[str] = []
+                            target_norm = os.path.normcase(os.path.normpath(str(tl_path)))
+
+                            def spy_os_open(path, flags, *args, **kwargs):
+                                fd = real_os_open(path, flags, *args, **kwargs)
+                                try:
+                                    if (
+                                        isinstance(path, (str, os.PathLike))
+                                        and os.path.normcase(os.path.normpath(os.fspath(path))) == target_norm
+                                    ):
+                                        os_open_hits.append(os.fspath(path))
+                                        # Immediately swap path on disk AFTER os.open on POSIX to prove zero path re-open.
+                                        # Windows MSVCRT _wopen lacks FILE_SHARE_DELETE so os.replace while fd is open
+                                        # raises PermissionError; swap right after run.timeline() returns on Windows.
+                                        if simulated_os_name != "nt":
+                                            os.replace(alt_path, tl_path)
+                                except BaseException:
+                                    os.close(fd)
+                                    raise
+                                return fd
+
+                            def forbid_builtin_open(file, *args, **kwargs):
+                                if isinstance(file, (str, os.PathLike)) and os.path.normcase(os.path.normpath(os.fspath(file))) == target_norm:
+                                    raise AssertionError(f"unexpected builtins.open re-open of {file!r}")
+                                return real_builtins_open(file, *args, **kwargs)
+
+                            def forbid_path_open(self_p, *args, **kwargs):
+                                if os.path.normcase(os.path.normpath(str(self_p))) == target_norm:
+                                    raise AssertionError(f"unexpected Path.open re-open of {self_p!r}")
+                                return real_path_open(self_p, *args, **kwargs)
+
+                            with (
+                                mock.patch("vehicle_sil_control.serve.os.open", side_effect=spy_os_open),
+                                mock.patch("builtins.open", side_effect=forbid_builtin_open),
+                                mock.patch.object(pathlib.Path, "open", forbid_path_open),
+                            ):
+                                tl = run.timeline()
+
+                            if simulated_os_name == "nt":
+                                os.replace(alt_path, tl_path)
+
+                            self.assertEqual(len(os_open_hits), 1)
+                            self.assertEqual(tl.scenario["name"], "pinned-A")  # type: ignore[index]
+                            # On-disk file is now raw_b, so a subsequent call must detect replacement.
+                            with self.assertRaises(ServeError) as after_swap:
+                                run.timeline()
+                            self.assertEqual(after_swap.exception.reason, "record-replaced")
+
+            # Non-blocking readinto() returning None (EAGAIN) -> reason="timeline-read" (not record-replaced).
+            _write_timeline_bytes(tl_path, raw_a)
+            h_eagain = self._run_with_result({"result": "passed", "timeline": str(tl_path), "timeline_content": digest_a})
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h_eagain)):
                 with Serve("/fake/launch", "sim.yaml") as runner:
                     run = runner.start(timeline=tl_path)
                     run.wait()
+                    real_fdopen = os.fdopen
 
-                    real_os_open = os.open
-                    real_builtins_open = open
-                    real_path_open = pathlib.Path.open
-                    os_open_hits: list[str] = []
-                    target_norm = os.path.normcase(os.path.normpath(str(tl_path)))
+                    class _EagainReader:
+                        def __init__(self, inner: Any) -> None:
+                            self._inner = inner
 
-                    def spy_os_open(path, flags, *args, **kwargs):
-                        fd = real_os_open(path, flags, *args, **kwargs)
-                        if isinstance(path, (str, os.PathLike)) and os.path.normcase(os.path.normpath(os.fspath(path))) == target_norm:
-                            os_open_hits.append(os.fspath(path))
-                            # Immediately swap path on disk AFTER os.open to prove zero path re-open!
-                            os.replace(alt_path, tl_path)
-                        return fd
+                        def __enter__(self) -> "_EagainReader":
+                            return self
 
-                    def forbid_builtin_open(file, *args, **kwargs):
-                        if isinstance(file, (str, os.PathLike)) and os.path.normcase(os.path.normpath(os.fspath(file))) == target_norm:
-                            raise AssertionError(f"unexpected builtins.open re-open of {file!r}")
-                        return real_builtins_open(file, *args, **kwargs)
+                        def __exit__(self, *exc: object) -> None:
+                            self._inner.close()
 
-                    def forbid_path_open(self_p, *args, **kwargs):
-                        if os.path.normcase(os.path.normpath(str(self_p))) == target_norm:
-                            raise AssertionError(f"unexpected Path.open re-open of {self_p!r}")
-                        return real_path_open(self_p, *args, **kwargs)
+                        def fileno(self) -> int:
+                            return self._inner.fileno()
 
-                    with (
-                        mock.patch("vehicle_sil_control.serve.os.open", side_effect=spy_os_open),
-                        mock.patch("builtins.open", side_effect=forbid_builtin_open),
-                        mock.patch.object(pathlib.Path, "open", forbid_path_open),
+                        def readinto(self, _buf: Any) -> None:
+                            return None
+
+                    with mock.patch(
+                        "vehicle_sil_control.serve.os.fdopen",
+                        side_effect=lambda fd, *a, **kw: _EagainReader(real_fdopen(fd, *a, **kw)),
                     ):
-                        tl = run.timeline()
-
-                    self.assertEqual(len(os_open_hits), 1)
-                    self.assertEqual(tl.scenario["name"], "pinned-A")  # type: ignore[index]
-                    # On-disk file is now raw_b, so a subsequent call must detect replacement.
-                    with self.assertRaises(ServeError) as after_swap:
-                        run.timeline()
-                    self.assertEqual(after_swap.exception.reason, "record-replaced")
+                        with self.assertRaises(ServeError) as eagain_ctx:
+                            run.timeline()
+                    self.assertEqual(eagain_ctx.exception.reason, "timeline-read")
 
             # Mid-read in-place file growth (same inode grows after initial fstat) -> record-replaced.
             _write_timeline_bytes(tl_path, raw_a)
+            h = self._run_with_result({"result": "passed", "timeline": str(tl_path), "timeline_content": digest_a})
             with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h)):
                 with Serve("/fake/launch", "sim.yaml") as runner:
                     run = runner.start(timeline=tl_path)
@@ -4116,6 +4183,128 @@ class TimelineAttributionUnitTest(unittest.TestCase):
             )
             proc = subprocess.run([sys.executable, "-S", "-c", script], env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_symlink_cwd_and_intermediate_parent_dotdot_resolution(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlink resolution semantics")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp).resolve()
+
+            # (A) Symlink cwd -> real/sub/child with timeline="../out.timeline.json" on Serve and Launch.
+            real_sub = tmp_dir / "real" / "sub"
+            real_child = real_sub / "child"
+            real_child.mkdir(parents=True)
+            sym_cwd = tmp_dir / "sym_cwd"
+            os.symlink(real_child, sym_cwd)
+            out_a = real_sub / "out.timeline.json"
+            raw_a = json.dumps(_make_valid_timeline_dict(tag="sym-a", value=1.0)).encode("utf-8")
+            dig_a = _write_timeline_bytes(out_a, raw_a)
+
+            h_a = self._run_with_result({"result": "passed", "timeline": "../out.timeline.json", "timeline_content": dig_a})
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h_a)):
+                with Serve("/fake/launch", "sim.yaml", cwd=sym_cwd) as runner:
+                    run = runner.start(timeline="../out.timeline.json")
+                    run.wait()
+                    with run.timeline() as tl:
+                        self.assertEqual(tl.scenario["name"], "sym-a")  # type: ignore[index]
+                        self.assertEqual(tl.source_path, out_a)
+
+            h_al = self._run_with_result(
+                {"result": "passed", "timeline": "../out.timeline.json", "timeline_content": dig_a},
+                use_launch=True,
+            )
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h_al)):
+                with Launch("/fake/launch", "sim.yaml", cwd=sym_cwd, timeline="../out.timeline.json") as launch:
+                    launch.wait()
+                    with launch.timeline() as tl:
+                        self.assertEqual(tl.scenario["name"], "sym-a")  # type: ignore[index]
+                        self.assertEqual(tl.source_path, out_a)
+
+            # (B) Symlink cwd repointed after Serve startup still resolves against startup physical dir_a.
+            dir_a = tmp_dir / "dir_a"
+            dir_b = tmp_dir / "dir_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            sym_repoint = tmp_dir / "sym_repoint"
+            os.symlink(dir_a, sym_repoint)
+            out_b = dir_a / "out.timeline.json"
+            raw_b = json.dumps(_make_valid_timeline_dict(tag="repoint-a", value=2.0)).encode("utf-8")
+            dig_b = _write_timeline_bytes(out_b, raw_b)
+            (dir_b / "out.timeline.json").write_bytes(
+                json.dumps(_make_valid_timeline_dict(tag="decoy-dir-b", value=9.0)).encode("utf-8")
+            )
+            h_b = self._run_with_result({"result": "passed", "timeline": "out.timeline.json", "timeline_content": dig_b})
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h_b)):
+                with Serve("/fake/launch", "sim.yaml", cwd=sym_repoint) as runner:
+                    sym_repoint.unlink()
+                    os.symlink(dir_b, sym_repoint)
+                    run = runner.start(timeline="out.timeline.json")
+                    run.wait()
+                    with run.timeline() as tl:
+                        self.assertEqual(tl.scenario["name"], "repoint-a")  # type: ignore[index]
+                        self.assertEqual(tl.source_path, out_b)
+
+            # (C) Symlink intermediate dir + ..: cwd=c_work, c_work/sublink -> c_other_parent/deep,
+            # timeline="sublink/../can_out.timeline.json" resolves to c_other_parent/can_out.timeline.json.
+            c_work = tmp_dir / "c_work"
+            c_other_parent = tmp_dir / "c_other_parent"
+            c_deep = c_other_parent / "deep"
+            c_work.mkdir()
+            c_deep.mkdir(parents=True)
+            os.symlink(c_deep, c_work / "sublink")
+            out_c = c_other_parent / "can_out.timeline.json"
+            raw_c = json.dumps(_make_valid_timeline_dict(tag="sublink-c", value=3.0)).encode("utf-8")
+            dig_c = _write_timeline_bytes(out_c, raw_c)
+            h_c = self._run_with_result(
+                {"result": "passed", "timeline": "sublink/../can_out.timeline.json", "timeline_content": dig_c}
+            )
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h_c)):
+                with Serve("/fake/launch", "sim.yaml", cwd=c_work) as runner:
+                    run = runner.start(timeline="sublink/../can_out.timeline.json")
+                    run.wait()
+                    with run.timeline() as tl:
+                        self.assertEqual(tl.scenario["name"], "sublink-c")  # type: ignore[index]
+                        self.assertEqual(tl.source_path, out_c)
+
+                    # (D) Non-existent new child directory resolves identically before & after creation.
+                    before = runner._resolve_child_path("new_dir/out.timeline.json")
+                    (c_work / "new_dir").mkdir()
+                    after = runner._resolve_child_path("new_dir/out.timeline.json")
+                    self.assertEqual(before, str(c_work / "new_dir" / "out.timeline.json"))
+                    self.assertEqual(before, after)
+
+                    # Directory-like trailing/dot paths resolve physically via realpath.
+                    self.assertEqual(runner._resolve_child_path("sublink/.."), str(c_other_parent))
+
+                    # Windows cross-drive relative path fallback anchors via abspath when join is non-abs.
+                    real_join = os.path.join
+                    real_isabs = os.path.isabs
+                    real_abspath = os.path.abspath
+                    with (
+                        mock.patch(
+                            "vehicle_sil_control.serve.os.path.join",
+                            side_effect=lambda *parts: (
+                                "D:out.timeline.json"
+                                if len(parts) == 2 and parts[1] == "D:out.timeline.json"
+                                else real_join(*parts)
+                            ),
+                        ),
+                        mock.patch(
+                            "vehicle_sil_control.serve.os.path.isabs",
+                            side_effect=lambda p: False if p == "D:out.timeline.json" else real_isabs(p),
+                        ),
+                        mock.patch(
+                            "vehicle_sil_control.serve.os.path.abspath",
+                            side_effect=lambda p: (
+                                str(c_work / "anchored.timeline.json")
+                                if p == "D:out.timeline.json"
+                                else real_abspath(p)
+                            ),
+                        ) as abs_mock,
+                    ):
+                        resolved_xdrive = runner._resolve_child_path("D:out.timeline.json")
+                    self.assertIn(mock.call("D:out.timeline.json"), abs_mock.call_args_list)
+                    self.assertEqual(resolved_xdrive, str(c_work / "anchored.timeline.json"))
 
 
 if __name__ == "__main__":

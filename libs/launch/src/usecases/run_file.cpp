@@ -627,7 +627,8 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             report.run->scenario.timeline_error = write_error;
             report.findings = runner::assess_run(*report.run);
         }
-        else if (report.run->scenario.timeline_error.empty() && !report.run->scenario.timeline.empty())
+        else if (report.run->scenario.timeline_error.empty() && !report.run->scenario.timeline.empty() &&
+                 !runner.timeline_direct())
         {
             report.timeline_content = TimelineContent{
                 static_cast<std::uint64_t>(timeline_json.size()),

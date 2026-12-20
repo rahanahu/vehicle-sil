@@ -1950,12 +1950,60 @@ void timeline_can(const Options& o)
                                 "C9b /dev/full write_timeline failure must not clobber pre-existing .canlog");
                         fs::remove(fullLink);
                     }
+
+                    // Non-regular timeline targets (/dev/null, symlink -> /dev/null): bytes are written
+                    // directly without atomic regular-file replacement, so timeline_content MUST be omitted
+                    // across run --json, serve --once, and --record-can symlink runs.
+                    if (fs::exists("/dev/null"))
+                    {
+                        const Captured nullRun = launch(
+                            o,
+                            {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                             "--json", "--timeline", "/dev/null"},
+                            exDir);
+                        expect_code(nullRun, 0, "C9b /dev/null run --json");
+                        require(contains(nullRun.standard_output, "\"timeline\": \"/dev/null\"") &&
+                                    !contains(nullRun.standard_output, "\"timeline_content\""),
+                                "C9b /dev/null run --json must report timeline '/dev/null' and omit timeline_content:\n" +
+                                    nullRun.standard_output);
+
+                        const Captured nullServe = launch(
+                            o,
+                            {"serve", "--once", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                             "--timeline", "/dev/null"},
+                            exDir);
+                        expect_code(nullServe, 0, "C9b /dev/null serve --once");
+                        require(contains(nullServe.standard_output, "\"timeline\":\"/dev/null\"") &&
+                                    !contains(nullServe.standard_output, "\"timeline_content\""),
+                                "C9b /dev/null serve --once must report timeline '/dev/null' and omit timeline_content:\n" +
+                                    nullServe.standard_output);
+
+                        const fs::path nullLink = evictDir / "null_sym.timeline.json";
+                        const fs::path nullCanlog = evictDir / "null_sym.timeline.canlog";
+                        std::error_code ignoredNull;
+                        fs::remove(nullLink, ignoredNull);
+                        fs::remove(nullCanlog, ignoredNull);
+                        fs::create_symlink("/dev/null", nullLink);
+                        const Captured nullSymRun = launch(
+                            o,
+                            {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                             "--record-can", "--json",
+                             "--timeline", vehicle_sil::process::utf8_from_path(nullLink)},
+                            exDir);
+                        expect_code(nullSymRun, 0, "C9b /dev/null symlink --record-can --json");
+                        require(!contains(nullSymRun.standard_output, "\"timeline_content\""),
+                                "C9b /dev/null symlink --record-can --json must omit timeline_content:\n" +
+                                    nullSymRun.standard_output);
+                        fs::remove(nullLink, ignoredNull);
+                        fs::remove(nullCanlog, ignoredNull);
+                    }
 #endif
 
-                    // C9b-can: Deterministic CAN sidecar commit failure after open_timeline():
+                    // C9b-can: Deterministic CAN sidecar staging failure after open_timeline():
                     // start paused so open_timeline() succeeds, obstruct .canlog path with a directory,
-                    // then resume. atomic_replace_file() fails on commit -> [timeline-write] is reported
-                    // and timeline_content MUST be omitted from the result event.
+                    // then resume. CanRingLog::stage_file() fails (exercising can_write.error != "" while
+                    // tl_error == "") -> [timeline-write] is reported and timeline_content MUST be omitted
+                    // from the result event.
                     {
                         const fs::path canFailTl = evictDir / "can_commit_fail.timeline.json";
                         const fs::path canFailCanlog = evictDir / "can_commit_fail.timeline.canlog";

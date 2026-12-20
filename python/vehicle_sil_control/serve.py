@@ -383,14 +383,13 @@ def _is_timeline_setup_failure(finding: Mapping[str, Any]) -> bool:
     code = finding.get("code")
     if code is not None and code != "setup":
         return False
-    msg = _format_finding(finding).lower()
+    msg = _format_finding(finding).lower().strip()
     if not msg:
         return False
-    if "cannot write the timeline" in msg or "cannot write the can log" in msg:
-        return True
-    mentions_target = "timeline" in msg or "can log" in msg or ".canlog" in msg
-    mentions_io = any(word in msg for word in ("write", "open", "create"))
-    return mentions_target and mentions_io
+    setup_prefix = "cannot set up the simulation: "
+    if msg.startswith(setup_prefix):
+        msg = msg[len(setup_prefix):]
+    return msg.startswith("cannot write the timeline ") or msg.startswith("cannot write the can log ")
 
 
 class RunHandle:
@@ -844,7 +843,12 @@ class RunHandle:
             try:
                 while total <= expected_bytes:
                     n = fh.readinto(mv[total:])
-                    if not n:
+                    if n is None:
+                        raise ServeError(
+                            f"non-blocking read returned EAGAIN for timeline file {actual_abs!r} of run {self._id}",
+                            reason="timeline-read",
+                        )
+                    if n == 0:
                         break
                     total += n
             except OSError as exc:
@@ -1028,15 +1032,6 @@ class Serve:
             command += ["--events-stall-ms", str(events_stall_ms)]
         command += list(arguments) + ["--", os.fspath(config)]
 
-        cfg_str = os.fspath(config)
-        if os.path.isabs(cfg_str):
-            self._config_dir = os.path.dirname(os.path.normpath(cfg_str))
-        elif cwd is not None:
-            self._config_dir = os.path.dirname(os.path.abspath(os.path.join(os.fspath(cwd), cfg_str)))
-        else:
-            self._config_dir = os.path.dirname(os.path.abspath(cfg_str))
-
-        self.command: List[str] = command
         raw_cwd: Optional[str] = os.fspath(cwd) if cwd is not None else None
         if raw_cwd is not None:
             if not isinstance(raw_cwd, str):
@@ -1044,6 +1039,17 @@ class Serve:
             if "\x00" in raw_cwd:
                 raise ValueError("cwd must not contain NUL bytes")
         self._cwd: Optional[str] = raw_cwd
+        self._effective_cwd: str = (
+            os.path.realpath(self._cwd) if self._cwd is not None else os.path.realpath(os.getcwd())
+        )
+
+        cfg_str = os.fspath(config)
+        if os.path.isabs(cfg_str):
+            self._config_dir = os.path.dirname(os.path.normpath(cfg_str))
+        else:
+            self._config_dir = os.path.dirname(os.path.abspath(os.path.join(self._effective_cwd, cfg_str)))
+
+        self.command: List[str] = command
         self._bad_lines: collections.deque[bytes] = collections.deque(maxlen=_MAX_BAD_LINES)
         self._keep_logs = keep_logs
         self._on_event = on_event
@@ -1069,16 +1075,13 @@ class Serve:
             else:
                 popen_kwargs["start_new_session"] = True
 
-        self._effective_cwd: str = (
-            os.path.abspath(self._cwd) if self._cwd is not None else os.path.abspath(os.getcwd())
-        )
         try:
             self._process = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=stdout,
                 stderr=stderr,
-                cwd=os.fspath(cwd) if cwd is not None else None,
+                cwd=self._cwd,
                 env=None if env is None else dict(env),
                 **popen_kwargs,
             )
@@ -1130,12 +1133,24 @@ class Serve:
         raise ServeError(f"vehicle_sil_launch serve failed to start{exit_context}")
 
     def _resolve_child_path(self, raw_path: str) -> str:
-        """Resolve a child-relative or absolute path against the pinned effective child `cwd`."""
+        """Resolve a child-relative or absolute path against the pinned effective child `cwd`.
+
+        Resolves symlinks in parent directories physically (matching OS kernel traversal in
+        the child process when `cwd` or an intermediate directory is a symlink followed by `..`)
+        while preserving the final filename component (matching atomic replacement semantics).
+        """
         if not isinstance(raw_path, str):
             raise TypeError(f"path must be a str, got {type(raw_path).__name__}")
         if "\x00" in raw_path:
             raise ValueError("path must not contain NUL bytes")
-        return os.path.normpath(os.path.join(self._effective_cwd, raw_path))
+        raw_joined = os.path.join(self._effective_cwd, raw_path)
+        if not os.path.isabs(raw_joined):
+            raw_joined = os.path.abspath(raw_joined)
+        base = os.path.basename(raw_joined)
+        if base in ("", ".", ".."):
+            return os.path.realpath(raw_joined)
+        parent_raw = os.path.dirname(raw_joined) or self._effective_cwd
+        return os.path.join(os.path.realpath(parent_raw), base)
 
     def _exit_context_locked(self) -> str:
         """Diagnostic suffix for abnormal process exit (caller holds `self._changed`)."""

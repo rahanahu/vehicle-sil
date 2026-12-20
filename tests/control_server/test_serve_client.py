@@ -701,16 +701,17 @@ class ServeClientTest(unittest.TestCase):
         scn_fail = SCRATCH / "r1_scenario_fail.yaml"
 
         # Scenarios A and B have identical filename/name/step lengths and touch only Engine.engine.throttle
-        # with distinct 2-digit values (40 vs 50) -> guaranteed identical .timeline.json byte size and
-        # distinct valid JSON + .canlog pairs!
+        # with distinct 2-digit values (10 vs 50) over 220 ms so Engine's 100 ms J1939 speed broadcast
+        # at t=200 ms diverges deterministically (1000 vs 1050 rpm) -> guaranteed identical .timeline.json
+        # byte size and deterministically distinct valid JSON + .canlog pairs!
         scn_a.write_text(
             "vehicle_sil_scenario: 2\n"
             "name: r2-case-AAAA\n"
             "steps:\n"
             "  - at_ms: 0\n"
-            "    set: { Engine.engine.throttle: 40 }\n"
-            "  - after_ms: 40\n"
-            "    expect: { Engine.engine.throttle: 40 }\n",
+            "    set: { Engine.engine.throttle: 10 }\n"
+            "  - after_ms: 220\n"
+            "    expect: { Engine.engine.throttle: 10 }\n",
             encoding="utf-8",
         )
         scn_b.write_text(
@@ -719,7 +720,7 @@ class ServeClientTest(unittest.TestCase):
             "steps:\n"
             "  - at_ms: 0\n"
             "    set: { Engine.engine.throttle: 50 }\n"
-            "  - after_ms: 40\n"
+            "  - after_ms: 220\n"
             "    expect: { Engine.engine.throttle: 50 }\n",
             encoding="utf-8",
         )
@@ -771,7 +772,7 @@ class ServeClientTest(unittest.TestCase):
             tl_a_held = run_a.timeline()
             try:
                 self.assertEqual(tl_a_held.scenario["name"], "r2-case-AAAA")  # type: ignore[index]
-                self.assertEqual(tl_a_held.value_at("Engine.engine.throttle", 40.0), 40.0)
+                self.assertEqual(tl_a_held.value_at("Engine.engine.throttle", 220.0), 10.0)
                 self.assertIsNotNone(tl_a_held.can_log)
 
                 # Bug 1 (R1): Run B fails before output (check_failed) using the same timeline path.
@@ -820,13 +821,13 @@ class ServeClientTest(unittest.TestCase):
 
                 with run_b.timeline() as tl_b:
                     self.assertEqual(tl_b.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
-                    self.assertEqual(tl_b.value_at("Engine.engine.throttle", 40.0), 50.0)
+                    self.assertEqual(tl_b.value_at("Engine.engine.throttle", 220.0), 50.0)
                     self.assertGreater(tl_b.can_summary()["retention"]["retained_frames"], 0)
 
                 # Pre-first-CAN-read swap on tl_a_held: JSON queries still work, CAN read rejects Run B's .canlog!
                 self.assertEqual(tl_a_held.stats()["total"], 1)
-                self.assertEqual(tl_a_held.value_at("Engine.engine.throttle", 40.0), 40.0)
-                self.assertEqual(len(tl_a_held.window(from_ms=0.0, to_ms=40.0, include_can=False)["series"]), 1)
+                self.assertEqual(tl_a_held.value_at("Engine.engine.throttle", 220.0), 10.0)
+                self.assertGreaterEqual(len(tl_a_held.window(from_ms=0.0, to_ms=220.0, include_can=False)["series"]), 1)
                 with self.assertRaisesRegex(TimelineError, "mismatched CAN log sidecar"):
                     tl_a_held.can_frames()
             finally:
@@ -884,7 +885,7 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(res_del["result"], "passed", res_del)
             can_del.unlink()
             with run_del.timeline() as tl_d:
-                self.assertEqual(tl_d.value_at("Engine.engine.throttle", 40.0), 40.0)
+                self.assertEqual(tl_d.value_at("Engine.engine.throttle", 220.0), 10.0)
                 self.assertEqual(tl_d.stats()["total"], 1)
                 with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar"):
                     tl_d.can_frames()
@@ -963,7 +964,7 @@ class ServeClientTest(unittest.TestCase):
                     self.assertEqual(run_cwd.wait(timeout=scaled(120.0))["result"], "passed")
                     with run_cwd.timeline() as tl_cwd:
                         self.assertEqual(tl_cwd.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
-                        self.assertEqual(tl_cwd.source_path, pathlib.Path(os.path.abspath(work_dir / "rel_serve.timeline.json")))
+                        self.assertEqual(tl_cwd.source_path, pathlib.Path(os.path.realpath(work_dir)) / "rel_serve.timeline.json")
 
             os.chdir(orig_cwd)
             with Launch(
@@ -977,9 +978,109 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(launch_cwd.wait(timeout=scaled(120.0))["result"], "passed")
                 with launch_cwd.timeline() as tl_lcwd:
                     self.assertEqual(tl_lcwd.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
-                    self.assertEqual(tl_lcwd.source_path, pathlib.Path(os.path.abspath(work_dir / "rel_launch.timeline.json")))
+                    self.assertEqual(tl_lcwd.source_path, pathlib.Path(os.path.realpath(work_dir)) / "rel_launch.timeline.json")
         finally:
             os.chdir(orig_cwd)
+
+        # 3. Live real-launcher POSIX symlink cwd & symlink intermediate directory with `..` (A, B, C).
+        if os.name != "nt":
+            sym_root = SCRATCH / "r1_symlink_live"
+            if sym_root.exists():
+                import shutil
+
+                shutil.rmtree(sym_root)
+            sym_root.mkdir(parents=True, exist_ok=True)
+            try:
+                # (A) Symlink cwd -> real/sub/child with timeline="../out.timeline.json" on Serve and Launch.
+                real_sub = sym_root / "real" / "sub"
+                real_child = real_sub / "child"
+                real_child.mkdir(parents=True)
+                sym_cwd = sym_root / "sym_cwd"
+                os.symlink(real_child, sym_cwd)
+                with Serve(LAUNCH, cfg, control=True, cwd=sym_cwd, startup_timeout=scaled(30.0)) as runner_sym:
+                    with runner_sym.start(
+                        scenario=scn_a.as_posix(),
+                        timeline="../serve_sym.timeline.json",
+                        timeout=scaled(60.0),
+                    ) as run_sym:
+                        self.assertEqual(run_sym.wait(timeout=scaled(120.0))["result"], "passed")
+                        with run_sym.timeline() as tl_sym:
+                            self.assertEqual(tl_sym.scenario["name"], "r2-case-AAAA")  # type: ignore[index]
+                            self.assertEqual(
+                                tl_sym.source_path,
+                                pathlib.Path(os.path.realpath(real_sub)) / "serve_sym.timeline.json",
+                            )
+
+                with Launch(
+                    LAUNCH,
+                    cfg,
+                    cwd=sym_cwd,
+                    scenario=scn_b.as_posix(),
+                    record_can=True,
+                    timeline="../launch_sym.timeline.json",
+                ) as launch_sym:
+                    self.assertEqual(launch_sym.wait(timeout=scaled(120.0))["result"], "passed")
+                    with launch_sym.timeline() as tl_lsym:
+                        self.assertEqual(tl_lsym.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+                        self.assertEqual(
+                            tl_lsym.source_path,
+                            pathlib.Path(os.path.realpath(real_sub)) / "launch_sym.timeline.json",
+                        )
+                        self.assertGreater(len(tl_lsym.can_frames()["items"]), 0)
+
+                # (B) Repointed symlink cwd after Serve startup still resolves to startup target dir_a.
+                dir_a = sym_root / "repoint_a"
+                dir_b = sym_root / "repoint_b"
+                dir_a.mkdir()
+                dir_b.mkdir()
+                sym_repoint = sym_root / "sym_repoint"
+                os.symlink(dir_a, sym_repoint)
+                with Serve(LAUNCH, cfg, control=True, cwd=sym_repoint, startup_timeout=scaled(30.0)) as runner_rep:
+                    sym_repoint.unlink()
+                    os.symlink(dir_b, sym_repoint)
+                    with runner_rep.start(
+                        scenario=scn_a.as_posix(),
+                        timeline="repoint_out.timeline.json",
+                        timeout=scaled(60.0),
+                    ) as run_rep:
+                        self.assertEqual(run_rep.wait(timeout=scaled(120.0))["result"], "passed")
+                        with run_rep.timeline() as tl_rep:
+                            self.assertEqual(tl_rep.scenario["name"], "r2-case-AAAA")  # type: ignore[index]
+                            self.assertEqual(
+                                tl_rep.source_path,
+                                pathlib.Path(os.path.realpath(dir_a)) / "repoint_out.timeline.json",
+                            )
+
+                # (C) Symlinked intermediate subdirectory + `..` with record_can=True.
+                c_work = sym_root / "c_work"
+                c_other_parent = sym_root / "c_other_parent"
+                c_deep = c_other_parent / "deep"
+                c_work.mkdir()
+                c_deep.mkdir(parents=True)
+                os.symlink(c_deep, c_work / "sublink")
+                with Serve(LAUNCH, cfg, control=True, cwd=c_work, startup_timeout=scaled(30.0)) as runner_sub:
+                    with runner_sub.start(
+                        scenario=scn_b.as_posix(),
+                        record_can=True,
+                        timeline="sublink/../can_out.timeline.json",
+                        timeout=scaled(60.0),
+                    ) as run_sub:
+                        self.assertEqual(run_sub.wait(timeout=scaled(120.0))["result"], "passed")
+                        with run_sub.timeline() as tl_sub:
+                            self.assertEqual(tl_sub.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+                            self.assertEqual(
+                                tl_sub.source_path,
+                                pathlib.Path(os.path.realpath(c_other_parent)) / "can_out.timeline.json",
+                            )
+                            self.assertEqual(
+                                tl_sub.can_log_path,
+                                pathlib.Path(os.path.realpath(c_other_parent)) / "can_out.timeline.canlog",
+                            )
+                            self.assertGreater(len(tl_sub.can_frames()["items"]), 0)
+            finally:
+                import shutil
+
+                shutil.rmtree(sym_root, ignore_errors=True)
 
 
 if __name__ == "__main__":
