@@ -46,6 +46,11 @@ REASON_TRACE_ENABLED: str = "trace-enabled"
 REASON_SCENARIOS_NOT_ALLOWED: str = "scenarios-not-allowed"
 REASON_SCENARIO_BUSY: str = "scenario-busy"
 REASON_SCENARIO_CHECK_FAILED: str = "scenario-check-failed"
+REASON_TIMEOUT: str = "timeout"
+REASON_SEND_TIMEOUT_UNSENT: str = "send-timeout-unsent"
+REASON_SEND_TIMEOUT_UNKNOWN: str = "send-timeout-unknown"
+REASON_REPLY_TIMEOUT_UNKNOWN: str = "reply-timeout-unknown"
+REASON_STREAM_POISONED: str = "stream-poisoned"
 
 
 class InvalidRequest(ValueError):

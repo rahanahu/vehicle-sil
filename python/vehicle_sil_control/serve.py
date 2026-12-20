@@ -35,6 +35,11 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 from .protocol import (
     MAX_COMMAND_ID,
     MAX_COMMAND_LINE,
+    REASON_REPLY_TIMEOUT_UNKNOWN,
+    REASON_SEND_TIMEOUT_UNKNOWN,
+    REASON_SEND_TIMEOUT_UNSENT,
+    REASON_STREAM_POISONED,
+    REASON_TIMEOUT,
     REASON_TRACE_ENABLED,
     STEP_MS_MAX,
     encode_ndjson,
@@ -338,12 +343,69 @@ class _PendingCommand:
         self.refusal: Optional[dict] = None
 
 
+class _SendOp:
+    """One complete NDJSON frame submitted to `Serve`'s single lazy writer thread."""
+
+    __slots__ = ("wire", "state", "error", "poisoned")
+
+    def __init__(self, wire: bytes) -> None:
+        self.wire = wire
+        self.state = "queued"  # "queued" | "writing" | "flushed" | "failed" | "cancelled"
+        self.error: Optional[BaseException] = None
+        self.poisoned = False
+
+
+def _validate_timeout(timeout: Any, name: str = "timeout") -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    value = float(timeout)
+    if math.isnan(value):
+        raise ValueError(f"{name} must not be NaN")
+    if value < 0.0:
+        raise ValueError(f"{name} must be >= 0")
+    return value
+
+
+def _make_deadline(timeout: Any, name: str = "timeout") -> tuple[float, float]:
+    value = _validate_timeout(timeout, name=name)
+    if math.isinf(value):
+        return value, math.inf
+    return value, time.monotonic() + value
+
+
+def _remaining(deadline: float) -> float:
+    if math.isinf(deadline):
+        return math.inf
+    return deadline - time.monotonic()
+
+
+def _wait_arg(left: float) -> Optional[float]:
+    return None if math.isinf(left) else left
+
+
+def _validate_command_id(cmd_id: Any) -> int:
+    if isinstance(cmd_id, bool) or not isinstance(cmd_id, int):
+        raise TypeError("id must be an int")
+    if cmd_id < 0 or cmd_id > MAX_COMMAND_ID:
+        raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
+    return _exact_int(cmd_id)
+
+
 class ServeError(LaunchError):
     """The resident launcher (`vehicle_sil_launch serve`) failed, timed out, or refused a command."""
 
-    def __init__(self, message: str, *, reason: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: Optional[str] = None,
+        command_id: Optional[int] = None,
+        unsent: Optional[bool] = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
+        self.command_id = command_id
+        self.unsent = unsent
 
 
 def _encode_ndjson(payload: Mapping[str, Any]) -> bytes:
@@ -562,7 +624,7 @@ class RunHandle:
 
     def _record_scenario_result(self, event: dict) -> None:
         sid = event.get("scenario_id")
-        if isinstance(sid, int) and not isinstance(sid, bool):
+        if isinstance(sid, int) and not isinstance(sid, bool) and sid >= 1:
             if sid not in self._scenario_results:
                 self._unconsumed_scenario_results.append(sid)
             self._scenario_results[sid] = event
@@ -588,13 +650,11 @@ class RunHandle:
         self._serve._check_not_reader_thread("RunHandle.run_scenario()")
         if not isinstance(wait, bool):
             raise TypeError("wait must be a bool")
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            raise TypeError("timeout must be a number")
-        if math.isnan(timeout):
-            raise ValueError("timeout must not be NaN")
+        timeout_val, deadline = _make_deadline(timeout)
+        explicit_id = _validate_command_id(id) if id is not None else None
         payload = serve_run_scenario_payload(
             run_id=self._id,
-            command_id=id,
+            command_id=explicit_id,
             scenario=scenario,
             yaml=yaml,
             case=case,
@@ -602,7 +662,8 @@ class RunHandle:
             cli_params=cli_params,
             files_beside=files_beside,
         )
-        with self._serve._changed:
+
+        def _abort_if_run_ended_locked() -> None:
             if self._result_event is not None:
                 raise ServeError(
                     f"run {self._id} has already ended: {_why(self._result_event)}",
@@ -613,7 +674,14 @@ class RunHandle:
                     f"vehicle_sil_launch serve has ended{self._serve._exit_context_locked()}",
                     reason="not-running",
                 )
-            cmd_id = self._serve._next_command_id() if id is None else id
+
+        with self._serve._changed:
+            _abort_if_run_ended_locked()
+            if explicit_id is None:
+                cmd_id = self._serve._claim_command_id_locked(None)
+            else:
+                self._serve._check_command_id_locked(explicit_id)
+                cmd_id = explicit_id
         payload["id"] = cmd_id
 
         line_bytes = _encode_ndjson(payload)
@@ -647,17 +715,32 @@ class RunHandle:
                 raise ServeError("run_scenario command exceeds 64 KiB line limit", reason="invalid-command")
 
         try:
-            slot = self._serve._register_pending(cmd_id, "run_scenario", run_id=self._id)
+            with self._serve._changed:
+                _abort_if_run_ended_locked()
+                if explicit_id is not None:
+                    self._serve._claim_command_id_locked(explicit_id)
+                slot = self._serve._register_pending_locked(cmd_id, "run_scenario", run_id=self._id)
         except BaseException:
             self._serve._unlink_temp(temp_scenario_path)
             raise
 
-        deadline = time.monotonic() + timeout
         temp_to_delete: Optional[str] = None
         start_event: Optional[dict] = None
         try:
             try:
-                self._serve._write_line(line_bytes)
+                self._serve._send_frame(
+                    line_bytes + b"\n",
+                    deadline=deadline,
+                    timeout_label=timeout_val,
+                    op_name=f"run {self._id}: run_scenario",
+                    command_id=cmd_id,
+                    abort_check_locked=_abort_if_run_ended_locked,
+                )
+            except ServeError as exc:
+                if exc.reason != REASON_SEND_TIMEOUT_UNKNOWN:
+                    temp_to_delete = temp_scenario_path
+                    temp_scenario_path = None
+                raise
             except BaseException:
                 temp_to_delete = temp_scenario_path
                 temp_scenario_path = None
@@ -677,6 +760,7 @@ class RunHandle:
                         raise ServeError(
                             ev.get("message") or f"run_scenario refused ({ev.get('reason')})",
                             reason=ev.get("reason"),
+                            command_id=cmd_id,
                         )
                     if self._result_event is not None:
                         temp_to_delete = temp_scenario_path
@@ -684,18 +768,26 @@ class RunHandle:
                         raise ServeError(
                             f"run {self._id} ended before starting scenario: {_why(self._result_event)}",
                             reason="not-running",
+                            command_id=cmd_id,
                         )
                     if self._serve._ended:
                         temp_to_delete = temp_scenario_path
                         temp_scenario_path = None
                         raise ServeError(
                             f"vehicle_sil_launch serve ended before answering run_scenario"
-                            f"{self._serve._exit_context_locked()}"
+                            f"{self._serve._exit_context_locked()}",
+                            command_id=cmd_id,
                         )
-                    left = deadline - time.monotonic()
+                    left = _remaining(deadline)
                     if left <= 0:
-                        raise ServeError(f"run {self._id}: run_scenario did not answer within {timeout} s")
-                    self._serve._changed.wait(left)
+                        raise ServeError(
+                            f"run {self._id}: run_scenario did not answer within {timeout_val} s "
+                            f"(command id {cmd_id}; outcome unknown)",
+                            reason=REASON_REPLY_TIMEOUT_UNKNOWN,
+                            command_id=cmd_id,
+                            unsent=False,
+                        )
+                    self._serve._changed.wait(_wait_arg(left))
         finally:
             with self._serve._changed:
                 if self._serve._pending.get(cmd_id) is slot:
@@ -706,24 +798,17 @@ class RunHandle:
         if not wait:
             return start_event
         scenario_id = start_event.get("scenario_id")
-        if isinstance(scenario_id, bool) or not isinstance(scenario_id, int):
-            raise ServeError(f"run {self._id}: scenario_start event missing valid scenario_id")
-        remaining = max(0.0, deadline - time.monotonic())
-        return self.wait_scenario(scenario_id, timeout=remaining)
+        if isinstance(scenario_id, bool) or not isinstance(scenario_id, int) or scenario_id < 1:
+            raise ServeError(f"run {self._id}: scenario_start event missing valid scenario_id", command_id=cmd_id)
+        return self._wait_scenario_until(scenario_id, deadline=deadline, timeout_label=timeout_val)
 
-    def wait_scenario(self, scenario_id: Optional[int] = None, timeout: float = 60.0) -> dict:
-        """Wait for a dynamic scenario's `scenario_result` event (buffered per `scenario_id`)."""
-        self._serve._check_not_reader_thread("RunHandle.wait_scenario()")
-        if scenario_id is not None:
-            if isinstance(scenario_id, bool) or not isinstance(scenario_id, int):
-                raise TypeError("scenario_id must be an int or None")
-            if scenario_id < 1:
-                raise ValueError("scenario_id must be >= 1")
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            raise TypeError("timeout must be a number")
-        if math.isnan(timeout):
-            raise ValueError("timeout must not be NaN")
-        deadline = time.monotonic() + timeout
+    def _wait_scenario_until(
+        self,
+        scenario_id: Optional[int],
+        *,
+        deadline: float,
+        timeout_label: float,
+    ) -> dict:
         with self._serve._changed:
             while True:
                 if scenario_id is not None:
@@ -743,15 +828,29 @@ class RunHandle:
                     else:
                         why = f"its events ended{self._serve._exit_context_locked()}"
                     raise ServeError(f"run {self._id} ended without a scenario_result for {target}: {why}")
-                left = deadline - time.monotonic()
+                left = _remaining(deadline)
                 if left <= 0:
                     target = f"scenario #{scenario_id}" if scenario_id is not None else "next scenario"
-                    raise ServeError(f"run {self._id}: no scenario_result for {target} within {timeout} s")
-                self._serve._changed.wait(left)
+                    raise ServeError(
+                        f"run {self._id}: no scenario_result for {target} within {timeout_label} s",
+                        reason=REASON_TIMEOUT,
+                    )
+                self._serve._changed.wait(_wait_arg(left))
+
+    def wait_scenario(self, scenario_id: Optional[int] = None, timeout: float = 60.0) -> dict:
+        """Wait for a dynamic scenario's `scenario_result` event (buffered per `scenario_id`)."""
+        self._serve._check_not_reader_thread("RunHandle.wait_scenario()")
+        if scenario_id is not None:
+            if isinstance(scenario_id, bool) or not isinstance(scenario_id, int):
+                raise TypeError("scenario_id must be an int or None")
+            if scenario_id < 1:
+                raise ValueError("scenario_id must be >= 1")
+        timeout_val, deadline = _make_deadline(timeout)
+        return self._wait_scenario_until(scenario_id, deadline=deadline, timeout_label=timeout_val)
 
     def wait_for_event(self, event: str, timeout: float = 60.0, after: Optional[Mapping] = None, **keys) -> dict:
         """The first event of this run named `event` whose keys have the values in `keys`."""
-        deadline = time.monotonic() + timeout
+        timeout_val, deadline = _make_deadline(timeout)
         after_seq = -1 if after is None else after["seq"]
         with self._serve._changed:
             while True:
@@ -770,10 +869,13 @@ class RunHandle:
                         why = f"its events ended{self._serve._exit_context_locked()}"
                     raise ServeError(f"run {self._id} wrote no {event} event{keys_suffix}: {why}")
                 self._serve._check_not_reader_thread(f"RunHandle.wait_for_event({event!r})")
-                left = deadline - time.monotonic()
+                left = _remaining(deadline)
                 if left <= 0:
-                    raise ServeError(f"run {self._id}: no {event} event{keys_suffix} within {timeout} s")
-                self._serve._changed.wait(left)
+                    raise ServeError(
+                        f"run {self._id}: no {event} event{keys_suffix} within {timeout_val} s",
+                        reason=REASON_TIMEOUT,
+                    )
+                self._serve._changed.wait(_wait_arg(left))
 
     @property
     def address(self) -> str:
@@ -1009,44 +1111,81 @@ class RunHandle:
             require_sidecar_hash=True,
         )
 
-    def send(self, command: Mapping[str, Any]) -> None:
+    def send(self, command: Mapping[str, Any], *, timeout: float = 30.0) -> None:
         """Send one stdin command targeted at this run."""
+        self._serve._check_not_reader_thread("RunHandle.send()")
+        timeout_val, deadline = _make_deadline(timeout)
         if not isinstance(command, Mapping):
             raise TypeError("command must be a mapping")
         if "run" in command and command["run"] != self._id:
             raise ValueError(f"command names run {command['run']!r}, expected {self._id!r}")
+        raw_id = command.get("id")
+        explicit_id = _validate_command_id(raw_id) if raw_id is not None else None
         payload = {**command, "run": self._id}
+        if explicit_id is not None:
+            payload["id"] = explicit_id
         line_bytes = _encode_ndjson(payload)
         if len(line_bytes) > MAX_COMMAND_LINE:
             raise ServeError("command exceeds 64 KiB line limit", reason="invalid-command")
-        self._serve._write_line(line_bytes)
+        with self._serve._changed:
+            if explicit_id is not None:
+                self._serve._claim_command_id_locked(explicit_id)
+            else:
+                self._serve._raise_if_not_sendable_locked()
+        self._serve._send_frame(
+            line_bytes + b"\n",
+            deadline=deadline,
+            timeout_label=timeout_val,
+            op_name=f"run {self._id} send",
+            command_id=explicit_id,
+        )
 
-    def stop(self, force: Optional[bool] = None, *, id: Optional[int] = None) -> None:
+    def stop(self, force: Optional[bool] = None, *, id: Optional[int] = None, timeout: float = 30.0) -> None:
         """Stop this run (`force=False` graceful, `force=True` immediate, `None` default graceful)."""
+        self._serve._check_not_reader_thread("RunHandle.stop()")
+        timeout_val, deadline = _make_deadline(timeout)
         if force is not None and not isinstance(force, bool):
             raise TypeError("force must be True, False, or None")
+        explicit_id = _validate_command_id(id) if id is not None else None
         with self._serve._changed:
             if self._result_event is not None or self._serve._ended:
                 return
+            if explicit_id is not None:
+                self._serve._claim_command_id_locked(explicit_id)
         try:
-            wire = stop_command_line(self._id, force=force, command_id=id)
+            wire = stop_command_line(self._id, force=force, command_id=explicit_id)
         except (TypeError, ValueError) as exc:
             raise ServeError(f"invalid command payload: {exc}") from exc
+
+        def _abort_if_done_locked() -> None:
+            if self._result_event is not None or self._serve._ended:
+                raise ServeError(f"run {self._id} has already ended", reason="not-running")
+
         try:
-            self._serve._write_wire(wire)
+            self._serve._send_frame(
+                wire,
+                deadline=deadline,
+                timeout_label=timeout_val,
+                op_name=f"run {self._id} stop",
+                command_id=explicit_id,
+                abort_check_locked=_abort_if_done_locked,
+            )
         except ServeError:
             pass
 
     def wait(self, timeout: float = 120.0) -> dict:
         """Wait for this run's Events v4 `result` event (which embeds settled `ExecutionStatus`)."""
-        deadline = time.monotonic() + timeout
+        timeout_val, deadline = _make_deadline(timeout)
         with self._serve._changed:
             while self._result_event is None and not self._serve._ended:
                 self._serve._check_not_reader_thread("RunHandle.wait() before result is processed")
-                left = deadline - time.monotonic()
+                left = _remaining(deadline)
                 if left <= 0:
-                    raise ServeError(f"run {self._id} did not finish within {timeout} s")
-                self._serve._changed.wait(left)
+                    raise ServeError(
+                        f"run {self._id} did not finish within {timeout_val} s",
+                        reason=REASON_TIMEOUT,
+                    )
+                self._serve._changed.wait(_wait_arg(left))
             if self._result_event is None:
                 raise ServeError(f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}")
             return self._result_event["result"]
@@ -1100,6 +1239,7 @@ class Serve:
         wait_ready: bool = True,
         startup_timeout: float = 30.0,
     ) -> None:
+        startup_timeout_val, startup_deadline = _make_deadline(startup_timeout, name="startup_timeout")
         if not control:
             if any(x is not None for x in (credentials, tls_cert, tls_key, audit_log)):
                 raise ValueError("credentials, tls_cert, tls_key, and audit_log require control=True")
@@ -1170,6 +1310,14 @@ class Serve:
         self._changed = threading.Condition()
         self._write_lock = threading.Lock()
         self._next_id = 1
+        self._max_command_id = -1
+        self._writer: Optional[threading.Thread] = None
+        self._writer_writing = False
+        self._active_send: Optional[_SendOp] = None
+        self._stdin_closed = False
+        self._stdin_close_done = False
+        self._stdin_poisoned = False
+        self._stdin_poison_detail = ""
         self._hello: Optional[dict] = None
         self._ready = False
         self._latest_status: Optional[dict] = None
@@ -1218,7 +1366,6 @@ class Serve:
         if not wait_ready:
             return
 
-        deadline = time.monotonic() + startup_timeout
         timed_out = False
         with self._changed:
             while True:
@@ -1226,11 +1373,11 @@ class Serve:
                     return
                 if self._startup_result is not None or self._ended:
                     break
-                left = deadline - time.monotonic()
+                left = _remaining(startup_deadline)
                 if left <= 0:
                     timed_out = True
                     break
-                self._changed.wait(left)
+                self._changed.wait(_wait_arg(left))
 
         self.close(timeout=10.0)
         with self._changed:
@@ -1241,7 +1388,10 @@ class Serve:
             reason = _startup_failure_reason(startup_result)
             raise ServeError(f"vehicle_sil_launch serve failed at startup: {_why(startup_result)}", reason=reason)
         if timed_out:
-            raise ServeError(f"vehicle_sil_launch serve did not become ready within {startup_timeout} s")
+            raise ServeError(
+                f"vehicle_sil_launch serve did not become ready within {startup_timeout_val} s",
+                reason=REASON_TIMEOUT,
+            )
         if ended:
             raise ServeError(f"vehicle_sil_launch serve ended during startup{exit_context}")
         raise ServeError(f"vehicle_sil_launch serve failed to start{exit_context}")
@@ -1293,20 +1443,34 @@ class Serve:
                 self._ready = True
                 self._latest_status = {k: v for k, v in event.items() if k not in _STATUS_ENVELOPE_KEYS}
                 cmd_id = event.get("id")
-                if isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
+                if run_id is None and isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
                     slot = self._pending.get(cmd_id)
-                    if slot is not None and slot.kind == "status":
+                    if (
+                        slot is not None
+                        and slot.kind == "status"
+                        and slot.run_id is None
+                        and slot.reply is None
+                        and slot.refusal is None
+                    ):
                         slot.reply = event
+                        self._pending.pop(cmd_id, None)
                     slot = None
             elif etype == "prepare":
                 self._ready = True
                 if isinstance(event.get("status"), dict):
                     self._latest_status = event["status"]
                 cmd_id = event.get("id")
-                if isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
+                if run_id is None and isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
                     slot = self._pending.get(cmd_id)
-                    if slot is not None and slot.kind == "prepare":
+                    if (
+                        slot is not None
+                        and slot.kind == "prepare"
+                        and slot.run_id is None
+                        and slot.reply is None
+                        and slot.refusal is None
+                    ):
                         slot.reply = event
+                        self._pending.pop(cmd_id, None)
                     slot = None
             elif etype == "run_start" and run_id:
                 handle = RunHandle(self, run_id, event)
@@ -1314,8 +1478,15 @@ class Serve:
                 cmd_id = event.get("id")
                 if isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
                     slot = self._pending.get(cmd_id)
-                    if slot is not None and slot.kind == "run":
+                    if (
+                        slot is not None
+                        and slot.kind == "run"
+                        and slot.run_id is None
+                        and slot.reply is None
+                        and slot.refusal is None
+                    ):
                         slot.reply = handle
+                        self._pending.pop(cmd_id, None)
                     slot = None
                 handle = None
             elif etype == "command" and run_id is None and event.get("accepted") is False:
@@ -1323,13 +1494,19 @@ class Serve:
                 if (
                     isinstance(cmd_id, int)
                     and not isinstance(cmd_id, bool)
-                    and event.get("command") in ("run", "prepare", "status", "run_scenario", None)
+                    and event.get("command") in ("run", "prepare", "status", "run_scenario", "stop", None)
                 ):
                     slot = self._pending.get(cmd_id)
-                    if slot is not None and (
-                        event.get("command") is None or event.get("command") == slot.kind
+                    asked_run = event.get("asked_run")
+                    if (
+                        slot is not None
+                        and slot.reply is None
+                        and slot.refusal is None
+                        and (event.get("command") is None or event.get("command") == slot.kind)
+                        and (slot.run_id is None or asked_run is None or asked_run == slot.run_id)
                     ):
                         slot.refusal = event
+                        self._pending.pop(cmd_id, None)
                     slot = None
             elif etype == "result" and run_id is None:
                 self._startup_result = event
@@ -1346,15 +1523,18 @@ class Serve:
                     if (
                         isinstance(cmd_id, int)
                         and not isinstance(cmd_id, bool)
-                        and event.get("command") in ("run_scenario", None)
+                        and event.get("command") in ("run_scenario", "stop", None)
                     ):
                         slot = self._pending.get(cmd_id)
                         if (
                             slot is not None
-                            and slot.kind == "run_scenario"
+                            and slot.reply is None
+                            and slot.refusal is None
                             and slot.run_id == run_id
+                            and (event.get("command") is None or event.get("command") == slot.kind)
                         ):
                             slot.refusal = event
+                            self._pending.pop(cmd_id, None)
                         slot = None
                 elif etype == "scenario_start":
                     cmd_id = event.get("id")
@@ -1362,10 +1542,13 @@ class Serve:
                         slot = self._pending.get(cmd_id)
                         if (
                             slot is not None
+                            and slot.reply is None
+                            and slot.refusal is None
                             and slot.kind == "run_scenario"
                             and slot.run_id == run_id
                         ):
                             slot.reply = event
+                            self._pending.pop(cmd_id, None)
                         slot = None
                 elif etype == "scenario_result":
                     handle._record_scenario_result(event)
@@ -1462,16 +1645,16 @@ class Serve:
             return list(self._bad_lines)
 
     def _wait_hello(self, timeout: float = 30.0) -> dict:
-        deadline = time.monotonic() + timeout
+        timeout_val, deadline = _make_deadline(timeout)
         with self._changed:
             while self._hello is None:
                 if self._ended:
                     raise ServeError(f"vehicle_sil_launch serve events ended without hello{self._exit_context_locked()}")
                 self._check_not_reader_thread("hello/instance before hello is processed")
-                left = deadline - time.monotonic()
+                left = _remaining(deadline)
                 if left <= 0:
-                    raise ServeError(f"no hello within {timeout} s")
-                self._changed.wait(left)
+                    raise ServeError(f"no hello within {timeout_val} s", reason=REASON_TIMEOUT)
+                self._changed.wait(_wait_arg(left))
             return dict(self._hello)
 
     @property
@@ -1509,16 +1692,90 @@ class Serve:
         with self._changed:
             return "".join(self._stderr_chunks)
 
-    def _next_command_id(self) -> int:
+    def _raise_if_not_sendable_locked(self, *, command_id: Optional[int] = None) -> None:
+        """Raise `ServeError` if this `Serve` cannot accept new stdin writes (caller holds `self._changed`)."""
         if self._closed or self._ended:
             suffix = self._exit_context_locked() if self._ended and not self._closed else ""
-            raise ServeError(f"vehicle_sil_launch serve has ended{suffix}")
-        for _ in range(len(self._pending) + 1):
-            cmd_id = self._next_id
-            self._next_id = 1 if cmd_id >= MAX_COMMAND_ID else cmd_id + 1
-            if cmd_id not in self._pending:
-                return cmd_id
-        raise ServeError("no available command id")
+            raise ServeError(
+                f"vehicle_sil_launch serve has ended{suffix}",
+                command_id=command_id,
+                unsent=True,
+            )
+        if self._stdin_poisoned:
+            suffix = self._exit_context_locked() if self._ended and not self._closed else ""
+            raise ServeError(
+                f"vehicle_sil_launch serve stdin is poisoned ({self._stdin_poison_detail}){suffix}",
+                reason=REASON_STREAM_POISONED,
+                command_id=command_id,
+                unsent=True,
+            )
+        if self._stdin_closed or self._process.stdin is None or self._process.stdin.closed:
+            raise ServeError(
+                "vehicle_sil_launch serve stdin is closed",
+                command_id=command_id,
+                unsent=True,
+            )
+
+    def _check_command_id_locked(self, explicit_id: int) -> None:
+        """Verify `explicit_id` is sendable and strictly monotonic without advancing state (caller holds `self._changed`)."""
+        self._raise_if_not_sendable_locked(command_id=explicit_id)
+        if explicit_id in self._pending:
+            raise ServeError(
+                f"command id {explicit_id} is already pending",
+                reason="invalid-command",
+                command_id=explicit_id,
+                unsent=True,
+            )
+        if explicit_id <= self._max_command_id:
+            raise ServeError(
+                f"command id {explicit_id} must be greater than last used id {self._max_command_id}",
+                reason="invalid-command",
+                command_id=explicit_id,
+                unsent=True,
+            )
+
+    def _claim_command_id_locked(self, explicit_id: Optional[int]) -> int:
+        """Allocate or validate a strictly monotonic non-reusable command ID (caller holds `self._changed`)."""
+        if explicit_id is None:
+            self._raise_if_not_sendable_locked()
+            cmd_id = max(self._next_id, self._max_command_id + 1)
+            if cmd_id > MAX_COMMAND_ID:
+                raise ServeError(
+                    f"command id space exhausted (exceeded MAX_COMMAND_ID={MAX_COMMAND_ID})",
+                    reason="invalid-command",
+                    unsent=True,
+                )
+            self._max_command_id = cmd_id
+            self._next_id = cmd_id + 1
+            return cmd_id
+
+        cmd_id = _validate_command_id(explicit_id)
+        self._check_command_id_locked(cmd_id)
+        self._max_command_id = cmd_id
+        if cmd_id >= self._next_id:
+            self._next_id = cmd_id + 1
+        return cmd_id
+
+    def _next_command_id(self) -> int:
+        return self._claim_command_id_locked(None)
+
+    def _register_pending_locked(
+        self,
+        cmd_id: int,
+        kind: str,
+        *,
+        run_id: Optional[str] = None,
+    ) -> _PendingCommand:
+        cmd_id = _validate_command_id(cmd_id)
+        if cmd_id in self._pending:
+            raise ServeError(
+                f"command id {cmd_id} is already pending",
+                reason="invalid-command",
+                command_id=cmd_id,
+            )
+        slot = _PendingCommand(kind, run_id=run_id)
+        self._pending[cmd_id] = slot
+        return slot
 
     def _register_pending(
         self,
@@ -1527,36 +1784,310 @@ class Serve:
         *,
         run_id: Optional[str] = None,
     ) -> _PendingCommand:
-        if isinstance(cmd_id, bool) or not isinstance(cmd_id, int):
-            raise TypeError("id must be an int")
-        if cmd_id < 0 or cmd_id > MAX_COMMAND_ID:
-            raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
+        cmd_id = _validate_command_id(cmd_id)
         with self._changed:
-            if cmd_id in self._pending:
-                raise ServeError(f"command id {cmd_id} is already pending", reason="invalid-command")
-            slot = _PendingCommand(kind, run_id=run_id)
-            self._pending[cmd_id] = slot
-            return slot
+            return self._register_pending_locked(cmd_id, kind, run_id=run_id)
 
-    def _write_wire(self, wire: bytes) -> None:
-        write_exc: Optional[Exception] = None
-        with self._write_lock:
-            if self._process.stdin is None or self._process.stdin.closed:
-                raise ServeError("vehicle_sil_launch serve stdin is closed")
-            try:
-                self._process.stdin.write(wire)
-                self._process.stdin.flush()
-            except (BrokenPipeError, ValueError, OSError) as exc:
-                write_exc = exc
-        if write_exc is not None:
-            if self._stderr_reader is not None and not self._closed and self._stderr_reader.is_alive():
-                self._stderr_reader.join(0.2)
+    def _ensure_writer_started_locked(self) -> None:
+        """Lazily start the single writer thread for this `Serve` (caller holds `self._changed`)."""
+        if self._writer is not None:
+            return
+        writer = threading.Thread(target=self._writer_loop, name="vehicle_sil_launch serve writer", daemon=True)
+        try:
+            writer.start()
+        except Exception as exc:
+            raise ServeError(
+                f"cannot start writer thread for vehicle_sil_launch serve: {exc}",
+                unsent=True,
+            ) from exc
+        self._writer = writer
+
+    def _writer_loop(self) -> None:
+        while True:
+            op: Optional[_SendOp] = None
+            wire = b""
+            do_close_stdin = False
             with self._changed:
-                suffix = self._exit_context_locked() if not self._closed else ""
-            raise ServeError(f"cannot write command to vehicle_sil_launch serve: {write_exc}{suffix}") from write_exc
+                while True:
+                    if self._stdin_closed or self._closed:
+                        if self._active_send is not None and self._active_send.state == "queued":
+                            self._active_send.state = "cancelled"
+                            self._active_send = None
+                        if not self._stdin_close_done:
+                            self._stdin_close_done = True
+                            do_close_stdin = True
+                        self._changed.notify_all()
+                        break
+                    if self._ended:
+                        if self._active_send is not None and self._active_send.state == "queued":
+                            self._active_send.state = "cancelled"
+                            self._active_send = None
+                            self._changed.notify_all()
+                        break
+                    if self._active_send is not None and self._active_send.state == "queued":
+                        if self._stdin_poisoned:
+                            self._active_send.state = "cancelled"
+                            self._active_send = None
+                            self._changed.notify_all()
+                            continue
+                        op = self._active_send
+                        op.state = "writing"
+                        wire = op.wire
+                        self._writer_writing = True
+                        break
+                    self._changed.wait()
 
-    def _write_line(self, line_bytes: bytes) -> None:
-        self._write_wire(line_bytes + b"\n")
+            if do_close_stdin:
+                self._finish_stdin_close(True)
+            if op is None:
+                return
+
+            write_error: Optional[BaseException] = None
+            poison_detail: Optional[str] = None
+            try:
+                with self._write_lock:
+                    stdin = self._process.stdin
+                    if stdin is None or stdin.closed:
+                        write_error = ValueError("vehicle_sil_launch serve stdin is closed")
+                    else:
+                        written = stdin.write(wire)
+                        if written is None or not isinstance(written, int) or written != len(wire):
+                            poison_detail = f"partial write ({written} of {len(wire)} bytes)"
+                            write_error = OSError(poison_detail)
+                        else:
+                            stdin.flush()
+            except (BrokenPipeError, ValueError, OSError) as exc:
+                write_error = exc
+                poison_detail = str(exc) or type(exc).__name__
+            except BaseException as exc:
+                write_error = exc
+                poison_detail = str(exc) or type(exc).__name__
+
+            do_close_after = False
+            with self._changed:
+                self._writer_writing = False
+                if write_error is not None:
+                    op.error = write_error
+                    op.state = "failed"
+                    if poison_detail is not None:
+                        op.poisoned = True
+                        self._stdin_poisoned = True
+                        self._stdin_poison_detail = poison_detail
+                else:
+                    op.state = "flushed"
+                if self._active_send is op:
+                    self._active_send = None
+                if self._stdin_closed or self._closed:
+                    if not self._stdin_close_done:
+                        self._stdin_close_done = True
+                        do_close_after = True
+                self._changed.notify_all()
+
+            op = None
+            wire = b""
+            if do_close_after:
+                self._finish_stdin_close(True)
+                return
+            if poison_detail is not None:
+                return
+
+    def _send_frame(
+        self,
+        wire: bytes,
+        *,
+        deadline: float,
+        timeout_label: float,
+        op_name: str,
+        command_id: Optional[int] = None,
+        abort_check_locked: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Send one complete NDJSON frame through the single lazy writer within `deadline`.
+
+        Synchronization points under `self._changed`:
+        - Expiry before writer starts: atomically cancelled as `REASON_SEND_TIMEOUT_UNSENT` (never written).
+        - Expiry after writer starts, before flush: raises `REASON_SEND_TIMEOUT_UNKNOWN` while writer keeps
+          the send slot until write/flush finishes (preventing interleaved partial frames).
+        - On flush: send slot is already released (`self._active_send = None`) before returning.
+        - On partial write or stream exception: stream is poisoned (`REASON_STREAM_POISONED`) so subsequent
+          frames cannot merge with a partial line.
+        """
+        id_note = f"command id {command_id}; " if command_id is not None else ""
+        with self._changed:
+            while self._active_send is not None:
+                if abort_check_locked is not None:
+                    abort_check_locked()
+                self._raise_if_not_sendable_locked(command_id=command_id)
+                left = _remaining(deadline)
+                if left <= 0:
+                    raise ServeError(
+                        f"{op_name} timed out waiting for send slot within {timeout_label} s ({id_note}unsent)",
+                        reason=REASON_SEND_TIMEOUT_UNSENT,
+                        command_id=command_id,
+                        unsent=True,
+                    )
+                self._changed.wait(_wait_arg(left))
+
+            if abort_check_locked is not None:
+                abort_check_locked()
+            self._raise_if_not_sendable_locked(command_id=command_id)
+            if _remaining(deadline) <= 0:
+                raise ServeError(
+                    f"{op_name} timed out before send within {timeout_label} s ({id_note}unsent)",
+                    reason=REASON_SEND_TIMEOUT_UNSENT,
+                    command_id=command_id,
+                    unsent=True,
+                )
+
+            self._ensure_writer_started_locked()
+            op = _SendOp(wire)
+            self._active_send = op
+            self._changed.notify_all()
+
+            while op.state in ("queued", "writing"):
+                if op.state == "queued":
+                    if abort_check_locked is not None:
+                        try:
+                            abort_check_locked()
+                        except BaseException:
+                            op.state = "cancelled"
+                            if self._active_send is op:
+                                self._active_send = None
+                            self._changed.notify_all()
+                            raise
+                    if self._closed or self._ended or self._stdin_closed or self._stdin_poisoned:
+                        op.state = "cancelled"
+                        if self._active_send is op:
+                            self._active_send = None
+                        self._changed.notify_all()
+                        self._raise_if_not_sendable_locked(command_id=command_id)
+                left = _remaining(deadline)
+                if left <= 0:
+                    if op.state == "queued":
+                        op.state = "cancelled"
+                        if self._active_send is op:
+                            self._active_send = None
+                        self._changed.notify_all()
+                        raise ServeError(
+                            f"{op_name} timed out before write started within {timeout_label} s ({id_note}unsent)",
+                            reason=REASON_SEND_TIMEOUT_UNSENT,
+                            command_id=command_id,
+                            unsent=True,
+                        )
+                    raise ServeError(
+                        f"{op_name} timed out while writing/flushing within {timeout_label} s "
+                        f"({id_note}outcome unknown)",
+                        reason=REASON_SEND_TIMEOUT_UNKNOWN,
+                        command_id=command_id,
+                        unsent=False,
+                    )
+                self._changed.wait(_wait_arg(left))
+
+            if op.state == "flushed":
+                return
+            if op.state == "cancelled":
+                if abort_check_locked is not None:
+                    abort_check_locked()
+                self._raise_if_not_sendable_locked(command_id=command_id)
+                raise ServeError(
+                    f"{op_name} was cancelled before write started ({id_note}unsent)",
+                    reason=REASON_SEND_TIMEOUT_UNSENT,
+                    command_id=command_id,
+                    unsent=True,
+                )
+            write_exc = op.error
+            poisoned = op.poisoned
+
+        if self._stderr_reader is not None and not self._closed and self._stderr_reader.is_alive():
+            join_left = _remaining(deadline)
+            if join_left > 0:
+                self._stderr_reader.join(min(0.2, join_left))
+        with self._changed:
+            suffix = self._exit_context_locked() if not self._closed else ""
+        reason = REASON_STREAM_POISONED if poisoned else None
+        raise ServeError(
+            f"cannot write command to vehicle_sil_launch serve: {write_exc}{suffix}",
+            reason=reason,
+            command_id=command_id,
+            unsent=not poisoned,
+        ) from write_exc
+
+    def _write_wire(
+        self,
+        wire: bytes,
+        *,
+        deadline: Optional[float] = None,
+        timeout_label: float = 30.0,
+        op_name: str = "command",
+        command_id: Optional[int] = None,
+    ) -> None:
+        if deadline is None:
+            timeout_label, deadline = _make_deadline(timeout_label)
+        self._send_frame(
+            wire,
+            deadline=deadline,
+            timeout_label=timeout_label,
+            op_name=op_name,
+            command_id=command_id,
+        )
+
+    def _write_line(
+        self,
+        line_bytes: bytes,
+        *,
+        deadline: Optional[float] = None,
+        timeout_label: float = 30.0,
+        op_name: str = "command",
+        command_id: Optional[int] = None,
+    ) -> None:
+        self._write_wire(
+            line_bytes + b"\n",
+            deadline=deadline,
+            timeout_label=timeout_label,
+            op_name=op_name,
+            command_id=command_id,
+        )
+
+    def _begin_stdin_close_locked(self) -> bool:
+        """Stop admitting new sends, cancel queued unsent work, and claim stdin.close() if writer is not writing.
+
+        Caller holds `self._changed`. Returns True iff the caller should invoke `_finish_stdin_close(True)`
+        outside `self._changed`. If the writer thread is currently blocked inside `write()`/`flush()`,
+        closing stdin is deferred to the writer upon return so `close()` never deadlocks on `BufferedWriter`.
+        """
+        self._stdin_closed = True
+        if self._active_send is not None and self._active_send.state == "queued":
+            self._active_send.state = "cancelled"
+            self._active_send = None
+        do_close = not self._writer_writing and not self._stdin_close_done
+        if do_close:
+            self._stdin_close_done = True
+        self._changed.notify_all()
+        return do_close
+
+    def _finish_stdin_close(self, do_close: bool) -> None:
+        """Close `self._process.stdin` outside `self._changed` when claimed by `_begin_stdin_close_locked`."""
+        if not do_close:
+            return
+        stdin = self._process.stdin
+        if stdin is not None and not stdin.closed:
+            try:
+                stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def _is_writer_writing(self) -> bool:
+        """Return True iff the lazy writer thread is currently inside `stdin.write()`/`flush()`."""
+        with self._changed:
+            return self._writer_writing
+
+    def _join_writer(self, timeout: Optional[float] = 10.0) -> bool:
+        """Join the lazy writer thread if it was started; returns True if not alive."""
+        with self._changed:
+            writer = self._writer
+        if writer is None:
+            return True
+        writer.join(timeout)
+        return not writer.is_alive()
 
     def _unlink_temp(self, path: Optional[str]) -> None:
         if path is None:
@@ -1580,14 +2111,20 @@ class Serve:
     ) -> ServeReply:
         """Prepare the configuration (`prepare` command) and return the `prepare` reply as a `ServeReply`."""
         self._check_not_reader_thread("prepare()")
+        timeout_val, deadline = _make_deadline(timeout)
         if variant is not None and (not isinstance(variant, str) or not variant):
             raise ValueError("variant must be a non-empty string")
         disable_list = validate_name_sequence(disable, "disable")
         enable_list = validate_name_sequence(enable, "enable")
         manual_list = validate_name_sequence(manual, "manual")
+        explicit_id = _validate_command_id(id) if id is not None else None
 
         with self._changed:
-            cmd_id = self._next_command_id() if id is None else id
+            if explicit_id is None:
+                cmd_id = self._claim_command_id_locked(None)
+            else:
+                self._check_command_id_locked(explicit_id)
+                cmd_id = explicit_id
 
         try:
             wire = serve_prepare_command(
@@ -1602,23 +2139,44 @@ class Serve:
         if len(wire) - 1 > MAX_COMMAND_LINE:
             raise ServeError("prepare command exceeds 64 KiB line limit", reason="invalid-command")
 
-        slot = self._register_pending(cmd_id, "prepare")
+        with self._changed:
+            if explicit_id is not None:
+                self._claim_command_id_locked(explicit_id)
+            slot = self._register_pending_locked(cmd_id, "prepare")
         try:
-            self._write_wire(wire)
-            deadline = time.monotonic() + timeout
+            self._send_frame(
+                wire,
+                deadline=deadline,
+                timeout_label=timeout_val,
+                op_name="prepare",
+                command_id=cmd_id,
+            )
             with self._changed:
                 while True:
                     if slot.reply is not None:
                         return ServeReply(slot.reply)
                     if slot.refusal is not None:
                         ev = slot.refusal
-                        raise ServeError(ev.get("message") or "prepare refused", reason=ev.get("reason"))
+                        raise ServeError(
+                            ev.get("message") or "prepare refused",
+                            reason=ev.get("reason"),
+                            command_id=cmd_id,
+                        )
                     if self._ended:
-                        raise ServeError(f"vehicle_sil_launch serve ended before answering prepare{self._exit_context_locked()}")
-                    left = deadline - time.monotonic()
+                        raise ServeError(
+                            f"vehicle_sil_launch serve ended before answering prepare{self._exit_context_locked()}",
+                            command_id=cmd_id,
+                        )
+                    left = _remaining(deadline)
                     if left <= 0:
-                        raise ServeError(f"prepare did not answer within {timeout} s")
-                    self._changed.wait(left)
+                        raise ServeError(
+                            f"prepare did not answer within {timeout_val} s "
+                            f"(command id {cmd_id}; outcome unknown)",
+                            reason=REASON_REPLY_TIMEOUT_UNKNOWN,
+                            command_id=cmd_id,
+                            unsent=False,
+                        )
+                    self._changed.wait(_wait_arg(left))
         finally:
             with self._changed:
                 if self._pending.get(cmd_id) is slot:
@@ -1627,27 +2185,47 @@ class Serve:
     def status(self, timeout: float = 30.0, *, id: Optional[int] = None) -> ServeReply:
         """Query the current `ExecutionStatus` (`status` command) and return the `status` event as a `ServeReply`."""
         self._check_not_reader_thread("status()")
+        timeout_val, deadline = _make_deadline(timeout)
+        explicit_id = _validate_command_id(id) if id is not None else None
         with self._changed:
-            cmd_id = self._next_command_id() if id is None else id
+            cmd_id = self._claim_command_id_locked(explicit_id)
+            slot = self._register_pending_locked(cmd_id, "status")
 
-        line_bytes = _encode_ndjson({"command": "status", "id": cmd_id})
-        slot = self._register_pending(cmd_id, "status")
         try:
-            self._write_line(line_bytes)
-            deadline = time.monotonic() + timeout
+            line_bytes = _encode_ndjson({"command": "status", "id": cmd_id})
+            self._send_frame(
+                line_bytes + b"\n",
+                deadline=deadline,
+                timeout_label=timeout_val,
+                op_name="status",
+                command_id=cmd_id,
+            )
             with self._changed:
                 while True:
                     if slot.reply is not None:
                         return ServeReply(slot.reply)
                     if slot.refusal is not None:
                         ev = slot.refusal
-                        raise ServeError(ev.get("message") or "status refused", reason=ev.get("reason"))
+                        raise ServeError(
+                            ev.get("message") or "status refused",
+                            reason=ev.get("reason"),
+                            command_id=cmd_id,
+                        )
                     if self._ended:
-                        raise ServeError(f"vehicle_sil_launch serve ended before answering status{self._exit_context_locked()}")
-                    left = deadline - time.monotonic()
+                        raise ServeError(
+                            f"vehicle_sil_launch serve ended before answering status{self._exit_context_locked()}",
+                            command_id=cmd_id,
+                        )
+                    left = _remaining(deadline)
                     if left <= 0:
-                        raise ServeError(f"status did not answer within {timeout} s")
-                    self._changed.wait(left)
+                        raise ServeError(
+                            f"status did not answer within {timeout_val} s "
+                            f"(command id {cmd_id}; outcome unknown)",
+                            reason=REASON_REPLY_TIMEOUT_UNKNOWN,
+                            command_id=cmd_id,
+                            unsent=False,
+                        )
+                    self._changed.wait(_wait_arg(left))
         finally:
             with self._changed:
                 if self._pending.get(cmd_id) is slot:
@@ -1692,6 +2270,8 @@ class Serve:
         `run.control()` (for example `c.write_and_apply(..., at=ms(0), ...)`).
         """
         self._check_not_reader_thread("start()")
+        timeout_val, deadline = _make_deadline(timeout)
+        explicit_id = _validate_command_id(id) if id is not None else None
         has_request = request is not None
         intent_dict = _build_run_intent(
             request=request,
@@ -1733,7 +2313,11 @@ class Serve:
                 requested_timeline_abs = _exact_str(self._resolve_child_path(requested_timeline_raw))
 
         with self._changed:
-            cmd_id = self._next_command_id() if id is None else id
+            if explicit_id is None:
+                cmd_id = self._claim_command_id_locked(None)
+            else:
+                self._check_command_id_locked(explicit_id)
+                cmd_id = explicit_id
 
         temp_request_path: Optional[str] = None
         if has_request:
@@ -1774,7 +2358,10 @@ class Serve:
                 raise ServeError("run command exceeds 64 KiB line limit", reason="invalid-command")
 
         try:
-            slot = self._register_pending(cmd_id, "run")
+            with self._changed:
+                if explicit_id is not None:
+                    self._claim_command_id_locked(explicit_id)
+                slot = self._register_pending_locked(cmd_id, "run")
         except BaseException:
             self._unlink_temp(temp_request_path)
             raise
@@ -1782,13 +2369,23 @@ class Serve:
         temp_to_delete: Optional[str] = None
         try:
             try:
-                self._write_wire(wire)
+                self._send_frame(
+                    wire,
+                    deadline=deadline,
+                    timeout_label=timeout_val,
+                    op_name="run",
+                    command_id=cmd_id,
+                )
+            except ServeError as exc:
+                if exc.reason != REASON_SEND_TIMEOUT_UNKNOWN:
+                    temp_to_delete = temp_request_path
+                    temp_request_path = None
+                raise
             except BaseException:
                 temp_to_delete = temp_request_path
                 temp_request_path = None
                 raise
 
-            deadline = time.monotonic() + timeout
             with self._changed:
                 while True:
                     if slot.reply is not None:
@@ -1805,15 +2402,25 @@ class Serve:
                         raise ServeError(
                             ev.get("message") or f"run refused ({ev.get('reason')})",
                             reason=ev.get("reason"),
+                            command_id=cmd_id,
                         )
                     if self._ended:
                         temp_to_delete = temp_request_path
                         temp_request_path = None
-                        raise ServeError(f"vehicle_sil_launch serve ended before starting the run{self._exit_context_locked()}")
-                    left = deadline - time.monotonic()
+                        raise ServeError(
+                            f"vehicle_sil_launch serve ended before starting the run{self._exit_context_locked()}",
+                            command_id=cmd_id,
+                        )
+                    left = _remaining(deadline)
                     if left <= 0:
-                        raise ServeError(f"run did not start within {timeout} s")
-                    self._changed.wait(left)
+                        raise ServeError(
+                            f"run did not start within {timeout_val} s "
+                            f"(command id {cmd_id}; outcome unknown)",
+                            reason=REASON_REPLY_TIMEOUT_UNKNOWN,
+                            command_id=cmd_id,
+                            unsent=False,
+                        )
+                    self._changed.wait(_wait_arg(left))
         finally:
             with self._changed:
                 if self._pending.get(cmd_id) is slot:
@@ -1824,26 +2431,36 @@ class Serve:
 
     def close_input(self) -> None:
         """Close stdin (EOF shutdown) without waiting for the child process."""
-        with self._write_lock:
-            if self._process.stdin is not None and not self._process.stdin.closed:
-                try:
-                    self._process.stdin.close()
-                except OSError:
-                    pass
+        with self._changed:
+            do_close = self._begin_stdin_close_locked()
+        self._finish_stdin_close(do_close)
 
     def wait(self, timeout: float = 60.0) -> int:
         """Wait for the launcher child process to exit and return its exit code."""
         self._check_not_reader_thread("wait()")
+        timeout_val, deadline = _make_deadline(timeout)
+        left = _remaining(deadline)
         try:
-            self._process.wait(timeout)
+            self._process.wait(0.0 if left <= 0 else _wait_arg(left))
         except subprocess.TimeoutExpired:
+            with self._changed:
+                do_close = self._begin_stdin_close_locked()
+            self._finish_stdin_close(do_close)
             self._process.kill()
             self._process.wait()
+            self._join_writer(10.0)
             if self._reader is not None:
                 self._reader.join(10.0)
             if self._stderr_reader is not None:
                 self._stderr_reader.join(10.0)
-            raise ServeError(f"vehicle_sil_launch serve did not end within {timeout} s: it was killed") from None
+            raise ServeError(
+                f"vehicle_sil_launch serve did not end within {timeout_val} s: it was killed",
+                reason=REASON_TIMEOUT,
+            ) from None
+        with self._changed:
+            do_close = self._begin_stdin_close_locked()
+        self._finish_stdin_close(do_close)
+        self._join_writer(10.0)
         if self._reader is not None:
             self._reader.join(10.0)
         if self._stderr_reader is not None:
@@ -1858,21 +2475,24 @@ class Serve:
         self.close()
 
     def close(self, timeout: float = 60.0) -> Optional[int]:
-        """Close stdin (EOF shutdown), wait for the child process, join reader threads, and clean temp files."""
+        """Close stdin (EOF shutdown), wait for the child process, join I/O threads, and clean temp files."""
         self._check_not_reader_thread("close()")
+        _, deadline = _make_deadline(timeout)
         with self._changed:
             if self._closed:
                 return self._process.poll()
             self._closed = True
+            do_close = self._begin_stdin_close_locked()
+        self._finish_stdin_close(do_close)
 
-        self.close_input()
-
+        left = _remaining(deadline)
         try:
-            self._process.wait(timeout)
+            self._process.wait(0.0 if left <= 0 else _wait_arg(left))
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait()
 
+        self._join_writer(10.0)
         if self._reader is not None:
             self._reader.join(10.0)
             if not self._reader.is_alive() and self._process.stdout is not None:
