@@ -312,11 +312,14 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
             ++it;
         }
     }
-    for (std::size_t i = 0; i < motions_.size(); ++i)
+    std::size_t keep = 0;
+    for (std::size_t pos = 0; pos < lines_->active_motions.size(); ++pos)
     {
+        const std::size_t i = lines_->active_motions[pos];
         Motion& motion = motions_[i];
         const SimTime end = motion.from_time + std::chrono::milliseconds(motion.motion.length_ms);
-        while (!motion.done)
+        bool finished = false;
+        while (!finished)
         {
             const SimTime regular = motion.from_time + motion.next * motion.period;
             const bool last = regular >= end;
@@ -324,6 +327,14 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
             const SimTime due_at = variable_applied_step(at, motion.motion.variable);
             if (due_at <= from_exclusive && !at_start)
             {
+                if (keep != pos)
+                {
+                    const std::size_t remaining = lines_->active_motions.size() - pos;
+                    std::copy(lines_->active_motions.begin() + static_cast<std::ptrdiff_t>(pos),
+                              lines_->active_motions.end(),
+                              lines_->active_motions.begin() + static_cast<std::ptrdiff_t>(keep));
+                    lines_->active_motions.resize(keep + remaining);
+                }
                 missed(motion.step, at);
                 return;
             }
@@ -336,12 +347,16 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
             write.at = at;
             write.due_at = due_at;
             write.motion = i;
-            write.motion_last = last;
             due.push_back(std::move(write));
             ++motion.next;
-            motion.done = last;
+            finished = last;
+        }
+        if (!finished)
+        {
+            lines_->active_motions[keep++] = i;
         }
     }
+    lines_->active_motions.resize(keep);
     // Writes for one time take effect in the order of the steps.
     std::stable_sort(due.begin(), due.end(), [](const Write& a, const Write& b) {
         return a.at != b.at ? a.at < b.at : a.step < b.step;
@@ -697,7 +712,7 @@ bool ScenarioEngine::can_settle_at(SimTime p) const
     {
         return false;
     }
-    if (std::any_of(motions_.begin(), motions_.end(), [](const Motion& m) { return !m.done; }))
+    if (!lines_->active_motions.empty())
     {
         return false;
     }

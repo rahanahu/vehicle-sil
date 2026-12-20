@@ -24,6 +24,8 @@ struct ScenarioEngine::Lines
 {
     std::vector<detail::Line> lines;                       ///< per variable of the scenario
     std::vector<std::optional<detail::LineMotion>> placed; ///< per motion of motions_; empty until its time
+    /// Indices into motions_ that still have ungenerated writes, in strictly ascending registration order.
+    std::vector<std::size_t> active_motions;
     /// Per variable: the dither that is on its line (the line's overlay is its shape), or null.
     std::vector<const ScenarioOverlay*> dither;
     /// The variables that the scenario ever puts a dither on, in the order of Scenario::variables.
