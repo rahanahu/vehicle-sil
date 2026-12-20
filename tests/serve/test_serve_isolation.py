@@ -136,8 +136,8 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                     rid = run_handle.id
                     run_ids.append(rid)
                     run_handle.wait_for_event("state", paused=True)
-                    run_handle.send({"command": "step", "ms": 20, "id": 9000 + i})
-                    run_handle.send({"command": "resume", "id": 9500 + i})
+                    run_handle.send({"command": "step", "ms": 20, "id": 9000 + i * 10})
+                    run_handle.send({"command": "resume", "id": 9000 + i * 10 + 1})
                     res = run_handle.wait()
                     self.assertEqual(res["result"], "passed")
                 else:
@@ -251,10 +251,11 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                 srv.ready()
                 run_h = srv.start(request=req_long)
                 run_h.wait_for_event("phase", phase="running")
-                run_h.stop(id=100)
                 if double_stop:
-                    run_h.stop(id=101)
-                res = run_h.wait()
+                    run_h.request_stop(force=False)
+                    res = run_h.stop(force=True)
+                else:
+                    res = run_h.stop()
                 self.assertFalse(run_h.launcher_ends)
                 self.assertIn(res["result"], ("stopped", "incomplete"))
                 nxt = srv.run_once(req_vt0)
@@ -323,8 +324,7 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                 run_h.wait_for_event("phase", phase="stopping")
                 run_h.wait_for_event("participant", state="ended")
                 time.sleep(0.05)
-                run_h.stop(id=777)
-                res = run_h.wait()
+                res = run_h.stop()
                 self.assertFalse(run_h.launcher_ends, f"single late stop contaminated launcher: {res}")
                 codes = [f.get("code") for f in res.get("findings", [])]
                 self.assertNotIn("connection-not-closed", codes)
@@ -375,9 +375,8 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
             run_h.wait_for_event("phase", phase="stopping")
             run_h.wait_for_event("participant", state="ended")
             time.sleep(0.05)
-            run_h.stop(id=801)
-            run_h.stop(force=True, id=802)
-            run_h.wait()
+            run_h.request_stop(force=False)
+            run_h.stop(force=True)
             self.assertTrue(run_h.launcher_ends)
             self.assertEqual(srv_f.wait(30), EXIT_CONTAMINATED)
             self.assertEqual(stream_problems(srv_f.snapshot()), [])

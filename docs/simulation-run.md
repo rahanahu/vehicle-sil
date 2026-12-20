@@ -973,6 +973,7 @@ Keys of `participants[]`:
 | `exit_code` | Exit code (`null` if the participant ended by a signal, was killed or was not started) |
 | `signal` | `"SIGSEGV"` and so on (`null` if none) |
 | `left_processes` | Whether processes it started were left behind |
+| `reap_unconfirmed` | Present and `true` only when the launcher could not confirm that the participant process and its process group / job object finished exiting after shutdown/kill (omitted when confirmed; also emitted at the top level of `result` if a managed CAN fault simulator tree remained unconfirmed) |
 | `log` | The `--log-dir` file (`null` if none) |
 | `control_link` | State of the connection to ECU variables at the start (see the table below) |
 

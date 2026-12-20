@@ -973,6 +973,7 @@ passed: 0 errors, 1 warning, 1 note
 | `exit_code` | 終了コード（シグナルで終わったとき、強制終了したとき、起動しなかったときは `null`） |
 | `signal` | `"SIGSEGV"` など（なければ `null`） |
 | `left_processes` | 起動したプロセスを残したか |
+| `reap_unconfirmed` | 終了・強制終了後に participant プロセス本体またはそのプロセスグループ／ジョブオブジェクトの終了を確認できなかった場合にのみ `true` として出力されます（確認できたときは省略。管理対象の CAN フォールトシミュレーターの木が未確認のときは `result` のトップレベルにも出力されます） |
 | `log` | `--log-dir` のファイル（なければ `null`） |
 | `control_link` | 始まったときの、ECU の変数との接続の状態（下の表） |
 

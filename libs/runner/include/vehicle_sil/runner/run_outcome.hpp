@@ -476,6 +476,9 @@ struct RunOutcome
     bool fault_simulator_stopped = false;
     /// Managed vehicle_sil_can_bus_simulator had to be terminated by force during shutdown.
     bool fault_simulator_killed = false;
+    /// After end_children() finished stopping/killing vehicle_sil_can_bus_simulator, its process
+    /// or descendants were still not confirmed terminated.
+    bool fault_simulator_reap_unconfirmed = false;
     /// Non-empty when the simulator ran but --fault-report was missing, unreadable, or malformed.
     std::string fault_simulator_report_error{};
     /// Last error line emitted by vehicle_sil_can_bus_simulator, if any (for failure diagnostics).

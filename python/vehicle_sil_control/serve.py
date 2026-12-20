@@ -35,9 +35,12 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 from .protocol import (
     MAX_COMMAND_ID,
     MAX_COMMAND_LINE,
+    REASON_REAP_UNCONFIRMED,
     REASON_REPLY_TIMEOUT_UNKNOWN,
+    REASON_RUN_CHANGED,
     REASON_SEND_TIMEOUT_UNKNOWN,
     REASON_SEND_TIMEOUT_UNSENT,
+    REASON_STOP_UNKNOWN,
     REASON_STREAM_POISONED,
     REASON_TIMEOUT,
     REASON_TRACE_ENABLED,
@@ -67,6 +70,9 @@ _STATUS_ENVELOPE_KEYS = frozenset(("event", "seq", "t_ms", "id"))
 _CAN_MAX_BYTES_MIN = 65_536
 _CAN_MAX_BYTES_MAX = 4_294_967_296
 _SHA256_HEX_CHARS = frozenset("0123456789abcdef")
+_PRE_START_RESULTS = frozenset(("check_failed", "usage", "unreadable"))
+_POST_KILL_WAIT_S = 5.0
+_BLOCKED_WRITER_GRACE_S = 0.25
 
 
 def execution_status(reply_or_event: Mapping[str, Any]) -> Dict[str, Any]:
@@ -577,6 +583,133 @@ def _capture_timeline_attribution(result_obj: Any) -> _TimelineAttribution:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ReapEvidence:
+    """Immutable primitive-only snapshot of owned-process reaping verification at `result` receipt."""
+
+    confirmed: bool
+    detail: str = ""
+
+
+class _StopAlreadySettled(Exception):
+    """Internal sentinel: the run settled with a `result` event before a queued stop began writing."""
+
+
+def _capture_reap_evidence(result_obj: Any, started_names: frozenset[str]) -> _ReapEvidence:
+    """Verify authoritative owned-participant termination and reaping evidence from a settled `result`."""
+    if not isinstance(result_obj, Mapping):
+        return _ReapEvidence(False, "result event has no valid result payload")
+
+    if result_obj.get("reap_unconfirmed") is True:
+        return _ReapEvidence(
+            False,
+            "launcher reported unconfirmed child reaping (managed fault simulator or child tree remained active)",
+        )
+
+    result_status = result_obj.get("result")
+    if not isinstance(result_status, str) or not _exact_str(result_status):
+        return _ReapEvidence(False, f"result payload has invalid 'result' status {result_status!r}")
+    status_exact = _exact_str(result_status)
+
+    raw_participants = result_obj.get("participants")
+    if (
+        raw_participants is None
+        or isinstance(raw_participants, (str, bytes))
+        or not isinstance(raw_participants, Sequence)
+    ):
+        return _ReapEvidence(False, "result payload is missing 'participants' termination report")
+
+    simulation = result_obj.get("simulation")
+    end = result_obj.get("end")
+    if simulation is None and end is None:
+        if status_exact in _PRE_START_RESULTS:
+            if started_names:
+                return _ReapEvidence(
+                    False,
+                    f"pre-start result {status_exact!r} conflicts with started participants {sorted(started_names)}",
+                )
+            if len(raw_participants) == 0:
+                return _ReapEvidence(True)
+        else:
+            return _ReapEvidence(
+                False,
+                f"run result {status_exact!r} is missing execution termination state "
+                f"(simulation/end null; internal error or truncated report)",
+            )
+    elif not isinstance(simulation, str) or not _exact_str(simulation):
+        return _ReapEvidence(False, f"result payload has invalid 'simulation' state {simulation!r}")
+
+    seen_names: set[str] = set()
+    problems: List[str] = []
+    for idx, entry in enumerate(raw_participants):
+        if not isinstance(entry, Mapping):
+            problems.append(f"participants[{idx}] is not a mapping")
+            continue
+        name = entry.get("name")
+        enabled = entry.get("enabled")
+        manual = entry.get("manual")
+        ended = entry.get("ended")
+        left_processes = entry.get("left_processes")
+        if not isinstance(name, str) or not _exact_str(name):
+            problems.append(f"participants[{idx}] has invalid name {name!r}")
+            continue
+        name_exact = _exact_str(name)
+        if name_exact in seen_names:
+            problems.append(f"duplicate participant entry {name_exact!r}")
+            continue
+        seen_names.add(name_exact)
+        if not isinstance(enabled, bool) or not isinstance(manual, bool):
+            problems.append(f"participant {name_exact!r} has invalid enabled/manual flags")
+            continue
+        if not isinstance(ended, str) or not _exact_str(ended):
+            problems.append(f"participant {name_exact!r} has invalid ended state {ended!r}")
+            continue
+        ended_exact = _exact_str(ended)
+        if not isinstance(left_processes, bool):
+            problems.append(f"participant {name_exact!r} is missing valid left_processes boolean")
+            continue
+        if manual or not enabled:
+            if name_exact in started_names:
+                problems.append(
+                    f"participant {name_exact!r} was reported started by launcher but marked "
+                    f"enabled={enabled}, manual={manual}"
+                )
+            continue
+        # Launcher-owned participant candidate (enabled=True, manual=False).
+        if entry.get("reap_unconfirmed") is True:
+            problems.append(
+                f"participant {name_exact!r}: reap_unconfirmed=true "
+                f"(process or descendants remained active after shutdown/kill)"
+            )
+            continue
+        if ended_exact == "not_started":
+            if name_exact in started_names:
+                problems.append(
+                    f"participant {name_exact!r} was started by launcher but reported ended='not_started'"
+                )
+        elif ended_exact in ("exited", "stopped"):
+            exit_code = entry.get("exit_code")
+            sig = entry.get("signal")
+            has_exit_code = isinstance(exit_code, int) and not isinstance(exit_code, bool)
+            has_signal = isinstance(sig, str) and bool(_exact_str(sig))
+            if not (has_exit_code or has_signal):
+                problems.append(
+                    f"participant {name_exact!r} reported ended={ended_exact!r} without exit_code or signal"
+                )
+        elif ended_exact == "killed":
+            pass
+        else:
+            problems.append(f"participant {name_exact!r} has unrecognized ended state {ended_exact!r}")
+
+    for started in sorted(started_names):
+        if started not in seen_names:
+            problems.append(f"started participant {started!r} is missing from result participants report")
+
+    if problems:
+        return _ReapEvidence(False, "; ".join(problems))
+    return _ReapEvidence(True)
+
+
 class RunHandle:
     """One run inside a resident `Serve` launcher (`run_id` bound)."""
 
@@ -587,6 +720,14 @@ class RunHandle:
         self._events: List[dict] = [run_start_event]
         self._result_event: Optional[dict] = None
         self._timeline_attribution: Optional[_TimelineAttribution] = None
+        self._started_participants: Dict[str, int] = {}
+        self._reap_evidence: Optional[_ReapEvidence] = None
+        self._reap_error_reported: bool = False
+        self._stop_state: str = "idle"  # "idle" | "pending" | "accepted" | "unknown"
+        self._stop_force: bool = False
+        self._stop_reply: Optional[dict] = None
+        self._stop_error: Optional[ServeError] = None
+        self._stop_generation: int = 0
         self._scenario_results: Dict[int, dict] = {}
         self._unconsumed_scenario_results: collections.deque[int] = collections.deque()
         self.result: Optional[dict] = None
@@ -1140,71 +1281,359 @@ class RunHandle:
             command_id=explicit_id,
         )
 
-    def stop(self, force: Optional[bool] = None, *, id: Optional[int] = None, timeout: float = 30.0) -> None:
-        """Stop this run (`force=False` graceful, `force=True` immediate, `None` default graceful)."""
-        self._serve._check_not_reader_thread("RunHandle.stop()")
+    def _ensure_reap_confirmed_locked(self) -> dict:
+        """Verify immutable owned-process reaping evidence (caller holds `self._serve._changed`)."""
+        assert self._result_event is not None
+        evidence = self._reap_evidence
+        if evidence is None:
+            evidence = _capture_reap_evidence(
+                self._result_event.get("result"),
+                frozenset(self._started_participants.keys()),
+            )
+            self._reap_evidence = evidence
+        if not evidence.confirmed:
+            self._reap_error_reported = True
+            raise ServeError(
+                f"run {self._id}: owned process reaping unconfirmed: {evidence.detail}",
+                reason=REASON_REAP_UNCONFIRMED,
+            )
+        return self._result_event["result"]
+
+    def _ensure_reap_confirmed(self) -> dict:
+        with self._serve._changed:
+            if self._result_event is None:
+                self._reap_error_reported = True
+                raise ServeError(
+                    f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
+                    reason=REASON_REAP_UNCONFIRMED,
+                )
+            return self._ensure_reap_confirmed_locked()
+
+    def _request_stop_until(
+        self,
+        force: Optional[bool],
+        *,
+        explicit_id: Optional[int],
+        deadline: float,
+        timeout_label: float,
+    ) -> Optional[dict]:
+        req_force = bool(force)
+        while True:
+            with self._serve._changed:
+                if self._result_event is not None:
+                    return None
+                if self._stop_state == "pending":
+                    gen = self._stop_generation
+                    while self._stop_generation == gen and self._result_event is None and not self._serve._ended:
+                        left = _remaining(deadline)
+                        if left <= 0:
+                            raise ServeError(
+                                f"run {self._id}: in-flight stop request did not finish within {timeout_label} s",
+                                reason=REASON_TIMEOUT,
+                                unsent=True,
+                            )
+                        self._serve._changed.wait(_wait_arg(left))
+                    if self._result_event is not None:
+                        return None
+                    if self._stop_state == "accepted":
+                        if not req_force or self._stop_force:
+                            return dict(self._stop_reply) if self._stop_reply is not None else None
+                        # Escalate from confirmed graceful stop to force=True on next loop iteration.
+                        continue
+                    if self._stop_state == "unknown":
+                        raise ServeError(
+                            f"run {self._id}: earlier stop request outcome is unknown; not stacking another stop",
+                            reason=REASON_STOP_UNKNOWN,
+                            unsent=True,
+                        )
+                    if self._stop_error is not None:
+                        raise self._stop_error
+                    if self._serve._ended:
+                        raise ServeError(
+                            f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
+                            reason=REASON_REAP_UNCONFIRMED,
+                            unsent=True,
+                        )
+                    continue
+
+                if self._stop_state == "accepted":
+                    if not req_force or self._stop_force:
+                        return dict(self._stop_reply) if self._stop_reply is not None else None
+                elif self._stop_state == "unknown":
+                    raise ServeError(
+                        f"run {self._id}: earlier stop request outcome is unknown; not stacking another stop",
+                        reason=REASON_STOP_UNKNOWN,
+                        unsent=True,
+                    )
+
+                if self._serve._ended:
+                    raise ServeError(
+                        f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
+                        reason=REASON_REAP_UNCONFIRMED,
+                        unsent=True,
+                    )
+
+                prev_state = self._stop_state
+                prev_force = self._stop_force
+                prev_reply = self._stop_reply
+                cmd_id = self._serve._claim_command_id_locked(explicit_id)
+                try:
+                    wire = stop_command_line(self._id, force=force, command_id=cmd_id)
+                except (TypeError, ValueError) as exc:
+                    raise ServeError(f"invalid command payload: {exc}", unsent=True) from exc
+                if len(wire) - 1 > MAX_COMMAND_LINE:
+                    raise ServeError("stop command exceeds 64 KiB line limit", reason="invalid-command", unsent=True)
+                slot = self._serve._register_pending_locked(cmd_id, "stop", run_id=self._id)
+                self._stop_state = "pending"
+                self._stop_force = req_force
+                self._stop_error = None
+                break
+
+        def _abort_if_result_locked() -> None:
+            if self._result_event is not None:
+                raise _StopAlreadySettled()
+
+        sent_to_wire = False
+        settled_stop = False
+        try:
+            try:
+                self._serve._send_frame(
+                    wire,
+                    deadline=deadline,
+                    timeout_label=timeout_label,
+                    op_name=f"run {self._id} stop",
+                    command_id=cmd_id,
+                    abort_check_locked=_abort_if_result_locked,
+                )
+            except _StopAlreadySettled:
+                with self._serve._changed:
+                    self._stop_state = "accepted"
+                    self._stop_error = None
+                    self._stop_generation += 1
+                    self._serve._changed.notify_all()
+                settled_stop = True
+                return None
+            except ServeError as exc:
+                with self._serve._changed:
+                    if exc.unsent is True:
+                        self._stop_state = prev_state
+                        self._stop_force = prev_force
+                        self._stop_reply = prev_reply
+                    else:
+                        self._stop_state = "unknown"
+                    self._stop_error = exc
+                    self._stop_generation += 1
+                    self._serve._changed.notify_all()
+                settled_stop = True
+                raise
+
+            sent_to_wire = True
+            with self._serve._changed:
+                while True:
+                    if slot.reply is not None:
+                        reply = dict(slot.reply)
+                        self._stop_state = "accepted"
+                        self._stop_force = req_force
+                        self._stop_reply = reply
+                        self._stop_error = None
+                        self._stop_generation += 1
+                        self._serve._changed.notify_all()
+                        settled_stop = True
+                        return reply
+                    if self._result_event is not None:
+                        self._stop_state = "accepted"
+                        self._stop_force = req_force
+                        self._stop_error = None
+                        self._stop_generation += 1
+                        self._serve._changed.notify_all()
+                        settled_stop = True
+                        return None
+                    if slot.refusal is not None:
+                        ev = slot.refusal
+                        self._stop_state = prev_state
+                        self._stop_force = prev_force
+                        self._stop_reply = prev_reply
+                        err = ServeError(
+                            ev.get("message") or f"stop refused ({ev.get('reason')})",
+                            reason=ev.get("reason"),
+                            command_id=cmd_id,
+                        )
+                        self._stop_error = err
+                        self._stop_generation += 1
+                        self._serve._changed.notify_all()
+                        settled_stop = True
+                        raise err
+                    if self._serve._ended:
+                        self._stop_state = "unknown"
+                        err = ServeError(
+                            f"vehicle_sil_launch serve ended before answering stop for run {self._id}"
+                            f"{self._serve._exit_context_locked()}",
+                            reason=REASON_REAP_UNCONFIRMED,
+                            command_id=cmd_id,
+                            unsent=False,
+                        )
+                        self._stop_error = err
+                        self._stop_generation += 1
+                        self._serve._changed.notify_all()
+                        settled_stop = True
+                        raise err
+                    left = _remaining(deadline)
+                    if left <= 0:
+                        self._stop_state = "unknown"
+                        err = ServeError(
+                            f"run {self._id}: stop did not answer within {timeout_label} s "
+                            f"(command id {cmd_id}; outcome unknown)",
+                            reason=REASON_REPLY_TIMEOUT_UNKNOWN,
+                            command_id=cmd_id,
+                            unsent=False,
+                        )
+                        self._stop_error = err
+                        self._stop_generation += 1
+                        self._serve._changed.notify_all()
+                        settled_stop = True
+                        raise err
+                    self._serve._changed.wait(_wait_arg(left))
+        finally:
+            with self._serve._changed:
+                if self._serve._pending.get(cmd_id) is slot:
+                    self._serve._pending.pop(cmd_id, None)
+                if not settled_stop and self._stop_state == "pending":
+                    if sent_to_wire:
+                        self._stop_state = "unknown"
+                    else:
+                        self._stop_state = prev_state
+                        self._stop_force = prev_force
+                        self._stop_reply = prev_reply
+                    self._stop_generation += 1
+                    self._serve._changed.notify_all()
+
+    def request_stop(
+        self,
+        force: Optional[bool] = None,
+        *,
+        id: Optional[int] = None,
+        timeout: float = 30.0,
+    ) -> Optional[dict]:
+        """Request stopping this run without waiting for its final `result` event.
+
+        Returns the accepted `command` event dict (or `None` if the run's result was already known
+        or arrived before a `command` reply). Does not send if the result is already known, does not
+        stack duplicate stop requests on an already-sent or unknown-outcome stop, and raises
+        `ServeError` on refusal or unknown outcome.
+        """
+        self._serve._check_not_reader_thread("RunHandle.request_stop()")
         timeout_val, deadline = _make_deadline(timeout)
         if force is not None and not isinstance(force, bool):
             raise TypeError("force must be True, False, or None")
         explicit_id = _validate_command_id(id) if id is not None else None
-        with self._serve._changed:
-            if self._result_event is not None or self._serve._ended:
-                return
-            if explicit_id is not None:
-                self._serve._claim_command_id_locked(explicit_id)
-        try:
-            wire = stop_command_line(self._id, force=force, command_id=explicit_id)
-        except (TypeError, ValueError) as exc:
-            raise ServeError(f"invalid command payload: {exc}") from exc
+        return self._request_stop_until(
+            force,
+            explicit_id=explicit_id,
+            deadline=deadline,
+            timeout_label=timeout_val,
+        )
 
-        def _abort_if_done_locked() -> None:
-            if self._result_event is not None or self._serve._ended:
-                raise ServeError(f"run {self._id} has already ended", reason="not-running")
-
-        try:
-            self._serve._send_frame(
-                wire,
-                deadline=deadline,
-                timeout_label=timeout_val,
-                op_name=f"run {self._id} stop",
-                command_id=explicit_id,
-                abort_check_locked=_abort_if_done_locked,
-            )
-        except ServeError:
-            pass
-
-    def wait(self, timeout: float = 120.0) -> dict:
-        """Wait for this run's Events v4 `result` event (which embeds settled `ExecutionStatus`)."""
-        timeout_val, deadline = _make_deadline(timeout)
+    def _wait_until_deadline(self, deadline: float, timeout_label: float) -> dict:
         with self._serve._changed:
             while self._result_event is None and not self._serve._ended:
                 self._serve._check_not_reader_thread("RunHandle.wait() before result is processed")
                 left = _remaining(deadline)
                 if left <= 0:
                     raise ServeError(
-                        f"run {self._id} did not finish within {timeout_val} s",
+                        f"run {self._id} did not finish within {timeout_label} s",
                         reason=REASON_TIMEOUT,
                     )
                 self._serve._changed.wait(_wait_arg(left))
             if self._result_event is None:
-                raise ServeError(f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}")
-            return self._result_event["result"]
+                self._reap_error_reported = True
+                raise ServeError(
+                    f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
+                    reason=REASON_REAP_UNCONFIRMED,
+                )
+            return self._ensure_reap_confirmed_locked()
+
+    def _stop_until(
+        self,
+        force: Optional[bool],
+        *,
+        explicit_id: Optional[int],
+        deadline: float,
+        timeout_label: float,
+    ) -> dict:
+        refusal_exc: Optional[ServeError] = None
+        try:
+            self._request_stop_until(
+                force,
+                explicit_id=explicit_id,
+                deadline=deadline,
+                timeout_label=timeout_label,
+            )
+        except ServeError as exc:
+            if exc.reason in (REASON_RUN_CHANGED, "not-running"):
+                refusal_exc = exc
+            else:
+                raise
+        try:
+            return self._wait_until_deadline(deadline, timeout_label)
+        except ServeError as wait_exc:
+            if refusal_exc is not None:
+                raise wait_exc from refusal_exc
+            raise
+
+    def stop(
+        self,
+        force: Optional[bool] = None,
+        *,
+        id: Optional[int] = None,
+        timeout: float = 120.0,
+    ) -> dict:
+        """Request stop and wait for this run's verified `result` dict within one shared deadline.
+
+        Concurrent calls share an in-flight stop request or terminal result without stacking
+        duplicate stop commands. Raises `ServeError` on timeout, refusal, unknown stop outcome, or
+        unconfirmed owned-process reaping.
+        """
+        self._serve._check_not_reader_thread("RunHandle.stop()")
+        timeout_val, deadline = _make_deadline(timeout)
+        if force is not None and not isinstance(force, bool):
+            raise TypeError("force must be True, False, or None")
+        explicit_id = _validate_command_id(id) if id is not None else None
+        return self._stop_until(
+            force,
+            explicit_id=explicit_id,
+            deadline=deadline,
+            timeout_label=timeout_val,
+        )
+
+    def wait(self, timeout: float = 120.0) -> dict:
+        """Wait for this run's Events v4 `result` event, verify owned-process reaping, and return `result`.
+
+        Does not kill the run or terminate the resident `Serve` launcher on timeout.
+        """
+        timeout_val, deadline = _make_deadline(timeout)
+        return self._wait_until_deadline(deadline, timeout_val)
 
     def __enter__(self) -> "RunHandle":
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         with self._serve._changed:
-            need_stop = self._result_event is None and not self._serve._ended
-        if need_stop:
-            self.stop(force=False)
-            if exc_type is not None:
-                try:
-                    self.wait()
-                except ServeError:
-                    pass
+            settled = self._result_event is not None
+            ended = self._serve._ended
+            already_reported = self._reap_error_reported
+        if (settled or ended) and already_reported:
+            return
+        try:
+            if not settled and not ended:
+                self.stop(force=False)
             else:
-                self.wait()
+                self.wait(timeout=0.0)
+        except ServeError as cleanup_exc:
+            if exc_type is not None:
+                if exc_val is not None:
+                    exc_val.add_note(f"vehicle-sil stop/reap unconfirmed for run {self._id}: {cleanup_exc}")
+            else:
+                raise
 
 
 class Serve:
@@ -1324,6 +1753,9 @@ class Serve:
         self._active_run: Optional[RunHandle] = None
         self._ended = False
         self._closed = False
+        self._closing = False
+        self._close_done = False
+        self._close_error: Optional[ServeError] = None
         self._startup_result: Optional[dict] = None
         self._pending: Dict[int, _PendingCommand] = {}
         self._temp_files: set[str] = set()
@@ -1379,22 +1811,31 @@ class Serve:
                     break
                 self._changed.wait(_wait_arg(left))
 
-        self.close(timeout=10.0)
+        close_note: Optional[str] = None
+        try:
+            self.close(timeout=10.0)
+        except ServeError as close_exc:
+            close_note = f"vehicle-sil startup cleanup close unconfirmed: {close_exc}"
         with self._changed:
             startup_result = self._startup_result
             ended = self._ended
             exit_context = self._exit_context_locked()
+        err: ServeError
         if startup_result is not None:
             reason = _startup_failure_reason(startup_result)
-            raise ServeError(f"vehicle_sil_launch serve failed at startup: {_why(startup_result)}", reason=reason)
-        if timed_out:
-            raise ServeError(
+            err = ServeError(f"vehicle_sil_launch serve failed at startup: {_why(startup_result)}", reason=reason)
+        elif timed_out:
+            err = ServeError(
                 f"vehicle_sil_launch serve did not become ready within {startup_timeout_val} s",
                 reason=REASON_TIMEOUT,
             )
-        if ended:
-            raise ServeError(f"vehicle_sil_launch serve ended during startup{exit_context}")
-        raise ServeError(f"vehicle_sil_launch serve failed to start{exit_context}")
+        elif ended:
+            err = ServeError(f"vehicle_sil_launch serve ended during startup{exit_context}")
+        else:
+            err = ServeError(f"vehicle_sil_launch serve failed to start{exit_context}")
+        if close_note is not None:
+            err.add_note(close_note)
+        raise err
 
     def _resolve_child_path(self, raw_path: str) -> str:
         """Resolve a child-relative or absolute path against the pinned effective child `cwd`.
@@ -1427,8 +1868,17 @@ class Serve:
 
     def _dispatch_event(self, event: dict) -> None:
         settled_attribution: Optional[_TimelineAttribution] = None
+        settled_reap: Optional[_ReapEvidence] = None
         if event.get("event") == "result" and event.get("run") is not None:
-            settled_attribution = _capture_timeline_attribution(event.get("result"))
+            result_payload = event.get("result")
+            settled_attribution = _capture_timeline_attribution(result_payload)
+            active = self._active_run
+            started_names = (
+                frozenset(active._started_participants.keys())
+                if active is not None and active._id == event.get("run")
+                else frozenset()
+            )
+            settled_reap = _capture_reap_evidence(result_payload, started_names)
         if self._on_event is not None:
             try:
                 self._on_event(dict(event))
@@ -1518,7 +1968,26 @@ class Serve:
                 handle = self._active_run
                 if etype != "run_start":
                     handle._append_event(event, self._keep_logs)
-                if etype == "command" and event.get("accepted") is False:
+                if etype == "participant" and event.get("state") == "started":
+                    p_name = event.get("name")
+                    p_pid = event.get("pid")
+                    if isinstance(p_name, str) and p_name and isinstance(p_pid, int) and not isinstance(p_pid, bool):
+                        handle._started_participants[_exact_str(p_name)] = _exact_int(p_pid)
+                if etype == "command" and event.get("accepted") is True and event.get("command") == "stop":
+                    cmd_id = event.get("id")
+                    if isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
+                        slot = self._pending.get(cmd_id)
+                        if (
+                            slot is not None
+                            and slot.reply is None
+                            and slot.refusal is None
+                            and slot.kind == "stop"
+                            and slot.run_id == run_id
+                        ):
+                            slot.reply = event
+                            self._pending.pop(cmd_id, None)
+                        slot = None
+                elif etype == "command" and event.get("accepted") is False:
                     cmd_id = event.get("id")
                     if (
                         isinstance(cmd_id, int)
@@ -1558,6 +2027,15 @@ class Serve:
                             settled_attribution
                             if settled_attribution is not None
                             else _capture_timeline_attribution(event.get("result"))
+                        )
+                    if handle._reap_evidence is None:
+                        handle._reap_evidence = (
+                            settled_reap
+                            if settled_reap is not None
+                            else _capture_reap_evidence(
+                                event.get("result"),
+                                frozenset(handle._started_participants.keys()),
+                            )
                         )
                     handle._result_event = event
                     handle.result = event.get("result")
@@ -2440,81 +2918,188 @@ class Serve:
         self._check_not_reader_thread("wait()")
         timeout_val, deadline = _make_deadline(timeout)
         left = _remaining(deadline)
+        timed_out = False
         try:
             self._process.wait(0.0 if left <= 0 else _wait_arg(left))
         except subprocess.TimeoutExpired:
+            timed_out = True
             with self._changed:
                 do_close = self._begin_stdin_close_locked()
             self._finish_stdin_close(do_close)
-            self._process.kill()
-            self._process.wait()
-            self._join_writer(10.0)
-            if self._reader is not None:
-                self._reader.join(10.0)
-            if self._stderr_reader is not None:
-                self._stderr_reader.join(10.0)
-            raise ServeError(
-                f"vehicle_sil_launch serve did not end within {timeout_val} s: it was killed",
-                reason=REASON_TIMEOUT,
-            ) from None
-        with self._changed:
-            do_close = self._begin_stdin_close_locked()
-        self._finish_stdin_close(do_close)
-        self._join_writer(10.0)
+            try:
+                self._process.kill()
+            except OSError:
+                pass
+            try:
+                self._process.wait(timeout=_POST_KILL_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if not timed_out:
+            with self._changed:
+                do_close = self._begin_stdin_close_locked()
+            self._finish_stdin_close(do_close)
+
+        writer_joined = self._join_writer(_POST_KILL_WAIT_S)
+        reader_joined = True
         if self._reader is not None:
-            self._reader.join(10.0)
+            self._reader.join(_POST_KILL_WAIT_S)
+            reader_joined = not self._reader.is_alive()
+        stderr_joined = True
         if self._stderr_reader is not None:
-            self._stderr_reader.join(10.0)
-        assert self._process.returncode is not None
-        return self._process.returncode
+            self._stderr_reader.join(_POST_KILL_WAIT_S)
+            stderr_joined = not self._stderr_reader.is_alive()
+
+        rc = self._process.poll()
+        unconfirmed: List[str] = []
+        if rc is None:
+            unconfirmed.append(f"child process pid {self._process.pid} did not exit")
+        if not writer_joined:
+            unconfirmed.append("writer thread did not exit")
+        if not reader_joined:
+            unconfirmed.append("stdout reader thread did not exit")
+        if not stderr_joined:
+            unconfirmed.append("stderr reader thread did not exit")
+
+        if timed_out:
+            err = ServeError(
+                f"vehicle_sil_launch serve did not end within {timeout_val} s: it was killed",
+                reason=REASON_REAP_UNCONFIRMED if unconfirmed else REASON_TIMEOUT,
+            )
+            if unconfirmed:
+                err.add_note(f"child/thread shutdown unconfirmed: {'; '.join(unconfirmed)}")
+            raise err from None
+        if unconfirmed:
+            raise ServeError(
+                f"vehicle_sil_launch serve exit verification unconfirmed: {'; '.join(unconfirmed)}",
+                reason=REASON_REAP_UNCONFIRMED,
+            )
+        assert rc is not None
+        return rc
 
     def __enter__(self) -> "Serve":
         return self
 
-    def __exit__(self, *exc) -> None:
-        self.close()
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if exc_type is not None:
+            try:
+                self.close()
+            except ServeError as close_exc:
+                if exc_val is not None:
+                    exc_val.add_note(f"vehicle-sil serve close unconfirmed: {close_exc}")
+        else:
+            self.close()
 
     def close(self, timeout: float = 60.0) -> Optional[int]:
-        """Close stdin (EOF shutdown), wait for the child process, join I/O threads, and clean temp files."""
+        """Close admissions, end stdin safely, verify child exit, join I/O threads, and clean temp files."""
         self._check_not_reader_thread("close()")
-        _, deadline = _make_deadline(timeout)
+        timeout_val, deadline = _make_deadline(timeout)
         with self._changed:
-            if self._closed:
+            if self._close_done:
+                if self._close_error is not None:
+                    raise self._close_error
                 return self._process.poll()
+            if self._closing:
+                while not self._close_done:
+                    left = _remaining(deadline)
+                    if left <= 0:
+                        raise ServeError(
+                            f"vehicle_sil_launch serve close did not finish within {timeout_val} s",
+                            reason=REASON_TIMEOUT,
+                        )
+                    self._changed.wait(_wait_arg(left))
+                if self._close_error is not None:
+                    raise self._close_error
+                return self._process.poll()
+            self._closing = True
             self._closed = True
             do_close = self._begin_stdin_close_locked()
+            writer_stuck = not do_close and self._writer_writing
         self._finish_stdin_close(do_close)
 
-        left = _remaining(deadline)
         try:
-            self._process.wait(0.0 if left <= 0 else _wait_arg(left))
-        except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait()
-
-        self._join_writer(10.0)
-        if self._reader is not None:
-            self._reader.join(10.0)
-            if not self._reader.is_alive() and self._process.stdout is not None:
+            if writer_stuck:
+                # Writer holds BufferedWriter lock in a blocking write; EOF cannot be delivered
+                # until the child drains or exits. Wait only a brief grace window before killing.
+                grace = min(_remaining(deadline), _BLOCKED_WRITER_GRACE_S)
+                if grace > 0:
+                    try:
+                        self._process.wait(timeout=grace)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                left = _remaining(deadline)
                 try:
-                    self._process.stdout.close()
-                except OSError:
-                    pass
-        if self._stderr_reader is not None:
-            self._stderr_reader.join(10.0)
-            if not self._stderr_reader.is_alive() and self._process.stderr is not None:
-                try:
-                    self._process.stderr.close()
-                except OSError:
+                    self._process.wait(0.0 if left <= 0 else _wait_arg(left))
+                except subprocess.TimeoutExpired:
                     pass
 
-        with self._changed:
-            paths = list(self._temp_files)
-            self._temp_files.clear()
-        for path in paths:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            if self._process.poll() is None:
+                try:
+                    self._process.kill()
+                except OSError:
+                    pass
+                try:
+                    self._process.wait(timeout=_POST_KILL_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    pass
 
-        return self._process.returncode
+            writer_joined = self._join_writer(_POST_KILL_WAIT_S)
+            reader_joined = True
+            if self._reader is not None:
+                self._reader.join(_POST_KILL_WAIT_S)
+                reader_joined = not self._reader.is_alive()
+                if reader_joined and self._process.stdout is not None:
+                    try:
+                        self._process.stdout.close()
+                    except OSError:
+                        pass
+            stderr_joined = True
+            if self._stderr_reader is not None:
+                self._stderr_reader.join(_POST_KILL_WAIT_S)
+                stderr_joined = not self._stderr_reader.is_alive()
+                if stderr_joined and self._process.stderr is not None:
+                    try:
+                        self._process.stderr.close()
+                    except OSError:
+                        pass
+
+            with self._changed:
+                paths = list(self._temp_files)
+                self._temp_files.clear()
+            for path in paths:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+            rc = self._process.poll()
+            unconfirmed: List[str] = []
+            if rc is None:
+                unconfirmed.append(f"child process pid {self._process.pid} did not exit after kill")
+            if not writer_joined:
+                unconfirmed.append("writer thread did not exit")
+            if not reader_joined:
+                unconfirmed.append("stdout reader thread did not exit")
+            if not stderr_joined:
+                unconfirmed.append("stderr reader thread did not exit")
+
+            close_error: Optional[ServeError] = None
+            if unconfirmed:
+                close_error = ServeError(
+                    f"vehicle_sil_launch serve shutdown unconfirmed: {'; '.join(unconfirmed)}",
+                    reason=REASON_REAP_UNCONFIRMED,
+                )
+            with self._changed:
+                self._close_error = close_error
+                self._close_done = True
+                self._changed.notify_all()
+            if close_error is not None:
+                raise close_error
+            return rc
+        except BaseException:
+            with self._changed:
+                if not self._close_done:
+                    self._closing = False
+                    self._changed.notify_all()
+            raise

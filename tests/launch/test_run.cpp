@@ -2859,4 +2859,10 @@ TEST_CASE(reap_unconfirmed_is_emitted_only_when_true)
     const std::string ev = format_result_event(report_of(o), false);
     CHECK(ev.find("\"left_processes\":true,\"log\":null") != std::string::npos);
     CHECK(ev.find("\"left_processes\":false,\"reap_unconfirmed\":true,\"log\":null") != std::string::npos);
+
+    RunOutcome f = passed_run();
+    CHECK(format_run_json(report_of(f)).find("reap_unconfirmed") == std::string::npos);
+    f.fault_simulator_reap_unconfirmed = true;
+    CHECK(format_run_json(report_of(f)).find("\"reap_unconfirmed\": true\n}\n") != std::string::npos);
+    CHECK(format_result_event(report_of(f), false).find("\"reap_unconfirmed\":true}}") != std::string::npos);
 }

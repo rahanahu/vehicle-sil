@@ -967,6 +967,10 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
         }
         w.end_object();
     }
+    if (report.run && report.run->fault_simulator_reap_unconfirmed)
+    {
+        w.boolean("reap_unconfirmed", true);
+    }
     w.end_object();
 }
 

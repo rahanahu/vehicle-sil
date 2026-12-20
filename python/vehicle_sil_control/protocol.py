@@ -51,6 +51,8 @@ REASON_SEND_TIMEOUT_UNSENT: str = "send-timeout-unsent"
 REASON_SEND_TIMEOUT_UNKNOWN: str = "send-timeout-unknown"
 REASON_REPLY_TIMEOUT_UNKNOWN: str = "reply-timeout-unknown"
 REASON_STREAM_POISONED: str = "stream-poisoned"
+REASON_REAP_UNCONFIRMED: str = "reap-unconfirmed"
+REASON_STOP_UNKNOWN: str = "stop-unknown"
 
 
 class InvalidRequest(ValueError):

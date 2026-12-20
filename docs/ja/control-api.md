@@ -606,12 +606,13 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
 | `events` | 読んだイベントの dict の一覧です（`bad_lines` は不正な標準出力行、`stderr_text` は `stderr=subprocess.PIPE` 時の標準エラー出力）。 |
 | `result` | 結果です。 |
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | キーの値が合う最初のイベントを待ちます。 |
-| `send(command)` | 標準入力にコマンドを 1 行送信します。 |
+| `send(command, *, timeout=30.0)` | 単一の壁時計 `timeout` 予算内で標準入力にコマンドを 1 行送信します。 |
 | `run_scenario(*, scenario=None, yaml=None, case=None, params=None, cli_params=None, files_beside=None, wait=False, id=None, timeout=30.0)` | `Launch(..., allow_scenarios=True, ...)` セッション上で動的シナリオを実行します（`RunHandle.run_scenario(...)` に委譲します）。 |
 | `wait_scenario(scenario_id=None, timeout=60.0)` | この実行の動的 `scenario_result` イベントを待ちます（`RunHandle.wait_scenario(...)` に委譲します）。 |
-| `stop()` | `{"command":"stop"}` を送信します（`with` を出るときも、動いていれば止めます）。 |
-| `wait(timeout=120.0)` | ランチャーが終わるのを待って、結果を返します。 |
-| `close()` | 動いていればランチャーを停止し、パイプを閉じます（`__exit__` が呼びます）。 |
+| `request_stop(force=None, *, id=None, timeout=30.0)` | 最終 `result` や子プロセス終了を待たずに停止を要求します（`RunHandle.request_stop(...)` に委譲します）。 |
+| `stop(force=None, *, id=None, timeout=120.0)` | 単一の共通 `timeout` 予算内で停止要求、`result` 待機、所有 participant 回収と単発ランチャー終了（`returncode`）の確認を行い、`result` dict を返します（`with` を出るときも動いていれば停止して回収を確認します）。 |
+| `wait(timeout=120.0)` | 実行の `result`、所有 participant の回収、単発ランチャーの終了（`returncode`）を確認して `result` dict を返します。 |
+| `close(timeout=60.0)` | 動いていれば実行を停止し、所有 participant 回収・単発ランチャー終了（`returncode`）・I/O スレッド終了を確認してパイプを閉じます（`__exit__` が呼びます。例外送出中に回収未確認になった場合は `add_note()` で診断を付けます）。 |
 | `returncode` | ランチャーの終了コードです。 |
 
 ランチャーが結果を出力せずに終わったときと、待つイベントが来ないまま実行が終わったときは、`LaunchError` です（メッセージに、結果、エラーの指摘とその `detail`（`--describe` の標準エラーなど、上限 500 文字）、結果なしの異常終了時にはコマンド・終了コード・標準エラー末尾を含みます）。
@@ -649,8 +650,8 @@ with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulatio
 | `prepare(*, variant=None, disable=(), enable=(), manual=(), id=None, timeout=30.0)` | `prepare` を送り、`prepare` の応答（`accepted`、`status`、`metadata`、`findings`）と平準化ステータスプロパティ（`.execution_status`、`.launcher_state`、`.prepared`、`.active_run_id`）を備えた `ServeReply`（`dict` サブクラス）を返します。 |
 | `status(timeout=30.0, *, id=None)` | `status` を送り、`status` イベントと同じ平準化ステータスプロパティ（`.execution_status`、`.launcher_state`、`.prepared`、`.active_run_id`）を備えた `ServeReply`（`dict` サブクラス）を返します。モジュール関数 `execution_status(reply_or_event)` は、任意の `prepare` / `status` / `result` イベントから同じ平準化 `ExecutionStatus` dict を取り出します。 |
 | `start(*, request=None, intent=None, ..., timeline=None, id=None, timeout=60.0)` | 実行を 1 つ始めて `RunHandle` を返します。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`）は最大 1 つだけ渡せます。`stop_at`（`stop_at_ms` の別名）、`stop_at_ms`、`late_tolerance_ms`、`record_after_fail_ms` は整数ミリ秒または整数ミリ秒の `SimTime` を受け付けます。大きすぎるインラインのインテントは自動で一時要求ファイルに切り替え、後で削除します。 |
-| `wait(timeout=60.0)` | ランチャーの子プロセスが終了するのを待ち、終了コードを返します（`RunHandle.wait()` とは異なります）。 |
-| `close_input()`、`close(timeout=60.0)` | `close_input()` は待たずに標準入力を閉じて（EOF 終了）終了を求めます。`close()` は標準入力を閉じ、子プロセスと読み取りスレッドの終了を待ち、残った一時要求ファイルを削除します。 |
+| `wait(timeout=60.0)` | ランチャーの子プロセスの終了と I/O スレッド回収を確認し、終了コードを返します（1 実行の `result` を待つ `RunHandle.wait()` とは異なります）。 |
+| `close_input()`、`close(timeout=60.0)` | `close_input()` は新規送信を閉じて、書込み中のライターをブロックせず標準入力を閉じます（EOF 終了）。`close()` は新規受付を閉じて待機者を起こし、`BufferedWriter` でデッドロックせず標準入力を閉じ、有限予算内で段階終了から強制終了へ進めて子プロセス終了と読み書きスレッドの回収を確認し、残った一時要求ファイルを削除します。 |
 
 | `RunHandle` のメンバー | 内容 |
 |---|---|
@@ -660,15 +661,16 @@ with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulatio
 | `wait_for_event(event, timeout=60.0, after=None, **keys)` | この実行のイベントから、キーの値が合う最初のイベントを待ちます。 |
 | `control(**options)` | `Control(run.address, run=run.id, **options)` を返します。`run=...` を渡すと `TypeError` になります。 |
 | `timeline()` | この実行に帰属する `Timeline` を検証して読み込みます。当該 Run の確定 `result` イベント（子プロセス EOF や要求パスだけでは開かない。帰属情報は `on_event` 実行前に不変スナップショットとして捕捉されるため、公開 result／event 辞書への事後改変は検証に影響しない）、記録成功（`timeline-write` やタイムラインのセットアップ失敗がないこと。シナリオ自体は失敗でも記録成功なら読み込み可能）、`Serve(...)` 起動時に絶対パスで固定した子の実効作業ディレクトリ基準で要求 `timeline=` と一致する非空 `result["timeline"]`（親プロセスの後続 `os.chdir()` に影響されない）、および有効な `result["timeline_content"]`（`bytes` と 64 文字小文字 16 進 `sha256`）を要求します。単一 OS ファイル記述子から通常ファイルを 1 回だけ開いてバイト長と SHA-256 を検証し、パスを再オープンせず検証済みバイト列をそのまま厳密に解析します。`can_log` 宣言がある場合の遅延 `.canlog` 読み込みでも `can_log.bytes` と `can_log.sha256` を必須とします（非 CAN の JSON 照会はネイティブライブラリ不要）。失敗時は `reason`（`"run-not-finished"`、`"no-result"`、`"timeline-write"`、`"no-timeline"`、`"timeline-path-mismatch"`、`"unverified-timeline"`、`"timeline-missing"`、`"timeline-read"`、`"record-replaced"`）付きの `ServeError` または `TimelineError` を送出します。バイト単位で完全に同一な再出力では物理的な作成者を区別できないため、Run ごとに新しい保存先パス／ディレクトリの使用を推奨します。 |
-| `send(command)` | この実行宛ての標準入力コマンド（`"run": run.id`）を送ります。 |
+| `send(command, *, timeout=30.0)` | 単一の壁時計 `timeout` 予算内でこの実行宛ての標準入力コマンド（`"run": run.id`）を送ります。 |
 | `run_scenario(*, scenario=None, yaml=None, case=None, params=None, cli_params=None, files_beside=None, wait=False, id=None, timeout=30.0)` | `allow_scenarios=True` で始めた実行上で動的シナリオを走らせます。`scenario`（パス）または `yaml`（インライン YAML 文字列。64 KiB の行上限を超える場合は `files_beside` を既定で設定ファイルディレクトリにしつつ一時ファイルへ書き出し、完了後に削除します）のどちらか一方を指定します。拒否時は `ServeError`（`reason` に `"scenarios-not-allowed"`、`"scenario-busy"`、`"scenario-check-failed"`、`"not-set-up"` など）を上げ、`wait=False` なら `scenario_start` イベント、`wait=True` なら残り `timeout` 内で `scenario_result` イベントを待って返します。 |
 | `wait_scenario(scenario_id=None, timeout=60.0)` | すでに受信済みの `scenario_result` イベントを返すか、一致するもの（`scenario_id` 指定時、または未消費の先頭）が届くまで待ちます。結果の前に実行が終わるか時間切れになると `ServeError` を上げます。 |
-| `stop(force=None, *, id=None)` | この実行の `stop` を送ります（`False` で順序どおり、`True` で強制、`None` で既定の順序どおり）。 |
-| `wait(timeout=120.0)` | この実行の Events v4 `result` イベントを待ち、内側の `result` dict を返します（`result_event` がイベント全体を保持し、確定済みの `status` を内包して別個の `idle` イベントはありません）。 |
+| `request_stop(force=None, *, id=None, timeout=30.0)` | この実行の `stop` を送り（`False` で順序どおり、`True` で強制、`None` で既定の順序どおり）、受付 `command` イベント（すでに確定済みなら `None`）を返します。結果確定済みなら送らず、送信済み／結果不明の停止要求に重ねて送らず（受付済み `force=False` から `force=True` への明示的引き上げのみ可）、拒否や結果不明時は `ServeError`（`reason` に `"send-timeout-unknown"`、`"reply-timeout-unknown"`、`"stop-unknown"` など）を上げます。 |
+| `stop(force=None, *, id=None, timeout=120.0)` | `request_stop()` と `wait()` を同一の `timeout` 予算内で実行し、回収確認済みの `result` dict を返します。並行する `stop()`／`wait()` は既存の停止要求または確定結果を共有し、重複送出しません。 |
+| `wait(timeout=120.0)` | この実行の Events v4 `result` イベントを待ち、`result` 受信時に不変取得した所有 participant 回収根拠を検証して内側の `result` dict を返します（意図的な 0 件・`manual` ECU と欠落／破損報告・`reap_unconfirmed: true` を区別し、回収が確認できた `result == "failed"` は正常に返します）。時間切れだけでプロセスを強制終了せず、常駐 `Serve` も終了させません。 |
 
 `Serve` は終わった実行の履歴を持たず、ストリーム全体の `events` リストも溜めません。実行の `result` イベントが届くと、`Serve` はその `RunHandle` への参照を外すため、呼び出し側がハンドルを手放した時点でその実行のイベントと結果が解放されます（`keep_logs=False` にすると `RunHandle.events` に `"log"` イベントを含めません）。ストリーム全体のイベントを監視したいとき（`keep_logs=False` でも `"log"` イベントを受け取れます）は `on_event=callback` を渡します。`on_event` は読み取りスレッド上で `Serve` のロックの外から順に呼ばれ、`Serve` が状態を更新して待機中の呼び出しを起こす前に完了します（そのため `Serve()`、`prepare()`、`start()`、`run.wait()`、`close()` が返った時点で対応するイベントは配信済みです）。各呼び出しにはイベントの浅いコピー（`dict`）を渡します。入れ子の値は読み取り専用として扱い、コールバック内では `close()`、`wait()`、およびイベントを待つブロッキング呼び出し・プロパティ（`prepare()`、`status()`、`start()`、`run.wait()`、`run.wait_for_event()`、および該当イベントの処理前に `hello`、`instance`、`run.address`、`run.control()` を読む操作）を行わないでください（呼び出すと `ServeError` になります）。`on_event` が例外を上げても読み取りスレッドは止めず、`sys.excepthook` へ渡します。
 
-`with runner.start(...)` を抜けると、その実行だけを止めて（`force=False`）確定済みの `status` を持つ `result` を待ち、`once=True` や `launcher_ends` が真でない限り `Serve` は次の実行のために生かしたままにします。`launcher_ends: true`（たとえば汚染時の終了コード 6 や、`once=True` の 1 回実行）で終わった後は、次の実行を始められません。`with Serve(...)` を抜けると常駐ランチャーを閉じます。コマンドが拒否されたとき、時間切れのとき、または起動失敗・予期せぬ終了のとき（`once=True` なしの `VEHICLE_SIL_TRACE` を含み、`reason="trace-enabled"` で報告されます）は、`ServeError`（`LaunchError` のサブクラス）を上げ、理由があれば `reason` に設定します。メッセージには指摘の `detail`（`--describe` の標準エラーなど）を含み、プロセスの異常終了経路ではコマンド・終了コード・標準エラー末尾を含みます。
+`with runner.start(...)` を抜けると、その実行だけを止めて（`force=False`）`result` と所有 participant 回収を確認し、`once=True` や `launcher_ends` が真でない限り `Serve` は次の実行のために生かしたままにします（`Control` を閉じるだけでは実行は止まりません）。`with runner.start(...)`、`with Launch(...)`、`with Serve(...)` を抜ける際に元の例外が送出中かつ終了・回収を確認できない場合は、元の例外を潰さずに `add_note()` で診断を付与します（送出中の例外がなければ `ServeError(reason="reap-unconfirmed")` を上げます）。`launcher_ends: true`（たとえば汚染時の終了コード 6 や、`once=True` の 1 回実行）で終わった後は、次の実行を始められません。`with Serve(...)` を抜けると常駐ランチャーを閉じます。`Serve` のコマンド ID は単調増加・非再利用であり、コマンドが拒否されたとき、時間切れのとき（`reason` に `"timeout"`、`"send-timeout-unsent"`、`"send-timeout-unknown"`、`"reply-timeout-unknown"`、`"stream-poisoned"`、`"stop-unknown"` と `.command_id`・`.unsent`）、または起動失敗・予期せぬ終了のとき（`once=True` なしの `VEHICLE_SIL_TRACE` を含み、`reason="trace-enabled"` で報告されます）は、`ServeError`（`LaunchError` のサブクラス）を上げ、理由があれば `reason` に設定します。メッセージには指摘の `detail`（`--describe` の標準エラーなど）を含み、プロセスの異常終了経路ではコマンド・終了コード・標準エラー末尾を含みます。
 
 ### 接続して読み書きする（`Control`）
 

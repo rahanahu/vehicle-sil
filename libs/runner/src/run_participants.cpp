@@ -1147,6 +1147,10 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
             outcome_.participants[i].reap_unconfirmed = true;
         }
     }
+    if (fault_sim != nullptr && !fault_sim->finished_tree())
+    {
+        outcome_.fault_simulator_reap_unconfirmed = true;
+    }
     socket_dir_.cleanup();
 }
 

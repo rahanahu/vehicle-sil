@@ -225,7 +225,6 @@ class Serve(_SdkServe):
             start_new_session=True,
             wait_ready=False,
         )
-        self._next_id = 1000
 
     def _record_event(self, event: dict) -> None:
         with self._changed:

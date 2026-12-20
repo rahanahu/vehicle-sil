@@ -48,12 +48,57 @@ from vehicle_sil_control.serve import MAX_COMMAND_ID, MAX_COMMAND_LINE, _MAX_BAD
 class _FakeStdout:
     """Thread-safe line queue mocking subprocess stdout."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, normalize_result: bool = True) -> None:
         self._cond = threading.Condition()
         self._lines: collections.deque[bytes] = collections.deque()
         self._closed = False
+        self._normalize_result = normalize_result
+        self._started_by_run: dict[str, list[str]] = {}
 
-    def push_event(self, payload: dict) -> None:
+    def push_event(self, payload: dict, *, raw: bool = False) -> None:
+        if not raw and self._normalize_result:
+            etype = payload.get("event")
+            run_id = payload.get("run")
+            if etype == "participant" and payload.get("state") == "started" and isinstance(run_id, str):
+                name = payload.get("name")
+                if isinstance(name, str) and name:
+                    names = self._started_by_run.setdefault(run_id, [])
+                    if name not in names:
+                        names.append(name)
+            elif etype == "result" and isinstance(run_id, str) and isinstance(payload.get("result"), dict):
+                res = dict(payload["result"])
+                status = res.get("result")
+                if "participants" not in res:
+                    started = self._started_by_run.pop(run_id, [])
+                    res["participants"] = [
+                        {
+                            "name": name,
+                            "enabled": True,
+                            "manual": False,
+                            "ended": "exited",
+                            "exit_code": 0,
+                            "signal": None,
+                            "left_processes": False,
+                        }
+                        for name in started
+                    ]
+                if "simulation" not in res and "end" not in res:
+                    if status in ("check_failed", "usage", "unreadable"):
+                        res["simulation"] = None
+                        res["end"] = None
+                    elif status == "stopped":
+                        res["simulation"] = "interrupted"
+                        res["end"] = "stopped"
+                    elif status == "interrupted":
+                        res["simulation"] = "interrupted"
+                        res["end"] = "interrupted"
+                    elif status == "failed":
+                        res["simulation"] = "aborted"
+                        res["end"] = "failed"
+                    else:
+                        res["simulation"] = "reached_stop_at"
+                        res["end"] = "completed"
+                payload = {**payload, "result": res}
         self.push_raw((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
 
     def push_raw(self, raw: bytes) -> None:
@@ -612,35 +657,43 @@ class ServeUnitTest(unittest.TestCase):
         with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
             with Serve("/fake/launch", "sim.yaml") as runner:
                 r1 = runner.start()
-                r1.stop()
+                self.assertEqual(r1.stop()["result"], "stopped")
                 self.assertEqual(r1.wait()["result"], "stopped")
-                r1.stop(force=True)  # no-op after result
+                self.assertEqual(r1.stop(force=True)["result"], "stopped")  # no-op after result
                 with self.assertRaises(TypeError):
                     r1.stop(force="yes")  # type: ignore[arg-type]
 
                 with runner.start() as r2:
-                    r2.stop(force=True)
+                    self.assertEqual(r2.stop(force=True)["result"], "stopped")
                     r2.wait()
 
                 # Early normal exit sends graceful stop(force=False) and keeps Serve alive.
                 with runner.start() as r3:
                     pass
-                self.assertEqual(r3.result, {"result": "stopped"})
+                assert r3.result is not None
+                self.assertEqual(r3.result["result"], "stopped")
                 self.assertIsNone(runner.returncode)
 
                 # Exception inside `with` still sends graceful stop and propagates original exception.
                 with self.assertRaises(RuntimeError):
                     with runner.start() as r4:
                         raise RuntimeError("user body error")
-                self.assertEqual(r4.result, {"result": "stopped"})
+                assert r4.result is not None
+                self.assertEqual(r4.result["result"], "stopped")
 
                 stop_cmds = [c for c in procs[0].stdin.commands if c["command"] == "stop"]
-                self.assertEqual(stop_cmds, [
-                    {"command": "stop", "run": "0123456789abcdef-1"},
-                    {"command": "stop", "run": "0123456789abcdef-2", "force": True},
-                    {"command": "stop", "run": "0123456789abcdef-3", "force": False},
-                    {"command": "stop", "run": "0123456789abcdef-4", "force": False},
-                ])
+                self.assertEqual(
+                    [{k: v for k, v in c.items() if k != "id"} for c in stop_cmds],
+                    [
+                        {"command": "stop", "run": "0123456789abcdef-1"},
+                        {"command": "stop", "run": "0123456789abcdef-2", "force": True},
+                        {"command": "stop", "run": "0123456789abcdef-3", "force": False},
+                        {"command": "stop", "run": "0123456789abcdef-4", "force": False},
+                    ],
+                )
+                stop_ids = [c["id"] for c in stop_cmds]
+                self.assertEqual(stop_ids, sorted(stop_ids))
+                self.assertEqual(len(set(stop_ids)), len(stop_ids))
 
     def test_run_control_lazy_import_and_run_id_binding(self) -> None:
         calls: list[tuple[tuple, dict]] = []
@@ -1555,7 +1608,8 @@ class ServeUnitTest(unittest.TestCase):
                 self.assertEqual(launch.address, "127.0.0.1:5000")
                 self.assertEqual(launch.wait_for_event("hello")["launcher"], "0123456789abcdef")
                 self.assertEqual(launch.wait()["result"], "passed")
-                self.assertEqual(launch.result, {"result": "passed"})
+                assert launch.result is not None
+                self.assertEqual(launch.result["result"], "passed")
                 self.assertEqual(launch.returncode, 0)
                 pids = launch.participant_pids
                 self.assertEqual(pids, {"Engine": 8001, "Dashboard": 8002})
@@ -1986,12 +2040,13 @@ class ServeUnitTest(unittest.TestCase):
                 try:
                     # RunHandle has not processed result yet, yet Launch.events and Launch.result must agree.
                     self.assertTrue(any(e.get("event") == "result" for e in launch.events))
-                    self.assertEqual(launch.result, {"result": "passed"})
+                    assert launch.result is not None
+                    self.assertEqual(launch.result["result"], "passed")
                 finally:
                     resume_result.set()
 
                 procs[0].finish(0)
-                self.assertEqual(launch.wait(timeout=5.0), {"result": "passed"})
+                self.assertEqual(launch.wait(timeout=5.0)["result"], "passed")
 
     def test_launch_wait_timeout_vs_result_race_and_post_result_hang_cleanup(self) -> None:
         # 1. Timeout-vs-result race: if RunHandle.wait() raises ServeError just as the result arrives,
@@ -2026,7 +2081,7 @@ class ServeUnitTest(unittest.TestCase):
 
                 with mock.patch.object(launch._run, "wait", side_effect=racing_run_wait):
                     res = launch.wait(timeout=5.0)
-                self.assertEqual(res, {"result": "passed"})
+                self.assertEqual(res["result"], "passed")
                 self.assertEqual(launch.returncode, 0)
 
         # 2. Post-result process-exit hang: Serve.wait() joins reader threads on kill, and Launch.wait()
@@ -4546,7 +4601,13 @@ class TimelineAttributionUnitTest(unittest.TestCase):
                         with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, custom_handler)):
                             with Serve("/fake/launch", "sim.yaml", on_event=forge_cb) as runner:
                                 run = runner.start(timeline=tl_path)
-                                res = run.wait()
+                                if not isinstance(bad_payload, dict):
+                                    with self.assertRaises(ServeError) as wait_ctx:
+                                        run.wait()
+                                    self.assertEqual(wait_ctx.exception.reason, "reap-unconfirmed")
+                                    res = run.result
+                                else:
+                                    res = run.wait()
                                 if stage == "post_wait":
                                     if isinstance(res, dict):
                                         res.clear()
@@ -5288,9 +5349,13 @@ for raw in sys.stdin.buffer:
         emit({"event": "status", "t_ms": 10, "id": cid, "launcher_state": "ready"})
     elif cmd.get("command") == "stop":
         emit({
+            "event": "command", "t_ms": 10, "run": cmd.get("run"),
+            "command": "stop", "id": cid, "accepted": True, "source": "stdin",
+        })
+        emit({
             "event": "result", "t_ms": 11, "run": cmd.get("run"),
             "launcher_ends": False, "status": {"launcher_state": "ready"},
-            "result": {"result": "stopped"},
+            "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
         })
 
 tmp = summary_path + ".tmp"
@@ -5401,6 +5466,734 @@ os.replace(tmp, summary_path)
                 self.assertIsNotNone(rc)
                 assert runner2._writer is not None
                 self.assertFalse(runner2._writer.is_alive())
+
+
+class RunTerminationAndReapingUnitTest(unittest.TestCase):
+    """§3/§4 regression tests for owned Run termination, reaping verification, Launch, and Serve.close()."""
+
+    @staticmethod
+    def _part(
+        name: str = "Engine",
+        *,
+        enabled: bool = True,
+        manual: bool = False,
+        ended: str = "exited",
+        exit_code: int | None = 0,
+        sig: str | None = None,
+        left_processes: bool = False,
+        reap_unconfirmed: bool = False,
+    ) -> dict:
+        entry: dict = {
+            "name": name,
+            "required": True,
+            "enabled": enabled,
+            "manual": manual,
+            "for_network": None,
+            "ended": ended,
+            "exit_code": exit_code,
+            "signal": sig,
+            "left_processes": left_processes,
+        }
+        if reap_unconfirmed:
+            entry["reap_unconfirmed"] = True
+        return entry
+
+    def test_request_stop_dedup_escalation_unknown_refusal_and_concurrent_stop_wait(self) -> None:
+        from vehicle_sil_control.protocol import (
+            REASON_REPLY_TIMEOUT_UNKNOWN,
+            REASON_RUN_CHANGED,
+            REASON_STOP_UNKNOWN,
+        )
+
+        # 1. Deduplication, explicit graceful->force escalation, and concurrent stop()/wait() sharing.
+        stop_seen = threading.Event()
+        release_reply = threading.Event()
+        release_result = threading.Event()
+        procs: list[_FakeProcess] = []
+        run_seq = [0]
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                run_seq[0] += 1
+                rid = f"0123456789abcdef-{run_seq[0]}"
+                proc.stdout.push_event({"event": "run_start", "seq": 10 * run_seq[0], "t_ms": 1, "run": rid, "id": cmd["id"]})
+                proc.stdout.push_event({"event": "participant", "seq": 10 * run_seq[0] + 1, "t_ms": 2, "run": rid, "name": "Engine", "state": "started", "pid": 1000 + run_seq[0]})
+            elif cmd["command"] == "stop":
+                rid = cmd["run"]
+                cid = cmd["id"]
+                force = cmd.get("force")
+                stop_seen.set()
+
+                def emit_stop_flow() -> None:
+                    release_reply.wait(timeout=scaled(5.0))
+                    proc.stdout.push_event({
+                        "event": "command",
+                        "seq": 200 + cid,
+                        "t_ms": 5,
+                        "run": rid,
+                        "command": "stop",
+                        "source": "stdin",
+                        "accepted": True,
+                        "id": cid,
+                    })
+                    if force is not True:
+                        return
+                    release_result.wait(timeout=scaled(5.0))
+                    proc.stdout.push_event({
+                        "event": "result",
+                        "seq": 300 + cid,
+                        "t_ms": 6,
+                        "run": rid,
+                        "launcher_ends": False,
+                        "status": {"launcher_state": "ready"},
+                        "result": {
+                            "result": "stopped",
+                            "simulation": "interrupted",
+                            "end": "stopped",
+                            "participants": [self._part("Engine", ended="killed", exit_code=None)],
+                        },
+                    }, raw=True)
+
+                threading.Thread(target=emit_stop_flow, daemon=True).start()
+
+        def make_proc(argv, **kw):
+            p = _FakeProcess(argv, handler)
+            procs.append(p)
+            return p
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                # Run 1: request_stop twice (same level) -> sends ONCE; then explicit force=True escalation -> sends 2nd.
+                r1 = runner.start()
+                release_reply.set()
+                rep1 = r1.request_stop(force=False, timeout=scaled(5.0))
+                self.assertIsNotNone(rep1)
+                assert rep1 is not None
+                self.assertTrue(rep1["accepted"])
+                rep1_dup = r1.request_stop(force=False, timeout=scaled(5.0))
+                self.assertEqual(rep1_dup, rep1)
+                stop_cmds_r1 = [c for c in procs[0].stdin.commands if c["command"] == "stop" and c["run"] == r1.id]
+                self.assertEqual(len(stop_cmds_r1), 1)
+
+                release_result.set()
+                res1 = r1.stop(force=True, timeout=scaled(5.0))
+                self.assertEqual(res1["result"], "stopped")
+                stop_cmds_r1 = [c for c in procs[0].stdin.commands if c["command"] == "stop" and c["run"] == r1.id]
+                self.assertEqual(len(stop_cmds_r1), 2)
+                self.assertEqual(stop_cmds_r1[1]["force"], True)
+                # Once result is known, request_stop() does NOT send anything.
+                self.assertIsNone(r1.request_stop(force=True))
+                self.assertEqual(len([c for c in procs[0].stdin.commands if c["command"] == "stop" and c["run"] == r1.id]), 2)
+
+                # Run 2: concurrent stop() + stop() + wait() share one in-flight stop and one terminal result.
+                stop_seen.clear()
+                release_reply.clear()
+                release_result.clear()
+                r2 = runner.start()
+                results: list[dict] = []
+                errors: list[BaseException] = []
+
+                def do_stop() -> None:
+                    try:
+                        results.append(r2.stop(force=True, timeout=scaled(5.0)))
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                def do_wait() -> None:
+                    try:
+                        results.append(r2.wait(timeout=scaled(5.0)))
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                t1 = threading.Thread(target=do_stop)
+                t2 = threading.Thread(target=do_stop)
+                t3 = threading.Thread(target=do_wait)
+                t1.start()
+                self.assertTrue(stop_seen.wait(timeout=scaled(5.0)))
+                t2.start()
+                t3.start()
+                release_reply.set()
+                release_result.set()
+                for t in (t1, t2, t3):
+                    t.join(timeout=scaled(5.0))
+                    self.assertFalse(t.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 3)
+                self.assertTrue(all(r["result"] == "stopped" for r in results))
+                stop_cmds_r2 = [c for c in procs[0].stdin.commands if c["command"] == "stop" and c["run"] == r2.id]
+                self.assertEqual(len(stop_cmds_r2), 1)
+
+        # 2. Reply timeout latches unknown stop outcome (no stacking), while wait() still accepts delayed result.
+        procs_u: list[_FakeProcess] = []
+
+        def silent_stop_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-unk", "id": cmd["id"]})
+            elif cmd["command"] == "stop":
+                pass  # reply withheld so request_stop times out
+
+        def make_u(argv, **kw):
+            p = _FakeProcess(argv, silent_stop_handler)
+            procs_u.append(p)
+            return p
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_u):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                r = runner.start()
+                with self.assertRaises(ServeError) as u_ctx:
+                    r.request_stop(timeout=0.05)
+                self.assertEqual(u_ctx.exception.reason, REASON_REPLY_TIMEOUT_UNKNOWN)
+                self.assertIs(u_ctx.exception.unsent, False)
+                # Subsequent request_stop and stop must NOT stack another stop!
+                with self.assertRaises(ServeError) as no_stack1:
+                    r.request_stop(force=True, timeout=0.05)
+                self.assertEqual(no_stack1.exception.reason, REASON_STOP_UNKNOWN)
+                self.assertIs(no_stack1.exception.unsent, True)
+                with self.assertRaises(ServeError) as no_stack2:
+                    r.stop(timeout=0.05)
+                self.assertEqual(no_stack2.exception.reason, REASON_STOP_UNKNOWN)
+                self.assertEqual(len([c for c in procs_u[0].stdin.commands if c["command"] == "stop"]), 1)
+                # Delayed result still settles via wait(); afterwards request_stop() is a clean no-op.
+                procs_u[0].stdout.push_event({
+                    "event": "result",
+                    "seq": 11,
+                    "t_ms": 5,
+                    "run": "r-unk",
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                }, raw=True)
+                self.assertEqual(r.wait(timeout=scaled(5.0))["result"], "stopped")
+                self.assertIsNone(r.request_stop())
+
+        # 3. C++ run-changed refusal race right before result: request_stop reports refusal, stop() waits for result.
+        procs_r: list[_FakeProcess] = []
+
+        def race_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-race-stop", "id": cmd["id"]})
+            elif cmd["command"] == "stop":
+                # Emit top-level refused (run-changed) before result arrives.
+                proc.stdout.push_event({
+                    "event": "command",
+                    "seq": 11,
+                    "t_ms": 2,
+                    "command": "stop",
+                    "source": "stdin",
+                    "accepted": False,
+                    "reason": REASON_RUN_CHANGED,
+                    "message": "run already ending",
+                    "id": cmd["id"],
+                    "asked_run": cmd["run"],
+                })
+                if cmd.get("force") is True:
+                    proc.stdout.push_event({
+                        "event": "result",
+                        "seq": 12,
+                        "t_ms": 3,
+                        "run": "r-race-stop",
+                        "launcher_ends": False,
+                        "status": {"launcher_state": "ready"},
+                        "result": {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "participants": []},
+                    }, raw=True)
+
+        def make_r(argv, **kw):
+            p = _FakeProcess(argv, race_handler)
+            procs_r.append(p)
+            return p
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_r):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                r = runner.start()
+                with self.assertRaises(ServeError) as ref_ctx:
+                    r.request_stop(force=False, timeout=scaled(5.0))
+                self.assertEqual(ref_ctx.exception.reason, REASON_RUN_CHANGED)
+                # Now stop(force=True) sees run-changed then receives the racing result within the same deadline.
+                res = r.stop(force=True, timeout=scaled(5.0))
+                self.assertEqual(res["result"], "passed")
+
+    def test_reap_evidence_matrix_zero_owned_manual_left_processes_and_forged_mutations(self) -> None:
+        from vehicle_sil_control.protocol import REASON_REAP_UNCONFIRMED
+
+        # Valid confirmed cases (including failed test, intentional 0-owned, manual ECU, left_processes confirmed).
+        confirmed_cases = [
+            ("check_failed_zero_owned", [], {"result": "check_failed", "simulation": None, "end": None, "participants": []}),
+            ("usage_zero_owned", [], {"result": "usage", "simulation": None, "end": None, "participants": []}),
+            ("unreadable_zero_owned", [], {"result": "unreadable", "simulation": None, "end": None, "participants": []}),
+            ("executed_zero_participants", [], {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "participants": []}),
+            (
+                "all_disabled_and_manual",
+                [],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "participants": [
+                        self._part("DisabledEcu", enabled=False, ended="not_started", exit_code=None),
+                        self._part("ManualEcu", enabled=True, manual=True, ended="not_started", exit_code=None),
+                    ],
+                },
+            ),
+            (
+                "failed_test_confirmed_reaping",
+                ["Engine"],
+                {
+                    "result": "failed",
+                    "simulation": "aborted",
+                    "end": "failed",
+                    "participants": [self._part("Engine", ended="exited", exit_code=1)],
+                },
+            ),
+            (
+                "left_processes_killed_and_confirmed",
+                ["Engine"],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "participants": [self._part("Engine", ended="exited", exit_code=0, left_processes=True)],
+                },
+            ),
+            (
+                "signal_termination_confirmed",
+                ["Engine"],
+                {
+                    "result": "stopped",
+                    "simulation": "interrupted",
+                    "end": "stopped",
+                    "participants": [self._part("Engine", ended="stopped", exit_code=None, sig="SIGTERM")],
+                },
+            ),
+            (
+                "killed_termination_confirmed",
+                ["Engine"],
+                {
+                    "result": "stopped",
+                    "simulation": "interrupted",
+                    "end": "stopped",
+                    "participants": [self._part("Engine", ended="killed", exit_code=None, sig=None)],
+                },
+            ),
+        ]
+
+        # Unconfirmed cases that MUST raise ServeError(reason="reap-unconfirmed") even when result == "passed".
+        unconfirmed_cases = [
+            ("missing_participants_key", [], {"result": "passed", "simulation": "reached_stop_at", "end": "completed"}),
+            ("internal_error_null_sim_end", [], {"result": "failed", "simulation": None, "end": None, "participants": []}),
+            ("started_missing_from_participants", ["Engine"], {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "participants": []}),
+            (
+                "started_marked_not_started",
+                ["Engine"],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "participants": [self._part("Engine", ended="not_started", exit_code=None)],
+                },
+            ),
+            (
+                "exited_without_exit_code_or_signal",
+                ["Engine"],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "participants": [self._part("Engine", ended="exited", exit_code=None, sig=None)],
+                },
+            ),
+            (
+                "participant_reap_unconfirmed_true",
+                ["Engine"],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "participants": [self._part("Engine", ended="killed", exit_code=None, reap_unconfirmed=True)],
+                },
+            ),
+            (
+                "top_level_fault_sim_reap_unconfirmed_true",
+                ["Engine"],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "reap_unconfirmed": True,
+                    "participants": [self._part("Engine", ended="exited", exit_code=0)],
+                },
+            ),
+            (
+                "pre_start_contradicts_started",
+                ["Engine"],
+                {"result": "check_failed", "simulation": None, "end": None, "participants": []},
+            ),
+        ]
+
+        for label, started, payload in confirmed_cases:
+            with self.subTest(confirmed=label):
+                def handler(proc: _FakeProcess, cmd: dict, _started=started, _payload=payload) -> None:
+                    if cmd["command"] == "run":
+                        rid = f"r-ok-{cmd['id']}"
+                        proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": rid, "id": cmd["id"]})
+                        for idx, name in enumerate(_started):
+                            proc.stdout.push_event({"event": "participant", "seq": 11 + idx, "t_ms": 2, "run": rid, "name": name, "state": "started", "pid": 5000 + idx})
+                        proc.stdout.push_event({
+                            "event": "result",
+                            "seq": 50,
+                            "t_ms": 3,
+                            "run": rid,
+                            "launcher_ends": False,
+                            "status": {"launcher_state": "ready"},
+                            "result": _payload,
+                        }, raw=True)
+
+                with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, handler)):
+                    with Serve("/fake/launch", "sim.yaml") as runner:
+                        with runner.start() as run:
+                            res = run.wait(timeout=scaled(5.0))
+                            self.assertEqual(res["result"], payload["result"])
+
+        for label, started, payload in unconfirmed_cases:
+            with self.subTest(unconfirmed=label):
+                def handler(proc: _FakeProcess, cmd: dict, _started=started, _payload=payload) -> None:
+                    if cmd["command"] == "run":
+                        rid = f"r-bad-{cmd['id']}"
+                        proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": rid, "id": cmd["id"]})
+                        for idx, name in enumerate(_started):
+                            proc.stdout.push_event({"event": "participant", "seq": 11 + idx, "t_ms": 2, "run": rid, "name": name, "state": "started", "pid": 6000 + idx})
+                        proc.stdout.push_event({
+                            "event": "result",
+                            "seq": 50,
+                            "t_ms": 3,
+                            "run": rid,
+                            "launcher_ends": False,
+                            "status": {"launcher_state": "ready"},
+                            "result": _payload,
+                        }, raw=True)
+
+                # Even if on_event tries to mutate the event dict to forge confirmation, immutable capture rejects it!
+                def forge_on_event(ev: dict) -> None:
+                    if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                        ev["result"]["participants"] = [self._part("Engine", ended="exited", exit_code=0)]
+                        ev["result"].pop("reap_unconfirmed", None)
+
+                with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, handler)):
+                    with Serve("/fake/launch", "sim.yaml", on_event=forge_on_event) as runner:
+                        with runner.start() as run:
+                            with self.assertRaises(ServeError) as ctx:
+                                run.wait(timeout=scaled(5.0))
+                            self.assertEqual(ctx.exception.reason, REASON_REAP_UNCONFIRMED)
+
+    def test_eof_after_result_eof_without_result_and_wait_timeout_keeps_resident_serve_alive(self) -> None:
+        from vehicle_sil_control.protocol import REASON_REAP_UNCONFIRMED, REASON_TIMEOUT
+
+        # 1. EOF immediately after result -> wait() returns the verified result cleanly.
+        def eof_after_result(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-eof-ok", "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 11,
+                    "t_ms": 2,
+                    "run": "r-eof-ok",
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ending"},
+                    "result": {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "participants": []},
+                }, raw=True)
+                proc.finish(0)
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, eof_after_result)):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                run = runner.start()
+                self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "passed")
+
+        # 2. EOF without result -> wait() AND normal RunHandle.__exit__ MUST raise reap-unconfirmed.
+        def eof_no_result(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-eof-bad", "id": cmd["id"]})
+                proc.finish(2)
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, eof_no_result)):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                with self.assertRaises(ServeError) as exit_ctx:
+                    with runner.start() as run:
+                        deadline = time.monotonic() + scaled(5.0)
+                        while not runner._ended and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                self.assertEqual(exit_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
+
+        # 3. RunHandle.wait() timeout does NOT kill or end resident Serve; works in both "unprepared" and "ready",
+        #    and the next Run on the same Serve succeeds after timeout, stop, or failed test.
+        for initial_state in ("unprepared", "ready"):
+            with self.subTest(initial_state=initial_state):
+                procs: list[_FakeProcess] = []
+                run_n = [0]
+
+                def resident_handler(proc: _FakeProcess, cmd: dict, _st=initial_state) -> None:
+                    if cmd["command"] == "run":
+                        run_n[0] += 1
+                        rid = f"r-{run_n[0]}"
+                        proc.stdout.push_event({"event": "run_start", "seq": 10 * run_n[0], "t_ms": 1, "run": rid, "id": cmd["id"]})
+                        if run_n[0] == 2:
+                            # Test FAILS but reaping confirmed -> next run must still work!
+                            proc.stdout.push_event({
+                                "event": "result",
+                                "seq": 10 * run_n[0] + 1,
+                                "t_ms": 2,
+                                "run": rid,
+                                "launcher_ends": False,
+                                "status": {"launcher_state": _st},
+                                "result": {
+                                    "result": "failed",
+                                    "simulation": "aborted",
+                                    "end": "failed",
+                                    "participants": [self._part("Engine", ended="exited", exit_code=1)],
+                                },
+                            }, raw=True)
+                        elif run_n[0] == 3:
+                            proc.stdout.push_event({
+                                "event": "result",
+                                "seq": 10 * run_n[0] + 1,
+                                "t_ms": 2,
+                                "run": rid,
+                                "launcher_ends": False,
+                                "status": {"launcher_state": _st},
+                                "result": {
+                                    "result": "passed",
+                                    "simulation": "reached_stop_at",
+                                    "end": "completed",
+                                    "participants": [self._part("Engine", ended="exited", exit_code=0)],
+                                },
+                            }, raw=True)
+                    elif cmd["command"] == "stop":
+                        rid = cmd["run"]
+                        proc.stdout.push_event({
+                            "event": "command",
+                            "seq": 90,
+                            "t_ms": 3,
+                            "run": rid,
+                            "command": "stop",
+                            "source": "stdin",
+                            "accepted": True,
+                            "id": cmd["id"],
+                        })
+                        proc.stdout.push_event({
+                            "event": "result",
+                            "seq": 91,
+                            "t_ms": 4,
+                            "run": rid,
+                            "launcher_ends": False,
+                            "status": {"launcher_state": _st},
+                            "result": {
+                                "result": "stopped",
+                                "simulation": "interrupted",
+                                "end": "stopped",
+                                "participants": [],
+                            },
+                        }, raw=True)
+
+                def make_res(argv, **kw):
+                    p = _FakeProcess(argv, resident_handler)
+                    if initial_state == "ready":
+                        p.stdout.push_event({"event": "status", "seq": 2, "t_ms": 1, "id": None, "launcher_state": "ready"})
+                    procs.append(p)
+                    return p
+
+                with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_res):
+                    with Serve("/fake/launch", "sim.yaml") as runner:
+                        r1 = runner.start()
+                        with self.assertRaises(ServeError) as wt_ctx:
+                            r1.wait(timeout=0.05)
+                        self.assertEqual(wt_ctx.exception.reason, REASON_TIMEOUT)
+                        # Must NOT kill child or send stop on wait() timeout!
+                        self.assertIsNone(runner.returncode)
+                        self.assertEqual([c for c in procs[0].stdin.commands if c["command"] == "stop"], [])
+                        # Caller explicitly stops r1 and moves on to r2 (failed) and r3 (passed).
+                        self.assertEqual(r1.stop(timeout=scaled(5.0))["result"], "stopped")
+                        r2 = runner.start()
+                        self.assertEqual(r2.wait(timeout=scaled(5.0))["result"], "failed")
+                        r3 = runner.start()
+                        self.assertEqual(r3.wait(timeout=scaled(5.0))["result"], "passed")
+                        self.assertIsNone(runner.returncode)
+
+    def test_exception_preservation_with_reap_notes_and_control_close_non_interference(self) -> None:
+        from vehicle_sil_control.protocol import REASON_REAP_UNCONFIRMED
+
+        # 1. Original exception preserved with add_note when RunHandle.__exit__ cannot confirm reaping.
+        def unconfirmed_on_stop(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-exc", "id": cmd["id"]})
+                proc.stdout.push_event({"event": "participant", "seq": 11, "t_ms": 2, "run": "r-exc", "name": "Engine", "state": "started", "pid": 777})
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 12,
+                    "t_ms": 3,
+                    "run": "r-exc",
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {
+                        "result": "stopped",
+                        "simulation": "interrupted",
+                        "end": "stopped",
+                        "participants": [self._part("Engine", ended="killed", exit_code=None, reap_unconfirmed=True)],
+                    },
+                }, raw=True)
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, unconfirmed_on_stop)):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                with self.assertRaises(ValueError) as exc_ctx:
+                    with runner.start() as _run:
+                        raise ValueError("original user failure")
+                self.assertEqual(str(exc_ctx.exception), "original user failure")
+                notes = getattr(exc_ctx.exception, "__notes__", [])
+                self.assertTrue(any("reap unconfirmed" in n and "reap_unconfirmed=true" in n for n in notes), notes)
+
+                # Without an in-flight exception, normal exit MUST raise ServeError(reason="reap-unconfirmed").
+                with self.assertRaises(ServeError) as no_exc_ctx:
+                    with runner.start() as _run2:
+                        pass
+                self.assertEqual(no_exc_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
+
+        # 2. Launch.__exit__ preserves original exception + attaches diagnostic when reaping is unconfirmed.
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, unconfirmed_on_stop)):
+            with self.assertRaises(RuntimeError) as l_exc:
+                with Launch("/fake/launch", "sim.yaml") as _launch:
+                    raise RuntimeError("launch body error")
+            self.assertEqual(str(l_exc.exception), "launch body error")
+            l_notes = getattr(l_exc.exception, "__notes__", [])
+            self.assertTrue(any("launch close/reap unconfirmed" in n for n in l_notes), l_notes)
+
+        # 3. Closing Control channel NEVER stops the Run!
+        procs_c: list[_FakeProcess] = []
+        closed_control = [False]
+
+        class _FakeControl:
+            def __init__(self, address: str, **kwargs) -> None:
+                self.address = address
+                self.kwargs = kwargs
+
+            def __enter__(self) -> "_FakeControl":
+                return self
+
+            def __exit__(self, *exc) -> None:
+                closed_control[0] = True
+
+        fake_client = types.ModuleType("vehicle_sil_control.client")
+        fake_client.Control = _FakeControl  # type: ignore[attr-defined]
+
+        def ctrl_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-ctrl", "id": cmd["id"]})
+                proc.stdout.push_event({"event": "control_server", "seq": 11, "t_ms": 2, "run": "r-ctrl", "address": "127.0.0.1:5050"})
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 12,
+                    "t_ms": 3,
+                    "run": "r-ctrl",
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                }, raw=True)
+
+        def make_c(argv, **kw):
+            p = _FakeProcess(argv, ctrl_handler)
+            procs_c.append(p)
+            return p
+
+        with mock.patch.dict(sys.modules, {"vehicle_sil_control.client": fake_client}):
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_c):
+                with Serve("/fake/launch", "sim.yaml") as runner:
+                    with runner.start() as run:
+                        with run.control() as c:
+                            self.assertEqual(c.address, "127.0.0.1:5050")
+                        self.assertTrue(closed_control[0])
+                        # Closing Control did NOT send stop and run is still active!
+                        self.assertIsNone(run.result_event)
+                        self.assertEqual([x for x in procs_c[0].stdin.commands if x["command"] == "stop"], [])
+                        self.assertEqual(run.stop(timeout=scaled(5.0))["result"], "stopped")
+
+    def test_launch_single_run_reaping_and_unreaped_child_never_succeeds(self) -> None:
+        from vehicle_sil_control.protocol import REASON_REAP_UNCONFIRMED
+
+        # 1. Single-run Launch.stop() returns verified result AND confirms child exit + returncode,
+        #    and a subsequent Launch.wait() is idempotent.
+        def launch_stop_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 1, "run": "r-l1", "id": cmd["id"]})
+                proc.stdout.push_event({"event": "participant", "seq": 3, "t_ms": 2, "run": "r-l1", "name": "Engine", "state": "started", "pid": 9001})
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "command",
+                    "seq": 4,
+                    "t_ms": 3,
+                    "run": "r-l1",
+                    "command": "stop",
+                    "source": "stdin",
+                    "accepted": True,
+                    "id": cmd["id"],
+                })
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 5,
+                    "t_ms": 4,
+                    "run": "r-l1",
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ending"},
+                    "result": {
+                        "result": "stopped",
+                        "simulation": "interrupted",
+                        "end": "stopped",
+                        "participants": [self._part("Engine", ended="stopped", exit_code=0)],
+                    },
+                }, raw=True)
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, launch_stop_handler)):
+            with Launch("/fake/launch", "sim.yaml") as launch:
+                res = launch.stop(timeout=scaled(5.0))
+                self.assertEqual(res["result"], "stopped")
+                self.assertEqual(launch.returncode, 0)
+                self.assertEqual(launch.wait(timeout=scaled(5.0))["result"], "stopped")
+
+        # 2. Test result == "passed" arrived, BUT single-run child process refuses to exit even after kill()!
+        #    MUST raise ServeError(reason="reap-unconfirmed") and NEVER succeed!
+        class _ImmortalProcess(_FakeProcess):
+            def kill(self) -> None:
+                pass  # refuses to exit even after kill()
+
+            def wait(self, timeout: float | None = None) -> int:
+                raise subprocess.TimeoutExpired(self.command, timeout or 0)
+
+        def passed_immortal_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 1, "run": "r-imm", "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 3,
+                    "t_ms": 2,
+                    "run": "r-imm",
+                    "launcher_ends": True,
+                    "status": {"launcher_state": "ending"},
+                    "result": {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "participants": []},
+                }, raw=True)
+
+        immortal = _ImmortalProcess(
+            ["/fake/launch", "serve", "--once", "--control", "0", "--", "sim.yaml"],
+            handler=passed_immortal_handler,
+            on_eof=lambda _p: None,
+        )
+        with mock.patch("vehicle_sil_control.serve._POST_KILL_WAIT_S", 0.05):
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=immortal):
+                launch = Launch("/fake/launch", "sim.yaml")
+                with self.assertRaises(ServeError) as imm_ctx:
+                    launch.wait(timeout=0.05)
+                self.assertEqual(imm_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
+                # Serve.close() also refuses to report success while child is un-reaped!
+                with self.assertRaises(ServeError) as close_ctx:
+                    launch._serve.close(timeout=0.05)
+                self.assertEqual(close_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
+                immortal.stdout.close()
 
 
 if __name__ == "__main__":
