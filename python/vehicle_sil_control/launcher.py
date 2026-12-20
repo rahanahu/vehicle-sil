@@ -26,8 +26,10 @@ from .serve import (
     RunHandle,
     Serve,
     ServeError,
+    _CLEANUP_TIMEOUT_S,
     _MAX_FINDING_DETAIL_CHARS,
     _build_run_intent,
+    _copy_serve_error,
     _format_finding,
     _make_deadline,
     _participant_pids,
@@ -437,12 +439,17 @@ class Launch:
                     self._close_serve_attaching_note(reap_exc, timeout=max(0.0, _remaining(deadline)))
                     raise
             elif not ended:
-                err = LaunchError(f"vehicle_sil_launch did not end within {timeout_val} s: it was killed")
+                close_exc: Optional[ServeError] = None
                 try:
-                    self._serve.process.kill()
-                except OSError:
-                    pass
-                self._close_serve_attaching_note(err, timeout=0.0)
+                    self._serve.close(timeout=_CLEANUP_TIMEOUT_S)
+                except ServeError as exc_close:
+                    close_exc = exc_close
+                detail = "stopped on timeout"
+                if close_exc is not None and self._run._result_event is None and self.returncode != 0:
+                    detail = "it was killed"
+                err = LaunchError(f"vehicle_sil_launch did not end within {timeout_val} s: {detail}")
+                if close_exc is not None:
+                    err.add_note(f"single-run launcher close unconfirmed: {close_exc}")
                 raise err from None
             else:
                 try:
@@ -450,6 +457,8 @@ class Launch:
                 except ServeError:
                     pass
                 with self._serve._changed:
+                    self._run._reap_error_reported = True
+                    self._serve._unreported_reap_errors.pop(self._run._id, None)
                     exit_context = self._serve._exit_context_locked()
                 err = ServeError(
                     f"vehicle_sil_launch ended without writing a result{exit_context}",
@@ -474,7 +483,10 @@ class Launch:
                 self.close()
             except LaunchError as close_exc:
                 if exc_val is not None:
-                    exc_val.add_note(f"vehicle-sil launch close/reap unconfirmed: {close_exc}")
+                    close_msg = str(close_exc)
+                    existing_notes = getattr(exc_val, "__notes__", ())
+                    if close_msg != str(exc_val) and not any(close_msg in note for note in existing_notes):
+                        exc_val.add_note(f"vehicle-sil launch close/reap unconfirmed: {close_exc}")
         else:
             self.close()
 
@@ -503,7 +515,10 @@ class Launch:
         except ServeError as exc:
             primary_exc = exc
 
-        close_budget = max(0.0, _remaining(deadline))
+        with self._serve._changed:
+            run_still_active = self._run._result_event is None and not self._serve._ended
+        remaining = max(0.0, _remaining(deadline))
+        close_budget = max(remaining, _CLEANUP_TIMEOUT_S) if run_still_active else remaining
         rc: Optional[int] = None
         try:
             rc = self._serve.close(timeout=close_budget)
@@ -512,6 +527,14 @@ class Launch:
                 primary_exc.add_note(f"single-run launcher close also failed: {close_exc}")
             else:
                 primary_exc = close_exc
+
+        if (
+            isinstance(primary_exc, ServeError)
+            and primary_exc.reason == REASON_REAP_UNCONFIRMED
+        ):
+            with self._serve._changed:
+                if self._serve._close_done and self._serve._close_error is None:
+                    self._serve._close_error = _copy_serve_error(primary_exc)
 
         if primary_exc is not None:
             raise primary_exc

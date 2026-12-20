@@ -611,7 +611,7 @@ with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulati
 | `wait_scenario(scenario_id=None, timeout=60.0)` | この実行の動的 `scenario_result` イベントを待ちます（`RunHandle.wait_scenario(...)` に委譲します）。 |
 | `request_stop(force=None, *, id=None, timeout=30.0)` | 最終 `result` や子プロセス終了を待たずに停止を要求します（`RunHandle.request_stop(...)` に委譲します）。 |
 | `stop(force=None, *, id=None, timeout=120.0)` | 単一の共通 `timeout` 予算内で停止要求、`result` 待機、所有 participant 回収と単発ランチャー終了（`returncode`）の確認を行い、`result` dict を返します（`with` を出るときも動いていれば停止して回収を確認します）。 |
-| `wait(timeout=120.0)` | 実行の `result`、所有 participant の回収、単発ランチャーの終了（`returncode`）を確認して `result` dict を返します。 |
+| `wait(timeout=120.0)` | 実行の `result`、所有 participant の回収、単発ランチャーの終了（`returncode`）を確認して `result` dict を返します。時間切れ時は標準入力を閉じて有限のクリーンアップ予算内で協調停止・回収の機会を与えてから必要時のみ強制終了へ進み、結果が届いても成功には変換せず `LaunchError` を上げ、回収未確認時は `add_note()` で診断を付与します。 |
 | `close(timeout=60.0)` | 動いていれば実行を停止し、所有 participant 回収・単発ランチャー終了（`returncode`）・I/O スレッド終了を確認してパイプを閉じます（`__exit__` が呼びます。例外送出中に回収未確認になった場合は `add_note()` で診断を付けます）。 |
 | `returncode` | ランチャーの終了コードです。 |
 
@@ -650,8 +650,8 @@ with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulatio
 | `prepare(*, variant=None, disable=(), enable=(), manual=(), id=None, timeout=30.0)` | `prepare` を送り、`prepare` の応答（`accepted`、`status`、`metadata`、`findings`）と平準化ステータスプロパティ（`.execution_status`、`.launcher_state`、`.prepared`、`.active_run_id`）を備えた `ServeReply`（`dict` サブクラス）を返します。 |
 | `status(timeout=30.0, *, id=None)` | `status` を送り、`status` イベントと同じ平準化ステータスプロパティ（`.execution_status`、`.launcher_state`、`.prepared`、`.active_run_id`）を備えた `ServeReply`（`dict` サブクラス）を返します。モジュール関数 `execution_status(reply_or_event)` は、任意の `prepare` / `status` / `result` イベントから同じ平準化 `ExecutionStatus` dict を取り出します。 |
 | `start(*, request=None, intent=None, ..., timeline=None, id=None, timeout=60.0)` | 実行を 1 つ始めて `RunHandle` を返します。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`）は最大 1 つだけ渡せます。`stop_at`（`stop_at_ms` の別名）、`stop_at_ms`、`late_tolerance_ms`、`record_after_fail_ms` は整数ミリ秒または整数ミリ秒の `SimTime` を受け付けます。大きすぎるインラインのインテントは自動で一時要求ファイルに切り替え、後で削除します。 |
-| `wait(timeout=60.0)` | ランチャーの子プロセスの終了と I/O スレッド回収を確認し、終了コードを返します（1 実行の `result` を待つ `RunHandle.wait()` とは異なります）。 |
-| `close_input()`、`close(timeout=60.0)` | `close_input()` は新規送信を閉じて、書込み中のライターをブロックせず標準入力を閉じます（EOF 終了）。`close()` は新規受付を閉じて待機者を起こし、`BufferedWriter` でデッドロックせず標準入力を閉じ、有限予算内で段階終了から強制終了へ進めて子プロセス終了と読み書きスレッドの回収を確認し、残った一時要求ファイルを削除します。 |
+| `wait(timeout=60.0)` | ランチャーの子プロセスの終了、I/O スレッド回収、および未報告の所有 participant 回収失敗を確認し、終了コードを返します（1 実行の `result` を待つ `RunHandle.wait()` とは異なります）。実行中の Run がある状態で時間切れになった場合は、強制終了前に有限のクリーンアップ予算で標準入力 EOF による協調終了を待ちます。 |
+| `close_input()`、`close(timeout=60.0)` | `close_input()` は新規送信を閉じて、書込み中のライターをブロックせず標準入力を閉じます（EOF 終了）。`close()` は新規受付を閉じて待機者を起こし、`BufferedWriter` でデッドロックせず標準入力を閉じ、有限予算内で段階終了から強制終了へ進めて子プロセス終了・読み書きスレッド回収・未報告の所有 participant 回収失敗（完了済み `RunHandle` を保持せず検証）を確認し、残った一時要求ファイルを削除します。 |
 
 | `RunHandle` のメンバー | 内容 |
 |---|---|

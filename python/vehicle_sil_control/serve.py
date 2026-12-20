@@ -73,6 +73,7 @@ _CAN_MAX_BYTES_MAX = 4_294_967_296
 _SHA256_HEX_CHARS = frozenset("0123456789abcdef")
 _PRE_START_RESULTS = frozenset(("check_failed", "usage", "unreadable"))
 _POST_KILL_WAIT_S = 5.0
+_CLEANUP_TIMEOUT_S = 10.0
 _BLOCKED_WRITER_GRACE_S = 0.25
 
 
@@ -1331,6 +1332,7 @@ class RunHandle:
             self._reap_evidence = evidence
         if not evidence.confirmed:
             self._reap_error_reported = True
+            self._serve._unreported_reap_errors.pop(self._id, None)
             raise ServeError(
                 f"run {self._id}: owned process reaping unconfirmed: {evidence.detail}",
                 reason=REASON_REAP_UNCONFIRMED,
@@ -1341,6 +1343,7 @@ class RunHandle:
         with self._serve._changed:
             if self._result_event is None:
                 self._reap_error_reported = True
+                self._serve._unreported_reap_errors.pop(self._id, None)
                 raise ServeError(
                     f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
                     reason=REASON_REAP_UNCONFIRMED,
@@ -1389,6 +1392,8 @@ class RunHandle:
                     if self._stop_error is not None:
                         raise _copy_serve_error(self._stop_error)
                     if self._serve._ended:
+                        self._reap_error_reported = True
+                        self._serve._unreported_reap_errors.pop(self._id, None)
                         raise ServeError(
                             f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
                             reason=REASON_REAP_UNCONFIRMED,
@@ -1407,6 +1412,8 @@ class RunHandle:
                     )
 
                 if self._serve._ended:
+                    self._reap_error_reported = True
+                    self._serve._unreported_reap_errors.pop(self._id, None)
                     raise ServeError(
                         f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
                         reason=REASON_REAP_UNCONFIRMED,
@@ -1508,6 +1515,8 @@ class RunHandle:
                         raise err
                     if self._serve._ended:
                         self._stop_state = "unknown"
+                        self._reap_error_reported = True
+                        self._serve._unreported_reap_errors.pop(self._id, None)
                         err = ServeError(
                             f"vehicle_sil_launch serve ended before answering stop for run {self._id}"
                             f"{self._serve._exit_context_locked()}",
@@ -1590,6 +1599,7 @@ class RunHandle:
                 self._serve._changed.wait(_wait_arg(left))
             if self._result_event is None:
                 self._reap_error_reported = True
+                self._serve._unreported_reap_errors.pop(self._id, None)
                 raise ServeError(
                     f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
                     reason=REASON_REAP_UNCONFIRMED,
@@ -1795,6 +1805,7 @@ class Serve:
         self._ready = False
         self._latest_status: Optional[dict] = None
         self._active_run: Optional[RunHandle] = None
+        self._unreported_reap_errors: Dict[str, Optional[str]] = {}
         self._ended = False
         self._closed = False
         self._closing = False
@@ -2088,6 +2099,10 @@ class Serve:
                                 frozenset(handle._started_participants.keys()),
                             )
                         )
+                    if not handle._reap_evidence.confirmed:
+                        self._unreported_reap_errors[handle._id] = (
+                            f"run {handle._id}: owned process reaping unconfirmed: {handle._reap_evidence.detail}"
+                        )
                     handle._result_event = event
                     handle.result = event.get("result")
                     handle.status = event.get("status")
@@ -2127,6 +2142,9 @@ class Serve:
             if self._stderr_reader is not None:
                 self._stderr_reader.join(0.2)
             with self._changed:
+                active = self._active_run
+                if active is not None and active._result_event is None:
+                    self._unreported_reap_errors.setdefault(active._id, None)
                 self._active_run = None
                 self._ended = True
                 self._changed.notify_all()
@@ -2928,27 +2946,73 @@ class Serve:
             do_close = self._begin_stdin_close_locked()
         self._finish_stdin_close(do_close)
 
+    def _wait_blocked_writer_grace(self, max_grace: float) -> bool:
+        """Wait briefly for an in-progress write to finish and deliver stdin EOF."""
+        if max_grace > 0:
+            grace_deadline = time.monotonic() + max_grace
+            with self._changed:
+                while self._writer_writing:
+                    grace_left = grace_deadline - time.monotonic()
+                    if grace_left <= 0:
+                        break
+                    self._changed.wait(grace_left)
+                return self._writer_writing
+        with self._changed:
+            return self._writer_writing
+
+    def _drain_unreported_reap_errors_locked(self) -> List[str]:
+        """Consume and format unreported owned-run reaping failures (caller holds `self._changed`)."""
+        active = self._active_run
+        if active is not None and active._result_event is None:
+            self._unreported_reap_errors.setdefault(active._id, None)
+        if not self._unreported_reap_errors:
+            return []
+        exit_ctx: Optional[str] = None
+        messages: List[str] = []
+        for run_id, detail in self._unreported_reap_errors.items():
+            if detail is None:
+                if exit_ctx is None:
+                    exit_ctx = self._exit_context_locked()
+                messages.append(f"run {run_id} ended without writing a result{exit_ctx}")
+            else:
+                messages.append(detail)
+        self._unreported_reap_errors.clear()
+        return messages
+
     def wait(self, timeout: float = 60.0) -> int:
         """Wait for the launcher child process to exit and return its exit code."""
         self._check_not_reader_thread("wait()")
         timeout_val, deadline = _make_deadline(timeout)
         left = _remaining(deadline)
         timed_out = False
+        was_killed = False
         try:
             self._process.wait(0.0 if left <= 0 else _wait_arg(left))
         except subprocess.TimeoutExpired:
             timed_out = True
             with self._changed:
+                has_active_run = self._active_run is not None and self._active_run._result_event is None
                 do_close = self._begin_stdin_close_locked()
+                writer_stuck = not do_close and self._writer_writing
             self._finish_stdin_close(do_close)
-            try:
-                self._process.kill()
-            except OSError:
-                pass
-            try:
-                self._process.wait(timeout=_POST_KILL_WAIT_S)
-            except subprocess.TimeoutExpired:
-                pass
+            if has_active_run:
+                if writer_stuck:
+                    writer_stuck = self._wait_blocked_writer_grace(_BLOCKED_WRITER_GRACE_S)
+                if not writer_stuck:
+                    try:
+                        self._process.wait(timeout=_CLEANUP_TIMEOUT_S)
+                    except subprocess.TimeoutExpired:
+                        pass
+            if self._process.poll() is None:
+                was_killed = True
+                try:
+                    self._process.kill()
+                except OSError:
+                    pass
+                try:
+                    self._process.wait(timeout=_POST_KILL_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    pass
 
         if not timed_out:
             with self._changed:
@@ -2975,10 +3039,13 @@ class Serve:
             unconfirmed.append("stdout reader thread did not exit")
         if not stderr_joined:
             unconfirmed.append("stderr reader thread did not exit")
+        with self._changed:
+            unconfirmed.extend(self._drain_unreported_reap_errors_locked())
 
         if timed_out:
+            action = "it was killed" if was_killed else "stopped on timeout"
             err = ServeError(
-                f"vehicle_sil_launch serve did not end within {timeout_val} s: it was killed",
+                f"vehicle_sil_launch serve did not end within {timeout_val} s: {action}",
                 reason=REASON_REAP_UNCONFIRMED if unconfirmed else REASON_TIMEOUT,
             )
             if unconfirmed:
@@ -3001,7 +3068,10 @@ class Serve:
                 self.close()
             except ServeError as close_exc:
                 if exc_val is not None:
-                    exc_val.add_note(f"vehicle-sil serve close unconfirmed: {close_exc}")
+                    close_msg = str(close_exc)
+                    existing_notes = getattr(exc_val, "__notes__", ())
+                    if close_msg != str(exc_val) and not any(close_msg in note for note in existing_notes):
+                        exc_val.add_note(f"vehicle-sil serve close unconfirmed: {close_exc}")
         else:
             self.close()
 
@@ -3035,19 +3105,7 @@ class Serve:
                 # Writer holds BufferedWriter lock in a blocking write; wait up to a brief grace
                 # window for a normal write to complete and deliver stdin EOF before treating the
                 # pipe as wedged and escalating straight to kill().
-                grace = min(_remaining(deadline), _BLOCKED_WRITER_GRACE_S)
-                if grace > 0:
-                    grace_deadline = time.monotonic() + grace
-                    with self._changed:
-                        while self._writer_writing:
-                            grace_left = grace_deadline - time.monotonic()
-                            if grace_left <= 0:
-                                break
-                            self._changed.wait(grace_left)
-                        writer_stuck = self._writer_writing
-                else:
-                    with self._changed:
-                        writer_stuck = self._writer_writing
+                writer_stuck = self._wait_blocked_writer_grace(min(_remaining(deadline), _BLOCKED_WRITER_GRACE_S))
             if not writer_stuck:
                 left = _remaining(deadline)
                 try:
@@ -3105,13 +3163,14 @@ class Serve:
             if not stderr_joined:
                 unconfirmed.append("stderr reader thread did not exit")
 
-            close_error: Optional[ServeError] = None
-            if unconfirmed:
-                close_error = ServeError(
-                    f"vehicle_sil_launch serve shutdown unconfirmed: {'; '.join(unconfirmed)}",
-                    reason=REASON_REAP_UNCONFIRMED,
-                )
             with self._changed:
+                unconfirmed.extend(self._drain_unreported_reap_errors_locked())
+                close_error: Optional[ServeError] = None
+                if unconfirmed:
+                    close_error = ServeError(
+                        f"vehicle_sil_launch serve shutdown unconfirmed: {'; '.join(unconfirmed)}",
+                        reason=REASON_REAP_UNCONFIRMED,
+                    )
                 self._close_error = close_error
                 self._close_done = True
                 self._changed.notify_all()
