@@ -8773,6 +8773,143 @@ os.replace(tmp, summary_path)
                 self.assertEqual(launch.returncode, 0)
                 self.assertEqual(procs[0].stdin.commands[-1]["id"], MAX_COMMAND_ID)
 
+    def test_a2_b1_combined_scenario_findings_refusal_and_delayed_reply_isolation(self) -> None:
+        from vehicle_sil_control.protocol import REASON_REPLY_TIMEOUT_UNKNOWN
+        from vehicle_sil_control.serve import _copy_serve_error
+
+        delayed_gate = threading.Event()
+        delayed_emitted = threading.Event()
+        sc_call = [0]
+        stop_call = [0]
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            c = cmd["command"]
+            cid = cmd.get("id")
+            if c == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-a2b1", "id": cid})
+            elif c == "run_scenario":
+                sc_call[0] += 1
+                n = sc_call[0]
+                if n == 1:
+                    proc.stdout.push_event({
+                        "event": "scenario_start", "seq": 20, "t_ms": 2, "run": "r-a2b1", "id": cid,
+                        "scenario_id": 1, "findings": [{"code": "absent-variable", "message": "warn-wait-true"}],
+                    })
+                    proc.stdout.push_event({
+                        "event": "scenario_result", "seq": 21, "t_ms": 3, "run": "r-a2b1",
+                        "scenario_id": 1, "result": "passed",
+                    })
+                elif n == 2:
+                    proc.stdout.push_event({
+                        "event": "scenario_start", "seq": 22, "t_ms": 4, "run": "r-a2b1", "id": cid,
+                        "scenario_id": 2, "findings": [{"code": "absent-variable", "message": "warn-wait-false"}],
+                    })
+                    proc.stdout.push_event({
+                        "event": "scenario_result", "seq": 23, "t_ms": 5, "run": "r-a2b1",
+                        "scenario_id": 2, "result": "passed",
+                    })
+                elif n == 3:
+                    proc.stdout.push_event({
+                        "event": "command", "seq": 24, "t_ms": 6, "run": "r-a2b1", "id": cid,
+                        "command": "run_scenario", "accepted": False, "reason": "scenario-check-failed",
+                        "message": "strict refusal",
+                        "findings": [{"code": "absent-variable", "message": "strict-refusal-finding"}],
+                    })
+                elif n == 4:
+                    def emit_delayed(_cid=cid) -> None:
+                        delayed_gate.wait(timeout=scaled(5.0))
+                        proc.stdout.push_event({
+                            "event": "scenario_start", "seq": 25, "t_ms": 7, "run": "r-a2b1", "id": _cid,
+                            "scenario_id": 3, "findings": [{"code": "absent-variable", "message": "stale-delayed"}],
+                        })
+                        proc.stdout.push_event({
+                            "event": "scenario_result", "seq": 26, "t_ms": 8, "run": "r-a2b1",
+                            "scenario_id": 3, "result": "passed",
+                        })
+                        delayed_emitted.set()
+
+                    threading.Thread(target=emit_delayed, daemon=True).start()
+                elif n == 5:
+                    proc.stdout.push_event({
+                        "event": "scenario_start", "seq": 27, "t_ms": 9, "run": "r-a2b1", "id": cid,
+                        "scenario_id": 4, "findings": [{"code": "absent-variable", "message": "fresh-next"}],
+                    })
+                    proc.stdout.push_event({
+                        "event": "scenario_result", "seq": 28, "t_ms": 10, "run": "r-a2b1",
+                        "scenario_id": 4, "result": "passed",
+                    })
+            elif c == "stop":
+                stop_call[0] += 1
+                if stop_call[0] == 1:
+                    proc.stdout.push_event({
+                        "event": "command", "seq": 29, "t_ms": 11, "run": "r-a2b1", "id": cid,
+                        "command": "stop", "accepted": False, "reason": "busy",
+                        "message": "stop busy",
+                        "findings": [{"code": "stop-info", "message": "stop-refusal-finding"}],
+                    })
+                else:
+                    proc.stdout.push_event({
+                        "event": "command", "seq": 30, "t_ms": 12, "run": "r-a2b1", "id": cid,
+                        "command": "stop", "accepted": True,
+                    })
+                    proc.stdout.push_event({
+                        "event": "result", "seq": 31, "t_ms": 13, "run": "r-a2b1", "launcher_ends": False,
+                        "status": {"launcher_state": "ready"},
+                        "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                    }, raw=True)
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen",
+                        side_effect=lambda argv, **kw: _FakeProcess(argv, handler)):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                with runner.start(allow_scenarios=True) as run:
+                    # 1. wait=True and wait=False -> wait_scenario() preserve warning findings.
+                    res1 = run.run_scenario(yaml="steps: []\n", wait=True, timeout=scaled(5.0))
+                    self.assertEqual(res1["scenario_id"], 1)
+                    self.assertEqual(res1["findings"], [{"code": "absent-variable", "message": "warn-wait-true"}])
+
+                    st2 = run.run_scenario(yaml="steps: []\n", wait=False, timeout=scaled(5.0))
+                    self.assertEqual(st2["scenario_id"], 2)
+                    self.assertEqual(st2["findings"], [{"code": "absent-variable", "message": "warn-wait-false"}])
+                    res2 = run.wait_scenario(2, timeout=scaled(5.0))
+                    self.assertEqual(res2["scenario_id"], 2)
+                    self.assertEqual(res2["findings"], [{"code": "absent-variable", "message": "warn-wait-false"}])
+
+                    # 2. Refused run_scenario and request_stop carry BOTH command_id and findings.
+                    with self.assertRaises(ServeError) as sc_ref:
+                        run.run_scenario(yaml="steps: []\n", wait=False, timeout=scaled(5.0))
+                    self.assertEqual(sc_ref.exception.reason, "scenario-check-failed")
+                    self.assertIsNotNone(sc_ref.exception.command_id)
+                    self.assertEqual(
+                        sc_ref.exception.findings,
+                        [{"code": "absent-variable", "message": "strict-refusal-finding"}],
+                    )
+                    copied = _copy_serve_error(sc_ref.exception)
+                    self.assertEqual(copied.command_id, sc_ref.exception.command_id)
+                    self.assertEqual(copied.findings, sc_ref.exception.findings)
+                    copied.findings[0]["message"] = "mutated"
+                    self.assertEqual(sc_ref.exception.findings[0]["message"], "strict-refusal-finding")
+
+                    with self.assertRaises(ServeError) as stop_ref:
+                        run.request_stop(force=False, timeout=scaled(5.0))
+                    self.assertEqual(stop_ref.exception.reason, "busy")
+                    self.assertIsNotNone(stop_ref.exception.command_id)
+                    self.assertEqual(
+                        stop_ref.exception.findings,
+                        [{"code": "stop-info", "message": "stop-refusal-finding"}],
+                    )
+
+                    # 3. Delayed reply from timed-out scenario does NOT satisfy or leak findings
+                    #    into the next valid request.
+                    with self.assertRaises(ServeError) as to_ctx:
+                        run.run_scenario(yaml="steps: []\n", wait=False, timeout=0.05)
+                    self.assertEqual(to_ctx.exception.reason, REASON_REPLY_TIMEOUT_UNKNOWN)
+                    delayed_gate.set()
+                    self.assertTrue(delayed_emitted.wait(timeout=scaled(5.0)))
+
+                    res4 = run.run_scenario(yaml="steps: []\n", wait=True, timeout=scaled(5.0))
+                    self.assertEqual(res4["scenario_id"], 4)
+                    self.assertEqual(res4["findings"], [{"code": "absent-variable", "message": "fresh-next"}])
+
 
 if __name__ == "__main__":
     unittest.main()
