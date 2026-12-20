@@ -4306,6 +4306,279 @@ class TimelineAttributionUnitTest(unittest.TestCase):
                     self.assertIn(mock.call("D:out.timeline.json"), abs_mock.call_args_list)
                     self.assertEqual(resolved_xdrive, str(c_work / "anchored.timeline.json"))
 
+    def test_timeline_attribution_immutable_against_public_and_on_event_mutations(self) -> None:
+        import copy
+        from vehicle_sil_control import serve as serve_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            tl_path = tmp_dir / "shared.timeline.json"
+            raw_a = json.dumps(_make_valid_timeline_dict(tag="mut-AAAA", value=100.0)).encode("utf-8")
+            raw_b = json.dumps(_make_valid_timeline_dict(tag="mut-BBBB", value=200.0)).encode("utf-8")
+            self.assertEqual(len(raw_a), len(raw_b))
+            digest_a = _write_timeline_bytes(tl_path, raw_a)
+            digest_b = {"bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest()}
+
+            # 1. Run A & Run B share output path; mutating Run A via wait(), run_a.result (nested + attr
+            #    reassignment), run_a.result_event, and run_a.events cannot bypass record-replaced.
+            results_queue = [
+                {"result": "passed", "timeline": str(tl_path), "timeline_content": dict(digest_a), "findings": [], "check": {"findings": []}},
+                {"result": "passed", "timeline": str(tl_path), "timeline_content": dict(digest_b), "findings": [], "check": {"findings": []}},
+            ]
+            run_idx = [0]
+
+            def seq_handler(proc: _FakeProcess, cmd: dict) -> None:
+                if cmd["command"] == "run":
+                    idx = run_idx[0]
+                    run_idx[0] += 1
+                    rid = f"0123456789abcdef-{idx + 1}"
+                    proc.stdout.push_event({"event": "run_start", "seq": 10 + idx * 2, "t_ms": 2, "run": rid, "id": cmd["id"]})
+                    proc.stdout.push_event({
+                        "event": "result",
+                        "seq": 11 + idx * 2,
+                        "t_ms": 3,
+                        "run": rid,
+                        "launcher_ends": False,
+                        "status": {"launcher_state": "ready"},
+                        "result": results_queue[idx],
+                    })
+
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, seq_handler)):
+                with Serve("/fake/launch", "sim.yaml") as runner:
+                    run_a = runner.start(timeline=tl_path)
+                    res_a = run_a.wait()
+                    tl_path.write_bytes(raw_b)
+                    run_b = runner.start(timeline=tl_path)
+                    res_b = run_b.wait()
+
+                    # Mutate Run A's public views in every possible way to point at Run B.
+                    res_a["timeline_content"]["sha256"] = res_b["timeline_content"]["sha256"]
+                    res_a["timeline_content"]["bytes"] = res_b["timeline_content"]["bytes"]
+                    res_a.update(res_b)
+                    assert run_a.result_event is not None
+                    run_a.result_event["result"] = res_b
+                    run_a.events[-1]["result"].update(res_b)
+                    run_a.result = res_b
+
+                    with self.assertRaises(ServeError) as replaced_ctx:
+                        run_a.timeline()
+                    self.assertEqual(replaced_ctx.exception.reason, "record-replaced")
+
+                    # Mutate Run B's public nested fields (timeline_content, findings, check.findings) & clear result_event.
+                    res_b["timeline_content"]["sha256"] = "0" * 64
+                    res_b["timeline_content"]["bytes"] = 1
+                    res_b["findings"].append({"severity": "error", "code": "timeline-write", "message": "forged"})
+                    res_b["check"]["findings"].append({"severity": "error", "code": "timeline-write", "message": "forged2"})
+                    res_b["timeline"] = None
+                    assert run_b.result_event is not None
+                    run_b.result_event.clear()
+                    run_b.result = None
+
+                    with run_b.timeline() as tl_b:
+                        self.assertEqual(tl_b.scenario["name"], "mut-BBBB")  # type: ignore[index]
+
+            # Launch public mutations (wait(), result, events, wait_for_event("result")).
+            _write_timeline_bytes(tl_path, raw_a)
+            h_la = self._run_with_result(
+                {"result": "passed", "timeline": str(tl_path), "timeline_content": dict(digest_a), "findings": []},
+                use_launch=True,
+            )
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h_la)):
+                with Launch("/fake/launch", "sim.yaml", timeline=tl_path) as launch_a:
+                    res_la = launch_a.wait()
+            tl_path.write_bytes(raw_b)
+            h_lb = self._run_with_result(
+                {"result": "passed", "timeline": str(tl_path), "timeline_content": dict(digest_b), "findings": []},
+                use_launch=True,
+            )
+            with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h_lb)):
+                with Launch("/fake/launch", "sim.yaml", timeline=tl_path) as launch_b:
+                    res_lb = launch_b.wait()
+            res_la.update(res_lb)
+            assert launch_a.result is not None
+            launch_a.result["timeline_content"] = dict(digest_b)
+            launch_a.events[-1]["result"].update(res_lb)
+            launch_a.wait_for_event("result")["result"].update(res_lb)
+            with self.assertRaises(LaunchError) as la_ctx:
+                launch_a.timeline()
+            self.assertIsInstance(la_ctx.exception, ServeError)
+            self.assertEqual(la_ctx.exception.reason, "record-replaced")  # type: ignore[attr-defined]
+            res_lb["timeline_content"].clear()
+            res_lb["findings"].append({"severity": "error", "code": "timeline-write", "message": "forged"})
+            with launch_b.timeline() as tl_lb:
+                self.assertEqual(tl_lb.scenario["name"], "mut-BBBB")  # type: ignore[index]
+
+            # 2. Destructive mutations inside on_event (including event.clear() and findings injection)
+            #    cannot break a valid recording or its lazy .canlog verification requirement.
+            _write_timeline_bytes(tl_path, raw_a)
+            destructive_cases = [
+                ("pop_timeline_content", lambda ev: ev["result"].pop("timeline_content", None)),
+                ("null_timeline", lambda ev: ev["result"].__setitem__("timeline", None)),
+                ("corrupt_sha", lambda ev: ev["result"]["timeline_content"].__setitem__("sha256", "0" * 64)),
+                ("inject_timeline_write", lambda ev: ev["result"]["findings"].append({"severity": "error", "code": "timeline-write", "message": "injected"})),
+                ("clear_event_and_result", lambda ev: (ev["result"].clear(), ev.clear())),
+            ]
+            for label, mutator in destructive_cases:
+                with self.subTest(on_event_destructive=label):
+                    seen_reentry: list[str] = []
+                    run_ref: list[Any] = []
+
+                    def on_ev(ev: dict) -> None:
+                        if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                            mutator(ev)
+                            if run_ref:
+                                try:
+                                    run_ref[0].timeline()
+                                except ServeError as exc:
+                                    seen_reentry.append(str(exc.reason))
+
+                    gate = threading.Event()
+                    h_ok = self._run_with_result(
+                        {
+                            "result": "passed",
+                            "timeline": str(tl_path),
+                            "timeline_content": dict(digest_a),
+                            "findings": [],
+                        },
+                        hold_before_result=gate,
+                    )
+                    with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, h_ok)):
+                        with Serve("/fake/launch", "sim.yaml", on_event=on_ev) as runner:
+                            run = runner.start(timeline=tl_path)
+                            run_ref.append(run)
+                            gate.set()
+                            run.wait()
+                            with run.timeline() as tl:
+                                self.assertEqual(tl.scenario["name"], "mut-AAAA")  # type: ignore[index]
+                    self.assertEqual(seen_reentry, ["run-not-finished"])
+
+            # 3. Forging a failed recording (check_failed, setup_failed, timeline-write) into a passing
+            #    result pointing at Run A — both post-wait() AND inside on_event before _changed lock —
+            #    still refuses to load Run A's file.
+            _write_timeline_bytes(tl_path, raw_a)
+            forged_pass = {
+                "result": "passed",
+                "timeline": str(tl_path),
+                "timeline_content": dict(digest_a),
+                "findings": [],
+                "check": {"findings": []},
+            }
+            failed_cases = [
+                ("check_failed", {"result": "check_failed", "timeline": None, "findings": []}, "no-timeline"),
+                (
+                    "setup_failed_timeline",
+                    {
+                        "result": "setup_failed",
+                        "timeline": None,
+                        "findings": [{"severity": "error", "code": "setup", "message": f"cannot set up the simulation: cannot write the timeline {tl_path}"}],
+                    },
+                    "timeline-write",
+                ),
+                (
+                    "timeline_write_error",
+                    {
+                        "result": "passed",
+                        "timeline": str(tl_path),
+                        "timeline_content": dict(digest_a),
+                        "findings": [{"severity": "error", "code": "timeline-write", "message": "flush failed"}],
+                    },
+                    "timeline-write",
+                ),
+                ("non_mapping_result_payload", None, "no-result"),
+            ]
+            for label, bad_payload, expected_reason in failed_cases:
+                for stage in ("post_wait", "on_event"):
+                    with self.subTest(forge_case=label, stage=stage):
+                        def forge_cb(ev: dict) -> None:
+                            if stage == "on_event" and ev.get("event") == "result":
+                                if isinstance(ev.get("result"), dict):
+                                    ev["result"].clear()
+                                    ev["result"].update(forged_pass)
+                                else:
+                                    ev["result"] = dict(forged_pass)
+
+                        def custom_handler(proc: _FakeProcess, cmd: dict) -> None:
+                            if cmd["command"] == "run":
+                                rid = f"0123456789abcdef-{cmd['id']}"
+                                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 2, "run": rid, "id": cmd["id"]})
+                                payload_copy = copy.deepcopy(bad_payload) if isinstance(bad_payload, dict) else bad_payload
+                                proc.stdout.push_event({
+                                    "event": "result",
+                                    "seq": 11,
+                                    "t_ms": 3,
+                                    "run": rid,
+                                    "launcher_ends": False,
+                                    "status": {"launcher_state": "ready"},
+                                    "result": payload_copy,
+                                })
+
+                        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, custom_handler)):
+                            with Serve("/fake/launch", "sim.yaml", on_event=forge_cb) as runner:
+                                run = runner.start(timeline=tl_path)
+                                res = run.wait()
+                                if stage == "post_wait":
+                                    if isinstance(res, dict):
+                                        res.clear()
+                                        res.update(forged_pass)
+                                    run.result = dict(forged_pass)
+                                    assert run.result_event is not None
+                                    run.result_event["result"] = dict(forged_pass)
+                                with self.assertRaises(ServeError) as ctx:
+                                    run.timeline()
+                                self.assertEqual(ctx.exception.reason, expected_reason)
+
+            # 4. Mutable str/int subclasses cannot smuggle state into _TimelineAttribution.
+            class _EvilStr(str):
+                def __str__(self) -> "_EvilStr":
+                    return self
+
+            class _EvilInt(int):
+                def __int__(self) -> "_EvilInt":
+                    return self
+
+            attr = serve_mod._capture_timeline_attribution({
+                "result": _EvilStr("passed"),
+                "timeline": _EvilStr(str(tl_path)),
+                "timeline_content": {
+                    "bytes": _EvilInt(digest_a["bytes"]),
+                    "sha256": _EvilStr(digest_a["sha256"]),
+                },
+            })
+            self.assertIs(type(attr.timeline_raw), str)
+            self.assertIs(type(attr.expected_bytes), int)
+            self.assertIs(type(attr.expected_sha256), str)
+            with self.assertRaises(AttributeError):
+                attr.expected_sha256 = "0" * 64  # type: ignore[misc]
+
+            # 5. High-volume non-result event dispatch performs zero deepcopy and zero attribution captures.
+            def flood_handler(proc: _FakeProcess, cmd: dict) -> None:
+                if cmd["command"] == "run":
+                    rid = f"0123456789abcdef-{cmd['id']}"
+                    proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 2, "run": rid, "id": cmd["id"]})
+                    for i in range(200):
+                        proc.stdout.push_event({"event": "log", "seq": 11 + i, "t_ms": 2, "run": rid, "line": f"msg {i}"})
+                    proc.stdout.push_event({
+                        "event": "result",
+                        "seq": 500,
+                        "t_ms": 3,
+                        "run": rid,
+                        "launcher_ends": False,
+                        "status": {"launcher_state": "ready"},
+                        "result": {"result": "passed", "timeline": str(tl_path), "timeline_content": dict(digest_a)},
+                    })
+
+            with (
+                mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, flood_handler)),
+                mock.patch.object(serve_mod, "_capture_timeline_attribution", wraps=serve_mod._capture_timeline_attribution) as cap_spy,
+            ):
+                with mock.patch.object(copy, "deepcopy", side_effect=AssertionError("must not deepcopy events")):
+                    with Serve("/fake/launch", "sim.yaml", keep_logs=False) as runner:
+                        run = runner.start(timeline=tl_path)
+                        run.wait()
+                with run.timeline() as tl:
+                    self.assertEqual(tl.scenario["name"], "mut-AAAA")  # type: ignore[index]
+            self.assertEqual(cap_spy.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

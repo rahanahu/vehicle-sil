@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from .protocol import (
@@ -392,6 +393,128 @@ def _is_timeline_setup_failure(finding: Mapping[str, Any]) -> bool:
     return msg.startswith("cannot write the timeline ") or msg.startswith("cannot write the can log ")
 
 
+def _exact_str(value: str) -> str:
+    return value if type(value) is str else str.__str__(value)
+
+
+def _exact_int(value: int) -> int:
+    return value if type(value) is int else int.__int__(value)
+
+
+@dataclass(frozen=True, slots=True)
+class _TimelineAttribution:
+    """Immutable primitive-only snapshot of settled `result` timeline attribution facts."""
+
+    valid_payload: bool
+    run_status_repr: str = "None"
+    write_error_detail: Optional[str] = None
+    setup_error_detail: Optional[str] = None
+    timeline_missing: bool = False
+    timeline_raw: Optional[str] = None
+    timeline_invalid_repr: Optional[str] = None
+    content_state: str = "missing"
+    content_type_name: Optional[str] = None
+    invalid_bytes_repr: Optional[str] = None
+    invalid_sha256_repr: Optional[str] = None
+    expected_bytes: Optional[int] = None
+    expected_sha256: Optional[str] = None
+
+
+def _capture_timeline_attribution(result_obj: Any) -> _TimelineAttribution:
+    """Extract immutable timeline attribution facts from a settled `result` payload."""
+    if not isinstance(result_obj, Mapping):
+        return _TimelineAttribution(valid_payload=False)
+
+    findings = _iter_result_findings(result_obj)
+    for finding in findings:
+        if finding.get("code") == "timeline-write":
+            detail = _exact_str(_format_finding(finding) or "timeline-write")
+            return _TimelineAttribution(valid_payload=True, write_error_detail=detail)
+
+    run_status = result_obj.get("result")
+    if run_status == "setup_failed":
+        for finding in findings:
+            if _is_timeline_setup_failure(finding):
+                detail = _exact_str(_format_finding(finding) or "setup failed while opening timeline")
+                return _TimelineAttribution(valid_payload=True, setup_error_detail=detail)
+
+    res_tl = result_obj.get("timeline")
+    if res_tl is None or (isinstance(res_tl, str) and _exact_str(res_tl) == ""):
+        return _TimelineAttribution(
+            valid_payload=True,
+            run_status_repr=_exact_str(repr(run_status)),
+            timeline_missing=True,
+        )
+    if not isinstance(res_tl, str):
+        return _TimelineAttribution(
+            valid_payload=True,
+            timeline_invalid_repr=_exact_str(repr(res_tl)),
+        )
+    tl_exact = _exact_str(res_tl)
+    if "\x00" in tl_exact:
+        return _TimelineAttribution(
+            valid_payload=True,
+            timeline_invalid_repr=_exact_str(repr(tl_exact)),
+        )
+
+    content_meta = result_obj.get("timeline_content")
+    if content_meta is None:
+        return _TimelineAttribution(
+            valid_payload=True,
+            timeline_raw=tl_exact,
+            content_state="missing",
+        )
+    if not isinstance(content_meta, Mapping):
+        return _TimelineAttribution(
+            valid_payload=True,
+            timeline_raw=tl_exact,
+            content_state="not_mapping",
+            content_type_name=_exact_str(type(content_meta).__name__),
+        )
+
+    expected_bytes = content_meta.get("bytes")
+    if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int):
+        return _TimelineAttribution(
+            valid_payload=True,
+            timeline_raw=tl_exact,
+            content_state="invalid_bytes",
+            invalid_bytes_repr=_exact_str(repr(expected_bytes)),
+        )
+    bytes_exact = _exact_int(expected_bytes)
+    if bytes_exact <= 0:
+        return _TimelineAttribution(
+            valid_payload=True,
+            timeline_raw=tl_exact,
+            content_state="invalid_bytes",
+            invalid_bytes_repr=_exact_str(repr(bytes_exact)),
+        )
+
+    expected_sha256 = content_meta.get("sha256")
+    if not isinstance(expected_sha256, str):
+        return _TimelineAttribution(
+            valid_payload=True,
+            timeline_raw=tl_exact,
+            content_state="invalid_sha256",
+            invalid_sha256_repr=_exact_str(repr(expected_sha256)),
+        )
+    sha_exact = _exact_str(expected_sha256)
+    if len(sha_exact) != 64 or not all(ch in _SHA256_HEX_CHARS for ch in sha_exact):
+        return _TimelineAttribution(
+            valid_payload=True,
+            timeline_raw=tl_exact,
+            content_state="invalid_sha256",
+            invalid_sha256_repr=_exact_str(repr(sha_exact)),
+        )
+
+    return _TimelineAttribution(
+        valid_payload=True,
+        timeline_raw=tl_exact,
+        content_state="ok",
+        expected_bytes=bytes_exact,
+        expected_sha256=sha_exact,
+    )
+
+
 class RunHandle:
     """One run inside a resident `Serve` launcher (`run_id` bound)."""
 
@@ -401,6 +524,7 @@ class RunHandle:
         self.start_event: dict = run_start_event
         self._events: List[dict] = [run_start_event]
         self._result_event: Optional[dict] = None
+        self._timeline_attribution: Optional[_TimelineAttribution] = None
         self._scenario_results: Dict[int, dict] = {}
         self._unconsumed_scenario_results: collections.deque[int] = collections.deque()
         self.result: Optional[dict] = None
@@ -670,7 +794,9 @@ class RunHandle:
 
         Verifies both that this run settled with a successful timeline recording (R1) and that the
         opened file bytes match the settled `result["timeline_content"]` `bytes` and `sha256`
-        digest from a single open file descriptor with zero path re-opens (R2). If the timeline
+        digest from a single open file descriptor with zero path re-opens (R2). Attribution facts
+        are captured immutably from the settled `result` event before `on_event` runs, so later
+        mutations to public result or event dicts cannot alter verification. If the timeline
         declares a sibling `.canlog` sidecar, lazy CAN reads also require `can_log.bytes` and
         `can_log.sha256` verification.
 
@@ -681,14 +807,13 @@ class RunHandle:
         not valid UTF-8 / timeline JSON.
         """
         with self._serve._changed:
-            result_event = self._result_event
-            result_obj = self.result
+            attr = self._timeline_attribution
             serve_ended = self._serve._ended
-            exit_context = self._serve._exit_context_locked() if serve_ended and result_event is None else ""
+            exit_context = self._serve._exit_context_locked() if serve_ended and attr is None else ""
             req_raw = self._requested_timeline_raw
             req_abs = self._requested_timeline_abs
 
-        if result_event is None:
+        if attr is None:
             if not serve_ended:
                 hint = f" (timeline file {req_abs!r} is not ready)" if req_abs is not None else ""
                 raise ServeError(
@@ -700,52 +825,44 @@ class RunHandle:
                 reason="no-result",
             )
 
-        if not isinstance(result_obj, Mapping):
+        if not attr.valid_payload:
             raise ServeError(
                 f"run {self._id} result event has no valid result payload",
                 reason="no-result",
             )
 
-        findings = _iter_result_findings(result_obj)
-        for finding in findings:
-            if finding.get("code") == "timeline-write":
-                detail = _format_finding(finding) or "timeline-write"
-                raise ServeError(
-                    f"run {self._id} failed to write its timeline: {detail}",
-                    reason="timeline-write",
-                )
-        if result_obj.get("result") == "setup_failed":
-            for finding in findings:
-                if _is_timeline_setup_failure(finding):
-                    detail = _format_finding(finding) or "setup failed while opening timeline"
-                    raise ServeError(
-                        f"run {self._id} failed to open/write its timeline during setup: {detail}",
-                        reason="timeline-write",
-                    )
+        if attr.write_error_detail is not None:
+            raise ServeError(
+                f"run {self._id} failed to write its timeline: {attr.write_error_detail}",
+                reason="timeline-write",
+            )
+        if attr.setup_error_detail is not None:
+            raise ServeError(
+                f"run {self._id} failed to open/write its timeline during setup: {attr.setup_error_detail}",
+                reason="timeline-write",
+            )
 
-        res_tl = result_obj.get("timeline")
-        if res_tl is None or res_tl == "":
-            run_status = result_obj.get("result")
+        if attr.timeline_missing:
             if req_raw is None:
                 raise ServeError(
                     f"run {self._id} has no timeline: pass timeline=<path> to start() / Launch() to record one",
                     reason="no-timeline",
                 )
             raise ServeError(
-                f"run {self._id} wrote no timeline (result {run_status!r}; requested {req_raw!r})",
+                f"run {self._id} wrote no timeline (result {attr.run_status_repr}; requested {req_raw!r})",
                 reason="no-timeline",
             )
-        if not isinstance(res_tl, str) or "\x00" in res_tl:
+        if attr.timeline_raw is None:
             raise ServeError(
-                f"run {self._id} reported an invalid timeline path {res_tl!r}",
+                f"run {self._id} reported an invalid timeline path {attr.timeline_invalid_repr}",
                 reason="unverified-timeline",
             )
 
         try:
-            actual_abs = self._serve._resolve_child_path(res_tl)
+            actual_abs = self._serve._resolve_child_path(attr.timeline_raw)
         except ValueError as exc:
             raise ServeError(
-                f"run {self._id} reported an invalid timeline path {res_tl!r}: {exc}",
+                f"run {self._id} reported an invalid timeline path {attr.timeline_raw!r}: {exc}",
                 reason="unverified-timeline",
             ) from exc
 
@@ -756,35 +873,32 @@ class RunHandle:
                 reason="timeline-path-mismatch",
             )
 
-        content_meta = result_obj.get("timeline_content")
-        if content_meta is None:
+        if attr.content_state == "missing":
             raise ServeError(
                 f"run {self._id} result is missing 'timeline_content' verification digest for {actual_abs!r}; "
                 f"use Timeline.load(path) explicitly to read unverified offline files",
                 reason="unverified-timeline",
             )
-        if not isinstance(content_meta, Mapping):
+        if attr.content_state == "not_mapping":
             raise ServeError(
                 f"run {self._id} result has invalid 'timeline_content' metadata "
-                f"(expected mapping, got {type(content_meta).__name__})",
+                f"(expected mapping, got {attr.content_type_name})",
                 reason="unverified-timeline",
             )
-        expected_bytes = content_meta.get("bytes")
-        if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int) or expected_bytes <= 0:
+        if attr.content_state == "invalid_bytes":
             raise ServeError(
-                f"run {self._id} result has invalid 'timeline_content.bytes': {expected_bytes!r}",
+                f"run {self._id} result has invalid 'timeline_content.bytes': {attr.invalid_bytes_repr}",
                 reason="unverified-timeline",
             )
-        expected_sha256 = content_meta.get("sha256")
-        if (
-            not isinstance(expected_sha256, str)
-            or len(expected_sha256) != 64
-            or not all(ch in _SHA256_HEX_CHARS for ch in expected_sha256)
-        ):
+        if attr.content_state == "invalid_sha256":
             raise ServeError(
-                f"run {self._id} result has invalid 'timeline_content.sha256': {expected_sha256!r}",
+                f"run {self._id} result has invalid 'timeline_content.sha256': {attr.invalid_sha256_repr}",
                 reason="unverified-timeline",
             )
+
+        assert attr.expected_bytes is not None and attr.expected_sha256 is not None
+        expected_bytes = attr.expected_bytes
+        expected_sha256 = attr.expected_sha256
 
         open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
@@ -1162,6 +1276,9 @@ class Serve:
         return f" ({code_part}; command: {cmd_part}){detail}"
 
     def _dispatch_event(self, event: dict) -> None:
+        settled_attribution: Optional[_TimelineAttribution] = None
+        if event.get("event") == "result" and event.get("run") is not None:
+            settled_attribution = _capture_timeline_attribution(event.get("result"))
         if self._on_event is not None:
             try:
                 self._on_event(dict(event))
@@ -1253,6 +1370,12 @@ class Serve:
                 elif etype == "scenario_result":
                     handle._record_scenario_result(event)
                 elif etype == "result":
+                    if handle._timeline_attribution is None:
+                        handle._timeline_attribution = (
+                            settled_attribution
+                            if settled_attribution is not None
+                            else _capture_timeline_attribution(event.get("result"))
+                        )
                     handle._result_event = event
                     handle.result = event.get("result")
                     handle.status = event.get("status")
@@ -1606,8 +1729,8 @@ class Serve:
             if "\x00" in raw_tl:
                 raise ValueError("timeline must not contain NUL bytes")
             if raw_tl:
-                requested_timeline_raw = raw_tl
-                requested_timeline_abs = self._resolve_child_path(raw_tl)
+                requested_timeline_raw = _exact_str(raw_tl)
+                requested_timeline_abs = _exact_str(self._resolve_child_path(requested_timeline_raw))
 
         with self._changed:
             cmd_id = self._next_command_id() if id is None else id

@@ -1082,6 +1082,140 @@ class ServeClientTest(unittest.TestCase):
 
                 shutil.rmtree(sym_root, ignore_errors=True)
 
+    def test_timeline_attribution_immutability_real_serve_and_launch(self) -> None:
+        """Live real-launcher regression tests proving RunHandle/Launch.timeline() ignores public/on_event dict mutations."""
+        cfg = _config("serve_timeline_mutability")
+        scn_a = SCRATCH / "mut_run_a.yaml"
+        scn_b = SCRATCH / "mut_run_b.yaml"
+        scn_bad = SCRATCH / "mut_check_fail.yaml"
+
+        scn_a.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: mut-live-AAAA\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 10 }\n"
+            "  - after_ms: 220\n"
+            "    expect: { Engine.engine.throttle: 10 }\n",
+            encoding="utf-8",
+        )
+        scn_b.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: mut-live-BBBB\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 50 }\n"
+            "  - after_ms: 220\n"
+            "    expect: { Engine.engine.throttle: 50 }\n",
+            encoding="utf-8",
+        )
+        scn_bad.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: mut-live-bad\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { NoSuchEcu.missing_var: 1 }\n",
+            encoding="utf-8",
+        )
+
+        # 1. Serve: result_a.update(result_b), nested timeline_content mutation, result_event/events mutation,
+        #    and failed check_failed run post-wait() forgery.
+        shared_serve = SCRATCH / "mut_serve_shared.timeline.json"
+        shared_serve.unlink(missing_ok=True)
+        (SCRATCH / "mut_serve_shared.timeline.canlog").unlink(missing_ok=True)
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(scenario=scn_a.as_posix(), record_can=True, timeline=shared_serve, timeout=scaled(60.0)) as run_a:
+                res_a = run_a.wait(timeout=scaled(120.0))
+                self.assertEqual(res_a["result"], "passed", res_a)
+            res_a_forge = {
+                "result": res_a["result"],
+                "timeline": res_a["timeline"],
+                "timeline_content": dict(res_a["timeline_content"]),
+                "findings": [],
+            }
+            with runner.start(scenario=scn_bad.as_posix(), record_can=True, timeline=shared_serve, timeout=scaled(60.0)) as run_bad:
+                res_bad = run_bad.wait(timeout=scaled(120.0))
+                self.assertEqual(res_bad["result"], "check_failed", res_bad)
+            res_bad.update(res_a_forge)
+            with self.assertRaises(ServeError) as bad_post_ctx:
+                run_bad.timeline()
+            self.assertEqual(bad_post_ctx.exception.reason, "no-timeline")
+
+            with runner.start(scenario=scn_b.as_posix(), record_can=True, timeline=shared_serve, timeout=scaled(60.0)) as run_b:
+                res_b = run_b.wait(timeout=scaled(120.0))
+                self.assertEqual(res_b["result"], "passed", res_b)
+
+            # Mutate Run A's public result/nested dict/result_event/events to match Run B.
+            res_a["timeline_content"]["sha256"] = res_b["timeline_content"]["sha256"]
+            res_a["timeline_content"]["bytes"] = res_b["timeline_content"]["bytes"]
+            res_a.update(res_b)
+            assert run_a.result_event is not None
+            run_a.result_event["result"] = res_b
+            run_a.result = res_b
+            with self.assertRaises(ServeError) as a_mut_ctx:
+                run_a.timeline()
+            self.assertEqual(a_mut_ctx.exception.reason, "record-replaced")
+
+            # Mutate Run B's public result/nested dict destructively; Run B still loads with verified .canlog.
+            res_b["timeline_content"]["sha256"] = "0" * 64
+            res_b["timeline"] = None
+            with run_b.timeline() as tl_b:
+                self.assertEqual(tl_b.scenario["name"], "mut-live-BBBB")  # type: ignore[index]
+                self.assertGreater(len(tl_b.can_frames()["items"]), 0)
+
+        # 2. Serve with on_event mutating both a succeeded run (pop timeline_content) and a failed run (forge).
+        shared_cb = SCRATCH / "mut_serve_cb.timeline.json"
+        shared_cb.unlink(missing_ok=True)
+        (SCRATCH / "mut_serve_cb.timeline.canlog").unlink(missing_ok=True)
+        forged_template: dict = {}
+
+        def mutating_on_event(ev: dict) -> None:
+            if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                res = ev["result"]
+                if res.get("result") == "passed" and "timeline_content" in res:
+                    forged_template.update({
+                        "result": "passed",
+                        "timeline": res["timeline"],
+                        "timeline_content": dict(res["timeline_content"]),
+                        "findings": [],
+                    })
+                    res.pop("timeline_content", None)
+                elif res.get("result") == "check_failed" and forged_template:
+                    res.update(forged_template)
+
+        with Serve(LAUNCH, cfg, control=True, on_event=mutating_on_event, startup_timeout=scaled(30.0)) as runner_cb:
+            with runner_cb.start(scenario=scn_a.as_posix(), record_can=True, timeline=shared_cb, timeout=scaled(60.0)) as run_ok:
+                res_ok = run_ok.wait(timeout=scaled(120.0))
+                self.assertNotIn("timeline_content", res_ok)
+            with run_ok.timeline() as tl_ok:
+                self.assertEqual(tl_ok.scenario["name"], "mut-live-AAAA")  # type: ignore[index]
+                self.assertGreater(len(tl_ok.can_frames()["items"]), 0)
+
+            with runner_cb.start(scenario=scn_bad.as_posix(), record_can=True, timeline=shared_cb, timeout=scaled(60.0)) as run_forged:
+                res_forged = run_forged.wait(timeout=scaled(120.0))
+                self.assertEqual(res_forged["result"], "passed")
+            with self.assertRaises(ServeError) as cb_forge_ctx:
+                run_forged.timeline()
+            self.assertEqual(cb_forge_ctx.exception.reason, "no-timeline")
+
+        # 3. Launch: res_la.update(res_lb) cannot defeat record-replaced on launch_a.timeline().
+        shared_launch = SCRATCH / "mut_launch_shared.timeline.json"
+        shared_launch.unlink(missing_ok=True)
+        with Launch(LAUNCH, cfg, scenario=scn_a.as_posix(), timeline=shared_launch) as launch_a:
+            res_la = launch_a.wait(timeout=scaled(120.0))
+            self.assertEqual(res_la["result"], "passed", res_la)
+        with Launch(LAUNCH, cfg, scenario=scn_b.as_posix(), timeline=shared_launch) as launch_b:
+            res_lb = launch_b.wait(timeout=scaled(120.0))
+            self.assertEqual(res_lb["result"], "passed", res_lb)
+        res_la.update(res_lb)
+        with self.assertRaises(LaunchError) as la_mut_ctx:
+            launch_a.timeline()
+        self.assertIsInstance(la_mut_ctx.exception, ServeError)
+        self.assertEqual(la_mut_ctx.exception.reason, "record-replaced")  # type: ignore[attr-defined]
+        res_lb.pop("timeline_content", None)
+        with launch_b.timeline() as tl_lb:
+            self.assertEqual(tl_lb.scenario["name"], "mut-live-BBBB")  # type: ignore[index]
+
 
 if __name__ == "__main__":
     unittest.main()
