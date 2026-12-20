@@ -1,14 +1,12 @@
 """The launcher's control server (gRPC, docs/control-api.md) as the source of a run's variables.
 
-gRPC is optional: the GUI server runs without it, and then only the variables are missing (load() says why).
-The stubs of proto/vehicle_sil/control/v1/control.proto are taken from, in this order: the directory named by
-VEHICLE_SIL_CONTROL_STUBS; made now with grpcio-tools from the repository's proto file (into a temporary
-directory, removed as soon as the stubs are imported: a directory that waits for the process to exit stays
-behind when the process is killed); python/vehicle_sil_control/_generated of the repository (what
-`python -m vehicle_sil_control.generate` makes). So the variables work when the server runs from the repository
-(an editable install, `uv sync`); installed elsewhere, the optional dependency `variables` (grpcio, protobuf) is
-not enough by itself: the stubs must be given with VEHICLE_SIL_CONTROL_STUBS until they are shipped in the
-package.
+gRPC is required: the GUI server does not start without grpcio, protobuf and Control API stubs that match the
+proto file of this version (load(), called before the server listens, says why and what to do). The stubs are taken
+from the directory named by VEHICLE_SIL_CONTROL_STUBS (an error there is reported, never replaced by other stubs);
+without it, from the repository they are made now with grpcio-tools from proto/vehicle_sil/control/v1/control.proto
+(into a temporary directory, removed as soon as the stubs are imported: a directory that waits for the process to
+exit stays behind when the process is killed). Outside the repository VEHICLE_SIL_CONTROL_STUBS must name them (the
+wrapper of the tools archive names the stubs that came with it).
 
 Threads: one reader thread per source reads the Watch stream (the peers, the operations, the time, the availability
 of the variables) and keeps
@@ -31,19 +29,27 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import importlib
 import logging
 import math
+import os
+import shutil
+import sys
+import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from vehicle_sil_control.grpc_helpers import (
+    PROTO,
     REASON_METADATA,
     REASON_RUN_CHANGED,
     RUN_METADATA,
     SCENARIO_CLIENT,
+    STUBS_VARIABLE,
     add_proto_peer_write,
     build_can_filter_proto as _build_can_filter_proto,
     can_buckets_from_proto as _can_buckets_from_proto,
@@ -56,16 +62,23 @@ from vehicle_sil_control.grpc_helpers import (
     credentials_file,
     decode_proto_snapshot_values,
     enum_name,
-    import_stubs,
+    generate_stubs,
     proto_target_fields,
     redact_token,
     remove_file as remove,
-    repository,
-    resolve_stubs_directory,
     trailing_reason,
 )
 
-from .source import AVAILABILITY, OperationInfo, PeerInfo, Sink, SnapshotInfo, SourceError, TargetInfo, TimeInfo
+from .preflight import (
+    GRPCIO_REQUIRED,
+    PROTOBUF_REQUIRED,
+    StartupError,
+    at_least,
+    environment,
+    python_steps,
+    repository,
+)
+from .source import AVAILABILITY, OperationInfo, PeerInfo, Sink, SnapshotInfo, Source, SourceError, TargetInfo, TimeInfo
 
 FEATURE = "control-server"  # of vehicle_sil_launch version --json: run --control and the event below
 EVENT = "control_server"  # {"address", "tls", "credentials"}: where the run's control server listens
@@ -75,11 +88,27 @@ OPERATIONS_WAITING = 4096  # operations read and not yet taken by the event loop
 CLOSE_WAIT_S = 2.0
 SYNC_TIMEOUT_S = 10.0  # for the control server to send what there is, once connected; then the connection is ended
 
+# What this server calls of the Control API, checked in the stubs' descriptors before it starts: a stub of another
+# version that lacks one of them is refused at startup instead of failing on the first run.
+REQUIRED_RPCS = ("ListPeers", "Write", "GetOperation", "WaitOperation", "Watch", "GetSnapshot")
+REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "PeerInfo": ("participant", "incarnation", "connected", "schema", "has_agent", "virtual_time", "step_ns",
+                 "sample_period_ns", "simulation_state"),
+    "WatchRequest": ("values", "events", "operations", "time", "availability", "operation_clients_excluded"),
+    "Update": ("dropped", "peer", "removed_peer", "operation", "availability", "time", "initial_done", "values"),
+    "PeerValues": ("peer", "incarnation", "snapshot", "settled", "connected", "virtual_time", "availability"),
+    "GetSnapshotRequest": ("peers", "settle_timeout_ms"),
+    "GetSnapshotReply": ("time", "values", "consistent", "settled"),
+    "TimeState": ("now_ns", "paused", "running", "ended", "holding", "time_epoch"),
+    "WriteRequest": ("writes", "at_ns", "late"),
+    "WaitOperationRequest": ("seq", "until", "timeout_ms"),
+    "Operation": ("seq", "done", "targets"),
+}
+
 log = logging.getLogger("vehicle_sil_gui")
 
-
-class Unavailable(Exception):
-    """The variables cannot be used by this GUI server (the message says why, and what to do)."""
+# A Source made for one run: (address, token, run_id) -> Source.
+SourceFactory = Callable[[str, "str | None", "str | None"], Source]
 
 
 @dataclass(frozen=True)
@@ -89,40 +118,350 @@ class Library:
     rpc: object
 
 
-_library: Library | Unavailable | None = None
-_library_lock = threading.Lock()
+_PB_MODULE = "vehicle_sil.control.v1.control_pb2"
+_RPC_MODULE = "vehicle_sil.control.v1.control_pb2_grpc"
+_PB_REL = PROTO.with_name("control_pb2.py")
+_RPC_REL = PROTO.with_name("control_pb2_grpc.py")
+_STUB_MODULES: tuple[tuple[str, Path], ...] = (
+    (_PB_MODULE, _PB_REL),
+    (_RPC_MODULE, _RPC_REL),
+)
+
+# The library loaded for the stubs that VEHICLE_SIL_CONTROL_STUBS named then (None: none named): loaded once, and
+# re-checked whenever that variable changes. A failure is not kept: the next call checks again.
+_loaded: tuple[str | None, Library] | None = None
+_load_lock = threading.Lock()
+
+
+def _module_origin(mod: object) -> Path | None:
+    raw = getattr(mod, "__file__", None)
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return Path(raw).resolve()
+    except OSError:
+        return Path(raw)
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        if left.exists() and right.exists():
+            return os.path.samefile(left, right)
+    except OSError:
+        pass
+    try:
+        return os.path.normcase(str(left.resolve())) == os.path.normcase(str(right.resolve()))
+    except OSError:
+        return False
+
+
+def _same_directory(left: Path | None, right: Path | None) -> bool:
+    return left is not None and right is not None and _same_path(left, right)
+
+
+def _matches_expected_file(mod: object, expected: Path) -> bool:
+    origin = _module_origin(mod)
+    return origin is not None and _same_path(origin, expected)
+
+
+def _stubs_match_directory(pb: object, rpc: object, directory: Path) -> bool:
+    return (
+        (directory / _PB_REL).is_file()
+        and (directory / _RPC_REL).is_file()
+        and _matches_expected_file(pb, directory / _PB_REL)
+        and _matches_expected_file(rpc, directory / _RPC_REL)
+    )
+
+
+def _stubs_conflict_error(
+    explicit: str | None,
+    stubs: Path | None,
+    mod_name: str,
+    existing: object,
+) -> StartupError:
+    origin = _module_origin(existing)
+    origin_text = str(origin) if origin is not None else "another location"
+    if explicit is not None:
+        return StartupError(
+            f"cannot switch Control API stubs to {STUBS_VARIABLE}={explicit} in this Python process: "
+            f"{mod_name} was already loaded from {origin_text} (protobuf registers one stub set per process)",
+            target=f"{STUBS_VARIABLE} ({explicit})",
+            detected=f"already loaded from {origin_text}",
+            required=f"stubs from {stubs}",
+            steps=python_steps("stubs-conflict"),
+            code="stubs-conflict",
+        )
+    required = f"stubs from {stubs}" if stubs is not None else "both Control API stub modules from the same directory"
+    return StartupError(
+        f"cannot load Control API stubs from proto/ in this Python process: "
+        f"{mod_name} was already loaded from {origin_text} (protobuf registers one stub set per process)",
+        target=f"{mod_name} ({STUBS_VARIABLE} unset)",
+        detected=f"already loaded from {origin_text}",
+        required=required,
+        steps=python_steps("stubs-conflict"),
+        code="stubs-conflict",
+    )
+
+
+def _split_stubs_conflict_error(existing_pb: object, existing_rpc: object) -> StartupError:
+    pb_origin = _module_origin(existing_pb)
+    rpc_origin = _module_origin(existing_rpc)
+    pb_text = str(pb_origin) if pb_origin is not None else "an unknown location"
+    rpc_text = str(rpc_origin) if rpc_origin is not None else "an unknown location"
+    return StartupError(
+        "cannot reuse already-loaded Control API stubs in this Python process: "
+        f"{_PB_MODULE} ({pb_text}) and {_RPC_MODULE} ({rpc_text}) are not from the same directory "
+        "(protobuf registers one stub set per process)",
+        target=f"{_PB_MODULE}, {_RPC_MODULE}",
+        detected=f"{_PB_MODULE} from {pb_text}; {_RPC_MODULE} from {rpc_text}",
+        required="both Control API stub modules from the same directory",
+        steps=python_steps("stubs-conflict"),
+        code="stubs-conflict",
+    )
+
+
+def _temp_directory_label() -> str:
+    try:
+        return tempfile.gettempdir()
+    except OSError:
+        return os.environ.get("TMPDIR") or os.environ.get("TEMP") or os.environ.get("TMP") or "the temporary directory"
+
+
+def _os_error_detail(exc: OSError) -> str:
+    if exc.errno is not None and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror} (errno {exc.errno})"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def load() -> Library:
-    """gRPC and the stubs of the Control API, loaded once (blocking: call it off the event loop). Unavailable
-    with the reason when they cannot be."""
-    global _library
-    with _library_lock:
-        if _library is None:
-            try:
-                _library = _load()
-            except Unavailable as e:
-                _library = e
-        if isinstance(_library, Unavailable):
-            raise _library
-        return _library
+    """gRPC, protobuf and the Control API stubs, checked (blocking: call it before the event loop runs, or off it).
+    Raises preflight.StartupError with the whole diagnostic when they cannot be used."""
+    global _loaded
+    explicit = os.environ.get(STUBS_VARIABLE) or None
+    with _load_lock:
+        if _loaded is not None:
+            loaded_explicit, library = _loaded
+            if explicit is None and loaded_explicit is None:
+                return library
+            if explicit is not None and _stubs_match_directory(library.pb, library.rpc, Path(explicit)):
+                return library
+        library = _load(explicit)
+        _loaded = (explicit, library)
+        return library
 
 
-def _load() -> Library:
+def source_factory(library: Library) -> SourceFactory:
+    """The one factory of a server: every run's source is a GrpcSource over the library loaded at startup."""
+    def make(address: str, token: str | None, run_id: str | None) -> Source:
+        return GrpcSource(library, address, token, run_id=run_id)
+    return make
+
+
+def _distribution_version(name: str) -> str | None:
     try:
-        import grpc
-    except Exception as e:  # not installed, or an installation that does not load
-        raise Unavailable(f"this GUI server has no gRPC ({type(e).__name__}: {e}): run it from the vehicle-sil "
-                          "repository after `uv sync` (which installs grpcio, protobuf and grpcio-tools)") from None
-    stubs, made = _stubs_directory()
-    pb, rpc = import_stubs(stubs, made, error_cls=Unavailable)
+        from importlib.metadata import PackageNotFoundError, version
+    except ImportError:  # pragma: no cover - stdlib since 3.8
+        return None
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
+def _import(module: str, dist: str, required: str):
+    try:
+        return importlib.import_module(module)
+    except ModuleNotFoundError as e:
+        missing = e.name or module
+        if module == missing or module.startswith(missing + "."):
+            why = f"the Python module {module!r} is not installed"
+        else:
+            why = f"{module} needs the Python module {missing!r}, which is not installed"
+        raise StartupError(why, target=f"{module} ({dist})", detected="not installed", required=required,
+                           code="missing-module") from None
+    except Exception as e:  # ImportError of a native part, OSError of a DLL, a wheel of another ABI
+        found = _distribution_version(dist.split(">=")[0])
+        raise StartupError(f"{module} is installed but does not load ({type(e).__name__}: {e}); a wheel of another "
+                           "Python ABI or a missing native library (DLL) is typical",
+                           target=f"{module} ({dist})", detected=found or "unknown", required=required,
+                           code="module-load") from None
+
+
+def _load(explicit: str | None) -> Library:
+    grpc = _import("grpc", "grpcio", f"grpcio>={GRPCIO_REQUIRED}")
+    found = str(getattr(grpc, "__version__", "") or _distribution_version("grpcio") or "unknown")
+    if not at_least(found, GRPCIO_REQUIRED):
+        raise StartupError("grpcio is older than this GUI server needs", target="grpc (grpcio)",
+                           detected=found, required=f"grpcio>={GRPCIO_REQUIRED}", code="old-module")
+    protobuf = _import("google.protobuf", "protobuf", f"protobuf>={PROTOBUF_REQUIRED}")
+    found = str(getattr(protobuf, "__version__", "") or _distribution_version("protobuf") or "unknown")
+    if not at_least(found, PROTOBUF_REQUIRED):
+        raise StartupError("protobuf is older than this GUI server needs", target="google.protobuf (protobuf)",
+                           detected=found, required=f"protobuf>={PROTOBUF_REQUIRED}", code="old-module")
+    if explicit is None:
+        existing_pb = sys.modules.get(_PB_MODULE)
+        existing_rpc = sys.modules.get(_RPC_MODULE)
+        if existing_pb is not None and existing_rpc is not None:
+            pb_origin = _module_origin(existing_pb)
+            rpc_origin = _module_origin(existing_rpc)
+            if not _same_directory(
+                pb_origin.parent if pb_origin is not None else None,
+                rpc_origin.parent if rpc_origin is not None else None,
+            ):
+                raise _split_stubs_conflict_error(existing_pb, existing_rpc)
+            where = str(pb_origin.parents[3]) if pb_origin is not None and len(pb_origin.parents) >= 4 else "loaded stubs"
+            check_stubs(existing_pb, existing_rpc, where=where)
+            return Library(grpc, existing_pb, existing_rpc)
+        if existing_pb is not None or existing_rpc is not None:
+            loaded_name, loaded_mod = (
+                (_PB_MODULE, existing_pb) if existing_pb is not None else (_RPC_MODULE, existing_rpc)
+            )
+            raise _stubs_conflict_error(None, None, loaded_name, loaded_mod)
+    stubs, made = _stubs_directory(explicit)
+    pb, rpc = _import_stubs(stubs, made, explicit)
+    check_stubs(pb, rpc, where=str(stubs) if not made else "the stubs made from proto/")
     return Library(grpc, pb, rpc)
 
 
-def _stubs_directory() -> tuple[Path, bool]:
-    """Where the stubs are, and whether this call made the directory (a temporary one, which the caller removes
-    once the stubs are imported)."""
-    return resolve_stubs_directory(root=repository(), error_cls=Unavailable, allow_package_generated=False)
+def _stubs_directory(explicit: str | None) -> tuple[Path, bool]:
+    """Where the stubs are, and whether this call made the directory (a temporary one, removed once imported)."""
+    if explicit:
+        path = Path(explicit)
+        missing_file = next((f for f in (_PB_REL, _RPC_REL) if not (path / f).is_file()), None)
+        if missing_file is not None:
+            raise StartupError(f"{STUBS_VARIABLE}={explicit} has no {missing_file.as_posix()}",
+                               target=f"{STUBS_VARIABLE} ({missing_file.as_posix()})", detected="missing",
+                               required="stubs of this version's proto/vehicle_sil/control/v1/control.proto",
+                               steps=python_steps("stale-stubs"), code="stubs-missing")
+        return path, False
+    repo = repository() if environment() == "repository" else None
+    if repo is None:
+        raise StartupError(f"no Control API stubs: outside the vehicle-sil repository {STUBS_VARIABLE} must name "
+                           "the stubs made from this version's proto file (they are not assumed to be in the "
+                           "installed package)", target=STUBS_VARIABLE, detected="not set",
+                           required="a directory with vehicle_sil/control/v1/control_pb2.py",
+                           steps=python_steps("no-stubs"), code="stubs-missing")
+    try:
+        importlib.import_module("grpc_tools.protoc")
+    except Exception as e:
+        raise StartupError(f"the Control API stubs cannot be made from {repo / 'proto' / PROTO} without "
+                           f"grpcio-tools ({type(e).__name__}: {e})", target="grpc_tools (grpcio-tools)",
+                           detected="not installed" if isinstance(e, ModuleNotFoundError) else "does not load",
+                           required="grpcio-tools", steps=python_steps("generate"), code="stubs-generate") from None
+    try:
+        out = Path(tempfile.mkdtemp(prefix="vehicle-sil-gui-stubs-"))
+    except OSError as e:
+        temp_base = _temp_directory_label()
+        detail = _os_error_detail(e)
+        raise StartupError(
+            f"cannot create a temporary directory for Control API stubs in {temp_base} ({detail}): "
+            "check free disk space and directory permissions",
+            target=f"temporary directory ({temp_base})",
+            detected=detail,
+            required="a writable temporary directory with free disk space",
+            steps=python_steps("stubs-tempdir"),
+            code="stubs-tempdir",
+        ) from e
+    try:
+        generate_stubs(repo, out)
+    except BaseException as e:
+        shutil.rmtree(out, ignore_errors=True)
+        if not isinstance(e, Exception):
+            raise
+        raise StartupError(f"making the Control API stubs from {repo / 'proto' / PROTO} failed "
+                           f"({type(e).__name__}: {e})", target="grpc_tools.protoc (grpcio-tools)",
+                           steps=python_steps("generate"), code="stubs-generate") from e
+    return out, True
+
+
+def _import_stubs(stubs: Path, made: bool, explicit: str | None) -> tuple[Any, Any]:
+    # One process holds one set of stubs (protobuf registers the proto file once).
+    # Verify both pb and rpc origins against `stubs` before and after import (for both explicit
+    # directories and freshly generated repo temp directories) so a previously loaded set or half
+    # from another directory is never silently reused or mixed.
+    added_to_path = False
+    try:
+        for mod_name, rel_path in _STUB_MODULES:
+            existing = sys.modules.get(mod_name)
+            if existing is not None and not _matches_expected_file(existing, stubs / rel_path):
+                raise _stubs_conflict_error(explicit, stubs, mod_name, existing)
+        existing_pb = sys.modules.get(_PB_MODULE)
+        existing_rpc = sys.modules.get(_RPC_MODULE)
+        if existing_pb is not None and existing_rpc is not None:
+            return existing_pb, existing_rpc
+        sys.path.insert(0, str(stubs))
+        added_to_path = True
+        importlib.invalidate_caches()
+        try:
+            pb = importlib.import_module(_PB_MODULE)
+            rpc = importlib.import_module(_RPC_MODULE)
+        except Exception as e:
+            where = f"{STUBS_VARIABLE}={explicit}" if explicit else "the stubs made from proto/"
+            raise StartupError(f"the Control API stubs of {where} cannot be loaded ({type(e).__name__}: {e}): they "
+                               "do not match the installed protobuf/grpcio or this version's proto file",
+                               target=f"{_PB_MODULE} ({stubs})", steps=python_steps("stale-stubs" if explicit else
+                                                                                   "generate"),
+                               code="stubs-stale") from e
+        for mod_name, rel_path, mod in ((_PB_MODULE, _PB_REL, pb), (_RPC_MODULE, _RPC_REL, rpc)):
+            if not _matches_expected_file(mod, stubs / rel_path):
+                raise _stubs_conflict_error(explicit, stubs, mod_name, mod)
+        return pb, rpc
+    finally:
+        if added_to_path:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(str(stubs))
+        if made:
+            shutil.rmtree(stubs, ignore_errors=True)
+
+
+class _ProbeChannel:
+    """Minimal gRPC channel stand-in so check_stubs() can verify ControlServiceStub binds every required RPC."""
+
+    def _method(self, *_args: object, **_kwargs: object) -> Callable[..., None]:
+        return lambda *_a, **_kw: None
+
+    unary_unary = _method
+    unary_stream = _method
+    stream_unary = _method
+    stream_stream = _method
+
+
+def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
+    """Refuses stubs that lack a call or a field this server uses (stubs of another vehicle-sil version)."""
+    missing: list[str] = []
+    file_desc = getattr(pb, "DESCRIPTOR", None)
+    services = getattr(file_desc, "services_by_name", None) or {}
+    service = services.get("ControlService")
+    stub_cls = getattr(rpc, "ControlServiceStub", None)
+    if service is None or not callable(stub_cls):
+        missing.append("service ControlService")
+    else:
+        methods = {m.name for m in service.methods}
+        missing.extend(f"rpc {name}" for name in REQUIRED_RPCS if name not in methods)
+        try:
+            stub = stub_cls(_ProbeChannel())
+        except Exception as e:
+            missing.append(f"ControlServiceStub ({type(e).__name__}: {e})")
+        else:
+            for name in REQUIRED_RPCS:
+                if not callable(getattr(stub, name, None)):
+                    missing.append(f"ControlServiceStub.{name}")
+    messages = getattr(file_desc, "message_types_by_name", None) or {}
+    for message, fields in REQUIRED_FIELDS.items():
+        desc = messages.get(message)
+        if desc is None:
+            missing.append(f"message {message}")
+            continue
+        missing.extend(f"{message}.{f}" for f in fields if f not in desc.fields_by_name)
+    if missing:
+        shown = ", ".join(missing[:8]) + (f" and {len(missing) - 8} more" if len(missing) > 8 else "")
+        target = ("vehicle_sil.control.v1.control_pb2_grpc"
+                  if all(item.startswith("ControlServiceStub") for item in missing)
+                  else "vehicle_sil.control.v1.control_pb2")
+        raise StartupError(f"the Control API stubs of {where} are of another version: they lack {shown}",
+                           target=target, detected="stubs without " + missing[0],
+                           required="stubs of this version's proto/vehicle_sil/control/v1/control.proto",
+                           steps=python_steps("stale-stubs"), code="stubs-stale")
 
 
 class _Snapshot:
@@ -174,7 +513,12 @@ class GrpcSource:
             ("grpc.enable_http_proxy", 0),
             ("grpc.max_receive_message_length", MAX_MESSAGE),
         ])
-        self._stub = library.rpc.ControlServiceStub(self._channel)
+        try:
+            self._stub = library.rpc.ControlServiceStub(self._channel)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self._channel.close()
+            raise
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sink: Sink | None = None
         self._thread: threading.Thread | None = None
@@ -213,7 +557,18 @@ class GrpcSource:
             self._stop_flag = False
             self._taken_flag = False
         self._thread = threading.Thread(target=self._read, name="vehicle_sil_gui control", daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._thread = None
+            self._closed = True
+            with self._cond:
+                self._stop_flag = True
+                self._taken_flag = True
+                self._cond.notify_all()
+            with contextlib.suppress(Exception):
+                self._channel.close()
+            raise
 
     async def close(self) -> None:
         if self._closed:
@@ -888,7 +1243,8 @@ class GrpcSource:
                     reason += "cannot be reached"
                 else:
                     reason += f"ended the connection ({code.name}: {e.details()})"
-            except Exception as e:  # the channel was closed under the call, or a message this side cannot read
+            except Exception as e:  # the channel was closed under the call, or a message/contract mismatch
+                fatal = True
                 reason = f"reading from the control server failed ({type(e).__name__}: {e})"
             if synced:
                 delay = RECONNECT_MIN_S

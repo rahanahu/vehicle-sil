@@ -100,7 +100,7 @@ export const makeVarSession = (id: string | number = '1', more: object = {}) => 
 
 export const makeVarHello = (session: Record<string, unknown> | null, more: object = {}) => ({
   type: 'hello',
-  vehicle_sil_gui: 5,
+  vehicle_sil_gui: 6,
   version: '0.1.0',
   instance: 'x',
   runtime: defaultRuntime,

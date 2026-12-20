@@ -18,12 +18,6 @@ export class ServerInfo {
     loader: () => this.client.loadApp(),
   });
 
-  /**
-   * いま実行を始めたら ECU の変数を読み書きできるか（`available`）と、できない理由（`reason`。英語）。
-   * まだわからなければ null。
-   */
-  readonly variables = computed(() => this.info()?.variables ?? null);
-
   /** 起動のときに渡した構成ファイル（root からの相対。なければ null）。 */
   readonly initialFile = computed(() => this.info()?.initial_file ?? null);
 

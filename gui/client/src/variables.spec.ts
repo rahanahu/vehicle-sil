@@ -117,7 +117,8 @@ describe('variables', () => {
     const { client, deliver } = setup();
     expect(client.variables.state.get().status).toBe('unknown');
     await deliver(hello(null));
-    expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'off' });
+    // No run: run_id null and unknown (protocol 6 has no `off`)
+    expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'unknown' });
     await deliver(hello(1, { ...ready(), state: 'connecting' }));
     expect(client.variables.state.get()).toMatchObject({
       run_id: '1',
@@ -154,8 +155,8 @@ describe('variables', () => {
       type: 'variables',
       run_id: '2',
       variables: {
-        state: 'off',
-        reason: 'no control server',
+        state: 'failed',
+        reason: 'the control server cannot be reached',
         peers: [],
         peers_omitted: 0,
         variables_omitted: 0,
@@ -165,8 +166,8 @@ describe('variables', () => {
     });
     expect(client.variables.state.get()).toMatchObject({
       run_id: '2',
-      status: 'off',
-      reason: 'no control server',
+      status: 'failed',
+      reason: 'the control server cannot be reached',
     });
   });
 
@@ -1186,7 +1187,6 @@ describe('the variables examples of the protocol', () => {
     client.variables.state.subscribe((state) => seen.push(state.status));
     await deliver(...(examples.get('ws-variables')?.server ?? []));
     expect(seen.filter((s, i) => s !== seen[i - 1])).toEqual([
-      'off',
       'unknown',
       'connecting',
       'ready',
@@ -1334,7 +1334,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
   ) => [
     {
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '0.1.0',
       instance: 'inst-1',
       runtime: defaultRuntime,
@@ -1566,7 +1566,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 5,
+        vehicle_sil_gui: 6,
         version: '0.1.0',
         instance: 'inst-1',
         runtime: defaultRuntime,
@@ -1764,7 +1764,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 5,
+        vehicle_sil_gui: 6,
         version: '0.1.0',
         instance: 'inst-1',
         runtime: defaultRuntime,

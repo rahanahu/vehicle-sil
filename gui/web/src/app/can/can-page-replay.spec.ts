@@ -644,7 +644,7 @@ describe('CanPage replay & cross-navigation', () => {
     fake.last().open();
     fake.last().send({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '0.1.0',
       instance: 'inst-1',
       stream_seq: 1,
@@ -809,7 +809,7 @@ describe('CanPage replay & cross-navigation', () => {
     fake.last().open();
     fake.last().send({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '0.1.0',
       instance: 'inst-1',
       stream_seq: 1,
@@ -2058,7 +2058,7 @@ describe('CanPage replay focus, error banners, density buckets & sidecar warning
     fake.last().open();
     fake.last().send({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       version: '0.10.0',
       instance: 'inst-f5',
       stream_seq: 1,

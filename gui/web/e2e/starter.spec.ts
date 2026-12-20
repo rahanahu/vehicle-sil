@@ -394,17 +394,13 @@ test.describe('forever.yaml with control server', () => {
   });
 });
 
-// A launcher without a Control Server: there is no recording yet of a scenario run with a Control Server and a
-// timeline (the GUI server asks for both when the launcher has both), and this test writes no variable.
-const SCENARIO_FEATURES = CONTROL_FEATURES.replace(',control-server', '');
-
 test.describe('simulation.yaml scenario', () => {
   let server: GuiServer;
   let target: Target;
 
   test.beforeAll(async () => {
     if (!screen) return;
-    server = await serve('simulation.yaml', SCENARIO_FEATURES);
+    server = await serve('simulation.yaml');
     target = { base: new URL('/', server.url).href, token: server.token };
   });
 

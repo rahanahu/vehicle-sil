@@ -19,7 +19,7 @@ This page explains how to build vehicle-sil itself and how to include vehicle-si
 | CMake 3.21 or later, Ninja | Every build | Distribution packages | MSYS2 packages |
 | Git | Cloning, and applying the patches to SIL Kit | Distribution package | MSYS2 package |
 | Python 3.11 or later with PyYAML | Building the tests and examples, generating typed messages | Install with [uv](https://docs.astral.sh/uv/) (recommended) | MSYS2 packages |
-| Python 3.11 or later with grpcio, grpcio-tools and protobuf | The Python client of the Control API | Install with uv (recommended) | MSYS2 packages |
+| Python 3.11 or later with grpcio, grpcio-tools and protobuf | The Python client of the Control API and the browser GUI server | Install with uv (recommended) | MSYS2 packages (CTest) / uv-managed Windows CPython (GUI and Control API) |
 
 To build the Control Server and pull in gRPC with FetchContent, you need CMake 3.28 or later (see "gRPC and Protocol Buffers (Control Server, optional)" in [dependencies.md](dependencies.md#grpc-and-protocol-buffers-control-server-optional)).
 
@@ -46,6 +46,7 @@ After you clone, run `scripts/doctor.py` to see whether everything is in place. 
 uv sync                        # everything (the default dev group)
 uv sync --only-group codegen   # typed message generation only (PyYAML)
 uv sync --only-group control   # Control API client only (grpcio, grpcio-tools, protobuf)
+uv sync --only-group gui       # browser GUI server and tests (includes grpcio, protobuf, grpcio-tools)
 ```
 
 `--only-group` removes the packages of the other groups from `.venv`. For example, after `uv sync --only-group control`, you cannot use `.venv` to generate typed messages. If in doubt, run `uv sync`.
@@ -113,7 +114,7 @@ In the 3 commands that name `linux-gcc-debug`, you can replace it with any prese
 | `linux-gcc-static` | Release with `VEHICLE_SIL_STATIC=ON` ("Build a single executable (`VEHICLE_SIL_STATIC`)" below) | A static libstdc++ (`libstdc++-static` on Fedora) |
 | `linux-gcc-control` | GCC Debug with `VEHICLE_SIL_BUILD_CONTROL_SERVER=ON` and `VEHICLE_SIL_FAULT_INJECTION=ON` (tests only) | If the computer has no gRPC: CMake 3.28 or later, and Git and a network connection for the first configure |
 
-`linux-gcc-control` also builds the Control Server and its tests (see "Build" in [control-api.md](control-api.md#build)). If CMake does not find gRPC, it pulls in a pinned version with FetchContent and builds it. The tests of the Python client are registered only if a Python with grpcio and grpcio-tools is available (`uv sync`).
+`linux-gcc-control` also builds the Control Server and its tests (see "Build" in [control-api.md](control-api.md#build)). The browser GUI (`vehicle-sil-gui` and `scripts/run-gui.py`) requires a Control Server build (`linux-gcc-control` on Linux; `windows-mingw-control` on Windows MSYS2 UCRT64); non-GUI launcher presets keep the Control Server optional. If CMake does not find gRPC, it pulls in a pinned version with FetchContent and builds it. The tests of the Python client are registered only if a Python with grpcio and grpcio-tools is available (`uv sync`).
 
 `scripts/verify.py --linux` runs the 5 default presets (`linux-gcc-debug`, `linux-gcc-release`, `linux-clang-debug`, `linux-clang-asan`, `linux-clang-tsan`) marked in `CMakePresets.json`; it does not include `linux-gcc-static`, `linux-gcc-asan`, `linux-gcc-tsan` or `linux-gcc-control`. Run them by name, or pass `--all-linux` for every Linux preset.
 
@@ -190,7 +191,7 @@ The archive contains the items below. The `README.md` in the archive describes t
 | `vehicle_sil_can_bus_simulator` | The simple CAN network simulator ([simulation-run.md](simulation-run.md#selective-can-fault-injection)), next to `vehicle_sil_launch`, where `vehicle_sil_launch` starts it when a run declares `faults` rules. |
 | `vehicle_sil_ethernet_bridge` | The Ethernet bridge ([ethernet-bridge.md](ethernet-bridge.md)), next to `vehicle_sil_launch`, where `vehicle_sil_launch run --connect` finds it. Its `npcap` (Windows) and `pcap` (Linux) backends need Npcap or libpcap, which the archive does not contain: install them yourself. |
 | `vehicle_sil_socketcan_bridge` (Linux archive only) | The SocketCAN bridge ([socketcan-bridge.md](socketcan-bridge.md)): a CAN adapter or `vcan0` of this computer. It needs no privileges; `vehicle_sil_launch run --connect CAN=can0` starts it. |
-| GUI server and screens | — |
+| GUI server and screens | Runs with the archive's `vehicle_sil_launch` (Control Server), pinned `python/requirements.txt` (including `grpcio` and `protobuf`), and pre-generated gRPC stubs under `python/vehicle_sil_control/_generated/` (no compiler or `grpcio-tools` needed). |
 | Python client of the Control API | With the gRPC stubs, and `python/vehicle_sil_control/_native/` (`libvehicle_sil_can_log_c.so` on Linux, `vehicle_sil_can_log_c.dll` on Windows) for offline `.canlog` queries and `--codec` decoding. |
 | GUI client library | Common-chunk ES modules (`client/` including `client/chunks/`, copied as a unit when used outside the GUI server), and an npm package with types. |
 | Template for your own screen (`gui_starter/`) | Use it with `vehicle-sil-gui --web gui_starter simulation.yaml`. |

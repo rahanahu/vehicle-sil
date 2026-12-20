@@ -641,7 +641,7 @@ class CanTraceStore:
         """Normalized CAN summary matching `CanLogReader.summary()` / `CanRunSummaryResponse`.
 
         When ``provisional_ring_log`` is True and ``self.ring_log_backed`` is True (live startup
-        before Control Server gRPC connects, or ``--no-variables``), reports ``format: 1`` and
+        before Control Server gRPC connects), reports ``format: 1`` and
         excludes Python WS-tail ``buffer`` evictions from ``dropped_frames`` so REST callers do
         not misclassify WS-tail eviction as C++ ``CanRingLog`` eviction or fallback loss.
         """

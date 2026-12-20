@@ -16,11 +16,6 @@ import {
 
 test('the example ECUs: writing the throttle changes the engine speed', async ({ page }) => {
   const target: Target = { base: `http://127.0.0.1:${GUI_PORT}/`, token: guiToken() };
-  const app = await page.request.get(new URL('api/app', target.base).href, {
-    headers: { Authorization: `Bearer ${target.token}` },
-  });
-  const variables = ((await app.json()) as { variables?: { available: boolean } }).variables;
-  test.skip(!variables?.available, 'the launcher has no control server');
 
   await stopRun(page, target, RUN_TIMEOUT);
   await startRun(page, target, 'forever.yaml');

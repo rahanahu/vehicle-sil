@@ -133,7 +133,7 @@ export function helloMsg<T extends Record<string, unknown> = Record<string, neve
 ) {
   return {
     type: 'hello' as const,
-    vehicle_sil_gui: 5,
+    vehicle_sil_gui: 6,
     version: '0.1.0',
     instance: 'x',
     session: null as unknown,
@@ -288,7 +288,7 @@ export function useFrontHarness(): FrontHarness {
     await rig.deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 5,
+        vehicle_sil_gui: 6,
         version: '0.1.0',
         instance: 'x',
         stream_seq: ++lastStreamSeq,

@@ -65,7 +65,7 @@ class _RunSinkHost(Protocol):
 
     def facts(self) -> Facts: ...
 
-    async def _close_variables(self, run: Run) -> None: ...
+    async def _close_variables(self, run: Run, *, end_reason: str | None = None) -> None: ...
 
     async def _keep_timeline(self, run: Run) -> None: ...
 
@@ -162,7 +162,8 @@ class _RunSink:
             run.request_gone = control.remove(run.request)
         self._runs.step_coord.on_run_ended(run.session.id)
         self._runs.time_waiters.on_run_ended(run.session.id)
-        await self._runs._close_variables(run)  # before the end: the summary sent with it has their last state
+        end_reason = self._pre_control_end_reason(run, output_cut=output_cut)
+        await self._runs._close_variables(run, end_reason=end_reason)  # before the end: the summary sent with it has their last state
         if run.session.ended_at is None:
             run.session.ended_at = now_iso()
         await self._runs._keep_timeline(run)  # before the end too: the summary says where the file is
@@ -172,6 +173,26 @@ class _RunSink:
             timelines=self._runs.timelines.summaries(),
         ))
         self._runs._wake_can()
+
+    @staticmethod
+    def _pre_control_end_reason(run: Run, *, output_cut: bool) -> str | None:
+        if run.variables.source is not None or run.variables.state != "connecting":
+            return None
+        session = run.session
+        result = session.result
+        if isinstance(result, dict) and result.get("ok") is False:
+            detail = result.get("message") or result.get("end") or result.get("result")
+            if isinstance(detail, str) and detail.strip():
+                return f"the run ended before its control server started ({detail.strip()})"
+        if session.problems:
+            detail = session.problems[-1].get("message")
+            if isinstance(detail, str) and detail.strip():
+                return f"the run ended before its control server started ({detail.strip()})"
+        if session.exit_code not in (None, 0):
+            return f"the run ended before its control server started (launcher exit code {session.exit_code})"
+        if output_cut:
+            return "the run ended before its control server started (launcher output cut off)"
+        return None
 
     async def on_run_cleanup(self) -> None:
         session = self._run.session

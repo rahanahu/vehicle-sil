@@ -64,7 +64,7 @@ const allowed = {
 const hello = {
   type: 'hello',
   stream_seq: 1,
-  vehicle_sil_gui: 5,
+  vehicle_sil_gui: 6,
   version: '0.1.0',
   instance: 'x',
   runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },

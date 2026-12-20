@@ -1121,7 +1121,7 @@ class RunHandleImpl implements RunHandle {
             }
             const vars = this.registry.deps.low.variables.state.get();
             if (vars.run_id === this.run_id) {
-              if (vars.status === 'ready' || vars.status === 'off') {
+              if (vars.status === 'ready') {
                 finish(() => resolve(s));
                 return;
               }
@@ -2400,8 +2400,7 @@ export class RunHandleRegistry {
       throw failWith('interrupted', 'the run state changed before the paused start completed');
     }
     const vars = this.deps.low.variables.state.get();
-    const catalogReady =
-      vars.run_id === T.run_id && (vars.status === 'ready' || vars.status === 'off');
+    const catalogReady = vars.run_id === T.run_id && vars.status === 'ready';
     if (!catalogReady) {
       throw failWith(
         'not-ready',
@@ -3360,16 +3359,13 @@ export class RunHandleRegistry {
           return;
         }
         const vars = this.deps.low.variables.state.get();
-        if (
-          vars.run_id === T.run_id &&
-          (vars.status === 'off' || vars.status === 'failed' || vars.status === 'ended')
-        ) {
+        if (vars.run_id === T.run_id && (vars.status === 'failed' || vars.status === 'ended')) {
           finish(() =>
             reject(
               failWith(
                 'not-ready',
                 vars.reason ??
-                  'cannot stage Step-0 parameters: the run has no Control Server or variables failed to initialize',
+                  'cannot stage Step-0 parameters: the variables failed to initialize or the run has ended',
               ),
             ),
           );
@@ -3580,8 +3576,7 @@ export class RunHandleRegistry {
         }
 
         const realPaused = isRealPausedStopPoint(session);
-        const catalogReady =
-          vars.run_id === T.run_id && (vars.status === 'ready' || vars.status === 'off');
+        const catalogReady = vars.run_id === T.run_id && vars.status === 'ready';
         if (s.link === 'online' && s.run === 'paused' && realPaused && catalogReady) {
           finish(() => resolve());
         }

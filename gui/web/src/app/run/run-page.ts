@@ -863,10 +863,13 @@ export class RunPage {
     }
   }
 
-  /** この実行の操作をシナリオとして保存できるか（変数を読み書きできる実行で、シナリオの実行でない）。 */
+  /**
+   * この実行の操作をシナリオとして保存できるか（実行があり、シナリオの実行でない）。GUI サーバーの実行はどれも
+   * Control Server を持つ。保存できない理由（書き込みがない等）は GET api/recording がその都度答える。
+   */
   protected readonly recordable = computed(() => {
     const session = this.session();
-    return !!session && session.scenario === null && !!this.info.variables()?.available;
+    return !!session && session.scenario === null;
   });
 
   /** 構成ファイルとシナリオの一覧を `LaunchDraft` から読み直す。 */

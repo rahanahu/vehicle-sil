@@ -239,7 +239,7 @@ async def _setup_paused_run(
     run_id, inst = started["run_id"], started["instance"]
     fake_run = env.runtime.runs[-1]
     await fake_run.started.wait()
-    fake_run.emit("control_server", address="127.0.0.1:50060", tls=False, credentials="")
+    fake_run.emit("control_server", address="127.0.0.1:50060", tls=False, credentials=True)
     src = sources[-1]
     assert src.sink is not None
     peers = [
@@ -288,7 +288,7 @@ def test_step_and_read_happy_path_strict_window_recording_and_run_until() -> Non
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=True, time_epoch=1)
 
             # Seed initial sample into Variables so prev_samples has a baseline (800.0 at seq 1)
@@ -413,10 +413,10 @@ def _append(sources: list[_StepSource]) -> _StepSource:
 
 
 def test_step_and_read_variables_off_pure_step_and_not_ready_refusal() -> None:
-    """Pure step with empty writes/read/staged_operation_seq succeeds when variables.state=='off'; any non-empty returns 409."""
+    """Pure step with empty writes/read/staged_operation_seq succeeds while variables.state=='connecting'; any non-empty returns 409."""
 
     async def scenario() -> None:
-        async with in_process_gui(CONFIGS, variables=False) as env:
+        async with in_process_gui(CONFIGS) as env:
             st, started = await env.client.post("api/run", {"file": "simulation.yaml", "start_paused": True})
             assert st == 200, started
             run_id, inst = started["run_id"], started["instance"]
@@ -435,7 +435,7 @@ def test_step_and_read_variables_off_pure_step_and_not_ready_refusal() -> None:
                 StepAndReadErrorDetail.model_validate(err["error"]["detail"])
                 assert err["error"]["detail"]["mutated"] is False
 
-            # Pure time step with all empty -> allowed even when variables.state == "off"
+            # Pure time step with all empty -> allowed even when variables.state == "connecting"
             req_task = asyncio.create_task(
                 env.client.post(f"api/runs/{run_id}/step-and-read", {"instance": inst, "step_ms": 10})
             )
@@ -463,7 +463,7 @@ def test_step_and_read_partial_outcomes_all_reading_variants_and_staged_operatio
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             extra = [
                 PeerInfo("Hung", "h1", True, [{"name": "v", "type": "integer", "role": "output"}], virtual_time=True),
                 PeerInfo("Waiting", "w1", True, [{"name": "v", "type": "integer", "role": "output"}], virtual_time=True),
@@ -583,7 +583,7 @@ def test_step_and_read_exclusion_five_rejected_five_passthrough_and_scenario_gat
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
 
             # Start step-and-read and park in Stage 6 (moving)
@@ -665,7 +665,7 @@ def test_step_and_read_stage_interruption_matrix_and_cas_epoch_mismatch() -> Non
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
 
             # 1. Stage 3 (with writes) + pause -> MUST prevent Stage 4 from firing, mutated=True + operation attached
@@ -839,7 +839,7 @@ def test_step_and_read_stage7_stop_and_stage6_stop_interrupts() -> None:
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             # Case A: Stage 6 stop_session
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
             t6 = asyncio.create_task(
@@ -892,7 +892,7 @@ def test_step_and_read_orphan_zero_ms_release_and_stage3_orphan() -> None:
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
             from vehicle_sil_gui.contracts import StepAndReadRequest
 
@@ -990,7 +990,7 @@ def test_step_and_read_timeout_504_and_shutdown_clean_exit() -> None:
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
 
             # 1. Stage 6 timeout -> 504 step-timeout (mutated=True, operation attached, slot released)
@@ -1064,7 +1064,7 @@ def test_step_and_read_validation_errors_always_include_mutated_false_and_stale_
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=True, time_epoch=1)
             assert env.server.runs.current is not None
             variables = env.server.runs.current.variables
@@ -1161,7 +1161,7 @@ def test_step_and_read_stage7_availability_isolation_incarnation_and_single_obse
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
             assert env.server.runs.current is not None
             variables = env.server.runs.current.variables
@@ -1335,7 +1335,7 @@ def test_step_and_read_stage7_and_stage8_zero_ms_stop_and_shutdown_wake() -> Non
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             # Stage 7 stop wakes immediately even while snapshot_gate stays unset
             run_id, inst, fake_run, src = await _setup_paused_run(env, sources, paused_at_ms=0, holding=False, time_epoch=1)
             t7 = asyncio.create_task(
@@ -1403,7 +1403,7 @@ def test_step_and_read_outer_cancel_tick_sweep_stages_3_7_8() -> None:
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             # Stage 3 tick sweep: cancelling at any tick after write_gate opens must never fire Stage 4 or leak slot
             for tick in range(10):
                 run_id, inst, fake_run, src = await _setup_paused_run(
@@ -1514,7 +1514,7 @@ def test_step_and_read_stage3_orphan_zero_ms_release_and_run2_not_locked_out() -
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             coord = env.server.runs.step_coord
 
             # 1. stop-session (force=True) releases Stage 3 orphan synchronously in 0ms
@@ -1631,7 +1631,7 @@ def test_step_and_read_stage7_get_snapshot_never_blocked_by_reading_lock() -> No
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             body_peer = PeerInfo(
                 "Body",
                 "b1",
@@ -1702,7 +1702,7 @@ def test_step_and_read_stage1_and_stage2_pre_mutation_validation() -> None:
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             # 1. run_until_ms < current_ms with writes -> 400 invalid-field, mutated=False, 0 writes sent
             run_id, inst, fake_run, src = await _setup_paused_run(
                 env, sources, paused_at_ms=50, holding=False, time_epoch=2
@@ -1810,7 +1810,7 @@ def test_step_and_read_stage3_write_refusal_mutated_flag() -> None:
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(
                 env, sources, paused_at_ms=0, holding=False, time_epoch=1
             )
@@ -1899,7 +1899,7 @@ def test_step_and_read_too_large_peer_and_future_sample_trivial_settled_guard() 
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             big_peer = PeerInfo(
                 "BigEcu",
                 "big1",
@@ -2040,7 +2040,7 @@ def test_step_and_read_stage7_source_errors_and_inconsistent_split_chunks() -> N
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             body_peer = PeerInfo(
                 "Body",
                 "b1",
@@ -2188,7 +2188,7 @@ def test_step_and_read_empty_read_zero_get_snapshot_and_same_incarnation_reconne
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(
                 env, sources, paused_at_ms=0, holding=False, time_epoch=1
             )
@@ -2274,7 +2274,7 @@ def test_step_and_read_variable_ref_dual_format_dotted_peer_and_all_unknown_zero
     async def scenario() -> None:
         sources: list[_StepSource] = []
 
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             run_id, inst, fake_run, src = await _setup_paused_run(
                 env, sources, paused_at_ms=0, holding=False, time_epoch=1
             )
@@ -2397,7 +2397,7 @@ def test_reset_uses_run_wide_parameter_history(parameter: bool) -> None:
     """A different tab can replay ordinary input runs, but cannot silently drop initial parameters."""
     async def scenario() -> None:
         sources: list[_StepSource] = []
-        async with in_process_gui(CONFIGS, variables=True, source=lambda _a, _t: _append(sources)) as env:
+        async with in_process_gui(CONFIGS, source=lambda _a, _t: _append(sources)) as env:
             engine = PeerInfo("Controller", "c1", True, [
                 {"name": "gain", "type": "integer", "role": "parameter"},
             ], virtual_time=True)

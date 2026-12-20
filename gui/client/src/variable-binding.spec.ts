@@ -1368,7 +1368,7 @@ describe('client.variables.bind', () => {
         { type: 'resync' },
         {
           type: 'hello',
-          vehicle_sil_gui: 5,
+          vehicle_sil_gui: 6,
           version: '0.1.0',
           instance: 'x',
           runtime: defaultRuntime,
@@ -1387,7 +1387,7 @@ describe('client.variables.bind', () => {
         code: 'not-running',
       });
       expect(http.requests).toHaveLength(0);
-      expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'off' });
+      expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'unknown' });
 
       stopFront();
       watch.close();
@@ -1786,7 +1786,7 @@ describe('client.variables.bind', () => {
       await deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 5,
+          vehicle_sil_gui: 6,
           version: '0.1.0',
           instance: 'x',
           runtime: defaultRuntime,
@@ -2033,7 +2033,7 @@ describe('client.variables.bind', () => {
         { type: 'session', session: runSummary('2') },
         { type: 'variables', run_id: '2', variables: variables('ready') },
         { type: 'session', session: runSummary('3') },
-        { type: 'variables', run_id: '3', variables: { ...variables('off'), peers: [] } },
+        { type: 'variables', run_id: '3', variables: { ...variables('connecting'), peers: [] } },
       );
       stopLog();
 

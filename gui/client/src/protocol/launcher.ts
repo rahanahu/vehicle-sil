@@ -1112,6 +1112,12 @@ export type LauncherEvent =
   | (EventBase & { event: 'check'; check: CheckResult | null })
   | (EventBase & { event: 'registry'; uri: string | null })
   | (EventBase & {
+      event: 'control_server';
+      address: string | null;
+      tls: boolean | null;
+      credentials: boolean | null;
+    })
+  | (EventBase & {
       event: 'participant';
       name: string;
       state: ParticipantState;
@@ -1481,6 +1487,14 @@ function readEventFields(
       };
     case 'registry':
       return { ...base, event: kind, uri: field(f, path, 'uri', soft(nullable(string), null, u)) };
+    case 'control_server':
+      return {
+        ...base,
+        event: kind,
+        address: field(f, path, 'address', soft(nullable(string), null, u)),
+        tls: field(f, path, 'tls', soft(nullable(boolean), null, u)),
+        credentials: field(f, path, 'credentials', soft(nullable(boolean), null, u)),
+      };
     case 'participant':
       return {
         ...base,

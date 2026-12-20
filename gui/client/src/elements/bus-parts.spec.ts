@@ -3,7 +3,7 @@ import { deferred, settle } from '../testing/elements-harness';
 import { ActionError } from '../index';
 import { WriteError } from '../low';
 import type { OperationView, VariableInfo, VariablePeer } from '../index';
-import type { QueuedOperation, SessionView, WatchValues } from '../low';
+import type { QueuedOperation, SessionView, VariablesState, WatchValues } from '../low';
 import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';
@@ -459,7 +459,7 @@ describe('<vsil-bus-gates>', () => {
     expect(row.dataset['reason']).toBe('ended');
 
     front.cells.status.patch({ run: 'none' });
-    front.cells.variablesState.patch({ status: 'off', run_id: null, peers: [] });
+    front.cells.variablesState.patch({ status: 'unknown', run_id: null, peers: [] });
     expect(part.dataset['empty']).toBe('true');
     expect(part.querySelectorAll('li.vsil-bus-row')).toHaveLength(0);
   });
@@ -1060,5 +1060,71 @@ describe('<vsil-bus-gates>', () => {
       expect(r.error.message).not.toContain('[object Object]');
       expect(r.error.operation).toMatchObject({ run_id: 'r1', seq: 52, state: 'late' });
     }
+  });
+
+  it("hides schema rows and resets pending state when an injected 'off' or unknown variables status arrives", async () => {
+    const front = fakeFront();
+    const peers = [busPeer('Engine', ['CAN1'])];
+    startRunning(front, peers, {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    let resolveWrite!: (op: QueuedOperation) => void;
+    front.enqueueBatch.mockImplementationOnce(
+      () =>
+        new Promise<QueuedOperation>((res) => {
+          resolveWrite = res;
+        }),
+    );
+
+    const part = await mount(front);
+    expect(part.querySelectorAll('li.vsil-bus-row')).toHaveLength(1);
+
+    // Start a pending write while ready
+    part.querySelector<HTMLButtonElement>('button[data-mode="tx-cut"]')!.click();
+    await settle();
+    expect(part.dataset['writeStatus']).toBe('sending');
+    expect(part.querySelector<HTMLLIElement>('li.vsil-bus-row')!.dataset['writeStatus']).toBe(
+      'sending',
+    );
+
+    // Inject unknown/removed 'off' status on the wire: allowlists must hide schema and reset pending state
+    front.cells.variablesState.set({
+      run_id: 'r1',
+      status: 'off' as unknown as VariablesState['status'],
+      reason: null,
+      peers,
+      availability: new Map(),
+      peers_omitted: 0,
+      variables_omitted: 0,
+    });
+    await settle();
+    expect(part.querySelectorAll('li.vsil-bus-row')).toHaveLength(0);
+    expect(part.dataset['writeStatus']).toBe('idle');
+
+    // Returning to ready must not revive the stale pending write from before the 'off' transition
+    resolveWrite({
+      run_id: 'r1',
+      seq: 77,
+      applied: () => new Promise<OperationView>(() => undefined),
+    });
+    front.cells.variablesState.set({
+      run_id: 'r1',
+      status: 'ready',
+      reason: null,
+      peers,
+      availability: new Map(),
+      peers_omitted: 0,
+      variables_omitted: 0,
+    });
+    await settle();
+    const rowAfter = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    expect(part.dataset['writeStatus']).toBe('idle');
+    expect(rowAfter.dataset['writeStatus']).toBe('idle');
   });
 });

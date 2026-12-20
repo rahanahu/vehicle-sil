@@ -152,7 +152,7 @@ function hello(o: { state?: Rec; session?: Rec; peers?: VariablePeer[]; instance
   };
   return {
     type: 'hello',
-    vehicle_sil_gui: 5,
+    vehicle_sil_gui: 6,
     version: '0.1.0',
     instance: o.instance ?? 'inst-1',
     runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
@@ -248,7 +248,7 @@ describe('VariablesPage', () => {
   beforeAll(async () => {
     const all = await httpExamples();
     const base = all.find((e) => e.name === 'app')?.response as Rec;
-    app = { ...base, variables: { available: true, reason: null } };
+    app = base;
     sampleCheck = (all.find((e) => e.name === 'check-passed')?.response as { check: Rec }).check;
   });
 

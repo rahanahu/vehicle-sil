@@ -128,7 +128,6 @@ async def in_process_stub_gui(
     check_timeout_s: float | None = None,
     silent_after_s: float | None = None,
     keep_runs: int = 4,
-    variables: bool = True,
     save: bool = True,
     command_changes_allowed: bool = False,
     auth: bool = True,
@@ -192,7 +191,6 @@ async def in_process_stub_gui(
             check_timeout_s=CHECK_TIMEOUT_S if check_timeout_s is None else check_timeout_s,
             silent_after_s=SILENT_AFTER_S if silent_after_s is None else silent_after_s,
             keep_runs=keep_runs,
-            variables=variables,
             save=save,
             command_changes_allowed=command_changes_allowed,
             auth=auth,
@@ -334,17 +332,22 @@ def _default_control_stubs() -> Path | None:
     return out
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _session_control_stubs() -> None:
+    """Bind one consistent Control API stub set per pytest worker before any test calls control.load()."""
+    if "VEHICLE_SIL_CONTROL_STUBS" not in os.environ and (stubs := _default_control_stubs()) is not None:
+        os.environ["VEHICLE_SIL_CONTROL_STUBS"] = str(stubs)
+
+
 @pytest.fixture(scope="session")
 def control_stubs() -> Path:
     """The gRPC stubs of the Control API, made once for the tests that use the stand-in for the launcher's control
-    server (fake_control.py). Skips when grpcio-tools is not installed (`uv sync` installs it); fails instead
-    when VEHICLE_SIL_GUI_REQUIRE_CONTROL is 1 (scripts/verify-gui.py sets it)."""
+    server (fake_control.py). Fails whenever grpcio or grpcio-tools is unavailable (`uv sync` installs both)."""
     out = _default_control_stubs()
     if out is None:
-        # scripts/verify-gui.py asks for these tests: there, missing packages are a failure, not a skip.
-        if os.environ.get("VEHICLE_SIL_GUI_REQUIRE_CONTROL") == "1":
-            pytest.fail(f"grpcio and grpcio-tools are needed for the tests of the variables ({_SESSION_STUBS_ERROR}): uv sync")
-        pytest.skip(f"grpcio or grpcio-tools is not installed ({_SESSION_STUBS_ERROR}): uv sync")
+        pytest.fail(
+            f"grpcio and grpcio-tools are required for control API tests ({_SESSION_STUBS_ERROR}): run `uv sync`"
+        )
     return out
 
 
@@ -530,7 +533,7 @@ class Socket:
             at = states[-1].get("paused_at_ms") if states else None
             return bool(states) and states[-1].get("paused") is True and isinstance(at, int) and \
                 all(states[-1].get(k) == v for k, v in fields.items()) and (sim_ms is None or at == sim_ms) and \
-                any(e["event"] == "time" and e.get("sim_ms") == at for e in seen)
+                (states[-1].get("holding") is True or any(e["event"] == "time" and e.get("sim_ms") == at for e in seen))
         return [] if stands() else await self.until(stands, timeout)
 
     async def close(self) -> None:

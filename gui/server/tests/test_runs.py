@@ -60,7 +60,7 @@ def test_stop_time_survives_an_overlong_check_event(tmp_path: Path) -> None:
 
 # The features that every launcher of this GUI's version has and that the server requires at its start.
 REQUIRED = ("events,stdin-commands,request,time-commands,stdin-run-until,state,"
-            "speed,start-paused,scenario,manual-participants")
+            "speed,start-paused,scenario,manual-participants,control-server")
 
 
 def is_time(**fields) -> Callable[[dict], bool]:
@@ -94,12 +94,15 @@ def test_a_run_that_passes(tmp_path: Path) -> None:
         assert all(not alive(pid) for pid in started_pids(got))
         status, body = await c.get("api/session")
         assert without_variables(body["session"]) == end
-        assert body["session"]["variables"]["state"] == "off"
+        assert body["session"]["variables"]["state"] in ("ended", "ready")
     run_stub_gui(main, tmp_path, env={"REPLAY_NO_SLEEPERS": "0"})
 
 
 def test_a_launcher_that_writes_nothing_for_a_while_is_reported(tmp_path: Path) -> None:
-    env = {"REPLAY_FAULT": "silent", "REPLAY_SILENT_S": "0.6"}
+    # Scale both thresholds together so mandatory gRPC FakeControl startup under load cannot trip
+    # launcher-silent early while the intentional pause still reliably triggers it once.
+    silent_after_s = scaled(0.5)
+    env = {"REPLAY_FAULT": "silent", "REPLAY_SILENT_S": f"{silent_after_s * 2.5:.2f}"}
     async def main(c: Client) -> None:
         got = await run_to_end(c, {"file": "simulation.yaml", "stop_at_ms": 1000})
         summaries = [m["session"] for m in got if m["type"] == "session"]
@@ -109,7 +112,7 @@ def test_a_launcher_that_writes_nothing_for_a_while_is_reported(tmp_path: Path) 
         problems = [m for m in got if m["type"] == "error"]
         assert [p["code"] for p in problems] == ["launcher-silent"], problems
         assert got[-1]["session"]["result"]["result"] == "passed"
-    run_stub_gui(main, tmp_path, env=env, silent_after_s=0.25)
+    run_stub_gui(main, tmp_path, env=env, silent_after_s=silent_after_s)
 
 
 def test_lines_the_launcher_could_not_write_are_counted(tmp_path: Path) -> None:

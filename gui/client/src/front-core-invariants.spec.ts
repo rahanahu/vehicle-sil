@@ -898,6 +898,35 @@ describe('PR2 Slice 3 invariants (Transport, SessionFeed T/L, Pre-send Spy, Cand
         code: 'write-busy',
         outcome: 'refused',
       });
+
+      const err503ControlCredentials = actionError(
+        HttpError.from(503, 'Service Unavailable', {
+          error: {
+            code: 'control-credentials',
+            message: 'no space for credentials file',
+            detail: { reason: 'credentials-file', mutated: false },
+          },
+        }),
+      );
+      expect(err503ControlCredentials).toMatchObject({
+        code: 'control-credentials',
+        outcome: 'refused',
+        detail: { reason: 'credentials-file', mutated: false },
+      });
+
+      const err503ControlCredentialsMutatedTrue = actionError(
+        HttpError.from(503, 'Service Unavailable', {
+          error: {
+            code: 'control-credentials',
+            message: 'unexpected post-mutation',
+            detail: { reason: 'credentials-file', mutated: true },
+          },
+        }),
+      );
+      expect(err503ControlCredentialsMutatedTrue).toMatchObject({
+        code: 'control-credentials',
+        outcome: 'unknown',
+      });
     });
 
     it('wraps aborted AbortSignal on check() as ActionError(aborted, ..., refused) with zero raw DOMException', async () => {

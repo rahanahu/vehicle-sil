@@ -23,7 +23,7 @@ from .contracts import (
 )
 from .source import AVAILABILITY, PeerInfo, Sample, SnapshotInfo, TimeInfo
 
-OFF, CONNECTING, READY, FAILED, ENDED = "off", "connecting", "ready", "failed", "ended"
+CONNECTING, READY, FAILED, ENDED = "connecting", "ready", "failed", "ended"
 NS_PER_MS = 1_000_000
 INT64_MIN, INT64_MAX = -2 ** 63, 2 ** 63 - 1
 EXACT = 2 ** 53  # whole numbers that a JSON number carries exactly

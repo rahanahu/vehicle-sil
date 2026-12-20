@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from vehicle_sil_gui import cli
+from vehicle_sil_gui import cli, cli_app
 
 
 class _UsableLauncher:
@@ -82,7 +82,7 @@ def test_serve_localized_winerror_port_conflict_outputs_pure_ascii(
     def _fail_bind(port: int) -> socket.socket:
         raise jp_err
 
-    monkeypatch.setattr(cli, "bind", _fail_bind)
+    monkeypatch.setattr(cli_app, "bind", _fail_bind)
     args = cli.parse_args(["--port", "18080", "--no-browser"])
     rc = asyncio.run(cli.serve(args, tmp_path, None, _UsableLauncher(), None))  # type: ignore[arg-type]
 

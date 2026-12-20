@@ -57,6 +57,7 @@ export const PASSED_THROUGH: readonly string[] = [
   'event check: run',
   'event command: run',
   'event control_link: run',
+  'event control_server: run',
   'event finding: run',
   'event log: colour',
   'event log: run',

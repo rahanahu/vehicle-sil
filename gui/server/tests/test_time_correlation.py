@@ -256,7 +256,7 @@ def test_probe2_step_coordinator_disjoint_ids_and_409_rejection(tmp_path: Path) 
 
     async def main() -> None:
         src = _SettledPausedSource()
-        async with in_process_gui(root, variables=True, source=lambda _a, _t: src) as app:
+        async with in_process_gui(root, source=lambda _a, _t: src) as app:
             st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
             assert st == 200
             rid, inst = run_body["run_id"], app.server.instance
@@ -325,7 +325,7 @@ def test_probe3_intervening_commands_and_wrong_source_never_corrupt_waiter(tmp_p
 
     async def main() -> None:
         src = _SettledPausedSource()
-        async with in_process_gui(root, variables=True, source=lambda _a, _t: src) as app:
+        async with in_process_gui(root, source=lambda _a, _t: src) as app:
             st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
             assert st == 200
             rid, inst = run_body["run_id"], app.server.instance
@@ -580,7 +580,7 @@ def test_probe6_failures_after_send_cleanup_no_leaks_no_id_reuse(tmp_path: Path)
 
     async def main() -> None:
         src = _SettledPausedSource()
-        async with in_process_gui(root, variables=True, source=lambda _a, _t: src) as app:
+        async with in_process_gui(root, source=lambda _a, _t: src) as app:
             st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
             assert st == 200
             rid, inst = run_body["run_id"], app.server.instance
@@ -989,7 +989,7 @@ def test_legacy_wait_false_explicit_id_collision_guard(tmp_path: Path) -> None:
 
     async def main() -> None:
         src = _SettledPausedSource()
-        async with in_process_gui(root, variables=True, source=lambda _a, _t: src) as app:
+        async with in_process_gui(root, source=lambda _a, _t: src) as app:
             st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
             assert st == 200
             rid, inst = run_body["run_id"], app.server.instance
@@ -1225,7 +1225,7 @@ def test_send_time_failure_does_not_mark_pause_requested(tmp_path: Path) -> None
 
     async def main() -> None:
         src = _SettledPausedSource()
-        async with in_process_gui(root, variables=True, source=lambda _a, _t: src) as app:
+        async with in_process_gui(root, source=lambda _a, _t: src) as app:
             st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
             assert st == 200
             rid, inst = run_body["run_id"], app.server.instance

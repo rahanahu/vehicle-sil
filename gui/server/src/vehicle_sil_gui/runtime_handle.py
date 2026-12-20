@@ -88,16 +88,15 @@ class LauncherRuntime(Protocol):
 
     def execution_status(self) -> dict | None: ...
 
-    def has_reusable_resident(self, config: str, *, want_control: bool = True) -> bool: ...
+    def has_reusable_resident(self, config: str) -> bool: ...
 
     async def prepare(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                       enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),
-                      want_control: bool = True,
                       cached_hot_decision: Callable[[], Awaitable[HotDecision | None]] | None = None) -> dict: ...
 
     async def inspect_config(self, config: str, *, variant: str | None = None, disable: tuple[str, ...] = (),
                              enable: tuple[str, ...] = (), manual: tuple[str, ...] = (),
-                             want_control: bool = True, need_metadata: bool = True,
+                             need_metadata: bool = True,
                              allow_prepare_on_resident: bool = True) -> ConfigInspection: ...
 
     async def release_config(self, config: str) -> None: ...
@@ -226,11 +225,12 @@ class ServeRunHandle:
 @dataclass(eq=False)
 class _Resident:
     config: str
-    want_control: bool
     proc: asyncio.subprocess.Process
     credentials: Path | None
     token: str | None
     once: bool = False
+    # The launcher file (mtime, size) this process was started from: a launcher replaced since is not reused.
+    launcher_stamp: tuple | None = None
     hello: dict | None = None
     ready_or_ended: asyncio.Event = field(default_factory=asyncio.Event)
     startup_error: str | None = None
@@ -256,12 +256,12 @@ class _Resident:
     def is_visible_for_status(self) -> bool:
         return self.is_alive() and (not self.ending or self.current_run is not None)
 
-    def is_reusable(self, config: str, want_control: bool) -> bool:
+    def is_reusable(self, config: str, launcher_stamp: tuple | None = None) -> bool:
         return (
             self.is_alive()
             and not self.ending
             and self.config == config
-            and self.want_control == want_control
+            and (launcher_stamp is None or self.launcher_stamp == launcher_stamp)
             and self.current_run is None
             and self.pending_run is None
         )

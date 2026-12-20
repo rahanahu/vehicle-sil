@@ -461,7 +461,7 @@ export interface RunStartOptions {
 
 /** Options for `run.ready(options)`. */
 export interface RunReadyOptions extends UntilOptions<FrontStatus> {
-  /** When `true` (default), also waits until the run's variable catalog is `'ready'` or `'off'`. */
+  /** When `true` (default), also waits until the run's variable catalog is `'ready'`. */
   readonly waitForVariables?: boolean | undefined;
 }
 

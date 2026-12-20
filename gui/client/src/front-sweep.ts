@@ -133,10 +133,7 @@ function waitCollectedSettled(
       if (cond.kind === 'missing' || cond.kind === 'ended') {
         return true;
       }
-      if (
-        cond.kind === 'unavailable' &&
-        (cond.status === 'off' || cond.status === 'failed' || cond.status === 'ended')
-      ) {
+      if (cond.kind === 'unavailable' && (cond.status === 'failed' || cond.status === 'ended')) {
         return true;
       }
       if (cond.kind === 'stale' && cond.why === 'peer') {

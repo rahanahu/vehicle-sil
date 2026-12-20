@@ -465,7 +465,7 @@ def test_real_launcher_gets_time_to_finish_participant_shutdown(tmp_path: Path, 
         await sock.until(lambda m: m.get("event", {}).get("event") == "time")
         await sock.close()
 
-    args = ("--no-variables", "--participant-stop-timeout-ms", "15000")
+    args = ("--participant-stop-timeout-ms", "15000")
     if deadline is not None:
         args += ("--stop-timeout", deadline)
     with gui_server(tmp_path, root=tmp_path, launcher=Path(LAUNCHER), args=args) as gui:

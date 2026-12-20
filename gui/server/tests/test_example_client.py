@@ -182,10 +182,12 @@ def test_variables_example_with_the_fake_control_server(tmp_path: Path, bundle: 
         assert gui.token not in done.stdout + done.stderr
 
 
-def test_variables_example_says_why_there_are_no_variables(shared_gui: Gui) -> None:
-    out = run_example("variables.mjs", shared_gui.url, "simulation.yaml")
-    assert out.returncode == 1 and out.stdout.startswith("no variables: this launcher was built "
-                                                         "without a control server"), out.stdout + out.stderr
+def test_variables_example_says_why_there_are_no_variables(tmp_path: Path, bundle: Path, control_env: dict) -> None:
+    with gui_server(tmp_path, env={**control_env, "REPLAY_CONTROL": "wrong-token"}) as gui:
+        out = run_example("variables.mjs", gui.url, "simulation.yaml")
+    assert out.returncode == 1 and any(
+        line.startswith("no variables: failed:") for line in out.stdout.splitlines()
+    ), out.stdout + out.stderr
 
 
 REAL = os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")

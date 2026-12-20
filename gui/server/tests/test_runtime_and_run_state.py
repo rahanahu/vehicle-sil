@@ -231,32 +231,33 @@ def test_run_state_stop_time_write_and_control_validators() -> None:
         run_state.validate_write_target(
             {"run_id": "inst-1-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
             session_state="running", launcher_running=True, launcher_state=None,
-            scenario=None, scenario_handed_over=False, features=(control.FEATURE,),
+            scenario=None, scenario_handed_over=False,
         )
     assert (bad_w.value.status, bad_w.value.code) == (400, "invalid-field")
 
-    # Scenario handover clears launcher's stale scenario-running refusal; missing control feature is 400 unsupported.
+    # Scenario handover clears launcher's stale scenario-running refusal; other launcher refusals pass through.
     scenario_refusal = {"allowed": {"write": {"ok": False, "reason": "scenario-running", "message": "busy"}}}
     with pytest.raises(Refused) as sc_exc:
         run_state.validate_write_target(
             {"run_id": "inst-1-1", "instance": "inst-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
             session_state="running", launcher_running=True, launcher_state=scenario_refusal,
-            scenario="sc.yaml", scenario_handed_over=False, features=(control.FEATURE,),
+            scenario="sc.yaml", scenario_handed_over=False,
         )
     assert (sc_exc.value.status, sc_exc.value.code) == (409, "scenario-running")
 
     run_state.validate_write_target(
         {"run_id": "inst-1-1", "instance": "inst-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
         session_state="running", launcher_running=True, launcher_state=scenario_refusal,
-        scenario="sc.yaml", scenario_handed_over=True, features=(control.FEATURE,),
+        scenario="sc.yaml", scenario_handed_over=True,
     )
-    with pytest.raises(Refused) as feat_exc:
+    no_ctrl_refusal = {"allowed": {"write": {"ok": False, "reason": "no-control-server", "message": "unavailable"}}}
+    with pytest.raises(Refused) as nc_exc:
         run_state.validate_write_target(
             {"run_id": "inst-1-1", "instance": "inst-1"}, instance="inst-1", starting=False, current_run_id="inst-1-1",
-            session_state="running", launcher_running=True, launcher_state=None,
-            scenario=None, scenario_handed_over=False, features=(),
+            session_state="running", launcher_running=True, launcher_state=no_ctrl_refusal,
+            scenario=None, scenario_handed_over=False,
         )
-    assert (feat_exc.value.status, feat_exc.value.code) == (400, "unsupported")
+    assert (nc_exc.value.status, nc_exc.value.code) == (409, "no-control-server")
 
     assert run_state.validate_control_started({"address": "127.0.0.1:5000"}) == "127.0.0.1:5000"
     with pytest.raises(ValueError, match="TLS"):
@@ -314,7 +315,6 @@ def test_relay_event_preserves_stream_seq_order_when_on_run_active_emits_variabl
         manager._runs.add(run)
 
         try:
-            variables.expect()
             hub.broadcast([manager.session_message(session)])
 
             if mode == "connecting_state":

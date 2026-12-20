@@ -163,7 +163,7 @@ class Normalizer:
             assert "event_seq" not in value, value
             out = {k: self(v, k) for k, v in value.items()}
             if "vehicle_sil_gui" in out and isinstance(out.get("version"), str):
-                assert out["vehicle_sil_gui"] == 5, out
+                assert out["vehicle_sil_gui"] == 6, out
                 assert out["version"] == __version__, out
                 out["version"] = "<version>"
             if "vehicle_sil" in out and isinstance(out["vehicle_sil"], str):
@@ -533,14 +533,14 @@ def _assert_check(
 def _assert_app(example: dict) -> None:
     assert example["status"] == 200
     resp = example["response"]
-    assert resp["vehicle_sil_gui"] == 5 and resp["instance"] == "0123456789abcdef"
+    assert resp["vehicle_sil_gui"] == 6 and resp["instance"] == "0123456789abcdef"
     assert resp["root"] == "/path/to/root" and resp["initial_file"] is None
     launcher = resp["launcher"]
     assert launcher["usable"] is True and launcher["problems"] == []
     ver = launcher["version"]
     assert ver["vehicle_sil_launch"] == 1 and ver["formats"]["events"] == 4
     assert set(REQUIRED_FEATURES) <= set(ver["features"])
-    assert resp["variables"]["available"] is False and isinstance(resp["variables"]["reason"], str)
+    assert "variables" not in resp
     assert resp["limits"]["log_lines_per_source"] == 2000
 
 
@@ -1118,22 +1118,15 @@ def test_http_examples(tmp_path: Path) -> None:
 
 
 def test_the_error_of_a_feature_that_the_launcher_lacks(tmp_path: Path) -> None:
+    no_can_monitor = ",".join(f for f in REQUIRED_FEATURES) + ",check-variables,serve,check-file-only,serve-prepare"
     async def talk(c: Client) -> None:
         gui = c.gui
-        sock = await c.ws()
-        await sock.until(is_synced)
-        status, started = await c.post("api/run", {"file": "forever.yaml"})
-        assert status == 200, started
-        await sock.until(lambda m: m["type"] == "event" and m["event"]["event"] == "time")
-        req = {"run_id": started["run_id"], "instance": started["instance"],
-               "writes": {"Engine": {"engine.demand": 40}}}
-        status, body = await c.post("api/write", req)
-        check_example("error-unsupported", http("A write to a run whose launcher was built without a control "
-                                                "server (it lacks the feature control-server).", "POST",
-                                                "api/write", req, status, body), gui)
-        await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
-        await sock.until(is_ended)
-    run_stub_gui(talk, tmp_path)
+        req = {"registry_uri": "silkit://127.0.0.1:8500", "networks": ["CAN1"]}
+        status, body = await c.post("api/can-monitor", req)
+        check_example("error-unsupported", http("A request that requires an optional launcher feature "
+                                                "(can-monitor) that this launcher lacks.", "POST",
+                                                "api/can-monitor", req, status, body), gui)
+    run_stub_gui(talk, tmp_path, env={"REPLAY_FEATURES": no_can_monitor})
 
 
 def test_connect_examples(tmp_path: Path) -> None:
@@ -1272,12 +1265,23 @@ def test_errors_of_a_launcher_that_changed(tmp_path: Path, monkeypatch: pytest.M
     launcher.chmod(0o755)
     paths = {str(launcher): "/path/to/vehicle_sil_launch"}
     async def talk(c: Client) -> None:
+        from vehicle_sil_gui.launcher import Launcher as LauncherCls
+
         gui = c.gui
-        stat = launcher.stat()
-        launcher.chmod(0o644)  # not executable any more; same time and size, so not asked again
-        os.utime(launcher, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        real_probe = LauncherCls.probe
+        armed = True
+
+        async def chmod_after_probe(self: LauncherCls) -> None:
+            nonlocal armed
+            await real_probe(self)
+            if armed:
+                armed = False
+                launcher.chmod(0o644)  # became non-executable after probe succeeded
+
+        monkeypatch.setattr(LauncherCls, "probe", chmod_after_probe)
         req = {"file": "simulation.yaml"}
         status, body = await c.post("api/check", req)
+        monkeypatch.setattr(LauncherCls, "probe", real_probe)
         check_example("error-launcher-start", http("The launcher could not be started.", "POST", "api/check",
                                                    req, status, body), gui, paths)
         launcher.write_text(f"#!{sys.executable}\nimport json\n"
@@ -1778,7 +1782,7 @@ def test_ws_slow_client_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     async def talk() -> None:
         launcher = Launcher(REPLAY)
         await launcher.probe()
-        server = GuiServer(Options(root=CONFIGS, launcher=launcher, port=0, token="test-token", variables=False))
+        server = GuiServer(Options(root=CONFIGS, launcher=launcher, port=0, token="test-token"))
         test_server = TestServer(server.app(), host="127.0.0.1")
         await test_server.start_server()
         assert test_server.port is not None
@@ -1928,7 +1932,7 @@ def test_protocol_v5_validators_catch_drift() -> None:
     allowed_ex = {
         "client": [{"type": "auth", "token": "<token>"}],
         "server": [
-            {"type": "hello", "vehicle_sil_gui": 5, "version": "<version>", "instance": "0123456789abcdef",
+            {"type": "hello", "vehicle_sil_gui": 6, "version": "<version>", "instance": "0123456789abcdef",
              "stream_seq": 0, "session": None, "allowed": allowed, "replay": None,
              "runtime": {"mode": "cold", "state": "idle", "config": None, "reason": None, "message": None}},
             {"type": "synced", "stream_seq": 0, "run_id": None, "last_seq": None},
@@ -1967,7 +1971,7 @@ def test_protocol_v5_validators_catch_drift() -> None:
     replay_ex = {
         "client": [{"type": "auth", "token": "<token>"}],
         "server": [
-            {"type": "hello", "vehicle_sil_gui": 5, "version": "<version>", "instance": "0123456789abcdef",
+            {"type": "hello", "vehicle_sil_gui": 6, "version": "<version>", "instance": "0123456789abcdef",
              "stream_seq": 10, "session": {**ended_sess, "variables": {"state": "ended", "reason": None, "peers": [],
              "peers_omitted": 0, "variables_omitted": 0, "operations": [], "operations_from_seq": 0,
              "operations_open_omitted": 0}}, "allowed": allowed, "replay": {"after_stream_seq": None},
@@ -2034,13 +2038,13 @@ def test_cli_json_schema_validates_readiness(tmp_path: Path) -> None:
         validator.validate(gui.info)
         assert isinstance(gui.info.get("dev_url"), str) and gui.info["dev_url"].startswith("http://127.0.0.1:4200")
     for bad in (
-        {"vehicle_sil_gui": 4, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc"},
-        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": True},
-        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None},
-        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 0, "pid": 1, "instance": "abc"},
-        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 0, "instance": "abc"},
-        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": ""},
-        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "extra": 1},
+        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc"},
+        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": True},
+        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None},
+        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 0, "pid": 1, "instance": "abc"},
+        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 0, "instance": "abc"},
+        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": ""},
+        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "extra": 1},
     ):
         with pytest.raises(jsonschema.ValidationError):
             validator.validate(bad)

@@ -56,7 +56,7 @@ class RunSpec:
 
     config: str
     request: Path
-    credentials: Path | None = None
+    credentials: Path | None = None  # the run's control server credentials (required by ServeRuntime)
     timeline: Path | None = None
     variant: str | None = None
     disable: tuple[str, ...] = ()

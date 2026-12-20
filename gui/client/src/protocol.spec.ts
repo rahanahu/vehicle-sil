@@ -513,7 +513,11 @@ describe('the readers refuse what they cannot read', () => {
 
   it('refuses a format version it does not know', () => {
     expect(() => readServerMessage({ type: 'hello', vehicle_sil_gui: 99 })).toThrow(
-      /vehicle_sil_gui: expected format version 5/,
+      /vehicle_sil_gui: expected format version 6/,
+    );
+    // Protocol 5 servers (with `api/app.variables` and the variables state `off`) are refused, not read in part
+    expect(() => readServerMessage({ type: 'hello', vehicle_sil_gui: 5 })).toThrow(
+      /vehicle_sil_gui: expected format version 6/,
     );
   });
 
@@ -542,7 +546,7 @@ describe('the readers refuse what they cannot read', () => {
     const read = summaries.map((summary) => readVariablesSummary(summary));
     expect(read.length).toBeGreaterThan(10);
     expect(new Set(read.map((v) => v.state))).toEqual(
-      new Set(['off', 'connecting', 'ready', 'failed', 'ended']),
+      new Set(['connecting', 'ready', 'failed', 'ended']),
     );
     const ready = read.find((v) => v.state === 'ready');
     const variable = (name: string) => ready?.peers[0].variables.find((v) => v.name === name);
@@ -605,7 +609,7 @@ describe('the readers refuse what they cannot read', () => {
 
     const helloMsg = readServerMessage({
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       stream_seq: 0,
       instance: 'inst-1',
       session: null,
@@ -1178,7 +1182,7 @@ describe('the readers refuse what they cannot read', () => {
 
     const baseHello = {
       type: 'hello',
-      vehicle_sil_gui: 5,
+      vehicle_sil_gui: 6,
       stream_seq: 1,
       instance: 'inst-1',
       session: null,

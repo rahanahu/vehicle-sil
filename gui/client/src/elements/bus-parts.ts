@@ -49,7 +49,8 @@ const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
 
 const RUN_STOP_STATES = new Set<RunState>(['none', 'starting', 'ended', 'crashed']);
 const OFFLINE_LINKS = new Set<Link>(['offline', 'rejected', 'incompatible']);
-const INACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['unknown', 'off', 'failed', 'ended']);
+const ACTIVE_VAR_STATUSES = new Set<VariablesStatus>(['connecting', 'ready']);
+const SCHEMA_VAR_STATUSES = new Set<VariablesStatus>(['connecting', 'ready', 'ended']);
 
 const modeLabel = (mode: BusGateTargetMode): string => {
   switch (mode) {
@@ -386,7 +387,8 @@ export class VsilBusGatesElement extends Part {
       if (varsState.status !== 'ready' || s.run === 'none' || s.run === 'starting') {
         return {
           code: 'not-ready',
-          message: 'the variables are not available now (no run, or the run has no Control Server)',
+          message:
+            'the variables are not available now (no run, or the variables of the run are not ready)',
         };
       }
       if (!row.writable) {
@@ -754,7 +756,7 @@ export class VsilBusGatesElement extends Part {
       if (!alive()) return;
       const varsState: VariablesState = varsApi?.state.get() ?? {
         run_id: null,
-        status: 'off',
+        status: 'unknown',
         reason: null,
         peers: [],
         availability: new Map(),
@@ -773,7 +775,7 @@ export class VsilBusGatesElement extends Part {
       const sessionBoundary = sessionStopped !== lastSessionStopped;
       const disconnected = s.link !== lastLink && OFFLINE_LINKS.has(s.link);
       const varsInactive =
-        varsState.status !== lastVarsStatus && INACTIVE_VAR_STATUSES.has(varsState.status);
+        varsState.status !== lastVarsStatus && !ACTIVE_VAR_STATUSES.has(varsState.status);
 
       if (instanceChanged || sessionChanged || runBoundary || sessionBoundary || varsInactive) {
         resetPendingAndDisplayed();
@@ -787,11 +789,7 @@ export class VsilBusGatesElement extends Part {
       lastLink = s.link;
       lastVarsStatus = varsState.status;
 
-      const showSchema =
-        s.run !== 'none' &&
-        varsState.status !== 'off' &&
-        varsState.status !== 'unknown' &&
-        varsState.status !== 'failed';
+      const showSchema = s.run !== 'none' && SCHEMA_VAR_STATUSES.has(varsState.status);
       const rows = showSchema
         ? discoverBusGateNetworks(varsState.peers, { peer: peerFilter, network: networkFilter })
         : [];

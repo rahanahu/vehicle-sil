@@ -76,7 +76,7 @@ async def _stub_gui(root: Path) -> AsyncIterator[tuple[GuiServer, Client]]:
     launcher = Launcher(REPLAY)
     await launcher.probe()
     assert launcher.usable, launcher.problems
-    server = GuiServer(Options(root=root, launcher=launcher, port=0, token="tok", variables=False))
+    server = GuiServer(Options(root=root, launcher=launcher, port=0, token="tok"))
     ts = TestServer(server.app(), host="127.0.0.1")
     await ts.start_server()
     assert ts.port is not None
@@ -337,7 +337,7 @@ def test_late_v1_staged_check_and_inspect_do_not_clobber_newer_v2_caches(tmp_pat
         launcher = FakeLauncher()
         configs = ConfigService(root, launcher, check_runner=dynamic_check)
         runtime = StagedFakeRuntime()
-        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime, variables=False)
+        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime)
         ws = WsGateway(runs, auth=False)
         runs.bind_hub(ws.hub, ws.wake_watches)
 
@@ -400,7 +400,6 @@ def test_late_v1_staged_check_and_inspect_do_not_clobber_newer_v2_caches(tmp_pat
                         RunRequest(file="sim.yaml"),
                         None,
                         need_metadata=False,
-                        want_control=False,
                         force_live_inspect=True,
                         inspect_fn=slow_inspect,
                     )
@@ -624,7 +623,7 @@ def test_resolve_run_midflight_edit_does_not_bypass_connect_toctou_via_stale_net
         launcher = FakeLauncher()
         configs = ConfigService(root, launcher, check_runner=fake_check)
         runtime = FakeRuntime()
-        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime, variables=False)
+        runs = RunManager(instance="inst-1", launcher=launcher, configs=configs, runtime=runtime)
         ws = WsGateway(runs, auth=False)
         runs.bind_hub(ws.hub, ws.wake_watches)
 

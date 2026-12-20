@@ -791,6 +791,7 @@ class ConfigService:
         if (
             entry is None
             or entry.launcher_path != self.launcher.path
+            or self.launcher.stamp is None
             or entry.launcher_stamp != self.launcher.stamp
         ):
             return None
@@ -803,6 +804,7 @@ class ConfigService:
             if (
                 cache.get(key) is not entry
                 or entry.launcher_path != self.launcher.path
+                or self.launcher.stamp is None
                 or entry.launcher_stamp != self.launcher.stamp
             ):
                 return None
@@ -847,6 +849,7 @@ class ConfigService:
             or (current_stamp is not None and entry.version.stamp != current_stamp)
             or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
             or entry.launcher_path != self.launcher.path
+            or self.launcher.stamp is None
             or entry.launcher_stamp != self.launcher.stamp
             or entry.inspection.file_sha256 is None
             or entry.inspection.file_sha256 != entry.version.sha256
@@ -863,6 +866,7 @@ class ConfigService:
                 self._inspections.get(key) is not entry
                 or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
                 or entry.launcher_path != self.launcher.path
+                or self.launcher.stamp is None
                 or entry.launcher_stamp != self.launcher.stamp
             ):
                 return None
@@ -903,6 +907,8 @@ class ConfigService:
             return
         launcher_path = self.launcher.path
         launcher_stamp = self.launcher.stamp
+        if launcher_stamp is None:
+            return
         after_version = await self.read_version(relative)
         if (
             after_version != checked_version
@@ -950,7 +956,6 @@ class ConfigService:
         scenario: str | None,
         *,
         need_metadata: bool,
-        want_control: bool,
         force_live_inspect: bool,
         inspect_fn: Callable[..., Awaitable[ConfigInspection]],
     ) -> ResolvedRunIntent:
@@ -982,7 +987,6 @@ class ConfigService:
                 disable=raw_disable,
                 enable=raw_enable,
                 manual=raw_manual,
-                want_control=want_control,
                 need_metadata=need_metadata,
             )
             verified_after = await self._store_verified_inspection(
@@ -1023,7 +1027,6 @@ class ConfigService:
                 base = await inspect_fn(
                     config.relative,
                     variant=req.variant,
-                    want_control=want_control,
                     need_metadata=True,
                     allow_prepare_on_resident=False,
                 )
@@ -1449,7 +1452,11 @@ class ConfigService:
         if inspection.file_sha256 != before_version.sha256:
             self._invalidate_inspection_if_version(insp_key, before_version)
             return None
-        launcher_ok = self.launcher.path == launcher_path and self.launcher.stamp == launcher_stamp
+        launcher_ok = (
+            self.launcher.path == launcher_path
+            and launcher_stamp is not None
+            and self.launcher.stamp == launcher_stamp
+        )
         if launcher_ok:
             if inspection.participants is not None:
                 remember(
@@ -1510,7 +1517,11 @@ class ConfigService:
             self._forget_file_caches_for_version(relative, before_version, current_version=after_version)
             return before_version if before_version is not None and after_version == before_version else None
 
-        launcher_ok = self.launcher.path == launcher_path and self.launcher.stamp == launcher_stamp
+        launcher_ok = (
+            self.launcher.path == launcher_path
+            and launcher_stamp is not None
+            and self.launcher.stamp == launcher_stamp
+        )
         env_ok = launcher_ok and os.environ.get("VEHICLE_SIL_TRACE") == trace_env
         version_stable = before_version is not None and after_version == before_version
         result_sha = self._result_sha256(result)

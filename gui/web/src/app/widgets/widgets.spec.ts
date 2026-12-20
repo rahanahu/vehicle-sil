@@ -1195,4 +1195,40 @@ describe('variable widgets', () => {
       ['MysteryBus', null],
     ]);
   });
+
+  it("BusGates resets pending writes and stops live display when an injected 'off' variables state arrives", async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [busGate()]);
+    fixture.detectChanges();
+    rig.fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
+    await deliver(
+      fixture,
+      values(100, false, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-disconnected"]').click();
+    fixture.detectChanges();
+    const pendingReqs = writes();
+    expect(pendingReqs).toHaveLength(1);
+    expect(text(fixture, 'bus-gate-write')).toContain('送っています');
+
+    await deliver(fixture, {
+      type: 'variables',
+      run_id: '1',
+      variables: variables('off'),
+    });
+    expect(text(fixture, 'bus-gate-write')).toBe('');
+    expect(text(fixture, 'bus-gate-status')).toContain('状態未取得');
+
+    pendingReqs[0].flush({ run_id: '1', operation: 12 });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(text(fixture, 'bus-gate-write')).toBe('');
+  });
 });

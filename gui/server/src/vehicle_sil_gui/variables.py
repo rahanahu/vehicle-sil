@@ -61,7 +61,6 @@ from .variables_state import (
     INT64_MAX,
     INT64_MIN,
     NS_PER_MS,
-    OFF,
     READY,
     ROLES,
     TYPES,
@@ -110,7 +109,6 @@ __all__ = [
     "Limits",
     "MAX_SETTLE_ATTEMPTS",
     "NS_PER_MS",
-    "OFF",
     "READY",
     "READ_FAILURES",
     "ROLES",
@@ -134,6 +132,7 @@ STANDING_READ_S = 0.25  # while it stands still with every value read, the watch
 MAX_SETTLE_ATTEMPTS = 3  # consecutive unsettled reads at one (now_ns, time_epoch) before peer settle=False quarantine
 READ_FAILURES = 3  # reads in a row that gave nothing, before the summary says so (state ready, with a reason)
 TOLD_TOGETHER_S = 0.05  # the changes of the summary, and of the availability, of this long are told in one message
+CLOSE_PARTIAL_S = 2.0  # at the run's end, for a source that could not start to be closed
 INITIAL_PEERS_GRACE_S = 0.5  # fallback wait when synced arrives before any expected ECU joins the control server
 
 log = logging.getLogger("vehicle_sil_gui")
@@ -160,9 +159,11 @@ class Variables:
         self._on_wake = on_wake
         self._synced = False
         self._run_active = False
-        self.state = OFF
+        # Every run has its control server: connecting until its address comes and the source has the peers.
+        self.state = CONNECTING
         self.reason: str | None = None
         self.source: Source | None = None
+        self._had_source = False
         self.peers: dict[str, _Peer] = {}
         self.variables_omitted = 0
         self.peers_omitted = 0
@@ -201,6 +202,8 @@ class Variables:
         self._reconciling: asyncio.Task | None = None
         self._last_read: asyncio.Task | None = None
         self._lost: str | None = None  # why the connection was last lost
+        self._fatal_reason: str | None = None  # primary fatal cause before the variables became ready
+        self._closing_source: asyncio.Future | None = None  # the close of a source that could not start
         self._since_lost: set[str] | None = None  # the peers told since the connection came back (None: not lost)
         self._forgotten_open: set[int] = set()  # open operations that _keep_operation had no room for
         self._forgotten_max = -1  # the highest number of an operation that is not kept any more
@@ -217,15 +220,6 @@ class Variables:
 
     # ------------------------------------------------------------ the state
 
-    def set_off(self, reason: str) -> None:
-        """Before the run is told to the screens: it has no variables (why)."""
-        self._set_state(OFF, reason, tell=False)
-
-    def expect(self) -> None:
-        """Before the run is told to the screens: the launcher was started with a control server, whose address
-        comes as an event."""
-        self._set_state(CONNECTING, None, tell=False)
-
     def set_expected_peers(self, count: int) -> None:
         """Number of described control-capable participants expected to join before ready is exposed."""
         self._expected_peers = max(0, count)
@@ -240,7 +234,7 @@ class Variables:
         self._run_active = True
         if self.state == READY:
             self.flush_schema()
-        elif self.state == CONNECTING and self._synced:
+        elif self.state == CONNECTING and self._synced and not self._source_inactive():
             if self.peers:
                 self._enter_ready()
             elif self._ready_timer is None and not self._closed:
@@ -251,14 +245,38 @@ class Variables:
             self._ready_timer.cancel()
             self._ready_timer = None
 
+    def _source_inactive(self) -> bool:
+        """True once variables reached a terminal/fatal state or a previously attached source failed to start."""
+        return (
+            self._closed
+            or self.state in (ENDED, FAILED)
+            or self._fatal_reason is not None
+            or (self._had_source and self.source is None)
+        )
+
     def _enter_ready(self) -> None:
         self._cancel_ready_timer()
-        if self.state == CONNECTING and not self._closed:
+        if self.state == CONNECTING and not self._source_inactive():
             self._set_state(READY, None)
 
     def connect(self, source: Source) -> None:
+        """Starts reading the source. When it cannot start (its reader thread, say), the source is closed again and
+        the exception goes to the caller, which says why the variables failed: no half-started source is kept."""
+        self._had_source = True
         self.source = source
-        source.start(self)
+        try:
+            source.start(self)
+        except BaseException:
+            self.source = None
+            self._closing_source = asyncio.ensure_future(self._close_partial(source))
+            raise
+
+    @staticmethod
+    async def _close_partial(source: Source) -> None:
+        try:
+            await source.close()
+        except Exception:
+            log.exception("closing a source that could not start")
 
     def fail(self, reason: str) -> None:
         self._cancel_ready_timer()
@@ -340,7 +358,7 @@ class Variables:
     # ------------------------------------------------------------ from the source (on the event loop)
 
     def on_peers(self, peers: list[PeerInfo], removed: list[str]) -> None:
-        if self._closed or self.state == ENDED:
+        if self._source_inactive():
             return
         self._per_call = None  # other peers or variables: what fits one answer is found again
         for name in removed:
@@ -430,7 +448,7 @@ class Variables:
         """The availability of every variable of a peer now (source.Sink). Dropped when it is of another
         incarnation than the peer's now (of the process before it, or of one not told yet), when it does not fit
         the schema, and for a peer none of whose variables report."""
-        if self._closed or self.state == ENDED:
+        if self._source_inactive():
             return
         states = [s if s in AVAILABILITY else "active" for s in states]
         self._told_availability[name] = (incarnation, states)
@@ -450,7 +468,7 @@ class Variables:
     def on_samples(self, samples: dict[str, Sample]) -> None:
         """Samples the source tells by itself (the control server is not asked to). They are the peers' latest
         values, but of no read: nothing is said about their moment until the peer is read."""
-        if self._closed or self.state == ENDED:
+        if self._source_inactive():
             return
         for name, sample in samples.items():
             peer = self._take_sample(name, sample)
@@ -966,7 +984,12 @@ class Variables:
         return read_stands(read, self._epoch)
 
     def _can_promote_for_final_read(self) -> bool:
-        return self.state == CONNECTING and not self.was_ready and self._lost is None
+        return (
+            self.state == CONNECTING
+            and not self.was_ready
+            and self._fatal_reason is None
+            and self._lost is None
+        )
 
     async def _ensure_final_read(self, budget_s: float | None = None) -> None:
         """Reads any not-yet-synced peer schemas and the final committed snapshot before closing."""
@@ -980,14 +1003,36 @@ class Variables:
             need_peers = not self.peers or (self._expected_peers > 0 and len(self.peers) < self._expected_peers)
             if self._can_promote_for_final_read():
                 self._cancel_ready_timer()
+                read_peers_failed = False
                 if need_peers:
                     try:
                         known = await source.read_peers(flush_timeout)
+                    except SourceError as exc:
+                        known = []
+                        read_peers_failed = True
+                        if self._lost is None and self._fatal_reason is None:
+                            cleaned = self._clean(str(exc))
+                            if exc.kind == "refused":
+                                self._fatal_reason = cleaned
+                            else:
+                                self._lost = cleaned
                     except Exception:
                         known = []
-                    if not self._closed and self.source is source and known:
+                        read_peers_failed = True
+                    if (
+                        not self._closed
+                        and self.source is source
+                        and known
+                        and (self._can_promote_for_final_read() or self.state == READY)
+                    ):
                         self.on_peers(known, [])
-                if self.state == CONNECTING and not self._closed and (self.peers or self._synced):
+                if (
+                    not read_peers_failed
+                    and self._can_promote_for_final_read()
+                    and not self._closed
+                    and self.source is source
+                    and (self.peers or self._synced)
+                ):
                     self._enter_ready()
             elif self.state == READY and need_peers:
                 try:
@@ -1048,7 +1093,7 @@ class Variables:
         was last read standing at, or has ended, ends `paused` whether or not the next read works: the time does
         not go back, so such news is not older than that read. (News of that very time, not paused, may be older,
         and says nothing.)"""
-        if self._closed or self.state == ENDED:
+        if self._source_inactive():
             return
         if time == self.time:
             return
@@ -1143,7 +1188,12 @@ class Variables:
         self._clear_settle_quarantine()
 
     def on_operations(self, operations: list[OperationInfo]) -> None:
-        if self._closed:
+        if (
+            self._closed
+            or self.state == FAILED
+            or self._fatal_reason is not None
+            or (self._had_source and self.source is None)
+        ):
             return
         messages = []
         for op in operations:
@@ -1180,7 +1230,7 @@ class Variables:
 
     def on_synced(self) -> None:
         """The source has sent what there is now: the peers, their values, the time."""
-        if self._closed or self.state == ENDED:
+        if self._source_inactive():
             return
         self._synced = True
         again = self._since_lost is not None
@@ -1206,7 +1256,7 @@ class Variables:
         self._start_reconcile(peers=True)
 
     def _start_reconcile(self, peers: bool) -> None:
-        if self._closed or self.state == ENDED or (self._reconciling is not None and not self._reconciling.done()):
+        if self._source_inactive() or (self._reconciling is not None and not self._reconciling.done()):
             return
         self._reconciling = asyncio.create_task(self._reconcile(peers))
 
@@ -1239,6 +1289,14 @@ class Variables:
         except Exception:
             log.exception("flushing watched variable values before run end")
 
+    def _unread_reason(self) -> str:
+        """Why the variables of a run that ended were never readable: a fatal error, a prior disconnect, or that it ended."""
+        if self._fatal_reason:
+            return self._fatal_reason
+        if self._lost:
+            return self._lost + " until the run ended"
+        return "the run ended before the variables were read"
+
     def _finish_ended_on_lost(self) -> None:
         if self.was_ready:
             if self._schema_timer is not None:
@@ -1249,11 +1307,11 @@ class Variables:
             self._flush_before_end()
             self._tell_schema()
         else:
-            self._set_state(OFF, "the run ended before the variables were read")
+            self._set_state(FAILED, self._unread_reason())
 
     def on_lost(self, reason: str, fatal: bool) -> None:
         """The connection to the source ended. The source connects again by itself unless fatal."""
-        if self._closed or self.state == ENDED:
+        if self._source_inactive():
             return
         self._cancel_ready_timer()
         self._synced = False
@@ -1263,7 +1321,19 @@ class Variables:
         ending = (self.time is not None and self.time.ended) or self._ending()
         for peer in self.peers.values():
             peer.connected = False
+        if fatal and not self.was_ready:
+            cleaned = self._clean(reason)
+            if self._fatal_reason is None:
+                self._fatal_reason = cleaned
+            if self._lost is None:
+                self._lost = cleaned
+            if self._closing:
+                return
+            self._set_state(FAILED, self._fatal_reason)
+            return
         if ending:
+            if not self.was_ready and self._lost is None:
+                self._lost = self._clean(reason)
             if self._closing:
                 return
             if self._last_read is not None and not self._last_read.done():
@@ -1274,6 +1344,8 @@ class Variables:
             self._set_state(FAILED, reason)
         else:
             self._lost = self._clean(reason)
+            if self._closing:
+                return
             self._set_state(CONNECTING, reason + ": connecting again")
 
     # ------------------------------------------------------------ the end of the run
@@ -1346,7 +1418,7 @@ class Variables:
             for task in pending:
                 task.add_done_callback(cls._consume_task_exception)
 
-    def _finalize_close(self, *, want_final_read: bool) -> None:
+    def _finalize_close(self, *, want_final_read: bool, end_reason: str | None = None) -> None:
         if self._finalized:
             return
         self._finalized = True
@@ -1375,8 +1447,6 @@ class Variables:
         if not self._end_flushed:
             self._epoch += 1
             self.state_version += 1
-        if self.state == OFF:
-            return
         before = self.summary()
         for peer in self.peers.values():
             peer.connected = False
@@ -1387,21 +1457,27 @@ class Variables:
         elif self.state == FAILED:
             pass  # it stays what went wrong
         elif self.source is None:
-            self._set_state(OFF, "the run ended before its control server started", tell=False)
+            self._set_state(
+                FAILED,
+                self.reason or self._fatal_reason or end_reason or "the run ended before its control server started",
+                tell=False,
+            )
         else:
-            self._set_state(FAILED, (self._lost + " until the run ended") if self._lost else
-                            "the run ended before the variables were read", tell=False)
+            self._set_state(FAILED, self._unread_reason(), tell=False)
         self._flush_before_end()
         after = self.summary()
         if open_ones or self._availability_changed or after != before:
             self._tell_schema()  # with the availability not told yet
 
-    async def close(self) -> None:
+    async def close(self, *, end_reason: str | None = None) -> None:
         """The run is over: the source is closed, the operations still open get their end, the last state is
         told. The last values stay (a watch still gets them once)."""
         if self._closed or self._closing:
             return
         self._closing = True
+        partial, self._closing_source = self._closing_source, None
+        if partial is not None and not partial.done():
+            await self._await_bounded(partial, CLOSE_PARTIAL_S)
         current = asyncio.current_task()
         loop = asyncio.get_running_loop()
         flush_budget = min(max(self.limits.read_timeout_s, 0.05), 1.0)
@@ -1490,7 +1566,7 @@ class Variables:
                     bg_close.add_done_callback(self._consume_task_exception)
                 except Exception:
                     log.exception("scheduling background close of variables source")
-            self._finalize_close(want_final_read=want_final_read)
+            self._finalize_close(want_final_read=want_final_read, end_reason=end_reason)
 
     # ------------------------------------------------------------ values for a watch
 

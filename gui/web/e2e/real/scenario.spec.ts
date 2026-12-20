@@ -32,16 +32,6 @@ test('a real scenario run: the variables are read but not written, the time and 
 }) => {
   const target: Target = { base: `http://127.0.0.1:${GUI_PORT}/`, token: guiToken() };
   const headers = { Authorization: `Bearer ${target.token}`, Origin: new URL(target.base).origin };
-  const app = (await (
-    await page.request.get(new URL('api/app', target.base).href, { headers })
-  ).json()) as {
-    variables?: { available: boolean };
-  };
-  test.skip(
-    !app.variables?.available,
-    'variables are not available (a launcher without a control server, or a GUI server without gRPC)',
-  );
-
   await stopRun(page, target, RUN_TIMEOUT);
   // 速さ 0.01: 例のシナリオ（仮想時間で 1 秒足らず）が 1 分以上かかり、確かめ終わるまで終わらない
   const response = await page.request.post(new URL('api/run', target.base).href, {
@@ -320,16 +310,14 @@ test('real manual run with Recorded signals: writes scenario-free timeline and o
   const app = (await (
     await page.request.get(new URL('api/app', target.base).href, { headers })
   ).json()) as {
-    variables?: { available: boolean };
     launcher?: { version?: { features?: string[] } };
   };
   const features = app.launcher?.version?.features ?? [];
   test.skip(
-    !app.variables?.available ||
-      !features.includes('record-signals') ||
+    !features.includes('record-signals') ||
       !features.includes('timeline') ||
       !features.includes('manual-timeline'),
-    'launcher does not advertise variables / record-signals / timeline / manual-timeline',
+    'launcher does not advertise record-signals / timeline / manual-timeline',
   );
 
   await openRun(page);

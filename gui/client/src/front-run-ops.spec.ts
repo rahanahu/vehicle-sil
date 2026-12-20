@@ -51,7 +51,7 @@ function pausedAt(
 
 function varsMsg(
   runId: string,
-  state: 'ready' | 'off' | 'failed' | 'ended' = 'ready',
+  state: 'ready' | 'connecting' | 'failed' | 'ended' = 'ready',
   extraPeers: Record<string, unknown>[] = [],
 ) {
   return {

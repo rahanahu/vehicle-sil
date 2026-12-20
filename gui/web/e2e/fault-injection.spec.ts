@@ -34,7 +34,7 @@ function makeBusGateHello(runId: string, streamSeq = 1) {
   return {
     type: 'hello',
     stream_seq: streamSeq,
-    vehicle_sil_gui: 5,
+    vehicle_sil_gui: 6,
     version: '0.1.0',
     instance: 'fault-e2e',
     runtime: RUNTIME,
@@ -384,7 +384,7 @@ test('timeline fault bar navigates to /can with Tap asymmetry banner inside/outs
           JSON.stringify({
             type: 'hello',
             stream_seq: 1,
-            vehicle_sil_gui: 5,
+            vehicle_sil_gui: 6,
             version: '0.1.0',
             instance: 'fault-tl-e2e',
             runtime: RUNTIME,

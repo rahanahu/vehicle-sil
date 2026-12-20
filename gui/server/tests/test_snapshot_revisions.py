@@ -30,7 +30,6 @@ def test_variable_snapshot_and_availability_capture_order():
     async def run():
         sent = []
         variables = Variables("inst-1", sent.extend)
-        variables.expect()
         schema = [{"name": "x", "type": "real", "role": "input", "availability": "active"}]
         variables.on_peers([PeerInfo("ECU", "incarnation", True, schema)], [])
         variables.on_synced()

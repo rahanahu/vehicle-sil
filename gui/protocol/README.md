@@ -18,7 +18,7 @@ The public specification of the HTTP and WebSocket API of the GUI server (`gui/s
 
 ## Versioning and compatibility
 
-The API version is `vehicle_sil_gui` (currently 5). The server writes it in the response of `GET api/app`, in the WebSocket `hello`, and in the line it prints when started with `--json`.
+The API version is `vehicle_sil_gui` (currently 6). The server writes it in the response of `GET api/app`, in the WebSocket `hello`, and in the line it prints when started with `--json`.
 
 | Change | Version | What a reader does |
 |---|---|---|
@@ -27,6 +27,7 @@ The API version is `vehicle_sil_gui` (currently 5). The server writes it in the 
 
 - What a reader ignores or passes on: unknown fields, unknown `type`s, unknown events (`event`), unknown `code`s, and unknown values of fields whose set of values can grow (`phase`, `state`, `result` and others).
 - On a version mismatch, waiting does not help, so the client does not reconnect. The library stops, with a `ProtocolError` for `api/app` and with `session.incompatible` for `hello`.
+- **Version 6 (from 5)**: the GUI server always runs with gRPC and a launcher with `control-server`, so `api/app` has no `variables` (`available`, `reason`) and the variable `state` has no `off`. The `--no-variables` option is gone. A version 5 client and a version 6 server refuse each other; update both together.
 - **What is received again**: if a WebSocket message is not valid JSON, or the core fields of the `hello` or `session` summary (`id`, `state`, `launcher`, `stop`) cannot be read, the reader cannot tell what was lost. It reconnects and receives everything again from `hello`. The summary is the source of truth. Each time this happens again in a row, the wait before reconnecting grows.
 - Launcher events (the contents of `event`) have the shape of the launcher's `serve [--once]` Events v4 stream (`vehicle_sil_events: 4` in `hello`; see [docs/simulation-events.md](../../docs/simulation-events.md)).
 - The launcher's objects (the check and the run result in the summary and in `api/check`, findings, launcher events) are relayed with every key. The client library types the keys that screens need and keeps the launcher's whole object in `raw` (see "The launcher's keys (`raw`)" in [docs/gui-client-low-level.md](../../docs/gui-client-low-level.md#the-launchers-keys-raw)).
@@ -79,7 +80,7 @@ Every `api/` request has these conditions:
 
 | Request | Response | Example |
 |---|---|---|
-| `GET api/app` | Information on the server and the launcher, whether variables can be read and written, limits | `app.json` |
+| `GET api/app` | Information on the server and the launcher, limits | `app.json` |
 | `GET api/configs` | The `.yaml` / `.yml` files under the root | `configs.json` |
 | `GET api/config?file=<configuration file>` | The text of the file and the SHA-256 of its bytes: `{file, text, stamp}` ("The text of a configuration file" below) | `config.json` |
 | `POST api/check` `{file, vehicle_sil_run_request, disable, enable, manual, record, record_after_fail_ms, record_events, record_can, can_max_bytes, scenario, case, after_scenario, variant, params, strict, connect, time_policy, speed, start_paused, stop_at_ms, late_tolerance_ms}` | `{file, disable, manual, scenario, exit_code, check}` | `check-*.json` |
@@ -117,7 +118,7 @@ Every `api/` request has these conditions:
 | `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | Decode a selected Raw CAN frame or reconstructed J1939 message against registered codecs on its bus (`CanCodecDecodeResponse`, including `codec_revision`) | — |
 | `POST api/can-codecs/decode-batch` `{items: [{kind: "raw" \| "j1939", ...}, ...], max_signals?: 1..64}` | Decode compact row summaries for up to 2,000 Raw CAN frame and/or reconstructed J1939 message rows in input order in one C ABI batch (`{codec_revision, items: [CanRowDecodeSummary \| null, ...]}`) | — |
 
-- The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), whether variables can be read and written (`variables`: `available`, and `reason` if not), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s`, and for live CAN trace `can` (`max_frames`, `max_frames_per_network`, `max_bytes`, `ws_batch_frames`, `ws_period_ms_min`, `ws_period_ms_default`, `ws_period_ms_max`) and others.
+- The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s`, and for live CAN trace `can` (`max_frames`, `max_frames_per_network`, `max_bytes`, `ws_batch_frames`, `ws_period_ms_min`, `ws_period_ms_default`, `ws_period_ms_max`) and others.
 - Each file in `api/configs` has `path` (relative to the root, separated by `/`), `modified`, `size` and `simulation` (whether it starts with `vehicle_sil_simulation`). The list as a whole has `truncated`.
 - `check` in the `api/check` response is the result of `check --json` as is. The response is 200 even if the check fails.
 - For `api/write`, see "ECU variables" below; for `api/runs/<run_id>/can/exports`, "Saved CAN log ASC export (`api/runs/<run_id>/can/exports`)"; for `api/can-monitor`, "Standalone external CAN monitor (`api/can-monitor`)"; for `api/can-codecs*`, "Runtime CAN/J1939 signal codecs (`api/can-codecs*`)"; for `api/scenarios` and `scenario`, "Scenarios"; for `api/recording`, "Recording actions (`api/recording`)"; for `api/timeline`, "Timeline of a scenario run (`api/timeline`)"; for `api/dashboard`, "Dashboard files". The `file` of `api/dashboard` goes through the same checks as for `api/check` (`invalid-path`, `outside-root`, `not-a-configuration`, `file-not-found`).
@@ -314,6 +315,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 | 502 | `write-failed` | `api/write`: the write did not reach the Control Server, or the connection broke before every target ECU queued it (once an operation number was assigned, `detail` holds `{operation, state: "sent"}`) |
 | 502 | `snapshot-failed` | `GET api/runs/<run_id>/snapshot`, `POST api/runs/<run_id>/step-and-read`: the Control Server could not serve the authoritative snapshot read (unavailable, refused, or single-peer payload too large), or declared variable availability could not be projected (on `step-and-read`, `detail` carries `StepAndReadErrorDetail` with `mutated`, any assigned `operation`, and confirmed window when post-step) |
 | 503 | `launcher-unusable` | The launcher cannot be used (the reason is in `launcher.problems` of `api/app`) |
+| 503 | `control-credentials` | `POST api/run`: the temporary file for the run's Control Server credentials could not be created (no space, or a temporary directory that cannot be written: set `TMPDIR`); no run was started (`detail` holds `{reason: "credentials-file", mutated: false}`) |
 | 503 | `check-busy` | Too many checks (and lists of `api/connections`, and saves) waiting, or waiting too long |
 | 503 | `write-busy` | `api/write`: 32 writes are already in flight, or an earlier write held submission for longer than `limits.write_timeout_s`, so this write was not sent |
 | 503 | `shutting-down` | The server is shutting down |
@@ -328,7 +330,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 
 - `api/check` (without `text`) and `api/run` share the run-intent fields: `file`, `$schema`, `vehicle_sil_run_request`, `scenario`, `case`, `after_scenario`, `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `variant`, `params`, `disable`, `enable`, `manual`, `strict`, `connect`, `time_policy`, `speed`, `start_paused`, `stop_at_ms` and `late_tolerance_ms`; `api/run` additionally accepts GUI-only `reset_from_current`, `requires_step0` and `if_current` (`{instance, run_id}`, which `api/check` refuses with 400 `invalid-field`). With `text`, `api/check` takes only `file`, `$schema`, `vehicle_sil_run_request`, `variant`, `strict` and `text`. `api/describe` takes `file` and `variant`. `POST api/config` takes `file`, `text` and `stamp` (`stamp` is required, and may be `null`). `POST api/scenario` takes `file`, `text` and optional `overwrite`. `api/connections` takes `file` and `network`. Any other field (a misspelled one, or a key of the launcher's side) and any `null` give 400 `invalid-field`, and the message names every unknown field and the fields the request takes, so that a field is never ignored without notice.
 - Fields covered by `invalid-field`: `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`, `if_current` (on `api/run`, and disallowed on `api/check`), `after_scenario` (also `"pause"` without `scenario` or together with `stop_at_ms`), `record`, `record_after_fail_ms`, `record_events`, `record_can`, `can_max_bytes`, `variant`, `params`, `enable`, `strict`, `connect`, `time_policy`, `network`, `force`, `disable`, `manual` (also the same name twice), `command`, `ms`, `at_ms`, `value`, `id`, `if_time_epoch`, `wait`, `wait_timeout_ms`, `run_id` and `instance` of `api/stop-session`, `api/time`, and `api/write`, `writes`, `at_ms` and `late` of `api/write`, and values that do not fit the variable's type or range. For a variable value, `detail` holds `{peer, name}`.
-- Case of `unsupported`: `api/write` sent when the launcher lacks `control-server`, or `POST api/can-monitor` when the launcher lacks `can-monitor`. (The server requires `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario` and `manual-participants` when it starts, so `api/time` has no such case.)
+- Case of `unsupported`: `POST api/can-monitor` when the launcher lacks `can-monitor`. (The server also refuses to start with a launcher that lacks `control-server`.) (The server requires `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario` and `manual-participants` when it starts, so `api/time` has no such case.)
 
 The example files. The GUI server's tests check the other codes.
 
@@ -545,7 +547,7 @@ If the launcher exits without writing `result`, the summary has `launcher.runnin
 
 ## ECU variables
 
-When the launcher has a Control Server (`variables.available` in `api/app`), the GUI server connects to it for each run and reads and writes the variables the ECUs declared. With a launcher without one, a GUI server without gRPC, or `--no-variables`, `variables.state` is `off` and `reason` gives the reason. Examples: `ws-variables.json` (list, watch, write before the start, stepping, end) and `ws-variables-failed.json` (cannot connect).
+The GUI server starts only with gRPC, matching generated stubs and a launcher whose `features` have `control-server`. It connects to the launcher's Control Server for each run and reads and writes the variables the ECUs declared. Without a run there is no summary (`session` is `null`), and the client library reports `run_id: null` with state `unknown`. Examples: `ws-variables.json` (list, watch, write before the start, stepping, end) and `ws-variables-failed.json` (cannot connect).
 
 ### State and list (`variables` in the summary, the `variables` notification)
 
@@ -554,7 +556,7 @@ When the launcher has a Control Server (`variables.available` in `api/app`), the
 | Field | Contents |
 |---|---|
 | `state` | The state of the variable feature (table below). Values may be added |
-| `reason` | The reason for `off`, `connecting` and `failed` (human-readable text, not localized; `null` if none) |
+| `reason` | The reason for `connecting` and `failed` (human-readable text, not localized; `null` if none) |
 | `peers` | `[{"name", "connected", "variables": [...]}]`. The participants the Control Server knows (also those without variables) |
 | `peers[].variables[]` | `{"name", "type", "role", "writable", "builtin", "unit", "min", "max", "step", "description", "enum", "availability"}` |
 | `peers_omitted`, `variables_omitted` | Numbers of participants and variables left out because a limit was exceeded |
@@ -564,12 +566,12 @@ When the launcher has a Control Server (`variables.available` in `api/app`), the
 
 | `state` | Meaning |
 |---|---|
-| `off` | This run has no variables |
 | `connecting` | Trying to connect to the Control Server (also while reconnecting after a disconnection) |
 | `ready` | Variables can be read and written |
 | `failed` | Could not connect, or was refused |
 | `ended` | The run ended. The last values read remain |
 
+- A run whose ECUs declare no variables is `ready` with empty lists. A reader does not take an unknown `state` (such as `off` from version 5) as `ready`.
 - For `ended`, `reason` is set only if the connection dropped before the run ended (the values may be older than the end).
 - `peers[].connected` tells whether that ECU is connected now.
 - `type` is `bool`, `integer`, `real` or `enum`.
@@ -877,11 +879,11 @@ What you can do while a scenario runs:
 | Action | Handling |
 |---|---|
 | Start paused (`start_paused: true`) | the launcher refuses it: 422 `check-failed` (`api/run`), a `usage` result (`api/check`) |
-| Read variables | Possible if the launcher's `features` have `control-server` |
+| Read variables | Possible |
 | `api/write` | Rejected with 409 `scenario-running` until a passed handover (`handed_over: true`) |
 | Time commands (`api/time`) and stop | Same as for a normal run |
 
-- With `control-server`, the server adds `--control` (the launcher also rejects writes during replay, and unlocks them after a passed handover). Without it, the server does not add `--control`, the variable state is `off`, and `reason` gives the reason.
+- The server always adds `--control` (the launcher also rejects writes during replay, and unlocks them after a passed handover).
 - Time commands and stop are written to the launcher's stdin. This is separate from `Pause`, `Step`, `SetSpeed` and the other calls that the Control Server refuses from clients while a scenario runs; the launcher accepts them.
 
 ### Scenario events and summary
@@ -924,7 +926,7 @@ For each run, the GUI server keeps the writes made through it (`api/write`) that
 
 | Field | Contents |
 |---|---|
-| `available` | Whether this run is recorded (`false` for a run without variables and for a scenario run; `reason` gives the reason) |
+| `available` | Whether this run is recorded (`false` for a scenario run; `reason` gives the reason) |
 | `reason` | Why `available` is `false`, or why `yaml` is `null` (no applied writes yet, for example) |
 | `writes` | Number of values in the YAML |
 | `steps` | Number of steps (`set`) |

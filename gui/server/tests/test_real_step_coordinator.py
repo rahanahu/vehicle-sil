@@ -25,19 +25,49 @@ LAUNCHER = os.environ.get("VEHICLE_SIL_GUI_LAUNCHER")
 EXAMPLES = examples_dir(LAUNCHER)
 
 
+def _launcher_control_error() -> str | None:
+    if not LAUNCHER or not Path(LAUNCHER).is_file():
+        return None
+    try:
+        version = subprocess.run([LAUNCHER, "version", "--json"], capture_output=True, text=True, timeout=30)
+    except OSError as exc:
+        return f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} cannot run version --json: {exc}"
+    if version.returncode != 0:
+        return f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} version --json failed (exit {version.returncode})"
+    try:
+        data = json.loads(version.stdout)
+    except ValueError as exc:
+        return f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} version --json returned invalid JSON: {exc}"
+    features = data.get("features") if isinstance(data, dict) else None
+    if not isinstance(features, list) or "control-server" not in features:
+        return (
+            f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} has no 'control-server' feature "
+            "(mandatory for GUI; build with -DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON)"
+        )
+    return None
+
+
+CONTROL_ERROR = _launcher_control_error()
+
+
 def _reason() -> str | None:
+    if CONTROL_ERROR is not None:
+        return None  # do not skip: fail explicitly via _require_control_launcher
     if not LAUNCHER or not Path(LAUNCHER).is_file():
         return "no real launcher: scripts/verify-gui.py --launcher <path>"
     if not usable(EXAMPLES):
         return f"no ecu_main example executables in {EXAMPLES}"
-    version = subprocess.run([LAUNCHER, "version", "--json"], capture_output=True, text=True, timeout=30)
-    if "control-server" not in json.loads(version.stdout).get("features", []):
-        return "the launcher has no control-server: build it with -DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON"
     return None
 
 
 REASON = _reason()
 pytestmark = pytest.mark.skipif(REASON is not None, reason=REASON or "")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_control_launcher() -> None:
+    if CONTROL_ERROR is not None:
+        pytest.fail(CONTROL_ERROR)
 
 
 async def _wait_ready_and_paused(c: Client, ws) -> None:
@@ -264,7 +294,6 @@ def test_real_launcher_if_time_epoch_cas_rejection(tmp_path: Path) -> None:
                 port=0,
                 token="real-cas-token",
                 stop_timeout_s=2.0,
-                variables=True,
             )
         )
         test_server = BoundTestServer(server)

@@ -14,7 +14,6 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn, Protocol, TypeVar
 
-from . import control
 from .contracts import MAX_ID, StepAndReadRequest, StepCoordinatorPhase
 from .refusal import Refused
 from .run_sink import Run
@@ -622,7 +621,7 @@ class StepCoordinator:
         """Single Run-owned execution for Stages 2-8; owns slot release exclusively in its `finally`."""
         try:
             baselines: BaselineMap = {}
-            if parsed_reads and run.variables.state != "off":
+            if parsed_reads:
                 readable_peers = list(
                     dict.fromkeys(
                         p
@@ -956,7 +955,7 @@ class StepCoordinator:
         if run.variables.closed or run.variables.state == "ended":
             self._fail_op(run, step, 409, "interrupted", "run ended before snapshot could be read",
                           phase="snapshot", reason="run-ended")
-        if run.variables.state == "off" or not parsed_reads:
+        if not parsed_reads:
             return {}
         merged: MergedSnapshot | None = None
         readable_peers = list(
@@ -1212,12 +1211,8 @@ class StepCoordinator:
                 f"the run {run.session.id} plays the scenario {run.session.scenario}: "
                 "variables cannot be written while it runs",
             )
-        if said is not None and said[0] != "no-control-server":
+        if said is not None:
             _fail(409, said[0], said[1], mutated=False, phase="validate")
-        if control.FEATURE not in run.features:
-            _fail(400, "unsupported",
-                  "the launcher of this run was built without a control server: its ECUs' variables cannot be written",
-                  mutated=False, phase="validate")
 
     @staticmethod
     def _event_paused_ns(ev: dict[str, Any]) -> int | None:

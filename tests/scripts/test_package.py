@@ -567,7 +567,15 @@ class PackageVerifyChecksTest(unittest.TestCase):
         starter.mkdir()
 
         response_holder: dict[str, tuple[int, bytes]] = {
-            "app": (200, json.dumps({"version": "0.7.0-rc.1", "launcher": {"usable": True}}).encode()),
+            "app": (
+                200,
+                json.dumps({
+                    "vehicle_sil_gui": 6,
+                    "version": "0.7.0-rc.1",
+                    "instance": "inst-1",
+                    "launcher": {"usable": True, "version": {"features": ["events", "control-server"]}},
+                }).encode(),
+            ),
         }
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -605,10 +613,16 @@ class PackageVerifyChecksTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
 
+        proto_holder = {"ver": 6}
+
         class FakeProc:
             def __init__(self):
                 self.pid = 999999
-                ready = json.dumps({"vehicle_sil_gui": 5, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"})
+                ready = json.dumps({
+                    "vehicle_sil_gui": proto_holder["ver"],
+                    "port": port,
+                    "url": f"http://127.0.0.1:{port}/#token=t",
+                })
                 self.stdout = io.StringIO(ready + "\n")
 
             def poll(self):
@@ -628,10 +642,24 @@ class PackageVerifyChecksTest(unittest.TestCase):
             finally:
                 step_ok.close()
 
+            # Legacy protocol v5 ready line must fail immediately
+            proto_holder["ver"] = 5
+            step_v5 = pkg_common.Step("test", "gui-v5")
+            try:
+                with self.assertRaises(pkg_common.StepFailed):
+                    pkg_verify.verify_gui(step_v5, tools, project, ["vehicle-sil-gui"], "0.7.0-rc.1", web=starter)
+            finally:
+                step_v5.close()
+            proto_holder["ver"] = 6
+
             # Failure modes for both --web and default modes
+            valid_launcher = {"usable": True, "version": {"features": ["events", "control-server"]}}
             bad_payloads = [
-                ("version_mismatch", json.dumps({"version": "0.6.0", "launcher": {"usable": True}}).encode()),
-                ("version_missing", json.dumps({"launcher": {"usable": True}}).encode()),
+                ("version_mismatch", json.dumps({"vehicle_sil_gui": 6, "version": "0.6.0", "launcher": valid_launcher}).encode()),
+                ("version_missing", json.dumps({"vehicle_sil_gui": 6, "launcher": valid_launcher}).encode()),
+                ("protocol_mismatch", json.dumps({"vehicle_sil_gui": 5, "version": "0.7.0-rc.1", "launcher": valid_launcher}).encode()),
+                ("legacy_variables_key", json.dumps({"vehicle_sil_gui": 6, "version": "0.7.0-rc.1", "launcher": valid_launcher, "variables": {"available": True}}).encode()),
+                ("missing_control_feature", json.dumps({"vehicle_sil_gui": 6, "version": "0.7.0-rc.1", "launcher": {"usable": True, "version": {"features": ["events"]}}}).encode()),
                 ("non_dict_json", b"[]"),
                 ("invalid_json", b"{bad"),
             ]
@@ -795,7 +823,7 @@ class PackageModularizationTest(unittest.TestCase):
             "vehicle-sil-gui-ui.mjs": b"export { createWaveforms } from './chunks/chunk-AbCd1234.mjs';\n",
             "vehicle-sil-gui-can.mjs": b"export { exportCan } from './chunks/chunk-AbCd1234.mjs';\n",
             "vehicle-sil-gui-low.mjs": b"export { createClient } from './chunks/chunk-AbCd1234.mjs';\n",
-            "vehicle-sil-gui-protocol.mjs": b"export const PROTOCOL_VERSION = 5;\n",
+            "vehicle-sil-gui-protocol.mjs": b"export const PROTOCOL_VERSION = 6;\n",
             "vehicle-sil-gui-elements.mjs": b"// elements\n",
             "vehicle-sil-gui-panel.mjs": b"export const definePanel = () => {};\n",
             "vehicle-sil-elements.css": b"[hidden] { display: none !important; }\n",
@@ -816,6 +844,12 @@ class PackageModularizationTest(unittest.TestCase):
         requested_vsil: list[str] = []
         omitted: set[str] = set()
         expose_manifest = False
+        smoke_calls: list[str] = []
+        smoke_state: dict[str, object] = {
+            "variables_state": "ready",
+            "all_writes_applied": True,
+            "speed_val": 1800,
+        }
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
@@ -847,9 +881,31 @@ class PackageModularizationTest(unittest.TestCase):
                         self.end_headers()
                 elif self.path == "/api/app":
                     payload = {
+                        "vehicle_sil_gui": 6,
                         "version": "0.11.0",
-                        "launcher": {"usable": True, "path": str(launcher_path)},
-                        "variables": {"available": True},
+                        "instance": "inst-1",
+                        "launcher": {
+                            "usable": True,
+                            "path": str(launcher_path),
+                            "version": {"features": ["events", "stdin-commands", "control-server"]},
+                        },
+                    }
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode())
+                elif self.path == "/api/session":
+                    smoke_calls.append("session")
+                    payload = {
+                        "instance": "inst-1",
+                        "session": {
+                            "id": "inst-1-1",
+                            "state": "running",
+                            "launcher_state": {"paused_at_ns": 0},
+                            "variables": {
+                                "state": smoke_state["variables_state"],
+                                "peers": [{"name": "Engine", "connected": True}],
+                            },
+                        },
                     }
                     self.send_response(200)
                     self.end_headers()
@@ -866,6 +922,28 @@ class PackageModularizationTest(unittest.TestCase):
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(json.dumps({"exit_code": 0}).encode())
+                elif self.path == "/api/run":
+                    smoke_calls.append("run")
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"run_id": "inst-1-1", "instance": "inst-1"}).encode())
+                elif self.path == "/api/runs/inst-1-1/step-and-read":
+                    smoke_calls.append("step-and-read")
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "status": "ok",
+                        "all_writes_applied": smoke_state["all_writes_applied"],
+                        "readings": {
+                            "throttle": {"status": "observed", "value": 50},
+                            "speed": {"status": "observed", "value": smoke_state["speed_val"]},
+                        },
+                    }).encode())
+                elif self.path == "/api/stop-session":
+                    smoke_calls.append("stop-session")
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"run_id": "inst-1-1", "instance": "inst-1"}).encode())
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -883,7 +961,7 @@ class PackageModularizationTest(unittest.TestCase):
         class FakeProc:
             def __init__(self):
                 self.pid = 999999
-                ready = json.dumps({"vehicle_sil_gui": 5, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"})
+                ready = json.dumps({"vehicle_sil_gui": 6, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"})
                 self.stdout = io.StringIO(ready + "\n")
 
             def poll(self):
@@ -905,6 +983,27 @@ class PackageModularizationTest(unittest.TestCase):
                 requested_vsil,
                 [*pkg_common.CLIENT_BUNDLES, chunk_rel, pkg_common.CLIENT_MANIFEST, "chunks/chunk-deadbeef.mjs"],
             )
+            self.assertEqual(smoke_calls, ["run", "session", "step-and-read", "stop-session"])
+
+            # Control smoke failure cases must fail and still attempt stop-session cleanup.
+            for label, override in (
+                ("variables_off", {"variables_state": "off"}),
+                ("variables_failed", {"variables_state": "failed"}),
+                ("write_not_applied", {"all_writes_applied": False}),
+                ("speed_too_low", {"speed_val": 800}),
+            ):
+                with self.subTest(smoke_fail=label):
+                    smoke_calls.clear()
+                    saved = dict(smoke_state)
+                    smoke_state.update(override)
+                    step_fail = pkg_common.Step("test", f"gui-smoke-{label}")
+                    try:
+                        with self.assertRaises(pkg_common.StepFailed):
+                            pkg_verify.verify_gui(step_fail, tools, project, ["vehicle-sil-gui"], "0.11.0", web=None)
+                    finally:
+                        step_fail.close()
+                        smoke_state.update(saved)
+                    self.assertIn("stop-session", smoke_calls)
 
             omitted.add("panel.d.ts")
             step_missing = pkg_common.Step("test", "gui-vsil-missing")

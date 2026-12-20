@@ -14,7 +14,7 @@ _M = TypeVar("_M", bound=ContractModel)
 
 
 class ErrorCode(StrEnum):
-    """Stable lowercase-hyphenated error codes across HTTP and WebSocket protocol v5."""
+    """Stable lowercase-hyphenated error codes across HTTP and WebSocket protocol v6."""
 
     http_status: int | None
 
@@ -96,6 +96,7 @@ class ErrorCode(StrEnum):
     SNAPSHOT_FAILED = ("snapshot-failed", 502)
     # HTTP 503
     LAUNCHER_UNUSABLE = ("launcher-unusable", 503)
+    CONTROL_CREDENTIALS = ("control-credentials", 503)
     CHECK_BUSY = ("check-busy", 503)
     WRITE_BUSY = ("write-busy", 503)
     SHUTTING_DOWN = ("shutting-down", 503)

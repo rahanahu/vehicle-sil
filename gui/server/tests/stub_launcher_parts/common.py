@@ -13,7 +13,7 @@ from vehicle_sil_gui import __version__
 DEFAULT_FEATURES = [
     "events", "stdin-commands", "request", "check-variables", "speed", "start-paused",
     "time-commands", "stdin-run-until", "state", "control-links", "scenario",
-    "manual-participants", "timeline", "run-stop-at", "scenario-end-ms", "scenario-handover",
+    "manual-participants", "control-server", "timeline", "run-stop-at", "scenario-end-ms", "scenario-handover",
     "scenario-cases", "scenario-templates",
     "connections", "connect", "check-text", "compare-commands", "serve", "check-file-only",
     "serve-prepare", "control-metrics", "external-registry", "record-signals", "record-after-fail",

@@ -54,7 +54,6 @@ async def _run_with_real_launcher(tmp_path: Path, talk) -> None:
             launcher=Launcher(Path(LAUNCHER)),
             port=0,
             token=token,
-            variables=False,
             stop_timeout_s=5.0,
         )
     )

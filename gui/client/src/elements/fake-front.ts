@@ -323,7 +323,7 @@ export function fakeFront(): FakeFront {
   const limits = new Cell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
   const variablesState = new Cell<VariablesState>({
     run_id: null,
-    status: 'off',
+    status: 'unknown',
     reason: null,
     peers: [],
     availability: new Map(),

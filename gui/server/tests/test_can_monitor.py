@@ -746,7 +746,6 @@ def test_can_monitor_active_all_five_guards_and_toctou_prepare_release(monkeypat
 
             # Guard 2: monitor activates during ensure_usable() inside prepare()
             real_ensure = env.server.runs.ensure_usable
-            real_no_vars = env.server.runs._no_variables
             real_rt_prepare = env.server.runs.runtime.prepare
             released: list[str] = []
 
@@ -764,18 +763,6 @@ def test_can_monitor_active_all_five_guards_and_toctou_prepare_release(monkeypat
             st2, body2 = await env.client.post("api/prepare", {"file": "simulation.yaml"})
             assert st2 == 409 and body2["error"]["code"] == "can-monitor-active"
             monkeypatch.setattr(env.server.runs, "ensure_usable", real_ensure)
-
-            # Guard 3: monitor activates during _no_variables() inside prepare()
-            async def activate_in_no_vars():
-                res = await real_no_vars()
-                monitor_active[0] = True
-                return res
-
-            monitor_active[0] = False
-            monkeypatch.setattr(env.server.runs, "_no_variables", activate_in_no_vars)
-            st3, body3 = await env.client.post("api/prepare", {"file": "simulation.yaml"})
-            assert st3 == 409 and body3["error"]["code"] == "can-monitor-active"
-            monkeypatch.setattr(env.server.runs, "_no_variables", real_no_vars)
 
             # Guard 4: monitor activates during runtime.prepare() -> 409 can-monitor-active + release_config()
             async def activate_in_rt_prepare(*args, **kwargs):

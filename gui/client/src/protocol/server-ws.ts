@@ -109,7 +109,7 @@ export interface OperationReport {
 
 /** `variables` of the summary: state of the variable API, variables per participant, recent operations. */
 export interface VariablesSummary {
-  state: Open<'off' | 'connecting' | 'ready' | 'failed' | 'ended'>;
+  state: Open<'connecting' | 'ready' | 'failed' | 'ended'>;
   reason: string | null;
   peers: { name: string; connected: boolean; variables: VariableSummary[] }[];
   peers_omitted: number;

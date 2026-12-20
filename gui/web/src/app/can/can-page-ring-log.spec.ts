@@ -83,7 +83,7 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     await settle();
 
-    // Even BEFORE /can/summary responds (startup window / --no-variables), ZERO false red drop banner!
+    // Even BEFORE /can/summary responds (startup window), ZERO false red drop banner!
     expect(byId('can-dropped-banner')).toBeNull();
     expect(text('can-total-frames')).toContain('4500');
 

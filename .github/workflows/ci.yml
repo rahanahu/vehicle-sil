@@ -500,8 +500,8 @@ jobs:
         run: |
           cmake --preset linux-gcc-release -DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON -DVEHICLE_SIL_TEST_FETCHCONTENT=ON -DCMAKE_C_FLAGS_DEBUG=-g1 -DCMAKE_CXX_FLAGS_DEBUG=-g1
           python3 scripts/verify.py linux-gcc-release --no-configure --tests '^fetchcontent\.template$' --tag ci-fetchcontent
-      # The GUI's Events v4 contract against a non-control launcher build (linux-gcc-control runs the full
-      # test_real_launcher.py and test_real_variables.py suites).
+      # Raw launcher Events v4 contract parity against a non-control launcher build (no GUI server;
+      # linux-gcc-control runs the full GUI server test_real_launcher.py and test_real_variables.py suites).
       - name: The GUI's Events v4 contract against this launcher
         if: matrix.preset == 'linux-gcc-debug' && needs.changes.outputs.ctest_filter == ''
         run: >-
@@ -1098,6 +1098,7 @@ jobs:
       - name: Workbench (build and browser tests)
         if: needs.changes.outputs.docs_only != 'true'
         env:
+          VEHICLE_SIL_GUI_REQUIRE_CONTROL: "1"
           VEHICLE_SIL_GUI_UV_NO_SYNC: "1"
         run: python3 scripts/verify-web.py --skip-install --workbench --no-wait --tag ci-workbench
       # Only documents changed, and one of them is read by the timeline element's test (the `gui_doc_reads` list of
@@ -1214,6 +1215,7 @@ jobs:
         run: uv sync --locked
       - name: Screen end-to-end tests
         env:
+          VEHICLE_SIL_GUI_REQUIRE_CONTROL: "1"
           VEHICLE_SIL_GUI_UV_NO_SYNC: "1"
         run: python3 scripts/verify-web.py --only build,bundle,e2e --no-wait --tag ci-web
       - name: End-to-end test timing summary

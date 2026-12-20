@@ -345,7 +345,7 @@ def test_run_finish_without_process_exit_closes_variables(tmp_path: Path) -> Non
             creds = run.spec.credentials
             assert creds is not None and creds.is_file()
 
-            run.emit("control_server", address="127.0.0.1:50051", tls=False)
+            run.emit("control_server", address="127.0.0.1:50051", tls=False, credentials=True)
             await sock.until(is_variables("ready"))
             assert not creds.exists()
             assert len(sources) == 1 and not sources[0].closed
@@ -543,10 +543,10 @@ def test_shutdown_waits_for_prestart_gate_buffered_finish_and_cleanup(tmp_path: 
             release = asyncio.Event()
             orig_close_variables = app.server.runs._close_variables
 
-            async def gated_close_variables(run) -> None:
+            async def gated_close_variables(run, **kwargs) -> None:
                 entered.set()
                 await release.wait()
-                await orig_close_variables(run)
+                await orig_close_variables(run, **kwargs)
 
             app.server.runs._close_variables = gated_close_variables  # type: ignore[method-assign]
 
@@ -635,14 +635,14 @@ def test_send_time_run_until_unsettles_variables(tmp_path: Path) -> None:
 
     async def main() -> None:
         src = _PausedSource()
-        async with in_process_gui(root, variables=True, source=lambda _a, _t: src) as app:
+        async with in_process_gui(root, source=lambda _a, _t: src) as app:
             st, run_body = await app.client.post("api/run", {"file": "simple.yaml", "start_paused": True})
             assert st == 200
             rid = run_body["run_id"]
             target = {"run_id": rid, "instance": app.server.instance}
             run = app.server.runs.current
             assert run is not None
-            app.runtime.runs[0].emit("control_server", address="127.0.0.1:12345")
+            app.runtime.runs[0].emit("control_server", address="127.0.0.1:12345", tls=False, credentials=True)
             assert run.variables.state == "ready"
 
             # First refresh settles the paused snapshot so standing-read throttling activates.

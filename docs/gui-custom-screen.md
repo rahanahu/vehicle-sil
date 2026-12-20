@@ -568,7 +568,7 @@ Each entry in `front.controls` (`start`, `stop`, `force_stop`, `pause`, `resume`
 | `unsupported` | Client | `pause`, `resume`, `step`, `run_until`, `speed` (and variable `write`) | The launcher has not yet sent a `state` event for this run, or its `state.allowed` has no entry for the operation. |
 | `refused` | Client (fallback) | Any | Fallback code if a server or launcher `allowed` entry returned `ok: false` without a `reason` code. |
 
-On variable writes (`front.variable(ref).get().why.code` / `state.allowed.write`), the launcher also emits `scenario-running` (while a scenario runs prior to a passed `after_scenario: 'pause'` handover) and `no-control-server` (when the run has no Control Server). Commands sent with invalid arguments can also be refused by the launcher with `out-of-range`, `missing-argument`, or `not-a-time-command` (see "[Reason codes](simulation-events.md#reason-codes)" in `simulation-events.md`).
+On variable writes (`front.variable(ref).get().why.code` / `state.allowed.write`), the launcher also emits `scenario-running` (while a scenario runs prior to a passed `after_scenario: 'pause'` handover) and `no-control-server` (when a launcher run has no Control Server; every run that the GUI server starts has one, so a screen does not normally see it). Commands sent with invalid arguments can also be refused by the launcher with `out-of-range`, `missing-argument`, or `not-a-time-command` (see "[Reason codes](simulation-events.md#reason-codes)" in `simulation-events.md`).
 
 **`controls.*.caution.code` (when `ok` is `true`, but something is worth warning about):**
 

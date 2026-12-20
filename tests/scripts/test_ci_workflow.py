@@ -88,7 +88,16 @@ class AllChecks(unittest.TestCase):
 
     def test_every_real_launcher_server_test_matches_control_filter(self):
         step = next(s for s in JOBS["linux"]["steps"] if s.get("name") == "The GUI server against this launcher")
+        self.assertEqual(step.get("if"), "matrix.preset == 'linux-gcc-control'")
         self.assertIn("-k test_real_", step["run"])
+        self.assertIn("--launcher build/linux-gcc-control/tools/launch/vehicle_sil_launch", step["run"])
+        # Independent raw-launcher Events v4 parity stays on linux-gcc-debug without starting vehicle-sil-gui.
+        events_step = next(
+            s for s in JOBS["linux"]["steps"] if s.get("name") == "The GUI's Events v4 contract against this launcher"
+        )
+        self.assertIn("matrix.preset == 'linux-gcc-debug'", events_step["if"])
+        self.assertIn("test_real_launcher_events_v4_contract_and_stub_parity", events_step["run"])
+        self.assertNotIn("verify-gui.py", events_step["run"])
         tests_dir = ROOT / "gui" / "server" / "tests"
         for path in sorted(tests_dir.rglob("test_*.py")):
             if path.relative_to(tests_dir).as_posix() == "test_example_client.py":
@@ -191,6 +200,8 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertIn("--junitxml=build/logs/ci-example.junit.xml", example_step["run"])
         workbench_step = next(s for s in gui_steps if s.get("name") == "Workbench (build and browser tests)")
         self.assertIn("scripts/verify-web.py --skip-install --workbench", workbench_step["run"])
+        self.assertEqual(workbench_step["env"]["VEHICLE_SIL_GUI_REQUIRE_CONTROL"], "1")
+        self.assertEqual(e2e_web_step["env"]["VEHICLE_SIL_GUI_REQUIRE_CONTROL"], "1")
         gui_all_runs = "\n".join(str(s.get("run", "")) for s in gui_steps)
         for doc_cmd in (
             "npm run format:check",
