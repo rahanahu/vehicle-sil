@@ -442,6 +442,16 @@ export class RunPage {
     const scCase = sc.case ?? null;
     const chosenCase = this.caseChoice() ?? null;
     if (scCase === chosenCase) return sc;
+    const cached = this.runCommands.lastCheckedScenario();
+    if (
+      cached !== null &&
+      cached.file === this.draftConfigFile() &&
+      cached.scenario === this.effectiveScenario() &&
+      cached.case === chosenCase &&
+      cached.data === sc
+    ) {
+      return sc;
+    }
     if (this.draftCheck().status === 'deferred' || scCase !== null) return null;
     return sc;
   });

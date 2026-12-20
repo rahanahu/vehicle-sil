@@ -116,11 +116,10 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     const path = e.composedPath();
     const direct = path.includes(button);
     const label = direct ? undefined : pressedLabel(path, button);
+    pointer = undefined;
     if (direct || label) {
       if (alive()) beforeCapture?.();
       pointer = { pin: capture(), id: e instanceof PointerEvent ? e.pointerId : undefined, label };
-    } else {
-      pointer = undefined;
     }
   };
   const cancel = (e: PointerEvent) => {
@@ -137,6 +136,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
       return;
     }
     clearKeyExpiry();
+    key = undefined;
     if (alive()) beforeCapture?.();
     key = { source: e.key, pin: capture() };
     if (e.key === ' ') spaceHeld = true;

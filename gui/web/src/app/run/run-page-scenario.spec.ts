@@ -1360,6 +1360,123 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       expect(commands.draft.get().validation.paramInvalid).toBe(false);
     });
 
+    it('keeps parameter panel mounted and recoverable on invalid edit and FreeRun toggle when config supplies a default case (U07)', async () => {
+      const scenario = harness.scenarioPath();
+      const defaultCaseCheck = (countValue: number, from: string) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'fails',
+            case: 'fast',
+            cases: [
+              { name: 'fast', only: null },
+              { name: 'slow', only: null },
+            ],
+            steps: 1,
+            params: [{ name: 'count', value: countValue, from }],
+            param_meta: [{ name: 'count', type: 'integer' }],
+          },
+        });
+
+      const fixture = await openWithFiles();
+      const commands = TestBed.inject(RunCommands);
+      await passCheck();
+
+      // Select scenario without picking an explicit case (selection.case === null, check.scenario.case === 'fast')
+      harness.runPage<Page>(fixture).selectScenario(scenario);
+      (await checkRequest()).flush(defaultCaseCheck(10, 'scenario'));
+      await settle();
+      expect(commands.draft.get().selection.case).toBeNull();
+      expect(element<HTMLInputElement>(fixture, 'param-input-count').value).toBe('10');
+
+      // Typing an unsafe integer must NOT unmount the parameter panel or deadlock paramInvalid
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '9007199254740993');
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(commands.draft.get().checkRequest).toBeNull();
+      expect(element(fixture, 'scenario-params-panel')).toBeTruthy();
+      expect(element<HTMLInputElement>(fixture, 'param-input-count').value).toBe(
+        '9007199254740993',
+      );
+      expect(element(fixture, 'param-error-count')).toBeTruthy();
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+
+      // Toggling FreeRun ON (with FreeRun check completing) -> OFF keeps the panel rendered and blocked
+      commands.draft.setFreeRun(true);
+      const freeReq = await checkRequest();
+      expect(body(freeReq)['scenario']).toBeUndefined();
+      freeReq.flush(checkWith({ scenario: null }));
+      await settle();
+
+      commands.draft.setFreeRun(false);
+      await advance(500);
+      await settle();
+      expect(harness.http.match('api/check')).toHaveLength(0);
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(element(fixture, 'scenario-params-panel')).toBeTruthy();
+      expect(element<HTMLInputElement>(fixture, 'param-input-count').value).toBe(
+        '9007199254740993',
+      );
+      expect(element(fixture, 'param-error-count')).toBeTruthy();
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+
+      // Recovering to valid integer re-enables auto-check and Start cleanly
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '25');
+      const recovered = await checkRequest();
+      expect(body(recovered)['params']).toEqual({ count: 25 });
+      recovered.flush(defaultCaseCheck(25, 'request'));
+      await settle();
+      expect(commands.draft.get().validation.paramInvalid).toBe(false);
+      expect(disabled(button(fixture, 'start'))).toBe(false);
+    });
+
+    it('clears paramInvalid and resumes auto-check when draft.update({ params }) is called externally while RunPage is unmounted (U07)', async () => {
+      const scenario = harness.scenarioPath();
+      const scenarioCheck = (countValue: number, from: string) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'fails',
+            case: null,
+            cases: [],
+            steps: 1,
+            params: [{ name: 'count', value: countValue, from }],
+            param_meta: [{ name: 'count', type: 'integer' }],
+          },
+        });
+
+      const fixture = await openWithFiles();
+      const commands = TestBed.inject(RunCommands);
+      await passCheck();
+
+      harness.runPage<Page>(fixture).selectScenario(scenario);
+      (await checkRequest()).flush(scenarioCheck(10, 'default'));
+      await settle();
+
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '20');
+      const validReq = await checkRequest();
+      validReq.flush(scenarioCheck(20, 'request'));
+      await settle();
+
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '9007199254740993');
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(commands.paramDrafts()).toEqual({ count: '9007199254740993' });
+
+      // Unmount RunPage (e.g. navigated to /design or /variables), then update params externally
+      fixture.destroy();
+      commands.draft.update({ params: { count: 40 } });
+
+      expect(commands.paramDrafts()).toEqual({});
+      expect(commands.draft.get().validation.paramInvalid).toBe(false);
+      expect(commands.draft.get().checkRequest).not.toBeNull();
+
+      const externalReq = await checkRequest();
+      expect(body(externalReq)['params']).toEqual({ count: 40 });
+      externalReq.flush(scenarioCheck(40, 'request'));
+      await settle();
+      expect(commands.draft.get().startRefusal).toBeNull();
+      expect(commands.draft.get().canStart).toBe(true);
+    });
+
     it('restores carried preferred speed without sending POST /api/time when WS is active before RunPage mounts', async () => {
       sessionStorage.setItem(
         'vehicle-sil-gui-carry',

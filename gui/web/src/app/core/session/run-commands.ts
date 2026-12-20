@@ -382,6 +382,10 @@ export class RunCommands {
       ) {
         lastSyncedParams = selection.params;
         if (Object.keys(this.paramDrafts()).length > 0) this.paramDrafts.set({});
+        if (validation.paramInvalid) {
+          this.draft.setValidation({ paramInvalid: false });
+          return;
+        }
       } else {
         lastSyncedParams = selection.params;
       }
