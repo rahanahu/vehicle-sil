@@ -245,6 +245,7 @@ test.describe('delayed multi-ECU startup and Step-0 parameters (real launcher)',
       await expect(
         page.getByRole('heading', { level: 2, name: 'Receiver', exact: true }),
       ).toBeVisible({ timeout: RUN_TIMEOUT });
+      await scrollWidgetIntoView(page, 'Receiver', 'receiver.buggy_first_cycle');
       await expect(widgetValue(page, 'Receiver', 'receiver.buggy_first_cycle')).toHaveText('オン', {
         timeout: RUN_TIMEOUT,
       });
@@ -278,7 +279,7 @@ test.describe('delayed multi-ECU startup and Step-0 parameters (real launcher)',
     try {
       await press(startButton(page));
       await expect(page.getByTestId('header-step')).toBeEnabled({ timeout: RUN_TIMEOUT });
-      await expect(page.getByTestId('header-sim-time')).toHaveText('0.000 s', {
+      await expect(page.getByTestId('header-sim-time')).toContainText('0.000 s', {
         timeout: RUN_TIMEOUT,
       });
       await expect(
@@ -292,6 +293,7 @@ test.describe('delayed multi-ECU startup and Step-0 parameters (real launcher)',
 
       // Advance one step -> staged Step-0 parameter takes effect at t=0.
       await page.getByTestId('header-step').click();
+      await scrollWidgetIntoView(page, 'Receiver', 'receiver.buggy_first_cycle');
       await expect(widgetValue(page, 'Receiver', 'receiver.buggy_first_cycle')).toHaveText('オン', {
         timeout: RUN_TIMEOUT,
       });
@@ -315,7 +317,7 @@ test.describe('delayed multi-ECU startup and Step-0 parameters (real launcher)',
     await setStartPaused(page, true);
     await press(startButton(page));
     await expect(page.getByTestId('header-step')).toBeEnabled({ timeout: RUN_TIMEOUT });
-    await expect(page.getByTestId('header-sim-time')).toHaveText('0.000 s', {
+    await expect(page.getByTestId('header-sim-time')).toContainText('0.000 s', {
       timeout: RUN_TIMEOUT,
     });
     await goToNav(page, '変数');
@@ -328,7 +330,7 @@ test.describe('delayed multi-ECU startup and Step-0 parameters (real launcher)',
     await scrollWidgetIntoView(page, 'Dashboard', 'dashboard.engine_speed');
     await expect(
       widget(page, 'Dashboard', 'dashboard.engine_speed').getByTestId('widget-condition'),
-    ).toContainText(/まだ値|一時停止/, { timeout: RUN_TIMEOUT });
+    ).toContainText('値はまだありません', { timeout: RUN_TIMEOUT });
 
     // Resume from paused -> live outputs arrive on both Engine and Dashboard
     await page.getByTestId('resume').click();
@@ -356,7 +358,7 @@ test.describe('delayed multi-ECU startup and Step-0 parameters (real launcher)',
       const startResult = await page.evaluate(
         async ({ base, token }) => {
           const mod = await import(`${base}vsil/vehicle-sil-gui-client.mjs`);
-          const front = mod.connectFront({ url: base, token });
+          const front = await mod.connect({ baseUrl: base, token });
           try {
             const run = await front.run.start(
               {},

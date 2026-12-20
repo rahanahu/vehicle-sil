@@ -477,6 +477,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           variables: {
             state: 'ready',
             reason: null,
+            initial: { state: 'ready' },
             peers: [],
             peers_omitted: 0,
             variables_omitted: 0,
