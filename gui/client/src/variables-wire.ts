@@ -3,7 +3,6 @@ import { Unreadable, readOperationReport, readVariablesReport } from './protocol
 import type { VariableAvailability } from './protocol';
 import { lenient } from './protocol/read';
 import {
-  NO_VARIABLES,
   OperationPeer,
   OperationView,
   VariableInfo,
@@ -139,15 +138,9 @@ export function failedWriteError(outcome: OperationView): WriteError {
   );
 }
 
-/** Reads `variables` of a summary. Unreadable parts are skipped as if absent (additions are compatible). */
+/** Strictly reads `variables` of a summary. Throws `ProtocolError` on malformed `initial`, `step0_eligible`, or broken members. */
 export function readVariables(value: unknown, runId: string | null): VariablesState {
-  const u = new Unreadable('variables');
-  const summary = lenient(
-    (v) => readVariablesReport(v, 'variables', u),
-    null,
-    u,
-  )(value, 'variables');
-  if (!summary) return { ...NO_VARIABLES, run_id: runId };
+  const summary = readVariablesReport(value, 'variables');
   const peers: VariablePeer[] = [];
   const availability = new Map<string, Map<string, VariableAvailability>>();
   for (const p of summary.peers) {
@@ -158,12 +151,18 @@ export function readVariables(value: unknown, runId: string | null): VariablesSt
       states.set(info.name, state);
     }
     availability.set(p.name, states);
-    peers.push({ name: p.name, connected: p.connected, variables });
+    peers.push({
+      name: p.name,
+      connected: p.connected,
+      step0_eligible: p.step0_eligible,
+      variables,
+    });
   }
   return {
     run_id: runId,
     status: summary.state,
     reason: summary.reason,
+    initial: summary.initial,
     peers,
     availability,
     peers_omitted: summary.peers_omitted,

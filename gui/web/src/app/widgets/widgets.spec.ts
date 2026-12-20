@@ -122,7 +122,7 @@ describe('variable widgets', () => {
       run_id: '1',
       variables: {
         ...variables(),
-        peers: [{ name: 'Engine', connected: false, variables: SCHEMA }],
+        peers: [{ name: 'Engine', connected: false, step0_eligible: true, variables: SCHEMA }],
       },
     });
     expect(text(fixture, 'widget-condition')).toBe('⚠ 古い値: ECU がつながっていません');

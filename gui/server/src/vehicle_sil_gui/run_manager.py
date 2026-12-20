@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import logging
 import threading
 import time
@@ -70,7 +71,6 @@ from .run_state import (
     expected_peers as _expected_peers,
     extract_preflight_timing,
     first_finding_summary as _first_finding_summary,
-    has_run_active_event,
     is_failed_run as _is_failed_run,
     launcher_refusal,
     needs_run_metadata,
@@ -1350,7 +1350,7 @@ class RunManager:
             await asyncio.shield(self._discard_failed_start(run))
             raise Refused(503, "shutting-down", "the GUI server is stopping: the run that was starting is stopped")
         if isinstance(st.passed_check, dict):
-            run.variables.set_expected_peers(_expected_peers(st.passed_check))
+            run.variables.set_final_read_peers_hint(_expected_peers(st.passed_check))
             return st.passed_check
         return None
 
@@ -1601,7 +1601,10 @@ class RunManager:
         operation = run.variables.operations.get(seq)
         peers = operation["peers"] if operation is not None else {}
         all_queued = all(peers.get(peer, {}).get("state") in ("queued", "applied") for peer, _, _ in writes)
-        return {"run_id": run_id, "operation": seq, "all_queued": all_queued}
+        response: dict[str, Any] = {"run_id": run_id, "operation": seq, "all_queued": all_queued}
+        if operation is not None:
+            response["operation_record"] = copy.deepcopy(operation)
+        return response
 
     # ------------------------------------------------------------ variables, events, helpers
 
@@ -1708,7 +1711,7 @@ class RunManager:
 
     def _dispatch_messages(self, session: Session, messages: list[dict], run: Run | None) -> bool:
         # session.feed_event() has already stamped stream_seq on `messages`; broadcast them
-        # before any side-effect (such as on_run_active()) that may emit follow-up frames.
+        # before any follow-up side-effects that may emit additional frames.
         sent = self._hub.broadcast(messages, session.log_key)
         for m in messages:
             if m["type"] != "event":
@@ -1727,13 +1730,11 @@ class RunManager:
                 if type(sim_ms) is int:
                     session.can_trace.close_open_spans(sim_ms * 1_000_000)
         if run is not None:
-            if has_run_active_event(messages):
-                run.variables.on_run_active()
             for m in messages:
                 if m["type"] != "event":
                     continue
                 if m["event"]["event"] == "check":
-                    run.variables.set_expected_peers(_expected_peers(m["event"].get("check")))
+                    run.variables.set_final_read_peers_hint(_expected_peers(m["event"].get("check")))
                 elif m["event"]["event"] == control.EVENT:
                     self._control_started(run, m["event"])
                 elif (

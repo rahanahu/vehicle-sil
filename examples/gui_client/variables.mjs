@@ -17,7 +17,7 @@
 //   --expect <peer> <variable>=<value>   the variable to check after advancing
 //   --step <ms>                          the virtual time to advance (default 500)
 //
-// The GUI server (protocol 6) starts only with gRPC and a launcher that has a Control Server, so every run has
+// The GUI server (protocol 7) starts only with gRPC and a launcher with Control Server (`control-server`, `initial-control-v1`), so every run has
 // variables. If the run cannot connect to its Control Server (variables state failed or ended before ready), the
 // example prints why and exits with code 1.
 //

@@ -7,6 +7,7 @@ import {
   FrontActions,
   type WaitSyncResult,
   actionError,
+  guardedTimeOptions,
   validateRunActionOptions,
 } from './front-actions';
 import { Snapshot, linkOf, linkProblem, resultFor, sameData, simMsOf } from './front-compose';
@@ -25,6 +26,7 @@ import {
   assertParameterMeta,
   isActiveRunState,
   parseStagedParameters,
+  validateStagedBatchForRun,
 } from './front-staged';
 import {
   type AbortSignalLike,
@@ -92,7 +94,7 @@ import {
   sameOptionalRunTarget,
   sameRunTarget,
 } from './session';
-import { type SessionView, isHolding, isRunActive, runOutcome } from './session-state';
+import { type SessionView, isRunActive, runOutcome } from './session-state';
 import {
   type ErrorSink,
   type Readable,
@@ -101,7 +103,13 @@ import {
   subscribeReadable,
 } from './values';
 import { IDLE_WRITE_STATUS, type WriteValue } from './variable-state';
-import { type OperationView, type VariableRef, isAbortSignalLike } from './variables';
+import {
+  type InternalQueuedOperation,
+  GET_LAST_OPERATION,
+  type OperationView,
+  type VariableRef,
+  isAbortSignalLike,
+} from './variables';
 
 const RUN_START_OPTION_FIELDS = new Set(['file', 'parameters', 'waitUntil', 'signal', 'timeoutMs']);
 
@@ -151,6 +159,54 @@ function makeLifecycleDetail(
     stage,
     ...(seq !== undefined ? { seq } : {}),
   };
+}
+
+type FreshStartPhase =
+  'hold-step0' | 'stage-write' | 'resume-send' | 'paused-ready' | 'normal-ready';
+
+interface FreshStartEvalContext {
+  readonly signal: AbortSignalLike | undefined;
+  readonly stage: string;
+  readonly stagedSeq?: number;
+  readonly stagedOperation?: FrontQueuedOperation;
+  readonly sawHolding?: boolean;
+  readonly sawRealPaused?: boolean;
+  readonly allowPrePausedTransition?: boolean;
+  readonly terminalState?: 'ended' | 'crashed' | null;
+  readonly terminalResult?: FrontResult | null;
+}
+
+type FreshStartEvalResult =
+  | { readonly kind: 'pass'; readonly session: SessionView }
+  | { readonly kind: 'wait'; readonly reason: string }
+  | {
+      readonly kind: 'fail';
+      readonly code: string;
+      readonly message: string;
+      readonly record: boolean;
+      readonly extraDetail?: Record<string, unknown>;
+    };
+
+function phaseRequiresHolding(phase: FreshStartPhase): boolean {
+  return (
+    phase === 'hold-step0' ||
+    phase === 'stage-write' ||
+    phase === 'resume-send' ||
+    phase === 'paused-ready'
+  );
+}
+
+function phaseIsStep0(phase: FreshStartPhase): boolean {
+  return phase === 'hold-step0' || phase === 'stage-write' || phase === 'resume-send';
+}
+
+function readLatestOperation(queued: FrontQueuedOperation, runId: string): OperationView {
+  const internal = queued as unknown as InternalQueuedOperation;
+  const op = internal[GET_LAST_OPERATION]?.();
+  if (op && op.run_id === runId && op.seq === queued.seq) {
+    return op;
+  }
+  return unknownOperationView(runId, queued.seq);
 }
 
 function unknownOperationView(runId: string, seq: number): OperationView {
@@ -2317,97 +2373,437 @@ export class RunHandleRegistry {
     };
   }
 
-  private assertPausedStartComplete(
+  /**
+   * Single pure fresh-start readiness evaluator shared across hold waiting, pre-write/sending/post-write
+   * checks, pre-Resume send guard, paused ready, normal ready, and final pre-return verification.
+   */
+  private evaluateFreshStart(
     T: RunTarget,
-    expectedLinkEpoch: number,
-    opts: {
-      readonly signal: AbortSignalLike | undefined;
-      readonly deadline: number | undefined;
-      readonly stagedSeq?: number;
-    },
-  ): SessionView {
-    const op = opts.stagedSeq !== undefined ? unknownOperationView(T.run_id, opts.stagedSeq) : null;
-    const failWith = (code: string, message: string, stage = 'complete', record = true) => {
-      const err = new ActionError(
-        code,
-        message,
-        'unknown',
-        [],
-        makeLifecycleDetail(T, stage, opts.stagedSeq),
-        op,
-      );
-      return record ? this.deps.actions.record(err) : err;
-    };
+    L: number,
+    deadline: number | undefined,
+    phase: FreshStartPhase,
+    ctx: FreshStartEvalContext,
+  ): FreshStartEvalResult {
+    const label = phaseIsStep0(phase)
+      ? 'Step-0 parameter staging'
+      : phase === 'paused-ready'
+        ? 'the paused start'
+        : 'the run start';
 
     if (this.deps.isClosed()) {
-      throw failWith(
-        'closed',
-        'the client was closed before the paused start completed',
-        'complete',
-        false,
-      );
+      return {
+        kind: 'fail',
+        code: 'closed',
+        message: `the client was closed before ${label} completed`,
+        record: false,
+      };
     }
-    if (opts.signal?.aborted) {
-      throw failWith(
-        'aborted',
-        'the paused start was aborted before completion',
-        'complete',
-        false,
-      );
+    if (ctx.signal?.aborted) {
+      return {
+        kind: 'fail',
+        code: 'aborted',
+        message: `${label} was aborted before completion`,
+        record: false,
+      };
     }
-    if (opts.deadline !== undefined && Date.now() >= opts.deadline) {
-      throw failWith('timeout', 'the paused start timed out before completion');
+    if (deadline !== undefined && Date.now() >= deadline) {
+      return {
+        kind: 'fail',
+        code: 'timeout',
+        message: `${label} timed out before completion`,
+        record: true,
+      };
     }
     const s = this.deps.status.get();
     if (s.link === 'rejected' || s.link === 'incompatible') {
-      throw failWith(s.link, s.problem?.message ?? s.link);
+      return {
+        kind: 'fail',
+        code: s.link,
+        message: s.problem?.message ?? s.link,
+        record: true,
+      };
     }
-    if (this.deps.connectionEpoch.get() !== expectedLinkEpoch || s.link !== 'online') {
-      throw failWith(
-        'offline',
-        s.problem?.message ?? 'the connection dropped before the paused start completed',
-      );
+    if (this.deps.connectionEpoch.get() !== L || s.link !== 'online') {
+      return {
+        kind: 'fail',
+        code: 'offline',
+        message: s.problem?.message ?? `the WebSocket connection dropped before ${label} completed`,
+        record: true,
+      };
     }
     if (!sameRunTarget(this.deps.low.session.currentTarget(), T)) {
-      throw failWith(
-        'session-changed',
-        'another run replaced the target run before the paused start completed',
-      );
+      if (ctx.terminalState === 'crashed') {
+        return {
+          kind: 'fail',
+          code: 'launcher-crashed',
+          message: ctx.terminalResult?.message ?? `launcher crashed before ${label} completed`,
+          record: true,
+        };
+      }
+      if (ctx.terminalState === 'ended') {
+        return {
+          kind: 'fail',
+          code: ctx.terminalResult?.ok ? 'ended' : 'run-failed',
+          message: ctx.terminalResult?.message ?? `the run ended before ${label} completed`,
+          record: true,
+        };
+      }
+      return {
+        kind: 'fail',
+        code: 'session-changed',
+        message: `another run replaced the target run before ${label} completed`,
+        record: true,
+      };
     }
     if (s.run === 'crashed') {
-      throw failWith(
-        'launcher-crashed',
-        s.result?.message ??
-          s.problem?.message ??
-          'launcher crashed before the paused start completed',
-      );
+      return {
+        kind: 'fail',
+        code: 'launcher-crashed',
+        message:
+          s.result?.message ?? s.problem?.message ?? `launcher crashed before ${label} completed`,
+        record: true,
+      };
     }
     if (s.run === 'ended') {
-      throw failWith(
-        s.result?.ok ? 'ended' : 'run-failed',
-        s.result?.message ?? 'the run ended before the paused start completed',
-      );
+      return {
+        kind: 'fail',
+        code: s.result?.ok ? 'ended' : 'run-failed',
+        message: s.result?.message ?? `the run ended before ${label} completed`,
+        record: true,
+      };
     }
     if (
       s.run === 'stopping' ||
       this.deps.low.run.currentStopping.get() !== null ||
       sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, T)
     ) {
-      throw failWith('stopping', 'the run is stopping before the paused start completed');
+      return {
+        kind: 'fail',
+        code: 'stopping',
+        message: `the run is stopping before ${label} completed`,
+        record: true,
+      };
     }
-    const curSession = this.deps.low.session.session.get();
-    if (s.run !== 'paused' || !isRealPausedStopPoint(curSession)) {
-      throw failWith('interrupted', 'the run state changed before the paused start completed');
+
+    const session = this.deps.low.session.session.get();
+    if (!session || session.id !== T.run_id) {
+      return { kind: 'wait', reason: `waiting for run '${T.run_id}' session registration` };
     }
+    if (!isRunActive(session) || session.result !== null) {
+      return {
+        kind: 'fail',
+        code: session.result?.ok ? 'ended' : 'run-failed',
+        message: session.result?.message ?? `the run ended before ${label} completed`,
+        record: true,
+      };
+    }
+
     const vars = this.deps.low.variables.state.get();
-    const catalogReady = vars.run_id === T.run_id && vars.status === 'ready';
-    if (!catalogReady) {
-      throw failWith(
-        'not-ready',
-        vars.reason ?? 'the variable catalog is no longer ready before the paused start completed',
+    if (vars.run_id !== T.run_id) {
+      return { kind: 'wait', reason: `waiting for run '${T.run_id}' variables registration` };
+    }
+    if (vars.initial.state === 'failed') {
+      const init = vars.initial;
+      const msg =
+        init.reason ??
+        (init.peer
+          ? `initial catalog failed for ${init.peer} (${init.code})`
+          : `initial catalog failed (${init.code})`);
+      return {
+        kind: 'fail',
+        code: 'not-ready',
+        message: msg,
+        record: true,
+        extraDetail: {
+          initial: init,
+          initial_code: init.code,
+          ...(init.peer !== null ? { peer: init.peer } : {}),
+        },
+      };
+    }
+    if (vars.status === 'failed' || vars.status === 'ended') {
+      return {
+        kind: 'fail',
+        code: 'not-ready',
+        message:
+          vars.reason ?? `variables failed to initialize or run ended before ${label} completed`,
+        record: true,
+      };
+    }
+
+    // For holding phases, detect hold release / time advance immediately even while initial catalog is pending,
+    // without confusing announced/preview `paused` during starting/waiting with hold release.
+    if (phaseRequiresHolding(phase)) {
+      const ls = session.launcherState ?? null;
+      const simMs = simMsOf(session);
+      const releaseCode = phaseIsStep0(phase) ? 'parameter' : 'interrupted';
+      if (s.run === 'running' || (simMs !== null && simMs > 0)) {
+        return {
+          kind: 'fail',
+          code: releaseCode,
+          message: phaseIsStep0(phase)
+            ? 'the run advanced past t=0 before Step-0 parameters could be staged'
+            : 'another actor resumed the run before the paused start completed',
+          record: true,
+        };
+      }
+      if (ls?.paused_at_ns !== null && ls?.paused_at_ns !== undefined && ls.paused_at_ns > 0n) {
+        return {
+          kind: 'fail',
+          code: releaseCode,
+          message: phaseIsStep0(phase)
+            ? 'the run advanced past t=0 before Step-0 parameters could be staged'
+            : 'the run paused after advancing past 0 ns before the paused start completed',
+          record: true,
+        };
+      }
+      if (
+        ls?.holding === false &&
+        (ctx.sawHolding ||
+          (s.run === 'paused' && ls.paused_at_ns !== null && ls.paused_at_ns !== undefined))
+      ) {
+        return {
+          kind: 'fail',
+          code: releaseCode,
+          message: phaseIsStep0(phase)
+            ? 'the run left initial holding before Step-0 parameters could be staged'
+            : 'the run left initial holding before the paused start completed',
+          record: true,
+        };
+      }
+      if (
+        ls?.paused === false &&
+        (ctx.sawHolding || ctx.sawRealPaused || ctx.allowPrePausedTransition === false)
+      ) {
+        return {
+          kind: 'fail',
+          code: releaseCode,
+          message: phaseIsStep0(phase)
+            ? 'the run left initial holding before Step-0 parameters could be staged'
+            : 'another actor resumed the run before the paused start completed',
+          record: true,
+        };
+      }
+    }
+
+    if (vars.status !== 'ready' || vars.initial.state !== 'ready') {
+      return { kind: 'wait', reason: 'waiting for variable catalog and initial catalog readiness' };
+    }
+
+    if (phaseRequiresHolding(phase)) {
+      if (s.run !== 'paused' || !isRealPausedStopPoint(session)) {
+        return { kind: 'wait', reason: 'waiting for initial holding at 0 ns' };
+      }
+      return { kind: 'pass', session };
+    }
+
+    if (s.run === 'running' || s.run === 'paused') {
+      return { kind: 'pass', session };
+    }
+    return { kind: 'wait', reason: 'waiting for run to enter running or paused' };
+  }
+
+  private freshStartError(
+    T: RunTarget,
+    ctx: FreshStartEvalContext,
+    code: string,
+    message: string,
+    record: boolean,
+    extraDetail?: Record<string, unknown>,
+    operation?: OperationView | null,
+    outcome: 'refused' | 'unknown' = 'unknown',
+  ): ActionError {
+    const seq = ctx.stagedOperation?.seq ?? ctx.stagedSeq;
+    const op =
+      operation !== undefined
+        ? operation
+        : ctx.stagedOperation !== undefined
+          ? readLatestOperation(ctx.stagedOperation, T.run_id)
+          : seq !== undefined
+            ? unknownOperationView(T.run_id, seq)
+            : null;
+    const detail = {
+      ...makeLifecycleDetail(T, ctx.stage, seq),
+      ...(extraDetail ?? {}),
+    };
+    const err = new ActionError(code, message, outcome, [], detail, op);
+    return record ? this.deps.actions.record(err) : err;
+  }
+
+  /**
+   * Synchronously requires `evaluateFreshStart` to return `pass`. Any `wait` or `fail` right before
+   * sending or right before returning is rejected as invalidated.
+   */
+  private assertFreshStartPass(
+    T: RunTarget,
+    L: number,
+    deadline: number | undefined,
+    phase: FreshStartPhase,
+    ctx: FreshStartEvalContext,
+    operation?: OperationView | null,
+  ): SessionView {
+    const res = this.evaluateFreshStart(T, L, deadline, phase, {
+      ...ctx,
+      allowPrePausedTransition: false,
+    });
+    if (res.kind === 'pass') return res.session;
+    if (res.kind === 'fail') {
+      throw this.freshStartError(
+        T,
+        ctx,
+        res.code,
+        res.message,
+        res.record,
+        res.extraDetail,
+        operation,
       );
     }
-    return curSession!;
+    const waitCode = phaseRequiresHolding(phase)
+      ? this.deps.low.variables.state.get().status !== 'ready' ||
+        this.deps.low.variables.state.get().initial.state !== 'ready'
+        ? 'not-ready'
+        : phaseIsStep0(phase)
+          ? 'parameter'
+          : 'interrupted'
+      : 'not-ready';
+    throw this.freshStartError(
+      T,
+      ctx,
+      waitCode,
+      `fresh start invalidated (${res.reason})`,
+      true,
+      undefined,
+      operation,
+    );
+  }
+
+  /**
+   * Single unified waiter for fresh-start readiness (holding for Step-0, paused ready, and normal ready).
+   * Re-evaluates immediately after subscribing and cleans up every subscription, close hook, abort listener,
+   * and timer on every exit path.
+   */
+  private waitFreshStart(
+    T: RunTarget,
+    L: number,
+    deadline: number,
+    phase: FreshStartPhase,
+    ctx: FreshStartEvalContext,
+  ): Promise<SessionView> {
+    return new Promise<SessionView>((resolve, reject) => {
+      const failWith = (
+        code: string,
+        message: string,
+        record: boolean,
+        extraDetail?: Record<string, unknown>,
+      ) => this.freshStartError(T, ctx, code, message, record, extraDetail);
+
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unregisterClose: (() => void) | undefined;
+      const cleanups: (() => void)[] = [];
+      const targetLauncherState = () => {
+        if (!sameRunTarget(this.deps.low.session.currentTarget(), T)) return null;
+        const curSession = this.deps.low.session.session.get();
+        return curSession?.id === T.run_id ? curSession.launcherState : null;
+      };
+      const initialLs = targetLauncherState();
+      const observe = {
+        sawHolding: ctx.sawHolding === true || initialLs?.holding === true,
+        sawRealPaused:
+          ctx.sawRealPaused === true ||
+          (initialLs?.paused === true &&
+            initialLs.paused_at_ns !== null &&
+            initialLs.paused_at_ns !== undefined),
+      };
+      const closeHook = this.deps.makeCloseHook(
+        'the client was closed before the run start completed',
+        'unknown',
+      );
+
+      const finish = (done: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        timer = undefined;
+        unregisterClose?.();
+        unregisterClose = undefined;
+        for (const off of cleanups) off();
+        cleanups.length = 0;
+        if (ctx.signal) {
+          try {
+            ctx.signal.removeEventListener('abort', onAbort);
+          } catch {
+            // Ignore removeEventListener errors during cleanup.
+          }
+        }
+        done();
+      };
+
+      const onAbort = () =>
+        finish(() =>
+          reject(failWith('aborted', 'start was aborted before readiness completed', false)),
+        );
+
+      const check = () => {
+        if (settled) return;
+        const ls = targetLauncherState();
+        if (ls?.holding === true) observe.sawHolding = true;
+        if (ls?.paused === true && ls.paused_at_ns !== null && ls.paused_at_ns !== undefined) {
+          observe.sawRealPaused = true;
+        }
+        const res = this.evaluateFreshStart(T, L, deadline, phase, {
+          ...ctx,
+          sawHolding: observe.sawHolding,
+          sawRealPaused: observe.sawRealPaused,
+        });
+        if (res.kind === 'pass') {
+          finish(() => resolve(res.session));
+        } else if (res.kind === 'fail') {
+          finish(() => reject(failWith(res.code, res.message, res.record, res.extraDetail)));
+        }
+      };
+
+      // Subscribe first, then evaluate on current snapshot so no transition is missed.
+      for (const src of [
+        this.deps.status,
+        this.deps.clock,
+        this.deps.low.session.session,
+        this.deps.low.variables.state,
+        this.deps.connectionEpoch,
+        this.deps.low.run.currentStopping,
+      ]) {
+        cleanups.push(src.subscribe(check));
+      }
+      unregisterClose = closeHook.register(() =>
+        finish(() => reject(failWith('closed', closeHook.error().message, false))),
+      );
+      ctx.signal?.addEventListener('abort', onAbort, { once: true });
+      check();
+
+      if (!settled) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          finish(() =>
+            reject(failWith('timeout', 'timed out waiting for fresh start readiness', true)),
+          );
+          return;
+        }
+        timer = setTimeout(
+          () =>
+            finish(() =>
+              reject(
+                failWith(
+                  'timeout',
+                  `timed out waiting for fresh start readiness (${remainingMs / 1000} s)`,
+                  true,
+                ),
+              ),
+            ),
+          Math.min(remainingMs, TIMER_MAX_MS),
+        );
+        (timer as { unref?: () => void }).unref?.();
+      }
+    });
   }
 
   private executeNewStart(
@@ -2636,134 +3032,97 @@ export class RunHandleRegistry {
     // 7. Create RunHandle for accepted T.
     const handle = this.createHandleFromObserved(acceptedSnap);
 
+    // Allocate a single absolute deadline once for fresh-start readiness (Step-0 and/or waitUntil:'ready').
+    // Never inflate short per-RPC timeouts when caller omitted timeoutMs.
+    const needsFreshReadiness = hasParams || waitUntil === 'ready';
+    const readinessDeadline = needsFreshReadiness
+      ? (cfg.deadline ?? Date.now() + Math.max(this.deps.answerTimeoutMs, 30_000))
+      : cfg.deadline;
+
     // 8. If Step-0 parameters were specified, stage them ONLY on the new run's initial holding on same (T, L).
     //    NO automatic stop on any post-start failure, NO auto-stage/resume after disconnect!
     if (hasParams) {
-      if (this.deps.connectionEpoch.get() !== linkEpochAtStart) {
-        throw this.deps.actions.record(
-          new ActionError(
-            'offline',
-            'the WebSocket connection dropped before Step-0 parameters could be staged',
-            'unknown',
-            [],
-            makeLifecycleDetail(ackTarget, 'wait-holding'),
-          ),
-        );
+      const markMissingParams = () => {
+        const ctl = clientPartsOf(this.deps.low)?.runControl;
+        if (ctl) ctl.missingParameters = ackTarget;
+      };
+      try {
+        await this.waitFreshStart(ackTarget, linkEpochAtStart, readinessDeadline!, 'hold-step0', {
+          signal,
+          stage: 'wait-holding',
+          allowPrePausedTransition: true,
+          terminalState: acceptedSnap.terminalState,
+          terminalResult: acceptedSnap.terminalResult,
+        });
+      } catch (err) {
+        markMissingParams();
+        throw err;
       }
-      await this.waitHoldingForStep0(ackTarget, linkEpochAtStart, signal, cfg.deadline);
 
-      // Step-0 dedicated gate reused across pre-send guard, waitQueue preNotifyGate, and pre-transport finalGateError.
-      const refuseStep0Stage = (): ActionError | null => {
+      // Reusable pre-send Step-0 gate: checks link write refusal AND single fresh-start evaluator (`stage-write`).
+      // Any `wait` or `fail` right before sending is rejected (0 write POSTs).
+      const step0WriteGate = (): ActionError | null => {
         const linkErr = this.deps.refuseWriteForLink();
         if (linkErr) return linkErr;
-        if (this.deps.connectionEpoch.get() !== linkEpochAtStart) {
-          return new ActionError(
-            'offline',
-            'the WebSocket connection dropped before Step-0 parameters were sent',
-            'refused',
-          );
+        const res = this.evaluateFreshStart(
+          ackTarget,
+          linkEpochAtStart,
+          readinessDeadline,
+          'stage-write',
+          {
+            signal,
+            stage: 'stage',
+            allowPrePausedTransition: false,
+          },
+        );
+        if (res.kind === 'pass') return null;
+        if (res.kind === 'fail') {
+          return new ActionError(res.code, res.message, 'refused', [], {
+            ...makeLifecycleDetail(ackTarget, 'stage'),
+            ...(res.extraDetail ?? {}),
+          });
         }
-        if (!sameRunTarget(this.deps.low.session.currentTarget(), ackTarget)) {
-          return new ActionError(
-            'session-changed',
-            'another run replaced the target run before Step-0 parameters were sent',
-            'refused',
-          );
-        }
-        const s = this.deps.status.get();
-        if (s.link === 'rejected' || s.link === 'incompatible') {
-          return new ActionError(s.link, s.problem?.message ?? s.link, 'refused');
-        }
-        if (s.link !== 'online') {
-          return new ActionError(
-            'offline',
-            s.problem?.message ?? 'the connection is not online for Step-0 parameter staging',
-            'refused',
-          );
-        }
-        if (s.run === 'crashed') {
-          return new ActionError(
-            'launcher-crashed',
-            s.result?.message ??
-              s.problem?.message ??
-              'launcher crashed before Step-0 parameters were sent',
-            'refused',
-          );
-        }
-        if (s.run === 'ended') {
-          return new ActionError(
-            s.result?.ok ? 'ended' : 'run-failed',
-            s.result?.message ?? 'the run ended before Step-0 parameters were sent',
-            'refused',
-          );
-        }
-        if (
-          s.run === 'stopping' ||
-          this.deps.low.run.currentStopping.get() !== null ||
-          sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, ackTarget)
-        ) {
-          return new ActionError(
-            'stopping',
-            'the run is stopping before Step-0 parameters were sent',
-            'refused',
-          );
-        }
-        const curSession = this.deps.low.session.session.get();
-        if (s.run !== 'paused' || !isHolding(curSession)) {
-          return new ActionError(
-            'parameter',
-            'the run left initial holding before Step-0 parameters were sent',
-            'refused',
-          );
-        }
-        const vars = this.deps.low.variables.state.get();
-        if (vars.run_id !== ackTarget.run_id || vars.status !== 'ready') {
-          return new ActionError(
-            'not-ready',
-            vars.reason ??
-              'the variable catalog is no longer ready before Step-0 parameters were sent',
-            'unknown',
-            [],
-            makeLifecycleDetail(ackTarget, 'stage'),
-          );
-        }
-        return null;
+        return new ActionError(
+          'not-ready',
+          `Step-0 parameter staging invalidated (${res.reason})`,
+          'refused',
+          [],
+          makeLifecycleDetail(ackTarget, 'stage'),
+        );
       };
 
-      // Final synchronous pre-send guard BEFORE reading peers / assertParameterMeta (same T, same L, online, paused, still holding, vars ready).
-      if (this.deps.isClosed()) {
-        throw new ActionError(
-          'closed',
-          'the client was closed before Step-0 parameters were sent',
-          'unknown',
-          [],
-          makeLifecycleDetail(ackTarget, 'stage'),
+      // Final synchronous pre-send guard BEFORE reading peers / validating targets & values.
+      let stageSession: SessionView;
+      try {
+        stageSession = this.assertFreshStartPass(
+          ackTarget,
+          linkEpochAtStart,
+          readinessDeadline,
+          'stage-write',
+          { signal, stage: 'stage' },
         );
+      } catch (err) {
+        markMissingParams();
+        throw err;
       }
-      if (signal?.aborted) {
-        throw new ActionError(
-          'aborted',
-          'start was aborted before Step-0 parameters were sent',
-          'unknown',
-          [],
-          makeLifecycleDetail(ackTarget, 'stage'),
-        );
+
+      // Full pre-write validation: step0_eligible FIRST, then unknown-variable, role/writable, type/enum/range.
+      // If ANY item is invalid, issue ZERO POST api/write requests!
+      const validatedBatch = validateStagedBatchForRun(
+        parsedParams,
+        this.deps.low.variables.state.get().peers,
+        stageSession,
+        makeLifecycleDetail(ackTarget, 'stage'),
+      );
+      if ('error' in validatedBatch) {
+        markMissingParams();
+        throw this.deps.actions.record(validatedBatch.error);
       }
-      const step0Err = refuseStep0Stage();
-      if (step0Err) {
-        const wrapped = new ActionError(
-          step0Err.code,
-          step0Err.message,
-          'unknown',
-          [],
-          makeLifecycleDetail(ackTarget, 'stage'),
-        );
-        throw step0Err.code === 'closed' || step0Err.code === 'aborted'
-          ? wrapped
-          : this.deps.actions.record(wrapped);
-      }
-      const remStage = this.remainingMs(cfg.deadline);
-      if (remStage !== undefined && remStage <= 0) {
+
+      const remCallerWrite = this.remainingMs(cfg.deadline);
+      const remReadinessWrite = readinessDeadline! - Date.now();
+      if (remReadinessWrite <= 0) {
+        markMissingParams();
         throw this.deps.actions.record(
           new ActionError(
             'timeout',
@@ -2774,58 +3133,41 @@ export class RunHandleRegistry {
           ),
         );
       }
-
-      // Verify variable catalog metadata on T before sending POST api/write.
-      const peers = this.deps.low.variables.state.get().peers;
-      const grouped: Record<string, Record<string, WriteValue>> = {};
-      for (const entry of parsedParams) {
-        const peer = peers.find((p) => p.name === entry.ref.peer);
-        const info = peer?.variables.find((v) => v.name === entry.ref.name);
-        if (!info) {
-          throw this.deps.actions.record(
-            new ActionError(
-              'unknown-variable',
-              `staged parameter '${entry.key}' is not in this run: check the ECU and variable name`,
-              'unknown',
-              [],
-              makeLifecycleDetail(ackTarget, 'stage'),
-            ),
-          );
-        }
-        const problem = assertParameterMeta(
-          entry.key,
-          info,
-          'unknown',
-          makeLifecycleDetail(ackTarget, 'stage'),
-        );
-        if (problem) throw this.deps.actions.record(problem);
-        const peerWrites = (grouped[entry.ref.peer] ??= {});
-        peerWrites[entry.ref.name] = entry.value;
-      }
+      // Keep default per-RPC write timeout when caller omitted timeoutMs; clamp to readinessDeadline.
+      const writeTimeoutMs =
+        remCallerWrite !== undefined
+          ? Math.max(1, remCallerWrite)
+          : remReadinessWrite < this.deps.answerTimeoutMs
+            ? Math.max(1, remReadinessWrite)
+            : undefined;
 
       let queued: FrontQueuedOperation;
       try {
         queued = await enqueueFrontVariables(
           this.deps.low,
-          grouped,
-          refuseStep0Stage,
+          validatedBatch.grouped,
+          step0WriteGate,
           {
             ...(signal !== undefined ? { signal } : {}),
-            ...(remStage !== undefined ? { timeoutMs: remStage } : {}),
+            ...(writeTimeoutMs !== undefined ? { timeoutMs: writeTimeoutMs } : {}),
           },
           ackTarget,
-          cfg.deadline,
+          readinessDeadline,
+          true, // requireAllQueued: require all_queued === true AND valid seq
         );
       } catch (err) {
+        markMissingParams();
         const ae = actionError(err, ackTarget.run_id);
-        const ctl = clientPartsOf(this.deps.low)?.runControl;
-        if (ctl && ae.outcome === 'unknown') ctl.missingParameters = ackTarget;
+        const detail = {
+          ...(isPlainObject(ae.detail) ? ae.detail : {}),
+          ...makeLifecycleDetail(ackTarget, 'stage', ae.operation?.seq),
+        };
         const wrapped = new ActionError(
           ae.code,
           ae.message,
           'unknown',
           ae.findings,
-          makeLifecycleDetail(ackTarget, 'stage', ae.operation?.seq),
+          detail,
           ae.operation,
         );
         throw ae.code === 'closed' || ae.code === 'aborted'
@@ -2834,56 +3176,36 @@ export class RunHandleRegistry {
       }
 
       this.recordStagedOperation(ackTarget, queued, handle);
-      if (
-        sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, ackTarget)
-      )
-        throw new ActionError(
-          'stopping',
-          'stop sent during write',
-          'unknown',
-          [],
-          makeLifecycleDetail(ackTarget, 'stage', queued.seq),
-        );
+
+      // Re-evaluate after write response (catches stop-sent, WS drop, initial.failed, hold-release, close/abort).
+      const postWriteOp = readLatestOperation(queued, ackTarget.run_id);
+      this.assertFreshStartPass(
+        ackTarget,
+        linkEpochAtStart,
+        readinessDeadline,
+        keepPaused && waitUntil === 'ready' ? 'paused-ready' : 'stage-write',
+        {
+          signal,
+          stage: keepPaused && waitUntil === 'ready' ? 'wait-paused' : 'stage',
+          stagedOperation: queued,
+        },
+        postWriteOp,
+      );
 
       if (!keepPaused) {
-        // Check same (T, L) before resuming — NEVER auto-resume after WS disconnect!
-        if (this.deps.isClosed()) {
-          throw new ActionError(
-            'closed',
-            'the client was closed before resuming after Step-0 staging',
-            'unknown',
-            [],
-            makeLifecycleDetail(ackTarget, 'resume', queued.seq),
-            unknownOperationView(ackTarget.run_id, queued.seq),
-          );
-        }
-        if (signal?.aborted) {
-          throw new ActionError(
-            'aborted',
-            'start was aborted before resuming after Step-0 staging',
-            'unknown',
-            [],
-            makeLifecycleDetail(ackTarget, 'resume', queued.seq),
-            unknownOperationView(ackTarget.run_id, queued.seq),
-          );
-        }
-        if (
-          this.deps.connectionEpoch.get() !== linkEpochAtStart ||
-          !sameRunTarget(this.deps.low.session.currentTarget(), ackTarget)
-        ) {
-          throw this.deps.actions.record(
-            new ActionError(
-              this.deps.connectionEpoch.get() !== linkEpochAtStart ? 'offline' : 'session-changed',
-              'connection or run changed before resuming after Step-0 staging',
-              'unknown',
-              [],
-              makeLifecycleDetail(ackTarget, 'resume', queued.seq),
-              unknownOperationView(ackTarget.run_id, queued.seq),
-            ),
-          );
-        }
-        const remResume = this.remainingMs(cfg.deadline);
-        if (remResume !== undefined && remResume <= 0) {
+        // Re-evaluate before setting up applied watcher and sending Resume ONCE.
+        this.assertFreshStartPass(
+          ackTarget,
+          linkEpochAtStart,
+          readinessDeadline,
+          'resume-send',
+          { signal, stage: 'resume', stagedOperation: queued },
+          postWriteOp,
+        );
+
+        const remCallerResume = this.remainingMs(cfg.deadline);
+        const remReadinessResume = readinessDeadline! - Date.now();
+        if (remReadinessResume <= 0) {
           throw this.deps.actions.record(
             new ActionError(
               'timeout',
@@ -2891,96 +3213,244 @@ export class RunHandleRegistry {
               'unknown',
               [],
               makeLifecycleDetail(ackTarget, 'resume', queued.seq),
-              unknownOperationView(ackTarget.run_id, queued.seq),
+              postWriteOp,
             ),
           );
         }
-        const appliedPromise = queued.applied({
-          allowPausedWait: true,
-          ...(signal !== undefined ? { signal } : {}),
-          ...(remResume !== undefined ? { timeoutMs: remResume } : {}),
-        });
-        appliedPromise.catch(() => undefined);
-        let failStage: 'resume' | 'apply' = 'resume';
-        try {
-          await withAbortSignal(
-            this.deps.actions.resume({
-              target: ackTarget,
-              ...(signal !== undefined ? { signal } : {}),
-              ...(remResume !== undefined ? { timeoutMs: remResume } : {}),
-            }),
-            signal,
+        const resumeTimeoutMs =
+          remCallerResume !== undefined
+            ? Math.max(1, remCallerResume)
+            : remReadinessResume < this.deps.answerTimeoutMs
+              ? Math.max(1, remReadinessResume)
+              : undefined;
+
+        const applyAc = new AbortController();
+        let deadlineExpired = false;
+        const forwardAbort = () => applyAc.abort();
+        let abortListenerAdded = false;
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const checkPostResumeBoundary = (
+          stage: 'resume' | 'apply',
+          op: OperationView,
+        ): ActionError | null => {
+          const detail: Record<string, unknown> = {
+            ...makeLifecycleDetail(ackTarget, stage, op.seq),
+            resume_outcome: 'sent',
+            apply_outcome: op.done ? op.state : 'unknown',
+          };
+          if (this.deps.isClosed()) {
+            return new ActionError(
+              'closed',
+              'the client was closed before start completed',
+              'unknown',
+              [],
+              detail,
+              op,
+            );
+          }
+          if (signal?.aborted) {
+            return new ActionError(
+              'aborted',
+              'start was aborted before completion',
+              'unknown',
+              [],
+              detail,
+              op,
+            );
+          }
+          if (deadlineExpired || Date.now() >= readinessDeadline!) {
+            return this.deps.actions.record(
+              new ActionError(
+                'timeout',
+                stage === 'resume'
+                  ? 'start timed out after resuming Step-0 staging'
+                  : 'start timed out after Step-0 parameters applied',
+                'unknown',
+                [],
+                detail,
+                op,
+              ),
+            );
+          }
+          return null;
+        };
+
+        const resumePreSendGate = (): ActionError | null => {
+          const res = this.evaluateFreshStart(
+            ackTarget,
+            linkEpochAtStart,
+            readinessDeadline,
+            'resume-send',
+            {
+              signal,
+              stage: 'resume',
+              stagedSeq: queued.seq,
+              allowPrePausedTransition: false,
+            },
           );
+          if (res.kind === 'pass') return null;
+          if (res.kind === 'fail') {
+            return new ActionError(res.code, res.message, 'refused', [], {
+              ...makeLifecycleDetail(ackTarget, 'resume', queued.seq),
+              ...(res.extraDetail ?? {}),
+            });
+          }
+          return new ActionError(
+            'not-ready',
+            `Step-0 auto-resume invalidated (${res.reason})`,
+            'refused',
+            [],
+            makeLifecycleDetail(ackTarget, 'resume', queued.seq),
+          );
+        };
+
+        let failStage: 'resume' | 'apply' = 'resume';
+        let postBoundaryErr: ActionError | null;
+        try {
+          // Register applied watcher BEFORE sending Resume, with a linked AbortController and a single
+          // absolute wall-clock deadline timer inside `try` so synchronous throws, refused Resume,
+          // abort, or deadline expiry clean up immediately with ZERO leaked listeners/timers.
+          if (signal) {
+            if (signal.aborted) {
+              applyAc.abort();
+            } else {
+              signal.addEventListener('abort', forwardAbort, { once: true });
+              abortListenerAdded = true;
+            }
+          }
+          const appliedPromise = queued.applied({
+            allowPausedWait: true,
+            signal: applyAc.signal,
+            ...(resumeTimeoutMs !== undefined ? { timeoutMs: resumeTimeoutMs } : {}),
+          });
+          appliedPromise.catch(() => undefined);
+
+          // Enforce the single absolute readiness deadline directly across Resume + apply:
+          // `waitFrontApplied` uses a wall-clock timer only when `ON_SETTLED` is present (and falls
+          // back to `WriteTracker`'s virtual-time watchdog otherwise, which suspends while paused
+          // and scales/resets on speed/simMs), and `resumeTimeoutMs` may be omitted when
+          // `remReadinessResume >= answerTimeoutMs`.
+          deadlineTimer = setTimeout(
+            () => {
+              deadlineExpired = true;
+              applyAc.abort();
+            },
+            Math.min(Math.max(1, remReadinessResume), TIMER_MAX_MS),
+          );
+          (deadlineTimer as { unref?: () => void }).unref?.();
+
+          try {
+            await withAbortSignal(
+              this.deps.actions.resume(
+                guardedTimeOptions(
+                  {
+                    target: ackTarget,
+                    ...(signal !== undefined ? { signal } : {}),
+                    ...(resumeTimeoutMs !== undefined ? { timeoutMs: resumeTimeoutMs } : {}),
+                  },
+                  resumePreSendGate,
+                ),
+              ),
+              signal,
+            );
+          } catch (err) {
+            // Clean up applied watcher immediately when Resume failed or was refused before sending.
+            applyAc.abort();
+            throw err;
+          }
           failStage = 'apply';
-          await appliedPromise;
+          postBoundaryErr = checkPostResumeBoundary(
+            'resume',
+            readLatestOperation(queued, ackTarget.run_id),
+          );
+          if (postBoundaryErr) {
+            applyAc.abort();
+          } else {
+            const appliedOp = await appliedPromise;
+            postBoundaryErr = checkPostResumeBoundary('apply', appliedOp);
+          }
         } catch (err) {
           const ae = actionError(err, ackTarget.run_id);
-          const op = ae.operation ?? unknownOperationView(ackTarget.run_id, queued.seq);
-          throw this.deps.actions.record(
-            new ActionError(
-              ae.code,
-              ae.message,
-              'unknown',
-              ae.findings,
-              makeLifecycleDetail(ackTarget, failStage, op.seq),
-              op,
-            ),
-          );
+          const latestOp = ae.operation ?? readLatestOperation(queued, ackTarget.run_id);
+          const closed = this.deps.isClosed() || ae.code === 'closed';
+          const callerAborted =
+            !closed && (signal?.aborted === true || (ae.code === 'aborted' && !deadlineExpired));
+          const applyTimedOut =
+            !closed &&
+            !callerAborted &&
+            failStage === 'apply' &&
+            deadlineExpired &&
+            ae.code === 'aborted';
+          const code = closed
+            ? 'closed'
+            : callerAborted
+              ? 'aborted'
+              : applyTimedOut
+                ? 'timeout'
+                : ae.code;
+          const message = closed
+            ? 'the client was closed before start completed'
+            : callerAborted
+              ? 'start was aborted before completion'
+              : applyTimedOut
+                ? 'start timed out waiting for Step-0 parameters to apply'
+                : ae.message;
+          const detail: Record<string, unknown> = {
+            ...makeLifecycleDetail(ackTarget, failStage, latestOp.seq),
+            resume_outcome: failStage === 'resume' ? ae.outcome : 'sent',
+            apply_outcome: latestOp.done
+              ? latestOp.state
+              : failStage === 'apply'
+                ? code
+                : 'unknown',
+          };
+          const wrapped = new ActionError(code, message, 'unknown', ae.findings, detail, latestOp);
+          throw closed || callerAborted ? wrapped : this.deps.actions.record(wrapped);
+        } finally {
+          if (deadlineTimer !== undefined) {
+            clearTimeout(deadlineTimer);
+          }
+          applyAc.abort();
+          if (signal && abortListenerAdded) {
+            try {
+              signal.removeEventListener('abort', forwardAbort);
+            } catch {
+              // Ignore removeEventListener errors during cleanup.
+            }
+          }
+        }
+        if (postBoundaryErr) {
+          throw postBoundaryErr;
         }
       }
     }
 
-    // 9. A paused start needs the launcher's actual stop point.
-    if (waitUntil === 'ready' && keepPaused) {
-      await this.waitPausedAndCatalogReady(ackTarget, linkEpochAtStart, {
+    // 9. Unified fresh-start readiness completion + final pre-return re-evaluation (catches synchronous
+    //    subscriber WS disconnect/close/stop during notification).
+    if (waitUntil === 'ready') {
+      const readyPhase: FreshStartPhase = keepPaused ? 'paused-ready' : 'normal-ready';
+      const waitStage = keepPaused ? 'wait-paused' : 'ready';
+      await this.waitFreshStart(ackTarget, linkEpochAtStart, readinessDeadline!, readyPhase, {
         signal,
-        deadline: cfg.deadline,
-        allowPrePausedTransition: !hasParams,
-        ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
+        stage: waitStage,
+        allowPrePausedTransition: keepPaused && !hasParams,
+        ...(handle.staged_operation ? { stagedOperation: handle.staged_operation } : {}),
+        terminalState: acceptedSnap.terminalState,
+        terminalResult: acceptedSnap.terminalResult,
       });
-      const curSession = this.assertPausedStartComplete(ackTarget, linkEpochAtStart, {
-        signal,
-        deadline: cfg.deadline,
-        ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
-      });
+      const curSession = this.assertFreshStartPass(
+        ackTarget,
+        linkEpochAtStart,
+        readinessDeadline,
+        readyPhase,
+        {
+          signal,
+          stage: 'complete',
+          ...(handle.staged_operation ? { stagedOperation: handle.staged_operation } : {}),
+        },
+      );
       handle.absorbSnapshot(extractSessionSnapshot(ackTarget.instance, curSession));
-    } else if (waitUntil === 'ready') {
-      const remReady = this.remainingMs(cfg.deadline);
-      if (remReady !== undefined && remReady <= 0) {
-        throw this.deps.actions.record(
-          new ActionError(
-            'timeout',
-            'start timed out waiting for run to become ready',
-            'unknown',
-            [],
-            makeLifecycleDetail(ackTarget, 'ready', handle.staged_operation?.seq),
-            handle.staged_operation
-              ? unknownOperationView(ackTarget.run_id, handle.staged_operation.seq)
-              : null,
-          ),
-        );
-      }
-      try {
-        await handle.ready({
-          waitForVariables: true,
-          ...(signal !== undefined ? { signal } : {}),
-          ...(remReady !== undefined ? { timeoutMs: remReady } : {}),
-        });
-      } catch (err) {
-        const ae = actionError(err, ackTarget.run_id);
-        throw this.deps.actions.record(
-          new ActionError(
-            ae.code,
-            ae.message,
-            'unknown',
-            ae.findings,
-            makeLifecycleDetail(ackTarget, 'ready', handle.staged_operation?.seq),
-            handle.staged_operation
-              ? unknownOperationView(ackTarget.run_id, handle.staged_operation.seq)
-              : ae.operation,
-          ),
-        );
-      }
     }
 
     return handle;
@@ -3179,431 +3649,6 @@ export class RunHandleRegistry {
                     [],
                     makeLifecycleDetail(ack, 'accept'),
                   ),
-                ),
-              ),
-            ),
-          Math.min(budgetMs, TIMER_MAX_MS),
-        );
-        (timer as { unref?: () => void }).unref?.();
-      }
-    });
-  }
-
-  private waitHoldingForStep0(
-    T: RunTarget,
-    expectedLinkEpoch: number,
-    signal: AbortSignalLike | undefined,
-    deadline: number | undefined,
-  ): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      const failWith = (code: string, message: string) => {
-        const err = new ActionError(
-          code,
-          message,
-          'unknown',
-          [],
-          makeLifecycleDetail(T, 'wait-holding'),
-        );
-        return code === 'aborted' || code === 'closed' ? err : this.deps.actions.record(err);
-      };
-
-      if (this.deps.isClosed()) {
-        reject(
-          failWith('closed', 'the client was closed while waiting for initial holding at t=0'),
-        );
-        return;
-      }
-      if (signal?.aborted) {
-        reject(failWith('aborted', 'aborted while waiting for initial holding at t=0'));
-        return;
-      }
-
-      const budgetMs =
-        deadline !== undefined
-          ? deadline - Date.now()
-          : Math.max(this.deps.answerTimeoutMs, 30_000);
-      if (budgetMs <= 0) {
-        reject(failWith('timeout', 'timed out waiting for initial holding at t=0'));
-        return;
-      }
-
-      let settled = false;
-      let sawHolding = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let unregisterClose: (() => void) | undefined;
-      const cleanups: (() => void)[] = [];
-      const closeHook = this.deps.makeCloseHook(
-        'the client was closed while waiting for initial holding at t=0',
-        'unknown',
-      );
-
-      const finish = (done: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        timer = undefined;
-        unregisterClose?.();
-        unregisterClose = undefined;
-        for (const off of cleanups) off();
-        cleanups.length = 0;
-        if (signal) {
-          try {
-            signal.removeEventListener('abort', onAbort);
-          } catch {
-            // Ignore removeEventListener errors during cleanup.
-          }
-        }
-        done();
-      };
-
-      const onAbort = () =>
-        finish(() =>
-          reject(failWith('aborted', 'aborted while waiting for initial holding at t=0')),
-        );
-
-      const evaluate = () => {
-        if (settled) return;
-        const s = this.deps.status.get();
-        if (s.link === 'rejected' || s.link === 'incompatible') {
-          finish(() => reject(failWith(s.link, s.problem?.message ?? s.link)));
-          return;
-        }
-        // NEVER auto-stage after a WS disconnect (L change or offline)!
-        if (this.deps.connectionEpoch.get() !== expectedLinkEpoch || s.link === 'offline') {
-          finish(() =>
-            reject(
-              failWith(
-                'offline',
-                s.problem?.message ?? 'the connection dropped before initial holding at t=0',
-              ),
-            ),
-          );
-          return;
-        }
-        if (!sameRunTarget(this.deps.low.session.currentTarget(), T)) {
-          finish(() =>
-            reject(
-              failWith(
-                'session-changed',
-                'another run replaced the run before Step-0 parameters could be staged',
-              ),
-            ),
-          );
-          return;
-        }
-        if (s.run === 'crashed') {
-          finish(() =>
-            reject(
-              failWith(
-                'launcher-crashed',
-                s.result?.message ?? s.problem?.message ?? 'launcher crashed before t=0',
-              ),
-            ),
-          );
-          return;
-        }
-        if (s.run === 'ended') {
-          finish(() =>
-            reject(
-              failWith(
-                s.result?.ok ? 'ended' : 'run-failed',
-                s.result?.message ?? 'the run ended before Step-0 parameters could be staged',
-              ),
-            ),
-          );
-          return;
-        }
-        if (
-          s.run === 'stopping' ||
-          this.deps.low.run.currentStopping.get() !== null ||
-          sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, T)
-        ) {
-          finish(() =>
-            reject(
-              failWith('stopping', 'the run is stopping before Step-0 parameters could be staged'),
-            ),
-          );
-          return;
-        }
-        const session = this.deps.low.session.session.get();
-        const simMs = simMsOf(session);
-        if (s.run === 'running' || (simMs !== null && simMs > 0)) {
-          finish(() =>
-            reject(
-              failWith(
-                'parameter',
-                'the run advanced past t=0 before Step-0 parameters could be staged',
-              ),
-            ),
-          );
-          return;
-        }
-        // During 'starting' / 'waiting', --start-paused sets paused=true before hold_before_start sets holding=true.
-        // Only treat paused=true && holding=false as having left initial holding once running ('paused') or after holding=true was seen.
-        if (session?.launcherState?.holding === true) {
-          sawHolding = true;
-        }
-        if (
-          (s.run === 'paused' || sawHolding) &&
-          session?.launcherState?.paused === true &&
-          session.launcherState.holding === false
-        ) {
-          finish(() =>
-            reject(
-              failWith(
-                'parameter',
-                'the run left initial holding before Step-0 parameters could be staged',
-              ),
-            ),
-          );
-          return;
-        }
-        const vars = this.deps.low.variables.state.get();
-        if (vars.run_id === T.run_id && (vars.status === 'failed' || vars.status === 'ended')) {
-          finish(() =>
-            reject(
-              failWith(
-                'not-ready',
-                vars.reason ??
-                  'cannot stage Step-0 parameters: the variables failed to initialize or the run has ended',
-              ),
-            ),
-          );
-          return;
-        }
-        if (
-          s.link === 'online' &&
-          s.run === 'paused' &&
-          isHolding(session) &&
-          vars.status === 'ready' &&
-          vars.run_id === T.run_id
-        ) {
-          finish(() => resolve());
-        }
-      };
-
-      for (const src of [
-        this.deps.status,
-        this.deps.clock,
-        this.deps.low.session.session,
-        this.deps.low.variables.state,
-        this.deps.connectionEpoch,
-        this.deps.low.run.currentStopping,
-      ]) {
-        cleanups.push(src.subscribe(evaluate));
-      }
-      unregisterClose = closeHook.register(() =>
-        finish(() => reject(failWith('closed', closeHook.error().message))),
-      );
-      signal?.addEventListener('abort', onAbort, { once: true });
-      evaluate();
-      if (!settled) {
-        timer = setTimeout(
-          () =>
-            finish(() =>
-              reject(
-                failWith(
-                  'timeout',
-                  `timed out waiting for initial holding at t=0 (${budgetMs / 1000} s)`,
-                ),
-              ),
-            ),
-          Math.min(budgetMs, TIMER_MAX_MS),
-        );
-        (timer as { unref?: () => void }).unref?.();
-      }
-    });
-  }
-
-  private waitPausedAndCatalogReady(
-    T: RunTarget,
-    expectedLinkEpoch: number,
-    opts: {
-      readonly signal: AbortSignalLike | undefined;
-      readonly deadline: number | undefined;
-      readonly allowPrePausedTransition: boolean;
-      readonly stagedSeq?: number;
-    },
-  ): Promise<void> {
-    const failWith = (code: string, message: string) =>
-      new ActionError(
-        code,
-        message,
-        'unknown',
-        [],
-        makeLifecycleDetail(T, 'wait-paused', opts.stagedSeq),
-        opts.stagedSeq !== undefined ? unknownOperationView(T.run_id, opts.stagedSeq) : null,
-      );
-
-    return new Promise<void>((resolve, reject) => {
-      if (this.deps.isClosed()) {
-        reject(failWith('closed', 'the client was closed before the paused start completed'));
-        return;
-      }
-      if (opts.signal?.aborted) {
-        reject(failWith('aborted', 'the paused start was aborted'));
-        return;
-      }
-      const budgetMs =
-        opts.deadline !== undefined
-          ? opts.deadline - Date.now()
-          : Math.max(this.deps.answerTimeoutMs, 30_000);
-      if (budgetMs <= 0) {
-        reject(failWith('timeout', 'the paused start timed out waiting for paused stop point'));
-        return;
-      }
-
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let unregisterClose: (() => void) | undefined;
-      const cleanups: (() => void)[] = [];
-      let sawPausedTrue = this.deps.low.session.session.get()?.launcherState?.paused === true;
-      const closeHook = this.deps.makeCloseHook(
-        'the client was closed before the paused start completed',
-        'unknown',
-      );
-
-      const finish = (done: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        timer = undefined;
-        unregisterClose?.();
-        unregisterClose = undefined;
-        for (const off of cleanups) off();
-        cleanups.length = 0;
-        if (opts.signal) {
-          try {
-            opts.signal.removeEventListener('abort', onAbort);
-          } catch {
-            // Ignore removeEventListener errors during cleanup.
-          }
-        }
-        done();
-      };
-
-      const onAbort = () =>
-        finish(() => reject(failWith('aborted', 'the paused start was aborted')));
-
-      const evaluate = () => {
-        if (settled) return;
-        const s = this.deps.status.get();
-        if (s.link === 'rejected' || s.link === 'incompatible') {
-          finish(() => reject(failWith(s.link, s.problem?.message ?? s.link)));
-          return;
-        }
-        if (this.deps.connectionEpoch.get() !== expectedLinkEpoch || s.link === 'offline') {
-          finish(() =>
-            reject(
-              failWith(
-                'offline',
-                s.problem?.message ?? 'the connection dropped before the paused start completed',
-              ),
-            ),
-          );
-          return;
-        }
-        if (!sameRunTarget(this.deps.low.session.currentTarget(), T)) {
-          finish(() =>
-            reject(
-              failWith(
-                'session-changed',
-                'another run replaced the target run before the paused start completed',
-              ),
-            ),
-          );
-          return;
-        }
-        if (s.run === 'crashed') {
-          finish(() =>
-            reject(
-              failWith(
-                'launcher-crashed',
-                s.result?.message ?? s.problem?.message ?? 'launcher crashed',
-              ),
-            ),
-          );
-          return;
-        }
-        if (s.run === 'ended') {
-          finish(() =>
-            reject(
-              failWith(
-                s.result?.ok ? 'ended' : 'run-failed',
-                s.result?.message ?? 'the run ended before the paused start completed',
-              ),
-            ),
-          );
-          return;
-        }
-        if (
-          s.run === 'stopping' ||
-          this.deps.low.run.currentStopping.get() !== null ||
-          sameRunTarget(clientPartsOf(this.deps.low)?.runControl.sentDuringStart ?? null, T)
-        ) {
-          finish(() =>
-            reject(failWith('stopping', 'the run is stopping before the paused start completed')),
-          );
-          return;
-        }
-
-        const session = this.deps.low.session.session.get();
-        const ls = session?.launcherState ?? null;
-        if (ls?.paused === true) {
-          sawPausedTrue = true;
-        } else if (
-          ls?.paused === false &&
-          (sawPausedTrue || !opts.allowPrePausedTransition || s.run === 'running')
-        ) {
-          // The initial pause was released by another actor.
-          finish(() =>
-            reject(
-              failWith(
-                'interrupted',
-                'another actor resumed the run before the paused start completed',
-              ),
-            ),
-          );
-          return;
-        }
-
-        const vars = this.deps.low.variables.state.get();
-        if (vars.run_id === T.run_id && vars.status === 'failed') {
-          finish(() =>
-            reject(failWith('not-ready', vars.reason ?? 'variables failed to initialize')),
-          );
-          return;
-        }
-
-        const realPaused = isRealPausedStopPoint(session);
-        const catalogReady = vars.run_id === T.run_id && vars.status === 'ready';
-        if (s.link === 'online' && s.run === 'paused' && realPaused && catalogReady) {
-          finish(() => resolve());
-        }
-      };
-
-      for (const src of [
-        this.deps.status,
-        this.deps.low.session.session,
-        this.deps.low.variables.state,
-        this.deps.connectionEpoch,
-        this.deps.low.run.currentStopping,
-      ]) {
-        cleanups.push(src.subscribe(evaluate));
-      }
-      unregisterClose = closeHook.register(() =>
-        finish(() => reject(failWith('closed', closeHook.error().message))),
-      );
-      opts.signal?.addEventListener('abort', onAbort, { once: true });
-      evaluate();
-      if (!settled) {
-        timer = setTimeout(
-          () =>
-            finish(() =>
-              reject(
-                failWith(
-                  'timeout',
-                  `the paused start timed out waiting for paused stop point and variable catalog (${budgetMs / 1000} s)`,
                 ),
               ),
             ),

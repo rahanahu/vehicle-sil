@@ -884,7 +884,7 @@ def test_f1_real_grpc_abort_during_close_final_read_never_promotes_to_ready(
 
     async def scenario() -> None:
         sent: list[dict] = []
-        v = Variables("r-f1-grpc", sent.extend, ending=lambda: True, expected_peers=2)
+        v = Variables("r-f1-grpc", sent.extend, ending=lambda: True, final_read_peers_hint=2)
         src = control.GrpcSource(lib, f"127.0.0.1:{port}", "secret-run-token")
         v.connect(src)
         try:
@@ -958,7 +958,7 @@ def test_f1_stray_callbacks_during_closing_and_adjacent_final_read_paths() -> No
         # 1. Stray on_synced / on_peers / on_run_active / on_operations during _closing=True after fatal on_lost
         sent1: list[dict] = []
         src1 = _GatedPeersSource(peers_result=SourceError("refused", "PERMISSION_DENIED: wrong run"))
-        v1 = Variables("r-stray", sent1.extend, ending=lambda: True, expected_peers=2)
+        v1 = Variables("r-stray", sent1.extend, ending=lambda: True, final_read_peers_hint=2)
         v1.connect(src1)
         v1.on_peers([engine], [])
         assert v1.state == "connecting" and not v1.was_ready
@@ -970,7 +970,6 @@ def test_f1_stray_callbacks_during_closing_and_adjacent_final_read_paths() -> No
         v1.on_lost("PERMISSION_DENIED: wrong run", fatal=True)
         v1.on_synced()
         v1.on_peers([body], [])
-        v1.on_run_active()
         v1.on_operations([OperationInfo(seq=1, targets=(), done=True)])
         assert v1.state == "connecting"
         assert v1.was_ready is False
@@ -989,7 +988,7 @@ def test_f1_stray_callbacks_during_closing_and_adjacent_final_read_paths() -> No
         # 2. Adjacent path: non-fatal on_lost while ending=True, _closing=False, and _last_read awaiting read_peers()
         sent2: list[dict] = []
         src2 = _GatedPeersSource(peers_result=[engine, body])
-        v2 = Variables("r-end-lost", sent2.extend, ending=lambda: True, expected_peers=2)
+        v2 = Variables("r-end-lost", sent2.extend, ending=lambda: True, final_read_peers_hint=2)
         v2.connect(src2)
         v2.on_peers([engine], [])
         v2.read_last()
@@ -1011,7 +1010,7 @@ def test_f1_stray_callbacks_during_closing_and_adjacent_final_read_paths() -> No
         sent3: list[dict] = []
         src3 = _GatedPeersSource(peers_result=[engine])
         src3.release_read_peers.set()
-        v3 = Variables("r-promote-ok", sent3.extend, ending=lambda: True, expected_peers=2)
+        v3 = Variables("r-promote-ok", sent3.extend, ending=lambda: True, final_read_peers_hint=2)
         v3.connect(src3)
         v3.on_peers([engine], [])
         await v3.close()
@@ -1026,7 +1025,7 @@ def test_f1_stray_callbacks_during_closing_and_adjacent_final_read_paths() -> No
         src4 = _GatedPeersSource(peers_result=[engine])
         src4.release_read_peers.set()
         ending4 = [False]
-        v4 = Variables("r-reconnect", sent4.extend, ending=lambda: ending4[0], expected_peers=1)
+        v4 = Variables("r-reconnect", sent4.extend, ending=lambda: ending4[0], final_read_peers_hint=1)
         v4.connect(src4)
         v4.on_peers([engine], [])
         v4.on_synced()

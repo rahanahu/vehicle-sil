@@ -392,15 +392,6 @@ def validate_write_target(
         raise Refused(409, said[0], said[1])
 
 
-def has_run_active_event(messages: list[dict]) -> bool:
-    return any(
-        m["type"] == "event"
-        and (m["event"].get("event") == "state"
-             or (m["event"].get("event") == "phase" and m["event"].get("phase") == "running"))
-        for m in messages
-    )
-
-
 def validate_control_started(event: dict, *, run_id: str | None = None, token: str | None = None) -> str:
     """The address of the run's control server from its control_server event: of this run, on 127.0.0.1, without
     TLS, asking for the credentials this GUI server gave it (token). ValueError says what is wrong."""

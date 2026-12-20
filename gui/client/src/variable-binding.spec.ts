@@ -261,10 +261,12 @@ describe('client.variables.bind', () => {
     const withAvailability = (given: Record<string, string>) => ({
       state: 'ready',
       reason: null,
+      initial: { state: 'ready' },
       peers: [
         {
           name: 'Engine',
           connected: true,
+          step0_eligible: true,
           variables: SCHEMA.map((v) => ({
             ...v,
             ...(v.name in given ? { availability: given[v.name] } : {}),
@@ -289,7 +291,10 @@ describe('client.variables.bind', () => {
         variables: withAvailability({ 'engine.demand': 'sometimes' }),
       });
       expect(client.session.notices.get().length).toBeGreaterThan(0);
-      // Lenient hello.session.variables read degrades an unknown availability to 'unknown', never 'active'
+      // Reconnect after the rejected variables frame, then verify strict v7 hello.session.variables also rejects unknown availability
+      await vi.advanceTimersByTimeAsync(1000);
+      fake.last().open();
+      const noticesBefore = client.session.notices.get().length;
       await deliver(
         {
           ...hello(),
@@ -300,7 +305,8 @@ describe('client.variables.bind', () => {
         },
         synced(),
       );
-      expect(demand.state.get().availability).toBe('unknown');
+      expect(client.session.notices.get().length).toBeGreaterThan(noticesBefore);
+      expect(client.session.ready.get()).toBe(false);
       demand.close();
     });
 
@@ -1368,7 +1374,7 @@ describe('client.variables.bind', () => {
         { type: 'resync' },
         {
           type: 'hello',
-          vehicle_sil_gui: 6,
+          vehicle_sil_gui: 7,
           version: '0.1.0',
           instance: 'x',
           runtime: defaultRuntime,
@@ -1786,7 +1792,7 @@ describe('client.variables.bind', () => {
       await deliver(
         {
           type: 'hello',
-          vehicle_sil_gui: 6,
+          vehicle_sil_gui: 7,
           version: '0.1.0',
           instance: 'x',
           runtime: defaultRuntime,
@@ -2215,7 +2221,14 @@ describe('client.variables.bind', () => {
       run_id: '1',
       variables: {
         ...variables('ready'),
-        peers: [{ name: 'Engine', connected: true, variables: SCHEMA.map((v) => ({ ...v })) }],
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            step0_eligible: true,
+            variables: SCHEMA.map((v) => ({ ...v })),
+          },
+        ],
       },
     });
     const b2 = client.variables.bind(ref('engine.demand'));
@@ -2232,6 +2245,7 @@ describe('client.variables.bind', () => {
           {
             name: 'Engine',
             connected: true,
+            step0_eligible: true,
             variables: SCHEMA.map((v) =>
               v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
             ),

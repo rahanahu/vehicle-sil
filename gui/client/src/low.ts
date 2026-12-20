@@ -89,6 +89,8 @@ export {
 export type {
   ClientVariables,
   HistoryPoint,
+  InitialCatalogCode,
+  InitialCatalogStatus,
   OperationPeer,
   OperationView,
   QueuedOperation,

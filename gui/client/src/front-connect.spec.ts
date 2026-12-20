@@ -820,10 +820,12 @@ describe('the front door: connect, watch, until, and initial sync', () => {
             variables: {
               state: 'ready',
               reason: null,
+              initial: { state: 'ready' },
               peers: [
                 {
                   name: 'Engine',
                   connected: true,
+                  step0_eligible: true,
                   variables: [
                     {
                       name: 'engine.offset',

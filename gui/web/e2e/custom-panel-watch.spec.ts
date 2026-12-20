@@ -34,7 +34,7 @@ import { scaled } from './support/timeouts';
 import { Target, openVariables, startRun, stopRun } from './support/variables-page';
 
 const CONTROL_FEATURES =
-  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,control-server,scenario,timeline';
+  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,control-server,initial-control-v1,scenario,timeline';
 const CLIENT_BUILD = join(REPOSITORY, 'build', 'gui-client');
 
 function ensureClientBundlesBuilt(): void {

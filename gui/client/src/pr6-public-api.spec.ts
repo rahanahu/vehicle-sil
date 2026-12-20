@@ -1668,7 +1668,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
             allowed: serverAllowed(1, alreadyRunning, ok, ok),
           }),
         );
-        ws.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+        ws.receive({
+          ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]),
+          stream_seq: 2,
+        });
         ws.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
       }
       await vi.advanceTimersByTimeAsync(0);
@@ -2338,7 +2341,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
               allowed: serverAllowed(1, alreadyRunning, ok, ok),
             }),
           );
-          wsReceive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          wsReceive({
+            ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]),
+            stream_seq: 2,
+          });
           wsReceive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
           await vi.advanceTimersByTimeAsync(0);
           expect(front.status.get().link).toBe('online');
@@ -2571,7 +2577,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
           client.connect();
           wsOpen();
           wsReceive(makeRunningHello(1));
-          wsReceive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          wsReceive({
+            ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]),
+            stream_seq: 2,
+          });
           wsReceive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
           await vi.advanceTimersByTimeAsync(0);
 
@@ -2675,7 +2684,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
         try {
           lastWs.open();
           lastWs.receive(makeRunningHello(1));
-          lastWs.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          lastWs.receive({
+            ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]),
+            stream_seq: 2,
+          });
           lastWs.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
           await vi.advanceTimersByTimeAsync(0);
           expect(front.status.get().link).toBe('online');
@@ -2695,7 +2707,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
           await vi.advanceTimersByTimeAsync(1_000);
           lastWs.open();
           lastWs.receive(makeRunningHello(1));
-          lastWs.receive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+          lastWs.receive({
+            ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]),
+            stream_seq: 2,
+          });
           lastWs.receive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
           await vi.advanceTimersByTimeAsync(0);
           expect(front.status.get().link).toBe('online');
@@ -3177,7 +3192,10 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
           try {
             wsOpen();
             wsReceive(pausedHello);
-            wsReceive(makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]));
+            wsReceive({
+              ...makeVariablesPayload('1', [{ name: 'Engine', vars: ['rpm'] }]),
+              stream_seq: 2,
+            });
             wsReceive({ type: 'synced', stream_seq: 3, run_id: '1', last_seq: 2 });
             await vi.advanceTimersByTimeAsync(0);
             expect(front.status.get().link).toBe('online');

@@ -628,6 +628,8 @@ export interface WriteAnswer {
   operation: number;
   /** True when the server confirmed that each target was queued or applied. */
   all_queued?: boolean;
+  /** Operation record snapshot at reply time when still tracked by the server. */
+  operation_record?: OperationReport;
 }
 
 export const readWriteResponse = (value: unknown): WriteAnswer => {
@@ -638,6 +640,11 @@ export const readWriteResponse = (value: unknown): WriteAnswer => {
     ...(f['all_queued'] === undefined
       ? {}
       : { all_queued: field(f, 'response', 'all_queued', boolean) }),
+    ...(f['operation_record'] === undefined
+      ? {}
+      : {
+          operation_record: readOperationReport(f['operation_record'], 'response.operation_record'),
+        }),
   };
 };
 

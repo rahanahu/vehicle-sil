@@ -352,11 +352,27 @@ def test_real_live_grpc_can_queries_and_post_run_canlog_transition(tmp_path: Pat
         run_id = body["run_id"]
         instance = body["instance"]
 
-        # Wait until control server is ready and simulation is paused at t=0
-        await ws.until(
-            lambda m: m.get("type") == "variables" and m.get("variables", {}).get("state") == "ready",
-            timeout=RUN_TIMEOUT_S,
-        )
+        # Wait until control server initial catalog is ready AND simulation is holding (paused at t=0)
+        def _init_ready(m: dict) -> bool:
+            return (
+                m.get("type") == "variables"
+                and m.get("run_id") == run_id
+                and m.get("variables", {}).get("state") == "ready"
+                and m.get("variables", {}).get("initial", {}).get("state") == "ready"
+            )
+
+        def _holding_t0(m: dict) -> bool:
+            return (
+                m.get("type") == "event"
+                and m.get("run_id") == run_id
+                and m.get("event", {}).get("event") == "state"
+                and m["event"].get("paused") is True
+                and m["event"].get("holding") is True
+                and m["event"].get("paused_at_ms") == 0
+            )
+
+        while not (any(_init_ready(m) for m in ws.received) and any(_holding_t0(m) for m in ws.received)):
+            await ws.until(lambda m: _init_ready(m) or _holding_t0(m), timeout=RUN_TIMEOUT_S)
 
         # Step 100 ms while paused so CAN frames accumulate in live C++ CanRingLog
         st_step, step_ack = await c.post(

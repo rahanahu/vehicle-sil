@@ -506,7 +506,7 @@ export class Workbench {
         }),
         watch(low.variables.state, (value) => this.variables.set(value)),
         watch(low.app, (value) => {
-          // Protocol 6: every GUI-server run has a Control Server, so recording needs only a known server
+          // Protocol 7: every GUI-server run has a Control Server, so recording needs only a known server
           this.canRecord.set(value !== null);
         }),
       ];

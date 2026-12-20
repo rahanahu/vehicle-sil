@@ -163,12 +163,18 @@ def launcher_control_error(launcher: Path) -> str | None:
     features = payload.get("features") if isinstance(payload, dict) else None
     if not isinstance(features, list) or not all(isinstance(f, str) for f in features):
         return f"--launcher {launcher}: 'version --json' did not report a features list; {build_hint}"
-    if "control-server" not in features:
-        reported = ", ".join(features) if features else "none"
-        return (
-            f"--launcher {launcher}: built without the Control Server (missing required feature 'control-server'; "
-            f"reported features: {reported}); {build_hint}"
-        )
+    for required_feature in ("control-server", "initial-control-v1"):
+        if required_feature not in features:
+            reported = ", ".join(features) if features else "none"
+            lead = (
+                "built without the Control Server"
+                if required_feature == "control-server"
+                else "missing required initial-control support"
+            )
+            return (
+                f"--launcher {launcher}: {lead} (missing required feature '{required_feature}'; "
+                f"reported features: {reported}); {build_hint}"
+            )
     return None
 
 

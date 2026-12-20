@@ -129,7 +129,9 @@ def _make_stubs() -> str:
 
 class FakeControl:
     def __init__(self, peers: dict[str, list[dict]], token: str | None = None, role: str = "operator",
-                 snapshot: bool = True, availability: dict[str, dict[str, tuple[str, str]]] | None = None):
+                 snapshot: bool = True, availability: dict[str, dict[str, tuple[str, str]]] | None = None,
+                 start_catalog: list[tuple[str, int, str]] | None = None,
+                 defer_start_catalog: bool = False):
         """peers: the variables of each (the dicts of a check's `variables`). token: every call must carry it;
         role: what the token may do (viewer: read; operator, admin: write too). snapshot: has GetSnapshot.
         availability: of each peer, its variables that report their availability, each with the state it starts
@@ -144,6 +146,20 @@ class FakeControl:
         self.peer_virtual_time: dict[str, bool] = {}  # optional per-peer virtual_time override (default True)
         self.peer_step_ns: dict[str, int] = {}  # optional per-peer step_ns override (default 0)
         self.peer_sample_period_ns: dict[str, int] = {}  # optional per-peer sample_period_ns override (default 0)
+        self.peer_connection_ids: dict[str, int] = {name: i + 1 for i, name in enumerate(peers)}
+        self.peer_connected: dict[str, bool] = {name: True for name in peers}
+        self._next_connection_id = len(peers) + 1
+        self._peer_versions: dict[str, int] = {name: 0 for name in peers}
+        self._start_catalog_rows: list[tuple[str, int, str]] | None = (
+            None
+            if defer_start_catalog
+            else (
+                list(start_catalog)
+                if start_catalog is not None
+                else [(name, self.peer_connection_ids[name], "") for name in peers]
+            )
+        )
+        self._start_catalog_version: int = 0 if self._start_catalog_rows is None else 1
         self.snapshot_requests: list = []  # GetSnapshotRequests taken
         self.snapshot_error = None  # optional callable(request, context) called at start of GetSnapshot
         self.max_snapshot_peers = 1024
@@ -411,6 +427,30 @@ class FakeControl:
             if changed:
                 self.changed.notify_all()
 
+    def publish_start_catalog(self, rows: list[tuple[str, int, str]] | None = None) -> None:
+        """Publishes (or updates) StartCatalog rows and wakes opt-in Watch streams."""
+        with self.changed:
+            self.version += 1
+            self._start_catalog_rows = (
+                [(name, self.peer_connection_ids[name], "") for name in self.peers]
+                if rows is None
+                else list(rows)
+            )
+            self._start_catalog_version = self.version
+            self.changed.notify_all()
+
+    def replace_peer_connection(self, name: str, *, connected: bool = True) -> int:
+        """Assigns a fresh monotonic connection_id to `name` and wakes active Watch streams."""
+        with self.changed:
+            self.version += 1
+            conn_id = self._next_connection_id
+            self._next_connection_id += 1
+            self.peer_connection_ids[name] = conn_id
+            self.peer_connected[name] = connected
+            self._peer_versions[name] = self.version
+            self.changed.notify_all()
+            return conn_id
+
     def stop(self) -> None:
         with self.changed:
             self.stopped = True
@@ -452,14 +492,23 @@ class FakeControl:
         return pb.PeerInfo(
             participant=name,
             incarnation="1",
-            connected=not self.time["ended"],
+            connected=self.peer_connected.get(name, True) and not self.time["ended"],
             schema=schema,
             has_agent=True,
             simulation_state="Running",
             virtual_time=self.peer_virtual_time.get(name, True),
             step_ns=self.peer_step_ns.get(name, 0),
             sample_period_ns=self.peer_sample_period_ns.get(name, 0),
+            connection_id=self.peer_connection_ids.get(name, 0),
         )
+
+    def _start_catalog(self):
+        pb = self.pb
+        rows = [
+            pb.StartCatalog.Row(peer=peer, connection=conn, reason=reason)
+            for peer, conn, reason in (self._start_catalog_rows or [])
+        ]
+        return pb.StartCatalog(rows=rows)
 
     def _availability(self, state: str):
         return getattr(self.pb, "AVAILABILITY_" + state.upper())
@@ -612,6 +661,7 @@ class FakeControl:
         self.requests.append(request)
         with self.changed:
             seen = self.version
+            catalog_sent_version = 0
             first = [pb.Update(peer=self._peer(name)) for name in self.peers]
             if request.availability:
                 first += [pb.Update(availability=self._states(name)) for name in self.states]
@@ -621,6 +671,9 @@ class FakeControl:
                           for name, s in self.samples.items()]
             if request.time:
                 first.append(pb.Update(time=self._time()))
+            if request.start_catalog and self._start_catalog_rows is not None:
+                first.append(pb.Update(initial=self._start_catalog()))
+                catalog_sent_version = self._start_catalog_version
             first.append(pb.Update(initial_done=True))
         yield from first
         while context.is_active():
@@ -630,6 +683,16 @@ class FakeControl:
                 stopping = self.stopped
                 updates = []
                 if not stopping or self.time["ended"]:
+                    for name, pver in self._peer_versions.items():
+                        if pver > seen and name in self.peers:
+                            updates.append(pb.Update(peer=self._peer(name)))
+                    if (
+                        request.start_catalog
+                        and self._start_catalog_rows is not None
+                        and self._start_catalog_version > catalog_sent_version
+                    ):
+                        updates.append(pb.Update(initial=self._start_catalog()))
+                        catalog_sent_version = self._start_catalog_version
                     for op in self.operations.values():
                         if request.operations and op["version"] > seen:
                             updates.append(pb.Update(operation=self._operation(op)))

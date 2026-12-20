@@ -43,6 +43,11 @@ struct LinkInfo
     /// Step messages of it that arrived although the hub's participant had begun a step that
     /// starts after them (see HubTransportStats::late_messages).
     std::uint64_t late_messages = 0;
+    /// Hub's non-zero ConnectionId assigned when this link's agent connected (0 if never
+    /// registered with the hub, e.g. VersionMismatch).
+    control::ConnectionId connection_id = 0;
+    /// Whether this link's connection had variable-map problems in the hub when it connected.
+    bool has_map_problems = false;
 };
 
 struct HubTransportStats
@@ -88,6 +93,11 @@ struct HelloReport
     std::vector<std::string> ended;      ///< left the simulation (or ended its agent) without being awaited any longer
     std::vector<std::string> missing;    ///< no hello (or no answer to the probe) by the deadline, or when the wait was cancelled
     bool cancelled = false;
+    /// Frozen StartCatalog for the requested participants, captured atomically with `links` under
+    /// HubTransport's directory mutex at the moment wait_for_hellos() returned.
+    control::StartCatalog catalog;
+    /// Snapshot of all links at the exact moment `catalog` and this report were frozen.
+    std::vector<LinkInfo> links;
 };
 
 /// Connects the control agents of the simulation (AgentTransport, each on its ECU's participant)

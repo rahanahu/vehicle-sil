@@ -45,6 +45,7 @@ const inputVar = (name: string, over: Partial<VariableInfo> = {}) =>
 const peerOf = (name: string, ...variables: VariableInfo[]): VariablePeer => ({
   name,
   connected: true,
+  step0_eligible: true,
   variables,
 });
 const connectedVar = (builtin = true) => inputVar('ecu.connected', { builtin });

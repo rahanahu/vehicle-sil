@@ -25,10 +25,12 @@ describe('the front door: live watch and batch period options', () => {
           variables: {
             state: 'ready',
             reason: null,
+            initial: { state: 'ready' },
             peers: [
               {
                 name: 'Engine',
                 connected: true,
+                step0_eligible: true,
                 variables: [
                   {
                     name: 'engine.offset',

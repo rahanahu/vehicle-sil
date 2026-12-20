@@ -450,7 +450,7 @@ export class SessionFeed implements ClientSession {
           stop = 'incompatible';
           break;
         }
-        if (type === 'hello' || type === 'session') {
+        if (type === 'hello' || type === 'session' || type === 'variables') {
           // The state cannot be rebuilt: mark not in sync and receive again from hello (drop the rest)
           stop = 'lost';
           break;

@@ -9,8 +9,9 @@ import {
 } from './front-types';
 import { refOf } from './front-variable';
 import type { CheckResult } from './protocol';
-import type { WriteValue } from './variable-state';
-import type { VariableRef } from './variables';
+import type { SessionView } from './session-state';
+import { validateVariableNumber, type WriteValue } from './variable-state';
+import type { VariableInfo, VariablePeer, VariableRef } from './variables';
 
 export interface ParsedStagedEntry {
   readonly key: string;
@@ -41,8 +42,25 @@ const FORBIDDEN_PARAM_KEYS: ReadonlySet<string> = new Set([
   'prototype',
 ]);
 
-export function parseStagedParameters(writes: StagedParameterInput): ParsedStagedEntry[] {
+export function parseStagedParameters(
+  writes: StagedParameterInput,
+  options?: { readonly allowDuplicates?: boolean },
+): ParsedStagedEntry[] {
+  const allowDuplicates = options?.allowDuplicates === true;
   const entries: ParsedStagedEntry[] = [];
+  const seen = new Set<string>();
+  const recordEntry = (ref: VariableRef, value: WriteValue) => {
+    const id = `${ref.peer}\u0000${ref.name}`;
+    if (!allowDuplicates && seen.has(id)) {
+      throw new ActionError(
+        'invalid-argument',
+        `duplicate staged parameter '${ref.peer}.${ref.name}'`,
+        'refused',
+      );
+    }
+    seen.add(id);
+    entries.push({ key: `${ref.peer}.${ref.name}`, ref, value });
+  };
   if (Array.isArray(writes)) {
     for (const item of writes) {
       if (typeof item !== 'object' || item === null || Array.isArray(item)) {
@@ -62,7 +80,18 @@ export function parseStagedParameters(writes: StagedParameterInput): ParsedStage
         );
       }
       let ref: VariableRef;
-      if ('variable' in record && record['variable'] !== undefined) {
+      const hasVariable = 'variable' in record && record['variable'] !== undefined;
+      const hasPeerOrName =
+        ('peer' in record && record['peer'] !== undefined) ||
+        ('name' in record && record['name'] !== undefined);
+      if (hasVariable && hasPeerOrName) {
+        throw new ActionError(
+          'invalid-argument',
+          'staged parameter entry cannot specify both variable and peer/name',
+          'refused',
+        );
+      }
+      if (hasVariable) {
         if (typeof record['variable'] !== 'string') {
           throw new ActionError(
             'invalid-argument',
@@ -95,7 +124,7 @@ export function parseStagedParameters(writes: StagedParameterInput): ParsedStage
           'refused',
         );
       }
-      entries.push({ key: `${ref.peer}.${ref.name}`, ref, value: rawValue });
+      recordEntry(ref, rawValue);
     }
     return entries;
   }
@@ -122,7 +151,7 @@ export function parseStagedParameters(writes: StagedParameterInput): ParsedStage
         'refused',
       );
     }
-    entries.push({ key: `${ref.peer}.${ref.name}`, ref, value: rawValue });
+    recordEntry(ref, rawValue);
   }
   return entries;
 }
@@ -168,6 +197,191 @@ export function assertParameterMeta(
     );
   }
   return null;
+}
+
+/** Validates one staged parameter value against its live `VariableInfo` (type, enum items, min/max). */
+export function validateStagedParameterValue(
+  key: string,
+  info: VariableInfo,
+  value: WriteValue,
+  outcome: 'refused' | 'unknown' = 'unknown',
+  detail?: unknown,
+): { readonly value: WriteValue } | { readonly error: ActionError } {
+  const invalid = (code: 'invalid-argument' | 'out-of-range', message: string) => ({
+    error: new ActionError(code, message, outcome, [], detail),
+  });
+  switch (info.type) {
+    case 'bool':
+      if (typeof value !== 'boolean') {
+        return invalid('invalid-argument', `staged parameter '${key}' expects a boolean value`);
+      }
+      return { value };
+    case 'integer':
+    case 'real': {
+      if (typeof value !== 'number') {
+        return invalid(
+          'invalid-argument',
+          `staged parameter '${key}' expects a ${info.type} number`,
+        );
+      }
+      const checked = validateVariableNumber(info, value);
+      if ('value' in checked) return { value: checked.value };
+      switch (checked.problem) {
+        case 'not-integer':
+          return invalid(
+            'invalid-argument',
+            `staged parameter '${key}' expects a safe integer value`,
+          );
+        case 'below':
+          return invalid(
+            'out-of-range',
+            `staged parameter '${key}' value ${value} is below minimum ${info.min}`,
+          );
+        case 'above':
+          return invalid(
+            'out-of-range',
+            `staged parameter '${key}' value ${value} is above maximum ${info.max}`,
+          );
+        case 'invalid-range':
+          return invalid('out-of-range', `staged parameter '${key}' has an invalid declared range`);
+        default:
+          return invalid('invalid-argument', `staged parameter '${key}' expects a finite number`);
+      }
+    }
+    case 'enum': {
+      const items = info.enum ?? [];
+      if (typeof value === 'string') {
+        if (!items.some((item) => item.name === value)) {
+          return invalid(
+            'invalid-argument',
+            `staged parameter '${key}' value '${value}' is not a declared enum item`,
+          );
+        }
+        return { value };
+      }
+      if (typeof value === 'number') {
+        if (!Number.isSafeInteger(value) || !items.some((item) => item.value === value)) {
+          return invalid(
+            'invalid-argument',
+            `staged parameter '${key}' value ${value} is not a declared enum item`,
+          );
+        }
+        const checked = validateVariableNumber(info, value);
+        if ('problem' in checked) {
+          return invalid(
+            checked.problem === 'below' ||
+              checked.problem === 'above' ||
+              checked.problem === 'invalid-range'
+              ? 'out-of-range'
+              : 'invalid-argument',
+            `staged parameter '${key}' value ${value} is out of range`,
+          );
+        }
+        return { value: checked.value };
+      }
+      return invalid(
+        'invalid-argument',
+        `staged parameter '${key}' expects a declared enum name or integer value`,
+      );
+    }
+    default:
+      return invalid(
+        'invalid-argument',
+        `staged parameter '${key}' has unsupported variable type '${info.type}'`,
+      );
+  }
+}
+
+function describeIneligiblePeer(
+  entry: ParsedStagedEntry,
+  peer: VariablePeer | undefined,
+  session: SessionView | null,
+): string {
+  const name = entry.ref.peer;
+  const checkParticipant = session?.check?.participants.find((p) => p.name === name);
+  const runParticipant = session?.participants.find((p) => p.name === name);
+  if (checkParticipant?.enabled === false || runParticipant?.state === 'disabled') {
+    return `staged parameter '${entry.key}' cannot be written: participant '${name}' is disabled and not eligible for Step-0 initial parameters`;
+  }
+  if (checkParticipant?.role === 'optional') {
+    return `staged parameter '${entry.key}' cannot be written: participant '${name}' is optional (only required controllable ECUs are eligible for Step-0 initial parameters)`;
+  }
+  const controlState = runParticipant?.controlLink?.state;
+  if (
+    controlState === 'not_offered' ||
+    controlState === 'none' ||
+    controlState === 'version_mismatch'
+  ) {
+    return `staged parameter '${entry.key}' cannot be written: participant '${name}' is not controllable (${controlState}) and not eligible for Step-0 initial parameters`;
+  }
+  if (peer) {
+    return `staged parameter '${entry.key}' cannot be written: participant '${name}' is not eligible for Step-0 initial parameters (only required controllable ECUs are eligible)`;
+  }
+  return `staged parameter '${entry.key}' cannot be written: participant '${name}' is not an eligible Step-0 initial-parameter target in this run`;
+}
+
+/**
+ * Validates every staged parameter against the authoritative `initial.ready` peer catalog before
+ * any `POST api/write` is sent. Checks `step0_eligible === true` FIRST so ineligible/optional/
+ * disabled/non-existent peers are never misclassified as `unknown-variable`.
+ */
+export function validateStagedBatchForRun(
+  entries: readonly ParsedStagedEntry[],
+  peers: readonly VariablePeer[],
+  session: SessionView | null,
+  detail: Record<string, unknown>,
+):
+  | { readonly grouped: Record<string, Record<string, WriteValue>> }
+  | { readonly error: ActionError } {
+  const peerByName = new Map<string, VariablePeer>();
+  for (const peer of peers) {
+    peerByName.set(peer.name, peer);
+  }
+  const grouped: Record<string, Record<string, WriteValue>> = {};
+  for (const entry of entries) {
+    const peer = peerByName.get(entry.ref.peer);
+    if (!peer || !peer.step0_eligible) {
+      return {
+        error: new ActionError(
+          'not-step0-target',
+          describeIneligiblePeer(entry, peer, session),
+          'unknown',
+          [],
+          {
+            ...detail,
+            peer: entry.ref.peer,
+            variable: entry.ref.name,
+            eligible: false,
+          },
+        ),
+      };
+    }
+    const info = peer.variables.find((v) => v.name === entry.ref.name);
+    if (!info) {
+      return {
+        error: new ActionError(
+          'unknown-variable',
+          `staged parameter '${entry.key}' is not in this run: check the ECU and variable name`,
+          'unknown',
+          [],
+          detail,
+        ),
+      };
+    }
+    const metaErr = assertParameterMeta(entry.key, info, 'unknown', detail);
+    if (metaErr) return { error: metaErr };
+    const valChecked = validateStagedParameterValue(
+      entry.key,
+      info,
+      entry.value,
+      'unknown',
+      detail,
+    );
+    if ('error' in valChecked) return { error: valChecked.error };
+    const peerWrites = (grouped[entry.ref.peer] ??= {});
+    peerWrites[entry.ref.name] = valChecked.value;
+  }
+  return { grouped };
 }
 
 /** Bounded file/variant cache of variable role metadata observed from `front.check()`. */

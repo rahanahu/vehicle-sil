@@ -82,7 +82,13 @@ export function engineProtocol(schema: object[]) {
   const variables = (state = 'ready', connected = true) => ({
     state,
     reason: null,
-    peers: [{ name: 'Engine', connected, variables: schema }],
+    initial:
+      state === 'connecting'
+        ? { state: 'pending' }
+        : state === 'failed'
+          ? { state: 'failed', code: 'ended', peer: null, reason: null }
+          : { state: 'ready' },
+    peers: [{ name: 'Engine', connected, step0_eligible: true, variables: schema }],
     peers_omitted: 0,
     variables_omitted: 0,
     operations: [],
@@ -95,7 +101,7 @@ export function engineProtocol(schema: object[]) {
     instance = 'x',
   ) => ({
     type: 'hello',
-    vehicle_sil_gui: 6,
+    vehicle_sil_gui: 7,
     version: '0.1.0',
     instance,
     runtime: RUNTIME,

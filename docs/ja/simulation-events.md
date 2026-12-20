@@ -885,6 +885,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `control-server` | `run --control`（Control Server を持つビルドだけ） |
 | `scenario-control` | `run --scenario` と `--control` を一緒に使える（Control Server を持つビルドだけ） |
 | `scenario-time` | シナリオの実行中に、Control Server のクライアントが時間を動かせる（Control Server を持つビルドだけ） |
+| `initial-control-v1` | Control Server の `PeerInfo.connection_id` と、オプトインの `WatchRequest.start_catalog` / `Update.initial`（`StartCatalog`）による起動確認（Control Server を持つビルドだけ） |
 
 名前ごとに、次のものがあることを示します。
 
@@ -931,7 +932,7 @@ participant の `log` の終わりの側には、保証がありません。part
 
 `scenario-control` のあるビルドでは、シナリオの実行中、クライアントは書けません。書く呼び出しは、`FAILED_PRECONDITION`（理由 `scenario-running`）で拒否します。`scenario-time` のあるビルドでは、時刻を動かす呼び出し（`Pause`、`Resume`、`Step`、`RunUntil`、`SetSpeed`）を、シナリオの実行中も、標準入力の同じコマンドと同じように受け付けます。シナリオの結果は変わりません。`scenario-control` だけのビルドは、これらも同じ理由で拒否します（[scenario.md](scenario.md) の「実行中に変数を見る」）。
 
-上の例は、Control Server を持たないビルドの出力です。持つビルドは、`features` の最後に `"control-server"`、`"scenario-control"`、`"scenario-time"` を追加します。この例も、CTest の `launch_cli.docs` が照合します（`vehicle_sil` のバージョンと、この 3 つを除いて、バイト単位で）。
+上の例は、Control Server を持たないビルドの出力です。持つビルドは、`features` の最後に `"control-server"`、`"scenario-control"`、`"scenario-time"`、`"initial-control-v1"` を追加します。この例も、CTest の `launch_cli.docs` が照合します（`vehicle_sil` のバージョンと、この 4 つを除いて、バイト単位で）。
 
 ## 常駐ランチャー（`serve`）
 

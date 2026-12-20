@@ -348,7 +348,8 @@ watch.close();
 | `ended` | The run ended (values are the last ones) |
 
 - For `connecting` and `failed`, `reason` gives the reason, as text from the server (not localized).
-- Every run of a protocol 6 GUI server has a Control Server, so `client.app` no longer has `variables` and there is no `off`. A run whose ECUs declare no variables is `ready` with empty `peers`. An unknown `status` (such as `off` from an older server) never counts as `ready`.
+- Every run of a protocol 7 GUI server has a Control Server with `initial-control-v1`, so `client.app` has no `variables` and there is no `off`. A run whose ECUs declare no variables is `ready` with empty `peers`. An unknown `status` (such as `off` from an older server) never counts as `ready`.
+- `state.initial` carries the authoritative startup catalog proof (`{ state: 'pending' }`, `{ state: 'ready' }`, or `{ state: 'failed', code, peer, reason }`), and each `peers[]` entry carries required `step0_eligible: boolean` (true only for required controllable ECUs eligible for Step-0 initial parameters). `state.initial` is used for fresh run startup; a stale `initial.failed` after a later reconnect does not invalidate post-start displays or operations.
 - The variable definitions are `peers[].variables[]` (`type`, `role`, `writable`, `builtin`, `unit`, `min`, `max`, `step`, `description`, `enum`). `builtin: true` identifies automatic variables added by vehicle-sil (`ecu.connected`, `peer.*`, `j1939.*`, `can.*`, `lin.*`, `eth.*`), matching `check().participants[].variables[].builtin`.
 
 ### Read values (`watch`)

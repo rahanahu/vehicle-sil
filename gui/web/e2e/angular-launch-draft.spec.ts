@@ -19,7 +19,7 @@ import { Target, startRun, stopRun } from './support/variables-page';
 
 const FEATURES =
   'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,scenario,' +
-  'control-server,scenario-control,scenario-end-ms,scenario-handover,scenario-cases,scenario-templates,record-after-fail';
+  'control-server,initial-control-v1,scenario-control,scenario-end-ms,scenario-handover,scenario-cases,scenario-templates,record-after-fail';
 
 const TYPED_SCENARIO_YAML = [
   'vehicle_sil_scenario: 2',

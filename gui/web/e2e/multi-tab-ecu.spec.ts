@@ -15,7 +15,7 @@ import {
 } from './support/variables-page';
 
 const CONTROL_FEATURES =
-  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,run-stop-at,manual-participants,scenario,time-commands,control-links,control-server';
+  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,run-stop-at,manual-participants,scenario,time-commands,control-links,control-server,initial-control-v1';
 
 interface CapturedWrite {
   readonly tab: 'A' | 'B';

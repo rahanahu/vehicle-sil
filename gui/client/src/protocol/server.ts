@@ -257,6 +257,7 @@ export type {
 
 export {
   readAvailability,
+  readInitialCatalogStatus,
   readOperationReport,
   readServerMessage,
   readVariablesReport,
@@ -268,6 +269,8 @@ export type {
   CanFramesMessage,
   CanStatusMessage,
   Dropped,
+  InitialCatalogCode,
+  InitialCatalogStatus,
   OperationReport,
   Replay,
   ServerMessage,

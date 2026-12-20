@@ -37,11 +37,17 @@ def _launcher_control_error() -> str | None:
     except ValueError as exc:
         return f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} version --json returned invalid JSON: {exc}"
     features = data.get("features") if isinstance(data, dict) else None
-    if not isinstance(features, list) or "control-server" not in features:
+    if not isinstance(features, list):
         return (
-            f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} has no 'control-server' feature "
+            f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} reported invalid features list "
             "(mandatory for GUI; build with -DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON)"
         )
+    for required_feature in ("control-server", "initial-control-v1"):
+        if required_feature not in features:
+            return (
+                f"VEHICLE_SIL_GUI_LAUNCHER={LAUNCHER} has no {required_feature!r} feature "
+                "(mandatory for GUI; build with -DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON)"
+            )
     return None
 
 
@@ -1152,29 +1158,125 @@ def test_real_run_snapshot_paused_and_ended_preserves_present_peers(tmp_path: Pa
     run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
+def test_real_start_catalog_initial_ready_and_optional_step0_eligibility(tmp_path: Path) -> None:
+    """Real v7 launcher + real ECUs: StartCatalog yields initial.ready and step0_eligible only for required VT targets."""
+    from vehicle_sil_gui import contracts as C
+
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+    # Build a config where Engine is in expected_agents (E) and Dashboard is excluded (describe: false).
+    # Dashboard still connects its SIL Kit control agent, proving connected non-E peers stay step0_eligible=False.
+    base_cfg = yaml.safe_load((configs / "forever.yaml").read_text(encoding="utf-8"))
+    for p in base_cfg["participants"]:
+        if p["name"] == "Dashboard":
+            p["describe"] = False
+            p["command"] = [p["command"][0], "--registry-uri", "{registry_uri}", "--name", "{name}"]
+    (configs / "undescribed_dash.yaml").write_text(yaml.safe_dump(base_cfg, sort_keys=False), encoding="utf-8")
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+
+        # 1. Both Engine and Dashboard required -> both step0_eligible=True once initial.ready.
+        st, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
+        assert st == 200, started
+        sid, inst = started["run_id"], started["instance"]
+
+        def _is_init_ready(rid: str):
+            return lambda m: (
+                m["type"] == "variables"
+                and m.get("run_id") == rid
+                and m["variables"]["state"] == "ready"
+                and m["variables"]["initial"]["state"] == "ready"
+            )
+
+        if not any(_is_init_ready(sid)(m) for m in ws.received):
+            await ws.until(_is_init_ready(sid))
+        ws_vars = [m["variables"] for m in ws.received if _is_init_ready(sid)(m)][-1]
+        C.VariablesSummary.model_validate(ws_vars)
+        by_name = {p["name"]: p for p in ws_vars["peers"]}
+        assert set(by_name) == {"Engine", "Dashboard"}
+        assert by_name["Engine"]["step0_eligible"] is True
+        assert by_name["Dashboard"]["step0_eligible"] is True
+        for p in ws_vars["peers"]:
+            assert "connection_id" not in p
+            assert "has_agent" not in p
+
+        # Cross-surface parity: REST /api/session and late WS hello match v7 initial + step0_eligible.
+        st_s, sess = await c.get("api/session")
+        assert st_s == 200
+        rest_vars = sess["session"]["variables"]
+        C.VariablesSummary.model_validate(rest_vars)
+        assert rest_vars["initial"] == {"state": "ready"}
+        assert {p["name"]: p["step0_eligible"] for p in rest_vars["peers"]} == {"Engine": True, "Dashboard": True}
+
+        late = await c.ws()
+        hello = (await late.until(is_synced))[0]
+        assert hello["vehicle_sil_gui"] == 7
+        assert hello["session"]["variables"]["initial"] == {"state": "ready"}
+        await late.close()
+
+        await c.post("api/stop-session", {"run_id": sid, "instance": inst})
+        await ws.until(is_ended)
+
+        # 2. Engine in E, Dashboard outside E (describe: false) -> Engine step0_eligible=True, Dashboard step0_eligible=False!
+        before2 = len(ws.received)
+        st2, started2 = await c.post("api/run", {"file": "undescribed_dash.yaml", "start_paused": True})
+        assert st2 == 200, started2
+        sid2, inst2 = started2["run_id"], started2["instance"]
+        if not any(_is_init_ready(sid2)(m) for m in ws.received[before2:]):
+            await ws.until(_is_init_ready(sid2))
+        # Also wait until optional Dashboard connects (if not already connected) to prove connected optional stays False!
+        def _both_connected(m: dict) -> bool:
+            if m["type"] != "variables" or m.get("run_id") != sid2:
+                return False
+            peers = {p["name"]: p for p in m["variables"]["peers"]}
+            return (
+                "Engine" in peers and peers["Engine"]["connected"]
+                and "Dashboard" in peers and peers["Dashboard"]["connected"]
+            )
+
+        if not any(_both_connected(m) for m in ws.received[before2:]):
+            await ws.until(_both_connected)
+        opt_vars = [m["variables"] for m in ws.received[before2:] if _both_connected(m)][-1]
+        C.VariablesSummary.model_validate(opt_vars)
+        assert opt_vars["initial"] == {"state": "ready"}
+        opt_peers = {p["name"]: p for p in opt_vars["peers"]}
+        assert opt_peers["Engine"]["step0_eligible"] is True
+        assert opt_peers["Dashboard"]["connected"] is True
+        assert opt_peers["Dashboard"]["step0_eligible"] is False
+
+        await c.post("api/stop-session", {"run_id": sid2, "instance": inst2})
+        await ws.until(lambda m: is_ended(m) and m["session"].get("id") == sid2)
+        await ws.close()
+
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts & chmod")
 def test_non_control_launcher_fails_instead_of_skipping(tmp_path: Path) -> None:
-    """Real variable suites fail (never silently skip) when VEHICLE_SIL_GUI_LAUNCHER lacks control-server."""
+    """Real variable suites fail (never silently skip) when VEHICLE_SIL_GUI_LAUNCHER lacks control-server or initial-control-v1."""
     from conftest import REPLAY, scaled
     from vehicle_sil_gui.launcher import REQUIRED_FEATURES
 
-    no_ctrl = ",".join(f for f in REQUIRED_FEATURES if f != "control-server")
-    bad_launcher = tmp_path / "non_control_launch"
-    bad_launcher.write_text(
-        f"#!{sys.executable}\nimport os, runpy\n"
-        f"os.environ['REPLAY_FEATURES'] = {no_ctrl!r}\n"
-        f"runpy.run_path({str(REPLAY)!r}, run_name='__main__')\n",
-        encoding="utf-8",
-    )
-    bad_launcher.chmod(0o755)
-    env = {**os.environ, "VEHICLE_SIL_GUI_LAUNCHER": str(bad_launcher)}
     tests_dir = Path(__file__).resolve().parent
-    for test_file in ("test_real_variables.py", "test_real_step_coordinator.py"):
-        r = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-x", str(tests_dir / test_file)],
-            capture_output=True, text=True, encoding="utf-8", env=env, timeout=scaled(30),
+    for missing_feat in ("control-server", "initial-control-v1"):
+        reduced = ",".join(f for f in REQUIRED_FEATURES if f != missing_feat)
+        bad_launcher = tmp_path / f"launcher_without_{missing_feat}"
+        bad_launcher.write_text(
+            f"#!{sys.executable}\nimport os, runpy\n"
+            f"os.environ['REPLAY_FEATURES'] = {reduced!r}\n"
+            f"runpy.run_path({str(REPLAY)!r}, run_name='__main__')\n",
+            encoding="utf-8",
         )
-        assert r.returncode == 1, (test_file, r.returncode, r.stdout, r.stderr)
-        assert "control-server" in r.stdout + r.stderr
+        bad_launcher.chmod(0o755)
+        env = {**os.environ, "VEHICLE_SIL_GUI_LAUNCHER": str(bad_launcher)}
+        for test_file in ("test_real_variables.py", "test_real_step_coordinator.py"):
+            r = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-x", str(tests_dir / test_file)],
+                capture_output=True, text=True, encoding="utf-8", env=env, timeout=scaled(30),
+            )
+            assert r.returncode == 1, (missing_feat, test_file, r.returncode, r.stdout, r.stderr)
+            assert missing_feat in r.stdout + r.stderr
 
 

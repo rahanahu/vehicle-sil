@@ -197,7 +197,7 @@ test.describe('operational resilience with WS route before initial load', () => 
 });
 
 const CONTROL_FEATURES =
-  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,scenario,time-commands,control-links,control-server';
+  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,scenario,time-commands,control-links,control-server,initial-control-v1';
 
 test.describe('Step-0 parameter staging (shared control server)', () => {
   test.describe.configure({ mode: 'serial' });

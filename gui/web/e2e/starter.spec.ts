@@ -28,7 +28,7 @@ import { RUN_TIMEOUT } from './support/run-page';
 import { Target, stopRun } from './support/variables-page';
 
 const CONTROL_FEATURES =
-  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,control-server,' +
+  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,control-server,initial-control-v1,' +
   'scenario,timeline';
 const BUILD = join(REPOSITORY, 'build', 'gui-client');
 // The starter's variables, and the fake's (README.md: change the variable attributes to your own)

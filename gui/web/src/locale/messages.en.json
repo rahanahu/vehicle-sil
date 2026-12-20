@@ -4554,6 +4554,18 @@
       "source": "未使用",
       "target": "Not in use"
     },
+    "startInitialCatalogFailed": {
+      "source": "起動時の初期カタログを確認できませんでした。実行が残っている場合は状態を確認して停止し、設定や ECU を直してから新しい実行を始めてください: {$detail}",
+      "target": "Could not confirm the initial variable catalog at startup. If a run is still active, check its status, stop it, fix the configuration or ECU, and start a new run: {$detail}"
+    },
+    "startPartialReceiptRecovery": {
+      "source": "初期パラメーターの一部しか受け付けられなかった可能性があるため自動再開しませんでした。受付済みの値が残っている場合があるため、状態を確認して実行を停止し、新しい実行でやり直してください: {$detail}",
+      "target": "Did not auto-resume because not all initial parameters were confirmed queued. Some values may still be queued; inspect the run state, stop the run, and start a new run: {$detail}"
+    },
+    "startRefusedNotStep0Target": {
+      "source": "初期パラメーターは制御対象の必須 ECU のみ指定できます。実行が残っている場合は停止して設定を見直し、新しい実行を始めてください: {$detail}",
+      "target": "Initial Step-0 parameters are only supported for required controllable ECUs. If a run is still active, stop it, review your parameters, and start a new run: {$detail}"
+    },
     "widgetStagedAppliedNextStart": {
       "source": "次の実行開始時に Step 0 で適用されます",
       "target": "Will be applied at Step 0 on next start"

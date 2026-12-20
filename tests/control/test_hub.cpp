@@ -2708,3 +2708,286 @@ TEST_CASE(control_hub_none_after_tracks_live_availability_time_for_virtual_time_
         CHECK(none_after(reset, at(0ms)));
     }
 }
+
+TEST_CASE(hub_peer_info_connection_id_and_map_problems_track_reconnects)
+{
+    struct NoopLink final : AgentLink
+    {
+        bool send(const Command&) override { return true; }
+    };
+    const auto make_var = [](std::string name) {
+        VariableInfo v;
+        v.name = std::move(name);
+        v.type = ValueType::Real;
+        v.causality = Causality::Output;
+        return v;
+    };
+
+    Hub hub;
+    // Unfit variable mapping on BadMap produces map_problems on its connection.
+    VariableMap bad_map;
+    VariableMapping bad_entry;
+    bad_entry.name = "renamed";
+    bad_entry.from = "does_not_exist";
+    bad_map.push_back(bad_entry);
+    hub.set_variable_map("BadMap", bad_map);
+
+    auto sub = hub.subscribe({.values = false, .events = false, .operations = false});
+
+    PeerHello hello;
+    hello.participant = "Engine";
+    hello.incarnation = "inc-1";
+    hello.schema = {make_var("rpm")};
+
+    const ConnectionId c1 = hub.agent_connected(hello, std::make_shared<NoopLink>());
+    CHECK(c1 != 0);
+    CHECK(!hub.connection_has_map_problems(c1));
+    CHECK(!hub.connection_has_map_problems(999999));
+
+    const auto p1 = hub.peers();
+    CHECK_EQ(p1.size(), std::size_t{1});
+    CHECK_EQ(p1[0].connection_id, c1);
+    CHECK(p1[0].connected);
+
+    auto u1 = sub->poll(0, 0ms);
+    CHECK_EQ(u1.size(), std::size_t{1});
+    CHECK_EQ(std::get<PeerUpdate>(u1[0]).peer.connection_id, c1);
+
+    // Disconnect keeps the last non-zero connection_id alongside incarnation while connected=false.
+    hub.agent_disconnected(c1);
+    const auto p_disc = hub.peers();
+    CHECK_EQ(p_disc.size(), std::size_t{1});
+    CHECK(!p_disc[0].connected);
+    CHECK_EQ(p_disc[0].connection_id, c1);
+    auto u_disc = sub->poll(0, 0ms);
+    CHECK_EQ(u_disc.size(), std::size_t{1});
+    CHECK(!std::get<PeerUpdate>(u_disc[0]).peer.connected);
+    CHECK_EQ(std::get<PeerUpdate>(u_disc[0]).peer.connection_id, c1);
+
+    // Same-participant, SAME-incarnation reconnect gets a strictly different non-zero ConnectionId.
+    const ConnectionId c2 = hub.agent_connected(hello, std::make_shared<NoopLink>());
+    CHECK(c2 != 0 && c2 != c1);
+    const auto p2 = hub.peers();
+    CHECK(p2[0].connected);
+    CHECK(p2[0].incarnation == "inc-1");
+    CHECK_EQ(p2[0].connection_id, c2);
+    auto u2 = sub->poll(0, 0ms);
+    CHECK_EQ(u2.size(), std::size_t{1});
+    CHECK_EQ(std::get<PeerUpdate>(u2[0]).peer.connection_id, c2);
+
+    // Unfit variable map marks connection_has_map_problems(id) == true.
+    PeerHello bad_hello;
+    bad_hello.participant = "BadMap";
+    bad_hello.incarnation = "bad-1";
+    bad_hello.schema = {make_var("actual")};
+    const ConnectionId c_bad = hub.agent_connected(bad_hello, std::make_shared<NoopLink>());
+    CHECK(c_bad != 0);
+    CHECK(hub.connection_has_map_problems(c_bad));
+}
+
+TEST_CASE(hub_start_catalog_publication_opt_in_ordering_non_starvation_and_cleanup)
+{
+    struct NoopLink final : AgentLink
+    {
+        bool send(const Command&) override { return true; }
+    };
+    const auto make_var = [](std::string name) {
+        VariableInfo v;
+        v.name = std::move(name);
+        v.type = ValueType::Real;
+        v.causality = Causality::Output;
+        return v;
+    };
+
+    // 1. Opt-in vs opt-out, immediate CV wakeup, once-only immutability, late subscriber, and close() cleanup.
+    {
+        Hub hub;
+        CHECK(hub.start_catalog() == nullptr);
+
+        PeerHello a;
+        a.participant = "A";
+        a.incarnation = "a1";
+        a.schema = {make_var("x")};
+        const ConnectionId ca = hub.agent_connected(a, std::make_shared<NoopLink>());
+
+        auto opt_out = hub.subscribe({.values = false, .events = true, .operations = false, .start_catalog = false});
+        auto opt_in = hub.subscribe({.values = false, .events = true, .operations = false, .start_catalog = true, .capacity = 2});
+        // Drain initial PeerUpdate on both.
+        CHECK_EQ(opt_out->poll(0, 0ms).size(), std::size_t{1});
+        CHECK_EQ(opt_in->poll(0, 0ms).size(), std::size_t{1});
+
+        // Overflow bounded event FIFO before publication: StartCatalog must never be dropped or counted in dropped().
+        for (int i = 0; i < 6; ++i)
+        {
+            hub.agent_events(ca, {Event{at(1ms * i), EventLevel::Info, "e" + std::to_string(i)}});
+        }
+        CHECK(opt_in->dropped() >= 4);
+        const auto dropped_before = opt_in->dropped();
+
+        // Thread blocked in poll() wakes up immediately via CV when publish_start_catalog() runs.
+        auto opt_in_waiter = hub.subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+        CHECK_EQ(opt_in_waiter->poll(0, 0ms).size(), std::size_t{1});
+        std::vector<Update> woken;
+        std::atomic<bool> waiting{false};
+        const auto wake_begin = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::duration wake_elapsed{};
+        std::thread waiter([&] {
+            waiting.store(true, std::memory_order_release);
+            woken = opt_in_waiter->poll(64, scaled_timeout(5s));
+            wake_elapsed = std::chrono::steady_clock::now() - wake_begin;
+        });
+        while (!waiting.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(10ms);
+
+        StartCatalog first_cat;
+        first_cat.rows = {StartCatalogRow{"A", ca, ""}, StartCatalogRow{"B", 0, "not-confirmed"}};
+        CHECK(hub.publish_start_catalog(first_cat));
+        // Second publication is ignored (once-only, immutable).
+        StartCatalog second_cat;
+        second_cat.rows = {StartCatalogRow{"A", 999, ""}};
+        CHECK(!hub.publish_start_catalog(second_cat));
+
+        waiter.join();
+        CHECK(wake_elapsed < scaled_timeout(2s));
+        CHECK_EQ(woken.size(), std::size_t{1});
+        const auto& woken_sc = std::get<StartCatalogUpdate>(woken[0]);
+        CHECK(woken_sc.catalog != nullptr);
+        CHECK_EQ(woken_sc.catalog->rows.size(), std::size_t{2});
+        CHECK(woken_sc.catalog->rows[0].peer == "A");
+        CHECK_EQ(woken_sc.catalog->rows[0].connection, ca);
+        CHECK(woken_sc.catalog->rows[0].reason.empty());
+        CHECK(woken_sc.catalog->rows[1].peer == "B");
+        CHECK_EQ(woken_sc.catalog->rows[1].connection, ConnectionId{0});
+        CHECK(woken_sc.catalog->rows[1].reason == "not-confirmed");
+        // Delivered at most once: subsequent poll gets nothing.
+        CHECK(opt_in_waiter->poll(64, 0ms).empty());
+
+        // opt_in with overflowed events still receives StartCatalog and dropped() did not change for it.
+        const auto opt_in_updates = opt_in->poll(0, 0ms);
+        CHECK_EQ(opt_in->dropped(), dropped_before);
+        int sc_count = 0;
+        for (const auto& u : opt_in_updates)
+        {
+            if (std::holds_alternative<StartCatalogUpdate>(u))
+            {
+                ++sc_count;
+            }
+        }
+        CHECK_EQ(sc_count, 1);
+
+        // opt_out NEVER receives StartCatalogUpdate.
+        for (const auto& u : opt_out->poll(0, 0ms))
+        {
+            CHECK(!std::holds_alternative<StartCatalogUpdate>(u));
+        }
+
+        // Late opt-in subscriber receives PeerInfo BEFORE StartCatalogUpdate on initial poll.
+        auto late = hub.subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+        const auto late_updates = late->poll(0, 0ms);
+        CHECK_EQ(late_updates.size(), std::size_t{2});
+        CHECK(std::holds_alternative<PeerUpdate>(late_updates[0]));
+        CHECK(std::holds_alternative<StartCatalogUpdate>(late_updates[1]));
+        CHECK(std::get<StartCatalogUpdate>(late_updates[1]).catalog == hub.start_catalog());
+
+        // close() releases pending_start_catalog_ reference cleanly.
+        auto closed_sub = hub.subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+        const auto before_close_refs = hub.start_catalog().use_count();
+        closed_sub->close();
+        CHECK(hub.start_catalog().use_count() < before_close_refs);
+    }
+
+    // 2. Empty expected set E publishes a present StartCatalog with empty rows.
+    {
+        Hub hub;
+        CHECK(hub.publish_start_catalog(StartCatalog{}));
+        CHECK(hub.start_catalog() != nullptr);
+        CHECK(hub.start_catalog()->rows.empty());
+        auto sub = hub.subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+        const auto updates = sub->poll(0, 0ms);
+        CHECK_EQ(updates.size(), std::size_t{1});
+        const auto& sc = std::get<StartCatalogUpdate>(updates[0]);
+        CHECK(sc.catalog != nullptr);
+        CHECK(sc.catalog->rows.empty());
+    }
+
+    // 3. Non-starvation under peer churn when max > 0 (both max = 4 and max = 1).
+    {
+        Hub hub;
+        for (int i = 0; i < 12; ++i)
+        {
+            PeerHello h;
+            h.participant = "Peer" + std::to_string(i);
+            h.incarnation = "inc";
+            static_cast<void>(hub.agent_connected(h, std::make_shared<NoopLink>()));
+        }
+        CHECK(hub.publish_start_catalog(StartCatalog{{StartCatalogRow{"Peer0", 1, ""}}}));
+
+        // max = 4: first 3 updates are PeerUpdate, 4th is StartCatalogUpdate (no starvation!).
+        auto sub4 = hub.subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+        const auto batch4 = sub4->poll(4, 0ms);
+        CHECK_EQ(batch4.size(), std::size_t{4});
+        CHECK(std::holds_alternative<PeerUpdate>(batch4[0]));
+        CHECK(std::holds_alternative<PeerUpdate>(batch4[1]));
+        CHECK(std::holds_alternative<PeerUpdate>(batch4[2]));
+        CHECK(std::holds_alternative<StartCatalogUpdate>(batch4[3]));
+
+        // max = 1: StartCatalogUpdate delivered immediately on first poll without starvation.
+        auto sub1 = hub.subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+        const auto batch1 = sub1->poll(1, 0ms);
+        CHECK_EQ(batch1.size(), std::size_t{1});
+        CHECK(std::holds_alternative<StartCatalogUpdate>(batch1[0]));
+    }
+
+    // 4. Concurrency stress: subscribe, publish_start_catalog, peer churn, poll, and close concurrently (TSan).
+    {
+        Hub hub;
+        std::atomic<bool> stop{false};
+        std::thread churn([&] {
+            for (int i = 0; !stop.load(std::memory_order_acquire) && i < 200; ++i)
+            {
+                PeerHello h;
+                h.participant = "Churn" + std::to_string(i % 16);
+                h.incarnation = "inc";
+                static_cast<void>(hub.agent_connected(h, std::make_shared<NoopLink>()));
+            }
+        });
+        std::vector<std::thread> readers;
+        std::atomic<int> received{0};
+        for (int r = 0; r < 6; ++r)
+        {
+            readers.emplace_back([&, r] {
+                auto sub = hub.subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+                const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(5s);
+                int seen = 0;
+                while (std::chrono::steady_clock::now() < deadline && seen == 0)
+                {
+                    for (const auto& u : sub->poll(8, 20ms))
+                    {
+                        if (std::holds_alternative<StartCatalogUpdate>(u))
+                        {
+                            ++seen;
+                        }
+                    }
+                }
+                CHECK_EQ(seen, 1);
+                received.fetch_add(1, std::memory_order_relaxed);
+                if (r % 2 == 0)
+                {
+                    sub->close();
+                }
+            });
+        }
+        std::this_thread::sleep_for(5ms);
+        CHECK(hub.publish_start_catalog(StartCatalog{{StartCatalogRow{"Churn0", 1, ""}}}));
+        for (auto& t : readers)
+        {
+            t.join();
+        }
+        stop.store(true, std::memory_order_release);
+        churn.join();
+        CHECK_EQ(received.load(), 6);
+    }
+}

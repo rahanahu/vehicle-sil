@@ -94,7 +94,7 @@ function makeSessionPayload(id: string, can: CanSummary, state: 'running' | 'end
 function makeHelloPayload(instance: string, session: ReturnType<typeof makeSessionPayload> | null) {
   return {
     type: 'hello',
-    vehicle_sil_gui: 6,
+    vehicle_sil_gui: 7,
     version: '0.10.0',
     instance,
     stream_seq: 1,
@@ -1292,7 +1292,7 @@ describe('ClientCan / CanFeed', () => {
     emit([
       {
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.1.0',
         instance: 'i',
         stream_seq: 1,

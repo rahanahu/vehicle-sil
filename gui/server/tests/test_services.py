@@ -599,7 +599,26 @@ def test_run_manager_write_variables_honors_handover_and_prestate_refusals(tmp_p
             assert run.session.launcher_state["rev"] == 1
             wrote = await runs.write_variables({"instance": "inst-1", "run_id": started["run_id"],
                                                 "writes": {"Engine": {"engine.demand": 25}}})
-            assert wrote == {"run_id": started["run_id"], "operation": 1, "all_queued": True}
+            assert wrote == {
+                "run_id": started["run_id"],
+                "operation": 1,
+                "all_queued": True,
+                "operation_record": {
+                    "seq": 1,
+                    "state": "queued",
+                    "done": False,
+                    "peers": {
+                        "Engine": {
+                            "state": "queued",
+                            "applied_at_ms": None,
+                            "late": False,
+                            "reason": None,
+                            "applied_writes": None,
+                            "failed_write": None,
+                        },
+                    },
+                },
+            }
 
             # 4. After normal state with not-running, still refused as not-running even when handed_over is True
             run.session.feed_event({
@@ -1162,7 +1181,34 @@ def test_post_write_batches_ecu_bus_gate_variables_over_http(tmp_path: Path) -> 
                 async with http.post(ts.make_url("/api/write"), headers=headers, json=payload) as r:
                     assert r.status == 200
                     body = await r.json()
-                    assert body == {"run_id": started["run_id"], "operation": 1, "all_queued": True}
+                    assert body == {
+                        "run_id": started["run_id"],
+                        "operation": 1,
+                        "all_queued": True,
+                        "operation_record": {
+                            "seq": 1,
+                            "state": "applied",
+                            "done": True,
+                            "peers": {
+                                "Engine": {
+                                    "state": "applied",
+                                    "applied_at_ms": 20,
+                                    "late": False,
+                                    "reason": None,
+                                    "applied_writes": 3,
+                                    "failed_write": None,
+                                },
+                                "Gateway": {
+                                    "state": "applied",
+                                    "applied_at_ms": 20,
+                                    "late": False,
+                                    "reason": None,
+                                    "applied_writes": 1,
+                                    "failed_write": None,
+                                },
+                            },
+                        },
+                    }
 
                 assert stub_src.recorded_writes == [[
                     ("Engine", "ecu.bus.CAN1.connected", False),

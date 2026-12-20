@@ -885,6 +885,7 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `control-server` | `run --control` (only in builds with the Control Server) |
 | `scenario-control` | `run --scenario` and `--control` can be used together (only in builds with the Control Server) |
 | `scenario-time` | Control Server clients can move time while a scenario runs (only in builds with the Control Server) |
+| `initial-control-v1` | Control Server `PeerInfo.connection_id` and opt-in `WatchRequest.start_catalog` / `Update.initial` (`StartCatalog`) startup confirmation (only in builds with the Control Server) |
 
 Each name indicates that the following are present:
 
@@ -931,7 +932,7 @@ Each name indicates that the following are present:
 
 In a build with `scenario-control`, clients cannot write while a scenario runs: calls that write are rejected with `FAILED_PRECONDITION` (reason `scenario-running`). In a build with `scenario-time`, calls that move time (`Pause`, `Resume`, `Step`, `RunUntil`, `SetSpeed`) are accepted during a scenario, as the same commands from stdin are, and do not change the result of the scenario; a build with `scenario-control` alone rejects them with the same reason (see "Watching variables during a run (`--control`)" in [scenario.md](scenario.md#watching-variables-during-a-run---control)).
 
-The example above is the output of a build without the Control Server. A build with it adds `"control-server"`, `"scenario-control"` and `"scenario-time"` at the end of `features`. The CTest test `launch_cli.docs` also checks this example (byte for byte, except the `vehicle_sil` version and these 3 names).
+The example above is the output of a build without the Control Server. A build with it adds `"control-server"`, `"scenario-control"`, `"scenario-time"` and `"initial-control-v1"` at the end of `features`. The CTest test `launch_cli.docs` also checks this example (byte for byte, except the `vehicle_sil` version and these 4 names).
 
 ## Resident launcher (`serve`)
 

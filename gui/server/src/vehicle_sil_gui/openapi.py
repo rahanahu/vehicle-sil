@@ -1,4 +1,4 @@
-"""Offline deterministic OpenAPI 3.1.0 and Draft 2020-12 JSON Schema exporter (`vehicle_sil_gui: 6`).
+"""Offline deterministic OpenAPI 3.1.0 and Draft 2020-12 JSON Schema exporter (`vehicle_sil_gui: 7`).
 
 Generates all machine-readable HTTP, WebSocket, and CLI contracts directly from `server.route_specs()`
 and the `contracts/` package without starting a server, opening sockets, or probing the launcher:
@@ -60,7 +60,7 @@ TARGETS: tuple[str, ...] = (
 )
 
 API_DESCRIPTION = (
-    "OpenAPI 3.1.0 schema covering all `/api/*` HTTP operations of GUI protocol 6 (`vehicle_sil_gui: 6`). "
+    "OpenAPI 3.1.0 schema covering all `/api/*` HTTP operations of GUI protocol 7 (`vehicle_sil_gui: 7`). "
     "See `gui/protocol/README.md` for the full HTTP and WebSocket protocol specification and behavioral "
     "invariants that JSON Schema alone cannot express (WebSocket `stream_seq` total order, reconnect replay "
     "`stream_seq <= hello.stream_seq`, `values`/`can_frames`/`dropped`/`resync` outside `stream_seq`, HTTP-ack vs. "
@@ -121,7 +121,9 @@ SUCCESS_DESCRIPTIONS: dict[str, str] = {
     ),
     "writeVariables": (
         "Every target ECU has queued or immediately settled the write (`WAIT_FOR_QUEUED`). `all_queued` is true "
-        "when every target is known to be queued or applied. Final outcomes arrive on `/ws` as `operation` messages."
+        "when every target is known to be queued or applied, and `operation_record` carries per-ECU states and "
+        "rejection diagnostics when still retained in bounded operation history. Final outcomes arrive on `/ws` "
+        "as `operation` messages."
     ),
     "getTimeline": "Recorded scenario timeline JSON (`schema/timeline.schema.json`).",
     "createRunCanExport": (
@@ -444,9 +446,9 @@ def build_ws_server_schema() -> dict[str, Any]:
     raw = WS_SERVER_MESSAGE_ADAPTER.json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket server-to-client message (Protocol v6)",
+        "title": "vehicle-sil GUI WebSocket server-to-client message (Protocol v7)",
         "description": (
-            "Draft 2020-12 JSON Schema for every server-to-client WebSocket frame on `/ws` (Protocol v6). "
+            "Draft 2020-12 JSON Schema for every server-to-client WebSocket frame on `/ws` (Protocol v7). "
             "Behavioral invariants documented in `gui/protocol/README.md`: `hello.stream_seq` is the stream head; "
             "replayed log events carry `stream_seq <= hello.stream_seq`; live frames after `synced` have strictly "
             "increasing `stream_seq`; `values`, `can_frames`, `dropped`, and `resync` never carry `stream_seq`; "
@@ -461,10 +463,10 @@ def build_ws_client_schema() -> dict[str, Any]:
     raw = WS_CLIENT_MESSAGE_ADAPTER.json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket client-to-server message (Protocol v6)",
+        "title": "vehicle-sil GUI WebSocket client-to-server message (Protocol v7)",
         "description": (
             "Draft 2020-12 JSON Schema for every client-to-server WebSocket frame on `/ws` (`auth`, `watch`, "
-            "`unwatch`, `watch_can`, `unwatch_can`) in GUI protocol 6 (`vehicle_sil_gui: 6`)."
+            "`unwatch`, `watch_can`, `unwatch_can`) in GUI protocol 7 (`vehicle_sil_gui: 7`)."
         ),
         **raw,
     })
@@ -475,10 +477,10 @@ def build_ws_command_event_schema() -> dict[str, Any]:
     raw = WsCommandEventMessage.model_json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil GUI WebSocket command event message (Protocol v6)",
+        "title": "vehicle-sil GUI WebSocket command event message (Protocol v7)",
         "description": (
             "Validates a GUI server WebSocket `event` message carrying a launcher `command` event "
-            "(Events v4 / Protocol v6). Enforces accepted vs. refused conditional rules (accepted events "
+            "(Events v4 / Protocol v7). Enforces accepted vs. refused conditional rules (accepted events "
             "require a non-empty command, `reason: null`, forbid `asked_run`, and allow `ms` only for `step`; "
             "refused events forbid `ms` and `at_ms`)."
         ),
@@ -491,7 +493,7 @@ def build_cli_json_schema() -> dict[str, Any]:
     raw = CliReadyMessage.model_json_schema(schema_generator=ContractJsonSchemaGenerator)
     return _canonicalize_schema({
         "$schema": DRAFT_2020_12,
-        "title": "vehicle-sil-gui --json readiness message (Protocol v6)",
+        "title": "vehicle-sil-gui --json readiness message (Protocol v7)",
         "description": (
             "Draft 2020-12 JSON Schema for the single JSON object printed to stdout by `vehicle-sil-gui --json` "
             "once the HTTP/WebSocket server is listening."

@@ -348,7 +348,8 @@ watch.close();
 | `ended` | 実行が終わった（値は最後のもの） |
 
 - `connecting`、`failed` の理由は `reason`（サーバーの英語の文）です。
-- プロトコル 6 の GUI サーバーの実行はどれも Control Server を持つので、`client.app` に `variables` はなく、`off` もありません。ECU が変数を宣言しない実行は、`peers` が空の `ready` です。知らない `status`（古いサーバーの `off` など）は `ready` とみなしません。
+- プロトコル 7 の GUI サーバーの実行はどれも `initial-control-v1` 対応の Control Server を持つので、`client.app` に `variables` はなく、`off` もありません。ECU が変数を宣言しない実行は、`peers` が空の `ready` です。知らない `status`（古いサーバーの `off` など）は `ready` とみなしません。
+- `state.initial` は新規起動時の初期カタログ確定状態（`{ state: 'pending' }`、`{ state: 'ready' }`、または `{ state: 'failed', code, peer, reason }`）を表し、各 `peers[]` 要素には必須の `step0_eligible: boolean`（Step-0 初期パラメーター対象の必須制御対象 ECU だけ `true`）が付きます。`state.initial` は起動時判定専用であり、起動後の再接続で `initial.failed` になっても開始後の通常表示や操作は無効化しません。
 - 変数の定義は `peers[].variables[]`（`type`、`role`、`writable`、`builtin`、`unit`、`min`、`max`、`step`、`description`、`enum`）です。`builtin: true` は vehicle-sil が自動追加した変数（`ecu.connected`、`peer.*`、`j1939.*`、`can.*`、`lin.*`、`eth.*`）を示し、`check().participants[].variables[].builtin` と一致します。
 
 ### 値を読む（`watch`）

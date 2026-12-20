@@ -180,6 +180,18 @@ inline void to_proto(const PeerInfo& in, v1::PeerInfo& out)
     out.set_virtual_time(in.virtual_time);
     out.set_step_ns(in.step.count());
     out.set_sample_period_ns(in.sample_period.count());
+    out.set_connection_id(in.connection_id);
+}
+
+inline void to_proto(const StartCatalog& in, v1::StartCatalog& out)
+{
+    for (const auto& row : in.rows)
+    {
+        auto* r = out.add_rows();
+        r->set_peer(row.peer);
+        r->set_connection(row.connection);
+        r->set_reason(row.reason);
+    }
 }
 
 inline void to_proto(const OperationRequest& in, v1::WriteRequest& out)
@@ -314,6 +326,7 @@ inline void peer_to_proto(const std::string& participant, const PeerInfo* agent,
     {
         out.set_participant(participant);
         out.set_has_agent(false);
+        out.set_connection_id(0);
     }
     out.set_simulation_state(simulation != nullptr ? simulation->state_of(participant) : std::string());
 }

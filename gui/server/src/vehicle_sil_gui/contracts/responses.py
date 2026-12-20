@@ -11,7 +11,7 @@ from .base import (
     CanDlc,
     CanId,
     ContractModel,
-    ExactLiteral6,
+    ExactLiteral7,
     FiniteFloat,
     FiniteNumber,
     NonEmptyStr,
@@ -78,7 +78,7 @@ class ServerLimits(ContractModel):
 
 
 class AppResponse(ContractModel):
-    vehicle_sil_gui: ExactLiteral6
+    vehicle_sil_gui: ExactLiteral7
     version: NonEmptyStr
     instance: NonEmptyStr
     root: StrictStr
@@ -276,10 +276,27 @@ class StopSessionResponse(RunTarget):
     pass
 
 
+class OperationPeerResult(ContractModel):
+    state: StrictStr
+    applied_at_ms: StrictInt | None
+    late: StrictBool
+    reason: StrictStr | None
+    applied_writes: NonNegInt | None
+    failed_write: NonNegInt | None
+
+
+class OperationRecord(ContractModel):
+    seq: NonNegInt
+    state: StrictStr
+    done: StrictBool
+    peers: dict[StrictStr, OperationPeerResult]
+
+
 class WriteResponse(ContractModel):
     run_id: NonEmptyStr
     operation: NonNegInt
     all_queued: Annotated[StrictBool | None, OmitOnly] = None
+    operation_record: Annotated[OperationRecord | None, OmitOnly] = None
 
 
 RunSnapshotPeerStatus = Literal["observed", "waiting", "not-settled", "disconnected", "missing"]
@@ -309,22 +326,6 @@ class RunSnapshotResponse(ContractModel):
     holding: StrictBool
     reason: StrictStr | None
     peers: dict[StrictStr, RunSnapshotPeer]
-
-
-class OperationPeerResult(ContractModel):
-    state: StrictStr
-    applied_at_ms: StrictInt | None
-    late: StrictBool
-    reason: StrictStr | None
-    applied_writes: NonNegInt | None
-    failed_write: NonNegInt | None
-
-
-class OperationRecord(ContractModel):
-    seq: NonNegInt
-    state: StrictStr
-    done: StrictBool
-    peers: dict[StrictStr, OperationPeerResult]
 
 
 class StepWindowWire(ContractModel):

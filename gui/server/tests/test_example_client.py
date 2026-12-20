@@ -1102,6 +1102,314 @@ try {
     assert gui.stderr_text() == ""
 
 
+def test_write_partial_receipt_real_gui_server_http_to_client(tmp_path: Path, bundle: Path) -> None:
+    """Real GuiServer HTTP POST /api/write response (partial receipt + full rejection) -> real @vehicle-sil/gui-client.
+
+    Holds back WebSocket `operation` frames in the Node client until each HTTP write rejects, proving that
+    `@vehicle-sil/gui-client` decodes per-ECU rejection diagnostics directly from the real GUI Server's
+    `WriteResponse.operation_record` payload with zero fabricated test fields.
+    """
+    import asyncio
+    import json
+
+    from fake_runtime import FakeRun, FakeRuntime, default_check_result, in_process_gui
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.source import (
+        OperationInfo, PeerInfo, SnapshotInfo, StartCatalogInfo, StartCatalogRow, TargetInfo, TimeInfo,
+    )
+
+    (tmp_path / "simple.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
+
+    class _AutoHoldRun(FakeRun):
+        def start(self, sink) -> None:
+            super().start(sink)
+            loop = asyncio.get_running_loop()
+
+            def _boot() -> None:
+                if self.finished.is_set() or self.sink is None:
+                    return
+                ok = {"ok": True, "reason": None, "message": None}
+                self.emit("run_start", run="simple.yaml")
+                self.emit("phase", phase="running")
+                self.emit("control_server", address="127.0.0.1:50051", tls=False, credentials=True)
+                self.emit(
+                    "state",
+                    run="simple.yaml",
+                    rev=1,
+                    phase="running",
+                    paused=True,
+                    paused_at_ms=0,
+                    paused_at_ns=0,
+                    holding=True,
+                    time_epoch=1,
+                    speed=1,
+                    pacing="on-time",
+                    stop={"requests": 0, "by": None},
+                    scenario=False,
+                    handed_over=False,
+                    scenario_over_at_ms=None,
+                    allowed={
+                        "pause": {"ok": False, "reason": "paused", "message": None},
+                        "resume": ok,
+                        "step": ok,
+                        "run_until": ok,
+                        "speed": ok,
+                        "stop": ok,
+                        "write": ok,
+                    },
+                    outside=[],
+                )
+
+            loop.call_soon(_boot)
+
+    class _AutoHoldRuntime(FakeRuntime):
+        async def start_run(self, spec):
+            self._next_pid += 1
+            run = _AutoHoldRun(spec, pid=self._next_pid, on_done=self._active.discard)
+            self.runs.append(run)
+            self._active.add(run)
+            return run
+
+    class _PartialReceiptSource:
+        def __init__(self) -> None:
+            self._seq = 0
+
+        def start(self, sink) -> None:
+            sink.on_time(TimeInfo(0, True, False, False, holding=True, time_epoch=1))
+            sink.on_peers([
+                PeerInfo(
+                    "Engine", "1", True,
+                    [{
+                        "name": "engine.demand", "type": "real", "role": "parameter", "writable": True,
+                        "unit": "", "min": 0.0, "max": 100.0, "step": None, "description": "", "enum": None,
+                        "availability": None,
+                    }],
+                    virtual_time=True,
+                    connection_id=1,
+                    has_agent=True,
+                    simulation_state="Running",
+                ),
+                PeerInfo(
+                    "Receiver", "1", True,
+                    [{
+                        "name": "receiver.flag", "type": "bool", "role": "parameter", "writable": True,
+                        "unit": "", "min": None, "max": None, "step": None, "description": "", "enum": None,
+                        "availability": None,
+                    }],
+                    virtual_time=True,
+                    connection_id=2,
+                    has_agent=True,
+                    simulation_state="Running",
+                ),
+            ], [])
+            sink.on_initial_catalog(StartCatalogInfo(rows=(
+                StartCatalogRow("Engine", 1, ""),
+                StartCatalogRow("Receiver", 2, ""),
+            )))
+            sink.on_synced()
+
+        async def write(self, writes, at_ns, late, timeout):
+            self._seq += 1
+            return self._seq
+
+        async def wait_queued(self, seq, timeout):
+            if seq == 1:
+                return OperationInfo(seq, False, [
+                    TargetInfo("Engine", "queued"),
+                    TargetInfo("Receiver", "rejected", reason="queue full", applied_writes=0, failed_write=0),
+                ])
+            return OperationInfo(seq, True, [
+                TargetInfo("Engine", "rejected", reason="not writable now", applied_writes=0, failed_write=0),
+                TargetInfo("Receiver", "rejected", reason="queue full", applied_writes=0, failed_write=0),
+            ])
+
+        async def read_snapshot(self, peers, timeout, *, settle=True):
+            return SnapshotInfo(TimeInfo(0, True, False, False, holding=True), {p: None for p in peers}, True)
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_check(_argv, _req, _descriptions=None, _text=None):
+        return 0, default_check_result("simple.yaml", participants=("Engine", "Receiver"))
+
+    code = r"""
+const capturedWrites = [];
+const realFetch = globalThis.fetch.bind(globalThis);
+globalThis.fetch = async (input, init) => {
+  const res = await realFetch(input, init);
+  const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  if (urlStr.includes('/api/write')) {
+    const clone = res.clone();
+    capturedWrites.push({ status: res.status, body: await clone.json() });
+  }
+  return res;
+};
+
+// Drop WS `operation` frames so diagnostics MUST come solely from the real GuiServer HTTP 200 WriteResponse.
+const RealWebSocket = globalThis.WebSocket;
+class HoldOperationWebSocket extends RealWebSocket {
+  addEventListener(type, listener, options) {
+    if (type !== 'message') return super.addEventListener(type, listener, options);
+    const wrapped = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg && msg.type === 'operation') return;
+      } catch {
+        // non-JSON frame: pass through
+      }
+      if (typeof listener === 'function') listener.call(this, ev);
+      else listener.handleEvent(ev);
+    };
+    return super.addEventListener(type, wrapped, options);
+  }
+  set onmessage(handler) {
+    if (!handler) {
+      super.onmessage = null;
+      return;
+    }
+    super.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg && msg.type === 'operation') return;
+      } catch {
+        // pass through
+      }
+      handler.call(this, ev);
+    };
+  }
+}
+globalThis.WebSocket = HoldOperationWebSocket;
+
+const { ActionError, connect } = await import(process.env.VEHICLE_SIL_GUI_CLIENT_URL);
+const { getLowClient } = await import(process.env.VEHICLE_SIL_GUI_LOW_URL);
+const u = new URL(process.env.VEHICLE_SIL_GUI_URL);
+const token = new URLSearchParams(u.hash.slice(1)).get('token') ?? '';
+u.hash = '';
+const front = await connect({ baseUrl: u.href, token, waitForSync: true, timeoutMs: 15_000 });
+const low = getLowClient(front);
+try {
+  // 1. Step-0 partial receipt via real POST /api/write (Engine=queued, Receiver=rejected)
+  let startErr = null;
+  try {
+    await front.run.start(
+      {},
+      {
+        file: 'simple.yaml',
+        parameters: { 'Engine.engine.demand': 40, 'Receiver.receiver.flag': true },
+        waitUntil: 'ready',
+        timeoutMs: 5_000,
+      },
+    );
+  } catch (err) {
+    startErr = err;
+  }
+  if (!(startErr instanceof ActionError) || startErr.code !== 'write-not-queued') {
+    const ser = (v) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : x));
+    throw new Error(
+      `expected ActionError(write-not-queued), got ${startErr} ` +
+      `status=${ser(front.status.get())} ` +
+      `vars=${ser(low.variables.state.get())} ` +
+      `ls=${ser(low.session.session.get()?.launcherState ?? null)}`
+    );
+  }
+
+  // 2. Direct multi-ECU write full rejection via real POST /api/write (no WS operation frame delivered)
+  let writeErr = null;
+  try {
+    await front.writeVariables(
+      { 'Engine.engine.demand': 50, 'Receiver.receiver.flag': false },
+      { allowPausedWait: true, timeoutMs: 15_000 },
+    );
+  } catch (err) {
+    writeErr = err;
+  }
+  if (!(writeErr instanceof ActionError)) {
+    throw new Error(`expected ActionError on full rejection, got ${writeErr}`);
+  }
+
+  console.log(JSON.stringify({
+    capturedWrites,
+    startErr: {
+      code: startErr.code,
+      outcome: startErr.outcome,
+      detail: startErr.detail,
+      operation: startErr.operation,
+    },
+    writeErr: {
+      code: writeErr.code,
+      outcome: writeErr.outcome,
+      operation: writeErr.operation,
+    },
+  }));
+} finally {
+  front.close();
+}
+"""
+
+    async def scenario() -> dict:
+        runtime = _AutoHoldRuntime()
+        async with in_process_gui(
+            tmp_path,
+            runtime=runtime,
+            check_fn=fake_check,
+            source=lambda _addr, _tok: _PartialReceiptSource(),
+        ) as env:
+            url = f"http://127.0.0.1:{env.port}/#token={env.token}"
+            run_env = {k: v for k, v in os.environ.items() if k != "VEHICLE_SIL_GUI_URL"}
+            run_env["VEHICLE_SIL_GUI_URL"] = url
+            run_env["VEHICLE_SIL_GUI_CLIENT_URL"] = bundle.as_uri()
+            run_env["VEHICLE_SIL_GUI_LOW_URL"] = bundle.with_name("vehicle-sil-gui-low.mjs").as_uri()
+            proc = await asyncio.create_subprocess_exec(
+                NODE, "--input-type=module", "-e", code,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                stdin=asyncio.subprocess.DEVNULL,
+                env=run_env,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=scaled(60))
+            except TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                raise
+            stdout = stdout_b.decode("utf-8", errors="replace")
+            stderr = stderr_b.decode("utf-8", errors="replace")
+            assert proc.returncode == 0, stdout + stderr
+            return json.loads(stdout.strip().splitlines()[-1])
+
+    result = asyncio.run(scenario())
+
+    # Verify raw HTTP responses came verbatim from real GuiServer WriteResponse (no fabricated keys)
+    writes = result["capturedWrites"]
+    assert len(writes) == 2, writes
+    for w in writes:
+        assert w["status"] == 200, w
+        C.WriteResponse.model_validate(w["body"])
+        assert "status" not in w["body"] and "peers" not in w["body"], w
+
+    assert writes[0]["body"]["all_queued"] is False
+    assert writes[0]["body"]["operation_record"]["peers"]["Receiver"]["reason"] == "queue full"
+
+    # Verify @vehicle-sil/gui-client preserved full per-ECU diagnostics from HTTP 200 alone
+    start_op = result["startErr"]["operation"]
+    assert start_op["seq"] == 1 and start_op["state"] == "queued" and start_op["done"] is False
+    assert start_op["peers"]["Engine"]["state"] == "queued"
+    assert start_op["peers"]["Receiver"] == {
+        "state": "rejected",
+        "applied_at_ms": None,
+        "late": False,
+        "reason": "queue full",
+        "applied_writes": 0,
+        "failed_write": 0,
+    }
+
+    write_op = result["writeErr"]["operation"]
+    assert write_op["seq"] == 2 and write_op["state"] == "rejected" and write_op["done"] is True
+    assert write_op["peers"]["Engine"]["reason"] == "not writable now"
+    assert write_op["peers"]["Receiver"]["reason"] == "queue full"
+
+
+
 
 
 

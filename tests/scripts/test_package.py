@@ -570,10 +570,13 @@ class PackageVerifyChecksTest(unittest.TestCase):
             "app": (
                 200,
                 json.dumps({
-                    "vehicle_sil_gui": 6,
+                    "vehicle_sil_gui": 7,
                     "version": "0.7.0-rc.1",
                     "instance": "inst-1",
-                    "launcher": {"usable": True, "version": {"features": ["events", "control-server"]}},
+                    "launcher": {
+                        "usable": True,
+                        "version": {"features": ["events", "control-server", "initial-control-v1"]},
+                    },
                 }).encode(),
             ),
         }
@@ -613,7 +616,7 @@ class PackageVerifyChecksTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
 
-        proto_holder = {"ver": 6}
+        proto_holder = {"ver": 7}
 
         class FakeProc:
             def __init__(self):
@@ -642,24 +645,28 @@ class PackageVerifyChecksTest(unittest.TestCase):
             finally:
                 step_ok.close()
 
-            # Legacy protocol v5 ready line must fail immediately
-            proto_holder["ver"] = 5
-            step_v5 = pkg_common.Step("test", "gui-v5")
+            # Legacy protocol v6 ready line must fail immediately
+            proto_holder["ver"] = 6
+            step_v5 = pkg_common.Step("test", "gui-v6")
             try:
                 with self.assertRaises(pkg_common.StepFailed):
                     pkg_verify.verify_gui(step_v5, tools, project, ["vehicle-sil-gui"], "0.7.0-rc.1", web=starter)
             finally:
                 step_v5.close()
-            proto_holder["ver"] = 6
+            proto_holder["ver"] = 7
 
             # Failure modes for both --web and default modes
-            valid_launcher = {"usable": True, "version": {"features": ["events", "control-server"]}}
+            valid_launcher = {
+                "usable": True,
+                "version": {"features": ["events", "control-server", "initial-control-v1"]},
+            }
             bad_payloads = [
-                ("version_mismatch", json.dumps({"vehicle_sil_gui": 6, "version": "0.6.0", "launcher": valid_launcher}).encode()),
-                ("version_missing", json.dumps({"vehicle_sil_gui": 6, "launcher": valid_launcher}).encode()),
-                ("protocol_mismatch", json.dumps({"vehicle_sil_gui": 5, "version": "0.7.0-rc.1", "launcher": valid_launcher}).encode()),
-                ("legacy_variables_key", json.dumps({"vehicle_sil_gui": 6, "version": "0.7.0-rc.1", "launcher": valid_launcher, "variables": {"available": True}}).encode()),
-                ("missing_control_feature", json.dumps({"vehicle_sil_gui": 6, "version": "0.7.0-rc.1", "launcher": {"usable": True, "version": {"features": ["events"]}}}).encode()),
+                ("version_mismatch", json.dumps({"vehicle_sil_gui": 7, "version": "0.6.0", "launcher": valid_launcher}).encode()),
+                ("version_missing", json.dumps({"vehicle_sil_gui": 7, "launcher": valid_launcher}).encode()),
+                ("protocol_mismatch", json.dumps({"vehicle_sil_gui": 6, "version": "0.7.0-rc.1", "launcher": valid_launcher}).encode()),
+                ("legacy_variables_key", json.dumps({"vehicle_sil_gui": 7, "version": "0.7.0-rc.1", "launcher": valid_launcher, "variables": {"available": True}}).encode()),
+                ("missing_control_feature", json.dumps({"vehicle_sil_gui": 7, "version": "0.7.0-rc.1", "launcher": {"usable": True, "version": {"features": ["events"]}}}).encode()),
+                ("missing_initial_control_feature", json.dumps({"vehicle_sil_gui": 7, "version": "0.7.0-rc.1", "launcher": {"usable": True, "version": {"features": ["events", "control-server"]}}}).encode()),
                 ("non_dict_json", b"[]"),
                 ("invalid_json", b"{bad"),
             ]
@@ -823,7 +830,7 @@ class PackageModularizationTest(unittest.TestCase):
             "vehicle-sil-gui-ui.mjs": b"export { createWaveforms } from './chunks/chunk-AbCd1234.mjs';\n",
             "vehicle-sil-gui-can.mjs": b"export { exportCan } from './chunks/chunk-AbCd1234.mjs';\n",
             "vehicle-sil-gui-low.mjs": b"export { createClient } from './chunks/chunk-AbCd1234.mjs';\n",
-            "vehicle-sil-gui-protocol.mjs": b"export const PROTOCOL_VERSION = 6;\n",
+            "vehicle-sil-gui-protocol.mjs": b"export const PROTOCOL_VERSION = 7;\n",
             "vehicle-sil-gui-elements.mjs": b"// elements\n",
             "vehicle-sil-gui-panel.mjs": b"export const definePanel = () => {};\n",
             "vehicle-sil-elements.css": b"[hidden] { display: none !important; }\n",
@@ -881,13 +888,15 @@ class PackageModularizationTest(unittest.TestCase):
                         self.end_headers()
                 elif self.path == "/api/app":
                     payload = {
-                        "vehicle_sil_gui": 6,
+                        "vehicle_sil_gui": 7,
                         "version": "0.11.0",
                         "instance": "inst-1",
                         "launcher": {
                             "usable": True,
                             "path": str(launcher_path),
-                            "version": {"features": ["events", "stdin-commands", "control-server"]},
+                            "version": {
+                                "features": ["events", "stdin-commands", "control-server", "initial-control-v1"],
+                            },
                         },
                     }
                     self.send_response(200)
@@ -903,7 +912,8 @@ class PackageModularizationTest(unittest.TestCase):
                             "launcher_state": {"paused_at_ns": 0},
                             "variables": {
                                 "state": smoke_state["variables_state"],
-                                "peers": [{"name": "Engine", "connected": True}],
+                                "initial": {"state": "ready"},
+                                "peers": [{"name": "Engine", "connected": True, "step0_eligible": True}],
                             },
                         },
                     }
@@ -961,7 +971,7 @@ class PackageModularizationTest(unittest.TestCase):
         class FakeProc:
             def __init__(self):
                 self.pid = 999999
-                ready = json.dumps({"vehicle_sil_gui": 6, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"})
+                ready = json.dumps({"vehicle_sil_gui": 7, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"})
                 self.stdout = io.StringIO(ready + "\n")
 
             def poll(self):

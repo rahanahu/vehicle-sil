@@ -12,7 +12,8 @@ import {
   makeVariablesSummary,
 } from './testing/variables-harness';
 import { BoundVariable, VariableBinding } from './variable-binding';
-import { VariableRef } from './variables';
+import { OperationPeer, OperationView, VariableRef, WriteError } from './variables';
+import { mergeOperationView } from './variables-writes';
 
 // Checks the write status transitions (writeStatus and pending of client.variables.bind) by building orderings: sent →
 // received → settled, with an input refused before sending (reject), a next value, a change of run or a reconnect in
@@ -311,5 +312,290 @@ describe('the writes of a bound variable', () => {
     expect(status()).toMatchObject({ kind: 'no-answer' });
     expect(pending()).toBeNull();
     expectNextIsSent(60);
+  });
+});
+
+describe('mergeOperationView & WriteTracker monotonic operation reconciliation', () => {
+  const peer = (state: string, extra: Partial<OperationPeer> = {}): OperationPeer => ({
+    state,
+    applied_at_ms: state === 'applied' ? 10 : null,
+    late: false,
+    reason: null,
+    applied_writes: state === 'applied' ? 1 : null,
+    failed_write: null,
+    ...extra,
+  });
+
+  const op = (
+    seq: number,
+    state: string,
+    done: boolean,
+    peers: Record<string, OperationPeer>,
+  ): OperationView => ({
+    run_id: '1',
+    seq,
+    state,
+    done,
+    peers,
+  });
+
+  it('orders sent < queued < disconnected < settled and derives top-level done/state from merged peers', () => {
+    // WS queued + HTTP disconnected -> preserves disconnected and reason
+    const wsQueuedHttpDisc = mergeOperationView(
+      op(1, 'queued', false, { Engine: peer('queued') }),
+      op(1, 'queued', false, { Engine: peer('disconnected', { reason: 'ECU dropped' }) }),
+    );
+    expect(wsQueuedHttpDisc).toMatchObject({
+      state: 'queued',
+      done: false,
+      peers: { Engine: { state: 'disconnected', reason: 'ECU dropped' } },
+    });
+
+    // Complementary non-done peers: {Engine: queued, Receiver: sent} + {Engine: sent, Receiver: queued} -> state: 'queued'
+    const compQueued = mergeOperationView(
+      op(2, 'sent', false, { Engine: peer('queued'), Receiver: peer('sent') }),
+      op(2, 'sent', false, { Engine: peer('sent'), Receiver: peer('queued') }),
+    );
+    expect(compQueued).toMatchObject({
+      state: 'queued',
+      done: false,
+      peers: { Engine: { state: 'queued' }, Receiver: { state: 'queued' } },
+    });
+
+    // Complementary all-settled mixed peers -> done: true, state: 'mixed'
+    const compMixed = mergeOperationView(
+      op(3, 'queued', false, { Engine: peer('applied'), Receiver: peer('queued') }),
+      op(3, 'queued', false, {
+        Engine: peer('queued'),
+        Receiver: peer('rejected', { reason: 'queue full', applied_writes: 0, failed_write: 0 }),
+      }),
+    );
+    expect(compMixed).toMatchObject({
+      state: 'mixed',
+      done: true,
+      peers: {
+        Engine: { state: 'applied', applied_at_ms: 10 },
+        Receiver: { state: 'rejected', reason: 'queue full', applied_writes: 0, failed_write: 0 },
+      },
+    });
+
+    // Complementary all-settled identical peers -> done: true, single state
+    const compApplied = mergeOperationView(
+      op(4, 'queued', false, { Engine: peer('applied'), Receiver: peer('queued') }),
+      op(4, 'queued', false, { Engine: peer('queued'), Receiver: peer('applied') }),
+    );
+    expect(compApplied).toMatchObject({
+      state: 'applied',
+      done: true,
+      peers: { Engine: { state: 'applied' }, Receiver: { state: 'applied' } },
+    });
+
+    // Forced-done terminal record with empty peers (e.g., forgotten-open close) preserves done state
+    const forcedDone = mergeOperationView(
+      op(5, 'unknown', true, {}),
+      op(5, 'queued', false, { Engine: peer('queued') }),
+    );
+    expect(forcedDone).toMatchObject({
+      state: 'unknown',
+      done: true,
+      peers: { Engine: { state: 'queued' } },
+    });
+
+    // Peerless non-done fallback ranks settled > disconnected > queued > sent
+    const peerlessRejected = mergeOperationView(
+      op(6, 'rejected', false, {}),
+      op(6, 'queued', false, {}),
+    );
+    expect(peerlessRejected).toMatchObject({ state: 'rejected', done: false, peers: {} });
+    const peerlessDisc = mergeOperationView(
+      op(7, 'queued', false, {}),
+      op(7, 'disconnected', false, {}),
+    );
+    expect(peerlessDisc).toMatchObject({ state: 'disconnected', done: false, peers: {} });
+  });
+
+  it('reconcileOperations preserves HTTP disconnected over stale WS queued and keeps watchdog unhealthy detection intact', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'secret',
+        socket: fake.factory,
+        http: http.transport,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      client.connect();
+      const socket = () => fake.sockets[fake.sockets.length - 1];
+      socket().open();
+      const deliver = createStreamDeliver(socket);
+      // Simulation is paused while Engine is still reported connected in variables summary:
+      // a healthy queued write would stay `suspended` indefinitely while paused, whereas
+      // `peers['Engine'].state === 'disconnected'` forces `armed-unhealthy` and fires after timeoutMs.
+      await deliver(
+        makeVarHello(
+          makeVarSession('1', {
+            variables: variables('ready'),
+            launcher_state: HOLDING_STATE,
+          }),
+        ),
+        synced('1'),
+      );
+
+      const enqueueP = client.variables.enqueue({ Engine: { 'engine.offset': 50 } });
+      const [req] = http.requests.splice(0);
+      req.flush({
+        run_id: '1',
+        operation: 10,
+        all_queued: false,
+        operation_record: {
+          seq: 10,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'disconnected',
+              applied_at_ms: null,
+              late: false,
+              reason: 'ECU dropped before step',
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        },
+      });
+      const queued = await enqueueP;
+
+      // Stale WS `queued` arrives after HTTP `disconnected` -> must NOT rewind Engine to `queued`.
+      await deliver(operation(10, 'queued', false));
+
+      const appliedErrP = queued.applied({ timeoutMs: 200 }).catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(200);
+      const err = await appliedErrP;
+      expect(err).toBeInstanceOf(WriteError);
+      expect(err).toMatchObject({
+        kind: 'no-answer',
+        operation: {
+          seq: 10,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'disconnected',
+              reason: 'ECU dropped before step',
+            },
+          },
+        },
+      });
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reconcileOperations settles complementary partial peers to done=true mixed and rejects via failedWriteError', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'secret',
+        socket: fake.factory,
+        http: http.transport,
+        onError: (error) => {
+          throw error;
+        },
+      });
+      client.connect();
+      const socket = () => fake.sockets[fake.sockets.length - 1];
+      socket().open();
+      const deliver = createStreamDeliver(socket);
+      const twoPeers = makeVariablesSummary(
+        [
+          {
+            name: 'Engine',
+            connected: true,
+            variables: [makeVarDef('engine.offset', { unit: 'rpm' })],
+          },
+          {
+            name: 'Receiver',
+            connected: true,
+            variables: [makeVarDef('rx.gain', { unit: '' })],
+          },
+        ],
+        'ready',
+      );
+      await deliver(
+        makeVarHello(makeVarSession('1', { variables: twoPeers, launcher_state: TAKES_WRITES })),
+        synced('1'),
+      );
+
+      const enqueueP = client.variables.enqueue({
+        Engine: { 'engine.offset': 50 },
+        Receiver: { 'rx.gain': 2 },
+      });
+      const [req] = http.requests.splice(0);
+      req.flush({
+        run_id: '1',
+        operation: 11,
+        all_queued: false,
+        operation_record: {
+          seq: 11,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: peer('queued'),
+            Receiver: peer('rejected', {
+              reason: 'queue full',
+              applied_writes: 0,
+              failed_write: 0,
+            }),
+          },
+        },
+      });
+      const queued = await enqueueP;
+      const appliedErrP = queued.applied({ timeoutMs: 2000 }).catch((err: unknown) => err);
+
+      // Complementary WS view settles Engine while still showing Receiver as queued -> merged view is done=true, state='mixed'.
+      await deliver({
+        type: 'operation',
+        run_id: '1',
+        seq: 11,
+        state: 'queued',
+        done: false,
+        peers: {
+          Engine: peer('applied'),
+          Receiver: peer('queued'),
+        },
+      });
+
+      const err = await appliedErrP;
+      expect(err).toBeInstanceOf(WriteError);
+      expect(err).toMatchObject({
+        kind: 'failed',
+        code: 'mixed',
+        operation: {
+          seq: 11,
+          state: 'mixed',
+          done: true,
+          peers: {
+            Engine: { state: 'applied', applied_at_ms: 10 },
+            Receiver: {
+              state: 'rejected',
+              reason: 'queue full',
+              applied_writes: 0,
+              failed_write: 0,
+            },
+          },
+        },
+      });
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

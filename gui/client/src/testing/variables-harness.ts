@@ -68,16 +68,26 @@ export const makeVariablesSummary = (
   peers: readonly Record<string, unknown>[],
   state = 'ready',
   more: object = {},
-) => ({
-  state,
-  reason: null,
-  peers,
-  peers_omitted: 0,
-  variables_omitted: 0,
-  operations: [],
-  operations_from_seq: 0,
-  ...more,
-});
+) => {
+  const defaultInitial =
+    state === 'connecting'
+      ? { state: 'pending' }
+      : state === 'failed'
+        ? { state: 'failed', code: 'ended', peer: null, reason: null }
+        : { state: 'ready' };
+  return {
+    state,
+    reason: null,
+    initial: defaultInitial,
+    peers: peers.map((p) => ('step0_eligible' in p ? p : { step0_eligible: true, ...p })),
+    peers_omitted: 0,
+    variables_omitted: 0,
+    operations: [],
+    operations_from_seq: 0,
+    operations_open_omitted: 0,
+    ...more,
+  };
+};
 
 export const makeVarSession = (id: string | number = '1', more: object = {}) => ({
   id: String(id),
@@ -100,7 +110,7 @@ export const makeVarSession = (id: string | number = '1', more: object = {}) => 
 
 export const makeVarHello = (session: Record<string, unknown> | null, more: object = {}) => ({
   type: 'hello',
-  vehicle_sil_gui: 6,
+  vehicle_sil_gui: 7,
   version: '0.1.0',
   instance: 'x',
   runtime: defaultRuntime,

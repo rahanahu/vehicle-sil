@@ -86,7 +86,26 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
         assert (stale_inst[0], stale_inst[1]["error"]["code"]) == (409, "session-changed")
         # A write before the start, a parameter too: queued, then applied in the first step.
         status, body = await c.post("api/write", {"run_id": session["id"], "instance": instance, "writes": {"Engine": {"engine.demand": 40, "engine.mode": "on"}}})
-        assert status == 200 and body == {"run_id": session["id"], "operation": 1, "all_queued": True}
+        assert status == 200 and body == {
+            "run_id": session["id"],
+            "operation": 1,
+            "all_queued": True,
+            "operation_record": {
+                "seq": 1,
+                "state": "queued",
+                "done": False,
+                "peers": {
+                    "Engine": {
+                        "state": "queued",
+                        "applied_at_ms": None,
+                        "late": False,
+                        "reason": None,
+                        "applied_writes": None,
+                        "failed_write": None,
+                    },
+                },
+            },
+        }
         await ws.until(is_operation(1, "queued"))
         # It stands still before the first step: the phase is still waiting, and no time event has come.
         _, body = await c.get("api/session")
@@ -390,7 +409,26 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             b_status, b_body = await app.client.post(
                 "api/write", {**target, "writes": {"Body": {"body.demand": 60}}}
             )
-            assert (b_status, b_body) == (200, {"run_id": run_id, "operation": 2, "all_queued": True})
+            assert (b_status, b_body) == (200, {
+                "run_id": run_id,
+                "operation": 2,
+                "all_queued": True,
+                "operation_record": {
+                    "seq": 2,
+                    "state": "queued",
+                    "done": False,
+                    "peers": {
+                        "Body": {
+                            "state": "queued",
+                            "applied_at_ms": None,
+                            "late": False,
+                            "reason": None,
+                            "applied_writes": None,
+                            "failed_write": None,
+                        },
+                    },
+                },
+            })
 
             # Engine times out with 504 write-timeout and detail {operation: 1, state: "sent"}.
             e_status, e_body = await slow_engine
@@ -421,7 +459,12 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
                 m_status, m_body = await app.client.post("api/write", {**target, "writes": {
                     "Engine": {"engine.demand": 35}, "Body": {"body.demand": 65},
                 }})
-                assert (m_status, m_body) == (200, {"run_id": run_id, "operation": 3, "all_queued": False})
+                assert m_status == 200
+                assert m_body["run_id"] == run_id and m_body["operation"] == 3 and m_body["all_queued"] is False
+                rec3 = m_body["operation_record"]
+                assert rec3["seq"] == 3 and rec3["state"] == "queued" and rec3["done"] is False
+                assert rec3["peers"]["Body"]["state"] == "queued"
+                assert rec3["peers"]["Engine"]["state"] == "invalid" and rec3["peers"]["Engine"]["reason"]
             finally:
                 with grpc_server.changed:
                     grpc_server.peers["Engine"] = engine_variables
@@ -2742,5 +2785,175 @@ def test_read_chunks_too_large_bisection_uses_single_monotonic_deadline(monkeypa
         assert len(src2.timeouts) == 1
 
     asyncio.run(scenario())
+
+
+def test_write_variables_operation_record_diagnostics_and_eviction(tmp_path: Path) -> None:
+    """PR #830 follow-up Finding 2: POST /api/write returns per-ECU operation_record diagnostics
+    for partial receipt, full rejection, and all-queued writes, preserves deepcopy immutability,
+    and omits operation_record cleanly when the operation was evicted from bounded history."""
+    from fake_runtime import FakeLauncher, FakeRuntime, default_check_result
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.config_service import ConfigService
+    from vehicle_sil_gui.contracts import RunRequest
+    from vehicle_sil_gui.run_manager import RunManager
+    from vehicle_sil_gui.source import OperationInfo, PeerInfo, SnapshotInfo, TargetInfo, TimeInfo
+    from vehicle_sil_gui.variables import Limits as VariableLimits
+    from vehicle_sil_gui.ws_gateway import WsGateway
+
+    class _WriteDiagSource:
+        def __init__(self, handler) -> None:
+            self._handler = handler
+            self._seq = 0
+            self.sink = None
+
+        def start(self, sink) -> None:
+            self.sink = sink
+            sink.on_peers([
+                PeerInfo("Engine", "1", True, [{
+                    "name": "engine.demand", "type": "real", "role": "input", "writable": True,
+                    "unit": "%", "min": 0.0, "max": 100.0, "step": None, "description": "", "enum": None,
+                    "availability": None,
+                }]),
+                PeerInfo("Receiver", "1", True, [{
+                    "name": "receiver.flag", "type": "bool", "role": "parameter", "writable": True,
+                    "unit": "", "min": None, "max": None, "step": None, "description": "", "enum": None,
+                    "availability": None,
+                }]),
+            ], [])
+            sink.on_synced()
+
+        async def write(self, writes, at_ns, late, timeout):
+            self._seq += 1
+            return self._seq
+
+        async def wait_queued(self, seq, timeout):
+            return self._handler(seq, self.sink)
+
+        async def read_snapshot(self, peers, timeout, *, settle=True):
+            return SnapshotInfo(TimeInfo(0, True, False, False, holding=True), {p: None for p in peers}, True)
+
+        async def close(self) -> None:
+            return None
+
+    async def main() -> None:
+        (tmp_path / "simple.yaml").write_text("vehicle_sil_simulation: 3\n", encoding="utf-8")
+
+        async def fake_check(_argv, _req, descriptions=None, text=None):
+            return 0, default_check_result("simple.yaml")
+
+        mode = "partial"
+
+        def on_wait_queued(seq: int, sink):
+            if mode == "partial":
+                return OperationInfo(seq, False, [
+                    TargetInfo("Engine", "queued"),
+                    TargetInfo("Receiver", "rejected", reason="queue full", applied_writes=0, failed_write=0),
+                ])
+            if mode == "full_reject":
+                return OperationInfo(seq, True, [
+                    TargetInfo("Engine", "rejected", reason="not writable now", applied_writes=0, failed_write=0),
+                    TargetInfo("Receiver", "rejected", reason="queue full", applied_writes=0, failed_write=0),
+                ])
+            if mode == "all_queued":
+                return OperationInfo(seq, False, [
+                    TargetInfo("Engine", "queued"),
+                    TargetInfo("Receiver", "applied", applied_at_ns=0, applied_writes=1),
+                ])
+            # Eviction case: seq completes and is immediately evicted by a newer completed operation
+            # under bounded Limits(operations=1) before write_variables inspects operations.get(seq).
+            assert sink is not None
+            sink.on_operations([
+                OperationInfo(seq, True, [
+                    TargetInfo("Engine", "applied", applied_at_ns=0),
+                    TargetInfo("Receiver", "applied", applied_at_ns=0),
+                ]),
+                OperationInfo(seq + 100, True, [
+                    TargetInfo("Engine", "applied", applied_at_ns=10_000_000),
+                ]),
+            ])
+            return None
+
+        launcher = FakeLauncher()
+        configs = ConfigService(tmp_path, launcher, check_runner=fake_check)
+        runtime = FakeRuntime()
+        src = _WriteDiagSource(on_wait_queued)
+        runs = RunManager(
+            instance="inst-wd", launcher=launcher, configs=configs, runtime=runtime,
+            source_factory=lambda _a, _t, _r: src,
+        )
+        ws = WsGateway(runs, auth=False)
+        runs.bind_hub(ws.hub, ws.wake_watches)
+        try:
+            started = await runs.start_run(RunRequest(file="simple.yaml"), {"file": "simple.yaml"})
+            run = runs.current
+            assert run is not None
+            run.variables.connect(src)
+            req_body = {
+                "instance": "inst-wd",
+                "run_id": started["run_id"],
+                "writes": {"Engine": {"engine.demand": 50}, "Receiver": {"receiver.flag": True}},
+            }
+
+            # 1. Partial receipt: Engine=queued, Receiver=rejected(queue full, applied_writes=0, failed_write=0).
+            mode = "partial"
+            resp1 = await runs.write_variables(req_body)
+            C.WriteResponse.model_validate(resp1)
+            assert resp1["all_queued"] is False
+            rec1 = resp1["operation_record"]
+            C.OperationRecord.model_validate(rec1)
+            assert rec1 == {
+                "seq": 1,
+                "state": "queued",
+                "done": False,
+                "peers": {
+                    "Engine": {
+                        "state": "queued", "applied_at_ms": None, "late": False,
+                        "reason": None, "applied_writes": None, "failed_write": None,
+                    },
+                    "Receiver": {
+                        "state": "rejected", "applied_at_ms": None, "late": False,
+                        "reason": "queue full", "applied_writes": 0, "failed_write": 0,
+                    },
+                },
+            }
+            # Deepcopy isolation: mutating live state must not mutate the returned response.
+            run.variables.operations[1]["peers"]["Engine"]["state"] = "applied"
+            assert resp1["operation_record"]["peers"]["Engine"]["state"] == "queued"
+
+            # 2. Full rejection: both peers rejected -> done=True, state="rejected", per-peer reasons.
+            mode = "full_reject"
+            resp2 = await runs.write_variables(req_body)
+            C.WriteResponse.model_validate(resp2)
+            assert resp2["all_queued"] is False
+            rec2 = resp2["operation_record"]
+            assert rec2["seq"] == 2 and rec2["done"] is True and rec2["state"] == "rejected"
+            assert rec2["peers"]["Engine"]["reason"] == "not writable now"
+            assert rec2["peers"]["Receiver"]["reason"] == "queue full"
+
+            # 3. All queued/applied -> all_queued=True AND operation_record present.
+            mode = "all_queued"
+            resp3 = await runs.write_variables(req_body)
+            C.WriteResponse.model_validate(resp3)
+            assert resp3["all_queued"] is True
+            rec3 = resp3["operation_record"]
+            assert rec3["seq"] == 3 and rec3["done"] is False and rec3["state"] == "queued"
+            assert rec3["peers"]["Engine"]["state"] == "queued"
+            assert rec3["peers"]["Receiver"]["state"] == "applied"
+            assert rec3["peers"]["Receiver"]["applied_writes"] == 1
+
+            # 4. Evicted from bounded history -> all_queued=False, operation_record omitted cleanly.
+            run.variables.limits = VariableLimits(operations=1)
+            mode = "evicted"
+            resp4 = await runs.write_variables(req_body)
+            C.WriteResponse.model_validate(resp4)
+            assert resp4 == {"run_id": started["run_id"], "operation": 4, "all_queued": False}
+            assert "operation_record" not in resp4
+        finally:
+            await runs.shutdown_runtime()
+            await ws.shutdown()
+            await runs.cleanup_timelines()
+            await configs.cleanup()
+
+    asyncio.run(main())
 
 

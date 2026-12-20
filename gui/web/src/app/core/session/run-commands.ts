@@ -412,6 +412,7 @@ export class RunCommands {
         const formatted = formatDraftRefusal({ code: error.code, message: error.message });
         this.localStartErrorState.set({
           revision: snap.revision,
+          allowActive: error.outcome === 'unknown',
           failure: {
             op: 'start',
             problem: { code: error.code, message: formatted.text },

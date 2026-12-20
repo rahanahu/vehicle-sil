@@ -159,3 +159,220 @@ TEST_CASE(control_server_shutdown_concurrent_with_opening_watches_is_safe)
         opener.join();
     }
 }
+
+TEST_CASE(control_server_watch_start_catalog_and_peer_connection_id)
+{
+    struct NoopLink final : control::AgentLink
+    {
+        bool send(const control::Command&) override { return true; }
+    };
+
+    // 1. PeerInfo.connection_id on ListPeers and Watch (including same-incarnation reconnect),
+    //    opt-in vs opt-out Watch, before vs after publish, re-subscribe, and non-starvation under churn.
+    {
+        control_grpc::ControlServer server({.listen = "127.0.0.1:0"});
+        const auto stub = v1::ControlService::NewStub(
+            grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+
+        control::PeerHello engine;
+        engine.participant = "Engine";
+        engine.incarnation = "inc-1";
+        control::VariableInfo rpm_var;
+        rpm_var.name = "rpm";
+        rpm_var.type = control::ValueType::Real;
+        rpm_var.causality = control::Causality::Output;
+        engine.schema = {rpm_var};
+        const auto c1 = server.hub().agent_connected(engine, std::make_shared<NoopLink>());
+        CHECK(c1 != 0);
+
+        // ListPeers exposes non-zero connection_id.
+        {
+            grpc::ClientContext ctx;
+            v1::ListPeersReply reply;
+            CHECK(stub->ListPeers(&ctx, v1::ListPeersRequest{}, &reply).ok());
+            CHECK_EQ(reply.peers_size(), 1);
+            CHECK(reply.peers(0).has_agent());
+            CHECK_EQ(reply.peers(0).connection_id(), c1);
+        }
+
+        // Open opt-in and opt-out watches BEFORE publication.
+        grpc::ClientContext ctx_in;
+        grpc::ClientContext ctx_out;
+        ctx_in.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(30s));
+        ctx_out.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(30s));
+        v1::WatchRequest req_in;
+        req_in.set_start_catalog(true);
+        v1::WatchRequest req_out;
+        req_out.set_start_catalog(false);
+        auto r_in = stub->Watch(&ctx_in, req_in);
+        auto r_out = stub->Watch(&ctx_out, req_out);
+
+        v1::Update u;
+        bool saw_peer_in = false;
+        while (r_in->Read(&u) && !u.has_initial_done())
+        {
+            CHECK(!u.has_initial());
+            if (u.has_peer() && u.peer().participant() == "Engine")
+            {
+                CHECK_EQ(u.peer().connection_id(), c1);
+                saw_peer_in = true;
+            }
+        }
+        CHECK(saw_peer_in);
+        while (r_out->Read(&u) && !u.has_initial_done())
+        {
+            CHECK(!u.has_initial());
+        }
+
+        // Publish StartCatalog while opt-in watch is blocked in Read() -> wakes immediately via CV.
+        control::StartCatalog cat;
+        cat.rows = {control::StartCatalogRow{"Engine", c1, ""}, control::StartCatalogRow{"Dash", 0, "not-confirmed"}};
+        const auto pub_at = std::chrono::steady_clock::now();
+        CHECK(server.hub().publish_start_catalog(cat));
+
+        v1::Update cat_u;
+        CHECK(r_in->Read(&cat_u));
+        const auto wake_dt = std::chrono::steady_clock::now() - pub_at;
+        CHECK(cat_u.has_initial());
+        CHECK_EQ(cat_u.initial().rows_size(), 2);
+        CHECK(cat_u.initial().rows(0).peer() == "Engine");
+        CHECK_EQ(cat_u.initial().rows(0).connection(), c1);
+        CHECK(cat_u.initial().rows(0).reason().empty());
+        CHECK(cat_u.initial().rows(1).peer() == "Dash");
+        CHECK_EQ(cat_u.initial().rows(1).connection(), std::uint64_t{0});
+        CHECK(cat_u.initial().rows(1).reason() == "not-confirmed");
+        CHECK(wake_dt < vehicle_sil::test::scaled_timeout(1s));
+
+        // Same-incarnation reconnect updates connection_id on both Watch and ListPeers without changing frozen StartCatalog.
+        const auto c2 = server.hub().agent_connected(engine, std::make_shared<NoopLink>());
+        CHECK(c2 != 0 && c2 != c1);
+        v1::Update peer_out;
+        CHECK(r_out->Read(&peer_out));
+        CHECK(!peer_out.has_initial());
+        CHECK(peer_out.has_peer());
+        CHECK(peer_out.peer().participant() == "Engine");
+        CHECK_EQ(peer_out.peer().connection_id(), c2);
+
+        // Late opt-in subscriber (and re-subscriber) receives PeerInfo before frozen StartCatalog (still c1!), then initial_done.
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            grpc::ClientContext late_ctx;
+            late_ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(30s));
+            auto late = stub->Watch(&late_ctx, req_in);
+            int peer_idx = -1;
+            int cat_idx = -1;
+            int idx = 0;
+            v1::Update lu;
+            while (late->Read(&lu) && !lu.has_initial_done())
+            {
+                if (lu.has_peer() && lu.peer().participant() == "Engine")
+                {
+                    CHECK_EQ(lu.peer().connection_id(), c2);
+                    peer_idx = idx;
+                }
+                else if (lu.has_initial())
+                {
+                    CHECK_EQ(cat_idx, -1); // delivered at most once
+                    CHECK_EQ(lu.initial().rows_size(), 2);
+                    CHECK_EQ(lu.initial().rows(0).connection(), c1); // frozen, never patched to c2!
+                    cat_idx = idx;
+                }
+                ++idx;
+            }
+            CHECK(peer_idx >= 0 && cat_idx > peer_idx);
+            late_ctx.TryCancel();
+            while (late->Read(&lu)) {}
+            static_cast<void>(late->Finish());
+        }
+
+        // Opt-out watch opening AFTER publication also never receives Update.initial.
+        {
+            grpc::ClientContext late_out_ctx;
+            late_out_ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(30s));
+            auto late_out = stub->Watch(&late_out_ctx, req_out);
+            v1::Update lo;
+            while (late_out->Read(&lo) && !lo.has_initial_done())
+            {
+                CHECK(!lo.has_initial());
+            }
+            late_out_ctx.TryCancel();
+            while (late_out->Read(&lo)) {}
+            static_cast<void>(late_out->Finish());
+        }
+
+        ctx_in.TryCancel();
+        ctx_out.TryCancel();
+        while (r_in->Read(&u)) {}
+        while (r_out->Read(&u)) {}
+        static_cast<void>(r_in->Finish());
+        static_cast<void>(r_out->Finish());
+    }
+
+    // 2. Empty expected set E preserves Update.initial message presence (rows = []).
+    {
+        control_grpc::ControlServer server({.listen = "127.0.0.1:0"});
+        const auto stub = v1::ControlService::NewStub(
+            grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+        CHECK(server.hub().publish_start_catalog(control::StartCatalog{}));
+
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(30s));
+        v1::WatchRequest req;
+        req.set_start_catalog(true);
+        auto reader = stub->Watch(&ctx, req);
+        v1::Update u;
+        bool saw_empty_initial = false;
+        while (reader->Read(&u) && !u.has_initial_done())
+        {
+            if (u.has_initial())
+            {
+                CHECK_EQ(u.initial().rows_size(), 0);
+                saw_empty_initial = true;
+            }
+        }
+        CHECK(saw_empty_initial);
+        ctx.TryCancel();
+        while (reader->Read(&u)) {}
+        static_cast<void>(reader->Finish());
+    }
+
+    // 3. Non-starvation on Watch under >64 unrelated peers churning continuously.
+    {
+        control_grpc::ControlServer server({.listen = "127.0.0.1:0"});
+        const auto stub = v1::ControlService::NewStub(
+            grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(30s));
+        v1::WatchRequest req;
+        req.set_start_catalog(true);
+        auto reader = stub->Watch(&ctx, req);
+        v1::Update u;
+        while (reader->Read(&u) && !u.has_initial_done()) {}
+
+        // Queue >64 unrelated peer updates and publish StartCatalog.
+        for (int i = 0; i < 80; ++i)
+        {
+            control::PeerHello h{"Churn" + std::to_string(i), "i1", {}};
+            static_cast<void>(server.hub().agent_connected(h, std::make_shared<NoopLink>()));
+        }
+        CHECK(server.hub().publish_start_catalog(control::StartCatalog{{control::StartCatalogRow{"Churn0", 1, ""}}}));
+
+        bool saw_initial = false;
+        int seen_updates = 0;
+        while (seen_updates < 120 && reader->Read(&u))
+        {
+            ++seen_updates;
+            if (u.has_initial())
+            {
+                saw_initial = true;
+                CHECK_EQ(u.initial().rows_size(), 1);
+                break;
+            }
+        }
+        CHECK(saw_initial);
+        ctx.TryCancel();
+        while (reader->Read(&u)) {}
+        static_cast<void>(reader->Finish());
+    }
+}

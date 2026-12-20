@@ -267,6 +267,24 @@ export function failureLine(
       english: false,
     };
   }
+  if (op === 'start' && problem.code === 'not-step0-target') {
+    return {
+      text: $localize`:@@startRefusedNotStep0Target:初期パラメーターは制御対象の必須 ECU のみ指定できます。実行が残っている場合は停止して設定を見直し、新しい実行を始めてください: ${problem.message}:detail:`,
+      english: false,
+    };
+  }
+  if (op === 'start' && problem.code === 'write-not-queued') {
+    return {
+      text: $localize`:@@startPartialReceiptRecovery:初期パラメーターの一部しか受け付けられなかった可能性があるため自動再開しませんでした。受付済みの値が残っている場合があるため、状態を確認して実行を停止し、新しい実行でやり直してください: ${problem.message}:detail:`,
+      english: false,
+    };
+  }
+  if (op === 'start' && problem.code === 'not-ready') {
+    return {
+      text: $localize`:@@startInitialCatalogFailed:起動時の初期カタログを確認できませんでした。実行が残っている場合は状態を確認して停止し、設定や ECU を直してから新しい実行を始めてください: ${problem.message}:detail:`,
+      english: false,
+    };
+  }
   return { text: problem.message, english: !failure.localized };
 }
 

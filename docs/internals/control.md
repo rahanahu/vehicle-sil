@@ -758,6 +758,7 @@ For the time and simulation state, the snapshots that the monitor reports go int
 - If the peer of an Agent is forgotten but it is a required participant, it is sent as a peer without an Agent (`removed_peer` is sent only when it leaves the list).
 - `capacity` is at most `max_watch_capacity` (default 65536).
 - With `availability`, the Hub's subscription also gives each peer's latest `AvailabilityUpdate`, after its peers in the initial updates and then as the states change. It keeps one per peer and does not count them in `dropped`. The loop takes every kind of Hub update explicitly (a `static_assert` on the number of kinds makes a new kind a build error until it has a branch).
+- With `start_catalog`, the Hub's subscription keeps a single dedicated slot for the run's immutable `StartCatalog` (never mixed into the bounded event FIFO), serialized with `Hub::subscribe()` under the Hub mutex and delivered at most once (`Update.initial`, preserving message presence even when `rows` is empty). `Subscription::poll()` orders preceding `PeerUpdate`s before `StartCatalogUpdate` while reserving a slot so unrelated peer churn cannot starve delivery, and wakes immediately on the subscription's condition variable.
 
 ### Connections
 

@@ -102,6 +102,9 @@ inline constexpr std::string_view kScenarioControlFeature = "scenario-control";
 /// (pause, resume, step, run_until, speed: as standard input does). After kScenarioControlFeature
 /// in `more`.
 inline constexpr std::string_view kScenarioTimeFeature = "scenario-time";
+/// The feature of such a build whose control server publishes PeerInfo.connection_id and the
+/// opt-in Watch StartCatalog (Update.initial). After kScenarioTimeFeature in `more`.
+inline constexpr std::string_view kInitialControlV1Feature = "initial-control-v1";
 
 /// `version --json`: the formats this launcher writes and reads, kFeatures, then `more` (what
 /// this build adds).

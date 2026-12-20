@@ -136,18 +136,40 @@ void Subscription::put_availability(const std::string& peer, std::optional<Avail
     cv_.notify_all();
 }
 
+void Subscription::put_start_catalog(std::shared_ptr<const StartCatalog> catalog)
+{
+    {
+        const std::lock_guard lock(mutex_);
+        if (closed_ || !catalog)
+        {
+            return;
+        }
+        pending_start_catalog_ = std::move(catalog);
+    }
+    cv_.notify_all();
+}
+
 std::vector<Update> Subscription::poll(std::size_t max, std::chrono::milliseconds timeout)
 {
     std::unique_lock lock(mutex_);
     cv_.wait_for(lock, timeout, [&] {
-        return closed_ || !peers_.empty() || !availability_.empty() || !operations_.empty() || !events_.empty() || !values_.empty();
+        return closed_ || !peers_.empty() || pending_start_catalog_ != nullptr || !availability_.empty()
+               || !operations_.empty() || !events_.empty() || !values_.empty();
     });
     const auto room = [&](const std::vector<Update>& out) { return max == 0 || out.size() < max; };
     std::vector<Update> out;
-    while (!peers_.empty() && room(out))
+    // Order preceding PeerInfo updates before StartCatalogUpdate when they fit, while reserving
+    // one slot for pending_start_catalog_ when max > 0 so continuous churn of unrelated peers can
+    // never starve StartCatalog delivery.
+    const std::size_t peer_limit = pending_start_catalog_ != nullptr && max > 0 ? max - 1 : max;
+    while (!peers_.empty() && (max == 0 || out.size() < peer_limit))
     {
         auto node = peers_.extract(peers_.begin());
         out.emplace_back(std::move(node.mapped()));
+    }
+    if (pending_start_catalog_ != nullptr && room(out))
+    {
+        out.emplace_back(StartCatalogUpdate{std::move(pending_start_catalog_)});
     }
     // Behind the peers: the PeerUpdate of a new incarnation is read before its states.
     while (!availability_.empty() && room(out))
@@ -186,6 +208,7 @@ void Subscription::close()
         const std::lock_guard lock(mutex_);
         closed_ = true;
         peers_.clear();
+        pending_start_catalog_.reset();
         operations_.clear();
         change_index_.clear();
         events_.clear();
@@ -474,7 +497,8 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     std::shared_ptr<AgentLink> old_link; // released after the lock: its destructor may wait for a thread that calls the hub
     std::unique_lock lock(mutex_);
     const auto id = next_connection_++;
-    connections_[id] = Connection{hello.participant, hello.incarnation};
+    const bool has_map_problems = mapped && !mapped->problems().empty();
+    connections_[id] = Connection{hello.participant, hello.incarnation, has_map_problems};
     auto [it, inserted] = peers_.try_emplace(hello.participant);
     auto& entry = it->second;
     const bool new_incarnation = inserted || entry.info.incarnation != hello.incarnation;
@@ -572,6 +596,7 @@ ConnectionId Hub::agent_connected(PeerHello hello, std::shared_ptr<AgentLink> li
     entry.info.virtual_time = hello.virtual_time;
     entry.info.step = hello.step;
     entry.info.sample_period = hello.sample_period;
+    entry.info.connection_id = id;
     entry.connection = id;
     entry.max_pending = hello.max_pending;
     entry.has_live_availability = false;
@@ -1024,6 +1049,44 @@ void Hub::agent_events(ConnectionId id, const std::vector<Event>& events, std::u
             }
         }
     });
+}
+
+bool Hub::connection_has_map_problems(ConnectionId id) const
+{
+    const std::lock_guard lock(mutex_);
+    const auto* c = connection(id);
+    return c != nullptr && c->has_map_problems;
+}
+
+bool Hub::publish_start_catalog(StartCatalog catalog)
+{
+    const std::lock_guard lock(mutex_);
+    if (start_catalog_ != nullptr)
+    {
+        return false;
+    }
+    start_catalog_ = std::make_shared<const StartCatalog>(std::move(catalog));
+    for (auto it = subscriptions_.begin(); it != subscriptions_.end();)
+    {
+        auto sub = it->lock();
+        if (!sub || sub->closed())
+        {
+            it = subscriptions_.erase(it);
+            continue;
+        }
+        if (sub->options_.start_catalog)
+        {
+            sub->put_start_catalog(start_catalog_);
+        }
+        ++it;
+    }
+    return true;
+}
+
+std::shared_ptr<const StartCatalog> Hub::start_catalog() const
+{
+    const std::lock_guard lock(mutex_);
+    return start_catalog_;
 }
 
 std::vector<PeerInfo> Hub::peers() const
@@ -1594,6 +1657,10 @@ std::shared_ptr<Subscription> Hub::subscribe(SubscriptionOptions options)
                 sub->put_availability(name, AvailabilityUpdate{name, entry.info.incarnation, entry.availability});
             }
         }
+    }
+    if (sub->options_.start_catalog && start_catalog_ != nullptr)
+    {
+        sub->put_start_catalog(start_catalog_);
     }
     return sub;
 }

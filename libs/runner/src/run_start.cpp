@@ -57,12 +57,14 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
     const auto deadline = std::min(std::chrono::steady_clock::now() + ctx_.plan.control_hello_timeout,
                                    shared_.limit.at() - std::chrono::milliseconds(500));
     control_silkit::HelloReport report = transport.wait_for_hellos(control_.expected_agents(), deadline, cancelled);
+    control::StartCatalog catalog = std::move(report.catalog);
+    std::vector<control_silkit::LinkInfo> links = std::move(report.links);
     {
-        // The links as they are now, before any step: the simulation may be over by the time
-        // the main thread looks (a short one at full speed), and an agent that has ended by
-        // then was connected at the start all the same.
+        // The links frozen atomically with the hello report before any step: never re-queried
+        // from transport.links() after the freeze so a later reconnect or disconnect cannot
+        // substitute for what was confirmed at the start.
         const std::lock_guard lock(shared_.found_mutex);
-        shared_.control_start = ControlStart{std::move(report), transport.links()};
+        shared_.control_start = ControlStart{std::move(report), std::move(links)};
     }
     if (ctx_.observers.before_start && !cancelled())
     {
@@ -119,9 +121,17 @@ void RunStartWindow::run(control_silkit::HubTransport& transport, SimulationCont
             });
         }
     }
-    // Not for a scenario that was refused: nothing would run after the hold, and its finding is
-    // only told when the run ends. The simulation starts and is stopped at 0 at once.
-    if (ctx_.holds() && !cancelled() && !scenario_.refused())
+    // Publish the frozen StartCatalog once to the Run-owned Hub before notifying initial holding
+    // (or releasing step 0 on normal non-paused start). Startup aborts, cancellations, before_start
+    // failures, and scenario rejections must not publish a successful catalog.
+    if (!cancelled() && !has_before_start_error && !scenario_.refused() && gone_before_start(ctx_, controller).empty())
+    {
+        control_.hub().publish_start_catalog(std::move(catalog));
+    }
+    // Not for a scenario that was refused, a failing before_start observer, or a participant that
+    // already exited: nothing would run after the hold (and StartCatalog was not published).
+    if (ctx_.holds() && !cancelled() && !scenario_.refused() && !has_before_start_error &&
+        gone_before_start(ctx_, controller).empty())
     {
         // Every participant waits before its step at 0, with its subscriptions connected:
         // what a control client writes now (and is queued) takes effect in the steps at 0.

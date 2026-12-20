@@ -101,10 +101,11 @@ TEST_CASE(cli_spec_help_text_and_features_reflect_control_server_flag)
 
     CHECK(build_features(false).empty());
     const auto features = build_features(true);
-    CHECK_EQ(features.size(), std::size_t{3});
+    CHECK_EQ(features.size(), std::size_t{4});
     CHECK(features[0] == launch::kControlServerFeature);
     CHECK(features[1] == launch::kScenarioControlFeature);
     CHECK(features[2] == launch::kScenarioTimeFeature);
+    CHECK(features[3] == launch::kInitialControlV1Feature);
 }
 
 TEST_CASE(cli_spec_scan_command_args_tracks_flags_values_and_positionals)

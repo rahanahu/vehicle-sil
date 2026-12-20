@@ -892,8 +892,9 @@ void scenario_failures(const Options& o)
         // and says so in its features.
         const bool server = contains(version.standard_output, "\"control-server\"");
         require(server == contains(version.standard_output, "\"scenario-control\"") &&
-                    server == contains(version.standard_output, "\"scenario-time\""),
-                "version --json lists scenario-control and scenario-time exactly with control-server: " +
+                    server == contains(version.standard_output, "\"scenario-time\"") &&
+                    server == contains(version.standard_output, "\"initial-control-v1\""),
+                "version --json lists scenario-control, scenario-time and initial-control-v1 exactly with control-server: " +
                     version.standard_output);
         run = launch(o, {"run", "sim.yaml", "--scenario", "s.yaml", "--control", "0"}, dir);
         if (server)

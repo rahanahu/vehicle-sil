@@ -222,7 +222,7 @@ vehicle-sil-gui [options] [<configuration file>]
 | `--external-registry <uri>` | Connect each run to a user-started loopback SIL Kit registry at `silkit://<loopback-host>:<port>` (port 1 to 65535, no path), such as official `sil-kit-registry` started with `--dashboard-uri` (see "[Observing GUI runs in Vector SIL Kit Dashboard](#observing-gui-runs-in-vector-sil-kit-dashboard)") |
 | `--web <dir>` | Serve your own screen: its build output directory (must contain `index.html`). Default: the sample screens (see "[Files served with `--web`](gui-custom-screen.md#files-served-with---web)") |
 | `--dev-origin <origin>` | Also accept requests from the screen's development server (`ng serve`, Vite and others; only of the form `http://127.0.0.1:<port>`) (see "[Use a development server](gui-custom-screen.md#use-a-development-server)") |
-| `--json` | Print `{"vehicle_sil_gui": 6, "url": ..., "port": ..., "pid": ..., "instance": ...}` on one line instead of the URL (when a tool starts the GUI; with `--no-auth`, also `"auth": false` and no `#token=...` in `url`/`dev_url`) |
+| `--json` | Print `{"vehicle_sil_gui": 7, "url": ..., "port": ..., "pid": ..., "instance": ...}` on one line instead of the URL (when a tool starts the GUI; with `--no-auth`, also `"auth": false` and no `#token=...` in `url`/`dev_url`) |
 | `--keep-runs <n>` | Number of completed scenario timeline files kept on the server (default 4; minimum 1). Failed runs are kept ahead of older passing runs. |
 | `--stop-timeout <seconds>` | On exit, how long to wait for a running simulation to stop before signaling the launcher. By default the server waits for the launcher to finish |
 | `--participant-start-timeout-ms <ms>` | Wall-clock wait for required participants during startup (default 30000 ms) |

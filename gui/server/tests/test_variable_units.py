@@ -1165,7 +1165,11 @@ def test_operations_are_kept_up_to_a_limit_open_ones_last_and_get_their_end_with
         del sent[:]
         v.on_dropped()
         await settle()
-        assert [(m["seq"], m["state"]) for m in sent] == [(1, "applied")]
+        op_msgs = [m for m in sent if m["type"] == "operation"]
+        var_msgs = [m for m in sent if m["type"] == "variables"]
+        assert [(m["seq"], m["state"]) for m in op_msgs] == [(1, "applied")]
+        assert var_msgs and var_msgs[-1]["variables"]["initial"]["state"] == "failed"
+        assert var_msgs[-1]["variables"]["initial"]["code"] == "connection-changed"
         # the run ends: what is still open will not get a result
         del sent[:]
         await v.close()
@@ -1416,54 +1420,50 @@ def test_open_operations_that_had_to_be_forgotten_still_get_their_end() -> None:
     asyncio.run(main())
 
 
-def test_ready_waits_for_expected_peers_and_flushes_on_run_active(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_on_synced_promotes_general_ready_while_initial_waits_for_start_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import vehicle_sil_gui.variables as variables_mod
+    from vehicle_sil_gui.source import StartCatalogInfo, StartCatalogRow
 
-    monkeypatch.setattr(variables_mod, "TOLD_TOGETHER_S", 0.01)
-    monkeypatch.setattr(variables_mod, "INITIAL_PEERS_GRACE_S", 0.03)
-
-    async def make_empty(expected: int = 2) -> tuple[Variables, Scripted, list[dict]]:
-        sent: list[dict] = []
-        v = Variables(7, sent.extend)
-        v.set_expected_peers(expected)
-        src = Scripted()
-        v.connect(src)
-        return v, src, sent
+    assert not hasattr(variables_mod, "INITIAL_PEERS_GRACE_S")
+    assert not hasattr(Variables, "on_run_active")
+    assert not hasattr(Variables, "_enter_ready")
+    monkeypatch.setattr(variables_mod, "TOLD_TOGETHER_S", 10.0)
 
     async def main() -> None:
-        # 1. on_synced() with empty peers stays connecting until expected peers arrive, then transitions with all peers.
-        v, _source, sent = await make_empty(2)
+        sent: list[dict] = []
+        v = Variables(7, sent.extend)
+        v.set_final_read_peers_hint(2)
+        src = Scripted()
+        v.connect(src)
+
+        # General summary.state becomes ready immediately on on_synced(), while initial stays pending.
         v.on_synced()
-        assert v.state == "connecting" and sent == []
-        v.on_peers([PeerInfo("Engine", "e1", True, SCHEMA)], [])
-        assert v.state == "connecting"
-        v.on_peers([PeerInfo("Body", "b1", True, SCHEMA[:1])], [])
         assert v.state == "ready"
+        assert sent[-1]["variables"]["initial"] == {"state": "pending"}
+
+        # First peer arrives while StartCatalog has not yet arrived -> debounced by TOLD_TOGETHER_S.
+        v.on_peers([PeerInfo("Engine", "e1", True, SCHEMA, virtual_time=True, connection_id=1)], [])
+        assert v._schema_timer is not None
+        assert v.summary()["initial"] == {"state": "pending"}
+
+        # StartCatalog arrives naming Engine + Body -> still pending until Body arrives.
+        v.on_initial_catalog(StartCatalogInfo(rows=(
+            StartCatalogRow("Engine", 1, ""),
+            StartCatalogRow("Body", 2, ""),
+        )))
+        assert v.summary()["initial"] == {"state": "pending"}
+
+        # Body arrives -> initial transitions to ready immediately, cancelling TOLD_TOGETHER_S!
+        before = len(sent)
+        v.on_peers([PeerInfo("Body", "b1", True, SCHEMA[:1], virtual_time=True, connection_id=2)], [])
+        assert v._schema_timer is None
+        assert len(sent) == before + 1
+        assert sent[-1]["variables"]["initial"] == {"state": "ready"}
         assert [p["name"] for p in sent[-1]["variables"]["peers"]] == ["Engine", "Body"]
+        assert [p["step0_eligible"] for p in sent[-1]["variables"]["peers"]] == [True, True]
         await v.close()
-
-        # 2. Partial peers still transition after TOLD_TOGETHER_S; on_run_active() flushes debounced schema early.
-        v2, _source2, sent2 = await make_empty(2)
-        v2.on_synced()
-        v2.on_peers([PeerInfo("Engine", "e1", True, SCHEMA)], [])
-        assert await until_async(lambda: asyncio.sleep(0, v2.state == "ready"), timeout=2.0)
-        assert v2.state == "ready"
-        assert [p["name"] for p in sent2[-1]["variables"]["peers"]] == ["Engine"]
-        v2.on_peers([PeerInfo("Body", "b1", True, SCHEMA[:1])], [])
-        before = len(sent2)
-        v2.on_run_active()
-        assert len(sent2) == before + 1
-        assert [p["name"] for p in sent2[-1]["variables"]["peers"]] == ["Engine", "Body"]
-        await v2.close()
-
-        # 3. Grace timer falls back to ready if an expected peer never connects after run becomes active.
-        v3, _source3, sent3 = await make_empty(2)
-        v3.on_synced()
-        assert v3.state == "connecting"
-        v3.on_run_active()
-        assert await until_async(lambda: asyncio.sleep(0, v3.state == "ready"), timeout=2.0)
-        assert v3.state == "ready" and sent3[-1]["variables"]["peers"] == []
-        await v3.close()
 
     asyncio.run(main())
 

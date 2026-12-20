@@ -117,8 +117,9 @@ def test_omit_only_fields_reject_null_at_runtime_and_emit_no_null_in_json_schema
         (C.WriteRequest, {"run_id": "r1", "instance": None, "writes": {"E": {"x": 1}}}),
         (C.WriteRequest, {"run_id": "r1", "instance": "i1", "writes": {"E": {"x": 1}}, "late": None}),
         (C.WatchPayload, {"id": 1, "variables": "all", "period_ms": None}),
-        (C.CliReadyMessage, {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "dev_url": None}),
-        (C.CliReadyMessage, {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None}),
+        (C.CliReadyMessage, {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc"}),
+        (C.CliReadyMessage, {"vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "dev_url": None}),
+        (C.CliReadyMessage, {"vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None}),
         (C.CanExportCreateRequest, {"format": None}),
         (C.CanExportCreateRequest, {"networks": None}),
         (C.CanExportCreateRequest, {"from_ms": None}),
@@ -456,6 +457,63 @@ def test_input_compatibility_preserved() -> None:
         C.validate_model_defer_file(C.RunRequest, {"file": "a.yaml", "scenario": None})
 
 
+def test_write_response_operation_record_contract_and_openapi_schema() -> None:
+    """WriteResponse accepts omitted or valid OperationRecord, rejects explicit null (OmitOnly),
+    and publishes a non-nullable optional OperationRecord property in OpenAPI."""
+    # Minimal and all_queued-only forms remain valid (e.g., evicted operation history).
+    w_min = C.WriteResponse.model_validate({"run_id": "1", "operation": 1})
+    assert w_min.all_queued is None and w_min.operation_record is None
+    w_evicted = C.WriteResponse.model_validate({"run_id": "1", "operation": 2, "all_queued": False})
+    assert w_evicted.operation_record is None
+
+    # Partial receipt with per-peer rejection diagnostics validates cleanly.
+    partial_rec = {
+        "seq": 3,
+        "state": "queued",
+        "done": False,
+        "peers": {
+            "Engine": {
+                "state": "queued",
+                "applied_at_ms": None,
+                "late": False,
+                "reason": None,
+                "applied_writes": None,
+                "failed_write": None,
+            },
+            "Receiver": {
+                "state": "rejected",
+                "applied_at_ms": None,
+                "late": False,
+                "reason": "queue full",
+                "applied_writes": 0,
+                "failed_write": 0,
+            },
+        },
+    }
+    w_partial = C.WriteResponse.model_validate(
+        {"run_id": "1", "operation": 3, "all_queued": False, "operation_record": partial_rec}
+    )
+    assert w_partial.operation_record is not None
+    assert w_partial.operation_record.peers["Receiver"].reason == "queue full"
+    assert w_partial.operation_record.peers["Receiver"].applied_writes == 0
+    assert w_partial.operation_record.peers["Receiver"].failed_write == 0
+
+    # OmitOnly rejects explicit null for operation_record and rejects malformed records.
+    with pytest.raises(ValidationError):
+        C.WriteResponse.model_validate({"run_id": "1", "operation": 3, "all_queued": False, "operation_record": None})
+    with pytest.raises(ValidationError):
+        C.WriteResponse.model_validate({"run_id": "1", "operation": 3, "operation_record": {"seq": 3}})
+
+    # OpenAPI schema exposes optional non-nullable operation_record referencing OperationRecord.
+    from vehicle_sil_gui.openapi import build_openapi_document
+    doc = build_openapi_document()
+    write_schema = doc["components"]["schemas"]["WriteResponse"]
+    assert "operation_record" in write_schema["properties"]
+    assert "operation_record" not in write_schema.get("required", [])
+    op_prop = write_schema["properties"]["operation_record"]
+    assert op_prop == {"$ref": "#/components/schemas/OperationRecord"}
+
+
 # ------------------------------------------------------------ In-memory contract round-trip & ErrorCode catalog
 
 
@@ -479,9 +537,11 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
     variables_summary = {
         "state": "ready",
         "reason": None,
+        "initial": {"state": "ready"},
         "peers": [{
             "name": "Engine",
             "connected": True,
+            "step0_eligible": True,
             "variables": [{
                 "name": "engine.demand", "type": "real", "role": "input", "writable": True, "builtin": False,
                 "unit": "%", "min": 0.0, "max": 100.0, "step": None, "description": "", "enum": None,
@@ -522,7 +582,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
     http_responses: dict[tuple[str, str], dict] = {
         ("GET", "/api/app"): {
-            "vehicle_sil_gui": 6, "version": "0.1.0", "instance": "0123456789abcdef", "root": "/path/to/root",
+            "vehicle_sil_gui": 7, "version": "0.1.0", "instance": "0123456789abcdef", "root": "/path/to/root",
             "initial_file": None,
             "launcher": {"path": "/path/to/vehicle_sil_launch", "usable": True, "problems": [],
                          "version": {"vehicle_sil_launch": 1, "vehicle_sil": "0.1.0",
@@ -1275,7 +1335,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
     # All 15 WS server frames + WsCommandEventMessage
     ws_server_frames: list[dict] = [
-        {"type": "hello", "vehicle_sil_gui": 6, "version": "0.1.0", "instance": "0123456789abcdef",
+        {"type": "hello", "vehicle_sil_gui": 7, "version": "0.1.0", "instance": "0123456789abcdef",
          "stream_seq": 1, "session": session_summary, "allowed": allowed, "replay": None, "runtime": runtime_status},
         {"type": "synced", "stream_seq": 1, "run_id": "1", "last_seq": 2},
         {"type": "session", "stream_seq": 2, "session": {k: v for k, v in session_summary.items() if k != "variables"}},
@@ -1327,7 +1387,7 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
 
     # CliReadyMessage round-trip
     cli = C.CliReadyMessage.model_validate({
-        "vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1234, "instance": "0123456789abcdef",
+        "vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1234, "instance": "0123456789abcdef",
     })
     C.CliReadyMessage.model_validate(cli.model_dump(mode="json", exclude_none=True))
 
@@ -1955,7 +2015,7 @@ def test_retained_timeline_summary_and_envelope_contracts() -> None:
     assert len(sr_with.timelines) == 1
 
     hello = C.WsHelloMessage.model_validate({
-        "type": "hello", "vehicle_sil_gui": 6, "version": "0.1.0", "instance": "i1",
+        "type": "hello", "vehicle_sil_gui": 7, "version": "0.1.0", "instance": "i1",
         "stream_seq": 0, "session": None, "allowed": allowed, "replay": None, "runtime": runtime,
     })
     assert hello.timelines == []
@@ -2076,7 +2136,7 @@ def test_events_v4_time_epoch_paused_at_ns_and_run_snapshot_contracts() -> None:
 
     # VariablePeer & PeerValuesSnapshot new fields validate in Pydantic and ws-server.schema.json
     peer = C.VariablePeer.model_validate({
-        "name": "Engine", "connected": True,
+        "name": "Engine", "connected": True, "step0_eligible": True,
         "virtual_time": True, "step_ns": 10_000_000, "sample_period_ns": 10_000_000,
         "variables": [],
     })

@@ -20,6 +20,7 @@ import {
   GET_SETTLED,
   InternalQueuedOperation,
   ON_SETTLED,
+  OperationPeer,
   OperationView,
   QueuedOperation,
   REQUIRE_ALL_QUEUED,
@@ -35,7 +36,12 @@ import {
   readWriteSendGate,
   runIdOf,
 } from './variables-types';
-import { failedWriteError, validateWriteOptions, validateWriteWaitOptions } from './variables-wire';
+import {
+  failedWriteError,
+  readOperation,
+  validateWriteOptions,
+  validateWriteWaitOptions,
+} from './variables-wire';
 import {
   classifyHttpWriteFailure,
   extractOperationFromDetail,
@@ -182,6 +188,68 @@ function peerStepMs(session: SessionView | null, peerName: string, timeStepMs: n
 
 function isSettledPeerState(state: string | undefined): boolean {
   return state !== undefined && state !== 'sent' && state !== 'queued' && state !== 'disconnected';
+}
+
+function peerStateRank(state: string | undefined): number {
+  if (!state) return 0;
+  if (isSettledPeerState(state)) return 4;
+  if (state === 'disconnected') return 3;
+  if (state === 'queued') return 2;
+  if (state === 'sent') return 1;
+  return 0;
+}
+
+/**
+ * Monotonically merges two views of the same `(run_id, seq)` operation without rewinding `done: true`
+ * to `done: false`, rewinding a settled/more-progressed peer state to an earlier state, or dropping
+ * known peer entries. Derives top-level `done`/`state` from merged `peers` to match server
+ * `merge_operation` (`variables_ops.py`) and prefers `preferred` (WebSocket) on ties.
+ */
+export function mergeOperationView(
+  preferred: OperationView | undefined | null,
+  fallback: OperationView | undefined | null,
+): OperationView | null {
+  if (!preferred) return fallback ?? null;
+  if (!fallback) return preferred;
+  const peers: Record<string, OperationPeer> = {};
+  const names = new Set([...Object.keys(fallback.peers), ...Object.keys(preferred.peers)]);
+  for (const name of names) {
+    const a = preferred.peers[name];
+    const b = fallback.peers[name];
+    if (!a) {
+      peers[name] = b!;
+    } else if (!b) {
+      peers[name] = a;
+    } else {
+      peers[name] = peerStateRank(a.state) >= peerStateRank(b.state) ? a : b;
+    }
+  }
+  const peerStates = Object.values(peers).map((p) => p.state);
+  const allPeersSettled = peerStates.length > 0 && peerStates.every(isSettledPeerState);
+  const done = preferred.done || fallback.done || allPeersSettled;
+  let state: string;
+  if (done) {
+    if (allPeersSettled) {
+      const first = peerStates[0]!;
+      state = peerStates.every((s) => s === first) ? first : 'mixed';
+    } else {
+      state = preferred.done ? preferred.state : fallback.state;
+    }
+  } else if (peerStates.length > 0) {
+    state = peerStates.includes('sent') ? 'sent' : 'queued';
+  } else {
+    state =
+      peerStateRank(preferred.state) >= peerStateRank(fallback.state)
+        ? preferred.state
+        : fallback.state;
+  }
+  return {
+    run_id: preferred.run_id,
+    seq: preferred.seq,
+    state,
+    done,
+    peers,
+  };
 }
 
 export interface WriteTrackerHost {
@@ -380,10 +448,11 @@ export class WriteTracker {
           if (op.run_id !== activeSession) continue;
           const existing = this.preArrivedOps.get(op.seq);
           if (existing?.done) continue;
+          const merged = mergeOperationView(op, existing) ?? op;
           if (existing !== undefined) {
             this.preArrivedOps.delete(op.seq);
           }
-          this.preArrivedOps.set(op.seq, op);
+          this.preArrivedOps.set(op.seq, merged);
           while (this.preArrivedOps.size > MAX_PRE_ARRIVED_OPS) {
             const oldest = this.preArrivedOps.keys().next().value;
             if (oldest === undefined) break;
@@ -406,9 +475,12 @@ export class WriteTracker {
         latest = operations.find((o) => o.seq === tracker.seq && o.run_id === tracker.session);
       }
       if (latest) {
-        tracker.lastOperation = latest;
-        if (latest.done) {
-          this.settleTracker(tracker, latest);
+        const merged = mergeOperationView(latest, tracker.lastOperation);
+        if (merged) {
+          tracker.lastOperation = merged;
+          if (merged.done) {
+            this.settleTracker(tracker, merged);
+          }
         }
       }
     }
@@ -905,7 +977,7 @@ export class WriteTracker {
           const answer = outcome.body;
           const seq = isObject(answer) ? answer['operation'] : null;
           const answered = isObject(answer) ? runIdOf(answer['run_id']) : null;
-          if (!Number.isSafeInteger(seq) || answered === null) {
+          if (!Number.isSafeInteger(seq) || (seq as number) < 0 || answered === null) {
             reject(
               new WriteError(
                 'no-answer',
@@ -915,13 +987,18 @@ export class WriteTracker {
             return;
           }
           const opSeq = seq as number;
+          const rawAnswerOp =
+            isObject(answer) && answer['operation_record'] !== undefined
+              ? readOperation(answer['operation_record'], answered)
+              : null;
+          const answerOp = rawAnswerOp && rawAnswerOp.seq === opSeq ? rawAnswerOp : null;
           const linkChanged = this.currentLinkEpoch() !== flight.linkEpoch;
           const runChanged =
             answered !== flight.session ||
             this.host.getState().run_id !== flight.session ||
             this.host.getEpoch() !== flight.epoch;
           if (linkChanged || runChanged) {
-            const knownOp: OperationView = {
+            const knownOp: OperationView = answerOp ?? {
               run_id: answered,
               seq: opSeq,
               state: 'unknown',
@@ -947,8 +1024,9 @@ export class WriteTracker {
             preArrivedSnapshot?.get(opSeq) ??
             this.findOperation(flight.session, opSeq) ??
             summary?.operations.find((o) => o.seq === opSeq && o.run_id === flight.session);
-          if (already?.done && already.state !== 'applied') {
-            reject(failedWriteError(already));
+          const known = mergeOperationView(already, answerOp);
+          if (known?.done && known.state !== 'applied') {
+            reject(failedWriteError(known));
             return;
           }
           if (
@@ -960,7 +1038,7 @@ export class WriteTracker {
                 'no-answer',
                 `not all targets confirmed receipt of write ${opSeq}; some values may still take effect`,
                 'write-not-queued',
-                already ?? {
+                known ?? {
                   run_id: answered,
                   seq: opSeq,
                   state: 'unknown',
@@ -971,17 +1049,22 @@ export class WriteTracker {
             );
             return;
           }
-          const lostErr = !already?.done && summary ? lost(opSeq, summary) : null;
-          const initialSettled: OperationView | WriteError | null = already?.done
-            ? already
+          const lostErr = !known?.done && summary ? lost(opSeq, summary) : null;
+          const initialSettled: OperationView | WriteError | null = known?.done
+            ? known
             : lostErr
-              ? new WriteError(lostErr.kind, lostErr.message, lostErr.code, {
-                  run_id: flight.session,
-                  seq: opSeq,
-                  state: 'unknown',
-                  done: false,
-                  peers: {},
-                })
+              ? new WriteError(
+                  lostErr.kind,
+                  lostErr.message,
+                  lostErr.code,
+                  known ?? {
+                    run_id: flight.session,
+                    seq: opSeq,
+                    state: 'unknown',
+                    done: false,
+                    peers: {},
+                  },
+                )
               : null;
           const activeSessionView = this.host.clock?.session.get() ?? null;
           const sameSessionView =
@@ -1000,7 +1083,7 @@ export class WriteTracker {
             enqueueClock,
             anchorSimMs,
             defaultTimeoutMs: flight.defaultTimeoutMs,
-            lastOperation: already ?? null,
+            lastOperation: known ?? null,
             settled: initialSettled,
             waiters: new Set(),
             doneListeners: new Set(),

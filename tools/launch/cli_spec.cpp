@@ -740,7 +740,8 @@ std::vector<std::string_view> build_features(bool control_server_enabled)
 {
     if (control_server_enabled)
     {
-        return {launch::kControlServerFeature, launch::kScenarioControlFeature, launch::kScenarioTimeFeature};
+        return {launch::kControlServerFeature, launch::kScenarioControlFeature, launch::kScenarioTimeFeature,
+                launch::kInitialControlV1Feature};
     }
     return {};
 }

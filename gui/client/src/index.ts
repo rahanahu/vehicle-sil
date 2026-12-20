@@ -143,6 +143,8 @@ export type {
   WriteValue,
 } from './variable-state';
 export type {
+  InitialCatalogCode,
+  InitialCatalogStatus,
   OperationPeer,
   OperationView,
   VariableInfo,

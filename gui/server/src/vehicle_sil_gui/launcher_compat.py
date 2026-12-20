@@ -21,6 +21,7 @@ VERSION_SCHEMA = 1
 # that says what it accepts now. `speed` and `start-paused`: the run's speed and its start paused; `scenario` and
 # `manual-participants`: the scenario runs and the manual participants. `control-server`: run --control and the
 # control_server event, where the ECUs' variables are read and written (the GUI server has no mode without them).
+# `initial-control-v1`: PeerInfo.connection_id and opt-in StartCatalog confirmation on Watch.
 # Every launcher of the same version has all of them, so the server does not ask per run; a launcher without one is
 # refused when the server starts (and when the launcher is replaced).
 REQUIRED_FEATURES = (
@@ -35,6 +36,7 @@ REQUIRED_FEATURES = (
     "scenario",
     "manual-participants",
     "control-server",
+    "initial-control-v1",
 )
 
 

@@ -163,7 +163,7 @@ class Normalizer:
             assert "event_seq" not in value, value
             out = {k: self(v, k) for k, v in value.items()}
             if "vehicle_sil_gui" in out and isinstance(out.get("version"), str):
-                assert out["vehicle_sil_gui"] == 6, out
+                assert out["vehicle_sil_gui"] == 7, out
                 assert out["version"] == __version__, out
                 out["version"] = "<version>"
             if "vehicle_sil" in out and isinstance(out["vehicle_sil"], str):
@@ -533,7 +533,7 @@ def _assert_check(
 def _assert_app(example: dict) -> None:
     assert example["status"] == 200
     resp = example["response"]
-    assert resp["vehicle_sil_gui"] == 6 and resp["instance"] == "0123456789abcdef"
+    assert resp["vehicle_sil_gui"] == 7 and resp["instance"] == "0123456789abcdef"
     assert resp["root"] == "/path/to/root" and resp["initial_file"] is None
     launcher = resp["launcher"]
     assert launcher["usable"] is True and launcher["problems"] == []
@@ -888,7 +888,26 @@ SEMANTIC_CHECKS = {
     "stop-force": _assert_stop_ack(True),
     "stop-ended": _assert_stop_ack(False),
     "time": lambda e: e["status"] == 200 and e["response"] == {"run_id": "1", "command": {"command": "step", "ms": 25}},
-    "write": lambda e: e["status"] == 200 and e["response"] == {"run_id": "1", "operation": 1, "all_queued": True},
+    "write": lambda e: e["status"] == 200 and e["response"] == {
+        "run_id": "1",
+        "operation": 1,
+        "all_queued": True,
+        "operation_record": {
+            "seq": 1,
+            "state": "queued",
+            "done": False,
+            "peers": {
+                "Engine": {
+                    "state": "queued",
+                    "applied_at_ms": None,
+                    "late": False,
+                    "reason": None,
+                    "applied_writes": None,
+                    "failed_write": None,
+                },
+            },
+        },
+    },
     "error-already-running": _assert_http_error(409, "already-running", detail_is_none=True),
     "error-check-failed": _assert_http_error(422, "check-failed", detail_keys={"result", "findings"}),
     "error-commands-changed": _assert_http_error(403, "commands-changed", detail_keys={"result", "commands", "findings"}),
@@ -1932,7 +1951,7 @@ def test_protocol_v5_validators_catch_drift() -> None:
     allowed_ex = {
         "client": [{"type": "auth", "token": "<token>"}],
         "server": [
-            {"type": "hello", "vehicle_sil_gui": 6, "version": "<version>", "instance": "0123456789abcdef",
+            {"type": "hello", "vehicle_sil_gui": 7, "version": "<version>", "instance": "0123456789abcdef",
              "stream_seq": 0, "session": None, "allowed": allowed, "replay": None,
              "runtime": {"mode": "cold", "state": "idle", "config": None, "reason": None, "message": None}},
             {"type": "synced", "stream_seq": 0, "run_id": None, "last_seq": None},
@@ -1971,8 +1990,9 @@ def test_protocol_v5_validators_catch_drift() -> None:
     replay_ex = {
         "client": [{"type": "auth", "token": "<token>"}],
         "server": [
-            {"type": "hello", "vehicle_sil_gui": 6, "version": "<version>", "instance": "0123456789abcdef",
-             "stream_seq": 10, "session": {**ended_sess, "variables": {"state": "ended", "reason": None, "peers": [],
+            {"type": "hello", "vehicle_sil_gui": 7, "version": "<version>", "instance": "0123456789abcdef",
+             "stream_seq": 10, "session": {**ended_sess, "variables": {"state": "ended", "reason": None,
+             "initial": {"state": "failed", "code": "ended", "peer": None, "reason": None}, "peers": [],
              "peers_omitted": 0, "variables_omitted": 0, "operations": [], "operations_from_seq": 0,
              "operations_open_omitted": 0}}, "allowed": allowed, "replay": {"after_stream_seq": None},
              "runtime": {"mode": "cold", "state": "idle", "config": None, "reason": None, "message": None}},
@@ -2038,13 +2058,13 @@ def test_cli_json_schema_validates_readiness(tmp_path: Path) -> None:
         validator.validate(gui.info)
         assert isinstance(gui.info.get("dev_url"), str) and gui.info["dev_url"].startswith("http://127.0.0.1:4200")
     for bad in (
-        {"vehicle_sil_gui": 5, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc"},
-        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": True},
-        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None},
-        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 0, "pid": 1, "instance": "abc"},
-        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 0, "instance": "abc"},
-        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": ""},
-        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "extra": 1},
+        {"vehicle_sil_gui": 6, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc"},
+        {"vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": True},
+        {"vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "auth": None},
+        {"vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 0, "pid": 1, "instance": "abc"},
+        {"vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 0, "instance": "abc"},
+        {"vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": ""},
+        {"vehicle_sil_gui": 7, "url": "http://127.0.0.1:8765/", "port": 8765, "pid": 1, "instance": "abc", "extra": 1},
     ):
         with pytest.raises(jsonschema.ValidationError):
             validator.validate(bad)
