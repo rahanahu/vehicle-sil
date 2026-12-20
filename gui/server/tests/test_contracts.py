@@ -453,6 +453,63 @@ def test_input_compatibility_preserved() -> None:
     # Non-string scenario defers to resolve_scenario (invalid-path), while explicit null still fails invalid-field
     req, _ = C.validate_model_defer_file(C.RunRequest, {"file": "a.yaml", "scenario": 123})
     assert req.file == "a.yaml"
+
+
+def test_write_response_operation_record_contract_and_openapi_schema() -> None:
+    """WriteResponse accepts omitted or valid OperationRecord, rejects explicit null (OmitOnly),
+    and publishes a non-nullable optional OperationRecord property in OpenAPI."""
+    # Minimal and all_queued-only forms remain valid (e.g., evicted operation history).
+    w_min = C.WriteResponse.model_validate({"run_id": "1", "operation": 1})
+    assert w_min.all_queued is None and w_min.operation_record is None
+    w_evicted = C.WriteResponse.model_validate({"run_id": "1", "operation": 2, "all_queued": False})
+    assert w_evicted.operation_record is None
+
+    # Partial receipt with per-peer rejection diagnostics validates cleanly.
+    partial_rec = {
+        "seq": 3,
+        "state": "queued",
+        "done": False,
+        "peers": {
+            "Engine": {
+                "state": "queued",
+                "applied_at_ms": None,
+                "late": False,
+                "reason": None,
+                "applied_writes": None,
+                "failed_write": None,
+            },
+            "Receiver": {
+                "state": "rejected",
+                "applied_at_ms": None,
+                "late": False,
+                "reason": "queue full",
+                "applied_writes": 0,
+                "failed_write": 0,
+            },
+        },
+    }
+    w_partial = C.WriteResponse.model_validate(
+        {"run_id": "1", "operation": 3, "all_queued": False, "operation_record": partial_rec}
+    )
+    assert w_partial.operation_record is not None
+    assert w_partial.operation_record.peers["Receiver"].reason == "queue full"
+    assert w_partial.operation_record.peers["Receiver"].applied_writes == 0
+    assert w_partial.operation_record.peers["Receiver"].failed_write == 0
+
+    # OmitOnly rejects explicit null for operation_record and rejects malformed records.
+    with pytest.raises(ValidationError):
+        C.WriteResponse.model_validate({"run_id": "1", "operation": 3, "all_queued": False, "operation_record": None})
+    with pytest.raises(ValidationError):
+        C.WriteResponse.model_validate({"run_id": "1", "operation": 3, "operation_record": {"seq": 3}})
+
+    # OpenAPI schema exposes optional non-nullable operation_record referencing OperationRecord.
+    from vehicle_sil_gui.openapi import build_openapi_document
+    doc = build_openapi_document()
+    write_schema = doc["components"]["schemas"]["WriteResponse"]
+    assert "operation_record" in write_schema["properties"]
+    assert "operation_record" not in write_schema.get("required", [])
+    op_prop = write_schema["properties"]["operation_record"]
+    assert op_prop == {"$ref": "#/components/schemas/OperationRecord"}
     with pytest.raises(ValidationError):
         C.validate_model_defer_file(C.RunRequest, {"file": "a.yaml", "scenario": None})
 

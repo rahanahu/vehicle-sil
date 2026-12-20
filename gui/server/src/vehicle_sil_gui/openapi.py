@@ -121,7 +121,9 @@ SUCCESS_DESCRIPTIONS: dict[str, str] = {
     ),
     "writeVariables": (
         "Every target ECU has queued or immediately settled the write (`WAIT_FOR_QUEUED`). `all_queued` is true "
-        "when every target is known to be queued or applied. Final outcomes arrive on `/ws` as `operation` messages."
+        "when every target is known to be queued or applied, and `operation_record` carries per-ECU states and "
+        "rejection diagnostics when still retained in bounded operation history. Final outcomes arrive on `/ws` "
+        "as `operation` messages."
     ),
     "getTimeline": "Recorded scenario timeline JSON (`schema/timeline.schema.json`).",
     "createRunCanExport": (

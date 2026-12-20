@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import logging
 import threading
 import time
@@ -1600,7 +1601,10 @@ class RunManager:
         operation = run.variables.operations.get(seq)
         peers = operation["peers"] if operation is not None else {}
         all_queued = all(peers.get(peer, {}).get("state") in ("queued", "applied") for peer, _, _ in writes)
-        return {"run_id": run_id, "operation": seq, "all_queued": all_queued}
+        response: dict[str, Any] = {"run_id": run_id, "operation": seq, "all_queued": all_queued}
+        if operation is not None:
+            response["operation_record"] = copy.deepcopy(operation)
+        return response
 
     # ------------------------------------------------------------ variables, events, helpers
 

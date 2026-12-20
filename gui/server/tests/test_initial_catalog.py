@@ -1112,3 +1112,292 @@ def test_step0_eligible_is_false_whenever_initial_failed_or_schema_incomplete() 
         await v6.close()
 
     asyncio.run(main())
+
+
+# ------------------------------------------------------------ 9. Reconcile Write-Operation Recovery Regressions
+
+
+def test_reconcile_write_operation_recovery_state_machine() -> None:
+    """PR #830 follow-up Finding 1: ListPeers freshness is separated from open-operation recovery,
+    generation switches supersede dead-gen RPCs without applying stale results, extra drops coalesce
+    on the single runner, close/end/source-swap discard stale results with zero leaked tasks, and
+    reconcile never flips initial.failed back to ready."""
+    from vehicle_sil_gui.source import TargetInfo
+
+    class _ReconcileSource(_NoopSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.peers_replies: list[tuple[asyncio.Event | None, list[PeerInfo]]] = []
+            self.op_replies: list[tuple[asyncio.Event | None, OperationInfo | None]] = []
+            self.read_peers_entered: list[asyncio.Event] = []
+            self.read_op_entered: list[asyncio.Event] = []
+            self.read_op_calls: list[int] = []
+            self.cancelled_rpcs = 0
+
+        async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+            idx = self.read_peers_calls
+            self.read_peers_calls += 1
+            if idx < len(self.read_peers_entered):
+                self.read_peers_entered[idx].set()
+            gate, reply = self.peers_replies[min(idx, len(self.peers_replies) - 1)]
+            try:
+                if gate is not None:
+                    await gate.wait()
+            except asyncio.CancelledError:
+                self.cancelled_rpcs += 1
+                raise
+            return list(reply)
+
+        async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:
+            idx = len(self.read_op_calls)
+            self.read_op_calls.append(seq)
+            if idx < len(self.read_op_entered):
+                self.read_op_entered[idx].set()
+            gate, reply = self.op_replies[min(idx, len(self.op_replies) - 1)]
+            try:
+                if gate is not None:
+                    await gate.wait()
+            except asyncio.CancelledError:
+                self.cancelled_rpcs += 1
+                raise
+            return reply
+
+    async def main() -> None:
+        # 1. Same-generation optional ECU join during ListPeers -> read_operation runs, done=True, no peer rewind.
+        src1 = _ReconcileSource()
+        g1 = asyncio.Event()
+        e1 = asyncio.Event()
+        src1.read_peers_entered.append(e1)
+        src1.peers_replies.append((g1, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src1.op_replies.append((None, OperationInfo(1, True, [TargetInfo("A", "applied", applied_at_ns=10_000_000)])))
+        v1 = Variables("r-rec-opt-join", lambda _: None)
+        v1.connect(src1)
+        v1.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v1.on_synced()
+        v1.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+        v1.on_dropped()
+        await asyncio.wait_for(e1.wait(), timeout=scaled(2.0))
+        v1.on_peers([_make_peer("X", 2, SCHEMA_X, connected=True)], [])
+        g1.set()
+        assert v1._reconciling is not None
+        await asyncio.wait_for(v1._reconciling, timeout=scaled(2.0))
+        assert set(v1.peers) == {"A", "X"}  # no peer rewind
+        assert src1.read_op_calls == [1]
+        assert v1.operations[1]["done"] is True and v1.operations[1]["state"] == "applied"
+        await v1.close()
+
+        # 2. Same-generation target ECU disconnect during ListPeers -> disconnected ECU NOT revived AND op recovers.
+        src2 = _ReconcileSource()
+        g2 = asyncio.Event()
+        e2 = asyncio.Event()
+        src2.read_peers_entered.append(e2)
+        src2.peers_replies.append((g2, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src2.op_replies.append((None, OperationInfo(1, True, [TargetInfo("A", "applied", applied_at_ns=15_000_000)])))
+        v2 = Variables("r-rec-disc", lambda _: None)
+        v2.connect(src2)
+        v2.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v2.on_initial_catalog(StartCatalogInfo(rows=(StartCatalogRow("A", 1, ""),)))
+        v2.on_synced()
+        assert v2.summary()["initial"] == {"state": "ready"}
+        v2.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+        v2.on_dropped()
+        await asyncio.wait_for(e2.wait(), timeout=scaled(2.0))
+        v2.on_peers([_make_peer("A", 1, SCHEMA_A, connected=False)], [])
+        g2.set()
+        assert v2._reconciling is not None
+        await asyncio.wait_for(v2._reconciling, timeout=scaled(2.0))
+        assert v2.peers["A"].connected is False  # never revived
+        assert src2.read_op_calls == [1]
+        assert v2.operations[1]["done"] is True and v2.operations[1]["state"] == "applied"
+        assert v2.summary()["initial"]["state"] == "failed"
+        assert v2.summary()["initial"]["code"] == "connection-changed"
+        await v2.close()
+
+        # 3a. Connection-generation switch while old-gen ListPeers is HUNG -> dead gen RPC superseded, new gen recovers.
+        src3a = _ReconcileSource()
+        hung_gate = asyncio.Event()  # intentionally never set
+        e3a = asyncio.Event()
+        src3a.read_peers_entered.append(e3a)
+        src3a.peers_replies.append((hung_gate, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src3a.op_replies.append((None, OperationInfo(1, True, [TargetInfo("A", "applied", applied_at_ns=20_000_000)])))
+        v3a = Variables("r-rec-gen-hung", lambda _: None)
+        v3a.connect(src3a)
+        v3a.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v3a.on_synced()
+        v3a.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+        v3a.on_dropped()
+        await asyncio.wait_for(e3a.wait(), timeout=scaled(2.0))
+        runner3a = v3a._reconciling
+        assert runner3a is not None
+        v3a.on_lost("UNAVAILABLE: reconnect", fatal=False)
+        v3a.on_peers([_make_peer("A", 2, SCHEMA_A, connected=False)], [])
+        v3a.on_synced()  # triggers new-gen op recovery while old-gen read_peers is still hung
+        await asyncio.wait_for(runner3a, timeout=scaled(2.0))
+        assert v3a._reconciling is runner3a  # single runner reused
+        assert src3a.cancelled_rpcs == 1
+        assert src3a.read_peers_calls == 1
+        assert src3a.read_op_calls == [1]
+        assert v3a.peers["A"].connection_id == 2 and v3a.peers["A"].connected is False
+        assert v3a.operations[1]["done"] is True and v3a.operations[1]["state"] == "applied"
+        await v3a.close()
+
+        # 3b. Connection-generation switch while old-gen read_operation is in flight -> old-gen reply ignored,
+        # new valid connection recovers open op with fresh result.
+        src3b = _ReconcileSource()
+        op_gate = asyncio.Event()
+        op_entered = asyncio.Event()
+        src3b.peers_replies.append((None, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src3b.read_op_entered.append(op_entered)
+        src3b.op_replies.append((op_gate, OperationInfo(1, True, [TargetInfo("A", "rejected", reason="stale-gen")])))
+        src3b.op_replies.append((None, OperationInfo(1, True, [TargetInfo("A", "applied", applied_at_ns=30_000_000)])))
+        v3b = Variables("r-rec-gen-op", lambda _: None)
+        v3b.connect(src3b)
+        v3b.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v3b.on_synced()
+        v3b.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+        v3b.on_dropped()
+        await asyncio.wait_for(op_entered.wait(), timeout=scaled(2.0))
+        v3b.on_lost("UNAVAILABLE: drop", fatal=False)
+        op_gate.set()
+        assert v3b._reconciling is not None
+        await asyncio.wait_for(v3b._reconciling, timeout=scaled(2.0))
+        # Stale gen-0 read_operation reply MUST be ignored.
+        assert v3b.operations[1]["done"] is False and v3b.operations[1]["state"] == "queued"
+        # Now reconnect on gen 1 -> fresh read_operation recovers op 1.
+        v3b.on_peers([_make_peer("A", 2, SCHEMA_A, connected=True)], [])
+        v3b.on_synced()
+        assert v3b._reconciling is not None
+        await asyncio.wait_for(v3b._reconciling, timeout=scaled(2.0))
+        assert src3b.read_op_calls == [1, 1]
+        assert v3b.operations[1]["done"] is True and v3b.operations[1]["state"] == "applied"
+        assert v3b.operations[1]["peers"]["A"]["applied_at_ms"] == 30
+        await v3b.close()
+
+        # 4. Extra on_dropped during in-flight reconcile -> coalesced into one follow-up pass, single runner, no loop.
+        src4 = _ReconcileSource()
+        g4 = asyncio.Event()
+        e4 = asyncio.Event()
+        src4.read_peers_entered.append(e4)
+        src4.peers_replies.append((g4, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src4.peers_replies.append((None, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src4.op_replies.append((None, OperationInfo(1, True, [TargetInfo("A", "applied", applied_at_ns=10_000_000)])))
+        src4.op_replies.append((None, OperationInfo(2, False, [TargetInfo("A", "queued")])))
+        src4.op_replies.append((None, OperationInfo(2, True, [TargetInfo("A", "applied", applied_at_ns=20_000_000)])))
+        v4 = Variables("r-rec-coalesce", lambda _: None)
+        v4.connect(src4)
+        v4.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v4.on_synced()
+        v4.on_operations([
+            OperationInfo(1, False, [TargetInfo("A", "queued")]),
+            OperationInfo(2, False, [TargetInfo("A", "queued")]),
+        ])
+        v4.on_dropped()
+        await asyncio.wait_for(e4.wait(), timeout=scaled(2.0))
+        runner4 = v4._reconciling
+        assert runner4 is not None
+        # Multiple drops during in-flight reconcile coalesce into one follow-up pass.
+        v4.on_dropped()
+        v4.on_dropped()
+        v4.on_dropped()
+        assert v4._reconciling is runner4
+        g4.set()
+        await asyncio.wait_for(runner4, timeout=scaled(2.0))
+        assert v4._reconciling is runner4 and runner4.done()
+        assert src4.read_peers_calls == 2
+        assert src4.read_op_calls == [1, 2, 2]
+        assert v4.operations[1]["done"] is True and v4.operations[2]["done"] is True
+        await v4.close()
+
+        # 5a. Run end via on_time(ended=True) during read_operation -> stale result not applied.
+        src5a = _ReconcileSource()
+        g5a = asyncio.Event()
+        e5a = asyncio.Event()
+        src5a.peers_replies.append((None, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src5a.read_op_entered.append(e5a)
+        src5a.op_replies.append((g5a, OperationInfo(1, True, [TargetInfo("A", "applied", applied_at_ns=50_000_000)])))
+        v5a = Variables("r-rec-end", lambda _: None)
+        v5a.connect(src5a)
+        v5a.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v5a.on_synced()
+        v5a.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+        v5a.on_dropped()
+        await asyncio.wait_for(e5a.wait(), timeout=scaled(2.0))
+        v5a.on_time(TimeInfo(50_000_000, False, False, True))
+        g5a.set()
+        assert v5a._reconciling is not None
+        await asyncio.wait_for(v5a._reconciling, timeout=scaled(2.0))
+        assert v5a.operations[1]["done"] is False and v5a.operations[1]["state"] == "queued"
+        await v5a.close()
+
+        # 5b. close() during hung read_peers -> cleanly cancels runner and inner RPC, zero lingering tasks.
+        src5b = _ReconcileSource()
+        g5b = asyncio.Event()
+        e5b = asyncio.Event()
+        src5b.read_peers_entered.append(e5b)
+        src5b.peers_replies.append((g5b, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        v5b = Variables("r-rec-close", lambda _: None)
+        v5b.connect(src5b)
+        v5b.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v5b.on_synced()
+        v5b.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+        v5b.on_dropped()
+        await asyncio.wait_for(e5b.wait(), timeout=scaled(2.0))
+        rpc_task = v5b._reconcile_rpc
+        runner5b = v5b._reconciling
+        assert rpc_task is not None and runner5b is not None
+        await v5b.close()
+        assert v5b._reconciling is None and v5b._reconcile_rpc is None
+        assert runner5b.done() and rpc_task.done()
+        assert src5b.cancelled_rpcs == 1
+
+        # 5c. Source swap during in-flight recovery -> stale old-source results ignored, new source recovers cleanly.
+        src5c_old = _ReconcileSource()
+        g5c_old = asyncio.Event()
+        e5c_old = asyncio.Event()
+        src5c_old.read_peers_entered.append(e5c_old)
+        src5c_old.peers_replies.append((g5c_old, [_make_peer("A", 1, SCHEMA_A, connected=False)]))
+        src5c_old.op_replies.append((None, OperationInfo(1, True, [TargetInfo("A", "rejected", reason="old-src")])))
+
+        src5c_new = _ReconcileSource()
+        src5c_new.peers_replies.append((None, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src5c_new.op_replies.append((None, OperationInfo(1, True, [TargetInfo("A", "applied", applied_at_ns=40_000_000)])))
+
+        v5c = Variables("r-rec-swap", lambda _: None)
+        v5c.connect(src5c_old)
+        v5c.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v5c.on_synced()
+        v5c.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+        v5c.on_dropped()
+        await asyncio.wait_for(e5c_old.wait(), timeout=scaled(2.0))
+        v5c.connect(src5c_new)
+        v5c.on_dropped()
+        assert v5c._reconciling is not None
+        await asyncio.wait_for(v5c._reconciling, timeout=scaled(2.0))
+        assert src5c_old.read_op_calls == []
+        assert src5c_new.read_op_calls == [1]
+        assert v5c.peers["A"].connected is True
+        assert v5c.operations[1]["done"] is True and v5c.operations[1]["state"] == "applied"
+        await v5c.close()
+
+        # 6. initial.failed is NEVER reverted to ready by reconcile (ListPeers, op recovery, or resync).
+        src6 = _ReconcileSource()
+        src6.peers_replies.append((None, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+        src6.op_replies.append((None, OperationInfo(1, True, [TargetInfo("A", "applied", applied_at_ns=10_000_000)])))
+        v6 = Variables("r-rec-init-latch", lambda _: None)
+        v6.connect(src6)
+        v6.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v6.on_initial_catalog(StartCatalogInfo(rows=(StartCatalogRow("A", 1, ""),)))
+        v6.on_synced()
+        assert v6.summary()["initial"] == {"state": "ready"}
+        v6.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+        v6.on_dropped()
+        assert v6._reconciling is not None
+        await asyncio.wait_for(v6._reconciling, timeout=scaled(2.0))
+        assert v6.summary()["initial"]["state"] == "failed"
+        assert v6.summary()["initial"]["code"] == "connection-changed"
+        v6.on_synced()
+        assert v6.summary()["initial"]["state"] == "failed"
+        assert v6.summary()["initial"]["code"] == "connection-changed"
+        await v6.close()
+
+    asyncio.run(main())

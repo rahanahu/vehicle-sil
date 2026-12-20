@@ -218,6 +218,9 @@ class Variables:
         # incarnation, it starts from these states instead of the declared ones, which the source does not tell again.
         self._told_availability: dict[str, tuple[str, list[str]]] = {}
         self._reconciling: asyncio.Task | None = None
+        self._reconcile_pending_peers: bool | None = None
+        self._reconcile_active: tuple[Source, int] | None = None
+        self._reconcile_rpc: asyncio.Task | None = None
         self._last_read: asyncio.Task | None = None
         self._lost: str | None = None  # why the connection was last lost
         self._fatal_reason: str | None = None  # primary fatal cause before the variables became ready
@@ -1402,6 +1405,7 @@ class Variables:
                 elif (time.time_epoch, time.now_ns) > (sk_epoch, sk_ns):
                     self._clear_settle_quarantine()
             if time.ended:
+                self._reconcile_pending_peers = None
                 self._fail_initial("ended", None, "the simulation has ended")
                 self._batch_read_last = True
             elif time.paused and self.state == READY and not self._closed:
@@ -1538,46 +1542,99 @@ class Variables:
             self._fail_initial("connection-changed", None, "control stream dropped updates")
             self._batch_reconcile_peers = True
 
-    def _start_reconcile(self, peers: bool) -> None:
-        if self._source_inactive() or (self._reconciling is not None and not self._reconciling.done()):
-            return
-        self._reconciling = asyncio.create_task(self._reconcile(peers))
+    def _reconcile_pass_stale(self, source: Source | None, start_gen: int) -> bool:
+        return (
+            source is None
+            or self._closed
+            or self._closing
+            or self._source_inactive()
+            or self.source is not source
+            or self.state != READY
+            or self._connection_gen != start_gen
+            or (self.time is not None and self.time.ended)
+            or self._ending()
+        )
 
-    async def _reconcile(self, peers: bool) -> None:
-        source, timeout = self.source, self.limits.read_timeout_s
-        start_gen = self._connection_gen
-        start_schema = self.schema_version
-        try:
-            if peers and source is not None:
-                known = await source.read_peers(timeout)
-                if (
-                    self._closed
-                    or self._closing
-                    or self.source is not source
-                    or self.state != READY
-                    or self._connection_gen != start_gen
-                    or self.schema_version != start_schema
-                    or (self.time is not None and self.time.ended)
-                    or self._ending()
-                ):
-                    return
-                names = {p.name for p in known}
-                self.on_peers(known, [name for name in self.peers if name not in names])
-            for seq in [seq for seq, e in self.operations.items() if not e["done"]]:
-                if (
-                    self._closed
-                    or self.source is not source
-                    or source is None
-                    or self._connection_gen != start_gen
-                ):
-                    return
-                op = await source.read_operation(seq, timeout)
-                if self._closed or self.source is not source or self._connection_gen != start_gen:
-                    return
-                if op is not None:
-                    self.on_operations([op])
-        except SourceError:
+    def _start_reconcile(self, peers: bool) -> None:
+        if self._reconcile_pass_stale(self.source, self._connection_gen):
             return
+        self._reconcile_pending_peers = True if (self._reconcile_pending_peers or peers) else False
+        if self._reconciling is not None and not self._reconciling.done():
+            # Interrupt only an in-flight RPC belonging to an obsolete generation or source so
+            # the single runner advances immediately to the active generation without losing work.
+            if (
+                self._reconcile_active is not None
+                and self._reconcile_active != (self.source, self._connection_gen)
+                and self._reconcile_rpc is not None
+                and not self._reconcile_rpc.done()
+            ):
+                self._reconcile_rpc.cancel()
+            return
+        self._reconciling = asyncio.create_task(self._reconcile())
+
+    async def _await_reconcile_rpc(self, coro: Any) -> tuple[bool, Any]:
+        rpc = asyncio.create_task(coro)
+        self._reconcile_rpc = rpc
+        try:
+            return False, await rpc
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                if not rpc.done():
+                    rpc.cancel()
+                try:
+                    await rpc
+                except (asyncio.CancelledError, SourceError):
+                    pass
+                except Exception:
+                    log.exception("reconcile RPC failed during cancellation")
+                raise
+            return True, None
+        finally:
+            if self._reconcile_rpc is rpc:
+                self._reconcile_rpc = None
+
+    async def _reconcile(self) -> None:
+        try:
+            while self._reconcile_pending_peers is not None:
+                peers = self._reconcile_pending_peers
+                self._reconcile_pending_peers = None
+                source = self.source
+                start_gen = self._connection_gen
+                if self._reconcile_pass_stale(source, start_gen):
+                    continue
+                assert source is not None
+                timeout = self.limits.read_timeout_s
+                start_schema = self.schema_version
+                self._reconcile_active = (source, start_gen)
+                try:
+                    if peers:
+                        try:
+                            superseded, known = await self._await_reconcile_rpc(source.read_peers(timeout))
+                        except SourceError:
+                            known = None
+                            superseded = False
+                        if superseded or self._reconcile_pass_stale(source, start_gen):
+                            continue
+                        if known is not None and self.schema_version == start_schema:
+                            names = {p.name for p in known}
+                            self.on_peers(known, [name for name in self.peers if name not in names])
+                    for seq in [seq for seq, e in self.operations.items() if not e["done"]]:
+                        if self._reconcile_pass_stale(source, start_gen):
+                            break
+                        try:
+                            superseded, op = await self._await_reconcile_rpc(source.read_operation(seq, timeout))
+                        except SourceError:
+                            break
+                        if superseded or self._reconcile_pass_stale(source, start_gen):
+                            break
+                        if op is not None:
+                            self.on_operations([op])
+                finally:
+                    self._reconcile_active = None
+        finally:
+            self._reconcile_active = None
+            self._reconcile_rpc = None
 
     def _flush_before_end(self) -> None:
         if self._end_flushed or self._on_before_end is None or not self.has_values:
@@ -1622,6 +1679,7 @@ class Variables:
             self._synced = False
             self._epoch += 1
             self._connection_gen += 1
+            self._reconcile_pending_peers = None
             self._since_lost = set()
             ending = (self.time is not None and self.time.ended) or self._ending()
             for peer in self.peers.values():
@@ -1757,6 +1815,7 @@ class Variables:
                 self._tell_availability()
         self._closed = True
         self._lost_at_end = False
+        self._reconcile_pending_peers = None
         if self._schema_timer is not None:
             self._schema_timer.cancel()
             self._schema_timer = None
@@ -1812,6 +1871,7 @@ class Variables:
         flush_budget = min(max(self.limits.read_timeout_s, 0.05), 1.0)
         deadline = loop.time() + flush_budget
 
+        self._reconcile_pending_peers = None
         reconciling, self._reconciling = self._reconciling, None
         cancelled_tasks: list[asyncio.Task] = []
         if reconciling is not None and reconciling is not current and not reconciling.done():
