@@ -372,10 +372,11 @@ TimeState SimulationController::time_state() const
         const std::lock_guard lock(g.mutex);
         state = g.model.state(Gate::Wall::now());
     }
-    // A simulation that has ended no longer stands still anywhere.
-    if (runtime_->started() && has_finished(PeerStatus{runtime_->state()}))
+    // A simulation that has ended (or is stopping) no longer stands still anywhere.
+    if (runtime_->stop_requested() || (runtime_->started() && has_finished(PeerStatus{runtime_->state()})))
     {
         state.paused = false;
+        state.pause_target.reset();
         state.pause_next = false;
         state.step_guarded = false;
     }
@@ -388,8 +389,8 @@ std::optional<SimTime> SimulationController::wait_until_paused(std::chrono::mill
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true)
     {
-        // A simulation that has ended no longer stands still anywhere, even if it was paused.
-        if (runtime_->started() && has_finished(PeerStatus{runtime_->state()}))
+        // A simulation that has ended (or is stopping) no longer stands still anywhere, even if it was paused.
+        if (runtime_->stop_requested() || (runtime_->started() && has_finished(PeerStatus{runtime_->state()})))
         {
             return std::nullopt;
         }

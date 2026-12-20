@@ -58,10 +58,10 @@ public:
 
     /// The state as if the run ended at `wall` (after end(): as it ended).
     [[nodiscard]] TimeState state(Wall::time_point wall) const;
-    [[nodiscard]] bool paused() const noexcept { return state_.paused; }
+    [[nodiscard]] bool paused() const noexcept { return !ended_ && state_.paused; }
     [[nodiscard]] bool settled_paused() const noexcept
     {
-        return state_.paused && step_is_settled(state_.now, step_guarded_);
+        return !ended_ && state_.paused && step_is_settled(state_.now, step_guarded_);
     }
     [[nodiscard]] bool ended() const noexcept { return ended_; }
     [[nodiscard]] SimTime now() const noexcept { return state_.now; }

@@ -713,9 +713,12 @@ void pause_step(const Options& o)
     live.wait_for({"\"command\":\"step\"", "\"ms\":30,\"at_ms\":200,\"id\":12,\"time_epoch\":"});
     live.wait_standing(200);
     // Running: a step is refused; the speed changes.
-    live.write("{\"command\":\"resume\"}\n");
+    live.write("{\"command\":\"resume\",\"id\":19}\n");
+    const std::string resume_ev = live.wait_for({"\"command\":\"resume\"", "\"accepted\":true,", "\"id\":19,\"time_epoch\":"});
+    const std::string resume_epoch = value_of(resume_ev, "time_epoch");
     // The state: it goes, and a step is refused with the reason the command would get.
-    live.wait_for({"\"event\":\"state\"", "\"paused\":false,", "\"step\":{\"ok\":false,\"reason\":\"not-paused\","});
+    live.wait_for({"\"event\":\"state\"", "\"paused\":false,", "\"time_epoch\":" + resume_epoch + ",",
+                   "\"step\":{\"ok\":false,\"reason\":\"not-paused\","});
     // Pause while running, wait until actually paused (after the pause command), then step cleanly from that settled pause.
     live.write("{\"command\":\"pause\",\"id\":20}\n");
     const std::string pause_ev = live.wait_for({"\"command\":\"pause\"", "\"accepted\":true,", "\"id\":20,\"time_epoch\":"});

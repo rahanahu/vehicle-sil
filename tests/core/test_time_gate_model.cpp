@@ -849,3 +849,70 @@ TEST_CASE(time_gate_model_step_requires_settled_pause_without_future_reservation
         CHECK(zero_guarded.state(w(2)).pause_target == std::optional<SimTime>(at(10ms)));
     }
 }
+
+TEST_CASE(time_gate_model_end_clears_paused_and_freezes_mutators)
+{
+    // 1. end() on a positive-time step_guarded pause with a future reservation must NOT flip
+    //    settled_paused() from false to true: paused(), settled_paused(), state().paused,
+    //    state().settled_paused(), and state().pause_target all clear, while paused_for freezes.
+    {
+        TimeGate gate(std::nullopt, 10ms, true);
+        gate.guard_from(at(100ms), w(0));
+        CHECK(gate.begin_step(at(100ms), 10ms, w(1)));
+        gate.pause_at(at(1000ms), w(2));
+        CHECK(gate.paused());
+        CHECK(gate.step_guarded());
+        CHECK(!gate.settled_paused());
+        const TimeState before = gate.state(w(500));
+        CHECK(before.paused);
+        CHECK(before.step_guarded);
+        CHECK(!before.settled_paused());
+        CHECK(before.pause_target == std::optional<SimTime>(at(1000ms)));
+        CHECK_EQ(ms(before.paused_for), 499);
+
+        gate.end(w(500));
+        CHECK(gate.ended());
+        CHECK(!gate.paused());
+        CHECK(!gate.settled_paused());
+        const TimeState after = gate.state(w(9000));
+        CHECK(!after.paused);
+        CHECK(!after.settled_paused());
+        CHECK(!after.step_guarded);
+        CHECK(!after.pause_next);
+        CHECK(!after.pause_target.has_value());
+        CHECK(after.now == at(100ms));
+        CHECK_EQ(ms(after.paused_for), 499);
+    }
+
+    // 2. Post-end() calls to run_until, pause, pause_at, and resume are no-ops and leave frozen
+    //    state immutable, while step() continues to throw std::logic_error.
+    {
+        TimeGate gate(std::nullopt, 10ms, true);
+        CHECK(gate.begin_step(at(100ms), 10ms, w(10)));
+        CHECK(gate.settled_paused());
+        gate.end(w(110));
+        const TimeState frozen = gate.state(w(200));
+        CHECK(!frozen.paused);
+        CHECK(!frozen.settled_paused());
+        CHECK(!frozen.pause_target.has_value());
+        CHECK_EQ(ms(frozen.paused_for), 100);
+
+        gate.run_until(at(110ms), w(300));
+        gate.pause(w(301));
+        gate.pause_at(at(500ms), w(302));
+        gate.resume(w(303));
+        CHECK(throws<std::logic_error>([&] { gate.step(10ms, w(304)); }));
+
+        const TimeState after = gate.state(w(900));
+        CHECK(!gate.paused());
+        CHECK(!gate.settled_paused());
+        CHECK(!after.paused);
+        CHECK(!after.settled_paused());
+        CHECK(!after.pause_next);
+        CHECK(!after.step_guarded);
+        CHECK(!after.pause_target.has_value());
+        CHECK(after.now == frozen.now);
+        CHECK_EQ(after.paused_for.count(), frozen.paused_for.count());
+        CHECK_EQ(after.running_for.count(), frozen.running_for.count());
+    }
+}

@@ -1587,7 +1587,7 @@ TEST_CASE(control_rules_if_time_epoch_cas_refuses_mismatch_with_exact_precedence
     }
 }
 
-TEST_CASE(control_rules_future_pause_refuses_conditional_step_only_with_exact_precedence)
+TEST_CASE(control_rules_future_pause_refuses_relative_step_with_exact_precedence)
 {
     for (const Entry entry : kEntries)
     {

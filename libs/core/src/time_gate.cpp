@@ -220,6 +220,10 @@ void TimeGate::pause_now_or_next(Wall::time_point wall)
 
 void TimeGate::pause(Wall::time_point wall)
 {
+    if (ended_)
+    {
+        return;
+    }
     if (!state_.paused)
     {
         pause_now_or_next(wall);
@@ -236,6 +240,10 @@ void TimeGate::pause(Wall::time_point wall)
 
 void TimeGate::pause_at(SimTime t, Wall::time_point wall)
 {
+    if (ended_)
+    {
+        return;
+    }
     pause_next_ = false;
     state_.pause_target = t;
     if (!state_.paused && held_ && state_.now >= t)
@@ -246,6 +254,10 @@ void TimeGate::pause_at(SimTime t, Wall::time_point wall)
 
 void TimeGate::resume(Wall::time_point wall)
 {
+    if (ended_)
+    {
+        return;
+    }
     pause_next_ = false;
     state_.pause_target.reset();
     if (state_.paused)
@@ -257,6 +269,10 @@ void TimeGate::resume(Wall::time_point wall)
 
 void TimeGate::run_until(SimTime t, Wall::time_point wall)
 {
+    if (ended_)
+    {
+        return;
+    }
     if (state_.paused && state_.now >= t)
     {
         return; // already there
@@ -351,10 +367,12 @@ TimeState TimeGate::state(Wall::time_point wall) const
 {
     TimeState out = state_;
     out.stepped = stepped_;
+    out.paused = !ended_ && state_.paused;
     out.pause_next = !ended_ && pause_next_;
     out.step_guarded = !ended_ && step_guarded_;
     if (ended_)
     {
+        out.pause_target.reset();
         return out;
     }
     if (state_.paused)

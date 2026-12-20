@@ -925,7 +925,7 @@ The time lock (see "Time of a run that is connected outside (`--time-policy`)" i
 - The function of the start window waits for the hellos, then waits in `TimeCommands::hold_before_start()`.
 - It returns when a `resume`, `step` or `run_until` is accepted. The window then closes and the simulation starts.
 - It also returns on a stop request, cancellation of the window, a required participant leaving, or `--timeout-ms`. The run then becomes an ordinary `--start-paused` run that stops at 0 after the step at time 0.
-- If commands accepted before the window mean that the run would not be stopped at 0 at that point, it does not stop (`TimeCommands` records whether a `resume`, `step`, `run_until` or a `pause` at a later time came after the last `pause`).
+- If commands accepted before the window mean that the run would not be stopped at 0 at that point, it does not stop (`TimeCommands` records whether a `resume`, `run_until` or a `pause` at a later time came after the last `pause`).
 - Meanwhile, `GetTime` returns a state that is stopped at 0 and not started, and `wait_paused()` returns 0 at once.
 
 ### Start deadline

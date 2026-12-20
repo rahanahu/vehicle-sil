@@ -162,6 +162,10 @@ template <typename S> ControlSituation situation_of(const S& s, const TimeState*
                          std::nullopt};
     if (stage == ControlStage::Attached && s.controller != nullptr)
     {
+        if (s.controller->runtime().stop_requested())
+        {
+            out.stop_requested = true;
+        }
         const TimeState t = pre_read != nullptr ? *pre_read : s.controller->time_state();
         out.paused = s.holding || t.settled_paused();
         if (t.paused)
@@ -373,7 +377,7 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
     }
     else if (name == "run_until")
     {
-        // It stands still there: a step from there is a step while paused.
+        // The run will pause at *out.at_ms; a relative step is allowed only once settled there.
         s.paused = true;
         if (c != nullptr)
         {
@@ -927,7 +931,8 @@ std::optional<SimTime> TimeCommands::wait_paused(std::chrono::milliseconds timeo
                 // A lifecycle that has ended will not stand still again: wait for detach() (or the
                 // timeout) instead of returning early while !s.detached, so that whoever waits
                 // sees the simulation over only once ended_refusal() says how.
-                if (!(c->runtime().started() && has_finished(PeerStatus{c->runtime().state()})))
+                if (!(c->runtime().stop_requested() ||
+                      (c->runtime().started() && has_finished(PeerStatus{c->runtime().state()}))))
                 {
                     if (const TimeState t = c->time_state(); t.settled_paused())
                     {

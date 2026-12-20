@@ -1653,3 +1653,135 @@ TEST_CASE(stop_requested_refuses_time_progression_with_latest_cas_and_preserves_
         controls.time().detach();
     }
 }
+
+TEST_CASE(post_abort_and_request_stop_before_detach_refuse_relative_step_and_clear_pause)
+{
+    using namespace vehicle_sil;
+    using namespace vehicle_sil::runner;
+    using vehicle_sil::runner::detail::attach_controller;
+    using vehicle_sil::test::scaled_timeout;
+    using vehicle_sil::unit::coordinated_options;
+    using vehicle_sil::unit::InProcessRegistry;
+    using vehicle_sil::unit::start_together;
+
+    // 1. controller.abort() while paused at 100 ms (both settled and step_guarded), before detach():
+    //    time_view_of().paused is false, relative step is refused with zero epoch/gate mutation,
+    //    and wait_paused() / wait_until_paused() do not spuriously return 100 ms.
+    for (const bool step_guarded : {false, true})
+    {
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        auto peer = std::make_unique<ParticipantRuntime>(
+            coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+
+        Told t(/*start_paused=*/true);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+        start_together(controller, {peer.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+
+        if (step_guarded)
+        {
+            controller.guard_from(SimTime{} + 100ms);
+        }
+        Command to100 = named("run_until");
+        to100.at_ms = 100;
+        CHECK(t.controls.time().apply(to100, "stdin").accepted);
+        if (step_guarded)
+        {
+            CHECK(controller.wait_guarded(scaled_timeout(10s)) == std::optional<SimTime>(SimTime{} + 100ms));
+            CHECK(controller.time_state().paused && controller.time_state().step_guarded);
+        }
+        else
+        {
+            CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 100ms);
+            CHECK(controller.time_state().settled_paused());
+        }
+
+        const std::uint64_t epoch_before = t.controls.time().time_epoch();
+        controller.abort();
+
+        const TimeView tv = time_view_of(controller);
+        CHECK(!tv.paused);
+        CHECK(!tv.pause_target.has_value());
+        const TimeState ts = controller.time_state();
+        CHECK(!ts.paused);
+        CHECK(!ts.settled_paused());
+        CHECK(!ts.pause_target.has_value());
+
+        Command step = named("step");
+        step.ms = 10;
+        const Command res = t.controls.time().apply(step, "stdin");
+        CHECK(!res.accepted);
+        CHECK(!res.at_ms.has_value());
+        CHECK_EQ(t.controls.time().time_epoch(), epoch_before);
+        CHECK(!controller.time_state().pause_target.has_value());
+
+        bool threw = false;
+        try
+        {
+            controller.step(10ms);
+        }
+        catch (const std::logic_error&)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(!t.controls.time().wait_paused(30ms).has_value());
+        CHECK(!controller.wait_until_paused(30ms).has_value());
+
+        t.controls.time().detach("aborted");
+        controller.stop("done");
+        peer->stop("done");
+    }
+
+    // 2. Direct runtime().request_stop() while paused (before detach()):
+    //    relative step is refused with not-running (not-running > not-paused precedence) and zero mutation,
+    //    and wait_paused() / wait_until_paused() do not return a paused time.
+    {
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        auto peer = std::make_unique<ParticipantRuntime>(
+            coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+
+        Told t(/*start_paused=*/true);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+        start_together(controller, {peer.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+        Command to100 = named("run_until");
+        to100.at_ms = 100;
+        CHECK(t.controls.time().apply(to100, "stdin").accepted);
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 100ms);
+
+        const std::uint64_t epoch_before = t.controls.time().time_epoch();
+        controller.runtime().request_stop("direct stop");
+
+        const TimeView tv = time_view_of(controller);
+        CHECK(!tv.paused);
+        CHECK(!tv.pause_target.has_value());
+
+        Command step = named("step");
+        step.ms = 10;
+        const Command res = t.controls.time().apply(step, "stdin");
+        CHECK(!res.accepted);
+        CHECK(res.reason == reason::kNotRunning);
+        CHECK(!res.at_ms.has_value());
+        CHECK_EQ(t.controls.time().time_epoch(), epoch_before);
+        CHECK(!controller.time_state().pause_target.has_value());
+        CHECK(!t.controls.time().wait_paused(30ms).has_value());
+        CHECK(!controller.wait_until_paused(30ms).has_value());
+
+        t.controls.time().detach("stopped");
+        controller.stop("done");
+        peer->stop("done");
+    }
+}

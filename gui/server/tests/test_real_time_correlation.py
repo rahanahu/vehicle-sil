@@ -78,7 +78,7 @@ async def _run_with_real_launcher(tmp_path: Path, talk) -> None:
 
 @pytest.mark.skipif(REAL_SKIP is not None, reason=REAL_SKIP or "")
 def test_real_launcher_probes_1_8_9_cas_future_pause_and_post_stop(tmp_path: Path) -> None:
-    """Real C++ `vehicle_sil_launch` (#796): Probes 1, 8, and 9 (`if_time_epoch` 0 vs null, `epoch-mismatch`, `future-pause`, post-stop `not-running`)."""
+    """Real C++ `vehicle_sil_launch` (#796): Probes 1, 8, and 9 (`if_time_epoch` 0 vs null, `epoch-mismatch`, running `run_until(5000)` `not-paused`, post-stop `not-running`)."""
 
     async def talk(c: Client, server: GuiServer) -> None:
         ws = await c.ws()
