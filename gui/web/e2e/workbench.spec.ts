@@ -962,10 +962,12 @@ test.describe('workbench replay UI (forever.yaml)', () => {
         variables: {
           state: 'ready',
           reason: null,
+          initial: { state: 'ready' },
           peers: [
             {
               name: 'Engine',
               connected: true,
+              step0_eligible: true,
               variables: [
                 {
                   name: 'engine.demand',
