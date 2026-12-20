@@ -26,6 +26,7 @@ import {
   useFrontHarness,
 } from './testing/front-harness';
 import { readVariables } from './variables-wire';
+import { GET_LAST_OPERATION, type InternalQueuedOperation } from './variables';
 
 function makeVar(name: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -2355,6 +2356,547 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
         expect(handle.run_id).toBe('r-nonparam-acc');
         rig.http.expectNone('api/write');
         rig.http.expectNone('api/time');
+      }
+    });
+
+    function expectActionError(value: unknown): ActionError {
+      expect(value).toBeInstanceOf(ActionError);
+      return value as ActionError;
+    }
+
+    function spyWaitFreshStartSubs(rig: Awaited<ReturnType<typeof open>>) {
+      const low = getLowClient(rig.front);
+      const targets = [
+        rig.front.status,
+        rig.front.clock,
+        low.session.session,
+        low.variables.state,
+        low.run.currentStopping,
+      ] as unknown as { subscribe: (...args: unknown[]) => () => void }[];
+      let added = 0;
+      let removed = 0;
+      const restores: (() => void)[] = [];
+      for (const target of targets) {
+        const orig = target.subscribe.bind(target);
+        target.subscribe = (...args: unknown[]) => {
+          added += 1;
+          const off = orig(...args);
+          let unsubbed = false;
+          return () => {
+            if (!unsubbed) {
+              unsubbed = true;
+              removed += 1;
+            }
+            off();
+          };
+        };
+        restores.push(() => {
+          target.subscribe = orig;
+        });
+      }
+      return {
+        counts: () => ({ added, removed }),
+        restore: () => {
+          for (const restore of restores) restore();
+        },
+      };
+    }
+
+    it('preserves confirmed applied diagnostics when waitFreshStart fails after applied on same-batch Run end', async () => {
+      const expectedApplied = (runId: string, seq = 71) => ({
+        run_id: runId,
+        seq,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 0,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+
+      const endedSessionMsg = (runId: string, okResult: boolean) => ({
+        type: 'session' as const,
+        session: summary(
+          {
+            state: 'ended',
+            phase: 'ended',
+            result: okResult
+              ? { ok: true, exit_code: 0, outcome: 'passed', message: 'quick run ended cleanly' }
+              : { ok: false, exit_code: 1, outcome: 'failed', message: 'ecu exited with error' },
+            launcher: {
+              mode: 'cold',
+              pid: 1,
+              running: false,
+              process_alive: false,
+              exit_code: okResult ? 0 : 1,
+              signal: null,
+              silent_s: null,
+            },
+          },
+          runId,
+        ),
+      });
+
+      // Same-batch applied + Run end (both ok:true -> 'ended' and ok:false -> 'run-failed', in both orders)
+      for (const okResult of [true, false] as const) {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const ac = new AbortController();
+        const counts = spySignalListeners(ac);
+        const subs = spyWaitFreshStartSubs(rig);
+        const runId = okResult ? 'r-fup2-same-batch-ended' : 'r-fup2-same-batch-failed';
+        const { startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+          waitUntil: 'ready',
+          timeoutMs: 500,
+          signal: ac.signal,
+        });
+        const caught = startP.catch((e: unknown) => e as ActionError);
+        resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+            runId,
+          ),
+        );
+        await rig.turn();
+
+        // Deliver confirmed `applied` and terminal Run end in the exact same WS batch.
+        if (okResult) {
+          await rig.deliver(appliedOpMsg(runId, 71), endedSessionMsg(runId, okResult));
+        } else {
+          await rig.deliver(endedSessionMsg(runId, okResult), appliedOpMsg(runId, 71));
+        }
+
+        const err = expectActionError(await caught);
+        subs.restore();
+        expect(err).toMatchObject({
+          code: okResult ? 'ended' : 'run-failed',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'ready', seq: 71 },
+        });
+        expect(err.operation).toEqual(expectedApplied(runId, 71));
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+        expect(counts().removed).toBe(counts().added);
+        expect(subs.counts().removed).toBe(subs.counts().added);
+      }
+    });
+
+    it('preserves confirmed applied diagnostics when waitFreshStart fails after applied on same-batch initial.failed (connection-changed)', async () => {
+      const rig = await open();
+      const baselineTimers = vi.getTimerCount();
+      const ac = new AbortController();
+      const counts = spySignalListeners(ac);
+      const subs = spyWaitFreshStartSubs(rig);
+      const runId = 'r-fup2-same-batch-conn-changed';
+      const { startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+        waitUntil: 'ready',
+        timeoutMs: 500,
+        signal: ac.signal,
+      });
+      const caught = startP.catch((e: unknown) => e as ActionError);
+      resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+      await rig.deliver(
+        event(
+          stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+          runId,
+        ),
+      );
+      await rig.turn();
+
+      // Deliver confirmed `applied` and `initial.failed` (`connection-changed`) in the same WS batch.
+      await rig.deliver(
+        appliedOpMsg(runId, 71),
+        makeVarsMsg(runId, {
+          state: 'ready',
+          initial: {
+            state: 'failed',
+            code: 'connection-changed',
+            peer: 'Engine',
+            reason: 'Engine reconnected during start',
+          },
+        }),
+      );
+
+      const err = expectActionError(await caught);
+      subs.restore();
+      expect(err).toMatchObject({
+        code: 'not-ready',
+        outcome: 'unknown',
+        detail: {
+          run_id: runId,
+          stage: 'ready',
+          seq: 71,
+          initial_code: 'connection-changed',
+          peer: 'Engine',
+        },
+      });
+      expect(err.operation).toEqual({
+        run_id: runId,
+        seq: 71,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 0,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      rig.http.expectNone('api/time');
+      rig.http.expectNone('api/stop-session');
+      expect(vi.getTimerCount()).toBe(baselineTimers);
+      expect(counts().removed).toBe(counts().added);
+      expect(subs.counts().removed).toBe(subs.counts().added);
+    });
+
+    it('preserves confirmed applied diagnostics on timeout, abort, and close during final ready wait after applied', async () => {
+      const expectedApplied = (runId: string, seq = 71) => ({
+        run_id: runId,
+        seq,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 0,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+
+      const enterFinalReadyWaitAfterApplied = async (
+        rig: Awaited<ReturnType<typeof open>>,
+        runId: string,
+        signal?: AbortSignal,
+      ) => {
+        const { startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+          waitUntil: 'ready',
+          timeoutMs: 500,
+          ...(signal ? { signal } : {}),
+        });
+        const caught = startP.catch((e: unknown) => e as ActionError);
+        resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+        // Hold run in 'waiting' (not yet 'running' or 'paused') while confirming `applied`,
+        // so start completes `appliedPromise` and actively blocks in final `waitFreshStart('normal-ready')`.
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'waiting', paused: false, holding: false, time_epoch: 2 }),
+            runId,
+          ),
+          appliedOpMsg(runId, 71),
+        );
+        await rig.turn();
+        return { caught };
+      };
+
+      // 1. Timeout during final ready wait after applied
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const ac = new AbortController();
+        const counts = spySignalListeners(ac);
+        const subs = spyWaitFreshStartSubs(rig);
+        const runId = 'r-fup2-ready-timeout';
+        const { caught } = await enterFinalReadyWaitAfterApplied(rig, runId, ac.signal);
+
+        await vi.advanceTimersByTimeAsync(500);
+        const err = expectActionError(await caught);
+        subs.restore();
+        expect(err).toMatchObject({
+          code: 'timeout',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'ready', seq: 71 },
+        });
+        expect(err.operation).toEqual(expectedApplied(runId, 71));
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+        expect(counts().removed).toBe(counts().added);
+        expect(subs.counts().removed).toBe(subs.counts().added);
+      }
+
+      // 2. Abort during final ready wait after applied
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const ac = new AbortController();
+        const counts = spySignalListeners(ac);
+        const subs = spyWaitFreshStartSubs(rig);
+        const runId = 'r-fup2-ready-abort';
+        const { caught } = await enterFinalReadyWaitAfterApplied(rig, runId, ac.signal);
+
+        ac.abort();
+        const err = expectActionError(await caught);
+        subs.restore();
+        expect(err).toMatchObject({
+          code: 'aborted',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'ready', seq: 71 },
+        });
+        expect(err.operation).toEqual(expectedApplied(runId, 71));
+        expect(rig.front.status.get().problem).toBeNull();
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+        expect(counts().removed).toBe(counts().added);
+        expect(subs.counts().removed).toBe(subs.counts().added);
+      }
+
+      // 3. Close during final ready wait after applied
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const subs = spyWaitFreshStartSubs(rig);
+        const runId = 'r-fup2-ready-close';
+        const { caught } = await enterFinalReadyWaitAfterApplied(rig, runId);
+
+        rig.front.close();
+        const err = expectActionError(await caught);
+        subs.restore();
+        expect(err).toMatchObject({
+          code: 'closed',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'ready', seq: 71 },
+        });
+        expect(err.operation).toEqual(expectedApplied(runId, 71));
+        expect(rig.front.status.get().problem?.code).not.toBe('closed');
+        expect(vi.getTimerCount()).toBeLessThanOrEqual(baselineTimers);
+        expect(subs.counts().removed).toBe(subs.counts().added);
+      }
+    });
+
+    it('keeps unconfirmed or mismatched/absent operations as unknown without leaking another run or operation result', async () => {
+      // 1. keepPaused + waitUntil:'ready' with unconfirmed operation (no operation_record / no peer result),
+      //    after a previous run had seq 71 applied -> stays unknown (never guesses success or leaks prior run).
+      {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const ac = new AbortController();
+        const counts = spySignalListeners(ac);
+        const subs = spyWaitFreshStartSubs(rig);
+
+        // Prior run applies seq 71, then ends cleanly.
+        const { startP: prevP, resumeReq: prevRes } = await advanceToResumeSent(
+          rig,
+          'r-fup2-prev',
+          {
+            waitUntil: 'ready',
+            timeoutMs: 500,
+          },
+        );
+        prevRes.flush(timeDecisionAck('r-fup2-prev', 'resume', 2));
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+            'r-fup2-prev',
+          ),
+          appliedOpMsg('r-fup2-prev', 71),
+        );
+        await prevP;
+        await rig.deliver({
+          type: 'session',
+          session: summary(
+            {
+              state: 'ended',
+              phase: 'ended',
+              launcher: {
+                mode: 'cold',
+                pid: 1,
+                running: false,
+                process_alive: false,
+                exit_code: 0,
+                signal: null,
+                silent_s: null,
+              },
+              allowed: serverAllowed(10, startOk, notRunning),
+            },
+            'r-fup2-prev',
+          ),
+        });
+
+        // New paused start with parameters gets seq 71 with NO operation_record (unconfirmed),
+        // then initial.failed arrives before completion -> MUST remain unknown (never leak r-fup2-prev).
+        const runId = 'r-fup2-unconfirmed';
+        const startP = rig.front.run
+          .start(
+            { start_paused: true },
+            {
+              file: 'sim.yaml',
+              parameters: { 'Engine.k_p': 3 },
+              waitUntil: 'ready',
+              timeoutMs: 500,
+              signal: ac.signal,
+            },
+          )
+          .catch((e: unknown) => e as ActionError);
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: runId });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'waiting' }, runId) },
+          event(holdingState(2, 1), runId),
+          makeVarsMsg(runId, { state: 'ready', initial: { state: 'ready' } }),
+        );
+        await rig.turn();
+        const wReq = rig.http.expectOne('api/write');
+        await rig.deliver(
+          makeVarsMsg(runId, {
+            state: 'ready',
+            initial: {
+              state: 'failed',
+              code: 'connection-changed',
+              peer: 'Engine',
+              reason: 'Engine disconnected while paused',
+            },
+          }),
+        );
+        wReq.flush({ run_id: runId, operation: 71, all_queued: true });
+
+        const err = expectActionError(await startP);
+        subs.restore();
+        expect(err).toMatchObject({
+          code: 'not-ready',
+          outcome: 'unknown',
+          detail: {
+            run_id: runId,
+            stage: 'wait-paused',
+            seq: 71,
+            initial_code: 'connection-changed',
+          },
+        });
+        expect(err.operation).toEqual({
+          run_id: runId,
+          seq: 71,
+          state: 'unknown',
+          done: false,
+          peers: {},
+        });
+        rig.http.expectNone('api/time');
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+        expect(counts().removed).toBe(counts().added);
+        expect(subs.counts().removed).toBe(subs.counts().added);
+      }
+
+      // 2. Defensive readLatestOperation validation in waitFreshStart: absent GET_LAST_OPERATION,
+      //    mismatched run_id, and mismatched seq MUST fall back to unknownOperationView(runId, seq).
+      for (const mode of ['absent', 'wrong-run', 'wrong-seq'] as const) {
+        const rig = await open();
+        const baselineTimers = vi.getTimerCount();
+        const ac = new AbortController();
+        const counts = spySignalListeners(ac);
+        const subs = spyWaitFreshStartSubs(rig);
+        const runId = `r-fup2-guard-${mode}`;
+        const { startP, resumeReq } = await advanceToResumeSent(rig, runId, {
+          waitUntil: 'ready',
+          timeoutMs: 500,
+          signal: ac.signal,
+        });
+        const caught = startP.catch((e: unknown) => e as ActionError);
+        const attached = rig.front.run.attach({ instance: 'inst-1', run_id: runId });
+        const stagedOp = attached.staged_operation as unknown as Record<PropertyKey, unknown>;
+        expect(stagedOp).not.toBeNull();
+
+        resumeReq.flush(timeDecisionAck(runId, 'resume', 2));
+        await rig.deliver(
+          event(
+            stateEvent(3, { phase: 'waiting', paused: false, holding: false, time_epoch: 2 }),
+            runId,
+          ),
+          appliedOpMsg(runId, 71),
+        );
+        await rig.turn();
+
+        if (mode === 'absent') {
+          delete stagedOp[GET_LAST_OPERATION];
+        } else if (mode === 'wrong-run') {
+          Object.defineProperty(stagedOp, GET_LAST_OPERATION, {
+            value: () => ({
+              run_id: 'r-other-run',
+              seq: 71,
+              state: 'applied',
+              done: true,
+              peers: { Engine: { state: 'applied', applied_at_ms: 0, late: false, reason: null } },
+            }),
+            configurable: true,
+          });
+        } else {
+          Object.defineProperty(stagedOp, GET_LAST_OPERATION, {
+            value: () => ({
+              run_id: runId,
+              seq: 999,
+              state: 'applied',
+              done: true,
+              peers: { Engine: { state: 'applied', applied_at_ms: 0, late: false, reason: null } },
+            }),
+            configurable: true,
+          });
+        }
+
+        await vi.advanceTimersByTimeAsync(500);
+        const err = expectActionError(await caught);
+        subs.restore();
+        expect(err).toMatchObject({
+          code: 'timeout',
+          outcome: 'unknown',
+          detail: { run_id: runId, stage: 'ready', seq: 71 },
+        });
+        expect(err.operation).toEqual({
+          run_id: runId,
+          seq: 71,
+          state: 'unknown',
+          done: false,
+          peers: {},
+        });
+        expect((stagedOp as unknown as InternalQueuedOperation).seq).toBe(71);
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+        expect(counts().removed).toBe(counts().added);
+        expect(subs.counts().removed).toBe(subs.counts().added);
+      }
+
+      // 3. Non-parameter ready failure still has operation: null and no seq in detail.
+      {
+        const rig = await open();
+        await syncIdle(rig);
+        const baselineTimers = vi.getTimerCount();
+        const subs = spyWaitFreshStartSubs(rig);
+        const startP = rig.front.run
+          .start({}, { file: 'sim.yaml', waitUntil: 'ready', timeoutMs: 500 })
+          .catch((e: unknown) => e as ActionError);
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-fup2-noparam-fail' });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'running' }, 'r-fup2-noparam-fail') },
+          event(
+            stateEvent(1, { phase: 'running', paused: false, holding: false }),
+            'r-fup2-noparam-fail',
+          ),
+          makeVarsMsg('r-fup2-noparam-fail', {
+            state: 'ready',
+            initial: {
+              state: 'failed',
+              code: 'connection-changed',
+              peer: 'Engine',
+              reason: 'Engine reconnected',
+            },
+          }),
+        );
+        const err = expectActionError(await startP);
+        subs.restore();
+        expect(err.code).toBe('not-ready');
+        expect(err.operation).toBeNull();
+        expect(err.detail).not.toHaveProperty('seq');
+        expect(vi.getTimerCount()).toBe(baselineTimers);
+        expect(subs.counts().removed).toBe(subs.counts().added);
       }
     });
   });

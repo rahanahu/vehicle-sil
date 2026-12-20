@@ -168,6 +168,7 @@ interface FreshStartEvalContext {
   readonly signal: AbortSignalLike | undefined;
   readonly stage: string;
   readonly stagedSeq?: number;
+  readonly stagedOperation?: FrontQueuedOperation;
   readonly sawHolding?: boolean;
   readonly sawRealPaused?: boolean;
   readonly allowPrePausedTransition?: boolean;
@@ -201,7 +202,11 @@ function phaseIsStep0(phase: FreshStartPhase): boolean {
 
 function readLatestOperation(queued: FrontQueuedOperation, runId: string): OperationView {
   const internal = queued as unknown as InternalQueuedOperation;
-  return internal[GET_LAST_OPERATION]?.() ?? unknownOperationView(runId, queued.seq);
+  const op = internal[GET_LAST_OPERATION]?.();
+  if (op && op.run_id === runId && op.seq === queued.seq) {
+    return op;
+  }
+  return unknownOperationView(runId, queued.seq);
 }
 
 function unknownOperationView(runId: string, seq: number): OperationView {
@@ -2608,14 +2613,17 @@ export class RunHandleRegistry {
     operation?: OperationView | null,
     outcome: 'refused' | 'unknown' = 'unknown',
   ): ActionError {
+    const seq = ctx.stagedOperation?.seq ?? ctx.stagedSeq;
     const op =
       operation !== undefined
         ? operation
-        : ctx.stagedSeq !== undefined
-          ? unknownOperationView(T.run_id, ctx.stagedSeq)
-          : null;
+        : ctx.stagedOperation !== undefined
+          ? readLatestOperation(ctx.stagedOperation, T.run_id)
+          : seq !== undefined
+            ? unknownOperationView(T.run_id, seq)
+            : null;
     const detail = {
-      ...makeLifecycleDetail(T, ctx.stage, ctx.stagedSeq),
+      ...makeLifecycleDetail(T, ctx.stage, seq),
       ...(extraDetail ?? {}),
     };
     const err = new ActionError(code, message, outcome, [], detail, op);
@@ -3179,7 +3187,7 @@ export class RunHandleRegistry {
         {
           signal,
           stage: keepPaused && waitUntil === 'ready' ? 'wait-paused' : 'stage',
-          stagedSeq: queued.seq,
+          stagedOperation: queued,
         },
         postWriteOp,
       );
@@ -3191,7 +3199,7 @@ export class RunHandleRegistry {
           linkEpochAtStart,
           readinessDeadline,
           'resume-send',
-          { signal, stage: 'resume', stagedSeq: queued.seq },
+          { signal, stage: 'resume', stagedOperation: queued },
           postWriteOp,
         );
 
@@ -3427,7 +3435,7 @@ export class RunHandleRegistry {
         signal,
         stage: waitStage,
         allowPrePausedTransition: keepPaused && !hasParams,
-        ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
+        ...(handle.staged_operation ? { stagedOperation: handle.staged_operation } : {}),
         terminalState: acceptedSnap.terminalState,
         terminalResult: acceptedSnap.terminalResult,
       });
@@ -3439,11 +3447,8 @@ export class RunHandleRegistry {
         {
           signal,
           stage: 'complete',
-          ...(handle.staged_operation ? { stagedSeq: handle.staged_operation.seq } : {}),
+          ...(handle.staged_operation ? { stagedOperation: handle.staged_operation } : {}),
         },
-        handle.staged_operation
-          ? readLatestOperation(handle.staged_operation, ackTarget.run_id)
-          : null,
       );
       handle.absorbSnapshot(extractSessionSnapshot(ackTarget.instance, curSession));
     }
