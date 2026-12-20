@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from .client import Control
     from .timeline import Timeline
 
-from .protocol import REASON_REAP_UNCONFIRMED, validate_command_id
+from .protocol import REASON_REAP_UNCONFIRMED, REASON_TIMEOUT, validate_command_id
 from .serve import (
     LaunchError,
     RunHandle,
@@ -424,48 +424,27 @@ class Launch:
         self._serve._check_not_reader_thread("Launch.wait()")
         timeout_val, deadline = _make_deadline(timeout)
         try:
-            result = self._run.wait(timeout=timeout_val)
+            result = self._run._wait_until_deadline(deadline, timeout_val)
         except ServeError as exc:
             if exc.reason == REASON_REAP_UNCONFIRMED:
                 self._close_serve_attaching_note(exc, timeout=max(0.0, _remaining(deadline)))
                 raise
-            with self._serve._changed:
-                ended = self._serve._ended
-                result_event = self._run._result_event
-            if result_event is not None:
-                try:
-                    result = self._run._ensure_reap_confirmed()
-                except ServeError as reap_exc:
-                    self._close_serve_attaching_note(reap_exc, timeout=max(0.0, _remaining(deadline)))
-                    raise
-            elif not ended:
+            if exc.reason == REASON_TIMEOUT:
                 close_exc: Optional[ServeError] = None
                 try:
                     self._serve.close(timeout=_CLEANUP_TIMEOUT_S)
                 except ServeError as exc_close:
                     close_exc = exc_close
+                with self._serve._changed:
+                    has_result = self._run._result_event is not None
                 detail = "stopped on timeout"
-                if close_exc is not None and self._run._result_event is None and self.returncode != 0:
+                if close_exc is not None and not has_result and self.returncode != 0:
                     detail = "it was killed"
                 err = LaunchError(f"vehicle_sil_launch did not end within {timeout_val} s: {detail}")
                 if close_exc is not None:
                     err.add_note(f"single-run launcher close unconfirmed: {close_exc}")
                 raise err from None
-            else:
-                try:
-                    self._serve.wait(timeout=max(1.0, _remaining(deadline)))
-                except ServeError:
-                    pass
-                with self._serve._changed:
-                    self._run._reap_error_reported = True
-                    self._serve._unreported_reap_errors.pop(self._run._id, None)
-                    exit_context = self._serve._exit_context_locked()
-                err = ServeError(
-                    f"vehicle_sil_launch ended without writing a result{exit_context}",
-                    reason=REASON_REAP_UNCONFIRMED,
-                )
-                self._close_serve_attaching_note(err, timeout=0.0)
-                raise err from None
+            raise
         self._wait_single_run_exit(deadline, timeout_val)
         return result
 

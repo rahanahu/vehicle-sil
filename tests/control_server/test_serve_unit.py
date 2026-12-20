@@ -2083,40 +2083,181 @@ class ServeUnitTest(unittest.TestCase):
                 self.assertEqual(launch.wait(timeout=5.0)["result"], "passed")
 
     def test_launch_wait_timeout_vs_result_race_and_post_result_hang_cleanup(self) -> None:
-        # 1. Timeout-vs-result race: if RunHandle.wait() raises ServeError just as the result arrives,
-        #    Launch.wait() returns that result instead of falsely raising "ended without writing a result".
-        procs: list[_FakeProcess] = []
+        from vehicle_sil_control.protocol import REASON_REAP_UNCONFIRMED, REASON_TIMEOUT
 
-        def run_only_handler(proc: _FakeProcess, cmd: dict) -> None:
-            if cmd["command"] == "run":
-                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 2, "run": "r-race", "id": cmd["id"]})
+        # 1a. Normal results within deadline (`passed` and confirmed `failed`) and repeat `Launch.wait()`
+        #     after settled result all return cleanly.
+        for expected_status in ("passed", "failed"):
+            with self.subTest(normal_result=expected_status):
+                def normal_handler(proc: _FakeProcess, cmd: dict, _st=expected_status) -> None:
+                    if cmd["command"] == "run":
+                        proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 1, "run": "r-norm", "id": cmd["id"]})
+                        proc.stdout.push_event({
+                            "event": "result",
+                            "seq": 3,
+                            "t_ms": 2,
+                            "run": "r-norm",
+                            "launcher_ends": True,
+                            "status": {"launcher_state": "ending"},
+                            "result": {
+                                "result": _st,
+                                "simulation": "reached_stop_at" if _st == "passed" else "aborted",
+                                "end": "completed" if _st == "passed" else "failed",
+                                "participants": [],
+                            },
+                        }, raw=True)
+                        proc.finish(0)
 
-        def make_proc(argv, **kw):
-            proc = _FakeProcess(argv, run_only_handler)
-            procs.append(proc)
-            return proc
+                with mock.patch(
+                    "vehicle_sil_control.serve.subprocess.Popen",
+                    side_effect=lambda argv, **kw: _FakeProcess(argv, normal_handler),
+                ):
+                    with Launch("/fake/launch", "sim.yaml") as launch_ok:
+                        self.assertEqual(launch_ok.wait(timeout=scaled(5.0))["result"], expected_status)
+                        self.assertEqual(launch_ok.returncode, 0)
+                        # Repeat wait() on settled result is idempotent.
+                        self.assertEqual(launch_ok.wait(timeout=scaled(5.0))["result"], expected_status)
 
-        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
-            with Launch("/fake/launch", "sim.yaml") as launch:
-                def racing_run_wait(timeout: float = 120.0) -> dict:
-                    procs[0].stdout.push_event({
-                        "event": "result",
-                        "seq": 3,
-                        "t_ms": 3,
-                        "run": "r-race",
-                        "launcher_ends": True,
-                        "status": {"launcher_state": "ended"},
-                        "result": {"result": "passed"},
-                    })
-                    deadline = time.monotonic() + scaled(5.0)
-                    while launch._run.result_event is None and time.monotonic() < deadline:
-                        time.sleep(0.005)
-                    raise ServeError(f"run r-race did not finish within {timeout} s")
+        # 1b. Confirmed REASON_TIMEOUT immediately followed by late `result = passed` + `rc = 0` MUST NOT
+        #     convert timeout into `passed`: raises LaunchError ("stopped on timeout") with zero
+        #     reap-unconfirmed notes, confirms returncode == 0, and exits `with Launch:` cleanly.
+        # 1c. Confirmed REASON_TIMEOUT immediately followed by late `reap_unconfirmed: true` OR late EOF
+        #     without result MUST raise LaunchError with a single unconfirmed-reaping note (no duplicate
+        #     on `with Launch:` exit), and subsequent explicit close() / normal `with Launch:` exit raises
+        #     ServeError(reason="reap-unconfirmed").
+        for late_kind in ("late_passed", "late_reap_unconfirmed", "late_eof_no_result"):
+            with self.subTest(late_kind=late_kind):
+                def _run_only(proc: _FakeProcess, cmd: dict) -> None:
+                    if cmd["command"] == "run":
+                        proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 1, "run": "r-race", "id": cmd["id"]})
+                        proc.stdout.push_event({"event": "participant", "seq": 3, "t_ms": 2, "run": "r-race", "name": "ECU1", "state": "started", "pid": 4321})
 
-                with mock.patch.object(launch._run, "wait", side_effect=racing_run_wait):
-                    res = launch.wait(timeout=5.0)
-                self.assertEqual(res["result"], "passed")
-                self.assertEqual(launch.returncode, 0)
+                def _inject_late(proc: _FakeProcess, launch_obj: Launch, _kind=late_kind) -> None:
+                    if _kind == "late_passed":
+                        proc.stdout.push_event({
+                            "event": "result",
+                            "seq": 4,
+                            "t_ms": 3,
+                            "run": "r-race",
+                            "launcher_ends": True,
+                            "status": {"launcher_state": "ending"},
+                            "result": {
+                                "result": "passed",
+                                "simulation": "reached_stop_at",
+                                "end": "completed",
+                                "participants": [{
+                                    "name": "ECU1", "enabled": True, "manual": False,
+                                    "ended": "exited", "exit_code": 0, "signal": None, "left_processes": False,
+                                }],
+                            },
+                        }, raw=True)
+                        proc.finish(0)
+                    elif _kind == "late_reap_unconfirmed":
+                        proc.stdout.push_event({
+                            "event": "result",
+                            "seq": 4,
+                            "t_ms": 3,
+                            "run": "r-race",
+                            "launcher_ends": True,
+                            "status": {"launcher_state": "ending"},
+                            "result": {
+                                "result": "stopped",
+                                "simulation": "interrupted",
+                                "end": "stopped",
+                                "participants": [{
+                                    "name": "ECU1", "enabled": True, "manual": False,
+                                    "ended": "killed", "exit_code": None, "signal": None,
+                                    "left_processes": False, "reap_unconfirmed": True,
+                                }],
+                            },
+                        }, raw=True)
+                        proc.finish(0)
+                    else:
+                        proc.finish(0)
+                    with launch_obj._serve._changed:
+                        dl = time.monotonic() + scaled(5.0)
+                        while not launch_obj._serve._ended and time.monotonic() < dl:
+                            launch_obj._serve._changed.wait(0.05)
+
+                def _run_with_trace(proc_box: list[_FakeProcess], launch_obj: Launch) -> None:
+                    injected = [False]
+                    seen_timeout = [False]
+
+                    def tracer(frame, event, arg):
+                        if (
+                            event == "exception"
+                            and frame.f_code.co_name == "wait"
+                            and frame.f_code.co_filename.endswith("launcher.py")
+                            and isinstance(arg[1], ServeError)
+                            and arg[1].reason == REASON_TIMEOUT
+                            and not injected[0]
+                        ):
+                            seen_timeout[0] = True
+                            injected[0] = True
+                            _inject_late(proc_box[0], launch_obj)
+                        return tracer
+
+                    sys.settrace(tracer)
+                    try:
+                        launch_obj.wait(timeout=0.02)
+                    finally:
+                        sys.settrace(None)
+                        self.assertTrue(seen_timeout[0])
+
+                # Unhandled propagation out of `with Launch:`
+                procs_prop: list[_FakeProcess] = []
+
+                def make_prop(argv, **kw):
+                    p = _FakeProcess(argv, _run_only)
+                    procs_prop.append(p)
+                    return p
+
+                with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_prop):
+                    with self.assertRaises(LaunchError) as prop_ctx:
+                        with Launch("/fake/launch", "sim.yaml") as launch_p:
+                            launch_p.wait_for_event("participant", state="started", timeout=scaled(5.0))
+                            _run_with_trace(procs_prop, launch_p)
+                    self.assertNotIsInstance(prop_ctx.exception, ServeError)
+                    self.assertIn("stopped on timeout", str(prop_ctx.exception))
+                    self.assertEqual(launch_p.returncode, 0)
+                    prop_notes = getattr(prop_ctx.exception, "__notes__", [])
+                    if late_kind == "late_passed":
+                        self.assertEqual(prop_notes, [])
+                    else:
+                        self.assertEqual(len(prop_notes), 1, prop_notes)
+                        expected_frag = (
+                            "reap_unconfirmed=true"
+                            if late_kind == "late_reap_unconfirmed"
+                            else "ended without writing a result"
+                        )
+                        self.assertIn(expected_frag, prop_notes[0])
+
+                # Caught LaunchError -> check explicit close() & normal `with Launch:` exit
+                if late_kind != "late_passed":
+                    for check_mode in ("explicit_close", "normal_with_exit"):
+                        procs_c: list[_FakeProcess] = []
+
+                        def make_c(argv, **kw):
+                            p = _FakeProcess(argv, _run_only)
+                            procs_c.append(p)
+                            return p
+
+                        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_c):
+                            if check_mode == "explicit_close":
+                                l_exp = Launch("/fake/launch", "sim.yaml")
+                                l_exp.wait_for_event("participant", state="started", timeout=scaled(5.0))
+                                with self.assertRaises(LaunchError):
+                                    _run_with_trace(procs_c, l_exp)
+                                with self.assertRaises(ServeError) as exp_ctx:
+                                    l_exp.close(timeout=scaled(5.0))
+                                self.assertEqual(exp_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
+                            else:
+                                with self.assertRaises(ServeError) as norm_ctx:
+                                    with Launch("/fake/launch", "sim.yaml") as l_norm:
+                                        l_norm.wait_for_event("participant", state="started", timeout=scaled(5.0))
+                                        with self.assertRaises(LaunchError):
+                                            _run_with_trace(procs_c, l_norm)
+                                self.assertEqual(norm_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
 
         # 2. Post-result process-exit hang: Serve.wait() joins reader threads on kill, and Launch.wait()
         #    closes pipes and raises LaunchError ("did not end within ... s: it was killed").
