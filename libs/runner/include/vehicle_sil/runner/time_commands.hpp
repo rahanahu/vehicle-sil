@@ -113,8 +113,9 @@ struct TimeFacts
 /// accepted; until then the simulation stands still at 0 before its first step, so what a client
 /// writes then takes effect in the steps at 0. The commands accepted before the window count:
 /// the run holds only if it is to stand still at 0 when the window opens (start paused, or a
-/// pause since, and no resume, step, run_until or pause at a later time after that). A step or
-/// run_until before the window is done from 0 without a hold, as if it had come in the hold.
+/// pause since, and no resume, run_until or pause at a later time after that). A run_until
+/// before the window runs without a hold; a relative step is accepted only once in the hold or
+/// actually paused.
 class TimeCommands
 {
 public:
@@ -123,7 +124,7 @@ public:
     /// not wait and must not call this object.
     using OnCommand = std::function<void(const Command& command, std::string_view source)>;
 
-    /// `start_paused`: run --start-paused (a step is accepted before anything has been paused).
+    /// `start_paused`: run --start-paused (pauses at virtual time 0 on start, or holds in the start window).
     /// `on_command`: where apply() writes the command events (may be empty). `scenario`: the run
     /// plays a static scenario (ControlSituation::scenario). `allow_scenarios`: the run allows
     /// dynamic scenarios submitted via `run_scenario`.
@@ -137,7 +138,7 @@ public:
     /// entry_of(source) and the command's arguments); writes its command
     /// event (`source`) with that answer (and, for step, how far the simulation goes: "ms" rounded
     /// up to whole steps of the controller, and where it will stand still after it: "at_ms", counted
-    /// from where it stands or, while it still goes, from the time the commands before sent it to;
+    /// from the settled pause time, or 0 ms in the initial hold, with no future pause target;
     /// for run_until and pause with at_ms, where it will stand
     /// still: "at_ms" rounded up the same way), then does it, then tells OnChange. The event comes
     /// before what the command changes. Returns the command as written; one that was refused has
