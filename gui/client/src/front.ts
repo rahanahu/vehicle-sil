@@ -1090,6 +1090,8 @@ function splitConnectOptions(
   if (!allowTransport) rejectTransportFields(record, 'connect');
   rejectHrefOption(record);
   const own = copyOwnOptions(record);
+  if (!allowTransport) rejectTransportFields(own, 'connect');
+  rejectHrefOption(own);
   const waitForSync = own['waitForSync'];
   if (waitForSync !== undefined && typeof waitForSync !== 'boolean') {
     throw new ActionError('invalid-argument', 'options.waitForSync must be a boolean', 'refused');
@@ -1109,7 +1111,7 @@ function splitConnectOptions(
   if (signal !== undefined && !isAbortSignalLike(signal)) {
     throw new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
   }
-  const clientOptions: Record<string, unknown> = {};
+  const clientOptions = Object.create(null) as Record<string, unknown>;
   for (const key of Object.keys(own)) {
     if (key !== 'waitForSync' && key !== 'timeoutMs' && key !== 'signal') {
       clientOptions[key] = own[key];
@@ -1183,15 +1185,11 @@ function awaitWithDeadlineAndSignal<T>(
   });
 }
 
-async function open(
-  rawOptions: unknown,
+async function openSplit(
+  split: ReturnType<typeof splitConnectOptions>,
   onClose: () => void,
-  allowTransport = false,
 ): Promise<Front> {
-  const { clientOptions, waitForSync, timeoutMs, signal } = splitConnectOptions(
-    rawOptions,
-    allowTransport,
-  );
+  const { clientOptions, waitForSync, timeoutMs, signal } = split;
   if (signal?.aborted) {
     throw new ActionError('aborted', 'connect was aborted before it started', 'refused');
   }
@@ -1238,6 +1236,14 @@ async function open(
   return front;
 }
 
+async function open(
+  rawOptions: unknown,
+  onClose: () => void,
+  allowTransport = false,
+): Promise<Front> {
+  return openSplit(splitConnectOptions(rawOptions, allowTransport), onClose);
+}
+
 function safeTakeToken(page: Window): string | null {
   if (typeof page.location?.hash !== 'string') return null;
   if (typeof page.history?.replaceState !== 'function') {
@@ -1281,7 +1287,7 @@ function resolveCreateFrontOptions(
   }
   let autoConnect = true;
   let signal: CreateFrontOptions['signal'] = undefined;
-  const clientCandidate: Record<string, unknown> = {};
+  const clientCandidate = Object.create(null) as Record<string, unknown>;
   const allowedFields = allowTransport
     ? CREATE_FRONT_TRANSPORT_OPTION_FIELDS
     : CREATE_FRONT_PUBLIC_OPTION_FIELDS;
@@ -1520,39 +1526,47 @@ function connectInternal(
     );
   }
   if (typeof optionsOrUrl === 'string') {
-    if (extraOptions !== undefined) {
-      if (
-        typeof extraOptions !== 'object' ||
-        extraOptions === null ||
-        Array.isArray(extraOptions)
-      ) {
-        return Promise.reject(
-          new ActionError('invalid-argument', 'options must be an object', 'refused'),
-        );
-      }
-      if ('baseUrl' in extraOptions) {
-        return Promise.reject(
-          new ActionError(
+    try {
+      const merged = Object.create(null) as Record<string, unknown>;
+      if (extraOptions !== undefined) {
+        if (
+          typeof extraOptions !== 'object' ||
+          extraOptions === null ||
+          Array.isArray(extraOptions)
+        ) {
+          throw new ActionError('invalid-argument', 'options must be an object', 'refused');
+        }
+        const extraRecord = extraOptions as Record<string, unknown>;
+        if ('baseUrl' in extraRecord) {
+          throw new ActionError(
             'invalid-argument',
             'options must not contain baseUrl when a server URL string is passed',
             'refused',
-          ),
-        );
-      }
-      try {
-        if (!allowTransport) {
-          rejectTransportFields(extraOptions as Record<string, unknown>, 'connect');
+          );
         }
-        rejectHrefOption(extraOptions as Record<string, unknown>);
-      } catch (error) {
-        return Promise.reject(error);
+        if (!allowTransport) {
+          rejectTransportFields(extraRecord, 'connect');
+        }
+        rejectHrefOption(extraRecord);
+        const ownExtra = copyOwnOptions(extraRecord);
+        if ('baseUrl' in ownExtra) {
+          throw new ActionError(
+            'invalid-argument',
+            'options must not contain baseUrl when a server URL string is passed',
+            'refused',
+          );
+        }
+        if (!allowTransport) {
+          rejectTransportFields(ownExtra, 'connect');
+        }
+        rejectHrefOption(ownExtra);
+        Object.assign(merged, ownExtra);
       }
+      merged['baseUrl'] = optionsOrUrl;
+      return openSplit(splitConnectOptions(merged, allowTransport), () => undefined);
+    } catch (error) {
+      return Promise.reject(error);
     }
-    return open(
-      { ...((extraOptions as Record<string, unknown> | undefined) ?? {}), baseUrl: optionsOrUrl },
-      () => undefined,
-      allowTransport,
-    );
   }
   if (optionsOrUrl !== undefined) {
     if (extraOptions !== undefined) {
@@ -1560,29 +1574,24 @@ function connectInternal(
         new ActionError('invalid-argument', 'connect(options) takes only one argument', 'refused'),
       );
     }
-    if (
-      typeof optionsOrUrl === 'object' &&
-      optionsOrUrl !== null &&
-      !Array.isArray(optionsOrUrl) &&
-      (optionsOrUrl as Record<string, unknown>)['baseUrl'] === undefined
-    ) {
-      let defaults: ConnectOptions;
-      try {
-        const { clientOptions } = splitConnectOptions(optionsOrUrl, allowTransport);
-        validateClientOptions({ ...clientOptions, baseUrl: 'http://vehicle-sil.invalid/' });
-        defaults = pageOptions();
-      } catch (error) {
-        return Promise.reject(error);
+    try {
+      const split = splitConnectOptions(optionsOrUrl, allowTransport);
+      const clientRecord = split.clientOptions as unknown as Record<string, unknown>;
+      if (clientRecord['baseUrl'] === undefined) {
+        const probe = Object.assign(Object.create(null) as Record<string, unknown>, clientRecord, {
+          baseUrl: 'http://vehicle-sil.invalid/',
+        });
+        validateClientOptions(probe);
+        const defaults = pageOptions();
+        clientRecord['baseUrl'] = defaults.baseUrl;
+        if (clientRecord['token'] === undefined) {
+          clientRecord['token'] = defaults.token;
+        }
       }
-      const record = optionsOrUrl as Record<string, unknown>;
-      const merged: Record<string, unknown> = { ...defaults };
-      for (const key of Object.keys(record)) {
-        if ((key === 'baseUrl' || key === 'token') && record[key] === undefined) continue;
-        merged[key] = record[key];
-      }
-      return open(merged, () => undefined, allowTransport);
+      return openSplit(split, () => undefined);
+    } catch (error) {
+      return Promise.reject(error);
     }
-    return open(optionsOrUrl, () => undefined, allowTransport);
   }
   if (extraOptions !== undefined) {
     return Promise.reject(

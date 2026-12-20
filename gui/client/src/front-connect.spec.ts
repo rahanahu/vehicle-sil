@@ -1384,8 +1384,11 @@ describe('the front door: connect, watch, until, and initial sync', () => {
           return 'not-a-boolean';
         }
       }
-      createFront(
-        new InheritedAutoConnect() as unknown as Parameters<typeof createFront>[0],
+      createFrontWithTransport(
+        Object.assign(new InheritedAutoConnect(), {
+          http: new FakeHttp().transport,
+          socket: new FakeWebSockets().factory,
+        }) as unknown as Parameters<typeof createFrontWithTransport>[0],
       ).close();
       await expect(
         connect(new InheritedWaitForSync() as unknown as Parameters<typeof connect>[0]),
@@ -1393,7 +1396,100 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         code: 'aborted',
         outcome: 'refused',
       });
+      // Inherited baseUrl getter is never read (matches createFront Node no-token and avoids sync throws)
+      class InheritedBaseThrowing {
+        get baseUrl(): string {
+          inheritedReads++;
+          throw new Error('INHERITED_BASE_BOOM');
+        }
+      }
+      await expect(
+        connect(new InheritedBaseThrowing() as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({ code: 'no-token', outcome: 'refused' });
       expect(inheritedReads).toBe(0);
+
+      // Own JSON "__proto__" keys cannot mutate copy prototypes or bypass unknown-field
+      await expect(
+        connect(
+          JSON.parse(
+            '{"baseUrl":"http://127.0.0.1:8765/","__proto__":{"waitForSync":false,"timeoutMs":123}}',
+          ) as Parameters<typeof connect>[0],
+        ),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+      await expect(
+        connect(
+          'http://127.0.0.1:8765/',
+          JSON.parse('{"__proto__":{"waitForSync":false}}') as Record<string, never>,
+        ),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+      // Proxy hiding http/socket (or baseUrl) from has trap is still rejected after own-key copying
+      let injectedCalls = 0;
+      const fakeHttp = () => {
+        injectedCalls++;
+      };
+      const fakeSocket = () => {
+        injectedCalls++;
+      };
+      const hiddenTransportProxy = new Proxy(
+        { baseUrl: 'http://127.0.0.1:8765/', http: fakeHttp, socket: fakeSocket },
+        { has: (t, k) => (k === 'http' || k === 'socket' ? false : k in t) },
+      );
+      await expect(
+        connect(hiddenTransportProxy as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+      expect(injectedCalls).toBe(0);
+      const hiddenBaseUrlProxy = new Proxy(
+        { baseUrl: 'http://127.0.0.1:9999/' },
+        { has: (t, k) => (k === 'baseUrl' ? false : k in t) },
+      );
+      await expect(
+        connect('http://127.0.0.1:8765/', hiddenBaseUrlProxy as unknown as Record<string, never>),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+
+      // Throwing Proxy traps and own getters always reject asynchronously, never throw synchronously
+      const throwingHas = new Proxy(
+        {},
+        {
+          has() {
+            throw new Error('HAS_BOOM');
+          },
+        },
+      );
+      const throwingOwnKeys = new Proxy(
+        {},
+        {
+          ownKeys() {
+            throw new Error('OWNKEYS_BOOM');
+          },
+        },
+      );
+      const throwingGet = new Proxy(
+        { baseUrl: 'http://127.0.0.1:8765/' },
+        {
+          get() {
+            throw new Error('GET_BOOM');
+          },
+        },
+      );
+      const throwingGetter = Object.defineProperty({}, 'timeoutMs', {
+        enumerable: true,
+        get() {
+          throw new Error('GETTER_BOOM');
+        },
+      });
+      for (const bad of [throwingHas, throwingOwnKeys, throwingGet, throwingGetter]) {
+        let p1!: Promise<unknown>;
+        expect(() => {
+          p1 = connect(bad as unknown as Parameters<typeof connect>[0]);
+        }).not.toThrow();
+        await expect(p1).rejects.toThrow();
+        let p2!: Promise<unknown>;
+        expect(() => {
+          p2 = connect('http://127.0.0.1:8765/', bad as unknown as Record<string, never>);
+        }).not.toThrow();
+        await expect(p2).rejects.toThrow();
+      }
     });
 
     it('rejects URL instances (same- or cross-realm), { href }, and non-HTTP(S) schemes across connect/createFront/createFrontWithTransport without touching window.location or leaking secrets', async () => {
@@ -1403,7 +1499,6 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       const foreignUrlLike = await runInForeignRealm(`
         (() => {
           class ForeignURL { get href() { return 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj'; } }
-          Object.defineProperty(ForeignURL.prototype, 'href', { enumerable: false });
           return new ForeignURL();
         })()
       `);
@@ -1504,6 +1599,23 @@ describe('the front door: connect, watch, until, and initial sync', () => {
           }
           checkInvalid(caught);
         }
+
+        // Inherited baseUrl getter is ignored in browser too, falling back to window.location like createFront()
+        let browserInhReads = 0;
+        const browserInhBase = Object.create({
+          get baseUrl() {
+            browserInhReads++;
+            return 'http://127.0.0.1:8765/';
+          },
+        });
+        await expect(
+          connect(
+            Object.assign(browserInhBase, {
+              signal: AbortSignal.abort(),
+            }) as unknown as Parameters<typeof connect>[0],
+          ),
+        ).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+        expect(browserInhReads).toBe(0);
 
         expect(fetchCalls).toEqual([]);
         expect(wsCalls).toEqual([]);

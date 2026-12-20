@@ -537,7 +537,7 @@ export function copyOwnOptions(
   record: Record<string, unknown>,
   keys: readonly string[] = Object.keys(record),
 ): Record<string, unknown> {
-  const own: Record<string, unknown> = {};
+  const own = Object.create(null) as Record<string, unknown>;
   for (const key of keys) {
     own[key] = record[key];
   }

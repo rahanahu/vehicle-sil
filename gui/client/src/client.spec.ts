@@ -598,7 +598,6 @@ describe('createClient', () => {
     const foreignUrlLike = await runInForeignRealm(`
       (() => {
         class ForeignURL { get href() { return 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt'; } }
-        Object.defineProperty(ForeignURL.prototype, 'href', { enumerable: false });
         return Object.assign(new ForeignURL(), { baseUrl: 'http://127.0.0.1:8765/' });
       })()
     `);
@@ -664,6 +663,13 @@ describe('createClient', () => {
     }
     const inheritedTokenClient = createClient(new InheritedTokenConfig());
     inheritedTokenClient.close();
+    expect(() =>
+      createClient(
+        JSON.parse(
+          '{"baseUrl":"http://127.0.0.1:8765/","__proto__":{"token":"bad"}}',
+        ) as Parameters<typeof createClient>[0],
+      ),
+    ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
     expect(inheritedReads).toBe(0);
 
     for (const badScheme of [
