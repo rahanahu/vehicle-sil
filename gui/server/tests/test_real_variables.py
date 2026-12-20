@@ -355,7 +355,8 @@ def test_the_recorded_writes_pass_the_launchers_check_and_play_back(tmp_path: Pa
                       lambda m: m["type"] == "event" and m["event"]["event"] == "time"
                       and m["event"]["sim_ms"] == stands_at,
                       # (the state of the standstill: each wait ends after the one of its own step)
-                      lambda m: m["type"] == "event" and m["event"]["event"] == "state" and m["event"]["paused"])
+                      lambda m: m["type"] == "event" and m["event"]["event"] == "state"
+                      and m["event"]["paused"] and m["event"].get("paused_at_ms") == stands_at)
             while not all(any(w(m) for m in ws.received[first:]) for w in wanted):
                 await ws.until(lambda m: True)
         await step_and_wait(before, body["operation"], 100)

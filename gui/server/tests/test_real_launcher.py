@@ -164,7 +164,12 @@ def _run_once_stop_sequence(cmd_prefix: list[str], config: Path, req_path: Path,
             events.append(ev)
             if ev["event"] == "run_start":
                 run_id = ev["run"]
-            elif ev["event"] == "state" and ev.get("phase") == "running" and ev.get("paused") is True:
+            elif (
+                ev["event"] == "state"
+                and ev.get("phase") == "running"
+                and ev.get("paused") is True
+                and ev.get("paused_at_ms") is not None
+            ):
                 break
         assert run_id is not None
         _send_cmd(proc, {"command": "step", "run": run_id, "ms": 20, "id": 11})

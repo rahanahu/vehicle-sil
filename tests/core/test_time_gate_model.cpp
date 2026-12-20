@@ -898,9 +898,11 @@ TEST_CASE(time_gate_model_end_clears_paused_and_freezes_mutators)
         CHECK_EQ(ms(frozen.paused_for), 100);
 
         gate.run_until(at(110ms), w(300));
+        CHECK(!gate.release_at().has_value());
         gate.pause(w(301));
         gate.pause_at(at(500ms), w(302));
         gate.resume(w(303));
+        CHECK(!gate.release_at().has_value());
         CHECK(throws<std::logic_error>([&] { gate.step(10ms, w(304)); }));
 
         const TimeState after = gate.state(w(900));
