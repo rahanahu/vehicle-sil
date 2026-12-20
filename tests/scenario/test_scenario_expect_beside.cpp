@@ -200,10 +200,10 @@ TEST_CASE(scenario_expect_beside_a_ramp_that_uses_an_absent_variable_is_skipped_
                                                  "  - set: { Body.lamp: true }\n",
                                          catalog_without_boost(), context);
     check_text(lines(r.findings),
-               "N 3 scenario-step-skipped: the ramp runs; its expect is not checked (ramp Body.level from 0 to 2 over 20 ms, "
+               "W 3 scenario-mixed-absent: the ramp runs; its expect is not checked (ramp Body.level from 0 to 2 over 20 ms, "
                "expect not checked: Body.boost; Body.level le 2): Body.boost is absent: participant 'Body' does not have it in "
                "the variant small (absent: true in its variables)\n"
-               "N 5 scenario-step-skipped: the step is skipped (ramp Body.boost, expecting Body.level eq 2): Body.boost is "
+               "W 5 scenario-mixed-absent: the step is skipped (ramp Body.boost, expecting Body.level eq 2): Body.boost is "
                "absent: participant 'Body' does not have it in the variant small (absent: true in its variables); the other "
                "steps run, also those that would need what this one does\n"
                "W 0 scenario-nothing-checked: the scenario checks nothing in the variant small: all its 2 checks (expect, "
@@ -237,10 +237,14 @@ TEST_CASE(scenario_expect_beside_a_ramp_that_uses_an_absent_variable_is_skipped_
     CHECK(lines(only.findings).find("W 0 scenario-nothing-checked: the scenario checks nothing in this configuration: its only "
                                     "check (an expect beside a ramp or a wave, line 3) is not checked, so it passes whatever the "
                                     "ECUs do (the notes say why for each). ") != std::string::npos);
-    // A scenario with another check left gets no warning.
+    // A scenario with another check left gets no scenario-nothing-checked warning (only the mixed-absent warning).
     const ScenarioRead checked = read_scenario(kHead + "  - ramp: { Body.level: { from: 0, to: 2, over_ms: 20 } }\n"
                                                        "    expect: { Body.boost: 0 }\n"
                                                        "  - expect: { Body.level: 2 }\n",
                                                catalog_without_boost(), context);
-    CHECK(std::none_of(checked.findings.begin(), checked.findings.end(), [](const Finding& f) { return f.severity != Severity::Note; }));
+    CHECK(std::none_of(checked.findings.begin(), checked.findings.end(),
+                       [](const Finding& f) { return f.code == "scenario-nothing-checked"; }));
+    CHECK(std::any_of(checked.findings.begin(), checked.findings.end(), [](const Finding& f) {
+        return f.severity == Severity::Warning && f.code == "scenario-mixed-absent" && f.line == 3;
+    }));
 }

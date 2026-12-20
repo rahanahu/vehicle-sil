@@ -42,7 +42,8 @@ inline constexpr int kLegacyJsonScenarioTemplateFormat = 1;
 struct ScenarioVariable
 {
     std::size_t participant = 0; ///< index in Scenario::participants
-    std::string name;            ///< the variable's name in its ECU
+    std::string name;            ///< the variable's name in its ECU (or alias in variables map)
+    std::string source{};        ///< resolved real variable name in its ECU (same as name when unmapped)
     control::ValueType type = control::ValueType::Real;
     /// Enum: its items (for the messages).
     std::vector<control::EnumItem> items{};

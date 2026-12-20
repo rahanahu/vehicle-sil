@@ -304,13 +304,14 @@ std::optional<detail::Periodic> Reader::periodic_of(const Parts& parts, const st
     return ok ? std::optional<detail::Periodic>{out} : std::nullopt;
 }
 
-std::optional<SimDuration> Reader::sampling(std::size_t variable, const std::string& what, std::size_t line, bool quiet)
+std::optional<SimDuration> Reader::sampling(std::optional<std::size_t> variable, const std::string& what,
+                                            std::size_t line, bool quiet)
 {
-    if (quiet || is_standalone())
+    if (!variable || quiet || is_standalone())
     {
         return std::nullopt;
     }
-    const ScenarioParticipant& p = scenario_.participants[scenario_.variables[variable].participant];
+    const ScenarioParticipant& p = scenario_.participants[scenario_.variables[*variable].participant];
     if (p.step <= SimDuration::zero())
     {
         add(config::Severity::Note, "scenario-wave-not-checked", line,
@@ -334,17 +335,12 @@ std::string Reader::step_of(std::size_t variable) const
     return "the step of participant '" + p.name + "' (" + span_text(p.step) + ")";
 }
 
-SimDuration Reader::step_ns(std::size_t variable) const
-{
-    return scenario_.participants[scenario_.variables[variable].participant].step;
-}
-
 const std::string& Reader::owner_of(std::size_t variable) const
 {
     return scenario_.participants[scenario_.variables[variable].participant].name;
 }
 
-bool Reader::check_period(std::size_t variable, const std::string& what, std::size_t line, bool quiet,
+bool Reader::check_period(std::optional<std::size_t> variable, const std::string& what, std::size_t line, bool quiet,
                           SimDuration period, const std::function<double(SimDuration)>& factor)
 {
     const auto step = sampling(variable, what, line, quiet);
@@ -352,6 +348,7 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
     {
         return true;
     }
+    const std::size_t var = *variable;
     const bool smooth = static_cast<bool>(factor);
     const std::string longer = smooth ? "Make the period " + span_text(kSmoothSteps * *step) + " or more (" +
                                             std::to_string(kSmoothSteps) + " values per period)"
@@ -359,10 +356,10 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
     if (period < 2 * *step)
     {
         add(config::Severity::Warning, "scenario-wave-undersampled", line,
-            what + " has a period of " + span_text(period) + ", but " + takes_inputs(variable) +
+            what + " has a period of " + span_text(period) + ", but " + takes_inputs(var) +
                 ": with fewer than two values per period the ECU sees a slower shape or a constant, not this one. " +
                 longer + input_flow_.as_it_is,
-            owner_of(variable));
+            owner_of(var));
         return true;
     }
     if (smooth && period < kSmoothSteps * *step)
@@ -382,42 +379,43 @@ bool Reader::check_period(std::size_t variable, const std::string& what, std::si
             {
                 const std::string shape = what.substr(0, what.find(" of "));
                 add(config::Severity::Warning, "scenario-wave-undersampled", line,
-                    what + " has a period of " + span_text(period) + ", and " + takes_inputs(variable) +
+                    what + " has a period of " + span_text(period) + ", and " + takes_inputs(var) +
                         ": at each of those times " + shape + " is at " +
                         (std::fabs(low) <= kSameValue ? "its middle" : "the same value") +
                         ", so the ECU sees a constant, not " + shape + ". " + longer + input_flow_.as_it_is,
-                    owner_of(variable));
+                    owner_of(var));
                 return true;
             }
         }
         add(config::Severity::Note, "scenario-wave-coarse", line,
-            what + " has a period of " + span_text(period) + ", and " + takes_inputs(variable) + ": the ECU sees " +
+            what + " has a period of " + span_text(period) + ", and " + takes_inputs(var) + ": the ECU sees " +
                 rounded_text(static_cast<double>(period.count()) / static_cast<double>(step->count())) +
                 " values per period, so it can miss the highest and the lowest. A period of " +
                 span_text(kSmoothSteps * *step) + " or more gives it " + std::to_string(kSmoothSteps) +
                 input_flow_.as_it_is,
-            owner_of(variable));
+            owner_of(var));
     }
     return false;
 }
 
-void Reader::check_square(std::size_t variable, const std::string& what, std::size_t line, bool quiet,
+void Reader::check_square(std::optional<std::size_t> variable, const std::string& what, std::size_t line, bool quiet,
                           const detail::Periodic& periodic, double duty)
 {
     if (check_period(variable, what, line, quiet, periodic.period))
     {
         return;
     }
-    const std::int64_t step = scenario_.participants[scenario_.variables[variable].participant].step.count();
+    const std::size_t var = *variable;
+    const std::int64_t step = scenario_.participants[scenario_.variables[var].participant].step.count();
     const std::int64_t period = periodic.period.count();
     if (period % step != 0)
     {
         add(config::Severity::Warning, "scenario-wave-duty", line,
             what + " has a period of " + span_text(periodic.period) + ", which is not a multiple of " +
-                step_of(variable) +
+                step_of(var) +
                 ": the ECU sees high and low times that change from period to period. Make the period a multiple of " +
                 span_text(SimDuration{step}) + input_flow_.as_it_is,
-            owner_of(variable));
+            owner_of(var));
         return;
     }
     const std::int64_t high = signal::square_high_time(periodic.period, duty).count();
@@ -427,24 +425,25 @@ void Reader::check_square(std::size_t variable, const std::string& what, std::si
     {
         add(config::Severity::Warning, "scenario-wave-duty", line,
             what + " is high for " + span_text(SimDuration{high}) + " of each period of " + span_text(periodic.period) +
-                " (duty " + number_text(duty) + " %), but " + takes_inputs(variable) + ": the ECU sees it high for " +
+                " (duty " + number_text(duty) + " %), but " + takes_inputs(var) + ": the ECU sees it high for " +
                 span_text(SimDuration{seen}) + " of each period (" +
                 rounded_text(100.0 * static_cast<double>(seen) / static_cast<double>(period)) +
                 " %). Make the high time (period x duty / 100) a multiple of " + span_text(SimDuration{step}) +
                 input_flow_.as_it_is,
-            owner_of(variable));
+            owner_of(var));
     }
 }
 
-void Reader::check_span(std::size_t variable, const std::string& what, std::size_t line, bool quiet, SimDuration span,
-                        const std::string& is, const std::string& sees, const std::string& make)
+void Reader::check_span(std::optional<std::size_t> variable, const std::string& what, std::size_t line, bool quiet,
+                        SimDuration span, const std::string& is, const std::string& sees,
+                        const std::function<std::string(SimDuration)>& make)
 {
     const auto step = sampling(variable, what, line, quiet);
     if (step && span < *step)
     {
         add(config::Severity::Warning, "scenario-wave-undersampled", line,
-            what + " " + is + " " + step_of(variable) + ": " + sees + ". " + make + input_flow_.as_it_is,
-            owner_of(variable));
+            what + " " + is + " " + step_of(*variable) + ": " + sees + ". " + make(*step) + input_flow_.as_it_is,
+            owner_of(*variable));
     }
 }
 
@@ -591,7 +590,7 @@ std::int64_t Reader::read_wave(const YamlNode& node, ScenarioStep& step, StepRea
             continue; // yaml-duplicate-key already emitted
         }
         const std::size_t absentBefore = state.absent.size();
-        const auto v = variable(entry, state.absent);
+        const auto v = variable(entry, state);
         const YamlNode& child = *entry.value;
         if (!v)
         {
@@ -610,16 +609,18 @@ std::int64_t Reader::read_wave(const YamlNode& node, ScenarioStep& step, StepRea
     return longest;
 }
 
-bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Parts& top_parts, std::size_t v,
-                        const std::string& what, std::size_t line, const std::optional<std::int64_t>& time, bool quiet,
-                        bool& good, ScenarioMotion& out, std::string& text, std::optional<std::int64_t>& length,
-                        bool& wantsFor, std::string& noAround, std::optional<double>& swing, MakeShape& make,
-                        StepReadState* state)
+bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Parts& top_parts,
+                        std::optional<std::size_t> v, const std::string& name, const std::string& what,
+                        std::size_t line, const std::optional<std::int64_t>& time, bool quiet, bool& good,
+                        ScenarioMotion& out, std::string& text, std::optional<std::int64_t>& length, bool& wantsFor,
+                        std::string& noAround, std::optional<double>& swing, MakeShape& make, StepReadState* state)
 {
     const Parts* top = &top_parts;
-    const ScenarioVariable& var = scenario_.variables[v];
-    const std::string name = var.text;
-    const bool isBool = var.type == control::ValueType::Bool;
+    const bool isBool = v && scenario_.variables[*v].type == control::ValueType::Bool;
+    if (!v && shape != "sine" && shape != "triangle" && shape != "sawtooth" && shape != "square" && shape != "noise")
+    {
+        return false;
+    }
     static const std::map<std::string, std::vector<std::string>> kShapeKeys = {
         {"sine", {"amplitude", "period_ms", "frequency_hz", "phase_deg"}},
         {"triangle", {"amplitude", "period_ms", "frequency_hz", "phase_deg"}},
@@ -729,10 +730,14 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (levels)
         {
+            if (!v)
+            {
+                return false;
+            }
             if (need("low", "the value while it is low") && need("high", "the value while it is high"))
             {
-                low = level(*parts->at("low"), v, "low", "the square", state);
-                high = level(*parts->at("high"), v, "high", "the square", state);
+                low = level(*parts->at("low"), *v, "low", "the square", state);
+                high = level(*parts->at("high"), *v, "high", "the square", state);
                 good = good && low && high;
                 text += low && high ? " low " + number_text(*low) + " high " + number_text(*high) : "";
             }
@@ -785,7 +790,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (need("value", "the value during the pulse"))
         {
-            value = level(*parts->at("value"), v, "value", "the pulse", state, LevelKind::NumericOrBool);
+            value = level(*parts->at("value"), *v, "value", "the pulse", state, LevelKind::NumericOrBool);
             good = good && value.has_value();
         }
         text += value ? " " + (isBool ? std::string(*value != 0.0 ? "true" : "false") : number_text(*value)) : "";
@@ -809,7 +814,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         if (length)
         {
-            check_pulse(v, what, line, quiet, std::chrono::milliseconds(*length), time);
+            check_pulse(*v, what, line, quiet, std::chrono::milliseconds(*length), time);
         }
         if (value)
         {
@@ -852,7 +857,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
             const SimDuration held = std::chrono::milliseconds(*hold);
             check_span(v, what, line, quiet, held, "changes every " + span_text(held) + ", faster than",
                        "the ECU gets only the value at the time of each of its steps; the values between are never applied",
-                       "Make hold_ms " + whole_ms(step_ns(v)) + " or more");
+                       [](SimDuration step) { return "Make hold_ms " + whole_ms(step) + " or more"; });
             make = [=, mixed = detail::seed_of_variable(*seed, name)](SimDuration) {
                 return detail::noise_shape(amplitude, held, mixed, gaussian);
             };
@@ -900,7 +905,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (fromHz && toHz)
         {
-            check_chirp(v, what, line, quiet, std::max(*fromHz, *toHz));
+            check_chirp(*v, what, line, quiet, std::max(*fromHz, *toHz));
             make = [=](SimDuration all) { return detail::chirp_shape(amplitude, *fromHz, *toHz, all, sweep); };
         }
     }
@@ -909,12 +914,12 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         std::optional<double> to;
         if (need("to", "the value it goes towards"))
         {
-            to = level(*parts->at("to"), v, "to", "the lag", state);
+            to = level(*parts->at("to"), *v, "to", "the lag", state);
             good = good && to.has_value();
         }
         if (has("from"))
         {
-            out.base = level(*parts->at("from"), v, "from", "the lag", state);
+            out.base = level(*parts->at("from"), *v, "from", "the lag", state);
             good = good && out.base.has_value();
             text += out.base ? " from " + number_text(*out.base) : "";
         }
@@ -949,7 +954,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         {
             bool b = false;
             toIsBool = is_standalone() && plain_bool(*parts->at("to"), b);
-            to = level(*parts->at("to"), v, "to", "the chatter", state, LevelKind::NumericOrBool);
+            to = level(*parts->at("to"), *v, "to", "the chatter", state, LevelKind::NumericOrBool);
             good = good && to.has_value();
         }
         if (has("from") && (isBool || toIsBool))
@@ -960,7 +965,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (has("from"))
         {
-            out.base = level(*parts->at("from"), v, "from", "the chatter", state, LevelKind::NumericOrBool);
+            out.base = level(*parts->at("from"), *v, "from", "the chatter", state, LevelKind::NumericOrBool);
             good = good && out.base.has_value();
             text += out.base ? " from " + number_text(*out.base) : "";
         }
@@ -1038,7 +1043,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
                                   " with a seed: a half to one and a half intervals), closer than"
                             : "changes every " + span_text(apart) + ", faster than",
                        "the ECU gets only the value at the time of each of its steps, so it sees some of the bounces or none",
-                       "Make interval_ms " + whole_ms(seed ? 2 * step_ns(v) : step_ns(v)) + " or more");
+                       [seed](SimDuration step) { return "Make interval_ms " + whole_ms(seed ? 2 * step : step) + " or more"; });
         }
         if (to && interval)
         {
@@ -1046,11 +1051,14 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
             make = [=](SimDuration) { return detail::chatter_shape(*to, std::chrono::milliseconds(*interval), mixed); };
         }
     }
-    for (const std::string& key : kShapeKeys.at(shape))
+    if (v)
     {
-        if (key != "from" && has(key.c_str()) && is_scalar_value(*parts->at(key)))
+        for (const std::string& key : kShapeKeys.at(shape))
         {
-            out.described.values.emplace_back(key, shape_value(*parts->at(key), v));
+            if (key != "from" && has(key.c_str()) && is_scalar_value(*parts->at(key)))
+            {
+                out.described.values.emplace_back(key, shape_value(*parts->at(key), *v));
+            }
         }
     }
     return true;
@@ -1119,8 +1127,8 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         wantsFor = false;
         noAround = "the points are the values themselves (for where it begins, start with a point at 0: [0, <value>])";
     }
-    else if (!read_shape(shape, body, *top, v, what, line, time, quiet, good, out, text, length, wantsFor, noAround,
-                         swing, make, &state))
+    else if (!read_shape(shape, body, *top, v, name, what, line, time, quiet, good, out, text, length, wantsFor,
+                         noAround, swing, make, &state))
     {
         return std::nullopt;
     }
@@ -1354,7 +1362,7 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
                    "are as little as " + span_text(apart) + " apart (at " + std::to_string(closest->first) + " ms and " +
                        std::to_string(closest->second) + " ms), closer than",
                    "the ECU gets only the value at the time of each of its steps, so it does not see every point",
-                   "Put the points " + span_text(step_ns(v)) + " or more apart");
+                   [](SimDuration step) { return "Put the points " + span_text(step) + " or more apart"; });
     }
     out.described.values.insert(
         out.described.values.begin(),

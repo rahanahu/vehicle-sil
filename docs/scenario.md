@@ -726,7 +726,7 @@ The waveforms are `sine`, `triangle`, `sawtooth`, `square` with `amplitude`, and
   - A `set` at a time between ECU steps, and the end value of a motion that ends between ECU steps, are applied in the next ECU step, before the dither write of that step's time (so the dither write is the value of that step).
 - **Inputs without a dither do not change.** How often and what is written to them does not depend on whether other inputs have a dither. A `dither` on an input that acts once per write (a request input, for example) writes it at every ECU step.
 - **Range**: if base + dither leaves the variable's range, the ECU refuses the write and the scenario fails (values are never clamped silently). The check warns when the written base ± the amplitude can leave the range (`scenario-dither-range`, see [Check](#check-check---scenario-start-of-run---scenario)).
-- **Variants**: if the variable of a `dither` step does not exist in the variant, the whole step is skipped, as with other steps. If an input declared in `inputs` does not exist, only that declaration is not used, and the note `scenario-input-skipped` says so.
+- **Variants**: if the variable of a `dither` step does not exist in the variant, the whole step is skipped, as with other steps. If an input declared in `inputs` does not exist, only that declaration is not used, and the note `scenario-input-skipped` says so. Type-independent syntax errors in `dither` and `inputs` `dither` (such as unknown keys, invalid shapes, or invalid waveform parameters) are still rejected before execution.
 - The warnings for a dither finer than the ECU step (`scenario-wave-*`) are the same as for `wave`. To silence them, write `undersampled: ok` on the input in `inputs` or in the `dither` step.
 
 ## Checking values during a ramp or wave
@@ -770,7 +770,7 @@ If a variable of the `expect` is absent in the configuration file (`absent: true
 | Where it shows | Details |
 |---|---|
 | Step text | `ramp ... over 100 ms, expect not checked: <condition>` |
-| The check's note `scenario-step-skipped` | Has the form `the ramp runs; its expect is not checked (...)`. |
+| The check's warning `scenario-mixed-absent` | Has the form `the ramp runs; its expect is not checked (...)`. Fails under `--strict`. |
 | Counts | In the result lines of the check and the run (`1 expect not checked`), in `unchecked_expects` in JSON, and in the table of `vehicle_sil_launch test` (`1 expect was not checked`). |
 | Reason | In the human-readable output, `line <line> expect not checked: <reason>` below the table. In JSON, `expect_skipped` of the step. |
 
@@ -1164,7 +1164,7 @@ steps:
 
 ### Skipping steps that use an absent variable
 
-Steps that use the following variables are skipped in the run. The check reports the note `scenario-step-skipped` for each such step; it is not an error.
+Steps that use the following variables are skipped in the run. When every variable referenced by the step is absent, the check reports the note `scenario-step-skipped`. When a step mixes present and absent variables (including a present `ramp`/`wave` whose beside-`expect` uses an absent variable, or a condition comparing a present variable with an absent variable on either side), the check reports the warning `scenario-mixed-absent` (so `--strict` rejects it before execution). Type-independent syntax errors in conditions (such as unknown keys or invalid `tolerance`/`availability` values), `set` values (non-scalar, `null`, empty string, or integer overflow), `dither` steps, and `inputs` `dither` declarations (such as unknown keys, invalid shapes, or invalid waveform parameters), as well as unknown or invalid right-hand `{ variable: ... }` references under an absent left-hand variable and errors on present variables in the same step, are still reported as errors and never masked. (For an absent variable, `ramp` and `wave` still read only their duration fields.)
 
 | Variable | Handling |
 |---|---|
@@ -1406,7 +1406,8 @@ The check lists every error; it does not stop at the first one. The exit code is
 | `scenario-samples-as-sent` | Note | The scenario has `samples: as_sent` and reads variables (values or availability): it judges with the samples as each ECU sends them. |
 | `scenario-nothing-checked` | Warning | Every checking step (`expect`, `expect_can`, `wait_until`, and `expect` beside `ramp` and `wave`) is skipped, so the scenario checks nothing. |
 | `scenario-same-time-order` | Warning | An `expect` or `wait_until` appears earlier in the file than a value-changing write (`set`, `ramp`, `wave`, `dither`) to the same variable at the same virtual time. The write is applied first, so the condition sees the written value, not the value before it (see [`expect` at the same time as `set`](#expect-at-the-same-time-as-set)). |
-| `scenario-step-skipped` | Note | The step uses a variable with `absent: true` or a variable of a participant that the variant disables, so it is skipped in the run. If only the `expect` beside a `ramp` or `wave` uses it, only that `expect` is skipped. |
+| `scenario-mixed-absent` | Warning | The step mixes present and absent variables (`absent: true` or a variant-disabled participant), so the whole step is skipped (or, when only the `expect` beside a present `ramp`/`wave` uses an absent variable, the motion runs and its `expect` is not checked). Fails under `--strict` before execution. |
+| `scenario-step-skipped` | Note | Every variable referenced by the step is absent (`absent: true` or a variant-disabled participant), so the step is skipped in the run. |
 | `scenario-can-network` | Error | `codecs[].network` or `expect_can.network` names a non-CAN network (`lin` or `ethernet`) or a network not declared in `simulation.yaml`. |
 | `scenario-codec-file` | Error | A codec file referenced by `networks[].codecs` or scenario `codecs:` cannot be read, has an invalid path, or (in scenario `codecs:`) escapes the scenario root directory. |
 | `scenario-codec` | Error | A codec file has an unsupported extension (expected `.json`, `.yaml`, `.yml`, or `.dbc`), fails parsing, or fails codec document validation. |

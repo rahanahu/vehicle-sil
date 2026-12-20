@@ -1254,9 +1254,9 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         timeline_.skipped_checks.push_back(CheckRef{step.file, line});
         ++timeline_.unchecked_checks;
         ++out_.unchecked_expects;
-        add(config::Severity::Note, "scenario-step-skipped", step.line,
-            "the " + std::string(step_kind_name(step.kind)) + " runs; its expect is not checked (" + step.text +
-                "): " + step.expect_skipped);
+        report_skip(step, state,
+                    "the " + std::string(step_kind_name(step.kind)) + " runs; its expect is not checked (" + step.text +
+                        "): " + step.expect_skipped);
     }
     else if (!state.absent.empty())
     {
@@ -1392,6 +1392,13 @@ void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::
     }
 }
 
+void Reader::report_skip(const ScenarioStep& step, const StepReadState& state, std::string message)
+{
+    const bool mixed = state.present_reference && !state.absent.empty();
+    add(mixed ? config::Severity::Warning : config::Severity::Note,
+        mixed ? "scenario-mixed-absent" : "scenario-step-skipped", step.line, std::move(message));
+}
+
 void Reader::skip(ScenarioStep& step, const StepReadState& state)
 {
     step.skipped = skip_reason(state.absent);
@@ -1400,9 +1407,9 @@ void Reader::skip(ScenarioStep& step, const StepReadState& state)
     step.overlays.clear();
     step.conditions.clear();
     ++out_.skipped;
-    add(config::Severity::Note, "scenario-step-skipped", step.line,
-        "the step is skipped (" + step.text + "): " + step.skipped +
-            "; the other steps run, also those that would need what this one does");
+    report_skip(step, state,
+                "the step is skipped (" + step.text + "): " + step.skipped +
+                    "; the other steps run, also those that would need what this one does");
 }
 
 std::string Reader::skip_reason(const std::vector<std::string>& absent) const
@@ -1464,8 +1471,17 @@ void Reader::read_set(const YamlNode& node, ScenarioStep& step, StepReadState& s
         {
             continue; // yaml-duplicate-key already emitted
         }
-        const auto v = variable(entry, state.absent);
-        if (!v || !writable(*v, entry.key_location.line, time))
+        const std::size_t absentBefore = state.absent.size();
+        const auto v = variable(entry, state);
+        if (!v)
+        {
+            if (state.absent.size() > absentBefore)
+            {
+                (void)untyped_value_of(*entry.value, entry.key, "the value");
+            }
+            continue;
+        }
+        if (!writable(*v, entry.key_location.line, time))
         {
             continue;
         }
@@ -1512,7 +1528,7 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
             continue; // yaml-duplicate-key already emitted
         }
         const std::size_t absentBefore = state.absent.size();
-        const auto v = variable(entry, state.absent);
+        const auto v = variable(entry, state);
         const YamlNode& child = *entry.value;
         if (!v)
         {

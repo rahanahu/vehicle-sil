@@ -15,6 +15,37 @@
 
 namespace vehicle_sil::scenario::reader {
 
+namespace {
+
+bool is_ordered_compare(Compare op) noexcept { return op != Compare::Eq && op != Compare::Ne; }
+
+bool is_numeric_type(control::ValueType type) noexcept
+{
+    return type == control::ValueType::Integer || type == control::ValueType::Real;
+}
+
+} // namespace
+
+bool Reader::check_ordered_numeric_variable(Compare op, const ScenarioVariable& var, const YamlNode* node,
+                                            std::size_t line)
+{
+    if (!is_ordered_compare(op) || is_numeric_type(var.type))
+    {
+        return true;
+    }
+    const std::string msg = std::string(compare_name(op)) + " compares numbers, and " + var.text + " is " +
+                            (var.type == control::ValueType::Bool ? "a bool" : "an enum") + ": use eq or ne";
+    if (node != nullptr)
+    {
+        error_at("scenario-value", *node, msg);
+    }
+    else
+    {
+        error("scenario-value", line, msg);
+    }
+    return false;
+}
+
 bool Reader::parse_unbound_variable_ref_map(const YamlNode& map_node, Compare op, const std::string& lhs_name,
                                             const std::string& key, bool emit_errors, const ScenarioVariable* lhs_var,
                                             UnboundConditionEntry& entry, const YamlNode*& var_node_out)
@@ -279,8 +310,7 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
         if (part.is_mapping())
         {
             const bool orderedOnNonNumeric =
-                lhs_var != nullptr && *op != Compare::Eq && *op != Compare::Ne &&
-                (lhs_var->type == control::ValueType::Bool || lhs_var->type == control::ValueType::Enum);
+                lhs_var != nullptr && is_ordered_compare(*op) && !is_numeric_type(lhs_var->type);
             const YamlNode* varNode = nullptr;
             const bool refOk = parse_unbound_variable_ref_map(part, *op, lhs_name, key,
                                                               emit_errors && !orderedOnNonNumeric, lhs_var, entry,
@@ -363,23 +393,18 @@ void Reader::walk_condition_param_nodes(const YamlNode& map_node,
     }
 }
 
-bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variable, const std::string& what,
-                               const std::string& prefix, StepReadState& state, std::optional<std::size_t>& rhs_out,
-                               std::string& rhs_text_out)
+const std::string* Reader::reference_name(const YamlNode& var_node, const std::string& prefix)
 {
-    rhs_out.reset();
-    rhs_text_out.clear();
-    const std::size_t varLine = var_node.location.line;
     if (has_contract_error_at(var_node))
     {
-        return false;
+        return nullptr;
     }
     if (!var_node.is_string())
     {
         error_at("value", var_node,
                  prefix + "variable must be <participant>.<variable> (e.g. " + example_variable() + "), not " +
                      shown_value(var_node));
-        return false;
+        return nullptr;
     }
     const std::string& rawText = var_node.string_value;
     if (param_at(var_node) != nullptr || rawText.find("${") != std::string::npos)
@@ -387,10 +412,35 @@ bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variabl
         error_at("scenario-param", var_node,
                  "'" + rawText +
                      "': a parameter (${...}) stands for a value, not for a variable's name: write the name out");
+        return nullptr;
+    }
+    return &rawText;
+}
+
+bool Reader::read_rhs_variable(const YamlNode& var_node, Compare op, std::optional<std::size_t> lhs_variable,
+                               const std::string& lhs_text, const std::string& what, const std::string& prefix,
+                               StepReadState& state, std::optional<std::size_t>& rhs_out, std::string& rhs_text_out)
+{
+    rhs_out.reset();
+    rhs_text_out.clear();
+    const std::string* name = reference_name(var_node, prefix);
+    if (name == nullptr)
+    {
+        return false;
+    }
+    const std::string& rawText = *name;
+    const bool untyped = !lhs_variable || is_standalone();
+    const std::string pre =
+        untyped ? (what + " of " + lhs_text)
+                : (what + " of " + lhs_text + " (" + type_name(scenario_.variables[*lhs_variable].type) + ")");
+    if (rawText == lhs_text)
+    {
+        error_at("scenario-value", var_node,
+                 pre + " compares " + lhs_text + " with itself: name another variable, or write a constant value");
         return false;
     }
     const std::size_t absentBefore = state.absent.size();
-    const auto rhs = variable_by_name(rawText, varLine, state.absent);
+    const auto rhs = step_variable(rawText, var_node.location.line, state);
     if (!rhs)
     {
         if (state.absent.size() > absentBefore)
@@ -400,24 +450,20 @@ bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variabl
         }
         return is_inspect();
     }
-    const ScenarioVariable& lhsVar = scenario_.variables[lhs_variable];
     const ScenarioVariable& rhsVar = scenario_.variables[*rhs];
-    const std::string pre =
-        is_standalone() ? (what + " of " + lhsVar.text) : (what + " of " + lhsVar.text + " (" + type_name(lhsVar.type) + ")");
-    if (*rhs == lhs_variable)
+    if (untyped)
     {
-        error_at("scenario-value", var_node,
-                 pre + " compares " + lhsVar.text + " with itself: name another variable, or write a constant value");
-        return false;
-    }
-    if (is_standalone())
-    {
+        if (!is_standalone() && !check_ordered_numeric_variable(op, rhsVar, &var_node, var_node.location.line))
+        {
+            return false;
+        }
         rhs_out = *rhs;
         rhs_text_out = rhsVar.text;
         return true;
     }
-    const bool lhsNumeric = lhsVar.type == control::ValueType::Integer || lhsVar.type == control::ValueType::Real;
-    const bool rhsNumeric = rhsVar.type == control::ValueType::Integer || rhsVar.type == control::ValueType::Real;
+    const ScenarioVariable& lhsVar = scenario_.variables[*lhs_variable];
+    const bool lhsNumeric = is_numeric_type(lhsVar.type);
+    const bool rhsNumeric = is_numeric_type(rhsVar.type);
     if (lhsNumeric != rhsNumeric || (!lhsNumeric && lhsVar.type != rhsVar.type))
     {
         error_at("scenario-value", var_node,
@@ -442,6 +488,51 @@ bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variabl
     return true;
 }
 
+bool Reader::read_condition_tolerance(const YamlNode& node, double& tolerance_out)
+{
+    record_direct_param_usage(node, ParamType::Number);
+    if (has_contract_error_at(node))
+    {
+        return false;
+    }
+    if (!plain_number(node, tolerance_out) || tolerance_out < 0)
+    {
+        error_at("value", node, "tolerance must be a number that is not negative, not " + shown_value(node));
+        return false;
+    }
+    return true;
+}
+
+std::optional<control::Availability> Reader::read_condition_availability(const YamlNode& node,
+                                                                         const std::string& lhs_text)
+{
+    record_direct_param_usage(node, ParamType::String);
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
+    std::string availText;
+    const bool isStr = plain_string(node, availText);
+    if (isStr && availText == "active")
+    {
+        return control::Availability::Active;
+    }
+    if (isStr && availText == "inactive")
+    {
+        return control::Availability::Inactive;
+    }
+    if (isStr && availText == "unknown")
+    {
+        return control::Availability::Unknown;
+    }
+    static const std::vector<std::string> kAvailabilityValues = {"active", "inactive", "unknown"};
+    const std::string guess = isStr ? config::detail::closest(availText, kAvailabilityValues) : std::string{};
+    error_at("scenario-value", node,
+             "availability of " + lhs_text + " must be active, inactive, or unknown, not " + shown_value(node) +
+                 (guess.empty() ? std::string{} : ": did you mean '" + guess + "'?"));
+    return std::nullopt;
+}
+
 void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action)
 {
     if (!node.is_mapping() || node.mapping_entries.empty())
@@ -460,81 +551,54 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
             continue; // yaml-duplicate-key already emitted
         }
         const std::size_t absentBeforeLhs = state.absent.size();
-        const auto v = variable(condEntry, state.absent);
+        const auto v = variable(condEntry, state);
         if (!v)
         {
-            for (std::size_t i = absentBeforeLhs; i < state.absent.size(); ++i)
+            const std::size_t absentAfterLhs = state.absent.size();
+            for (std::size_t i = absentBeforeLhs; i < absentAfterLhs; ++i)
             {
                 state.condition_bare_absent.insert(state.absent[i]);
             }
-            continue;
+            if (absentAfterLhs == absentBeforeLhs)
+            {
+                continue;
+            }
         }
-        const control::ValueType lhsType = scenario_.variables[*v].type;
-        const std::string lhsText = scenario_.variables[*v].text;
+        const bool untyped = !v || is_standalone();
+        const std::string lhsText = v ? scenario_.variables[*v].text : name;
 
         const UnboundConditionEntry parsed =
             parse_unbound_condition_entry(*condEntry.value, name, /*emit_errors=*/true,
-                                          is_standalone() ? nullptr : &scenario_.variables[*v]);
+                                          untyped ? nullptr : &scenario_.variables[*v]);
 
         ScenarioCondition condition;
-        condition.variable = *v;
-        condition.line = condEntry.key_location.line;
+        if (v)
+        {
+            condition.variable = *v;
+            condition.line = condEntry.key_location.line;
+        }
         std::vector<std::string> rhsTexts;
         std::vector<std::string> condAbsent;
         bool good = parsed.valid;
 
         double tolerance = 0.0;
-        if (parsed.tolerance_node != nullptr)
+        if (parsed.tolerance_node != nullptr && !read_condition_tolerance(*parsed.tolerance_node, tolerance))
         {
-            record_direct_param_usage(*parsed.tolerance_node, ParamType::Number);
-            if (has_contract_error_at(*parsed.tolerance_node))
-            {
-                good = false;
-            }
-            else if (!plain_number(*parsed.tolerance_node, tolerance) || tolerance < 0)
-            {
-                error_at("value", *parsed.tolerance_node,
-                         "tolerance must be a number that is not negative, not " + shown_value(*parsed.tolerance_node));
-                good = false;
-            }
+            good = false;
         }
 
         if (parsed.availability_node != nullptr)
         {
             const YamlNode& availNode = *parsed.availability_node;
-            record_direct_param_usage(availNode, ParamType::String);
-            if (has_contract_error_at(availNode))
+            if (const auto avail = read_condition_availability(availNode, lhsText))
             {
-                good = false;
+                condition.availability = *avail;
             }
             else
             {
-                std::string availText;
-                const bool isStr = plain_string(availNode, availText);
-                if (isStr && availText == "active")
-                {
-                    condition.availability = control::Availability::Active;
-                }
-                else if (isStr && availText == "inactive")
-                {
-                    condition.availability = control::Availability::Inactive;
-                }
-                else if (isStr && availText == "unknown")
-                {
-                    condition.availability = control::Availability::Unknown;
-                }
-                else
-                {
-                    static const std::vector<std::string> kAvailabilityValues = {"active", "inactive", "unknown"};
-                    const std::string guess = isStr ? config::detail::closest(availText, kAvailabilityValues) : std::string{};
-                    error_at("scenario-value", availNode,
-                             "availability of " + lhsText + " must be active, inactive, or unknown, not " +
-                                 shown_value(availNode) +
-                                 (guess.empty() ? std::string{} : ": did you mean '" + guess + "'?"));
-                    good = false;
-                }
+                good = false;
             }
-            if (condition.availability.has_value() && is_bound())
+            if (v && condition.availability.has_value() && is_bound())
             {
                 const CatalogParticipant* cp =
                     *v < variables_.catalog_participants.size() ? variables_.catalog_participants[*v] : nullptr;
@@ -576,39 +640,45 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
             }
         }
 
+        std::set<const YamlNode*> visitedRefNodes;
         for (const UnboundComparison& cmp : parsed.comparisons)
         {
-            const bool ordered = cmp.op != Compare::Eq && cmp.op != Compare::Ne;
-            if (ordered && (lhsType == control::ValueType::Bool || lhsType == control::ValueType::Enum))
+            const bool ordered = is_ordered_compare(cmp.op);
+            if (!untyped && !check_ordered_numeric_variable(cmp.op, scenario_.variables[*v], nullptr, cmp.line))
             {
-                error("scenario-value", cmp.line,
-                      cmp.key + " compares numbers, and " + lhsText + " is " +
-                          (lhsType == control::ValueType::Bool ? "a bool" : "an enum") + ": use eq or ne");
                 good = false;
                 continue;
             }
             if (cmp.rhs_kind == UnboundRhsKind::VariableRef)
             {
+                if (cmp.rhs_node != nullptr)
+                {
+                    visitedRefNodes.insert(cmp.rhs_node);
+                }
                 const bool shorthandRef = cmp.key == "variable";
                 const std::string what = shorthandRef ? std::string("the value") : cmp.key;
                 const std::string prefix = shorthandRef ? (name + ": ") : (name + ": " + cmp.key + ": ");
                 std::optional<std::size_t> rhsIdx;
                 std::string rhsText;
                 const std::size_t absentBefore = state.absent.size();
-                if (cmp.rhs_node == nullptr || !read_rhs_variable(*cmp.rhs_node, *v, what, prefix, state, rhsIdx, rhsText))
+                if (cmp.rhs_node == nullptr ||
+                    !read_rhs_variable(*cmp.rhs_node, cmp.op, v, lhsText, what, prefix, state, rhsIdx, rhsText))
                 {
                     good = false;
                     continue;
                 }
-                condition.all.push_back(
-                    ScenarioComparison{cmp.op, control::Value{}, cmp.op == Compare::Near ? tolerance : 0.0, rhsIdx});
-                rhsTexts.push_back(std::move(rhsText));
-                for (std::size_t i = absentBefore; i < state.absent.size(); ++i)
+                if (v)
                 {
-                    condAbsent.push_back(state.absent[i]);
+                    condition.all.push_back(
+                        ScenarioComparison{cmp.op, control::Value{}, cmp.op == Compare::Near ? tolerance : 0.0, rhsIdx});
+                    rhsTexts.push_back(std::move(rhsText));
+                    for (std::size_t i = absentBefore; i < state.absent.size(); ++i)
+                    {
+                        condAbsent.push_back(state.absent[i]);
+                    }
                 }
             }
-            else if (is_standalone() && ordered)
+            else if (untyped && ordered)
             {
                 const std::string what = cmp.key;
                 record_direct_param_usage(*cmp.rhs_node, ParamType::Number);
@@ -626,9 +696,20 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
                     good = false;
                     continue;
                 }
-                condition.all.push_back(
-                    ScenarioComparison{cmp.op, control::Value{num}, cmp.op == Compare::Near ? tolerance : 0.0});
-                rhsTexts.emplace_back();
+                if (v)
+                {
+                    condition.all.push_back(
+                        ScenarioComparison{cmp.op, control::Value{num}, cmp.op == Compare::Near ? tolerance : 0.0});
+                    rhsTexts.emplace_back();
+                }
+            }
+            else if (!v)
+            {
+                const std::string what = cmp.key.empty() ? std::string("the value") : cmp.key;
+                if (!untyped_value_of(*cmp.rhs_node, lhsText, what))
+                {
+                    good = false;
+                }
             }
             else
             {
@@ -643,6 +724,22 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
                     ScenarioComparison{cmp.op, *value, cmp.op == Compare::Near ? tolerance : 0.0});
                 rhsTexts.emplace_back();
             }
+        }
+
+        if (!v)
+        {
+            for (const YamlMapEntry* ref : parsed.variable_ref_entries)
+            {
+                if (ref->value == nullptr || visitedRefNodes.count(ref->value.get()) > 0)
+                {
+                    continue;
+                }
+                std::optional<std::size_t> rhsIdx;
+                std::string rhsText;
+                (void)read_rhs_variable(*ref->value, Compare::Eq, v, lhsText, "the value", name + ": ", state, rhsIdx,
+                                        rhsText);
+            }
+            continue;
         }
 
         if (good)

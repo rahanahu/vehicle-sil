@@ -323,8 +323,14 @@ Command RunControls::submit_dynamic_scenario(const DynamicScenarioRequest& reque
     }
     if (!prepared.error.empty() || !prepared.check || !prepared.check->scenario)
     {
-        return refuse(reason::kScenarioCheckFailed,
-                      prepared.error.empty() ? std::string("the dynamic scenario check failed") : prepared.error);
+        Command out = Command::refused(
+            reason::kScenarioCheckFailed,
+            prepared.error.empty() ? std::string("the dynamic scenario check failed") : std::move(prepared.error),
+            "run_scenario", request.command_id);
+        out.findings = std::move(prepared.findings);
+        out.findings_file = std::move(prepared.findings_file);
+        detail::TimeCommandsAccess::record_refused_command(time_, out, source);
+        return out;
     }
 
     const std::uint64_t scenario_id = next_scenario_id_ + 1;
@@ -336,7 +342,7 @@ Command RunControls::submit_dynamic_scenario(const DynamicScenarioRequest& reque
         [&] {
             if (dynamic_handler_->on_start)
             {
-                dynamic_handler_->on_start(scenario_id, request.command_id, *prepared.check);
+                dynamic_handler_->on_start(scenario_id, request.command_id, *prepared.check, prepared.findings);
             }
         },
         refused);

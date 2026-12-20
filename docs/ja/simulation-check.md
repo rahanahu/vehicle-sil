@@ -289,6 +289,7 @@
 | `j1939-node-unsupported` | ほかの規則は、行が与えるはずの値で見ます（照合が自分で当てます）。実行ファイルを作り直した後に残る指摘と同じものが出ます。その participant には `j1939-node-changed` を出しません。 |
 | `j1939-node-changed` | 変わるノードごとに、コードの値と新しい値を並べます。照合は、古い値に頼っているものを見られません。古いアドレスをコードに書いているほかの ECU（宛先や、送り手の見分け）、古い NAME の全体で探すほかの ECU、ECU 自身のコードの定数（フィルター、送るデータの中の値）です。全部の行がコードと同じ値になる participant と、無効にした participant には出しません。コードで空いているアドレスを取るノードには、アドレスについての文を付けません。 |
 | `network-map-not-checked` | 指摘の文は、その実行で `run` が追加する引数を書きます。引数は、選んだ機種と `--disable` を当てた後の設定で決まり、追加する引数のない participant には出しません。`run` は `--map-network` を追加するので、ecu_main でない実行ファイルは、起動のときに引数のエラーで終わります。 |
+| `scenario-mixed-absent` | 警告: 実在する変数と不在の変数が同じ手順に混在してスキップ（または併記 `expect` が未検査）になります。`--strict` では実行前に失敗します（[scenario.md](scenario.md#ない変数を使う手順のスキップ) の「ない変数を使う手順のスキップ」）。 |
 | `scenario-nothing-checked` | シナリオは、何も確認せずに通ります（[scenario.md](scenario.md) の「機種とパラメーター」）。 |
 | `scenario-samples-unsupported` | 実行は、その実行ファイルを引数なしで起動します。その ECU がステップより粗い頻度で値を送信していれば、実行は最初のステップの前に `scenario-not-observed` で失敗します（[scenario.md](scenario.md#ecu-が値を送る頻度samples) の「ECU が値を送る頻度」）。 |
 | `usage` | 機種を書いた設定ファイルに `--variant` がない、ない機種の名前、シナリオにない名前の `--param`、`--after-scenario` の不正な組み合わせ（`--scenario` なしの `--after-scenario pause`、または `pause` と `--stop-at-ms` の併用）、`--flag=<value>` の不正な真偽値、重複フラグも含みます。 |

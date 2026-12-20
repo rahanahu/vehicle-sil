@@ -48,7 +48,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `outside` | `--connect` のある実行で、ブリッジの数が変わったとき（ネットワークごとに 1 秒に 1 回まで） | `network`、`to_outside`、`from_outside` |
 | `fault` | CAN 選択通信障害ルールのある実行でルール別実績を通知するとき（実行ウィンドウ内、`result` より前） | `index`、`placement`、`network`、`participant`、`controller`（指定時）、`direction`、`requested_start_ms`、`requested_end_ms`、`effective_start_ms`、`effective_end_ms`、`end_reason`、`drop_counts`、`matched_controllers` |
 | `finding` | 実行の指摘が決まったとき | 結果の `findings[]` の 1 つと同じキー |
-| `scenario_start` | 動的 `run_scenario` コマンドでシナリオが始まったとき | `id`、`scenario_id`、`file`、`name`、`case`（指定時）、`steps`、`end_ms`、`params`（設定時） |
+| `scenario_start` | 動的 `run_scenario` コマンドでシナリオが始まったとき | `id`、`scenario_id`、`file`、`name`、`case`（指定時）、`steps`、`end_ms`、`params`（設定時）、`findings` |
 | `scenario_step` | `--scenario` または実行中の動的シナリオの手順が始まったとき、決まったとき | `scenario_id`（動的シナリオのみ）、結果の `scenario.steps[]` の 1 つと同じキー（`failure` を除く） |
 | `scenario_result` | 動的シナリオが終わったとき（成功・失敗・未完了） | `scenario_id`、`scenario` |
 | `time` | 仮想時間が進んだとき、別の時刻で一時停止したとき、遅れているとき | `sim_ms`、`actual_speed`、`late_steps`、`max_late_ms`、`slipped_ms`、`late_ms` |
@@ -162,6 +162,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `steps` | 展開されたシナリオ手順の数（飛ばした手順も含み、シナリオ要約の `steps` と一致します） |
 | `end_ms` | シナリオ開始からの実効終了仮想時刻（ミリ秒）、または `null` |
 | `params` | パラメーターが設定されている場合のみ存在: `{ "name", "value", "from" }` の配列 |
+| `findings` | C++ のシナリオ読込み・照合の指摘配列（`check --json` の `findings[]` と同じ形式で、`scenario-mixed-absent`・`scenario-step-skipped`・`scenario-wave-undersampled` 等を含む。指摘がないときは `[]`） |
 
 `scenario_result` は、動的シナリオが終わったとき（成功・失敗・未完了）に書きます。
 
@@ -200,6 +201,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `at_ms` | 受け付けた `step`、`run_until` と、時刻つきの `pause` にだけあります。`step` では、その step の後に止まる仮想時刻で、受け付けた時点で決まります（どこから数えるかは「標準入力のコマンド」を見てください）。ほかの 2 つでは、頼んだ仮想時刻（タイムステップの倍数に切り上げたもの）。その時刻がすでに過ぎている場合を除き、止まる時刻です（「標準入力のコマンド」を見てください） |
 | `id` | 標準入力の行の `id` をそのまま返します（行になければ `null`。ほかの `source` でも `null`） |
 | `time_epoch` | 実行内で判定したコマンドにあります: コマンドの適用または拒否後の 0 以上の単調増加する時間エポック（`uint64`）。実行の外で拒否したコマンドでは省略されます |
+| `findings` | 拒否されたコマンドに指摘がある場合のみ存在（`--strict` 警告を含む `run_scenario` の `scenario-check-failed` 等）: `check --json` と同じ `severity`・`code`・`file`・`line`・`message` を持つ C++ 指摘配列 |
 
 `command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の整数）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。相対 `step` は（`if_time_epoch` の有無、標準入力・Control Server を問わず）実際に一時停止中または開始前の初期保持（`holding`）のときだけ受け付け、未来の一時停止予約（`pause_target > now`）がある場合は副作用なしで `future-pause` で拒否します。停止要求の受理後は、最新の `if_time_epoch` を指定しても時間のコマンドと `run_scenario` は `not-running` で拒否されます（追加の `stop` は引き続き受け付けます）。
 
@@ -246,12 +248,12 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 `paused`:
 
-`paused` が `true` の `state` は、ふつう、止まった後に書きます。`--start-paused` の最初のものも、時刻 0 で止まってから書くので、結果の `paused_ms` は、このイベントより前から数えています。例外は次の 2 つです。どちらも、止まる予定の時刻に着いているのに、まだ止まっていない間に `true` を書きます。このときの `paused_ms` は、実際に止まってから数えます。
+`state` の `paused` が `true` でも、まだ停止していないことがあります。結果の `paused_ms` は実際に止まってから数えます。
 
-- 始まった後 2 秒たっても、時刻 0 で止まらなかったとき（待つのをやめて書きます）。
-- 動いている間に、時刻を指定した `pause` や `run_until` が今の時刻以下を指していて、次のタイムステップで止まるとき。
+- Control Server なしの `--start-paused` では、コントローラーが 0 ms で止まる前にランチャーが `phase: "running"` を通知することがあります。ランチャーは最初の `time` を書く前に、この停止を最長 2 秒待ちます。`running` の通知とその `state` はこの待機より先です。
+- 動いている間に、時刻を指定した `pause` や `run_until` が今の時刻以下を指していると、次のタイムステップで止まることがあります。
 
-止まっている時刻は `paused_at_ms`（ナノ秒精度の `paused_at_ns` も同じ）です。`paused` と同じ `state` にあるので、時刻を知るのに `time` のイベントは要りません。まだ止まっていない間はどちらも `null` です: シミュレーションが始まる前（`--start-paused` で、まだ時刻 0 に着いていない実行）と、上の 2 つの例外です。最初の刻みの前で保留している間（`holding` が `true`）は `0` です。止まったときに、時刻の入った `state` が続きます。`paused_at_ms` や `paused_at_ns` だけが変わったとき（ステップ実行が別の時刻で終わった）も、`state` を書きます。
+停止時刻は `paused` と同じ `state` の `paused_at_ms`（ナノ秒単位なら `paused_at_ns`）で確認できます。実際に止まるまでどちらも `null` です。最初の刻みの前で保留している間（`holding` が `true`）は、どちらも `0` です。停止時刻だけが変わったときも `state` を書きます。停止の確認に `time` イベントは要りません。
 
 `pacing`:
 
@@ -274,11 +276,11 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `min_ms`、`max_ms` | `step` にだけあります。`ms` の範囲（`ok` が `false` の間も） |
 | `min`、`max` | `speed` にだけあります。値の範囲（`ok` が `false` の間も）。`min` と `max` が同じでなければ、`"max"` も受け付けます |
 
-`ok` は「受け付けるか」の答えで、「何かが変わるか」ではありません。一時停止中も `pause` は `ok` です（受け付けて、何もしません）。`paused` が `false` でも `step` が `ok` のことがあります: `pause` を受け付けた直後でシミュレーションが止まるまでの間と、ステップを進めている間です。
+`ok` は、その操作を今受け付けるかを示します。相対 `step` を送る前に最新の `state` の `allowed.step.ok` を確認してください。`scenario_result` はシナリオの完了を知らせるもので、`step` の目標時刻への到達を保証しません。
 
 `pause`、`resume`、`step`、`run_until`、`speed`、`stop` は、標準入力のコマンドとして答えます。`write`（変数の書き込み）は Control Server のクライアントにしかないので、クライアントとして答えます。Control Server のない実行（`--control` なし）では、`write` を送る口がないので、実行の間ずっと、`ok` が `false`、理由は `no-control-server` です。クライアントの時間の呼び出しへの答えは、シナリオの間も、標準入力のコマンドへの答えと同じです。`write` は静的・動的シナリオの実行中は拒否され（`scenario-running`）、静的シナリオが `after_scenario: "pause"` で成功して引き継いだとき（`handed_over: true`）、または動的シナリオが完了して `scenario_result` を出し自由実行へ戻ったとき（`handed_over` は `false` のまま）に許可（`ok: true`）になります。
 
-シミュレーションの外につながっていて実時間を保つ実行（`--time-policy realtime`、既定）では、`pause`、`step`、`run_until` は、理由 `outside-real-time` で `ok` が `false` になります。`speed` は `min` と `max` が 1 になります（受け付けるのは速さ 1 だけです）。`--time-policy free` では、`ok` は `true` で、`caution` に `outside-not-real-time` が付きます。実行を外につないでいるものは、`check` イベントの `time_lock.because` にあります。
+シミュレーションの外につながっていて実時間を保つ実行（`--time-policy realtime`、既定）では、`pause`、`step`、`run_until` は、理由 `outside-real-time` で `ok` が `false` になります。`speed` は `min` と `max` が 1 になります（受け付けるのは速さ 1 だけです）。`--time-policy free` では、通常の受付条件を満たす操作に限り、`caution` に `outside-not-real-time` が付きます。実行を外につないでいるものは、`check` イベントの `time_lock.because` にあります。
 
 `state` を書くとき:
 
@@ -681,7 +683,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `step` を、未来の一時停止予約（`pause_target > now`）がある一時停止中に送った | 受け付けません（`future-pause`）。仮想時刻・既存予約・`time_epoch` は変わりません。 |
 | `step` か `run_until` を、controller ができる前（照合の間など）に送った | 受け付けません。 |
 | シミュレーションが終わった後（始まらなかったときも）の時間のコマンド | 受け付けません。 |
-| 一時停止しているときの `pause`、動いているときの `resume` | 受け付けて、何もしません。 |
+| 一時停止中の時刻指定なしの `pause`、進行中の `resume` | 受け付けると `time_epoch` が増え、未来の停止予約があれば解除します。 |
 | controller ができる前（照合の間など）に受けた `pause`、`resume`、`speed` | 覚えておき、controller ができたときに渡します。 |
 | ランチャーが構成ファイルを読む前に受けた時間のコマンド | 決めずに待たせます。ファイルを読んだ後に答えます（下）。 |
 | 外につながっていて実時間を保つ実行での `pause`、`step`、1 以外の `speed` | 受け付けません（`outside-real-time`）。 |

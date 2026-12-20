@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -403,11 +404,13 @@ class ServeError(LaunchError):
         reason: Optional[str] = None,
         command_id: Optional[int] = None,
         unsent: Optional[bool] = None,
+        findings: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.command_id = command_id
         self.unsent = unsent
+        self.findings: List[dict] = [copy.deepcopy(dict(f)) for f in findings] if findings else []
 
 
 def _copy_serve_error(exc: ServeError) -> ServeError:
@@ -417,7 +420,22 @@ def _copy_serve_error(exc: ServeError) -> ServeError:
         reason=exc.reason,
         command_id=exc.command_id,
         unsent=exc.unsent,
+        findings=exc.findings,
     )
+
+
+def _event_with_copied_findings(event: dict) -> dict:
+    copied = dict(event)
+    if "findings" in copied:
+        copied["findings"] = copy.deepcopy(copied["findings"])
+    return copied
+
+
+def _refusal_findings(event: Mapping[str, Any]) -> Optional[List[Mapping[str, Any]]]:
+    raw = event.get("findings")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return [f for f in raw if isinstance(f, Mapping)]
+    return None
 
 
 def _encode_ndjson(payload: Mapping[str, Any]) -> bytes:
@@ -755,6 +773,7 @@ class RunHandle:
         self._stop_reply: Optional[dict] = None
         self._stop_error: Optional[ServeError] = None
         self._stop_generation: int = 0
+        self._scenario_starts: Dict[int, dict] = {}
         self._scenario_results: Dict[int, dict] = {}
         self._unconsumed_scenario_results: collections.deque[int] = collections.deque()
         self.result: Optional[dict] = None
@@ -790,12 +809,30 @@ class RunHandle:
         if keep_logs or event.get("event") != "log":
             self._events.append(event)
 
+    def _record_scenario_start(self, event: dict) -> None:
+        sid = event.get("scenario_id")
+        if isinstance(sid, int) and not isinstance(sid, bool):
+            self._scenario_starts[sid] = _event_with_copied_findings(event)
+
     def _record_scenario_result(self, event: dict) -> None:
         sid = event.get("scenario_id")
         if isinstance(sid, int) and not isinstance(sid, bool) and sid >= 1:
             if sid not in self._scenario_results:
                 self._unconsumed_scenario_results.append(sid)
             self._scenario_results[sid] = event
+
+    def _scenario_result_with_findings(self, scenario_id: int) -> dict:
+        result_ev = dict(self._scenario_results[scenario_id])
+        start_ev = self._scenario_starts.get(scenario_id)
+        raw_findings = start_ev.get("findings") if isinstance(start_ev, Mapping) else None
+        if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes)):
+            result_ev["findings"] = [
+                copy.deepcopy(dict(f)) if isinstance(f, Mapping) else copy.deepcopy(f)
+                for f in raw_findings
+            ]
+        else:
+            result_ev["findings"] = []
+        return result_ev
 
     def run_scenario(
         self,
@@ -926,7 +963,7 @@ class RunHandle:
             with self._serve._changed:
                 while True:
                     if slot.reply is not None:
-                        start_event = slot.reply
+                        start_event = _event_with_copied_findings(slot.reply) if not wait else slot.reply
                         temp_to_delete = temp_scenario_path
                         temp_scenario_path = None
                         break
@@ -938,6 +975,7 @@ class RunHandle:
                             ev.get("message") or f"run_scenario refused ({ev.get('reason')})",
                             reason=ev.get("reason"),
                             command_id=cmd_id,
+                            findings=_refusal_findings(ev),
                         )
                     if self._result_event is not None:
                         temp_to_delete = temp_scenario_path
@@ -994,10 +1032,10 @@ class RunHandle:
                             self._unconsumed_scenario_results.remove(scenario_id)
                         except ValueError:
                             pass
-                        return self._scenario_results[scenario_id]
+                        return self._scenario_result_with_findings(scenario_id)
                 elif self._unconsumed_scenario_results:
                     sid = self._unconsumed_scenario_results.popleft()
-                    return self._scenario_results[sid]
+                    return self._scenario_result_with_findings(sid)
                 if self._result_event is not None or self._serve._ended:
                     target = f"scenario #{scenario_id}" if scenario_id is not None else "next scenario"
                     if self._result_event is not None:
@@ -1507,6 +1545,7 @@ class RunHandle:
                             ev.get("message") or f"stop refused ({ev.get('reason')})",
                             reason=ev.get("reason"),
                             command_id=cmd_id,
+                            findings=_refusal_findings(ev),
                         )
                         self._stop_error = err
                         self._stop_generation += 1
@@ -1935,8 +1974,13 @@ class Serve:
             )
             settled_reap = _capture_reap_evidence(result_payload, started_names)
         if self._on_event is not None:
+            cb_event = (
+                _event_with_copied_findings(event)
+                if event.get("event") in ("scenario_start", "command", "prepare") and "findings" in event
+                else dict(event)
+            )
             try:
-                self._on_event(dict(event))
+                self._on_event(cb_event)
             except Exception:
                 sys.excepthook(*sys.exc_info())
         with self._changed:
@@ -2013,7 +2057,7 @@ class Serve:
                             or (slot.run_id is not None and (asked_run is None or asked_run == slot.run_id))
                         )
                     ):
-                        slot.refusal = event
+                        slot.refusal = _event_with_copied_findings(event) if "findings" in event else event
                         self._pending.pop(cmd_id, None)
                     slot = None
             elif etype == "result" and run_id is None:
@@ -2064,10 +2108,11 @@ class Serve:
                             and slot.run_id == run_id
                             and (event.get("command") is None or event.get("command") == slot.kind)
                         ):
-                            slot.refusal = event
+                            slot.refusal = _event_with_copied_findings(event) if "findings" in event else event
                             self._pending.pop(cmd_id, None)
                         slot = None
                 elif etype == "scenario_start":
+                    handle._record_scenario_start(event)
                     cmd_id = event.get("id")
                     if isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
                         slot = self._pending.get(cmd_id)
@@ -2669,6 +2714,7 @@ class Serve:
                             ev.get("message") or "prepare refused",
                             reason=ev.get("reason"),
                             command_id=cmd_id,
+                            findings=_refusal_findings(ev),
                         )
                     if self._ended:
                         raise ServeError(
@@ -2718,6 +2764,7 @@ class Serve:
                             ev.get("message") or "status refused",
                             reason=ev.get("reason"),
                             command_id=cmd_id,
+                            findings=_refusal_findings(ev),
                         )
                     if self._ended:
                         raise ServeError(
@@ -2914,6 +2961,7 @@ class Serve:
                             ev.get("message") or f"run refused ({ev.get('reason')})",
                             reason=ev.get("reason"),
                             command_id=cmd_id,
+                            findings=_refusal_findings(ev),
                         )
                     if self._ended:
                         temp_to_delete = temp_request_path

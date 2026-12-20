@@ -369,7 +369,15 @@ public:
             }
             return !found.empty() || process_->poll().has_value();
         });
-        require(seen && !found.empty(), "no event with " + parts.front() + " in:\n" + text_locked() + "--- stderr ---\n" + err_);
+        if (!seen || found.empty())
+        {
+            std::string message = "no event with";
+            for (const auto& part : parts)
+            {
+                message += " " + part;
+            }
+            require(false, message + " in:\n" + text_locked() + "--- stderr ---\n" + err_);
+        }
         return found;
     }
 
@@ -384,7 +392,7 @@ public:
         require(seen && match(out_), what + ":\n" + text_locked() + "--- stderr ---\n" + err_);
     }
 
-    /// Waits until the latest "state" says paused (up to 120 s, scaled). For a pause of a simulation
+    /// Waits until the latest "state" gives a confirmed pause time (up to 120 s, scaled). For a pause of a simulation
     /// that goes. After a step or a run_until use wait_standing(): the state before the command's
     /// says paused too.
     void wait_paused()
@@ -395,7 +403,8 @@ public:
             {
                 if (contains(out_[i], "\"event\":\"state\""))
                 {
-                    return contains(out_[i], "\"paused\":true,");
+                    const auto at = value_of(out_[i], "paused_at_ms");
+                    return contains(out_[i], "\"paused\":true,") && !at.empty() && at != "null";
                 }
             }
             return false;
