@@ -167,7 +167,7 @@ try {
 - **`canMonitor.{status,start,ready,stop}` と `saveScenario(request)`**: `front.canMonitor.status(options?)`、`start(req, options?)`、`ready(options?)`、`stop(options?)` で外部 CAN モニターの検出と監視を制御します。`front.saveScenario(request)` は `POST /api/scenario` でシナリオを検証・原子的保存します（エラーは `ActionError` へ変換）。
 - **`problem` と `HttpError.detail`**: `ActionError`（ルート・`/low`）と `HttpError`（`/low`）はともに `code`（`HttpError` では `string | undefined`）および `detail`（`HttpError` では `unknown`、すなわち `this.problem?.detail` を返し、省略時または `problem === null` 時は `undefined`）を持ち、サーバーの構造化エラー詳細を参照できます。
 - **生 `SessionView` へのアクセス（`getLowClient(front).session.session.get()`）**: `@vehicle-sil/gui-client/low` から `getLowClient` を読み込み、`getLowClient(front).session.session.get()`（または `session.subscribe(...)`）で生 `SessionView | null`（ログ、participant 状態/PID/終了コード、シナリオ手順詳細、`timelineUrl`、`intent`、`launcherState?.allowed`）を参照できます（サーバー単位の `allowed` は `session.allowed.get()`）。
-- **ステップ 0 パラメーター・ステージング（`options.parameters`）**: `front.run.start(intent?, { parameters })` の呼び出しごとに `role: "parameter"` 変数の値を指定します。読み込み済みメタデータに対して `role === "parameter"` を検証し、`parameters` が非空のときは内部で `start_paused: true` で起動して `t=0` の `holding` 中に適用・キュー（`run.staged_operation`）し、呼び出し元が明示的に `start_paused: true` を指定していない限り自動で `resume()` します。Step-0 パラメーターとシナリオ実行は併用できません（`ActionError('staged-parameters-with-scenario', ..., 'refused')`。シナリオの上書きには `intent.params` を使うか、`sweep()` でシナリオなしの `runUntilMs` + `measure` を使ってください）。
+- **ステップ 0 パラメーター・ステージング（`options.parameters`）**: `front.run.start(intent?, { parameters })` の呼び出しごとに `role: "parameter"` 変数の値を指定します。`parameters` が非空のときは内部で `start_paused: true` で起動し、C++ が証明した初期カタログ（`initial.ready`）と実際の初期保持（`paused && holding && paused_at_ns === 0n`）が同時に成立するまで待機したうえで、書き込み前に全件を検証します。対象は必須の制御対象 ECU（`step0_eligible: true`）に限られ、optional・無効・制御非対応の participant は変数名誤り（`unknown-variable`）とは区別して `not-step0-target` で拒否し、バッチ内に 1 件でも不正があれば書き込み POST はゼロです。続いて一括書き込みを 1 回だけ送り、`all_queued: true` と有効な `seq` の両方で**受付**（キュー投入。**適用**は最初のステップ）を確認した後、`start_paused: true` が明示されていなければ 1 回だけ自動再開して適用完了まで待ちます。部分受付（`write-not-queued`）・応答消失・`initial.failed`（`not-ready`）では自動再開・自動再送・自動停止を一切行わないため、実行状態と `error.operation` を確認し、実行を停止して新しい実行でやり直してください。初期設定中に別タブや外部クライアントから同じ実行の時間を並行操作する使い方は保証外です。Step-0 パラメーターとシナリオ実行は併用できません（`ActionError('staged-parameters-with-scenario', ..., 'refused')`。シナリオの上書きには `intent.params` を使うか、`sweep()` でシナリオなしの `runUntilMs` + `measure` を使ってください）。
 - **逐次パラメータースイープ（`front.sweep(cases, options?)`）**: ケースごとのステップ 0 `parameters`、任意の `runUntilMs` / `collect` / `measure` フック、および `AbortSignal` 中断に対応した連続実行を行い、中断・エラー時も購読リークなく `SweepCaseResult[]`（`run_id`、`timeline_url`、`values`、`output`、`error`）を収集します。`continueOnError: true` を指定した場合、`staged-parameters-with-scenario` の事前拒否はそのケースの `SweepCaseResult`（`ok: false`、`result: null`、`error: ActionError`）として記録されたうえで後続ケースが続行されます。
 
 ### 変数 1 つを扱う（`client.variable(ref)`）
@@ -318,7 +318,7 @@ try {
 
 ### 2. 新規 Run の実停止点を待つ
 
-新規 Run の実停止点と変数の準備状況を確認してから操作するときは、`start_paused: true` と `waitUntil: 'ready'` を指定します。
+新規 Run の実際の初期停止点（`paused`・`holding`・`paused_at_ns === 0n`）と C++ 証明済みの初期変数カタログ（`initial.ready`）を確認してから操作するときは、`start_paused: true` と `waitUntil: 'ready'` を指定します。独自の `sleep()`・ポーリング・再試行は不要です（Step 0 前の値は `waiting` のままが正常な場合があります）。
 
 ```ts
 import { connect } from '@vehicle-sil/gui-client';

@@ -102,6 +102,7 @@ describe('discoverPeerBusGates & discoverBusGateNetworks', () => {
       {
         name: 'Gateway',
         connected: true,
+        step0_eligible: true,
         variables: [
           boolVar('ecu.connected'),
           boolVar('engine.flag', { builtin: false }),
@@ -119,6 +120,7 @@ describe('discoverPeerBusGates & discoverBusGateNetworks', () => {
       {
         name: 'Sensor',
         connected: false,
+        step0_eligible: true,
         variables: [
           boolVar('ecu.connected'),
           boolVar('ecu.bus.CAN_A.connected'),
@@ -134,6 +136,7 @@ describe('discoverPeerBusGates & discoverBusGateNetworks', () => {
       {
         name: 'PlainEcu',
         connected: true,
+        step0_eligible: true,
         variables: [boolVar('ecu.connected')],
       },
     ];
@@ -357,6 +360,7 @@ describe('busGateWritesForMode', () => {
       {
         name: 'Standalone',
         connected: true,
+        step0_eligible: true,
         variables: [
           boolVar('ecu.bus.CAN1.connected'),
           boolVar('ecu.bus.CAN1.tx'),

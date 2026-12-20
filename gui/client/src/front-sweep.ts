@@ -477,7 +477,7 @@ export async function runFrontSweep<T = unknown>(
         run = await front.run.start(startIntent, {
           ...(caseFile !== undefined ? { file: caseFile } : {}),
           ...(mergedParams !== undefined ? { parameters: mergedParams } : {}),
-          waitUntil: 'accepted',
+          waitUntil: 'ready',
           ...waitOpts,
         });
         bindCollectedToRun(run);
@@ -485,7 +485,6 @@ export async function runFrontSweep<T = unknown>(
           ? run.staged_operation.applied({ ...waitOpts, allowPausedWait: true })
           : null;
         stagedAppliedPromise?.catch(() => undefined);
-        await run.ready(waitOpts);
         const minFrameGen = currentValuesFrameGen(low.variables);
         const runUntilPromise = run.time.runUntil(item.runUntilMs, waitOpts);
         let stepWindow: Awaited<typeof runUntilPromise>;

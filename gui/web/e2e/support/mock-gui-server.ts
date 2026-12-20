@@ -46,6 +46,7 @@ export interface MockVarDef {
 export interface MockPeer {
   name: string;
   connected: boolean;
+  step0Eligible?: boolean;
   variables: MockVarDef[];
 }
 
@@ -408,10 +409,11 @@ export class MockGuiServer {
 
   private variablesSummary() {
     if (this.runId === null || this.runState === 'none') {
-      // Protocol 6 has no `off`: a run that is not running yet is still connecting to its Control Server
+      // Protocol 7 has no `off`: a run that is not running yet is still connecting to its Control Server
       return {
         state: 'connecting',
         reason: null,
+        initial: { state: 'pending' },
         peers: [],
         peers_omitted: 0,
         variables_omitted: 0,
@@ -422,9 +424,11 @@ export class MockGuiServer {
     return {
       state: this.runState === 'ended' ? 'ended' : 'ready',
       reason: null,
+      initial: { state: 'ready' },
       peers: this.peers.map((p) => ({
         name: p.name,
         connected: p.connected,
+        step0_eligible: p.step0Eligible ?? true,
         variables: p.variables.map(fullVarDef),
       })),
       peers_omitted: 0,
@@ -503,7 +507,7 @@ export class MockGuiServer {
   private sendHello(ws: WebSocket): void {
     this.sendSeq(ws, {
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.13.0',
       instance: this.instance,
       runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
@@ -727,7 +731,7 @@ export class MockGuiServer {
 
     if (path === '/api/app' && req.method === 'GET') {
       this.sendJson(res, 200, {
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.13.0',
         instance: this.instance,
         root: '/mock',
@@ -762,6 +766,7 @@ export class MockGuiServer {
               'time-commands',
               'control-links',
               'control-server',
+              'initial-control-v1',
               'scenario',
               'timeline',
               'can-live',

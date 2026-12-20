@@ -27,7 +27,7 @@ import {
 
 const FEATURES =
   'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,scenario,' +
-  'control-server,scenario-control,scenario-end-ms,scenario-handover,scenario-cases,scenario-templates';
+  'control-server,initial-control-v1,scenario-control,scenario-end-ms,scenario-handover,scenario-cases,scenario-templates';
 const shots = process.env['VEHICLE_SIL_GUI_SHOTS'];
 
 let root: string;

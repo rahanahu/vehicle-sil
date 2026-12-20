@@ -94,7 +94,7 @@ if (front.run.current()) {
   await front.run.stop();
 }
 
-// Start paused at virtual time 0 and wait for confirmed pause + variable catalog readiness.
+// Start paused at virtual time 0 and wait for confirmed initial holding + C++-proven initial catalog readiness.
 const run = await front.run.start({ start_paused: true }, { waitUntil: 'ready' });
 await inputs.step(10, inputs.capture()); // or run.time.step(10) when no ManualInputs owns the panel
 await inputs.resume(inputs.capture());
@@ -102,6 +102,7 @@ await front.time.setSpeed(5); // or 'max'
 await front.time.pause();
 ```
 
+- **Step-0 initial parameters (`options.parameters` / `LaunchDraft.stageParameters`)**: Only required controllable ECUs (`step0_eligible === true`) are eligible targets; optional, disabled, or non-controllable participants are rejected before any write (`not-step0-target`, distinct from `unknown-variable`), and any invalid item in a batch issues zero writes. Staging distinguishes **receipt** (`all_queued === true` + valid `seq`) from **application** (which happens at the first step after resume or first `step()`). On partial receipt (`write-not-queued`), lost write/resume response, or post-start catalog failure (`not-ready`), the client never auto-resumes, auto-resends, or auto-stops—inspect the run state and `error.operation`, stop the run, and start a fresh run. Concurrent time commands from another tab or external client during Step-0 staging are outside the guarantee.
 - **Teardown**: Call `inputs.close()` (and every unsubscribe function returned by `watch()`) when removing a screen or component. **Never call `front.close()` on a shared or borrowed `Front`** (such as `session.front`); call `close()` only on a dedicated handle returned by `connect(serverUrl, ...)` or `createFront(...)` that your code owns.
 - **Desktop input**: Capture `inputs.capture()` (or `lifetime.capture()` on a `RunInputLifetime`) at gesture start (`pointerdown` / `keydown`) rather than `click`, and pass that pin on commit so a run replacement mid-gesture cannot hit the new run. For `<form>` text inputs, keep the captured pin across input `blur` until `submit` completes (clicking a Submit button blurs the input first), and return early on custom preset buttons when `aria-disabled="true"` or the control is not editable.
 

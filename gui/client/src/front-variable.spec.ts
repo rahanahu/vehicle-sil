@@ -46,10 +46,12 @@ describe('the front door: a variable', () => {
           variables: {
             state: 'ready',
             reason: null,
+            initial: { state: 'ready' },
             peers: [
               {
                 name: 'Engine',
                 connected: true,
+                step0_eligible: true,
                 variables: [
                   {
                     name: 'engine.offset',
@@ -135,10 +137,12 @@ describe('the front door: a variable', () => {
             variables: {
               state: 'ready',
               reason: null,
+              initial: { state: 'ready' },
               peers: [
                 {
                   name: 'Gearbox',
                   connected: true,
+                  step0_eligible: true,
                   variables: [
                     {
                       name: 'gear.mode',
@@ -285,16 +289,19 @@ describe('the front door: a variable', () => {
         variables: {
           state: 'ready',
           reason: null,
+          initial: { state: 'ready' },
           peers: [
             {
               name: 'Engine',
               connected: true,
+              step0_eligible: true,
               variables: [
                 {
                   name: 'engine.offset',
                   type: 'real',
                   role: 'input',
                   writable: true,
+                  availability: 'active',
                   unit: 'rpm',
                   min: null,
                   max: null,
@@ -308,6 +315,7 @@ describe('the front door: a variable', () => {
           peers_omitted: 0,
           variables_omitted: 0,
           operations: [],
+          operations_from_seq: 0,
         },
       });
       const variable = rig.front.variable(named);
@@ -609,16 +617,19 @@ describe('the front door: a variable', () => {
           variables: {
             state: 'ready',
             reason: null,
+            initial: { state: 'ready' },
             peers: [
               {
                 name: 'Engine',
                 connected: true,
+                step0_eligible: true,
                 variables: [
                   {
                     name: 'engine.offset',
                     type: 'real',
                     role: 'input',
                     writable: true,
+                    availability: 'active',
                     unit: 'rpm',
                     min: null,
                     max: null,
@@ -632,6 +643,7 @@ describe('the front door: a variable', () => {
             peers_omitted: 0,
             variables_omitted: 0,
             operations: [],
+            operations_from_seq: 0,
           },
         },
         event(stateEvent(1), '2'),
@@ -679,16 +691,19 @@ describe('the front door: a variable', () => {
         variables: {
           state: 'ready',
           reason: null,
+          initial: { state: 'ready' },
           peers: [
             {
               name: 'Engine',
               connected: true,
+              step0_eligible: true,
               variables: [
                 {
                   name: 'engine.offset',
                   type: 'real',
                   role: 'input',
                   writable: true,
+                  availability: 'active',
                   unit: 'rpm',
                   min: null,
                   max: null,
@@ -701,6 +716,7 @@ describe('the front door: a variable', () => {
                   type: 'bool',
                   role: 'input',
                   writable: true,
+                  availability: 'active',
                   unit: '',
                   min: null,
                   max: null,
@@ -713,6 +729,7 @@ describe('the front door: a variable', () => {
                   type: 'bool',
                   role: 'input',
                   writable: true,
+                  availability: 'active',
                   unit: '',
                   min: null,
                   max: null,
@@ -725,6 +742,7 @@ describe('the front door: a variable', () => {
                   type: 'bool',
                   role: 'input',
                   writable: true,
+                  availability: 'active',
                   unit: '',
                   min: null,
                   max: null,
@@ -738,6 +756,7 @@ describe('the front door: a variable', () => {
           peers_omitted: 0,
           variables_omitted: 0,
           operations: [],
+          operations_from_seq: 0,
         },
       });
 
@@ -969,10 +988,12 @@ describe('the front door: a variable', () => {
             variables: {
               state: 'ready',
               reason: null,
+              initial: { state: 'ready' },
               peers: [
                 {
                   name: 'Engine',
                   connected: true,
+                  step0_eligible: true,
                   variables: [
                     {
                       name: 'engine.offset',

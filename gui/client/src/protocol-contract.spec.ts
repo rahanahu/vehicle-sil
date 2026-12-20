@@ -467,7 +467,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       sock.open();
       sock.send({
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.7.0',
         instance: 'inst-1',
         stream_seq: 1,
@@ -752,7 +752,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       sock.open();
       sock.send({
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.7.0',
         instance: 'inst-1',
         stream_seq: 1,
@@ -852,7 +852,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     };
     const helloWithMonitor = {
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.7.0',
       instance: 'inst-1',
       stream_seq: 1,
@@ -1524,7 +1524,7 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
     // WS hello with timelines validates against ws-server.schema.json and readServerMessage.
     const helloWithTimelines = {
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.1.0',
       instance: runningResp.instance,
       stream_seq: 1,

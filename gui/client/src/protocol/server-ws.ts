@@ -107,11 +107,86 @@ export interface OperationReport {
   >;
 }
 
+/** Exact machine-readable failure codes for `VariablesSummary.initial` when `state === 'failed'`. */
+export type InitialCatalogCode =
+  | 'missing-agent'
+  | 'not-confirmed'
+  | 'incompatible'
+  | 'ended'
+  | 'catalog-limit'
+  | 'catalog-invalid'
+  | 'connection-changed'
+  | 'protocol';
+
+const INITIAL_CATALOG_CODES: ReadonlySet<string> = new Set<InitialCatalogCode>([
+  'missing-agent',
+  'not-confirmed',
+  'incompatible',
+  'ended',
+  'catalog-limit',
+  'catalog-invalid',
+  'connection-changed',
+  'protocol',
+]);
+
+/** Authoritative initial-catalog status derived by the GUI server from C++ StartCatalog proof. */
+export type InitialCatalogStatus =
+  | { readonly state: 'pending' }
+  | { readonly state: 'ready' }
+  | {
+      readonly state: 'failed';
+      readonly code: InitialCatalogCode;
+      readonly peer: string | null;
+      readonly reason: string | null;
+    };
+
+/** Strictly reads `VariablesSummary.initial`. Never falls back to `Open<T>` or defaults. */
+export const readInitialCatalogStatus: Reader<InitialCatalogStatus> = (value, path) => {
+  const f = object(value, path);
+  const state = field(f, path, 'state', string);
+  if (state === 'pending' || state === 'ready') {
+    if (f['code'] !== undefined && f['code'] !== null) {
+      throw new ProtocolError(`${path}.code`, 'absent or null when initial.state is not "failed"');
+    }
+    if (f['peer'] !== undefined && f['peer'] !== null) {
+      throw new ProtocolError(`${path}.peer`, 'absent or null when initial.state is not "failed"');
+    }
+    if (f['reason'] !== undefined && f['reason'] !== null) {
+      throw new ProtocolError(
+        `${path}.reason`,
+        'absent or null when initial.state is not "failed"',
+      );
+    }
+    return { state };
+  }
+  if (state === 'failed') {
+    const code = field(f, path, 'code', string);
+    if (!INITIAL_CATALOG_CODES.has(code)) {
+      throw new ProtocolError(`${path}.code`, 'a known InitialCatalogCode');
+    }
+    const peer = field(f, path, 'peer', nullable(nonEmptyString));
+    const reason = field(f, path, 'reason', nullable(string));
+    return {
+      state: 'failed',
+      code: code as InitialCatalogCode,
+      peer,
+      reason,
+    };
+  }
+  throw new ProtocolError(`${path}.state`, '"pending", "ready", or "failed"');
+};
+
 /** `variables` of the summary: state of the variable API, variables per participant, recent operations. */
 export interface VariablesSummary {
   state: Open<'connecting' | 'ready' | 'failed' | 'ended'>;
   reason: string | null;
-  peers: { name: string; connected: boolean; variables: VariableSummary[] }[];
+  initial: InitialCatalogStatus;
+  peers: {
+    name: string;
+    connected: boolean;
+    step0_eligible: boolean;
+    variables: VariableSummary[];
+  }[];
   peers_omitted: number;
   variables_omitted: number;
   /** Every unsettled operation (those the server keeps), and the recent operations. */
@@ -168,10 +243,12 @@ const readEnumItem: Reader<{ name: string; value: number }> = (value, path) => {
 const readVariableSummary = (value: unknown, path: string, u?: Unreadable): VariableSummary => {
   const f = object(value, path);
   return {
-    name: field(f, path, 'name', string),
+    name: field(f, path, 'name', u ? string : nonEmptyString),
     type: field(f, path, 'type', lenient(string, '', u)),
-    role: field(f, path, 'role', soft(string, 'output', u)),
-    writable: field(f, path, 'writable', soft(boolean, false, u)),
+    role: u ? field(f, path, 'role', soft(string, 'output', u)) : field(f, path, 'role', string),
+    writable: u
+      ? field(f, path, 'writable', soft(boolean, false, u))
+      : field(f, path, 'writable', boolean),
     builtin: field(f, path, 'builtin', soft(boolean, false, u)),
     unit: field(f, path, 'unit', soft(string, '', u)),
     min: field(f, path, 'min', soft(nullable(number), null, u)),
@@ -205,35 +282,66 @@ export const readVariablesReport = (
   u?: Unreadable,
 ): VariablesSummary => {
   const f = object(value, path);
-  return {
-    state: field(f, path, 'state', lenient(string, 'unknown', u)),
-    reason: field(f, path, 'reason', soft(nullable(string), null, u)),
-    peers: field(
-      f,
-      path,
-      'peers',
-      soft(
-        items((v, p) => {
-          const peer = object(v, p);
-          return {
-            name: field(peer, p, 'name', string),
-            connected: field(peer, p, 'connected', soft(boolean, false, u)),
-            variables: field(
-              peer,
-              p,
-              'variables',
-              soft(
-                items((item, ip) => readVariableSummary(item, ip, u), u),
-                [],
-                u,
-              ),
+  const initial = field(f, path, 'initial', readInitialCatalogStatus);
+  const readPeer = (v: unknown, p: string) => {
+    const peer = object(v, p);
+    const step0Eligible = field(peer, p, 'step0_eligible', boolean);
+    return {
+      name: field(peer, p, 'name', nonEmptyString),
+      connected: u
+        ? field(peer, p, 'connected', soft(boolean, false, u))
+        : field(peer, p, 'connected', boolean),
+      step0_eligible: step0Eligible,
+      variables: u
+        ? field(
+            peer,
+            p,
+            'variables',
+            soft(
+              items((item, ip) => readVariableSummary(item, ip, u), u),
+              [],
+              u,
             ),
-          };
-        }, u),
-        [],
-        u,
-      ),
-    ),
+          )
+        : field(
+            peer,
+            p,
+            'variables',
+            array((item, ip) => readVariableSummary(item, ip)),
+          ),
+    };
+  };
+  const readPeers: Reader<VariablesSummary['peers']> = u
+    ? (v, p) => {
+        if (!Array.isArray(v)) {
+          u.add(p);
+          return [];
+        }
+        const out: VariablesSummary['peers'] = [];
+        v.forEach((item, i) => {
+          const itemPath = `${p}[${i}]`;
+          if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
+            // `step0_eligible` is always strictly required on peer objects.
+            field(item as Record<string, unknown>, itemPath, 'step0_eligible', boolean);
+          }
+          try {
+            out.push(readPeer(item, itemPath));
+          } catch (error) {
+            if (!(error instanceof ProtocolError)) throw error;
+            u.add(error.path);
+          }
+        });
+        return out;
+      }
+    : array(readPeer);
+
+  const summary: VariablesSummary = {
+    state: field(f, path, 'state', lenient(string, 'unknown', u)),
+    reason: u
+      ? field(f, path, 'reason', soft(nullable(string), null, u))
+      : field(f, path, 'reason', nullable(string)),
+    initial,
+    peers: field(f, path, 'peers', readPeers),
     peers_omitted: field(f, path, 'peers_omitted', soft(nonNegativeInteger, 0, u)),
     variables_omitted: field(f, path, 'variables_omitted', soft(nonNegativeInteger, 0, u)),
     operations: field(
@@ -254,6 +362,10 @@ export const readVariablesReport = (
       soft(nonNegativeInteger, 0, u),
     ),
   };
+  if (u && initial.state === 'ready' && u.parts.length > 0) {
+    throw new ProtocolError(path, 'complete variables payload when initial.state is "ready"');
+  }
+  return summary;
 };
 
 const readVariables = readVariablesReport;
@@ -476,13 +588,26 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
   const type = field(f, path, 'type', string);
   const readStreamSeq = () => field(f, path, 'stream_seq', nonNegativeInteger);
   switch (type) {
-    case 'hello':
+    case 'hello': {
       version(f, path, 'vehicle_sil_gui', PROTOCOL_VERSION);
+      const session = field(f, path, 'session', nullable(readSessionSummary));
+      const rawSession = f['session'];
+      if (
+        rawSession !== null &&
+        typeof rawSession === 'object' &&
+        !Array.isArray(rawSession) &&
+        (rawSession as Record<string, unknown>)['variables'] !== undefined
+      ) {
+        readVariablesReport(
+          (rawSession as Record<string, unknown>)['variables'],
+          `${path}.session.variables`,
+        );
+      }
       return {
         type,
         stream_seq: readStreamSeq(),
         instance: field(f, path, 'instance', nonEmptyString),
-        session: field(f, path, 'session', nullable(readSessionSummary)),
+        session,
         allowed: field(f, path, 'allowed', readServerAllowed),
         replay: field(f, path, 'replay', nullable(readReplay)),
         runtime: field(f, path, 'runtime', readRuntimeStatus),
@@ -498,6 +623,7 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
             }),
         timelines: f['timelines'] === undefined ? [] : readTimelinesField(f, path),
       };
+    }
     case 'runtime':
       return {
         type,

@@ -19,7 +19,7 @@ import { Target, stopRun } from './support/variables-page';
 
 // The launcher features that the variables and the scenario need (as the replaying launcher is told to say)
 const CONTROL_FEATURES =
-  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,control-server,' +
+  'events,stdin-commands,request,stdin-run-until,state,check-variables,speed,start-paused,manual-participants,time-commands,control-links,control-server,initial-control-v1,' +
   'scenario,timeline';
 const BUILD = join(REPOSITORY, 'build', 'gui-client');
 const BUNDLES = ['vehicle-sil-gui-client.mjs', 'vehicle-sil-gui-elements.mjs'];

@@ -317,11 +317,18 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
       variables: {
         state: 'ready',
         reason: null,
+        initial: { state: 'ready' },
         peers: [
-          { name: 'Engine', connected: true, variables: SCHEMA.map((v) => ({ ...v })) },
+          {
+            name: 'Engine',
+            connected: true,
+            step0_eligible: true,
+            variables: SCHEMA.map((v) => ({ ...v })),
+          },
           {
             name: 'Dashboard',
             connected: false,
+            step0_eligible: true,
             variables: [variable('dash.lamp', { type: 'bool' })],
           },
         ],
@@ -342,10 +349,12 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
       variables: {
         state: 'ready',
         reason: null,
+        initial: { state: 'ready' },
         peers: [
           {
             name: 'Engine',
             connected: true,
+            step0_eligible: true,
             variables: SCHEMA.map((v) =>
               v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
             ),
@@ -393,7 +402,15 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
       variables: {
         state: 'ready',
         reason: null,
-        peers: [{ name: 'Engine', connected: true, variables: SCHEMA.map((v) => ({ ...v })) }],
+        initial: { state: 'ready' },
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            step0_eligible: true,
+            variables: SCHEMA.map((v) => ({ ...v })),
+          },
+        ],
         peers_omitted: 0,
         variables_omitted: 0,
         operations: [],
@@ -410,10 +427,12 @@ describe('variable numeric validation and draft reset (NumberWidget / SliderWidg
       variables: {
         state: 'ready',
         reason: null,
+        initial: { state: 'ready' },
         peers: [
           {
             name: 'Engine',
             connected: true,
+            step0_eligible: true,
             variables: SCHEMA.map((v) =>
               v.name === 'engine.demand' ? { ...v, max: 200 } : { ...v },
             ),

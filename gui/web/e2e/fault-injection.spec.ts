@@ -34,7 +34,7 @@ function makeBusGateHello(runId: string, streamSeq = 1) {
   return {
     type: 'hello',
     stream_seq: streamSeq,
-    vehicle_sil_gui: 6,
+    vehicle_sil_gui: 7,
     version: '0.1.0',
     instance: 'fault-e2e',
     runtime: RUNTIME,
@@ -58,10 +58,12 @@ function makeBusGateHello(runId: string, streamSeq = 1) {
       variables: {
         state: 'ready',
         reason: null,
+        initial: { state: 'ready' },
         peers: [
           {
             name: 'Engine',
             connected: true,
+            step0_eligible: true,
             variables: [
               makeVariable('ecu.connected'),
               makeVariable('ecu.bus.CAN1.connected'),
@@ -384,7 +386,7 @@ test('timeline fault bar navigates to /can with Tap asymmetry banner inside/outs
           JSON.stringify({
             type: 'hello',
             stream_seq: 1,
-            vehicle_sil_gui: 6,
+            vehicle_sil_gui: 7,
             version: '0.1.0',
             instance: 'fault-tl-e2e',
             runtime: RUNTIME,

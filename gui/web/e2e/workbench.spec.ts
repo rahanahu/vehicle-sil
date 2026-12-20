@@ -29,6 +29,7 @@ const features = [
   'manual-participants',
   'control-links',
   'control-server',
+  'initial-control-v1',
   'scenario',
   'scenario-end-ms',
   'scenario-handover',

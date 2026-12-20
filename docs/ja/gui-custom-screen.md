@@ -514,7 +514,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 **変数に書き込めるか**: コンポーネントを `client.variables.bind` で作れば、`state` の `block` がこのルールを確認します。`write` を直接呼ぶ画面は、自分で確認します。
 
 - `writable` が偽の変数（`output`）には書き込めません。
-- `parameter` は最初のステップの前（ランチャーの `state` の `holding`。ライブラリでは `isHolding(session)`）だけです。これは ECU の規則のライブラリによる予測です（ランチャーは変数ごとには言いません）。
+- `parameter` は最初のステップの前（ランチャーの `state` の `holding`。ライブラリでは `isHolding(session)`）だけです。`front.run.start(..., { parameters })` や `LaunchDraft.stageParameters(...)` で渡す Step-0 初期パラメーターの対象は必須の制御対象 ECU（`peers[].step0_eligible === true`）に限られ、optional・無効・制御非対応の participant は書き込み前に `not-step0-target` で拒否されます。受付（`all_queued === true` と有効な `seq`）と適用（最初のステップ）は別であり、部分受付（`write-not-queued`）や応答消失時にクライアントは自動再開・自動再送・自動停止をしません。エラーを表示し、状態を確認して実行を停止し新しい実行でやり直すよう案内してください。初期設定中に別タブや外部クライアントから時間を並行操作する使い方は保証外です。
 - ランチャーがいま受けない書き込みはできません: ランチャーの `state`（セッションのコピーの `launcherState`）の `allowed.write` が `ok` でないとき（たとえば、シナリオの実行中の `scenario-running`）。`allowed.write` のある `state` が届くまでは、ランチャーは受けるとまだ言っていません（`unsupported`）。`launcherAnswer(launcherState, 'write')` で読みます（`block` は `launcher`、code と文は `launcherReason`）。ランチャーの規則が変わっても画面が従うように、セッションのコピーの `scenario` から決めません。これは `parameter` の予測より先です。
 - Control Server と接続していない participant（`client.variables.state` の `peers[].connected` が偽）にも書き込めません。
 

@@ -275,7 +275,8 @@ describe('the condition of a value and whether it can be written', () => {
       run_id: 'run-1',
       status: 'ready',
       reason: null,
-      peers: [{ name: 'Pump', connected: true, variables: [pumpVar] }],
+      initial: { state: 'ready' },
+      peers: [{ name: 'Pump', connected: true, step0_eligible: true, variables: [pumpVar] }],
       peers_omitted: 0,
       variables_omitted: 0,
       availability: new Map([['Pump', new Map([['pump.actual_output', 'unknown']])]]),
@@ -490,7 +491,8 @@ describe('the condition of a value and whether it can be written', () => {
       run_id: 'run-2ecu',
       status: 'ready',
       reason: null,
-      peers: [{ name: 'Engine', connected: true, variables: [engineSpeed] }],
+      initial: { state: 'ready' },
+      peers: [{ name: 'Engine', connected: true, step0_eligible: true, variables: [engineSpeed] }],
       peers_omitted: 0,
       variables_omitted: 0,
       availability: new Map(),
@@ -518,8 +520,8 @@ describe('the condition of a value and whether it can be written', () => {
     const bothPeersState: VariablesState = {
       ...engineOnlyState,
       peers: [
-        { name: 'Engine', connected: true, variables: [engineSpeed] },
-        { name: 'Pump', connected: true, variables: [pumpSpeed] },
+        { name: 'Engine', connected: true, step0_eligible: true, variables: [engineSpeed] },
+        { name: 'Pump', connected: true, step0_eligible: true, variables: [pumpSpeed] },
       ],
     };
     expect(

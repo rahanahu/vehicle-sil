@@ -93,6 +93,23 @@ describe('failureLine', () => {
       english: false,
     });
   });
+
+  it('surfaces Step-0 target refusal, partial receipt recovery, and initial catalog failure with stop-and-restart guidance', () => {
+    const notStep0 = failureLine(failure('start', 'not-step0-target'));
+    expect(notStep0?.english).toBe(false);
+    expect(notStep0?.text).toContain('english not-step0-target');
+    expect(notStep0?.text).toContain('停止');
+
+    const partial = failureLine(failure('start', 'write-not-queued'));
+    expect(partial?.english).toBe(false);
+    expect(partial?.text).toContain('english write-not-queued');
+    expect(partial?.text).toContain('自動再開しませんでした');
+
+    const initialFail = failureLine(failure('start', 'not-ready'));
+    expect(initialFail?.english).toBe(false);
+    expect(initialFail?.text).toContain('english not-ready');
+    expect(initialFail?.text).toContain('初期カタログ');
+  });
 });
 
 describe('sanitizeCliWording', () => {

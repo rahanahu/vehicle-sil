@@ -300,7 +300,13 @@ describe('PanelHost', () => {
       const pumpVars = (state: string, peers: object[]) => ({
         state,
         reason: null,
-        peers,
+        initial:
+          state === 'connecting'
+            ? { state: 'pending' }
+            : state === 'failed'
+              ? { state: 'failed', code: 'ended', peer: null, reason: null }
+              : { state: 'ready' },
+        peers: peers.map((p) => ('step0_eligible' in p ? p : { step0_eligible: true, ...p })),
         peers_omitted: 0,
         variables_omitted: 0,
         operations: [],
@@ -419,7 +425,13 @@ describe('PanelHost', () => {
       const makeVars = (state: string, peers: object[]) => ({
         state,
         reason: null,
-        peers,
+        initial:
+          state === 'connecting'
+            ? { state: 'pending' }
+            : state === 'failed'
+              ? { state: 'failed', code: 'ended', peer: null, reason: null }
+              : { state: 'ready' },
+        peers: peers.map((p) => ('step0_eligible' in p ? p : { step0_eligible: true, ...p })),
         peers_omitted: 0,
         variables_omitted: 0,
         operations: [],

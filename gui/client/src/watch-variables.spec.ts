@@ -54,10 +54,17 @@ const TEN_VARS_SUMMARY = (
 ) => ({
   state,
   reason,
+  initial:
+    state === 'connecting'
+      ? { state: 'pending' }
+      : state === 'failed'
+        ? { state: 'failed', code: 'ended', peer: null, reason }
+        : { state: 'ready' },
   peers: [
     {
       name: 'Table',
       connected: true,
+      step0_eligible: true,
       variables: [
         varDecl('table.ball_x', { unit: 'mm' }),
         varDecl('table.ball_y', { unit: 'mm' }),
@@ -70,6 +77,7 @@ const TEN_VARS_SUMMARY = (
     {
       name: 'Score',
       connected: scoreConnected,
+      step0_eligible: true,
       variables: [
         varDecl('score.points', { type: 'integer' }),
         varDecl('score.combo', { type: 'integer' }),
@@ -319,7 +327,7 @@ describe('watchVariables', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.1.0',
         instance: 'x',
         stream_seq: streamSeq++,
@@ -469,7 +477,7 @@ describe('watchVariables', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.1.0',
         instance: 'x',
         stream_seq: streamSeq++,
@@ -656,10 +664,12 @@ describe('watchVariables', () => {
       run_id: '1',
       status: 'ready',
       reason: null,
+      initial: { state: 'ready' },
       peers: [
         {
           name: 'Engine',
           connected: true,
+          step0_eligible: true,
           variables: [
             {
               name: 'rpm',
@@ -895,7 +905,7 @@ describe('watchVariables', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.1.0',
         instance: 'x',
         stream_seq: streamSeq++,

@@ -49,6 +49,7 @@ const LAUNCHER_FEATURES = [
   'scenario-time',
   'can-live',
   'control-server',
+  'initial-control-v1',
 ] as const;
 
 const CONTROL_SILKIT = { transport: 'silkit', wire_version: 2, wire_revision: 1 };
@@ -218,9 +219,16 @@ function makeVariablesEmpty(
   state: 'connecting' | 'ready' | 'failed' | 'ended' = 'ready',
   reason: string | null = null,
 ): JsonObject {
+  const initial =
+    state === 'connecting'
+      ? { state: 'pending' }
+      : state === 'failed'
+        ? { state: 'failed', code: 'ended', peer: null, reason }
+        : { state: 'ready' };
   return {
     state,
     reason,
+    initial,
     peers: [],
     peers_omitted: 0,
     variables_omitted: 0,
@@ -301,9 +309,20 @@ const makeVariablesReady = (
 ): JsonObject => ({
   state: 'ready',
   reason: null,
+  initial: { state: 'ready' },
   peers: [
-    { name: 'Engine', connected: true, variables: makeEngineVariables(availability) },
-    { name: 'Dashboard', connected: true, variables: makeDashboardVariables() },
+    {
+      name: 'Engine',
+      connected: true,
+      step0_eligible: true,
+      variables: makeEngineVariables(availability),
+    },
+    {
+      name: 'Dashboard',
+      connected: true,
+      step0_eligible: true,
+      variables: makeDashboardVariables(),
+    },
   ],
   peers_omitted: 0,
   variables_omitted: 0,
@@ -799,7 +818,7 @@ const makeHello = (opts?: {
   runtime?: JsonObject;
 }): JsonObject => ({
   type: 'hello',
-  vehicle_sil_gui: 6,
+  vehicle_sil_gui: 7,
   version: '<version>',
   instance: INSTANCE,
   stream_seq: opts?.streamSeq ?? 0,
@@ -1214,7 +1233,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
   // 37 HTTP examples
   app: () =>
     httpEx('The server, the launcher it found, and the limits.', 'GET', 'api/app', 200, {
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '<version>',
       instance: INSTANCE,
       root: '/path/to/root',

@@ -1,5 +1,12 @@
 import type { AbortSignalLike } from './abort-signal';
-import type { Open, VariableAvailability } from './protocol-public';
+import type {
+  InitialCatalogCode,
+  InitialCatalogStatus,
+  Open,
+  VariableAvailability,
+} from './protocol-public';
+
+export type { InitialCatalogCode, InitialCatalogStatus };
 
 /**
  * Value of a variable: a number for reals, integers and enums, a boolean for bool. A non-finite real (NaN, infinity) is
@@ -38,6 +45,8 @@ export interface VariablePeer {
   name: string;
   /** Whether it is connected to the Control Server now. */
   connected: boolean;
+  /** Whether this participant is eligible for Step-0 initial parameters (required controllable ECU). */
+  step0_eligible: boolean;
   variables: VariableInfo[];
 }
 
@@ -56,6 +65,8 @@ export interface VariablesState {
   readonly status: VariablesStatus;
   /** Why the API is unavailable or cannot connect (the server's English text). null if none. */
   readonly reason: string | null;
+  /** Authoritative initial-catalog proof status for fresh run starts. */
+  readonly initial: InitialCatalogStatus;
   readonly peers: VariablePeer[];
   readonly availability: ReadonlyMap<string, ReadonlyMap<string, VariableAvailability>>;
   readonly peers_omitted: number;

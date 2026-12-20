@@ -82,7 +82,7 @@ describe('SessionFeed', () => {
     const { socket } = open();
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.7.0',
       instance: 'new-server',
       stream_seq: 0,
@@ -103,7 +103,7 @@ describe('SessionFeed', () => {
     const hello = (instance: string) =>
       socket.send({
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.7.0',
         instance,
         stream_seq: 0,
@@ -330,7 +330,7 @@ describe('SessionFeed', () => {
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.7.0',
       instance: '0123456789abcdef',
       stream_seq: 10,
@@ -383,7 +383,7 @@ describe('SessionFeed', () => {
     // Server responds with delta replay from after_stream_seq: 10
     again.send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.7.0',
       instance: '0123456789abcdef',
       stream_seq: 12,
@@ -419,7 +419,7 @@ describe('SessionFeed', () => {
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.7.0',
       instance: 'inst-1',
       stream_seq: 5,
@@ -460,7 +460,7 @@ describe('SessionFeed', () => {
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.7.0',
       instance: 'server-a',
       stream_seq: 3,
@@ -482,7 +482,7 @@ describe('SessionFeed', () => {
     // Server restarts with a new instance even if run_id happens to be '1'
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.7.0',
       instance: 'server-b',
       stream_seq: 2,
@@ -510,7 +510,7 @@ describe('SessionFeed', () => {
     const summary = (runningExample?.response as { session: Record<string, unknown> }).session;
     socket.send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.7.0',
       instance: 'inst-1',
       stream_seq: 2,

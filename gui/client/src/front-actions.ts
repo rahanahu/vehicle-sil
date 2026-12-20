@@ -2157,8 +2157,20 @@ export class FrontActions {
 
     const state = session.launcherState;
 
-    // resume(): no-op if already paused === false and running (not stopping, not pre-run).
+    // resume(): no-op if already paused === false and running (not stopping, not pre-run),
+    // UNLESS an internal send gate (e.g. Step-0 guarded auto-resume) refuses because initial hold ended.
     // pause(): NEVER elided even when paused === true (§4.1).
+    const earlySendGate = (
+      options as TimeActionOptions & { [timeSendGate]?: () => ActionError | null }
+    )[timeSendGate];
+    if (earlySendGate) {
+      const gateErr = earlySendGate();
+      if (gateErr) {
+        return gateErr.code === 'closed' || gateErr.code === 'aborted'
+          ? Promise.reject(gateErr)
+          : this.fail(gateErr);
+      }
+    }
     if (op === 'resume') {
       const runState = runOf(snapshot);
       if (

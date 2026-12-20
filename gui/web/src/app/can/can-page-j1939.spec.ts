@@ -682,7 +682,7 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     fake.last().open();
     fake.last().send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.1.0',
       instance: 'inst-bf12',
       stream_seq: 1,
@@ -1101,7 +1101,7 @@ describe('CanPage J1939 reconstructed 1-message=1-row Trace, detail inspector, j
     fake.last().open();
     fake.last().send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.1.0',
       instance: 'inst-int',
       stream_seq: 1,

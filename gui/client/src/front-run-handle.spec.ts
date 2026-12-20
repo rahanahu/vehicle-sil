@@ -57,12 +57,24 @@ function varsMsg(
     variables: {
       state,
       reason: state === 'failed' ? 'catalog init failed' : null,
+      initial:
+        state === 'failed'
+          ? {
+              state: 'failed' as const,
+              code: 'ended' as const,
+              peer: null,
+              reason: 'catalog init failed',
+            }
+          : state === 'off'
+            ? { state: 'pending' as const }
+            : { state: 'ready' as const },
       peers:
         state === 'ready' || state === 'ended'
           ? [
               {
                 name: 'Engine',
                 connected: true,
+                step0_eligible: true,
                 variables: vars.map((v) => ({
                   name: v.name,
                   type: 'real' as const,
@@ -1239,7 +1251,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         run_id: 'r-hold',
         writes: { Engine: { k_p: 2.5 } },
       });
-      writeReq.flush({ instance: 'inst-1', run_id: 'r-hold', operation: 1 });
+      writeReq.flush({ instance: 'inst-1', run_id: 'r-hold', operation: 1, all_queued: true });
       await rig.deliver({
         type: 'operation',
         run_id: 'r-hold',
@@ -1480,7 +1492,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       );
 
       // POST api/write responds and queues seq 9.
-      writeReq.flush({ instance: 'inst-1', run_id: 'r-p1', operation: 9 });
+      writeReq.flush({ instance: 'inst-1', run_id: 'r-p1', operation: 9, all_queued: true });
       await rig.deliver({
         type: 'operation',
         run_id: 'r-p1',
@@ -1506,9 +1518,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         operation: {
           run_id: 'r-p1',
           seq: 9,
-          state: 'unknown',
+          state: 'queued',
           done: false,
-          peers: {},
+          peers: { Engine: { state: 'queued' } },
         },
       });
       rig.http.expectNone('api/stop-session');
@@ -1530,7 +1542,9 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         varsMsg('r-p2', 'ready'),
       );
       await vi.advanceTimersByTimeAsync(0);
-      rig2.http.expectOne('api/write').flush({ instance: 'inst-2', run_id: 'r-p2', operation: 11 });
+      rig2.http
+        .expectOne('api/write')
+        .flush({ instance: 'inst-2', run_id: 'r-p2', operation: 11, all_queued: true });
       await rig2.deliver({
         type: 'operation',
         run_id: 'r-p2',
@@ -2989,7 +3003,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         );
         const wReq = rig.http.expectOne('api/write');
         expect(wReq.request.body).toMatchObject({ writes: { Engine: { k_p: 3.5 } } });
-        wReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 5 });
+        wReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 5, all_queued: true });
         const handle = await p;
         expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
         expect(handle.staged_operation?.seq).toBe(5);
@@ -3224,7 +3238,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       expect(preCurrent.staged_operation).toBeNull();
 
       const writeReq = rig.http.expectOne('api/write');
-      writeReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 9 });
+      writeReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 9, all_queued: true });
 
       const startHandle = await startP;
       expect(startHandle.staged_operation?.seq).toBe(9);
@@ -3576,7 +3590,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         );
         const wReq = rig.http.expectOne('api/write');
         expect(wReq.request.body).toMatchObject({ writes: { Engine: { k_p: 6.25 } } });
-        wReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 11 });
+        wReq.flush({ instance: 'inst-1', run_id: 'r1', operation: 11, all_queued: true });
         const handle = await p;
         expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
         expect(handle.staged_operation?.seq).toBe(11);

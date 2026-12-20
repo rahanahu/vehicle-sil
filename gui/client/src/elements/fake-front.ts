@@ -325,6 +325,7 @@ export function fakeFront(): FakeFront {
     run_id: null,
     status: 'unknown',
     reason: null,
+    initial: { state: 'pending' },
     peers: [],
     availability: new Map(),
     peers_omitted: 0,

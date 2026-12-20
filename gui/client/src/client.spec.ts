@@ -255,7 +255,7 @@ describe('createClient', () => {
       fake.last().open();
       fake.last().send({
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         stream_seq: 0,
         instance: 'i',
         session: null,
@@ -433,7 +433,7 @@ describe('createClient', () => {
       // batchMs: 16 delivers non-immediate frames at 16 ms (not 15 ms)
       fake.last().send({
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         stream_seq: 0,
         instance: 'i',
         session: null,
@@ -722,7 +722,7 @@ describe('CanMonitor loopback shorthands, waitCanMonitorReady, and saveScenario'
       sock.open();
       sock.send({
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         stream_seq: 0,
         instance: 'inst-1',
         session: null,

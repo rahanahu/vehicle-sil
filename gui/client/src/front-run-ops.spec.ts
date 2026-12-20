@@ -60,12 +60,24 @@ function varsMsg(
     variables: {
       state,
       reason: state === 'failed' ? 'catalog init failed' : null,
+      initial:
+        state === 'connecting'
+          ? { state: 'pending' as const }
+          : state === 'failed'
+            ? {
+                state: 'failed' as const,
+                code: 'ended' as const,
+                peer: null,
+                reason: 'catalog init failed',
+              }
+            : { state: 'ready' as const },
       peers:
         state === 'ready' || state === 'ended'
           ? [
               {
                 name: 'Engine',
                 connected: true,
+                step0_eligible: true,
                 variables: [
                   {
                     name: 'engine.throttle',
@@ -114,6 +126,7 @@ function varsMsg(
               {
                 name: 'Dashboard',
                 connected: true,
+                step0_eligible: true,
                 variables: [
                   {
                     name: 'dashboard.engine_speed',
@@ -131,7 +144,9 @@ function varsMsg(
                   },
                 ],
               },
-              ...extraPeers,
+              ...extraPeers.map((p) =>
+                'step0_eligible' in p ? p : { step0_eligible: true, ...p },
+              ),
             ]
           : [],
       operations: [],
@@ -862,7 +877,9 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
         ]),
       );
       await rig.turn();
-      rig.http.expectOne('api/write').flush({ run_id: 'run-hold', operation: 11 });
+      rig.http
+        .expectOne('api/write')
+        .flush({ run_id: 'run-hold', operation: 11, all_queued: true });
       const run = await startP;
       expect(run.staged_operation?.seq).toBe(11);
 
@@ -2276,7 +2293,7 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
         varsMsg(runId, 'ready'),
       );
       await rig.turn();
-      rig.http.expectOne('api/write').flush({ run_id: runId, operation: opSeq });
+      rig.http.expectOne('api/write').flush({ run_id: runId, operation: opSeq, all_queued: true });
       const startHandle = await startP;
       expect(startHandle.staged_operation?.seq).toBe(opSeq);
       return startHandle;

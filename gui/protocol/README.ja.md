@@ -18,7 +18,7 @@ GUI サーバー（`gui/server`）の HTTP と WebSocket の API の、公開す
 
 ## バージョンと互換性
 
-API のバージョンは `vehicle_sil_gui`（今は 6）です。サーバーは `GET api/app` のレスポンス、WebSocket の `hello`、`--json` で起動したときの 1 行に書きます。
+API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバーは `GET api/app` のレスポンス、WebSocket の `hello`、`--json` で起動したときの 1 行に書きます。
 
 | 変更 | バージョン | 読む側がすること |
 |---|---|---|
@@ -28,6 +28,7 @@ API のバージョンは `vehicle_sil_gui`（今は 6）です。サーバー�
 - 無視するか通すものは、知らないフィールド、知らない `type`、知らないイベント（`event`）、知らない `code` と、値の集合が増えうるフィールド（`phase`、`state`、`result` など）の知らない値です。
 - バージョンが違うときは、待っても直らないので再接続しません。ライブラリは `api/app` で `ProtocolError`、`hello` で `session.incompatible` を立てて止まります。
 - **バージョン 6（5 から）**: GUI サーバーは常に gRPC と `control-server` を持つランチャーで動くので、`api/app` に `variables`（`available`、`reason`）はなく、変数の `state` に `off` はありません。`--no-variables` もなくなりました。バージョン 5 のクライアントとバージョン 6 のサーバーは互いに拒否します。両方を一緒に更新してください。
+- **バージョン 7（6 から）**: GUI サーバーは `control-server` に加えて `initial-control-v1` を持つランチャーを必須とし、すべての `variables` 要約に必須の `initial`（`{state: "pending"}` | `{state: "ready"}` | `{state: "failed", code, peer, reason}`）、すべての `variables.peers[]` に必須の `step0_eligible`（`boolean`）を追加しました。バージョン 6 以前のクライアントとバージョン 7 のサーバーは部分的な操作を許さず互いに拒否します。両方を一緒に更新してください。
 - **受信し直すもの**: WebSocket のメッセージが JSON として読めない、または `hello` と `session` の要約の中心のフィールド（`id`、`state`、`launcher`、`stop`）が読めないときは、何が抜けたかわからないので、再接続して `hello` から受信し直します。要約を正とします。続けて起きるたびに、再接続するまでの間隔を延ばします。
 - ランチャーのイベント（`event` の中身）は、ランチャーの `serve [--once]` の Events v4 ストリーム（`hello` の `vehicle_sil_events: 4`）の形そのままです（[docs/simulation-events.md](../../docs/ja/simulation-events.md)）。
 - ランチャーのオブジェクト（要約と `api/check` のチェックと実行の結果、指摘、ランチャーのイベント）は、キーをすべて中継します。クライアントのライブラリは、画面に要るキーに型を付け、ランチャーのオブジェクト全体を `raw` に残します（[docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md#ランチャーのキーraw) の「ランチャーのキー（`raw`）」）。
@@ -547,17 +548,19 @@ source の名前は要約の `log` と同じです（65 個目からの source �
 
 ## ECU の変数
 
-GUI サーバーは、gRPC、一致する生成スタブ、`features` に `control-server` を持つランチャーがそろったときだけ起動します。実行ごとにランチャーの Control Server に接続し、ECU が宣言した変数を読み書きします。実行がないときは要約がなく（`session` が `null`）、クライアントのライブラリは `run_id: null`、状態 `unknown` とします。例は `ws-variables.json`（一覧、watch、始まる前の書き込み、ステップ実行、終わり）と `ws-variables-failed.json`（接続できない）です。
+GUI サーバーは、gRPC、一致する生成スタブ、`features` に `control-server` と `initial-control-v1` を持つランチャーがそろったときだけ起動します。実行ごとにランチャーの Control Server に接続し、ECU が宣言した変数を読み書きします。実行がないときは要約がなく（`session` が `null`）、クライアントのライブラリは `run_id: null`、状態 `unknown` とします。例は `ws-variables.json`（一覧、watch、始まる前の書き込み、ステップ実行、終わり）と `ws-variables-failed.json`（接続できない）です。
 
 ### 状態と一覧（要約の `variables`、`variables` の通知）
 
-`{"state", "reason", "peers", "peers_omitted", "variables_omitted", "operations", "operations_from_seq", "operations_open_omitted"}`
+`{"state", "reason", "initial", "peers", "peers_omitted", "variables_omitted", "operations", "operations_from_seq", "operations_open_omitted"}`
 
 | フィールド | 内容 |
 |---|---|
 | `state` | 変数の機能の状態（下の表）。値は増えることがある |
 | `reason` | `connecting`、`failed` の理由（人向けの英語の文。なければ `null`） |
-| `peers` | `[{"name", "connected", "variables": [...]}]`。Control Server が知っている participant（変数のないものも） |
+| `initial` | ランチャーの `StartCatalog` に基づく起動時初期カタログの確定状態: `{"state": "pending"}`、`{"state": "ready"}`、または `{"state": "failed", "code", "peer", "reason"}`（厳格に復号し、欠落や不正形式はプロトコル異常） |
+| `peers` | `[{"name", "connected", "step0_eligible", "variables": [...]}]`。Control Server が知っている participant（変数のないものも） |
+| `peers[].step0_eligible` | 必須の真偽値。Step-0 初期パラメーターの対象となる有効な必須制御対象 ECU だけ `true`（optional・制御非対応・対象外は `false`） |
 | `peers[].variables[]` | `{"name", "type", "role", "writable", "builtin", "unit", "min", "max", "step", "description", "enum", "availability"}` |
 | `peers_omitted`、`variables_omitted` | 上限を超えたので入れていない participant と変数の数 |
 | `operations` | 操作（下の `operation` から `type`、`stream_seq`、`run_id` を除いたもの。サーバーが初めて見た順） |
@@ -573,7 +576,8 @@ GUI サーバーは、gRPC、一致する生成スタブ、`features` に `contr
 
 - ECU が変数を宣言しない実行は、一覧が空の `ready` です。読む側は、知らない `state`（バージョン 5 の `off` など）を `ready` とみなしません。
 - `reason` は、`ended` では、実行の終わりより前に接続が切断されていたとき（値が終わりのものより古いかもしれない）だけ入ります。
-- `peers[].connected` は、その ECU がいま接続しているかです。
+- `peers[].connected` は、その ECU がいま接続しているかです。`peers[].step0_eligible` は、その ECU が Step-0 初期パラメーターの対象（必須の制御対象 ECU）かどうかを示します（optional・無効・制御非対応の participant は接続済み・表示済みでも `step0_eligible: false` です）。
+- `initial` は新規起動時の初期カタログ成立を判定するための項目で、起動後に ECU が再接続しても開始後の通常表示は無効化しません。`initial.state` が `"failed"` のとき、`initial.code` は `missing-agent`、`not-confirmed`、`incompatible`、`ended`、`catalog-limit`、`catalog-invalid`、`connection-changed`、`protocol` の 8 値のいずれかです（`peer` は空でない participant 名または `null`、`reason` は文字列または `null`）。
 - `type` は `bool`、`integer`、`real`、`enum` です。
 - `role` は `input`（実行中も書ける）、`parameter`（最初のステップの前だけ書ける）、`output`（読むだけ）です。`writable` は `role` が `output` でないことです。
 - `builtin` は vehicle-sil が自動で足す変数（`ecu.connected`、`peer.*`、`j1939.*`、`can.*`、`lin.*`、`eth.*`）なら `true`、ECU のアプリが宣言した変数なら `false` です（照合の結果の `participants[].variables[].builtin` と一致します）。
@@ -692,7 +696,8 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 - **`late`**: `reject` は、反映せず、結果が `late` になります。`apply` は、次のステップで反映し、結果の `late` が `true` になります。
 - 1 回のリクエストの書き込みは、participant ごとに、同じステップでまとめて反映されます。ランチャーへの操作登録は届いた順に直列で行い、各 ECU のキュー到達待ちは並列に行うため、応答しない ECU がほかの ECU への書き込みを塞ぎません。
 - レスポンスは、すべての対象 ECU が `sent` を抜けた時点（`queued` または確定、`WAIT_FOR_QUEUED`）で返ります。反映されたかは `operation` の通知で届き、レスポンスより先に届くこともあります。
-- `all_queued` は応答時点ですべての対象 ECU が `queued` または `applied` と確認できたときに `true` です。`false` でも、一部の ECU が受付済みの場合があります。再操作の前に個々の結果を確認してください。
+- `all_queued` は応答時点ですべての対象 ECU が `queued` または `applied` と確認できたときに `true` です。受付（`all_queued: true` と有効な `operation` 番号）と適用（最初のステップでの `applied`）は別です。`all_queued` が `false`、`operation` 欠落、または応答消失のときは一部の対象に受付済みの値が残っている可能性があるため、自動再開・自動再送・自動停止はせず、状態と `operation` を確認して実行を停止し、新しい実行でやり直してください。
+- 初期パラメーター設定中に別タブや外部クライアントから同じ実行の時間を並行操作する場合の順序は保証されません。
 
 止まっている間の書き込みは、次のようになります。
 

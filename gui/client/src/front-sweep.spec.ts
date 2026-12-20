@@ -62,10 +62,12 @@ function readyVariablesMsg(
     variables: {
       state: 'ready' as const,
       reason: null,
+      initial: { state: 'ready' as const },
       peers: [
         {
           name: 'Engine',
           connected: true,
+          step0_eligible: true,
           variables: variables.map((v) => ({
             name: v.name,
             type: v.type ?? 'real',
@@ -284,7 +286,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(writeReq.request.body).toMatchObject({
         writes: { Engine: { k_p: 2.5 } },
       });
-      writeReq.flush({ run_id: '1', operation: 1 });
+      writeReq.flush({ run_id: '1', operation: 1, all_queued: true });
       await rig.turn();
 
       // Auto-resume is sent after write is queued
@@ -426,7 +428,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         run_id: '2',
         writes: { Engine: { k_p: 2.5 } },
       });
-      writeReq.flush({ run_id: '2', operation: 1 });
+      writeReq.flush({ run_id: '2', operation: 1, all_queued: true });
       await rig.turn();
 
       const resumeReq = rig.http.expectOne('api/time');
@@ -507,7 +509,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       );
       await rig.turn();
 
-      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1, all_queued: true });
       const handle = await startPromise;
       expect(handle.staged_operation?.seq).toBe(1);
       rig.http.expectNone('api/time');
@@ -601,7 +603,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       );
       await rig.turn();
 
-      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1, all_queued: true });
       await rig.turn();
 
       const resumeReq = rig.http.expectOne('api/time');
@@ -884,7 +886,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
       );
       await rig.turn();
-      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1, all_queued: true });
       await rig.turn();
       const res0 = rig.http.expectOne('api/time');
       res0.flush(timeDecisionAck(1, 'resume', { time_epoch: 2 }));
@@ -920,7 +922,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 2) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 2),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 2),
         readyVariablesMsg('2', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
@@ -1043,7 +1045,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       );
       await rig.turn();
 
-      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1, all_queued: true });
       await rig.turn();
 
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
@@ -1107,7 +1109,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         readyVariablesMsg('1', [{ name: 'k_p', role: 'parameter' }]),
       );
       await rig.turn();
-      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 1, all_queued: true });
       await rig.turn();
       const untilReq = await vi.waitFor(() => rig.http.expectOne('api/time'));
       untilReq.flush(timeDecisionAck('1', 'run_until', { at_ms: 50, time_epoch: 2 }));
@@ -1325,7 +1327,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 1),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
         {
           type: 'values',
@@ -1781,7 +1783,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
 
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 1),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
         readyVariablesMsg('1', [
           { name: 'other', role: 'output' },
           { name: 'speed', role: 'output' },
@@ -1849,7 +1851,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 1),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
@@ -1890,7 +1892,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 1),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
@@ -1952,7 +1954,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 1),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
@@ -1995,7 +1997,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 1),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
@@ -2041,7 +2043,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 1),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 1),
         readyVariablesMsg('1', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
@@ -2080,7 +2082,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       await rig.turn();
       await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 2) });
       await rig.deliver(
-        event(pausedAt(1, 0, 1), 2),
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 2),
         readyVariablesMsg('2', [{ name: 'speed', role: 'output' }]),
       );
       await rig.turn();
@@ -2347,7 +2349,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         readyVariablesMsg('2', [{ name: 'k_p', role: 'parameter' }]),
       );
       await rig.turn();
-      rig.http.expectOne('api/write').flush({ run_id: '2', operation: 1 });
+      rig.http.expectOne('api/write').flush({ run_id: '2', operation: 1, all_queued: true });
       await rig.turn();
       const res1 = rig.http.expectOne('api/time');
       res1.flush(timeDecisionAck(2, 'resume', { time_epoch: 2 }));
@@ -2411,7 +2413,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         readyVariablesMsg('3', [{ name: 'k_p', role: 'parameter' }]),
       );
       await rig.turn();
-      rig.http.expectOne('api/write').flush({ run_id: '3', operation: 1 });
+      rig.http.expectOne('api/write').flush({ run_id: '3', operation: 1, all_queued: true });
       await rig.turn();
       const res3 = rig.http.expectOne('api/time');
       res3.flush(timeDecisionAck(3, 'resume', { time_epoch: 2 }));
@@ -2543,7 +2545,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       );
       await rigSweep.turn();
       const writeReq = rigSweep.http.expectOne('api/write');
-      writeReq.flush({ run_id: '1', operation: 1 });
+      writeReq.flush({ run_id: '1', operation: 1, all_queued: true });
       await rigSweep.turn();
       const resumeReq = rigSweep.http.expectOne('api/time');
       resumeReq.flush(timeDecisionAck(1, 'resume', { time_epoch: 2 }));

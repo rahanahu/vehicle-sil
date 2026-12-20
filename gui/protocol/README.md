@@ -18,7 +18,7 @@ The public specification of the HTTP and WebSocket API of the GUI server (`gui/s
 
 ## Versioning and compatibility
 
-The API version is `vehicle_sil_gui` (currently 6). The server writes it in the response of `GET api/app`, in the WebSocket `hello`, and in the line it prints when started with `--json`.
+The API version is `vehicle_sil_gui` (currently 7). The server writes it in the response of `GET api/app`, in the WebSocket `hello`, and in the line it prints when started with `--json`.
 
 | Change | Version | What a reader does |
 |---|---|---|
@@ -28,6 +28,7 @@ The API version is `vehicle_sil_gui` (currently 6). The server writes it in the 
 - What a reader ignores or passes on: unknown fields, unknown `type`s, unknown events (`event`), unknown `code`s, and unknown values of fields whose set of values can grow (`phase`, `state`, `result` and others).
 - On a version mismatch, waiting does not help, so the client does not reconnect. The library stops, with a `ProtocolError` for `api/app` and with `session.incompatible` for `hello`.
 - **Version 6 (from 5)**: the GUI server always runs with gRPC and a launcher with `control-server`, so `api/app` has no `variables` (`available`, `reason`) and the variable `state` has no `off`. The `--no-variables` option is gone. A version 5 client and a version 6 server refuse each other; update both together.
+- **Version 7 (from 6)**: the GUI server additionally requires a launcher with `initial-control-v1`, adds required `initial` (`{state: "pending"}` | `{state: "ready"}` | `{state: "failed", code, peer, reason}`) to every `variables` summary, and adds required `step0_eligible` (`boolean`) to every `variables.peers[]` entry. Version 6 and older clients and version 7 servers refuse each other with zero partial operation; update both together.
 - **What is received again**: if a WebSocket message is not valid JSON, or the core fields of the `hello` or `session` summary (`id`, `state`, `launcher`, `stop`) cannot be read, the reader cannot tell what was lost. It reconnects and receives everything again from `hello`. The summary is the source of truth. Each time this happens again in a row, the wait before reconnecting grows.
 - Launcher events (the contents of `event`) have the shape of the launcher's `serve [--once]` Events v4 stream (`vehicle_sil_events: 4` in `hello`; see [docs/simulation-events.md](../../docs/simulation-events.md)).
 - The launcher's objects (the check and the run result in the summary and in `api/check`, findings, launcher events) are relayed with every key. The client library types the keys that screens need and keeps the launcher's whole object in `raw` (see "The launcher's keys (`raw`)" in [docs/gui-client-low-level.md](../../docs/gui-client-low-level.md#the-launchers-keys-raw)).
@@ -547,17 +548,19 @@ If the launcher exits without writing `result`, the summary has `launcher.runnin
 
 ## ECU variables
 
-The GUI server starts only with gRPC, matching generated stubs and a launcher whose `features` have `control-server`. It connects to the launcher's Control Server for each run and reads and writes the variables the ECUs declared. Without a run there is no summary (`session` is `null`), and the client library reports `run_id: null` with state `unknown`. Examples: `ws-variables.json` (list, watch, write before the start, stepping, end) and `ws-variables-failed.json` (cannot connect).
+The GUI server starts only with gRPC, matching generated stubs and a launcher whose `features` have `control-server` and `initial-control-v1`. It connects to the launcher's Control Server for each run and reads and writes the variables the ECUs declared. Without a run there is no summary (`session` is `null`), and the client library reports `run_id: null` with state `unknown`. Examples: `ws-variables.json` (list, watch, write before the start, stepping, end) and `ws-variables-failed.json` (cannot connect).
 
 ### State and list (`variables` in the summary, the `variables` notification)
 
-`{"state", "reason", "peers", "peers_omitted", "variables_omitted", "operations", "operations_from_seq", "operations_open_omitted"}`
+`{"state", "reason", "initial", "peers", "peers_omitted", "variables_omitted", "operations", "operations_from_seq", "operations_open_omitted"}`
 
 | Field | Contents |
 |---|---|
 | `state` | The state of the variable feature (table below). Values may be added |
 | `reason` | The reason for `connecting` and `failed` (human-readable text, not localized; `null` if none) |
-| `peers` | `[{"name", "connected", "variables": [...]}]`. The participants the Control Server knows (also those without variables) |
+| `initial` | Authoritative startup catalog proof derived from the launcher's `StartCatalog`: `{"state": "pending"}`, `{"state": "ready"}`, or `{"state": "failed", "code", "peer", "reason"}` (strict; missing or malformed `initial` is a protocol error) |
+| `peers` | `[{"name", "connected", "step0_eligible", "variables": [...]}]`. The participants the Control Server knows (also those without variables) |
+| `peers[].step0_eligible` | Required boolean: `true` only when this participant is an enabled required controllable ECU eligible for Step-0 initial parameters (`false` for optional, uncontrolled, or ineligible participants) |
 | `peers[].variables[]` | `{"name", "type", "role", "writable", "builtin", "unit", "min", "max", "step", "description", "enum", "availability"}` |
 | `peers_omitted`, `variables_omitted` | Numbers of participants and variables left out because a limit was exceeded |
 | `operations` | Operations (`operation` below without `type`, `stream_seq` and `run_id`; in the order the server first saw them) |
@@ -573,7 +576,8 @@ The GUI server starts only with gRPC, matching generated stubs and a launcher wh
 
 - A run whose ECUs declare no variables is `ready` with empty lists. A reader does not take an unknown `state` (such as `off` from version 5) as `ready`.
 - For `ended`, `reason` is set only if the connection dropped before the run ended (the values may be older than the end).
-- `peers[].connected` tells whether that ECU is connected now.
+- `peers[].connected` tells whether that ECU is connected now. `peers[].step0_eligible` tells whether that ECU is a required controllable target eligible for Step-0 initial parameters (optional, disabled, or non-controllable participants have `step0_eligible: false` even when connected and visible).
+- `initial` carries startup catalog proof for fresh run starts without invalidating post-start displays if a peer reconnects later. When `initial.state` is `"failed"`, `initial.code` is strictly one of `missing-agent`, `not-confirmed`, `incompatible`, `ended`, `catalog-limit`, `catalog-invalid`, `connection-changed`, or `protocol` (`peer` is a non-empty participant name or `null`; `reason` is text or `null`).
 - `type` is `bool`, `integer`, `real` or `enum`.
 - `role` is `input` (writable during the run), `parameter` (writable only before the first step) or `output` (read-only). `writable` means `role` is not `output`.
 - `builtin` is `true` for variables vehicle-sil adds (`ecu.connected`, `peer.*`, `j1939.*`, `can.*`, `lin.*`, `eth.*`), and `false` for variables the ECU application declared (matching `participants[].variables[].builtin` in the check result).
@@ -692,7 +696,8 @@ When reading does not go well:
 - **`late`**: with `reject`, the write is not applied and the result is `late`. With `apply`, it is applied in the next step and `late` in the result is `true`.
 - The writes of one request are applied together, per participant, in the same step. Requests are registered with the launcher in the order they arrive, while waiting for each ECU's queue acknowledgement runs in parallel so one unresponsive ECU does not block writes to other ECUs.
 - The response returns once every target ECU has left `sent` (`queued` or settled; `WAIT_FOR_QUEUED`). Whether it was applied arrives in an `operation` notification, which may arrive before the response.
-- `all_queued` is true when every target is known to be `queued` or `applied` at reply time. When false, some targets may already have queued the write. Consult the operation before retrying.
+- `all_queued` is true when every target is known to be `queued` or `applied` at reply time. Receipt (`all_queued: true` plus a valid `operation` sequence number) confirms queueing only; application happens at the target ECU's first step. When `all_queued` is false, `operation` is missing, or the reply is lost, some targets may already have queued the write: do not auto-resume, auto-resend, or auto-stop—inspect the run state and `operation`, stop the run, and start a new run.
+- Concurrent time commands from another browser tab or external client during Step-0 parameter staging are not atomically serialized against staging and are outside this guarantee.
 
 Writes while paused:
 

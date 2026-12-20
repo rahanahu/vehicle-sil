@@ -1,5 +1,5 @@
 import type { HttpTransport } from './http';
-import type { VariableAvailability } from './protocol';
+import { ProtocolError, type VariableAvailability } from './protocol';
 import { ErrorSink, Readable, Writable, rethrowLater } from './values';
 import {
   ClientVariables,
@@ -50,6 +50,8 @@ export type {
   ClientVariables,
   EnqueueClock,
   HistoryPoint,
+  InitialCatalogCode,
+  InitialCatalogStatus,
   InternalClientVariables,
   InternalQueuedOperation,
   OperationPeer,
@@ -335,7 +337,24 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
                 }
                 notifyOperations = this.prepareOperations(currentOps, listed, sameIdentity);
               }
-              const next = readVariables(variables, id);
+              let next: VariablesState;
+              try {
+                next = readVariables(variables, id);
+              } catch (error) {
+                if (!(error instanceof ProtocolError)) throw error;
+                next = {
+                  ...NO_VARIABLES,
+                  run_id: id,
+                  status: 'failed',
+                  reason: error.message,
+                  initial: {
+                    state: 'failed',
+                    code: 'protocol',
+                    peer: null,
+                    reason: error.message,
+                  },
+                };
+              }
               if (next.status === 'ended' || next.status === 'failed') {
                 this.watches.clearAwaitingRefresh();
               }
@@ -398,7 +417,24 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
             }
           }
           this.watches.ensureRegistered();
-          const next = readVariables(details, id);
+          let next: VariablesState;
+          try {
+            next = readVariables(details, id);
+          } catch (error) {
+            if (!(error instanceof ProtocolError)) throw error;
+            next = {
+              ...NO_VARIABLES,
+              run_id: id,
+              status: 'failed',
+              reason: error.message,
+              initial: {
+                state: 'failed',
+                code: 'protocol',
+                peer: null,
+                reason: error.message,
+              },
+            };
+          }
           if (next.status === 'ended' || next.status === 'failed') {
             this.watches.clearAwaitingRefresh();
           }

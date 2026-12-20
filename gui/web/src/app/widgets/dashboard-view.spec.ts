@@ -64,7 +64,7 @@ const allowed = {
 const hello = {
   type: 'hello',
   stream_seq: 1,
-  vehicle_sil_gui: 6,
+  vehicle_sil_gui: 7,
   version: '0.1.0',
   instance: 'x',
   runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
@@ -88,10 +88,12 @@ const hello = {
     variables: {
       state: 'ready',
       reason: null,
+      initial: { state: 'ready' },
       peers: [
         {
           name: 'Engine',
           connected: true,
+          step0_eligible: true,
           variables: [variable('engine.speed'), variable('engine.load'), variable('engine.temp')],
         },
       ],
@@ -202,6 +204,7 @@ describe('DashboardView', () => {
       {
         name: 'Engine',
         connected: true,
+        step0_eligible: true,
         variables: [
           variable('ecu.connected', { type: 'bool', role: 'input', writable: true, builtin: true }),
           ...busGateVars('CAN1'),
@@ -218,6 +221,7 @@ describe('DashboardView', () => {
       {
         name: 'Dashboard',
         connected: true,
+        step0_eligible: true,
         variables: [
           variable('ecu.connected', { type: 'bool', role: 'input', writable: true, builtin: true }),
           ...busGateVars('CAN1'),

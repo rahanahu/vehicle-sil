@@ -592,7 +592,7 @@ export function reduceLaunchDraft(
       break;
     }
     case 'stage-parameters': {
-      const parsed = parseStagedParameters(action.writes);
+      const parsed = parseStagedParameters(action.writes, { allowDuplicates: true });
       const byKey = new Map<string, StagedParameterEntry>();
       for (const existing of prevSelection.parameters) {
         byKey.set(`${existing.peer}\u0000${existing.name}`, existing);

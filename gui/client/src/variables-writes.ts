@@ -35,7 +35,12 @@ import {
   readWriteSendGate,
   runIdOf,
 } from './variables-types';
-import { failedWriteError, validateWriteOptions, validateWriteWaitOptions } from './variables-wire';
+import {
+  failedWriteError,
+  readOperation,
+  validateWriteOptions,
+  validateWriteWaitOptions,
+} from './variables-wire';
 import {
   classifyHttpWriteFailure,
   extractOperationFromDetail,
@@ -905,7 +910,7 @@ export class WriteTracker {
           const answer = outcome.body;
           const seq = isObject(answer) ? answer['operation'] : null;
           const answered = isObject(answer) ? runIdOf(answer['run_id']) : null;
-          if (!Number.isSafeInteger(seq) || answered === null) {
+          if (!Number.isSafeInteger(seq) || (seq as number) < 0 || answered === null) {
             reject(
               new WriteError(
                 'no-answer',
@@ -955,18 +960,31 @@ export class WriteTracker {
             options?.[REQUIRE_ALL_QUEUED] &&
             (!isObject(answer) || answer['all_queued'] !== true)
           ) {
+            const answerOp =
+              !already && isObject(answer) && isObject(answer['peers'])
+                ? readOperation(
+                    {
+                      seq: opSeq,
+                      state: typeof answer['status'] === 'string' ? answer['status'] : 'unknown',
+                      done: false,
+                      peers: answer['peers'],
+                    },
+                    answered,
+                  )
+                : null;
             reject(
               new WriteError(
                 'no-answer',
                 `not all targets confirmed receipt of write ${opSeq}; some values may still take effect`,
                 'write-not-queued',
-                already ?? {
-                  run_id: answered,
-                  seq: opSeq,
-                  state: 'unknown',
-                  done: false,
-                  peers: {},
-                },
+                already ??
+                  answerOp ?? {
+                    run_id: answered,
+                    seq: opSeq,
+                    state: 'unknown',
+                    done: false,
+                    peers: {},
+                  },
               ),
             );
             return;

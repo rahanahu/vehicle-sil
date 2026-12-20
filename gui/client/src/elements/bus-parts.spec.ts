@@ -46,6 +46,7 @@ function busPeer(
   return {
     name,
     connected: options.connected ?? true,
+    step0_eligible: true,
     variables: vars,
   };
 }
@@ -73,6 +74,7 @@ function startRunning(front: FakeFront, peers: VariablePeer[], values: WatchValu
     run_id,
     status: 'ready',
     reason: null,
+    initial: { state: 'ready' },
     peers,
     availability: new Map(),
     peers_omitted: 0,
@@ -1098,6 +1100,7 @@ describe('<vsil-bus-gates>', () => {
       run_id: 'r1',
       status: 'off' as unknown as VariablesState['status'],
       reason: null,
+      initial: { state: 'pending' },
       peers,
       availability: new Map(),
       peers_omitted: 0,
@@ -1117,6 +1120,7 @@ describe('<vsil-bus-gates>', () => {
       run_id: 'r1',
       status: 'ready',
       reason: null,
+      initial: { state: 'ready' },
       peers,
       availability: new Map(),
       peers_omitted: 0,

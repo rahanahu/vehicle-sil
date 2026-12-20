@@ -403,7 +403,20 @@ export function createSmokeFront(smoke: SmokeState): Front {
           variables: {
             state: 'ready',
             reason: null,
-            peers: [{ name: 'E', connected: true, variables: variableInfos }],
+            initial: { state: 'ready' },
+            peers: [
+              {
+                name: 'E',
+                connected: true,
+                step0_eligible: true,
+                variables: variableInfos.map((v) => ({ ...v, availability: 'active' })),
+              },
+            ],
+            peers_omitted: 0,
+            variables_omitted: 0,
+            operations: [],
+            operations_from_seq: 0,
+            operations_open_omitted: 0,
           },
         },
         allowed: { start: ok, stop: ok, force: notStopping, save: ok },
@@ -499,10 +512,9 @@ export function createSmokeFront(smoke: SmokeState): Front {
               connections: 1,
               control_metrics: 1,
             },
-            features: ['control-server'],
+            features: ['control-server', 'initial-control-v1'],
           },
         },
-        variables: { available: true, reason: null },
         limits,
       });
     }

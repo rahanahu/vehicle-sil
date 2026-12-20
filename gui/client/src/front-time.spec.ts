@@ -718,10 +718,12 @@ describe('the front door: time operations (Candidate 1)', () => {
     const varsSummary = {
       state: 'ready',
       reason: null,
+      initial: { state: 'ready' },
       peers: [
         {
           name: 'Score',
           connected: true,
+          step0_eligible: true,
           variables: [
             {
               name: 'score.last_hit_time_ms',

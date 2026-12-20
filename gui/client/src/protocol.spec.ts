@@ -513,11 +513,14 @@ describe('the readers refuse what they cannot read', () => {
 
   it('refuses a format version it does not know', () => {
     expect(() => readServerMessage({ type: 'hello', vehicle_sil_gui: 99 })).toThrow(
-      /vehicle_sil_gui: expected format version 6/,
+      /vehicle_sil_gui: expected format version 7/,
     );
-    // Protocol 5 servers (with `api/app.variables` and the variables state `off`) are refused, not read in part
+    // Protocol 6 and older servers are refused with zero partial operation
+    expect(() => readServerMessage({ type: 'hello', vehicle_sil_gui: 6 })).toThrow(
+      /vehicle_sil_gui: expected format version 7/,
+    );
     expect(() => readServerMessage({ type: 'hello', vehicle_sil_gui: 5 })).toThrow(
-      /vehicle_sil_gui: expected format version 6/,
+      /vehicle_sil_gui: expected format version 7/,
     );
   });
 
@@ -609,7 +612,7 @@ describe('the readers refuse what they cannot read', () => {
 
     const helloMsg = readServerMessage({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       stream_seq: 0,
       instance: 'inst-1',
       session: null,
@@ -624,10 +627,12 @@ describe('the readers refuse what they cannot read', () => {
     const rawVars = {
       state: 123,
       reason: 45,
+      initial: { state: 'pending' },
       peers: [
         {
           name: 'Engine',
           connected: 'yes',
+          step0_eligible: true,
           variables: [
             {
               name: 'mode',
@@ -646,7 +651,7 @@ describe('the readers refuse what they cannot read', () => {
             { name: 42 },
           ],
         },
-        { connected: true },
+        { connected: true, step0_eligible: false },
       ],
       peers_omitted: -2,
       variables_omitted: 3,
@@ -654,15 +659,25 @@ describe('the readers refuse what they cannot read', () => {
       operations_open_omitted: 'none',
     };
     expect(() => readVariablesSummary(rawVars)).toThrow(ProtocolError);
+    // Dropping broken members and combining with initial.state === 'ready' MUST throw ProtocolError even with u!
+    expect(() =>
+      readVariablesReport(
+        { ...rawVars, initial: { state: 'ready' } },
+        'variables',
+        new Unreadable('variables'),
+      ),
+    ).toThrow(ProtocolError);
     const uVars = new Unreadable('variables');
     const lenientVars = readVariablesReport(rawVars, 'variables', uVars);
     expect(lenientVars).toEqual({
       state: 'unknown',
       reason: null,
+      initial: { state: 'pending' },
       peers: [
         {
           name: 'Engine',
           connected: false,
+          step0_eligible: true,
           variables: [
             {
               name: 'mode',
@@ -693,10 +708,12 @@ describe('the readers refuse what they cannot read', () => {
     const withBuiltin = (builtin: unknown) => ({
       state: 'ready',
       reason: null,
+      initial: { state: 'ready' },
       peers: [
         {
           name: 'Engine',
           connected: true,
+          step0_eligible: true,
           variables: [
             {
               name: 'ecu.connected',
@@ -1182,7 +1199,7 @@ describe('the readers refuse what they cannot read', () => {
 
     const baseHello = {
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       stream_seq: 1,
       instance: 'inst-1',
       session: null,

@@ -177,7 +177,7 @@ export class CanPageHarness {
     const ok = { ok: true, reason: null, message: null, caution: null };
     this.fake.last().send({
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.1.0',
       instance: 'inst-1',
       stream_seq: 1,

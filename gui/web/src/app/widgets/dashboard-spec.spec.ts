@@ -58,6 +58,7 @@ describe('the automatic dashboard', () => {
     {
       name: 'Engine',
       connected: true,
+      step0_eligible: true,
       variables: [
         info({ name: 'engine.throttle', min: 0, max: 100 }),
         info({ name: 'engine.speed', type: 'integer', ...OUTPUT }),
@@ -65,10 +66,11 @@ describe('the automatic dashboard', () => {
         info({ name: 'j1939.J1939_CAN.frames_sent', type: 'integer', builtin: true, ...OUTPUT }),
       ],
     },
-    { name: 'Logger', connected: true, variables: [] },
+    { name: 'Logger', connected: true, step0_eligible: true, variables: [] },
     {
       name: 'Dashboard',
       connected: true,
+      step0_eligible: true,
       variables: [info({ name: 'dashboard.engine_speed', type: 'integer', ...OUTPUT })],
     },
   ];
@@ -136,6 +138,7 @@ describe('the automatic dashboard', () => {
       {
         name: 'Big',
         connected: true,
+        step0_eligible: true,
         variables: Array.from({ length: 800 }, (_, i) => info({ name: `big.v${i}` })),
       },
     ];
@@ -166,6 +169,7 @@ describe('which variables are the monitoring ones, and whether a widget fits a v
       {
         name: 'Gateway',
         connected: true,
+        step0_eligible: true,
         variables: [
           info({ name: 'gateway.active', type: 'bool', ...OUTPUT }),
           info({ name: 'can.CAN1.frames_sent', type: 'integer', builtin: true, ...OUTPUT }),
@@ -257,6 +261,7 @@ describe('fileDashboard (a dashboard file, as the server checked it)', () => {
     {
       name: 'Engine',
       connected: true,
+      step0_eligible: true,
       variables: [
         info({ name: 'engine.throttle', min: 0, max: 100 }),
         info({ name: 'engine.speed', type: 'integer', ...OUTPUT }),
@@ -267,6 +272,7 @@ describe('fileDashboard (a dashboard file, as the server checked it)', () => {
     {
       name: 'Dashboard',
       connected: true,
+      step0_eligible: true,
       variables: [info({ name: 'dashboard.lamp', type: 'bool', ...OUTPUT })],
     },
   ];
@@ -386,6 +392,7 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
     {
       name: 'Engine',
       connected: true,
+      step0_eligible: true,
       variables: [
         connected,
         info({ name: 'engine.speed', type: 'integer', ...OUTPUT }),
@@ -393,7 +400,7 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
         info({ name: 'peer.steps', type: 'integer', builtin: true, ...OUTPUT }),
       ],
     },
-    { name: 'Logger', connected: true, variables: [connected] },
+    { name: 'Logger', connected: true, step0_eligible: true, variables: [connected] },
   ];
   const monitoring = (peer: string) => `${peer} monitoring`;
 
@@ -423,6 +430,7 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
       {
         name: 'Engine',
         connected: true,
+        step0_eligible: true,
         variables: [info({ name: 'peer.like', builtin: false, ...OUTPUT })],
       },
     ];
@@ -477,6 +485,7 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
       {
         name: 'Engine',
         connected: true,
+        step0_eligible: true,
         variables: [
           info({ name: 'ecu.connected', type: 'bool', builtin: true }),
           info({ name: 'ecu.bus.CAN1.connected', type: 'bool', builtin: true }),
@@ -492,6 +501,7 @@ describe('the bus connection (ecu.connected) and the builtin variables', () => {
       {
         name: 'Gateway',
         connected: true,
+        step0_eligible: true,
         variables: [
           info({ name: 'ecu.bus.ETH0.connected', type: 'bool', builtin: true }),
           info({ name: 'ecu.bus.ETH0.tx', type: 'bool', builtin: true }),

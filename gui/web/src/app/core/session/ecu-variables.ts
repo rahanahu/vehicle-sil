@@ -54,6 +54,7 @@ export function peersFromCheck(check: CheckResult | null | undefined): readonly 
     peers.push({
       name: participant.name,
       connected: false,
+      step0_eligible: participant.role !== 'optional' && participant.control !== null,
       variables,
     });
   }
@@ -89,8 +90,10 @@ export class EcuVariables {
 
   /** どの実行のものか（実行がなければ null）。 */
   readonly session = computed(() => this.current().run_id);
-  /** 変数の機能の状態: unknown、off、connecting、ready、failed、ended。 */
+  /** 変数の機能の状態: unknown、connecting、ready、failed、ended。 */
   readonly status = computed(() => this.current().status);
+  /** 起動時の初期カタログ状態（pending、ready、failed）。開始後の通常表示は無効化しない。 */
+  readonly initial = computed(() => this.current().initial);
   /** 使えない、つながらない理由（サーバーの英語の文。なければ null）。 */
   readonly reason = computed(() => this.current().reason);
   /** 変数を持つ participant と、その変数（宣言の順）。 */

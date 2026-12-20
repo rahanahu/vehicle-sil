@@ -70,6 +70,7 @@ const makeVar = (overrides: Partial<VariableInfo> & { name: string }): VariableI
 const peerOf = (name: string, ...variables: VariableInfo[]): VariablePeer => ({
   name,
   connected: true,
+  step0_eligible: true,
   variables,
 });
 const input = (name: string, over: Partial<VariableInfo> = {}) =>
@@ -127,6 +128,12 @@ const variablesMessage = (peers: VariablePeer[], state = 'ready') => ({
   variables: {
     state,
     reason: null,
+    initial:
+      state === 'connecting'
+        ? { state: 'pending' }
+        : state === 'failed'
+          ? { state: 'failed', code: 'ended', peer: null, reason: null }
+          : { state: 'ready' },
     peers: peers.map((p) => ({
       ...p,
       variables: p.variables.map((v) => ({ ...v, availability: 'active' })),
@@ -152,7 +159,7 @@ function hello(o: { state?: Rec; session?: Rec; peers?: VariablePeer[]; instance
   };
   return {
     type: 'hello',
-    vehicle_sil_gui: 6,
+    vehicle_sil_gui: 7,
     version: '0.1.0',
     instance: o.instance ?? 'inst-1',
     runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
@@ -1360,6 +1367,41 @@ describe('VariablesPage', () => {
       TestBed.tick();
       expect(toggle.getAttribute('aria-pressed')).toBe('false');
       expect(denseKeys()).toHaveLength(1);
+    });
+
+    it('keeps post-start variables view active even when initial.state reports a stale failed status', async () => {
+      await mountPeers([peerOf('Engine', input('engine.enabled'), output('engine.speed'))]);
+      send({
+        type: 'variables',
+        run_id: '1',
+        variables: {
+          state: 'ready',
+          reason: null,
+          initial: {
+            state: 'failed',
+            code: 'connection-changed',
+            peer: 'Engine',
+            reason: 'Engine reconnected after startup',
+          },
+          peers: [
+            {
+              name: 'Engine',
+              connected: true,
+              step0_eligible: true,
+              variables: [
+                { ...input('engine.enabled'), availability: 'active' },
+                { ...output('engine.speed'), availability: 'active' },
+              ],
+            },
+          ],
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
+        },
+      });
+      await flush();
+      expect(q(tid('variables-count'))!.textContent?.trim()).toBe('2 個の変数');
     });
   });
 });

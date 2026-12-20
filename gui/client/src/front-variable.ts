@@ -945,6 +945,14 @@ export function enqueueFrontVariables(
           writable: false,
         });
       }
+      if (typeof queuedOp[GET_LAST_OPERATION] === 'function') {
+        Object.defineProperty(frontQueued, GET_LAST_OPERATION, {
+          value: () => queuedOp[GET_LAST_OPERATION]!(),
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
+      }
       return frontQueued;
     },
     (error: unknown) => {

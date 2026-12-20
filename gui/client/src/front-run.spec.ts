@@ -581,10 +581,12 @@ describe('the front door: run, scenarios, runtime, and handover', () => {
           variables: {
             state: 'ready',
             reason: null,
+            initial: { state: 'ready' },
             peers: [
               {
                 name: 'Engine',
                 connected: true,
+                step0_eligible: true,
                 variables: [
                   {
                     name: 'engine.offset',

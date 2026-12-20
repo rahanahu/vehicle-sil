@@ -157,6 +157,12 @@ describe('variables', () => {
       variables: {
         state: 'failed',
         reason: 'the control server cannot be reached',
+        initial: {
+          state: 'failed',
+          code: 'missing-agent',
+          peer: null,
+          reason: 'the control server cannot be reached',
+        },
         peers: [],
         peers_omitted: 0,
         variables_omitted: 0,
@@ -171,58 +177,68 @@ describe('variables', () => {
     });
   });
 
-  it('reads what it can of a schema and leaves the rest out', () => {
-    const state = readVariables(
-      {
-        state: 'later-state',
-        reason: 5,
-        peers: [
-          {
-            name: 'A',
-            connected: 'yes',
-            variables: [
-              { name: 'x', type: 'vector', enum: [{ name: 'a' }, { name: 'b', value: 1 }] },
-              7,
-              { type: 'real' },
-            ],
-          },
-          'junk',
-          { connected: true },
-        ],
-        variables_omitted: 3,
-      },
-      '4',
-    );
-    expect(state).toEqual({
-      run_id: '4',
-      status: 'later-state',
-      reason: null,
-      peers: [
+  it('strictly rejects malformed initial, step0_eligible, and broken members with ProtocolError', () => {
+    expect(() => readVariables(null, null)).toThrow();
+    expect(() =>
+      readVariables(
         {
-          name: 'A',
-          connected: false,
-          variables: [
+          state: 'ready',
+          reason: null,
+          peers: [{ name: 'A', connected: true, step0_eligible: true, variables: [] }],
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
+        },
+        '4',
+      ),
+    ).toThrow(/initial/);
+    expect(() =>
+      readVariables(
+        {
+          state: 'ready',
+          reason: null,
+          initial: { state: 'ready' },
+          peers: [{ name: 'A', connected: true, variables: [] }],
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
+        },
+        '4',
+      ),
+    ).toThrow(/step0_eligible/);
+    expect(() =>
+      readVariables(
+        {
+          state: 'ready',
+          reason: null,
+          initial: { state: 'ready' },
+          peers: [
             {
-              name: 'x',
-              type: 'vector',
-              role: 'output',
-              writable: false,
-              builtin: false,
-              unit: '',
-              min: null,
-              max: null,
-              step: null,
-              description: '',
-              enum: [{ name: 'b', value: 1 }],
+              name: 'A',
+              connected: true,
+              step0_eligible: true,
+              variables: [
+                {
+                  name: 'x',
+                  type: 'real',
+                  role: 'output',
+                  writable: false,
+                  availability: 'active',
+                },
+                7,
+              ],
             },
           ],
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
         },
-      ],
-      availability: new Map([['A', new Map([['x', 'unknown']])]]),
-      peers_omitted: 0,
-      variables_omitted: 3,
-    });
-    expect(readVariables(null, null).status).toBe('unknown');
+        '4',
+      ),
+    ).toThrow();
   });
 
   it('preserves builtin flags for built-in and user-defined variables', () => {
@@ -244,10 +260,12 @@ describe('variables', () => {
       {
         state: 'ready',
         reason: null,
+        initial: { state: 'ready' },
         peers: [
           {
             name: 'Engine',
             connected: true,
+            step0_eligible: true,
             variables: [
               varDef('ecu.connected', true),
               varDef('peer.steps', true),
@@ -262,6 +280,7 @@ describe('variables', () => {
         peers_omitted: 0,
         variables_omitted: 0,
         operations: [],
+        operations_from_seq: 0,
       },
       '7',
     );
@@ -1278,10 +1297,12 @@ describe('four-stage write contract and virtual-time watchdog', () => {
   const multiPeersVariables = (engineConnected = true, dashConnected = true) => ({
     state: 'ready',
     reason: null,
+    initial: { state: 'ready' },
     peers: [
       {
         name: 'Engine',
         connected: engineConnected,
+        step0_eligible: true,
         variables: [
           {
             name: 'engine.demand',
@@ -1302,6 +1323,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       {
         name: 'Dashboard',
         connected: dashConnected,
+        step0_eligible: true,
         variables: [
           {
             name: 'dash.brightness',
@@ -1334,7 +1356,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
   ) => [
     {
       type: 'hello',
-      vehicle_sil_gui: 6,
+      vehicle_sil_gui: 7,
       version: '0.1.0',
       instance: 'inst-1',
       runtime: defaultRuntime,
@@ -1544,6 +1566,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
         {
           name: 'SlowECU',
           connected: true,
+          step0_eligible: true,
           variables: [
             {
               name: 'slow.in',
@@ -1566,7 +1589,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.1.0',
         instance: 'inst-1',
         runtime: defaultRuntime,
@@ -1764,7 +1787,7 @@ describe('four-stage write contract and virtual-time watchdog', () => {
     await deliver(
       {
         type: 'hello',
-        vehicle_sil_gui: 6,
+        vehicle_sil_gui: 7,
         version: '0.1.0',
         instance: 'inst-1',
         runtime: defaultRuntime,

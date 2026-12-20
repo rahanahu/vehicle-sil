@@ -4,6 +4,8 @@ import type { SessionView } from './session-state';
 import type { Readable } from './values';
 import type { BindOptions, VariableBinding } from './variable-binding';
 import type {
+  InitialCatalogCode,
+  InitialCatalogStatus,
   OperationPeer,
   OperationView,
   VariableInfo,
@@ -18,6 +20,8 @@ import type {
 } from './variable-data-types';
 
 export type {
+  InitialCatalogCode,
+  InitialCatalogStatus,
   OperationPeer,
   OperationView,
   VariableInfo,
@@ -296,6 +300,7 @@ export const NO_VARIABLES: VariablesState = {
   run_id: null,
   status: 'unknown',
   reason: null,
+  initial: { state: 'pending' },
   peers: [],
   availability: new Map(),
   peers_omitted: 0,
