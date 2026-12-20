@@ -686,6 +686,8 @@ private:
                                     const std::function<void(const YamlMapEntry&)>& on_variable_ref_entry,
                                     const std::function<void(const YamlNode&)>& on_value_node);
     void read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action);
+    bool read_condition_tolerance(const YamlNode& node, double& tolerance_out);
+    std::optional<control::Availability> read_condition_availability(const YamlNode& node, const std::string& lhs_text);
     bool read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variable, const std::string& what,
                            const std::string& prefix, StepReadState& state, std::optional<std::size_t>& rhs_out,
                            std::string& rhs_text_out);

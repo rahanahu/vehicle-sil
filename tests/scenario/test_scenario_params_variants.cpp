@@ -4,6 +4,8 @@
 // (only), absent variable/participant step skipping, and timing preservation under skips.
 #include "scenario_test_support.hpp"
 
+#include "vehicle_sil/config/check.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -779,5 +781,238 @@ TEST_CASE(scenario_mixed_absent_diagnostics_rhs_resolution_and_timing)
         CHECK(run.status == ScenarioStatus::Passed);
         // 100 (ramp) + 120 (wave) + 50 (hold) + 0 (wait_until) + 10 (after_ms) = 280 ms.
         CHECK_EQ(ms_of(run.steps[4].start.value()), std::int64_t{280});
+    }
+}
+
+TEST_CASE(scenario_absent_lhs_condition_syntax_and_strict_verdict)
+{
+    const ScenarioCatalog cat = catalog_without_boost();
+    ScenarioContext ctx;
+    ctx.variants = {"small", "large"};
+    ctx.variant = "small";
+
+    const auto has_finding = [](const ScenarioRead& r, Severity sev, std::string_view code, std::size_t line = 0,
+                                std::string_view needle = {}) {
+        return std::any_of(r.findings.begin(), r.findings.end(), [&](const Finding& f) {
+            return f.severity == sev && f.code == code && (line == 0 || f.line == line) &&
+                   (needle.empty() || f.message.find(needle) != std::string::npos);
+        });
+    };
+    const auto error_count = [](const ScenarioRead& r) {
+        return static_cast<std::size_t>(std::count_if(
+            r.findings.begin(), r.findings.end(), [](const Finding& f) { return f.severity == Severity::Error; }));
+    };
+    const auto check_passed = [](const ScenarioRead& r, bool strict) {
+        CheckReport report;
+        report.config.emplace();
+        report.findings = r.findings;
+        report.strict = strict;
+        return report.passed();
+    };
+
+    // 1. Four-row matrix for expect with absent LHS (Body.boost) and successor expect: { Body.level: 0 }.
+    {
+        // Row 1a: typo 'variabl' under absent LHS vs present LHS contrast.
+        const ScenarioRead typoAbsent = read_scenario(
+            kHead + "  - expect: { Body.boost: { eq: { variabl: Door.level } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!typoAbsent.scenario.has_value());
+        CHECK_EQ(error_count(typoAbsent), std::size_t{1});
+        CHECK(has_finding(typoAbsent, Severity::Error, "unknown-key", 3, "'variabl'"));
+        CHECK(!check_passed(typoAbsent, false));
+        CHECK(!check_passed(typoAbsent, true));
+
+        const ScenarioRead typoPresent = read_scenario(
+            kHead + "  - expect: { Body.level: { eq: { variabl: Door.level } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!typoPresent.scenario.has_value());
+        CHECK_EQ(error_count(typoPresent), std::size_t{1});
+        CHECK(has_finding(typoPresent, Severity::Error, "unknown-key", 3, "'variabl'"));
+        CHECK(!check_passed(typoPresent, false));
+        CHECK(!check_passed(typoPresent, true));
+
+        // Row 1b: extra key alongside variable under absent LHS vs present LHS contrast.
+        const ScenarioRead extraAbsent = read_scenario(
+            kHead +
+                "  - expect: { Body.boost: { eq: { variable: Door.boost, extra: true } } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!extraAbsent.scenario.has_value());
+        CHECK_EQ(error_count(extraAbsent), std::size_t{1});
+        CHECK(has_finding(extraAbsent, Severity::Error, "unknown-key", 3, "'extra'"));
+        CHECK(!check_passed(extraAbsent, false));
+        CHECK(!check_passed(extraAbsent, true));
+
+        const ScenarioRead extraPresent = read_scenario(
+            kHead +
+                "  - expect: { Body.level: { eq: { variable: Door.boost, extra: true } } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!extraPresent.scenario.has_value());
+        CHECK_EQ(error_count(extraPresent), std::size_t{1});
+        CHECK(has_finding(extraPresent, Severity::Error, "unknown-key", 3, "'extra'"));
+        CHECK(!check_passed(extraPresent, false));
+        CHECK(!check_passed(extraPresent, true));
+
+        // Row 2: unknown RHS variable name under absent LHS.
+        const ScenarioRead missingRhs = read_scenario(
+            kHead + "  - expect: { Body.boost: { eq: { variable: Door.missing } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!missingRhs.scenario.has_value());
+        CHECK_EQ(error_count(missingRhs), std::size_t{1});
+        CHECK(has_finding(missingRhs, Severity::Error, "scenario-variable", 3, "Door.missing"));
+        CHECK(!check_passed(missingRhs, false));
+        CHECK(!check_passed(missingRhs, true));
+
+        // Row 3: all-absent comparison -> Note scenario-step-skipped, normal & strict pass, successor runs.
+        const ScenarioRead allAbsent = read_scenario(
+            kHead + "  - expect: { Body.boost: { eq: { variable: Door.boost } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(allAbsent.scenario.has_value());
+        CHECK_EQ(error_count(allAbsent), std::size_t{0});
+        CHECK(has_finding(allAbsent, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(!has_finding(allAbsent, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(check_passed(allAbsent, false));
+        CHECK(check_passed(allAbsent, true));
+        World wAll;
+        const ScenarioRun runAll = wAll.run(*allAbsent.scenario);
+        CHECK(runAll.status == ScenarioStatus::Passed);
+        CHECK(runAll.steps[0].status == StepStatus::Skipped);
+        CHECK(runAll.steps[1].status == StepStatus::Passed);
+
+        // Row 4: mixed absent/present -> Warning scenario-mixed-absent, normal skips & runs successor, strict rejects.
+        const ScenarioRead mixedAbsent = read_scenario(
+            kHead + "  - expect: { Body.boost: { eq: { variable: Door.level } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(mixedAbsent.scenario.has_value());
+        CHECK_EQ(error_count(mixedAbsent), std::size_t{0});
+        CHECK(has_finding(mixedAbsent, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(!has_finding(mixedAbsent, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(check_passed(mixedAbsent, false));
+        CHECK(!check_passed(mixedAbsent, true));
+        World wMixed;
+        const ScenarioRun runMixed = wMixed.run(*mixedAbsent.scenario);
+        CHECK(runMixed.status == ScenarioStatus::Passed);
+        CHECK(runMixed.steps[0].status == StepStatus::Skipped);
+        CHECK(runMixed.steps[1].status == StepStatus::Passed);
+    }
+
+    // 2. Other LHS-type-independent condition syntax errors under absent LHS (single error, no duplicates).
+    {
+        const auto check_single_error = [&](const std::string& cond, std::string_view code,
+                                            std::string_view needle = {}) {
+            const ScenarioRead r = read_scenario(
+                kHead + "  - expect: { Body.boost: " + cond + " }\n  - expect: { Body.level: 0 }\n", cat, ctx);
+            CHECK(!r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{1});
+            CHECK(has_finding(r, Severity::Error, code, 3, needle));
+            CHECK(!check_passed(r, false));
+            CHECK(!check_passed(r, true));
+        };
+        check_single_error("{ near: 5 }", "value", "near needs tolerance");
+        check_single_error("{ eq: {} }", "value", "empty mapping");
+        check_single_error("{}", "value", "nothing to compare with");
+        check_single_error("{ variable: Door.boost, tolerance: 1 }", "value", "cannot be combined directly");
+        check_single_error("{ variable: Door.boost, eq: 1 }", "value", "cannot be combined with");
+        check_single_error("{ near: 5, tolerance: -1 }", "value", "not negative");
+        check_single_error("{ availability: activ }", "scenario-value", "did you mean 'active'");
+        check_single_error("[1, 2]", "scenario-value", "must be a value");
+
+        // Valid availability and valid near+tolerance under absent LHS remain accepted as all-absent skip.
+        const ScenarioRead validAvailTol = read_scenario(
+            kHead +
+                "  - expect: { Body.boost: { near: 5, tolerance: 0.5, availability: active } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(validAvailTol.scenario.has_value());
+        CHECK(has_finding(validAvailTol, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(check_passed(validAvailTol, true));
+    }
+
+    // 3. Same rules across wait_until and ramp/wave beside-expect, plus variant-disabled participant LHS.
+    {
+        const ScenarioRead waitTypo = read_scenario(
+            kHead +
+                "  - wait_until: { Body.boost: { eq: { variabl: Door.level } } }\n"
+                "    timeout_ms: 100\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!waitTypo.scenario.has_value());
+        CHECK(has_finding(waitTypo, Severity::Error, "unknown-key", 3, "'variabl'"));
+        CHECK(!check_passed(waitTypo, true));
+
+        const ScenarioRead waitExtra = read_scenario(
+            kHead +
+                "  - wait_until: { Body.boost: { eq: { variable: Door.boost, extra: true } } }\n"
+                "    timeout_ms: 100\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!waitExtra.scenario.has_value());
+        CHECK(has_finding(waitExtra, Severity::Error, "unknown-key", 3, "'extra'"));
+        CHECK(!check_passed(waitExtra, true));
+
+        const ScenarioRead waitAllAbsent = read_scenario(
+            kHead +
+                "  - wait_until: { Body.boost: { eq: { variable: Door.boost } } }\n"
+                "    timeout_ms: 100\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(waitAllAbsent.scenario.has_value());
+        CHECK(has_finding(waitAllAbsent, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(check_passed(waitAllAbsent, true));
+
+        const ScenarioRead waitMixed = read_scenario(
+            kHead +
+                "  - wait_until: { Body.boost: { eq: { variable: Door.level } } }\n"
+                "    timeout_ms: 100\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(waitMixed.scenario.has_value());
+        CHECK(has_finding(waitMixed, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(check_passed(waitMixed, false));
+        CHECK(!check_passed(waitMixed, true));
+
+        const ScenarioRead rampBesideTypo = read_scenario(
+            kHead +
+                "  - ramp: { Body.level: { from: 0, to: 10, over_ms: 40 } }\n"
+                "    expect: { Body.boost: { eq: { variabl: Door.level } } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!rampBesideTypo.scenario.has_value());
+        CHECK(has_finding(rampBesideTypo, Severity::Error, "unknown-key", 4, "'variabl'"));
+        CHECK(!check_passed(rampBesideTypo, true));
+
+        const ScenarioRead waveBesideExtra = read_scenario(
+            kHead +
+                "  - wave: { Body.level: { sine: { amplitude: 2, period_ms: 40 }, for_ms: 60 } }\n"
+                "    expect: { Body.boost: { eq: { variable: Door.boost, extra: true } } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!waveBesideExtra.scenario.has_value());
+        CHECK(has_finding(waveBesideExtra, Severity::Error, "unknown-key", 4, "'extra'"));
+        CHECK(!check_passed(waveBesideExtra, true));
+
+        const ScenarioRead rampBesideAbsent = read_scenario(
+            kHead +
+                "  - ramp: { Body.level: { from: 0, to: 10, over_ms: 40 } }\n"
+                "    expect: { Body.boost: { eq: { variable: Door.boost } } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(rampBesideAbsent.scenario.has_value());
+        CHECK(has_finding(rampBesideAbsent, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(check_passed(rampBesideAbsent, false));
+        CHECK(!check_passed(rampBesideAbsent, true));
+
+        // Variant-disabled participant (not_in_variant) LHS also rejects RHS syntax errors.
+        ScenarioCatalog variantCat = cat;
+        variantCat[1] = CatalogParticipant{"Door", "", SimDuration{}, {}};
+        variantCat[1].not_in_variant = true;
+        const ScenarioRead disabledTypo = read_scenario(
+            kHead + "  - expect: { Door.anything: { eq: { variabl: Body.level } } }\n  - expect: { Body.level: 0 }\n",
+            variantCat, ctx);
+        CHECK(!disabledTypo.scenario.has_value());
+        CHECK_EQ(error_count(disabledTypo), std::size_t{1});
+        CHECK(has_finding(disabledTypo, Severity::Error, "unknown-key", 3, "'variabl'"));
+        CHECK(!check_passed(disabledTypo, true));
     }
 }

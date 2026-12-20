@@ -1164,7 +1164,7 @@ steps:
 
 ### Skipping steps that use an absent variable
 
-Steps that use the following variables are skipped in the run. When every variable referenced by the step is absent, the check reports the note `scenario-step-skipped`. When a step mixes present and absent variables (including a present `ramp`/`wave` whose beside-`expect` uses an absent variable, or a condition comparing a present variable with an absent variable on either side), the check reports the warning `scenario-mixed-absent` (so `--strict` rejects it before execution). Unknown or invalid right-hand `{ variable: ... }` references under an absent left-hand variable, and errors on present variables in the same step, are still reported as errors and never masked.
+Steps that use the following variables are skipped in the run. When every variable referenced by the step is absent, the check reports the note `scenario-step-skipped`. When a step mixes present and absent variables (including a present `ramp`/`wave` whose beside-`expect` uses an absent variable, or a condition comparing a present variable with an absent variable on either side), the check reports the warning `scenario-mixed-absent` (so `--strict` rejects it before execution). Condition syntax errors (such as unknown keys or invalid `tolerance`/`availability` values), unknown or invalid right-hand `{ variable: ... }` references under an absent left-hand variable, and errors on present variables in the same step are still reported as errors and never masked.
 
 | Variable | Handling |
 |---|---|

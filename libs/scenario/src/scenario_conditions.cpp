@@ -452,6 +452,51 @@ bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variabl
     return true;
 }
 
+bool Reader::read_condition_tolerance(const YamlNode& node, double& tolerance_out)
+{
+    record_direct_param_usage(node, ParamType::Number);
+    if (has_contract_error_at(node))
+    {
+        return false;
+    }
+    if (!plain_number(node, tolerance_out) || tolerance_out < 0)
+    {
+        error_at("value", node, "tolerance must be a number that is not negative, not " + shown_value(node));
+        return false;
+    }
+    return true;
+}
+
+std::optional<control::Availability> Reader::read_condition_availability(const YamlNode& node,
+                                                                         const std::string& lhs_text)
+{
+    record_direct_param_usage(node, ParamType::String);
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
+    std::string availText;
+    const bool isStr = plain_string(node, availText);
+    if (isStr && availText == "active")
+    {
+        return control::Availability::Active;
+    }
+    if (isStr && availText == "inactive")
+    {
+        return control::Availability::Inactive;
+    }
+    if (isStr && availText == "unknown")
+    {
+        return control::Availability::Unknown;
+    }
+    static const std::vector<std::string> kAvailabilityValues = {"active", "inactive", "unknown"};
+    const std::string guess = isStr ? config::detail::closest(availText, kAvailabilityValues) : std::string{};
+    error_at("scenario-value", node,
+             "availability of " + lhs_text + " must be active, inactive, or unknown, not " + shown_value(node) +
+                 (guess.empty() ? std::string{} : ": did you mean '" + guess + "'?"));
+    return std::nullopt;
+}
+
 void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action)
 {
     if (!node.is_mapping() || node.mapping_entries.empty())
@@ -478,10 +523,31 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
             {
                 state.condition_bare_absent.insert(state.absent[i]);
             }
-            // An absent LHS cannot be compared, but its RHS names still need resolving.
+            // An absent LHS cannot be compared, but LHS-type-independent condition syntax and
+            // RHS variable names still need validating and resolving.
             if (absentAfterLhs > absentBeforeLhs)
             {
-                const auto parsed = parse_unbound_condition_entry(*condEntry.value, name, /*emit_errors=*/false);
+                const UnboundConditionEntry parsed =
+                    parse_unbound_condition_entry(*condEntry.value, name, /*emit_errors=*/true);
+                if (parsed.tolerance_node != nullptr)
+                {
+                    double tolerance = 0.0;
+                    (void)read_condition_tolerance(*parsed.tolerance_node, tolerance);
+                }
+                if (parsed.availability_node != nullptr)
+                {
+                    (void)read_condition_availability(*parsed.availability_node, name);
+                }
+                for (const UnboundComparison& cmp : parsed.comparisons)
+                {
+                    if (cmp.rhs_kind == UnboundRhsKind::Value && cmp.rhs_node != nullptr &&
+                        !has_contract_error_at(*cmp.rhs_node) && !is_scalar_value(*cmp.rhs_node))
+                    {
+                        const std::string what = cmp.key.empty() ? std::string("the value") : cmp.key;
+                        error_at("scenario-value", *cmp.rhs_node,
+                                 what + " of " + name + " must be a value, not " + shown_value(*cmp.rhs_node));
+                    }
+                }
                 for (const auto* ref : parsed.variable_ref_entries)
                 {
                     if (const auto* rhs = reference_name(*ref->value, action + ": "))
@@ -507,55 +573,21 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
         bool good = parsed.valid;
 
         double tolerance = 0.0;
-        if (parsed.tolerance_node != nullptr)
+        if (parsed.tolerance_node != nullptr && !read_condition_tolerance(*parsed.tolerance_node, tolerance))
         {
-            record_direct_param_usage(*parsed.tolerance_node, ParamType::Number);
-            if (has_contract_error_at(*parsed.tolerance_node))
-            {
-                good = false;
-            }
-            else if (!plain_number(*parsed.tolerance_node, tolerance) || tolerance < 0)
-            {
-                error_at("value", *parsed.tolerance_node,
-                         "tolerance must be a number that is not negative, not " + shown_value(*parsed.tolerance_node));
-                good = false;
-            }
+            good = false;
         }
 
         if (parsed.availability_node != nullptr)
         {
             const YamlNode& availNode = *parsed.availability_node;
-            record_direct_param_usage(availNode, ParamType::String);
-            if (has_contract_error_at(availNode))
+            if (const auto avail = read_condition_availability(availNode, lhsText))
             {
-                good = false;
+                condition.availability = *avail;
             }
             else
             {
-                std::string availText;
-                const bool isStr = plain_string(availNode, availText);
-                if (isStr && availText == "active")
-                {
-                    condition.availability = control::Availability::Active;
-                }
-                else if (isStr && availText == "inactive")
-                {
-                    condition.availability = control::Availability::Inactive;
-                }
-                else if (isStr && availText == "unknown")
-                {
-                    condition.availability = control::Availability::Unknown;
-                }
-                else
-                {
-                    static const std::vector<std::string> kAvailabilityValues = {"active", "inactive", "unknown"};
-                    const std::string guess = isStr ? config::detail::closest(availText, kAvailabilityValues) : std::string{};
-                    error_at("scenario-value", availNode,
-                             "availability of " + lhsText + " must be active, inactive, or unknown, not " +
-                                 shown_value(availNode) +
-                                 (guess.empty() ? std::string{} : ": did you mean '" + guess + "'?"));
-                    good = false;
-                }
+                good = false;
             }
             if (condition.availability.has_value() && is_bound())
             {
