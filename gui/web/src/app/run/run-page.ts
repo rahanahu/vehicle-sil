@@ -885,10 +885,14 @@ export class RunPage {
   }
 
   protected recheck(): void {
+    if (this.effectiveScenario() !== null && this.draftSnapshot().validation.paramInvalid) return;
     void this.draft
       .reloadConfigs()
       .then(() => {
-        if (this.selected() !== null) {
+        if (
+          this.selected() !== null &&
+          !(this.effectiveScenario() !== null && this.draftSnapshot().validation.paramInvalid)
+        ) {
           void this.draft.reloadScenarios().catch(() => undefined);
           void this.draft.check({ fresh: true }).catch(() => undefined);
         }

@@ -557,6 +557,121 @@ describe('<vsil-time-controls>', () => {
     expect(speed.value).toBe('3');
   });
 
+  it('rejects empty, whitespace, badInput, negative, fractional, and out-of-range Run until inputs without sending at_ms=0, and allows 0 and in-range integers after recovery (U03)', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'paused', run_id: TARGET_A.run_id, target: TARGET_A });
+    const part = await mount('vsil-time-controls', front);
+    const [, until] = [...part.querySelectorAll('input')];
+    const untilBtn = button(part, 'Run until');
+
+    // Empty input must NOT evaluate Number("") === 0 and must send 0 requests
+    until!.value = '';
+    until!.dispatchEvent(new Event('input'));
+    expect(until!.getAttribute('aria-invalid')).toBe('true');
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(untilBtn.dataset['reason']).toBe('invalid-run-until');
+    expect(described(untilBtn).textContent).toBeTruthy();
+    untilBtn.click();
+    expect(front.spies.runUntil).not.toHaveBeenCalled();
+
+    // Whitespace, negative, fractional, and above-limit values all rejected with 0 calls
+    for (const bad of ['   ', '-1', '1.5', '1000000000001']) {
+      until!.value = bad;
+      until!.dispatchEvent(new Event('input'));
+      expect(until!.getAttribute('aria-invalid')).toBe('true');
+      expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
+      untilBtn.click();
+      expect(front.spies.runUntil).not.toHaveBeenCalled();
+    }
+
+    // Programmatic value clear WITHOUT firing input event is still verified immediately prior to click
+    until!.value = '10';
+    until!.dispatchEvent(new Event('input'));
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('false');
+    until!.value = '';
+    untilBtn.click();
+    expect(front.spies.runUntil).not.toHaveBeenCalled();
+    expect(until!.getAttribute('aria-invalid')).toBe('true');
+
+    // Browser validity.badInput (e.g. typing "--" or "1e" into <input type="number">) rejects with 0 calls
+    until!.value = '10';
+    until!.dispatchEvent(new Event('input'));
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('false');
+    await userEvent.clear(until!);
+    await userEvent.type(until!, '1e');
+    expect(until!.validity.badInput).toBe(true);
+    expect(until!.getAttribute('aria-invalid')).toBe('true');
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
+    untilBtn.click();
+    expect(front.spies.runUntil).not.toHaveBeenCalled();
+
+    // setReasonText reactively localizes invalid-run-until error feedback
+    setReasonText((r) => (r.code === 'invalid-run-until' ? '0〜10^12 の整数を入力' : null));
+    try {
+      expect(described(untilBtn).textContent).toBe('0〜10^12 の整数を入力');
+    } finally {
+      setReasonText(null);
+    }
+
+    // Dynamic server limits.step_ms_max updates max attribute and validation boundary
+    await userEvent.clear(until!);
+    until!.value = '500';
+    until!.dispatchEvent(new Event('input'));
+    expect(until!.getAttribute('aria-invalid')).toBe('false');
+    front.cells.limits.patch({ step_ms_max: 400 });
+    expect(until!.max).toBe('400');
+    expect(until!.getAttribute('aria-invalid')).toBe('true');
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
+    untilBtn.click();
+    expect(front.spies.runUntil).not.toHaveBeenCalled();
+    front.cells.limits.patch({ step_ms_max: 1_000_000_000_000 });
+    expect(until!.getAttribute('aria-invalid')).toBe('false');
+
+    // When controls.run_until is already blocked (e.g. real-time lock), sharedWhy stays intact while input still flags aria-invalid
+    const lockReason = refused('outside-real-time', 'Real-time lock active.');
+    front.cells.controls.patch({
+      pause: lockReason,
+      step: { ...lockReason, min_ms: 1, max_ms: 1000 },
+      run_until: lockReason,
+    });
+    until!.value = '';
+    until!.dispatchEvent(new Event('input'));
+    expect(until!.getAttribute('aria-invalid')).toBe('true');
+    expect(untilBtn.dataset['reason']).toBe('outside-real-time');
+    expect(described(untilBtn).textContent).toBe('Real-time lock active.');
+    expect(described(until!).textContent).toContain('0');
+
+    // Caution on controls.run_until is restored cleanly when recovering from invalid to valid
+    const cautionCtrl = {
+      ok: true,
+      reason: null,
+      caution: { code: 'outside-not-real-time', message: 'Free time policy caution.' },
+    };
+    front.cells.controls.patch({
+      pause: ok(),
+      step: { ...ok(), min_ms: 1, max_ms: 1000 },
+      run_until: cautionCtrl,
+    });
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(untilBtn.dataset['reason']).toBe('invalid-run-until');
+
+    // Explicit 0, positive integer, and upper limit (10^12) succeed cleanly after recovery
+    for (const [text, expected] of [
+      ['0', 0],
+      ['10', 10],
+      ['1000000000000', 1_000_000_000_000],
+    ] as const) {
+      until!.value = text;
+      until!.dispatchEvent(new Event('input'));
+      expect(until!.getAttribute('aria-invalid')).toBe('false');
+      expect(untilBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(untilBtn.dataset['caution']).toBe('outside-not-real-time');
+      untilBtn.click();
+      expect(front.spies.runUntil).toHaveBeenLastCalledWith(expected, { target: TARGET_A });
+    }
+    expect(front.spies.runUntil).toHaveBeenCalledTimes(3);
+  });
+
   it('marks a button that cannot be used and does not call it', async () => {
     const front = fakeFront();
     front.cells.controls.patch({ pause: refused('paused', 'Already paused.') });

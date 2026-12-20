@@ -1,7 +1,7 @@
 // The parts of the run: status, the run buttons and the time controls.
 import { getLowClient } from '../front-low';
 import { ActionError, watch } from '../index';
-import { isSpeedWithinLimits } from '../ui';
+import { isSpeedWithinLimits, parseRunUntilMsText } from '../ui';
 import { onUiTextChange, uiText } from './ui-text';
 import type {
   DraftSpeed,
@@ -686,8 +686,33 @@ export class VsilTimeControlsElement extends Part {
     const tracker = createStatusPinTracker(client);
     this.own(tracker.stop);
 
+    const untilMaxMs = () => getLowClient(client).limits.get().step_ms_max;
     const stepMs = h('input', { type: 'number', min: '1', value: this.text('step-ms', '10') });
-    const untilMs = h('input', { type: 'number', min: '0', value: '1000' });
+    const untilMs = h('input', {
+      type: 'number',
+      min: '0',
+      step: '1',
+      max: String(untilMaxMs()),
+      value: '1000',
+    });
+    const untilError = h('small', {
+      id: `vsil-time-until-err-${++timeIds}`,
+      class: 'vsil-why',
+      role: 'status',
+    });
+    untilError.hidden = true;
+    const parseUntilInput = () =>
+      parseRunUntilMsText(untilMs.value, untilMaxMs(), untilMs.validity?.badInput === true);
+    let syncControls: (() => void) | null = null;
+    const refreshUntilState = () => {
+      syncControls?.();
+    };
+    untilMs.addEventListener('input', refreshUntilState);
+    untilMs.addEventListener('change', refreshUntilState);
+    this.own(() => {
+      untilMs.removeEventListener('input', refreshUntilState);
+      untilMs.removeEventListener('change', refreshUntilState);
+    });
     const speed = h('select');
     const customSpeed = h('input', { type: 'number', step: 'any', inputmode: 'decimal' });
     const customSpeedText = document.createTextNode(`${uiText('custom-speed')} `);
@@ -851,11 +876,13 @@ export class VsilTimeControlsElement extends Part {
     const makeTimeButton = (
       label: string,
       action: (target: RunTarget, pin: RunInputPin) => Promise<unknown>,
+      beforePin?: (btn: HTMLButtonElement) => void,
     ) => {
       const btn = h('button', { type: 'button' }, label);
       const why = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
       why.hidden = true;
       btn.setAttribute('aria-describedby', why.id);
+      beforePin?.(btn);
       this.own(
         bindPinnedRunButton({
           button: btn,
@@ -881,8 +908,23 @@ export class VsilTimeControlsElement extends Part {
         ? borrowed.manual.step(Number(stepMs.value), pin)
         : Promise.resolve(),
     );
-    const runUntil = makeTimeButton(untilLabel(), (target) =>
-      client.time.runUntil(Number(untilMs.value), { target }),
+    const runUntil = makeTimeButton(
+      untilLabel(),
+      (target) => {
+        const parsed = parseUntilInput();
+        if (!parsed.ok) {
+          syncControls?.();
+          return Promise.resolve();
+        }
+        return client.time.runUntil(parsed.value, { target });
+      },
+      (btn) => {
+        // Re-validate immediately prior to press/click pinning even when untilMs.value was mutated without an input event.
+        for (const eventName of ['pointerdown', 'keydown', 'click'] as const) {
+          btn.addEventListener(eventName, refreshUntilState, { capture: true });
+          this.own(() => btn.removeEventListener(eventName, refreshUntilState, { capture: true }));
+        }
+      },
     );
     const speedWhy = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
     speedWhy.hidden = true;
@@ -912,6 +954,7 @@ export class VsilTimeControlsElement extends Part {
       h('label', {}, untilMsText, untilMs),
       runUntil.btn,
       runUntil.why,
+      untilError,
       h('label', {}, speedText, speed),
       speedForm,
       h('span', {}, actualSpeedText, actualSpeed),
@@ -920,8 +963,9 @@ export class VsilTimeControlsElement extends Part {
       sharedCaution,
     );
 
-    const syncControls = () => {
+    const runSyncControls = () => {
       if (!alive()) return;
+      untilMs.max = String(untilMaxMs());
       const controls = client.controls.get();
       const speedView = speedFrontMismatch ? null : speedPref.get();
       const isIdle = idle();
@@ -1021,8 +1065,42 @@ export class VsilTimeControlsElement extends Part {
         el.setAttribute('aria-describedby', describedBy.join(' '));
       };
 
+      const untilParsed = parseUntilInput();
+      untilMs.setAttribute('aria-invalid', String(!untilParsed.ok));
       for (const entry of grouped) {
-        applyControl(entry.item.btn, entry.item.why, entry.ctrl, true);
+        if (entry.key === 'run_until' && entry.ctrl.ok && !untilParsed.ok) {
+          const invalidReason: Reason = {
+            code: 'invalid-run-until',
+            message: untilParsed.message,
+          };
+          applyControl(
+            entry.item.btn,
+            entry.item.why,
+            { ok: false, reason: invalidReason, caution: null },
+            false,
+          );
+          untilMs.setAttribute('aria-describedby', entry.item.why.id);
+          untilError.textContent = '';
+          untilError.hidden = true;
+        } else {
+          applyControl(entry.item.btn, entry.item.why, entry.ctrl, true);
+          if (entry.key === 'run_until') {
+            if (!untilParsed.ok) {
+              const invalidReason: Reason = {
+                code: 'invalid-run-until',
+                message: untilParsed.message,
+              };
+              const text = reasonText(invalidReason);
+              untilError.textContent = text;
+              untilError.hidden = text === '';
+              untilMs.setAttribute('aria-describedby', untilError.id);
+            } else {
+              untilError.textContent = '';
+              untilError.hidden = true;
+              untilMs.removeAttribute('aria-describedby');
+            }
+          }
+        }
       }
       applyControl(resume.btn, resume.why, controls.resume, false);
       if (borrowed.manual.busy) {
@@ -1062,6 +1140,7 @@ export class VsilTimeControlsElement extends Part {
         applyControl(speed, speedWhy, controls.speed, false);
       }
     };
+    syncControls = runSyncControls;
 
     const syncLabels = () => {
       pause.btn.textContent = pauseLabel();
@@ -1078,12 +1157,12 @@ export class VsilTimeControlsElement extends Part {
       }
     };
 
-    this.own(borrowed.manual.changes.subscribe(syncControls));
+    this.own(borrowed.manual.changes.subscribe(runSyncControls));
     this.own(
       watch(client.controls, (controls) => {
         stepMs.min = String(controls.step.min_ms);
         stepMs.max = String(controls.step.max_ms);
-        syncControls();
+        runSyncControls();
       }),
     );
     if (speedFrontMismatch) {
@@ -1091,7 +1170,7 @@ export class VsilTimeControlsElement extends Part {
         if (!alive()) return;
         markSpeeds();
         showSpeed();
-        syncControls();
+        runSyncControls();
       };
       syncMismatchSpeed();
       this.own(watch(client.clock, syncMismatchSpeed));
@@ -1103,14 +1182,15 @@ export class VsilTimeControlsElement extends Part {
           () => {
             markSpeeds();
             showSpeed();
-            syncControls();
+            runSyncControls();
           },
           { immediate: true },
         ),
       );
-      this.own(watch(client.status, syncControls));
+      this.own(watch(client.status, runSyncControls));
+      this.own(watch(getLowClient(client).limits, runSyncControls));
     }
-    this.own(onReasonTextChange(syncControls));
+    this.own(onReasonTextChange(runSyncControls));
     this.own(onUiTextChange(syncLabels));
     this.own(() => setData(this, 'caution', null));
   }

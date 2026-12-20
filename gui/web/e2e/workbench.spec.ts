@@ -1791,3 +1791,127 @@ test('workbench selects variant (calling prepare with variant), case, and typed 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Workbench rejects unsafe large integer scenario params without silent rounding and recovers cleanly (U07)', async ({
+  page,
+}) => {
+  test.skip(
+    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
+    'run with verify-web.py --workbench',
+  );
+  const root = mkdtempSync(join(tmpdir(), 'vehicle-sil-wb-u07-'));
+  cpSync(CONFIGS, root, { recursive: true });
+  writeFileSync(
+    join(root, 'scenarios', 'u07_params.yaml'),
+    [
+      'vehicle_sil_scenario: 2',
+      'name: u07 params',
+      'parameters:',
+      '  count:',
+      '    default: 1',
+      '  pick:',
+      '    type: integer',
+      '    values: ["1", "9007199254740993"]',
+      '    default: 1',
+      '  free_param:',
+      '    description: untyped without default',
+      'cases:',
+      '  base:',
+      '    params: {}',
+      'steps:',
+      '  - at_ms: 0',
+      '    set: { Engine.engine.demand: 50 }',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  const server = await launchGuiServer({
+    launcher: REPLAY_LAUNCHER,
+    root,
+    config: join(root, 'forever.yaml'),
+    env: {
+      REPLAY_TICK_MS: '25',
+      REPLAY_FEATURES: `${features},scenario-cases,scenario-templates`,
+    },
+    port: 0,
+    web: join(REPOSITORY, 'build', 'gui-workbench', 'browser'),
+  });
+  try {
+    await page.goto(server.url);
+    const scenario = page.getByRole('combobox', { name: 'Scenario', exact: true });
+    await scenario.selectOption('scenarios/u07_params.yaml');
+    const caseSelect = page.getByTestId('workbench-case-select');
+    await expect(caseSelect).toBeVisible();
+    await caseSelect.selectOption('base');
+    await page.getByRole('button', { name: 'Scenario', exact: true }).click();
+    await expect(page.getByTestId('workbench-params')).toBeVisible();
+
+    const checkBodies: Record<string, unknown>[] = [];
+    const runBodies: Record<string, unknown>[] = [];
+    page.on('request', (req) => {
+      if (req.method() !== 'POST') return;
+      if (req.url().endsWith('/api/check')) {
+        checkBodies.push(req.postDataJSON() as Record<string, unknown>);
+      } else if (req.url().endsWith('/api/run')) {
+        runBodies.push(req.postDataJSON() as Record<string, unknown>);
+      }
+    });
+
+    const countInput = page.getByTestId('workbench-param-input-count');
+    const freeInput = page.getByTestId('workbench-param-input-free_param');
+    const pickSelect = page.getByTestId('workbench-param-input-pick');
+    const startBtn = page.getByRole('button', { name: 'Start', exact: true });
+    const checkBtn = page.getByRole('button', { name: 'Check run settings', exact: true });
+
+    // Unsafe integer on untyped numeric default disables Check and Start with 0 requests
+    await countInput.fill('9007199254740993');
+    await expect(countInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.getByTestId('workbench-param-error-count')).toContainText('9007199254740991');
+    await expect(startBtn).toBeDisabled();
+    await expect(checkBtn).toBeDisabled();
+
+    // Unsafe integer on untyped param without default is also rejected
+    await freeInput.fill('-9007199254740992');
+    await expect(freeInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.getByTestId('workbench-param-error-free_param')).toContainText(
+      '9007199254740991',
+    );
+
+    // Unsafe integer option on integer select is rejected (no silent string fallback)
+    await countInput.fill('9007199254740991');
+    await freeInput.fill('0123');
+    await pickSelect.selectOption('9007199254740993');
+    await expect(pickSelect).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.getByTestId('workbench-param-error-pick')).toContainText('9007199254740991');
+    await expect(startBtn).toBeDisabled();
+    await expect(checkBtn).toBeDisabled();
+    expect(checkBodies).toHaveLength(0);
+    expect(runBodies).toHaveLength(0);
+
+    // Recover select to valid "1" -> Check and Start send exact unrounded values
+    await pickSelect.selectOption('1');
+    await expect(startBtn).toBeEnabled();
+    await expect(checkBtn).toBeEnabled();
+
+    const checkReq = page.waitForRequest(
+      (r) => r.url().endsWith('/api/check') && r.method() === 'POST',
+    );
+    await checkBtn.click();
+    expect((await checkReq).postDataJSON()).toMatchObject({
+      scenario: 'scenarios/u07_params.yaml',
+      params: { count: 9007199254740991, free_param: '0123', pick: 1 },
+    });
+
+    const runReq = page.waitForRequest(
+      (r) => r.url().endsWith('/api/run') && r.method() === 'POST',
+    );
+    await startBtn.click();
+    expect((await runReq).postDataJSON()).toMatchObject({
+      scenario: 'scenarios/u07_params.yaml',
+      params: { count: 9007199254740991, free_param: '0123', pick: 1 },
+    });
+  } finally {
+    await server.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

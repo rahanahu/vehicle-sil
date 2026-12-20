@@ -48,6 +48,7 @@ import {
   type TimeCommandDecision,
 } from './protocol';
 import { isAbortSignalLike } from './variables';
+import { validateRunUntilMs } from './time-validation';
 import { ErrorSink, Readable, Writable } from './values';
 import {
   PRE_SEND_503_CODES,
@@ -1985,20 +1986,15 @@ export class FrontActions {
   }
 
   runUntil(atMs: number, options?: TimeActionOptions): Promise<StepWindow> {
-    if (!Number.isFinite(atMs) || atMs < 0) {
-      return this.fail(
-        new ActionError(
-          'invalid-argument',
-          'run_until needs a time in milliseconds, 0 or more',
-          'refused',
-        ),
-      );
+    const checked = validateRunUntilMs(atMs, this.src.low.limits.get().step_ms_max);
+    if (!checked.ok) {
+      return this.fail(new ActionError('invalid-argument', checked.message, 'refused'));
     }
     const validated = validateTimeActionOptions(options);
     if (validated instanceof ActionError) return this.fail(validated);
     return this.executeTime<StepWindow>(
       'run_until',
-      { command: 'run_until', at_ms: atMs },
+      { command: 'run_until', at_ms: checked.value },
       validated,
     );
   }

@@ -6,7 +6,6 @@ import { MatSelectModule } from '@angular/material/select';
 import type { CheckScenario, ScenarioParamValue } from '@vehicle-sil/gui-client';
 import {
   buildScenarioParamRows,
-  coerceSelectParamValue,
   parseScenarioParamText,
   type ParamRow,
 } from '@vehicle-sil/gui-client/ui';
@@ -99,8 +98,13 @@ function sameParamOverrides(
                     <mat-form-field class="field" subscriptSizing="dynamic">
                       <mat-select
                         [aria-label]="row.name"
+                        [attr.aria-invalid]="row.invalid"
                         [attr.data-testid]="'param-input-' + row.name"
-                        [value]="row.effectiveValue === undefined ? null : row.displayText"
+                        [value]="
+                          row.effectiveValue === undefined && !hasDraft(row.name)
+                            ? null
+                            : row.displayText
+                        "
                         [disabled]="locked()"
                         (valueChange)="onSelect(row, $event)"
                       >
@@ -159,8 +163,15 @@ function sameParamOverrides(
               </div>
               @if (row.invalid) {
                 <p class="error" role="status" [attr.data-testid]="'param-error-' + row.name">
-                  @if (row.control === 'integer') {
+                  @if (row.invalidReason === 'unsafe-integer') {
+                    <ng-container i18n
+                      >整数は -9007199254740991 から 9007199254740991
+                      の範囲で入力してください。</ng-container
+                    >
+                  } @else if (row.invalidReason === 'integer') {
                     <ng-container i18n>整数を入力してください。</ng-container>
+                  } @else if (row.invalidReason === 'boolean') {
+                    <ng-container i18n>true または false を選んでください。</ng-container>
                   } @else {
                     <ng-container i18n>数値を入力してください。</ng-container>
                   }
@@ -294,6 +305,7 @@ export class ScenarioParamsPanel {
   private readonly drafts = signal<Readonly<Record<string, string>>>({});
   private lastScenarioKey: string | null | undefined = undefined;
   private lastOwnOverrides: Readonly<Record<string, ScenarioParamValue>> | null = null;
+  private lastEmittedInvalid: boolean | null = null;
 
   protected readonly missingPlaceholder = $localize`必須`;
   protected readonly String = String;
@@ -337,7 +349,7 @@ export class ScenarioParamsPanel {
       }
     });
     effect(() => {
-      this.invalidChange.emit(this.hasInvalid());
+      this.emitInvalidIfChanged();
     });
   }
 
@@ -352,9 +364,14 @@ export class ScenarioParamsPanel {
   protected onSelect(row: ParamRow, value: string | null): void {
     if (value === null) return;
     this.syncScenarioKey();
-    this.clearDraft(row.name);
-    const typed = coerceSelectParamValue(value, row.type, row.resolvedValue);
-    this.setOverride(row.name, typed);
+    const parsed = parseScenarioParamText(value, 'select', row.type, row.resolvedValue);
+    if (parsed.ok) {
+      this.clearDraft(row.name);
+      this.setOverride(row.name, parsed.value);
+    } else {
+      this.drafts.update((current) => ({ ...current, [row.name]: value }));
+    }
+    this.emitInvalidIfChanged();
   }
 
   protected onBoolean(row: ParamRow, value: string | null): void {
@@ -362,6 +379,7 @@ export class ScenarioParamsPanel {
     this.syncScenarioKey();
     this.clearDraft(row.name);
     this.setOverride(row.name, value === 'true');
+    this.emitInvalidIfChanged();
   }
 
   protected onTextInput(row: ParamRow, raw: string): void {
@@ -371,16 +389,19 @@ export class ScenarioParamsPanel {
     if (parsed.ok) {
       this.setOverride(row.name, parsed.value);
     }
+    this.emitInvalidIfChanged();
   }
 
   protected resetOne(name: string): void {
     this.clearDraft(name);
     const current = this.overrides();
-    if (!Object.hasOwn(current, name)) return;
-    const next = { ...current };
-    delete next[name];
-    this.lastOwnOverrides = next;
-    this.overrides.set(next);
+    if (Object.hasOwn(current, name)) {
+      const next = { ...current };
+      delete next[name];
+      this.lastOwnOverrides = next;
+      this.overrides.set(next);
+    }
+    this.emitInvalidIfChanged();
   }
 
   protected resetAll(): void {
@@ -389,6 +410,15 @@ export class ScenarioParamsPanel {
       const next: Readonly<Record<string, ScenarioParamValue>> = {};
       this.lastOwnOverrides = next;
       this.overrides.set(next);
+    }
+    this.emitInvalidIfChanged();
+  }
+
+  private emitInvalidIfChanged(): void {
+    const invalid = this.hasInvalid();
+    if (invalid !== this.lastEmittedInvalid) {
+      this.lastEmittedInvalid = invalid;
+      this.invalidChange.emit(invalid);
     }
   }
 

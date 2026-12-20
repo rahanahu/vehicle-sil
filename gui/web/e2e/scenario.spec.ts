@@ -73,6 +73,36 @@ test.beforeAll(async () => {
     ].join('\n'),
     'utf8',
   );
+  writeFileSync(
+    join(root, 'scenarios', 'u07_params.yaml'),
+    [
+      'vehicle_sil_scenario: 2',
+      'name: u07 params',
+      'parameters:',
+      '  count:',
+      '    default: 1',
+      '  scale:',
+      '    type: number',
+      '    default: 1.5',
+      '  tag:',
+      '    type: string',
+      '    default: "0"',
+      '  pick:',
+      '    type: integer',
+      '    values: ["1", "9007199254740993"]',
+      '    default: 1',
+      '  free_param:',
+      '    description: untyped without default',
+      'cases:',
+      '  base:',
+      '    params: {}',
+      'steps:',
+      '  - at_ms: 0',
+      '    set: { Engine.engine.demand: 50 }',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
   server = await launchGuiServer({
     launcher: REPLAY_LAUNCHER,
     root,
@@ -379,4 +409,99 @@ test('selects variant, case (with only disabled), typed parameters, and resets w
   await expect(page.getByTestId('result-card')).toHaveAttribute('data-session', secondId, {
     timeout: RUN_TIMEOUT,
   });
+});
+
+test('シナリオパラメーターの安全整数外入力を静かに丸めず拒否し、復旧後に正確な値を送る (U07)', async ({
+  page,
+}) => {
+  await page.goto(`${target.base}#token=${target.token}`);
+  await inSync(page);
+  await page.getByRole('combobox', { name: '構成ファイル' }).click();
+  await page.getByRole('option', { name: 'forever.yaml', exact: true }).click();
+  await selectRunTab(page, 'overview');
+
+  await page.getByTestId('scenario-select').click();
+  await page.getByRole('option', { name: 'u07_params.yaml', exact: true }).click();
+  await page.getByTestId('case-select').click();
+  const initialCheck = page.waitForResponse(
+    (r) =>
+      r.url().endsWith('/api/check') &&
+      r.request().method() === 'POST' &&
+      (r.request().postDataJSON() as Record<string, unknown>)['scenario'] ===
+        'scenarios/u07_params.yaml' &&
+      (r.request().postDataJSON() as Record<string, unknown>)['case'] === 'base',
+  );
+  await page.getByRole('option', { name: 'base', exact: true }).click();
+  await initialCheck;
+  await expect(page.getByTestId('scenario-params-panel')).toBeVisible();
+
+  const checkBodies: Record<string, unknown>[] = [];
+  const runBodies: Record<string, unknown>[] = [];
+  page.on('request', (req) => {
+    if (req.method() !== 'POST') return;
+    if (req.url().endsWith('/api/check')) {
+      checkBodies.push(req.postDataJSON() as Record<string, unknown>);
+    } else if (req.url().endsWith('/api/run')) {
+      runBodies.push(req.postDataJSON() as Record<string, unknown>);
+    }
+  });
+
+  // 1. Untyped param with numeric default: entering 9007199254740993 marks invalid and blocks check/run
+  const countInput = page.getByTestId('param-input-count');
+  await countInput.fill('9007199254740993');
+  await expect(countInput).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.getByTestId('param-error-count')).toContainText('9007199254740991');
+  await expect(page.getByTestId('start')).toHaveAttribute('aria-disabled', 'true');
+
+  // Explicit string keeps 9007199254740993 as a string without error
+  const tagInput = page.getByTestId('param-input-tag');
+  await tagInput.fill('9007199254740993');
+  await expect(tagInput).toHaveAttribute('aria-invalid', 'false');
+
+  // Untyped param with NO default rejects unsafe integer instead of falling back to string
+  const freeInput = page.getByTestId('param-input-free_param');
+  await freeInput.fill('-9007199254740993');
+  await expect(freeInput).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.getByTestId('param-error-free_param')).toContainText('9007199254740991');
+
+  // Recheck button on Diagnostics tab is disabled while param is invalid; Start sends 0 requests
+  await selectRunTab(page, 'diagnostics');
+  await expect(
+    page.getByTestId('check-card').locator('button', { hasText: '照合し直す' }),
+  ).toBeDisabled();
+  await selectRunTab(page, 'overview');
+  await page.getByTestId('start').click({ force: true });
+  expect(checkBodies).toHaveLength(0);
+  expect(runBodies).toHaveLength(0);
+
+  // 2. Select option with unsafe integer marks invalid and keeps check/run blocked
+  await countInput.fill('9007199254740991');
+  await freeInput.fill('0123');
+  await page.getByTestId('param-input-pick').click();
+  await page.getByRole('option', { name: '9007199254740993', exact: true }).click();
+  await expect(page.getByTestId('param-error-pick')).toContainText('9007199254740991');
+  await expect(page.getByTestId('start')).toHaveAttribute('aria-disabled', 'true');
+
+  // 3. Recover select back to valid "1" and set scientific float -> single check & run send exact payload
+  const recoveredCheck = page.waitForResponse(
+    (r) => r.url().endsWith('/api/check') && r.request().method() === 'POST',
+  );
+  await page.getByTestId('param-input-scale').fill('1.5e-5');
+  await page.getByTestId('param-input-pick').click();
+  await page.getByRole('option', { name: '1', exact: true }).click();
+  await recoveredCheck;
+  await expect(page.getByTestId('start')).not.toHaveAttribute('aria-disabled', 'true');
+
+  const runReq = page.waitForRequest((r) => r.url().endsWith('/api/run') && r.method() === 'POST');
+  await startOnPage(page);
+  const sent = (await runReq).postDataJSON() as Record<string, unknown>;
+  expect(sent['params']).toEqual({
+    count: 9007199254740991,
+    scale: 1.5e-5,
+    tag: '9007199254740993',
+    pick: 1,
+    free_param: '0123',
+  });
+  expect(typeof (sent['params'] as Record<string, unknown>)['tag']).toBe('string');
+  expect(typeof (sent['params'] as Record<string, unknown>)['free_param']).toBe('string');
 });

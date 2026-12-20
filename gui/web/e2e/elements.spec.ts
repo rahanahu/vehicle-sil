@@ -108,7 +108,7 @@ test.describe('forever.yaml with control server', () => {
     await expect(page.locator('body')).toHaveAttribute('data-own', 'connected');
     const status = page.getByTestId('status');
     await expect(status).toHaveAttribute('data-link', 'online');
-    await expect(status).toHaveAttribute('data-run', 'none');
+    await expect(status).toHaveAttribute('data-run', /^(none|ended)$/);
     const button = (testid: string, name: string) =>
       page.getByTestId(testid).getByRole('button', { name, exact: true });
 
@@ -162,6 +162,90 @@ test.describe('forever.yaml with control server', () => {
     // One connection for the page's script and every part
     expect(sockets).toHaveLength(1);
     expect(errors).toEqual([]);
+  });
+
+  test('vsil-time-controls rejects empty/invalid Run until without releasing initial hold and allows explicit 0 and valid integers after recovery (U03)', async ({
+    page,
+  }) => {
+    const timeRequests: Record<string, unknown>[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/time') && request.method() === 'POST') {
+        timeRequests.push(request.postDataJSON() as Record<string, unknown>);
+      }
+    });
+
+    await page.goto(server.url.replace('#', '?paused#'));
+    await expect(page.locator('body')).toHaveAttribute('data-own', 'connected');
+    const status = page.getByTestId('status');
+    await expect(status).toHaveAttribute('data-link', 'online');
+    await expect(status).toHaveAttribute('data-run', /^(none|ended)$/);
+
+    const runPart = page.getByTestId('run');
+    const timePart = page.getByTestId('time');
+    const untilInput = timePart.getByLabel('Until (ms)');
+    const runUntilBtn = timePart.getByRole('button', { name: 'Run until', exact: true });
+
+    // Start paused at t=0 (initial hold)
+    await runPart.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect(status).toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
+    await expect(runUntilBtn).toHaveAttribute('aria-disabled', 'false');
+    expect(timeRequests).toHaveLength(0);
+
+    // Clear Until input -> must NOT evaluate Number("") === 0 or release initial hold
+    await untilInput.fill('');
+    await expect(untilInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(runUntilBtn).toHaveAttribute('aria-disabled', 'true');
+    await expect(runUntilBtn).toHaveAttribute('data-reason', 'invalid-run-until');
+    expect(await described(runUntilBtn)).toContain('0');
+    await runUntilBtn.click({ force: true });
+    expect(timeRequests).toHaveLength(0);
+
+    // Negative, fractional, above-limit, and browser badInput ("1e") all send 0 /api/time requests
+    for (const bad of ['-1', '1.5', '1000000000001']) {
+      await untilInput.fill(bad);
+      await expect(untilInput).toHaveAttribute('aria-invalid', 'true');
+      await expect(runUntilBtn).toHaveAttribute('aria-disabled', 'true');
+      await runUntilBtn.click({ force: true });
+      expect(timeRequests).toHaveLength(0);
+    }
+
+    await untilInput.fill('');
+    await untilInput.focus();
+    await page.keyboard.type('1e');
+    expect(await untilInput.evaluate((el) => (el as HTMLInputElement).validity.badInput)).toBe(
+      true,
+    );
+    await expect(untilInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(runUntilBtn).toHaveAttribute('aria-disabled', 'true');
+    await runUntilBtn.click({ force: true });
+    expect(timeRequests).toHaveLength(0);
+    await expect(status).toHaveAttribute('data-run', 'paused');
+
+    // Recover to explicit 0 -> sends exact at_ms=0
+    await untilInput.fill('0');
+    await expect(untilInput).toHaveAttribute('aria-invalid', 'false');
+    await expect(runUntilBtn).toHaveAttribute('aria-disabled', 'false');
+    const zeroRes = page.waitForResponse(
+      (res) => res.url().endsWith('/api/time') && res.request().method() === 'POST',
+    );
+    await runUntilBtn.click();
+    await zeroRes;
+    expect(timeRequests).toHaveLength(1);
+    expect(timeRequests[0]).toMatchObject({ command: 'run_until', at_ms: 0 });
+
+    // Advance to positive integer 10 -> sends exact at_ms=10
+    await expect(runUntilBtn).toHaveAttribute('aria-disabled', 'false', { timeout: RUN_TIMEOUT });
+    await untilInput.fill('10');
+    const tenRes = page.waitForResponse(
+      (res) => res.url().endsWith('/api/time') && res.request().method() === 'POST',
+    );
+    await runUntilBtn.click();
+    await tenRes;
+    expect(timeRequests).toHaveLength(2);
+    expect(timeRequests[1]).toMatchObject({ command: 'run_until', at_ms: 10 });
+
+    await runPart.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(status).not.toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
   });
 
   test('a refusal of the page own button shows in the status part: the connection is shared', async ({

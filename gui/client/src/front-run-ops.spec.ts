@@ -1340,6 +1340,14 @@ describe('PR4b RunHandle operations (readSnapshot, stepAndRead, queryCanWindow)'
         code: 'invalid-argument',
         outcome: 'refused',
       });
+      await expect(run.stepAndRead({ runUntilMs: 1.5 })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(run.stepAndRead({ runUntilMs: 1_000_000_000_001 })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
       await expect(run.stepAndRead({ stepMs: 10, timeoutMs: 60_001 })).rejects.toMatchObject({
         code: 'invalid-argument',
         outcome: 'refused',

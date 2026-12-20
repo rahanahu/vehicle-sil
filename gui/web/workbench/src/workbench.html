@@ -523,6 +523,7 @@
                       @case ('select') {
                         <select
                           [attr.aria-label]="'Parameter ' + row.name"
+                          [attr.aria-invalid]="row.invalid"
                           [attr.data-testid]="'workbench-param-input-' + row.name"
                           [disabled]="live()"
                           (change)="onParamSelect(row, $any($event.target).value)"
@@ -530,7 +531,9 @@
                           @if (row.missing) {
                             <option
                               [value]="paramUnsetValue"
-                              [selected]="row.effectiveValue === undefined"
+                              [selected]="
+                                row.effectiveValue === undefined && !hasParamDraft(row.name)
+                              "
                               disabled
                             >
                               Select…
@@ -540,7 +543,8 @@
                             <option
                               [value]="option"
                               [selected]="
-                                row.effectiveValue !== undefined && row.displayText === option
+                                (row.effectiveValue !== undefined || hasParamDraft(row.name)) &&
+                                row.displayText === option
                               "
                             >
                               {{ option }}
@@ -583,14 +587,20 @@
                           [disabled]="live()"
                           (input)="onParamTextInput(row, $any($event.target).value)"
                         />
-                        @if (row.invalid) {
-                          <span class="bad">
-                            {{
-                              row.control === 'integer' ? 'Enter an integer.' : 'Enter a number.'
-                            }}
-                          </span>
-                        }
                       }
+                    }
+                    @if (row.invalid) {
+                      <span class="bad" [attr.data-testid]="'workbench-param-error-' + row.name">
+                        {{
+                          row.invalidReason === 'unsafe-integer'
+                            ? 'Enter an integer between -9007199254740991 and 9007199254740991.'
+                            : row.invalidReason === 'integer'
+                              ? 'Enter an integer.'
+                              : row.invalidReason === 'boolean'
+                                ? 'Choose true or false.'
+                                : 'Enter a number.'
+                        }}
+                      </span>
                     }
                   </td>
                   <td>

@@ -9,6 +9,7 @@
 import { isCanSupersededAbort } from './can-concurrency';
 import { clientVariableBinder, type GuiClient } from './client';
 import { FrontActions, actionError } from './front-actions';
+import { validateRunUntilMs } from './time-validation';
 import { type Snapshot, linkOf, linkProblem } from './front-compose';
 import { isVariableScalar } from './front-staged';
 import {
@@ -956,14 +957,9 @@ export function runStepAndRead<const O extends StepAndReadInput>(
     }
   }
   if (hasRunUntilMs) {
-    if (typeof runUntilMs !== 'number' || !Number.isSafeInteger(runUntilMs) || runUntilMs < 0) {
-      return Promise.reject(
-        new ActionError(
-          'invalid-argument',
-          'options.runUntilMs must be a non-negative safe integer number of milliseconds',
-          'refused',
-        ),
-      );
+    const checked = validateRunUntilMs(runUntilMs, stepMsMax, 'options.runUntilMs');
+    if (!checked.ok) {
+      return Promise.reject(new ActionError('invalid-argument', checked.message, 'refused'));
     }
   }
 

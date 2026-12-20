@@ -194,4 +194,85 @@ describe('ScenarioParamsPanel', () => {
     expect(thrInput().value).toBe('55');
     expect(host.invalid()).toBe(false);
   });
+
+  it('rejects unsafe integers on number, untyped, and select controls and recovers cleanly (U07)', async () => {
+    const host = fixture.componentInstance;
+    host.scenario.set({
+      file: 'scenarios/u07.yaml',
+      name: 'u07',
+      steps: 1,
+      params: [
+        { name: 'untyped_num', value: 10, from: 'default' },
+        { name: 'sel_num', value: 1, from: 'default' },
+      ],
+      param_meta: [
+        { name: 'sel_num', type: 'integer', values: ['1', '9007199254740993'] },
+        { name: 'tag', type: 'string' },
+      ],
+      missing_params: ['untyped_missing', 'tag'],
+    });
+    await fixture.whenStable();
+
+    const root = fixture.nativeElement as HTMLElement;
+    const numInput = root.querySelector<HTMLInputElement>(
+      '[data-testid="param-input-untyped_num"]',
+    )!;
+    const missingInput = root.querySelector<HTMLInputElement>(
+      '[data-testid="param-input-untyped_missing"]',
+    )!;
+    const tagInput = root.querySelector<HTMLInputElement>('[data-testid="param-input-tag"]')!;
+
+    // Untyped numeric default rejects 9007199254740993 and preserves exact safe bound 9007199254740991
+    numInput.value = '9007199254740993';
+    numInput.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    expect(host.invalid()).toBe(true);
+    expect(host.overrides()['untyped_num']).toBeUndefined();
+    expect(root.querySelector('[data-testid="param-error-untyped_num"]')?.textContent).toContain(
+      '9007199254740991',
+    );
+
+    numInput.value = '9007199254740991';
+    numInput.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    expect(host.invalid()).toBe(false);
+    expect(host.overrides()['untyped_num']).toBe(9007199254740991);
+
+    // Untyped missing rejects unsafe integer, keeps leading-zero string as string
+    missingInput.value = '9007199254740992';
+    missingInput.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    expect(host.invalid()).toBe(true);
+    expect(host.overrides()['untyped_missing']).toBeUndefined();
+
+    missingInput.value = '0123';
+    missingInput.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    expect(host.invalid()).toBe(false);
+    expect(host.overrides()['untyped_missing']).toBe('0123');
+
+    // Explicit string preserves 9007199254740993 as string
+    tagInput.value = '9007199254740993';
+    tagInput.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    expect(host.invalid()).toBe(false);
+    expect(host.overrides()['tag']).toBe('9007199254740993');
+
+    // Select option with unsafe integer marks row invalid without mutating override
+    const panel = fixture.debugElement.children[0]!.componentInstance as unknown as {
+      onSelect(row: { name: string; type: 'integer'; resolvedValue: number }, value: string): void;
+    };
+    panel.onSelect({ name: 'sel_num', type: 'integer', resolvedValue: 1 }, '9007199254740993');
+    await fixture.whenStable();
+    expect(host.invalid()).toBe(true);
+    expect(host.overrides()['sel_num']).toBeUndefined();
+    expect(root.querySelector('[data-testid="param-error-sel_num"]')?.textContent).toContain(
+      '9007199254740991',
+    );
+
+    panel.onSelect({ name: 'sel_num', type: 'integer', resolvedValue: 1 }, '1');
+    await fixture.whenStable();
+    expect(host.invalid()).toBe(false);
+    expect(host.overrides()['sel_num']).toBe(1);
+  });
 });

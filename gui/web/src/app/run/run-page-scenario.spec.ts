@@ -1013,14 +1013,12 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       harness.type(rpmInput(), 'bad');
       input().focus();
 
-      // Check response transitions scenario.case null -> 'normal' while input holds '0x'
-      const interim = await checkRequest();
-      expect(body(interim)['case']).toBe('normal');
-      expect(body(interim)['params']).toEqual({ throttle: 0 });
-      interim.flush(checkCase('normal', 0, 40));
+      // While parameter drafts are invalid, LaunchDraft MUST NOT send api/check or api/run with stale values
+      await advance(500);
       await settle();
+      harness.http.expectNone('api/check');
 
-      // Drafts, focus, and Start refusal MUST survive the check arrival
+      // Drafts, focus, and Start refusal MUST survive while invalid
       expect(input().value).toBe('0x');
       expect(document.activeElement).toBe(input());
       expect(rpmInput().value).toBe('bad');
@@ -1087,9 +1085,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       harness.type(throttleInput, 'xxx');
       expect(disabled(button(fixture, 'start'))).toBe(true);
       harness.type(rpmInput, '88');
-      await passCheck(checkParams(88));
-      await advance(1);
+      await advance(500);
       await settle();
+      // Zero api/check and api/run while throttle is invalid (never sends stale throttle=40)
+      harness.http.expectNone('api/check');
       expect(throttleInput.value).toBe('xxx');
       button(fixture, 'start').click();
       harness.http.expectNone('api/run');
@@ -1097,6 +1096,69 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       harness.type(throttleInput, '75');
       await passCheck(checkParams(88, 75));
       expect(body(await harness.startRun(fixture))['params']).toEqual({ rpm: 88, throttle: 75 });
+    });
+
+    it('rejects unsafe large integers on untyped numeric/no-default params with 0 check/run sends and recovers cleanly (U07)', async () => {
+      const scenario = harness.scenarioPath();
+      const checkParams = (count = 1, extra?: number) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'untyped',
+            case: null,
+            cases: [],
+            steps: 1,
+            params: [
+              { name: 'count', value: count, from: 'default' },
+              ...(extra !== undefined ? [{ name: 'extra', value: extra, from: 'request' }] : []),
+            ],
+            missing_params: extra === undefined ? ['extra'] : [],
+          },
+        });
+      const fixture = await openWithFiles();
+      await passCheck();
+      const page = harness.runPage<Page & { recheck(): void }>(fixture);
+      page.selectScenario(scenario);
+      await passCheck(checkParams());
+
+      const countInput = element<HTMLInputElement>(fixture, 'param-input-count');
+      const extraInput = element<HTMLInputElement>(fixture, 'param-input-extra');
+
+      // Type a valid value then immediately an unsafe integer before debounce completes -> 0 check/run requests
+      harness.type(countInput, '900719925474099');
+      harness.type(countInput, '9007199254740993');
+      expect(countInput.getAttribute('aria-invalid')).toBe('true');
+      expect(text(fixture, 'param-error-count')).toContain('9007199254740991');
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+      page.recheck();
+      await advance(500);
+      await settle();
+      harness.http.expectNone('api/check');
+      button(fixture, 'start').click();
+      harness.http.expectNone('api/run');
+
+      // Also verify untyped parameter with NO default rejects unsafe integer (never string fallback)
+      harness.type(extraInput, '-9007199254740993');
+      expect(extraInput.getAttribute('aria-invalid')).toBe('true');
+      expect(text(fixture, 'param-error-extra')).toContain('9007199254740991');
+
+      // Recover both to safe bounds -> single check & run send exact unrounded values
+      harness.type(countInput, '9007199254740991');
+      harness.type(extraInput, '-9007199254740991');
+      expect(countInput.getAttribute('aria-invalid')).toBe('false');
+      expect(extraInput.getAttribute('aria-invalid')).toBe('false');
+      const recoveredCheck = await checkRequest();
+      expect(body(recoveredCheck)['params']).toEqual({
+        count: 9007199254740991,
+        extra: -9007199254740991,
+      });
+      recoveredCheck.flush(checkParams(9007199254740991, -9007199254740991));
+      await advance(1);
+      await settle();
+      expect(body(await harness.startRun(fixture))['params']).toEqual({
+        count: 9007199254740991,
+        extra: -9007199254740991,
+      });
     });
 
     it('hides stale scenario/case param inputs while check is deferred on scenario or case switch', async () => {

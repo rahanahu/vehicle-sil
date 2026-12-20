@@ -2671,5 +2671,20 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         time_locked: true,
       });
     });
+
+    it('rejects fractional, negative, and above-limit runUntilMs locally with 0 POST /api/run (U03)', async () => {
+      const rig = await open();
+      await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+      for (const bad of [-1, 1.5, 1_000_000_000_001, Number.NaN]) {
+        await expect(
+          rig.front.sweep([{ name: 'bad-until', runUntilMs: bad }], { file: 'sim.yaml' }),
+        ).rejects.toMatchObject({
+          code: 'invalid-argument',
+          outcome: 'refused',
+        });
+      }
+      rig.http.expectNone('api/run');
+      rig.http.expectNone('api/time');
+    });
   });
 });

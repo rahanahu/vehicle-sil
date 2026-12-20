@@ -1,6 +1,7 @@
 // Sequential multi-run parameter sweep engine (`front.sweep()`), built on `RunHandle`. Internal module.
 import type { GuiClient } from './client';
 import { actionError } from './front-actions';
+import { validateRunUntilMs } from './time-validation';
 import { mergeStagedParameters } from './front-staged';
 import {
   type AbortSignalLike,
@@ -463,12 +464,13 @@ export async function runFrontSweep<T = unknown>(
       let values: Record<string, VariableValue>;
 
       if (item.runUntilMs !== undefined) {
-        if (!Number.isFinite(item.runUntilMs) || item.runUntilMs < 0) {
-          throw new ActionError(
-            'invalid-argument',
-            `case '${name}': runUntilMs must be a finite number >= 0`,
-            'refused',
-          );
+        const checked = validateRunUntilMs(
+          item.runUntilMs,
+          low.limits.get().step_ms_max,
+          `case '${name}': runUntilMs`,
+        );
+        if (!checked.ok) {
+          throw new ActionError('invalid-argument', checked.message, 'refused');
         }
         const startIntent: Intent =
           mergedIntent.start_paused === undefined
