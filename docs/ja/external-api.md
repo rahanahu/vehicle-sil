@@ -49,7 +49,7 @@ GUI サーバー API の全スキーマ（`openapi.yaml` と `schemas/*.schema.j
 | シミュレーション構成と `check` | [simulation-config.md](simulation-config.md)、[simulation-check.md](simulation-check.md) |
 | 実行（`run`、`test`、`serve`） | [simulation-run.md](simulation-run.md) |
 | バスを外につなぐ（`--connect`、`connections`） | [simulation-connect.md](simulation-connect.md) |
-| タイムライン記録（`--timeline`）と `vehicle_sil_timeline: 2` 形式 | [timeline.md](timeline.md) |
+| タイムライン記録（`--timeline`）と `vehicle_sil_timeline: 3` 形式 | [timeline.md](timeline.md) |
 | Events v4（`serve [--once]`）、標準入力コマンド、`version --json` | [simulation-events.md](simulation-events.md) |
 | Control API（gRPC）、Python SDK、CLI、CAN/J1939 エクスポート | [control-api.md](control-api.md) |
 | J1939 型付きメッセージ・ランタイム CAN/J1939 信号デコード（YAML/DBC） | [j1939-codec.md](j1939-codec.md) |

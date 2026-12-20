@@ -58,7 +58,7 @@ Python のバージョンと依存パッケージは、リポジトリ直下の 
 |---|---|
 | `codegen` | PyYAML |
 | `control` | grpcio、grpcio-tools、protobuf |
-| `gui` | GUI サーバー（`gui/server`、workspace のメンバー。変数の読み書き用の grpcio と protobuf つき）と pytest |
+| `gui` | GUI サーバー（`gui/server`、workspace のメンバー。`grpcio` と `protobuf` に直接依存）、`grpcio-tools`、`jsonschema`、`pytest`、`pytest-xdist` |
 | `schema` | jsonschema と PyYAML（`schema/` の JSON Schema のテスト） |
 | `dev` | すべて（既定） |
 
@@ -98,7 +98,7 @@ Python や PyYAML が見つからなかった configure の結果はキャッシ
 
 GUI サーバー（`gui/server`、配布名 `vehicle-sil-gui`、[gui.md](gui.md)）は aiohttp、Pydantic（リクエスト、WebSocket、ランチャーイベントの契約モデル）、PyYAML（`vehicle-sil.yaml`、ダッシュボードのファイル、任意の `.yaml`/`.yml` ランタイム CAN コーデックの読み込み。なお `vehicle_sil_control` は YAML コーデック時のみ PyYAML を遅延 import するため、オフラインの `.dbc`/`.json` 経路は PyYAML 不要）に依存します。aiohttp は、HTTP のサーバー、WebSocket、テストで使うクライアントを 1 つで持ち、asyncio の Windows の既定のイベントループ（子プロセスを動かせる ProactorEventLoop）で動きます。aiohttp と Pydantic（`pydantic-core` を含む）はいずれも Linux と Windows（Python 3.11 以降）のビルド済み wheel があり、C++ のビルドは使いません。
 
-ECU の変数を読み書きするときだけ、ランチャーの Control Server のクライアントとして grpcio と protobuf を使います（任意の依存 `vehicle-sil-gui[variables]`。`gui` のグループがインストールします）。なくても GUI サーバーは動き、変数だけが使えないと理由を表示します。この任意の依存だけでは足りず、スタブが必要です（リポジトリの中で `uv sync` して動かすか、スタブを同梱したビルド済みのツールを使うのが前提。スタブは Python のパッケージには入っていません）。gRPC のスタブは、起動のたびに `proto/` から grpcio-tools（`control` のグループ）で作るか、`python -m vehicle_sil_control.generate` が作ったもの、`VEHICLE_SIL_CONTROL_STUBS` のディレクトリのものを使います。
+`grpcio` と `protobuf` は `vehicle-sil-gui` の必須の直接依存です（以前の任意依存 `vehicle-sil-gui[variables]` は削除しました）。`grpcio`、`protobuf`、一致する生成済み gRPC スタブ、および `control-server` と `initial-control-v1` を広告する `vehicle_sil_launch` のいずれかが欠けていると、GUI サーバーは待ち受けやブラウザーを開く前に起動を拒否します（終了コード 2）。リポジトリの中で `uv sync` して動かすか（`gui` グループに `grpcio-tools` を含みます）、スタブを同梱したビルド済みのツールを使うのが前提です（スタブは Python パッケージ自体には入っていません）。gRPC のスタブは、リポジトリでは起動のたびに `proto/` から `grpcio-tools` で作るか、`python -m vehicle_sil_control.generate` が作ったもの、`VEHICLE_SIL_CONTROL_STUBS` のディレクトリのものを使います。オフラインの `vehicle_sil_control` API は引き続き標準ライブラリのみで動作します。
 
 | ライブラリ | ライセンス |
 |---|---|
