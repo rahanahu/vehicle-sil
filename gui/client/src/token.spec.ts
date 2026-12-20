@@ -131,6 +131,30 @@ describe('parseServerUrl', () => {
         value: 'http://secret-user:secret-pass@127.0.0.1:8765/#token=%E0%A4%A',
         forbidden: ['secret-user', 'secret-pass', '%E0'],
       },
+      {
+        value: 'localhost:8500',
+        forbidden: ['localhost', '8500'],
+      },
+      {
+        value: 'localhost:8765/#token=secret-opaque',
+        forbidden: ['localhost', '8765', 'secret-opaque', '#token'],
+      },
+      {
+        value: 'mailto:SECRET_USER@example.com#token=SECRET',
+        forbidden: ['SECRET_USER', 'example.com', 'SECRET', '#token'],
+      },
+      {
+        value: 'javascript:alert(1)#token=SECRET',
+        forbidden: ['javascript', 'alert', 'SECRET', '#token'],
+      },
+      {
+        value: 'file:///etc/passwd#token=SECRET',
+        forbidden: ['file://', '/etc/passwd', 'SECRET', '#token'],
+      },
+      {
+        value: 'ws://127.0.0.1:8765/#token=SECRET',
+        forbidden: ['ws://', '8765', 'SECRET', '#token'],
+      },
     ];
 
     for (const { value, forbidden } of invalidInputs) {
@@ -142,6 +166,8 @@ describe('parseServerUrl', () => {
       }
       expect(caught).toBeInstanceOf(ActionError);
       expect(caught).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      expect((caught as { cause?: unknown }).cause).toBeUndefined();
+      expect((caught as { base?: unknown }).base).toBeUndefined();
       const msg = (caught as ActionError).message;
       for (const secret of forbidden) {
         expect(msg).not.toContain(secret);

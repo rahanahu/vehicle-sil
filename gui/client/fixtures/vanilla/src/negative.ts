@@ -1,6 +1,6 @@
 import { connect, createFront } from '@vehicle-sil/gui-client';
 import type { Front } from '@vehicle-sil/gui-client';
-import { parseServerUrl } from '@vehicle-sil/gui-client/low';
+import { createFrontWithTransport, parseServerUrl } from '@vehicle-sil/gui-client/low';
 import type {
   HttpTransport,
   SocketFactory,
@@ -26,10 +26,24 @@ export function checkVanillaRootNegative(
   void createFront({ baseUrl: 'http://127.0.0.1:8765/', http });
   // @ts-expect-error root createFront() rejects socket transport injection
   void createFront({ baseUrl: 'http://127.0.0.1:8765/', socket });
+  const badUrlObj = new URL('http://127.0.0.1:8765/#token=abc');
+  const badHrefObj = { href: 'http://127.0.0.1:8765/#token=abc' };
   // @ts-expect-error parseServerUrl accepts string only, not URL instances
-  void parseServerUrl(new URL('http://127.0.0.1:8765/#token=abc'));
+  void parseServerUrl(badUrlObj);
   // @ts-expect-error parseServerUrl accepts string only, not { href } objects
-  void parseServerUrl({ href: 'http://127.0.0.1:8765/#token=abc' });
+  void parseServerUrl(badHrefObj);
+  // @ts-expect-error connect rejects URL instances
+  void connect(badUrlObj);
+  // @ts-expect-error createFront rejects URL instances
+  void createFront(badUrlObj);
+  // @ts-expect-error createFrontWithTransport rejects URL instances
+  void createFrontWithTransport(badUrlObj);
+  // @ts-expect-error connect rejects { href } objects
+  void connect(badHrefObj);
+  // @ts-expect-error createFront rejects { href } objects
+  void createFront(badHrefObj);
+  // @ts-expect-error createFrontWithTransport rejects { href } objects
+  void createFrontWithTransport(badHrefObj);
   type _RemovedUrlLike = UrlLike;
   void (0 as unknown as _RemovedUrlLike);
 }

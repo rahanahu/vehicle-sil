@@ -73,7 +73,7 @@
 | 型 | `TokenPlace` |
 | 定数 | `TOKEN_STORAGE_KEY` |
 
-`parseServerUrl(url)` は GUI サーバーの URL **文字列**（`http://127.0.0.1:<port>/#token=<...>`。`URL` オブジェクトを使う場合は `url.href` を渡します）だけを受け取り、`{ baseUrl, token }` に分解します（`#token=` が無い・空なら `token: null`）。文字列以外の値（`URL` インスタンスや `{ href }` オブジェクトを含む）、空文字列、不正な URL、不正な `#token=` のパーセントエンコードが渡された場合は、認証情報・フラグメント・トークンをエラー文に含めず `ActionError('invalid-argument', ..., 'refused')` を投げます。ブラウザでは `takeToken(window)` と呼びます。URL の `#token=` を読み、`history.replaceState` で URL から消し、`sessionStorage` に置きます。URL になければ `sessionStorage` に置いたものを返し、どちらにもなければ `null` を返します。`--no-auth` で起動したサーバーにつなぐときは、`token` を省略するか `null` にできます（トークン認証が有効なサーバーでは、HTTP は 401 で失敗し WebSocket は `rejected` になります）。
+`parseServerUrl(url)` は GUI サーバーの `http://` または `https://` の URL **文字列**（`http://127.0.0.1:<port>/#token=<...>`。`URL` オブジェクトを使う場合は `url.href` を渡します）だけを受け取り、`{ baseUrl, token }` に分解します（`#token=` が無い・空なら `token: null`）。文字列以外の値（`URL` インスタンスや `{ href }` オブジェクトを含む）、空文字列、HTTP(S) 以外のスキーム（`localhost:8500` や `mailto:...` を含む）、不正な URL、不正な `#token=` のパーセントエンコードが渡された場合は、認証情報・フラグメント・トークンをエラー文に含めず `ActionError('invalid-argument', ..., 'refused')` を投げます。ブラウザでは `takeToken(window)` と呼びます。URL の `#token=` を読み、`history.replaceState` で URL から消し、`sessionStorage` に置きます。URL になければ `sessionStorage` に置いたものを返し、どちらにもなければ `null` を返します。`--no-auth` で起動したサーバーにつなぐときは、`token` を省略するか `null` にできます（トークン認証が有効なサーバーでは、HTTP は 401 で失敗し WebSocket は `rejected` になります）。
 
 ### 接続（読むだけ）
 

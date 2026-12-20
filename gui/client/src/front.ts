@@ -1086,6 +1086,14 @@ function splitConnectOptions(
   }
   const record = options as Record<string, unknown>;
   if (!allowTransport) rejectTransportFields(record, 'connect');
+  const proto = Object.getPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new ActionError(
+      'invalid-argument',
+      'options must be a plain object with baseUrl',
+      'refused',
+    );
+  }
   const waitForSync = record['waitForSync'];
   if (waitForSync !== undefined && typeof waitForSync !== 'boolean') {
     throw new ActionError('invalid-argument', 'options.waitForSync must be a boolean', 'refused');
@@ -1292,6 +1300,14 @@ function resolveCreateFrontOptions(
     }
     const record = rawOptions as Record<string, unknown>;
     if (!allowTransport) rejectTransportFields(record, 'createFront');
+    const proto = Object.getPrototypeOf(rawOptions);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new ActionError(
+        'invalid-argument',
+        'options must be a plain object with baseUrl',
+        'refused',
+      );
+    }
     const unknown = Object.keys(record).filter((k) => !allowedFields.has(k));
     if (unknown.length > 0) {
       throw new ActionError(
@@ -1538,6 +1554,12 @@ function connectInternal(
         } catch (error) {
           return Promise.reject(error);
         }
+      }
+      const extraProto = Object.getPrototypeOf(extraOptions);
+      if (extraProto !== Object.prototype && extraProto !== null) {
+        return Promise.reject(
+          new ActionError('invalid-argument', 'options must be a plain object', 'refused'),
+        );
       }
     }
     return open(

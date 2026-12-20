@@ -1308,5 +1308,122 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         }
       }
     });
+
+    it('rejects URL instances and non-HTTP(S) schemes across connect/createFront/createFrontWithTransport without touching window.location or leaking secrets', async () => {
+      const badUrlObj = new URL(
+        'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj',
+      );
+      const checkInvalid = (error: unknown) => {
+        expect(error).toBeInstanceOf(ActionError);
+        expect(error).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+        expect((error as { cause?: unknown }).cause).toBeUndefined();
+        expect((error as { base?: unknown }).base).toBeUndefined();
+        const msg = (error as Error).message;
+        for (const secret of [
+          'secret-user',
+          'secret-pass',
+          'secret-url-obj',
+          'SECRET_USER',
+          'SECRET',
+          'secret-opaque',
+          'localhost',
+          '#token',
+        ]) {
+          expect(msg).not.toContain(secret);
+        }
+      };
+
+      // Node (no window)
+      await expect(connect(badUrlObj as unknown as string)).rejects.toSatisfy(
+        (err: unknown) => (checkInvalid(err), true),
+      );
+      await expect(
+        connect('http://127.0.0.1:8765/', badUrlObj as unknown as Record<string, never>),
+      ).rejects.toSatisfy((err: unknown) => (checkInvalid(err), true));
+      for (const fn of [createFront, createFrontWithTransport]) {
+        let caught: unknown;
+        try {
+          fn(badUrlObj as unknown as Parameters<typeof createFront>[0]);
+        } catch (error) {
+          caught = error;
+        }
+        checkInvalid(caught);
+      }
+
+      // Simulated browser with window.location and sessionStorage: zero fetch/WS calls must happen
+      const globalRecord = globalThis as unknown as {
+        window?: unknown;
+        fetch?: unknown;
+        WebSocket?: unknown;
+      };
+      const prevWindow = globalRecord.window;
+      const prevFetch = globalRecord.fetch;
+      const prevWs = globalRecord.WebSocket;
+      const fetchCalls: string[] = [];
+      const wsCalls: string[] = [];
+      try {
+        globalRecord.window = {
+          location: { href: 'http://127.0.0.1:9999/run', pathname: '/run', search: '', hash: '' },
+          history: { state: null, replaceState: () => undefined },
+          sessionStorage: {
+            getItem: () => 'WINDOW_TAB_TOKEN',
+            setItem: () => undefined,
+          },
+        };
+        globalRecord.fetch = (input: unknown) => {
+          fetchCalls.push(String(input));
+          return Promise.reject(new Error('unexpected fetch'));
+        };
+        globalRecord.WebSocket = class {
+          constructor(url: string) {
+            wsCalls.push(url);
+          }
+        };
+
+        await expect(connect(badUrlObj as unknown as string)).rejects.toSatisfy(
+          (err: unknown) => (checkInvalid(err), true),
+        );
+        for (const fn of [createFront, createFrontWithTransport]) {
+          let caught: unknown;
+          try {
+            fn(badUrlObj as unknown as Parameters<typeof createFront>[0]);
+          } catch (error) {
+            caught = error;
+          }
+          checkInvalid(caught);
+        }
+
+        // Non-HTTP(S) schemes must fail cleanly with ActionError and never echo secrets
+        for (const badScheme of [
+          'localhost:8500',
+          'localhost:8765/#token=secret-opaque',
+          'mailto:SECRET_USER@example.com#token=SECRET',
+          'javascript:alert(1)#token=SECRET',
+          'file:///etc/passwd#token=SECRET',
+          'ws://127.0.0.1:8765/#token=SECRET',
+        ]) {
+          await expect(connect(badScheme)).rejects.toSatisfy(
+            (err: unknown) => (checkInvalid(err), true),
+          );
+          let caught: unknown;
+          try {
+            createFront({ baseUrl: badScheme });
+          } catch (error) {
+            caught = error;
+          }
+          checkInvalid(caught);
+        }
+
+        expect(fetchCalls).toEqual([]);
+        expect(wsCalls).toEqual([]);
+      } finally {
+        if (prevWindow === undefined) delete globalRecord.window;
+        else globalRecord.window = prevWindow;
+        if (prevFetch === undefined) delete globalRecord.fetch;
+        else globalRecord.fetch = prevFetch;
+        if (prevWs === undefined) delete globalRecord.WebSocket;
+        else globalRecord.WebSocket = prevWs;
+      }
+    });
   });
 });

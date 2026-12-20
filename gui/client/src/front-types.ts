@@ -147,6 +147,8 @@ export interface PublicConnectionOptions {
   watchPeriodMs?: number | undefined;
   /** Receives errors thrown by subscribers. The default prints to `console.error`. */
   onError?: ((error: unknown) => void) | undefined;
+  /** Compile-time guard: rejects `URL` instances and `{ href }` objects; pass a URL string (`url.href`) or `{ baseUrl: url.href }`. */
+  readonly href?: never;
 }
 
 /** Options accepted by `createFront()`. */

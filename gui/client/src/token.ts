@@ -14,11 +14,12 @@ import { ActionError } from './front-types';
 export const TOKEN_STORAGE_KEY = 'vehicle-sil-gui-token';
 
 /**
- * Splits a GUI server URL string (such as `http://127.0.0.1:<port>/#token=<...>`) into its fragment-free `baseUrl`
- * and decoded `token` (or `null` when `#token=` is absent or empty).
+ * Splits a GUI server `http://` or `https://` URL string (such as `http://127.0.0.1:<port>/#token=<...>`) into its
+ * fragment-free `baseUrl` and decoded `token` (or `null` when `#token=` is absent or empty).
  * Accepts `string` only; pass `url.href` if you have a `URL` object.
- * Throws `ActionError('invalid-argument', ..., 'refused')` for non-string, empty, or invalid URLs and malformed
- * `#token=` percent-encoding, without echoing credentials, the `#...` fragment, or the token in the error message.
+ * Throws `ActionError('invalid-argument', ..., 'refused')` for non-string, empty, non-HTTP(S), or invalid URLs and
+ * malformed `#token=` percent-encoding, without echoing credentials, the `#...` fragment, or the token in the error
+ * message.
  */
 export function parseServerUrl(url: string): { baseUrl: string; token: string | null } {
   if (typeof url !== 'string' || url.length === 0) {
@@ -29,6 +30,9 @@ export function parseServerUrl(url: string): { baseUrl: string; token: string | 
     parsed = new URL(url);
   } catch {
     throw new ActionError('invalid-argument', 'server URL is not a valid absolute URL', 'refused');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ActionError('invalid-argument', 'server URL must use http:// or https://', 'refused');
   }
   const match = /(?:^#|&)token=([^&]*)/.exec(parsed.hash);
   let token: string | null = null;

@@ -1,5 +1,6 @@
 import { DEFAULT_LIMITS, createClient, defaultOrigin, isNode } from './client';
 import { BATCH_MS } from './connection';
+import { ActionError } from './front-types';
 import { DEFAULT_TIMEOUT_MS, HttpError, fetchTransport } from './http';
 import { normalizeCanMonitorRegistryUri } from './protocol';
 import { FakeHttp } from './testing/fake-http';
@@ -587,6 +588,47 @@ describe('createClient', () => {
     expect((invalidBaseUrl as Error).message).not.toContain('secret-pass');
     expect((invalidBaseUrl as Error).message).not.toContain('secret-url-token');
     expect((invalidBaseUrl as Error).message).not.toContain('#token');
+
+    // 3c. URL instance options and non-HTTP(S) schemes reject without leaking secrets
+    let urlInstanceOpts: unknown;
+    try {
+      createClient(
+        new URL(
+          'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt',
+        ) as unknown as Parameters<typeof createClient>[0],
+      );
+    } catch (error) {
+      urlInstanceOpts = error;
+    }
+    expect(urlInstanceOpts).toBeInstanceOf(ActionError);
+    expect(urlInstanceOpts).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    expect((urlInstanceOpts as Error).message).not.toContain('secret-url-opt');
+    expect((urlInstanceOpts as Error).message).not.toContain('secret-pass');
+
+    for (const badScheme of [
+      'localhost:8500',
+      'localhost:8765/#token=secret-opaque',
+      'mailto:SECRET_USER@example.com#token=SECRET',
+      'javascript:alert(1)#token=SECRET',
+      'file:///etc/passwd#token=SECRET',
+      'ws://127.0.0.1:8765/#token=SECRET',
+    ]) {
+      let caught: unknown;
+      try {
+        createClient({ baseUrl: badScheme });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ActionError);
+      expect(caught).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      expect((caught as { cause?: unknown }).cause).toBeUndefined();
+      expect((caught as { base?: unknown }).base).toBeUndefined();
+      const msg = (caught as Error).message;
+      expect(msg).not.toContain('SECRET');
+      expect(msg).not.toContain('secret-opaque');
+      expect(msg).not.toContain('localhost');
+      expect(msg).not.toContain('#token');
+    }
 
     // 4. Token function: falls back to urlToken on null/undefined, allows matching, rejects conflict
     let dynToken: string | null = null;

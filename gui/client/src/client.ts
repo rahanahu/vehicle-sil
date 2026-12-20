@@ -526,6 +526,14 @@ export function validateClientOptions(options: unknown): asserts options is Clie
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new ActionError('invalid-argument', 'options must be an object with baseUrl', 'refused');
   }
+  const proto = Object.getPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new ActionError(
+      'invalid-argument',
+      'options must be a plain object with baseUrl',
+      'refused',
+    );
+  }
   const unknown = Object.keys(options).filter((k) => !CLIENT_OPTION_FIELDS.has(k));
   if (unknown.length > 0) {
     throw new ActionError(
@@ -550,6 +558,13 @@ export function validateClientOptions(options: unknown): asserts options is Clie
     throw new ActionError(
       'invalid-argument',
       'options.baseUrl is not a valid absolute URL',
+      'refused',
+    );
+  }
+  if (parsedBaseUrl.protocol !== 'http:' && parsedBaseUrl.protocol !== 'https:') {
+    throw new ActionError(
+      'invalid-argument',
+      'options.baseUrl must use http:// or https://',
       'refused',
     );
   }
