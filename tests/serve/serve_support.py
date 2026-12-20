@@ -41,6 +41,7 @@ from vehicle_sil_control.protocol import (  # noqa: E402
     REASON_BUSY,
     REASON_CONTAMINATED,
     REASON_NOT_PREPARED,
+    REASON_REAP_UNCONFIRMED,
     REASON_RUN_CHANGED,
     REASON_RUN_REQUIRED,
     RUN_KEY,

@@ -23,10 +23,12 @@ from serve_support import (
     EXIT_USAGE,
     FAULT_CLOSE_TIMEOUT_ENV,
     FAULT_DELAY_ENV,
+    REASON_REAP_UNCONFIRMED,
     REASON_RUN_CHANGED,
     REASON_RUN_REQUIRED,
     Scratch,
     Serve,
+    ServeError,
     TRACE_ENV,
     WINDOWS,
     asan_built,
@@ -300,18 +302,21 @@ class ServeIsolationAcceptanceTest(unittest.TestCase):
                 srv.signal(signal.SIGINT)
                 self.assertEqual(srv.wait(30), EXIT_INTERRUPTED)
 
-            # (g) SIGKILL launcher -> ECU children die via PDEATHSIG.
-            with Serve(self.launch, cfg) as srv:
-                srv.ready()
-                run_h = srv.start(request=req_long)
-                ev_p = run_h.wait_for_event("participant", state="started")
-                child_pid = ev_p["pid"]
-                os.kill(srv.process.pid, signal.SIGKILL)
-                srv.process.wait(scaled(10))
-                deadline = time.monotonic() + scaled(5)
-                while pathlib.Path(f"/proc/{child_pid}").exists() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertFalse(pathlib.Path(f"/proc/{child_pid}").exists(), f"child {child_pid} survived SIGKILL")
+            # (g) SIGKILL launcher -> ECU children die via PDEATHSIG; Serve.close() reports
+            # unconfirmed reaping because the launcher died without writing a result.
+            with self.assertRaises(ServeError) as kill_ctx:
+                with Serve(self.launch, cfg) as srv:
+                    srv.ready()
+                    run_h = srv.start(request=req_long)
+                    ev_p = run_h.wait_for_event("participant", state="started")
+                    child_pid = ev_p["pid"]
+                    os.kill(srv.process.pid, signal.SIGKILL)
+                    srv.process.wait(scaled(10))
+                    deadline = time.monotonic() + scaled(5)
+                    while pathlib.Path(f"/proc/{child_pid}").exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertFalse(pathlib.Path(f"/proc/{child_pid}").exists(), f"child {child_pid} survived SIGKILL")
+            self.assertEqual(kill_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
 
         # (h) A-M2 + #8: H2 fault injection (test build only).
         if fault_delay_built():
