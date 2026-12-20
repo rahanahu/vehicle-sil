@@ -381,18 +381,28 @@ describe('launch-draft-rules (pure core)', () => {
       validation: { paramInvalid: true, recordAfterFailInvalid: true, stopAtInvalid: true },
     }).state;
 
-    // With scenario active:
+    // With scenario active (and valid scenario params):
     // - start_paused is NOT silently stripped and blocks start with start-paused-with-scenario
     // - stop_at_ms omitted (because after_scenario='pause'), can_max_bytes omitted (record_can=false)
     // - stopAtInvalid is masked by pauseAfter; start-paused-with-scenario, staged-parameters-with-scenario,
-    //   paramInvalid, recordAfterFailInvalid block start
+    //   recordAfterFailInvalid block start while checkRequest remains available
+    const withValidParam = buildCanonicalLaunchRequest(
+      reduceLaunchDraft(state, {
+        type: 'set-validation',
+        validation: { paramInvalid: false },
+      }).state,
+      baseCtx(),
+    );
+    expect(withValidParam.checkRequest).not.toBeNull();
+    expect(withValidParam.checkRequest?.intent.scenario).toBe('scenarios/brake.yaml');
+    expect(withValidParam.checkRequest?.intent.after_scenario).toBe('pause');
+    expect(withValidParam.checkRequest?.intent.start_paused).toBe(true);
+    expect(withValidParam.checkRequest?.intent.stop_at_ms).toBeUndefined();
+    expect(withValidParam.checkRequest?.intent.can_max_bytes).toBeUndefined();
+
+    // With paramInvalid: true and scenario active, checkRequest is null so no consumer can dispatch stale params
     const withScenario = buildCanonicalLaunchRequest(state, baseCtx());
-    expect(withScenario.checkRequest).not.toBeNull();
-    expect(withScenario.checkRequest?.intent.scenario).toBe('scenarios/brake.yaml');
-    expect(withScenario.checkRequest?.intent.after_scenario).toBe('pause');
-    expect(withScenario.checkRequest?.intent.start_paused).toBe(true);
-    expect(withScenario.checkRequest?.intent.stop_at_ms).toBeUndefined();
-    expect(withScenario.checkRequest?.intent.can_max_bytes).toBeUndefined();
+    expect(withScenario.checkRequest).toBeNull();
     expect(withScenario.blockingReasons.map((r) => r.code)).toEqual([
       'start-paused-with-scenario',
       'staged-parameters-with-scenario',

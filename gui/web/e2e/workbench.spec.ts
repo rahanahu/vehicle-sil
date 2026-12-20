@@ -1888,8 +1888,51 @@ test('Workbench rejects unsafe large integer scenario params without silent roun
     expect(checkBodies).toHaveLength(0);
     expect(runBodies).toHaveLength(0);
 
-    // Recover select to valid "1" -> Check and Start send exact unrounded values
+    // Recover select to valid "1" -> test in-flight assess() race (Probe 3F):
+    // typing an unsafe integer while Check is in flight must discard the stale passed check result.
     await pickSelect.selectOption('1');
+    await countInput.fill('20');
+    await expect(checkBtn).toBeEnabled();
+
+    let sawHeldCheck!: () => void;
+    const heldCheckStarted = new Promise<void>((resolve) => {
+      sawHeldCheck = resolve;
+    });
+    let releaseHeldCheck!: () => void;
+    const holdCheck = new Promise<void>((resolve) => {
+      releaseHeldCheck = resolve;
+    });
+    let intercepted = false;
+    const holdHandler = async (route: import('@playwright/test').Route) => {
+      if (route.request().method() === 'POST' && !intercepted) {
+        intercepted = true;
+        sawHeldCheck();
+        await holdCheck;
+      }
+      await route.continue();
+    };
+    await page.route('**/api/check', holdHandler);
+    try {
+      const heldResponse = page.waitForResponse(
+        (res) => res.url().endsWith('/api/check') && res.request().method() === 'POST',
+      );
+      await checkBtn.click();
+      await heldCheckStarted;
+      await countInput.fill('9007199254740993');
+      await expect(countInput).toHaveAttribute('aria-invalid', 'true');
+      await expect(startBtn).toBeDisabled();
+      releaseHeldCheck();
+      await heldResponse;
+    } finally {
+      await page.unroute('**/api/check', holdHandler);
+    }
+    await expect(page.getByText('Check: passed', { exact: false })).toHaveCount(0);
+    await expect(countInput).toHaveValue('9007199254740993');
+    await expect(countInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(startBtn).toBeDisabled();
+
+    // Recover count to exact safe bound -> Check and Start send exact unrounded values
+    await countInput.fill('9007199254740991');
     await expect(startBtn).toBeEnabled();
     await expect(checkBtn).toBeEnabled();
 
@@ -1901,6 +1944,7 @@ test('Workbench rejects unsafe large integer scenario params without silent roun
       scenario: 'scenarios/u07_params.yaml',
       params: { count: 9007199254740991, free_param: '0123', pick: 1 },
     });
+    await expect(page.getByText('Check: passed', { exact: false })).toBeVisible();
 
     const runReq = page.waitForRequest(
       (r) => r.url().endsWith('/api/run') && r.method() === 'POST',

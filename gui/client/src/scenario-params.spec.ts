@@ -303,6 +303,38 @@ describe('scenario-params', () => {
       expect(coerceSelectParamValue('9007199254740993', null, undefined)).toBeUndefined();
       expect(coerceSelectParamValue('9007199254740991', 'integer', 1)).toBe(9007199254740991);
       expect(coerceSelectParamValue('1.5', 'number', 1)).toBe(1.5);
+
+      // 5. Explicit declared type on select takes precedence over mismatched resolvedValue
+      expect(parseScenarioParamText('9007199254740993', 'select', 'integer', 'oops')).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('10', 'select', 'integer', 'oops')).toEqual({
+        ok: true,
+        value: 10,
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', 'number', 'oops')).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('1.5', 'select', 'number', 'oops')).toEqual({
+        ok: true,
+        value: 1.5,
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', 'integer', true)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('true', 'select', 'boolean', 'oops')).toEqual({
+        ok: true,
+        value: true,
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', 'string', 1)).toEqual({
+        ok: true,
+        value: '9007199254740993',
+      });
+      expect(coerceSelectParamValue('9007199254740993', 'integer', 'oops')).toBeUndefined();
+      expect(coerceSelectParamValue('10', 'integer', 'oops')).toBe(10);
     });
 
     it('handles untyped missing parameters without corrupting leading-zero codes', () => {

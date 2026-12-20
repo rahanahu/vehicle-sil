@@ -641,7 +641,8 @@ describe('<vsil-time-controls>', () => {
     expect(described(untilBtn).textContent).toBe('Real-time lock active.');
     expect(described(until!).textContent).toContain('0');
 
-    // Caution on controls.run_until is restored cleanly when recovering from invalid to valid
+    // Caution on controls.run_until is suppressed on host when run_until is locally disabled,
+    // preserved when another enabled control also carries a caution, and restored cleanly on recovery
     const cautionCtrl = {
       ok: true,
       reason: null,
@@ -654,6 +655,16 @@ describe('<vsil-time-controls>', () => {
     });
     expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
     expect(untilBtn.dataset['reason']).toBe('invalid-run-until');
+    expect(part.dataset['caution']).toBeUndefined();
+
+    front.cells.controls.patch({
+      step: { ...cautionCtrl, min_ms: 1, max_ms: 1000 },
+    });
+    expect(part.dataset['caution']).toBe('outside-not-real-time');
+    front.cells.controls.patch({
+      step: { ...ok(), min_ms: 1, max_ms: 1000 },
+    });
+    expect(part.dataset['caution']).toBeUndefined();
 
     // Explicit 0, positive integer, and upper limit (10^12) succeed cleanly after recovery
     for (const [text, expected] of [
@@ -666,10 +677,65 @@ describe('<vsil-time-controls>', () => {
       expect(until!.getAttribute('aria-invalid')).toBe('false');
       expect(untilBtn.getAttribute('aria-disabled')).toBe('false');
       expect(untilBtn.dataset['caution']).toBe('outside-not-real-time');
+      expect(part.dataset['caution']).toBe('outside-not-real-time');
       untilBtn.click();
       expect(front.spies.runUntil).toHaveBeenLastCalledWith(expected, { target: TARGET_A });
     }
     expect(front.spies.runUntil).toHaveBeenCalledTimes(3);
+  });
+
+  it('re-validates programmatic invalid<->valid Run until updates before target-pin capture on physical click and Enter (U03)', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'paused', run_id: TARGET_A.run_id, target: TARGET_A });
+    const part = await mount('vsil-time-controls', front);
+    const [, until] = [...part.querySelectorAll('input')];
+    const untilBtn = button(part, 'Run until');
+
+    // Start invalid via input event -> programmatic update to valid '500' WITHOUT input event -> physical pointerdown+click succeeds
+    until!.value = '-1';
+    until!.dispatchEvent(new Event('input'));
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
+
+    until!.value = '500';
+    mousePointer(untilBtn, 'pointerdown');
+    mousePointer(untilBtn, 'pointerup');
+    mousePointer(untilBtn, 'click');
+    expect(front.spies.runUntil).toHaveBeenCalledTimes(1);
+    expect(front.spies.runUntil).toHaveBeenLastCalledWith(500, { target: TARGET_A });
+    expect(until!.getAttribute('aria-invalid')).toBe('false');
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('false');
+
+    // Invalid -> programmatic update to valid '250' WITHOUT input event -> keyboard Enter+click succeeds
+    until!.value = '';
+    until!.dispatchEvent(new Event('input'));
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
+
+    until!.value = '250';
+    untilBtn.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, composed: true }),
+    );
+    untilBtn.click();
+    expect(front.spies.runUntil).toHaveBeenCalledTimes(2);
+    expect(front.spies.runUntil).toHaveBeenLastCalledWith(250, { target: TARGET_A });
+
+    // Valid -> programmatic update to invalid '-5' WITHOUT input event -> physical click blocked with 0 calls
+    until!.value = '-5';
+    mousePointer(untilBtn, 'pointerdown');
+    mousePointer(untilBtn, 'pointerup');
+    mousePointer(untilBtn, 'click');
+    expect(front.spies.runUntil).toHaveBeenCalledTimes(2);
+    expect(until!.getAttribute('aria-invalid')).toBe('true');
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
+
+    // Mid-press valid -> invalid mutation between pointerdown and click -> blocked with 0 calls
+    until!.value = '100';
+    until!.dispatchEvent(new Event('input'));
+    mousePointer(untilBtn, 'pointerdown');
+    until!.value = '-2';
+    mousePointer(untilBtn, 'pointerup');
+    mousePointer(untilBtn, 'click');
+    expect(front.spies.runUntil).toHaveBeenCalledTimes(2);
+    expect(untilBtn.getAttribute('aria-disabled')).toBe('true');
   });
 
   it('marks a button that cannot be used and does not call it', async () => {

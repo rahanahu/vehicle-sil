@@ -37,7 +37,7 @@ export function validateRunUntilMs(
       message: `${label} needs an integer time in milliseconds from 0 to ${effectiveMax}`,
     };
   }
-  return { ok: true, value: atMs };
+  return { ok: true, value: atMs === 0 ? 0 : atMs };
 }
 
 /**

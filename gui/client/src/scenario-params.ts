@@ -173,11 +173,7 @@ function semanticControlForSelect(
   type: ScenarioParamType | null,
   resolvedValue: ScenarioParamValue | undefined,
 ): Exclude<ParamControlKind, 'select'> {
-  if (type === 'string' || typeof resolvedValue === 'string') return 'string';
-  if (type === 'boolean' || typeof resolvedValue === 'boolean') return 'boolean';
-  if (type === 'integer') return 'integer';
-  if (type === 'number' || typeof resolvedValue === 'number') return 'number';
-  return 'string';
+  return controlKindFor(type, null, resolvedValue) as Exclude<ParamControlKind, 'select'>;
 }
 
 /**
@@ -274,8 +270,8 @@ export function parseScenarioParamText(
     if (raw === 'false') return { ok: true, value: false };
     return { ok: false, reason: 'boolean' };
   }
-  // String control: declared string or resolved string NEVER coerces.
-  if (type === 'string' || typeof resolvedValue === 'string') {
+  // String control: declared string or untyped resolved string NEVER coerces.
+  if (type === 'string' || (type === null && typeof resolvedValue === 'string')) {
     return { ok: true, value: raw };
   }
   // Untyped missing parameter: allow convenient numeric/boolean entry while keeping leading-zero codes as strings

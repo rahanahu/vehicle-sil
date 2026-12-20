@@ -319,7 +319,13 @@ export class RunPage {
   });
 
   protected readonly caseChoice = computed(() => this.draftSelection().case);
+  /** ユーザーが選択中の構成ファイル（一覧再読込中でも一時的に null にならない）。 */
+  protected readonly draftConfigFile = computed<string | null>(() => {
+    const sel = this.draftSelection().file;
+    return sel.kind === 'explicit' ? sel.file : this.selected();
+  });
   protected readonly paramOverrides = computed(() => this.draftSelection().params);
+  protected readonly paramDrafts = this.runCommands.paramDrafts;
 
   /** 失敗後の追加記録（仮想時間 ms）のテキスト入力値（`RunCommands` が所有）。 */
   protected readonly recordAfterFailMs = this.runCommands.recordAfterFailText;
@@ -410,8 +416,16 @@ export class RunPage {
     const selectedScenario = this.effectiveScenario();
     if (selectedScenario === null) return null;
     const sc = this.shownCheck()?.scenario ?? null;
-    if (sc === null || sc.file !== selectedScenario) return null;
-    return sc;
+    if (sc !== null && sc.file === selectedScenario) return sc;
+    const cached = this.runCommands.lastCheckedScenario();
+    if (
+      cached !== null &&
+      cached.file === this.draftConfigFile() &&
+      cached.scenario === selectedScenario
+    ) {
+      return cached.data;
+    }
+    return null;
   });
   /** 選択中シナリオのケース一覧（バリアント制限 `only` の判定つき）。 */
   protected readonly caseOptions = computed<readonly CaseOption[]>(() =>
@@ -755,7 +769,11 @@ export class RunPage {
   }
 
   protected setParamOverrides(params: Readonly<Record<string, ScenarioParamValue>>): void {
-    this.draft.update({ params });
+    this.runCommands.setParamOverrides(params);
+  }
+
+  protected setParamDrafts(drafts: Readonly<Record<string, string>>): void {
+    this.runCommands.setParamDrafts(drafts);
   }
 
   protected setParamInvalid(invalid: boolean): void {

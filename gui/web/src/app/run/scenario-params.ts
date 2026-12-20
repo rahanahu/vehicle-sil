@@ -1,4 +1,4 @@
-import { Component, computed, effect, input, model, output, signal } from '@angular/core';
+import { Component, computed, effect, input, model, output } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
@@ -297,12 +297,13 @@ export class ScenarioParamsPanel {
   readonly selectedCase = input<string | null | undefined>(undefined);
   /** ユーザーが上書きしたパラメータ（正しい JSON 型）。 */
   readonly overrides = model<Readonly<Record<string, ScenarioParamValue>>>({});
+  /** 入力中の生テキストドラフト（親と共有すると、一覧更新・画面遷移・フリーラン切替をまたいで保持される）。 */
+  readonly drafts = model<Readonly<Record<string, string>>>({});
   /** 実行中などで編集できないとき。 */
   readonly locked = input(false);
   /** テキスト入力中の不正な値があるか。 */
   readonly invalidChange = output<boolean>();
 
-  private readonly drafts = signal<Readonly<Record<string, string>>>({});
   private lastScenarioKey: string | null | undefined = undefined;
   private lastOwnOverrides: Readonly<Record<string, ScenarioParamValue>> | null = null;
   private lastEmittedInvalid: boolean | null = null;
@@ -339,7 +340,11 @@ export class ScenarioParamsPanel {
     });
     effect(() => {
       const current = this.overrides();
-      if (this.lastOwnOverrides !== null && sameParamOverrides(current, this.lastOwnOverrides)) {
+      if (this.lastOwnOverrides === null) {
+        this.lastOwnOverrides = current;
+        return;
+      }
+      if (sameParamOverrides(current, this.lastOwnOverrides)) {
         this.lastOwnOverrides = current;
         return;
       }
@@ -415,6 +420,9 @@ export class ScenarioParamsPanel {
   }
 
   private emitInvalidIfChanged(): void {
+    // When scenario metadata is absent while preserved drafts still exist,
+    // do not falsely clear the parent's paramInvalid flag before metadata arrives.
+    if (this.scenario() === null && Object.keys(this.drafts()).length > 0) return;
     const invalid = this.hasInvalid();
     if (invalid !== this.lastEmittedInvalid) {
       this.lastEmittedInvalid = invalid;

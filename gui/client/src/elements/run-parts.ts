@@ -876,13 +876,12 @@ export class VsilTimeControlsElement extends Part {
     const makeTimeButton = (
       label: string,
       action: (target: RunTarget, pin: RunInputPin) => Promise<unknown>,
-      beforePin?: (btn: HTMLButtonElement) => void,
+      beforeCapture?: () => void,
     ) => {
       const btn = h('button', { type: 'button' }, label);
       const why = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
       why.hidden = true;
       btn.setAttribute('aria-describedby', why.id);
-      beforePin?.(btn);
       this.own(
         bindPinnedRunButton({
           button: btn,
@@ -890,6 +889,7 @@ export class VsilTimeControlsElement extends Part {
           tracker,
           alive,
           requireSameLink: true,
+          beforeCapture,
           action,
         }),
       );
@@ -918,13 +918,9 @@ export class VsilTimeControlsElement extends Part {
         }
         return client.time.runUntil(parsed.value, { target });
       },
-      (btn) => {
-        // Re-validate immediately prior to press/click pinning even when untilMs.value was mutated without an input event.
-        for (const eventName of ['pointerdown', 'keydown', 'click'] as const) {
-          btn.addEventListener(eventName, refreshUntilState, { capture: true });
-          this.own(() => btn.removeEventListener(eventName, refreshUntilState, { capture: true }));
-        }
-      },
+      // Re-validate before target-pin capture on pointerdown/mousedown/keydown/label/click
+      // even when untilMs.value was mutated programmatically without an input event.
+      refreshUntilState,
     );
     const speedWhy = h('small', { id: `vsil-time-why-${++timeIds}`, class: 'vsil-why' });
     speedWhy.hidden = true;
@@ -1007,6 +1003,8 @@ export class VsilTimeControlsElement extends Part {
         sharedWhy.hidden = true;
       }
 
+      const untilParsed = parseUntilInput();
+
       // Collect any active caution across enabled controls so cautions render in `.vsil-caution` instead of error/disabled styling.
       const cautions: Reason[] = [];
       const addCaution = (ctrl: { ok: boolean; caution: Reason | null }) => {
@@ -1017,7 +1015,7 @@ export class VsilTimeControlsElement extends Part {
       addCaution(controls.pause);
       addCaution(controls.resume);
       addCaution(controls.step);
-      addCaution(controls.run_until);
+      if (untilParsed.ok) addCaution(controls.run_until);
       if (!isIdle) addCaution(controls.speed);
 
       if (cautions.length > 0) {
@@ -1065,7 +1063,6 @@ export class VsilTimeControlsElement extends Part {
         el.setAttribute('aria-describedby', describedBy.join(' '));
       };
 
-      const untilParsed = parseUntilInput();
       untilMs.setAttribute('aria-invalid', String(!untilParsed.ok));
       for (const entry of grouped) {
         if (entry.key === 'run_until' && entry.ctrl.ok && !untilParsed.ok) {

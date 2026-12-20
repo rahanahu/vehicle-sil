@@ -32,6 +32,11 @@ describe('time-validation (U03)', () => {
         expect(validateRunUntilMs(bad).ok).toBe(false);
       }
 
+      // Normalizes -0 to +0
+      const negZero = validateRunUntilMs(-0);
+      expect(negZero.ok).toBe(true);
+      if (negZero.ok) expect(Object.is(negZero.value, 0)).toBe(true);
+
       // Respects custom server step_ms_max
       expect(validateRunUntilMs(500, 500)).toEqual({ ok: true, value: 500 });
       expect(validateRunUntilMs(501, 500).ok).toBe(false);

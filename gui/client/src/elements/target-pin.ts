@@ -71,11 +71,13 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly isDisabled: () => boolean;
+  readonly beforeCapture?: (() => void) | undefined;
   readonly capture: () => TPin | InvalidatedPin;
   readonly isValid: (pin: TPin) => boolean;
   readonly onCommit: (pin: TPin) => void;
 }): () => void {
-  const { button, root, tracker, alive, isDisabled, capture, isValid, onCommit } = options;
+  const { button, root, tracker, alive, isDisabled, beforeCapture, capture, isValid, onCommit } =
+    options;
   const win = button.ownerDocument.defaultView;
   const tree = (root ?? button).getRootNode();
   const scope = tree instanceof ShadowRoot ? tree : button.ownerDocument;
@@ -114,10 +116,12 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     const path = e.composedPath();
     const direct = path.includes(button);
     const label = direct ? undefined : pressedLabel(path, button);
-    pointer =
-      direct || label
-        ? { pin: capture(), id: e instanceof PointerEvent ? e.pointerId : undefined, label }
-        : undefined;
+    if (direct || label) {
+      if (alive()) beforeCapture?.();
+      pointer = { pin: capture(), id: e instanceof PointerEvent ? e.pointerId : undefined, label };
+    } else {
+      pointer = undefined;
+    }
   };
   const cancel = (e: PointerEvent) => {
     if (pointer && (pointer.id === undefined || pointer.id === e.pointerId)) pointer = undefined;
@@ -133,6 +137,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
       return;
     }
     clearKeyExpiry();
+    if (alive()) beforeCapture?.();
     key = { source: e.key, pin: capture() };
     if (e.key === ' ') spaceHeld = true;
   };
@@ -159,6 +164,7 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
     key = undefined;
   };
   const click = (e: MouseEvent) => {
+    if (alive()) beforeCapture?.();
     const id = e instanceof PointerEvent ? e.pointerId : -1;
     const physical = e.detail > 0 || id >= 0;
     let pin: Pin | undefined;
@@ -348,9 +354,10 @@ export function bindPinnedRunButton(options: {
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly requireSameLink: boolean;
+  readonly beforeCapture?: (() => void) | undefined;
   readonly action: (target: RunTarget, pin: RunInputPin) => Promise<unknown>;
 }): () => void {
-  const { button, root, tracker, alive, requireSameLink, action } = options;
+  const { button, root, tracker, alive, requireSameLink, beforeCapture, action } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
 
   return bindPinnedButtonGesture<WritePin & { readonly target: RunTarget }>({
@@ -359,6 +366,7 @@ export function bindPinnedRunButton(options: {
     tracker,
     alive,
     isDisabled,
+    beforeCapture,
     capture: () => {
       if (isDisabled()) return { kind: 'invalidated' };
       const pin = tracker.capture();

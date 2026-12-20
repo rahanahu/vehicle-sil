@@ -499,6 +499,35 @@ describe('<vsil-connect>', () => {
     part.remove();
   });
 
+  it('does not dispatch check with stale params while scenario paramInvalid is true, and resumes checking once fixed (U07)', async () => {
+    const front = fakeFront();
+    const host = scope(front);
+    host.draft.update({ scenario: 'scenarios/a.yaml', params: { count: 20 } });
+    await host.draft.reloadScenarios();
+    const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
+    expect(host.draft.get().scenario).toBe('scenarios/a.yaml');
+    front.spies.check.mockClear();
+
+    // Mark scenario param invalid, then change connect -> checkRequest is null, 0 check calls sent
+    host.draft.setValidation({ paramInvalid: true });
+    expect(host.draft.get().checkRequest).toBeNull();
+    host.draft.setConnect('ETH_EXT', 'eth0');
+    await settleCheck();
+    expect(front.spies.check).not.toHaveBeenCalled();
+
+    // Recover param to valid value -> <vsil-connect> resumes checking cleanly with updated params
+    host.draft.update({ params: { count: 30 } });
+    host.draft.setValidation({ paramInvalid: false });
+    await settleCheck();
+    expect(front.spies.check).toHaveBeenCalledTimes(1);
+    expect(front.spies.check).toHaveBeenLastCalledWith(
+      { scenario: 'scenarios/a.yaml', params: { count: 30 }, connect: { ETH_EXT: 'eth0' } },
+      expect.objectContaining({ file: 'simulation.yaml' }),
+    );
+    part.remove();
+    host.remove();
+  });
+
   it('needs the network attribute, and cleans up when it leaves', async () => {
     const front = fakeFront();
     const part = await mount('vsil-connect', front);

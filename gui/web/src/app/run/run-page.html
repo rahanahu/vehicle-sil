@@ -631,11 +631,13 @@
                 }
                 <app-scenario-params
                   [scenario]="editableScenario()"
-                  [configFile]="selected()"
-                  [scenarioFile]="effectiveScenario()"
+                  [configFile]="draftConfigFile()"
+                  [scenarioFile]="scenarioChoice()"
                   [selectedCase]="caseChoice()"
                   [overrides]="paramOverrides()"
                   (overridesChange)="setParamOverrides($event)"
+                  [drafts]="paramDrafts()"
+                  (draftsChange)="setParamDrafts($event)"
                   [locked]="!draftSnapshot().canEdit"
                   (invalidChange)="setParamInvalid($event)"
                 />

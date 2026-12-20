@@ -222,10 +222,12 @@
 | 種類 | 名前 |
 | --- | --- |
 | 関数（`./ui`） | `createWaveforms(clientOrFront, options?)`、`createVariableEditor(front, ref, options?)`、`createMomentary(front, ref, options?)`、`bindMomentary(control, element, options?)` |
-| 関数（シナリオ補助、`./ui`） | `checkSelectionGuidance`、`caseOptionsFor`、`buildScenarioParamRows`、`parseScenarioParamText`、`controlKindFor`、`coerceSelectParamValue`、`normalizeProvenance`、`formatParamValue`、`isParamRecord`、`parseRunUntilMsText`、`validateRunUntilMs` |
+| 関数（シナリオ補助、`./ui`） | `checkSelectionGuidance`、`caseOptionsFor`、`buildScenarioParamRows`、`parseScenarioParamText`、`controlKindFor`、`coerceSelectParamValue`、`normalizeProvenance`、`formatParamValue`、`isParamRecord` |
+| 関数（時刻入力検証補助、`./ui`） | `parseRunUntilMsText`、`validateRunUntilMs` |
+| 定数（時刻入力検証補助、`./ui`） | `DEFAULT_RUN_UNTIL_MS_MAX` |
 | 関数（バスゲート補助、`./ui`） | `busGateVariableName`、`parseBusGateVariable`、`isBusGateVariableName`、`discoverPeerBusGates`、`discoverBusGateNetworks`、`computeBusGateState`、`busGateWritesForMode` |
 | 定数（バスゲート補助、`./ui`） | `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES` |
-| 型（`./ui`） | `Waveforms`、`WaveformSeries`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`MomentaryControl`、`MomentaryOptions`、`MomentaryState`、`BindMomentaryOptions`、`CaseOption`、`ParamControlKind`、`ParamInvalidReason`、`ParamProvenance`、`ParamRow`、`ScenarioParamParseResult`、`SelectionGuidance`、`BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter` |
+| 型（`./ui`） | `Waveforms`、`WaveformSeries`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`MomentaryControl`、`MomentaryOptions`、`MomentaryState`、`BindMomentaryOptions`、`CaseOption`、`ParamControlKind`、`ParamInvalidReason`、`ParamProvenance`、`ParamRow`、`ScenarioParamParseResult`、`SelectionGuidance`、`RunUntilValidationResult`、`BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter` |
 | 関数・型（`./panel`） | `definePanel`、`mountPanel`、`createPanelVariableHandle`、`DashboardPanelProps`、`PanelContext`、`PanelVariableHandle`、`PanelVariableSnapshot` |
 
 `createWaveforms` は `Front` と `GuiClient` のどちらでも受け取り、選択順に各信号の履歴を返します。`setSignals()` には `"ECU.variable"` 文字列または `VariableRef` を渡せます。選択を変更しても共通の信号の履歴を保持し、実行が替わると履歴を消します。既定は信号ごとに 600 点です。点の描画と別タブ間の同期は画面で行います。

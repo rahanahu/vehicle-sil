@@ -222,10 +222,12 @@ Widget, momentary, scenario, launch-draft, and bus-gate helpers are exported fro
 | Kind | Name |
 | --- | --- |
 | Function (`./ui`) | `createWaveforms(clientOrFront, options?)`, `createVariableEditor(front, ref, options?)`, `createMomentary(front, ref, options?)`, `bindMomentary(control, element, options?)` |
-| Function (scenario helpers, `./ui`) | `checkSelectionGuidance`, `caseOptionsFor`, `buildScenarioParamRows`, `parseScenarioParamText`, `controlKindFor`, `coerceSelectParamValue`, `normalizeProvenance`, `formatParamValue`, `isParamRecord`, `parseRunUntilMsText`, `validateRunUntilMs` |
+| Function (scenario helpers, `./ui`) | `checkSelectionGuidance`, `caseOptionsFor`, `buildScenarioParamRows`, `parseScenarioParamText`, `controlKindFor`, `coerceSelectParamValue`, `normalizeProvenance`, `formatParamValue`, `isParamRecord` |
+| Function (time-validation helpers, `./ui`) | `parseRunUntilMsText`, `validateRunUntilMs` |
+| Constant (time-validation helpers, `./ui`) | `DEFAULT_RUN_UNTIL_MS_MAX` |
 | Function (bus-gate helpers, `./ui`) | `busGateVariableName`, `parseBusGateVariable`, `isBusGateVariableName`, `discoverPeerBusGates`, `discoverBusGateNetworks`, `computeBusGateState`, `busGateWritesForMode` |
 | Constant (bus-gate helpers, `./ui`) | `ECU_CONNECTED_VARIABLE`, `ECU_BUS_PREFIX`, `BUS_GATE_MODES` |
-| Type (`./ui`) | `Waveforms`, `WaveformSeries`, `VariableEditor`, `VariableEditorOptions` (`periodMs`, `visible`), `VariableEditorState`, `MomentaryControl`, `MomentaryOptions`, `MomentaryState`, `BindMomentaryOptions`, `CaseOption`, `ParamControlKind`, `ParamInvalidReason`, `ParamProvenance`, `ParamRow`, `ScenarioParamParseResult`, `SelectionGuidance`, `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, `BusGateFilter` |
+| Type (`./ui`) | `Waveforms`, `WaveformSeries`, `VariableEditor`, `VariableEditorOptions` (`periodMs`, `visible`), `VariableEditorState`, `MomentaryControl`, `MomentaryOptions`, `MomentaryState`, `BindMomentaryOptions`, `CaseOption`, `ParamControlKind`, `ParamInvalidReason`, `ParamProvenance`, `ParamRow`, `ScenarioParamParseResult`, `SelectionGuidance`, `RunUntilValidationResult`, `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, `BusGateFilter` |
 | Function & type (`./panel`) | `definePanel`, `mountPanel`, `createPanelVariableHandle`, `DashboardPanelProps`, `PanelContext`, `PanelVariableHandle`, `PanelVariableSnapshot` |
 
 `createWaveforms` accepts either a `Front` or a `GuiClient` and returns live histories in selection order; `setSignals()` accepts `"ECU.variable"` strings or `VariableRef` objects. Signals shared by two selections keep their history, and a new run clears the histories. It keeps up to 600 points per signal by default. The screen draws the points and handles cross-tab synchronization.

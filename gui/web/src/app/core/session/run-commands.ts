@@ -2,6 +2,7 @@ import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core'
 import {
   ActionError,
   type CheckResult,
+  type CheckScenario,
   type DraftSpeed,
   type LaunchDraft,
   type LaunchDraftSnapshot,
@@ -59,7 +60,12 @@ function sameParamOverrides(
   const keysA = a ? Object.keys(a) : [];
   const keysB = b ? Object.keys(b) : [];
   if (keysA.length !== keysB.length) return false;
-  return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a![k] === b![k]);
+  return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && Object.is(a![k], b![k]));
+}
+
+function paramScopeKeyOf(selection: LaunchDraftSnapshot['selection']): string {
+  const fileKey = selection.file.kind === 'explicit' ? selection.file.file : selection.file.kind;
+  return `${fileKey}\0${selection.scenario ?? ''}\0${selection.case ?? ''}`;
 }
 
 /**
@@ -285,7 +291,23 @@ export class RunCommands {
   readonly stopAtTouched = signal<boolean>(false);
   readonly recordAfterFailText = signal<string>('');
   readonly recordAfterFailTouched = signal<boolean>(false);
+  /**
+   * Raw editing drafts for scenario parameter inputs, co-owned with `LaunchDraft` so list refreshes,
+   * route remounts, and FreeRun toggles never drop invalid drafts or leak stale valid overrides.
+   */
+  readonly paramDrafts = signal<Readonly<Record<string, string>>>({});
+  /**
+   * Last checked scenario metadata for the current `(file, scenario, case)` selection, retained so
+   * toggling FreeRun ON -> OFF after a FreeRun check still renders preserved invalid param drafts.
+   */
+  readonly lastCheckedScenario = signal<{
+    readonly file: string;
+    readonly scenario: string;
+    readonly case: string | null;
+    readonly data: CheckScenario;
+  } | null>(null);
   private updatingTextInputs = false;
+  private updatingParamOverrides = false;
 
   private readonly selfRunStartedSeqState = signal(0);
   /**
@@ -344,9 +366,41 @@ export class RunCommands {
     // Keep raw numeric editing text aligned with LaunchDraft validation and selection resets
     // across file/scenario/case switches and external draft updates (even while RunPage is unmounted).
     let lastTextSyncFile: string | null = this.draft.get().file;
+    let lastParamScopeKey = paramScopeKeyOf(this.draft.get().selection);
+    let lastSyncedParams = this.draft.get().selection.params;
     const syncTextInputsFromDraft = (snap: LaunchDraftSnapshot): void => {
-      if (this.updatingTextInputs) return;
       const { file, selection, validation } = snap;
+      const scopeKey = paramScopeKeyOf(selection);
+      if (scopeKey !== lastParamScopeKey) {
+        lastParamScopeKey = scopeKey;
+        lastSyncedParams = selection.params;
+        if (Object.keys(this.paramDrafts()).length > 0) this.paramDrafts.set({});
+        if (this.lastCheckedScenario() !== null) this.lastCheckedScenario.set(null);
+      } else if (
+        !this.updatingParamOverrides &&
+        !sameParamOverrides(selection.params, lastSyncedParams)
+      ) {
+        lastSyncedParams = selection.params;
+        if (Object.keys(this.paramDrafts()).length > 0) this.paramDrafts.set({});
+      } else {
+        lastSyncedParams = selection.params;
+      }
+      const checkedScenario = snap.check.result?.scenario ?? null;
+      if (
+        file !== null &&
+        snap.scenario !== null &&
+        checkedScenario !== null &&
+        checkedScenario.file === snap.scenario &&
+        ((checkedScenario.case ?? null) === (selection.case ?? null) || snap.check.matchesCurrent)
+      ) {
+        this.lastCheckedScenario.set({
+          file,
+          scenario: snap.scenario,
+          case: selection.case,
+          data: checkedScenario,
+        });
+      }
+      if (this.updatingTextInputs) return;
       if (file !== lastTextSyncFile) {
         lastTextSyncFile = file;
         if (!validation.stopAtInvalid) this.stopAtTouched.set(false);
@@ -523,6 +577,21 @@ export class RunCommands {
       this.speedPref.setPreferred(value);
     } catch (error: unknown) {
       if (!(error instanceof ActionError)) throw error;
+    }
+  }
+
+  /** Updates co-owned scenario parameter raw editing drafts. */
+  setParamDrafts(drafts: Readonly<Record<string, string>>): void {
+    this.paramDrafts.set(drafts);
+  }
+
+  /** Updates `LaunchDraft.selection.params` from `ScenarioParamsPanel` without wiping co-owned raw drafts. */
+  setParamOverrides(params: Readonly<Record<string, ScenarioParamValue>>): void {
+    this.updatingParamOverrides = true;
+    try {
+      this.draft.update({ params });
+    } finally {
+      this.updatingParamOverrides = false;
     }
   }
 

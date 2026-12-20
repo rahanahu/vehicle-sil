@@ -747,6 +747,7 @@ export class Workbench {
       const result = await front.check(this.intent(), { file, signal: controller.signal });
       if (
         controller.signal.aborted ||
+        !this.validParams() ||
         file !== this.selectedFile() ||
         variant !== this.selectedVariant() ||
         scenario !== this.selectedScenario() ||
@@ -834,17 +835,20 @@ export class Workbench {
     const scenario = this.selectedScenario();
     const scenarioCase = this.selectedCase();
     const params = JSON.stringify(this.paramOverrides());
+    const drafts = JSON.stringify(this.paramDrafts());
     const afterScenario = this.afterScenario();
     const stopAt = this.stopAt();
     const speed = this.speed();
     const paused = this.startPaused();
     const check = await this.front()!.check(this.intent(), { file, fresh: true });
     if (
+      this.validParams() &&
       file === this.selectedFile() &&
       variant === this.selectedVariant() &&
       scenario === this.selectedScenario() &&
       scenarioCase === this.selectedCase() &&
       params === JSON.stringify(this.paramOverrides()) &&
+      drafts === JSON.stringify(this.paramDrafts()) &&
       afterScenario === this.afterScenario() &&
       stopAt === this.stopAt() &&
       speed === this.speed() &&
