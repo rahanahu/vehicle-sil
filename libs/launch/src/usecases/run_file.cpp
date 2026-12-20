@@ -7,6 +7,7 @@
 #include "vehicle_sil/launch/run.hpp"
 
 #include "endpoints/run_control_server.hpp"
+#include "usecases/sha256.hpp"
 
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/runner/detail/runner.hpp"
@@ -615,7 +616,8 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             input.can_log = nullptr;
         }
         std::string write_error = can_write.error;
-        if (const std::string tl_error = runner.write_timeline(format_timeline_json(input));
+        const std::string timeline_json = format_timeline_json(input);
+        if (const std::string tl_error = runner.write_timeline(timeline_json);
             !tl_error.empty() && write_error.empty())
         {
             write_error = tl_error;
@@ -624,6 +626,13 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
         {
             report.run->scenario.timeline_error = write_error;
             report.findings = runner::assess_run(*report.run);
+        }
+        else if (report.run->scenario.timeline_error.empty() && !report.run->scenario.timeline.empty())
+        {
+            report.timeline_content = TimelineContent{
+                static_cast<std::uint64_t>(timeline_json.size()),
+                detail::sha256_hex(timeline_json),
+            };
         }
     }
     runner.publish_findings(true);

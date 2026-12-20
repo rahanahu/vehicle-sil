@@ -2718,3 +2718,127 @@ TEST_CASE(check_file_loads_simulation_network_codecs_for_scenario_expect_can)
     }
     cleanup();
 }
+
+TEST_CASE(run_json_and_result_event_emit_timeline_content_only_on_clean_write)
+{
+    const std::string fake_sha(64, 'a');
+
+    // 1. No run (e.g. check_failed): timeline is null and timeline_content is omitted.
+    {
+        RunReport check_failed;
+        check_failed.check.file = "sim.yaml";
+        check_failed.check.findings.push_back(Finding{Severity::Error, "missing", "bad", 1, "sim.yaml", ""});
+        check_failed.timeline_content = TimelineContent{42, fake_sha};
+
+        const std::string j = format_run_json(check_failed);
+        CHECK(j.find("  \"timeline\": null\n") != std::string::npos);
+        CHECK(j.find("\"timeline_content\"") == std::string::npos);
+
+        const std::string ev = format_result_event(check_failed, true);
+        CHECK(ev.find("\"timeline\":null") != std::string::npos);
+        CHECK(ev.find("\"timeline_content\"") == std::string::npos);
+    }
+
+    // 2. Run without timeline path: timeline is null and timeline_content is omitted even if populated.
+    {
+        RunReport r = report_of(passed_run());
+        r.timeline_content = TimelineContent{42, fake_sha};
+
+        const std::string j = format_run_json(r);
+        CHECK(j.find("  \"timeline\": null\n") != std::string::npos);
+        CHECK(j.find("\"timeline_content\"") == std::string::npos);
+
+        const std::string ev = format_result_event(r, false);
+        CHECK(ev.find("\"timeline\":null") != std::string::npos);
+        CHECK(ev.find("\"timeline_content\"") == std::string::npos);
+    }
+
+    // 3. Timeline path set, but timeline_content unset or sha256 empty: omitted.
+    {
+        RunOutcome o = passed_run();
+        o.scenario.timeline = "out/unset.timeline.json";
+        RunReport unset = report_of(o);
+        CHECK(format_run_json(unset).find("\"timeline_content\"") == std::string::npos);
+        CHECK(format_result_event(unset, false).find("\"timeline_content\"") == std::string::npos);
+
+        RunReport empty_sha = report_of(o);
+        empty_sha.timeline_content = TimelineContent{123, ""};
+        CHECK(format_run_json(empty_sha).find("\"timeline_content\"") == std::string::npos);
+        CHECK(format_result_event(empty_sha, false).find("\"timeline_content\"") == std::string::npos);
+    }
+
+    // 4. Partial/sidecar write failure (timeline_error non-empty): timeline_content MUST be omitted
+    //    even if timeline_content was populated on the report.
+    {
+        RunOutcome o = passed_run();
+        o.scenario.timeline = "out/partial.timeline.json";
+        o.scenario.timeline_error = "writing CAN log failed";
+        RunReport failed_write = report_of(o);
+        failed_write.timeline_content = TimelineContent{456, fake_sha};
+
+        const std::string j = format_run_json(failed_write);
+        CHECK(j.find("  \"timeline\": \"out/partial.timeline.json\"\n") != std::string::npos);
+        CHECK(j.find("\"timeline_content\"") == std::string::npos);
+
+        const std::string ev = format_result_event(failed_write, false);
+        CHECK(ev.find("\"timeline\":\"out/partial.timeline.json\"") != std::string::npos);
+        CHECK(ev.find("\"timeline_content\"") == std::string::npos);
+    }
+
+    // 5. Clean scenario timeline write: timeline_content emitted immediately after "timeline",
+    //    and before "end_detail" when present.
+    {
+        RunOutcome o = passed_run();
+        scenario::ScenarioRun sr;
+        sr.file = "s.yaml";
+        sr.name = "demo";
+        sr.status = scenario::ScenarioStatus::Passed;
+        sr.over_at = SimTime{std::chrono::milliseconds(50)};
+        o.scenario.result = sr;
+        o.scenario.timeline = "out/scen.timeline.json";
+        o.end.timed_out = true;
+        o.end.timeout_ms = 500;
+        RunReport r = report_of(o);
+        r.timeline_content = TimelineContent{1234, fake_sha};
+
+        const std::string j = format_run_json(r);
+        CHECK(j.find("  \"timeline\": \"out/scen.timeline.json\",\n"
+                     "  \"timeline_content\": {\n"
+                     "    \"bytes\": 1234,\n"
+                     "    \"sha256\": \"" +
+                     fake_sha +
+                     "\"\n"
+                     "  },\n"
+                     "  \"end_detail\": {") != std::string::npos);
+
+        const std::string ev = format_result_event(r, false);
+        CHECK(ev.find("\"timeline\":\"out/scen.timeline.json\","
+                      "\"timeline_content\":{\"bytes\":1234,\"sha256\":\"" +
+                      fake_sha +
+                      "\"},"
+                      "\"end_detail\":{") != std::string::npos);
+    }
+
+    // 6. Clean manual timeline write (no scenario): timeline_content emitted immediately after "timeline".
+    {
+        RunOutcome o = passed_run();
+        o.scenario.timeline = "out/manual.timeline.json";
+        RunReport r = report_of(o);
+        r.timeline_content = TimelineContent{987, fake_sha};
+
+        const std::string j = format_run_json(r);
+        CHECK(j.find("\n  \"scenario\":") == std::string::npos);
+        CHECK(j.ends_with("  \"timeline\": \"out/manual.timeline.json\",\n"
+                          "  \"timeline_content\": {\n"
+                          "    \"bytes\": 987,\n"
+                          "    \"sha256\": \"" +
+                          fake_sha +
+                          "\"\n"
+                          "  }\n}\n"));
+
+        const std::string ev = format_result_event(r, true);
+        CHECK(ev.find("\"timeline\":\"out/manual.timeline.json\","
+                      "\"timeline_content\":{\"bytes\":987,\"sha256\":\"" +
+                      fake_sha + "\"}}") != std::string::npos);
+    }
+}

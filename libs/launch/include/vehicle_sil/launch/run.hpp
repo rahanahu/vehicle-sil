@@ -17,6 +17,7 @@
 #include "vehicle_sil/runner/stop_requests.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -60,6 +61,13 @@ enum class RunResult
     Usage,        ///< the command line was wrong
 };
 
+/// Exact byte length and FIPS 180-4 SHA-256 digest of the committed timeline JSON file.
+struct TimelineContent
+{
+    std::uint64_t bytes = 0;
+    std::string sha256{};
+};
+
 /// The result of `vehicle_sil_launch run`.
 struct RunReport
 {
@@ -68,6 +76,9 @@ struct RunReport
     std::optional<runner::RunOutcome> run{};
     /// assess_run() of `run`.
     std::vector<config::Finding> findings{};
+    /// Set only when this run wrote and committed its timeline file (and `.canlog` sidecar when
+    /// `--record-can` is active) with zero errors.
+    std::optional<TimelineContent> timeline_content{};
     bool strict = false;
     bool usage = false;
     /// run --control: the run's control server, ended (no call of a client is open, none comes
