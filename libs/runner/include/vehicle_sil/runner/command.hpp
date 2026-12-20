@@ -6,10 +6,13 @@
 // the commands: docs/simulation-events.md.
 #pragma once
 
+#include "vehicle_sil/config/config.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace vehicle_sil::runner {
 
@@ -51,6 +54,10 @@ struct Command
     /// Monotonic time_epoch at which TimeCommands decided this command (after incrementing when
     /// accepted and state-changing); empty for refusals emitted before TimeCommands.
     std::optional<std::uint64_t> time_epoch{};
+    /// Structured diagnostic findings attached to a refusal (e.g. run_scenario check failure).
+    std::vector<config::Finding> findings{};
+    /// Default file label for `findings` whose own `file` is empty.
+    std::string findings_file{};
 
     /// Constructs a well-formed command ready for TimeCommands::apply() or an accepted command event.
     [[nodiscard]] static Command make(std::string name, std::optional<std::int64_t> id = std::nullopt)

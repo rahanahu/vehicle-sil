@@ -3033,6 +3033,282 @@ class ServeUnitTest(unittest.TestCase):
         run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
         self.assertEqual(run_cmds[0]["intent"], {"allow_scenarios": True})
 
+    def test_run_scenario_findings_pass_through_and_strict_refusal(self) -> None:
+        from vehicle_sil_control.protocol import REASON_SCENARIO_CHECK_FAILED
+
+        finding = {
+            "severity": "warning",
+            "code": "scenario-mixed-absent",
+            "file": "mixed.yaml",
+            "line": 3,
+            "participant": None,
+            "network": None,
+            "message": "the step is skipped",
+            "detail": None,
+        }
+        seq = [2]
+
+        def next_seq() -> int:
+            v = seq[0]
+            seq[0] += 1
+            return v
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            name = cmd["command"]
+            if name == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": next_seq(), "t_ms": 1, "run": "r-diag", "id": cmd["id"],
+                })
+            elif name == "run_scenario":
+                yaml_text = cmd.get("yaml") or ""
+                if "strict_refuse" in yaml_text:
+                    proc.stdout.push_event({
+                        "event": "command", "seq": next_seq(), "t_ms": 4, "run": cmd["run"],
+                        "command": "run_scenario", "source": "stdin", "accepted": False,
+                        "reason": REASON_SCENARIO_CHECK_FAILED, "message": finding["message"],
+                        "id": cmd["id"], "findings": [dict(finding)],
+                    })
+                elif "plain_refuse" in yaml_text:
+                    proc.stdout.push_event({
+                        "event": "command", "seq": next_seq(), "t_ms": 4, "run": cmd["run"],
+                        "command": "run_scenario", "source": "stdin", "accepted": False,
+                        "reason": REASON_SCENARIO_CHECK_FAILED, "message": "cannot read file",
+                        "id": cmd["id"],
+                    })
+                elif "no_findings_field" in yaml_text:
+                    proc.stdout.push_event({
+                        "event": "scenario_start", "seq": next_seq(), "t_ms": 5, "run": cmd["run"],
+                        "id": cmd["id"], "scenario_id": 3, "file": "<inline>", "name": None,
+                        "steps": 1, "end_ms": 10,
+                    })
+                    proc.stdout.push_event({
+                        "event": "scenario_result", "seq": next_seq(), "t_ms": 6, "run": cmd["run"],
+                        "scenario_id": 3, "scenario": {"file": "<inline>", "status": "passed", "start_ms": 10},
+                    })
+                else:
+                    sid = 1 if "first" in yaml_text else 2
+                    proc.stdout.push_event({
+                        "event": "scenario_start", "seq": next_seq(), "t_ms": 5, "run": cmd["run"],
+                        "id": cmd["id"], "scenario_id": sid, "file": "mixed.yaml", "name": None,
+                        "steps": 2, "end_ms": 110, "findings": [dict(finding)],
+                    })
+                    proc.stdout.push_event({
+                        "event": "scenario_result", "seq": next_seq(), "t_ms": 6, "run": cmd["run"],
+                        "scenario_id": sid, "scenario": {"file": "mixed.yaml", "status": "passed", "start_ms": 10},
+                    })
+            elif name == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": next_seq(), "t_ms": 9, "run": cmd["run"],
+                    "launcher_ends": False, "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+
+        fake_proc = _FakeProcess(["/fake/launch", "serve", "--", "sim.yaml"], handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                with runner.start(allow_scenarios=True) as run:
+                    # 1. wait=False returns scenario_start with findings; wait_scenario returns a shallow copy
+                    #    with findings without mutating raw run._events or _scenario_results.
+                    started = run.run_scenario(yaml="first", wait=False, timeout=5.0)
+                    self.assertEqual(started["findings"], [finding])
+                    res1 = run.wait_scenario(1, timeout=5.0)
+                    self.assertEqual(res1["findings"], [finding])
+                    raw_res1 = [e for e in run.events if e.get("event") == "scenario_result" and e.get("scenario_id") == 1][0]
+                    self.assertNotIn("findings", raw_res1)
+                    res1["findings"][0]["code"] = "mutated"
+                    self.assertEqual(started["findings"][0]["code"], "scenario-mixed-absent")
+
+                    # 2. wait=True returns scenario_result copy with correlated findings from scenario_start.
+                    res2 = run.run_scenario(yaml="second", wait=True, timeout=5.0)
+                    self.assertEqual(res2["scenario_id"], 2)
+                    self.assertEqual(res2["findings"], [finding])
+
+                    # 3. scenario_start without a findings key defaults wait_scenario()["findings"] to [].
+                    res3 = run.run_scenario(yaml="no_findings_field", wait=True, timeout=5.0)
+                    self.assertEqual(res3["scenario_id"], 3)
+                    self.assertEqual(res3["findings"], [])
+
+                    # 4. Strict refusal propagates structured findings onto ServeError.findings.
+                    with self.assertRaises(ServeError) as strict_ctx:
+                        run.run_scenario(yaml="strict_refuse", wait=True, timeout=5.0)
+                    self.assertEqual(strict_ctx.exception.reason, REASON_SCENARIO_CHECK_FAILED)
+                    self.assertEqual(strict_ctx.exception.findings, [finding])
+
+                    # 5. Refusal without findings defaults ServeError.findings to [].
+                    with self.assertRaises(ServeError) as plain_ctx:
+                        run.run_scenario(yaml="plain_refuse", wait=True, timeout=5.0)
+                    self.assertEqual(plain_ctx.exception.reason, REASON_SCENARIO_CHECK_FAILED)
+                    self.assertEqual(plain_ctx.exception.findings, [])
+
+                    run.stop()
+                    run.wait(timeout=5.0)
+
+        # 6. Launch delegates run_scenario(wait=True) and ServeError.findings automatically.
+        def launch_handler(proc: _FakeProcess, cmd: dict) -> None:
+            name = cmd["command"]
+            if name == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": 1, "t_ms": 1, "run": "r-l-diag", "id": cmd["id"],
+                })
+            elif name == "run_scenario":
+                if "strict_refuse" in (cmd.get("yaml") or ""):
+                    proc.stdout.push_event({
+                        "event": "command", "seq": 2, "t_ms": 2, "run": cmd["run"],
+                        "command": "run_scenario", "source": "stdin", "accepted": False,
+                        "reason": REASON_SCENARIO_CHECK_FAILED, "message": finding["message"],
+                        "id": cmd["id"], "findings": [dict(finding)],
+                    })
+                else:
+                    proc.stdout.push_event({
+                        "event": "scenario_start", "seq": 3, "t_ms": 3, "run": cmd["run"],
+                        "id": cmd["id"], "scenario_id": 1, "file": "mixed.yaml", "name": None,
+                        "steps": 1, "end_ms": 10, "findings": [dict(finding)],
+                    })
+                    proc.stdout.push_event({
+                        "event": "scenario_result", "seq": 4, "t_ms": 4, "run": cmd["run"],
+                        "scenario_id": 1, "scenario": {"file": "mixed.yaml", "status": "passed", "start_ms": 10},
+                    })
+            elif name == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": 5, "t_ms": 5, "run": cmd["run"],
+                    "launcher_ends": True, "status": {"launcher_state": "ended"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+                proc.finish(0)
+
+        fake_launch = _FakeProcess(["/fake/launch", "serve", "--once", "--control", "0", "--", "sim.yaml"], launch_handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_launch):
+            with Launch("/fake/launch", "sim.yaml", allow_scenarios=True) as launch:
+                with self.assertRaises(ServeError) as l_ref:
+                    launch.run_scenario(yaml="strict_refuse", wait=True, timeout=5.0)
+                self.assertEqual(l_ref.exception.reason, REASON_SCENARIO_CHECK_FAILED)
+                self.assertEqual(l_ref.exception.findings, [finding])
+                l_res = launch.run_scenario(yaml="ok", wait=True, timeout=5.0)
+                self.assertEqual(l_res["findings"], [finding])
+                launch.stop()
+                self.assertEqual(launch.wait(timeout=5.0)["result"], "stopped")
+
+    def test_run_scenario_findings_mutation_isolation(self) -> None:
+        import copy
+        from vehicle_sil_control.protocol import REASON_SCENARIO_CHECK_FAILED
+
+        expected_finding = {
+            "severity": "warning",
+            "code": "scenario-mixed-absent",
+            "file": "tpl.yaml",
+            "line": 7,
+            "participant": None,
+            "network": None,
+            "message": "the step is skipped",
+            "detail": None,
+            "call_stack": [{"file": "call.yaml", "line": 3, "params": {"target": 50}}],
+        }
+        seq = [2]
+
+        def next_seq() -> int:
+            v = seq[0]
+            seq[0] += 1
+            return v
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            name = cmd["command"]
+            if name == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": next_seq(), "t_ms": 1, "run": "r-iso", "id": cmd["id"],
+                })
+            elif name == "run_scenario":
+                yaml_text = cmd.get("yaml") or ""
+                if "strict_refuse" in yaml_text:
+                    proc.stdout.push_event({
+                        "event": "command", "seq": next_seq(), "t_ms": 4, "run": cmd["run"],
+                        "command": "run_scenario", "source": "stdin", "accepted": False,
+                        "reason": REASON_SCENARIO_CHECK_FAILED, "message": expected_finding["message"],
+                        "id": cmd["id"], "findings": [copy.deepcopy(expected_finding)],
+                    })
+                else:
+                    sid = int(yaml_text.split(":")[1])
+                    proc.stdout.push_event({
+                        "event": "scenario_start", "seq": next_seq(), "t_ms": 5, "run": cmd["run"],
+                        "id": cmd["id"], "scenario_id": sid, "file": "call.yaml", "name": None,
+                        "steps": 1, "end_ms": 10, "findings": [copy.deepcopy(expected_finding)],
+                    })
+                    proc.stdout.push_event({
+                        "event": "scenario_result", "seq": next_seq(), "t_ms": 6, "run": cmd["run"],
+                        "scenario_id": sid, "scenario": {"file": "call.yaml", "status": "passed", "start_ms": 10},
+                    })
+            elif name == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": next_seq(), "t_ms": 9, "run": cmd["run"],
+                    "launcher_ends": False, "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+
+        # Probe 1: on_event mutating ev["findings"] (both nested call_stack mutation and .clear())
+        # on scenario_start AND refused command cannot corrupt run.events, wait_scenario(), or ServeError.findings.
+        def mutating_on_event(ev: dict) -> None:
+            if ev.get("event") in ("scenario_start", "command") and isinstance(ev.get("findings"), list):
+                if ev["findings"]:
+                    ev["findings"][0]["call_stack"].append({"hacked_by": "on_event"})
+                    ev["findings"][0]["call_stack"][0]["params"]["target"] = -999
+                    ev["findings"][0]["code"] = "mutated-by-on-event"
+                ev["findings"].clear()
+
+        fake_proc = _FakeProcess(["/fake/launch", "serve", "--", "sim.yaml"], handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
+            with Serve("/fake/launch", "sim.yaml", on_event=mutating_on_event) as runner:
+                with runner.start(allow_scenarios=True) as run:
+                    # 1a. wait=True survives destructive on_event hook.
+                    res1 = run.run_scenario(yaml="s:1", wait=True, timeout=5.0)
+                    self.assertEqual(res1["findings"], [expected_finding])
+
+                    # 1b. Strict refusal ServeError.findings survives destructive on_event hook,
+                    #     and mutating ServeError.findings (including nested call_stack) does not touch run.events.
+                    with self.assertRaises(ServeError) as ref_ctx:
+                        run.run_scenario(yaml="strict_refuse", wait=True, timeout=5.0)
+                    self.assertEqual(ref_ctx.exception.findings, [expected_finding])
+                    ref_ctx.exception.findings[0]["call_stack"].append({"hacked_by": "error"})
+                    ref_ctx.exception.findings[0]["call_stack"][0]["params"]["target"] = -1
+                    ref_ctx.exception.findings.clear()
+                    raw_ref = [
+                        e for e in run.events
+                        if e.get("event") == "command" and e.get("accepted") is False
+                    ][0]
+                    self.assertEqual(raw_ref["findings"], [expected_finding])
+
+                    # Probe 2: wait=False caller mutating start["findings"] (nested + .clear())
+                    # cannot corrupt wait_scenario() or run.events.
+                    start2 = run.run_scenario(yaml="s:2", wait=False, timeout=5.0)
+                    self.assertEqual(start2["findings"], [expected_finding])
+                    start2["findings"][0]["call_stack"].append({"hacked_by": "wait_false"})
+                    start2["findings"][0]["call_stack"][0]["params"]["target"] = -2
+                    start2["findings"].clear()
+                    res2 = run.wait_scenario(2, timeout=5.0)
+                    self.assertEqual(res2["findings"], [expected_finding])
+                    raw_start2 = [
+                        e for e in run.events
+                        if e.get("event") == "scenario_start" and e.get("scenario_id") == 2
+                    ][0]
+                    self.assertEqual(raw_start2["findings"], [expected_finding])
+
+                    # Probe 3: mutating nested call_stack on wait=True / wait_scenario() result
+                    # cannot corrupt run.events or repeated idempotent wait_scenario(sid) calls.
+                    res3 = run.run_scenario(yaml="s:3", wait=True, timeout=5.0)
+                    self.assertEqual(res3["findings"], [expected_finding])
+                    res3["findings"][0]["call_stack"].append({"hacked_by": "wait_true"})
+                    res3["findings"][0]["call_stack"][0]["params"]["target"] = -3
+                    res3["findings"].clear()
+
+                    raw_start3 = [
+                        e for e in run.events
+                        if e.get("event") == "scenario_start" and e.get("scenario_id") == 3
+                    ][0]
+                    self.assertEqual(raw_start3["findings"], [expected_finding])
+                    res3_again = run.wait_scenario(3, timeout=5.0)
+                    self.assertEqual(res3_again["findings"], [expected_finding])
+
+                    run.stop()
+                    run.wait(timeout=5.0)
+
     def test_can_max_bytes_forwarded_and_validated(self) -> None:
         from vehicle_sil_control.serve import _build_run_intent
 

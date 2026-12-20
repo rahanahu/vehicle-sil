@@ -682,10 +682,10 @@ void scenario_expect_beside(const Options& o)
     const Captured checked = launch(o, {"check", "sim.yaml", "--scenario", "s.yaml"}, dir);
     expect_code(checked, 0, "check of an expect beside a ramp with an absent variable");
     require(contains(lf(checked.standard_output), "\nscenario s.yaml: 3 steps (1 expect not checked)\n") &&
-                contains(lf(checked.standard_output), "\nnote: s.yaml:4: the ramp runs; its expect is not checked (ramp Body.level to "
+                contains(lf(checked.standard_output), "\nwarning: s.yaml:4: the ramp runs; its expect is not checked (ramp Body.level to "
                                                       "30 over 100 ms, expect not checked: Body.body.heater; Body.level le 30): " +
-                                                          reason + " [scenario-step-skipped]\n"),
-            "the note of the check:\n" + lf(checked.standard_output));
+                                                          reason + " [scenario-mixed-absent]\n"),
+            "the warning of the check:\n" + lf(checked.standard_output));
     const Captured text = launch(o, {"run", "sim.yaml", "--scenario", "s.yaml"}, dir);
     expect_code(text, 0, "run of an expect beside a ramp with an absent variable");
     require(contains(lf(text.standard_output), "\nscenario s.yaml: passed, 3 of 3 steps passed, 1 expect not checked\n") &&
@@ -702,11 +702,11 @@ void scenario_expect_beside(const Options& o)
     fs::copy_file(dir / "s.yaml", dir / "scn" / "ramp.yaml", fs::copy_options::overwrite_existing);
     const Captured table = launch(o, {"test", "sim.yaml", "scn"}, dir);
     expect_code(table, 0, "test with an expect that is not checked");
-    require(contains(lf(table.standard_output), "scn/ramp.yaml  passed  1 expect was not checked\n"),
+    require(contains(lf(table.standard_output), "scn/ramp.yaml  passed  1 expect was not checked, 1 warning\n"),
             "the table of the test:\n" + lf(table.standard_output));
     const Captured tested = launch(o, {"test", "sim.yaml", "scn", "--json"}, dir);
     expect_code(tested, 0, "test --json with an expect that is not checked");
-    require(contains(lf(tested.standard_output), "\"reason\": \"1 expect was not checked\"") &&
+    require(contains(lf(tested.standard_output), "\"reason\": \"1 expect was not checked, 1 warning\"") &&
                 contains(lf(tested.standard_output), "\"unchecked_expects\": 1,"),
             "the JSON of the test:\n" + lf(tested.standard_output));
 }
@@ -1305,5 +1305,221 @@ void dynamic_scenarios(const Options& o)
         const auto [status, lines] = once.finish();
         require(status && status->code != 0, "dynamic not_observed rolls up failed");
         log("CHECK dynamic not_observed over_at_ms: null -> ok");
+    }
+
+    // 6. Mixed present + absent ramp/set parity across check, run, test, and dynamic run_scenario
+    //    (both non-strict acceptance with findings and strict refusal with findings, distinct from FAILED).
+    {
+        const fs::path diagDir = hand_dir(
+            o, "mixed_absent_parity",
+            "vehicle_sil_simulation: 3\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: Body\n"
+            "    command: [" + ecu(o) + "]\n"
+            "    variables:\n"
+            "      body.heater: { absent: true }\n"
+            "  - name: Door\n"
+            "    command: [" + ecu(o) + "]\n"
+            "variants:\n"
+            "  small: {}\n",
+            {{"Body", "scenario-variables"}, {"Door", "scenario-variables"}});
+        const std::string mixedYaml =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - ramp: { Body.level: { from: 0, to: 30, over_ms: 40 }, Body.body.heater: { from: 0, to: 10, over_ms: 100 } }\n"
+            "  - after_ms: 10\n"
+            "    set: { Body.level: 42 }\n"
+            "  - after_ms: 10\n"
+            "    expect: { Body.level: 42 }\n";
+        write_file(diagDir / "mixed.yaml", mixedYaml);
+        const std::string expectedMsg =
+            "the step is skipped (ramp Body.body.heater; Body.level from 0 to 30 over 40 ms): "
+            "Body.body.heater is absent: participant 'Body' does not have it in the variant small "
+            "(absent: true in its variables); the other steps run, also those that would need what this one does";
+
+        // 6a. CLI check (non-strict passes with warning; strict fails before execution with identical finding).
+        const Captured chkOk = launch(o, {"check", "sim.yaml", "--variant", "small", "--scenario", "mixed.yaml", "--json"}, diagDir);
+        expect_code(chkOk, 0, "check non-strict mixed absent");
+        const Captured chkStrict =
+            launch(o, {"check", "sim.yaml", "--variant", "small", "--scenario", "mixed.yaml", "--strict", "--json"}, diagDir);
+        expect_code(chkStrict, 1, "check strict mixed absent");
+        for (const std::string& out : {lf(chkOk.standard_output), lf(chkStrict.standard_output)})
+        {
+            require(contains(out, "\"severity\": \"warning\"") &&
+                        contains(out, "\"code\": \"scenario-mixed-absent\"") &&
+                        contains(out, "\"file\": \"mixed.yaml\"") &&
+                        contains(out, "\"line\": 3") &&
+                        contains(out, "\"message\": \"" + expectedMsg + "\""),
+                    "check finding parity:\n" + out);
+        }
+
+        // 6b. CLI run (non-strict skips 100 ms ramp with 0 ramp writes and runs set at 110 ms; strict rejects before execution).
+        const Captured runOk = launch(o, {"run", "sim.yaml", "--variant", "small", "--scenario", "mixed.yaml", "--json"}, diagDir);
+        expect_code(runOk, 0, "run non-strict mixed absent");
+        const std::string runOkOut = lf(runOk.standard_output);
+        require(contains(runOkOut, "\"severity\": \"warning\"") &&
+                    contains(runOkOut, "\"code\": \"scenario-mixed-absent\"") &&
+                    contains(runOkOut, "\"file\": \"mixed.yaml\"") &&
+                    contains(runOkOut, "\"line\": 3") &&
+                    contains(runOkOut, "\"message\": \"" + expectedMsg + "\"") &&
+                    contains(runOkOut, "\"status\": \"skipped\",\n        \"start_ms\": 0,\n        \"at_ms\": null,\n        \"end_ms\": 100,") &&
+                    contains(runOkOut, "\"text\": \"set Body.level = 42\",\n        \"status\": \"passed\",\n        \"start_ms\": 110,"),
+                "run non-strict mixed absent timing and finding:\n" + runOkOut);
+
+        const Captured runStrict =
+            launch(o, {"run", "sim.yaml", "--variant", "small", "--scenario", "mixed.yaml", "--strict", "--json"}, diagDir);
+        expect_code(runStrict, 1, "run strict mixed absent");
+        const std::string runStrictOut = lf(runStrict.standard_output);
+        require(contains(runStrictOut, "\"result\": \"check_failed\"") &&
+                    contains(runStrictOut, "\"code\": \"scenario-mixed-absent\"") &&
+                    !contains(runStrictOut, "\"status\": \"passed\""),
+                "run strict rejects before execution:\n" + runStrictOut);
+
+        // 6c. CLI test (non-strict passes; strict fails pre-execution with scenario-mixed-absent).
+        const Captured testOk =
+            launch(o, {"test", "sim.yaml", "mixed.yaml", "--variant", "small", "--json"}, diagDir);
+        expect_code(testOk, 0, "test non-strict mixed absent");
+        const Captured testStrict =
+            launch(o, {"test", "sim.yaml", "mixed.yaml", "--variant", "small", "--strict", "--json"}, diagDir);
+        expect_code(testStrict, 1, "test strict mixed absent");
+        require(contains(lf(testStrict.standard_output), "\"code\": \"scenario-mixed-absent\"") &&
+                    contains(lf(testStrict.standard_output), "\"line\": 3"),
+                "test strict finding parity:\n" + lf(testStrict.standard_output));
+
+        // 6d. Dynamic run_scenario (non-strict carries identical finding in scenario_start; strict refuses with finding and run stays stopped/ok).
+        {
+            Live once(o, diagDir, {"serve", "--once", "--variant", "small", "--allow-scenarios", "--speed", "max", "sim.yaml"});
+            once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+            once.write("{\"command\":\"run_scenario\",\"id\":1,\"scenario\":\"mixed.yaml\"}\n");
+            const std::string startEv = once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
+            require(contains(startEv, "\"findings\":[{") &&
+                        contains(startEv, "\"severity\":\"warning\"") &&
+                        contains(startEv, "\"code\":\"scenario-mixed-absent\"") &&
+                        contains(startEv, "\"file\":\"mixed.yaml\"") &&
+                        contains(startEv, "\"line\":3") &&
+                        contains(startEv, "\"message\":\"" + expectedMsg + "\""),
+                    "dynamic non-strict scenario_start findings parity:\n" + startEv);
+            const std::string resEv = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+            require(contains(resEv, "\"status\":\"passed\"") &&
+                        contains(resEv, "\"text\":\"set Body.level = 42\",\"status\":\"passed\""),
+                    "dynamic non-strict mixed absent passed:\n" + resEv);
+            once.write("{\"command\":\"stop\",\"id\":2}\n");
+            const auto [status, lines] = once.finish();
+            require(status && status->code == 0, "dynamic non-strict exits 0");
+        }
+        {
+            Live once(o, diagDir, {"serve", "--once", "--variant", "small", "--allow-scenarios", "--strict", "--speed", "max", "sim.yaml"});
+            once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+            once.write("{\"command\":\"run_scenario\",\"id\":1,\"scenario\":\"mixed.yaml\"}\n");
+            const std::string refEv = once.wait_for({"\"event\":\"command\"", "\"id\":1"});
+            require(contains(refEv, "\"accepted\":false") &&
+                        contains(refEv, "\"reason\":\"scenario-check-failed\"") &&
+                        contains(refEv, "\"findings\":[{") &&
+                        contains(refEv, "\"severity\":\"warning\"") &&
+                        contains(refEv, "\"code\":\"scenario-mixed-absent\"") &&
+                        contains(refEv, "\"file\":\"mixed.yaml\"") &&
+                        contains(refEv, "\"line\":3") &&
+                        contains(refEv, "\"message\":\"" + expectedMsg + "\""),
+                    "dynamic strict refusal findings parity:\n" + refEv);
+            // Verify Body.level is still 0 (0 writes executed) via a clean follow-up scenario,
+            // and the run ends cleanly as stopped (strict refusal is distinct from post-execution FAILED).
+            once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - expect: { Body.level: 0 }\\n\"}\n");
+            const std::string cleanStart = once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
+            require(contains(cleanStart, "\"findings\":[]"), "clean dynamic scenario_start has empty findings:\n" + cleanStart);
+            const std::string cleanRes = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+            require(contains(cleanRes, "\"status\":\"passed\""), "Body.level stayed 0 after strict refusal:\n" + cleanRes);
+            once.write("{\"command\":\"stop\",\"id\":3}\n");
+            const auto [status, lines] = once.finish();
+            require(status && status->code == 0, "strict refusal does not mark run failed, exits 0");
+        }
+
+        // 6e. Multi-finding parity (mixed-absent + samples: as_sent, and all-absent Note + Warning):
+        //     dynamic non-strict AND strict refusal must include scenario_samples_findings and match
+        //     check --json finding order (Errors -> Warnings -> Notes, then file, then line).
+        {
+            const auto require_order = [](const std::string& text, const std::string& first, const std::string& second,
+                                          const std::string& label) {
+                const auto p1 = text.find(first);
+                const auto p2 = text.find(second);
+                require(p1 != std::string::npos && p2 != std::string::npos && p1 < p2,
+                        label + ": expected '" + first + "' before '" + second + "':\n" + text);
+            };
+
+            const std::string mixedSamplesYaml =
+                "vehicle_sil_scenario: 2\n"
+                "samples: as_sent\n"
+                "steps:\n"
+                "  - set: { Body.level: 35, Body.body.heater: 1 }\n"
+                "  - expect: { Body.level: 0 }\n";
+            write_file(diagDir / "mixed_samples.yaml", mixedSamplesYaml);
+
+            const std::string allAbsentYaml =
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - expect: { Body.body.heater: 1 }\n";
+            write_file(diagDir / "all_absent.yaml", allAbsentYaml);
+
+            const Captured chkMixedSamples = launch(
+                o, {"check", "sim.yaml", "--variant", "small", "--scenario", "mixed_samples.yaml", "--strict", "--json"},
+                diagDir);
+            expect_code(chkMixedSamples, 1, "check --strict mixed_samples.yaml");
+            require_order(lf(chkMixedSamples.standard_output), "\"code\": \"scenario-mixed-absent\"",
+                          "\"code\": \"scenario-samples-as-sent\"", "check --strict mixed_samples.yaml");
+
+            const Captured chkAllAbsent = launch(
+                o, {"check", "sim.yaml", "--variant", "small", "--scenario", "all_absent.yaml", "--strict", "--json"},
+                diagDir);
+            expect_code(chkAllAbsent, 1, "check --strict all_absent.yaml");
+            require_order(lf(chkAllAbsent.standard_output), "\"code\": \"scenario-nothing-checked\"",
+                          "\"code\": \"scenario-step-skipped\"", "check --strict all_absent.yaml");
+
+            // Dynamic non-strict: both multi-finding scenarios preserve full sorted findings in scenario_start.
+            {
+                Live once(o, diagDir, {"serve", "--once", "--variant", "small", "--allow-scenarios", "--speed", "max", "sim.yaml"});
+                once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+
+                once.write("{\"command\":\"run_scenario\",\"id\":1,\"scenario\":\"mixed_samples.yaml\"}\n");
+                const std::string msStart = once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
+                require_order(msStart, "\"code\":\"scenario-mixed-absent\"", "\"code\":\"scenario-samples-as-sent\"",
+                              "dynamic non-strict mixed_samples.yaml");
+                once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+
+                once.write("{\"command\":\"run_scenario\",\"id\":2,\"scenario\":\"all_absent.yaml\"}\n");
+                const std::string aaStart = once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":2"});
+                require_order(aaStart, "\"code\":\"scenario-nothing-checked\"", "\"code\":\"scenario-step-skipped\"",
+                              "dynamic non-strict all_absent.yaml");
+                once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2"});
+
+                once.write("{\"command\":\"stop\",\"id\":3}\n");
+                const auto [status, lines] = once.finish();
+                require(status && status->code == 0, "dynamic non-strict multi-finding parity exits 0");
+            }
+
+            // Dynamic strict: refusal retains scenario_samples_findings and sorts Warnings before Notes.
+            {
+                Live once(o, diagDir, {"serve", "--once", "--variant", "small", "--allow-scenarios", "--strict", "--speed", "max", "sim.yaml"});
+                once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+
+                once.write("{\"command\":\"run_scenario\",\"id\":1,\"scenario\":\"mixed_samples.yaml\"}\n");
+                const std::string msRef = once.wait_for({"\"event\":\"command\"", "\"id\":1"});
+                require(contains(msRef, "\"accepted\":false") && contains(msRef, "\"reason\":\"scenario-check-failed\""),
+                        "dynamic strict mixed_samples.yaml refused:\n" + msRef);
+                require_order(msRef, "\"code\":\"scenario-mixed-absent\"", "\"code\":\"scenario-samples-as-sent\"",
+                              "dynamic strict mixed_samples.yaml");
+
+                once.write("{\"command\":\"run_scenario\",\"id\":2,\"scenario\":\"all_absent.yaml\"}\n");
+                const std::string aaRef = once.wait_for({"\"event\":\"command\"", "\"id\":2"});
+                require(contains(aaRef, "\"accepted\":false") && contains(aaRef, "\"reason\":\"scenario-check-failed\""),
+                        "dynamic strict all_absent.yaml refused:\n" + aaRef);
+                require_order(aaRef, "\"code\":\"scenario-nothing-checked\"", "\"code\":\"scenario-step-skipped\"",
+                              "dynamic strict all_absent.yaml");
+
+                once.write("{\"command\":\"stop\",\"id\":3}\n");
+                const auto [status, lines] = once.finish();
+                require(status && status->code == 0, "dynamic strict multi-finding parity exits 0");
+            }
+        }
+        log("CHECK mixed absent parity across check/run/test/dynamic (strict + non-strict) -> ok");
     }
 }

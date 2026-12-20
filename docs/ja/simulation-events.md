@@ -48,7 +48,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `outside` | `--connect` のある実行で、ブリッジの数が変わったとき（ネットワークごとに 1 秒に 1 回まで） | `network`、`to_outside`、`from_outside` |
 | `fault` | CAN 選択通信障害ルールのある実行でルール別実績を通知するとき（実行ウィンドウ内、`result` より前） | `index`、`placement`、`network`、`participant`、`controller`（指定時）、`direction`、`requested_start_ms`、`requested_end_ms`、`effective_start_ms`、`effective_end_ms`、`end_reason`、`drop_counts`、`matched_controllers` |
 | `finding` | 実行の指摘が決まったとき | 結果の `findings[]` の 1 つと同じキー |
-| `scenario_start` | 動的 `run_scenario` コマンドでシナリオが始まったとき | `id`、`scenario_id`、`file`、`name`、`case`（指定時）、`steps`、`end_ms`、`params`（設定時） |
+| `scenario_start` | 動的 `run_scenario` コマンドでシナリオが始まったとき | `id`、`scenario_id`、`file`、`name`、`case`（指定時）、`steps`、`end_ms`、`params`（設定時）、`findings` |
 | `scenario_step` | `--scenario` または実行中の動的シナリオの手順が始まったとき、決まったとき | `scenario_id`（動的シナリオのみ）、結果の `scenario.steps[]` の 1 つと同じキー（`failure` を除く） |
 | `scenario_result` | 動的シナリオが終わったとき（成功・失敗・未完了） | `scenario_id`、`scenario` |
 | `time` | 仮想時間が進んだとき、別の時刻で一時停止したとき、遅れているとき | `sim_ms`、`actual_speed`、`late_steps`、`max_late_ms`、`slipped_ms`、`late_ms` |
@@ -162,6 +162,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `steps` | 展開されたシナリオ手順の数（飛ばした手順も含み、シナリオ要約の `steps` と一致します） |
 | `end_ms` | シナリオ開始からの実効終了仮想時刻（ミリ秒）、または `null` |
 | `params` | パラメーターが設定されている場合のみ存在: `{ "name", "value", "from" }` の配列 |
+| `findings` | C++ のシナリオ読込み・照合の指摘配列（`check --json` の `findings[]` と同じ形式で、`scenario-mixed-absent`・`scenario-step-skipped`・`scenario-wave-undersampled` 等を含む。指摘がないときは `[]`） |
 
 `scenario_result` は、動的シナリオが終わったとき（成功・失敗・未完了）に書きます。
 
@@ -200,6 +201,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `at_ms` | 受け付けた `step`、`run_until` と、時刻つきの `pause` にだけあります。`step` では、その step の後に止まる仮想時刻で、受け付けた時点で決まります（どこから数えるかは「標準入力のコマンド」を見てください）。ほかの 2 つでは、頼んだ仮想時刻（タイムステップの倍数に切り上げたもの）。その時刻がすでに過ぎている場合を除き、止まる時刻です（「標準入力のコマンド」を見てください） |
 | `id` | 標準入力の行の `id` をそのまま返します（行になければ `null`。ほかの `source` でも `null`） |
 | `time_epoch` | 実行内で判定したコマンドにあります: コマンドの適用または拒否後の 0 以上の単調増加する時間エポック（`uint64`）。実行の外で拒否したコマンドでは省略されます |
+| `findings` | 拒否されたコマンドに指摘がある場合のみ存在（`--strict` 警告を含む `run_scenario` の `scenario-check-failed` 等）: `check --json` と同じ `severity`・`code`・`file`・`line`・`message` を持つ C++ 指摘配列 |
 
 `command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の整数）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。相対 `step` は（`if_time_epoch` の有無、標準入力・Control Server を問わず）実際に一時停止中または開始前の初期保持（`holding`）のときだけ受け付け、未来の一時停止予約（`pause_target > now`）がある場合は副作用なしで `future-pause` で拒否します。停止要求の受理後は、最新の `if_time_epoch` を指定しても時間のコマンドと `run_scenario` は `not-running` で拒否されます（追加の `stop` は引き続き受け付けます）。
 

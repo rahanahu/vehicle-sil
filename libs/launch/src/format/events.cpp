@@ -825,6 +825,10 @@ void write_command_members(Writer& w, const runner::Command& command, std::strin
     {
         w.integer("time_epoch", static_cast<std::int64_t>(*command.time_epoch));
     }
+    if (!command.findings.empty())
+    {
+        detail::write_findings_json(w, command.findings_file, command.findings);
+    }
 }
 
 } // namespace
@@ -958,6 +962,7 @@ void EventStream::dynamic_scenario_start(const runner::DynamicScenarioStart& sta
              {
                  detail::write_params_json(w, "params", start.params);
              }
+             detail::write_findings_json(w, start.file, start.findings);
          }));
 }
 

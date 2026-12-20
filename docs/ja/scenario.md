@@ -726,7 +726,7 @@ steps:
   - ステップの間の時刻の `set` と、ステップの間で終わる動きの終わりの値は、次のステップで、そのステップの時刻の揺れの書き込みより先に入ります（そのステップでは、揺れの書き込みが残ります）。
 - **揺れのない入力は変わりません**。書く回数も値も、ほかの入力に揺れがあるかどうかによりません。書くたびに 1 回働く入力（要求の入力など）に `dither` を重ねると、ステップごとに書くことになります。
 - **範囲**: 基準 + 揺れが変数の範囲を出ると、ECU がその書き込みを断り、シナリオは失敗します（値を黙って丸めません）。照合は、文面の基準 ± 振幅が範囲を出うるときに警告します（`scenario-dither-range`。下の「照合」）。
-- **機種**: 手順 `dither` の変数がその機種にないときは、ほかの手順と同じく、手順の全体をスキップします。`inputs` に宣言した入力がないときは、その宣言だけを使わず、注記（`scenario-input-skipped`）で言います。
+- **機種**: 手順 `dither` の変数がその機種にないときは、ほかの手順と同じく、手順の全体をスキップします。`inputs` に宣言した入力がないときは、その宣言だけを使わず、注記（`scenario-input-skipped`）で言います。ただし、`dither` および `inputs` の `dither` における型非依存の構文エラー（未知のキー、不正な波形指定、不正な波形パラメーターなど）は、不在の変数でも実行前に拒否します。
 - 揺れが ECU のステップより細かいときの警告（`scenario-wave-*`）は、`wave` と同じです。黙らせるには、`inputs` のその入力か、手順 `dither` に `undersampled: ok` を書きます。
 
 ## 動かしている間ずっと確認する
@@ -770,7 +770,7 @@ U は、E が ECU のステップの上なら E、間なら次のステップで
 | 表示される所 | 内容 |
 |---|---|
 | 手順の文 | `ramp ... over 100 ms, expect not checked: <条件>` |
-| 照合の注記 `scenario-step-skipped` | `the ramp runs; its expect is not checked (...)` の形です。 |
+| 照合の警告 `scenario-mixed-absent` | `the ramp runs; its expect is not checked (...)` の形です。`--strict` では実行前に失敗します。 |
 | 数 | 照合と実行の合否の行（`1 expect not checked`）、JSON の `unchecked_expects`、`vehicle_sil_launch test` の表（`1 expect was not checked`）です。 |
 | 理由 | 人向けの出力は表の下の `line <行> expect not checked: <理由>`、JSON は手順の `expect_skipped` です。 |
 
@@ -1164,7 +1164,7 @@ steps:
 
 ### ない変数を使う手順のスキップ
 
-次の変数を使う手順は、実行でスキップします。照合では、手順ごとに注記 `scenario-step-skipped` が表示されます（エラーではありません）。
+次の変数を使う手順は、実行でスキップします。手順が参照する変数がすべて不在のときは注記 `scenario-step-skipped` を出します。実在する変数と不在の変数が同じ手順に混在するとき（実在の `ramp`/`wave` に併記した `expect` だけが不在のとき、および条件の左右辺の一方だけが不在のときを含む）は、警告 `scenario-mixed-absent` を出します（`--strict` では実行前に拒否します）。不在の変数に対しても、条件の構文エラー（未知のキーや不正な `tolerance` / `availability` 値など）、`set` の値エラー（非スカラー、`null`、空文字列、整数オーバーフロー）、`dither` 手順および `inputs` の `dither` 宣言の構文エラー（未知のキー、不正な波形指定、不正な波形パラメーターなど）、右辺の `{ variable: ... }` の未知・不正参照、および同じ手順内の実在変数のエラーは隠さずエラーとして報告します（不在変数の `ramp` / `wave` は引き続き長さに関する項目だけを読みます）。
 
 | 変数 | 扱い |
 |---|---|
@@ -1406,7 +1406,8 @@ failed: 5 errors, 0 warnings, 0 notes
 | `scenario-samples-as-sent` | 注記 | シナリオに `samples: as_sent` があり、変数（値または利用状態）を読む。それぞれの ECU が送信するままのサンプルで判定する。 |
 | `scenario-nothing-checked` | 警告 | 確認する手順（`expect`、`expect_can`、`wait_until`、`ramp` と `wave` の横の `expect`）を全部スキップするので、シナリオが何も確認しない。 |
 | `scenario-same-time-order` | 警告 | 同じ仮想時刻・同じ変数に対し、値を変える書き込み（`set`・`ramp`・`wave`・`dither`）よりファイル上で前に `expect` や `wait_until` が書かれている。書き込みが先に反映されるので、条件は書き込み前の値ではなく、書き込んだ値を見る（[`set` と同じ時刻の `expect`](#set-と同じ時刻の-expect)）。 |
-| `scenario-step-skipped` | 注記 | 手順が `absent: true` の変数か、機種が無効にした participant の変数を使うので、実行でスキップする。`ramp` と `wave` の横の `expect` だけが使うときは、その `expect` だけをスキップする。 |
+| `scenario-mixed-absent` | 警告 | 実在する変数と不在の変数（`absent: true` または機種が無効にした participant）が同じ手順に混在するため、手順全体をスキップする（実在する `ramp`/`wave` の横の `expect` だけが不在のときは操作を実行し、その `expect` は検査しない）。`--strict` では実行前に失敗する。 |
+| `scenario-step-skipped` | 注記 | 手順が参照する変数がすべて不在（`absent: true` または機種が無効にした participant）のため、実行ではスキップする。 |
 | `scenario-can-network` | エラー | `codecs[].network` または `expect_can.network` が CAN 以外のネットワーク（`lin`、`ethernet`）か、`simulation.yaml` にないネットワークを指している。 |
 | `scenario-codec-file` | エラー | `networks[].codecs` またはシナリオの `codecs:` が指すコーデックファイルを読めない、パスが不正、または（シナリオ `codecs:` で）シナリオのルートディレクトリ外へ出ている。 |
 | `scenario-codec` | エラー | コーデックファイルの拡張子が非対応（`.json`・`.yaml`・`.yml`・`.dbc` 以外）、構文解析に失敗、またはコーデック定義の検証に失敗した。 |

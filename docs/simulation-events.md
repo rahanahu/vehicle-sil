@@ -48,7 +48,7 @@ vehicle_sil_launch serve --once simulation.yaml   # send {"command":"run"} on st
 | `outside` | With `--connect`, the counts of a bridge change (at most once a second for each network) | `network`, `to_outside`, `from_outside` |
 | `fault` | A run with selective CAN fault rules records per-rule telemetry (inside the active run window, before `result`) | `index`, `placement`, `network`, `participant`, `controller` (when set), `direction`, `requested_start_ms`, `requested_end_ms`, `effective_start_ms`, `effective_end_ms`, `end_reason`, `drop_counts`, `matched_controllers` |
 | `finding` | A run finding is decided | The same keys as one entry of `findings[]` in the result |
-| `scenario_start` | A dynamic `run_scenario` command starts a scenario | `id`, `scenario_id`, `file`, `name`, `case` (when set), `steps`, `end_ms`, `params` (when set) |
+| `scenario_start` | A dynamic `run_scenario` command starts a scenario | `id`, `scenario_id`, `file`, `name`, `case` (when set), `steps`, `end_ms`, `params` (when set), `findings` |
 | `scenario_step` | A step of the `--scenario` or active dynamic scenario starts or is decided | `scenario_id` (dynamic scenarios only), plus the same keys as one entry of `scenario.steps[]` in the result (without `failure`) |
 | `scenario_result` | A dynamic scenario finishes (passes, fails, or ends incomplete) | `scenario_id`, `scenario` |
 | `time` | Virtual time advances, the simulation pauses at another time, or the run is late | `sim_ms`, `actual_speed`, `late_steps`, `max_late_ms`, `slipped_ms`, `late_ms` |
@@ -162,6 +162,7 @@ For the keys of `scenario_step`, see "Output" in [scenario.md](scenario.md#outpu
 | `steps` | Number of expanded scenario steps (including skipped steps; matches `steps` in the scenario summary) |
 | `end_ms` | Effective scenario end virtual time (ms) relative to scenario start, or `null` |
 | `params` | Present only when parameters are set: array of `{ "name", "value", "from" }` |
+| `findings` | Array of C++ scenario check/reader findings (same object shape as `check --json` `findings[]`, e.g. `scenario-mixed-absent`, `scenario-step-skipped`, `scenario-wave-undersampled`; `[]` when none) |
 
 `scenario_result` is emitted when a dynamic scenario finishes (passes, fails, or ends incomplete):
 
@@ -200,6 +201,7 @@ For the keys of `scenario_step`, see "Output" in [scenario.md](scenario.md#outpu
 | `at_ms` | Only for an accepted `step`, an accepted `run_until` and an accepted `pause` with a time. For `step`: the virtual time at which the simulation pauses after the step, known when the step is accepted (see "Stdin commands" for where a step counts from). For the other two: the virtual time asked for, rounded up to a multiple of the time step. It is the time at which the simulation pauses, except when that time has already passed (see "Stdin commands") |
 | `id` | The `id` of the stdin line, unchanged (`null` if the line had none, and for the other sources) |
 | `time_epoch` | Present for commands decided inside a run: the non-negative monotonic time epoch (`uint64`) after applying or refusing the command. Omitted when a command is refused outside a run |
+| `findings` | Present only when non-empty on a refused command (such as `run_scenario` refused with `scenario-check-failed`, including `--strict` warnings): array of C++ findings with the same `severity`, `code`, `file`, `line`, and `message` as `check --json` |
 
 `command` is written in `serve [--once]` when a command arrives on stdin and when a Control Server client calls a time operation or a stop (`--control`). `pause` with a time comes only from clients. `step` and `run_until` on stdin also take an optional `if_time_epoch` (non-negative integer) to refuse atomically with `epoch-mismatch` when `state.time_epoch` has changed. Any relative `step` (with or without `if_time_epoch`, from stdin or Control Server) requires an actual settled pause or the initial pre-start hold (`holding`) and refuses with `future-pause` without side effects if a future pause target (`pause_target > now`) is already scheduled. Once a stop has been requested, time commands and `run_scenario` are refused with `not-running` even with the latest `if_time_epoch` (a further `stop` remains accepted).
 

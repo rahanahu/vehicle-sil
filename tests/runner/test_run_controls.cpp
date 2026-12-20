@@ -706,12 +706,16 @@ TEST_CASE(run_controls_dynamic_scenario_submission_locking_completion_and_refusa
         // Register handler.
         bool fail_prepare = false;
         std::vector<std::uint64_t> enqueued_ids;
+        std::vector<vehicle_sil::config::Finding> observed_start_findings;
         RunControls::DynamicScenarioHandler handler;
         handler.prepare = [&](const DynamicScenarioRequest&, std::int64_t, std::optional<std::int64_t>) {
             PreparedDynamicScenario p;
+            p.findings_file = "mixed.yaml";
+            p.findings.push_back(vehicle_sil::config::Finding{
+                vehicle_sil::config::Severity::Warning, "scenario-mixed-absent", "mixed step skipped", 3, "", ""});
             if (fail_prepare)
             {
-                p.error = "bad yaml";
+                p.error = "mixed step skipped";
                 return p;
             }
             ScenarioCheck check;
@@ -720,24 +724,34 @@ TEST_CASE(run_controls_dynamic_scenario_submission_locking_completion_and_refusa
             p.check = std::move(check);
             return p;
         };
-        handler.on_start = [&](std::uint64_t id, std::optional<std::int64_t>, const ScenarioCheck&) {
+        handler.on_start = [&](std::uint64_t id, std::optional<std::int64_t>, const ScenarioCheck&,
+                               const std::vector<vehicle_sil::config::Finding>& findings) {
+            observed_start_findings = findings;
             log.push_back("start:#" + std::to_string(id));
         };
         handler.enqueue = [&](std::uint64_t id, ScenarioCheck) { enqueued_ids.push_back(id); };
         controls.set_dynamic_scenario_handler(std::move(handler));
 
-        // Check failure returns scenario-check-failed and leaves writes unlocked.
+        // Check failure returns scenario-check-failed with findings intact and leaves writes unlocked.
         fail_prepare = true;
         const Command bad = controls.submit_dynamic_scenario(req, "api");
         CHECK(!bad.accepted);
         CHECK(bad.reason == reason::kScenarioCheckFailed);
+        CHECK_EQ(bad.findings.size(), std::size_t{1});
+        CHECK(bad.findings[0].code == "scenario-mixed-absent");
+        CHECK(bad.findings[0].line == 3);
+        CHECK(bad.findings_file == "mixed.yaml");
         CHECK(!controls.write_refusal().has_value());
 
-        // Valid submission locks writes and emits command -> state -> scenario_start.
+        // Valid submission locks writes, passes findings to on_start, and emits command -> state -> scenario_start.
         fail_prepare = false;
         log.clear();
+        observed_start_findings.clear();
         const Command ok1 = controls.submit_dynamic_scenario(req, "api");
         CHECK(ok1.accepted);
+        CHECK_EQ(observed_start_findings.size(), std::size_t{1});
+        CHECK(observed_start_findings[0].code == "scenario-mixed-absent");
+        CHECK(observed_start_findings[0].line == 3);
         CHECK(enqueued_ids == std::vector<std::uint64_t>{1});
         CHECK(controls.write_refusal().has_value());
         CHECK(controls.write_refusal()->reason == reason::kScenarioRunning);
@@ -802,7 +816,8 @@ TEST_CASE(run_controls_dynamic_scenario_submission_locking_completion_and_refusa
             p.check = std::move(check);
             return p;
         };
-        handler.on_start = [&](std::uint64_t id, std::optional<std::int64_t>, const ScenarioCheck&) {
+        handler.on_start = [&](std::uint64_t id, std::optional<std::int64_t>, const ScenarioCheck&,
+                               const std::vector<vehicle_sil::config::Finding>&) {
             log.push_back("start:#" + std::to_string(id));
         };
 

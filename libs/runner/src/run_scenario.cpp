@@ -551,7 +551,8 @@ void RunScenario::start_dynamic(SimulationController& controller, control_silkit
     RunControls::DynamicScenarioHandler handler;
     handler.prepare = ctx_.observers.prepare_dynamic_scenario;
     handler.on_start = [this, &controller](std::uint64_t scenario_id, std::optional<std::int64_t> command_id,
-                                           const scenario::ScenarioCheck& check) {
+                                           const scenario::ScenarioCheck& check,
+                                           const std::vector<config::Finding>& findings) {
         // Hold the time-gate guard before publishing scenario_start so an external step/resume
         // sent right after scenario_start cannot slip past the current paused step P.
         controller.guard_from(SimTime{});
@@ -564,6 +565,7 @@ void RunScenario::start_dynamic(SimulationController& controller, control_silkit
         start.steps = check.steps;
         start.params = check.params;
         start.end_ms = check.end_ms;
+        start.findings = findings;
         out_.event([&start](RunEvents& e) { e.dynamic_scenario_start(start); });
     };
     handler.enqueue = [this](std::uint64_t scenario_id, scenario::ScenarioCheck check) {
