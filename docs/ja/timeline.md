@@ -451,7 +451,7 @@ ecu.log(vehicle_sil::control::EventLevel::Info, "hit scored");
 
 ## CAN 選択通信障害（`faults[]`）
 
-Run に 1 件以上の CAN 選択通信障害ルールが宣言されている場合（`simulation.yaml`、シナリオファイル、要求ファイル／`serve` `intent`）、または実行中にバス別 ECU ゲート変数（`ecu.bus.<net>.{connected,tx,rx}`）の `false` 区間が発生した場合、`vehicle_sil_timeline: 2` は最上位に `faults[]` 配列を含めます。障害ルールが 0 件かつバス別 ECU ゲートの `false` 区間も未発生の正常 Run では `faults` を完全に省略し、正常 Run の出力を変えません。
+Run に 1 件以上の CAN 選択通信障害ルールが宣言されている場合（`simulation.yaml`、シナリオファイル、要求ファイル／`serve` `intent`）、または実行中にバス別 ECU ゲート変数（`ecu.bus.<net>.{connected,tx,rx}`）の `false` 区間が発生した場合、`vehicle_sil_timeline: 3` は最上位に `faults[]` 配列を含めます。障害ルールが 0 件かつバス別 ECU ゲートの `false` 区間も未発生の正常 Run では `faults` を完全に省略し、正常 Run の出力を変えません。
 
 `can_frames[]`、`series[]`、`events[]`、`steps[]` と組み合わせることで、同一仮想時刻軸（ms）上の 4 層観測性を提供します。
 

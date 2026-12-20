@@ -1192,7 +1192,7 @@ passed: 0 errors, 1 warning, 1 note
 
 ## シナリオの実行を時間の軸で記録する（`--timeline`）
 
-`--timeline <file>`、手動記録（`--record`、`--record-events`、`--record-can`）、`--record-after-fail-ms`、タイムラインのページ、`vehicle_sil_timeline: 2` の JSON ファイル形式（`schema/timeline.schema.json`）の詳細は [timeline.md](timeline.md) に移動しました。
+`--timeline <file>`、手動記録（`--record`、`--record-events`、`--record-can`）、`--record-after-fail-ms`、タイムラインのページ、`vehicle_sil_timeline: 3` の JSON ファイル形式（`schema/timeline.schema.json`）の詳細は [timeline.md](timeline.md) に移動しました。
 
 - シナリオや手動実行をタイムラインに記録する（`--timeline`、`--record`、`--record-events`、`--record-can`） → [timeline.md](timeline.md)
 - ブラウザで時間の軸のファイルを見る → [時間の軸のファイルを見る](timeline.md#時間の軸のファイルを見る)

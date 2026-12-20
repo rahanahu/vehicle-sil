@@ -203,14 +203,15 @@ vehicle-sil-gui: open the URL above (it has the token); Ctrl+C stops the server
 | 機能 | 必要なもの |
 |---|---|
 | GUI サーバーの起動 | Python 3.11 以上と [uv](https://docs.astral.sh/uv/) |
-| シミュレーションの照合と実行 | `version --json` の `features` に `events`、`stdin-commands`、`request`、`time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants`、`control-server` がある `vehicle_sil_launch`（Control Server 付きでビルドした同じ版の vehicle-sil のランチャーなら、すべてあります。[simulation-events.md](simulation-events.md) の「プログラムから使う」） |
+| シミュレーションの照合と実行 | `version --json` の `features` に `events`、`stdin-commands`、`request`、`time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused`、`scenario`、`manual-participants`、`control-server`、`initial-control-v1` がある `vehicle_sil_launch`（Control Server 付きでビルドした同じ版の vehicle-sil のランチャーなら、すべてあります。[simulation-events.md](simulation-events.md) の「プログラムから使う」） |
 | 時間の操作 | `features` の `time-commands`、`speed`、`start-paused`（すべて必須。上を参照） |
-| ECU の変数の読み書き（GUI サーバーの起動に必須） | Control Server を持つランチャー（`features` に `control-server`。`-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON` でビルドしたもの。たとえばプリセット `linux-gcc-control`、`windows-mingw-control`。[control-api.md](control-api.md)）、GUI サーバーの Python の gRPC（`grpcio`、`protobuf`。`uv sync` がインストールします）、同じ `proto/` から作った gRPC のスタブ（ビルド済みのツールに同梱） |
+| ECU の変数の読み書き（GUI サーバーの起動に必須） | Control Server を持つランチャー（`features` に `control-server` と `initial-control-v1`。`-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON` でビルドしたもの。たとえばプリセット `linux-gcc-control`、`windows-mingw-control`。[control-api.md](control-api.md)）、GUI サーバーの Python の gRPC（`grpcio`、`protobuf`。`uv sync` がインストールします）、同じ `proto/` から作った gRPC のスタブ（ビルド済みのツールに同梱） |
 | 実行するシミュレーション | 設定ファイルと、そこに書いた ECU の実行ファイル（ランチャーが照合と実行で起動します） |
 | 画面 | サンプルの画面のビルド（`gui/web` の `npm run build` の出力）か、自分の画面のビルド（`--web`） |
 | ブラウザー | デスクトップのブラウザー。新しい版の Chromium 系（Chrome、Edge。試験はこれで回します）。Firefox でも動くはずです。画面と時間の軸が使う機能には、Chrome か Edge の 123 以降（`light-dark()`）、Firefox の 121 以降（`:has()`）が要ります |
 
 - ビルド済みのツール（README の「[クイックスタート](../../README.ja.md#クイックスタート)」）には、Python 以外の全部（Control Server を持つランチャー、GUI サーバー、ビルドした画面、gRPC のスタブ）が入っています。必要なのは Python 3.11 以上だけで、uv があれば、Python とパッケージも uv がインストールします。Windows では `uv`（`mingw-w64-ucrt-x86_64-uv` または Windows 版 `uv`）を使い、PyPI のビルド済み wheel（`aiohttp`、`pydantic-core`、`grpcio`）が動く標準 Windows 版 Python で実行してください。MSYS2 の `mingw-w64-ucrt-x86_64-python` には GUI のパッケージをインストールできません（[build.md](build.md) の「Windows の Python と `uv` の使い分け」）。
+- GUI サーバー、ランチャー、クライアントライブラリは同じ配布版に揃えてください（たとえば `0.13.0`）。`vehicle-sil-gui --version`、`vehicle_sil_launch version`、インストール済みの `@vehicle-sil/gui-client@<version>`（または `chunks/` を含む `client/` ディレクトリ一式）を一致させます。プロトコル 7 のクライアントとサーバーは非互換の版を拒否します。
 - どれかがないと、GUI サーバーは起動しません。待ち受け、ブラウザーを開く、実行を始めるより前に、起動できない理由、対象のモジュールまたは実行ファイル、見つかった版と必要な版、使った Python、次に実行する手順（[build.md](build.md)）を標準エラーに一度表示し、終了コード 2 で終わります。変数なしで動くモードはもうありません（`--no-variables` は削除しました）。
 - 画面を使うだけなら Node.js は不要です。画面のビルドには、`gui/web/package.json` が定め `gui/web/.npmrc`（`engine-strict=true`）が強制する Node.js `^24.15.0 || ^26.0.0`（`gui/web/.nvmrc`: `24`）と npm `>= 11.12.1` が必要です（[gui/web/README.md](../../gui/web/README.ja.md)）。
 
@@ -245,7 +246,7 @@ vehicle-sil-gui [options] [<configuration file>]
 |---|---|
 | 0 | 止めた（Ctrl+C、SIGTERM） |
 | 1 | 動いている間の失敗 |
-| 2 | 引数のエラー（削除した `--no-variables` など知らないオプションを含む）、必要なもの（gRPC、protobuf、一致する gRPC のスタブ、`control-server` を持つランチャー）がない、またはランチャーやポートを使えない |
+| 2 | 引数のエラー（削除した `--no-variables` など知らないオプションを含む）、必要なもの（gRPC、protobuf、一致する gRPC のスタブ、`control-server` と `initial-control-v1` を持つランチャー）がない、またはランチャーやポートを使えない |
 
 ### 起動したときの動作
 

@@ -1192,7 +1192,7 @@ The CTest test `launch_run.docs` also compares the examples of this section with
 
 ## Recording a scenario run on a timeline (`--timeline`)
 
-The full reference for `--timeline <file>`, manual recording (`--record`, `--record-events`, `--record-can`), `--record-after-fail-ms`, the timeline viewer, and the `vehicle_sil_timeline: 2` JSON file format (`schema/timeline.schema.json`) has moved to [timeline.md](timeline.md).
+The full reference for `--timeline <file>`, manual recording (`--record`, `--record-events`, `--record-can`), `--record-after-fail-ms`, the timeline viewer, and the `vehicle_sil_timeline: 3` JSON file format (`schema/timeline.schema.json`) has moved to [timeline.md](timeline.md).
 
 - Record scenario or manual runs (`--timeline`, `--record`, `--record-events`, `--record-can`) → [timeline.md](timeline.md)
 - View a timeline file in a browser → [Viewing a timeline file](timeline.md#viewing-a-timeline-file)

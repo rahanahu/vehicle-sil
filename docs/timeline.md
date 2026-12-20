@@ -451,7 +451,7 @@ When `--record-can` (or `"record_can": true`) is enabled, the launcher records e
 
 ## Selective CAN faults (`faults[]`)
 
-When a run declares one or more selective CAN fault rules (from `simulation.yaml`, the scenario file, or the run request / `serve` `intent`), or when a per-bus ECU gate variable (`ecu.bus.<net>.{connected,tx,rx}`) enters a `false` interval during the run, `vehicle_sil_timeline: 2` includes the top-level `faults[]` array. On clean runs with no declared fault rules and no `false` interval on any per-bus ECU gate, `faults` is omitted completely so clean runs remain unchanged.
+When a run declares one or more selective CAN fault rules (from `simulation.yaml`, the scenario file, or the run request / `serve` `intent`), or when a per-bus ECU gate variable (`ecu.bus.<net>.{connected,tx,rx}`) enters a `false` interval during the run, `vehicle_sil_timeline: 3` includes the top-level `faults[]` array. On clean runs with no declared fault rules and no `false` interval on any per-bus ECU gate, `faults` is omitted completely so clean runs remain unchanged.
 
 Together with `can_frames[]`, `series[]`, `events[]`, and `steps[]`, `faults[]` provides 4-layer observability on the shared virtual-time axis (ms):
 

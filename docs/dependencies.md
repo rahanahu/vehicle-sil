@@ -58,7 +58,7 @@ These files at the repository root pin the Python version and the Python package
 |---|---|
 | `codegen` | PyYAML |
 | `control` | grpcio, grpcio-tools, protobuf |
-| `gui` | The GUI server (`gui/server`, a workspace member, with grpcio and protobuf for reading and writing variables) and pytest |
+| `gui` | The GUI server (`gui/server`, a workspace member, directly depending on `grpcio` and `protobuf`), `grpcio-tools`, `jsonschema`, `pytest`, and `pytest-xdist` |
 | `schema` | jsonschema and PyYAML (tests of the JSON Schemas in `schema/`) |
 | `dev` | Everything (default) |
 
@@ -98,7 +98,7 @@ A configure result in which Python or PyYAML was not found is not kept in the ca
 
 The GUI server (`gui/server`, distribution name `vehicle-sil-gui`, [gui.md](gui.md)) depends on aiohttp, Pydantic (for request, WebSocket, and launcher event contract models), and PyYAML (for reading project `vehicle-sil.yaml`, dashboard files, and optional `.yaml`/`.yml` runtime CAN codecs; `vehicle_sil_control` imports PyYAML lazily only when YAML codecs are used so offline `.dbc`/`.json` paths stay stdlib/native-only). aiohttp provides an HTTP server, WebSocket and the client that the tests use in one package. It runs on the default asyncio event loop on Windows (ProactorEventLoop, which can run child processes), and both aiohttp and Pydantic (including `pydantic-core`) have prebuilt wheels for Linux and Windows (Python 3.11 and later). Neither needs a C++ build.
 
-The GUI server uses grpcio and protobuf only to read and write ECU variables, as a client of the launcher's Control Server (the optional dependency `vehicle-sil-gui[variables]`, which the `gui` group installs). Without them, the GUI server still runs, but variables are unavailable and it says why. The optional dependency alone is not enough: the stubs are needed too. The GUI server assumes that you run it in the repository after `uv sync`, or use the prebuilt tools, which bundle the stubs; the Python package does not contain them. It generates the gRPC stubs from `proto/` with grpcio-tools (the `control` group) at every start, or uses the stubs that `python -m vehicle_sil_control.generate` created, or those in the directory that `VEHICLE_SIL_CONTROL_STUBS` names.
+`grpcio` and `protobuf` are direct, required dependencies of `vehicle-sil-gui` (the former `vehicle-sil-gui[variables]` extra is removed): the GUI server refuses to start (exit code 2) before listening or opening a browser unless `grpcio`, `protobuf`, matching generated gRPC stubs, and a `vehicle_sil_launch` advertising `control-server` and `initial-control-v1` are present. The GUI server assumes that you run it in the repository after `uv sync` (the `gui` group includes `grpcio-tools`), or use the prebuilt tools, which bundle the stubs; the Python package itself does not contain them. From a repository checkout it generates the gRPC stubs from `proto/` with `grpcio-tools` at every start, or uses the stubs that `python -m vehicle_sil_control.generate` created, or those in the directory that `VEHICLE_SIL_CONTROL_STUBS` names. Offline `vehicle_sil_control` APIs remain stdlib-only and unaffected.
 
 | Library | License |
 |---|---|

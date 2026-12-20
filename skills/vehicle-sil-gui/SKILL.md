@@ -27,6 +27,8 @@ Start from the files shipped inside the prebuilt tools directory (`tools/current
 | `tools/current/protocol/openapi.yaml`, `tools/current/protocol/schemas/*.schema.json` | Offline machine-readable HTTP/WebSocket/CLI-JSON API contracts (needed only when talking to the server without `@vehicle-sil/gui-client`). |
 | `tools/current/bin/vehicle-sil-gui` | GUI server launcher (`--web <dir>`, `--port <n>`, `--no-browser`, `--no-save`, `--no-auth`, `--dev-origin <origin>`, `--json`). |
 
+Keep the GUI server (`vehicle-sil-gui --version`), launcher (`vehicle_sil_launch version`, requiring `control-server` and `initial-control-v1`), and client (`@vehicle-sil/gui-client@<version>` or copied `client/` including `chunks/`) on the same distribution version (Protocol v7 rejects mismatches).
+
 Discover exact ECU participant names, variable names, ranges, enum items, and built-in bus gates (`ecu.connected`, `ecu.bus.<net>.*`) with `vehicle_sil_launch check simulation.yaml --json` (see `vehicle-sil-scenarios`) before hardcoding variable refs.
 
 ## 2. Choose the delivery mode and CSP rules

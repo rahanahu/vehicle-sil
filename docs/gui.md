@@ -195,14 +195,15 @@ While a scenario runs, you cannot write variables. For the detailed rules, see "
 | Feature | Requirement |
 |---|---|
 | Starting the GUI server | Python 3.11 or later and [uv](https://docs.astral.sh/uv/) |
-| Checking and running a simulation | A `vehicle_sil_launch` whose `features` in `version --json` include `events`, `stdin-commands`, `request`, `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario`, `manual-participants` and `control-server` (every launcher of the same vehicle-sil version built with the Control Server has them; see [simulation-events.md](simulation-events.md)) |
+| Checking and running a simulation | A `vehicle_sil_launch` whose `features` in `version --json` include `events`, `stdin-commands`, `request`, `time-commands`, `stdin-run-until`, `state`, `speed`, `start-paused`, `scenario`, `manual-participants`, `control-server` and `initial-control-v1` (every launcher of the same vehicle-sil version built with the Control Server has them; see [simulation-events.md](simulation-events.md)) |
 | Time control | `time-commands`, `speed` and `start-paused` in `features` (all required, see above) |
-| Reading and writing ECU variables (required to start the GUI server) | A launcher with a Control Server (`control-server` in `features`; built with `-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON`, for example with the presets `linux-gcc-control` or `windows-mingw-control`; see [control-api.md](control-api.md)), Python gRPC for the GUI server (`grpcio`, `protobuf`; `uv sync` installs them), and gRPC stubs generated from the same `proto/` (bundled in the prebuilt tools) |
+| Reading and writing ECU variables (required to start the GUI server) | A launcher with a Control Server (`control-server` and `initial-control-v1` in `features`; built with `-DVEHICLE_SIL_BUILD_CONTROL_SERVER=ON`, for example with the presets `linux-gcc-control` or `windows-mingw-control`; see [control-api.md](control-api.md)), Python gRPC for the GUI server (`grpcio`, `protobuf`; `uv sync` installs them), and gRPC stubs generated from the same `proto/` (bundled in the prebuilt tools) |
 | A simulation to run | A configuration file and the ECU executables it lists (the launcher starts them for check and run) |
 | Screens | A build of the sample screens (the output of `npm run build` in `gui/web`) or a build of your own screen (`--web`) |
 | Browser | A desktop browser: a current Chromium-based one (Chrome, Edge), which the tests use; Firefox should work too. The features that the screens and the timeline use need Chrome or Edge 123 or later (`light-dark()`), or Firefox 121 or later (`:has()`) |
 
 - The prebuilt tools (see "[Quick start](../README.md#quick-start)" in the README) contain everything except Python: a launcher with a Control Server, the GUI server, the built screens and the gRPC stubs. You need only Python 3.11 or later; if you have uv, uv installs Python and the packages too. On Windows, use `uv` (`mingw-w64-ucrt-x86_64-uv` or Windows `uv`) so the GUI runs on a standard Windows Python with prebuilt PyPI wheels (`aiohttp`, `pydantic-core`, `grpcio`); MSYS2's `mingw-w64-ucrt-x86_64-python` cannot install the GUI packages (see "[Windows Python and `uv` matrix](build.md#windows-python-and-uv-matrix)" in build.md).
+- Keep the GUI server, the launcher, and the client library on the same distribution version (for example `0.13.0`): compare `vehicle-sil-gui --version`, `vehicle_sil_launch version`, and your installed `@vehicle-sil/gui-client@<version>` (or the matching `client/` directory including `chunks/`). Protocol 7 clients and servers refuse incompatible versions.
 - If one of these is missing, the GUI server does not start. Before it listens, opens a browser or starts a run, it prints once on stderr why it cannot start, the module or executable concerned, the version found and the version needed, the Python it used, and what to run next (see [build.md](build.md)), and exits with exit code 2. There is no longer a mode without variables (`--no-variables` was removed).
 - Using the screens needs no Node.js. Building them does: Node.js `^24.15.0 || ^26.0.0` (`gui/web/.nvmrc`: `24`) and npm `>= 11.12.1` as specified in `gui/web/package.json` and enforced by `gui/web/.npmrc` (`engine-strict=true`; see [gui/web/README.md](../gui/web/README.md)).
 
@@ -237,7 +238,7 @@ vehicle-sil-gui [options] [<configuration file>]
 |---|---|
 | 0 | Stopped (Ctrl+C, SIGTERM) |
 | 1 | Failure while running |
-| 2 | Argument error (an unknown option such as the removed `--no-variables` included), a missing requirement (gRPC, protobuf, matching gRPC stubs, a launcher with `control-server`), or the launcher or the port cannot be used |
+| 2 | Argument error (an unknown option such as the removed `--no-variables` included), a missing requirement (gRPC, protobuf, matching gRPC stubs, a launcher with `control-server` and `initial-control-v1`), or the launcher or the port cannot be used |
 
 ### What happens at startup
 
