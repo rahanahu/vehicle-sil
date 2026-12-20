@@ -1293,13 +1293,14 @@ class RunHandle:
         timeout_val, deadline = _make_deadline(timeout)
         if not isinstance(command, Mapping):
             raise TypeError("command must be a mapping")
-        if "run" in command and command["run"] != self._id:
-            raise ValueError(f"command names run {command['run']!r}, expected {self._id!r}")
-        if "id" in command:
-            explicit_id: Optional[int] = validate_command_id(command["id"])
+        payload = dict(command)
+        if "run" in payload and payload["run"] != self._id:
+            raise ValueError(f"command names run {payload['run']!r}, expected {self._id!r}")
+        if "id" in payload:
+            explicit_id: Optional[int] = validate_command_id(payload["id"])
         else:
             explicit_id = None
-        payload = {**command, "run": self._id}
+        payload["run"] = self._id
         if explicit_id is not None:
             payload["id"] = explicit_id
         line_bytes = _encode_ndjson(payload)

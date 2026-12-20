@@ -4951,7 +4951,7 @@ class SendAuthorityAndDeadlineUnitTest(unittest.TestCase):
                 hold_ids.update({20, 21})
                 written_events[21] = threading.Event()
                 with self.assertRaises(ServeError) as to20:
-                    runner.status(id=20, timeout=0.05)
+                    runner.status(id=20, timeout=scaled(0.25))
                 self.assertEqual(to20.exception.reason, REASON_REPLY_TIMEOUT_UNKNOWN)
                 self.assertEqual(to20.exception.command_id, 20)
                 self.assertEqual(runner._pending, {})
@@ -4978,7 +4978,7 @@ class SendAuthorityAndDeadlineUnitTest(unittest.TestCase):
                 run = runner.start(id=30, allow_scenarios=True)
                 hold_ids.add(31)
                 with self.assertRaises(ServeError) as sc_to:
-                    run.run_scenario(yaml="steps: []", wait=True, id=31, timeout=0.05)
+                    run.run_scenario(yaml="steps: []", wait=True, id=31, timeout=scaled(0.25))
                 self.assertEqual(sc_to.exception.reason, REASON_REPLY_TIMEOUT_UNKNOWN)
                 self.assertEqual(sc_to.exception.command_id, 31)
                 # Late scenario_start + scenario_result for timed-out id=31 (scenario_id=31) arrive.
@@ -6320,9 +6320,9 @@ time.sleep(30)
             with open(script_path, "w", encoding="utf-8") as fh:
                 fh.write(child_script)
 
-            for mode, expected_reason in (
-                ("hang", REASON_TIMEOUT),
-                ("check_failed_then_hang", "check_failed"),
+            for mode, startup_budget, expected_reason in (
+                ("hang", 0.15, REASON_TIMEOUT),
+                ("check_failed_then_hang", scaled(1.0), "check_failed"),
             ):
                 with self.subTest(mode=mode):
                     spawned: list[subprocess.Popen] = []
@@ -6340,7 +6340,7 @@ time.sleep(30)
                     t0 = time.monotonic()
                     with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_child):
                         with self.assertRaises(ServeError) as ctx:
-                            Serve("/fake/launch", "sim.yaml", startup_timeout=0.15)
+                            Serve("/fake/launch", "sim.yaml", startup_timeout=startup_budget)
                     elapsed = time.monotonic() - t0
                     self.assertEqual(ctx.exception.reason, expected_reason)
                     # Must NOT hang for 10 s waiting for a child that ignores stdin EOF.
@@ -6972,19 +6972,18 @@ sys.exit(0)
                         t_st.start()
                         self.assertTrue(in_brief_write.wait(timeout=scaled(5.0)))
 
-                        # Release the brief write right after close() begins so close() sees writer_stuck=True initially,
-                        # then writer finishes within grace window and delivers clean stdin EOF.
-                        def release_soon() -> None:
-                            deadline = time.monotonic() + scaled(5.0)
-                            while not runner._closing and time.monotonic() < deadline:
-                                time.sleep(0.002)
-                            time.sleep(0.015)
-                            release_brief_write.set()
+                        # Release the brief write as soon as close() enters the blocked-writer grace wait,
+                        # so close() observes writer_stuck=True initially, then writer finishes within grace
+                        # window and delivers clean stdin EOF.
+                        orig_grace_wait = runner._changed.wait
 
-                        t_rel = threading.Thread(target=release_soon)
-                        t_rel.start()
-                        rc = runner.close(timeout=scaled(5.0))
-                        t_rel.join(timeout=scaled(5.0))
+                        def release_on_grace_wait(timeout=None):
+                            if runner._closing and runner._writer_writing:
+                                release_brief_write.set()
+                            return orig_grace_wait(timeout)
+
+                        with mock.patch.object(runner._changed, "wait", side_effect=release_on_grace_wait):
+                            rc = runner.close(timeout=scaled(5.0))
                         t_st.join(timeout=scaled(5.0))
 
                         self.assertEqual(rc, 0)
@@ -7587,9 +7586,18 @@ os.replace(tmp, summary_path)
         class _IntSub(int):
             pass
 
+        class _EvilInt(int):
+            def __lt__(self, other: object) -> bool:
+                return False
+
+            def __gt__(self, other: object) -> bool:
+                return False
+
         self.assertEqual(type(protocol.validate_command_id(_IntSub(7))), int)
         self.assertEqual(protocol.validate_command_id(0), 0)
         self.assertEqual(protocol.validate_command_id(MAX_COMMAND_ID), MAX_COMMAND_ID)
+        self.assertEqual(protocol.validate_command_id(_EvilInt(0)), 0)
+        self.assertEqual(protocol.validate_command_id(_EvilInt(MAX_COMMAND_ID)), MAX_COMMAND_ID)
         self.assertEqual(json.loads(protocol.stop_command_line("r1", command_id=0))["id"], 0)
         self.assertEqual(json.loads(protocol.stop_command_line("r1", command_id=MAX_COMMAND_ID))["id"], MAX_COMMAND_ID)
         self.assertEqual(protocol.serve_run_payload(command_id=0)["id"], 0)
@@ -7603,7 +7611,7 @@ os.replace(tmp, summary_path)
         )
 
         invalid_type_ids: tuple[object, ...] = (True, False, "2", 1.5)
-        invalid_value_ids: tuple[int, ...] = (-1, MAX_COMMAND_ID + 1)
+        invalid_value_ids: tuple[int, ...] = (-1, MAX_COMMAND_ID + 1, _EvilInt(-1), _EvilInt(MAX_COMMAND_ID + 1))
         for bad in invalid_type_ids:
             with self.assertRaises(TypeError):
                 protocol.validate_command_id(bad)
@@ -7684,6 +7692,37 @@ os.replace(tmp, summary_path)
                         run.stop(id=bad_v)
                     with self.assertRaises(ValueError):
                         run.send({"command": "stop", "id": bad_v})
+                # Custom Mapping TOCTOU: mutating/changing "id" between reads cannot bypass validation!
+                class _ToctouMapping(collections.abc.Mapping):
+                    def __init__(self, bad_val: object) -> None:
+                        self._bad_val = bad_val
+                        self._reads = 0
+
+                    def __contains__(self, key: object) -> bool:
+                        return False if key == "id" else key == "command"
+
+                    def __iter__(self):
+                        self._reads += 1
+                        yield "command"
+                        yield "id"
+
+                    def __len__(self) -> int:
+                        return 2
+
+                    def __getitem__(self, key: str) -> object:
+                        if key == "command":
+                            return "stop"
+                        if key == "id":
+                            return self._bad_val
+                        raise KeyError(key)
+
+                with self.assertRaises(ValueError):
+                    run.send(_ToctouMapping(-1))
+                with self.assertRaises(TypeError):
+                    run.send(_ToctouMapping(None))
+                with self.assertRaises(ValueError):
+                    run.send(_ToctouMapping(_EvilInt(MAX_COMMAND_ID + 1)))
+
                 # Zero bytes written, zero stop transitions, pending empty.
                 self.assertEqual(len(procs[0].stdin.commands), sent_before)
                 self.assertEqual(run._stop_state, "idle")
@@ -7703,12 +7742,17 @@ os.replace(tmp, summary_path)
                 self.assertEqual(rep5["id"], 5)
                 self.assertEqual(run._stop_state, "accepted")
 
-                # Already-stop-requested Run: invalid ID still rejected (0 writes), valid ID returns cached reply.
+                # Already-stop-requested Run: invalid ID (including _EvilInt) still rejected (0 writes),
+                # valid ID returns cached reply.
                 sent_after_graceful = len(procs[0].stdin.commands)
                 with self.assertRaises(TypeError):
                     run.request_stop(id=True)  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
                     run.stop(id=-1)
+                with self.assertRaises(ValueError):
+                    run.request_stop(id=_EvilInt(-1))
+                with self.assertRaises(ValueError):
+                    run.stop(id=_EvilInt(MAX_COMMAND_ID + 1))
                 self.assertEqual(run.request_stop(force=False, id=99), rep5)
                 self.assertEqual(len(procs[0].stdin.commands), sent_after_graceful)
 
@@ -7717,12 +7761,17 @@ os.replace(tmp, summary_path)
                 self.assertEqual(res["result"], "stopped")
                 self.assertEqual(procs[0].stdin.commands[-1]["id"], MAX_COMMAND_ID)
 
-                # Already-ended Run: invalid ID still rejected (0 writes), valid ID is a clean no-op.
+                # Already-ended Run: invalid ID (including _EvilInt) still rejected (0 writes),
+                # valid ID is a clean no-op.
                 sent_after_end = len(procs[0].stdin.commands)
                 with self.assertRaises(TypeError):
                     run.request_stop(id="2")  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
                     run.stop(id=MAX_COMMAND_ID + 1)
+                with self.assertRaises(ValueError):
+                    run.request_stop(id=_EvilInt(-1))
+                with self.assertRaises(ValueError):
+                    run.stop(id=_EvilInt(MAX_COMMAND_ID + 1))
                 self.assertIsNone(run.request_stop(id=0))
                 self.assertEqual(run.stop(id=0)["result"], "stopped")
                 self.assertEqual(len(procs[0].stdin.commands), sent_after_end)

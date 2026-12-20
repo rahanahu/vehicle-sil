@@ -67,9 +67,10 @@ def validate_command_id(command_id: Any) -> int:
     """Validate an Events v4 command ID (`0 <= id <= MAX_COMMAND_ID`, exact `int`, not `bool`)."""
     if isinstance(command_id, bool) or not isinstance(command_id, int):
         raise TypeError("id must be an int")
-    if command_id < 0 or command_id > MAX_COMMAND_ID:
+    exact = command_id if type(command_id) is int else int.__int__(command_id)
+    if exact < 0 or exact > MAX_COMMAND_ID:
         raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
-    return command_id if type(command_id) is int else int.__int__(command_id)
+    return exact
 
 
 def validate_name_sequence(seq: Sequence[str], name: str, *, kind: str = "participant names") -> list[str]:
