@@ -36,6 +36,7 @@ import {
   readWriteResponse,
 } from './protocol';
 import { FakeWebSockets } from './testing/fake-web-socket';
+import { REQUIRE_ALL_QUEUED, WriteError } from './variables-types';
 import {
   PASSED_THROUGH,
   RECORDS,
@@ -1922,6 +1923,219 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         },
       }).length,
     ).toBeGreaterThan(0);
+  });
+
+  it('validates real WriteResponse shapes (exported write.json, partial receipt, full rejection, evicted) against OpenAPI 3.1 and WriteTracker', async () => {
+    const { openapi } = await protocolSchemas(protocolDir());
+    const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
+    const writeRespSchema = (
+      paths['/api/write']['post']['responses'] as Record<
+        string,
+        { content: { 'application/json': { schema: JsonSchema } } }
+      >
+    )['200'].content['application/json'].schema;
+
+    // 1. Live Python-exported write.json matches OpenAPI 3.1 and decodes operation_record via readWriteResponse
+    const exported = await protocolExamples(`${protocolDir()}/examples`);
+    const writeExample = exported.get('write') as { response: Record<string, unknown> } | undefined;
+    expect(writeExample, 'missing exported write.json').toBeDefined();
+    expect(
+      validateAgainstSchema(openapi, writeRespSchema, writeExample!.response, 'write.json'),
+    ).toEqual([]);
+    const parsedExported = readWriteResponse(writeExample!.response);
+    expect(parsedExported.all_queued).toBe(true);
+    expect(parsedExported.operation_record).toEqual({
+      seq: 1,
+      state: 'queued',
+      done: false,
+      peers: {
+        Engine: {
+          state: 'queued',
+          applied_at_ms: null,
+          late: false,
+          reason: null,
+          applied_writes: null,
+          failed_write: null,
+        },
+      },
+    });
+
+    // 2. Partial receipt, full rejection, and evicted WriteResponse shapes validate cleanly against OpenAPI 3.1
+    const partialReceiptWire = {
+      run_id: 'inst-1-1',
+      operation: 7,
+      all_queued: false,
+      operation_record: {
+        seq: 7,
+        state: 'queued',
+        done: false,
+        peers: {
+          Engine: {
+            state: 'queued',
+            applied_at_ms: null,
+            late: false,
+            reason: null,
+            applied_writes: null,
+            failed_write: null,
+          },
+          Receiver: {
+            state: 'rejected',
+            applied_at_ms: null,
+            late: false,
+            reason: 'queue full',
+            applied_writes: 0,
+            failed_write: 0,
+          },
+        },
+      },
+    };
+    const fullRejectWire = {
+      run_id: 'inst-1-1',
+      operation: 8,
+      all_queued: false,
+      operation_record: {
+        seq: 8,
+        state: 'rejected',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'rejected',
+            applied_at_ms: null,
+            late: false,
+            reason: 'not writable now',
+            applied_writes: 0,
+            failed_write: 0,
+          },
+          Receiver: {
+            state: 'rejected',
+            applied_at_ms: null,
+            late: false,
+            reason: 'queue full',
+            applied_writes: 0,
+            failed_write: 0,
+          },
+        },
+      },
+    };
+    const evictedWire = { run_id: 'inst-1-1', operation: 9, all_queued: false };
+
+    for (const [label, sample] of [
+      ['partialReceipt', partialReceiptWire],
+      ['fullReject', fullRejectWire],
+      ['evicted', evictedWire],
+    ] as const) {
+      expect(validateAgainstSchema(openapi, writeRespSchema, sample, label), label).toEqual([]);
+      const decoded = readWriteResponse(sample);
+      expect(decoded.operation).toBe(sample.operation);
+      expect(decoded.all_queued).toBe(sample.all_queued);
+    }
+
+    // 3. OpenAPI 3.1 rejects fabricated non-existent top-level fields (`peers`, `status`) on POST /api/write
+    expect(
+      validateAgainstSchema(openapi, writeRespSchema, {
+        run_id: 'inst-1-1',
+        operation: 7,
+        all_queued: false,
+        peers: partialReceiptWire.operation_record.peers,
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      validateAgainstSchema(openapi, writeRespSchema, {
+        run_id: 'inst-1-1',
+        operation: 7,
+        status: 'queued',
+        all_queued: false,
+      }).length,
+    ).toBeGreaterThan(0);
+
+    // 4. Real WriteTracker consumes the OpenAPI-validated partial-receipt HTTP 200 payload BEFORE any WS operation frame
+    const runningResp = (buildProtocolExample('session-running') as { response: unknown })
+      .response as {
+      session: Record<string, unknown>;
+      allowed: Record<string, unknown>;
+      runtime: Record<string, unknown>;
+    };
+    vi.useFakeTimers();
+    try {
+      const sockets = new FakeWebSockets();
+      const client = createClient({
+        baseUrl: 'http://127.0.0.1:8765/',
+        token: 'secret-token',
+        http: (req, done) => {
+          if (req.path === 'api/write') {
+            done({ ok: true, body: partialReceiptWire });
+          } else {
+            done({ ok: true, body: {} });
+          }
+          return () => undefined;
+        },
+        socket: sockets.factory,
+      });
+      try {
+        client.connect();
+        const sock = sockets.last();
+        sock.open();
+        sock.send({
+          type: 'hello',
+          vehicle_sil_gui: 7,
+          version: '0.7.0',
+          instance: 'inst-1',
+          stream_seq: 1,
+          session: {
+            ...runningResp.session,
+            id: 'inst-1-1',
+            variables: {
+              state: 'ready',
+              reason: null,
+              initial: { state: 'ready' },
+              peers: [],
+              peers_omitted: 0,
+              variables_omitted: 0,
+              operations: [],
+              operations_from_seq: 0,
+              operations_open_omitted: 0,
+            },
+          },
+          allowed: runningResp.allowed,
+          replay: null,
+          runtime: runningResp.runtime,
+        });
+        sock.send({ type: 'synced', stream_seq: 1, run_id: 'inst-1-1', last_seq: 1 });
+        vi.advanceTimersByTime(100);
+
+        let caught: unknown = null;
+        try {
+          await client.variables.enqueue(
+            { Engine: { 'engine.demand': 40 }, Receiver: { 'receiver.flag': true } },
+            { [REQUIRE_ALL_QUEUED]: true },
+          );
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(WriteError);
+        const writeErr = caught as WriteError;
+        expect(writeErr.code).toBe('write-not-queued');
+        expect(writeErr.operation).toMatchObject({
+          run_id: 'inst-1-1',
+          seq: 7,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: { state: 'queued', reason: null },
+            Receiver: {
+              state: 'rejected',
+              reason: 'queue full',
+              applied_writes: 0,
+              failed_write: 0,
+            },
+          },
+        });
+      } finally {
+        client.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

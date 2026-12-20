@@ -704,7 +704,7 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
             },
           },
         });
-        wReq.flush({ run_id: 'r-part', operation: 17, status: 'queued', all_queued: false });
+        wReq.flush({ run_id: 'r-part', operation: 17, all_queued: false });
         const err = await startP;
         expect(err).toMatchObject({
           code: 'write-not-queued',
@@ -1181,9 +1181,7 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
           makeVarsMsg('r-no-allq', { state: 'ready', initial: { state: 'ready' } }),
         );
         await rig.turn();
-        rig.http
-          .expectOne('api/write')
-          .flush({ run_id: 'r-no-allq', operation: 21, status: 'queued' });
+        rig.http.expectOne('api/write').flush({ run_id: 'r-no-allq', operation: 21 });
         expect(await startP).toMatchObject({
           code: 'write-not-queued',
           outcome: 'unknown',

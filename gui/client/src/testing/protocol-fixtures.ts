@@ -1686,7 +1686,26 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
       'POST',
       'api/write',
       200,
-      { run_id: '1', operation: 1 },
+      {
+        run_id: '1',
+        operation: 1,
+        all_queued: true,
+        operation_record: {
+          seq: 1,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'queued',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        },
+      },
       {
         run_id: '1',
         instance: INSTANCE,
