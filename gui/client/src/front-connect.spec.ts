@@ -9,6 +9,7 @@ import {
   connectWithTransport,
 } from './front';
 import { ActionError } from './front-types';
+import { runInForeignRealm } from './testing/cross-realm';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { httpExample } from './testing/protocol-examples';
@@ -1306,6 +1307,325 @@ describe('the front door: connect, watch, until, and initial sync', () => {
         } else {
           globalRecord.window = prevWindow;
         }
+      }
+    });
+
+    it('accepts class and cross-realm plain configs while ignoring inherited fields', async () => {
+      const vmJson = async (obj: Record<string, unknown>) =>
+        (await runInForeignRealm(`JSON.parse(${JSON.stringify(JSON.stringify(obj))})`)) as Record<
+          string,
+          unknown
+        >;
+      const aborted = () => {
+        const c = new AbortController();
+        c.abort();
+        return c.signal;
+      };
+      class FrontCfg {
+        baseUrl = 'http://127.0.0.1:8765/';
+        autoConnect = false;
+        label() {
+          return 'ok';
+        }
+      }
+      class ConnectCfg {
+        baseUrl = 'http://127.0.0.1:8765/';
+        signal = aborted();
+      }
+      class ConnectExtraCfg {
+        signal = aborted();
+      }
+
+      for (const fn of [createFront, createFrontWithTransport]) {
+        fn(new FrontCfg()).close();
+        fn(
+          (await vmJson({
+            baseUrl: 'http://127.0.0.1:8765/',
+            autoConnect: false,
+          })) as Parameters<typeof createFront>[0],
+        ).close();
+      }
+      await expect(connect(new ConnectCfg())).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      await expect(connect('http://127.0.0.1:8765/', new ConnectExtraCfg())).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      const vmConnectOpts = await vmJson({ baseUrl: 'http://127.0.0.1:8765/', timeoutMs: 500 });
+      vmConnectOpts['signal'] = aborted();
+      await expect(
+        connect(vmConnectOpts as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      const vmExtraOpts = await vmJson({ timeoutMs: 500 });
+      vmExtraOpts['signal'] = aborted();
+      await expect(
+        connect('http://127.0.0.1:8765/', vmExtraOpts as unknown as Record<string, never>),
+      ).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+
+      // Inherited config getters are never read or honored
+      let inheritedReads = 0;
+      class InheritedAutoConnect {
+        baseUrl = 'http://127.0.0.1:8765/';
+        get autoConnect() {
+          inheritedReads++;
+          return 'not-a-boolean';
+        }
+      }
+      class InheritedWaitForSync {
+        baseUrl = 'http://127.0.0.1:8765/';
+        signal = aborted();
+        get waitForSync() {
+          inheritedReads++;
+          return 'not-a-boolean';
+        }
+      }
+      createFrontWithTransport(
+        Object.assign(new InheritedAutoConnect(), {
+          http: new FakeHttp().transport,
+          socket: new FakeWebSockets().factory,
+        }) as unknown as Parameters<typeof createFrontWithTransport>[0],
+      ).close();
+      await expect(
+        connect(new InheritedWaitForSync() as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      // Inherited baseUrl getter is never read (matches createFront Node no-token and avoids sync throws)
+      class InheritedBaseThrowing {
+        get baseUrl(): string {
+          inheritedReads++;
+          throw new Error('INHERITED_BASE_BOOM');
+        }
+      }
+      await expect(
+        connect(new InheritedBaseThrowing() as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({ code: 'no-token', outcome: 'refused' });
+      expect(inheritedReads).toBe(0);
+
+      // Own JSON "__proto__" keys cannot mutate copy prototypes or bypass unknown-field
+      await expect(
+        connect(
+          JSON.parse(
+            '{"baseUrl":"http://127.0.0.1:8765/","__proto__":{"waitForSync":false,"timeoutMs":123}}',
+          ) as Parameters<typeof connect>[0],
+        ),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+      await expect(
+        connect(
+          'http://127.0.0.1:8765/',
+          JSON.parse('{"__proto__":{"waitForSync":false}}') as Record<string, never>,
+        ),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+      // Proxy hiding http/socket (or baseUrl) from has trap is still rejected after own-key copying
+      let injectedCalls = 0;
+      const fakeHttp = () => {
+        injectedCalls++;
+      };
+      const fakeSocket = () => {
+        injectedCalls++;
+      };
+      const hiddenTransportProxy = new Proxy(
+        { baseUrl: 'http://127.0.0.1:8765/', http: fakeHttp, socket: fakeSocket },
+        { has: (t, k) => (k === 'http' || k === 'socket' ? false : k in t) },
+      );
+      await expect(
+        connect(hiddenTransportProxy as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+      expect(injectedCalls).toBe(0);
+      const hiddenBaseUrlProxy = new Proxy(
+        { baseUrl: 'http://127.0.0.1:9999/' },
+        { has: (t, k) => (k === 'baseUrl' ? false : k in t) },
+      );
+      await expect(
+        connect('http://127.0.0.1:8765/', hiddenBaseUrlProxy as unknown as Record<string, never>),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+
+      // Throwing Proxy traps and own getters always reject asynchronously, never throw synchronously
+      const throwingHas = new Proxy(
+        {},
+        {
+          has() {
+            throw new Error('HAS_BOOM');
+          },
+        },
+      );
+      const throwingOwnKeys = new Proxy(
+        {},
+        {
+          ownKeys() {
+            throw new Error('OWNKEYS_BOOM');
+          },
+        },
+      );
+      const throwingGet = new Proxy(
+        { baseUrl: 'http://127.0.0.1:8765/' },
+        {
+          get() {
+            throw new Error('GET_BOOM');
+          },
+        },
+      );
+      const throwingGetter = Object.defineProperty({}, 'timeoutMs', {
+        enumerable: true,
+        get() {
+          throw new Error('GETTER_BOOM');
+        },
+      });
+      for (const bad of [throwingHas, throwingOwnKeys, throwingGet, throwingGetter]) {
+        let p1!: Promise<unknown>;
+        expect(() => {
+          p1 = connect(bad as unknown as Parameters<typeof connect>[0]);
+        }).not.toThrow();
+        await expect(p1).rejects.toThrow();
+        let p2!: Promise<unknown>;
+        expect(() => {
+          p2 = connect('http://127.0.0.1:8765/', bad as unknown as Record<string, never>);
+        }).not.toThrow();
+        await expect(p2).rejects.toThrow();
+      }
+    });
+
+    it('rejects URL instances (same- or cross-realm), { href }, and non-HTTP(S) schemes across connect/createFront/createFrontWithTransport without touching window.location or leaking secrets', async () => {
+      const badUrlObj = new URL(
+        'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj',
+      );
+      const foreignUrlLike = await runInForeignRealm(`
+        (() => {
+          class ForeignURL { get href() { return 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj'; } }
+          return new ForeignURL();
+        })()
+      `);
+      const badHrefObj = {
+        href: 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj',
+      };
+      const badInputs = [
+        badUrlObj,
+        Object.assign(new URL(badUrlObj.href), { baseUrl: 'http://127.0.0.1:8765/' }),
+        foreignUrlLike,
+        badHrefObj,
+      ];
+      const checkInvalid = (error: unknown) => {
+        expect(error).toBeInstanceOf(ActionError);
+        expect(error).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+        expect((error as { cause?: unknown }).cause).toBeUndefined();
+        expect((error as { base?: unknown }).base).toBeUndefined();
+        const msg = (error as Error).message;
+        for (const secret of [
+          'secret-user',
+          'secret-pass',
+          'secret-url-obj',
+          'SECRET_USER',
+          'SECRET',
+          'secret-opaque',
+          'localhost',
+          '#token',
+        ]) {
+          expect(msg).not.toContain(secret);
+        }
+      };
+
+      // Simulated browser with window.location and sessionStorage: zero fetch/WS calls must happen
+      const globalRecord = globalThis as unknown as {
+        window?: unknown;
+        fetch?: unknown;
+        WebSocket?: unknown;
+      };
+      const prevWindow = globalRecord.window;
+      const prevFetch = globalRecord.fetch;
+      const prevWs = globalRecord.WebSocket;
+      const fetchCalls: string[] = [];
+      const wsCalls: string[] = [];
+      try {
+        globalRecord.window = {
+          location: { href: 'http://127.0.0.1:9999/run', pathname: '/run', search: '', hash: '' },
+          history: { state: null, replaceState: () => undefined },
+          sessionStorage: {
+            getItem: () => 'WINDOW_TAB_TOKEN',
+            setItem: () => undefined,
+          },
+        };
+        globalRecord.fetch = (input: unknown) => {
+          fetchCalls.push(String(input));
+          return Promise.reject(new Error('unexpected fetch'));
+        };
+        globalRecord.WebSocket = class {
+          constructor(url: string) {
+            wsCalls.push(url);
+          }
+        };
+
+        for (const bad of badInputs) {
+          await expect(connect(bad as unknown as string)).rejects.toSatisfy(
+            (err: unknown) => (checkInvalid(err), true),
+          );
+          await expect(
+            connect('http://127.0.0.1:8765/', bad as unknown as Record<string, never>),
+          ).rejects.toSatisfy((err: unknown) => (checkInvalid(err), true));
+          for (const fn of [createFront, createFrontWithTransport]) {
+            let caught: unknown;
+            try {
+              fn(bad as unknown as Parameters<typeof createFront>[0]);
+            } catch (error) {
+              caught = error;
+            }
+            checkInvalid(caught);
+          }
+        }
+
+        // Non-HTTP(S) schemes must fail cleanly with ActionError and never echo secrets
+        for (const badScheme of [
+          'localhost:8500',
+          'localhost:8765/#token=secret-opaque',
+          'mailto:SECRET_USER@example.com#token=SECRET',
+          'javascript:alert(1)#token=SECRET',
+          'file:///etc/passwd#token=SECRET',
+          'ws://127.0.0.1:8765/#token=SECRET',
+        ]) {
+          await expect(connect(badScheme)).rejects.toSatisfy(
+            (err: unknown) => (checkInvalid(err), true),
+          );
+          let caught: unknown;
+          try {
+            createFront({ baseUrl: badScheme });
+          } catch (error) {
+            caught = error;
+          }
+          checkInvalid(caught);
+        }
+
+        // Inherited baseUrl getter is ignored in browser too, falling back to window.location like createFront()
+        let browserInhReads = 0;
+        const browserInhBase = Object.create({
+          get baseUrl() {
+            browserInhReads++;
+            return 'http://127.0.0.1:8765/';
+          },
+        });
+        await expect(
+          connect(
+            Object.assign(browserInhBase, {
+              signal: AbortSignal.abort(),
+            }) as unknown as Parameters<typeof connect>[0],
+          ),
+        ).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+        expect(browserInhReads).toBe(0);
+
+        expect(fetchCalls).toEqual([]);
+        expect(wsCalls).toEqual([]);
+      } finally {
+        if (prevWindow === undefined) delete globalRecord.window;
+        else globalRecord.window = prevWindow;
+        if (prevFetch === undefined) delete globalRecord.fetch;
+        else globalRecord.fetch = prevFetch;
+        if (prevWs === undefined) delete globalRecord.WebSocket;
+        else globalRecord.WebSocket = prevWs;
       }
     });
   });

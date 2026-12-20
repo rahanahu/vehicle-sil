@@ -133,7 +133,7 @@ export function replayErrorText(result: Extract<CanReplayLoadResult, { ok: false
       return $localize`不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。`;
     case 'http-error':
       if (result.status === 401) {
-        return $localize`認証トークンが必要です。GUI サーバーが示した URL から開き直してください。`;
+        return $localize`認証トークンが必要です。GUI サーバーが表示した新しい URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。`;
       }
       if (result.status === 404) {
         return $localize`指定されたタイムラインが見つかりませんでした（HTTP 404）。`;

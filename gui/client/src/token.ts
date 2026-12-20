@@ -13,35 +13,26 @@ import { ActionError } from './front-types';
 /** sessionStorage key. Screens of the same server (same origin) share this key. */
 export const TOKEN_STORAGE_KEY = 'vehicle-sil-gui-token';
 
-/** Structural URL-like contract accepted by `parseServerUrl()` without requiring `lib.dom.d.ts` or `@types/node`. */
-export interface UrlLike {
-  readonly href: string;
-}
-
 /**
- * Splits a GUI server URL (such as `http://127.0.0.1:<port>/#token=<...>`) into its fragment-free `baseUrl`
- * and decoded `token` (or `null` when `#token=` is absent or empty).
- * Throws `ActionError('invalid-argument', ..., 'refused')` if the URL or `#token=` percent-encoding is invalid,
- * without echoing the `#...` fragment or token in the error message.
+ * Splits a GUI server `http://` or `https://` URL string (such as `http://127.0.0.1:<port>/#token=<...>`) into its
+ * fragment-free `baseUrl` and decoded `token` (or `null` when `#token=` is absent or empty).
+ * Accepts `string` only; pass `url.href` if you have a `URL` object.
+ * Throws `ActionError('invalid-argument', ..., 'refused')` for non-string, empty, non-HTTP(S), or invalid URLs and
+ * malformed `#token=` percent-encoding, without echoing credentials, the `#...` fragment, or the token in the error
+ * message.
  */
-export function parseServerUrl(url: string | UrlLike): { baseUrl: string; token: string | null } {
-  if ((typeof url !== 'string' || url.length === 0) && !(url instanceof URL)) {
-    throw new ActionError(
-      'invalid-argument',
-      'server URL must be a non-empty URL string or URL object',
-      'refused',
-    );
+export function parseServerUrl(url: string): { baseUrl: string; token: string | null } {
+  if (typeof url !== 'string' || url.length === 0) {
+    throw new ActionError('invalid-argument', 'server URL must be a non-empty string', 'refused');
   }
   let parsed: URL;
   try {
-    parsed = new URL(url instanceof URL ? url.href : url);
+    parsed = new URL(url);
   } catch {
-    const redacted = typeof url === 'string' ? url.split('#', 1)[0] : '';
-    throw new ActionError(
-      'invalid-argument',
-      `server URL '${redacted}' is not a valid absolute URL`,
-      'refused',
-    );
+    throw new ActionError('invalid-argument', 'server URL is not a valid absolute URL', 'refused');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ActionError('invalid-argument', 'server URL must use http:// or https://', 'refused');
   }
   const match = /(?:^#|&)token=([^&]*)/.exec(parsed.hash);
   let token: string | null = null;

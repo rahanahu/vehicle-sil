@@ -548,7 +548,7 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 |---|---|---|---|
 | `connecting` | クライアント | `stop`/`force_stop` 以外すべて | WebSocket が接続中または初回同期（`hello` + `synced`）待ち。 |
 | `offline` | クライアント | `stop`/`force_stop` 以外すべて | GUI サーバーとの接続が切断中（クライアントが自動再接続する）。 |
-| `rejected` | クライアント | `stop`/`force_stop` 以外すべて | GUI サーバーがトークンを拒否した（サーバーが表示した URL を開き直す）。 |
+| `rejected` | クライアント | `stop`/`force_stop` 以外すべて | GUI サーバーがトークンを拒否した（サーバーが表示した新しい URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みする）。 |
 | `incompatible` | クライアント | `stop`/`force_stop` 以外すべて | クライアントと GUI サーバーの GUI プロトコル版が一致しない。 |
 | `busy` | クライアント | `save` 以外すべて | このページから送った同じ操作の応答がまだ返っていない。 |
 | `starting` | GUI サーバー / クライアント | `start`、`stop`、`force_stop` | 開始処理が進行中で、実行を識別または重複開始できない。 |

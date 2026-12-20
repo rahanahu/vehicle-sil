@@ -1070,9 +1070,9 @@
       "source": "不正なタイムライン URL です。同一サーバーの api/timeline/<実行 ID> のみ開けます。",
       "target": "Invalid timeline URL. Only same-origin api/timeline/<run_id> paths are allowed."
     },
-    "4229978855844497438": {
-      "source": "認証トークンが必要です。GUI サーバーが示した URL から開き直してください。",
-      "target": "Authentication token required. Open this screen from the URL printed by the GUI server."
+    "1592013748890409497": {
+      "source": "認証トークンが必要です。GUI サーバーが表示した新しい URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。",
+      "target": "Authentication token required. Open the new URL printed by the GUI server in a new tab, or paste it into the address bar and reload."
     },
     "8590926706216447898": {
       "source": "指定されたタイムラインが見つかりませんでした（HTTP 404）。",
@@ -2918,9 +2918,9 @@
       "source": "実行中",
       "target": "Running"
     },
-    "9009873899296566776": {
-      "source": " サーバーがこの画面の鍵（トークン）を受け付けませんでした。サーバーを起動し直したときは、新しく表示された URL から開き直してください。 ",
-      "target": " The server rejected the token in this URL. If you restarted the server, open the new URL that it printed. "
+    "8504129915867759803": {
+      "source": " サーバーがこの画面の鍵（トークン）を受け付けませんでした。サーバーを起動し直したときは、新しく表示された URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。 ",
+      "target": " The server rejected the token in this URL. If you restarted the server, open the new URL printed by the GUI server in a new tab, or paste it into the address bar and reload. "
     },
     "2886405734274820456": {
       "source": "サーバーにつなげません:",

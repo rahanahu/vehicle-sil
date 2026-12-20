@@ -548,7 +548,7 @@ Each entry in `front.controls` (`start`, `stop`, `force_stop`, `pause`, `resume`
 |---|---|---|---|
 | `connecting` | Client | All except `stop`/`force_stop` | WebSocket is still connecting or awaiting initial sync (`hello` + `synced`). |
 | `offline` | Client | All except `stop`/`force_stop` | Connection to the GUI server is down; the client reconnects automatically. |
-| `rejected` | Client | All except `stop`/`force_stop` | The GUI server rejected the token; reopen the URL the server printed. |
+| `rejected` | Client | All except `stop`/`force_stop` | The GUI server rejected the token; open the new URL printed by the server in a new tab, or paste it into the address bar and reload. |
 | `incompatible` | Client | All except `stop`/`force_stop` | Protocol version mismatch between client and GUI server. |
 | `busy` | Client | All except `save` | An earlier request for the same operation from this page has not been answered yet. |
 | `starting` | GUI server / Client | `start`, `stop`, `force_stop` | A run start is in flight and cannot yet be identified or overlapped. |

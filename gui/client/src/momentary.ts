@@ -375,7 +375,8 @@ function linkFallbackReason(link: Link): Reason {
     case 'rejected':
       return {
         code: 'rejected',
-        message: 'the server refused the token: open the URL that the server printed again',
+        message:
+          'the server refused the token: open the new URL printed by the server in a new tab, or paste it into the address bar and reload',
       };
     case 'incompatible':
       return {

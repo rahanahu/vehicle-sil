@@ -1,7 +1,9 @@
 import { DEFAULT_LIMITS, createClient, defaultOrigin, isNode } from './client';
 import { BATCH_MS } from './connection';
+import { ActionError } from './front-types';
 import { DEFAULT_TIMEOUT_MS, HttpError, fetchTransport } from './http';
 import { normalizeCanMonitorRegistryUri } from './protocol';
+import { runInForeignRealm } from './testing/cross-realm';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { httpExample } from './testing/protocol-examples';
@@ -572,6 +574,128 @@ describe('createClient', () => {
     expect(stringConflict).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
     expect((stringConflict as Error).message).not.toContain('secret-url-token');
     expect((stringConflict as Error).message).not.toContain('secret-opt-token');
+
+    // 3b. Invalid baseUrl rejects without echoing credentials, fragment, or token
+    let invalidBaseUrl: unknown;
+    try {
+      createClient({
+        baseUrl: 'http://secret-user:secret-pass@bad host/#token=secret-url-token',
+      });
+    } catch (error) {
+      invalidBaseUrl = error;
+    }
+    expect(invalidBaseUrl).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    expect((invalidBaseUrl as Error).message).not.toContain('secret-user');
+    expect((invalidBaseUrl as Error).message).not.toContain('secret-pass');
+    expect((invalidBaseUrl as Error).message).not.toContain('secret-url-token');
+    expect((invalidBaseUrl as Error).message).not.toContain('#token');
+
+    // 3c. URL instance options, { href }, and non-HTTP(S) schemes reject without leaking secrets
+    const urlWithBaseUrl = Object.assign(
+      new URL('http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt'),
+      { baseUrl: 'http://127.0.0.1:8765/' },
+    );
+    const foreignUrlLike = await runInForeignRealm(`
+      (() => {
+        class ForeignURL { get href() { return 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt'; } }
+        return Object.assign(new ForeignURL(), { baseUrl: 'http://127.0.0.1:8765/' });
+      })()
+    `);
+    for (const badOpts of [
+      new URL('http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt'),
+      urlWithBaseUrl,
+      foreignUrlLike,
+      { href: 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt' },
+    ]) {
+      let caught: unknown;
+      try {
+        createClient(badOpts as unknown as Parameters<typeof createClient>[0]);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ActionError);
+      expect(caught).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      expect((caught as Error).message).not.toContain('secret-url-opt');
+      expect((caught as Error).message).not.toContain('secret-pass');
+    }
+
+    // 3d. Class config instances and cross-realm plain objects work; inherited config fields are ignored
+    class ClientConfig {
+      baseUrl = 'http://127.0.0.1:8765/';
+      helper(): string {
+        return this.baseUrl;
+      }
+    }
+    const fakeCfg = new FakeWebSockets();
+    const classClient = createClient(
+      Object.assign(new ClientConfig(), {
+        http: new FakeHttp().transport,
+        socket: fakeCfg.factory,
+      }),
+    );
+    classClient.close();
+    const vmPlainClientOpts = (await runInForeignRealm(
+      'JSON.parse(\'{"baseUrl":"http://127.0.0.1:8765/"}\')',
+    )) as Record<string, unknown>;
+    vmPlainClientOpts['http'] = new FakeHttp().transport;
+    vmPlainClientOpts['socket'] = fakeCfg.factory;
+    const vmClient = createClient(
+      vmPlainClientOpts as unknown as Parameters<typeof createClient>[0],
+    );
+    vmClient.close();
+
+    let inheritedReads = 0;
+    class InheritedBaseConfig {
+      get baseUrl() {
+        inheritedReads++;
+        return 'http://127.0.0.1:8765/';
+      }
+    }
+    expect(() =>
+      createClient(new InheritedBaseConfig() as unknown as Parameters<typeof createClient>[0]),
+    ).toThrow(expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }));
+    class InheritedTokenConfig {
+      baseUrl = 'http://127.0.0.1:8765/';
+      get token() {
+        inheritedReads++;
+        return 'inherited-secret';
+      }
+    }
+    const inheritedTokenClient = createClient(new InheritedTokenConfig());
+    inheritedTokenClient.close();
+    expect(() =>
+      createClient(
+        JSON.parse(
+          '{"baseUrl":"http://127.0.0.1:8765/","__proto__":{"token":"bad"}}',
+        ) as Parameters<typeof createClient>[0],
+      ),
+    ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+    expect(inheritedReads).toBe(0);
+
+    for (const badScheme of [
+      'localhost:8500',
+      'localhost:8765/#token=secret-opaque',
+      'mailto:SECRET_USER@example.com#token=SECRET',
+      'javascript:alert(1)#token=SECRET',
+      'file:///etc/passwd#token=SECRET',
+      'ws://127.0.0.1:8765/#token=SECRET',
+    ]) {
+      let caught: unknown;
+      try {
+        createClient({ baseUrl: badScheme });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ActionError);
+      expect(caught).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      expect((caught as { cause?: unknown }).cause).toBeUndefined();
+      expect((caught as { base?: unknown }).base).toBeUndefined();
+      const msg = (caught as Error).message;
+      expect(msg).not.toContain('SECRET');
+      expect(msg).not.toContain('secret-opaque');
+      expect(msg).not.toContain('localhost');
+      expect(msg).not.toContain('#token');
+    }
 
     // 4. Token function: falls back to urlToken on null/undefined, allows matching, rejects conflict
     let dynToken: string | null = null;

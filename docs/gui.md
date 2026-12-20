@@ -101,6 +101,7 @@ The browser shows the Run screen, with `simulation.live.yaml` selected under **C
 |---|---|---|
 | `vehicle-sil-gui` is not found | The tools' `bin` is not on `PATH`. | Run the `export PATH=...` line that `get_tools.py` printed. |
 | The browser does not open | The environment cannot start a browser, or the browser cannot open a temporary file. | Paste the printed URL into the browser, including everything after `#token=`. |
+| The screen says the token was rejected | The GUI server was restarted and issued a new token, or the URL lacks `#token=`. | Open the new URL printed by the GUI server in a new tab, or paste it into the address bar and reload. |
 | `vehicle-sil-gui` exits with exit code 2 | An argument is wrong, or the launcher, the Python packages or the port cannot be used. | Follow the printed message (see "[Arguments and exit codes](#arguments-and-exit-codes)"). |
 | A browser on another computer cannot open it | The GUI server listens on 127.0.0.1 only. | Use SSH port forwarding (see [Run on several computers](howto/multi-pc.md)). |
 

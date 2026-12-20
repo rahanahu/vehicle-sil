@@ -167,6 +167,8 @@ async function checkDomFree(): Promise<void> {
   const run: RunHandle | null = f1.run.current();
   const scalar: WriteValue = 42;
   const parsed = parseServerUrl('http://127.0.0.1:8765/#token=abc');
+  // @ts-expect-error parseServerUrl accepts string only, not { href } objects
+  void parseServerUrl({ href: 'http://127.0.0.1:8765/#token=abc' });
   const uri: string = normalizeCanMonitorRegistryUri(':8500');
   const exportPath: string = buildCanExportsPath('1');
   const appInfo: AppInfo = readAppInfo({
@@ -995,6 +997,17 @@ if (transportCalls !== 0) {
 // 5. Subpath runtime exports sanity
 for (const name of ['createClient', 'createFrontWithTransport', 'getLowClient', 'takeToken', 'WriteError', 'HttpError', 'parseServerUrl']) {
   if (typeof low[name] !== 'function') throw new Error('./low missing ' + name);
+}
+if ('UrlLike' in low) throw new Error('./low unexpectedly exports UrlLike');
+for (const badUrl of [new URL('http://user:pass@127.0.0.1:8765/#token=secret-url'), { href: 'http://user:pass@127.0.0.1:8765/#token=secret-href' }]) {
+  let caught = null;
+  try { low.parseServerUrl(badUrl); } catch (err) { caught = err; }
+  if (!(caught instanceof root.ActionError) || caught.code !== 'invalid-argument' || caught.outcome !== 'refused') {
+    throw new Error('parseServerUrl did not refuse non-string input: ' + String(caught));
+  }
+  if (caught.message.includes('secret-url') || caught.message.includes('secret-href') || caught.message.includes('user:pass')) {
+    throw new Error('parseServerUrl leaked secret in error message: ' + caught.message);
+  }
 }
 for (const name of ['createWaveforms', 'createVariableEditor', 'createMomentary', 'bindMomentary', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText', 'parseBusGateVariable', 'computeBusGateState', 'busGateWritesForMode', 'discoverPeerBusGates', 'discoverBusGateNetworks']) {
   if (typeof ui[name] !== 'function') throw new Error('./ui missing ' + name);
