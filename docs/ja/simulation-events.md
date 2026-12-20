@@ -274,7 +274,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `min_ms`、`max_ms` | `step` にだけあります。`ms` の範囲（`ok` が `false` の間も） |
 | `min`、`max` | `speed` にだけあります。値の範囲（`ok` が `false` の間も）。`min` と `max` が同じでなければ、`"max"` も受け付けます |
 
-`ok` は「受け付けるか」の答えで、「何かが変わるか」ではありません。一時停止中も `pause` は `ok` です（受け付けて、何もしません）。`paused` が `false` でも `step` が `ok` のことがあります: `pause` を受け付けた直後でシミュレーションが止まるまでの間と、ステップを進めている間です。
+`ok` は「受け付けるか」の答えで、「何かが変わるか」ではありません。一時停止中も `pause` は `ok` です（受け付けて、何もしません）。相対 `step` は最新の `state` の `allowed.step.ok` を確認してください。Control Server なしの `--start-paused` では、`phase: "running"` が届いた時点で `paused` が `true` でも `paused_at_ms` はまだ `null` のことがあります。0 ms での停止を確認してから `step` を送ってください。`scenario_result` も `step` の目標時刻への到達を保証しません。
 
 `pause`、`resume`、`step`、`run_until`、`speed`、`stop` は、標準入力のコマンドとして答えます。`write`（変数の書き込み）は Control Server のクライアントにしかないので、クライアントとして答えます。Control Server のない実行（`--control` なし）では、`write` を送る口がないので、実行の間ずっと、`ok` が `false`、理由は `no-control-server` です。クライアントの時間の呼び出しへの答えは、シナリオの間も、標準入力のコマンドへの答えと同じです。`write` は静的・動的シナリオの実行中は拒否され（`scenario-running`）、静的シナリオが `after_scenario: "pause"` で成功して引き継いだとき（`handed_over: true`）、または動的シナリオが完了して `scenario_result` を出し自由実行へ戻ったとき（`handed_over` は `false` のまま）に許可（`ok: true`）になります。
 
