@@ -165,6 +165,9 @@ struct ParticipantRun
     bool end_cut_short = false;
     /// Processes it started were still running after it had ended; the launcher ended them.
     bool left_processes = false;
+    /// After end_children() finished stopping/killing this participant, its main process was still
+    /// not confirmed exited or processes in its process group / job object were still running.
+    bool reap_unconfirmed = false;
     /// Its log file (--log-dir) as shown, or "".
     std::string log{};
     ControlLink control = ControlLink::None;

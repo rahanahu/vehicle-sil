@@ -116,6 +116,13 @@ enum class StopRequest
 /// say.
 StopRequest record_stop_request(ParticipantRun& run, bool sent, const std::optional<process::ExitStatus>& status);
 
+/// Confirms that owned child process trees are reaped after shutdown/kill: if `is_reaped()` is
+/// already true, returns true immediately without calling `retry_kill`; otherwise invokes
+/// `retry_kill()` once (if provided) and polls `is_reaped()` with bounded backoff up to `timeout`.
+[[nodiscard]] bool confirm_tree_reaped(const std::function<bool()>& is_reaped,
+                                       const std::function<void()>& retry_kill,
+                                       std::chrono::milliseconds timeout);
+
 /// The registry's URI as the participants on this computer connect to it: a registry that listens
 /// on every address ("silkit://0.0.0.0:<port>", "silkit://[::]:<port>") is reached at the loopback
 /// address; any other URI as it is.

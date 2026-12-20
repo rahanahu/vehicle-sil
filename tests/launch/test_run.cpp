@@ -2842,3 +2842,21 @@ TEST_CASE(run_json_and_result_event_emit_timeline_content_only_on_clean_write)
                       fake_sha + "\"}}") != std::string::npos);
     }
 }
+
+TEST_CASE(reap_unconfirmed_is_emitted_only_when_true)
+{
+    RunOutcome o = passed_run();
+    o.participants.push_back(ParticipantRun{"Brake", true, true, true, false, false, {}, {}, false, 6, {}, Ending::Killed});
+    o.participants[0].left_processes = true;
+    o.participants[0].reap_unconfirmed = false;
+    o.participants[1].reap_unconfirmed = true;
+
+    const std::string j = format_run_json(report_of(o));
+    CHECK(j.find("\"name\": \"Engine\"") != std::string::npos);
+    CHECK(j.find("\"left_processes\": true,\n      \"log\": null,") != std::string::npos);
+    CHECK(j.find("\"left_processes\": false,\n      \"reap_unconfirmed\": true,\n      \"log\": null,") != std::string::npos);
+
+    const std::string ev = format_result_event(report_of(o), false);
+    CHECK(ev.find("\"left_processes\":true,\"log\":null") != std::string::npos);
+    CHECK(ev.find("\"left_processes\":false,\"reap_unconfirmed\":true,\"log\":null") != std::string::npos);
+}

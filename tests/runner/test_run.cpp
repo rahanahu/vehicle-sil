@@ -1884,6 +1884,31 @@ TEST_CASE(a_participant_that_ended_just_before_the_stop_request_ended_by_itself)
                                      "what it wrote\n");
 }
 
+TEST_CASE(confirm_tree_reaped_verifies_immediately_after_retry_and_on_timeout)
+{
+    using vehicle_sil::runner::detail::confirm_tree_reaped;
+
+    // Already reaped: returns true immediately without calling retry_kill.
+    int retries = 0;
+    CHECK(confirm_tree_reaped([] { return true; }, [&] { ++retries; }, std::chrono::milliseconds(50)));
+    CHECK_EQ(retries, 0);
+
+    // Reaped after retry_kill and a couple of polls.
+    int polls = 0;
+    retries = 0;
+    CHECK(confirm_tree_reaped(
+        [&] { return ++polls >= 3; },
+        [&] { ++retries; },
+        std::chrono::milliseconds(200)));
+    CHECK_EQ(retries, 1);
+    CHECK(polls >= 3);
+
+    // Still unconfirmed after timeout: returns false.
+    retries = 0;
+    CHECK(!confirm_tree_reaped([] { return false; }, [&] { ++retries; }, std::chrono::milliseconds(10)));
+    CHECK_EQ(retries, 1);
+}
+
 TEST_CASE(the_ecu_waits_for_the_start_longer_than_the_launcher)
 {
     SimulationConfig c;
