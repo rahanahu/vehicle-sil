@@ -3,6 +3,7 @@ import { BATCH_MS } from './connection';
 import { ActionError } from './front-types';
 import { DEFAULT_TIMEOUT_MS, HttpError, fetchTransport } from './http';
 import { normalizeCanMonitorRegistryUri } from './protocol';
+import { runInForeignRealm } from './testing/cross-realm';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { httpExample } from './testing/protocol-examples';
@@ -589,21 +590,81 @@ describe('createClient', () => {
     expect((invalidBaseUrl as Error).message).not.toContain('secret-url-token');
     expect((invalidBaseUrl as Error).message).not.toContain('#token');
 
-    // 3c. URL instance options and non-HTTP(S) schemes reject without leaking secrets
-    let urlInstanceOpts: unknown;
-    try {
-      createClient(
-        new URL(
-          'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt',
-        ) as unknown as Parameters<typeof createClient>[0],
-      );
-    } catch (error) {
-      urlInstanceOpts = error;
+    // 3c. URL instance options, { href }, and non-HTTP(S) schemes reject without leaking secrets
+    const urlWithBaseUrl = Object.assign(
+      new URL('http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt'),
+      { baseUrl: 'http://127.0.0.1:8765/' },
+    );
+    const foreignUrlLike = await runInForeignRealm(`
+      (() => {
+        class ForeignURL { get href() { return 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt'; } }
+        Object.defineProperty(ForeignURL.prototype, 'href', { enumerable: false });
+        return Object.assign(new ForeignURL(), { baseUrl: 'http://127.0.0.1:8765/' });
+      })()
+    `);
+    for (const badOpts of [
+      new URL('http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt'),
+      urlWithBaseUrl,
+      foreignUrlLike,
+      { href: 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-opt' },
+    ]) {
+      let caught: unknown;
+      try {
+        createClient(badOpts as unknown as Parameters<typeof createClient>[0]);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ActionError);
+      expect(caught).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      expect((caught as Error).message).not.toContain('secret-url-opt');
+      expect((caught as Error).message).not.toContain('secret-pass');
     }
-    expect(urlInstanceOpts).toBeInstanceOf(ActionError);
-    expect(urlInstanceOpts).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
-    expect((urlInstanceOpts as Error).message).not.toContain('secret-url-opt');
-    expect((urlInstanceOpts as Error).message).not.toContain('secret-pass');
+
+    // 3d. Class config instances and cross-realm plain objects work; inherited config fields are ignored
+    class ClientConfig {
+      baseUrl = 'http://127.0.0.1:8765/';
+      helper(): string {
+        return this.baseUrl;
+      }
+    }
+    const fakeCfg = new FakeWebSockets();
+    const classClient = createClient(
+      Object.assign(new ClientConfig(), {
+        http: new FakeHttp().transport,
+        socket: fakeCfg.factory,
+      }),
+    );
+    classClient.close();
+    const vmPlainClientOpts = (await runInForeignRealm(
+      'JSON.parse(\'{"baseUrl":"http://127.0.0.1:8765/"}\')',
+    )) as Record<string, unknown>;
+    vmPlainClientOpts['http'] = new FakeHttp().transport;
+    vmPlainClientOpts['socket'] = fakeCfg.factory;
+    const vmClient = createClient(
+      vmPlainClientOpts as unknown as Parameters<typeof createClient>[0],
+    );
+    vmClient.close();
+
+    let inheritedReads = 0;
+    class InheritedBaseConfig {
+      get baseUrl() {
+        inheritedReads++;
+        return 'http://127.0.0.1:8765/';
+      }
+    }
+    expect(() =>
+      createClient(new InheritedBaseConfig() as unknown as Parameters<typeof createClient>[0]),
+    ).toThrow(expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }));
+    class InheritedTokenConfig {
+      baseUrl = 'http://127.0.0.1:8765/';
+      get token() {
+        inheritedReads++;
+        return 'inherited-secret';
+      }
+    }
+    const inheritedTokenClient = createClient(new InheritedTokenConfig());
+    inheritedTokenClient.close();
+    expect(inheritedReads).toBe(0);
 
     for (const badScheme of [
       'localhost:8500',

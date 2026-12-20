@@ -12,6 +12,8 @@ import {
   buildClient,
   clientPartsOf,
   clientVariableBinder,
+  copyOwnOptions,
+  rejectHrefOption,
   validateClientOptions,
 } from './client';
 import type { SocketFactory } from './connection';
@@ -1086,19 +1088,13 @@ function splitConnectOptions(
   }
   const record = options as Record<string, unknown>;
   if (!allowTransport) rejectTransportFields(record, 'connect');
-  const proto = Object.getPrototypeOf(options);
-  if (proto !== Object.prototype && proto !== null) {
-    throw new ActionError(
-      'invalid-argument',
-      'options must be a plain object with baseUrl',
-      'refused',
-    );
-  }
-  const waitForSync = record['waitForSync'];
+  rejectHrefOption(record);
+  const own = copyOwnOptions(record);
+  const waitForSync = own['waitForSync'];
   if (waitForSync !== undefined && typeof waitForSync !== 'boolean') {
     throw new ActionError('invalid-argument', 'options.waitForSync must be a boolean', 'refused');
   }
-  const timeoutMs = record['timeoutMs'];
+  const timeoutMs = own['timeoutMs'];
   if (
     timeoutMs !== undefined &&
     (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0)
@@ -1109,14 +1105,14 @@ function splitConnectOptions(
       'refused',
     );
   }
-  const signal = record['signal'];
+  const signal = own['signal'];
   if (signal !== undefined && !isAbortSignalLike(signal)) {
     throw new ActionError('invalid-argument', 'options.signal must be an AbortSignal', 'refused');
   }
   const clientOptions: Record<string, unknown> = {};
-  for (const key of Object.keys(record)) {
+  for (const key of Object.keys(own)) {
     if (key !== 'waitForSync' && key !== 'timeoutMs' && key !== 'signal') {
-      clientOptions[key] = record[key];
+      clientOptions[key] = own[key];
     }
   }
   return {
@@ -1300,15 +1296,9 @@ function resolveCreateFrontOptions(
     }
     const record = rawOptions as Record<string, unknown>;
     if (!allowTransport) rejectTransportFields(record, 'createFront');
-    const proto = Object.getPrototypeOf(rawOptions);
-    if (proto !== Object.prototype && proto !== null) {
-      throw new ActionError(
-        'invalid-argument',
-        'options must be a plain object with baseUrl',
-        'refused',
-      );
-    }
-    const unknown = Object.keys(record).filter((k) => !allowedFields.has(k));
+    rejectHrefOption(record);
+    const keys = Object.keys(record);
+    const unknown = keys.filter((k) => !allowedFields.has(k));
     if (unknown.length > 0) {
       throw new ActionError(
         'unknown-field',
@@ -1316,29 +1306,30 @@ function resolveCreateFrontOptions(
         'refused',
       );
     }
-    if (record['autoConnect'] !== undefined) {
-      if (typeof record['autoConnect'] !== 'boolean') {
+    const own = copyOwnOptions(record, keys);
+    if (own['autoConnect'] !== undefined) {
+      if (typeof own['autoConnect'] !== 'boolean') {
         throw new ActionError(
           'invalid-argument',
           'options.autoConnect must be true or false',
           'refused',
         );
       }
-      autoConnect = record['autoConnect'];
+      autoConnect = own['autoConnect'];
     }
-    if (record['signal'] !== undefined) {
-      if (!isAbortSignalLike(record['signal'])) {
+    if (own['signal'] !== undefined) {
+      if (!isAbortSignalLike(own['signal'])) {
         throw new ActionError(
           'invalid-argument',
           'options.signal must be an AbortSignal',
           'refused',
         );
       }
-      signal = record['signal'];
+      signal = own['signal'];
     }
-    for (const key of Object.keys(record)) {
+    for (const key of keys) {
       if (key !== 'autoConnect' && key !== 'signal') {
-        clientCandidate[key] = record[key];
+        clientCandidate[key] = own[key];
       }
     }
   }
@@ -1548,18 +1539,13 @@ function connectInternal(
           ),
         );
       }
-      if (!allowTransport) {
-        try {
+      try {
+        if (!allowTransport) {
           rejectTransportFields(extraOptions as Record<string, unknown>, 'connect');
-        } catch (error) {
-          return Promise.reject(error);
         }
-      }
-      const extraProto = Object.getPrototypeOf(extraOptions);
-      if (extraProto !== Object.prototype && extraProto !== null) {
-        return Promise.reject(
-          new ActionError('invalid-argument', 'options must be a plain object', 'refused'),
-        );
+        rejectHrefOption(extraOptions as Record<string, unknown>);
+      } catch (error) {
+        return Promise.reject(error);
       }
     }
     return open(

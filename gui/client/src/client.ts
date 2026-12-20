@@ -521,20 +521,37 @@ function resolveTokenValue(
   return provided;
 }
 
-/** Validates ClientOptions / ConnectOptions at runtime, rejecting unknown (e.g. legacy snake_case) fields. */
-export function validateClientOptions(options: unknown): asserts options is ClientOptions {
-  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
-    throw new ActionError('invalid-argument', 'options must be an object with baseUrl', 'refused');
-  }
-  const proto = Object.getPrototypeOf(options);
-  if (proto !== Object.prototype && proto !== null) {
+/** Rejects URL instances (same- or cross-realm) and `{ href }` objects before own-key copying drops non-enumerable `href`. */
+export function rejectHrefOption(record: Record<string, unknown>): void {
+  if ('href' in record) {
     throw new ActionError(
       'invalid-argument',
-      'options must be a plain object with baseUrl',
+      'options must be a config object, not a URL instance or { href } object; pass a URL string (url.href) or { baseUrl: url.href }',
       'refused',
     );
   }
-  const unknown = Object.keys(options).filter((k) => !CLIENT_OPTION_FIELDS.has(k));
+}
+
+/** Copies only own enumerable properties so inherited config getters/fields are never read or honored. */
+export function copyOwnOptions(
+  record: Record<string, unknown>,
+  keys: readonly string[] = Object.keys(record),
+): Record<string, unknown> {
+  const own: Record<string, unknown> = {};
+  for (const key of keys) {
+    own[key] = record[key];
+  }
+  return own;
+}
+
+function validateAndCopyClientOptions(options: unknown): ClientOptions {
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new ActionError('invalid-argument', 'options must be an object with baseUrl', 'refused');
+  }
+  const record = options as Record<string, unknown>;
+  rejectHrefOption(record);
+  const keys = Object.keys(record);
+  const unknown = keys.filter((k) => !CLIENT_OPTION_FIELDS.has(k));
   if (unknown.length > 0) {
     throw new ActionError(
       'unknown-field',
@@ -542,7 +559,7 @@ export function validateClientOptions(options: unknown): asserts options is Clie
       'refused',
     );
   }
-  const candidate = options as Record<string, unknown>;
+  const candidate = copyOwnOptions(record, keys);
   const baseUrl = candidate['baseUrl'];
   if (typeof baseUrl !== 'string' || baseUrl.length === 0) {
     throw new ActionError(
@@ -619,30 +636,36 @@ export function validateClientOptions(options: unknown): asserts options is Clie
       'refused',
     );
   }
+  return candidate as unknown as ClientOptions;
+}
+
+/** Validates ClientOptions / ConnectOptions at runtime, rejecting unknown (e.g. legacy snake_case) fields. */
+export function validateClientOptions(options: unknown): asserts options is ClientOptions {
+  validateAndCopyClientOptions(options);
 }
 
 /** createClient, and the parts the front door is built from. */
 export function buildClient(options: ClientOptions): ClientParts {
-  validateClientOptions(options);
-  const parsed = new URL(options.baseUrl);
+  const opts = validateAndCopyClientOptions(options);
+  const parsed = new URL(opts.baseUrl);
   const { baseUrl, token: urlToken } =
-    parsed.hash || options.baseUrl.includes('#')
-      ? parseServerUrl(options.baseUrl)
-      : { baseUrl: options.baseUrl, token: null };
-  const rawToken = options.token;
+    parsed.hash || opts.baseUrl.includes('#')
+      ? parseServerUrl(opts.baseUrl)
+      : { baseUrl: opts.baseUrl, token: null };
+  const rawToken = opts.token;
   const token: () => string | null =
     typeof rawToken === 'function'
       ? () => resolveTokenValue(rawToken(), urlToken)
       : () => resolveTokenValue(rawToken, urlToken);
-  const onError = options.onError ?? reportToConsole;
-  const origin = options.origin ?? defaultOrigin(baseUrl);
+  const onError = opts.onError ?? reportToConsole;
+  const origin = opts.origin ?? defaultOrigin(baseUrl);
   let sealed = false;
   const closedClientError = () => new ActionError('closed', 'the client was closed', 'refused');
   const closedBeforeSendHttpError = () =>
     markPreSendError(new HttpError(0, 'the client was closed', null), {
       error: closedClientError(),
     });
-  const customHttp = options.http;
+  const customHttp = opts.http;
   const rawHttp: HttpTransport = customHttp
     ? (request, done) => {
         const refusal = checkRequestBeforeDispatch(request);
@@ -686,7 +709,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   let canFeed: CanFeed | null = null;
   const connection = new Connection({
     url: webSocketUrl(baseUrl, 'ws'),
-    socket: options.socket ?? webSocketFactory({ origin }),
+    socket: opts.socket ?? webSocketFactory({ origin }),
     greeting: (): AuthMessage[] => [
       {
         type: 'auth',
@@ -695,7 +718,7 @@ export function buildClient(options: ClientOptions): ClientParts {
       },
     ],
     afterGreeting: () => [...(variablesFeed?.resume() ?? [])],
-    ...(options.batchMs !== undefined ? { batchMs: options.batchMs } : {}),
+    ...(opts.batchMs !== undefined ? { batchMs: opts.batchMs } : {}),
     onError,
   });
   const batch = createBatchCoordinator(onError);
@@ -735,8 +758,8 @@ export function buildClient(options: ClientOptions): ClientParts {
       incompatible: session.incompatible,
       session: session.session,
     },
-    options.watchPeriodMs ?? WATCH_PERIOD_MS,
-    options.batchMs === undefined ? (minMs) => connection.setAutoBatchMs(minMs) : undefined,
+    opts.watchPeriodMs ?? WATCH_PERIOD_MS,
+    opts.batchMs === undefined ? (minMs) => connection.setAutoBatchMs(minMs) : undefined,
   );
   const variables = variablesFeed;
   canFeed = new CanFeed(
@@ -754,7 +777,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     session.session,
     http,
     () => session.currentTarget(),
-    options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS,
+    opts.answerTimeoutMs ?? ANSWER_TIMEOUT_MS,
     onError,
     (listener) => session.onMessages(listener),
   );
@@ -1543,7 +1566,7 @@ export function buildClient(options: ClientOptions): ClientParts {
   const parts: ClientParts = {
     client,
     baseUrl,
-    answerTimeoutMs: options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS,
+    answerTimeoutMs: opts.answerTimeoutMs ?? ANSWER_TIMEOUT_MS,
     http,
     onError,
     runControl: run,

@@ -71,6 +71,11 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   const front: Front = await connect(url, { waitForSync: true });
   const browserFront: Front = createFront();
   const partialFront: Front = createFront({ watchPeriodMs: 50 });
+  class ServerConfig {
+    baseUrl = url;
+    autoConnect = false;
+  }
+  const classFront: Front = createFront(new ServerConfig());
   const synced: FrontStatus = await front.synced({ timeoutMs: 5000 });
   const activeRunId: string | null = synced.run_id;
   const gateWrites = busGateWritesForMode('CAN1', 'rx-cut');
@@ -86,6 +91,7 @@ export async function checkVanillaSdk(url: string): Promise<void> {
   void [
     browserFront,
     partialFront,
+    classFront,
     activeRunId,
     queuedBatch,
     decodedBatch,

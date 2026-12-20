@@ -9,6 +9,7 @@ import {
   connectWithTransport,
 } from './front';
 import { ActionError } from './front-types';
+import { runInForeignRealm } from './testing/cross-realm';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
 import { httpExample } from './testing/protocol-examples';
@@ -1309,10 +1310,112 @@ describe('the front door: connect, watch, until, and initial sync', () => {
       }
     });
 
-    it('rejects URL instances and non-HTTP(S) schemes across connect/createFront/createFrontWithTransport without touching window.location or leaking secrets', async () => {
+    it('accepts class and cross-realm plain configs while ignoring inherited fields', async () => {
+      const vmJson = async (obj: Record<string, unknown>) =>
+        (await runInForeignRealm(`JSON.parse(${JSON.stringify(JSON.stringify(obj))})`)) as Record<
+          string,
+          unknown
+        >;
+      const aborted = () => {
+        const c = new AbortController();
+        c.abort();
+        return c.signal;
+      };
+      class FrontCfg {
+        baseUrl = 'http://127.0.0.1:8765/';
+        autoConnect = false;
+        label() {
+          return 'ok';
+        }
+      }
+      class ConnectCfg {
+        baseUrl = 'http://127.0.0.1:8765/';
+        signal = aborted();
+      }
+      class ConnectExtraCfg {
+        signal = aborted();
+      }
+
+      for (const fn of [createFront, createFrontWithTransport]) {
+        fn(new FrontCfg()).close();
+        fn(
+          (await vmJson({
+            baseUrl: 'http://127.0.0.1:8765/',
+            autoConnect: false,
+          })) as Parameters<typeof createFront>[0],
+        ).close();
+      }
+      await expect(connect(new ConnectCfg())).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      await expect(connect('http://127.0.0.1:8765/', new ConnectExtraCfg())).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      const vmConnectOpts = await vmJson({ baseUrl: 'http://127.0.0.1:8765/', timeoutMs: 500 });
+      vmConnectOpts['signal'] = aborted();
+      await expect(
+        connect(vmConnectOpts as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      const vmExtraOpts = await vmJson({ timeoutMs: 500 });
+      vmExtraOpts['signal'] = aborted();
+      await expect(
+        connect('http://127.0.0.1:8765/', vmExtraOpts as unknown as Record<string, never>),
+      ).rejects.toMatchObject({ code: 'aborted', outcome: 'refused' });
+
+      // Inherited config getters are never read or honored
+      let inheritedReads = 0;
+      class InheritedAutoConnect {
+        baseUrl = 'http://127.0.0.1:8765/';
+        get autoConnect() {
+          inheritedReads++;
+          return 'not-a-boolean';
+        }
+      }
+      class InheritedWaitForSync {
+        baseUrl = 'http://127.0.0.1:8765/';
+        signal = aborted();
+        get waitForSync() {
+          inheritedReads++;
+          return 'not-a-boolean';
+        }
+      }
+      createFront(
+        new InheritedAutoConnect() as unknown as Parameters<typeof createFront>[0],
+      ).close();
+      await expect(
+        connect(new InheritedWaitForSync() as unknown as Parameters<typeof connect>[0]),
+      ).rejects.toMatchObject({
+        code: 'aborted',
+        outcome: 'refused',
+      });
+      expect(inheritedReads).toBe(0);
+    });
+
+    it('rejects URL instances (same- or cross-realm), { href }, and non-HTTP(S) schemes across connect/createFront/createFrontWithTransport without touching window.location or leaking secrets', async () => {
       const badUrlObj = new URL(
         'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj',
       );
+      const foreignUrlLike = await runInForeignRealm(`
+        (() => {
+          class ForeignURL { get href() { return 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj'; } }
+          Object.defineProperty(ForeignURL.prototype, 'href', { enumerable: false });
+          return new ForeignURL();
+        })()
+      `);
+      const badHrefObj = {
+        href: 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj',
+      };
+      const badInputs = [
+        badUrlObj,
+        Object.assign(new URL(badUrlObj.href), { baseUrl: 'http://127.0.0.1:8765/' }),
+        foreignUrlLike,
+        badHrefObj,
+      ];
       const checkInvalid = (error: unknown) => {
         expect(error).toBeInstanceOf(ActionError);
         expect(error).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
@@ -1332,23 +1435,6 @@ describe('the front door: connect, watch, until, and initial sync', () => {
           expect(msg).not.toContain(secret);
         }
       };
-
-      // Node (no window)
-      await expect(connect(badUrlObj as unknown as string)).rejects.toSatisfy(
-        (err: unknown) => (checkInvalid(err), true),
-      );
-      await expect(
-        connect('http://127.0.0.1:8765/', badUrlObj as unknown as Record<string, never>),
-      ).rejects.toSatisfy((err: unknown) => (checkInvalid(err), true));
-      for (const fn of [createFront, createFrontWithTransport]) {
-        let caught: unknown;
-        try {
-          fn(badUrlObj as unknown as Parameters<typeof createFront>[0]);
-        } catch (error) {
-          caught = error;
-        }
-        checkInvalid(caught);
-      }
 
       // Simulated browser with window.location and sessionStorage: zero fetch/WS calls must happen
       const globalRecord = globalThis as unknown as {
@@ -1380,17 +1466,22 @@ describe('the front door: connect, watch, until, and initial sync', () => {
           }
         };
 
-        await expect(connect(badUrlObj as unknown as string)).rejects.toSatisfy(
-          (err: unknown) => (checkInvalid(err), true),
-        );
-        for (const fn of [createFront, createFrontWithTransport]) {
-          let caught: unknown;
-          try {
-            fn(badUrlObj as unknown as Parameters<typeof createFront>[0]);
-          } catch (error) {
-            caught = error;
+        for (const bad of badInputs) {
+          await expect(connect(bad as unknown as string)).rejects.toSatisfy(
+            (err: unknown) => (checkInvalid(err), true),
+          );
+          await expect(
+            connect('http://127.0.0.1:8765/', bad as unknown as Record<string, never>),
+          ).rejects.toSatisfy((err: unknown) => (checkInvalid(err), true));
+          for (const fn of [createFront, createFrontWithTransport]) {
+            let caught: unknown;
+            try {
+              fn(bad as unknown as Parameters<typeof createFront>[0]);
+            } catch (error) {
+              caught = error;
+            }
+            checkInvalid(caught);
           }
-          checkInvalid(caught);
         }
 
         // Non-HTTP(S) schemes must fail cleanly with ActionError and never echo secrets
