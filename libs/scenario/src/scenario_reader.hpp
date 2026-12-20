@@ -692,7 +692,8 @@ private:
     void read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action);
     bool read_condition_tolerance(const YamlNode& node, double& tolerance_out);
     std::optional<control::Availability> read_condition_availability(const YamlNode& node, const std::string& lhs_text);
-    bool read_rhs_variable(const YamlNode& var_node, std::optional<std::size_t> lhs_variable,
+    bool check_ordered_numeric_variable(Compare op, const ScenarioVariable& var, const YamlNode* node, std::size_t line);
+    bool read_rhs_variable(const YamlNode& var_node, Compare op, std::optional<std::size_t> lhs_variable,
                            const std::string& lhs_text, const std::string& what, const std::string& prefix,
                            StepReadState& state, std::optional<std::size_t>& rhs_out, std::string& rhs_text_out);
 

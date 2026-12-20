@@ -1119,4 +1119,107 @@ TEST_CASE(scenario_absent_lhs_condition_syntax_and_strict_verdict)
         CHECK(runGtMixed.steps[0].status == StepStatus::Skipped);
         CHECK(runGtMixed.steps[1].status == StepStatus::Passed);
     }
+
+    // 5. P2-03: Ordered comparisons reject resolved Bool/Enum RHS even when LHS is absent
+    //    (symmetric with bound LHS), while preserving eq/ne, numeric/all-absent controls, and standalone.
+    {
+        ScenarioContext dynCtx = ctx;
+        dynCtx.dynamic = true;
+
+        // Reversed pair: absent LHS vs bound Bool LHS produce symmetric scenario-value errors; standalone never guesses.
+        for (const auto& [cond, needle] : std::vector<std::pair<std::string, std::string>>{
+                 {"{ Body.boost: { gt: { variable: Door.lamp } } }", "gt compares numbers, and Door.lamp is a bool: use eq or ne"},
+                 {"{ Door.lamp: { lt: { variable: Body.boost } } }", "lt compares numbers, and Door.lamp is a bool: use eq or ne"},
+                 {"{ Body.boost: { ge: { variable: Door.mode } } }", "ge compares numbers, and Door.mode is an enum: use eq or ne"},
+                 {"{ Body.boost: { near: { variable: Door.lamp }, tolerance: 1 } }",
+                  "near compares numbers, and Door.lamp is a bool: use eq or ne"},
+                 {"{ Body.boost: { eq: { variable: Door.level }, lt: { variable: Door.mode } } }",
+                  "lt compares numbers, and Door.mode is an enum: use eq or ne"},
+             })
+        {
+            const std::string yaml = kHead + "  - expect: " + cond + "\n  - expect: { Body.level: 0 }\n";
+            CHECK_EQ(error_count(check_scenario_standalone(yaml)), std::size_t{0});
+            for (const ScenarioContext* runCtx : {&ctx, &dynCtx})
+            {
+                const ScenarioRead r = read_scenario(yaml, cat, *runCtx);
+                CHECK(!r.scenario.has_value());
+                CHECK_EQ(error_count(r), std::size_t{1});
+                CHECK(has_finding(r, Severity::Error, "scenario-value", 3, needle));
+                CHECK(!check_passed(r, false));
+                CHECK(!check_passed(r, true));
+            }
+        }
+
+        // Absent-LHS ordered non-numeric RHS reports at var_node (with column and path).
+        const ScenarioRead rhsLoc = read_scenario(
+            kHead + "  - expect: { Body.boost: { gt: { variable: Door.lamp } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        const auto errIt = std::find_if(rhsLoc.findings.begin(), rhsLoc.findings.end(),
+                                        [](const Finding& f) { return f.severity == Severity::Error; });
+        CHECK(errIt != rhsLoc.findings.end());
+        if (errIt != rhsLoc.findings.end())
+        {
+            CHECK_EQ(errIt->line, std::size_t{3});
+            CHECK(errIt->column > 0);
+            CHECK(!errIt->path.empty());
+        }
+
+        // near preserves existing tolerance validation alongside the ordered-type error.
+        const ScenarioRead nearBadTol = read_scenario(
+            kHead +
+                "  - expect: { Body.boost: { near: { variable: Door.lamp }, tolerance: -1 } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!nearBadTol.scenario.has_value());
+        CHECK_EQ(error_count(nearBadTol), std::size_t{2});
+        CHECK(has_finding(nearBadTol, Severity::Error, "value", 3, "not negative"));
+        CHECK(has_finding(nearBadTol, Severity::Error, "scenario-value", 3,
+                          "near compares numbers, and Door.lamp is a bool: use eq or ne"));
+
+        // Bound-LHS + bound-RHS keeps its single existing type-mismatch error without duplication.
+        const ScenarioRead boundMismatch = read_scenario(
+            kHead + "  - expect: { Body.level: { gt: { variable: Door.lamp } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!boundMismatch.scenario.has_value());
+        CHECK_EQ(error_count(boundMismatch), std::size_t{1});
+        CHECK(has_finding(boundMismatch, Severity::Error, "scenario-value", 3, "cannot compare with Door.lamp (bool)"));
+
+        // Ramp beside-expect with ordered non-numeric RHS under absent LHS is rejected pre-run (0 writes).
+        const std::string rampYaml = kHead +
+                                     "  - ramp: { Body.level: { from: 0, to: 10, over_ms: 40 } }\n"
+                                     "    expect: { Body.boost: { gt: { variable: Door.lamp } } }\n"
+                                     "  - after_ms: 10\n"
+                                     "    expect: { Body.level: 10 }\n";
+        for (const ScenarioContext* runCtx : {&ctx, &dynCtx})
+        {
+            const ScenarioRead r = read_scenario(rampYaml, cat, *runCtx);
+            CHECK(!r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{1});
+            CHECK(has_finding(r, Severity::Error, "scenario-value", 4,
+                              "gt compares numbers, and Door.lamp is a bool: use eq or ne"));
+            CHECK(!check_passed(r, false));
+            CHECK(!check_passed(r, true));
+        }
+
+        // Valid controls: eq/ne with Bool/Enum keep Warning scenario-mixed-absent; all-absent ordered keeps Note.
+        for (const char* eqCond : {"{ eq: { variable: Door.lamp } }", "{ ne: { variable: Door.lamp } }",
+                                   "{ eq: { variable: Door.mode } }", "{ ne: { variable: Door.mode } }"})
+        {
+            const ScenarioRead r = read_scenario(
+                kHead + "  - expect: { Body.boost: " + eqCond + " }\n  - expect: { Body.level: 0 }\n", cat, ctx);
+            CHECK(r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{0});
+            CHECK(has_finding(r, Severity::Warning, "scenario-mixed-absent", 3));
+            CHECK(check_passed(r, false));
+            CHECK(!check_passed(r, true));
+        }
+        const ScenarioRead gtAllAbsent = read_scenario(
+            kHead + "  - expect: { Body.boost: { gt: { variable: Door.boost } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(gtAllAbsent.scenario.has_value());
+        CHECK_EQ(error_count(gtAllAbsent), std::size_t{0});
+        CHECK(has_finding(gtAllAbsent, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(!has_finding(gtAllAbsent, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(check_passed(gtAllAbsent, true));
+    }
 }

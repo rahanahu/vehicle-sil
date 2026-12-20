@@ -15,6 +15,37 @@
 
 namespace vehicle_sil::scenario::reader {
 
+namespace {
+
+bool is_ordered_compare(Compare op) noexcept { return op != Compare::Eq && op != Compare::Ne; }
+
+bool is_numeric_type(control::ValueType type) noexcept
+{
+    return type == control::ValueType::Integer || type == control::ValueType::Real;
+}
+
+} // namespace
+
+bool Reader::check_ordered_numeric_variable(Compare op, const ScenarioVariable& var, const YamlNode* node,
+                                            std::size_t line)
+{
+    if (!is_ordered_compare(op) || is_numeric_type(var.type))
+    {
+        return true;
+    }
+    const std::string msg = std::string(compare_name(op)) + " compares numbers, and " + var.text + " is " +
+                            (var.type == control::ValueType::Bool ? "a bool" : "an enum") + ": use eq or ne";
+    if (node != nullptr)
+    {
+        error_at("scenario-value", *node, msg);
+    }
+    else
+    {
+        error("scenario-value", line, msg);
+    }
+    return false;
+}
+
 bool Reader::parse_unbound_variable_ref_map(const YamlNode& map_node, Compare op, const std::string& lhs_name,
                                             const std::string& key, bool emit_errors, const ScenarioVariable* lhs_var,
                                             UnboundConditionEntry& entry, const YamlNode*& var_node_out)
@@ -279,8 +310,7 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
         if (part.is_mapping())
         {
             const bool orderedOnNonNumeric =
-                lhs_var != nullptr && *op != Compare::Eq && *op != Compare::Ne &&
-                (lhs_var->type == control::ValueType::Bool || lhs_var->type == control::ValueType::Enum);
+                lhs_var != nullptr && is_ordered_compare(*op) && !is_numeric_type(lhs_var->type);
             const YamlNode* varNode = nullptr;
             const bool refOk = parse_unbound_variable_ref_map(part, *op, lhs_name, key,
                                                               emit_errors && !orderedOnNonNumeric, lhs_var, entry,
@@ -387,7 +417,7 @@ const std::string* Reader::reference_name(const YamlNode& var_node, const std::s
     return &rawText;
 }
 
-bool Reader::read_rhs_variable(const YamlNode& var_node, std::optional<std::size_t> lhs_variable,
+bool Reader::read_rhs_variable(const YamlNode& var_node, Compare op, std::optional<std::size_t> lhs_variable,
                                const std::string& lhs_text, const std::string& what, const std::string& prefix,
                                StepReadState& state, std::optional<std::size_t>& rhs_out, std::string& rhs_text_out)
 {
@@ -423,13 +453,17 @@ bool Reader::read_rhs_variable(const YamlNode& var_node, std::optional<std::size
     const ScenarioVariable& rhsVar = scenario_.variables[*rhs];
     if (untyped)
     {
+        if (!is_standalone() && !check_ordered_numeric_variable(op, rhsVar, &var_node, var_node.location.line))
+        {
+            return false;
+        }
         rhs_out = *rhs;
         rhs_text_out = rhsVar.text;
         return true;
     }
     const ScenarioVariable& lhsVar = scenario_.variables[*lhs_variable];
-    const bool lhsNumeric = lhsVar.type == control::ValueType::Integer || lhsVar.type == control::ValueType::Real;
-    const bool rhsNumeric = rhsVar.type == control::ValueType::Integer || rhsVar.type == control::ValueType::Real;
+    const bool lhsNumeric = is_numeric_type(lhsVar.type);
+    const bool rhsNumeric = is_numeric_type(rhsVar.type);
     if (lhsNumeric != rhsNumeric || (!lhsNumeric && lhsVar.type != rhsVar.type))
     {
         error_at("scenario-value", var_node,
@@ -531,7 +565,6 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
             }
         }
         const bool untyped = !v || is_standalone();
-        const control::ValueType lhsType = v ? scenario_.variables[*v].type : control::ValueType::Real;
         const std::string lhsText = v ? scenario_.variables[*v].text : name;
 
         const UnboundConditionEntry parsed =
@@ -610,12 +643,9 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
         std::set<const YamlNode*> visitedRefNodes;
         for (const UnboundComparison& cmp : parsed.comparisons)
         {
-            const bool ordered = cmp.op != Compare::Eq && cmp.op != Compare::Ne;
-            if (!untyped && ordered && (lhsType == control::ValueType::Bool || lhsType == control::ValueType::Enum))
+            const bool ordered = is_ordered_compare(cmp.op);
+            if (!untyped && !check_ordered_numeric_variable(cmp.op, scenario_.variables[*v], nullptr, cmp.line))
             {
-                error("scenario-value", cmp.line,
-                      cmp.key + " compares numbers, and " + lhsText + " is " +
-                          (lhsType == control::ValueType::Bool ? "a bool" : "an enum") + ": use eq or ne");
                 good = false;
                 continue;
             }
@@ -632,7 +662,7 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
                 std::string rhsText;
                 const std::size_t absentBefore = state.absent.size();
                 if (cmp.rhs_node == nullptr ||
-                    !read_rhs_variable(*cmp.rhs_node, v, lhsText, what, prefix, state, rhsIdx, rhsText))
+                    !read_rhs_variable(*cmp.rhs_node, cmp.op, v, lhsText, what, prefix, state, rhsIdx, rhsText))
                 {
                     good = false;
                     continue;
@@ -706,7 +736,8 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
                 }
                 std::optional<std::size_t> rhsIdx;
                 std::string rhsText;
-                (void)read_rhs_variable(*ref->value, v, lhsText, "the value", name + ": ", state, rhsIdx, rhsText);
+                (void)read_rhs_variable(*ref->value, Compare::Eq, v, lhsText, "the value", name + ": ", state, rhsIdx,
+                                        rhsText);
             }
             continue;
         }
