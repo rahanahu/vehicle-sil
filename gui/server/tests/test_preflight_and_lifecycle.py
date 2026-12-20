@@ -1116,7 +1116,6 @@ def test_followup_1a_cancelled_probe_reaps_child_never_caches_stale_and_concurre
     started_marker = tmp_path / "b_started.marker"
     b_run_count = tmp_path / "b_runs.txt"
     c_probe_count = tmp_path / "c_probes.txt"
-    no_ctrl = ",".join(f for f in REQUIRED_FEATURES if f != "control-server")
 
     def write_conforming(path: Path, *, count_file: Path | None = None) -> None:
         hook = ""
@@ -1576,6 +1575,194 @@ print('CLI_OK')
     assert r6.returncode == 0 and "CLI_OK" in r6.stdout, (r6.stdout, r6.stderr)
     assert "Traceback" not in r6.stderr
     assert r6.stderr.count("vehicle-sil-gui: error: the GUI server cannot start:") == 1
+
+    # 7. B1 regression: failed explicit BAD (valid pb + corrupt rpc) -> unset env -> control.load() and CLI
+    # MUST refuse with StartupError(code='stubs-conflict'), never mixing (BAD.pb, temp.rpc) or creating temp dirs.
+    bad_half = tmp_path / "bad_half"
+    bad_v1 = bad_half / "vehicle_sil" / "control" / "v1"
+    bad_v1.mkdir(parents=True)
+    pb_src = (stubs_a / "vehicle_sil" / "control" / "v1" / "control_pb2.py").read_text(encoding="utf-8")
+    (bad_v1 / "control_pb2.py").write_text(pb_src + '\n_BAD_HALF_MARKER = "FROM_BAD_DIR"\n', encoding="utf-8")
+    (bad_v1 / "control_pb2_grpc.py").write_text('raise RuntimeError("corrupt rpc stub")\n', encoding="utf-8")
+    b1_tmp = tmp_path / "b1_tmp"
+    b1_tmp.mkdir()
+    r7 = run_py(
+        f"""
+import os, sys, tempfile
+from pathlib import Path
+from vehicle_sil_gui import cli_app, control
+from vehicle_sil_gui.preflight import StartupError
+
+tempfile.tempdir = {str(b1_tmp)!r}
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(bad_half)!r}
+try:
+    control.load()
+    raise SystemExit('expected stubs-stale on bad_half')
+except StartupError as e:
+    assert e.code == 'stubs-stale', e.code
+
+assert 'vehicle_sil.control.v1.control_pb2' in sys.modules
+assert 'vehicle_sil.control.v1.control_pb2_grpc' not in sys.modules
+
+# Unset VEHICLE_SIL_CONTROL_STUBS: MUST refuse with stubs-conflict (never mix BAD.pb + temp.rpc)
+os.environ.pop('VEHICLE_SIL_CONTROL_STUBS', None)
+for _ in range(2):
+    try:
+        control.load()
+        raise SystemExit('expected stubs-conflict when env unset after partial import')
+    except StartupError as e:
+        assert e.code == 'stubs-conflict', e.code
+        assert 'control_pb2' in str(e), str(e)
+        assert str(Path({str(bad_half)!r}).resolve()) in str(e), str(e)
+        msg = str(e).lower()
+        assert 'new python process' in msg or 'restart' in msg, str(e)
+assert 'vehicle_sil.control.v1.control_pb2_grpc' not in sys.modules
+assert list(Path({str(b1_tmp)!r}).iterdir()) == []
+
+# CLI also exits 2 before bind() on partial-load conflict with env unset
+bound = []
+cli_app.bind = lambda port: (bound.append(port), (_ for _ in ()).throw(AssertionError('bind called')))
+rc = cli_app.main(['--no-browser', '--json', '--root', {str(tmp_path)!r}])
+assert rc == 2 and bound == [], (rc, bound)
+print('OK_7')
+""",
+    )
+    assert r7.returncode == 0 and "OK_7" in r7.stdout, (r7.stdout, r7.stderr)
+    assert "Traceback" not in r7.stderr
+    assert r7.stderr.count("vehicle-sil-gui: error: the GUI server cannot start:") == 1
+
+    # 8. Adjacent default-unset provenance checks:
+    # (a) rpc-only pre-load refuses with stubs-conflict without importing pb or creating temp dirs;
+    # (b) split-origin pair (pb from A, rpc from B) refuses with stubs-conflict without caching;
+    # (c) post-import origin mismatch on freshly generated temp dir refuses with stubs-conflict and cleans up temp dir;
+    # (d) fixing corrupt rpc in the SAME directory bad_recoverable recovers cleanly.
+    r8a = run_py(
+        f"""
+import sys, tempfile, types
+from pathlib import Path
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+tmp_dir = Path({str(b1_tmp)!r})
+tempfile.tempdir = str(tmp_dir)
+rpc_mod = types.ModuleType('vehicle_sil.control.v1.control_pb2_grpc')
+rpc_mod.__file__ = str(Path({str(stubs_a)!r}) / 'vehicle_sil/control/v1/control_pb2_grpc.py')
+sys.modules['vehicle_sil.control.v1.control_pb2_grpc'] = rpc_mod
+
+try:
+    control.load()
+    raise SystemExit('expected stubs-conflict on rpc-only pre-load')
+except StartupError as e:
+    assert e.code == 'stubs-conflict', e.code
+    assert 'control_pb2_grpc' in str(e), str(e)
+assert 'vehicle_sil.control.v1.control_pb2' not in sys.modules
+assert list(tmp_dir.iterdir()) == []
+print('OK_8A')
+""",
+    )
+    assert r8a.returncode == 0 and "OK_8A" in r8a.stdout, (r8a.stdout, r8a.stderr)
+
+    r8b = run_py(
+        f"""
+import importlib, sys, tempfile, types
+from pathlib import Path
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+tmp_dir = Path({str(b1_tmp)!r})
+tempfile.tempdir = str(tmp_dir)
+sys.path.insert(0, {str(stubs_a)!r})
+importlib.import_module('vehicle_sil.control.v1.control_pb2')
+sys.path.remove({str(stubs_a)!r})
+
+rpc_mod = types.ModuleType('vehicle_sil.control.v1.control_pb2_grpc')
+rpc_mod.__file__ = str(Path({str(stubs_b_valid)!r}) / 'vehicle_sil/control/v1/control_pb2_grpc.py')
+sys.modules['vehicle_sil.control.v1.control_pb2_grpc'] = rpc_mod
+
+for _ in range(2):
+    try:
+        control.load()
+        raise SystemExit('expected stubs-conflict on split-origin pre-loaded pair')
+    except StartupError as e:
+        assert e.code == 'stubs-conflict', e.code
+        assert str(Path({str(stubs_a)!r}).resolve()) in str(e) and str(Path({str(stubs_b_valid)!r}).resolve()) in str(e), str(e)
+assert list(tmp_dir.iterdir()) == []
+print('OK_8B')
+""",
+    )
+    assert r8b.returncode == 0 and "OK_8B" in r8b.stdout, (r8b.stdout, r8b.stderr)
+
+    post_tmp = tmp_path / "post_origin_tmp"
+    post_tmp.mkdir()
+    r8c = run_py(
+        f"""
+import importlib, tempfile, types
+from pathlib import Path
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+tmp_dir = Path({str(post_tmp)!r})
+tempfile.tempdir = str(tmp_dir)
+real_import = control.importlib.import_module
+def redirected_import(name):
+    mod = real_import(name)
+    if name == 'vehicle_sil.control.v1.control_pb2_grpc':
+        wrong = types.ModuleType(name)
+        wrong.__file__ = str(Path({str(stubs_a)!r}) / 'vehicle_sil/control/v1/control_pb2_grpc.py')
+        return wrong
+    return mod
+
+control.importlib.import_module = redirected_import
+try:
+    control.load()
+    raise SystemExit('expected stubs-conflict on post-import origin mismatch for generated temp dir')
+except StartupError as e:
+    assert e.code == 'stubs-conflict', e.code
+    assert 'control_pb2_grpc' in str(e), str(e)
+assert list(tmp_dir.iterdir()) == [], list(tmp_dir.iterdir())
+print('OK_8C')
+""",
+    )
+    assert r8c.returncode == 0 and "OK_8C" in r8c.stdout, (r8c.stdout, r8c.stderr)
+
+    recoverable = tmp_path / "recoverable_dir"
+    rec_v1 = recoverable / "vehicle_sil" / "control" / "v1"
+    rec_v1.mkdir(parents=True)
+    (rec_v1 / "control_pb2.py").write_bytes((stubs_a / "vehicle_sil/control/v1/control_pb2.py").read_bytes())
+    (rec_v1 / "control_pb2_grpc.py").write_text('raise RuntimeError("broken rpc")\n', encoding="utf-8")
+    valid_rpc_bytes = (stubs_a / "vehicle_sil/control/v1/control_pb2_grpc.py").read_bytes()
+    r8d = run_py(
+        f"""
+import os
+from pathlib import Path
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+rec = Path({str(recoverable)!r})
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = str(rec)
+try:
+    control.load()
+    raise SystemExit('expected stubs-stale before rpc fix')
+except StartupError as e:
+    assert e.code == 'stubs-stale', e.code
+
+# Fix rpc in the SAME directory -> coherent load succeeds!
+(rec / 'vehicle_sil/control/v1/control_pb2_grpc.py').write_bytes({valid_rpc_bytes!r})
+lib = control.load()
+assert Path(lib.pb.__file__).resolve().parent == Path(lib.rpc.__file__).resolve().parent
+print('OK_8D')
+""",
+    )
+    assert r8d.returncode == 0 and "OK_8D" in r8d.stdout, (r8d.stdout, r8d.stderr)
+
+    # 9. launcher_compat rejects non-int JSON schema values (True, 1.0) cleanly.
+    from vehicle_sil_gui.launcher_compat import check_version_payload
+    for bad_schema in (True, 1.0):
+        ver, probs = check_version_payload(
+            {"vehicle_sil_launch": bad_schema, "vehicle_sil": "0.13.0", "features": list(REQUIRED_FEATURES)},
+            "fake_launch",
+        )
+        assert ver is None and probs and probs[0]["code"] == "launcher-malformed", (bad_schema, ver, probs)
 
 
 @pytest.mark.parametrize(("err_no", "err_name"), [(errno.ENOSPC, "ENOSPC"), (errno.EACCES, "EACCES")])

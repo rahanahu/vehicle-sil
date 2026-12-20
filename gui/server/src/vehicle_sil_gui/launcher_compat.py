@@ -54,9 +54,11 @@ def check_version_payload(
 
     Returns `(version_dict_or_none, problems)` where an empty `problems` list means compatible.
     """
+    schema = payload.get("vehicle_sil_launch") if isinstance(payload, dict) else None
     if (
         not isinstance(payload, dict)
-        or payload.get("vehicle_sil_launch") != VERSION_SCHEMA
+        or type(schema) is not int
+        or schema != VERSION_SCHEMA
         or not isinstance(payload.get("features"), list)
     ):
         return None, [

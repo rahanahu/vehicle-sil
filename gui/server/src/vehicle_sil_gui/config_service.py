@@ -805,7 +805,7 @@ class ConfigService:
                 cache.get(key) is not entry
                 or entry.launcher_path != self.launcher.path
                 or self.launcher.stamp is None
-            or entry.launcher_stamp != self.launcher.stamp
+                or entry.launcher_stamp != self.launcher.stamp
             ):
                 return None
         return list(entry.items)
@@ -867,7 +867,7 @@ class ConfigService:
                 or entry.trace_env != os.environ.get("VEHICLE_SIL_TRACE")
                 or entry.launcher_path != self.launcher.path
                 or self.launcher.stamp is None
-            or entry.launcher_stamp != self.launcher.stamp
+                or entry.launcher_stamp != self.launcher.stamp
             ):
                 return None
         guard = pre_launch_hot_guard(manual=tuple(manual))
@@ -907,6 +907,8 @@ class ConfigService:
             return
         launcher_path = self.launcher.path
         launcher_stamp = self.launcher.stamp
+        if launcher_stamp is None:
+            return
         after_version = await self.read_version(relative)
         if (
             after_version != checked_version

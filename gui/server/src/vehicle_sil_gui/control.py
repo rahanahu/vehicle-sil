@@ -143,19 +143,25 @@ def _module_origin(mod: object) -> Path | None:
         return Path(raw)
 
 
-def _matches_expected_file(mod: object, expected: Path) -> bool:
-    origin = _module_origin(mod)
-    if origin is None:
-        return False
+def _same_path(left: Path, right: Path) -> bool:
     try:
-        if origin.exists() and expected.exists():
-            return os.path.samefile(origin, expected)
+        if left.exists() and right.exists():
+            return os.path.samefile(left, right)
     except OSError:
         pass
     try:
-        return os.path.normcase(str(origin)) == os.path.normcase(str(expected.resolve()))
+        return os.path.normcase(str(left.resolve())) == os.path.normcase(str(right.resolve()))
     except OSError:
         return False
+
+
+def _same_directory(left: Path | None, right: Path | None) -> bool:
+    return left is not None and right is not None and _same_path(left, right)
+
+
+def _matches_expected_file(mod: object, expected: Path) -> bool:
+    origin = _module_origin(mod)
+    return origin is not None and _same_path(origin, expected)
 
 
 def _stubs_match_directory(pb: object, rpc: object, directory: Path) -> bool:
@@ -167,15 +173,48 @@ def _stubs_match_directory(pb: object, rpc: object, directory: Path) -> bool:
     )
 
 
-def _stubs_conflict_error(explicit: str, stubs: Path, mod_name: str, existing: object) -> StartupError:
+def _stubs_conflict_error(
+    explicit: str | None,
+    stubs: Path | None,
+    mod_name: str,
+    existing: object,
+) -> StartupError:
     origin = _module_origin(existing)
     origin_text = str(origin) if origin is not None else "another location"
+    if explicit is not None:
+        return StartupError(
+            f"cannot switch Control API stubs to {STUBS_VARIABLE}={explicit} in this Python process: "
+            f"{mod_name} was already loaded from {origin_text} (protobuf registers one stub set per process)",
+            target=f"{STUBS_VARIABLE} ({explicit})",
+            detected=f"already loaded from {origin_text}",
+            required=f"stubs from {stubs}",
+            steps=python_steps("stubs-conflict"),
+            code="stubs-conflict",
+        )
+    required = f"stubs from {stubs}" if stubs is not None else "both Control API stub modules from the same directory"
     return StartupError(
-        f"cannot switch Control API stubs to {STUBS_VARIABLE}={explicit} in this Python process: "
+        f"cannot load Control API stubs from proto/ in this Python process: "
         f"{mod_name} was already loaded from {origin_text} (protobuf registers one stub set per process)",
-        target=f"{STUBS_VARIABLE} ({explicit})",
+        target=f"{mod_name} ({STUBS_VARIABLE} unset)",
         detected=f"already loaded from {origin_text}",
-        required=f"stubs from {stubs}",
+        required=required,
+        steps=python_steps("stubs-conflict"),
+        code="stubs-conflict",
+    )
+
+
+def _split_stubs_conflict_error(existing_pb: object, existing_rpc: object) -> StartupError:
+    pb_origin = _module_origin(existing_pb)
+    rpc_origin = _module_origin(existing_rpc)
+    pb_text = str(pb_origin) if pb_origin is not None else "an unknown location"
+    rpc_text = str(rpc_origin) if rpc_origin is not None else "an unknown location"
+    return StartupError(
+        "cannot reuse already-loaded Control API stubs in this Python process: "
+        f"{_PB_MODULE} ({pb_text}) and {_RPC_MODULE} ({rpc_text}) are not from the same directory "
+        "(protobuf registers one stub set per process)",
+        target=f"{_PB_MODULE}, {_RPC_MODULE}",
+        detected=f"{_PB_MODULE} from {pb_text}; {_RPC_MODULE} from {rpc_text}",
+        required="both Control API stub modules from the same directory",
         steps=python_steps("stubs-conflict"),
         code="stubs-conflict",
     )
@@ -263,10 +302,21 @@ def _load(explicit: str | None) -> Library:
         existing_pb = sys.modules.get(_PB_MODULE)
         existing_rpc = sys.modules.get(_RPC_MODULE)
         if existing_pb is not None and existing_rpc is not None:
-            origin = _module_origin(existing_pb)
-            where = str(origin.parents[3]) if origin is not None and len(origin.parents) >= 4 else "loaded stubs"
+            pb_origin = _module_origin(existing_pb)
+            rpc_origin = _module_origin(existing_rpc)
+            if not _same_directory(
+                pb_origin.parent if pb_origin is not None else None,
+                rpc_origin.parent if rpc_origin is not None else None,
+            ):
+                raise _split_stubs_conflict_error(existing_pb, existing_rpc)
+            where = str(pb_origin.parents[3]) if pb_origin is not None and len(pb_origin.parents) >= 4 else "loaded stubs"
             check_stubs(existing_pb, existing_rpc, where=where)
             return Library(grpc, existing_pb, existing_rpc)
+        if existing_pb is not None or existing_rpc is not None:
+            loaded_name, loaded_mod = (
+                (_PB_MODULE, existing_pb) if existing_pb is not None else (_RPC_MODULE, existing_rpc)
+            )
+            raise _stubs_conflict_error(None, None, loaded_name, loaded_mod)
     stubs, made = _stubs_directory(explicit)
     pb, rpc = _import_stubs(stubs, made, explicit)
     check_stubs(pb, rpc, where=str(stubs) if not made else "the stubs made from proto/")
@@ -326,9 +376,11 @@ def _stubs_directory(explicit: str | None) -> tuple[Path, bool]:
 
 def _import_stubs(stubs: Path, made: bool, explicit: str | None) -> tuple[Any, Any]:
     # One process holds one set of stubs (protobuf registers the proto file once).
-    # When an explicit directory is requested, verify both pb and rpc origins against it before and after
-    # import so a previously loaded set from another directory is never silently reused.
-    if explicit is not None:
+    # Verify both pb and rpc origins against `stubs` before and after import (for both explicit
+    # directories and freshly generated repo temp directories) so a previously loaded set or half
+    # from another directory is never silently reused or mixed.
+    added_to_path = False
+    try:
         for mod_name, rel_path in _STUB_MODULES:
             existing = sys.modules.get(mod_name)
             if existing is not None and not _matches_expected_file(existing, stubs / rel_path):
@@ -337,28 +389,29 @@ def _import_stubs(stubs: Path, made: bool, explicit: str | None) -> tuple[Any, A
         existing_rpc = sys.modules.get(_RPC_MODULE)
         if existing_pb is not None and existing_rpc is not None:
             return existing_pb, existing_rpc
-    sys.path.insert(0, str(stubs))
-    importlib.invalidate_caches()
-    try:
-        pb = importlib.import_module(_PB_MODULE)
-        rpc = importlib.import_module(_RPC_MODULE)
-    except Exception as e:
-        where = f"{STUBS_VARIABLE}={explicit}" if explicit else "the stubs made from proto/"
-        raise StartupError(f"the Control API stubs of {where} cannot be loaded ({type(e).__name__}: {e}): they "
-                           "do not match the installed protobuf/grpcio or this version's proto file",
-                           target=f"{_PB_MODULE} ({stubs})", steps=python_steps("stale-stubs" if explicit else
-                                                                               "generate"),
-                           code="stubs-stale") from e
-    finally:
-        with contextlib.suppress(ValueError):
-            sys.path.remove(str(stubs))
-        if made:
-            shutil.rmtree(stubs, ignore_errors=True)
-    if explicit is not None:
+        sys.path.insert(0, str(stubs))
+        added_to_path = True
+        importlib.invalidate_caches()
+        try:
+            pb = importlib.import_module(_PB_MODULE)
+            rpc = importlib.import_module(_RPC_MODULE)
+        except Exception as e:
+            where = f"{STUBS_VARIABLE}={explicit}" if explicit else "the stubs made from proto/"
+            raise StartupError(f"the Control API stubs of {where} cannot be loaded ({type(e).__name__}: {e}): they "
+                               "do not match the installed protobuf/grpcio or this version's proto file",
+                               target=f"{_PB_MODULE} ({stubs})", steps=python_steps("stale-stubs" if explicit else
+                                                                                   "generate"),
+                               code="stubs-stale") from e
         for mod_name, rel_path, mod in ((_PB_MODULE, _PB_REL, pb), (_RPC_MODULE, _RPC_REL, rpc)):
             if not _matches_expected_file(mod, stubs / rel_path):
                 raise _stubs_conflict_error(explicit, stubs, mod_name, mod)
-    return pb, rpc
+        return pb, rpc
+    finally:
+        if added_to_path:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(str(stubs))
+        if made:
+            shutil.rmtree(stubs, ignore_errors=True)
 
 
 class _ProbeChannel:
