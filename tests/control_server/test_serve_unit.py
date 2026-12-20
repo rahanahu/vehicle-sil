@@ -7141,5 +7141,630 @@ sys.exit(0)
                 launch.stop(timeout=scaled(5.0))
 
 
+class ScenarioAttributionAndStopIdValidationUnitTest(unittest.TestCase):
+    """T17 (dynamic scenario passed-result misattribution) and T18 (stop command ID validation) regression tests."""
+
+    def test_t17_real_subprocess_scenario_repro_both_arrival_orders_and_recovery(self) -> None:
+        from vehicle_sil_control.protocol import (
+            REASON_REPLY_TIMEOUT_UNKNOWN,
+            REASON_SCENARIO_CHECK_FAILED,
+        )
+
+        child_script = """
+import json, os, sys
+
+summary_path = sys.argv[1]
+order = sys.argv[2]  # "late_passed_before_refusal" or "refusal_before_late_passed"
+
+seq = 0
+def emit(obj):
+    global seq
+    obj["seq"] = seq
+    seq += 1
+    sys.stdout.buffer.write((json.dumps(obj, separators=(",", ":")) + "\\n").encode("ascii"))
+    sys.stdout.buffer.flush()
+
+emit({"event": "hello", "t_ms": 0, "vehicle_sil_events": 4, "launcher": "t17child00000001"})
+emit({"event": "status", "t_ms": 1, "id": None, "launcher_state": "ready"})
+
+received_ids = []
+bad_frames = 0
+held_a = None
+run_id = None
+
+for raw in sys.stdin.buffer:
+    if not raw.endswith(b"\\n"):
+        bad_frames += 1
+        continue
+    try:
+        cmd = json.loads(raw.decode("ascii"))
+    except ValueError:
+        bad_frames += 1
+        continue
+    cid = cmd.get("id")
+    received_ids.append(cid)
+    cname = cmd.get("command")
+    if cname == "run":
+        run_id = "t17-run-1"
+        emit({"event": "run_start", "t_ms": 2, "run": run_id, "id": cid})
+    elif cname == "run_scenario":
+        yaml_text = cmd.get("yaml", "")
+        if "scenario-A" in yaml_text:
+            # Withhold reply so caller times out on explicit id=2.
+            held_a = cid
+        elif "invalid-B" in yaml_text:
+            def emit_late_a():
+                emit({
+                    "event": "scenario_start", "t_ms": 10, "run": run_id,
+                    "id": held_a, "scenario_id": 1, "scenario": {"file": "<inline-A>", "steps": 1},
+                })
+                emit({
+                    "event": "scenario_result", "t_ms": 11, "run": run_id,
+                    "scenario_id": 1, "scenario": {"status": "passed", "marker": "stale-A"},
+                })
+
+            def emit_refuse_b():
+                emit({
+                    "event": "command", "t_ms": 12, "run": run_id,
+                    "command": "run_scenario", "source": "stdin",
+                    "accepted": False, "reason": "scenario-check-failed",
+                    "message": "invalid YAML in scenario B", "id": cid,
+                })
+
+            if order == "late_passed_before_refusal":
+                emit_late_a()
+                emit_refuse_b()
+            else:
+                emit_refuse_b()
+                emit_late_a()
+        elif "scenario-C" in yaml_text:
+            emit({
+                "event": "scenario_start", "t_ms": 20, "run": run_id,
+                "id": cid, "scenario_id": 2, "scenario": {"file": "<inline-C>", "steps": 1},
+            })
+            emit({
+                "event": "scenario_result", "t_ms": 21, "run": run_id,
+                "scenario_id": 2, "scenario": {"status": "passed", "marker": "fresh-C"},
+            })
+    elif cname == "stop":
+        emit({
+            "event": "command", "t_ms": 30, "run": run_id,
+            "command": "stop", "source": "stdin", "accepted": True, "id": cid,
+        })
+        emit({
+            "event": "result", "t_ms": 31, "run": run_id,
+            "launcher_ends": False, "status": {"launcher_state": "ready"},
+            "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+        })
+
+tmp = summary_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump({"received_ids": received_ids, "bad_frames": bad_frames}, fh)
+    fh.flush()
+os.replace(tmp, summary_path)
+"""
+
+        real_popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = os.path.join(tmpdir, "t17_child.py")
+            with open(script_path, "w", encoding="utf-8") as fh:
+                fh.write(child_script)
+
+            for order in ("late_passed_before_refusal", "refusal_before_late_passed"):
+                with self.subTest(order=order):
+                    summary_path = os.path.join(tmpdir, f"summary_{order}.json")
+
+                    def launch_child(_cmd, _order=order, _summary=summary_path, **kw):
+                        return real_popen(
+                            [sys.executable, "-S", "-u", script_path, _summary, _order],
+                            stdin=kw["stdin"],
+                            stdout=kw["stdout"],
+                            stderr=kw["stderr"],
+                        )
+
+                    with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_child):
+                        with Serve("/fake/launch", "sim.yaml", startup_timeout=scaled(10.0)) as runner:
+                            # Auto ID 1: start run.
+                            run = runner.start(allow_scenarios=True, timeout=scaled(10.0))
+
+                            # Explicit ID 2: scenario A times out waiting for scenario_start.
+                            with self.assertRaises(ServeError) as to_a:
+                                run.run_scenario(
+                                    yaml="# scenario-A\nsteps: []\n",
+                                    wait=True,
+                                    id=2,
+                                    timeout=scaled(0.25),
+                                )
+                            self.assertEqual(to_a.exception.reason, REASON_REPLY_TIMEOUT_UNKNOWN)
+                            self.assertEqual(to_a.exception.command_id, 2)
+
+                            # Auto ID (MUST be 3, never 2): invalid YAML scenario B MUST raise refusal,
+                            # NEVER returning scenario A's late 'passed' result in either arrival order!
+                            with self.assertRaises(ServeError) as ref_b:
+                                run.run_scenario(
+                                    yaml="# invalid-B\nsteps: [\n",
+                                    wait=True,
+                                    timeout=scaled(10.0),
+                                )
+                            self.assertEqual(ref_b.exception.reason, REASON_SCENARIO_CHECK_FAILED)
+                            self.assertEqual(ref_b.exception.command_id, 3)
+
+                            # Immediately followed by valid scenario C (auto ID 4): returns C's own result!
+                            res_c = run.run_scenario(
+                                yaml="# scenario-C\nsteps: []\n",
+                                wait=True,
+                                timeout=scaled(10.0),
+                            )
+                            self.assertEqual(res_c["scenario_id"], 2)
+                            self.assertEqual(res_c["scenario"]["status"], "passed")
+                            self.assertEqual(res_c["scenario"]["marker"], "fresh-C")
+
+                            self.assertEqual(run.stop(timeout=scaled(10.0))["result"], "stopped")
+                        self.assertEqual(runner.returncode, 0)
+
+                    summary = json.loads(pathlib.Path(summary_path).read_text(encoding="utf-8"))
+                    self.assertEqual(summary["bad_frames"], 0)
+                    self.assertEqual(summary["received_ids"], [1, 2, 3, 4, 5])
+
+    def test_t17_id_transitions_stale_scenario_events_and_cross_run_isolation(self) -> None:
+        from vehicle_sil_control.protocol import REASON_REPLY_TIMEOUT_UNKNOWN, REASON_TIMEOUT
+
+        procs: list[_FakeProcess] = []
+        hold_ids: set[int] = set()
+        written_events: dict[int, threading.Event] = {}
+        next_sid = [1]
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            cid = cmd.get("id")
+            if isinstance(cid, int) and cid in written_events:
+                written_events[cid].set()
+            if isinstance(cid, int) and cid in hold_ids:
+                return
+            name = cmd["command"]
+            if name == "run":
+                rid = f"t17-run-{cid}"
+                proc.stdout.push_event({"event": "run_start", "seq": 100 + cid, "t_ms": 1, "run": rid, "id": cid})
+            elif name == "run_scenario":
+                sid = next_sid[0]
+                next_sid[0] += 1
+                proc.stdout.push_event({
+                    "event": "scenario_start", "seq": 200 + cid, "t_ms": 2, "run": cmd["run"],
+                    "id": cid, "scenario_id": sid, "scenario": {"file": "<inline>", "steps": 1},
+                })
+                proc.stdout.push_event({
+                    "event": "scenario_result", "seq": 300 + cid, "t_ms": 3, "run": cmd["run"],
+                    "scenario_id": sid, "scenario": {"status": "passed", "cmd_id": cid},
+                })
+            elif name == "stop":
+                proc.stdout.push_event({
+                    "event": "command", "seq": 400 + cid, "t_ms": 4, "run": cmd["run"],
+                    "command": "stop", "source": "stdin", "accepted": True, "id": cid,
+                })
+                proc.stdout.push_event({
+                    "event": "result", "seq": 401 + cid, "t_ms": 5, "run": cmd["run"],
+                    "launcher_ends": False, "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                }, raw=True)
+
+        def make_proc(argv, **kw):
+            p = _FakeProcess(argv, handler)
+            procs.append(p)
+            return p
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                run1 = runner.start(allow_scenarios=True)  # auto id=1
+
+                # (a) Explicit ID (5) -> timeout -> auto ID allocates 6 (never 5).
+                hold_ids.add(5)
+                with self.assertRaises(ServeError) as to5:
+                    run1.run_scenario(yaml="steps: []", wait=True, id=5, timeout=scaled(0.25))
+                self.assertEqual(to5.exception.reason, REASON_REPLY_TIMEOUT_UNKNOWN)
+                self.assertEqual(to5.exception.command_id, 5)
+                res6 = run1.run_scenario(yaml="steps: []", wait=True, timeout=scaled(5.0))
+                self.assertEqual(res6["scenario"]["cmd_id"], 6)
+
+                # (b) Explicit ID (10) -> timeout -> same explicit ID reuse refused with 0 bytes.
+                hold_ids.add(10)
+                with self.assertRaises(ServeError) as to10:
+                    run1.run_scenario(yaml="steps: []", wait=True, id=10, timeout=scaled(0.25))
+                self.assertEqual(to10.exception.command_id, 10)
+                sent_before = len(procs[0].stdin.commands)
+                with self.assertRaises(ServeError) as reuse10:
+                    run1.run_scenario(yaml="steps: []", wait=True, id=10, timeout=scaled(5.0))
+                self.assertEqual(reuse10.exception.reason, "invalid-command")
+                self.assertEqual(len(procs[0].stdin.commands), sent_before)
+
+                # (c) Explicit ID -> timeout -> higher valid explicit ID (12) succeeds.
+                res12 = run1.run_scenario(yaml="steps: []", wait=True, id=12, timeout=scaled(5.0))
+                self.assertEqual(res12["scenario"]["cmd_id"], 12)
+
+                # (d) Auto ID (13) -> timeout -> auto ID allocates 14 (never reuses 13).
+                hold_ids.add(13)
+                with self.assertRaises(ServeError) as to13:
+                    run1.run_scenario(yaml="steps: []", wait=True, timeout=scaled(0.25))
+                self.assertEqual(to13.exception.reason, REASON_REPLY_TIMEOUT_UNKNOWN)
+                self.assertEqual(to13.exception.command_id, 13)
+                res14 = run1.run_scenario(yaml="steps: []", wait=True, timeout=scaled(5.0))
+                self.assertEqual(res14["scenario"]["cmd_id"], 14)
+
+                # (e) Delayed old scenario_start + scenario_result never satisfy wait_scenario(scenario_id=99).
+                procs[0].stdout.push_event({
+                    "event": "scenario_start", "seq": 500, "t_ms": 6, "run": run1.id,
+                    "id": 13, "scenario_id": 77, "scenario": {"file": "<stale>", "steps": 1},
+                })
+                procs[0].stdout.push_event({
+                    "event": "scenario_result", "seq": 501, "t_ms": 7, "run": run1.id,
+                    "scenario_id": 77, "scenario": {"status": "passed", "stale": True},
+                })
+                with self.assertRaises(ServeError) as ws_to:
+                    run1.wait_scenario(scenario_id=99, timeout=scaled(0.15))
+                self.assertEqual(ws_to.exception.reason, REASON_TIMEOUT)
+
+                # (f) RunHandle.send({"id": None}) rejected before writing (never leaks "id": null).
+                sent_before = len(procs[0].stdin.commands)
+                with self.assertRaises(TypeError):
+                    run1.send({"command": "pause", "id": None})  # type: ignore[dict-item]
+                self.assertEqual(len(procs[0].stdin.commands), sent_before)
+
+                # Stop Run 1 (auto id=15), start Run 2 (auto id=16) on same Serve.
+                run1.stop(timeout=scaled(5.0))
+                run2 = runner.start(allow_scenarios=True)  # auto id=16
+                self.assertEqual(run2.id, "t17-run-16")
+
+                # (g) Cross-run isolation: delayed scenario_start/scenario_result carrying run1.id
+                #     MUST NEVER satisfy Run 2's active run_scenario (auto id=17)!
+                hold_ids.add(17)
+                written_events[17] = threading.Event()
+                got_r2: list[dict] = []
+
+                def run2_sc() -> None:
+                    got_r2.append(run2.run_scenario(yaml="steps: []", wait=True, timeout=scaled(5.0)))
+
+                t_r2 = threading.Thread(target=run2_sc)
+                t_r2.start()
+                self.assertTrue(written_events[17].wait(timeout=scaled(5.0)))
+                # Inject stale events belonging to run1 with matching command id=17 and scenario_id=1!
+                procs[0].stdout.push_event({
+                    "event": "scenario_start", "seq": 600, "t_ms": 8, "run": run1.id,
+                    "id": 17, "scenario_id": 1, "scenario": {"file": "<run1>", "steps": 1},
+                })
+                procs[0].stdout.push_event({
+                    "event": "scenario_result", "seq": 601, "t_ms": 9, "run": run1.id,
+                    "scenario_id": 1, "scenario": {"status": "passed", "from": "run1"},
+                })
+                # Now deliver genuine Run 2 scenario_start + scenario_result.
+                procs[0].stdout.push_event({
+                    "event": "scenario_start", "seq": 602, "t_ms": 10, "run": run2.id,
+                    "id": 17, "scenario_id": 1, "scenario": {"file": "<run2>", "steps": 1},
+                })
+                procs[0].stdout.push_event({
+                    "event": "scenario_result", "seq": 603, "t_ms": 11, "run": run2.id,
+                    "scenario_id": 1, "scenario": {"status": "passed", "from": "run2"},
+                })
+                t_r2.join(timeout=scaled(5.0))
+                self.assertFalse(t_r2.is_alive())
+                self.assertEqual(len(got_r2), 1)
+                self.assertEqual(got_r2[0]["scenario"]["from"], "run2")
+                run2.stop(timeout=scaled(5.0))
+
+    def test_t17_concurrent_mixed_id_allocation_and_max_command_id_boundary_preserving_pending(self) -> None:
+        procs: list[_FakeProcess] = []
+        hold_ids: set[int] = set()
+        written_events: dict[int, threading.Event] = {}
+        seen_ids: list[int] = []
+        seen_lock = threading.Lock()
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            cid = cmd.get("id")
+            if isinstance(cid, int):
+                with seen_lock:
+                    seen_ids.append(cid)
+                if cid in written_events:
+                    written_events[cid].set()
+                if cid in hold_ids:
+                    return
+            name = cmd["command"]
+            if name == "status":
+                proc.stdout.push_event({"event": "status", "seq": 100 + cid, "t_ms": 1, "id": cid, "launcher_state": "ready"})
+            elif name == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 100 + cid, "t_ms": 1, "run": f"r-conc-{cid}", "id": cid})
+            elif name == "run_scenario":
+                proc.stdout.push_event({
+                    "event": "scenario_start", "seq": 200 + cid, "t_ms": 2, "run": cmd["run"],
+                    "id": cid, "scenario_id": cid, "scenario": {"file": "<inline>", "steps": 1},
+                })
+                proc.stdout.push_event({
+                    "event": "scenario_result", "seq": 300 + cid, "t_ms": 3, "run": cmd["run"],
+                    "scenario_id": cid, "scenario": {"status": "passed", "cmd_id": cid},
+                })
+            elif name == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": 999, "t_ms": 9, "run": cmd["run"],
+                    "launcher_ends": False, "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                }, raw=True)
+
+        def make_proc(argv, **kw):
+            p = _FakeProcess(argv, handler)
+            procs.append(p)
+            return p
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                run = runner.start(allow_scenarios=True)  # id=1
+
+                # Keep an in-flight pending status (id=2) open throughout concurrent allocation + exhaustion!
+                hold_ids.add(2)
+                written_events[2] = threading.Event()
+                in_flight_res: list[dict] = []
+
+                def pending_status() -> None:
+                    in_flight_res.append(runner.status(id=2, timeout=scaled(10.0)))
+
+                t_pending = threading.Thread(target=pending_status)
+                t_pending.start()
+                self.assertTrue(written_events[2].wait(timeout=scaled(5.0)))
+
+                # 1. Concurrent mixed auto + explicit allocation across 8 worker threads.
+                barrier = threading.Barrier(8)
+                worker_results: list[int] = []
+                worker_errors: list[BaseException] = []
+                res_lock = threading.Lock()
+
+                def worker(idx: int) -> None:
+                    try:
+                        barrier.wait(timeout=scaled(5.0))
+                        for step in range(4):
+                            if idx % 2 == 0:
+                                st = runner.status(timeout=scaled(10.0))
+                                with res_lock:
+                                    worker_results.append(st["id"])
+                            else:
+                                # Mix auto run_scenario calls; also test explicit jump from thread 1 step 0.
+                                if idx == 1 and step == 0:
+                                    sc = run.run_scenario(yaml="steps: []", wait=True, id=500, timeout=scaled(10.0))
+                                    cid_got = sc["scenario"]["cmd_id"]
+                                else:
+                                    sc = run.run_scenario(yaml="steps: []", wait=True, timeout=scaled(10.0))
+                                    cid_got = sc["scenario"]["cmd_id"]
+                                with res_lock:
+                                    worker_results.append(cid_got)
+                    except BaseException as exc:
+                        with res_lock:
+                            worker_errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=scaled(10.0))
+                    self.assertFalse(t.is_alive())
+                self.assertEqual(worker_errors, [])
+                self.assertEqual(len(worker_results), 32)
+                self.assertEqual(len(set(worker_results)), 32)
+                with seen_lock:
+                    self.assertEqual(len(seen_ids), len(set(seen_ids)))
+
+                # 2. Boundary MAX_COMMAND_ID (2**53) succeeds; subsequent auto/explicit calls refuse with 0 bytes
+                #    while in-flight id=2 in _pending remains intact and settles cleanly!
+                st_max = runner.status(id=MAX_COMMAND_ID, timeout=scaled(5.0))
+                self.assertEqual(st_max["id"], MAX_COMMAND_ID)
+                sent_before = len(procs[0].stdin.commands)
+
+                for exhausted_call, expected_exc in (
+                    (lambda: runner.status(), ServeError),
+                    (lambda: runner.status(id=MAX_COMMAND_ID), ServeError),
+                    (lambda: runner.status(id=MAX_COMMAND_ID + 1), ValueError),
+                    (lambda: run.run_scenario(yaml="steps: []"), ServeError),
+                    (lambda: run.request_stop(), ServeError),
+                    (lambda: run.stop(), ServeError),
+                ):
+                    with self.assertRaises(expected_exc):
+                        exhausted_call()
+                self.assertEqual(len(procs[0].stdin.commands), sent_before)
+
+                # Earlier in-flight id=2 is still in _pending and settles cleanly!
+                self.assertIn(2, runner._pending)
+                procs[0].stdout.push_event({"event": "status", "seq": 900, "t_ms": 8, "id": 2, "launcher_state": "intact"})
+                t_pending.join(timeout=scaled(5.0))
+                self.assertFalse(t_pending.is_alive())
+                self.assertEqual(len(in_flight_res), 1)
+                self.assertEqual(in_flight_res[0]["launcher_state"], "intact")
+
+                # Finish run cleanly so context manager exits without error.
+                procs[0].stdout.push_event({
+                    "event": "result", "seq": 901, "t_ms": 9, "run": run.id,
+                    "launcher_ends": False, "status": {"launcher_state": "ready"},
+                    "result": {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "participants": []},
+                }, raw=True)
+                self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "passed")
+
+    def test_t18_protocol_builders_and_stop_id_validation_across_serve_run_and_launch(self) -> None:
+        from vehicle_sil_control import protocol
+
+        # 1. Direct protocol.validate_command_id and all 4 command builders validate consistently.
+        class _IntSub(int):
+            pass
+
+        self.assertEqual(type(protocol.validate_command_id(_IntSub(7))), int)
+        self.assertEqual(protocol.validate_command_id(0), 0)
+        self.assertEqual(protocol.validate_command_id(MAX_COMMAND_ID), MAX_COMMAND_ID)
+        self.assertEqual(json.loads(protocol.stop_command_line("r1", command_id=0))["id"], 0)
+        self.assertEqual(json.loads(protocol.stop_command_line("r1", command_id=MAX_COMMAND_ID))["id"], MAX_COMMAND_ID)
+        self.assertEqual(protocol.serve_run_payload(command_id=0)["id"], 0)
+        self.assertEqual(protocol.serve_run_payload(command_id=MAX_COMMAND_ID)["id"], MAX_COMMAND_ID)
+        self.assertEqual(json.loads(protocol.serve_prepare_command(command_id=0))["id"], 0)
+        self.assertEqual(json.loads(protocol.serve_prepare_command(command_id=MAX_COMMAND_ID))["id"], MAX_COMMAND_ID)
+        self.assertEqual(protocol.serve_run_scenario_payload(yaml="steps: []", command_id=0)["id"], 0)
+        self.assertEqual(
+            protocol.serve_run_scenario_payload(yaml="steps: []", command_id=MAX_COMMAND_ID)["id"],
+            MAX_COMMAND_ID,
+        )
+
+        invalid_type_ids: tuple[object, ...] = (True, False, "2", 1.5)
+        invalid_value_ids: tuple[int, ...] = (-1, MAX_COMMAND_ID + 1)
+        for bad in invalid_type_ids:
+            with self.assertRaises(TypeError):
+                protocol.validate_command_id(bad)
+            with self.assertRaises(TypeError):
+                protocol.stop_command_line("r1", command_id=bad)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                protocol.serve_run_payload(command_id=bad)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                protocol.serve_prepare_command(command_id=bad)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                protocol.serve_run_scenario_payload(yaml="steps: []", command_id=bad)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            protocol.validate_command_id(None)
+        for bad_v in invalid_value_ids:
+            with self.assertRaises(ValueError):
+                protocol.validate_command_id(bad_v)
+            with self.assertRaises(ValueError):
+                protocol.stop_command_line("r1", command_id=bad_v)
+            with self.assertRaises(ValueError):
+                protocol.serve_run_payload(command_id=bad_v)
+            with self.assertRaises(ValueError):
+                protocol.serve_prepare_command(command_id=bad_v)
+            with self.assertRaises(ValueError):
+                protocol.serve_run_scenario_payload(yaml="steps: []", command_id=bad_v)
+
+        # 2. RunHandle.request_stop(), stop(), send() reject invalid IDs with 0 writes & 0 state transitions,
+        #    preserve already-stop-requested and already-ended contracts, and allow subsequent valid stops.
+        procs: list[_FakeProcess] = []
+
+        def stop_handler(proc: _FakeProcess, cmd: dict) -> None:
+            cid = cmd.get("id")
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10 + cid, "t_ms": 1, "run": f"r-t18-{cid}", "id": cid})
+            elif cmd["command"] == "run_scenario":
+                proc.stdout.push_event({
+                    "event": "scenario_start", "seq": 20 + cid, "t_ms": 2, "run": cmd["run"],
+                    "id": cid, "scenario_id": 1, "scenario": {"file": "<inline>", "steps": 1},
+                })
+                proc.stdout.push_event({
+                    "event": "scenario_result", "seq": 21 + cid, "t_ms": 3, "run": cmd["run"],
+                    "scenario_id": 1, "scenario": {"status": "passed"},
+                })
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "command", "seq": 30 + cid, "t_ms": 4, "run": cmd["run"],
+                    "command": "stop", "source": "stdin", "accepted": True, "id": cid,
+                })
+                if cmd.get("force") is True:
+                    proc.stdout.push_event({
+                        "event": "result", "seq": 31 + cid, "t_ms": 5, "run": cmd["run"],
+                        "launcher_ends": "--once" in proc.command,
+                        "status": {"launcher_state": "ending" if "--once" in proc.command else "ready"},
+                        "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                    }, raw=True)
+
+        def make_proc(argv, **kw):
+            p = _FakeProcess(argv, stop_handler)
+            procs.append(p)
+            return p
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                run = runner.start()  # id=1
+                sent_before = len(procs[0].stdin.commands)
+                for bad in invalid_type_ids:
+                    with self.assertRaises(TypeError):
+                        run.request_stop(id=bad)  # type: ignore[arg-type]
+                    with self.assertRaises(TypeError):
+                        run.stop(id=bad)  # type: ignore[arg-type]
+                    with self.assertRaises(TypeError):
+                        run.send({"command": "stop", "id": bad})  # type: ignore[dict-item]
+                with self.assertRaises(TypeError):
+                    run.send({"command": "stop", "id": None})  # type: ignore[dict-item]
+                for bad_v in invalid_value_ids:
+                    with self.assertRaises(ValueError):
+                        run.request_stop(id=bad_v)
+                    with self.assertRaises(ValueError):
+                        run.stop(id=bad_v)
+                    with self.assertRaises(ValueError):
+                        run.send({"command": "stop", "id": bad_v})
+                # Zero bytes written, zero stop transitions, pending empty.
+                self.assertEqual(len(procs[0].stdin.commands), sent_before)
+                self.assertEqual(run._stop_state, "idle")
+                self.assertEqual(runner._pending, {})
+
+                # Reusing id=1 on stop is rejected before starting stop transition.
+                with self.assertRaises(ServeError) as reuse_stop:
+                    run.request_stop(id=1)
+                self.assertEqual(reuse_stop.exception.reason, "invalid-command")
+                self.assertEqual(len(procs[0].stdin.commands), sent_before)
+                self.assertEqual(run._stop_state, "idle")
+
+                # Subsequent valid graceful stop succeeds (explicit id=5).
+                rep5 = run.request_stop(force=False, id=5, timeout=scaled(5.0))
+                self.assertIsNotNone(rep5)
+                assert rep5 is not None
+                self.assertEqual(rep5["id"], 5)
+                self.assertEqual(run._stop_state, "accepted")
+
+                # Already-stop-requested Run: invalid ID still rejected (0 writes), valid ID returns cached reply.
+                sent_after_graceful = len(procs[0].stdin.commands)
+                with self.assertRaises(TypeError):
+                    run.request_stop(id=True)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    run.stop(id=-1)
+                self.assertEqual(run.request_stop(force=False, id=99), rep5)
+                self.assertEqual(len(procs[0].stdin.commands), sent_after_graceful)
+
+                # Valid force=True escalation settles the run with MAX_COMMAND_ID boundary!
+                res = run.stop(force=True, id=MAX_COMMAND_ID, timeout=scaled(5.0))
+                self.assertEqual(res["result"], "stopped")
+                self.assertEqual(procs[0].stdin.commands[-1]["id"], MAX_COMMAND_ID)
+
+                # Already-ended Run: invalid ID still rejected (0 writes), valid ID is a clean no-op.
+                sent_after_end = len(procs[0].stdin.commands)
+                with self.assertRaises(TypeError):
+                    run.request_stop(id="2")  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    run.stop(id=MAX_COMMAND_ID + 1)
+                self.assertIsNone(run.request_stop(id=0))
+                self.assertEqual(run.stop(id=0)["result"], "stopped")
+                self.assertEqual(len(procs[0].stdin.commands), sent_after_end)
+
+        # 3. Launch.request_stop() / Launch.stop() reject invalid IDs (0 writes) and share unified ID pool.
+        procs.clear()
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+            with Launch("/fake/launch", "sim.yaml", allow_scenarios=True) as launch:
+                # Launch.__init__ claimed auto id=1 for initial `run`.
+                sent_before = len(procs[0].stdin.commands)
+                for bad in invalid_type_ids:
+                    with self.assertRaises(TypeError):
+                        launch.request_stop(id=bad)  # type: ignore[arg-type]
+                    with self.assertRaises(TypeError):
+                        launch.stop(id=bad)  # type: ignore[arg-type]
+                for bad_v in invalid_value_ids:
+                    with self.assertRaises(ValueError):
+                        launch.request_stop(id=bad_v)
+                    with self.assertRaises(ValueError):
+                        launch.stop(id=bad_v)
+                self.assertEqual(len(procs[0].stdin.commands), sent_before)
+                self.assertEqual(launch._run._stop_state, "idle")
+
+                # Unified explicit + auto ID pool across Launch.run_scenario, request_stop, and stop:
+                launch.run_scenario(yaml="steps: []", wait=True, id=10, timeout=scaled(5.0))
+                sent_after_sc = len(procs[0].stdin.commands)
+                with self.assertRaises(ServeError) as l_reuse:
+                    launch.request_stop(id=10)
+                self.assertEqual(l_reuse.exception.reason, "invalid-command")
+                self.assertEqual(len(procs[0].stdin.commands), sent_after_sc)
+                self.assertEqual(launch._run._stop_state, "idle")
+
+                # Auto request_stop allocates id=11; explicit stop(force=True, id=MAX_COMMAND_ID) succeeds!
+                l_rep = launch.request_stop(force=False, timeout=scaled(5.0))
+                self.assertIsNotNone(l_rep)
+                assert l_rep is not None
+                self.assertEqual(l_rep["id"], 11)
+                l_res = launch.stop(force=True, id=MAX_COMMAND_ID, timeout=scaled(5.0))
+                self.assertEqual(l_res["result"], "stopped")
+                self.assertEqual(launch.returncode, 0)
+                self.assertEqual(procs[0].stdin.commands[-1]["id"], MAX_COMMAND_ID)
+
+
 if __name__ == "__main__":
     unittest.main()

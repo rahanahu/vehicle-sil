@@ -50,6 +50,7 @@ from .protocol import (
     serve_run_command,
     serve_run_scenario_payload,
     stop_command_line,
+    validate_command_id,
     validate_ms_int,
     validate_ms_or_sim_time,
     validate_name_sequence,
@@ -389,14 +390,6 @@ def _wait_arg(left: float) -> Optional[float]:
     if math.isinf(left) or left >= threading.TIMEOUT_MAX:
         return None
     return left
-
-
-def _validate_command_id(cmd_id: Any) -> int:
-    if isinstance(cmd_id, bool) or not isinstance(cmd_id, int):
-        raise TypeError("id must be an int")
-    if cmd_id < 0 or cmd_id > MAX_COMMAND_ID:
-        raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
-    return _exact_int(cmd_id)
 
 
 class ServeError(LaunchError):
@@ -825,7 +818,7 @@ class RunHandle:
         if not isinstance(wait, bool):
             raise TypeError("wait must be a bool")
         timeout_val, deadline = _make_deadline(timeout)
-        explicit_id = _validate_command_id(id) if id is not None else None
+        explicit_id = validate_command_id(id) if id is not None else None
         payload = serve_run_scenario_payload(
             run_id=self._id,
             command_id=explicit_id,
@@ -1302,8 +1295,10 @@ class RunHandle:
             raise TypeError("command must be a mapping")
         if "run" in command and command["run"] != self._id:
             raise ValueError(f"command names run {command['run']!r}, expected {self._id!r}")
-        raw_id = command.get("id")
-        explicit_id = _validate_command_id(raw_id) if raw_id is not None else None
+        if "id" in command:
+            explicit_id: Optional[int] = validate_command_id(command["id"])
+        else:
+            explicit_id = None
         payload = {**command, "run": self._id}
         if explicit_id is not None:
             payload["id"] = explicit_id
@@ -1573,7 +1568,7 @@ class RunHandle:
         timeout_val, deadline = _make_deadline(timeout)
         if force is not None and not isinstance(force, bool):
             raise TypeError("force must be True, False, or None")
-        explicit_id = _validate_command_id(id) if id is not None else None
+        explicit_id = validate_command_id(id) if id is not None else None
         return self._request_stop_until(
             force,
             explicit_id=explicit_id,
@@ -1645,7 +1640,7 @@ class RunHandle:
         timeout_val, deadline = _make_deadline(timeout)
         if force is not None and not isinstance(force, bool):
             raise TypeError("force must be True, False, or None")
-        explicit_id = _validate_command_id(id) if id is not None else None
+        explicit_id = validate_command_id(id) if id is not None else None
         return self._stop_until(
             force,
             explicit_id=explicit_id,
@@ -2282,7 +2277,7 @@ class Serve:
             self._next_id = cmd_id + 1
             return cmd_id
 
-        cmd_id = _validate_command_id(explicit_id)
+        cmd_id = validate_command_id(explicit_id)
         self._check_command_id_locked(cmd_id)
         self._max_command_id = cmd_id
         if cmd_id >= self._next_id:
@@ -2296,7 +2291,7 @@ class Serve:
         *,
         run_id: Optional[str] = None,
     ) -> _PendingCommand:
-        cmd_id = _validate_command_id(cmd_id)
+        cmd_id = validate_command_id(cmd_id)
         if cmd_id in self._pending:
             raise ServeError(
                 f"command id {cmd_id} is already pending",
@@ -2314,7 +2309,7 @@ class Serve:
         *,
         run_id: Optional[str] = None,
     ) -> _PendingCommand:
-        cmd_id = _validate_command_id(cmd_id)
+        cmd_id = validate_command_id(cmd_id)
         with self._changed:
             return self._register_pending_locked(cmd_id, kind, run_id=run_id)
 
@@ -2611,7 +2606,7 @@ class Serve:
         disable_list = validate_name_sequence(disable, "disable")
         enable_list = validate_name_sequence(enable, "enable")
         manual_list = validate_name_sequence(manual, "manual")
-        explicit_id = _validate_command_id(id) if id is not None else None
+        explicit_id = validate_command_id(id) if id is not None else None
 
         with self._changed:
             if explicit_id is None:
@@ -2680,7 +2675,7 @@ class Serve:
         """Query the current `ExecutionStatus` (`status` command) and return the `status` event as a `ServeReply`."""
         self._check_not_reader_thread("status()")
         timeout_val, deadline = _make_deadline(timeout)
-        explicit_id = _validate_command_id(id) if id is not None else None
+        explicit_id = validate_command_id(id) if id is not None else None
         with self._changed:
             cmd_id = self._claim_command_id_locked(explicit_id)
             slot = self._register_pending_locked(cmd_id, "status")
@@ -2765,7 +2760,7 @@ class Serve:
         """
         self._check_not_reader_thread("start()")
         timeout_val, deadline = _make_deadline(timeout)
-        explicit_id = _validate_command_id(id) if id is not None else None
+        explicit_id = validate_command_id(id) if id is not None else None
         has_request = request is not None
         intent_dict = _build_run_intent(
             request=request,

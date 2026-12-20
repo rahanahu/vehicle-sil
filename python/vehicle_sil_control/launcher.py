@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from .client import Control
     from .timeline import Timeline
 
-from .protocol import REASON_REAP_UNCONFIRMED
+from .protocol import REASON_REAP_UNCONFIRMED, validate_command_id
 from .serve import (
     LaunchError,
     RunHandle,
@@ -32,7 +32,6 @@ from .serve import (
     _make_deadline,
     _participant_pids,
     _remaining,
-    _validate_command_id,
     _wait_arg,
     _why,
 )
@@ -403,7 +402,7 @@ class Launch:
         timeout_val, deadline = _make_deadline(timeout)
         if force is not None and not isinstance(force, bool):
             raise TypeError("force must be True, False, or None")
-        explicit_id = _validate_command_id(id) if id is not None else None
+        explicit_id = validate_command_id(id) if id is not None else None
         try:
             result = self._run._stop_until(
                 force,
