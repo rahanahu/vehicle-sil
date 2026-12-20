@@ -73,7 +73,7 @@ Exported from `@vehicle-sil/gui-client/low`.
 | Type | `TokenPlace` |
 | Constant | `TOKEN_STORAGE_KEY` |
 
-`parseServerUrl(url)` splits a GUI server URL string or `URL` (`http://127.0.0.1:<port>/#token=<...>`) into `{ baseUrl, token }` (`token` is `null` when `#token=` is absent or empty) and throws `ActionError('invalid-argument', ..., 'refused')` without echoing the fragment or token if malformed. In the browser, call `takeToken(window)`. It reads `#token=` from the URL, removes it from the URL via `history.replaceState`, and stores it in `sessionStorage`. If the URL has no token, it returns the one in `sessionStorage`; if neither has one, it returns `null`. When connecting to a server started with `--no-auth`, `token` may be omitted or `null` (against a server with token authentication enabled, HTTP requests reject with 401 and WebSocket sets `rejected`).
+`parseServerUrl(url)` accepts a GUI server URL **string** (`http://127.0.0.1:<port>/#token=<...>`; pass `url.href` if you have a `URL` object), splits it into `{ baseUrl, token }` (`token` is `null` when `#token=` is absent or empty), and throws `ActionError('invalid-argument', ..., 'refused')` for non-string values (including `URL` instances and `{ href }` objects), empty strings, invalid URLs, or malformed `#token=` percent-encoding—never echoing credentials, the `#...` fragment, or the token. In the browser, call `takeToken(window)`. It reads `#token=` from the URL, removes it from the URL via `history.replaceState`, and stores it in `sessionStorage`. If the URL has no token, it returns the one in `sessionStorage`; if neither has one, it returns `null`. When connecting to a server started with `--no-auth`, `token` may be omitted or `null` (against a server with token authentication enabled, HTTP requests reject with 401 and WebSocket sets `rejected`).
 
 ### Connection (read-only)
 
@@ -285,7 +285,7 @@ Every state is a `Readable` (a read-only value).
 
 ### Rejections and timeouts
 
-- If the token is rejected (for example, because the server was restarted), `client.session.rejected` becomes true (WebSocket), and HTTP requests are rejected with an `HttpError` of status 401.
+- If the token is rejected (for example, because the server was restarted), `client.session.rejected` becomes true (WebSocket), and HTTP requests are rejected with an `HttpError` of status 401. In a browser, open the new URL printed by the GUI server in a new tab, or paste it into the address bar and reload.
 - When an operation is rejected, its Promise rejects with an `HttpError`, and the same reason appears in the state (`client.run.error`, `failure` in `client.time.state`).
 - A request waits for its response for up to `DEFAULT_TIMEOUT_MS`. After that it fails with an `HttpError` whose `timedOut` is true (status 0).
 - Start (`run.start()`) and check (`check()`) wait up to twice the check limit (`limits.check_timeout_s`) plus `DEFAULT_TIMEOUT_MS`. The server runs checks one at a time, and both the wait in the queue and the check itself can take up to the check limit; a start also checks the configuration file again if it changed.

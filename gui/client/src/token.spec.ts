@@ -59,7 +59,7 @@ describe('takeToken', () => {
 });
 
 describe('parseServerUrl', () => {
-  it('extracts and decodes #token= and strips the fragment from string and URL inputs', () => {
+  it('extracts and decodes #token= and strips the fragment from URL strings (including url.href)', () => {
     expect(parseServerUrl('http://127.0.0.1:8765/#token=abc-_123')).toEqual({
       baseUrl: 'http://127.0.0.1:8765/',
       token: 'abc-_123',
@@ -69,7 +69,7 @@ describe('parseServerUrl', () => {
       token: 'a+b c',
     });
     const inputUrl = new URL('https://example.test/gui/#token=from%2Furl');
-    expect(parseServerUrl(inputUrl)).toEqual({
+    expect(parseServerUrl(inputUrl.href)).toEqual({
       baseUrl: 'https://example.test/gui/',
       token: 'from/url',
     });
@@ -100,33 +100,60 @@ describe('parseServerUrl', () => {
     });
   });
 
-  it('rejects non-string/non-URL, invalid URLs, and malformed percent-encoding without leaking fragments', () => {
-    for (const bad of ['', null, undefined, 42, {}]) {
-      expect(() => parseServerUrl(bad as unknown as string)).toThrow(ActionError);
-      expect(() => parseServerUrl(bad as unknown as string)).toThrow(
-        expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }),
-      );
-    }
+  it('rejects non-string inputs (including URL and { href }), empty/invalid URLs, and malformed percent-encoding without leaking secrets', () => {
+    const urlObj = new URL('http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-url-obj');
+    const hrefObj = {
+      href: 'http://secret-user:secret-pass@127.0.0.1:8765/#token=secret-href-obj',
+    };
+    const invalidInputs: { value: unknown; forbidden: string[] }[] = [
+      { value: '', forbidden: [] },
+      { value: null, forbidden: [] },
+      { value: undefined, forbidden: [] },
+      { value: 42, forbidden: [] },
+      { value: {}, forbidden: [] },
+      {
+        value: urlObj,
+        forbidden: ['secret-user', 'secret-pass', '#token', 'secret-url-obj'],
+      },
+      {
+        value: hrefObj,
+        forbidden: ['secret-user', 'secret-pass', '#token', 'secret-href-obj'],
+      },
+      {
+        value: 'not-a-url#token=super-secret-value',
+        forbidden: ['super-secret-value', '#token', '#'],
+      },
+      {
+        value: 'http://secret-user:secret-pass@bad host/#token=super-secret-token',
+        forbidden: ['secret-user', 'secret-pass', 'super-secret-token', '#token', '#'],
+      },
+      {
+        value: 'http://secret-user:secret-pass@127.0.0.1:8765/#token=%E0%A4%A',
+        forbidden: ['secret-user', 'secret-pass', '%E0'],
+      },
+    ];
 
-    let caughtInvalid: unknown;
-    try {
-      parseServerUrl('not-a-url#token=super-secret-value');
-    } catch (error) {
-      caughtInvalid = error;
+    for (const { value, forbidden } of invalidInputs) {
+      let caught: unknown;
+      try {
+        parseServerUrl(value as unknown as string);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ActionError);
+      expect(caught).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      const msg = (caught as ActionError).message;
+      for (const secret of forbidden) {
+        expect(msg).not.toContain(secret);
+      }
     }
-    expect(caughtInvalid).toBeInstanceOf(ActionError);
-    expect(caughtInvalid).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
-    expect((caughtInvalid as ActionError).message).not.toContain('super-secret-value');
-    expect((caughtInvalid as ActionError).message).not.toContain('#token');
+    expect(urlObj.hash).toBe('#token=secret-url-obj');
 
-    let caughtMalformed: unknown;
-    try {
-      parseServerUrl('http://127.0.0.1:8765/#token=%E0%A4%A');
-    } catch (error) {
-      caughtMalformed = error;
+    if (false as boolean) {
+      // @ts-expect-error parseServerUrl accepts string only, not URL instances
+      parseServerUrl(urlObj);
+      // @ts-expect-error parseServerUrl accepts string only, not { href } objects
+      parseServerUrl(hrefObj);
     }
-    expect(caughtMalformed).toBeInstanceOf(ActionError);
-    expect(caughtMalformed).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
-    expect((caughtMalformed as ActionError).message).not.toContain('%E0');
   });
 });

@@ -37,7 +37,7 @@ export type {
 } from './http';
 
 export { TOKEN_STORAGE_KEY, parseServerUrl, takeToken } from './token';
-export type { TokenPlace, UrlLike } from './token';
+export type { TokenPlace } from './token';
 
 export type { ClientSession, Notice, RunTarget } from './session';
 export {

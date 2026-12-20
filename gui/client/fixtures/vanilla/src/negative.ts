@@ -1,6 +1,12 @@
 import { connect, createFront } from '@vehicle-sil/gui-client';
 import type { Front } from '@vehicle-sil/gui-client';
-import type { HttpTransport, SocketFactory } from '@vehicle-sil/gui-client/low';
+import { parseServerUrl } from '@vehicle-sil/gui-client/low';
+import type {
+  HttpTransport,
+  SocketFactory,
+  // @ts-expect-error UrlLike was removed from @vehicle-sil/gui-client/low
+  UrlLike,
+} from '@vehicle-sil/gui-client/low';
 import '@vehicle-sil/gui-client/elements';
 import '@vehicle-sil/gui-client/timeline';
 
@@ -20,6 +26,12 @@ export function checkVanillaRootNegative(
   void createFront({ baseUrl: 'http://127.0.0.1:8765/', http });
   // @ts-expect-error root createFront() rejects socket transport injection
   void createFront({ baseUrl: 'http://127.0.0.1:8765/', socket });
+  // @ts-expect-error parseServerUrl accepts string only, not URL instances
+  void parseServerUrl(new URL('http://127.0.0.1:8765/#token=abc'));
+  // @ts-expect-error parseServerUrl accepts string only, not { href } objects
+  void parseServerUrl({ href: 'http://127.0.0.1:8765/#token=abc' });
+  type _RemovedUrlLike = UrlLike;
+  void (0 as unknown as _RemovedUrlLike);
 }
 
 export function checkVanillaNegative(): void {

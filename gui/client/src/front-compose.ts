@@ -281,7 +281,7 @@ function linkReason(link: Link, s: Snapshot): Reason | null {
     case 'rejected':
       return reason(
         'rejected',
-        'the server refused the token: open the URL that the server printed again (it ends with #token=...)',
+        'the server refused the token: open the new URL printed by the server (ending with #token=...) in a new tab, or paste it into the address bar and reload',
       );
     case 'incompatible':
       return reason(

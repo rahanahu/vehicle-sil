@@ -547,10 +547,9 @@ export function validateClientOptions(options: unknown): asserts options is Clie
   try {
     parsedBaseUrl = new URL(baseUrl);
   } catch {
-    const safeUrl = baseUrl.split('#', 1)[0];
     throw new ActionError(
       'invalid-argument',
-      `options.baseUrl '${safeUrl}' is not a valid absolute URL`,
+      'options.baseUrl is not a valid absolute URL',
       'refused',
     );
   }

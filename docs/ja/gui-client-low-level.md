@@ -73,7 +73,7 @@
 | 型 | `TokenPlace` |
 | 定数 | `TOKEN_STORAGE_KEY` |
 
-`parseServerUrl(url)` は GUI サーバーの URL 文字列または `URL`（`http://127.0.0.1:<port>/#token=<...>`）を `{ baseUrl, token }` に分解します（`#token=` が無い・空なら `token: null`）。形式が不正な場合はフラグメントやトークンをエラー文に含めず `ActionError('invalid-argument', ..., 'refused')` を投げます。ブラウザでは `takeToken(window)` と呼びます。URL の `#token=` を読み、`history.replaceState` で URL から消し、`sessionStorage` に置きます。URL になければ `sessionStorage` に置いたものを返し、どちらにもなければ `null` を返します。`--no-auth` で起動したサーバーにつなぐときは、`token` を省略するか `null` にできます（トークン認証が有効なサーバーでは、HTTP は 401 で失敗し WebSocket は `rejected` になります）。
+`parseServerUrl(url)` は GUI サーバーの URL **文字列**（`http://127.0.0.1:<port>/#token=<...>`。`URL` オブジェクトを使う場合は `url.href` を渡します）だけを受け取り、`{ baseUrl, token }` に分解します（`#token=` が無い・空なら `token: null`）。文字列以外の値（`URL` インスタンスや `{ href }` オブジェクトを含む）、空文字列、不正な URL、不正な `#token=` のパーセントエンコードが渡された場合は、認証情報・フラグメント・トークンをエラー文に含めず `ActionError('invalid-argument', ..., 'refused')` を投げます。ブラウザでは `takeToken(window)` と呼びます。URL の `#token=` を読み、`history.replaceState` で URL から消し、`sessionStorage` に置きます。URL になければ `sessionStorage` に置いたものを返し、どちらにもなければ `null` を返します。`--no-auth` で起動したサーバーにつなぐときは、`token` を省略するか `null` にできます（トークン認証が有効なサーバーでは、HTTP は 401 で失敗し WebSocket は `rejected` になります）。
 
 ### 接続（読むだけ）
 
@@ -285,7 +285,7 @@ await client.run.start({ file: 'simulation.yaml', disable: [] });
 
 ### 拒否とタイムアウト
 
-- トークンが拒否されると（サーバーを再起動したときなど）、`client.session.rejected` が真になり（WebSocket）、HTTP のリクエストは状態 401 の `HttpError` で拒否されます。
+- トークンが拒否されると（サーバーを再起動したときなど）、`client.session.rejected` が真になり（WebSocket）、HTTP のリクエストは状態 401 の `HttpError` で拒否されます。ブラウザでは、GUI サーバーが表示した新しい URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。
 - 操作が拒否されると、その Promise は `HttpError` で reject し、同じ理由が状態（`client.run.error`、`client.time.state` の `failure`）に入ります。
 - リクエストは最大 `DEFAULT_TIMEOUT_MS` 待ち、応答がなければ `timedOut` が真の `HttpError`（状態 0）で失敗します。
 - 開始（`run.start()`）と照合（`check()`）は、照合の上限（`limits.check_timeout_s`）の 2 倍と `DEFAULT_TIMEOUT_MS` まで待ちます。サーバーは照合を 1 つずつ実行するため、順番待ちと照合の両方が上限まで掛かりえます。開始も、設定ファイルが変わっていれば照合し直します。

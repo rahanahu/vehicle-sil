@@ -573,6 +573,21 @@ describe('createClient', () => {
     expect((stringConflict as Error).message).not.toContain('secret-url-token');
     expect((stringConflict as Error).message).not.toContain('secret-opt-token');
 
+    // 3b. Invalid baseUrl rejects without echoing credentials, fragment, or token
+    let invalidBaseUrl: unknown;
+    try {
+      createClient({
+        baseUrl: 'http://secret-user:secret-pass@bad host/#token=secret-url-token',
+      });
+    } catch (error) {
+      invalidBaseUrl = error;
+    }
+    expect(invalidBaseUrl).toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    expect((invalidBaseUrl as Error).message).not.toContain('secret-user');
+    expect((invalidBaseUrl as Error).message).not.toContain('secret-pass');
+    expect((invalidBaseUrl as Error).message).not.toContain('secret-url-token');
+    expect((invalidBaseUrl as Error).message).not.toContain('#token');
+
     // 4. Token function: falls back to urlToken on null/undefined, allows matching, rejects conflict
     let dynToken: string | null = null;
     const fakeFn = new FakeWebSockets();
