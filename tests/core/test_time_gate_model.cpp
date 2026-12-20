@@ -11,12 +11,14 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 
 namespace {
 
 using namespace std::chrono_literals;
 using namespace vehicle_sil;
 using detail::TimeGate;
+using vehicle_sil::unit::throws;
 using Wall = std::chrono::steady_clock;
 using Ms = std::chrono::milliseconds;
 
@@ -341,12 +343,21 @@ TEST_CASE(time_gate_model_a_pause_ends_the_run_until_in_progress_whether_a_step_
     fast.gate.pause(w(6));
     CHECK(!fast.gate.paused());
     CHECK(!fast.gate.state(w(6)).pause_target);
-    // A step now counts from the step in progress (50 ms), and the simulation stands still there.
-    fast.gate.step(10ms, w(6));
-    CHECK(fast.gate.state(w(6)).pause_target == std::optional<SimTime>(at(60ms)));
+    // A step while not yet actually paused is refused without mutating pause_target or pause_next.
+    CHECK(throws<std::logic_error>([&] { fast.gate.step(10ms, w(6)); }));
+    CHECK(!fast.gate.paused());
+    CHECK(!fast.gate.state(w(6)).pause_target);
+    CHECK(fast.gate.state(w(6)).pause_next);
+    // Once the next step begins and actually pauses, a relative step counts from there.
     CHECK(fast.gate.begin_step(at(60ms), 10ms, w(7)));
     CHECK(fast.gate.paused());
     CHECK(!fast.gate.state(w(7)).pause_target);
+    fast.gate.step(10ms, w(8));
+    CHECK(!fast.gate.paused());
+    CHECK(fast.gate.state(w(8)).pause_target == std::optional<SimTime>(at(70ms)));
+    CHECK(fast.gate.begin_step(at(70ms), 10ms, w(9)));
+    CHECK(fast.gate.paused());
+    CHECK(!fast.gate.state(w(9)).pause_target);
 
     // Without the step: it stands still at the next step, and nothing is left to run on to.
     Example alone(std::nullopt, 10ms);
@@ -752,5 +763,158 @@ TEST_CASE(time_gate_model_stepped_and_pause_next_track_pre_start_and_running_pau
         CHECK(gate.step_guarded());
         gate.end(w(6));
         CHECK(!gate.state(w(6)).step_guarded);
+    }
+}
+
+TEST_CASE(time_gate_model_step_requires_settled_pause_without_future_reservation)
+{
+    // 1. Pre-start (before begin_step): refused even with start_paused = true; target at 0 unchanged.
+    {
+        TimeGate gate(std::nullopt, 10ms, true);
+        CHECK(!gate.settled_paused());
+        CHECK(throws<std::logic_error>([&] { gate.step(10ms, w(0)); }));
+        CHECK(gate.state(w(0)).pause_target == std::optional<SimTime>(at(0ms)));
+        CHECK(!gate.paused());
+    }
+
+    // 2. Paused at 100 ms with 1000 ms pause_at reservation: step(+10 ms) throws with zero mutation;
+    //    clearing reservation with pause() allows +10 ms -> 110 ms.
+    {
+        TimeGate gate(std::nullopt, 10ms, true);
+        CHECK(gate.begin_step(at(100ms), 10ms, w(1)));
+        CHECK(gate.settled_paused());
+        gate.pause_at(at(1000ms), w(2));
+        CHECK(gate.settled_paused());
+        CHECK(gate.state(w(2)).pause_target == std::optional<SimTime>(at(1000ms)));
+
+        CHECK(throws<std::logic_error>([&] { gate.step(10ms, w(3)); }));
+        const TimeState after_refuse = gate.state(w(3));
+        CHECK(after_refuse.paused);
+        CHECK(after_refuse.now == at(100ms));
+        CHECK(after_refuse.pause_target == std::optional<SimTime>(at(1000ms)));
+
+        gate.pause(w(4));
+        CHECK(gate.paused());
+        CHECK(!gate.state(w(4)).pause_target.has_value());
+        gate.step(10ms, w(5));
+        CHECK(!gate.paused());
+        CHECK(gate.state(w(5)).pause_target == std::optional<SimTime>(at(110ms)));
+        CHECK(gate.begin_step(at(110ms), 10ms, w(6)));
+        CHECK(gate.settled_paused());
+        CHECK(!gate.state(w(6)).pause_target.has_value());
+
+        // Running (after resume) and ended refuse step() with zero mutation.
+        gate.resume(w(7));
+        gate.released(w(7));
+        CHECK(throws<std::logic_error>([&] { gate.step(10ms, w(8)); }));
+        CHECK(!gate.paused());
+        CHECK(!gate.state(w(8)).pause_target.has_value());
+
+        gate.pause(w(9));
+        CHECK(gate.begin_step(at(120ms), 10ms, w(10)));
+        gate.end(w(11));
+        CHECK(throws<std::logic_error>([&] { gate.step(10ms, w(12)); }));
+        CHECK(!gate.state(w(12)).pause_target.has_value());
+    }
+
+    // 3. Positive-time scenario-guarded pause (now = 100 ms, step_guarded = true):
+    //    refused while guarded (zero mutation), accepted immediately after guard release;
+    //    0 ms guarded special case remains accepted.
+    {
+        TimeGate guarded(std::nullopt, 10ms, true);
+        guarded.guard_from(at(100ms), w(0));
+        CHECK(guarded.begin_step(at(100ms), 10ms, w(1)));
+        CHECK(guarded.paused());
+        CHECK(guarded.step_guarded());
+        CHECK(!guarded.settled_paused());
+        CHECK(!guarded.state(w(1)).settled_paused());
+        CHECK(throws<std::logic_error>([&] { guarded.step(10ms, w(2)); }));
+        CHECK(guarded.paused());
+        CHECK(!guarded.state(w(2)).pause_target.has_value());
+
+        guarded.guard_from(std::nullopt, w(3));
+        CHECK(guarded.settled_paused());
+        guarded.step(10ms, w(4));
+        CHECK(!guarded.paused());
+        CHECK(guarded.state(w(4)).pause_target == std::optional<SimTime>(at(110ms)));
+
+        TimeGate zero_guarded(std::nullopt, 10ms, true);
+        zero_guarded.guard_from(at(0ms), w(0));
+        CHECK(zero_guarded.begin_step(at(0ms), 10ms, w(1)));
+        CHECK(zero_guarded.paused());
+        CHECK(zero_guarded.step_guarded());
+        CHECK(zero_guarded.settled_paused());
+        zero_guarded.step(10ms, w(2));
+        CHECK(!zero_guarded.paused());
+        CHECK(zero_guarded.state(w(2)).pause_target == std::optional<SimTime>(at(10ms)));
+    }
+}
+
+TEST_CASE(time_gate_model_end_clears_paused_and_freezes_mutators)
+{
+    // 1. end() on a positive-time step_guarded pause with a future reservation must NOT flip
+    //    settled_paused() from false to true: paused(), settled_paused(), state().paused,
+    //    state().settled_paused(), and state().pause_target all clear, while paused_for freezes.
+    {
+        TimeGate gate(std::nullopt, 10ms, true);
+        gate.guard_from(at(100ms), w(0));
+        CHECK(gate.begin_step(at(100ms), 10ms, w(1)));
+        gate.pause_at(at(1000ms), w(2));
+        CHECK(gate.paused());
+        CHECK(gate.step_guarded());
+        CHECK(!gate.settled_paused());
+        const TimeState before = gate.state(w(500));
+        CHECK(before.paused);
+        CHECK(before.step_guarded);
+        CHECK(!before.settled_paused());
+        CHECK(before.pause_target == std::optional<SimTime>(at(1000ms)));
+        CHECK_EQ(ms(before.paused_for), 499);
+
+        gate.end(w(500));
+        CHECK(gate.ended());
+        CHECK(!gate.paused());
+        CHECK(!gate.settled_paused());
+        const TimeState after = gate.state(w(9000));
+        CHECK(!after.paused);
+        CHECK(!after.settled_paused());
+        CHECK(!after.step_guarded);
+        CHECK(!after.pause_next);
+        CHECK(!after.pause_target.has_value());
+        CHECK(after.now == at(100ms));
+        CHECK_EQ(ms(after.paused_for), 499);
+    }
+
+    // 2. Post-end() calls to run_until, pause, pause_at, and resume are no-ops and leave frozen
+    //    state immutable, while step() continues to throw std::logic_error.
+    {
+        TimeGate gate(std::nullopt, 10ms, true);
+        CHECK(gate.begin_step(at(100ms), 10ms, w(10)));
+        CHECK(gate.settled_paused());
+        gate.end(w(110));
+        const TimeState frozen = gate.state(w(200));
+        CHECK(!frozen.paused);
+        CHECK(!frozen.settled_paused());
+        CHECK(!frozen.pause_target.has_value());
+        CHECK_EQ(ms(frozen.paused_for), 100);
+
+        gate.run_until(at(110ms), w(300));
+        CHECK(!gate.release_at().has_value());
+        gate.pause(w(301));
+        gate.pause_at(at(500ms), w(302));
+        gate.resume(w(303));
+        CHECK(!gate.release_at().has_value());
+        CHECK(throws<std::logic_error>([&] { gate.step(10ms, w(304)); }));
+
+        const TimeState after = gate.state(w(900));
+        CHECK(!gate.paused());
+        CHECK(!gate.settled_paused());
+        CHECK(!after.paused);
+        CHECK(!after.settled_paused());
+        CHECK(!after.pause_next);
+        CHECK(!after.step_guarded);
+        CHECK(!after.pause_target.has_value());
+        CHECK(after.now == frozen.now);
+        CHECK_EQ(after.paused_for.count(), frozen.paused_for.count());
+        CHECK_EQ(after.running_for.count(), frozen.running_for.count());
     }
 }

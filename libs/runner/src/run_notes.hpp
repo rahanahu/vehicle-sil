@@ -57,8 +57,8 @@ enum class TimeNote
     {
         return false;
     }
-    const bool settled_step = !s.step_guarded || s.now <= SimTime{};
-    return (s.paused && settled_step) || (settled_step && s.pause_target && *s.pause_target <= s.now) ||
+    const bool settled_step = step_is_settled(s.now, s.step_guarded);
+    return s.settled_paused() || (settled_step && s.pause_target && *s.pause_target <= s.now) ||
            (!s.stepped && s.pause_next);
 }
 

@@ -704,21 +704,43 @@ void pause_step(const Options& o)
     live.write("{\"command\":\"step\",\"ms\":15,\"id\":7}\n");
     live.wait_for({"\"command\":\"step\"", "\"ms\":20,\"at_ms\":70,\"id\":7,\"time_epoch\":"});
     live.wait_standing(70);
-    // Two steps at once: the second counts from where the first ends, and says so when it is taken.
-    live.write("{\"command\":\"step\",\"ms\":100,\"id\":11}\n{\"command\":\"step\",\"ms\":30,\"id\":12}\n");
+    // A second step while the first is still advancing is refused (not-paused); once the simulation
+    // actually stands still at 170 ms, the next step advances cleanly to 200 ms.
+    live.write("{\"command\":\"step\",\"ms\":100,\"id\":11}\n");
     live.wait_for({"\"command\":\"step\"", "\"ms\":100,\"at_ms\":170,\"id\":11,\"time_epoch\":"});
+    live.wait_standing(170);
+    live.write("{\"command\":\"step\",\"ms\":30,\"id\":12}\n");
     live.wait_for({"\"command\":\"step\"", "\"ms\":30,\"at_ms\":200,\"id\":12,\"time_epoch\":"});
     live.wait_standing(200);
     // Running: a step is refused; the speed changes.
-    live.write("{\"command\":\"resume\"}\n");
+    live.write("{\"command\":\"resume\",\"id\":19}\n");
+    const std::string resume_ev = live.wait_for({"\"command\":\"resume\"", "\"accepted\":true,", "\"id\":19,\"time_epoch\":"});
+    const std::string resume_epoch = value_of(resume_ev, "time_epoch");
     // The state: it goes, and a step is refused with the reason the command would get.
-    live.wait_for({"\"event\":\"state\"", "\"paused\":false,", "\"step\":{\"ok\":false,\"reason\":\"not-paused\","});
-    // A pause and a step at once, while it runs as fast as it can: the step is taken whether the
-    // simulation has paused yet or not, and its "at_ms" is where it stands still after both.
-    live.write("{\"command\":\"pause\",\"id\":20}\n{\"command\":\"step\",\"ms\":30,\"id\":21}\n");
+    live.wait_for({"\"event\":\"state\"", "\"paused\":false,", "\"time_epoch\":" + resume_epoch + ",",
+                   "\"step\":{\"ok\":false,\"reason\":\"not-paused\","});
+    // Pause while running, wait until actually paused (after the pause command), then step cleanly from that settled pause.
+    live.write("{\"command\":\"pause\",\"id\":20}\n");
+    const std::string pause_ev = live.wait_for({"\"command\":\"pause\"", "\"accepted\":true,", "\"id\":20,\"time_epoch\":"});
+    const std::string pause_epoch = value_of(pause_ev, "time_epoch");
+    std::int64_t paused_from = -1;
+    live.wait_until(
+        [&](const std::vector<std::string>& current) {
+            const auto states = events_with(
+                current, {"\"event\":\"state\"", "\"paused\":true,\"paused_at_ms\":", "\"time_epoch\":" + pause_epoch + ","});
+            if (!states.empty() && value_of(states.back(), "paused_at_ms") != "null")
+            {
+                paused_from = std::stoll(value_of(states.back(), "paused_at_ms"));
+                return true;
+            }
+            return false;
+        },
+        "the simulation did not pause after resume + pause");
+    live.write("{\"command\":\"step\",\"ms\":30,\"id\":21}\n");
     const std::string stepped = live.wait_for({"\"command\":\"step\"", "\"accepted\":true,", "\"ms\":30,\"at_ms\":", "\"id\":21,\"time_epoch\":"});
     const std::int64_t to = std::stoll(value_of(stepped, "at_ms"));
-    require(to >= 230 && to % 10 == 0, "the step after a pause ends at a later step of the controller:\n" + stepped);
+    require(to == paused_from + 30 && to % 10 == 0,
+            "the step after a settled pause ends at paused_from + 30 ms:\n" + stepped);
     live.wait_standing(to);
     std::this_thread::sleep_for(300ms);
     for (const auto& time : events_with(live.lines(), {"\"event\":\"time\""}))
@@ -762,8 +784,8 @@ void pause_step(const Options& o)
         require(std::stoll(value_of(time, "sim_ms")) <= where, "nothing moved after the pause:\n" + all);
     }
     // Each command comes before what it does; the refused step says why.
-    const auto at = [&lines](const std::vector<std::string>& parts) {
-        return std::find_if(lines.begin(), lines.end(),
+    const auto at = [&lines](const std::vector<std::string>& parts, std::size_t from = 0) {
+        return std::find_if(lines.begin() + static_cast<std::ptrdiff_t>(from), lines.end(),
                             [&](const std::string& l) { return std::all_of(parts.begin(), parts.end(), [&](const std::string& p) { return contains(l, p); }); }) -
                lines.begin();
     };
@@ -780,9 +802,12 @@ void pause_step(const Options& o)
         require(std::stoll(value_of(states[i], "rev")) > std::stoll(value_of(states[i - 1], "rev")),
                 "rev goes up from state to state:\n" + states[i - 1] + "\n" + states[i]);
     }
-    // (A step goes too, and is still taken: the first state that goes is the first step's.)
-    require(at({"\"ms\":50,\"at_ms\":50,\"id\":null,\"time_epoch\":"}) < at({"\"event\":\"state\"", "\"phase\":\"running\",\"paused\":false,"}) &&
-                at({"\"command\":\"resume\""}) < at({"\"event\":\"state\"", "\"step\":{\"ok\":false,\"reason\":\"not-paused\","}),
+    // Both step and resume come before the running states they produce.
+    const auto first_step_idx = at({"\"ms\":50,\"at_ms\":50,\"id\":null,\"time_epoch\":"});
+    const auto first_resume_idx = at({"\"command\":\"resume\""});
+    require(first_step_idx < at({"\"event\":\"state\"", "\"phase\":\"running\",\"paused\":false,"}) &&
+                at({"\"event\":\"state\"", "\"paused\":false,", "\"step\":{\"ok\":false,\"reason\":\"not-paused\","},
+                   static_cast<std::size_t>(first_resume_idx)) < static_cast<std::ptrdiff_t>(lines.size()),
             "the step and the resume come before the states they made:\n" + all);
     require(at({"\"command\":\"speed\""}) < at({"\"event\":\"state\"", "\"speed\":1,"}),
             "the speed command comes before the state with that speed:\n" + all);

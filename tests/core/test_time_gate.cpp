@@ -474,6 +474,7 @@ TEST_CASE(virtual_time_gate_a_step_past_the_end_of_time_saturates)
     // target is the largest time, not an overflowed one in the past.
     GateSim sim(TimeControlOptions{.step = 10ms, .start_paused = true});
     sim.start();
+    CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)) == std::optional<SimTime>(SimTime{}));
     sim.controller->step(10ms);
     CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)).has_value());
     CHECK(sim.controller->time_state().now == at(10ms));
@@ -986,5 +987,93 @@ TEST_CASE(virtual_time_controller_pause_for_handover_respects_guard_stop_and_fai
         sim.peers[0]->runtime->request_stop("peer stop");
         CHECK(sim.controller->wait_until_finished(scaled_timeout(10s)).has_value());
         CHECK(!sim.controller->pause_for_handover());
+    }
+}
+
+TEST_CASE(virtual_time_gate_step_requires_settled_pause_without_future_reservation_and_honors_guard_and_stop)
+{
+    // 1. Direct SimulationController: pre-start refusal, 100 ms paused + 1000 ms reservation refusal
+    //    with zero mutation, clear via pause() -> +10 ms reaches 110 ms, running refusal, positive-time
+    //    guarded pause refusal + post-release advance, and stopping refusal.
+    {
+        GateSim sim(TimeControlOptions{.step = 10ms, .start_paused = true});
+        // Before start(): not paused yet -> step() refuses without mutating pause_target(0).
+        CHECK(throws<std::logic_error>([&] { sim.controller->step(10ms); }));
+        CHECK(sim.controller->time_state().pause_target == std::optional<SimTime>(SimTime{}));
+
+        sim.start();
+        CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)) == std::optional<SimTime>(SimTime{}));
+        sim.controller->run_until(at(100ms));
+        CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)) == std::optional<SimTime>(at(100ms)));
+        sim.check_stands_still_at(100ms);
+
+        // Book 1000 ms reservation while paused at 100 ms -> step(+10 ms) refused with zero side effects.
+        sim.controller->pause_at(at(1000ms));
+        CHECK(throws<std::logic_error>([&] { sim.controller->step(10ms); }));
+        const TimeState after_refusal = sim.controller->time_state();
+        CHECK(after_refusal.paused);
+        CHECK(after_refusal.now == at(100ms));
+        CHECK(after_refusal.pause_target == std::optional<SimTime>(at(1000ms)));
+        sim.check_stands_still_at(100ms);
+
+        // Clearing reservation via pause() lets +10 ms advance cleanly once to 110 ms.
+        sim.controller->pause();
+        CHECK(!sim.controller->time_state().pause_target.has_value());
+        sim.controller->step(10ms);
+        CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)) == std::optional<SimTime>(at(110ms)));
+        sim.check_stands_still_at(110ms);
+
+        // Positive-time scenario-guarded pause (120 ms): step() refused while guarded, wait_until_paused()
+        // and time_view_of().paused wait for guard release, and step(+10 ms) succeeds immediately after.
+        sim.controller->guard_from(at(120ms));
+        sim.controller->run_until(at(120ms));
+        CHECK(sim.controller->wait_guarded(scaled_timeout(10s)) == std::optional<SimTime>(at(120ms)));
+        const TimeState guarded_state = sim.controller->time_state();
+        CHECK(guarded_state.now == at(120ms));
+        CHECK(guarded_state.paused);
+        CHECK(guarded_state.step_guarded);
+        CHECK(!guarded_state.settled_paused());
+        CHECK(!time_view_of(*sim.controller).paused);
+        CHECK(!sim.controller->wait_until_paused(30ms).has_value());
+        CHECK(throws<std::logic_error>([&] { sim.controller->step(10ms); }));
+        CHECK(sim.controller->time_state().paused);
+        CHECK(!sim.controller->time_state().pause_target.has_value());
+
+        sim.controller->guard_from(std::nullopt);
+        CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)) == std::optional<SimTime>(at(120ms)));
+        CHECK(time_view_of(*sim.controller).paused);
+        sim.controller->step(10ms);
+        CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)) == std::optional<SimTime>(at(130ms)));
+        sim.check_stands_still_at(130ms);
+
+        // Running (after resume): step() refused without creating a pause_target.
+        sim.controller->set_speed(1.0);
+        sim.controller->resume();
+        CHECK(throws<std::logic_error>([&] { sim.controller->step(10ms); }));
+        CHECK(!sim.controller->time_state().pause_target.has_value());
+
+        // Pause again, then request stop -> step() refused while stopping / finished.
+        sim.controller->pause();
+        CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)).has_value());
+        sim.controller->runtime().request_stop("stop test");
+        CHECK(throws<std::logic_error>([&] { sim.controller->step(10ms); }));
+        CHECK(sim.controller->wait_until_finished(scaled_timeout(10s)).has_value());
+        CHECK(throws<std::logic_error>([&] { sim.controller->step(10ms); }));
+    }
+
+    // 2. 0 ms guarded special case remains settled-paused and accepts step().
+    {
+        GateSim sim(TimeControlOptions{.step = 10ms, .start_paused = true});
+        sim.controller->guard_from(at(0ms));
+        sim.start();
+        CHECK(sim.controller->wait_guarded(scaled_timeout(10s)) == std::optional<SimTime>(at(0ms)));
+        CHECK(sim.controller->time_state().step_guarded);
+        CHECK(sim.controller->time_state().settled_paused());
+        CHECK(time_view_of(*sim.controller).paused);
+        CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)) == std::optional<SimTime>(at(0ms)));
+        sim.controller->step(10ms);
+        CHECK(sim.controller->time_state().pause_target == std::optional<SimTime>(at(10ms)));
+        sim.controller->guard_from(std::nullopt);
+        CHECK(sim.controller->wait_until_paused(scaled_timeout(10s)) == std::optional<SimTime>(at(10ms)));
     }
 }

@@ -488,7 +488,7 @@ TEST_CASE(the_state_says_what_is_taken_before_during_and_after_the_simulation)
     CHECK(!s.paused);
     CHECK(t.controls.time().apply(command("pause"), "stdin").accepted);
     s = t.states.back();
-    CHECK(s.allowed.step.ok && s.allowed.step.reason.empty() && s.allowed.step.message.empty());
+    CHECK(!s.allowed.step.ok && s.allowed.step.reason == "not-paused");
     // As fast as possible: the speed is max (the inner empty), and there is nothing to keep up with.
     vehicle_sil::runner::Command max = command("speed");
     CHECK(t.controls.time().apply(max, "stdin").accepted);

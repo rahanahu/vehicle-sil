@@ -1252,3 +1252,166 @@ TEST_CASE(control_server_can_query_rpcs)
         CHECK(stub->GetCanJ1939MessageDetail(&ctx, req, &rep).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
     }
 }
+
+TEST_CASE(control_server_standalone_step_requires_settled_pause_without_future_reservation)
+{
+    InProcessRegistry registry;
+    SimulationControllerOptions controlOptions;
+    controlOptions.registry_uri = registry.uri;
+    controlOptions.required_participants = {"Plain"};
+    controlOptions.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(controlOptions);
+    const auto time = control_grpc::time_control_of(controller);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = time.get()});
+    ParticipantRuntime plain(vehicle_sil::unit::coordinated_options("Plain", registry.uri, VirtualTimeOptions{10ms}));
+    plain.set_step_handler([](SimTime, SimDuration) {});
+    const auto stub = v1::ControlService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+
+    vehicle_sil::unit::start_together(controller, {&plain}, vehicle_sil::test::scaled_timeout(30s));
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional<SimTime>(SimTime{}));
+
+    // Advance to 100 ms and pause.
+    {
+        grpc::ClientContext ctx;
+        v1::RunUntilRequest req;
+        req.set_at_ns(100'000'000);
+        v1::TimeState rep;
+        CHECK(stub->RunUntil(&ctx, req, &rep).ok());
+    }
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional<SimTime>(SimTime{} + 100ms));
+
+    // Reserve pause at 1000 ms while paused at 100 ms -> Step(+10 ms) fails with FAILED_PRECONDITION
+    // and leaves paused=true, now=100 ms, pause_target=1000 ms untouched.
+    {
+        grpc::ClientContext ctx;
+        v1::PauseRequest req;
+        req.set_at_ns(1'000'000'000);
+        v1::TimeState rep;
+        CHECK(stub->Pause(&ctx, req, &rep).ok());
+        CHECK(rep.paused() && rep.now_ns() == 100'000'000 && rep.has_pause_target_ns()
+              && rep.pause_target_ns() == 1'000'000'000);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::StepRequest req;
+        req.set_duration_ns(10'000'000);
+        v1::TimeState rep;
+        const grpc::Status st = stub->Step(&ctx, req, &rep);
+        CHECK(st.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::TimeState rep;
+        CHECK(stub->GetTime(&ctx, v1::GetTimeRequest{}, &rep).ok());
+        CHECK(rep.paused() && rep.now_ns() == 100'000'000 && rep.has_pause_target_ns()
+              && rep.pause_target_ns() == 1'000'000'000);
+    }
+
+    // Clearing the reservation with Pause() allows Step(+10 ms) to advance cleanly to 110 ms.
+    {
+        grpc::ClientContext ctx;
+        v1::TimeState rep;
+        CHECK(stub->Pause(&ctx, v1::PauseRequest{}, &rep).ok());
+        CHECK(rep.paused() && !rep.has_pause_target_ns());
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::StepRequest req;
+        req.set_duration_ns(10'000'000);
+        v1::TimeState rep;
+        CHECK(stub->Step(&ctx, req, &rep).ok());
+    }
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional<SimTime>(SimTime{} + 110ms));
+
+    // Running -> Step(+10 ms) fails with FAILED_PRECONDITION without creating a pause target.
+    {
+        grpc::ClientContext ctx;
+        v1::SetSpeedRequest speed_req;
+        speed_req.set_speed(1.0);
+        v1::TimeState rep;
+        CHECK(stub->SetSpeed(&ctx, speed_req, &rep).ok());
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::TimeState rep;
+        CHECK(stub->Resume(&ctx, v1::ResumeRequest{}, &rep).ok());
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::StepRequest req;
+        req.set_duration_ns(10'000'000);
+        v1::TimeState rep;
+        CHECK(stub->Step(&ctx, req, &rep).error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+    }
+    CHECK(!controller.time_state().pause_target.has_value());
+
+    controller.stop("done");
+    plain.stop("done");
+}
+
+TEST_CASE(control_server_standalone_stop_while_paused_clears_paused_and_refuses_step)
+{
+    InProcessRegistry registry;
+    SimulationControllerOptions controlOptions;
+    controlOptions.registry_uri = registry.uri;
+    controlOptions.required_participants = {"Plain"};
+    controlOptions.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(controlOptions);
+    const auto time = control_grpc::time_control_of(controller);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = time.get()});
+    ParticipantRuntime plain(vehicle_sil::unit::coordinated_options("Plain", registry.uri, VirtualTimeOptions{10ms}));
+    plain.set_step_handler([](SimTime, SimDuration) {});
+    const auto stub = v1::ControlService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+
+    vehicle_sil::unit::start_together(controller, {&plain}, vehicle_sil::test::scaled_timeout(30s));
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional<SimTime>(SimTime{}));
+
+    // Advance to 100 ms and add a future reservation to verify Stop() clears both paused and pause_target.
+    {
+        grpc::ClientContext ctx;
+        v1::RunUntilRequest req;
+        req.set_at_ns(100'000'000);
+        v1::TimeState rep;
+        CHECK(stub->RunUntil(&ctx, req, &rep).ok());
+    }
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional<SimTime>(SimTime{} + 100ms));
+    {
+        grpc::ClientContext ctx;
+        v1::PauseRequest req;
+        req.set_at_ns(1'000'000'000);
+        v1::TimeState rep;
+        CHECK(stub->Pause(&ctx, req, &rep).ok());
+        CHECK(rep.paused() && rep.has_pause_target_ns());
+    }
+
+    // Stop() while paused must reply paused == false (and no pause_target), and subsequent Step
+    // must fail with FAILED_PRECONDITION.
+    {
+        grpc::ClientContext ctx;
+        v1::StopRequest req;
+        req.set_reason("stop while paused");
+        v1::TimeState rep;
+        CHECK(stub->Stop(&ctx, req, &rep).ok());
+        CHECK(!rep.paused());
+        CHECK(!rep.has_pause_target_ns());
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::StepRequest req;
+        req.set_duration_ns(10'000'000);
+        v1::TimeState rep;
+        CHECK(stub->Step(&ctx, req, &rep).error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+    }
+    {
+        grpc::ClientContext ctx;
+        v1::TimeState rep;
+        CHECK(stub->GetTime(&ctx, v1::GetTimeRequest{}, &rep).ok());
+        CHECK(!rep.paused());
+        CHECK(!rep.has_pause_target_ns());
+    }
+
+    controller.stop("done");
+    plain.stop("done");
+}

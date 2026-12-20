@@ -674,7 +674,7 @@ TEST_CASE(control_rules_allowed_and_apply_agree_in_every_state_of_the_time_comma
         Before,       ///< before the controller is attached
         BeforePaused, ///< the same, started paused
         Running,      ///< attached, not paused
-        Paused,       ///< attached, paused
+        PausePending, ///< attached, pause requested before actual pause
         Holding,      ///< attached, in the hold before the first step
         After,        ///< detached
     };
@@ -683,13 +683,14 @@ TEST_CASE(control_rules_allowed_and_apply_agree_in_every_state_of_the_time_comma
         const ControlStage stage = state == State::Before || state == State::BeforePaused ? ControlStage::SettingUp
                                    : state == State::After                                 ? ControlStage::Detached
                                                                                            : ControlStage::Attached;
-        const bool paused = state == State::BeforePaused || state == State::Paused || state == State::Holding;
+        const bool paused = state == State::BeforePaused || state == State::Holding;
         return ControlSituation{stage, paused, scenario, lock.locked, !lock.locked && !lock.because().empty()};
     };
     int refused = 0;
     int taken = 0;
     int locked_out = 0;
-    for (const State state : {State::Before, State::BeforePaused, State::Running, State::Paused, State::Holding, State::After})
+    for (const State state :
+         {State::Before, State::BeforePaused, State::Running, State::PausePending, State::Holding, State::After})
     {
         for (const bool scenario : {false, true})
         {
@@ -711,7 +712,7 @@ TEST_CASE(control_rules_allowed_and_apply_agree_in_every_state_of_the_time_comma
                         {
                             vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
                         }
-                        if (state == State::Paused)
+                        if (state == State::PausePending)
                         {
                             Command pause = command(Operation::Pause);
                             // A pause is refused under the lock: this state is then one started paused.
@@ -1586,7 +1587,7 @@ TEST_CASE(control_rules_if_time_epoch_cas_refuses_mismatch_with_exact_precedence
     }
 }
 
-TEST_CASE(control_rules_future_pause_refuses_conditional_step_only_with_exact_precedence)
+TEST_CASE(control_rules_future_pause_refuses_relative_step_with_exact_precedence)
 {
     for (const Entry entry : kEntries)
     {
@@ -1596,24 +1597,26 @@ TEST_CASE(control_rules_future_pause_refuses_conditional_step_only_with_exact_pr
         attached.future_pause = true;
         attached.future_pause_ms = 1000;
 
-        // 1. Conditional step with matching epoch is refused with future-pause.
+        const std::string expected_msg =
+            "a future pause target is already scheduled at 1000 ms: clear it with pause or use run_until "
+            "instead of a relative step";
+
+        // 1. Both conditional (with matching epoch) and unconditional relative step are refused with future-pause.
         Command cond_step = command(Operation::Step);
         cond_step.ms = 1;
         cond_step.if_time_epoch = 3;
-        check_refused(decide_command(attached, entry, cond_step), reason::kFuturePause,
-                      "a future pause target is already scheduled at 1000 ms: clear it with pause or use run_until "
-                      "instead of a conditional step");
+        check_refused(decide_command(attached, entry, cond_step), reason::kFuturePause, expected_msg);
+
+        Command uncond_step = command(Operation::Step);
+        uncond_step.ms = 1;
+        check_refused(decide_command(attached, entry, uncond_step), reason::kFuturePause, expected_msg);
 
         // 2. Stale epoch takes precedence over future-pause.
         Command stale_step = cond_step;
         stale_step.if_time_epoch = 2;
         CHECK(decide_command(attached, entry, stale_step).reason == reason::kEpochMismatch);
 
-        // 3. Unconditional legacy step and explicit absolute run_until remain accepted.
-        Command legacy_step = command(Operation::Step);
-        legacy_step.ms = 1;
-        CHECK(decide_command(attached, entry, legacy_step).ok);
-
+        // 3. Explicit absolute run_until remains accepted (conditional and unconditional).
         Command abs_until = command(Operation::RunUntil);
         abs_until.at_ms = 1;
         abs_until.if_time_epoch = 3;
@@ -1622,38 +1625,51 @@ TEST_CASE(control_rules_future_pause_refuses_conditional_step_only_with_exact_pr
         CHECK(decide_command(attached, entry, abs_until).ok);
 
         // 4. Precedence: not-running (Detached / stop_requested), outside-real-time, out-of-range,
-        //    not-set-up, and not-paused all win over future-pause.
+        //    not-set-up, and not-paused all win over future-pause for both conditional and unconditional step.
         ControlSituation detached = attached;
         detached.stage = ControlStage::Detached;
         CHECK(decide_command(detached, entry, cond_step).reason == reason::kNotRunning);
+        CHECK(decide_command(detached, entry, uncond_step).reason == reason::kNotRunning);
 
         ControlSituation stopping = attached;
         stopping.stop_requested = true;
         CHECK(decide_command(stopping, entry, cond_step).reason == reason::kNotRunning);
+        CHECK(decide_command(stopping, entry, uncond_step).reason == reason::kNotRunning);
 
         ControlSituation locked = attached;
         locked.time_locked = true;
         CHECK(decide_command(locked, entry, cond_step).reason == reason::kOutsideRealTime);
+        CHECK(decide_command(locked, entry, uncond_step).reason == reason::kOutsideRealTime);
 
         Command bad_step = cond_step;
         bad_step.ms = 0;
+        CHECK(decide_command(attached, entry, bad_step).reason == reason::kOutOfRange);
+        bad_step.if_time_epoch.reset();
         CHECK(decide_command(attached, entry, bad_step).reason == reason::kOutOfRange);
 
         ControlSituation setting_up = attached;
         setting_up.stage = ControlStage::SettingUp;
         CHECK(decide_command(setting_up, entry, cond_step).reason == reason::kNotSetUp);
+        CHECK(decide_command(setting_up, entry, uncond_step).reason == reason::kNotSetUp);
 
         ControlSituation running = attached;
         running.paused = false;
         CHECK(decide_command(running, entry, cond_step).reason == reason::kNotPaused);
+        CHECK(decide_command(running, entry, uncond_step).reason == reason::kNotPaused);
         CHECK(decide_command(running, entry, stale_step).reason == reason::kEpochMismatch);
+        CHECK(allowed(running, entry, Operation::Step).reason == reason::kNotPaused);
 
-        // 5. Without future_pause, conditional step is accepted; allowed() is unaffected by future_pause.
+        // 5. Without future_pause, both conditional and unconditional step are accepted;
+        //    allowed(Step) reflects future-pause when paused, while other operations are unaffected.
         ControlSituation no_future = attached;
         no_future.future_pause = false;
         no_future.future_pause_ms.reset();
         CHECK(decide_command(no_future, entry, cond_step).ok);
-        for (const Operation o : {Operation::Pause, Operation::Resume, Operation::Step, Operation::RunUntil,
+        CHECK(decide_command(no_future, entry, uncond_step).ok);
+        const Allowed step_reserved = allowed(attached, entry, Operation::Step);
+        CHECK(!step_reserved.ok && step_reserved.reason == reason::kFuturePause && step_reserved.message == expected_msg);
+        CHECK(allowed(no_future, entry, Operation::Step).ok);
+        for (const Operation o : {Operation::Pause, Operation::Resume, Operation::RunUntil,
                                   Operation::Speed, Operation::Stop, Operation::Write})
         {
             CHECK(allowed(attached, entry, o) == allowed(no_future, entry, o));

@@ -2,6 +2,7 @@
 #include "time_gate.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 namespace vehicle_sil::detail {
@@ -219,13 +220,17 @@ void TimeGate::pause_now_or_next(Wall::time_point wall)
 
 void TimeGate::pause(Wall::time_point wall)
 {
+    if (ended_)
+    {
+        return;
+    }
     if (!state_.paused)
     {
         pause_now_or_next(wall);
     }
     // What was to run on to a later time ends here, whether a step is held, none is, or the
-    // simulation stands still already (a pause_at() ahead): whoever counts from the target next
-    // (a step) must not count from a time this pause has given up. A target that is not ahead
+    // simulation stands still already (a pause_at() ahead): a subsequent relative step is no
+    // longer blocked by the reservation this pause has given up. A target that is not ahead
     // stays: it says "stands still at the next step" already.
     if (state_.pause_target && *state_.pause_target > state_.now)
     {
@@ -235,6 +240,10 @@ void TimeGate::pause(Wall::time_point wall)
 
 void TimeGate::pause_at(SimTime t, Wall::time_point wall)
 {
+    if (ended_)
+    {
+        return;
+    }
     pause_next_ = false;
     state_.pause_target = t;
     if (!state_.paused && held_ && state_.now >= t)
@@ -245,6 +254,10 @@ void TimeGate::pause_at(SimTime t, Wall::time_point wall)
 
 void TimeGate::resume(Wall::time_point wall)
 {
+    if (ended_)
+    {
+        return;
+    }
     pause_next_ = false;
     state_.pause_target.reset();
     if (state_.paused)
@@ -256,6 +269,10 @@ void TimeGate::resume(Wall::time_point wall)
 
 void TimeGate::run_until(SimTime t, Wall::time_point wall)
 {
+    if (ended_)
+    {
+        return;
+    }
     if (state_.paused && state_.now >= t)
     {
         return; // already there
@@ -275,6 +292,10 @@ void TimeGate::run_until(SimTime t, Wall::time_point wall)
 
 void TimeGate::step(SimDuration d, Wall::time_point wall)
 {
+    if (ended_ || !settled_paused() || (state_.pause_target && *state_.pause_target > state_.now))
+    {
+        throw std::logic_error("step requires an actual pause without a future pause target");
+    }
     // Saturates: a duration from outside (the Control API) may reach past the end of time.
     run_until(d >= SimTime::max() - state_.now ? SimTime::max() : state_.now + d, wall);
 }
@@ -346,10 +367,12 @@ TimeState TimeGate::state(Wall::time_point wall) const
 {
     TimeState out = state_;
     out.stepped = stepped_;
+    out.paused = !ended_ && state_.paused;
     out.pause_next = !ended_ && pause_next_;
     out.step_guarded = !ended_ && step_guarded_;
     if (ended_)
     {
+        out.pause_target.reset();
         return out;
     }
     if (state_.paused)
