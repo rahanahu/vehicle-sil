@@ -1258,7 +1258,8 @@ void dynamic_scenarios(const Options& o)
         once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1,"});
         step(3, 20, 25);
         const std::string msRes1 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1,"});
-        require(value_of(msRes1, "status") == "passed" && value_of(msRes1, "start_ms") == "10",
+        // Match the scenario header through over_at_ms, not a nested step with the same start.
+        require(contains(msRes1, "\"status\":\"passed\",\"start_ms\":10,\"over_at_ms\":"),
                 "multi-rate P=5 passed aligned at 10 ms:\n" + msRes1);
 
         // Step 5 ms to unaligned P = 30 ms: Body step is 10 ms, so start_ms aligns to 40 ms (not 35 ms).
@@ -1269,7 +1270,7 @@ void dynamic_scenarios(const Options& o)
         once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":2,"});
         step(6, 40, 70);
         const std::string msRes2 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2,"});
-        require(value_of(msRes2, "status") == "passed" && value_of(msRes2, "start_ms") == "40",
+        require(contains(msRes2, "\"status\":\"passed\",\"start_ms\":40,\"over_at_ms\":"),
                 "multi-rate P=30 passed aligned at 40 ms:\n" + msRes2);
 
         // --strict refuses scenario warnings (e.g. scenario-wave-undersampled) with scenario-check-failed.

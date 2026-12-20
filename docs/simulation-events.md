@@ -246,12 +246,12 @@ The 5 s hold keeps a `state` from flickering. A bridge that has ended is not sho
 
 `paused`:
 
-A `state` with `paused` `true` is normally written after the simulation has paused. The first one of `--start-paused` is also written after the simulation has paused at time 0, so the result's `paused_ms` counts from before this event. There are 2 exceptions. In both, `true` is written while the simulation has reached the time at which it is to pause but has not paused yet, and `paused_ms` counts from when it actually pauses:
+A `state` with `paused: true` can describe a pending pause. The result's `paused_ms` counts from the actual pause.
 
-- The simulation has not paused at time 0 within 2 seconds after the start (the launcher stops waiting and writes the events).
-- A `pause` or `run_until` names a time at or before the current time while the simulation is running, and the simulation pauses at the next time step.
+- With `--start-paused` and no Control Server, the launcher can report `phase: "running"` before the controller pauses at 0 ms. It waits up to 2 seconds for this pause before writing the first `time` event. The wait does not delay the `running` phase or its `state`.
+- A timed `pause` or `run_until` at or before the current time can take effect at the next time step.
 
-Where the simulation is paused is `paused_at_ms` (and `paused_at_ns` in nanoseconds): it is in the same `state` as `paused`, so you do not need a `time` event to know it. Both are `null` while the simulation has not come to a stand: before the simulation starts (a `--start-paused` run that has not reached time 0), and in the 2 exceptions above. While the run holds before its first step (`holding` `true`), they are `0`. The `state` with the time follows when the simulation has paused. A change of `paused_at_ms` or `paused_at_ns` alone (a step ends at another time) also writes a `state`.
+Read `paused_at_ms` (or `paused_at_ns` for nanoseconds) in the same `state` as `paused`. Both are `null` until the pause takes effect. During the initial hold before the first step (`holding: true`), both are `0`. A change in the pause time alone also writes a `state`. You can confirm the pause from that event alone.
 
 `pacing`:
 
@@ -274,11 +274,11 @@ How late the run is, and how fast it actually goes, are `late_ms`, `slipped_ms` 
 | `min_ms`, `max_ms` | Only in `step`: the range of its `ms` (also while `ok` is `false`) |
 | `min`, `max` | Only in `speed`: the range of its value (also while `ok` is `false`). `"max"` is accepted as well, unless `min` equals `max` |
 
-`ok` answers "would the run accept it", not "would it change anything": `pause` is `ok` while the simulation is paused (the command is accepted and does nothing). For a relative `step`, check `allowed.step.ok` on the latest `state`. With `--start-paused` and no Control Server, `phase: "running"` can arrive while `paused` is true and `paused_at_ms` is still null. Wait for the confirmed pause at 0 ms before stepping. A `scenario_result` also says nothing about whether a step has reached its target.
+`ok` tells you whether the run would accept the operation now. For a relative `step`, check `allowed.step.ok` on the latest `state`. A `scenario_result` reports scenario completion independently of whether a step has reached its target.
 
 `pause`, `resume`, `step`, `run_until`, `speed` and `stop` are answered as for a stdin command. `write` (writing a variable) exists only for Control Server clients, so it is answered as for a client. In a run without a Control Server (no `--control`) nothing can send a write, so `write` has `ok` `false` with the reason `no-control-server` for the whole run. A client's time call gets the same answer as the stdin command, also during a scenario; `write` is refused while a static or dynamic scenario is running (`scenario-running`), and unlocks (`ok: true`) only if a static scenario passes with `after_scenario: "pause"` (`handed_over: true`), or automatically once a dynamic scenario finishes and emits `scenario_result` while free-run continues (with `handed_over` remaining `false`).
 
-In a run that is connected outside the simulation and keeps real time (`--time-policy realtime`, the default), `pause`, `step` and `run_until` have `ok` `false` with the reason `outside-real-time`, and `speed` has `min` and `max` 1 (only a speed of 1 is accepted). With `--time-policy free` they have `ok` `true` and the `caution` `outside-not-real-time`. What connects the run outside is `time_lock.because` of the `check` event.
+In a run that is connected outside the simulation and keeps real time (`--time-policy realtime`, the default), `pause`, `step` and `run_until` have `ok` `false` with the reason `outside-real-time`, and `speed` has `min` and `max` 1 (only a speed of 1 is accepted). With `--time-policy free` the usual admission rules apply and accepted operations carry the `caution` `outside-not-real-time`. What connects the run outside is `time_lock.because` of the `check` event.
 
 When `state` is written:
 
@@ -681,7 +681,7 @@ For a time command (`pause`, `resume`, `step`, `run_until`, `speed`), the thread
 | `step` sent while paused with a future pause target (`pause_target > now`) | Not accepted (`future-pause`); leaves virtual time, the existing target, and `time_epoch` unchanged. |
 | `step` or `run_until` sent before the controller exists (during the check, for example) | Not accepted. |
 | A time command after the simulation has ended (or did not start) | Not accepted. |
-| `pause` while paused, `resume` while running | Accepted; does nothing. |
+| Plain `pause` while paused, `resume` while running | When accepted, each increments `time_epoch` and clears any future pause target. |
 | `pause`, `resume` or `speed` received before the controller exists (during the check, for example) | Kept, and handed to the controller when it exists. |
 | Any time command received before the launcher has read the configuration file | Waits, undecided. Answered once the file is read (see below). |
 | `pause`, `step` or a `speed` other than 1 in a run that is connected outside and keeps real time | Not accepted (`outside-real-time`). |
