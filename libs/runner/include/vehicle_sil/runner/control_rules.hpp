@@ -60,7 +60,7 @@ enum class ControlStage
 struct ControlSituation
 {
     ControlStage stage = ControlStage::SettingUp;
-    /// A pause was asked for (or the run starts paused) and no resume since.
+    /// When attached: the initial hold or an actual settled pause. Before attachment: the setup intent.
     bool paused = false;
     /// The run plays a scenario (run --scenario). Fixed for the run.
     bool scenario = false;

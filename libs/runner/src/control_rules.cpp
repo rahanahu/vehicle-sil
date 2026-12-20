@@ -122,7 +122,7 @@ struct Rule
 //                                                                               stands still at (not while it runs)
 //   not-set-up               all             step, pause at a time, run_until   setting up
 //   not-paused               all             step                               not paused
-//   future-pause             all             step (with if_time_epoch)          attached, pause_target > now
+//   future-pause             all             step                               attached, pause_target > now
 //
 // The time commands get the same answer from every entry, but for a stop: one from standard
 // input or the in-process API is taken whenever it comes (it is a stop request, and the run takes
@@ -262,14 +262,13 @@ constexpr std::array<Rule, 14> kRules{{
     {reason::kFuturePause,
      [](const Query& q) {
          return q.situation.stage == ControlStage::Attached && q.is(Operation::Step) &&
-                q.arguments != nullptr && q.arguments->if_time_epoch.has_value() &&
                 q.situation.future_pause;
      },
      [](const Query& q) {
          return "a future pause target is already scheduled" +
                 (q.situation.future_pause_ms ? " at " + std::to_string(*q.situation.future_pause_ms) + " ms"
                                              : std::string()) +
-                ": clear it with pause or use run_until instead of a conditional step";
+                ": clear it with pause or use run_until instead of a relative step";
      }},
 }};
 

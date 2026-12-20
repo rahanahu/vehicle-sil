@@ -163,6 +163,7 @@ template <typename S> ControlSituation situation_of(const S& s, const TimeState*
     if (stage == ControlStage::Attached && s.controller != nullptr)
     {
         const TimeState t = pre_read != nullptr ? *pre_read : s.controller->time_state();
+        out.paused = s.holding || t.settled_paused();
         if (t.paused)
         {
             out.standing_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.now.time_since_epoch()).count();
@@ -197,8 +198,8 @@ template <typename S> TimeFacts facts_of(S& s, const TimeState* pre_read = nullp
         const TimeState& t = *pre_read;
         // While a scenario-guarded step > 0 is still awaiting its scenario tick and ring flush,
         // do not publish settled paused state ahead of committed < now CAN frames.
-        const bool settled_step = !t.step_guarded || t.now <= SimTime{};
-        const bool settled_paused = t.paused && settled_step;
+        const bool settled_step = step_is_settled(t.now, t.step_guarded);
+        const bool settled_paused = t.settled_paused();
         // It stands still, or does with its next step (the same rule as noted_standing() of the time events).
         f.standing = s.holding || settled_paused ||
                      (settled_step && t.pause_target && *t.pause_target <= t.now) || (!t.stepped && t.pause_next);
@@ -295,11 +296,9 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
             out.ms = whole_steps(command.ms.value_or(1), s.step_ms);
             if (gate_snapshot)
             {
-                // From where it stands, or will stand after the steps asked for before. Uses the same
-                // snapshot as decide() under s.mutex so the future-pause check and step target agree.
-                // A conditional step (with if_time_epoch) has already been refused if pause_target > now.
-                const TimeState& t = *gate_snapshot;
-                const SimTime from = t.pause_target && *t.pause_target > t.now ? *t.pause_target : t.now;
+                // Initial hold or actual settled pause and absence of a future pause target were
+                // verified above from this same snapshot under s.mutex.
+                const SimTime from = s.holding ? SimTime{} : gate_snapshot->now;
                 const SimDuration d = std::chrono::milliseconds(*out.ms);
                 step_to = d >= SimTime::max() - from ? SimTime::max() : from + d;
                 out.at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(step_to->time_since_epoch()).count();
@@ -930,7 +929,7 @@ std::optional<SimTime> TimeCommands::wait_paused(std::chrono::milliseconds timeo
                 // sees the simulation over only once ended_refusal() says how.
                 if (!(c->runtime().started() && has_finished(PeerStatus{c->runtime().state()})))
                 {
-                    if (const TimeState t = c->time_state(); t.paused && (!t.step_guarded || t.now <= SimTime{}))
+                    if (const TimeState t = c->time_state(); t.settled_paused())
                     {
                         return t.now;
                     }

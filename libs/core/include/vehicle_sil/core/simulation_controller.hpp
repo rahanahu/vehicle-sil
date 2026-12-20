@@ -97,6 +97,12 @@ struct TimeControlOptions
     std::chrono::nanoseconds late_tolerance{std::chrono::milliseconds(10)};
 };
 
+/// A guarded positive-time step becomes observable once its scenario owner committed the tick.
+[[nodiscard]] constexpr bool step_is_settled(SimTime now, bool step_guarded) noexcept
+{
+    return !step_guarded || now <= SimTime{};
+}
+
 /// Where the time gate stands, and how its pacing went (TimeControlOptions has the definitions).
 /// See SimulationController::pause().
 struct TimeState
@@ -141,6 +147,8 @@ struct TimeState
     bool pause_next = false;
     /// true while the current step entered begin_step() under guard_from() and awaits guard release.
     bool step_guarded = false;
+
+    [[nodiscard]] bool settled_paused() const noexcept { return paused && step_is_settled(now, step_guarded); }
 };
 
 struct SimulationControllerOptions
@@ -312,8 +320,10 @@ public:
     /// Runs until the first controller step at or after `t`, then stands still there. If the
     /// simulation stands still at or after `t`, it stays there.
     void run_until(SimTime t);
-    /// run_until(now + d), with `now` of time_state() read under the same lock. d > 0
-    /// (std::invalid_argument).
+    /// run_until(now + d), with `now` of time_state() read under the same lock. Requires
+    /// an actual settled pause (TimeState::settled_paused()) without a future pause target
+    /// (`pause_target > now`), while the simulation is not stopping or finished (else throws
+    /// std::logic_error without changing state). d > 0 (std::invalid_argument).
     void step(SimDuration d);
     /// Simulation seconds per wall-clock second within [RealTimePacer::kMinFactor, kMaxFactor]
     /// (std::invalid_argument), or empty for as fast as possible. Like

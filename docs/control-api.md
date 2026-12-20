@@ -225,7 +225,7 @@ The launcher accepts time commands from stdin (`--stdin-commands`) and from clie
 |---|---|---|
 | `Pause` | `pause` | `at_ms`, for a pause at a time (updates `pause_target`; does not resume if already paused after start) |
 | `Resume` | `resume` | None (clears any planned `pause_target`) |
-| `Step` | `step` | `ms`, and `at_ms` (the time at which the simulation stops after the step; only while paused) |
+| `Step` | `step` | `ms`, and `at_ms` (the time at which the simulation stops after the step; only while actually paused or in the initial pre-start hold, with no future `pause_target > now`) |
 | `RunUntil` | `run_until` | `at_ms` (advances to `at_ms` and pauses, whether currently paused or running) |
 | `SetSpeed` | `speed` | The speed |
 | `Stop` | `stop` | None |
@@ -541,7 +541,7 @@ The gRPC calls, the matching methods of the Python client (methods of `Control`;
 | `ForgetPeer` | Removes a disconnected peer. | `forget_peer()` | `forget` | `operator` |
 | `Pause` | Pauses (or schedules a pause at `at`; does not resume if already paused after start). | `sim.pause()` | `pause` | `operator` |
 | `Resume` | Resumes (and clears any planned `pause_target`). | `sim.resume()` | `resume` | `operator` |
-| `Step` | Advances by the given time and stops (only while paused). | `sim.step()` | `step` | `operator` |
+| `Step` | Advances by the given time and stops (only while actually paused or in the initial hold, with no future `pause_target > now`). | `sim.step()` | `step` | `operator` |
 | `RunUntil` | Advances to the given time and stops (whether currently paused or running). | `sim.run_until()` | `run-until` | `operator` |
 | `SetSpeed` | Changes the speed. | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | Stops the simulation. | `sim.stop()` | `stop` | `admin` |
@@ -766,7 +766,7 @@ Use the `vehicle_sil_control` of the same vehicle-sil release as the launcher. M
 - The response (`TimeState`) of `step()`, `run_until()` and `pause()` with a time, and `time()` right after it, give the state at that moment, after the command was accepted.
 - While the simulation is advancing, `paused` is false and `now` is the time before or during the advance. If the simulation is fast, it may already have reached the time and stopped.
 - Where a `step()` ends is in its response: `pause_target` while the simulation is advancing, and `now` once it has stopped there (`paused` is true). If stdin or another client sends a time command at the same moment, the response may already show that command's effect; the launcher's `command` event of each step has the time of that step (`at_ms`).
-- Calling `sim.pause(at=T)` while already paused after start updates `pause_target` without resuming, and `sim.resume()` clears any planned `pause_target` ("last call wins"). Use `sim.run_until(T)` to advance to `T` and pause whether currently paused or running.
+- Calling `sim.pause(at=T)` while already paused after start updates `pause_target` without resuming; while a future `pause_target > now` is scheduled, relative `sim.step()` is refused with `future-pause` without side effects (clear it with `sim.pause()` or advance explicitly with `sim.run_until(T)`). Calling `sim.resume()` clears any planned `pause_target` ("last call wins"). Use `sim.run_until(T)` to advance to `T` and pause whether currently paused or running.
 - `sim.run_until(T)` with a `T` before the time at which the simulation stands still is refused with `INVALID_ARGUMENT` (`out-of-range`); the message names the current time. A `T` equal to that time is not an error: the simulation stays paused there, and the call returns the current `TimeState`. While the simulation is running, a `T` at or before the current time is not an error either (the time may pass `T` before the request arrives): it pauses at its next controller step. (In the hold before the first step, `run_until(ms(0))` runs the step at time 0; see [Write before the start](#write-before-the-start---start-paused).)
 - When `TimeState.running` is false, `ended` is true if the simulation has ended, and false if it has not started yet.
 

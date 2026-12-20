@@ -1101,5 +1101,62 @@ class LauncherTest(unittest.TestCase):
         self.assertFalse(any(e.get("handed_over") for e in launch.events if e.get("event") == "state"))
         self.assertEqual(launch.returncode, 1)
 
+    def test_relative_step_unified_refusal_with_future_pause_reservation(self):
+        # Real launcher regression: at 100 ms paused with a 1000 ms pause_at reservation,
+        # both unconditional stdin step and gRPC Control.sim.step refuse with future-pause
+        # and leave pause_target, time_epoch, holding, paused, and now unchanged.
+        # Clearing via pause() lets +10 ms advance once to 110 ms; reaching 1000 ms via
+        # run_until lets +10 ms advance cleanly to 1010 ms.
+        with self.launch("relative_step_future_pause", stop_at_ms=60_000, start_paused=True, speed="max") as launch:
+            with Control(launch.address) as c:
+                t0 = c.sim.wait_paused(scaled(30))
+                self.assertTrue(t0.holding)
+                t100 = c.sim.step_and_wait(ms(100), timeout=scaled(20))
+                self.assertEqual((t100.now, t100.paused, t100.holding), (ms(100), True, False))
+
+                booked = c.sim.pause(at=ms(1000))
+                self.assertEqual((booked.now, booked.paused, booked.pause_target), (ms(100), True, ms(1000)))
+                e_booked = booked.time_epoch
+
+                # Unconditional stdin step refused with future-pause.
+                launch.send({"command": "step", "ms": 10, "id": 71})
+                ev_stdin = launch.wait_for_event("command", command="step", id=71, timeout=scaled(10))
+                self.assertEqual(
+                    (ev_stdin["accepted"], ev_stdin["reason"], ev_stdin.get("at_ms"), ev_stdin["time_epoch"]),
+                    (False, "future-pause", None, e_booked),
+                )
+
+                # gRPC Step refused with future-pause.
+                with self.assertRaises(ControlError) as refused:
+                    c.sim.step(ms(10))
+                self.assertEqual(
+                    (refused.exception.code, refused.exception.reason),
+                    (grpc.StatusCode.FAILED_PRECONDITION, "future-pause"),
+                )
+                after = c.sim.time()
+                self.assertEqual(
+                    (after.now, after.paused, after.holding, after.pause_target, after.time_epoch),
+                    (ms(100), True, False, ms(1000), e_booked),
+                )
+
+                # Clear reservation via plain pause() -> +10 ms advances once to 110 ms.
+                cleared = c.sim.pause()
+                self.assertIsNone(cleared.pause_target)
+                self.assertEqual(cleared.time_epoch, e_booked + 1)
+                t110 = c.sim.step_and_wait(ms(10), timeout=scaled(20))
+                self.assertEqual((t110.now, t110.paused, t110.pause_target), (ms(110), True, None))
+
+                # Re-book 1000 ms, advance explicitly to 1000 ms via run_until -> +10 ms advances to 1010 ms.
+                rebooked = c.sim.pause(at=ms(1000))
+                self.assertEqual(rebooked.pause_target, ms(1000))
+                t1000 = c.sim.run_until_and_wait(ms(1000), timeout=scaled(20))
+                self.assertEqual((t1000.now, t1000.paused, t1000.pause_target), (ms(1000), True, None))
+                t1010 = c.sim.step_and_wait(ms(10), timeout=scaled(20))
+                self.assertEqual((t1010.now, t1010.paused, t1010.pause_target), (ms(1010), True, None))
+                c.sim.stop("done")
+            result = launch.wait()
+        self.assertTrue(result["ok"])
+        self.assertEqual(launch.returncode, 0)
+
 if __name__ == "__main__":
     unittest.main()

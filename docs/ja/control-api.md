@@ -225,7 +225,7 @@ with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launc
 |---|---|---|
 | `Pause` | `pause` | 時刻つきなら `at_ms`（`pause_target` を更新。開始後の一時停止中に呼んでも再開しません） |
 | `Resume` | `resume` | なし（予定されていた `pause_target` を消します） |
-| `Step` | `step` | `ms` と `at_ms`（その step の後に止まる時刻。一時停止中だけ有効） |
+| `Step` | `step` | `ms` と `at_ms`（その step の後に止まる時刻。実際に一時停止中または開始前の初期保持中かつ未来の `pause_target > now` がないときだけ有効） |
 | `RunUntil` | `run_until` | `at_ms`（一時停止中でも実行中でも `at_ms` まで進めて止めます） |
 | `SetSpeed` | `speed` | 速度 |
 | `Stop` | `stop` | なし |
@@ -541,7 +541,7 @@ gRPC の呼び出しと、Python のクライアント（`Control` のメソッ�
 | `ForgetPeer` | 切断された Peer を消します。 | `forget_peer()` | `forget` | `operator` |
 | `Pause` | 一時停止します（`at` で時刻指定の停止を予定。開始後の一時停止中は再開しません）。 | `sim.pause()` | `pause` | `operator` |
 | `Resume` | 再開します（予定されていた `pause_target` も消します）。 | `sim.resume()` | `resume` | `operator` |
-| `Step` | 指定した時間だけ進めて止めます（一時停止中のみ）。 | `sim.step()` | `step` | `operator` |
+| `Step` | 指定した時間だけ進めて止めます（実際に一時停止中または初期保持中かつ未来の `pause_target > now` がないときのみ）。 | `sim.step()` | `step` | `operator` |
 | `RunUntil` | 指定した時刻まで進めて止めます（一時停止中・実行中のどちらでも可）。 | `sim.run_until()` | `run-until` | `operator` |
 | `SetSpeed` | 速度を変えます。 | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | シミュレーションを止めます。 | `sim.stop()` | `stop` | `admin` |
@@ -766,7 +766,7 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 - `step()`、`run_until()`、時刻つきの `pause()` のレスポンス（`TimeState`）と、その直後の `time()` は、コマンドを受け付けた後のその時点の状態です。
 - 進んでいる途中なら、`paused` は偽で、`now` は進む前か途中の時刻です（速ければ、もう達して止まっていることもあります）。
 - `step()` の止まる時刻は、そのレスポンスにあります: 進んでいる途中なら `pause_target`、そこで止まった後なら `now`（`paused` は真）です。標準入力やほかのクライアントが同時に時間のコマンドを送ると、レスポンスはそのコマンドの後の状態のことがあります。ランチャーの `command` のイベントには、step ごとにその step の時刻（`at_ms`）があります。
-- 開始後の一時停止中に `sim.pause(at=T)` を呼ぶと、再開せずに `pause_target` だけを更新し、`sim.resume()` は予定されていた `pause_target` を消します（「後の呼び出しが勝つ」規則）。一時停止中・実行中のどちらからでも `T` まで進めて止めるには `sim.run_until(T)` を使います。
+- 開始後の一時停止中に `sim.pause(at=T)` を呼ぶと、再開せずに `pause_target` だけを更新します。未来の `pause_target > now` がある間、相対 `sim.step()` は副作用なしで `future-pause` で拒否されます（`sim.pause()` で予約を解除するか、`sim.run_until(T)` で明示的に進めてください）。`sim.resume()` は予定されていた `pause_target` を消します（「後の呼び出しが勝つ」規則）。一時停止中・実行中のどちらからでも `T` まで進めて止めるには `sim.run_until(T)` を使います。
 - 止まっている時刻より前の `T` を渡した `sim.run_until(T)` は `INVALID_ARGUMENT`（`out-of-range`）で拒まれ、メッセージに今の時刻が入ります。今の時刻と等しい `T` はエラーになりません。シミュレーションはそこで止まったままで、呼び出しは今の `TimeState` を返します。進んでいる途中は、今の時刻以前の `T` でもエラーになりません（要求が届くまでに時刻が `T` を越えることがあるためです）。次のコントローラーのステップで止まります（最初のステップの前の待機では、`run_until(ms(0))` は時刻 0 のステップを実行します。[始まる前に書く](#始まる前に書く--start-paused)）。
 - `TimeState.running` が偽のとき、`ended` が真なら終わっていて、偽ならまだ始まっていません。
 

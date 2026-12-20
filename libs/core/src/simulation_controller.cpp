@@ -227,7 +227,7 @@ bool SimulationController::hold_step(SimTime now, SimDuration step)
         hold = g.model.begin_step(now, step, Gate::Wall::now());
         // Defer observer wakeup on a scenario-guarded step (now > 0) until the guard owner
         // finishes ticking/flushing the step and advances guard_from().
-        notify_observer = g.model.paused() && (!g.model.step_guarded() || now <= SimTime{});
+        notify_observer = g.model.settled_paused();
     }
     if (hold)
     {
@@ -344,6 +344,10 @@ void SimulationController::step(SimDuration d)
     auto& g = gate();
     {
         const std::lock_guard lock(g.mutex);
+        if (runtime_->stop_requested() || (runtime_->started() && has_finished(PeerStatus{runtime_->state()})))
+        {
+            throw std::logic_error("SimulationController::step() requires a running, paused simulation");
+        }
         g.model.step(d, Gate::Wall::now());
     }
     g.wake();
@@ -395,7 +399,7 @@ std::optional<SimTime> SimulationController::wait_until_paused(std::chrono::mill
             {
                 return std::nullopt;
             }
-            if (g.model.paused())
+            if (g.model.settled_paused())
             {
                 return g.model.now();
             }
@@ -406,7 +410,7 @@ std::optional<SimTime> SimulationController::wait_until_paused(std::chrono::mill
             }
             // Short slices: the end of the lifecycle may also be seen before end_gate() runs.
             g.cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(20)),
-                            [&] { return g.model.paused() || g.model.ended(); }); // checked again at the top
+                            [&] { return g.model.settled_paused() || g.model.ended(); }); // checked again at the top
         }
     }
 }
@@ -446,7 +450,7 @@ bool SimulationController::pause_for_handover()
         if (!runtime_->stop_requested() && runtime_->state() == orch::ParticipantState::Running && !g.model.ended())
         {
             paused = g.model.pause_for_handover(Gate::Wall::now());
-            notify_observer = paused && (!g.model.step_guarded() || g.model.now() <= SimTime{});
+            notify_observer = paused && g.model.settled_paused();
         }
     }
     if (paused)

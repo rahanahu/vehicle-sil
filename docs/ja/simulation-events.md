@@ -201,7 +201,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `id` | 標準入力の行の `id` をそのまま返します（行になければ `null`。ほかの `source` でも `null`） |
 | `time_epoch` | 実行内で判定したコマンドにあります: コマンドの適用または拒否後の 0 以上の単調増加する時間エポック（`uint64`）。実行の外で拒否したコマンドでは省略されます |
 
-`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の整数）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。さらに `if_time_epoch` を指定した条件付き `step` は、未来の一時停止予約（`pause_target > now`）がある場合は副作用なしで `future-pause` で拒否します。停止要求の受理後は、最新の `if_time_epoch` を指定しても時間のコマンドと `run_scenario` は `not-running` で拒否されます（追加の `stop` は引き続き受け付けます）。
+`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の整数）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。相対 `step` は（`if_time_epoch` の有無、標準入力・Control Server を問わず）実際に一時停止中または開始前の初期保持（`holding`）のときだけ受け付け、未来の一時停止予約（`pause_target > now`）がある場合は副作用なしで `future-pause` で拒否します。停止要求の受理後は、最新の `if_time_epoch` を指定しても時間のコマンドと `run_scenario` は `not-running` で拒否されます（追加の `stop` は引き続き受け付けます）。
 
 コマンドを送って答えを待つプログラムは、自分の番号を `id` に入れ、同じ `id` の `command` のイベントを待ちます。`id` がないと、同じ名前の `command` のイベントが、ほかのプログラムが送った行への答えかもしれません。
 
@@ -342,7 +342,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `outside-real-time` | 実行がシミュレーションの外につながっていて（`--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`--time-policy free` で実行を始めます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」） |
 | `out-of-range` | 引数が範囲の外です（クライアントの速度、ステップ、時刻） |
 | `epoch-mismatch` | `step` または `run_until` が `if_time_epoch` を指定し、実行の現在の `time_epoch` と一致しなかった |
-| `future-pause` | `if_time_epoch` を指定した条件付き `step` を、未来の一時停止予約（`pause_target > now`）がある状態で送りました。仮想時刻・既存の予約・`time_epoch` は変更されません（`if_time_epoch` が古い場合は `epoch-mismatch` が優先されます） |
+| `future-pause` | 一時停止中に未来の一時停止予約（`pause_target > now`）がある状態で `step`（`if_time_epoch` の有無、標準入力・Control Server を問わず）を送りました。仮想時刻・既存の予約・`time_epoch` は変更されません（`if_time_epoch` が古い場合は `epoch-mismatch`、実際に一時停止していない場合は `not-paused` が優先されます） |
 | `missing-argument` | クライアントの `run_until` に時刻がありません（標準入力では `invalid-argument`） |
 | `not-a-time-command` | 時間のコマンドの名前ではありません |
 | `invalid-command` | コマンドでない標準入力の行: JSON のオブジェクトでない、`command` がない、64 KiB を超える |
@@ -641,7 +641,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `{"command":"stop"}` | 順に止めます（1 回目の Ctrl+C と同じ）。 |
 | `{"command":"pause"}` | 一時停止します。 |
 | `{"command":"resume"}` | 一時停止をやめて進みます。 |
-| `{"command":"step","ms":<ms>}` | 一時停止している間だけ: 仮想時間を `<ms>`（1 以上 10^12 以下の整数）だけ進めて、また止まります。任意の `"if_time_epoch":<epoch>`（0 以上の整数）で `state.time_epoch == <epoch>`（不一致時は `epoch-mismatch`）かつ未来の一時停止予約がないこと（競合時は `future-pause`）を要求します。 |
+| `{"command":"step","ms":<ms>}` | 実際に一時停止している間（または開始前の初期保持 `holding` 中）かつ未来の一時停止予約（`pause_target > now`、競合時は `future-pause`）がない間だけ: 現在の一時停止時刻から仮想時間を `<ms>`（1 以上 10^12 以下の整数）だけ進めて、また止まります。任意の `"if_time_epoch":<epoch>`（0 以上の整数）で `state.time_epoch == <epoch>`（不一致時は `epoch-mismatch`）を要求します。 |
 | `{"command":"run_until","at_ms":<ms>}` | 進み続けて、仮想時刻 `<ms>`（0 以上 10^12 以下の整数。タイムステップの倍数に切り上げます）で一時停止します。[Control API](control-api.md) の `RunUntil` と同じで、`--control` は要りません。任意の `"if_time_epoch":<epoch>`（0 以上の整数）で `state.time_epoch == <epoch>` を要求し、不一致時は `epoch-mismatch` で拒否します。 |
 | `{"command":"speed","value":<速度>}` | 速度を変えます（`<速度>` は数か `"max"`。`run --speed` と同じ範囲）。 |
 | `{"command":"run_scenario",...}` | `--allow-scenarios`（`allow_scenarios: true`）で開始した実行の自由実行中に動的シナリオを実行します。`"scenario"`（設定ファイルのディレクトリ基準の相対パスまたは絶対パス）か `"yaml"`（インライン YAML 文字列）のどちらか一方と、任意の `"case"`・`"params"`・`"cli_params"`・`"files_beside"` を指定します。 |
@@ -658,8 +658,8 @@ participant の `log` の終わりの側には、保証がありません。part
 | `resume` | 速度は、ここから数え直します。 |
 | `step` | タイムステップの倍数に切り上げます（`command` のイベントの `ms` が、実際に進む量です）。 |
 | `step` | `command` のイベントの `at_ms` は、その step の後に止まる仮想時刻です。step が着いたことは、前に読んだ時刻に `ms` を足して判断せず、最新の `state` の `paused` が `true` で、`paused_at_ms` がその時刻（以上）になるのを待ってください。後から来た `pause`、`resume`、`run_until`、`step` と、実行の終わりは、止まる時刻を変えます。 |
-| `step` | `if_time_epoch` を省略した場合、前の `step` や `run_until` の途中、またはクライアントの時刻つき `pause`（[Control API](control-api.md)、`at_ms`）で未来の停止予約がある間（`pause_target > now`）に送ると、その未来の時刻から数えます。`if_time_epoch` を指定した場合は、未来の停止予約と競合すると `future-pause` で拒否され、時刻・既存予約・`time_epoch` を変えません（予約を解除するには `pause`、絶対時刻で上書きするには `run_until` を使います）。 |
-| `step` | `pause` を受け付けてから止まるまでの間に送ると、進めている途中のタイムステップから数えます。進行中だった `run_until` や `step` は、その `pause` で終わっています（その瞬間に、速度を合わせて待っているタイムステップがあってもなくても同じです）。 |
+| `step` | 実際に一時停止が確定している間（または開始前の初期保持 `holding` 中の `0 ms`）かつ未来の一時停止予約（`pause_target > now`）がないときにだけ受け付け、現在の一時停止時刻（`holding` 中は `0 ms`）から数えます。クライアントの時刻つき `pause`（[Control API](control-api.md)、`at_ms > now`）などで未来の停止予約がある一時停止中に送った `step` は、`if_time_epoch` の有無にかかわらず `future-pause` で拒否され、時刻・既存予約・`time_epoch` を変えません（予約を解除するには `pause`、絶対時刻で上書きするには `run_until` を使います）。 |
+| `step` | 進行中（前の `step` や `run_until` の途中、`pause` を受け付けてから実際に止まるまでの間、正の時刻でシナリオのガードが未解放の間を含む）に送った `step` は副作用なしで `not-paused` で拒否されます。次の `step` は、`state` の `paused` が `true` で `paused_at_ms` が入った（または `holding: true` の）後に送ってください。 |
 | `run_until` | 動いている間も、一時停止している間も使えます。止まっている時刻がすでに指定の時刻以上なら、そのまま止まっていて、何も起きません。動いている間に過ぎた時刻なら、次のタイムステップで止まります。`command` のイベントの `at_ms` は、頼んだ時刻をタイムステップの倍数に切り上げたものです。過ぎた時刻では止まる時刻と一致しないので、`at_ms` を待たず、最新の `state` の `paused` が `true` で `paused_at_ms` が入るのを待って、それを読んでください。 |
 | `speed` | 一時停止はそのままです。 |
 | `run_scenario` | `allow_scenarios: true` かつ `phase` が `running` である必要があります（`--start-paused` でステップ 0 の前に保留中の間は `not-set-up` で拒否）。別の動的シナリオが実行中なら `scenario-busy`（キューには入りません）、検証失敗や時刻オーバーフロー時は `scenario-check-failed` を返します。 |
@@ -677,7 +677,8 @@ participant の `log` の終わりの側には、保証がありません。part
 
 | 場合 | 扱い |
 |---|---|
-| `step` を、一時停止していないときに送った（`resume` の後など） | 受け付けません。 |
+| `step` を、実際に一時停止していないときに送った（`resume` の後、前の `step` / `run_until` の進行中、`pause` 受付後まだ止まっていない間など） | 受け付けません（`not-paused`）。 |
+| `step` を、未来の一時停止予約（`pause_target > now`）がある一時停止中に送った | 受け付けません（`future-pause`）。仮想時刻・既存予約・`time_epoch` は変わりません。 |
 | `step` か `run_until` を、controller ができる前（照合の間など）に送った | 受け付けません。 |
 | シミュレーションが終わった後（始まらなかったときも）の時間のコマンド | 受け付けません。 |
 | 一時停止しているときの `pause`、動いているときの `resume` | 受け付けて、何もしません。 |

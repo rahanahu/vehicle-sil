@@ -1307,7 +1307,8 @@ void conditional_step_future_pause_and_stop_refusal(const fs::path& ecu, const f
                     c_stale.time_epoch == std::optional<std::uint64_t>(e0 + 1),
                 "stale CAS step refused with epoch-mismatch");
 
-        // Fresh CAS step -> refused with future-pause; keeps t=0 and epoch e0+1.
+        // Fresh CAS step and unconditional steps (stdin, control_server, api) -> all refused with future-pause;
+        // keeps t=0, reservation, and epoch e0+1.
         auto fresh = vehicle_sil::runner::Command::make("step");
         fresh.ms = 1;
         fresh.if_time_epoch = e0 + 1;
@@ -1315,6 +1316,15 @@ void conditional_step_future_pause_and_stop_refusal(const fs::path& ecu, const f
         require(!c_fresh.accepted && c_fresh.reason == vehicle_sil::runner::reason::kFuturePause &&
                     !c_fresh.at_ms.has_value() && c_fresh.time_epoch == std::optional<std::uint64_t>(e0 + 1),
                 "fresh CAS step refused with future-pause");
+        for (const char* const entry : {"stdin", "control_server", "api"})
+        {
+            auto uncond = vehicle_sil::runner::Command::make("step");
+            uncond.ms = 10;
+            const auto c_uncond = controls.time().apply(uncond, entry);
+            require(!c_uncond.accepted && c_uncond.reason == vehicle_sil::runner::reason::kFuturePause &&
+                        !c_uncond.at_ms.has_value() && c_uncond.time_epoch == std::optional<std::uint64_t>(e0 + 1),
+                    std::string("unconditional step via ") + entry + " refused with future-pause");
+        }
         require(controls.time().wait_paused(scaled_timeout(10s)) == std::optional<SimTime>(SimTime{}),
                 "simulation remained paused at 0 ms after future-pause refusal");
 

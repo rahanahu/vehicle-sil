@@ -39,7 +39,7 @@ TimeView time_view_of(SimulationController& controller, bool holding, bool ended
     v.pause_target = s.pause_target;
     // One answer from two looks: a simulation that ended between them stands still nowhere (as
     // time_state() says of one that had ended before).
-    v.paused = s.paused && !finished;
+    v.paused = s.settled_paused() && !finished;
     v.running = !finished && state == SilKit::Services::Orchestration::ParticipantState::Running;
     v.ended = finished;
     if (finished)

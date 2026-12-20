@@ -1200,16 +1200,17 @@ TEST_CASE(time_commands_between_the_controller_and_the_start_take_effect_at_the_
     TimeState s = controller.time_state();
     CHECK(s.speed == std::optional<double>(0.5));
     CHECK(s.pause_target == std::optional<SimTime>(SimTime{}));
-    // Whole steps of the controller, counted from where it will stand: 25 ms are 30, and 5 more 40.
+    // Before the first step (neither holding nor actually paused): step is refused with not-paused
+    // and leaves pause_target(0) untouched; explicit run_until works and rounds to whole steps.
     Command step = commands.apply(command(R"({"command":"step","ms":25})"), "stdin");
-    CHECK(step.accepted);
-    CHECK(step.ms == std::optional<std::int64_t>(30));
-    CHECK(step.at_ms == std::optional<std::int64_t>(30)); // where it will stand: said with the answer
+    CHECK(!step.accepted);
+    CHECK(step.reason == "not-paused");
+    CHECK(!step.at_ms.has_value());
+    CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{}));
+    Command until = commands.apply(command(R"({"command":"run_until","at_ms":25})"), "stdin");
+    CHECK(until.accepted);
+    CHECK(until.at_ms == std::optional<std::int64_t>(30));
     CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(30)));
-    step = commands.apply(command(R"({"command":"step","ms":5})"), "stdin");
-    CHECK(step.ms == std::optional<std::int64_t>(10));
-    CHECK(step.at_ms == std::optional<std::int64_t>(40)); // from where the step before ends
-    CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(40)));
     CHECK(commands.apply(command(R"({"command":"speed","value":"max"})"), "stdin").accepted);
     CHECK(!controller.time_state().speed);
     // Nothing ran: nothing is counted.
@@ -1223,62 +1224,65 @@ TEST_CASE(an_accepted_step_says_where_it_ends_in_its_command_event)
 {
     // The command event of a step has "at_ms": the virtual time at which the simulation stands
     // still after it, known when the step is accepted, and the gate is sent to that same time.
+    // Steps are accepted only when actually paused (or in the initial hold) with no future pause target.
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
     options.registry_uri = registry.uri;
-    options.required_participants = {"NeverJoins"};
-    options.time_control = TimeControlOptions{.step = std::chrono::milliseconds(10)};
+    options.required_participants = {"Peer"};
+    options.time_control = TimeControlOptions{.step = std::chrono::milliseconds(10), .start_paused = true};
     SimulationController controller(options);
+    ParticipantRuntime peer(
+        vehicle_sil::unit::coordinated_options("Peer", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+    peer.set_step_handler([](SimTime, SimDuration) {});
     const auto command = [](const std::string& line) { return *parse_command(line); };
-    const auto target = [&controller] { return controller.time_state().pause_target; };
     const auto at = [](std::int64_t ms) { return std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(ms)); };
     Sink sink;
     EventStream& events = sink.start();
-    // Not started paused: the gate goes on (here it waits for the start) until a pause.
-    TimeCommands commands(false, [&events](const Command& c, std::string_view source) { events.command(c, source); });
+    TimeCommands commands(true, [&events](const Command& c, std::string_view source) { events.command(c, source); });
     commands.set_time_lock({});
     vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
-    // Refused (not paused): no "at_ms".
+    // Attached before start (not holding, not actually paused): step is refused (not-paused), no "at_ms".
     Command step = commands.apply(command(R"({"command":"step","ms":10,"id":1})"), "stdin");
-    CHECK(!step.accepted && !step.at_ms);
-    // A pause was accepted and the simulation has not paused yet: the step counts from the
-    // controller's step in progress (0 here), and its event says where that is.
-    CHECK(commands.apply(command(R"({"command":"pause"})"), "stdin").accepted);
-    CHECK(!controller.time_state().paused);
+    CHECK(!step.accepted && !step.at_ms && step.reason == "not-paused");
+    vehicle_sil::unit::start_together(controller, {&peer}, vehicle_sil::test::scaled_timeout(30s));
+    CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == at(0));
+    // Actually paused at 0 ms: step rounds to 20 ms and reports at_ms=20.
     step = commands.apply(command(R"({"command":"step","ms":15,"id":2})"), "stdin");
     CHECK(step.accepted && step.ms == std::optional<std::int64_t>(20) && step.at_ms == std::optional<std::int64_t>(20));
-    CHECK(target() == at(20));
-    // A second step while the first is in progress: from where the first ends.
+    CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == at(20));
+    // Paused at 20 ms: control_server step by 30 ms reports at_ms=50.
     step = commands.apply(command(R"({"command":"step","ms":30,"id":3})"), "control_server");
-    CHECK(step.at_ms == std::optional<std::int64_t>(50));
-    CHECK(target() == at(50));
-    // After a run_until: from the time of the run_until.
+    CHECK(step.accepted && step.at_ms == std::optional<std::int64_t>(50));
+    CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == at(50));
+    // After run_until arrives at 200 ms: step by 10 ms reports at_ms=210.
     CHECK(commands.apply(command(R"({"command":"run_until","at_ms":195})"), "stdin").at_ms == std::optional<std::int64_t>(200));
+    CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == at(200));
     step = commands.apply(command(R"({"command":"step","ms":10})"), "stdin");
-    CHECK(step.at_ms == std::optional<std::int64_t>(210));
-    CHECK(target() == at(210));
-    // A resume ends it: the next step is refused and has no "at_ms".
+    CHECK(step.accepted && step.at_ms == std::optional<std::int64_t>(210));
+    CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == at(210));
+    // A resume ends the pause: the next step is refused and has no "at_ms".
     CHECK(commands.apply(command(R"({"command":"resume"})"), "stdin").accepted);
     CHECK(!commands.apply(command(R"({"command":"step","ms":10})"), "stdin").at_ms);
     commands.detach();
+    controller.stop("test done");
+    peer.stop("test done");
     CHECK(events.wait_written(vehicle_sil::test::scaled_timeout(10s)));
     const std::string refused = R"x(,"accepted":false,"message":"step works while the simulation is paused: pause it first","reason":"not-paused")x";
     check_text(shape(sink.lines()), R"(command "command":"step","source":"stdin")" + refused + R"(,"id":1,"time_epoch":0}
-command "command":"pause","source":"stdin","accepted":true,"message":null,"reason":null,"id":null,"time_epoch":1}
-command "command":"step","source":"stdin","accepted":true,"message":null,"reason":null,"ms":20,"at_ms":20,"id":2,"time_epoch":2}
-command "command":"step","source":"control_server","accepted":true,"message":null,"reason":null,"ms":30,"at_ms":50,"id":3,"time_epoch":3}
-command "command":"run_until","source":"stdin","accepted":true,"message":null,"reason":null,"at_ms":200,"id":null,"time_epoch":4}
-command "command":"step","source":"stdin","accepted":true,"message":null,"reason":null,"ms":10,"at_ms":210,"id":null,"time_epoch":5}
-command "command":"resume","source":"stdin","accepted":true,"message":null,"reason":null,"id":null,"time_epoch":6}
-command "command":"step","source":"stdin")" + refused + R"(,"id":null,"time_epoch":6}
+command "command":"step","source":"stdin","accepted":true,"message":null,"reason":null,"ms":20,"at_ms":20,"id":2,"time_epoch":1}
+command "command":"step","source":"control_server","accepted":true,"message":null,"reason":null,"ms":30,"at_ms":50,"id":3,"time_epoch":2}
+command "command":"run_until","source":"stdin","accepted":true,"message":null,"reason":null,"at_ms":200,"id":null,"time_epoch":3}
+command "command":"step","source":"stdin","accepted":true,"message":null,"reason":null,"ms":10,"at_ms":210,"id":null,"time_epoch":4}
+command "command":"resume","source":"stdin","accepted":true,"message":null,"reason":null,"id":null,"time_epoch":5}
+command "command":"step","source":"stdin")" + refused + R"(,"id":null,"time_epoch":5}
 )");
 }
 
 TEST_CASE(a_step_after_a_pause_counts_from_the_pause_and_not_from_the_run_until_it_ended)
 {
-    // A run_until (or a step) is in progress, a pause is accepted, and a step comes before the
-    // simulation has paused: the pause has ended the run_until, so the step counts from the
-    // controller's step in progress (0 here: the gate waits for the start, no step is held).
+    // A run_until is in progress, a pause is accepted before the simulation has actually paused:
+    // the pause clears the run_until target, and a step before the simulation actually pauses is
+    // refused with not-paused (leaving target cleared and pause_next intact).
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
     options.registry_uri = registry.uri;
@@ -1297,14 +1301,9 @@ TEST_CASE(a_step_after_a_pause_counts_from_the_pause_and_not_from_the_run_until_
     CHECK(!controller.time_state().paused);
     CHECK(!target());
     Command step = commands.apply(command(R"({"command":"step","ms":10})"), "stdin");
-    CHECK(step.accepted && step.at_ms == std::optional<std::int64_t>(10));
-    CHECK(target() == at(10));
-    // The same after a step in progress: the pause ends it, and the next step starts anew.
-    CHECK(commands.apply(command(R"({"command":"pause"})"), "control_server").accepted);
+    CHECK(!step.accepted && step.reason == "not-paused" && !step.at_ms.has_value());
     CHECK(!target());
-    step = commands.apply(command(R"({"command":"step","ms":30})"), "control_server");
-    CHECK(step.at_ms == std::optional<std::int64_t>(30));
-    CHECK(target() == at(30));
+    CHECK(controller.time_state().pause_next);
     commands.detach();
 }
 
@@ -1443,11 +1442,13 @@ TEST_CASE(time_commands_of_a_control_server_run_until_and_pause_at_a_time_and_ar
     until = commands.apply(until, "control_server");
     CHECK(until.accepted && until.at_ms == std::optional<std::int64_t>(30));
     CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(30)));
-    // It will stand still: a step is a step while paused, from there.
+    // Not yet actually paused (run_until is in progress before start): step is refused with not-paused,
+    // leaving pause_target(30 ms) and time_epoch untouched.
     Command step = command("step");
     step.ms = 1;
-    CHECK(commands.apply(step, "control_server").accepted);
-    CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(40)));
+    const Command step_refused = commands.apply(step, "control_server");
+    CHECK(!step_refused.accepted && step_refused.reason == "not-paused");
+    CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(30)));
     Command at = command("pause");
     at.at_ms = 101;
     CHECK(commands.apply(at, "control_server").at_ms == std::optional<std::int64_t>(110));
@@ -1465,11 +1466,11 @@ TEST_CASE(time_commands_of_a_control_server_run_until_and_pause_at_a_time_and_ar
     check_text(shape(sink.lines()),
                R"(command "command":"run_until","source":"control_server","accepted":false,"message":"the simulation has not been set up yet: run_until at a time works once the participants have been started","reason":"not-set-up","id":null,"time_epoch":0}
 command "command":"run_until","source":"control_server","accepted":true,"message":null,"reason":null,"at_ms":30,"id":null,"time_epoch":1}
-command "command":"step","source":"control_server","accepted":true,"message":null,"reason":null,"ms":10,"at_ms":40,"id":null,"time_epoch":2}
-command "command":"pause","source":"control_server","accepted":true,"message":null,"reason":null,"at_ms":110,"id":null,"time_epoch":3}
-command "command":"speed","source":"control_server","accepted":false,"message":"the speed must be from 0.000001 to 1000000 simulation seconds per wall-clock second, or max","reason":"out-of-range","id":null,"time_epoch":3}
-command "command":"step","source":"control_server","accepted":false,"message":"step needs a time from 1 to 1000000000000 ms","reason":"out-of-range","id":null,"time_epoch":3}
-command "command":"pause","source":"control_server","accepted":false,"message":"pause at a time needs a time from 0 to 1000000000000 ms","reason":"out-of-range","id":null,"time_epoch":3}
+command "command":"step","source":"control_server","accepted":false,"message":"step works while the simulation is paused: pause it first","reason":"not-paused","id":null,"time_epoch":1}
+command "command":"pause","source":"control_server","accepted":true,"message":null,"reason":null,"at_ms":110,"id":null,"time_epoch":2}
+command "command":"speed","source":"control_server","accepted":false,"message":"the speed must be from 0.000001 to 1000000 simulation seconds per wall-clock second, or max","reason":"out-of-range","id":null,"time_epoch":2}
+command "command":"step","source":"control_server","accepted":false,"message":"step needs a time from 1 to 1000000000000 ms","reason":"out-of-range","id":null,"time_epoch":2}
+command "command":"pause","source":"control_server","accepted":false,"message":"pause at a time needs a time from 0 to 1000000000000 ms","reason":"out-of-range","id":null,"time_epoch":2}
 )");
 }
 
@@ -1508,11 +1509,21 @@ TEST_CASE(time_commands_note_the_first_that_changed_how_the_time_goes)
     const std::optional<TimeChange> first = commands.first_time_change();
     CHECK(first && first->command == "pause" && first->source == "control_server" && first->sim_ms == 0);
     CHECK(first->at_ms == std::optional<std::int64_t>(30) && !first->ms && !first->speed);
-    // A step, with how far it goes in whole steps and where it was to stand after it.
+    // A step (while in the initial hold), with how far it goes in whole steps and where it was to stand after it.
     TimeCommands stepped(true);
     stepped.set_time_lock({});
     vehicle_sil::runner::detail::attach_controller(stepped, controller, 10, std::nullopt);
+    std::atomic<bool> holding{false};
+    std::thread hold_thread([&] {
+        static_cast<void>(stepped.hold_before_start([] { return false; }, std::chrono::milliseconds(5),
+                                                    [&] { holding.store(true, std::memory_order_release); }));
+    });
+    while (!holding.load(std::memory_order_acquire))
+    {
+        std::this_thread::yield();
+    }
     CHECK(stepped.apply(command(R"({"command":"step","ms":25})"), "stdin").accepted);
+    hold_thread.join();
     stepped.detach();
     const std::optional<TimeChange> step = stepped.first_time_change();
     CHECK(step && step->command == "step" && step->ms == std::optional<std::int64_t>(30) &&
@@ -1723,11 +1734,15 @@ TEST_CASE(the_commands_before_the_window_decide_whether_the_run_holds)
         after.detach();
     }
     {
-        // A step before the window: done from 0 (it stands still at 20), without a hold.
+        // A step before the hold begins is refused (not yet holding or paused), so the run still holds;
+        // an explicit run_until before the window goes on (stands still at 20), without a hold.
         TimeCommands commands(true);
         commands.set_time_lock({});
         vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
-        CHECK(commands.apply(command(R"({"command":"step","ms":15})"), "stdin").accepted);
+        const Command early_step = commands.apply(command(R"({"command":"step","ms":15})"), "stdin");
+        CHECK(!early_step.accepted && early_step.reason == "not-paused");
+        CHECK(hold(commands) == Hold::GaveUp);
+        CHECK(commands.apply(command(R"({"command":"run_until","at_ms":15})"), "stdin").accepted);
         CHECK(hold(commands) == Hold::None);
         CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(20)));
         commands.detach();

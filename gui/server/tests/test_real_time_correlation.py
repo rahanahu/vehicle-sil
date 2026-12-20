@@ -157,21 +157,21 @@ def test_real_launcher_probes_1_8_9_cas_future_pause_and_post_stop(tmp_path: Pat
             and m["event"].get("accepted") is True,
         )
 
-        # Probe 9d: Reserve a future pause via slow `run_until(at_ms=5000, if_time_epoch=1)` -> epoch 2,
-        # then conditional `step(ms=10, if_time_epoch=2)` -> real Runner (#796) refuses with `future-pause`!
+        # Probe 9d: Advance slowly via `run_until(at_ms=5000, if_time_epoch=1)` -> epoch 2 (now running, not paused),
+        # then conditional `step(ms=10, if_time_epoch=2)` -> real Runner refuses with `not-paused` (epoch stays 2)!
         st_ru, body_ru = await c.post(
             "api/time",
             {"command": "run_until", "at_ms": 5000, "if_time_epoch": 1, "wait": True, **target},
         )
         assert st_ru == 200 and body_ru["decision"]["accepted"] is True and body_ru["decision"]["time_epoch"] == 2
-        st_fp, body_fp = await c.post(
+        st_np, body_np = await c.post(
             "api/time",
             {"command": "step", "ms": 10, "if_time_epoch": 2, "wait": True, **target},
         )
-        assert st_fp == 200, body_fp
-        assert body_fp["decision"]["accepted"] is False
-        assert body_fp["decision"]["reason"] == "future-pause", body_fp
-        assert body_fp["decision"]["time_epoch"] == 2
+        assert st_np == 200, body_np
+        assert body_np["decision"]["accepted"] is False
+        assert body_np["decision"]["reason"] == "not-paused", body_np
+        assert body_np["decision"]["time_epoch"] == 2
 
         # Probe 9e: Post-stop progression -> after `POST /api/stop-session`, `step` with latest epoch 2 is refused with `not-running`.
         stop_st, _ = await c.post("api/stop-session", {**target, "force": False})
@@ -223,17 +223,13 @@ def test_real_launcher_probe7b_waiting_phase_pause_step_stop_non_blocking(tmp_pa
         assert p_body["decision"]["accepted"] is True
         assert p_body["decision"]["time_epoch"] == 1
 
-        # 2. Conditional `step` (`wait: true, if_time_epoch: 1`) is ALSO decided immediately (accepted with at_ms=10, epoch=2),
-        #    and a follow-up conditional `step` (`if_time_epoch: 2`) hits `future-pause` immediately!
+        # 2. In `waiting` phase (neither holding nor actually paused), `step` (`wait: true, if_time_epoch: 1`)
+        #    is decided immediately and refused with `not-paused` without advancing time_epoch!
         s_st, s_body = await c.post("api/time", {"command": "step", "ms": 10, "if_time_epoch": 1, "wait": True, **target})
         assert s_st == 200, s_body
-        assert s_body["decision"]["accepted"] is True
-        assert s_body["decision"]["at_ms"] == 10 and s_body["decision"]["time_epoch"] == 2
-
-        fp_st, fp_body = await c.post("api/time", {"command": "step", "ms": 10, "if_time_epoch": 2, "wait": True, **target})
-        assert fp_st == 200, fp_body
-        assert fp_body["decision"]["accepted"] is False
-        assert fp_body["decision"]["reason"] == "future-pause"
+        assert s_body["decision"]["accepted"] is False
+        assert s_body["decision"]["reason"] == "not-paused"
+        assert s_body["decision"]["time_epoch"] == 1
 
         # 3. `GET /api/session` and `stop` complete cleanly without blocking.
         g_st, g_body = await c.get("api/session")

@@ -1093,15 +1093,18 @@ TEST_CASE(pre_start_pause_states_and_competitions_are_consistent)
         CHECK(!t.controls.state().paused);
         CHECK(!controller.time_state().pause_next);
 
-        // pause -> step clears pause_next and sets target=10ms (paused=false until reached).
+        // pause -> step before first step (not holding, not actually paused) is refused with not-paused,
+        // leaving pause_next armed and pause_target unset.
         CHECK(t.controls.time().apply(named("pause"), "stdin").accepted);
         CHECK(t.controls.state().paused);
         Command step = named("step");
         step.ms = 10;
-        CHECK(t.controls.time().apply(step, "stdin").accepted);
-        CHECK(!t.controls.state().paused);
-        CHECK(!controller.time_state().pause_next);
-        CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + 10ms));
+        const Command pre_step = t.controls.time().apply(step, "stdin");
+        CHECK(!pre_step.accepted);
+        CHECK(pre_step.reason == reason::kNotPaused);
+        CHECK(t.controls.state().paused);
+        CHECK(controller.time_state().pause_next);
+        CHECK(!controller.time_state().pause_target.has_value());
 
         // run_until(100ms) -> pause restores paused=true with pause_target=nullopt.
         Command ru = named("run_until");
@@ -1146,13 +1149,22 @@ TEST_CASE(pre_start_pause_states_and_competitions_are_consistent)
         CHECK(t.controls.state().holding);
         CHECK(t.controls.state().paused_at_ns == std::optional<std::int64_t>(0));
 
-        // Step releases hold; then pause before begin_step(0) re-arms pause_next with paused=true, paused_at_ns=nullopt.
+        // Step releases hold; an immediate second step before first pause is refused with not-paused
+        // (leaving pause_target=10ms and time_epoch unchanged); then pause before begin_step(0) re-arms pause_next.
         Command step = named("step");
         step.ms = 10;
-        CHECK(t.controls.time().apply(step, "stdin").accepted);
+        const Command c_first_step = t.controls.time().apply(step, "stdin");
+        CHECK(c_first_step.accepted);
+        CHECK(c_first_step.at_ms == std::optional<std::int64_t>(10));
         holder.join();
         CHECK(hold_result == TimeCommands::Hold::Released);
         CHECK(!t.controls.state().holding);
+        const std::uint64_t after_hold_epoch = t.controls.time().time_epoch();
+        const Command c_second_step = t.controls.time().apply(step, "stdin");
+        CHECK(!c_second_step.accepted);
+        CHECK(c_second_step.reason == reason::kNotPaused);
+        CHECK_EQ(t.controls.time().time_epoch(), after_hold_epoch);
+        CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + 10ms));
 
         CHECK(t.controls.time().apply(named("pause"), "stdin").accepted);
         const RunState rearmed = t.controls.state();
@@ -1175,10 +1187,11 @@ TEST_CASE(conditional_step_refuses_future_pause_reservation_and_preserves_state)
     using vehicle_sil::unit::InProcessRegistry;
     using vehicle_sil::unit::start_together;
 
-    // 1. 10 ms grid, paused at 0, future reservation 991 ms (rounded to 1000 ms):
+    // 1. 10 ms grid, paused at 100 ms, future reservation 991 ms (rounded to 1000 ms):
     //    - stale CAS step -> epoch-mismatch (priority over future-pause)
-    //    - fresh CAS step 1 ms -> refused with future-pause; reservation 1000 ms, now 0, epoch, paused unchanged
-    //    - unconditional legacy step 1 ms -> still accepted and lands at 1010 ms
+    //    - fresh CAS step 10 ms -> refused with future-pause; reservation 1000 ms, now 100, epoch, paused unchanged
+    //    - unconditional step 10 ms (stdin, control_server, api) -> ALSO refused with future-pause and zero mutation
+    //    - run_until(1000) reaches 1000 ms cleanly, and subsequent unconditional step +10 ms advances to 1010 ms
     {
         InProcessRegistry registry;
         SimulationControllerOptions options;
@@ -1194,8 +1207,12 @@ TEST_CASE(conditional_step_refuses_future_pause_reservation_and_preserves_state)
         attach_controller(t.controls.time(), controller, 10, std::nullopt);
         start_together(controller, {peer.get()}, scaled_timeout(30s));
         CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+        Command to100 = named("step");
+        to100.ms = 100;
+        CHECK(t.controls.time().apply(to100, "stdin").accepted);
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 100ms);
         t.controls.publish();
-        CHECK(t.controls.state().paused_at_ns == std::optional<std::int64_t>(0));
+        CHECK(t.controls.state().paused_at_ns == std::optional<std::int64_t>(100'000'000));
 
         const std::uint64_t e0 = t.controls.time().time_epoch();
         Command pause_future = named("pause");
@@ -1205,12 +1222,14 @@ TEST_CASE(conditional_step_refuses_future_pause_reservation_and_preserves_state)
         CHECK(c_pause.at_ms == std::optional<std::int64_t>(1000));
         CHECK(c_pause.time_epoch == std::optional<std::uint64_t>(e0 + 1));
         CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + 1000ms));
-        CHECK(controller.time_state().now == SimTime{});
+        CHECK(controller.time_state().now == SimTime{} + 100ms);
         CHECK(controller.time_state().paused);
+        CHECK(!t.controls.state().allowed.step.ok);
+        CHECK(t.controls.state().allowed.step.reason == reason::kFuturePause);
 
         // Stale CAS step must report epoch-mismatch ahead of future-pause.
         Command stale = named("step");
-        stale.ms = 1;
+        stale.ms = 10;
         stale.if_time_epoch = e0;
         const std::size_t states_before_stale = t.states.size();
         const Command c_stale = t.controls.time().apply(stale, "stdin");
@@ -1219,30 +1238,48 @@ TEST_CASE(conditional_step_refuses_future_pause_reservation_and_preserves_state)
         CHECK(c_stale.time_epoch == std::optional<std::uint64_t>(e0 + 1));
         CHECK_EQ(t.states.size(), states_before_stale);
 
-        // Fresh CAS step must be refused with future-pause and leave reservation, time, paused, and epoch untouched.
+        // Fresh CAS step and unconditional steps from every entry (stdin, control_server, api)
+        // must all be refused with future-pause and leave reservation, time, paused, and epoch untouched.
         Command fresh = named("step");
-        fresh.ms = 1;
+        fresh.ms = 10;
         fresh.if_time_epoch = e0 + 1;
-        const std::size_t states_before_fresh = t.states.size();
+        const std::size_t states_before_refusals = t.states.size();
         const Command c_fresh = t.controls.time().apply(fresh, "stdin");
         CHECK(!c_fresh.accepted);
         CHECK(c_fresh.reason == reason::kFuturePause);
         CHECK(!c_fresh.at_ms.has_value());
         CHECK(c_fresh.time_epoch == std::optional<std::uint64_t>(e0 + 1));
+
+        for (const char* const entry : {"stdin", "control_server", "api"})
+        {
+            Command uncond = named("step");
+            uncond.ms = 10;
+            const Command c_uncond = t.controls.time().apply(uncond, entry);
+            CHECK(!c_uncond.accepted);
+            CHECK(c_uncond.reason == reason::kFuturePause);
+            CHECK(!c_uncond.at_ms.has_value());
+            CHECK(c_uncond.time_epoch == std::optional<std::uint64_t>(e0 + 1));
+        }
         CHECK_EQ(t.controls.time().time_epoch(), e0 + 1);
-        CHECK_EQ(t.states.size(), states_before_fresh);
+        CHECK_EQ(t.states.size(), states_before_refusals);
         const TimeState retained = controller.time_state();
         CHECK(retained.pause_target == std::optional<SimTime>(SimTime{} + 1000ms));
-        CHECK(retained.now == SimTime{});
+        CHECK(retained.now == SimTime{} + 100ms);
         CHECK(retained.paused);
 
-        // Unconditional legacy step (no if_time_epoch) keeps existing semantics: advances to 1010 ms.
-        Command legacy = named("step");
-        legacy.ms = 1;
-        const Command c_legacy = t.controls.time().apply(legacy, "stdin");
-        CHECK(c_legacy.accepted);
-        CHECK(c_legacy.at_ms == std::optional<std::int64_t>(1010));
-        CHECK(c_legacy.time_epoch == std::optional<std::uint64_t>(e0 + 2));
+        // Explicit run_until(1000) advances to 1000 ms (clearing the reservation on arrival),
+        // after which a relative +10 ms step advances cleanly to 1010 ms.
+        Command ru_1000 = named("run_until");
+        ru_1000.at_ms = 1000;
+        const Command c_ru = t.controls.time().apply(ru_1000, "control_server");
+        CHECK(c_ru.accepted && c_ru.at_ms == std::optional<std::int64_t>(1000));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 1000ms);
+        Command next_step = named("step");
+        next_step.ms = 10;
+        const Command c_next = t.controls.time().apply(next_step, "stdin");
+        CHECK(c_next.accepted);
+        CHECK(c_next.at_ms == std::optional<std::int64_t>(1010));
+        CHECK(c_next.time_epoch == std::optional<std::uint64_t>(e0 + 3));
         CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 1010ms);
 
         t.controls.time().detach();
@@ -1310,6 +1347,35 @@ TEST_CASE(conditional_step_refuses_future_pause_reservation_and_preserves_state)
         CHECK(c_s3.accepted);
         CHECK(c_s3.at_ms == std::optional<std::int64_t>(30));
         CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 30ms);
+
+        // Positive-time scenario-guarded pause (100 ms, paused=true, step_guarded=true):
+        // - relative step (conditional and unconditional) is refused with not-paused, zero epoch/target mutation;
+        // - absolute run_until into the past (50 ms < 100 ms) is STILL refused with out-of-range;
+        // - releasing guard immediately enables relative step (+10 ms -> 110 ms).
+        controller.guard_from(SimTime{} + 100ms);
+        Command to100 = named("run_until");
+        to100.at_ms = 100;
+        CHECK(t.controls.time().apply(to100, "stdin").accepted);
+        CHECK(controller.wait_guarded(scaled_timeout(10s)) == std::optional<SimTime>(SimTime{} + 100ms));
+        CHECK(controller.time_state().paused && controller.time_state().step_guarded);
+        const std::uint64_t guarded_epoch = t.controls.time().time_epoch();
+        Command guarded_step = named("step");
+        guarded_step.ms = 10;
+        CHECK(t.controls.time().apply(guarded_step, "stdin").reason == reason::kNotPaused);
+        guarded_step.if_time_epoch = guarded_epoch;
+        CHECK(t.controls.time().apply(guarded_step, "stdin").reason == reason::kNotPaused);
+        CHECK_EQ(t.controls.time().time_epoch(), guarded_epoch);
+        CHECK(!controller.time_state().pause_target.has_value());
+
+        Command past_ru = named("run_until");
+        past_ru.at_ms = 50;
+        CHECK(t.controls.time().apply(past_ru, "stdin").reason == reason::kOutOfRange);
+
+        controller.guard_from(std::nullopt);
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 100ms);
+        const Command after_guard = t.controls.time().apply(guarded_step, "stdin");
+        CHECK(after_guard.accepted && after_guard.at_ms == std::optional<std::int64_t>(110));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 110ms);
 
         t.controls.time().detach();
         controller.stop("done");
@@ -1529,6 +1595,14 @@ TEST_CASE(stop_requested_refuses_time_progression_with_latest_cas_and_preserves_
         SimulationController controller(options);
         attach_controller(controls.time(), controller, 10, std::nullopt);
 
+        std::promise<void> in_hold;
+        auto in_hold_future = in_hold.get_future();
+        std::thread holder([&] {
+            static_cast<void>(controls.time().hold_before_start([&] { return stops.count() > 0; },
+                                                                scaled_timeout(5s), [&] { in_hold.set_value(); }));
+        });
+        CHECK(in_hold_future.wait_for(scaled_timeout(2s)) == std::future_status::ready);
+
         const std::uint64_t e0 = controls.time().time_epoch();
         std::atomic<int> ready{0};
         std::atomic<bool> go{false};
@@ -1559,6 +1633,7 @@ TEST_CASE(stop_requested_refuses_time_progression_with_latest_cas_and_preserves_
         go.store(true, std::memory_order_release);
         t_step.join();
         t_stop.join();
+        holder.join();
 
         CHECK_EQ(events.size(), std::size_t{2});
         if (events[0].name == std::optional<std::string>("step"))
