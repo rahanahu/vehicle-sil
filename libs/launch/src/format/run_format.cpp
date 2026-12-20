@@ -923,6 +923,14 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
     {
         w.null("timeline");
     }
+    if (report.run && !report.run->scenario.timeline.empty() && report.run->scenario.timeline_error.empty() &&
+        report.timeline_content && !report.timeline_content->sha256.empty())
+    {
+        w.begin_object("timeline_content");
+        w.unsigned_integer("bytes", report.timeline_content->bytes);
+        w.string("sha256", report.timeline_content->sha256);
+        w.end_object();
+    }
     if (report.run && (!report.run->end.failed_participant.empty() || !report.run->end.failure_reason.empty() ||
                        report.run->end.timed_out))
     {

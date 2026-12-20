@@ -77,6 +77,10 @@ public:
     /// run --timeline: the timeline file was opened (prepare()) and has not been written yet.
     [[nodiscard]] bool timeline_open() const;
 
+    /// run --timeline: true when open_timeline() opened a non-regular target directly
+    /// (e.g. /dev/null or a FIFO) without staging/atomic regular-file replacement.
+    [[nodiscard]] bool timeline_direct() const;
+
     /// Binary chunked CAN ring buffer of this run (valid after prepare() when plan().record_can is true; else null).
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const;
 

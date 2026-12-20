@@ -58,6 +58,7 @@ public:
     void publish_findings(bool final) { notes_.publish_findings(outcome_, final); }
     [[nodiscard]] const RunPlan& plan() const { return plan_; }
     [[nodiscard]] bool timeline_open() const { return timeline_file_.is_open(); }
+    [[nodiscard]] bool timeline_direct() const { return timeline_direct_; }
     [[nodiscard]] std::shared_ptr<can_log::CanRingLog> can_log() const { return can_log_; }
     std::string write_timeline(const std::string& text);
     [[nodiscard]] can_log::CanLogWriteResult write_can_log();

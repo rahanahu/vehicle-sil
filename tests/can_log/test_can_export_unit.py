@@ -1189,6 +1189,94 @@ class CliStdlibAndExampleTest(unittest.TestCase):
             self.assertIn("123", buf.getvalue())
             self.assertIn("FE ED", buf.getvalue())
 
+    def test_run_attributed_timeline_enforces_sidecar_hash_and_reuses_pinned_reader(self) -> None:
+        from vehicle_sil_control import _native_can_log, can_log as can_log_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp).resolve()
+
+            # 1. Run-attributed Timeline (require_sidecar_hash=True) with can_log missing bytes/sha256
+            # must be rejected by export_can_log() without invoking CanLogReader.
+            canlog_unverified = tmp_dir / "unverified.timeline.canlog"
+            tl_unverified_path = tmp_dir / "unverified.timeline.json"
+            write_test_canlog(
+                canlog_unverified,
+                ["CAN0"],
+                [[_RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x111, data=b"\xAA\xBB")]],
+            )
+            legacy_meta = _can_log_contract_for(canlog_unverified)
+            legacy_meta.pop("bytes", None)
+            legacy_meta.pop("sha256", None)
+            raw_unverified = json.dumps(_minimal_timeline(can_log=legacy_meta)).encode("utf-8")
+            tl_unverified_path.write_bytes(raw_unverified)
+
+            with Timeline._from_verified_bytes(
+                bytearray(raw_unverified),
+                source_path=tl_unverified_path,
+                require_sidecar_hash=True,
+            ) as tl_unverified:
+                with mock.patch.object(
+                    can_log_mod,
+                    "CanLogReader",
+                    side_effect=AssertionError("export_can_log must reject unverified sidecar before opening CanLogReader"),
+                ):
+                    with self.assertRaisesRegex(CanExportError, "unverified CAN log sidecar"):
+                        export_can_log(tl_unverified, AscWriter(), io.StringIO())
+
+            # 2. Run-attributed Timeline with already-pinned .canlog reader exports Run A's pinned frames
+            # even after an atomic .canlog replacement on disk, without re-opening .canlog by path,
+            # and leaves the cached reader open for subsequent Timeline queries.
+            canlog_a = tmp_dir / "pinned.timeline.canlog"
+            canlog_b_tmp = tmp_dir / "run_b.canlog.tmp"
+            tl_a_path = tmp_dir / "pinned.timeline.json"
+            write_test_canlog(
+                canlog_a,
+                ["CAN0"],
+                [[_RawFrame(at_ns=10_000_000, net_idx=0, can_id=0x1A1, data=b"\x11\x22")]],
+            )
+            write_test_canlog(
+                canlog_b_tmp,
+                ["CAN0"],
+                [[_RawFrame(at_ns=20_000_000, net_idx=0, can_id=0x2B2, data=b"\x33\x44")]],
+            )
+            meta_a = _can_log_contract_for(canlog_a)
+            raw_a = json.dumps(_minimal_timeline(can_log=meta_a)).encode("utf-8")
+            tl_a_path.write_bytes(raw_a)
+
+            real_from_path = _native_can_log.NativeCanLogReader.from_path
+            with mock.patch.object(
+                _native_can_log.NativeCanLogReader,
+                "from_path",
+                wraps=real_from_path,
+            ) as from_path_spy:
+                with Timeline._from_verified_bytes(
+                    bytearray(raw_a),
+                    source_path=tl_a_path,
+                    require_sidecar_hash=True,
+                ) as tl_pinned:
+                    # Pin Run A's .canlog handle first.
+                    q1 = tl_pinned.can_frames()
+                    self.assertEqual([item["id"] for item in q1["items"]], [0x1A1])
+                    self.assertEqual(from_path_spy.call_count, 1)
+
+                    # Atomically replace .canlog on disk with Run B's file (on POSIX; on Windows open
+                    # mmap/handle prevents replace, so test reuse on all platforms and atomic swap on POSIX).
+                    if os.name != "nt":
+                        os.replace(canlog_b_tmp, canlog_a)
+
+                    buf = io.StringIO()
+                    rep = export_can_log(tl_pinned, AscWriter(), buf)
+                    self.assertEqual(rep.execution.written_frames, 1)
+                    self.assertIn("1a1", buf.getvalue().lower())
+                    self.assertNotIn("2b2", buf.getvalue().lower())
+                    # NativeCanLogReader.from_path was called only ONCE total (zero re-open!).
+                    self.assertEqual(from_path_spy.call_count, 1)
+
+                    # Next valid operation: Timeline's cached reader was NOT closed by export_can_log.
+                    q2 = tl_pinned.can_frames()
+                    self.assertEqual([item["id"] for item in q2["items"]], [0x1A1])
+                    self.assertEqual(from_path_spy.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

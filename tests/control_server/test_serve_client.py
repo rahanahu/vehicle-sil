@@ -27,6 +27,7 @@ from vehicle_sil_control import (
     ServeError,
     ServeReply,
     Timeline,
+    TimelineError,
     WriteError,
     execution_status,
     ms,
@@ -690,6 +691,530 @@ class ServeClientTest(unittest.TestCase):
             self.assertEqual(res_l["result"], "passed", res_l)
             self.assertEqual(res_l["stop_at_ms"], 100)
             self.assertEqual(res_l["timing"]["sim_ms"], 100)
+
+    def test_timeline_attribution_r1_r2_real_serve_and_launch(self) -> None:
+        """Permanent R1 + R2 attribution tests against live vehicle_sil_launch (Serve & Launch)."""
+        cfg = _config("serve_timeline_r1_r2")
+        scn_a = SCRATCH / "r2_run_a.yaml"
+        scn_b = SCRATCH / "r2_run_b.yaml"
+        scn_bad = SCRATCH / "r1_check_fail.yaml"
+        scn_fail = SCRATCH / "r1_scenario_fail.yaml"
+
+        # Scenarios A and B have identical filename/name/step lengths and touch only Engine.engine.throttle
+        # with distinct 2-digit values (10 vs 50) over 220 ms so Engine's 100 ms J1939 speed broadcast
+        # at t=200 ms diverges deterministically (1000 vs 1050 rpm) -> guaranteed identical .timeline.json
+        # byte size and deterministically distinct valid JSON + .canlog pairs!
+        scn_a.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: r2-case-AAAA\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 10 }\n"
+            "  - after_ms: 220\n"
+            "    expect: { Engine.engine.throttle: 10 }\n",
+            encoding="utf-8",
+        )
+        scn_b.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: r2-case-BBBB\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 50 }\n"
+            "  - after_ms: 220\n"
+            "    expect: { Engine.engine.throttle: 50 }\n",
+            encoding="utf-8",
+        )
+        scn_bad.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: r1-bad-check\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { NoSuchEcu.missing_var: 1 }\n",
+            encoding="utf-8",
+        )
+        scn_fail.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: r1-scenario-fail\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 30 }\n"
+            "  - after_ms: 20\n"
+            "    expect: { Engine.engine.throttle: 99 }\n",
+            encoding="utf-8",
+        )
+
+        shared_tl = SCRATCH / "r1_r2_shared.timeline.json"
+        shared_can = SCRATCH / "r1_r2_shared.timeline.canlog"
+        shared_tl.unlink(missing_ok=True)
+        shared_can.unlink(missing_ok=True)
+
+        # 1. Resident Serve: Bug 1 (R1), Bug 2 (R2 same-size swap + pre-first-CAN-read swap),
+        #    identical re-run, post-completion replacement, scenario FAIL with valid recording,
+        #    missing .canlog vs undeclared stale .canlog.
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            # Run A succeeds with timeline + CAN sidecar.
+            with runner.start(
+                scenario=scn_a.as_posix(),
+                record_can=True,
+                timeline=shared_tl,
+                timeout=scaled(60.0),
+            ) as run_a:
+                res_a = run_a.wait(timeout=scaled(120.0))
+                self.assertEqual(res_a["result"], "passed", res_a)
+                self.assertIn("timeline_content", res_a)
+                self.assertGreater(res_a["timeline_content"]["bytes"], 0)
+                raw_a_bytes = shared_tl.read_bytes()
+                can_a_bytes = shared_can.read_bytes()
+                self.assertEqual(res_a["timeline_content"]["bytes"], len(raw_a_bytes))
+                self.assertEqual(res_a["timeline_content"]["sha256"], hashlib.sha256(raw_a_bytes).hexdigest())
+
+            # Open Run A's handle BEFORE Run B runs without touching CAN yet (lazy .canlog).
+            tl_a_held = run_a.timeline()
+            try:
+                self.assertEqual(tl_a_held.scenario["name"], "r2-case-AAAA")  # type: ignore[index]
+                self.assertEqual(tl_a_held.value_at("Engine.engine.throttle", 220.0), 10.0)
+                self.assertIsNotNone(tl_a_held.can_log)
+
+                # Bug 1 (R1): Run B fails before output (check_failed) using the same timeline path.
+                # Run B must NOT return Run A's timeline, and Run A's file must remain untouched.
+                with runner.start(
+                    scenario=scn_bad.as_posix(),
+                    record_can=True,
+                    timeline=shared_tl,
+                    timeout=scaled(60.0),
+                ) as run_bad:
+                    res_bad = run_bad.wait(timeout=scaled(120.0))
+                    self.assertEqual(res_bad["result"], "check_failed", res_bad)
+                    self.assertIsNone(res_bad.get("timeline"))
+                    self.assertNotIn("timeline_content", res_bad)
+                    with self.assertRaises(ServeError) as bad_ctx:
+                        run_bad.timeline()
+                    self.assertEqual(bad_ctx.exception.reason, "no-timeline")
+                self.assertEqual(shared_tl.read_bytes(), raw_a_bytes)
+                self.assertEqual(shared_can.read_bytes(), can_a_bytes)
+
+                # Bug 2 (R2): Run B succeeds at the SAME path with exact same JSON byte size + valid .canlog.
+                with runner.start(
+                    scenario=scn_b.as_posix(),
+                    record_can=True,
+                    timeline=shared_tl,
+                    timeout=scaled(60.0),
+                ) as run_b:
+                    res_b = run_b.wait(timeout=scaled(120.0))
+                    self.assertEqual(res_b["result"], "passed", res_b)
+                    self.assertIn("timeline_content", res_b)
+                    self.assertEqual(
+                        res_b["timeline_content"]["bytes"],
+                        res_a["timeline_content"]["bytes"],
+                        "Run A and Run B real timelines should share identical JSON byte size",
+                    )
+                    self.assertNotEqual(
+                        res_b["timeline_content"]["sha256"],
+                        res_a["timeline_content"]["sha256"],
+                    )
+                    self.assertNotEqual(shared_can.read_bytes(), can_a_bytes)
+
+                # Stale Run A handle MUST reject Run B's same-length file, while Run B succeeds.
+                with self.assertRaises(ServeError) as swapped_ctx:
+                    run_a.timeline()
+                self.assertEqual(swapped_ctx.exception.reason, "record-replaced")
+
+                with run_b.timeline() as tl_b:
+                    self.assertEqual(tl_b.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+                    self.assertEqual(tl_b.value_at("Engine.engine.throttle", 220.0), 50.0)
+                    self.assertGreater(tl_b.can_summary()["retention"]["retained_frames"], 0)
+
+                # Pre-first-CAN-read swap on tl_a_held: JSON queries still work, CAN read rejects Run B's .canlog!
+                self.assertEqual(tl_a_held.stats()["total"], 1)
+                self.assertEqual(tl_a_held.value_at("Engine.engine.throttle", 220.0), 10.0)
+                self.assertGreaterEqual(len(tl_a_held.window(from_ms=0.0, to_ms=220.0, include_can=False)["series"]), 1)
+                with self.assertRaisesRegex(TimelineError, "mismatched CAN log sidecar"):
+                    tl_a_held.can_frames()
+            finally:
+                tl_a_held.close()
+
+            # Legitimate identical re-run (Run C runs scn_b again to the same path -> identical bytes).
+            with runner.start(
+                scenario=scn_b.as_posix(),
+                record_can=True,
+                timeline=shared_tl,
+                timeout=scaled(60.0),
+            ) as run_c:
+                res_c = run_c.wait(timeout=scaled(120.0))
+                self.assertEqual(res_c["result"], "passed", res_c)
+                self.assertEqual(res_c["timeline_content"], res_b["timeline_content"])
+                with run_c.timeline() as tl_c:
+                    self.assertEqual(tl_c.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+                with run_b.timeline() as tl_b2:
+                    self.assertEqual(tl_b2.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+
+            # Post-completion replacement on disk -> run_c.timeline() rejects.
+            shared_tl.write_bytes(raw_a_bytes)
+            with self.assertRaises(ServeError) as post_swap_ctx:
+                run_c.timeline()
+            self.assertEqual(post_swap_ctx.exception.reason, "record-replaced")
+
+            # Scenario FAIL with valid recording -> timeline() MUST succeed for analysis.
+            tl_fail = SCRATCH / "r1_scenario_fail.timeline.json"
+            tl_fail.unlink(missing_ok=True)
+            with runner.start(
+                scenario=scn_fail.as_posix(),
+                timeline=tl_fail,
+                timeout=scaled(60.0),
+            ) as run_fail:
+                res_fail = run_fail.wait(timeout=scaled(120.0))
+                self.assertEqual(res_fail["result"], "failed", res_fail)
+                self.assertFalse(res_fail["ok"])
+                self.assertIn("timeline_content", res_fail)
+                with run_fail.timeline() as tl_f:
+                    self.assertEqual(tl_f.scenario["status"], "failed")  # type: ignore[index]
+                    self.assertIsNotNone(tl_f.first_failure_ms)
+
+            # .canlog deleted alone after valid record_can=True run: JSON queries work, CAN fails as missing.
+            tl_del = SCRATCH / "r2_canlog_deleted.timeline.json"
+            can_del = SCRATCH / "r2_canlog_deleted.timeline.canlog"
+            tl_del.unlink(missing_ok=True)
+            can_del.unlink(missing_ok=True)
+            with runner.start(
+                scenario=scn_a.as_posix(),
+                record_can=True,
+                timeline=tl_del,
+                timeout=scaled(60.0),
+            ) as run_del:
+                res_del = run_del.wait(timeout=scaled(120.0))
+                self.assertEqual(res_del["result"], "passed", res_del)
+            can_del.unlink()
+            with run_del.timeline() as tl_d:
+                self.assertEqual(tl_d.value_at("Engine.engine.throttle", 220.0), 10.0)
+                self.assertEqual(tl_d.stats()["total"], 1)
+                with self.assertRaisesRegex(TimelineError, "missing sibling CAN log sidecar"):
+                    tl_d.can_frames()
+
+            # No can_log declaration with stale .canlog beside it: never probes or opens stale .canlog.
+            tl_nocan = SCRATCH / "r2_no_can_decl.timeline.json"
+            can_stale = SCRATCH / "r2_no_can_decl.timeline.canlog"
+            tl_nocan.unlink(missing_ok=True)
+            can_stale.write_bytes(can_a_bytes)
+            with runner.start(
+                scenario=scn_a.as_posix(),
+                record_can=False,
+                timeline=tl_nocan,
+                timeout=scaled(60.0),
+            ) as run_nocan:
+                res_nocan = run_nocan.wait(timeout=scaled(120.0))
+                self.assertEqual(res_nocan["result"], "passed", res_nocan)
+            with run_nocan.timeline() as tl_nc:
+                self.assertIsNone(tl_nc.can_log)
+                self.assertIsNone(tl_nc.can_log_path)
+                self.assertEqual(tl_nc.can_frames()["items"], [])
+            self.assertEqual(can_stale.read_bytes(), can_a_bytes)
+
+        # 2. Single-run Launch: Bug 1 (R1) + Bug 2 (R2) + os.chdir pinning with real launcher.
+        launch_shared = SCRATCH / "launch_r1_r2_shared.timeline.json"
+        launch_shared_can = SCRATCH / "launch_r1_r2_shared.timeline.canlog"
+        launch_shared.unlink(missing_ok=True)
+        launch_shared_can.unlink(missing_ok=True)
+
+        with Launch(LAUNCH, cfg, scenario=scn_a.as_posix(), record_can=True, timeline=launch_shared) as l_a:
+            res_la = l_a.wait(timeout=scaled(120.0))
+            self.assertEqual(res_la["result"], "passed", res_la)
+            raw_la = launch_shared.read_bytes()
+            with l_a.timeline() as tl_la:
+                self.assertEqual(tl_la.scenario["name"], "r2-case-AAAA")  # type: ignore[index]
+
+        with Launch(LAUNCH, cfg, scenario=scn_bad.as_posix(), record_can=True, timeline=launch_shared) as l_bad:
+            res_lbad = l_bad.wait(timeout=scaled(120.0))
+            self.assertEqual(res_lbad["result"], "check_failed", res_lbad)
+            with self.assertRaises(LaunchError) as lbad_ctx:
+                l_bad.timeline()
+            self.assertIsInstance(lbad_ctx.exception, ServeError)
+            self.assertEqual(lbad_ctx.exception.reason, "no-timeline")  # type: ignore[attr-defined]
+        self.assertEqual(launch_shared.read_bytes(), raw_la)
+
+        with Launch(LAUNCH, cfg, scenario=scn_b.as_posix(), record_can=True, timeline=launch_shared) as l_b:
+            res_lb = l_b.wait(timeout=scaled(120.0))
+            self.assertEqual(res_lb["result"], "passed", res_lb)
+            self.assertEqual(res_lb["timeline_content"]["bytes"], res_la["timeline_content"]["bytes"])
+            self.assertNotEqual(res_lb["timeline_content"]["sha256"], res_la["timeline_content"]["sha256"])
+            with l_b.timeline() as tl_lb:
+                self.assertEqual(tl_lb.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+        with self.assertRaises(LaunchError) as la_stale_ctx:
+            l_a.timeline()
+        self.assertIsInstance(la_stale_ctx.exception, ServeError)
+        self.assertEqual(la_stale_ctx.exception.reason, "record-replaced")  # type: ignore[attr-defined]
+
+        # Real-launcher os.chdir pinning (both Serve and Launch with relative timeline path).
+        orig_cwd = os.getcwd()
+        work_dir = SCRATCH / "r1_chdir_work"
+        decoy_dir = SCRATCH / "r1_chdir_decoy"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        decoy_dir.mkdir(parents=True, exist_ok=True)
+        (decoy_dir / "rel_serve.timeline.json").write_bytes(raw_a_bytes)
+        (decoy_dir / "rel_launch.timeline.json").write_bytes(raw_a_bytes)
+        (work_dir / "rel_serve.timeline.json").unlink(missing_ok=True)
+        (work_dir / "rel_launch.timeline.json").unlink(missing_ok=True)
+        try:
+            with Serve(LAUNCH, cfg, control=True, cwd=work_dir, startup_timeout=scaled(30.0)) as runner_cwd:
+                os.chdir(decoy_dir)
+                with runner_cwd.start(
+                    scenario=scn_b.as_posix(),
+                    timeline="rel_serve.timeline.json",
+                    timeout=scaled(60.0),
+                ) as run_cwd:
+                    self.assertEqual(run_cwd.wait(timeout=scaled(120.0))["result"], "passed")
+                    with run_cwd.timeline() as tl_cwd:
+                        self.assertEqual(tl_cwd.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+                        self.assertEqual(tl_cwd.source_path, pathlib.Path(os.path.realpath(work_dir)) / "rel_serve.timeline.json")
+
+            os.chdir(orig_cwd)
+            with Launch(
+                LAUNCH,
+                cfg,
+                cwd=work_dir,
+                scenario=scn_b.as_posix(),
+                timeline="rel_launch.timeline.json",
+            ) as launch_cwd:
+                os.chdir(decoy_dir)
+                self.assertEqual(launch_cwd.wait(timeout=scaled(120.0))["result"], "passed")
+                with launch_cwd.timeline() as tl_lcwd:
+                    self.assertEqual(tl_lcwd.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+                    self.assertEqual(tl_lcwd.source_path, pathlib.Path(os.path.realpath(work_dir)) / "rel_launch.timeline.json")
+        finally:
+            os.chdir(orig_cwd)
+
+        # 3. Live real-launcher POSIX symlink cwd & symlink intermediate directory with `..` (A, B, C).
+        if os.name != "nt":
+            sym_root = SCRATCH / "r1_symlink_live"
+            if sym_root.exists():
+                import shutil
+
+                shutil.rmtree(sym_root)
+            sym_root.mkdir(parents=True, exist_ok=True)
+            try:
+                # (A) Symlink cwd -> real/sub/child with timeline="../out.timeline.json" on Serve and Launch.
+                real_sub = sym_root / "real" / "sub"
+                real_child = real_sub / "child"
+                real_child.mkdir(parents=True)
+                sym_cwd = sym_root / "sym_cwd"
+                os.symlink(real_child, sym_cwd)
+                with Serve(LAUNCH, cfg, control=True, cwd=sym_cwd, startup_timeout=scaled(30.0)) as runner_sym:
+                    with runner_sym.start(
+                        scenario=scn_a.as_posix(),
+                        timeline="../serve_sym.timeline.json",
+                        timeout=scaled(60.0),
+                    ) as run_sym:
+                        self.assertEqual(run_sym.wait(timeout=scaled(120.0))["result"], "passed")
+                        with run_sym.timeline() as tl_sym:
+                            self.assertEqual(tl_sym.scenario["name"], "r2-case-AAAA")  # type: ignore[index]
+                            self.assertEqual(
+                                tl_sym.source_path,
+                                pathlib.Path(os.path.realpath(real_sub)) / "serve_sym.timeline.json",
+                            )
+
+                with Launch(
+                    LAUNCH,
+                    cfg,
+                    cwd=sym_cwd,
+                    scenario=scn_b.as_posix(),
+                    record_can=True,
+                    timeline="../launch_sym.timeline.json",
+                ) as launch_sym:
+                    self.assertEqual(launch_sym.wait(timeout=scaled(120.0))["result"], "passed")
+                    with launch_sym.timeline() as tl_lsym:
+                        self.assertEqual(tl_lsym.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+                        self.assertEqual(
+                            tl_lsym.source_path,
+                            pathlib.Path(os.path.realpath(real_sub)) / "launch_sym.timeline.json",
+                        )
+                        self.assertGreater(len(tl_lsym.can_frames()["items"]), 0)
+
+                # (B) Repointed symlink cwd after Serve startup still resolves to startup target dir_a.
+                dir_a = sym_root / "repoint_a"
+                dir_b = sym_root / "repoint_b"
+                dir_a.mkdir()
+                dir_b.mkdir()
+                sym_repoint = sym_root / "sym_repoint"
+                os.symlink(dir_a, sym_repoint)
+                with Serve(LAUNCH, cfg, control=True, cwd=sym_repoint, startup_timeout=scaled(30.0)) as runner_rep:
+                    sym_repoint.unlink()
+                    os.symlink(dir_b, sym_repoint)
+                    with runner_rep.start(
+                        scenario=scn_a.as_posix(),
+                        timeline="repoint_out.timeline.json",
+                        timeout=scaled(60.0),
+                    ) as run_rep:
+                        self.assertEqual(run_rep.wait(timeout=scaled(120.0))["result"], "passed")
+                        with run_rep.timeline() as tl_rep:
+                            self.assertEqual(tl_rep.scenario["name"], "r2-case-AAAA")  # type: ignore[index]
+                            self.assertEqual(
+                                tl_rep.source_path,
+                                pathlib.Path(os.path.realpath(dir_a)) / "repoint_out.timeline.json",
+                            )
+
+                # (C) Symlinked intermediate subdirectory + `..` with record_can=True.
+                c_work = sym_root / "c_work"
+                c_other_parent = sym_root / "c_other_parent"
+                c_deep = c_other_parent / "deep"
+                c_work.mkdir()
+                c_deep.mkdir(parents=True)
+                os.symlink(c_deep, c_work / "sublink")
+                with Serve(LAUNCH, cfg, control=True, cwd=c_work, startup_timeout=scaled(30.0)) as runner_sub:
+                    with runner_sub.start(
+                        scenario=scn_b.as_posix(),
+                        record_can=True,
+                        timeline="sublink/../can_out.timeline.json",
+                        timeout=scaled(60.0),
+                    ) as run_sub:
+                        self.assertEqual(run_sub.wait(timeout=scaled(120.0))["result"], "passed")
+                        with run_sub.timeline() as tl_sub:
+                            self.assertEqual(tl_sub.scenario["name"], "r2-case-BBBB")  # type: ignore[index]
+                            self.assertEqual(
+                                tl_sub.source_path,
+                                pathlib.Path(os.path.realpath(c_other_parent)) / "can_out.timeline.json",
+                            )
+                            self.assertEqual(
+                                tl_sub.can_log_path,
+                                pathlib.Path(os.path.realpath(c_other_parent)) / "can_out.timeline.canlog",
+                            )
+                            self.assertGreater(len(tl_sub.can_frames()["items"]), 0)
+            finally:
+                import shutil
+
+                shutil.rmtree(sym_root, ignore_errors=True)
+
+    def test_timeline_attribution_immutability_real_serve_and_launch(self) -> None:
+        """Live real-launcher regression tests proving RunHandle/Launch.timeline() ignores public/on_event dict mutations."""
+        cfg = _config("serve_timeline_mutability")
+        scn_a = SCRATCH / "mut_run_a.yaml"
+        scn_b = SCRATCH / "mut_run_b.yaml"
+        scn_bad = SCRATCH / "mut_check_fail.yaml"
+
+        scn_a.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: mut-live-AAAA\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 10 }\n"
+            "  - after_ms: 220\n"
+            "    expect: { Engine.engine.throttle: 10 }\n",
+            encoding="utf-8",
+        )
+        scn_b.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: mut-live-BBBB\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 50 }\n"
+            "  - after_ms: 220\n"
+            "    expect: { Engine.engine.throttle: 50 }\n",
+            encoding="utf-8",
+        )
+        scn_bad.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: mut-live-bad\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { NoSuchEcu.missing_var: 1 }\n",
+            encoding="utf-8",
+        )
+
+        # 1. Serve: result_a.update(result_b), nested timeline_content mutation, result_event/events mutation,
+        #    and failed check_failed run post-wait() forgery.
+        shared_serve = SCRATCH / "mut_serve_shared.timeline.json"
+        shared_serve.unlink(missing_ok=True)
+        (SCRATCH / "mut_serve_shared.timeline.canlog").unlink(missing_ok=True)
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(scenario=scn_a.as_posix(), record_can=True, timeline=shared_serve, timeout=scaled(60.0)) as run_a:
+                res_a = run_a.wait(timeout=scaled(120.0))
+                self.assertEqual(res_a["result"], "passed", res_a)
+            res_a_forge = {
+                "result": res_a["result"],
+                "timeline": res_a["timeline"],
+                "timeline_content": dict(res_a["timeline_content"]),
+                "findings": [],
+            }
+            with runner.start(scenario=scn_bad.as_posix(), record_can=True, timeline=shared_serve, timeout=scaled(60.0)) as run_bad:
+                res_bad = run_bad.wait(timeout=scaled(120.0))
+                self.assertEqual(res_bad["result"], "check_failed", res_bad)
+            res_bad.update(res_a_forge)
+            with self.assertRaises(ServeError) as bad_post_ctx:
+                run_bad.timeline()
+            self.assertEqual(bad_post_ctx.exception.reason, "no-timeline")
+
+            with runner.start(scenario=scn_b.as_posix(), record_can=True, timeline=shared_serve, timeout=scaled(60.0)) as run_b:
+                res_b = run_b.wait(timeout=scaled(120.0))
+                self.assertEqual(res_b["result"], "passed", res_b)
+
+            # Mutate Run A's public result/nested dict/result_event/events to match Run B.
+            res_a["timeline_content"]["sha256"] = res_b["timeline_content"]["sha256"]
+            res_a["timeline_content"]["bytes"] = res_b["timeline_content"]["bytes"]
+            res_a.update(res_b)
+            assert run_a.result_event is not None
+            run_a.result_event["result"] = res_b
+            run_a.result = res_b
+            with self.assertRaises(ServeError) as a_mut_ctx:
+                run_a.timeline()
+            self.assertEqual(a_mut_ctx.exception.reason, "record-replaced")
+
+            # Mutate Run B's public result/nested dict destructively; Run B still loads with verified .canlog.
+            res_b["timeline_content"]["sha256"] = "0" * 64
+            res_b["timeline"] = None
+            with run_b.timeline() as tl_b:
+                self.assertEqual(tl_b.scenario["name"], "mut-live-BBBB")  # type: ignore[index]
+                self.assertGreater(len(tl_b.can_frames()["items"]), 0)
+
+        # 2. Serve with on_event mutating both a succeeded run (pop timeline_content) and a failed run (forge).
+        shared_cb = SCRATCH / "mut_serve_cb.timeline.json"
+        shared_cb.unlink(missing_ok=True)
+        (SCRATCH / "mut_serve_cb.timeline.canlog").unlink(missing_ok=True)
+        forged_template: dict = {}
+
+        def mutating_on_event(ev: dict) -> None:
+            if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                res = ev["result"]
+                if res.get("result") == "passed" and "timeline_content" in res:
+                    forged_template.update({
+                        "result": "passed",
+                        "timeline": res["timeline"],
+                        "timeline_content": dict(res["timeline_content"]),
+                        "findings": [],
+                    })
+                    res.pop("timeline_content", None)
+                elif res.get("result") == "check_failed" and forged_template:
+                    res.update(forged_template)
+
+        with Serve(LAUNCH, cfg, control=True, on_event=mutating_on_event, startup_timeout=scaled(30.0)) as runner_cb:
+            with runner_cb.start(scenario=scn_a.as_posix(), record_can=True, timeline=shared_cb, timeout=scaled(60.0)) as run_ok:
+                res_ok = run_ok.wait(timeout=scaled(120.0))
+                self.assertNotIn("timeline_content", res_ok)
+            with run_ok.timeline() as tl_ok:
+                self.assertEqual(tl_ok.scenario["name"], "mut-live-AAAA")  # type: ignore[index]
+                self.assertGreater(len(tl_ok.can_frames()["items"]), 0)
+
+            with runner_cb.start(scenario=scn_bad.as_posix(), record_can=True, timeline=shared_cb, timeout=scaled(60.0)) as run_forged:
+                res_forged = run_forged.wait(timeout=scaled(120.0))
+                self.assertEqual(res_forged["result"], "passed")
+            with self.assertRaises(ServeError) as cb_forge_ctx:
+                run_forged.timeline()
+            self.assertEqual(cb_forge_ctx.exception.reason, "no-timeline")
+
+        # 3. Launch: res_la.update(res_lb) cannot defeat record-replaced on launch_a.timeline().
+        shared_launch = SCRATCH / "mut_launch_shared.timeline.json"
+        shared_launch.unlink(missing_ok=True)
+        with Launch(LAUNCH, cfg, scenario=scn_a.as_posix(), timeline=shared_launch) as launch_a:
+            res_la = launch_a.wait(timeout=scaled(120.0))
+            self.assertEqual(res_la["result"], "passed", res_la)
+        with Launch(LAUNCH, cfg, scenario=scn_b.as_posix(), timeline=shared_launch) as launch_b:
+            res_lb = launch_b.wait(timeout=scaled(120.0))
+            self.assertEqual(res_lb["result"], "passed", res_lb)
+        res_la.update(res_lb)
+        with self.assertRaises(LaunchError) as la_mut_ctx:
+            launch_a.timeline()
+        self.assertIsInstance(la_mut_ctx.exception, ServeError)
+        self.assertEqual(la_mut_ctx.exception.reason, "record-replaced")  # type: ignore[attr-defined]
+        res_lb.pop("timeline_content", None)
+        with launch_b.timeline() as tl_lb:
+            self.assertEqual(tl_lb.scenario["name"], "mut-live-BBBB")  # type: ignore[index]
 
 
 if __name__ == "__main__":

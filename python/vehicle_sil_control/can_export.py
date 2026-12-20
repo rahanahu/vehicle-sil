@@ -602,8 +602,15 @@ def export_can_log(
             protected_paths.append(can_log_path)
             if out_path is not None:
                 _reject_input_alias(out_path, protected_paths)
-            owned_reader = open_and_verify_can_log(can_log_path, can_log_meta)
-            reader = owned_reader
+            try:
+                tl_reader = source._get_can_log_reader()
+            except TimelineError as exc:
+                raise CanExportError(str(exc)) from exc
+            if tl_reader is None:
+                raise CanExportError(
+                    "timeline does not declare binary can_log metadata with a sibling .canlog path"
+                )
+            reader = tl_reader
         else:
             src_path = pathlib.Path(source)
             protected_paths.append(src_path)

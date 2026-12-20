@@ -14,6 +14,231 @@
 //   timeline_can     virtual-timestamped CAN frame recording (--record-can)
 #include "launch_run_support.hpp"
 
+#include <array>
+#include <bit>
+#include <string_view>
+
+namespace {
+
+std::string read_raw_bytes(const fs::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    require(in.is_open(), "cannot open file in binary mode: " + path.string());
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::string sha256_hex_raw(std::string_view data)
+{
+    constexpr std::array<std::uint32_t, 64> kK{
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    const auto compress = [&](std::array<std::uint32_t, 8>& st, const std::uint8_t* block) {
+        std::array<std::uint32_t, 64> w{};
+        for (std::size_t t = 0; t < 16; ++t)
+        {
+            w[t] = (static_cast<std::uint32_t>(block[t * 4]) << 24) |
+                   (static_cast<std::uint32_t>(block[t * 4 + 1]) << 16) |
+                   (static_cast<std::uint32_t>(block[t * 4 + 2]) << 8) |
+                   static_cast<std::uint32_t>(block[t * 4 + 3]);
+        }
+        for (std::size_t t = 16; t < 64; ++t)
+        {
+            const std::uint32_t s0 = std::rotr(w[t - 15], 7) ^ std::rotr(w[t - 15], 18) ^ (w[t - 15] >> 3);
+            const std::uint32_t s1 = std::rotr(w[t - 2], 17) ^ std::rotr(w[t - 2], 19) ^ (w[t - 2] >> 10);
+            w[t] = w[t - 16] + s0 + w[t - 7] + s1;
+        }
+        std::uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+        for (std::size_t t = 0; t < 64; ++t)
+        {
+            const std::uint32_t S1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
+            const std::uint32_t ch = (e & f) ^ ((~e) & g);
+            const std::uint32_t t1 = h + S1 + ch + kK[t] + w[t];
+            const std::uint32_t S0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
+            const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const std::uint32_t t2 = S0 + maj;
+            h = g;
+            g = f;
+            f = e;
+            e = d + t1;
+            d = c;
+            c = b;
+            b = a;
+            a = t1 + t2;
+        }
+        st[0] += a;
+        st[1] += b;
+        st[2] += c;
+        st[3] += d;
+        st[4] += e;
+        st[5] += f;
+        st[6] += g;
+        st[7] += h;
+    };
+    std::array<std::uint32_t, 8> st{0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                                    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    std::size_t offset = 0;
+    while (data.size() - offset >= 64)
+    {
+        std::array<std::uint8_t, 64> blk{};
+        for (std::size_t i = 0; i < 64; ++i)
+        {
+            blk[i] = static_cast<std::uint8_t>(data[offset + i]);
+        }
+        compress(st, blk.data());
+        offset += 64;
+    }
+    std::array<std::uint8_t, 64> tail{};
+    const std::size_t rem = data.size() - offset;
+    for (std::size_t i = 0; i < rem; ++i)
+    {
+        tail[i] = static_cast<std::uint8_t>(data[offset + i]);
+    }
+    tail[rem] = 0x80u;
+    if (rem >= 56)
+    {
+        compress(st, tail.data());
+        tail.fill(0);
+    }
+    const std::uint64_t bits = static_cast<std::uint64_t>(data.size()) * 8u;
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        tail[56 + i] = static_cast<std::uint8_t>((bits >> ((7 - i) * 8)) & 0xffu);
+    }
+    compress(st, tail.data());
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (const std::uint32_t word : st)
+    {
+        for (int shift = 28; shift >= 0; shift -= 4)
+        {
+            out.push_back(kHex[(word >> shift) & 0xfu]);
+        }
+    }
+    return out;
+}
+
+bool is_valid_utf8(std::string_view s)
+{
+    std::size_t i = 0;
+    while (i < s.size())
+    {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c <= 0x7fu)
+        {
+            ++i;
+        }
+        else if ((c & 0xe0u) == 0xc0u)
+        {
+            if (i + 1 >= s.size() || (static_cast<unsigned char>(s[i + 1]) & 0xc0u) != 0x80u || c < 0xc2u)
+            {
+                return false;
+            }
+            i += 2;
+        }
+        else if ((c & 0xf0u) == 0xe0u)
+        {
+            if (i + 2 >= s.size())
+            {
+                return false;
+            }
+            const auto b1 = static_cast<unsigned char>(s[i + 1]);
+            const auto b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u)
+            {
+                return false;
+            }
+            if ((c == 0xe0u && b1 < 0xa0u) || (c == 0xedu && b1 >= 0xa0u))
+            {
+                return false;
+            }
+            i += 3;
+        }
+        else if ((c & 0xf8u) == 0xf0u)
+        {
+            if (i + 3 >= s.size() || c > 0xf4u)
+            {
+                return false;
+            }
+            const auto b1 = static_cast<unsigned char>(s[i + 1]);
+            const auto b2 = static_cast<unsigned char>(s[i + 2]);
+            const auto b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u || (b3 & 0xc0u) != 0x80u)
+            {
+                return false;
+            }
+            if ((c == 0xf0u && b1 < 0x90u) || (c == 0xf4u && b1 >= 0x90u))
+            {
+                return false;
+            }
+            i += 4;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string json_escape_string(std::string_view s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (const char ch : s)
+    {
+        if (ch == '\\' || ch == '"')
+        {
+            out.push_back('\\');
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::string require_timeline_content_matches_file(const std::string& json_out, const std::string& tl_name,
+                                                  const fs::path& tl_path, bool compact, const std::string& label)
+{
+    const std::string raw = read_raw_bytes(tl_path);
+    require(!raw.empty() && raw.back() == '\n' && raw.find('\r') == std::string::npos && is_valid_utf8(raw),
+            label + ": raw timeline file must be non-empty LF-terminated UTF-8: " + tl_path.string());
+    const std::string digest = sha256_hex_raw(raw);
+    const std::string escaped = json_escape_string(tl_name);
+    const std::string expected =
+        compact
+            ? "\"timeline\":\"" + escaped + "\",\"timeline_content\":{\"bytes\":" + std::to_string(raw.size()) +
+                  ",\"sha256\":\"" + digest + "\"}"
+            : "  \"timeline\": \"" + escaped + "\",\n  \"timeline_content\": {\n    \"bytes\": " +
+                  std::to_string(raw.size()) + ",\n    \"sha256\": \"" + digest + "\"\n  }";
+    require(contains(json_out, expected),
+            label + ": expected timeline_content " + expected + " in:\n" + json_out);
+    return digest;
+}
+
+std::string strip_timeline_content_pretty(std::string text)
+{
+    const std::string key = ",\n  \"timeline_content\": {\n";
+    const auto pos = text.find(key);
+    if (pos != std::string::npos)
+    {
+        const auto end = text.find("\n  }", pos + key.size());
+        if (end != std::string::npos)
+        {
+            text.erase(pos, (end + 4) - pos);
+        }
+    }
+    return text;
+}
+
+} // namespace
+
 /// vehicle_sil_launch test: every scenario of a directory with every variant, one run after the
 /// other; a scenario that is not for a variant is skipped, a failed run does not end the test,
 /// and the table and the JSON have every run.
@@ -68,18 +293,26 @@ void timeline(const Options& o)
     require(!contains(lf(without.standard_error), "[vehicle_sil_launch] timeline:"), "no word of a timeline without --timeline:\n" + lf(without.standard_error));
     const Captured json = launch(o, with({"--json", "--timeline", "second.json"}), dir);
     expect_code(json, 0, "run --json --timeline");
-    require(contains(lf(json.standard_output), "\n  },\n  \"timeline\": \"second.json\"\n}\n") &&
-                !contains(scenario_json(lf(json.standard_output)), "\"timeline\"") &&
+    const std::string second_sha =
+        require_timeline_content_matches_file(lf(json.standard_output), "second.json", dir / "second.json", false,
+                                              "run --json --timeline second.json");
+    require(!contains(scenario_json(lf(json.standard_output)), "\"timeline\"") &&
                 !contains(scenario_json(lf(json.standard_output)), "\"inputs\"") &&
                 !contains(scenario_json(lf(json.standard_output)), "\"lines\""),
             "the result names the timeline at top level and omits scenario.timeline/inputs/lines:\n" + lf(json.standard_output));
     const Captured jsonWithout = launch(o, with({"--json"}), dir);
     require(contains(lf(jsonWithout.standard_output), "\n  },\n  \"timeline\": null\n}\n") &&
+                !contains(lf(jsonWithout.standard_output), "\"timeline_content\"") &&
                 !contains(scenario_json(lf(jsonWithout.standard_output)), "\"timeline\""),
             "top-level timeline of the result is null without --timeline:\n" + lf(jsonWithout.standard_output));
     // The same run gives the same file: nothing of the wall clock is in it, also at a speed.
     expect_text(read_text(dir / "second.json"), file, "the timeline of a second run");
-    expect_code(launch(o, with({"--speed", "4", "--timeline", "third.json"}), dir), 0, "run --speed 4 --timeline");
+    const Captured third = launch(o, with({"--json", "--speed", "4", "--timeline", "third.json"}), dir);
+    expect_code(third, 0, "run --speed 4 --timeline");
+    const std::string third_sha =
+        require_timeline_content_matches_file(lf(third.standard_output), "third.json", dir / "third.json", false,
+                                              "run --json --speed 4 --timeline third.json");
+    require(third_sha == second_sha, "identical runs to distinct paths must emit identical timeline_content sha256");
     expect_text(read_text(dir / "third.json"), file, "the timeline at a speed");
     // A run that falls behind real time (an ECU that takes 20 ms for a step, at four times real
     // time) says so in its result, and gives the same file: nothing of the pace is in it.
@@ -89,13 +322,41 @@ void timeline(const Options& o)
     require(contains(lf(late.standard_output), "[behind-real-time]"), "the run fell behind real time:\n" + lf(late.standard_output));
     expect_text(read_text(dir / "late.json"), file, "the timeline of a run that fell behind real time");
     write_file(dir / "Body.behaviour", "scenario-variables\n");
-    // With serve --once the line is a log event, and the result names the file.
+    // With serve --once the line is a log event, and the result names the file and timeline_content.
     const Captured events = launch(o, {"serve", "--once", "sim.yaml", "--scenario", "s.yaml", "--timeline", "fourth.json"}, dir);
     expect_code(events, 0, "serve --once --timeline");
-    require(contains(lf(events.standard_output), "\"line\":\"timeline: fourth.json\"") &&
-                contains(lf(events.standard_output), "\"timeline\":\"fourth.json\""),
+    require(contains(lf(events.standard_output), "\"line\":\"timeline: fourth.json\""),
             "the events name the timeline:\n" + lf(events.standard_output));
+    const std::string fourth_sha =
+        require_timeline_content_matches_file(lf(events.standard_output), "fourth.json", dir / "fourth.json", true,
+                                              "serve --once --timeline fourth.json");
+    require(fourth_sha == second_sha, "serve --once timeline_content sha256 matches run --json");
     expect_text(read_text(dir / "fourth.json"), file, "the timeline with serve --once");
+
+    // Resident `serve`: passing run emits matching timeline_content; subsequent check_failed run
+    // targeting the same path preserves the existing file and omits timeline_content.
+    {
+        Live srv(Live::Raw{}, o, dir, {"serve", "sim.yaml"});
+        static_cast<void>(srv.wait_for({"\"event\":\"hello\""}));
+        srv.write("{\"command\":\"run\",\"id\":1,\"intent\":{\"scenario\":\"s.yaml\"},\"timeline\":\"serve_res.json\"}\n");
+        const std::string res1 = srv.wait_for({"\"event\":\"result\"", "\"timeline\":\"serve_res.json\""});
+        const std::string srv_sha =
+            require_timeline_content_matches_file(res1, "serve_res.json", dir / "serve_res.json", true,
+                                                  "resident serve run 1");
+        require(srv_sha == second_sha, "resident serve timeline_content matches run --json");
+
+        const std::string saved_serve_raw = read_raw_bytes(dir / "serve_res.json");
+        srv.write("{\"command\":\"run\",\"id\":2,\"intent\":{\"scenario\":\"missing_serve_s.yaml\"},\"timeline\":\"serve_res.json\"}\n");
+        const std::string res2 = srv.wait_for({"\"event\":\"result\"", "\"result\":\"check_failed\""});
+        require(contains(res2, "\"timeline\":null") && !contains(res2, "\"timeline_content\""),
+                "resident serve check_failed must omit timeline_content:\n" + res2);
+        require(read_raw_bytes(dir / "serve_res.json") == saved_serve_raw,
+                "resident serve check_failed must preserve existing timeline file");
+        srv.process().close_input();
+        const auto [status, lines] = srv.finish_unchecked();
+        require(status && !status->signal && status->code == 0,
+                "resident serve exited cleanly: " + code_text(status) + "\n" + out_of(lines));
+    }
 
     // A file that cannot be opened: said before anything starts, as a set-up error.
     const Captured closed = launch(o, with({"--timeline", "s.yaml/in-a-file.json"}), dir);
@@ -106,8 +367,14 @@ void timeline(const Options& o)
                      "lost for it) [setup]"),
             "the set-up error:\n" + lf(closed.standard_output));
     require(!contains(lf(closed.standard_error), "registry at"), "nothing was started:\n" + lf(closed.standard_error));
+    const Captured closedJson = launch(o, with({"--json", "--timeline", "s.yaml/in-a-file.json"}), dir);
+    expect_code(closedJson, 3, "--json --timeline in a directory that is a file");
+    require(contains(lf(closedJson.standard_output), "\"timeline\": null") &&
+                !contains(lf(closedJson.standard_output), "\"timeline_content\""),
+            "setup failure JSON omits timeline_content:\n" + lf(closedJson.standard_output));
 
-    // A scenario that fails: the file is written all the same, with what failed as numbers.
+    // A scenario that fails: the file is written all the same, with what failed as numbers, and
+    // run --json emits matching timeline_content.
     write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\n"
                                "steps:\n"
                                "  - set: { Body.level: 20 }\n"
@@ -117,6 +384,11 @@ void timeline(const Options& o)
                                "    set: { Body.level: 0 }\n");
     const Captured failing = launch(o, with({"--timeline", "failed.json"}), dir);
     expect_code(failing, 1, "a failing scenario with --timeline");
+    const Captured failingJson = launch(o, with({"--json", "--timeline", "failed_json.json"}), dir);
+    expect_code(failingJson, 1, "a failing scenario with --json --timeline");
+    static_cast<void>(require_timeline_content_matches_file(
+        lf(failingJson.standard_output), "failed_json.json", dir / "failed_json.json", false,
+        "failing scenario --json --timeline"));
     const std::string failed = read_text(dir / "failed.json");
     require(contains(failed, "    \"status\": \"failed\",\n") && contains(failed, "  \"recorded_to_ms\": 50,\n"),
             "the failed scenario's timeline ends at the failure:\n" + failed);
@@ -242,6 +514,14 @@ void timeline(const Options& o)
                     contains(out, "\nfailed: 1 error, 0 warnings, 0 notes\n"),
                 "the timeline that could not be written:\n" + out);
         require(!contains(lf(run.standard_error), "] timeline: "), "no line that says the timeline is there:\n" + lf(run.standard_error));
+
+        const Captured runJson = launch(o, with({"--json", "--timeline", "/dev/full"}), full);
+        expect_code(runJson, 1, "--json --timeline /dev/full");
+        const std::string jout = lf(runJson.standard_output);
+        require(contains(jout, "\"code\": \"timeline-write\"") &&
+                    contains(jout, "\"timeline\": \"/dev/full\"") &&
+                    !contains(jout, "\"timeline_content\""),
+                "/dev/full timeline-write JSON must omit timeline_content:\n" + jout);
     }
 #endif
 
@@ -288,9 +568,15 @@ void timeline_record(const Options& o)
                    recDir);
         expect_code(recJson, 0, "extra --record --strict run");
 
-        // Verdict invariance: comparing run --json output (stripping wall_ms/actual_speed/registry_uri and timeline filename).
+        static_cast<void>(require_timeline_content_matches_file(
+            lf(baseJson.standard_output), "base.json", recDir / "base.json", false, "baseline --record run"));
+        static_cast<void>(require_timeline_content_matches_file(
+            lf(recJson.standard_output), "extra.json", recDir / "extra.json", false, "extra --record run"));
+
+        // Verdict invariance: comparing run --json output (stripping wall_ms/actual_speed/registry_uri, timeline filename and timeline_content).
         auto normalizeRunJson = [](std::string text, const std::string& tlName) {
             text = without_timing(lf(std::move(text)));
+            text = strip_timeline_content_pretty(std::move(text));
             const std::string from = "\"timeline\": \"" + tlName + "\"";
             const auto pos = text.find(from);
             if (pos != std::string::npos)
@@ -386,8 +672,13 @@ void timeline_record(const Options& o)
         expect_code(recRun, 0, "optional record-only ECU: --record keeps --strict exit 0");
         require(!contains(recRun.standard_output, "control-link-no-hello"),
                 "optional record-only ECU must not emit control-link-no-hello:\n" + recRun.standard_output);
+        static_cast<void>(require_timeline_content_matches_file(
+            lf(baseRun.standard_output), "base.json", optDir / "base.json", false, "optional baseline run"));
+        static_cast<void>(require_timeline_content_matches_file(
+            lf(recRun.standard_output), "opt.json", optDir / "opt.json", false, "optional --record run"));
         auto normalizeOptJson = [](std::string text, const std::string& tlName) {
             text = without_timing(lf(std::move(text)));
+            text = strip_timeline_content_pretty(std::move(text));
             const std::string from = "\"timeline\": \"" + tlName + "\"";
             const auto pos = text.find(from);
             if (pos != std::string::npos)
@@ -624,8 +915,9 @@ void timeline_record(const Options& o)
             expect_code(manualRun, 0, "manual run --stop-at-ms 200 --record --timeline --json");
             require(contains(lf(manualRun.standard_error), "\n[vehicle_sil_launch] timeline: manual.json\n"),
                     "manual run stderr timeline line:\n" + lf(manualRun.standard_error));
-            require(contains(lf(manualRun.standard_output), "\n  \"timeline\": \"manual.json\"\n}\n") &&
-                        !contains(lf(manualRun.standard_output), "\n  \"scenario\":"),
+            static_cast<void>(require_timeline_content_matches_file(
+                lf(manualRun.standard_output), "manual.json", exDir / "manual.json", false, "manual run --json"));
+            require(!contains(lf(manualRun.standard_output), "\n  \"scenario\":"),
                     "manual run --json has top-level timeline and no scenario:\n" + lf(manualRun.standard_output));
 
             const auto checkManualTimeline = [&](const std::string& tl, const std::string& label) {
@@ -681,6 +973,7 @@ void timeline_record(const Options& o)
             expect_code(manualNoTlReq, 0, "manual run --request with record without --timeline passes with Note");
             const std::string noTlReqOut = lf(manualNoTlReq.standard_output);
             require(contains(noTlReqOut, "\n  \"timeline\": null\n}\n") &&
+                        !contains(noTlReqOut, "\"timeline_content\"") &&
                         contains(noTlReqOut, "\"severity\": \"note\"") &&
                         contains(noTlReqOut, "\"code\": \"request-record-unused\"") &&
                         contains(noTlReqOut, "record, record_events, record_can in req_rec_only.json"),
@@ -823,9 +1116,11 @@ void timeline_record(const Options& o)
                  "--timeline", "manual_serve.json"},
                 exDir);
             expect_code(manualServe, 0, "serve --once manual run with record + timeline");
-            require(contains(lf(manualServe.standard_output), "\"line\":\"timeline: manual_serve.json\"") &&
-                        contains(lf(manualServe.standard_output), "\"timeline\":\"manual_serve.json\""),
+            require(contains(lf(manualServe.standard_output), "\"line\":\"timeline: manual_serve.json\""),
                     "serve --once events name manual timeline:\n" + lf(manualServe.standard_output));
+            static_cast<void>(require_timeline_content_matches_file(
+                lf(manualServe.standard_output), "manual_serve.json", exDir / "manual_serve.json", true,
+                "serve --once manual timeline"));
             checkManualTimeline(read_text(exDir / "manual_serve.json"), "serve --once manual timeline");
 
             // Manual run with --stdin-commands: --speed 1 + stdin stop after Dashboard reaches t=500 ms.
@@ -1054,8 +1349,9 @@ void timeline_events(const Options& o)
                  "--record-events", "--timeline", "manual_ev.json"},
                 exDir);
             expect_code(manualEv, 0, "manual run --record-events --timeline --stop-at-ms 300");
-            require(contains(lf(manualEv.standard_output), "\n  \"timeline\": \"manual_ev.json\"\n}\n"),
-                    "manual --record-events run --json exposes top-level timeline:\n" + lf(manualEv.standard_output));
+            static_cast<void>(require_timeline_content_matches_file(
+                lf(manualEv.standard_output), "manual_ev.json", exDir / "manual_ev.json", false,
+                "manual --record-events run --json"));
             const std::string manualEvText = read_text(exDir / "manual_ev.json");
             require(contains(manualEvText, "  \"scenario\": null,\n  \"recorded_to_ms\": 300,\n") &&
                         contains(manualEvText, "  \"variables\": [],\n") &&
@@ -1230,8 +1526,9 @@ void timeline_can(const Options& o)
                  "--record-can", "--timeline", "manual_can.json"},
                 exDir);
             expect_code(manualCan, 0, "manual run --record-can --timeline --stop-at-ms 350");
-            require(contains(lf(manualCan.standard_output), "\n  \"timeline\": \"manual_can.json\"\n}\n"),
-                    "manual --record-can run --json exposes top-level timeline:\n" + lf(manualCan.standard_output));
+            static_cast<void>(require_timeline_content_matches_file(
+                lf(manualCan.standard_output), "manual_can.json", exDir / "manual_can.json", false,
+                "manual --record-can run --json"));
             const std::string manualCanText = read_text(exDir / "manual_can.json");
             require(contains(manualCanText, "  \"scenario\": null,\n  \"recorded_to_ms\": 350,\n") &&
                         contains(manualCanText, "  \"variables\": [],\n") &&
@@ -1569,10 +1866,14 @@ void timeline_can(const Options& o)
                     const Captured aborted = launch(
                         o,
                         {"run", "simulation.yaml", "--scenario", "does_not_exist.yaml",
-                         "--record-can",
+                         "--record-can", "--json",
                          "--timeline", vehicle_sil::process::utf8_from_path(reuseTl)},
                         exDir);
                     require(aborted.exit_code != 0, "C9b bad scenario must fail");
+                    require(contains(aborted.standard_output, "\"timeline\": null") &&
+                                !contains(aborted.standard_output, "\"timeline_content\""),
+                            "C9b check_failed JSON must report timeline: null and omit timeline_content:\n" +
+                                aborted.standard_output);
                     require(read_text(reuseTl) == runCText, "C9b failed run must preserve existing timeline.json");
                     {
                         std::ifstream inAfterAbort(reuseCanlog, std::ios::binary);
@@ -1589,8 +1890,9 @@ void timeline_can(const Options& o)
                          "--timeline", vehicle_sil::process::utf8_from_path(reuseTl)},
                         exDir);
                     expect_code(setupFail, 3, "C9b post-open_timeline [setup] failure");
-                    require(contains(setupFail.standard_output, "\"timeline\": null"),
-                            "C9b [setup] failure JSON must report timeline: null");
+                    require(contains(setupFail.standard_output, "\"timeline\": null") &&
+                                !contains(setupFail.standard_output, "\"timeline_content\""),
+                            "C9b [setup] failure JSON must report timeline: null and omit timeline_content");
                     require(read_text(reuseTl) == runCText,
                             "C9b [setup] failure must preserve pre-existing timeline.json");
                     {
@@ -1611,8 +1913,9 @@ void timeline_can(const Options& o)
                          "--timeline", vehicle_sil::process::utf8_from_path(freshSetupTl)},
                         exDir);
                     expect_code(setupFailFresh, 3, "C9b fresh-path [setup] failure");
-                    require(contains(setupFailFresh.standard_output, "\"timeline\": null"),
-                            "C9b fresh-path [setup] failure JSON must report timeline: null");
+                    require(contains(setupFailFresh.standard_output, "\"timeline\": null") &&
+                                !contains(setupFailFresh.standard_output, "\"timeline_content\""),
+                            "C9b fresh-path [setup] failure JSON must report timeline: null and omit timeline_content");
                     require(!fs::exists(freshSetupTl),
                             "C9b fresh-path [setup] failure must not create timeline.json");
                     require(!fs::exists(freshSetupCanlog),
@@ -1633,11 +1936,13 @@ void timeline_can(const Options& o)
                         const Captured fullRun = launch(
                             o,
                             {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
-                             "--record-can",
+                             "--record-can", "--json",
                              "--timeline", vehicle_sil::process::utf8_from_path(fullLink)},
                             exDir);
-                        require(contains(fullRun.standard_output, "[timeline-write]"),
-                                "C9b /dev/full symlink run must report timeline-write");
+                        require(contains(fullRun.standard_output, "\"code\": \"timeline-write\"") &&
+                                    !contains(fullRun.standard_output, "\"timeline_content\""),
+                                "C9b /dev/full symlink run must report timeline-write and omit timeline_content:\n" +
+                                    fullRun.standard_output);
                         std::ifstream inFull(fullCanlog, std::ios::binary);
                         const std::string rawAfterFull((std::istreambuf_iterator<char>(inFull)),
                                                        std::istreambuf_iterator<char>());
@@ -1645,10 +1950,88 @@ void timeline_can(const Options& o)
                                 "C9b /dev/full write_timeline failure must not clobber pre-existing .canlog");
                         fs::remove(fullLink);
                     }
+
+                    // Non-regular timeline targets (/dev/null, symlink -> /dev/null): bytes are written
+                    // directly without atomic regular-file replacement, so timeline_content MUST be omitted
+                    // across run --json, serve --once, and --record-can symlink runs.
+                    if (fs::exists("/dev/null"))
+                    {
+                        const Captured nullRun = launch(
+                            o,
+                            {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                             "--json", "--timeline", "/dev/null"},
+                            exDir);
+                        expect_code(nullRun, 0, "C9b /dev/null run --json");
+                        require(contains(nullRun.standard_output, "\"timeline\": \"/dev/null\"") &&
+                                    !contains(nullRun.standard_output, "\"timeline_content\""),
+                                "C9b /dev/null run --json must report timeline '/dev/null' and omit timeline_content:\n" +
+                                    nullRun.standard_output);
+
+                        const Captured nullServe = launch(
+                            o,
+                            {"serve", "--once", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                             "--timeline", "/dev/null"},
+                            exDir);
+                        expect_code(nullServe, 0, "C9b /dev/null serve --once");
+                        require(contains(nullServe.standard_output, "\"timeline\":\"/dev/null\"") &&
+                                    !contains(nullServe.standard_output, "\"timeline_content\""),
+                                "C9b /dev/null serve --once must report timeline '/dev/null' and omit timeline_content:\n" +
+                                    nullServe.standard_output);
+
+                        const fs::path nullLink = evictDir / "null_sym.timeline.json";
+                        const fs::path nullCanlog = evictDir / "null_sym.timeline.canlog";
+                        std::error_code ignoredNull;
+                        fs::remove(nullLink, ignoredNull);
+                        fs::remove(nullCanlog, ignoredNull);
+                        fs::create_symlink("/dev/null", nullLink);
+                        const Captured nullSymRun = launch(
+                            o,
+                            {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
+                             "--record-can", "--json",
+                             "--timeline", vehicle_sil::process::utf8_from_path(nullLink)},
+                            exDir);
+                        expect_code(nullSymRun, 0, "C9b /dev/null symlink --record-can --json");
+                        require(!contains(nullSymRun.standard_output, "\"timeline_content\""),
+                                "C9b /dev/null symlink --record-can --json must omit timeline_content:\n" +
+                                    nullSymRun.standard_output);
+                        fs::remove(nullLink, ignoredNull);
+                        fs::remove(nullCanlog, ignoredNull);
+                    }
 #endif
 
+                    // C9b-can: Deterministic CAN sidecar staging failure after open_timeline():
+                    // start paused so open_timeline() succeeds, obstruct .canlog path with a directory,
+                    // then resume. CanRingLog::stage_file() fails (exercising can_write.error != "" while
+                    // tl_error == "") -> [timeline-write] is reported and timeline_content MUST be omitted
+                    // from the result event.
+                    {
+                        const fs::path canFailTl = evictDir / "can_commit_fail.timeline.json";
+                        const fs::path canFailCanlog = evictDir / "can_commit_fail.timeline.canlog";
+                        std::error_code ignored;
+                        fs::remove_all(canFailCanlog, ignored);
+                        fs::remove(canFailTl, ignored);
+                        Live paused(
+                            o, exDir,
+                            {"serve", "--once", "simulation.yaml", "--start-paused", "--stop-at-ms", "50",
+                             "--record-can", "--timeline", vehicle_sil::process::utf8_from_path(canFailTl)});
+                        static_cast<void>(paused.wait_standing(0));
+                        fs::create_directory(canFailCanlog);
+                        paused.write("{\"command\":\"resume\"}\n");
+                        const auto [status, lines] = paused.finish();
+                        fs::remove_all(canFailCanlog, ignored);
+                        require(status && !status->signal && status->code == 1,
+                                "C9b-can commit failure must exit 1: " + code_text(status) + "\n" + out_of(lines));
+                        const std::vector<std::string> resLines = events_with(lines, {"\"event\":\"result\""});
+                        require(resLines.size() == 1, "C9b-can must emit exactly one result event");
+                        require(contains(resLines.front(), "\"code\":\"timeline-write\"") &&
+                                    !contains(resLines.front(), "\"timeline_content\""),
+                                "C9b-can commit failure must report timeline-write and omit timeline_content:\n" +
+                                    resLines.front());
+                    }
+
                     // C9c: Determinism across distinct output paths: identical runs to two different paths
-                    // produce byte-for-byte identical timeline.json (including can_log.bytes & sha256) and .canlog.
+                    // produce byte-for-byte identical timeline.json (including can_log.bytes & sha256) and .canlog,
+                    // and identical timeline_content in run --json.
                     const fs::path detDir1 = evictDir / "det1";
                     const fs::path detDir2 = evictDir / "det2";
                     fs::create_directories(detDir1);
@@ -1658,15 +2041,22 @@ void timeline_can(const Options& o)
                     const Captured det1 = launch(
                         o,
                         {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
-                         "--record-can", "--timeline", vehicle_sil::process::utf8_from_path(detTl1)},
+                         "--record-can", "--json", "--timeline", vehicle_sil::process::utf8_from_path(detTl1)},
                         exDir);
                     expect_code(det1, 0, "C9c determinism run 1");
+                    const std::string detSha1 = require_timeline_content_matches_file(
+                        lf(det1.standard_output), vehicle_sil::process::utf8_from_path(detTl1), detTl1, false,
+                        "C9c det1 timeline_content");
                     const Captured det2 = launch(
                         o,
                         {"run", "simulation.yaml", "--scenario", "end_at_claim.yaml",
-                         "--record-can", "--timeline", vehicle_sil::process::utf8_from_path(detTl2)},
+                         "--record-can", "--json", "--timeline", vehicle_sil::process::utf8_from_path(detTl2)},
                         exDir);
                     expect_code(det2, 0, "C9c determinism run 2");
+                    const std::string detSha2 = require_timeline_content_matches_file(
+                        lf(det2.standard_output), vehicle_sil::process::utf8_from_path(detTl2), detTl2, false,
+                        "C9c det2 timeline_content");
+                    require(detSha1 == detSha2, "C9c timeline_content sha256 must match across distinct output paths");
                     require(read_text(detTl1) == read_text(detTl2),
                             "C9c timeline.json must be byte-for-byte identical across output paths");
                     std::ifstream inDet1(detDir1 / "alpha.timeline.canlog", std::ios::binary);

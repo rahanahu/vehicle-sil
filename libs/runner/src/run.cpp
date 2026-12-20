@@ -1007,6 +1007,8 @@ const RunPlan& Runner::plan() const { return impl_->plan(); }
 
 bool Runner::timeline_open() const { return impl_->timeline_open(); }
 
+bool Runner::timeline_direct() const { return impl_->timeline_direct(); }
+
 std::shared_ptr<can_log::CanRingLog> Runner::can_log() const { return impl_->can_log(); }
 
 std::string Runner::write_timeline(const std::string& text) { return impl_->write_timeline(text); }
