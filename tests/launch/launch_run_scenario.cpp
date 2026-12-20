@@ -1239,36 +1239,44 @@ void dynamic_scenarios(const Options& o)
             scenario_ecus(o, "time_step_ms: 5\n", "vehicle_sil_scenario: 2\nsteps:\n  - set: { Body.level: 1 }\n");
         Live once(o, multi, {"serve", "--once", "--allow-scenarios", "--strict", "--start-paused", "--speed", "max", "sim.yaml"});
         once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
-        once.write("{\"command\":\"step\",\"id\":1,\"ms\":5}\n");
-        once.wait_for({"\"event\":\"state\"", "\"paused\":true", "\"paused_at_ms\":5"});
+        // Without --control, running can precede the actual pause at zero. This single run
+        // visits each target only once. Neither scenario_result nor time alone proves a stop.
+        once.wait_standing(0);
+        const auto step = [&](int id, int ms, int target) {
+            once.write("{\"command\":\"step\",\"id\":" + std::to_string(id) + ",\"ms\":" + std::to_string(ms) + "}\n");
+            const std::string answer = once.wait_for({"\"event\":\"command\"", "\"command\":\"step\"", "\"id\":" + std::to_string(id) + ","});
+            require(contains(answer, "\"accepted\":true,") && value_of(answer, "at_ms") == std::to_string(target),
+                    "expected step to " + std::to_string(target) + " ms:\n" + answer);
+            once.wait_standing(target);
+        };
+        step(1, 5, 5);
 
         // P = 5 ms on 5 ms/10 ms simulation: aligns to 10 ms and passes during step(20).
         once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                    "  - set: { Body.level: 50 }\\n  - expect: { Body.level: 50 }\\n\"}\n");
-        once.wait_for({"\"event\":\"command\"", "\"id\":2", "\"accepted\":true"});
-        once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1"});
-        once.write("{\"command\":\"step\",\"id\":3,\"ms\":20}\n");
-        const std::string msRes1 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
-        require(contains(msRes1, "\"status\":\"passed\"") && contains(msRes1, "\"start_ms\":10"),
+        once.wait_for({"\"event\":\"command\"", "\"id\":2,", "\"accepted\":true"});
+        once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":1,"});
+        step(3, 20, 25);
+        const std::string msRes1 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1,"});
+        // Match the scenario header through over_at_ms, not a nested step with the same start.
+        require(contains(msRes1, "\"status\":\"passed\",\"start_ms\":10,\"over_at_ms\":"),
                 "multi-rate P=5 passed aligned at 10 ms:\n" + msRes1);
-        once.wait_for({"\"event\":\"state\"", "\"paused\":true", "\"paused_at_ms\":25"});
 
         // Step 5 ms to unaligned P = 30 ms: Body step is 10 ms, so start_ms aligns to 40 ms (not 35 ms).
-        once.write("{\"command\":\"step\",\"id\":4,\"ms\":5}\n");
-        once.wait_for({"\"event\":\"state\"", "\"paused\":true", "\"paused_at_ms\":30"});
+        step(4, 5, 30);
         once.write("{\"command\":\"run_scenario\",\"id\":5,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                    "  - ramp: { Body.level: { to: 70, over_ms: 20 } }\\n  - expect: { Body.level: 70 }\\n\"}\n");
-        once.wait_for({"\"event\":\"command\"", "\"id\":5", "\"accepted\":true"});
-        once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":2"});
-        once.write("{\"command\":\"step\",\"id\":6,\"ms\":40}\n");
-        const std::string msRes2 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2"});
-        require(contains(msRes2, "\"status\":\"passed\"") && contains(msRes2, "\"start_ms\":40"),
+        once.wait_for({"\"event\":\"command\"", "\"id\":5,", "\"accepted\":true"});
+        once.wait_for({"\"event\":\"scenario_start\"", "\"scenario_id\":2,"});
+        step(6, 40, 70);
+        const std::string msRes2 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2,"});
+        require(contains(msRes2, "\"status\":\"passed\",\"start_ms\":40,\"over_at_ms\":"),
                 "multi-rate P=30 passed aligned at 40 ms:\n" + msRes2);
 
         // --strict refuses scenario warnings (e.g. scenario-wave-undersampled) with scenario-check-failed.
         once.write("{\"command\":\"run_scenario\",\"id\":7,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                    "  - wave: { Body.level: { pulse: { value: 10, width_ms: 5 } } }\\n\"}\n");
-        const std::string strictRefusal = once.wait_for({"\"event\":\"command\"", "\"id\":7"});
+        const std::string strictRefusal = once.wait_for({"\"event\":\"command\"", "\"id\":7,"});
         require(contains(strictRefusal, "\"accepted\":false") &&
                     contains(strictRefusal, "\"reason\":\"scenario-check-failed\"") &&
                     contains(strictRefusal, "shorter than the step"),

@@ -1177,6 +1177,48 @@ TEST_CASE(pre_start_pause_states_and_competitions_are_consistent)
     }
 }
 
+TEST_CASE(running_before_the_initial_pause_refuses_step_then_accepts_it_at_zero)
+{
+    using namespace vehicle_sil;
+    using namespace vehicle_sil::runner;
+    using namespace vehicle_sil::unit;
+    using vehicle_sil::test::scaled_timeout;
+
+    InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+    SimulationController controller(options);
+    ParticipantRuntime peer(coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+    peer.set_step_handler([](SimTime, SimDuration) {});
+
+    // Force the ordering possible in serve --once without --control. Publish Running
+    // with the pause at zero armed, before the gate has entered its first step.
+    Told t(/*start_paused=*/true, /*scenario=*/false, /*control_server=*/false);
+    runner::detail::attach_controller(t.controls.time(), controller, 5, std::nullopt);
+    t.controls.set_phase(Phase::Running);
+    const RunState pending = t.states.back();
+    CHECK(pending.phase == Phase::Running && pending.paused && !pending.holding && !pending.paused_at_ms);
+    CHECK(!pending.allowed.step.ok && pending.allowed.step.reason == reason::kNotPaused);
+    Command step = named("step");
+    step.ms = 5;
+    const Command early = t.controls.time().apply(step, "stdin");
+    CHECK(!early.accepted && early.reason == reason::kNotPaused && !early.at_ms);
+    CHECK(early.time_epoch == pending.time_epoch && controller.time_state().pause_target == SimTime{});
+
+    start_together(controller, {&peer}, scaled_timeout(30s));
+    CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+    t.controls.publish();
+    CHECK(t.states.back().paused_at_ms == 0 && t.states.back().allowed.step.ok);
+    const Command first = t.controls.time().apply(step, "stdin");
+    CHECK(first.accepted && first.at_ms == 5 && first.time_epoch == pending.time_epoch + 1);
+    CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 5ms);
+    t.controls.time().detach();
+    controller.stop("done");
+    peer.stop("done");
+}
+
 TEST_CASE(conditional_step_refuses_future_pause_reservation_and_preserves_state)
 {
     using namespace vehicle_sil;
