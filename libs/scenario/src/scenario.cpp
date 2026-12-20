@@ -1471,8 +1471,17 @@ void Reader::read_set(const YamlNode& node, ScenarioStep& step, StepReadState& s
         {
             continue; // yaml-duplicate-key already emitted
         }
+        const std::size_t absentBefore = state.absent.size();
         const auto v = variable(entry, state);
-        if (!v || !writable(*v, entry.key_location.line, time))
+        if (!v)
+        {
+            if (state.absent.size() > absentBefore)
+            {
+                (void)untyped_value_of(*entry.value, entry.key, "the value");
+            }
+            continue;
+        }
+        if (!writable(*v, entry.key_location.line, time))
         {
             continue;
         }

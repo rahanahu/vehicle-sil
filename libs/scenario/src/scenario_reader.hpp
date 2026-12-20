@@ -603,17 +603,18 @@ private:
                                 LevelKind kind = LevelKind::Numeric);
     std::optional<detail::Periodic> periodic_of(const Parts& parts, const std::string& what, std::size_t line,
                                                 std::string& text);
-    std::optional<SimDuration> sampling(std::size_t variable, const std::string& what, std::size_t line, bool quiet);
+    std::optional<SimDuration> sampling(std::optional<std::size_t> variable, const std::string& what, std::size_t line,
+                                        bool quiet);
     std::string takes_inputs(std::size_t variable) const;
     std::string step_of(std::size_t variable) const;
-    SimDuration step_ns(std::size_t variable) const;
     const std::string& owner_of(std::size_t variable) const;
-    bool check_period(std::size_t variable, const std::string& what, std::size_t line, bool quiet, SimDuration period,
-                      const std::function<double(SimDuration)>& factor = {});
-    void check_square(std::size_t variable, const std::string& what, std::size_t line, bool quiet,
+    bool check_period(std::optional<std::size_t> variable, const std::string& what, std::size_t line, bool quiet,
+                      SimDuration period, const std::function<double(SimDuration)>& factor = {});
+    void check_square(std::optional<std::size_t> variable, const std::string& what, std::size_t line, bool quiet,
                       const detail::Periodic& periodic, double duty);
-    void check_span(std::size_t variable, const std::string& what, std::size_t line, bool quiet, SimDuration span,
-                    const std::string& is, const std::string& sees, const std::string& make);
+    void check_span(std::optional<std::size_t> variable, const std::string& what, std::size_t line, bool quiet,
+                    SimDuration span, const std::string& is, const std::string& sees,
+                    const std::function<std::string(SimDuration)>& make);
     void check_pulse(std::size_t variable, const std::string& what, std::size_t line, bool quiet, SimDuration width,
                      const std::optional<std::int64_t>& time);
     std::int64_t skipped_wave_ms(const YamlNode& node);
@@ -621,13 +622,14 @@ private:
                            const std::optional<std::int64_t>& time, bool quiet);
     void read_inputs(const YamlNode& node);
     void read_dither(const YamlNode& node, ScenarioStep& step, StepReadState& state, bool quiet);
-    std::optional<ScenarioOverlay> read_overlay(const YamlNode& node, std::size_t v, bool quiet, bool in_step,
-                                                std::size_t shown, std::vector<DitherRecord>* step_dithers = nullptr);
-    bool read_shape(const std::string& shape, const YamlNode& body, const Parts& top_parts, std::size_t v,
-                    const std::string& what, std::size_t line, const std::optional<std::int64_t>& time, bool quiet,
-                    bool& good, ScenarioMotion& out, std::string& text, std::optional<std::int64_t>& length,
-                    bool& wantsFor, std::string& noAround, std::optional<double>& swing, MakeShape& make,
-                    StepReadState* state = nullptr);
+    std::optional<ScenarioOverlay> read_overlay(const YamlNode& node, std::optional<std::size_t> v,
+                                                const std::string& name, bool quiet, bool in_step, std::size_t shown,
+                                                std::vector<DitherRecord>* step_dithers = nullptr);
+    bool read_shape(const std::string& shape, const YamlNode& body, const Parts& top_parts,
+                    std::optional<std::size_t> v, const std::string& name, const std::string& what, std::size_t line,
+                    const std::optional<std::int64_t>& time, bool quiet, bool& good, ScenarioMotion& out,
+                    std::string& text, std::optional<std::int64_t>& length, bool& wantsFor, std::string& noAround,
+                    std::optional<double>& swing, MakeShape& make, StepReadState* state = nullptr);
     std::optional<ScenarioMotion> read_wave_of(const YamlNode& node, std::size_t v, StepReadState& state,
                                                const std::optional<std::int64_t>& time, bool quiet);
     void check_chirp(std::size_t variable, const std::string& what, std::size_t line, bool quiet, double top_hz);

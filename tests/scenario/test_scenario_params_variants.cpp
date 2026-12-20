@@ -1223,3 +1223,414 @@ TEST_CASE(scenario_absent_lhs_condition_syntax_and_strict_verdict)
         CHECK(check_passed(gtAllAbsent, true));
     }
 }
+
+TEST_CASE(scenario_absent_io_syntax_validation_for_set_dither_and_inputs)
+{
+    const ScenarioCatalog cat = catalog_without_boost();
+    ScenarioCatalog variantCat = cat;
+    variantCat[1] = CatalogParticipant{"Door", "", SimDuration{}, {}};
+    variantCat[1].not_in_variant = true;
+
+    ScenarioCatalog disabledCat = cat;
+    disabledCat[1].unusable = "is disabled (--disable)";
+
+    ScenarioContext ctx;
+    ctx.variants = {"small", "large"};
+    ctx.variant = "small";
+    ScenarioContext dynCtx = ctx;
+    dynCtx.dynamic = true;
+
+    const auto has_finding = [](const ScenarioRead& r, Severity sev, std::string_view code, std::size_t line = 0,
+                                std::string_view needle = {}) {
+        return std::any_of(r.findings.begin(), r.findings.end(), [&](const Finding& f) {
+            return f.severity == sev && f.code == code && (line == 0 || f.line == line) &&
+                   (needle.empty() || f.message.find(needle) != std::string::npos);
+        });
+    };
+    const auto error_count = [](const ScenarioRead& r) {
+        return static_cast<std::size_t>(std::count_if(
+            r.findings.begin(), r.findings.end(), [](const Finding& f) { return f.severity == Severity::Error; }));
+    };
+    const auto check_passed = [](const ScenarioRead& r, bool strict) {
+        CheckReport report;
+        report.config.emplace();
+        report.findings = r.findings;
+        report.strict = strict;
+        return report.passed();
+    };
+
+    // 1 & 2. set: valid scalars vs malformed syntax for absent: true, not_in_variant, and standalone/dynamic parity.
+    {
+        for (const char* validVal : {"10", "true", "HIGH", "-1.5"})
+        {
+            for (const auto& [varName, useCat] :
+                 std::vector<std::pair<std::string, const ScenarioCatalog*>>{{"Body.boost", &cat}, {"Door.anything", &variantCat}})
+            {
+                const std::string yaml = kHead + "  - set: { " + varName + ": " + validVal +
+                                         " }\n  - set: { Body.level: 42 }\n  - expect: { Body.level: 42 }\n";
+                const ScenarioRead r = read_scenario(yaml, *useCat, ctx);
+                CHECK(r.scenario.has_value());
+                CHECK_EQ(error_count(r), std::size_t{0});
+                CHECK(has_finding(r, Severity::Note, "scenario-step-skipped", 3));
+                CHECK(!has_finding(r, Severity::Warning, "scenario-mixed-absent", 3));
+                CHECK(check_passed(r, false));
+                CHECK(check_passed(r, true));
+                CHECK(r.scenario->steps[0].writes.empty());
+                CHECK(!r.scenario->has_dither);
+            }
+        }
+
+        const std::pair<const char*, const char*> badSetVals[] = {
+            {"[1, 2]", "must be a value"},
+            {"null", "must be a value"},
+            {"{}", "must be a value"},
+            {"\"\"", "must be a non-empty value"},
+            {"-9223372036854775809", "must be a valid scalar value"},
+        };
+        for (const auto& [badVal, needle] : badSetVals)
+        {
+            const std::string yaml = kHead + "  - set: { Body.boost: " + badVal + " }\n  - expect: { Body.level: 0 }\n";
+            const ScenarioRead standalone = check_scenario_standalone(yaml);
+            CHECK_EQ(error_count(standalone), std::size_t{1});
+            CHECK(has_finding(standalone, Severity::Error, "scenario-value", 3, needle));
+            for (const ScenarioContext* runCtx : {&ctx, &dynCtx})
+            {
+                const ScenarioRead r = read_scenario(yaml, cat, *runCtx);
+                CHECK(!r.scenario.has_value());
+                CHECK_EQ(error_count(r), std::size_t{1});
+                CHECK(has_finding(r, Severity::Error, "scenario-value", 3, needle));
+                CHECK(!check_passed(r, false));
+                CHECK(!check_passed(r, true));
+            }
+            const ScenarioRead notInVar = read_scenario(
+                kHead + "  - set: { Door.anything: " + badVal + " }\n  - expect: { Body.level: 0 }\n", variantCat, ctx);
+            CHECK(!notInVar.scenario.has_value());
+            CHECK_EQ(error_count(notInVar), std::size_t{1});
+            CHECK(has_finding(notInVar, Severity::Error, "scenario-value", 3, needle));
+        }
+    }
+
+    // 3, 4 & 5. dither: step and inputs: dither — all 5 valid shapes + none vs malformed shapes & params.
+    {
+        const char* validShapes[] = {
+            "{ sine: { amplitude: 0.1, period_ms: 1 } }",
+            "{ triangle: { amplitude: 0.1, period_ms: 1 } }",
+            "{ sawtooth: { amplitude: 0.1, period_ms: 1, falling: true } }",
+            "{ square: { amplitude: 0.1, period_ms: 1, duty: 25 } }",
+            "{ noise: { amplitude: 0.1, hold_ms: 1, seed: 1, distribution: gaussian } }",
+        };
+        for (const char* shape : validShapes)
+        {
+            // Step dither: all-absent -> Note scenario-step-skipped, 0 overlays, has_dither == false, no undersampled warning.
+            for (const auto& [varName, useCat] :
+                 std::vector<std::pair<std::string, const ScenarioCatalog*>>{{"Body.boost", &cat}, {"Door.anything", &variantCat}})
+            {
+                const ScenarioRead stepR = read_scenario(
+                    kHead + "  - dither: { " + varName + ": " + shape + " }\n  - expect: { Body.level: 0 }\n", *useCat, ctx);
+                CHECK(stepR.scenario.has_value());
+                CHECK_EQ(error_count(stepR), std::size_t{0});
+                CHECK(has_finding(stepR, Severity::Note, "scenario-step-skipped", 3));
+                CHECK(!has_finding(stepR, Severity::Warning, "scenario-wave-undersampled"));
+                CHECK(check_passed(stepR, true));
+                CHECK(stepR.scenario->steps[0].overlays.empty());
+                CHECK(stepR.scenario->inputs.empty());
+                CHECK(!stepR.scenario->has_dither);
+                CHECK(stepR.scenario->lines.empty());
+
+                // Top-level inputs: all-absent -> Note scenario-input-skipped, 0 inputs, 0 lines, no undersampled warning.
+                const ScenarioRead inR = read_scenario(
+                    "vehicle_sil_scenario: 2\ninputs:\n  " + varName + ": { dither: " + shape +
+                        " }\nsteps:\n  - expect: { Body.level: 0 }\n",
+                    *useCat, ctx);
+                CHECK(inR.scenario.has_value());
+                CHECK_EQ(error_count(inR), std::size_t{0});
+                CHECK(has_finding(inR, Severity::Note, "scenario-input-skipped", 3));
+                CHECK(!has_finding(inR, Severity::Warning, "scenario-wave-undersampled"));
+                CHECK(check_passed(inR, true));
+                CHECK(inR.scenario->inputs.empty());
+                CHECK(inR.scenario->lines.empty());
+            }
+        }
+
+        // dither: none valid in step, rejected in inputs:.
+        const ScenarioRead stepNone = read_scenario(
+            kHead + "  - dither: { Body.boost: none }\n  - expect: { Body.level: 0 }\n", cat, ctx);
+        CHECK(stepNone.scenario.has_value());
+        CHECK_EQ(error_count(stepNone), std::size_t{0});
+        CHECK(has_finding(stepNone, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(check_passed(stepNone, true));
+        CHECK(stepNone.scenario->steps[0].overlays.empty());
+        CHECK(!stepNone.scenario->has_dither);
+
+        const std::string inputsNoneYaml =
+            "vehicle_sil_scenario: 2\ninputs:\n  Body.boost: { dither: none }\nsteps:\n  - expect: { Body.level: 0 }\n";
+        CHECK_EQ(error_count(check_scenario_standalone(inputsNoneYaml)), std::size_t{1});
+        for (const ScenarioContext* runCtx : {&ctx, &dynCtx})
+        {
+            const ScenarioRead r = read_scenario(inputsNoneYaml, cat, *runCtx);
+            CHECK(!r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{1});
+            CHECK(has_finding(r, Severity::Error, "value", 3, "in inputs is none"));
+            CHECK(!check_passed(r, false));
+            CHECK(!check_passed(r, true));
+        }
+
+        // Malformed dither shapes & inner parameters rejected identically in step dither, inputs dither, standalone, and dynamic.
+        const struct
+        {
+            const char* body;
+            const char* code;
+            const char* needle;
+        } badDithers[] = {
+            {"bad", "value", "must be"},
+            {"123", "value", "must be"},
+            {"{}", "value", "names no shape"},
+            {"{ bogus: 1 }", "unknown-key", "'bogus'"},
+            {"{ pulse: { value: 1, width_ms: 10 } }", "value", "pulse cannot be a dither"},
+            {"{ sine: { amplitude: -1, period_ms: 100 } }", "value", "must be from 0"},
+            {"{ sine: { amplitude: 1, period_ms: 100 }, for_ms: 100 }", "value", "has for_ms"},
+            {"{ sine: { amplitude: 1, period_ms: 100 }, around: 0 }", "value", "has around"},
+            {"{ square: { low: 0, high: 1, period_ms: 100 } }", "value", "square with low"},
+            {"{ sine: { period_ms: 100 } }", "missing-key", "needs amplitude"},
+            {"{ sine: { amplitude: 1 } }", "missing-key", "needs period_ms"},
+            {"{ square: { period_ms: 100 } }", "missing-key", "needs amplitude"},
+            {"{ sine: { amplitude: 1, period_ms: 100, bogus: 1 } }", "unknown-key", "'bogus'"},
+            {"{ noise: { amplitude: 1, hold_ms: 10, seed: 1, distribution: bad } }", "value", "uniform or gaussian"},
+        };
+        for (const auto& tc : badDithers)
+        {
+            const std::string stepYaml =
+                kHead + "  - dither: { Body.boost: " + tc.body + " }\n  - expect: { Body.level: 0 }\n";
+            const std::string inYaml = "vehicle_sil_scenario: 2\ninputs:\n  Body.boost: { dither: " +
+                                       std::string(tc.body) + " }\nsteps:\n  - expect: { Body.level: 0 }\n";
+            for (const std::string& yaml : {stepYaml, inYaml})
+            {
+                const ScenarioRead standalone = check_scenario_standalone(yaml);
+                CHECK_EQ(error_count(standalone), std::size_t{1});
+                CHECK(has_finding(standalone, Severity::Error, tc.code, 3, tc.needle));
+                for (const ScenarioContext* runCtx : {&ctx, &dynCtx})
+                {
+                    const ScenarioRead r = read_scenario(yaml, cat, *runCtx);
+                    CHECK(!r.scenario.has_value());
+                    CHECK_EQ(error_count(r), std::size_t{1});
+                    CHECK(has_finding(r, Severity::Error, tc.code, 3, tc.needle));
+                    CHECK(!check_passed(r, false));
+                    CHECK(!check_passed(r, true));
+                }
+            }
+            const ScenarioRead notInVar = read_scenario(
+                kHead + "  - dither: { Door.anything: " + tc.body + " }\n  - expect: { Body.level: 0 }\n", variantCat, ctx);
+            CHECK(!notInVar.scenario.has_value());
+            CHECK_EQ(error_count(notInVar), std::size_t{1});
+            CHECK(has_finding(notInVar, Severity::Error, tc.code, 3, tc.needle));
+        }
+
+        // Parameter standing for whole dither (${p}) rejected on absent variable in both step and inputs.
+        for (const std::string& yaml :
+             {std::string("vehicle_sil_scenario: 2\nparams: { p: none }\nsteps:\n  - dither: { Body.boost: \"${p}\" }\n"),
+              std::string("vehicle_sil_scenario: 2\nparams: { p: none }\ninputs:\n  Body.boost: { dither: \"${p}\" }\nsteps:\n  - expect: { Body.level: 0 }\n")})
+        {
+            const ScenarioRead r = read_scenario(yaml, cat, ctx);
+            CHECK(!r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{1});
+            CHECK(has_finding(r, Severity::Error, "value", 4, "cannot stand for none or for a shape"));
+            CHECK(!check_passed(r, false));
+            CHECK(!check_passed(r, true));
+        }
+    }
+
+    // 1 (unknown/disabled contrast): unknown variables and --disable participants keep single scenario-variable error only.
+    {
+        for (const std::string& yaml :
+             {kHead + "  - set: { Body.missing: [1, 2] }\n",
+              kHead + "  - dither: { Body.missing: bad }\n",
+              std::string("vehicle_sil_scenario: 2\ninputs:\n  Body.missing: { dither: bad }\nsteps:\n  - expect: { Body.level: 0 }\n")})
+        {
+            const ScenarioRead r = read_scenario(yaml, cat, ctx);
+            CHECK(!r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{1});
+            CHECK(has_finding(r, Severity::Error, "scenario-variable", 3, "Body.missing"));
+        }
+        const ScenarioRead disabledSet = read_scenario(kHead + "  - set: { Door.level: [1, 2] }\n", disabledCat, ctx);
+        CHECK(!disabledSet.scenario.has_value());
+        CHECK_EQ(error_count(disabledSet), std::size_t{1});
+        CHECK(has_finding(disabledSet, Severity::Error, "scenario-variable", 3, "is disabled"));
+
+        const ScenarioRead disabledDither = read_scenario(kHead + "  - dither: { Door.level: bad }\n", disabledCat, ctx);
+        CHECK(!disabledDither.scenario.has_value());
+        CHECK_EQ(error_count(disabledDither), std::size_t{1});
+        CHECK(has_finding(disabledDither, Severity::Error, "scenario-variable", 3, "is disabled"));
+    }
+
+    // 6. Mixed present + absent entries in both orders (valid -> Warning/strict-fail; invalid -> Error in both modes).
+    {
+        for (const char* validMixed : {
+                 "  - set: { Body.level: 10, Body.boost: 20 }\n",
+                 "  - set: { Body.boost: 20, Body.level: 10 }\n",
+                 "  - dither: { Body.level: none, Body.boost: none }\n",
+                 "  - dither: { Body.boost: none, Body.level: none }\n",
+             })
+        {
+            const ScenarioRead r = read_scenario(kHead + validMixed + "  - expect: { Body.level: 0 }\n", cat, ctx);
+            CHECK(r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{0});
+            CHECK(has_finding(r, Severity::Warning, "scenario-mixed-absent", 3));
+            CHECK(check_passed(r, false));
+            CHECK(!check_passed(r, true));
+            CHECK(r.scenario->steps[0].writes.empty());
+            CHECK(r.scenario->steps[0].overlays.empty());
+            CHECK(!r.scenario->has_dither);
+        }
+
+        for (const auto& [badMixed, code] : std::vector<std::pair<const char*, const char*>>{
+                 {"  - set: { Body.level: 10, Body.boost: [1, 2] }\n", "scenario-value"},
+                 {"  - set: { Body.boost: [1, 2], Body.level: 10 }\n", "scenario-value"},
+                 {"  - dither: { Body.level: none, Body.boost: bad }\n", "value"},
+                 {"  - dither: { Body.boost: bad, Body.level: none }\n", "value"},
+             })
+        {
+            const ScenarioRead r = read_scenario(kHead + badMixed + "  - expect: { Body.level: 0 }\n", cat, ctx);
+            CHECK(!r.scenario.has_value());
+            CHECK_EQ(error_count(r), std::size_t{1});
+            CHECK(has_finding(r, Severity::Error, code, 3));
+            CHECK(!check_passed(r, false));
+            CHECK(!check_passed(r, true));
+        }
+    }
+
+    // 9 & 10. Runtime execution: absent inputs, set, and dither produce zero writes and let subsequent steps pass.
+    {
+        const ScenarioRead r = read_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "inputs:\n"
+            "  Body.boost: { dither: { sine: { amplitude: 1, period_ms: 40 } } }\n"
+            "steps:\n"
+            "  - set: { Body.boost: 10 }\n"
+            "  - dither: { Body.boost: { triangle: { amplitude: 2, period_ms: 40 } } }\n"
+            "  - dither: { Body.boost: none }\n"
+            "  - set: { Body.level: 42 }\n"
+            "  - expect: { Body.level: 42 }\n",
+            cat, ctx);
+        CHECK(r.scenario.has_value());
+        CHECK(r.scenario->inputs.empty());
+        CHECK(r.scenario->lines.empty());
+        CHECK(r.scenario->steps[0].writes.empty());
+        CHECK(r.scenario->steps[1].overlays.empty());
+        CHECK(r.scenario->steps[2].overlays.empty());
+        CHECK(check_passed(r, true));
+
+        World w;
+        const ScenarioRun run = w.run(*r.scenario);
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.steps[0].status == StepStatus::Skipped);
+        CHECK(run.steps[1].status == StepStatus::Skipped);
+        CHECK(run.steps[2].status == StepStatus::Skipped);
+        CHECK(run.steps[3].status == StepStatus::Passed);
+        CHECK(run.steps[4].status == StepStatus::Passed);
+        CHECK(applied(w, "Body.boost").empty());
+        CHECK(applied(w, "Body.level") == "42@0 ");
+    }
+
+    // 11. Parameter (${p}, cases:) and template expansion provenance (file, line, column, path, call_stack).
+    {
+        const std::map<std::string, std::string> files = {
+            {"templates/absent_io.yaml",
+             "vehicle_sil_scenario_template: 2\n"
+             "parameters:\n"
+             "  val: { type: string }\n"
+             "  amp: { type: number }\n"
+             "steps:\n"
+             "  - set: { Body.boost: \"${val}\" }\n"
+             "  - dither: { Body.boost: { sine: { amplitude: \"${amp}\", period_ms: 100 } } }\n"},
+        };
+        ScenarioContext tplCtx = ctx;
+        tplCtx.scenario_file = "scenarios/main.yaml";
+        tplCtx.case_name = "bad";
+        tplCtx.read_template = [&](const std::string& p, std::string& prob) -> std::optional<std::string> {
+            if (const auto it = files.find(p); it != files.end())
+            {
+                return it->second;
+            }
+            prob = "does not exist";
+            return std::nullopt;
+        };
+        tplCtx.read_file = tplCtx.read_template;
+
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\n"
+            "cases:\n"
+            "  bad: { params: { p_val: \"\", p_amp: -1 } }\n"
+            "  good: { params: { p_val: \"HIGH\", p_amp: 2 } }\n"
+            "steps:\n"
+            "  - name: call absent io\n"
+            "    template: templates/absent_io.yaml\n"
+            "    params: { val: \"${p_val}\", amp: \"${p_amp}\" }\n"
+            "  - expect: { Body.level: 0 }\n";
+
+        const ScenarioRead badR = read_scenario(yaml, cat, tplCtx);
+        CHECK(!badR.scenario.has_value());
+        CHECK_EQ(error_count(badR), std::size_t{2});
+        std::size_t checkedErrors = 0;
+        for (const Finding& f : badR.findings)
+        {
+            if (f.severity != Severity::Error)
+            {
+                continue;
+            }
+            ++checkedErrors;
+            CHECK(f.file == "scenarios/templates/absent_io.yaml");
+            CHECK(f.line == std::size_t{6} || f.line == std::size_t{7});
+            CHECK(f.column > 0);
+            CHECK(!f.path.empty());
+            CHECK_EQ(f.call_stack.size(), std::size_t{1});
+            if (!f.call_stack.empty())
+            {
+                CHECK(f.call_stack[0].file == "scenarios/main.yaml");
+                CHECK_EQ(f.call_stack[0].line, std::size_t{6});
+                CHECK(f.call_stack[0].name == "call absent io");
+            }
+        }
+        CHECK_EQ(checkedErrors, std::size_t{2});
+
+        tplCtx.case_name = "good";
+        const ScenarioRead goodR = read_scenario(yaml, cat, tplCtx);
+        CHECK(goodR.scenario.has_value());
+        CHECK_EQ(error_count(goodR), std::size_t{0});
+        CHECK(check_passed(goodR, true));
+    }
+
+    // 12. Valid entry immediately following an invalid entry (no state corruption across inputs, set, dither).
+    {
+        const ScenarioRead r = read_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "inputs:\n"
+            "  Body.boost: { dither: bad }\n"
+            "  Body.level: { dither: { sine: { amplitude: 1, period_ms: 100 } } }\n"
+            "steps:\n"
+            "  - set: { Body.boost: [1, 2], Body.level: 10 }\n"
+            "  - dither: { Body.boost: { sine: { amplitude: -1, period_ms: 100 } }, Body.level: none }\n"
+            "  - set: { Body.level: 20 }\n"
+            "  - expect: { Body.level: 20 }\n",
+            cat, ctx);
+        CHECK(!r.scenario.has_value());
+        CHECK_EQ(error_count(r), std::size_t{3});
+        CHECK(has_finding(r, Severity::Error, "value", 3, "Body.boost"));
+        CHECK(has_finding(r, Severity::Error, "scenario-value", 6, "Body.boost"));
+        CHECK(has_finding(r, Severity::Error, "value", 7, "Body.boost"));
+    }
+
+    // Out-of-scope preservation: absent ramp/wave still reads only duration fields.
+    {
+        const ScenarioRead r = read_scenario(
+            kHead +
+                "  - ramp: { Body.boost: { to: [1, 2], over_ms: 40 } }\n"
+                "  - wave: { Body.boost: { sine: { amplitude: -1, period_ms: 40 }, for_ms: 60 } }\n"
+                "  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(r.scenario.has_value());
+        CHECK_EQ(error_count(r), std::size_t{0});
+        CHECK_EQ(r.scenario->steps[0].skipped_ms, std::int64_t{40});
+        CHECK_EQ(r.scenario->steps[1].skipped_ms, std::int64_t{60});
+        CHECK(check_passed(r, true));
+    }
+}

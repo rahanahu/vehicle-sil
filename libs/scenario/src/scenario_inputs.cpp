@@ -290,20 +290,21 @@ void Reader::read_inputs(const YamlNode& node)
                       "), or remove the entry");
             continue;
         }
-        if (!v)
+        if (!v && absent.empty())
         {
-            if (!absent.empty())
-            {
-                add(config::Severity::Note, "scenario-input-skipped", entry.key_location.line,
-                    "the dither of " + name + " is not used: " + skip_reason(absent) +
-                        "; the steps that write " + name + " are skipped too");
-            }
             continue;
         }
         const char* prevAsItIs = input_flow_.as_it_is;
         input_flow_.as_it_is = kAsItIsInput;
         ScopeGuard restoreAsItIs([this, prevAsItIs]() { input_flow_.as_it_is = prevAsItIs; });
-        auto overlay = read_overlay(*parts->at("dither"), *v, quiet, false, entry.key_location.line, nullptr);
+        auto overlay = read_overlay(*parts->at("dither"), v, name, quiet, false, entry.key_location.line, nullptr);
+        if (!v)
+        {
+            add(config::Severity::Note, "scenario-input-skipped", entry.key_location.line,
+                "the dither of " + name + " is not used: " + skip_reason(absent) +
+                    "; the steps that write " + name + " are skipped too");
+            continue;
+        }
         if (overlay)
         {
             scenario_.inputs.push_back(std::move(*overlay));
@@ -327,40 +328,48 @@ void Reader::read_dither(const YamlNode& node, ScenarioStep& step, StepReadState
         {
             continue; // yaml-duplicate-key already emitted
         }
-        if (const auto v = variable(entry, state))
+        const std::size_t absentBefore = state.absent.size();
+        const auto v = variable(entry, state);
+        if (!v)
         {
-            if (auto overlay = read_overlay(*entry.value, *v, quiet, true, step.line, &state.dithers))
+            if (state.absent.size() > absentBefore)
             {
-                overlay->name = step.name;
-                overlay->call_stack = step.call_stack;
-                step.overlays.push_back(std::move(*overlay));
+                (void)read_overlay(*entry.value, std::nullopt, entry.key, quiet, true, step.line, nullptr);
             }
+            continue;
+        }
+        if (auto overlay =
+                read_overlay(*entry.value, *v, scenario_.variables[*v].text, quiet, true, step.line, &state.dithers))
+        {
+            overlay->name = step.name;
+            overlay->call_stack = step.call_stack;
+            step.overlays.push_back(std::move(*overlay));
         }
     }
 }
 
-std::optional<ScenarioOverlay> Reader::read_overlay(const YamlNode& node, std::size_t v, bool quiet, bool in_step,
+std::optional<ScenarioOverlay> Reader::read_overlay(const YamlNode& node, std::optional<std::size_t> v,
+                                                    const std::string& name, bool quiet, bool in_step,
                                                     std::size_t shown, std::vector<DitherRecord>* step_dithers)
 {
     const std::size_t line = node.location.line;
-    const ScenarioVariable& var = scenario_.variables[v];
-    const std::string& name = var.text;
     const std::string what = "the dither of " + name;
-    bool good = writable(v, line, std::nullopt, "a dither");
-    if (!good)
+    bool good = true;
+    if (v)
     {
-        return std::nullopt;
-    }
-    ScenarioOverlay out;
-    out.variable = v;
-    out.file = current_file();
-    out.line = shown;
-    if (var.type == control::ValueType::Bool || var.type == control::ValueType::Enum)
-    {
-        error_at("scenario-value", node,
-                 name + " is " + (var.type == control::ValueType::Bool ? "a bool" : "an enum") +
-                     ": a dither needs a number (an integer or a real input); remove it");
-        return std::nullopt;
+        good = writable(*v, line, std::nullopt, "a dither");
+        if (!good)
+        {
+            return std::nullopt;
+        }
+        const ScenarioVariable& var = scenario_.variables[*v];
+        if (var.type == control::ValueType::Bool || var.type == control::ValueType::Enum)
+        {
+            error_at("scenario-value", node,
+                     name + " is " + (var.type == control::ValueType::Bool ? "a bool" : "an enum") +
+                         ": a dither needs a number (an integer or a real input); remove it");
+            return std::nullopt;
+        }
     }
     if (!node.is_mapping())
     {
@@ -372,13 +381,21 @@ std::optional<ScenarioOverlay> Reader::read_overlay(const YamlNode& node, std::s
         const bool none = param_at(node) == nullptr && plain_string(node, word) && word == "none";
         if (none && in_step)
         {
+            if (!v)
+            {
+                return std::nullopt;
+            }
             if (step_dithers != nullptr)
             {
-                step_dithers->push_back(DitherRecord{v, current_file(), shown, 0.0, false, std::nullopt, true, true,
+                step_dithers->push_back(DitherRecord{*v, current_file(), shown, 0.0, false, std::nullopt, true, true,
                                                      input_flow_.as_it_is, {}, scopes_.active_templates});
             }
+            ScenarioOverlay out;
+            out.variable = *v;
+            out.file = current_file();
+            out.line = shown;
             out.text = name + " none";
-            return good ? std::optional<ScenarioOverlay>(std::move(out)) : std::nullopt;
+            return std::optional<ScenarioOverlay>(std::move(out));
         }
         if (const config::ParamValue* param = param_at(node))
         {
@@ -472,17 +489,21 @@ std::optional<ScenarioOverlay> Reader::read_overlay(const YamlNode& node, std::s
     std::string noAround;
     std::optional<double> swing;
     MakeShape make;
-    if (!read_shape(shape, body, Parts{}, v, "the " + shape + " dither of " + name, line, std::nullopt, quiet, good, read,
-                    text, length, wantsFor, noAround, swing, make) ||
-        !good || !make)
+    if (!read_shape(shape, body, Parts{}, v, name, "the " + shape + " dither of " + name, line, std::nullopt, quiet,
+                    good, read, text, length, wantsFor, noAround, swing, make) ||
+        !good || !make || !v)
     {
         return std::nullopt;
     }
+    ScenarioOverlay out;
+    out.variable = *v;
+    out.file = current_file();
+    out.line = shown;
     out.shape = make(SimDuration{});
     out.text = std::move(text);
     out.described = std::move(read.described);
     out.described.type = shape;
-    DitherRecord noted{v, current_file(), shown, swing.value_or(0.0), !swing.has_value(), swing, quiet, false,
+    DitherRecord noted{*v, current_file(), shown, swing.value_or(0.0), !swing.has_value(), swing, quiet, false,
                        input_flow_.as_it_is, shape, scopes_.active_templates};
     if (!swing)
     {
