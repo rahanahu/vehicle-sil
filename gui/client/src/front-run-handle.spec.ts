@@ -909,7 +909,7 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       },
     );
 
-    it('never takes a legacy variables state `off` as a ready catalog (protocol 6 has no `off`)', async () => {
+    it('never takes a legacy variables state `off` as a ready catalog (protocol 7 has no `off`)', async () => {
       const rig = await open();
       await syncIdle(rig);
       let completed = false;

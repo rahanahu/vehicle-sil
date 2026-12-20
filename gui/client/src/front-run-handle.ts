@@ -2693,7 +2693,12 @@ export class RunHandleRegistry {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let unregisterClose: (() => void) | undefined;
       const cleanups: (() => void)[] = [];
-      const initialLs = this.deps.low.session.session.get()?.launcherState ?? null;
+      const targetLauncherState = () => {
+        if (!sameRunTarget(this.deps.low.session.currentTarget(), T)) return null;
+        const curSession = this.deps.low.session.session.get();
+        return curSession?.id === T.run_id ? curSession.launcherState : null;
+      };
+      const initialLs = targetLauncherState();
       const observe = {
         sawHolding: ctx.sawHolding === true || initialLs?.holding === true,
         sawRealPaused:
@@ -2733,7 +2738,7 @@ export class RunHandleRegistry {
 
       const check = () => {
         if (settled) return;
-        const ls = this.deps.low.session.session.get()?.launcherState ?? null;
+        const ls = targetLauncherState();
         if (ls?.holding === true) observe.sawHolding = true;
         if (ls?.paused === true && ls.paused_at_ns !== null && ls.paused_at_ns !== undefined) {
           observe.sawRealPaused = true;

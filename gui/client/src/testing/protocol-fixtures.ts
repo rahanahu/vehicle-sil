@@ -213,7 +213,7 @@ function makeCanSummary(
   };
 }
 
-// Variables of a run whose ECUs declare no variables (or before any arrived). Protocol v6 has no `off` state: every
+// Variables of a run whose ECUs declare no variables (or before any arrived). Protocol v7 has no `off` state: every
 // GUI-server run has a Control Server.
 function makeVariablesEmpty(
   state: 'connecting' | 'ready' | 'failed' | 'ended' = 'ready',

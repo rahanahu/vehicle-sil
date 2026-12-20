@@ -964,3 +964,151 @@ def test_initial_catalog_contract_rejects_unknown_codes_and_v6() -> None:
                 "operations_from_seq": 0,
                 "operations_open_omitted": 0,
             })
+
+
+def test_peer_limit_omitted_then_removed_fails_immediately_both_separate_and_coalesced_drains() -> None:
+    """B1 regression: target omitted by limits.peers and then removed MUST fail immediately (never pending)."""
+    lib = control.load()
+    pb = lib.pb
+
+    async def main() -> None:
+        # 1. Separate drains (2h1): Opt occupies limits.peers=1, Req(conn=2) is omitted, then Req is removed
+        #    before StartCatalog arrives -> must fail immediately with connection-changed!
+        v1 = Variables("r-lim-rem-sep", lambda _: None, limits=Limits(peers=1))
+        v1.connect(_NoopSource())
+        v1.on_peers([_make_peer("Opt", 1, SCHEMA_A, connected=True)], [])
+        v1.on_peers([_make_peer("Req", 2, SCHEMA_A, connected=True)], [])
+        v1.on_peers([], ["Req"])
+        v1.on_initial_catalog(StartCatalogInfo(rows=(StartCatalogRow("Req", 2, ""),)))
+        v1.on_synced()
+        s1 = v1.summary()
+        _assert_no_internal_leaks(s1)
+        assert s1["initial"]["state"] == "failed"
+        assert s1["initial"]["code"] in ("connection-changed", "catalog-limit")
+        assert s1["initial"]["peer"] == "Req"
+        assert all(p["step0_eligible"] is False for p in s1["peers"])
+        await v1.close()
+
+        # 2. Single coalesced GrpcSource._follow() + _take() drain (2h2): Opt already occupies limits.peers=1,
+        #    then Req(conn=2) connects, is removed, StartCatalog + initial_done arrive in ONE drain!
+        v2 = Variables("r-lim-rem-coal", lambda _: None, limits=Limits(peers=1))
+        src2 = control.GrpcSource(lib, "127.0.0.1:1", None)
+        src2._sink = v2
+        v2.source = src2
+        v2._had_source = True
+        v2.on_peers([_make_peer("Opt", 1, SCHEMA_A, connected=True)], [])
+
+        updates2 = [
+            pb.Update(peer=pb.PeerInfo(
+                participant="Req", incarnation="i2", connected=True, has_agent=True,
+                virtual_time=True, connection_id=2,
+            )),
+            pb.Update(removed_peer="Req"),
+            pb.Update(initial=pb.StartCatalog(rows=[
+                pb.StartCatalog.Row(peer="Req", connection=2, reason=""),
+            ])),
+            pb.Update(initial_done=True),
+        ]
+        src2._scheduled = True
+        src2._follow(iter(updates2), SimpleNamespace(cancel=lambda: None))
+        src2._take()
+        s2 = v2.summary()
+        _assert_no_internal_leaks(s2)
+        assert s2["initial"]["state"] == "failed"
+        assert s2["initial"]["code"] in ("connection-changed", "catalog-limit")
+        assert s2["initial"]["peer"] == "Req"
+        assert all(p["step0_eligible"] is False for p in s2["peers"])
+        await v2.close()
+
+        # 3. Pre-sync transient reconnect at exact limits.peers saturation (Note 1): stale Stream 1 optional peer
+        #    must NOT block Stream 2's confirmed target from taking the slot!
+        v3 = Variables("r-presync-sat", lambda _: None, limits=Limits(peers=1))
+        v3.connect(_NoopSource())
+        v3.on_peers([_make_peer("Opt", 1, SCHEMA_A, connected=True)], [])
+        v3.on_lost("UNAVAILABLE: transient", fatal=False)
+        assert v3.summary()["initial"] == {"state": "pending"}
+        v3.on_peers([_make_peer("Req", 2, SCHEMA_A, connected=True)], [])
+        v3.on_initial_catalog(StartCatalogInfo(rows=(StartCatalogRow("Req", 2, ""),)))
+        v3.on_synced()
+        s3 = v3.summary()
+        _assert_no_internal_leaks(s3)
+        assert s3["initial"] == {"state": "ready"}
+        assert [(p["name"], p["step0_eligible"]) for p in s3["peers"]] == [("Req", True)]
+        await v3.close()
+
+    asyncio.run(main())
+
+
+def test_step0_eligible_is_false_whenever_initial_failed_or_schema_incomplete() -> None:
+    """B2 regression: step0_eligible MUST be False on every peer when initial.state != 'ready' or schema invalid."""
+    async def main() -> None:
+        # 5b1: Own schema truncated by limits.variables -> catalog-limit -> step0_eligible is False.
+        v1 = Variables("r-b2-5b1", lambda _: None, limits=Limits(variables=1))
+        v1.connect(_NoopSource())
+        two_vars = [
+            {"name": "p1", "type": "real", "role": "parameter", "writable": True},
+            {"name": "p2", "type": "real", "role": "parameter", "writable": True},
+        ]
+        v1.on_peers([_make_peer("A", 1, two_vars, connected=True)], [])
+        v1.on_initial_catalog(StartCatalogInfo(rows=(StartCatalogRow("A", 1, ""),)))
+        v1.on_synced()
+        s1 = v1.summary()
+        assert s1["initial"]["state"] == "failed" and s1["initial"]["code"] == "catalog-limit"
+        assert all(p["step0_eligible"] is False for p in s1["peers"])
+        await v1.close()
+
+        # 5b2: on_dropped() invalidates startup correlation -> connection-changed -> step0_eligible is False.
+        v2 = Variables("r-b2-5b2", lambda _: None)
+        v2.connect(_NoopSource())
+        v2.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v2.on_initial_catalog(StartCatalogInfo(rows=(StartCatalogRow("A", 1, ""),)))
+        v2.on_synced()
+        assert v2.summary()["initial"] == {"state": "ready"}
+        assert v2.summary()["peers"][0]["step0_eligible"] is True
+        v2.on_dropped()
+        s2 = v2.summary()
+        assert s2["initial"]["state"] == "failed" and s2["initial"]["code"] == "connection-changed"
+        assert all(p["step0_eligible"] is False for p in s2["peers"])
+        await v2.close()
+
+        # 5b3: Sibling target failed (missing-agent) -> step0_eligible is False even on healthy peer A.
+        v3 = Variables("r-b2-5b3", lambda _: None)
+        v3.connect(_NoopSource())
+        v3.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v3.on_initial_catalog(StartCatalogInfo(rows=(
+            StartCatalogRow("A", 1, ""),
+            StartCatalogRow("B", 0, "missing"),
+        )))
+        v3.on_synced()
+        s3 = v3.summary()
+        assert s3["initial"]["state"] == "failed" and s3["initial"]["code"] == "missing-agent"
+        assert all(p["step0_eligible"] is False for p in s3["peers"])
+        await v3.close()
+
+        # 5b5: Corrupt variable schema -> catalog-invalid -> step0_eligible is False.
+        v5 = Variables("r-b2-5b5", lambda _: None)
+        v5.connect(_NoopSource())
+        v5.on_peers([_make_peer("A", 1, [{"name": "", "type": "real", "role": "parameter"}], connected=True)], [])
+        v5.on_initial_catalog(StartCatalogInfo(rows=(StartCatalogRow("A", 1, ""),)))
+        v5.on_synced()
+        s5 = v5.summary()
+        assert s5["initial"]["state"] == "failed" and s5["initial"]["code"] == "catalog-invalid"
+        assert all(p["step0_eligible"] is False for p in s5["peers"])
+        await v5.close()
+
+        # Post-sync reconnect: initial stays failed(connection-changed) -> step0_eligible stays False after resync.
+        v6 = Variables("r-b2-reconn", lambda _: None)
+        v6.connect(_NoopSource())
+        v6.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v6.on_initial_catalog(StartCatalogInfo(rows=(StartCatalogRow("A", 1, ""),)))
+        v6.on_synced()
+        v6.on_lost("UNAVAILABLE: drop", fatal=False)
+        v6.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+        v6.on_synced()
+        s6 = v6.summary()
+        assert s6["state"] == "ready"
+        assert s6["initial"]["state"] == "failed" and s6["initial"]["code"] == "connection-changed"
+        assert all(p["step0_eligible"] is False for p in s6["peers"])
+        await v6.close()
+
+    asyncio.run(main())

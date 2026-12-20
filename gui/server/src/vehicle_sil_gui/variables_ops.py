@@ -27,6 +27,7 @@ from .variables_state import (
     _Peer,
     cut,
     peer_rank,
+    peer_schema_complete,
 )
 
 
@@ -241,6 +242,7 @@ def build_variables_summary(
             listed.append(entry)
         else:
             left_out = max(left_out, entry["seq"])
+    initial_ready = initial.get("state") == "ready"
     return {
         "state": state, "reason": reason, "initial": initial,
         "peers": [
@@ -248,11 +250,13 @@ def build_variables_summary(
                 "name": p.name,
                 "connected": p.connected,
                 "step0_eligible": bool(
-                    p.connected
+                    initial_ready
+                    and p.connected
                     and p.has_agent
                     and p.virtual_time is True
                     and p.connection_id > 0
                     and confirmed_targets.get(p.name) == p.connection_id
+                    and peer_schema_complete(p)
                 ),
                 "virtual_time": p.virtual_time,
                 "step_ns": p.step_ns,

@@ -3952,3 +3952,100 @@ TEST_CASE(start_catalog_run_start_window_publishes_once_before_hold_and_handles_
         CHECK(hold_survived_control_drop.load(std::memory_order_acquire));
     }
 }
+
+TEST_CASE(start_catalog_before_start_error_with_start_paused_never_holds_or_publishes)
+{
+    using namespace vehicle_sil::runner::detail;
+
+    StartBoundaryDirectory dir;
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    ParticipantConfig member;
+    member.name = "Plain";
+    member.manual = true;
+    member.describe = false;
+    check.config->participants.push_back(member);
+    check.participants.emplace_back();
+
+    RunChoices choices;
+    choices.start_paused = true;
+    RunPlan plan = plan_run(check, nullptr, dir.path, choices);
+    plan.control_server = true;
+    plan.holds_before_start = true;
+    RunObservers observers;
+    observers.before_start = [](const std::shared_ptr<control::Hub>&) {
+        throw std::runtime_error("abort before start while paused");
+    };
+    StopRequests stops;
+    std::atomic<bool> saw_holding{false};
+    RunControls::Observers ctrl_obs;
+    ctrl_obs.on_state = [&](const RunState& s) {
+        if (s.holding)
+        {
+            saw_holding.store(true, std::memory_order_release);
+        }
+    };
+    RunControls controls(stops, /*start_paused=*/true, std::move(ctrl_obs), /*scenario=*/false);
+    controls.set_control_server(true);
+    controls.set_time_lock({});
+    RunContext ctx{plan.config(), plan.check, plan, observers, nullptr, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput output(ctx);
+    RunControl control(ctx, output);
+    RunSamples samples({}, {});
+    RunCanRecorder can_recorder;
+    RunParticipants participants(ctx, output, outcome, plan.base);
+    RunFaultSimulator fault_sim(ctx, output);
+    RunNotes notes(ctx, participants);
+    RunScenario scenario(ctx, output, control, samples, can_recorder);
+    RunRecorder recorder(ctx, control, samples, can_recorder);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+
+    auto sub = control.hub().subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    SimulationControllerOptions ctrlOpts;
+    ctrlOpts.registry_uri = registry.uri;
+    ctrlOpts.required_participants = {"Plain"};
+    ctrlOpts.time_control = TimeControlOptions{.step = 10ms};
+    SimulationController controller(ctrlOpts);
+    control_silkit::HubTransport transport(control.hub(), controller.runtime());
+    controller.set_start_window([&](const StartWindow& w) { start.window(transport, controller, w); });
+    attach_controller(controls.time(), controller, 10, std::nullopt);
+    {
+        Command pause_cmd;
+        pause_cmd.name = "pause";
+        CHECK(controls.time().apply(pause_cmd, "api").accepted);
+    }
+
+    ParticipantRuntime peer(
+        vehicle_sil::unit::coordinated_options("Plain", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+    peer.set_step_handler([](SimTime, SimDuration) {});
+
+    std::thread joiner([&] {
+        try
+        {
+            peer.start(vehicle_sil::test::scaled_timeout(30s));
+        }
+        catch (const std::exception&)
+        {
+        }
+    });
+
+    // Must return false immediately without entering hold_before_start() or publishing StartCatalog.
+    CHECK(!start.wait_for_start(controller, transport));
+    CHECK(start.before_start_failed());
+    CHECK(!saw_holding.load(std::memory_order_acquire));
+    CHECK(!controls.state().holding);
+    CHECK(control.hub().start_catalog() == nullptr);
+    const auto updates = sub->poll(0, 0ms);
+    for (const auto& u : updates)
+    {
+        CHECK(!std::holds_alternative<control::StartCatalogUpdate>(u));
+    }
+
+    peer.request_stop("done");
+    joiner.join();
+    peer.stop("done");
+}

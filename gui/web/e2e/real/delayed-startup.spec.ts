@@ -63,10 +63,13 @@ function resolvePythonExecutable(): string {
 
 function resolveBuildExecutables(launcherPath: string) {
   const buildRoot = resolve(dirname(launcherPath), '../..');
-  const ecuMainDir = process.env['VEHICLE_SIL_GUI_EXAMPLES']
-    ? resolve(process.env['VEHICLE_SIL_GUI_EXAMPLES'])
+  const explicitExamples = process.env['VEHICLE_SIL_GUI_EXAMPLES'];
+  const ecuMainDir = explicitExamples
+    ? resolve(explicitExamples)
     : resolve(buildRoot, 'examples/ecu_main');
-  const recoveryDir = resolve(buildRoot, 'examples/first_cycle_recovery');
+  const recoveryDir = explicitExamples
+    ? resolve(ecuMainDir, '../first_cycle_recovery')
+    : resolve(buildRoot, 'examples/first_cycle_recovery');
   return {
     engine: resolve(ecuMainDir, `engine/vehicle_sil_engine_ecu${EXE_SUFFIX}`),
     dashboard: resolve(ecuMainDir, `dashboard/vehicle_sil_dashboard_ecu${EXE_SUFFIX}`),
@@ -151,9 +154,12 @@ test.describe('delayed multi-ECU startup and Step-0 parameters (real launcher)',
     }
     const launcherPath = resolve(launcher);
     const exes = resolveBuildExecutables(launcherPath);
-    hasRecoveryExes = existsSync(exes.sender) && existsSync(exes.receiver);
     if (!existsSync(exes.engine) || !existsSync(exes.dashboard)) {
       throw new Error(`ecu_main executables not found near ${launcherPath}`);
+    }
+    hasRecoveryExes = existsSync(exes.sender) && existsSync(exes.receiver);
+    if (!hasRecoveryExes && !process.env['VEHICLE_SIL_GUI_EXAMPLES']) {
+      throw new Error(`first_cycle_recovery executables not found near ${launcherPath}`);
     }
     root = mkdtempSync(join(tmpdir(), 'vehicle-sil-e2e-delayed-'));
     writeDelayedConfigs(root, resolvePythonExecutable(), exes);

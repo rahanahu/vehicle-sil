@@ -332,7 +332,7 @@ class Variables:
             self._initial_failure = (code, peer, cleaned)
 
     def _confirmed_targets(self) -> dict[str, int]:
-        if self._protocol_invalid or self._initial_catalog is None:
+        if self._protocol_invalid or self._initial_failure is not None or self._initial_catalog is None:
             return {}
         return {
             row.peer: row.connection
@@ -595,8 +595,10 @@ class Variables:
             self._per_call = None  # other peers or variables: what fits one answer is found again
             for name in removed:
                 old_peer = self.peers.pop(name, None)
-                if old_peer is not None and old_peer.connection_id > 0:
-                    self._dead_conn_max[name] = max(self._dead_conn_max.get(name, 0), old_peer.connection_id)
+                old_conn = old_peer.connection_id if old_peer is not None else 0
+                dead_conn = max(old_conn, self._max_conn_seen.get(name, 0))
+                if dead_conn > 0:
+                    self._dead_conn_max[name] = max(self._dead_conn_max.get(name, 0), dead_conn)
                 self._peer_limit_omitted.discard(name)
                 self._too_large.discard(name)
                 self._awaiting_live_sample.pop(name, None)
@@ -608,6 +610,19 @@ class Variables:
             for info in peers:
                 if not isinstance(info.name, str) or len(info.name) == 0:
                     continue
+                info_conn_id = info.connection_id if type(info.connection_id) is int and info.connection_id >= 0 else 0
+                info_has_agent = (
+                    info.has_agent
+                    if info.has_agent is not None
+                    else (bool(info.incarnation) or info.connected or info_conn_id > 0)
+                )
+                prev_max_conn = self._max_conn_seen.get(info.name, 0)
+                if prev_max_conn > 0 and (info_conn_id == 0 or info_conn_id > prev_max_conn):
+                    self._dead_conn_max[info.name] = max(self._dead_conn_max.get(info.name, 0), prev_max_conn)
+                if info_conn_id > 0:
+                    self._max_conn_seen[info.name] = max(prev_max_conn, info_conn_id)
+                    if not info.connected or not info_has_agent or info_conn_id < prev_max_conn:
+                        self._dead_conn_max[info.name] = max(self._dead_conn_max.get(info.name, 0), info_conn_id)
                 if len(info.name) > self.limits.name_chars:
                     self._peer_limit_omitted.add(info.name)
                     continue
@@ -622,18 +637,8 @@ class Variables:
                         continue
                     peer = self.peers[info.name] = _Peer(info.name)
                 self._peer_limit_omitted.discard(info.name)
-                info_conn_id = info.connection_id if type(info.connection_id) is int and info.connection_id >= 0 else 0
-                info_has_agent = (
-                    info.has_agent
-                    if info.has_agent is not None
-                    else (bool(info.incarnation) or info.connected or info_conn_id > 0)
-                )
                 if prev_conn_id > 0 and info_conn_id != prev_conn_id:
                     self._dead_conn_max[info.name] = max(self._dead_conn_max.get(info.name, 0), prev_conn_id)
-                if info_conn_id > 0:
-                    self._max_conn_seen[info.name] = max(self._max_conn_seen.get(info.name, 0), info_conn_id)
-                    if not info.connected or not info_has_agent:
-                        self._dead_conn_max[info.name] = max(self._dead_conn_max.get(info.name, 0), info_conn_id)
                 same_incarnation = was_existing and peer.incarnation == info.incarnation
                 if peer.incarnation != info.incarnation:  # another process under the name: its values are not these
                     peer.sample, peer.decoded, peer.read = None, None, None
@@ -1627,9 +1632,20 @@ class Variables:
                 self._fail_initial("connection-changed", None, reason)
             else:
                 # Initial pre-sync transient reconnect before StartCatalog: stay pending and clear pre-sync
-                # connection observations so the fresh Watch stream establishes startup state cleanly.
-                for peer in self.peers.values():
-                    peer.connection_id = 0
+                # peers and connection observations so the fresh Watch stream establishes startup state cleanly
+                # without stale Stream 1 peers occupying `limits.peers` slots.
+                if not self.was_ready:
+                    self.peers.clear()
+                    self._seen.clear()
+                    self.peers_omitted = 0
+                    self.variables_omitted = 0
+                    self._too_large.clear()
+                    self._awaiting_live_sample.clear()
+                    self._unsettled_attempts.clear()
+                    self._quarantined_peers.clear()
+                else:
+                    for peer in self.peers.values():
+                        peer.connection_id = 0
                 self._max_conn_seen.clear()
                 self._dead_conn_max.clear()
                 self._peer_limit_omitted.clear()

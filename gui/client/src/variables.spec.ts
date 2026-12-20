@@ -117,7 +117,7 @@ describe('variables', () => {
     const { client, deliver } = setup();
     expect(client.variables.state.get().status).toBe('unknown');
     await deliver(hello(null));
-    // No run: run_id null and unknown (protocol 6 has no `off`)
+    // No run: run_id null and unknown (protocol 7 has no `off`)
     expect(client.variables.state.get()).toMatchObject({ run_id: null, status: 'unknown' });
     await deliver(hello(1, { ...ready(), state: 'connecting' }));
     expect(client.variables.state.get()).toMatchObject({
