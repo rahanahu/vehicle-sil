@@ -317,6 +317,7 @@ class RunManager:
     async def ensure_usable(self) -> None:
         await self.launcher.probe()
         self.runtime.sync_launcher()
+        self._push_allowed()
         if not self.launcher.usable:
             raise Refused(503, "launcher-unusable",
                           "; ".join(p["message"] for p in self.launcher.problems) or "the launcher is not usable")

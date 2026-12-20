@@ -44,6 +44,7 @@ class FakeLauncher(Launcher):
 
     def __init__(self, features: Sequence[str] = DEFAULT_FEATURES, path: Path = REPLAY):
         super().__init__(path=path)
+        self._stamp = ("fake", str(path))
         self.usable = True
         self.problems = []
         self.version = {

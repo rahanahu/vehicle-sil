@@ -118,10 +118,80 @@ class Library:
     rpc: object
 
 
+_PB_MODULE = "vehicle_sil.control.v1.control_pb2"
+_RPC_MODULE = "vehicle_sil.control.v1.control_pb2_grpc"
+_PB_REL = PROTO.with_name("control_pb2.py")
+_RPC_REL = PROTO.with_name("control_pb2_grpc.py")
+_STUB_MODULES: tuple[tuple[str, Path], ...] = (
+    (_PB_MODULE, _PB_REL),
+    (_RPC_MODULE, _RPC_REL),
+)
+
 # The library loaded for the stubs that VEHICLE_SIL_CONTROL_STUBS named then (None: none named): loaded once, and
-# again only when that variable changes. A failure is not kept: the next call says it again.
+# re-checked whenever that variable changes. A failure is not kept: the next call checks again.
 _loaded: tuple[str | None, Library] | None = None
 _load_lock = threading.Lock()
+
+
+def _module_origin(mod: object) -> Path | None:
+    raw = getattr(mod, "__file__", None)
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return Path(raw).resolve()
+    except OSError:
+        return Path(raw)
+
+
+def _matches_expected_file(mod: object, expected: Path) -> bool:
+    origin = _module_origin(mod)
+    if origin is None:
+        return False
+    try:
+        if origin.exists() and expected.exists():
+            return os.path.samefile(origin, expected)
+    except OSError:
+        pass
+    try:
+        return os.path.normcase(str(origin)) == os.path.normcase(str(expected.resolve()))
+    except OSError:
+        return False
+
+
+def _stubs_match_directory(pb: object, rpc: object, directory: Path) -> bool:
+    return (
+        (directory / _PB_REL).is_file()
+        and (directory / _RPC_REL).is_file()
+        and _matches_expected_file(pb, directory / _PB_REL)
+        and _matches_expected_file(rpc, directory / _RPC_REL)
+    )
+
+
+def _stubs_conflict_error(explicit: str, stubs: Path, mod_name: str, existing: object) -> StartupError:
+    origin = _module_origin(existing)
+    origin_text = str(origin) if origin is not None else "another location"
+    return StartupError(
+        f"cannot switch Control API stubs to {STUBS_VARIABLE}={explicit} in this Python process: "
+        f"{mod_name} was already loaded from {origin_text} (protobuf registers one stub set per process)",
+        target=f"{STUBS_VARIABLE} ({explicit})",
+        detected=f"already loaded from {origin_text}",
+        required=f"stubs from {stubs}",
+        steps=python_steps("stubs-conflict"),
+        code="stubs-conflict",
+    )
+
+
+def _temp_directory_label() -> str:
+    try:
+        return tempfile.gettempdir()
+    except OSError:
+        return os.environ.get("TMPDIR") or os.environ.get("TEMP") or os.environ.get("TMP") or "the temporary directory"
+
+
+def _os_error_detail(exc: OSError) -> str:
+    if exc.errno is not None and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror} (errno {exc.errno})"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def load() -> Library:
@@ -130,8 +200,12 @@ def load() -> Library:
     global _loaded
     explicit = os.environ.get(STUBS_VARIABLE) or None
     with _load_lock:
-        if _loaded is not None and _loaded[0] == explicit:
-            return _loaded[1]
+        if _loaded is not None:
+            loaded_explicit, library = _loaded
+            if explicit is None and loaded_explicit is None:
+                return library
+            if explicit is not None and _stubs_match_directory(library.pb, library.rpc, Path(explicit)):
+                return library
         library = _load(explicit)
         _loaded = (explicit, library)
         return library
@@ -185,6 +259,14 @@ def _load(explicit: str | None) -> Library:
     if not at_least(found, PROTOBUF_REQUIRED):
         raise StartupError("protobuf is older than this GUI server needs", target="google.protobuf (protobuf)",
                            detected=found, required=f"protobuf>={PROTOBUF_REQUIRED}", code="old-module")
+    if explicit is None:
+        existing_pb = sys.modules.get(_PB_MODULE)
+        existing_rpc = sys.modules.get(_RPC_MODULE)
+        if existing_pb is not None and existing_rpc is not None:
+            origin = _module_origin(existing_pb)
+            where = str(origin.parents[3]) if origin is not None and len(origin.parents) >= 4 else "loaded stubs"
+            check_stubs(existing_pb, existing_rpc, where=where)
+            return Library(grpc, existing_pb, existing_rpc)
     stubs, made = _stubs_directory(explicit)
     pb, rpc = _import_stubs(stubs, made, explicit)
     check_stubs(pb, rpc, where=str(stubs) if not made else "the stubs made from proto/")
@@ -193,11 +275,9 @@ def _load(explicit: str | None) -> Library:
 
 def _stubs_directory(explicit: str | None) -> tuple[Path, bool]:
     """Where the stubs are, and whether this call made the directory (a temporary one, removed once imported)."""
-    name = PROTO.with_name("control_pb2.py")
-    grpc_name = PROTO.with_name("control_pb2_grpc.py")
     if explicit:
         path = Path(explicit)
-        missing_file = next((f for f in (name, grpc_name) if not (path / f).is_file()), None)
+        missing_file = next((f for f in (_PB_REL, _RPC_REL) if not (path / f).is_file()), None)
         if missing_file is not None:
             raise StartupError(f"{STUBS_VARIABLE}={explicit} has no {missing_file.as_posix()}",
                                target=f"{STUBS_VARIABLE} ({missing_file.as_posix()})", detected="missing",
@@ -218,7 +298,20 @@ def _stubs_directory(explicit: str | None) -> tuple[Path, bool]:
                            f"grpcio-tools ({type(e).__name__}: {e})", target="grpc_tools (grpcio-tools)",
                            detected="not installed" if isinstance(e, ModuleNotFoundError) else "does not load",
                            required="grpcio-tools", steps=python_steps("generate"), code="stubs-generate") from None
-    out = Path(tempfile.mkdtemp(prefix="vehicle-sil-gui-stubs-"))
+    try:
+        out = Path(tempfile.mkdtemp(prefix="vehicle-sil-gui-stubs-"))
+    except OSError as e:
+        temp_base = _temp_directory_label()
+        detail = _os_error_detail(e)
+        raise StartupError(
+            f"cannot create a temporary directory for Control API stubs in {temp_base} ({detail}): "
+            "check free disk space and directory permissions",
+            target=f"temporary directory ({temp_base})",
+            detected=detail,
+            required="a writable temporary directory with free disk space",
+            steps=python_steps("stubs-tempdir"),
+            code="stubs-tempdir",
+        ) from e
     try:
         generate_stubs(repo, out)
     except BaseException as e:
@@ -227,29 +320,44 @@ def _stubs_directory(explicit: str | None) -> tuple[Path, bool]:
             raise
         raise StartupError(f"making the Control API stubs from {repo / 'proto' / PROTO} failed "
                            f"({type(e).__name__}: {e})", target="grpc_tools.protoc (grpcio-tools)",
-                           steps=python_steps("generate"), code="stubs-generate") from None
+                           steps=python_steps("generate"), code="stubs-generate") from e
     return out, True
 
 
 def _import_stubs(stubs: Path, made: bool, explicit: str | None) -> tuple[Any, Any]:
-    # One process holds one set of stubs (protobuf registers the proto file once): stubs imported before are reused.
-    names = ("vehicle_sil.control.v1.control_pb2", "vehicle_sil.control.v1.control_pb2_grpc")
+    # One process holds one set of stubs (protobuf registers the proto file once).
+    # When an explicit directory is requested, verify both pb and rpc origins against it before and after
+    # import so a previously loaded set from another directory is never silently reused.
+    if explicit is not None:
+        for mod_name, rel_path in _STUB_MODULES:
+            existing = sys.modules.get(mod_name)
+            if existing is not None and not _matches_expected_file(existing, stubs / rel_path):
+                raise _stubs_conflict_error(explicit, stubs, mod_name, existing)
+        existing_pb = sys.modules.get(_PB_MODULE)
+        existing_rpc = sys.modules.get(_RPC_MODULE)
+        if existing_pb is not None and existing_rpc is not None:
+            return existing_pb, existing_rpc
     sys.path.insert(0, str(stubs))
+    importlib.invalidate_caches()
     try:
-        pb = importlib.import_module(names[0])
-        rpc = importlib.import_module(names[1])
+        pb = importlib.import_module(_PB_MODULE)
+        rpc = importlib.import_module(_RPC_MODULE)
     except Exception as e:
         where = f"{STUBS_VARIABLE}={explicit}" if explicit else "the stubs made from proto/"
         raise StartupError(f"the Control API stubs of {where} cannot be loaded ({type(e).__name__}: {e}): they "
                            "do not match the installed protobuf/grpcio or this version's proto file",
-                           target=f"{names[0]} ({stubs})", steps=python_steps("stale-stubs" if explicit else
+                           target=f"{_PB_MODULE} ({stubs})", steps=python_steps("stale-stubs" if explicit else
                                                                                "generate"),
-                           code="stubs-stale") from None
+                           code="stubs-stale") from e
     finally:
         with contextlib.suppress(ValueError):
             sys.path.remove(str(stubs))
         if made:
             shutil.rmtree(stubs, ignore_errors=True)
+    if explicit is not None:
+        for mod_name, rel_path, mod in ((_PB_MODULE, _PB_REL, pb), (_RPC_MODULE, _RPC_REL, rpc)):
+            if not _matches_expected_file(mod, stubs / rel_path):
+                raise _stubs_conflict_error(explicit, stubs, mod_name, mod)
     return pb, rpc
 
 

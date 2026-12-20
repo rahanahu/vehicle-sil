@@ -125,6 +125,11 @@ async def run_to_end(argv: Sequence[str], cwd: str | os.PathLike | None, timeout
         return code, bytes(out), bytes(err)
     except BaseException:
         kill_tree(proc)
+        if proc.returncode is None:
+            try:
+                await wait_bounded(proc, KILL_WAIT_S)
+            except BaseException:
+                pass
         raise
     finally:
         readers.cancel()

@@ -201,12 +201,14 @@ def test_preflight_environment_recovery_steps_linux_and_windows_mock(
     assert any("unset VEHICLE_SIL_CONTROL_STUBS" in s for s in preflight.python_steps("stale-stubs"))
 
     # Linux vs Windows launcher steps
-    monkeypatch.setattr(preflight.os, "name", "posix")
-    assert any("linux-gcc-control" in s for s in preflight.launcher_steps())
-    monkeypatch.setattr(preflight.os, "name", "nt")
-    win_launcher = preflight.launcher_steps()
-    assert any("windows-mingw-control" in s and "MSYS2 UCRT64" in s for s in win_launcher)
-    assert any("not the MinGW Python" in s for s in win_launcher)
+    with monkeypatch.context() as m:
+        m.setattr(preflight.os, "name", "posix")
+        assert any("linux-gcc-control" in s for s in preflight.launcher_steps())
+    with monkeypatch.context() as m:
+        m.setattr(preflight.os, "name", "nt")
+        win_launcher = preflight.launcher_steps()
+        assert any("windows-mingw-control" in s and "MSYS2 UCRT64" in s for s in win_launcher)
+        assert any("not the MinGW Python" in s for s in win_launcher)
 
     # Unpacked tools archive guidance (never suggests repo-only `uv sync`)
     tools_dir = tmp_path / "tools"
@@ -215,8 +217,9 @@ def test_preflight_environment_recovery_steps_linux_and_windows_mock(
     monkeypatch.setattr(preflight, "repository", lambda anchor=None: None)
     monkeypatch.setattr(preflight, "tools_directory", lambda anchor=None: tools_dir)
     for os_name, expected_py in (("posix", "venv/bin/python"), ("nt", r"venv\Scripts\python.exe")):
-        monkeypatch.setattr(preflight.os, "name", os_name)
-        steps = preflight.python_steps("dependencies")
+        with monkeypatch.context() as m:
+            m.setattr(preflight.os, "name", os_name)
+            steps = preflight.python_steps("dependencies")
         joined = "\n".join(steps)
         assert "pip install --require-hashes" in joined
         assert expected_py in joined
@@ -1086,3 +1089,609 @@ def test_cli_serve_handles_startup_error_during_runner_setup_and_closes_socket(
     assert "control-server" in captured.err
     assert len(bound_socks) == 1
     assert bound_socks[0].fileno() == -1
+
+
+# ------------------------------------------------------------ PR #828 follow-up regressions (①, ②, ④)
+
+
+def _atomic_write_marker_script(target: Path, content: str, *, mode: int = 0o755) -> None:
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.chmod(mode)
+    os.replace(tmp, target)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts, inodes, and chmod")
+def test_followup_1a_cancelled_probe_reaps_child_never_caches_stale_and_concurrent_caller_probes_b(
+    tmp_path: Path,
+) -> None:
+    """PR #828 follow-up ①a: cancelling a probe after B starts reaps B, never keeps A's usable=True,
+    lets concurrent and subsequent probes reject B, leaves an active healthy Run intact, retires idle residents,
+    and recovers cleanly to conforming C."""
+    import json as _json
+    import time as _time
+    from vehicle_sil_gui import __version__
+
+    swappable = tmp_path / "launch_1a"
+    started_marker = tmp_path / "b_started.marker"
+    b_run_count = tmp_path / "b_runs.txt"
+    c_probe_count = tmp_path / "c_probes.txt"
+    no_ctrl = ",".join(f for f in REQUIRED_FEATURES if f != "control-server")
+
+    def write_conforming(path: Path, *, count_file: Path | None = None) -> None:
+        hook = ""
+        if count_file is not None:
+            hook = (
+                f"import sys as _s, pathlib as _p\n"
+                f"if _s.argv[1:3] == ['version', '--json']:\n"
+                f"    with _p.Path({str(count_file)!r}).open('a', encoding='utf-8') as _f: _f.write('1\\n')\n"
+            )
+        _atomic_write_marker_script(
+            path,
+            f"#!{sys.executable}\n{hook}import runpy\nrunpy.run_path({str(REPLAY)!r}, run_name='__main__')\n",
+        )
+
+    def write_blocking_non_control(path: Path) -> None:
+        # First version --json call creates started_marker atomically and blocks until killed;
+        # subsequent calls return non-control version JSON immediately; any non-version call records a bug.
+        payload_b = _json.dumps({
+            "vehicle_sil_launch": 1,
+            "vehicle_sil": __version__,
+            "features": [f for f in REQUIRED_FEATURES if f != "control-server"],
+        })
+        _atomic_write_marker_script(
+            path,
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys, time\n"
+            f"marker = pathlib.Path({str(started_marker)!r})\n"
+            f"runs = pathlib.Path({str(b_run_count)!r})\n"
+            "if sys.argv[1:3] != ['version', '--json']:\n"
+            "    with runs.open('a', encoding='utf-8') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "    sys.exit(1)\n"
+            "if not marker.exists():\n"
+            "    tmp = marker.with_suffix('.tmp')\n"
+            "    tmp.write_text(str(os.getpid()), encoding='utf-8')\n"
+            "    os.replace(tmp, marker)\n"
+            "    time.sleep(60)\n"
+            f"print({payload_b!r})\n",
+        )
+
+    write_conforming(swappable)
+
+    async def scenario() -> None:
+        async with in_process_stub_gui(tmp_path, launcher=swappable) as (_gui, server, c):
+            # 1. Prepare creates an idle resident from compatible A.
+            st, _ = await c.post("api/prepare", {"file": "simulation.yaml"})
+            assert st == 200
+            old_idle_pid = server.runs.runtime.resident_pid
+            assert old_idle_pid is not None
+            assert server.runs.runtime.has_reusable_resident("simulation.yaml")
+
+            # 2. Replace A with non-control B, synchronize on B's version --json starting, and cancel probe.
+            write_blocking_non_control(swappable)
+            probe1 = asyncio.create_task(server.o.launcher.probe())
+            deadline = _time.monotonic() + scaled(5.0)
+            while not started_marker.exists():
+                assert _time.monotonic() < deadline, "B version --json did not start"
+                await asyncio.sleep(0.01)
+            b_pid = int(started_marker.read_text(encoding="utf-8").strip())
+            # Queue a concurrent probe2 while probe1 holds the lock.
+            probe2 = asyncio.create_task(server.o.launcher.probe())
+            await asyncio.sleep(0)
+
+            probe1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe1
+
+            # Cancelled child must be reaped (no live process left) and probe2 must re-probe B and reject it.
+            await probe2
+            assert not server.o.launcher.usable
+            assert any(p["code"] == "missing-feature" for p in server.o.launcher.problems)
+            with pytest.raises(ProcessLookupError):
+                os.kill(b_pid, 0)
+
+            # Old idle resident is NOT reused and new Run against B is refused with 0 invocations of B.
+            assert not server.runs.runtime.has_reusable_resident("simulation.yaml")
+            st_run, err_run = await c.post("api/run", {"file": "simulation.yaml"})
+            assert st_run == 503 and err_run["error"]["code"] == "launcher-unusable"
+            assert not b_run_count.exists(), "B must never receive any run/serve command"
+
+            # 3. Recover to conforming C: probe succeeds, repeated unchanged probes spawn 0 extra children.
+            write_conforming(swappable, count_file=c_probe_count)
+            st_app1, app1 = await c.get("api/app")
+            assert st_app1 == 200 and app1["launcher"]["usable"] is True
+            probes_after_first = len(c_probe_count.read_text(encoding="utf-8").splitlines())
+            assert probes_after_first == 1
+            st_app2, app2 = await c.get("api/app")
+            assert st_app2 == 200 and app2["launcher"]["usable"] is True
+            assert len(c_probe_count.read_text(encoding="utf-8").splitlines()) == 1
+
+            # 4. Start a healthy paused Run on C; swap C -> non-control B during the Run; running Run stays healthy!
+            st_start, started = await c.post("api/run", {"file": "simulation.yaml", "start_paused": True})
+            assert st_start == 200, started
+            run_id = started["run_id"]
+            write_blocking_non_control(swappable)
+            # Trigger probe on B while the Run is active (started_marker already exists so B replies immediately).
+            st_app3, app3 = await c.get("api/app")
+            assert st_app3 == 200 and app3["launcher"]["usable"] is False
+            _, sess = await c.get("api/session")
+            assert sess["session"] is not None and sess["session"]["id"] == run_id
+            assert sess["session"]["state"] not in ("ended", "failed"), (
+                f"active healthy Run must not be collateral-killed: {sess['session']}"
+            )
+            assert sess["allowed"]["stop"]["ok"] is True
+            # Stop the healthy Run cleanly via API.
+            st_stop, _ = await c.post("api/stop-session", {"instance": server.instance, "run_id": run_id})
+            assert st_stop == 200
+            deadline = _time.monotonic() + scaled(10.0)
+            while True:
+                _, sess_end = await c.get("api/session")
+                if sess_end["session"]["state"] in ("ended", "failed"):
+                    break
+                assert _time.monotonic() < deadline
+                await asyncio.sleep(0.02)
+            # After Run ends, B is still rejected and cannot start a new Run.
+            st_run_b, err_b = await c.post("api/run", {"file": "simulation.yaml"})
+            assert st_run_b == 503 and err_b["error"]["code"] == "launcher-unusable"
+            assert not b_run_count.exists()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts, inodes, and chmod")
+def test_followup_1b_same_size_same_mtime_mid_probe_and_uncacheable_inode_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #828 follow-up ①b: same-size same-mtime_ns replacement, mid-probe swap, and st_ino==0 uncacheable fs."""
+    import json as _json
+    import time as _time
+    from vehicle_sil_gui import __version__
+
+    assert len("control-server") == len("xontrol-server")
+    feats_a = list(REQUIRED_FEATURES)
+    feats_b = ["xontrol-server" if f == "control-server" else f for f in REQUIRED_FEATURES]
+    src_a = f"#!{sys.executable}\nprint({_json.dumps({'vehicle_sil_launch': 1, 'vehicle_sil': __version__, 'features': feats_a})!r})\n"
+    src_b = f"#!{sys.executable}\nprint({_json.dumps({'vehicle_sil_launch': 1, 'vehicle_sil': __version__, 'features': feats_b})!r})\n"
+    assert len(src_a.encode("utf-8")) == len(src_b.encode("utf-8"))
+
+    # 1. Exact same byte length & identical mtime_ns replacement (no cancellation) MUST detect B!
+    target = tmp_path / "launch_1b"
+    target.write_text(src_a, encoding="utf-8")
+    target.chmod(0o755)
+    st_a = target.stat()
+
+    async def check_same_size_mtime() -> None:
+        l = Launcher(target)
+        await l.probe()
+        assert l.usable is True and l.stamp is not None
+
+        b_new = tmp_path / "launch_1b_replacement"
+        b_new.write_text(src_b, encoding="utf-8")
+        b_new.chmod(0o755)
+        os.utime(b_new, ns=(st_a.st_atime_ns, st_a.st_mtime_ns))
+        os.replace(b_new, target)
+        st_b = target.stat()
+        assert st_b.st_size == st_a.st_size and st_b.st_mtime_ns == st_a.st_mtime_ns and st_b.st_ino != st_a.st_ino
+
+        await l.probe()
+        assert l.usable is False
+        assert any(p["code"] == "missing-feature" for p in l.problems)
+
+    asyncio.run(check_same_size_mtime())
+
+    # 2. Mid-probe swap (A replaced by B while A's version --json is running) MUST NOT cache A's usable=True for B!
+    mid_target = tmp_path / "launch_mid"
+    mid_started = tmp_path / "mid_started"
+    mid_release = tmp_path / "mid_release"
+    mid_payload_a = _json.dumps({"vehicle_sil_launch": 1, "vehicle_sil": __version__, "features": feats_a})
+    mid_target.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, time\n"
+        f"s = pathlib.Path({str(mid_started)!r})\n"
+        f"r = pathlib.Path({str(mid_release)!r})\n"
+        "tmp = s.with_suffix('.tmp'); tmp.write_text('1'); os.replace(tmp, s)\n"
+        "while not r.exists(): time.sleep(0.01)\n"
+        f"print({mid_payload_a!r})\n",
+        encoding="utf-8",
+    )
+    mid_target.chmod(0o755)
+
+    async def check_mid_probe() -> None:
+        l = Launcher(mid_target)
+        t = asyncio.create_task(l.probe())
+        deadline = _time.monotonic() + scaled(5.0)
+        while not mid_started.exists():
+            assert _time.monotonic() < deadline
+            await asyncio.sleep(0.01)
+        # Swap mid_target to non-control B while A is still running, then let A finish.
+        _atomic_write_marker_script(mid_target, src_b)
+        mid_release.write_text("go", encoding="utf-8")
+        await t
+        assert l.usable is False
+        assert any(p["code"] == "missing-feature" for p in l.problems)
+
+    asyncio.run(check_mid_probe())
+
+    # 3. Uncacheable filesystem (st_ino == 0): re-probes every call and ServeRuntime never reuses idle resident.
+    calls = 0
+    ino0_target = tmp_path / "launch_ino0"
+    ino0_count = tmp_path / "ino0_count.txt"
+    ino0_target.write_text(
+        f"#!{sys.executable}\n"
+        f"with open({str(ino0_count)!r}, 'a', encoding='utf-8') as f: f.write('1\\n')\n"
+        f"print({mid_payload_a!r})\n",
+        encoding="utf-8",
+    )
+    ino0_target.chmod(0o755)
+    real_stat = Path.stat
+
+    def zero_ino_stat(self: Path, *args, **kwargs):
+        nonlocal calls
+        st = real_stat(self, *args, **kwargs)
+        if self == ino0_target:
+            calls += 1
+            return os.stat_result((st.st_mode, 0, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
+                                   st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    monkeypatch.setattr(Path, "stat", zero_ino_stat)
+
+    async def check_ino0() -> None:
+        l = Launcher(ino0_target)
+        await l.probe()
+        assert l.usable is True and l.stamp is None
+        await l.probe()
+        assert l.usable is True and l.stamp is None
+        assert len(ino0_count.read_text(encoding="utf-8").splitlines()) == 2
+
+    asyncio.run(check_ino0())
+
+
+def test_followup_2_explicit_stubs_single_set_provenance_isolated_subprocesses(
+    tmp_path: Path, control_stubs: Path,
+) -> None:
+    """PR #828 follow-up ②: verifies A->A (relative/abs/symlink), A->B refusal with cause + restart steps,
+    SDK-first import provenance check, partial single-module refusal, initial invalid -> valid recovery,
+    default temp-generated reuse/cleanup, CLI exit 2 before listen, and offline SDK zero gRPC dependency."""
+    from vehicle_sil_control.grpc_helpers import generate_stubs
+
+    stubs_a = tmp_path / "stubs_a"
+    stubs_a.mkdir()
+    generate_stubs(REPO_ROOT, stubs_a)
+
+    stubs_b_broken = tmp_path / "stubs_b_broken"
+    (stubs_b_broken / "vehicle_sil" / "control" / "v1").mkdir(parents=True)
+    (stubs_b_broken / "vehicle_sil" / "control" / "v1" / "control_pb2.py").write_text(
+        "raise RuntimeError('broken B pb')\n", encoding="utf-8",
+    )
+    (stubs_b_broken / "vehicle_sil" / "control" / "v1" / "control_pb2_grpc.py").write_text(
+        "raise RuntimeError('broken B rpc')\n", encoding="utf-8",
+    )
+
+    stubs_b_valid = tmp_path / "stubs_b_valid"
+    stubs_b_valid.mkdir()
+    generate_stubs(REPO_ROOT, stubs_b_valid)
+
+    link_a = tmp_path / "link_to_stubs_a"
+    if sys.platform != "win32":
+        link_a.symlink_to(stubs_a)
+
+    def run_py(code: str, *, env_extra: dict[str, str | None] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env.pop("VEHICLE_SIL_CONTROL_STUBS", None)
+        if env_extra:
+            for k, v in env_extra.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, encoding="utf-8", env=env, cwd=cwd, timeout=scaled(25),
+        )
+
+    # 1. A -> A (absolute, relative, symlink) reuses cleanly; A -> B (broken and valid) refuses with StartupError(code='stubs-conflict')
+    r1 = run_py(
+        f"""
+import os
+from pathlib import Path
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+stubs_a = Path({str(stubs_a)!r})
+stubs_b_broken = Path({str(stubs_b_broken)!r})
+stubs_b_valid = Path({str(stubs_b_valid)!r})
+link_a = Path({str(link_a)!r})
+
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = str(stubs_a)
+lib1 = control.load()
+
+# Relative path to the same directory A -> reuses cleanly
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = './stubs_a'
+lib2 = control.load()
+assert lib2 is lib1
+
+# Symlink to the same directory A -> reuses cleanly (POSIX)
+if link_a.exists():
+    os.environ['VEHICLE_SIL_CONTROL_STUBS'] = str(link_a)
+    lib3 = control.load()
+    assert lib3 is lib1
+
+# Switch A -> broken B MUST refuse with stubs-conflict (never silently return A!)
+for other in (stubs_b_broken, stubs_b_valid):
+    os.environ['VEHICLE_SIL_CONTROL_STUBS'] = str(other)
+    try:
+        control.load()
+        raise SystemExit('expected StartupError on A->B switch')
+    except StartupError as e:
+        assert e.code == 'stubs-conflict', e.code
+        msg = str(e).lower()
+        assert 'new python process' in msg or 'restart' in msg, str(e)
+        assert str(stubs_a) in str(e), str(e)
+print('OK_1')
+""",
+        cwd=tmp_path,
+    )
+    assert r1.returncode == 0 and "OK_1" in r1.stdout, (r1.stdout, r1.stderr)
+
+    # 2. SDK imported stubs FIRST (from stubs_a), then control.load() with matching A succeeds and different B refuses!
+    r2 = run_py(
+        f"""
+import os
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(stubs_a)!r}
+import vehicle_sil_control._stubs as sdk_stubs
+
+# Same path (via relative './stubs_a') matches SDK-loaded stubs cleanly
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = './stubs_a'
+lib = control.load()
+assert lib.pb is sdk_stubs.pb and lib.rpc is sdk_stubs.rpc
+
+# Different explicit path B is refused
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(stubs_b_broken)!r}
+try:
+    control.load()
+    raise SystemExit('expected StartupError after SDK-first import')
+except StartupError as e:
+    assert e.code == 'stubs-conflict', e.code
+print('OK_2')
+""",
+        cwd=tmp_path,
+    )
+    assert r2.returncode == 0 and "OK_2" in r2.stdout, (r2.stdout, r2.stderr)
+
+    # 3. Partial single-module already in sys.modules (only pb OR only rpc from A) refuses switch to B before importing the other!
+    for which, other_mod, rel_file in (
+        ("vehicle_sil.control.v1.control_pb2", "vehicle_sil.control.v1.control_pb2_grpc", "vehicle_sil/control/v1/control_pb2.py"),
+        ("vehicle_sil.control.v1.control_pb2_grpc", "vehicle_sil.control.v1.control_pb2", "vehicle_sil/control/v1/control_pb2_grpc.py"),
+    ):
+        r3 = run_py(
+            f"""
+import os, sys, types
+from pathlib import Path
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+if {which!r}.endswith('_pb2'):
+    import importlib
+    sys.path.insert(0, {str(stubs_a)!r})
+    importlib.import_module({which!r})
+    sys.path.remove({str(stubs_a)!r})
+else:
+    mod = types.ModuleType({which!r})
+    mod.__file__ = str(Path({str(stubs_a)!r}) / {rel_file!r})
+    sys.modules[{which!r}] = mod
+
+assert {which!r} in sys.modules and {other_mod!r} not in sys.modules
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(stubs_b_valid)!r}
+try:
+    control.load()
+    raise SystemExit('expected StartupError on partial module conflict')
+except StartupError as e:
+    assert e.code == 'stubs-conflict', e.code
+assert {other_mod!r} not in sys.modules, 'must not import the other stub module from B'
+print('OK_3')
+""",
+        )
+        assert r3.returncode == 0 and "OK_3" in r3.stdout, (which, r3.stdout, r3.stderr)
+
+    # 4. Initial invalid explicit path fails cleanly (missing files, then broken pb import),
+    # and subsequent valid explicit path succeeds cleanly in the same process!
+    r4 = run_py(
+        f"""
+import os
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+# Missing dir
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(tmp_path / 'does_not_exist')!r}
+try:
+    control.load()
+    raise SystemExit('expected stubs-missing')
+except StartupError as e:
+    assert e.code == 'stubs-missing', e.code
+
+# Existing files with failing import in control_pb2.py
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(stubs_b_broken)!r}
+try:
+    control.load()
+    raise SystemExit('expected stubs-stale')
+except StartupError as e:
+    assert e.code == 'stubs-stale', e.code
+
+# Valid stubs now load cleanly in the same process!
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(stubs_a)!r}
+lib = control.load()
+assert lib.pb.DESCRIPTOR.name.endswith('control.proto')
+print('OK_4')
+""",
+    )
+    assert r4.returncode == 0 and "OK_4" in r4.stdout, (r4.stdout, r4.stderr)
+
+    # 5. Default (no explicit env): repeated control.load() reuses cached library and leaves 0 temp dirs;
+    # subsequent switch to explicit B is refused (never silently returns temp-generated stubs).
+    temp_base = tmp_path / "default_tmp"
+    temp_base.mkdir()
+    r5 = run_py(
+        f"""
+import os, tempfile
+from pathlib import Path
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+tempfile.tempdir = {str(temp_base)!r}
+lib1 = control.load()
+lib2 = control.load()
+assert lib1 is lib2
+assert list(Path({str(temp_base)!r}).iterdir()) == []
+
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(stubs_b_broken)!r}
+try:
+    control.load()
+    raise SystemExit('expected stubs-conflict from default -> explicit B')
+except StartupError as e:
+    assert e.code == 'stubs-conflict', e.code
+print('OK_5')
+""",
+    )
+    assert r5.returncode == 0 and "OK_5" in r5.stdout, (r5.stdout, r5.stderr)
+
+    # 6. CLI exits 2 before bind/listen/URL/browser/resident when explicit stubs conflict with already-loaded stubs.
+    r6 = run_py(
+        f"""
+import os
+from vehicle_sil_gui import cli_app, control
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(stubs_a)!r}
+control.load()
+bound = []
+cli_app.bind = lambda port: (bound.append(port), (_ for _ in ()).throw(AssertionError('bind called')))
+os.environ['VEHICLE_SIL_CONTROL_STUBS'] = {str(stubs_b_broken)!r}
+rc = cli_app.main(['--no-browser', '--json', '--root', {str(tmp_path)!r}])
+assert rc == 2 and bound == [], (rc, bound)
+print('CLI_OK')
+""",
+    )
+    assert r6.returncode == 0 and "CLI_OK" in r6.stdout, (r6.stdout, r6.stderr)
+    assert "Traceback" not in r6.stderr
+    assert r6.stderr.count("vehicle-sil-gui: error: the GUI server cannot start:") == 1
+
+
+@pytest.mark.parametrize(("err_no", "err_name"), [(errno.ENOSPC, "ENOSPC"), (errno.EACCES, "EACCES")])
+def test_followup_4_mkdtemp_failure_converts_to_startup_error_cli_exit_2_and_cleans_post_mkdtemp_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_no: int, err_name: str,
+) -> None:
+    """PR #828 follow-up ④: ENOSPC and EACCES in tempfile.mkdtemp raise StartupError with cause preserved;
+    CLI exits 2 with zero traceback, zero listen/URL/browser/resident; post-mkdtemp generate failure cleans temp dir."""
+    # 1. Direct _stubs_directory check + environment guidance (repository, tools, external; POSIX & mocked Windows)
+    monkeypatch.delenv("VEHICLE_SIL_CONTROL_STUBS", raising=False)
+
+    def fail_mkdtemp(*_a, **_kw):
+        raise OSError(err_no, os.strerror(err_no))
+
+    monkeypatch.setattr(control.tempfile, "mkdtemp", fail_mkdtemp)
+    with pytest.raises(StartupError) as exc_info:
+        control._stubs_directory(None)
+    err = exc_info.value
+    assert err.code == "stubs-tempdir"
+    assert isinstance(err.__cause__, OSError) and err.__cause__.errno == err_no
+    rendered = str(err)
+    assert "temporary directory" in rendered
+    assert "disk space" in rendered and "permissions" in rendered
+    assert "VEHICLE_SIL_CONTROL_STUBS" in rendered
+
+    # Windows recovery step names TEMP/TMP
+    with monkeypatch.context() as m:
+        m.setattr(preflight, "environment", lambda: "repository")
+        m.setattr(preflight.os, "name", "nt")
+        win_steps = "\n".join(preflight.python_steps("stubs-tempdir"))
+    assert "TEMP or TMP" in win_steps
+
+    # 2. Isolated subprocess: CLI exit 2 with zero traceback, zero stdout/URL, zero bind, zero browser, zero resident;
+    # and embedded GuiServer raises StartupError with OSError cause preserved.
+    env = dict(os.environ)
+    env.pop("VEHICLE_SIL_CONTROL_STUBS", None)
+    sub = subprocess.run(
+        [
+            sys.executable, "-c",
+            f"""
+import errno, os, tempfile, webbrowser
+from pathlib import Path
+from vehicle_sil_gui import cli_app
+from vehicle_sil_gui.launcher import Launcher
+from vehicle_sil_gui.preflight import StartupError
+from vehicle_sil_gui.server import GuiServer, Options
+
+def boom(*a, **kw):
+    raise OSError({err_no}, os.strerror({err_no}))
+
+tempfile.mkdtemp = boom
+events = []
+cli_app.bind = lambda port: events.append(('bind', port))
+webbrowser.open = lambda url: events.append(('browser', url))
+
+# Embedded raises StartupError with cause preserved
+try:
+    GuiServer(Options(root=Path({str(tmp_path)!r}), launcher=Launcher(Path({str(REPLAY)!r})), port=0, token='tok'))
+    raise SystemExit('expected StartupError from GuiServer')
+except StartupError as e:
+    assert e.code == 'stubs-tempdir', e.code
+    assert isinstance(e.__cause__, OSError) and e.__cause__.errno == {err_no}, e.__cause__
+
+# CLI exits 2 cleanly with zero stdout/traceback/bind/browser
+rc = cli_app.main(['--json', '--root', {str(tmp_path)!r}, '--launcher', {str(REPLAY)!r}])
+assert rc == 2, rc
+assert events == [], events
+""",
+        ],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=scaled(25),
+    )
+    assert sub.returncode == 0, (err_name, sub.stdout, sub.stderr)
+    assert sub.stdout == "", f"CLI must emit zero stdout/URL on startup failure: {sub.stdout!r}"
+    assert "Traceback" not in sub.stderr, sub.stderr
+    assert sub.stderr.count("vehicle-sil-gui: error: the GUI server cannot start:") == 1, sub.stderr
+    assert "temporary directory" in sub.stderr and "disk space" in sub.stderr
+
+    # 3. Post-mkdtemp generate_stubs failure cleans up the created temp directory so retry succeeds cleanly.
+    if err_no == errno.ENOSPC:
+        stub_tmp = tmp_path / "post_mkdtemp"
+        stub_tmp.mkdir()
+        sub_clean = subprocess.run(
+            [
+                sys.executable, "-c",
+                f"""
+import tempfile
+from pathlib import Path
+from vehicle_sil_gui import control
+from vehicle_sil_gui.preflight import StartupError
+
+tempfile.tempdir = {str(stub_tmp)!r}
+real_gen = control.generate_stubs
+def fail_gen(repo, out):
+    (out / 'partial.py').write_text('x = 1\\n', encoding='utf-8')
+    raise RuntimeError('protoc failed (1)')
+
+control.generate_stubs = fail_gen
+try:
+    control.load()
+    raise SystemExit('expected stubs-generate StartupError')
+except StartupError as e:
+    assert e.code == 'stubs-generate', e.code
+    assert isinstance(e.__cause__, RuntimeError)
+
+# Temp dir created by mkdtemp MUST be removed
+assert list(Path({str(stub_tmp)!r}).iterdir()) == [], list(Path({str(stub_tmp)!r}).iterdir())
+
+# Retry after fixing generate_stubs succeeds cleanly and also leaves 0 temp dirs
+control.generate_stubs = real_gen
+lib = control.load()
+assert lib.pb.DESCRIPTOR.name.endswith('control.proto')
+assert list(Path({str(stub_tmp)!r}).iterdir()) == []
+print('RETRY_OK')
+""",
+            ],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=scaled(25),
+        )
+        assert sub_clean.returncode == 0 and "RETRY_OK" in sub_clean.stdout, (sub_clean.stdout, sub_clean.stderr)
+

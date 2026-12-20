@@ -24,8 +24,17 @@ spec = importlib.util.spec_from_file_location("run_gui", SCRIPT)
 run_gui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(run_gui)
 NAME = run_gui.LAUNCHER
-ALL = ["events", "stdin-commands", "control-server"]
+ALL = list(run_gui.REQUIRED_FEATURES)
+GOOD_VERSION = {"vehicle_sil_launch": 1, "vehicle_sil": run_gui.GUI_VERSION, "features": ALL}
 failures: list[str] = []
+
+
+def ver(features: list[str] | None = None, *, product: str | None = run_gui.GUI_VERSION, schema: object = 1) -> dict:
+    return {
+        "vehicle_sil_launch": schema,
+        "vehicle_sil": product,
+        "features": ALL if features is None else list(features),
+    }
 
 
 def check(condition: bool, what: str) -> None:
@@ -60,19 +69,19 @@ def web(root: Path) -> None:
     touch(root / "build" / "gui-timeline" / "vehicle-sil-timeline.js")
 
 
-def probe(features: dict[str, list[str] | None]):
-    return lambda launcher: features.get(launcher.parts[-4])
+def probe(versions: dict[str, dict | tuple[dict | None, str | None] | None]):
+    return lambda launcher: versions.get(launcher.parts[-4])
 
 
 def arguments(*argv: str) -> argparse.Namespace:
     return run_gui.parse(list(argv))
 
 
-def planned(root: Path, features: dict[str, list[str] | None], *argv: str, uv=lambda: "/bin/uv", cwd: Path | None = None,
+def planned(root: Path, versions: dict[str, dict | tuple[dict | None, str | None] | None], *argv: str, uv=lambda: "/bin/uv", cwd: Path | None = None,
             windows: bool = False, kind: type | None = None):
     """(command, notes, path) or the text of what is missing. `kind`: the exception that text must come as."""
     try:
-        return run_gui.plan(arguments(*argv), root, probe(features), uv, cwd or root, windows)
+        return run_gui.plan(arguments(*argv), root, probe(versions), uv, cwd or root, windows)
     except (run_gui.Missing, run_gui.Usage) as e:
         if kind is not None:
             check(type(e) is kind, f"{' '.join(argv)}: {kind.__name__}, not {type(e).__name__} ({e})")
@@ -85,8 +94,13 @@ def test_takes_the_newest_launcher_with_the_control_server(root: Path) -> None:
     build(root, "old-control", age_s=200)
     wanted = build(root, "linux-gcc-control", age_s=100)
     build(root, "broken", age_s=50)
-    features = {"linux-gcc-debug": ["events"], "old-control": ALL, "linux-gcc-control": ALL, "broken": None}
-    result = planned(root, features)
+    versions = {
+        "linux-gcc-debug": ver(["events"]),
+        "old-control": GOOD_VERSION,
+        "linux-gcc-control": GOOD_VERSION,
+        "broken": None,
+    }
+    result = planned(root, versions)
     check(isinstance(result, tuple), f"everything is there: a command, not {result}")
     command, notes, path = result
     config = root / "build" / "linux-gcc-control" / "examples" / "ecu_main" / "simulation.live.yaml"
@@ -96,9 +110,83 @@ def test_takes_the_newest_launcher_with_the_control_server(root: Path) -> None:
                     ", configuration build/linux-gcc-control/examples/ecu_main/simulation.live.yaml"],
           f"one line that says which launcher and configuration ({notes})")
     check(path == [], f"a build without bridges: nothing for PATH ({path})")
-    command, _, _ = planned(root, features, "--port", "8765", "--no-browser", "--json")
+    command, _, _ = planned(root, versions, "--port", "8765", "--no-browser", "--json")
     check(command[-5:] == ["--port", "8765", "--no-browser", "--json", str(config)],
           f"--port, --no-browser and --json go to the GUI server, the configuration last ({command})")
+
+
+def test_skips_newer_incompatible_version_and_missing_features_and_dangling_symlinks(root: Path) -> None:
+    """PR #828 follow-up ③: auto-discovery checks full version/schema/features, ignores dangling symlinks,
+    picks newest conforming build with its matching example & bridges, and never overrides explicit --launcher."""
+    web(root)
+    newer_old_ver = build(root, "newer-old-ver", age_s=0)
+    newer_missing_feat = build(root, "newer-missing-feat", age_s=10)
+    newer_bad_schema = build(root, "newer-bad-schema", age_s=20)
+    conforming = build(root, "older-conforming", age_s=100)
+    build(root, "oldest-conforming", age_s=200)
+    # Add a bridge only to older-conforming to confirm bridges come from the selected build.
+    exe = conforming.suffix
+    conforming_bridge = root / "build" / "older-conforming" / "bridges" / "ethernet"
+    touch(conforming_bridge / f"vehicle_sil_ethernet_bridge{exe}")
+    touch(root / "build" / "newer-old-ver" / "bridges" / "socketcan" / f"vehicle_sil_socketcan_bridge{exe}")
+
+    # Dangling symlink under build/*/tools/launch/ must not crash auto-discovery.
+    if os.name != "nt":
+        dangling_dir = root / "build" / "dangling" / "tools" / "launch"
+        dangling_dir.mkdir(parents=True, exist_ok=True)
+        (dangling_dir / NAME).symlink_to(root / "does-not-exist-target")
+
+    missing_non_ctrl = [f for f in ALL if f != "stdin-run-until"]
+    versions = {
+        "newer-old-ver": ver(ALL, product="0.11.0"),
+        "newer-missing-feat": ver(missing_non_ctrl),
+        "newer-bad-schema": ver(ALL, schema=99),
+        "older-conforming": GOOD_VERSION,
+        "oldest-conforming": GOOD_VERSION,
+    }
+    result = planned(root, versions)
+    check(isinstance(result, tuple), f"selects older conforming build over newer incompatible ones ({result})")
+    command, notes, bridges = result
+    expected_cfg = root / "build" / "older-conforming" / "examples" / "ecu_main" / "simulation.live.yaml"
+    check(command[command.index("--launcher") + 1] == str(conforming),
+          f"selected launcher is older-conforming ({command})")
+    check(command[-1] == str(expected_cfg),
+          f"selected config belongs to older-conforming ({command})")
+    check(bridges == [conforming_bridge],
+          f"selected bridges belong to older-conforming ({bridges})")
+
+    # Explicit --launcher pointing to the newer old-version build MUST fail Usage (exit 2), NEVER switch to older-conforming.
+    explicit_old = planned(root, versions, "--launcher", str(newer_old_ver), kind=run_gui.Usage)
+    check(isinstance(explicit_old, str) and "version mismatch" in explicit_old and "0.11.0" in explicit_old
+          and run_gui.GUI_VERSION in explicit_old,
+          f"explicit old-version --launcher fails Usage without fallback ({explicit_old})")
+
+    # Explicit --launcher missing a non-control required feature MUST fail Usage (exit 2), NEVER switch.
+    explicit_feat = planned(root, versions, "--launcher", str(newer_missing_feat), kind=run_gui.Usage)
+    check(isinstance(explicit_feat, str) and "stdin-run-until" in explicit_feat,
+          f"explicit missing-feature --launcher fails Usage without fallback ({explicit_feat})")
+
+    # Explicit --launcher with bad schema MUST fail Usage (exit 2).
+    explicit_schema = planned(root, versions, "--launcher", str(newer_bad_schema), kind=run_gui.Usage)
+    check(isinstance(explicit_schema, str) and "vehicle_sil_launch v1" in explicit_schema,
+          f"explicit bad-schema --launcher fails Usage without fallback ({explicit_schema})")
+
+    # When NO candidates conform, auto-discovery reports per-candidate rejection reasons for all of them.
+    all_bad_versions = {
+        "newer-old-ver": ver(ALL, product="0.11.0"),
+        "newer-missing-feat": ver(missing_non_ctrl),
+        "newer-bad-schema": ver(ALL, schema=99),
+        "older-conforming": (None, "'version --json' returned invalid JSON"),
+        "oldest-conforming": ver([f for f in ALL if f != "control-server"]),
+    }
+    all_bad = planned(root, all_bad_versions, kind=run_gui.Missing)
+    check(isinstance(all_bad, str)
+          and "newer-old-ver" in all_bad and "version mismatch" in all_bad
+          and "newer-missing-feat" in all_bad and "stdin-run-until" in all_bad
+          and "newer-bad-schema" in all_bad and "vehicle_sil_launch v1" in all_bad
+          and "older-conforming" in all_bad and "invalid JSON" in all_bad
+          and "oldest-conforming" in all_bad and "control-server" in all_bad,
+          f"all-rejected lists per-candidate reasons ({all_bad})")
 
 
 def test_nothing_built(root: Path) -> None:
@@ -126,22 +214,23 @@ def test_no_control_server(root: Path) -> None:
     web(root)
     build(root, "linux-gcc-debug")
     build(root, "linux-gcc-release", age_s=10)
-    said = planned(root, {"linux-gcc-debug": ["events"], "linux-gcc-release": None}, kind=run_gui.Missing)
-    check(isinstance(said, str) and "run-gui: no " + NAME + " with the Control Server under build/" in said,
+    no_ctrl = [f for f in ALL if f != "control-server"]
+    said = planned(root, {"linux-gcc-debug": ver(no_ctrl), "linux-gcc-release": None}, kind=run_gui.Missing)
+    check(isinstance(said, str) and f"run-gui: no compatible {NAME} under build/" in said,
           f"launchers without the Control Server: it says so ({said})")
-    check(f"  build/linux-gcc-debug/tools/launch/{NAME}: built without the Control Server (missing feature 'control-server')\n" in said and
+    check(f"  build/linux-gcc-debug/tools/launch/{NAME}: built without the Control Server (missing required feature 'control-server'" in said and
           f"  build/linux-gcc-release/tools/launch/{NAME}: 'version --json' failed\n" in said,
           f"it lists what it found and why each does not do ({said})")
     check("cmake --build --preset linux-gcc-control" in said and "--launcher" not in said,
           f"it says how to build a control launcher and gives no --launcher fallback ({said})")
     # Explicit --launcher without control-server is rejected with Usage (exit 2), never warned and continued.
     debug_launcher = str(root / "build" / "linux-gcc-debug" / "tools" / "launch" / NAME)
-    rejected = planned(root, {"linux-gcc-debug": ["events"]}, "--launcher", debug_launcher, kind=run_gui.Usage)
+    rejected = planned(root, {"linux-gcc-debug": ver(no_ctrl)}, "--launcher", debug_launcher, kind=run_gui.Usage)
     check(isinstance(rejected, str) and "built without the Control Server" in rejected
           and "missing required feature 'control-server'" in rejected
           and "cmake --preset linux-gcc-control" in rejected and "warning:" not in rejected,
           f"--launcher without the Control Server is Usage on Linux ({rejected})")
-    rejected_win = planned(root, {"linux-gcc-debug": ["events"]}, "--launcher", debug_launcher, windows=True,
+    rejected_win = planned(root, {"linux-gcc-debug": ver(no_ctrl)}, "--launcher", debug_launcher, windows=True,
                            kind=run_gui.Usage)
     check(isinstance(rejected_win, str) and "windows-mingw-control" in rejected_win
           and "MSYS2 UCRT64" in rejected_win and "uv's managed Windows CPython" in rejected_win,
@@ -158,29 +247,29 @@ def test_example_not_built(root: Path) -> None:
     web(root)
     build(root, "linux-gcc-control", example=False)
     touch(root / "build" / "linux-gcc-control" / "CMakeCache.txt")
-    said = planned(root, {"linux-gcc-control": ALL}, kind=run_gui.Missing)
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
     check(isinstance(said, str) and said.startswith("run-gui: build/linux-gcc-control/examples/ecu_main/simulation.live.yaml is not there")
           and "\n  cmake --build build/linux-gcc-control\n" in said, f"the example is not built: the command that builds it ({said})")
     # The configuration alone (copied when CMake configured) is not enough: its ECUs are looked for too.
     launcher = build(root, "half")
     touch(root / "build" / "half" / "CMakeCache.txt")
     (root / "build" / "half" / "examples" / "ecu_main" / "engine" / f"vehicle_sil_engine_ecu{launcher.suffix}").unlink()
-    said = planned(root, {"half": ALL, "linux-gcc-control": None})
+    said = planned(root, {"half": GOOD_VERSION, "linux-gcc-control": None})
     check(isinstance(said, str) and f"run-gui: build/half/examples/ecu_main/engine/vehicle_sil_engine_ecu{launcher.suffix} is not there"
           in said and "\n  cmake --build build/half\n" in said, f"an ECU of the example is not built ({said})")
     # A configuration of one's own needs no example.
     mine = touch(root / "mine" / "simulation.yaml")
-    result = planned(root, {"linux-gcc-control": ALL}, str(mine))
+    result = planned(root, {"linux-gcc-control": GOOD_VERSION}, str(mine))
     check(isinstance(result, tuple) and result[0][-1] == str(mine), f"a configuration given by hand is the one shown ({result})")
-    said = planned(root, {"linux-gcc-control": ALL}, str(root / "nowhere.yaml"), kind=run_gui.Usage)
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, str(root / "nowhere.yaml"), kind=run_gui.Usage)
     check(isinstance(said, str) and "nowhere.yaml: no such file" in said, f"a configuration that is not there ({said})")
     # A launcher that is not in a build directory (unpacked tools): no cmake --build, the configuration is asked for.
     tools = touch(root / "tools" / "vehicle-sil" / "bin" / NAME)
-    said = planned(root, {"tools": ALL}, "--launcher", str(tools), kind=run_gui.Usage)
+    said = planned(root, {"tools": GOOD_VERSION}, "--launcher", str(tools), kind=run_gui.Usage)
     check(isinstance(said, str) and said == f"run-gui: --launcher tools/vehicle-sil/bin/{NAME} is not in a build directory of this "
           "repository, so there is no example next to it. Give the configuration to show: scripts/run-gui.py --launcher "
           f"tools/vehicle-sil/bin/{NAME} <simulation.yaml>", f"a launcher outside a build directory, no configuration ({said})")
-    result = planned(root, {"tools": ALL}, "--launcher", str(tools), str(mine))
+    result = planned(root, {"tools": GOOD_VERSION}, "--launcher", str(tools), str(mine))
     check(isinstance(result, tuple) and result[0][-1] == str(mine), f"that launcher with a configuration ({result})")
 
 
@@ -190,7 +279,7 @@ def test_everything_missing_is_said_at_once(root: Path) -> None:
     def no_uv() -> str:
         raise run_gui.Missing("uv is not on the PATH")
 
-    said = planned(root, {"linux-gcc-control": ALL}, uv=no_uv, kind=run_gui.Missing)
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, uv=no_uv, kind=run_gui.Missing)
     check(isinstance(said, str) and "run-gui: the screen is not built (gui/web/dist/browser/index.html is not there)" in said
           and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said and "cd gui/web" not in said,
           f"the screen is not built: commands that leave the directory as it is ({said})")
@@ -200,14 +289,14 @@ def test_everything_missing_is_said_at_once(root: Path) -> None:
           f"--launcher that is not there, and the screen ({said})")
     # Screen built, but timeline bundle missing: still reports the build command hint.
     touch(root / "gui" / "web" / "dist" / "browser" / "index.html")
-    said = planned(root, {"linux-gcc-control": ALL}, kind=run_gui.Missing)
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
     check(isinstance(said, str)
           and "run-gui: the timeline viewer is not built (build/gui-timeline/vehicle-sil-timeline.js is not there)" in said
           and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
           f"missing timeline bundle says how to build it ({said})")
     # uv alone has no command to type: no line about the directory, even from elsewhere.
     web(root)
-    said = planned(root, {"linux-gcc-control": ALL}, uv=no_uv, cwd=root / "build", kind=run_gui.Missing)
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, uv=no_uv, cwd=root / "build", kind=run_gui.Missing)
     check(said == "run-gui: uv is not on the PATH", f"only uv is missing, from another directory ({said})")
 
 
@@ -217,9 +306,9 @@ def test_windows_launcher_without_exe(root: Path) -> None:
     exe = touch(root / "build" / "windows-mingw-debug" / "tools" / "launch" / "vehicle_sil_launch.exe")
     mine = touch(root / "mine" / "simulation.yaml")
     given = str(exe.with_suffix(""))
-    result = planned(root, {"windows-mingw-debug": ALL}, "--launcher", given, str(mine), windows=True)
+    result = planned(root, {"windows-mingw-debug": GOOD_VERSION}, "--launcher", given, str(mine), windows=True)
     check(isinstance(result, tuple) and result[0][6] == str(exe), f"Windows: the .exe of the given name ({result})")
-    said = planned(root, {"windows-mingw-debug": ALL}, "--launcher", given, str(mine), windows=False, kind=run_gui.Usage)
+    said = planned(root, {"windows-mingw-debug": GOOD_VERSION}, "--launcher", given, str(mine), windows=False, kind=run_gui.Usage)
     check(isinstance(said, str) and "no such file" in said, f"elsewhere the name is taken as given ({said})")
 
 
@@ -242,15 +331,16 @@ def test_command_line(root: Path) -> None:
     # Auto-discovery with only non-control builds exits 1 (Missing); explicit --launcher without control exits 2 (Usage).
     web(root)
     debug_l = build(root, "linux-gcc-debug")
+    no_ctrl = ver([f for f in ALL if f != "control-server"])
     err_miss, out_miss = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out_miss), contextlib.redirect_stderr(err_miss):
-        code_miss = run_gui.main(["--dry-run"], root, probe=lambda launcher: ["events"], uv=lambda: "/bin/uv")
-    check(code_miss == 1 and out_miss.getvalue() == "" and "missing feature 'control-server'" in err_miss.getvalue(),
+        code_miss = run_gui.main(["--dry-run"], root, probe=lambda launcher: no_ctrl, uv=lambda: "/bin/uv")
+    check(code_miss == 1 and out_miss.getvalue() == "" and "missing required feature 'control-server'" in err_miss.getvalue(),
           f"auto-discovery without control exits 1 with empty stdout ({code_miss}: {err_miss.getvalue()})")
     err_explicit, out_explicit = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out_explicit), contextlib.redirect_stderr(err_explicit):
         code_explicit = run_gui.main(["--dry-run", "--launcher", str(debug_l)], root,
-                                     probe=lambda launcher: ["events"], uv=lambda: "/bin/uv")
+                                     probe=lambda launcher: no_ctrl, uv=lambda: "/bin/uv")
     check(code_explicit == 2 and out_explicit.getvalue() == ""
           and "built without the Control Server" in err_explicit.getvalue(),
           f"explicit --launcher without control exits 2 with empty stdout ({code_explicit}: {err_explicit.getvalue()})")
@@ -258,18 +348,19 @@ def test_command_line(root: Path) -> None:
     build(root, "linux-gcc-control")
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        code = run_gui.main(["--dry-run"], root, probe=lambda launcher: ALL if "control" in str(launcher) else ["events"],
+        code = run_gui.main(["--dry-run"], root,
+                            probe=lambda launcher: GOOD_VERSION if "control" in str(launcher) else no_ctrl,
                             uv=lambda: "/bin/uv")
     check(code == 0 and "run-gui: would run: /bin/uv run --project " in err.getvalue() and
           "run-gui: launcher build/linux-gcc-control/tools/launch/" in err.getvalue(), f"--dry-run ({code}: {err.getvalue()})")
     # --no-auth is forwarded to vehicle-sil-gui only when given.
-    default_plan = planned(root, {"linux-gcc-control": ALL})
-    no_auth_plan = planned(root, {"linux-gcc-control": ALL}, "--no-auth")
+    default_plan = planned(root, {"linux-gcc-control": GOOD_VERSION})
+    no_auth_plan = planned(root, {"linux-gcc-control": GOOD_VERSION}, "--no-auth")
     check(isinstance(default_plan, tuple) and "--no-auth" not in default_plan[0],
           f"default omits --no-auth ({default_plan})")
     check(isinstance(no_auth_plan, tuple) and "--no-auth" in no_auth_plan[0],
           f"--no-auth is forwarded ({no_auth_plan})")
-    ext_plan = planned(root, {"linux-gcc-control": ALL}, "--external-registry", "silkit://127.0.0.1:18500")
+    ext_plan = planned(root, {"linux-gcc-control": GOOD_VERSION}, "--external-registry", "silkit://127.0.0.1:18500")
     check(
         isinstance(ext_plan, tuple)
         and "--external-registry" in ext_plan[0]
@@ -277,10 +368,10 @@ def test_command_line(root: Path) -> None:
         and ext_plan[0][-1].endswith("simulation.live.yaml"),
         f"--external-registry is forwarded before config ({ext_plan})",
     )
-    bad_ext = planned(root, {"linux-gcc-control": ALL}, "--external-registry", "silkit://0.0.0.0:8500", kind=run_gui.Usage)
+    bad_ext = planned(root, {"linux-gcc-control": GOOD_VERSION}, "--external-registry", "silkit://0.0.0.0:8500", kind=run_gui.Usage)
     check(isinstance(bad_ext, str) and "loopback address" in bad_ext,
           f"non-loopback --external-registry is Usage ({bad_ext})")
-    bad_port = planned(root, {"linux-gcc-control": ALL}, "--external-registry", "silkit://127.0.0.1:0", kind=run_gui.Usage)
+    bad_port = planned(root, {"linux-gcc-control": GOOD_VERSION}, "--external-registry", "silkit://127.0.0.1:0", kind=run_gui.Usage)
     check(isinstance(bad_port, str) and "silkit://<loopback-host>:<port>" in bad_port,
           f"port 0 --external-registry is Usage ({bad_port})")
 
@@ -295,7 +386,7 @@ def test_bridges_of_the_build_go_on_path(root: Path) -> None:
     touch(bridges / "vector-xl" / f"vehicle_sil_vector_xl_bridge{exe}")
     touch(bridges / "ethernet" / f"vehicle_sil_ethernet_bridge{exe}")
     (bridges / "socketcan").mkdir()  # configured, but the bridge is not built here
-    result = planned(root, {"windows-mingw-control": ALL})
+    result = planned(root, {"windows-mingw-control": GOOD_VERSION})
     check(isinstance(result, tuple) and result[2] == [bridges / "vector-xl", bridges / "ethernet"],
           f"the directories of the built bridges, in a fixed order ({result})")
     check(isinstance(result, tuple) and result[1][1] == "bridges of the build on PATH (for --connect): "
@@ -304,7 +395,7 @@ def test_bridges_of_the_build_go_on_path(root: Path) -> None:
     # A launcher outside a build (the tools archive has the bridges next to it): nothing to add.
     tools = touch(root / "tools" / "bin" / NAME)
     config = touch(root / "my" / "simulation.yaml")
-    result = planned(root, {root.name: ALL}, "--launcher", str(tools), str(config))
+    result = planned(root, {root.name: GOOD_VERSION}, "--launcher", str(tools), str(config))
     check(isinstance(result, tuple) and result[2] == [], f"a launcher outside a build: nothing for PATH ({result})")
     # main() hands the PATH to the server it starts.
     seen: dict[str, str] = {}
@@ -329,7 +420,7 @@ def test_bridges_of_the_build_go_on_path(root: Path) -> None:
     real_execve, run_gui.os.execve = run_gui.os.execve, execve
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            run_gui.main([], root, probe=lambda launcher: ALL, uv=lambda: "/bin/uv")
+            run_gui.main([], root, probe=lambda launcher: GOOD_VERSION, uv=lambda: "/bin/uv")
     finally:
         run_gui.subprocess.Popen, run_gui.os.execve = popen, real_execve
     check(seen.get("path", "").split(os.pathsep)[:2] == [str(bridges / "vector-xl"), str(bridges / "ethernet")],
@@ -337,29 +428,65 @@ def test_bridges_of_the_build_go_on_path(root: Path) -> None:
 
 
 def test_features_of(root: Path) -> None:
-    feats, reason = run_gui.probe_launcher(root / "no-such-launcher")
-    check(feats is None and reason is not None and "cannot execute" in reason,
-          f"a launcher that cannot be run reports cannot execute ({feats}, {reason})")
+    import json as _json
+
+    version, reason = run_gui.probe_launcher(root / "no-such-launcher")
+    check(version is None and reason is not None and "cannot execute" in reason,
+          f"a launcher that cannot be run reports cannot execute ({version}, {reason})")
     check(run_gui.features_of(root / "no-such-launcher") is None, "a launcher that cannot be run has no features")
     if os.name == "nt":
         return  # (a made-up launcher is a shell script)
     fake = root / "vehicle_sil_launch"
     fake.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
     fake.chmod(0o644)
-    feats, reason = run_gui.probe_launcher(fake)
-    check(feats is None and reason is not None and "cannot execute" in reason,
-          f"non-executable launcher reports cannot execute ({feats}, {reason})")
-    fake.write_text('#!/bin/sh\necho \'{"vehicle_sil_launch": 1, "features": ["events", "control-server"]}\'\n', encoding="utf-8")
+    version, reason = run_gui.probe_launcher(fake)
+    check(version is None and reason is not None and "cannot execute" in reason,
+          f"non-executable launcher reports cannot execute ({version}, {reason})")
+    good_json = _json.dumps(GOOD_VERSION)
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' '{good_json}'\n", encoding="utf-8")
     fake.chmod(0o755)
-    check(run_gui.features_of(fake) == ["events", "control-server"], "the features of version --json")
+    check(run_gui.features_of(fake) == ALL, "the features of a compatible version --json")
+    # Real subprocess probe rejects older vehicle_sil version even when control-server is present.
+    old_json = _json.dumps(ver(ALL, product="0.11.0"))
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' '{old_json}'\n", encoding="utf-8")
+    version, reason = run_gui.probe_launcher(fake)
+    check(version is None and reason is not None and "version mismatch" in reason and "0.11.0" in reason,
+          f"older version launcher reports version mismatch ({version}, {reason})")
+    # Real subprocess probe rejects missing non-control required feature.
+    missing_feat_json = _json.dumps(ver([f for f in ALL if f != "request"]))
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' '{missing_feat_json}'\n", encoding="utf-8")
+    version, reason = run_gui.probe_launcher(fake)
+    check(version is None and reason is not None and "request" in reason,
+          f"launcher missing required feature reports it ({version}, {reason})")
+    # Real subprocess probe rejects wrong schema number.
+    bad_schema_json = _json.dumps(ver(ALL, schema=2))
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' '{bad_schema_json}'\n", encoding="utf-8")
+    version, reason = run_gui.probe_launcher(fake)
+    check(version is None and reason is not None and "vehicle_sil_launch v1" in reason,
+          f"wrong schema reports vehicle_sil_launch v1 ({version}, {reason})")
     fake.write_text("#!/bin/sh\necho nonsense\n", encoding="utf-8")
-    feats, reason = run_gui.probe_launcher(fake)
-    check(feats is None and reason is not None and "invalid JSON" in reason,
-          f"output that is not the version's JSON reports invalid JSON ({feats}, {reason})")
+    version, reason = run_gui.probe_launcher(fake)
+    check(version is None and reason is not None and "invalid JSON" in reason,
+          f"output that is not the version's JSON reports invalid JSON ({version}, {reason})")
     fake.write_text("#!/bin/sh\nexit 4\n", encoding="utf-8")
-    feats, reason = run_gui.probe_launcher(fake)
-    check(feats is None and reason is not None and "exit 4" in reason,
-          f"a launcher that fails reports exit code ({feats}, {reason})")
+    version, reason = run_gui.probe_launcher(fake)
+    check(version is None and reason is not None and "exit 4" in reason,
+          f"a launcher that fails reports exit code ({version}, {reason})")
+    # End-to-end auto-discovery with real executable scripts: newer old-version vs older current-version.
+    e2e_root = root / "e2e_real_probe"
+    web(e2e_root)
+    old_exe = build(e2e_root, "newer-old-ver", age_s=0)
+    old_exe.write_text(f"#!/bin/sh\nprintf '%s\\n' '{old_json}'\n", encoding="utf-8")
+    old_exe.chmod(0o755)
+    cur_exe = build(e2e_root, "older-cur-ver", age_s=120)
+    cur_exe.write_text(f"#!/bin/sh\nprintf '%s\\n' '{good_json}'\n", encoding="utf-8")
+    cur_exe.chmod(0o755)
+    old_t = cur_exe.stat().st_mtime - 120
+    os.utime(cur_exe, (old_t, old_t))
+    e2e_cmd, _, _ = run_gui.plan(arguments(), e2e_root, uv=lambda: "/bin/uv", cwd=e2e_root, windows=False)
+    check(e2e_cmd[e2e_cmd.index("--launcher") + 1] == str(cur_exe)
+          and e2e_cmd[-1] == str(e2e_root / "build" / "older-cur-ver" / "examples" / "ecu_main" / "simulation.live.yaml"),
+          f"real probe auto-discovery picks older-cur-ver and its example ({e2e_cmd})")
     # Linux-runnable os.name == 'nt' branch check: main() uses subprocess.Popen instead of os.execve.
     web(root)
     build(root, "windows-mingw-control")
@@ -380,14 +507,14 @@ def test_features_of(root: Path) -> None:
 
     real_name, real_popen, real_execve = run_gui.os.name, run_gui.subprocess.Popen, run_gui.os.execve
     real_plan = run_gui.plan
-    planned_args = real_plan(arguments(), root, probe=lambda launcher: ALL, uv=lambda: "/bin/uv", cwd=root, windows=True)
+    planned_args = real_plan(arguments(), root, probe=lambda launcher: GOOD_VERSION, uv=lambda: "/bin/uv", cwd=root, windows=True)
     run_gui.os.name = "nt"
     run_gui.plan = lambda *a, **kw: planned_args
     run_gui.subprocess.Popen = NtServer
     run_gui.os.execve = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("execve must not run on nt"))
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            rc_nt = run_gui.main([], root, probe=lambda launcher: ALL, uv=lambda: "/bin/uv")
+            rc_nt = run_gui.main([], root, probe=lambda launcher: GOOD_VERSION, uv=lambda: "/bin/uv")
     finally:
         run_gui.os.name, run_gui.plan = real_name, real_plan
         run_gui.subprocess.Popen, run_gui.os.execve = real_popen, real_execve
@@ -396,7 +523,9 @@ def test_features_of(root: Path) -> None:
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
-        for test in (test_takes_the_newest_launcher_with_the_control_server, test_nothing_built, test_no_control_server,
+        for test in (test_takes_the_newest_launcher_with_the_control_server,
+                     test_skips_newer_incompatible_version_and_missing_features_and_dangling_symlinks,
+                     test_nothing_built, test_no_control_server,
                      test_example_not_built, test_everything_missing_is_said_at_once, test_windows_launcher_without_exe,
                      test_command_line, test_bridges_of_the_build_go_on_path, test_features_of):
             d = Path(tmp).resolve() / test.__name__

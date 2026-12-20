@@ -159,14 +159,17 @@ class ServeRuntime:
         resident = self._resident
         return resident is not None and not resident.once and self._reusable(resident, config)
 
+    def _resident_matches_launcher(self, resident: _Resident) -> bool:
+        return (
+            self._launcher.usable
+            and resident.launcher_stamp is not None
+            and resident.launcher_stamp == self._launcher.stamp
+        )
+
     def _reusable(self, resident: _Resident, config: str) -> bool:
         """An idle resident of this config, started from the launcher file as it is now (a launcher replaced since,
         which the next probe checks again, is not reused)."""
-        return (
-            self._launcher.usable
-            and resident.is_reusable(config)
-            and resident.launcher_stamp == self._launcher.stamp
-        )
+        return resident.is_reusable(config) and self._resident_matches_launcher(resident)
 
     def execution_status(self) -> dict | None:
         for resident in (self._active_resident, self._resident):
@@ -199,7 +202,7 @@ class ServeRuntime:
             and resident.is_visible_for_status()
             and (
                 resident.current_run is not None
-                or (self._launcher.usable and resident.launcher_stamp == self._launcher.stamp)
+                or self._resident_matches_launcher(resident)
             )
         )
         return project_runtime_status(
@@ -242,7 +245,7 @@ class ServeRuntime:
             and resident.current_run is None
             and resident.pending_run is None
             and not self._lock.locked()
-            and (not self._launcher.usable or resident.launcher_stamp != self._launcher.stamp)
+            and not self._resident_matches_launcher(resident)
         ):
             resident.ending = True
             try:

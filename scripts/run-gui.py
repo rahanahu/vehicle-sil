@@ -23,17 +23,45 @@ task") leaves uv, the GUI server and a running simulation behind. A tool stops t
 from __future__ import annotations
 
 import argparse
+import importlib
 import ipaddress
 import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_launcher_compat() -> tuple[str, Any]:
+    """Load the stdlib-only launcher compatibility contract from vehicle_sil_gui."""
+    gui_src = str(ROOT / "gui" / "server" / "src")
+    added = gui_src not in sys.path
+    if added:
+        sys.path.insert(0, gui_src)
+    try:
+        pkg = importlib.import_module("vehicle_sil_gui")
+        compat = importlib.import_module("vehicle_sil_gui.launcher_compat")
+        return str(pkg.__version__), compat
+    finally:
+        if added:
+            try:
+                sys.path.remove(gui_src)
+            except ValueError:
+                pass
+
+
+GUI_VERSION, _COMPAT = _load_launcher_compat()
+REQUIRED_FEATURES = _COMPAT.REQUIRED_FEATURES
+check_version_payload = _COMPAT.check_version_payload
+concise_incompatibility = _COMPAT.concise_incompatibility
+features_from_version = _COMPAT.features_from_version
+
 WINDOWS = os.name == "nt" or sys.platform in ("msys", "cygwin")
 LAUNCHER = "vehicle_sil_launch.exe" if WINDOWS else "vehicle_sil_launch"
 EXAMPLE = Path("examples") / "ecu_main"
@@ -44,7 +72,8 @@ NAME = "run-gui"
 BRIDGES = (("vector-xl", "vehicle_sil_vector_xl_bridge"), ("ethernet", "vehicle_sil_ethernet_bridge"),
            ("socketcan", "vehicle_sil_socketcan_bridge"))
 
-Probe = Callable[[Path], "list[str] | None"]
+ProbeResult = tuple[dict[str, Any] | None, str | None]
+Probe = Callable[[Path], "ProbeResult | dict[str, Any] | None"]
 
 
 class Missing(Exception):
@@ -105,8 +134,11 @@ def _external_registry_uri_error(uri: str) -> str | None:
     return None
 
 
-def probe_launcher(launcher: Path) -> tuple[list[str] | None, str | None]:
-    """Run `<launcher> version --json` and return `(features, None)` or `(None, reason)`."""
+def probe_launcher(launcher: Path) -> ProbeResult:
+    """Run `<launcher> version --json` and check full GUI compatibility.
+
+    Returns `(version_dict, None)` when compatible, or `(None, reason)` when incompatible.
+    """
     try:
         proc = subprocess.run([str(launcher), "version", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -118,24 +150,54 @@ def probe_launcher(launcher: Path) -> tuple[list[str] | None, str | None]:
         return None, f"'version --json' failed (exit {proc.returncode})"
     try:
         payload = json.loads(proc.stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "'version --json' returned invalid JSON"
-    features = payload.get("features") if isinstance(payload, dict) else None
-    if not isinstance(features, list):
-        return None, "'version --json' did not report its features"
-    return [f for f in features if isinstance(f, str)], None
+    version, problems = check_version_payload(payload, launcher, expected_version=GUI_VERSION)
+    if problems:
+        return None, concise_incompatibility(version, problems, expected_version=GUI_VERSION)
+    return version, None
 
 
 def features_of(launcher: Path) -> list[str] | None:
-    """The features of `<launcher> version --json`, or None if it cannot be run or says something else."""
-    return probe_launcher(launcher)[0]
+    """The features of a compatible `<launcher> version --json`, or None if incompatible or unusable."""
+    version, reason = probe_launcher(launcher)
+    return features_from_version(version) if reason is None and version is not None else None
 
 
-def _probe_with_reason(launcher: Path, probe: Probe) -> tuple[list[str] | None, str | None]:
-    if probe is features_of:
+def _probe_candidate(launcher: Path, probe: Probe) -> ProbeResult:
+    """Evaluate `launcher` using `probe` against the shared GUI launcher compatibility contract."""
+    if probe is probe_launcher:
         return probe_launcher(launcher)
-    features = probe(launcher)
-    return (features, None) if features is not None else (None, "'version --json' failed")
+    res = probe(launcher)
+    if isinstance(res, tuple):
+        payload, reason = res
+        if reason is not None:
+            return None, reason
+        version, problems = check_version_payload(payload, launcher, expected_version=GUI_VERSION)
+        if problems:
+            return None, concise_incompatibility(version, problems, expected_version=GUI_VERSION)
+        return version, None
+    if res is None:
+        return None, "'version --json' failed"
+    version, problems = check_version_payload(res, launcher, expected_version=GUI_VERSION)
+    if problems:
+        return None, concise_incompatibility(version, problems, expected_version=GUI_VERSION)
+    return version, None
+
+
+def _candidate_launchers(root: Path, name: str) -> list[Path]:
+    """Regular `build/*/tools/launch/<name>` files ordered newest mtime_ns first, ignoring dangling symlinks."""
+    entries: list[tuple[int, str, Path]] = []
+    for path in root.glob(f"build/*/tools/launch/{name}"):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        entries.append((st.st_mtime_ns, path.as_posix(), path))
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [path for _, _, path in entries]
 
 
 def shown(path: Path, root: Path) -> str:
@@ -160,24 +222,23 @@ def build_commands(windows: bool = WINDOWS) -> str:
             "downloads and builds gRPC, which takes a while)")
 
 
-def find_launcher(root: Path, probe: Probe = features_of, name: str = LAUNCHER, windows: bool = WINDOWS) -> Path:
-    """The newest build/*/tools/launch/vehicle_sil_launch that has the Control Server."""
-    found = sorted(root.glob(f"build/*/tools/launch/{name}"), key=lambda p: p.stat().st_mtime, reverse=True)
-    without: list[str] = []
+def find_launcher(root: Path, probe: Probe = probe_launcher, name: str = LAUNCHER, windows: bool = WINDOWS) -> Path:
+    """The newest build/*/tools/launch/vehicle_sil_launch that matches this GUI version and all required features."""
+    found = _candidate_launchers(root, name)
+    rejected: list[str] = []
     for launcher in found:
-        features, detail = _probe_with_reason(launcher, probe)
-        if features is not None and CONTROL in features:
+        version, reason = _probe_candidate(launcher, probe)
+        if version is not None and reason is None:
             return launcher
-        without.append(f"  {shown(launcher, root)}: " + (
-            f"built without the Control Server (missing feature '{CONTROL}')"
-            if features is not None else (detail or "'version --json' failed")
-        ))
+        rejected.append(f"  {shown(launcher, root)}: {reason or 'incompatible launcher'}")
     if not found:
         raise Missing(f"no {name} under build/: nothing is built yet. Build with the Control Server (the GUI requires "
                       f"it to control runs and ECU variables), then run this again:\n{build_commands(windows)}")
-    raise Missing(f"no {name} with the Control Server under build/ (the GUI requires the '{CONTROL}' feature). "
-                  "Found:\n" + "\n".join(without) + "\nBuild one with the Control Server, then run this "
-                  f"again:\n{build_commands(windows)}")
+    raise Missing(
+        f"no compatible {name} under build/ (this GUI requires vehicle-sil {GUI_VERSION} with all required features "
+        f"including '{CONTROL}'). Found:\n" + "\n".join(rejected) +
+        f"\nBuild a matching launcher with the Control Server, then run this again:\n{build_commands(windows)}"
+    )
 
 
 def find_config(launcher: Path, root: Path) -> Path:
@@ -231,7 +292,7 @@ def find_uv() -> str:
     return uv
 
 
-def plan(args: argparse.Namespace, root: Path = ROOT, probe: Probe = features_of, uv: Callable[[], str] = find_uv,
+def plan(args: argparse.Namespace, root: Path = ROOT, probe: Probe = probe_launcher, uv: Callable[[], str] = find_uv,
          cwd: Path | None = None, windows: bool = WINDOWS) -> tuple[list[str], list[str], list[Path]]:
     """The command to run, the lines to say first and the directories to put first on its PATH (the bridges of
     the launcher's build). Raises Missing with everything that is not there, or Usage (with the same text) when
@@ -259,24 +320,14 @@ def plan(args: argparse.Namespace, root: Path = ROOT, probe: Probe = features_of
             )
             launcher = None
         else:
-            features, detail = _probe_with_reason(launcher, probe)
-            if features is None:
+            version, reason = _probe_candidate(launcher, probe)
+            if version is None or reason is not None:
                 usage = True
-                reason = detail or "'version --json' did not report its features"
                 problems.append(
-                    f"--launcher {args.launcher}: {reason}. "
-                    "Give a working vehicle_sil_launch built with the Control Server (or leave --launcher out to "
-                    f"let this script look under build/):\n{build_commands(windows)}"
-                )
-                launcher = None
-            elif CONTROL not in features:
-                usage = True
-                reported = ", ".join(features) if features else "none"
-                problems.append(
-                    f"--launcher {args.launcher}: built without the Control Server (missing required feature "
-                    f"'{CONTROL}'; reported features: {reported}). The GUI requires a launcher built with the "
-                    "Control Server; build one and pass it with --launcher (or omit --launcher to look under "
-                    f"build/):\n{build_commands(windows)}"
+                    f"--launcher {args.launcher}: {reason or 'incompatible launcher'}. "
+                    f"The GUI requires a vehicle-sil {GUI_VERSION} launcher with the Control Server; "
+                    "build one and pass it with --launcher (or omit --launcher to look under build/):\n"
+                    f"{build_commands(windows)}"
                 )
                 launcher = None
     else:
@@ -365,7 +416,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str], root: Path = ROOT, probe: Probe = features_of, uv: Callable[[], str] = find_uv) -> int:
+def main(argv: list[str], root: Path = ROOT, probe: Probe = probe_launcher, uv: Callable[[], str] = find_uv) -> int:
     args = parse(argv)
     try:
         command, notes, path = plan(args, root, probe, uv)

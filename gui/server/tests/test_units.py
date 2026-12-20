@@ -1762,11 +1762,12 @@ def test_serve_runtime_projected_status_covers_all_cpp_launcher_states(tmp_path:
 
     launcher = Launcher(Path("vehicle_sil_launch"))
     launcher.usable = True
+    launcher._stamp = (1, 1)
     rt = ServeRuntime(launcher, cwd=tmp_path)
     assert rt.status() == {"mode": "hot", "state": "idle", "config": None, "reason": None, "message": None}
 
     fake_proc = SimpleNamespace(returncode=None, pid=1234, stdin=None, stdout=None, stderr=None)
-    res = _Resident(config="a.yaml", proc=fake_proc, credentials=None, token=None)  # type: ignore[arg-type]
+    res = _Resident(config="a.yaml", proc=fake_proc, credentials=None, token=None, launcher_stamp=(1, 1))  # type: ignore[arg-type]
     rt._resident = res
 
     for cpp_state, expected_state, expected_cfg in (

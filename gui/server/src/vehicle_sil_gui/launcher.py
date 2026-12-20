@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import json
 import os
 import re
 import shutil
@@ -29,20 +28,17 @@ from vehicle_sil_control.protocol import (
 )
 
 from . import __version__, process
+from .launcher_compat import (
+    LAUNCHER_NAME,
+    REQUIRED_FEATURES,
+    check_version_output,
+    features_from_version,
+)
 from .preflight import StartupError, launcher_steps
 
-LAUNCHER_NAME = "vehicle_sil_launch"
 ENV_VARIABLE = "VEHICLE_SIL_LAUNCH"
-# `request`: run --request and check --request read the run's intent from a file (schema/run-request.schema.json), which
-# is how this server gives the launcher everything that the browser chose. `time-commands`, `stdin-run-until` and
-# `state`: the time commands (with their `id`) that the server writes to the launcher's input, and the `state` event
-# that says what it accepts now. `speed` and `start-paused`: the run's speed and its start paused; `scenario` and
-# `manual-participants`: the scenario runs and the manual participants. `control-server`: run --control and the
-# control_server event, where the ECUs' variables are read and written (the GUI server has no mode without them).
-# Every launcher of the same version has all of them, so the server does not ask per run; a launcher without one is refused when the server starts (and when the launcher is replaced).
-REQUIRED_FEATURES = ("events", "stdin-commands", "request", "time-commands", "stdin-run-until", "state",
-                     "speed", "start-paused", "scenario", "manual-participants", "control-server")
 VERSION_TIMEOUT_S = 10
+_MAX_PROBE_ATTEMPTS = 2
 # Shared numeric bounds (SPEED_MIN, SPEED_MAX, STEP_MS_MAX) are imported from vehicle_sil_control.protocol
 # and verified against schema/simulation.schema.json and schema/run-request.schema.json by unit tests.
 # The control links (the launcher's side of the ECUs' variables): the event that says, once per started participant
@@ -117,6 +113,28 @@ class LauncherNotFound(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class ProbeResult:
+    """Atomic completed outcome of probing a launcher file, paired with its cacheable OS identity."""
+
+    stamp: tuple | None
+    version: dict | None
+    problems: tuple[dict, ...]
+    usable: bool
+
+
+def _stat_identity(st: os.stat_result) -> tuple[tuple[int, ...] | None, tuple[int, ...]]:
+    """Return `(cache_key, change_token)` from `os.stat()`.
+
+    Uses OS file identity `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns, st_mode)` when
+    `st_ino != 0` (POSIX inode / Windows NTFS file index) so same-size, same-mtime replacements
+    and metadata changes are detected. When `st_ino == 0` (filesystems without reliable file IDs),
+    `cache_key` is None so every probe re-verifies the file on disk.
+    """
+    token = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
+    return (token if st.st_ino else None), token
+
+
 @dataclass
 class Launcher:
     path: Path
@@ -136,8 +154,7 @@ class Launcher:
 
     @property
     def features(self) -> list[str]:
-        f = (self.version or {}).get("features")
-        return [x for x in f if isinstance(x, str)] if isinstance(f, list) else []
+        return features_from_version(self.version)
 
     @property
     def stamp(self) -> tuple | None:
@@ -153,68 +170,107 @@ class Launcher:
             await self._probe()
 
     async def _probe(self) -> None:
-        try:
-            st = self.path.stat()
-            stamp = (st.st_mtime_ns, st.st_size)
-        except OSError as e:
-            self._set(None, [{"code": "launcher-missing",
-                              "message": f"{self.path} cannot be read any more ({e.strerror}): build it again, "
-                                         "or start the GUI with --launcher <path>"}])
-            self._stamp = None
-            return
-        if stamp == self._stamp:
-            return
-        self._stamp = stamp  # under the lock: no one sees the new stamp before the answer below
-        try:
-            code, out, err = await process.run_to_end(self.prefix + ["version", "--json"], cwd=None,
-                                                      timeout_s=VERSION_TIMEOUT_S, track=self.track)
-        except TimeoutError:
-            self._set(None, [{"code": "launcher-version",
-                              "message": f"{self.path} version --json did not answer in {VERSION_TIMEOUT_S} s: "
-                                         f"check that it is {LAUNCHER_NAME} and that it runs"}])
-            return
-        except OSError as e:
-            self._set(None, [{"code": "launcher-not-executable",
-                              "message": f"{self.path} cannot be started ({e.strerror or e}): it is not an "
-                                         f"executable {LAUNCHER_NAME} for this computer (or this user may not run "
-                                         "it)"}])
-            return
-        try:
-            version = json.loads(out)
-        except (ValueError, RecursionError):
-            version = None
-        last = err.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
-        if code != 0:
-            self._set(None, [{"code": "launcher-version",
-                              "message": f"{self.path} version --json failed (exit code {code}"
-                                         f"{': ' + last[0] if last[0] else ''}): this {LAUNCHER_NAME} is older "
-                                         "than this GUI, or not a launcher"}])
-            return
-        if not isinstance(version, dict) or version.get("vehicle_sil_launch") != 1 \
-                or not isinstance(version.get("features"), list):
-            self._set(None, [{"code": "launcher-malformed",
-                              "message": f"{self.path} version --json did not write the version object of "
-                                         f"{LAUNCHER_NAME} (vehicle_sil_launch: 1 with its features): it is not "
-                                         "a launcher of this GUI"}])
-            return
-        self.version = version
-        theirs = version.get("vehicle_sil")
-        if theirs != __version__:  # in full, pre-release included
-            self._set(version, [{"code": "launcher-version-mismatch",
-                                 "message": f"this {LAUNCHER_NAME} ({self.path}) is vehicle-sil {theirs}, this GUI is "
-                                            f"{__version__}: use the {LAUNCHER_NAME} of the same version"}])
-            return
-        missing = [f for f in REQUIRED_FEATURES if f not in self.features]
-        self._set(version, [{"code": "missing-feature",
-                             "message": f"{self.path} has no '{f}' (its features: "
-                                        f"{', '.join(self.features) or 'none'}): this {LAUNCHER_NAME} is not "
-                                        f"the version of this GUI; use the {LAUNCHER_NAME} of the same "
-                                        "vehicle-sil version"} for f in missing])
+        for _attempt in range(_MAX_PROBE_ATTEMPTS):
+            try:
+                cache_before, token_before = _stat_identity(self.path.stat())
+            except OSError as e:
+                self._commit(ProbeResult(
+                    stamp=None,
+                    version=None,
+                    problems=({
+                        "code": "launcher-missing",
+                        "message": (
+                            f"{self.path} cannot be read any more ({e.strerror}): build it again, "
+                            "or start the GUI with --launcher <path>"
+                        ),
+                    },),
+                    usable=False,
+                ))
+                return
+            if cache_before is not None and cache_before == self._stamp:
+                return
+            # Clear stale cached state before spawning so cancellation never leaves a previous file's
+            # usable=True behind, and never pre-record the new file's stamp before the probe finishes.
+            self._commit(ProbeResult(stamp=None, version=None, problems=(), usable=False))
+            try:
+                code, out, err = await process.run_to_end(
+                    self.prefix + ["version", "--json"],
+                    cwd=None,
+                    timeout_s=VERSION_TIMEOUT_S,
+                    track=self.track,
+                )
+            except TimeoutError:
+                result = ProbeResult(
+                    stamp=None,
+                    version=None,
+                    problems=({
+                        "code": "launcher-version",
+                        "message": (
+                            f"{self.path} version --json did not answer in {VERSION_TIMEOUT_S} s: "
+                            f"check that it is {LAUNCHER_NAME} and that it runs"
+                        ),
+                    },),
+                    usable=False,
+                )
+            except OSError as e:
+                result = ProbeResult(
+                    stamp=None,
+                    version=None,
+                    problems=({
+                        "code": "launcher-not-executable",
+                        "message": (
+                            f"{self.path} cannot be started ({e.strerror or e}): it is not an "
+                            f"executable {LAUNCHER_NAME} for this computer (or this user may not run it)"
+                        ),
+                    },),
+                    usable=False,
+                )
+            else:
+                version, problems = check_version_output(code, out, err, self.path)
+                result = ProbeResult(
+                    stamp=cache_before,
+                    version=version,
+                    problems=tuple(problems),
+                    usable=not problems,
+                )
 
-    def _set(self, version: dict | None, problems: list[dict]) -> None:
-        self.version = version
-        self.problems = problems
-        self.usable = not problems
+            try:
+                cache_after, token_after = _stat_identity(self.path.stat())
+            except OSError as e:
+                self._commit(ProbeResult(
+                    stamp=None,
+                    version=None,
+                    problems=({
+                        "code": "launcher-missing",
+                        "message": (
+                            f"{self.path} cannot be read any more ({e.strerror}): build it again, "
+                            "or start the GUI with --launcher <path>"
+                        ),
+                    },),
+                    usable=False,
+                ))
+                return
+            if token_after == token_before and cache_after == cache_before:
+                self._commit(result)
+                return
+
+        self._commit(ProbeResult(
+            stamp=None,
+            version=None,
+            problems=({
+                "code": "launcher-changed",
+                "message": (
+                    f"{self.path} changed while it was being checked: try again once the build or update finishes"
+                ),
+            },),
+            usable=False,
+        ))
+
+    def _commit(self, result: ProbeResult) -> None:
+        self._stamp = result.stamp
+        self.version = result.version
+        self.problems = list(result.problems)
+        self.usable = result.usable
 
 
     def startup_error(self) -> StartupError:

@@ -332,6 +332,13 @@ def _default_control_stubs() -> Path | None:
     return out
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _session_control_stubs() -> None:
+    """Bind one consistent Control API stub set per pytest worker before any test calls control.load()."""
+    if "VEHICLE_SIL_CONTROL_STUBS" not in os.environ and (stubs := _default_control_stubs()) is not None:
+        os.environ["VEHICLE_SIL_CONTROL_STUBS"] = str(stubs)
+
+
 @pytest.fixture(scope="session")
 def control_stubs() -> Path:
     """The gRPC stubs of the Control API, made once for the tests that use the stand-in for the launcher's control

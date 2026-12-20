@@ -92,9 +92,45 @@ def environment() -> str:
 
 def python_steps(kind: str = "dependencies") -> list[str]:
     """What fixes the Python side here. kind: dependencies (a package is missing, too old or does not load),
-    generate (the stubs cannot be made from the proto file), stale-stubs (VEHICLE_SIL_CONTROL_STUBS is wrong), or
-    no-stubs (outside the repository, no stubs were given)."""
+    generate (the stubs cannot be made from the proto file), stale-stubs (VEHICLE_SIL_CONTROL_STUBS is wrong),
+    no-stubs (outside the repository, no stubs were given), stubs-conflict (another stub set is already loaded
+    in this Python process), or stubs-tempdir (cannot create temporary directory for generated stubs)."""
     env = environment()
+    if kind == "stubs-conflict":
+        steps = [
+            "start a new Python process (or restart vehicle-sil-gui) with VEHICLE_SIL_CONTROL_STUBS set to the "
+            "desired directory before importing vehicle_sil_control or vehicle_sil_gui",
+        ]
+        if env == "repository":
+            steps.append(
+                "or unset VEHICLE_SIL_CONTROL_STUBS in a new process so stubs are generated from this repository's "
+                "proto/ file"
+            )
+        elif env == "tools":
+            steps.append(
+                "or start the GUI with the wrapper of the tools archive (vehicle-sil-gui, vehicle-sil-gui.cmd)"
+            )
+        return steps
+    if kind == "stubs-tempdir":
+        tmp_var = "TEMP or TMP" if os.name == "nt" else "TMPDIR"
+        steps = [
+            f"free disk space or fix write permissions on the temporary directory (or set {tmp_var} to a writable "
+            "directory with free space)",
+        ]
+        if env == "repository":
+            steps.append(
+                "or generate the stubs once into a writable directory "
+                "(`uv run python -m vehicle_sil_control.generate --out <directory>`) and set "
+                "VEHICLE_SIL_CONTROL_STUBS to that directory"
+            )
+        elif env == "tools":
+            steps.append(
+                "start the GUI with the wrapper of the tools archive (vehicle-sil-gui, vehicle-sil-gui.cmd), "
+                "which uses the bundled stubs without creating a temporary directory"
+            )
+        else:
+            steps.append("or set VEHICLE_SIL_CONTROL_STUBS to a directory with pre-generated stubs")
+        return steps
     if env == "repository":
         if kind == "generate":
             return ["install grpcio-tools, which makes the Control API stubs from proto/: run `uv sync --locked` "

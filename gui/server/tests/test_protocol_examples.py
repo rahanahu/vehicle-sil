@@ -1265,12 +1265,23 @@ def test_errors_of_a_launcher_that_changed(tmp_path: Path, monkeypatch: pytest.M
     launcher.chmod(0o755)
     paths = {str(launcher): "/path/to/vehicle_sil_launch"}
     async def talk(c: Client) -> None:
+        from vehicle_sil_gui.launcher import Launcher as LauncherCls
+
         gui = c.gui
-        stat = launcher.stat()
-        launcher.chmod(0o644)  # not executable any more; same time and size, so not asked again
-        os.utime(launcher, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        real_probe = LauncherCls.probe
+        armed = True
+
+        async def chmod_after_probe(self: LauncherCls) -> None:
+            nonlocal armed
+            await real_probe(self)
+            if armed:
+                armed = False
+                launcher.chmod(0o644)  # became non-executable after probe succeeded
+
+        monkeypatch.setattr(LauncherCls, "probe", chmod_after_probe)
         req = {"file": "simulation.yaml"}
         status, body = await c.post("api/check", req)
+        monkeypatch.setattr(LauncherCls, "probe", real_probe)
         check_example("error-launcher-start", http("The launcher could not be started.", "POST", "api/check",
                                                    req, status, body), gui, paths)
         launcher.write_text(f"#!{sys.executable}\nimport json\n"
