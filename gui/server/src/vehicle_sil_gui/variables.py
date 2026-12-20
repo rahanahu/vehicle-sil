@@ -1405,7 +1405,9 @@ class Variables:
                 elif (time.time_epoch, time.now_ns) > (sk_epoch, sk_ns):
                     self._clear_settle_quarantine()
             if time.ended:
+                self._batch_reconcile_peers = None
                 self._reconcile_pending_peers = None
+                self._cancel_reconcile_rpc()
                 self._fail_initial("ended", None, "the simulation has ended")
                 self._batch_read_last = True
             elif time.paused and self.state == READY and not self._closed:
@@ -1545,7 +1547,6 @@ class Variables:
     def _reconcile_pass_stale(self, source: Source | None, start_gen: int) -> bool:
         return (
             source is None
-            or self._closed
             or self._closing
             or self._source_inactive()
             or self.source is not source
@@ -1555,6 +1556,10 @@ class Variables:
             or self._ending()
         )
 
+    def _cancel_reconcile_rpc(self) -> None:
+        if self._reconcile_rpc is not None and not self._reconcile_rpc.done():
+            self._reconcile_rpc.cancel()
+
     def _start_reconcile(self, peers: bool) -> None:
         if self._reconcile_pass_stale(self.source, self._connection_gen):
             return
@@ -1562,13 +1567,8 @@ class Variables:
         if self._reconciling is not None and not self._reconciling.done():
             # Interrupt only an in-flight RPC belonging to an obsolete generation or source so
             # the single runner advances immediately to the active generation without losing work.
-            if (
-                self._reconcile_active is not None
-                and self._reconcile_active != (self.source, self._connection_gen)
-                and self._reconcile_rpc is not None
-                and not self._reconcile_rpc.done()
-            ):
-                self._reconcile_rpc.cancel()
+            if self._reconcile_active is not None and self._reconcile_active != (self.source, self._connection_gen):
+                self._cancel_reconcile_rpc()
             return
         self._reconciling = asyncio.create_task(self._reconcile())
 
@@ -1679,7 +1679,9 @@ class Variables:
             self._synced = False
             self._epoch += 1
             self._connection_gen += 1
+            self._batch_reconcile_peers = None
             self._reconcile_pending_peers = None
+            self._cancel_reconcile_rpc()
             self._since_lost = set()
             ending = (self.time is not None and self.time.ended) or self._ending()
             for peer in self.peers.values():

@@ -190,14 +190,10 @@ function isSettledPeerState(state: string | undefined): boolean {
   return state !== undefined && state !== 'sent' && state !== 'queued' && state !== 'disconnected';
 }
 
-function peerStateRank(state: string): number {
-  if (isSettledPeerState(state)) return 3;
-  if (state === 'queued' || state === 'disconnected') return 2;
-  if (state === 'sent') return 1;
-  return 0;
-}
-
-function opStateRank(state: string): number {
+function peerStateRank(state: string | undefined): number {
+  if (!state) return 0;
+  if (isSettledPeerState(state)) return 4;
+  if (state === 'disconnected') return 3;
   if (state === 'queued') return 2;
   if (state === 'sent') return 1;
   return 0;
@@ -206,9 +202,10 @@ function opStateRank(state: string): number {
 /**
  * Monotonically merges two views of the same `(run_id, seq)` operation without rewinding `done: true`
  * to `done: false`, rewinding a settled/more-progressed peer state to an earlier state, or dropping
- * known peer entries. Prefers `preferred` (WebSocket) on ties.
+ * known peer entries. Derives top-level `done`/`state` from merged `peers` to match server
+ * `merge_operation` (`variables_ops.py`) and prefers `preferred` (WebSocket) on ties.
  */
-function mergeOperationView(
+export function mergeOperationView(
   preferred: OperationView | undefined | null,
   fallback: OperationView | undefined | null,
 ): OperationView | null {
@@ -227,14 +224,25 @@ function mergeOperationView(
       peers[name] = peerStateRank(a.state) >= peerStateRank(b.state) ? a : b;
     }
   }
-  const done = preferred.done || fallback.done;
-  const state = preferred.done
-    ? preferred.state
-    : fallback.done
-      ? fallback.state
-      : opStateRank(preferred.state) >= opStateRank(fallback.state)
+  const peerStates = Object.values(peers).map((p) => p.state);
+  const allPeersSettled = peerStates.length > 0 && peerStates.every(isSettledPeerState);
+  const done = preferred.done || fallback.done || allPeersSettled;
+  let state: string;
+  if (done) {
+    if (allPeersSettled) {
+      const first = peerStates[0]!;
+      state = peerStates.every((s) => s === first) ? first : 'mixed';
+    } else {
+      state = preferred.done ? preferred.state : fallback.state;
+    }
+  } else if (peerStates.length > 0) {
+    state = peerStates.includes('sent') ? 'sent' : 'queued';
+  } else {
+    state =
+      peerStateRank(preferred.state) >= peerStateRank(fallback.state)
         ? preferred.state
         : fallback.state;
+  }
   return {
     run_id: preferred.run_id,
     seq: preferred.seq,
@@ -440,10 +448,11 @@ export class WriteTracker {
           if (op.run_id !== activeSession) continue;
           const existing = this.preArrivedOps.get(op.seq);
           if (existing?.done) continue;
+          const merged = mergeOperationView(op, existing) ?? op;
           if (existing !== undefined) {
             this.preArrivedOps.delete(op.seq);
           }
-          this.preArrivedOps.set(op.seq, op);
+          this.preArrivedOps.set(op.seq, merged);
           while (this.preArrivedOps.size > MAX_PRE_ARRIVED_OPS) {
             const oldest = this.preArrivedOps.keys().next().value;
             if (oldest === undefined) break;

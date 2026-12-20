@@ -1273,6 +1273,37 @@ def test_reconcile_write_operation_recovery_state_machine() -> None:
         assert v3b.operations[1]["peers"]["A"]["applied_at_ms"] == 30
         await v3b.close()
 
+        # 3c. on_lost() cancels an obsolete in-flight reconcile RPC immediately even when NO reconnect arrives,
+        # and clears any same-batch _batch_reconcile_peers so no stale reconcile starts.
+        for fatal in (False, True):
+            src3c = _ReconcileSource()
+            never_gate = asyncio.Event()
+            e3c = asyncio.Event()
+            src3c.read_peers_entered.append(e3c)
+            src3c.peers_replies.append((never_gate, [_make_peer("A", 1, SCHEMA_A, connected=True)]))
+            v3c = Variables(f"r-rec-lost-cancel-{int(fatal)}", lambda _: None)
+            v3c.connect(src3c)
+            v3c.on_peers([_make_peer("A", 1, SCHEMA_A, connected=True)], [])
+            v3c.on_synced()
+            v3c.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
+            v3c.on_dropped()
+            await asyncio.wait_for(e3c.wait(), timeout=scaled(2.0))
+            runner3c = v3c._reconciling
+            rpc3c = v3c._reconcile_rpc
+            assert runner3c is not None and rpc3c is not None and not rpc3c.done()
+            with v3c.batch():
+                v3c.on_dropped()
+                v3c.on_lost("UNAVAILABLE: dropped without reconnect", fatal=fatal)
+            assert v3c._batch_reconcile_peers is None
+            assert v3c._reconcile_pending_peers is None
+            await asyncio.wait_for(runner3c, timeout=scaled(2.0))
+            assert runner3c.done() and rpc3c.done()
+            assert v3c._reconcile_rpc is None
+            assert src3c.cancelled_rpcs == 1
+            assert src3c.read_peers_calls == 1
+            assert src3c.read_op_calls == []
+            await v3c.close()
+
         # 4. Extra on_dropped during in-flight reconcile -> coalesced into one follow-up pass, single runner, no loop.
         src4 = _ReconcileSource()
         g4 = asyncio.Event()
@@ -1308,7 +1339,8 @@ def test_reconcile_write_operation_recovery_state_machine() -> None:
         assert v4.operations[1]["done"] is True and v4.operations[2]["done"] is True
         await v4.close()
 
-        # 5a. Run end via on_time(ended=True) during read_operation -> stale result not applied.
+        # 5a. Run end via on_time(ended=True) during read_operation -> cancels obsolete RPC immediately
+        # without waiting for the gate and leaves operation untouched.
         src5a = _ReconcileSource()
         g5a = asyncio.Event()
         e5a = asyncio.Event()
@@ -1322,10 +1354,13 @@ def test_reconcile_write_operation_recovery_state_machine() -> None:
         v5a.on_operations([OperationInfo(1, False, [TargetInfo("A", "queued")])])
         v5a.on_dropped()
         await asyncio.wait_for(e5a.wait(), timeout=scaled(2.0))
+        rpc5a = v5a._reconcile_rpc
+        assert rpc5a is not None and not rpc5a.done()
         v5a.on_time(TimeInfo(50_000_000, False, False, True))
-        g5a.set()
         assert v5a._reconciling is not None
         await asyncio.wait_for(v5a._reconciling, timeout=scaled(2.0))
+        assert rpc5a.done() and v5a._reconcile_rpc is None
+        assert src5a.cancelled_rpcs == 1
         assert v5a.operations[1]["done"] is False and v5a.operations[1]["state"] == "queued"
         await v5a.close()
 

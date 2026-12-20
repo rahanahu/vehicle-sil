@@ -1520,6 +1520,234 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
         });
         rig.http.expectNone('api/time');
       }
+
+      // 4. WS `queued` + HTTP `disconnected` -> preserves `disconnected` and `reason` (never rewound to `queued`)
+      {
+        const rig = await open();
+        const { startP, writeReq } = await stageTwoPeerRun(rig, 'r-ws-queued-http-disc');
+        await rig.deliver({
+          type: 'operation',
+          run_id: 'r-ws-queued-http-disc',
+          seq: 44,
+          state: 'sent',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'queued',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+            Receiver: {
+              state: 'sent',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        });
+        writeReq.flush({
+          run_id: 'r-ws-queued-http-disc',
+          operation: 44,
+          all_queued: false,
+          operation_record: {
+            seq: 44,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: {
+                state: 'disconnected',
+                applied_at_ms: null,
+                late: false,
+                reason: 'ECU dropped before step',
+                applied_writes: null,
+                failed_write: null,
+              },
+              Receiver: {
+                state: 'queued',
+                applied_at_ms: null,
+                late: false,
+                reason: null,
+                applied_writes: null,
+                failed_write: null,
+              },
+            },
+          },
+        });
+        const err = await startP;
+        expect(err).toMatchObject({
+          code: 'write-not-queued',
+          operation: {
+            seq: 44,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: { state: 'disconnected', reason: 'ECU dropped before step' },
+              Receiver: { state: 'queued' },
+            },
+          },
+        });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+      }
+
+      // 5. Complementary partial peer merges derive coherent top-level `done` and `state`
+      {
+        // 5a. {Engine: queued, Receiver: sent} + {Engine: sent, Receiver: queued} -> state: 'queued', done: false
+        const rig = await open();
+        const { startP, writeReq } = await stageTwoPeerRun(rig, 'r-comp-queued');
+        await rig.deliver({
+          type: 'operation',
+          run_id: 'r-comp-queued',
+          seq: 45,
+          state: 'sent',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'queued',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+            Receiver: {
+              state: 'sent',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        });
+        writeReq.flush({
+          run_id: 'r-comp-queued',
+          operation: 45,
+          all_queued: false,
+          operation_record: {
+            seq: 45,
+            state: 'sent',
+            done: false,
+            peers: {
+              Engine: {
+                state: 'sent',
+                applied_at_ms: null,
+                late: false,
+                reason: null,
+                applied_writes: null,
+                failed_write: null,
+              },
+              Receiver: {
+                state: 'queued',
+                applied_at_ms: null,
+                late: false,
+                reason: null,
+                applied_writes: null,
+                failed_write: null,
+              },
+            },
+          },
+        });
+        const err = await startP;
+        expect(err).toMatchObject({
+          code: 'write-not-queued',
+          operation: {
+            seq: 45,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: { state: 'queued' },
+              Receiver: { state: 'queued' },
+            },
+          },
+        });
+        rig.http.expectNone('api/time');
+      }
+
+      {
+        // 5b. {Engine: applied, Receiver: queued} + {Engine: queued, Receiver: rejected} -> done: true, state: 'mixed' (rejected via failedWriteError)
+        const rig = await open();
+        const { startP, writeReq } = await stageTwoPeerRun(rig, 'r-comp-mixed');
+        await rig.deliver({
+          type: 'operation',
+          run_id: 'r-comp-mixed',
+          seq: 46,
+          state: 'queued',
+          done: false,
+          peers: {
+            Engine: {
+              state: 'applied',
+              applied_at_ms: 0,
+              late: false,
+              reason: null,
+              applied_writes: 1,
+              failed_write: null,
+            },
+            Receiver: {
+              state: 'queued',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        });
+        writeReq.flush({
+          run_id: 'r-comp-mixed',
+          operation: 46,
+          all_queued: false,
+          operation_record: {
+            seq: 46,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: {
+                state: 'queued',
+                applied_at_ms: null,
+                late: false,
+                reason: null,
+                applied_writes: null,
+                failed_write: null,
+              },
+              Receiver: {
+                state: 'rejected',
+                applied_at_ms: null,
+                late: false,
+                reason: 'queue full',
+                applied_writes: 0,
+                failed_write: 0,
+              },
+            },
+          },
+        });
+        const err = await startP;
+        expect(err).toMatchObject({
+          code: 'mixed',
+          outcome: 'unknown',
+          operation: {
+            seq: 46,
+            state: 'mixed',
+            done: true,
+            peers: {
+              Engine: { state: 'applied', applied_at_ms: 0, applied_writes: 1 },
+              Receiver: {
+                state: 'rejected',
+                reason: 'queue full',
+                applied_writes: 0,
+                failed_write: 0,
+              },
+            },
+          },
+        });
+        rig.http.expectNone('api/time');
+        rig.http.expectNone('api/stop-session');
+      }
     });
 
     it('handles full rejection (HTTP-first & WS-first), lost HTTP reply, evicted operation_record, and all_queued=true + operation_record', async () => {

@@ -453,6 +453,8 @@ def test_input_compatibility_preserved() -> None:
     # Non-string scenario defers to resolve_scenario (invalid-path), while explicit null still fails invalid-field
     req, _ = C.validate_model_defer_file(C.RunRequest, {"file": "a.yaml", "scenario": 123})
     assert req.file == "a.yaml"
+    with pytest.raises(ValidationError):
+        C.validate_model_defer_file(C.RunRequest, {"file": "a.yaml", "scenario": None})
 
 
 def test_write_response_operation_record_contract_and_openapi_schema() -> None:
@@ -510,8 +512,6 @@ def test_write_response_operation_record_contract_and_openapi_schema() -> None:
     assert "operation_record" not in write_schema.get("required", [])
     op_prop = write_schema["properties"]["operation_record"]
     assert op_prop == {"$ref": "#/components/schemas/OperationRecord"}
-    with pytest.raises(ValidationError):
-        C.validate_model_defer_file(C.RunRequest, {"file": "a.yaml", "scenario": None})
 
 
 # ------------------------------------------------------------ In-memory contract round-trip & ErrorCode catalog

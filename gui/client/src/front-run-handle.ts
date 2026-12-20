@@ -3216,37 +3216,11 @@ export class RunHandleRegistry {
               ? Math.max(1, remReadinessResume)
               : undefined;
 
-        // Register applied watcher BEFORE sending Resume, with a linked AbortController and a single
-        // absolute wall-clock deadline timer so refusing Resume, abort, or absolute deadline expiry
-        // cleans up immediately with ZERO leaked listeners/timers!
         const applyAc = new AbortController();
         let deadlineExpired = false;
         const forwardAbort = () => applyAc.abort();
-        if (signal) {
-          if (signal.aborted) applyAc.abort();
-          else signal.addEventListener('abort', forwardAbort, { once: true });
-        }
-        const appliedPromise = queued.applied({
-          allowPausedWait: true,
-          signal: applyAc.signal,
-          ...(remCallerResume !== undefined
-            ? { timeoutMs: Math.max(1, remCallerResume) }
-            : remReadinessResume < this.deps.answerTimeoutMs
-              ? { timeoutMs: Math.max(1, remReadinessResume) }
-              : {}),
-        });
-        appliedPromise.catch(() => undefined);
-
-        // Enforce the single absolute wall-clock deadline directly (`queued.applied()` uses a
-        // virtual-time watchdog that suspends while paused and scales/resets on speed/simMs).
-        const deadlineTimer = setTimeout(
-          () => {
-            deadlineExpired = true;
-            applyAc.abort();
-          },
-          Math.min(Math.max(1, remReadinessResume), TIMER_MAX_MS),
-        );
-        (deadlineTimer as { unref?: () => void }).unref?.();
+        let abortListenerAdded = false;
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 
         const checkPostResumeBoundary = (
           stage: 'resume' | 'apply',
@@ -3326,6 +3300,38 @@ export class RunHandleRegistry {
         let failStage: 'resume' | 'apply' = 'resume';
         let postBoundaryErr: ActionError | null;
         try {
+          // Register applied watcher BEFORE sending Resume, with a linked AbortController and a single
+          // absolute wall-clock deadline timer inside `try` so synchronous throws, refused Resume,
+          // abort, or deadline expiry clean up immediately with ZERO leaked listeners/timers.
+          if (signal) {
+            if (signal.aborted) {
+              applyAc.abort();
+            } else {
+              signal.addEventListener('abort', forwardAbort, { once: true });
+              abortListenerAdded = true;
+            }
+          }
+          const appliedPromise = queued.applied({
+            allowPausedWait: true,
+            signal: applyAc.signal,
+            ...(resumeTimeoutMs !== undefined ? { timeoutMs: resumeTimeoutMs } : {}),
+          });
+          appliedPromise.catch(() => undefined);
+
+          // Enforce the single absolute readiness deadline directly across Resume + apply:
+          // `waitFrontApplied` uses a wall-clock timer only when `ON_SETTLED` is present (and falls
+          // back to `WriteTracker`'s virtual-time watchdog otherwise, which suspends while paused
+          // and scales/resets on speed/simMs), and `resumeTimeoutMs` may be omitted when
+          // `remReadinessResume >= answerTimeoutMs`.
+          deadlineTimer = setTimeout(
+            () => {
+              deadlineExpired = true;
+              applyAc.abort();
+            },
+            Math.min(Math.max(1, remReadinessResume), TIMER_MAX_MS),
+          );
+          (deadlineTimer as { unref?: () => void }).unref?.();
+
           try {
             await withAbortSignal(
               this.deps.actions.resume(
@@ -3394,8 +3400,11 @@ export class RunHandleRegistry {
           const wrapped = new ActionError(code, message, 'unknown', ae.findings, detail, latestOp);
           throw closed || callerAborted ? wrapped : this.deps.actions.record(wrapped);
         } finally {
-          clearTimeout(deadlineTimer);
-          if (signal) {
+          if (deadlineTimer !== undefined) {
+            clearTimeout(deadlineTimer);
+          }
+          applyAc.abort();
+          if (signal && abortListenerAdded) {
             try {
               signal.removeEventListener('abort', forwardAbort);
             } catch {
