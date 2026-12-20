@@ -363,23 +363,18 @@ void Reader::walk_condition_param_nodes(const YamlNode& map_node,
     }
 }
 
-bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variable, const std::string& what,
-                               const std::string& prefix, StepReadState& state, std::optional<std::size_t>& rhs_out,
-                               std::string& rhs_text_out)
+const std::string* Reader::reference_name(const YamlNode& var_node, const std::string& prefix)
 {
-    rhs_out.reset();
-    rhs_text_out.clear();
-    const std::size_t varLine = var_node.location.line;
     if (has_contract_error_at(var_node))
     {
-        return false;
+        return nullptr;
     }
     if (!var_node.is_string())
     {
         error_at("value", var_node,
                  prefix + "variable must be <participant>.<variable> (e.g. " + example_variable() + "), not " +
                      shown_value(var_node));
-        return false;
+        return nullptr;
     }
     const std::string& rawText = var_node.string_value;
     if (param_at(var_node) != nullptr || rawText.find("${") != std::string::npos)
@@ -387,10 +382,25 @@ bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variabl
         error_at("scenario-param", var_node,
                  "'" + rawText +
                      "': a parameter (${...}) stands for a value, not for a variable's name: write the name out");
+        return nullptr;
+    }
+    return &rawText;
+}
+
+bool Reader::read_rhs_variable(const YamlNode& var_node, std::size_t lhs_variable, const std::string& what,
+                               const std::string& prefix, StepReadState& state, std::optional<std::size_t>& rhs_out,
+                               std::string& rhs_text_out)
+{
+    rhs_out.reset();
+    rhs_text_out.clear();
+    const std::string* name = reference_name(var_node, prefix);
+    if (name == nullptr)
+    {
         return false;
     }
+    const std::string& rawText = *name;
     const std::size_t absentBefore = state.absent.size();
-    const auto rhs = variable_by_name(rawText, varLine, state.absent);
+    const auto rhs = step_variable(rawText, var_node.location.line, state);
     if (!rhs)
     {
         if (state.absent.size() > absentBefore)
@@ -460,12 +470,25 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
             continue; // yaml-duplicate-key already emitted
         }
         const std::size_t absentBeforeLhs = state.absent.size();
-        const auto v = variable(condEntry, state.absent);
+        const auto v = variable(condEntry, state);
         if (!v)
         {
-            for (std::size_t i = absentBeforeLhs; i < state.absent.size(); ++i)
+            const std::size_t absentAfterLhs = state.absent.size();
+            for (std::size_t i = absentBeforeLhs; i < absentAfterLhs; ++i)
             {
                 state.condition_bare_absent.insert(state.absent[i]);
+            }
+            // An absent LHS cannot be compared, but its RHS names still need resolving.
+            if (absentAfterLhs > absentBeforeLhs)
+            {
+                const auto parsed = parse_unbound_condition_entry(*condEntry.value, name, /*emit_errors=*/false);
+                for (const auto* ref : parsed.variable_ref_entries)
+                {
+                    if (const auto* rhs = reference_name(*ref->value, action + ": "))
+                    {
+                        step_variable(*rhs, ref->value->location.line, state);
+                    }
+                }
             }
             continue;
         }

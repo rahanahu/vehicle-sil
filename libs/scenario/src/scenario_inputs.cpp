@@ -327,7 +327,7 @@ void Reader::read_dither(const YamlNode& node, ScenarioStep& step, StepReadState
         {
             continue; // yaml-duplicate-key already emitted
         }
-        if (const auto v = variable(entry, state.absent))
+        if (const auto v = variable(entry, state))
         {
             if (auto overlay = read_overlay(*entry.value, *v, quiet, true, step.line, &state.dithers))
             {

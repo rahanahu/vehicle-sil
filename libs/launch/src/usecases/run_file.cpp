@@ -478,32 +478,51 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
             }
             context.dynamic = true;
 
+            out.findings_file = file_label;
             scenario::ScenarioRead read = scenario::read_scenario(text, catalog, context);
             if (!read.usage_errors.empty())
             {
-                out.error = read.usage_errors.front().message;
+                out.findings = std::move(read.usage_errors);
+                out.error = out.findings.front().message;
                 return out;
             }
-            for (const config::Finding& f : read.findings)
-            {
-                if (f.severity == config::Severity::Error || (strict && f.severity == config::Severity::Warning))
+            out.findings = std::move(read.findings);
+            const auto first_blocking = [strict](const std::vector<config::Finding>& findings,
+                                                 std::size_t from) -> const config::Finding* {
+                const config::Finding* warning = nullptr;
+                for (std::size_t i = from; i < findings.size(); ++i)
                 {
-                    out.error = f.message;
-                    return out;
+                    const config::Finding& f = findings[i];
+                    if (f.severity == config::Severity::Error)
+                    {
+                        return &f;
+                    }
+                    if (strict && f.severity == config::Severity::Warning && warning == nullptr)
+                    {
+                        warning = &f;
+                    }
                 }
+                return warning;
+            };
+            if (const config::Finding* blocking = first_blocking(out.findings, 0); blocking != nullptr)
+            {
+                out.error = blocking->message;
+                return out;
             }
             if (!read.scenario)
             {
                 out.error = "the dynamic scenario could not be read";
                 return out;
             }
-            for (const config::Finding& f : scenario::scenario_samples_findings(*checked_ptr, *read.scenario, version()))
+            std::vector<config::Finding> sample_findings =
+                scenario::scenario_samples_findings(*checked_ptr, *read.scenario, version());
+            const std::size_t sample_start = out.findings.size();
+            out.findings.insert(out.findings.end(), std::make_move_iterator(sample_findings.begin()),
+                                std::make_move_iterator(sample_findings.end()));
+            if (const config::Finding* blocking = first_blocking(out.findings, sample_start); blocking != nullptr)
             {
-                if (f.severity == config::Severity::Error || (strict && f.severity == config::Severity::Warning))
-                {
-                    out.error = f.message;
-                    return out;
-                }
+                out.error = blocking->message;
+                return out;
             }
             if (current_sim_ms)
             {

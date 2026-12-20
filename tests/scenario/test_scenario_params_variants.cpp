@@ -252,7 +252,7 @@ TEST_CASE(scenario_steps_that_use_an_absent_variable_are_skipped_and_the_others_
                                                  "    expect: { Body.level: 5, Door.level: 0 }\n",
                                          catalog_without_boost(), context);
     check_text(lines(r.findings),
-               "N 4 scenario-step-skipped: the step is skipped (set Body.boost; Door.level = 7): Body.boost is absent: participant "
+               "W 4 scenario-mixed-absent: the step is skipped (set Body.boost; Door.level = 7): Body.boost is absent: participant "
                "'Body' does not have it in the variant small (absent: true in its variables); the other steps run, also "
                "those that would need what this one does\n"
                "N 6 scenario-step-skipped: the step is skipped (wait_until Body.boost; Door.boost (timeout 500 ms)): Body.boost, "
@@ -496,4 +496,288 @@ TEST_CASE(scenario_parameter_without_quotes_in_braces_gets_a_hint)
     CHECK_EQ(r.findings.size(), std::size_t{1});
     CHECK(r.findings[0].code == "yaml-syntax" && r.findings[0].line == 3);
     CHECK(r.findings[0].message.find(": inside { ... } or [ ... ], write a parameter in quotes (\"${name}\")") != std::string::npos);
+}
+
+TEST_CASE(scenario_variable_source_records_resolved_real_io_name_and_rejects_alias_collision)
+{
+    using vehicle_sil::control::MapProblemKind;
+    using vehicle_sil::control::MappedSchema;
+    using vehicle_sil::control::VariableInfo;
+    using vehicle_sil::control::VariableMap;
+    using vehicle_sil::control::VariableMapping;
+
+    std::vector<VariableInfo> raw;
+    VariableInfo rawThrottle;
+    rawThrottle.name = "raw_throttle";
+    rawThrottle.type = vehicle_sil::control::ValueType::Integer;
+    rawThrottle.causality = vehicle_sil::control::Causality::Input;
+    VariableInfo rawLevel;
+    rawLevel.name = "level";
+    rawLevel.type = vehicle_sil::control::ValueType::Integer;
+    rawLevel.causality = vehicle_sil::control::Causality::Input;
+    raw = {rawThrottle, rawLevel};
+
+    // Valid alias: throttle -> raw_throttle, level stays unmapped -> level.
+    VariableMap validMap;
+    VariableMapping m;
+    m.name = "throttle";
+    m.from = "raw_throttle";
+    validMap.push_back(m);
+    const auto mapped = std::make_shared<const MappedSchema>(MappedSchema::make(raw, validMap));
+    CHECK(mapped->problems().empty());
+
+    CatalogParticipant p;
+    p.name = "Body";
+    p.step = 10ms;
+    p.variables = mapped->schema();
+    p.map = mapped;
+
+    const ScenarioRead bound =
+        read_scenario(kHead + "  - set: { Body.throttle: 10, Body.level: 5 }\n", {p});
+    CHECK(bound.scenario.has_value());
+    CHECK_EQ(bound.scenario->variables.size(), std::size_t{2});
+    check_text(bound.scenario->variables[0].name, "throttle");
+    check_text(bound.scenario->variables[0].source, "raw_throttle");
+    check_text(bound.scenario->variables[1].name, "level");
+    check_text(bound.scenario->variables[1].source, "level");
+
+    // Standalone mode keeps source == name.
+    const ScenarioRead standalone =
+        check_scenario_standalone(kHead + "  - set: { Body.throttle: 10 }\n");
+    CHECK(standalone.scenario.has_value());
+    CHECK_EQ(standalone.scenario->variables.size(), std::size_t{1});
+    check_text(standalone.scenario->variables[0].name, "throttle");
+    check_text(standalone.scenario->variables[0].source, "throttle");
+
+    // Alias collision: two aliases pointing to the same real source are rejected by MappedSchema::make.
+    VariableMap collisionMap;
+    VariableMapping mA;
+    mA.name = "throttle_a";
+    mA.from = "raw_throttle";
+    VariableMapping mB;
+    mB.name = "throttle_b";
+    mB.from = "raw_throttle";
+    collisionMap.push_back(mA);
+    collisionMap.push_back(mB);
+    const MappedSchema collided = MappedSchema::make(raw, collisionMap);
+    CHECK(!collided.problems().empty());
+    CHECK(collided.problems()[0].kind == MapProblemKind::Collision);
+}
+
+TEST_CASE(scenario_mixed_absent_diagnostics_rhs_resolution_and_timing)
+{
+    ScenarioCatalog cat = catalog_without_boost();
+    cat[0].variables.push_back([] {
+        vehicle_sil::control::VariableInfo v;
+        v.name = "x";
+        v.type = vehicle_sil::control::ValueType::Integer;
+        v.causality = vehicle_sil::control::Causality::Input;
+        return v;
+    }());
+    ScenarioContext ctx;
+    ctx.variants = {"small", "large"};
+    ctx.variant = "small";
+    ctx.scenario_file = "mixed_cases.yaml";
+
+    const auto has_finding = [](const ScenarioRead& r, Severity sev, std::string_view code, std::size_t line = 0) {
+        return std::any_of(r.findings.begin(), r.findings.end(), [&](const Finding& f) {
+            return f.severity == sev && f.code == code && (line == 0 || f.line == line);
+        });
+    };
+
+    // 1. Mixed 100 ms ramp + after_ms: 10 set: ramp writes = 0, successor set at 110 ms,
+    //    Warning scenario-mixed-absent with file/line/reason.
+    const std::string mixedRampDoc =
+        "vehicle_sil_scenario: 2\n"
+        "steps:\n"
+        "  - ramp: { Body.level: { from: 0, to: 40, over_ms: 40 }, Door.boost: { from: 0, to: 60, over_ms: 100 } }\n"
+        "  - after_ms: 10\n"
+        "    set: { Body.lamp: true }\n";
+    {
+        const ScenarioRead mixed = read_scenario(mixedRampDoc, cat, ctx);
+        CHECK(mixed.scenario.has_value());
+        CHECK_EQ(mixed.skipped, std::size_t{1});
+        CHECK_EQ(mixed.scenario->steps[0].skipped_ms, std::int64_t{100});
+        CHECK(mixed.scenario->steps[0].motions.empty());
+        CHECK(has_finding(mixed, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(!has_finding(mixed, Severity::Note, "scenario-step-skipped", 3));
+        // Root findings leave file empty (formatters fill in scenario_file); template findings carry template file + call_stack.
+        check_text(mixed.findings[0].file, "");
+        ScenarioContext tplCtx = ctx;
+        tplCtx.read_template = [](const std::string& path, std::string& problem) -> std::optional<std::string> {
+            if (path == "tpl.yaml")
+            {
+                return std::string("vehicle_sil_scenario_template: 2\n"
+                                   "steps:\n"
+                                   "  - set: { Body.level: 1, Door.boost: 2 }\n");
+            }
+            problem = "missing";
+            return std::nullopt;
+        };
+        const ScenarioRead tplMixed = read_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n  - template: tpl.yaml\n  - expect: { Body.level: 0 }\n",
+            cat, tplCtx);
+        CHECK(tplMixed.scenario.has_value());
+        CHECK(has_finding(tplMixed, Severity::Warning, "scenario-mixed-absent", 3));
+        check_text(tplMixed.findings[0].file, "tpl.yaml");
+        CHECK(!tplMixed.findings[0].call_stack.empty());
+
+        World world;
+        const ScenarioRun run = world.run(*mixed.scenario);
+        CHECK(run.status == ScenarioStatus::Passed);
+        int rampWrites = 0;
+        int lampWrites = 0;
+        for (const std::string& entry : world.log)
+        {
+            if (entry.rfind("Body.level=", 0) == 0 || entry.rfind("Door.boost=", 0) == 0)
+            {
+                ++rampWrites;
+            }
+            if (entry.rfind("Body.lamp=", 0) == 0)
+            {
+                ++lampWrites;
+            }
+        }
+        CHECK_EQ(rampWrites, 0);
+        CHECK_EQ(lampWrites, 1);
+        CHECK_EQ(ms_of(run.steps[1].start.value()), std::int64_t{110});
+
+        // Contrast against all-present variant where Door.level is present (identical 110 ms successor timing, ramp writes > 0).
+        ScenarioCatalog fullCat = catalog();
+        const std::string presentRampDoc =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - ramp: { Body.level: { from: 0, to: 40, over_ms: 40 }, Door.level: { from: 0, to: 60, over_ms: 100 } }\n"
+            "  - after_ms: 10\n"
+            "    set: { Body.lamp: true }\n";
+        const ScenarioRead present = read_scenario(presentRampDoc, fullCat, ctx);
+        CHECK(present.scenario.has_value());
+        CHECK(present.findings.empty());
+        World fullWorld;
+        const ScenarioRun fullRun = fullWorld.run(*present.scenario);
+        CHECK(fullRun.status == ScenarioStatus::Passed);
+        int fullRampWrites = 0;
+        for (const std::string& entry : fullWorld.log)
+        {
+            if (entry.rfind("Body.level=", 0) == 0 || entry.rfind("Door.level=", 0) == 0)
+            {
+                ++fullRampWrites;
+            }
+        }
+        CHECK(fullRampWrites > 0);
+        CHECK_EQ(ms_of(fullRun.steps[1].start.value()), std::int64_t{110});
+    }
+
+    // 2. Absent LHS + RHS resolution matrix: unknown/invalid RHS never masked; present RHS -> Warning; absent RHS -> Note.
+    {
+        const ScenarioRead unknownDirect = read_scenario(
+            kHead + "  - expect: { Body.boost: { variable: Body.missing } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!unknownDirect.scenario.has_value());
+        CHECK(has_finding(unknownDirect, Severity::Error, "scenario-variable", 3));
+
+        const ScenarioRead unknownNested = read_scenario(
+            kHead + "  - expect: { Body.boost: { eq: { variable: Body.missing } } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!unknownNested.scenario.has_value());
+        CHECK(has_finding(unknownNested, Severity::Error, "scenario-variable", 3));
+
+        const ScenarioRead invalidNumberRhs = read_scenario(
+            kHead + "  - expect: { Body.boost: { variable: 123 } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!invalidNumberRhs.scenario.has_value());
+        CHECK(has_finding(invalidNumberRhs, Severity::Error, "value", 3));
+
+        const ScenarioRead invalidParamRhs = read_scenario(
+            "vehicle_sil_scenario: 2\nparams: { p: Body.level }\nsteps:\n"
+            "  - expect: { Body.boost: { variable: \"${p}\" } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(!invalidParamRhs.scenario.has_value());
+        CHECK(has_finding(invalidParamRhs, Severity::Error, "scenario-param", 4));
+
+        const ScenarioRead absentLhsPresentRhs = read_scenario(
+            kHead + "  - expect: { Body.boost: { variable: Body.level } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(absentLhsPresentRhs.scenario.has_value());
+        CHECK(has_finding(absentLhsPresentRhs, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(!has_finding(absentLhsPresentRhs, Severity::Note, "scenario-step-skipped", 3));
+
+        const ScenarioRead absentLhsAbsentRhs = read_scenario(
+            kHead + "  - expect: { Body.boost: { variable: Door.boost } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(absentLhsAbsentRhs.scenario.has_value());
+        CHECK(has_finding(absentLhsAbsentRhs, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(!has_finding(absentLhsAbsentRhs, Severity::Warning, "scenario-mixed-absent", 3));
+
+        const ScenarioRead presentLhsAbsentRhs = read_scenario(
+            kHead + "  - expect: { Body.level: { variable: Body.boost } }\n  - expect: { Body.level: 0 }\n",
+            cat, ctx);
+        CHECK(presentLhsAbsentRhs.scenario.has_value());
+        CHECK(has_finding(presentLhsAbsentRhs, Severity::Warning, "scenario-mixed-absent", 3));
+
+        // Absent variable in the same step never masks a type/range/writability error on a present variable.
+        const ScenarioRead maskedSetError = read_scenario(
+            kHead + "  - set: { Body.boost: 1, Body.level: \"not-an-int\" }\n", cat, ctx);
+        CHECK(!maskedSetError.scenario.has_value());
+        CHECK(has_finding(maskedSetError, Severity::Error, "scenario-value", 3));
+
+        const ScenarioRead maskedExpectError = read_scenario(
+            kHead + "  - expect: { Body.boost: 1, Body.level: \"not-an-int\" }\n", cat, ctx);
+        CHECK(!maskedExpectError.scenario.has_value());
+        CHECK(has_finding(maskedExpectError, Severity::Error, "scenario-value", 3));
+    }
+
+    // 3. Distinguish all-absent, mixed, only: exclusion, and present motion + absent beside-expect.
+    {
+        const ScenarioRead allAbsent = read_scenario(
+            kHead + "  - set: { Body.boost: 1 }\n  - expect: { Body.level: 0 }\n", cat, ctx);
+        CHECK(allAbsent.scenario.has_value());
+        CHECK(has_finding(allAbsent, Severity::Note, "scenario-step-skipped", 3));
+        CHECK(!has_finding(allAbsent, Severity::Warning, "scenario-mixed-absent", 3));
+
+        const ScenarioRead onlyExcluded = read_scenario(
+            "vehicle_sil_scenario: 2\nonly: [large]\nsteps:\n  - set: { Body.missing: 1 }\n", cat, ctx);
+        CHECK(!onlyExcluded.scenario.has_value());
+        CHECK(onlyExcluded.not_for_variant);
+        CHECK(has_finding(onlyExcluded, Severity::Error, "scenario-variant", 2));
+        CHECK(!has_finding(onlyExcluded, Severity::Error, "scenario-variable"));
+
+        const ScenarioRead besideUnchecked = read_scenario(
+            kHead + "  - ramp: { Body.level: { from: 0, to: 10, over_ms: 40 } }\n"
+                    "    expect: { Body.boost: 1 }\n",
+            cat, ctx);
+        CHECK(besideUnchecked.scenario.has_value());
+        CHECK_EQ(besideUnchecked.unchecked_expects, std::size_t{1});
+        CHECK_EQ(besideUnchecked.scenario->steps[0].motions.size(), std::size_t{1});
+        CHECK(besideUnchecked.scenario->steps[0].conditions.empty());
+        CHECK(!besideUnchecked.scenario->steps[0].expect_skipped.empty());
+        CHECK(has_finding(besideUnchecked, Severity::Warning, "scenario-mixed-absent", 3));
+        CHECK(has_finding(besideUnchecked, Severity::Warning, "scenario-nothing-checked", 0));
+    }
+
+    // 4. Fixed-time placement across variants preserved for ramp, wave, hold_for_ms, and wait_until.
+    {
+        const ScenarioRead timing = read_scenario(
+            kHead +
+                "  - ramp: { Body.level: { from: 0, to: 10, over_ms: 40 }, Door.boost: { from: 0, to: 10, over_ms: 100 } }\n"
+                "  - wave: { Body.level: { sine: { amplitude: 2, period_ms: 40 }, for_ms: 60 }, "
+                "Door.boost: { sine: { amplitude: 2, period_ms: 40 }, for_ms: 120 } }\n"
+                "  - expect: { Body.boost: 1 }\n"
+                "    hold_for_ms: 50\n"
+                "  - wait_until: { Body.boost: 1 }\n"
+                "    timeout_ms: 300\n"
+                "  - after_ms: 10\n"
+                "    set: { Body.lamp: true }\n",
+            cat, ctx);
+        CHECK(timing.scenario.has_value());
+        CHECK_EQ(timing.scenario->steps[0].skipped_ms, std::int64_t{100});
+        CHECK_EQ(timing.scenario->steps[1].skipped_ms, std::int64_t{120});
+        CHECK_EQ(timing.scenario->steps[2].skipped_ms, std::int64_t{50});
+        CHECK_EQ(timing.scenario->steps[3].skipped_ms, std::int64_t{0});
+        World w;
+        const ScenarioRun run = w.run(*timing.scenario);
+        CHECK(run.status == ScenarioStatus::Passed);
+        // 100 (ramp) + 120 (wave) + 50 (hold) + 0 (wait_until) + 10 (after_ms) = 280 ms.
+        CHECK_EQ(ms_of(run.steps[4].start.value()), std::int64_t{280});
+    }
 }

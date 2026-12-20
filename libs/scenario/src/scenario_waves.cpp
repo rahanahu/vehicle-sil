@@ -591,7 +591,7 @@ std::int64_t Reader::read_wave(const YamlNode& node, ScenarioStep& step, StepRea
             continue; // yaml-duplicate-key already emitted
         }
         const std::size_t absentBefore = state.absent.size();
-        const auto v = variable(entry, state.absent);
+        const auto v = variable(entry, state);
         const YamlNode& child = *entry.value;
         if (!v)
         {

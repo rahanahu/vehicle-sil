@@ -1216,6 +1216,89 @@ class ServeClientTest(unittest.TestCase):
         with launch_b.timeline() as tl_lb:
             self.assertEqual(tl_lb.scenario["name"], "mut-live-BBBB")  # type: ignore[index]
 
+    def test_dynamic_scenario_mixed_absent_findings_and_strict_refusal(self) -> None:
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        engine = (EXAMPLE / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
+        dashboard = (EXAMPLE / "dashboard" / f"vehicle_sil_dashboard_ecu{EXE}").as_posix()
+        cfg = SCRATCH / "serve_dynamic_mixed_absent.yaml"
+        cfg.write_text(
+            f"vehicle_sil_simulation: 3\n"
+            f"networks:\n"
+            f"  - name: J1939_CAN\n"
+            f"    kind: can\n"
+            f"participants:\n"
+            f"  - name: Engine\n"
+            f"    command: ['{engine}']\n"
+            f"    step_ms: 10\n"
+            f"    variables:\n"
+            f"      engine.turbo: {{ absent: true }}\n"
+            f"  - name: Dashboard\n"
+            f"    command: ['{dashboard}']\n"
+            f"    step_ms: 5\n"
+            f"variants:\n"
+            f"  small: {{}}\n",
+            encoding="utf-8",
+        )
+        mixed_yaml = (
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - ramp: { Engine.engine.throttle: { from: 0, to: 80, over_ms: 40 }, "
+            "Engine.engine.turbo: { from: 0, to: 10, over_ms: 100 } }\n"
+            "  - after_ms: 10\n"
+            "    expect: { Engine.engine.throttle: 20 }\n"
+        )
+
+        # 1. Serve / RunHandle: non-strict surfaces identical Warning on scenario_start (wait=False),
+        #    wait_scenario(), and wait=True; strict refuses with ServeError.findings without failing the run.
+        with Serve(LAUNCH, cfg, control=False, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(variant="small", allow_scenarios=True, speed="max", timeout=scaled(60.0)) as run:
+                run.wait_for_event("phase", phase="running", timeout=scaled(30.0))
+                start1 = run.run_scenario(yaml=mixed_yaml, wait=False, timeout=scaled(30.0))
+                self.assertEqual(start1["event"], "scenario_start")
+                mixed1 = [f for f in start1["findings"] if f.get("code") == "scenario-mixed-absent"]
+                self.assertEqual(len(mixed1), 1, start1)
+                self.assertEqual(mixed1[0]["severity"], "warning")
+                self.assertEqual(mixed1[0]["line"], 3)
+                self.assertEqual(mixed1[0]["file"], "<inline>")
+
+                res1 = run.wait_scenario(start1["scenario_id"], timeout=scaled(60.0))
+                self.assertEqual(res1["scenario"]["status"], "passed", res1)
+                self.assertEqual(res1["findings"], start1["findings"])
+                raw_res1 = [e for e in run.events if e.get("event") == "scenario_result" and e.get("scenario_id") == 1][0]
+                self.assertNotIn("findings", raw_res1)
+
+                res2 = run.run_scenario(yaml=mixed_yaml, wait=True, timeout=scaled(60.0))
+                self.assertEqual(res2["scenario"]["status"], "passed", res2)
+                self.assertEqual(res2["findings"], start1["findings"])
+
+                run.stop()
+                final = run.wait(timeout=scaled(120.0))
+                self.assertEqual(final["result"], "stopped", final)
+                self.assertTrue(final["ok"])
+
+            with runner.start(
+                variant="small", allow_scenarios=True, strict=True, speed="max", timeout=scaled(60.0)
+            ) as run_strict:
+                run_strict.wait_for_event("phase", phase="running", timeout=scaled(30.0))
+                with self.assertRaises(ServeError) as ref_ctx:
+                    run_strict.run_scenario(yaml=mixed_yaml, wait=True, timeout=scaled(30.0))
+                self.assertEqual(ref_ctx.exception.reason, REASON_SCENARIO_CHECK_FAILED)
+                self.assertEqual(ref_ctx.exception.findings, start1["findings"])
+                run_strict.stop()
+                final_strict = run_strict.wait(timeout=scaled(120.0))
+                self.assertEqual(final_strict["result"], "stopped", final_strict)
+                self.assertTrue(final_strict["ok"])
+
+        # 2. Launch inherits findings pass-through for wait=True and strict refusal.
+        with Launch(LAUNCH, cfg, variant="small", allow_scenarios=True, speed="max") as run_launch:
+            run_launch.wait_for_event("phase", phase="running", timeout=scaled(30.0))
+            res_l = run_launch.run_scenario(yaml=mixed_yaml, wait=True, timeout=scaled(60.0))
+            self.assertEqual(res_l["scenario"]["status"], "passed", res_l)
+            self.assertEqual(res_l["findings"], start1["findings"])
+            run_launch.stop()
+            final_l = run_launch.wait(timeout=scaled(120.0))
+            self.assertEqual(final_l["result"], "stopped", final_l)
+
 
 if __name__ == "__main__":
     unittest.main()

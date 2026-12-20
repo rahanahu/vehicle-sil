@@ -2156,7 +2156,19 @@ TEST_CASE(dynamic_scenario_events_result_json_and_report_rollup)
     start.case_name = "fast";
     start.steps = 1;
     start.end_ms = 50;
+    start.findings.push_back(config::Finding{
+        config::Severity::Warning, "scenario-mixed-absent", "mixed step skipped", 3, "", ""});
     stream.dynamic_scenario_start(start);
+
+    // Refused command with findings emits "findings"; refused command without findings omits it.
+    Command refusedWithFindings = Command::refused("scenario-check-failed", "mixed step skipped", "run_scenario", 43);
+    refusedWithFindings.findings_file = "mixed.yaml";
+    refusedWithFindings.findings.push_back(config::Finding{
+        config::Severity::Warning, "scenario-mixed-absent", "mixed step skipped", 3, "", ""});
+    stream.command(refusedWithFindings, "stdin");
+
+    Command refusedPlain = Command::refused("scenario-busy", "busy", "run_scenario", 44);
+    stream.command(refusedPlain, "stdin");
 
     ScenarioStepRun step;
     step.index = 0;
@@ -2208,16 +2220,23 @@ TEST_CASE(dynamic_scenario_events_result_json_and_report_rollup)
 
     CHECK(stream.result(format_result_event(report, true)));
     const auto out = sink.lines();
-    CHECK_EQ(out.size(), std::size_t{4});
+    CHECK_EQ(out.size(), std::size_t{6});
     CHECK(out[0].find(R"("event":"scenario_start")") != std::string::npos);
-    CHECK(out[0].find(R"("id":42,"scenario_id":1,"file":"<inline>","name":"probe","case":"fast","steps":1,"end_ms":50)") !=
+    CHECK(out[0].find(R"("id":42,"scenario_id":1,"file":"<inline>","name":"probe","case":"fast","steps":1,"end_ms":50,"findings":[{"severity":"warning","code":"scenario-mixed-absent","file":"<inline>","line":3)") !=
           std::string::npos);
-    CHECK(out[1].find(R"("event":"scenario_step")") != std::string::npos);
-    CHECK(out[1].find(R"("scenario_id":1,"index":0)") != std::string::npos);
-    CHECK(out[2].find(R"("event":"scenario_result")") != std::string::npos);
-    CHECK(out[2].find(R"("scenario_id":1,"scenario":{"file":"<inline>","name":"probe","status":"passed","start_ms":100,"over_at_ms":150)") !=
+    CHECK(out[1].find(R"("event":"command")") != std::string::npos);
+    CHECK(out[1].find(R"("reason":"scenario-check-failed")") != std::string::npos);
+    CHECK(out[1].find(R"("findings":[{"severity":"warning","code":"scenario-mixed-absent","file":"mixed.yaml","line":3)") !=
           std::string::npos);
-    CHECK(out[3].find(R"("scenarios":[{"scenario_id":1,"scenario":{"file":"<inline>","name":"probe","status":"passed","start_ms":100,"over_at_ms":150)") !=
+    CHECK(out[2].find(R"("event":"command")") != std::string::npos);
+    CHECK(out[2].find(R"("reason":"scenario-busy")") != std::string::npos);
+    CHECK(out[2].find(R"("findings")") == std::string::npos);
+    CHECK(out[3].find(R"("event":"scenario_step")") != std::string::npos);
+    CHECK(out[3].find(R"("scenario_id":1,"index":0)") != std::string::npos);
+    CHECK(out[4].find(R"("event":"scenario_result")") != std::string::npos);
+    CHECK(out[4].find(R"("scenario_id":1,"scenario":{"file":"<inline>","name":"probe","status":"passed","start_ms":100,"over_at_ms":150)") !=
+          std::string::npos);
+    CHECK(out[5].find(R"("scenarios":[{"scenario_id":1,"scenario":{"file":"<inline>","name":"probe","status":"passed","start_ms":100,"over_at_ms":150)") !=
           std::string::npos);
 
     // Incomplete dynamic scenario on Stopped rolls up to RunResult::Incomplete.

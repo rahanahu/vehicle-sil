@@ -341,9 +341,23 @@ class _PendingCommand:
 class ServeError(LaunchError):
     """The resident launcher (`vehicle_sil_launch serve`) failed, timed out, or refused a command."""
 
-    def __init__(self, message: str, *, reason: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: Optional[str] = None,
+        findings: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
+        self.findings: List[dict] = [dict(f) for f in findings] if findings else []
+
+
+def _refusal_findings(event: Mapping[str, Any]) -> Optional[List[Mapping[str, Any]]]:
+    raw = event.get("findings")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return [f for f in raw if isinstance(f, Mapping)]
+    return None
 
 
 def _encode_ndjson(payload: Mapping[str, Any]) -> bytes:
@@ -525,6 +539,7 @@ class RunHandle:
         self._events: List[dict] = [run_start_event]
         self._result_event: Optional[dict] = None
         self._timeline_attribution: Optional[_TimelineAttribution] = None
+        self._scenario_starts: Dict[int, dict] = {}
         self._scenario_results: Dict[int, dict] = {}
         self._unconsumed_scenario_results: collections.deque[int] = collections.deque()
         self.result: Optional[dict] = None
@@ -560,12 +575,27 @@ class RunHandle:
         if keep_logs or event.get("event") != "log":
             self._events.append(event)
 
+    def _record_scenario_start(self, event: dict) -> None:
+        sid = event.get("scenario_id")
+        if isinstance(sid, int) and not isinstance(sid, bool):
+            self._scenario_starts[sid] = event
+
     def _record_scenario_result(self, event: dict) -> None:
         sid = event.get("scenario_id")
         if isinstance(sid, int) and not isinstance(sid, bool):
             if sid not in self._scenario_results:
                 self._unconsumed_scenario_results.append(sid)
             self._scenario_results[sid] = event
+
+    def _scenario_result_with_findings(self, scenario_id: int) -> dict:
+        result_ev = dict(self._scenario_results[scenario_id])
+        start_ev = self._scenario_starts.get(scenario_id)
+        raw_findings = start_ev.get("findings") if isinstance(start_ev, Mapping) else None
+        if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes)):
+            result_ev["findings"] = [dict(f) if isinstance(f, Mapping) else f for f in raw_findings]
+        else:
+            result_ev["findings"] = []
+        return result_ev
 
     def run_scenario(
         self,
@@ -677,6 +707,7 @@ class RunHandle:
                         raise ServeError(
                             ev.get("message") or f"run_scenario refused ({ev.get('reason')})",
                             reason=ev.get("reason"),
+                            findings=_refusal_findings(ev),
                         )
                     if self._result_event is not None:
                         temp_to_delete = temp_scenario_path
@@ -732,10 +763,10 @@ class RunHandle:
                             self._unconsumed_scenario_results.remove(scenario_id)
                         except ValueError:
                             pass
-                        return self._scenario_results[scenario_id]
+                        return self._scenario_result_with_findings(scenario_id)
                 elif self._unconsumed_scenario_results:
                     sid = self._unconsumed_scenario_results.popleft()
-                    return self._scenario_results[sid]
+                    return self._scenario_result_with_findings(sid)
                 if self._result_event is not None or self._serve._ended:
                     target = f"scenario #{scenario_id}" if scenario_id is not None else "next scenario"
                     if self._result_event is not None:
@@ -1357,6 +1388,7 @@ class Serve:
                             slot.refusal = event
                         slot = None
                 elif etype == "scenario_start":
+                    handle._record_scenario_start(event)
                     cmd_id = event.get("id")
                     if isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
                         slot = self._pending.get(cmd_id)
@@ -1612,7 +1644,11 @@ class Serve:
                         return ServeReply(slot.reply)
                     if slot.refusal is not None:
                         ev = slot.refusal
-                        raise ServeError(ev.get("message") or "prepare refused", reason=ev.get("reason"))
+                        raise ServeError(
+                            ev.get("message") or "prepare refused",
+                            reason=ev.get("reason"),
+                            findings=_refusal_findings(ev),
+                        )
                     if self._ended:
                         raise ServeError(f"vehicle_sil_launch serve ended before answering prepare{self._exit_context_locked()}")
                     left = deadline - time.monotonic()
@@ -1641,7 +1677,11 @@ class Serve:
                         return ServeReply(slot.reply)
                     if slot.refusal is not None:
                         ev = slot.refusal
-                        raise ServeError(ev.get("message") or "status refused", reason=ev.get("reason"))
+                        raise ServeError(
+                            ev.get("message") or "status refused",
+                            reason=ev.get("reason"),
+                            findings=_refusal_findings(ev),
+                        )
                     if self._ended:
                         raise ServeError(f"vehicle_sil_launch serve ended before answering status{self._exit_context_locked()}")
                     left = deadline - time.monotonic()
@@ -1805,6 +1845,7 @@ class Serve:
                         raise ServeError(
                             ev.get("message") or f"run refused ({ev.get('reason')})",
                             reason=ev.get("reason"),
+                            findings=_refusal_findings(ev),
                         )
                     if self._ended:
                         temp_to_delete = temp_request_path

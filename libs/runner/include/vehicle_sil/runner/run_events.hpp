@@ -111,6 +111,7 @@ struct DynamicScenarioStart
     std::size_t steps = 0;
     std::vector<config::ParamValue> params{};
     std::optional<std::int64_t> end_ms{};
+    std::vector<config::Finding> findings{};
 };
 
 /// What the parts of a run tell while it lasts (run_file(): RunLent::events, as the run sees it).

@@ -428,7 +428,7 @@ TEST_CASE(scenario_dither_of_a_variable_the_configuration_does_not_have_is_skipp
     check_text(lines(r.findings),
                "N 3 scenario-input-skipped: the dither of Body.boost is not used: Body.boost is absent: participant 'Body' does not "
                "have it in the variant small (absent: true in its variables); the steps that write Body.boost are skipped too\n"
-               "N 7 scenario-step-skipped: the step is skipped (dither Body.boost; Body.level none): Body.boost is absent: participant "
+               "W 7 scenario-mixed-absent: the step is skipped (dither Body.boost; Body.level none): Body.boost is absent: participant "
                "'Body' does not have it in the variant small (absent: true in its variables); the other steps run, also those that "
                "would need what this one does\n");
     if (!r.scenario)
@@ -551,7 +551,7 @@ TEST_CASE(scenario_dither_that_can_leave_the_range_or_is_never_written_gets_a_wa
                "(set, ramp or wave), and a dither is added to what the steps put; add a set of Body.level, or remove the entry\n"
                "W 4 scenario-dither-unused: the dither of Door.level is never written: no step that runs puts a value on Door.level "
                "(set, ramp or wave), and a dither is added to what the steps put; add a set of Door.level, or remove the entry\n"
-               "N 6 scenario-step-skipped: the step is skipped (set Body.boost; Door.level = 5): Body.boost is absent: participant "
+               "W 6 scenario-mixed-absent: the step is skipped (set Body.boost; Door.level = 5): Body.boost is absent: participant "
                "'Body' does not have it in the variant small (absent: true in its variables); the other steps run, also those that "
                "would need what this one does\n");
     // What the ECU's step makes of a dither is said as for a wave, and how to run it as it is

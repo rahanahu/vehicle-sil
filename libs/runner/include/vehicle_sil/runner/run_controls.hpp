@@ -140,6 +140,8 @@ struct PreparedDynamicScenario
 {
     std::optional<scenario::ScenarioCheck> check{};
     std::string error{};
+    std::vector<config::Finding> findings{};
+    std::string findings_file{};
 };
 
 /// The controls of one run: the stop requests (borrowed), the time commands and the phase.
@@ -301,7 +303,7 @@ public:
                                               std::optional<std::int64_t> current_sim_ms)>
             prepare{};
         std::function<void(std::uint64_t scenario_id, std::optional<std::int64_t> command_id,
-                           const scenario::ScenarioCheck& check)>
+                           const scenario::ScenarioCheck& check, const std::vector<config::Finding>& findings)>
             on_start{};
         std::function<void(std::uint64_t scenario_id, scenario::ScenarioCheck check)> enqueue{};
     };

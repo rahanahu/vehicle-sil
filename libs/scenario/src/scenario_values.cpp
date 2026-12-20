@@ -126,6 +126,7 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
         ScenarioVariable out;
         out.participant = static_cast<std::size_t>(sp - scenario_.participants.begin());
         out.name = name;
+        out.source = name;
         out.type = control::ValueType::Real;
         out.text = text;
         scenario_.variables.push_back(std::move(out));
@@ -236,9 +237,15 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
         scenario_.participants.push_back(ScenarioParticipant{participant, p->step});
         sp = scenario_.participants.end() - 1;
     }
+    const std::size_t vIdx = static_cast<std::size_t>(v - p->variables.begin());
+    const std::string_view actualName =
+        (p->map != nullptr && vIdx < p->map->sources().size() && !p->map->sources()[vIdx].empty())
+            ? std::string_view(p->map->sources()[vIdx])
+            : std::string_view(v->name);
     ScenarioVariable out;
     out.participant = static_cast<std::size_t>(sp - scenario_.participants.begin());
     out.name = name;
+    out.source = std::string(actualName);
     out.type = v->type;
     out.items = v->items;
     out.text = text;
@@ -248,11 +255,6 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
     variables_.infos.push_back(&*v);
     variables_.maps.push_back(p->map.get());
     variables_.catalog_participants.push_back(&*p);
-    const std::size_t vIdx = static_cast<std::size_t>(v - p->variables.begin());
-    const std::string_view actualName =
-        (p->map != nullptr && vIdx < p->map->sources().size() && !p->map->sources()[vIdx].empty())
-            ? std::string_view(p->map->sources()[vIdx])
-            : std::string_view(v->name);
     variables_.is_builtin.push_back(is_builtin_variable(actualName));
     variables_.index.emplace(text, scenario_.variables.size() - 1);
     return scenario_.variables.size() - 1;
@@ -261,6 +263,18 @@ std::optional<std::size_t> Reader::variable_by_name(std::string_view raw_name, s
 std::optional<std::size_t> Reader::variable(const YamlMapEntry& entry, std::vector<std::string>& absent)
 {
     return variable_by_name(entry.key, entry.key_location.line, absent);
+}
+
+std::optional<std::size_t> Reader::step_variable(std::string_view name, std::size_t line, StepReadState& state)
+{
+    const auto found = variable_by_name(name, line, state.absent);
+    state.present_reference |= found.has_value();
+    return found;
+}
+
+std::optional<std::size_t> Reader::variable(const YamlMapEntry& entry, StepReadState& state)
+{
+    return step_variable(entry.key, entry.key_location.line, state);
 }
 
 std::string Reader::example_variable() const

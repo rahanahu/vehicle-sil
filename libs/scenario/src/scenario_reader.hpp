@@ -318,6 +318,7 @@ struct StepReadState
     std::vector<std::string> absent{};
     std::set<std::string> condition_bare_absent{};
     std::set<std::string> condition_formatted_absent{};
+    bool present_reference = false;
     bool beside = false;
     bool unchecked = false;
     std::size_t motion_absent = 0;
@@ -526,6 +527,10 @@ private:
     std::optional<std::size_t> variable_by_name(std::string_view raw_name, std::size_t line,
                                                 std::vector<std::string>& absent);
     std::optional<std::size_t> variable(const YamlMapEntry& entry, std::vector<std::string>& absent);
+    std::optional<std::size_t> variable(const YamlMapEntry& entry, StepReadState& state);
+    std::optional<std::size_t> step_variable(std::string_view name, std::size_t line, StepReadState& state);
+    const std::string* reference_name(const YamlNode& node, const std::string& prefix);
+    void report_skip(const ScenarioStep& step, const StepReadState& state, std::string message);
     std::string example_variable() const;
 
     std::optional<control::Value> value_of(const YamlNode& node, std::size_t variable, const std::string& what,
