@@ -590,7 +590,7 @@ from vehicle_sil_control import Control, Launch, ms
 with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
     with Control(launch.address) as c:   # address waits for the control_server event, then returns
         ...
-    launch.stop()                        # {"command":"stop"} (leaving with also stops it if it is running)
+    launch.stop()                        # stops the run and verifies reaping (leaving with also stops it if running)
     print(launch.wait()["result"])       # the same result as run --json
 ```
 

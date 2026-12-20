@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import os
 import threading
-import time
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
@@ -34,6 +33,7 @@ from .serve import (
     _participant_pids,
     _remaining,
     _validate_command_id,
+    _wait_arg,
     _why,
 )
 from .sim_time import SimTime
@@ -267,7 +267,7 @@ class Launch:
         """The first event named `event` whose keys have the values in `keys` (waits for it); with
         `after` (an event), the first one written after it (by "seq"). LaunchError if the events
         end first or the time is over."""
-        deadline = time.monotonic() + timeout
+        timeout_val, deadline = _make_deadline(timeout)
         after_seq = -1 if after is None else after["seq"]
         with self._serve._changed:
             while True:
@@ -290,10 +290,10 @@ class Launch:
                         why = f"its events ended{self._serve._exit_context_locked()}"
                     raise LaunchError(f"vehicle_sil_launch wrote no {event} event{keys_suffix}: {why}")
                 self._serve._check_not_reader_thread(f"Launch.wait_for_event({event!r})")
-                left = deadline - time.monotonic()
+                left = _remaining(deadline)
                 if left <= 0:
-                    raise LaunchError(f"no {event} event{keys_suffix} within {timeout} s")
-                self._serve._changed.wait(left)
+                    raise LaunchError(f"no {event} event{keys_suffix} within {timeout_val} s")
+                self._serve._changed.wait(_wait_arg(left))
 
     @property
     def pid(self) -> int:
@@ -420,6 +420,7 @@ class Launch:
 
     def wait(self, timeout: float = 120.0) -> dict:
         """Wait for the run result, verify owned ECU reaping and single-run launcher exit, and return `result`."""
+        self._serve._check_not_reader_thread("Launch.wait()")
         timeout_val, deadline = _make_deadline(timeout)
         try:
             result = self._run.wait(timeout=timeout_val)

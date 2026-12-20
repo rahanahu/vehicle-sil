@@ -386,7 +386,9 @@ def _remaining(deadline: float) -> float:
 
 
 def _wait_arg(left: float) -> Optional[float]:
-    return None if math.isinf(left) else left
+    if math.isinf(left) or left >= threading.TIMEOUT_MAX:
+        return None
+    return left
 
 
 def _validate_command_id(cmd_id: Any) -> int:
@@ -412,6 +414,16 @@ class ServeError(LaunchError):
         self.reason = reason
         self.command_id = command_id
         self.unsent = unsent
+
+
+def _copy_serve_error(exc: ServeError) -> ServeError:
+    """Return a fresh `ServeError` copy preserving structured fields for cross-thread / repeated raises."""
+    return ServeError(
+        str(exc),
+        reason=exc.reason,
+        command_id=exc.command_id,
+        unsent=exc.unsent,
+    )
 
 
 def _encode_ndjson(payload: Mapping[str, Any]) -> bytes:
@@ -600,10 +612,16 @@ def _capture_reap_evidence(result_obj: Any, started_names: frozenset[str]) -> _R
     if not isinstance(result_obj, Mapping):
         return _ReapEvidence(False, "result event has no valid result payload")
 
-    if result_obj.get("reap_unconfirmed") is True:
+    top_reap_unconfirmed = result_obj.get("reap_unconfirmed")
+    if top_reap_unconfirmed is True:
         return _ReapEvidence(
             False,
             "launcher reported unconfirmed child reaping (managed fault simulator or child tree remained active)",
+        )
+    if top_reap_unconfirmed is not None and top_reap_unconfirmed is not False:
+        return _ReapEvidence(
+            False,
+            f"result payload has invalid 'reap_unconfirmed' flag {top_reap_unconfirmed!r}",
         )
 
     result_status = result_obj.get("result")
@@ -623,6 +641,13 @@ def _capture_reap_evidence(result_obj: Any, started_names: frozenset[str]) -> _R
     end = result_obj.get("end")
     if simulation is None and end is None:
         if status_exact in _PRE_START_RESULTS:
+            for finding in _iter_result_findings(result_obj):
+                if finding.get("code") == "internal":
+                    return _ReapEvidence(
+                        False,
+                        f"run result {status_exact!r} reported an internal error finding "
+                        f"with missing execution termination state",
+                    )
             if started_names:
                 return _ReapEvidence(
                     False,
@@ -638,6 +663,8 @@ def _capture_reap_evidence(result_obj: Any, started_names: frozenset[str]) -> _R
             )
     elif not isinstance(simulation, str) or not _exact_str(simulation):
         return _ReapEvidence(False, f"result payload has invalid 'simulation' state {simulation!r}")
+    elif not isinstance(end, str) or not _exact_str(end):
+        return _ReapEvidence(False, f"result payload has invalid 'end' state {end!r}")
 
     seen_names: set[str] = set()
     problems: List[str] = []
@@ -668,6 +695,18 @@ def _capture_reap_evidence(result_obj: Any, started_names: frozenset[str]) -> _R
         if not isinstance(left_processes, bool):
             problems.append(f"participant {name_exact!r} is missing valid left_processes boolean")
             continue
+        entry_reap_unconfirmed = entry.get("reap_unconfirmed")
+        if entry_reap_unconfirmed is True:
+            problems.append(
+                f"participant {name_exact!r}: reap_unconfirmed=true "
+                f"(process or descendants remained active after shutdown/kill)"
+            )
+            continue
+        if entry_reap_unconfirmed is not None and entry_reap_unconfirmed is not False:
+            problems.append(
+                f"participant {name_exact!r} has invalid reap_unconfirmed flag {entry_reap_unconfirmed!r}"
+            )
+            continue
         if manual or not enabled:
             if name_exact in started_names:
                 problems.append(
@@ -676,12 +715,6 @@ def _capture_reap_evidence(result_obj: Any, started_names: frozenset[str]) -> _R
                 )
             continue
         # Launcher-owned participant candidate (enabled=True, manual=False).
-        if entry.get("reap_unconfirmed") is True:
-            problems.append(
-                f"participant {name_exact!r}: reap_unconfirmed=true "
-                f"(process or descendants remained active after shutdown/kill)"
-            )
-            continue
         if ended_exact == "not_started":
             if name_exact in started_names:
                 problems.append(
@@ -720,7 +753,7 @@ class RunHandle:
         self._events: List[dict] = [run_start_event]
         self._result_event: Optional[dict] = None
         self._timeline_attribution: Optional[_TimelineAttribution] = None
-        self._started_participants: Dict[str, int] = {}
+        self._started_participants: Dict[str, Optional[int]] = {}
         self._reap_evidence: Optional[_ReapEvidence] = None
         self._reap_error_reported: bool = False
         self._stop_state: str = "idle"  # "idle" | "pending" | "accepted" | "unknown"
@@ -804,16 +837,22 @@ class RunHandle:
             files_beside=files_beside,
         )
 
+        cmd_id: Optional[int] = explicit_id
+
         def _abort_if_run_ended_locked() -> None:
             if self._result_event is not None:
                 raise ServeError(
                     f"run {self._id} has already ended: {_why(self._result_event)}",
                     reason="not-running",
+                    command_id=cmd_id,
+                    unsent=True,
                 )
             if self._serve._ended:
                 raise ServeError(
                     f"vehicle_sil_launch serve has ended{self._serve._exit_context_locked()}",
                     reason="not-running",
+                    command_id=cmd_id,
+                    unsent=True,
                 )
 
         with self._serve._changed:
@@ -867,6 +906,7 @@ class RunHandle:
 
         temp_to_delete: Optional[str] = None
         start_event: Optional[dict] = None
+        write_started = [False]
         try:
             try:
                 self._serve._send_frame(
@@ -876,15 +916,17 @@ class RunHandle:
                     op_name=f"run {self._id}: run_scenario",
                     command_id=cmd_id,
                     abort_check_locked=_abort_if_run_ended_locked,
+                    write_started_out=write_started,
                 )
             except ServeError as exc:
-                if exc.reason != REASON_SEND_TIMEOUT_UNKNOWN:
+                if exc.unsent is True:
                     temp_to_delete = temp_scenario_path
                     temp_scenario_path = None
                 raise
             except BaseException:
-                temp_to_delete = temp_scenario_path
-                temp_scenario_path = None
+                if not write_started[0]:
+                    temp_to_delete = temp_scenario_path
+                    temp_scenario_path = None
                 raise
 
             with self._serve._changed:
@@ -1338,6 +1380,8 @@ class RunHandle:
                     if self._stop_state == "accepted":
                         if not req_force or self._stop_force:
                             return dict(self._stop_reply) if self._stop_reply is not None else None
+                        if self._stop_error is not None:
+                            raise _copy_serve_error(self._stop_error)
                         # Escalate from confirmed graceful stop to force=True on next loop iteration.
                         continue
                     if self._stop_state == "unknown":
@@ -1347,7 +1391,7 @@ class RunHandle:
                             unsent=True,
                         )
                     if self._stop_error is not None:
-                        raise self._stop_error
+                        raise _copy_serve_error(self._stop_error)
                     if self._serve._ended:
                         raise ServeError(
                             f"run {self._id} ended without writing a result{self._serve._exit_context_locked()}",
@@ -1393,6 +1437,7 @@ class RunHandle:
             if self._result_event is not None:
                 raise _StopAlreadySettled()
 
+        write_started = [False]
         sent_to_wire = False
         settled_stop = False
         try:
@@ -1404,6 +1449,7 @@ class RunHandle:
                     op_name=f"run {self._id} stop",
                     command_id=cmd_id,
                     abort_check_locked=_abort_if_result_locked,
+                    write_started_out=write_started,
                 )
             except _StopAlreadySettled:
                 with self._serve._changed:
@@ -1419,9 +1465,10 @@ class RunHandle:
                         self._stop_state = prev_state
                         self._stop_force = prev_force
                         self._stop_reply = prev_reply
+                        self._stop_error = None
                     else:
                         self._stop_state = "unknown"
-                    self._stop_error = exc
+                        self._stop_error = exc
                     self._stop_generation += 1
                     self._serve._changed.notify_all()
                 settled_stop = True
@@ -1498,12 +1545,13 @@ class RunHandle:
                 if self._serve._pending.get(cmd_id) is slot:
                     self._serve._pending.pop(cmd_id, None)
                 if not settled_stop and self._stop_state == "pending":
-                    if sent_to_wire:
+                    if sent_to_wire or write_started[0]:
                         self._stop_state = "unknown"
                     else:
                         self._stop_state = prev_state
                         self._stop_force = prev_force
                         self._stop_reply = prev_reply
+                    self._stop_error = None
                     self._stop_generation += 1
                     self._serve._changed.notify_all()
 
@@ -1813,7 +1861,7 @@ class Serve:
 
         close_note: Optional[str] = None
         try:
-            self.close(timeout=10.0)
+            self.close(timeout=max(0.0, _remaining(startup_deadline)))
         except ServeError as close_exc:
             close_note = f"vehicle-sil startup cleanup close unconfirmed: {close_exc}"
         with self._changed:
@@ -1953,7 +2001,10 @@ class Serve:
                         and slot.reply is None
                         and slot.refusal is None
                         and (event.get("command") is None or event.get("command") == slot.kind)
-                        and (slot.run_id is None or asked_run is None or asked_run == slot.run_id)
+                        and (
+                            (slot.run_id is None and asked_run is None)
+                            or (slot.run_id is not None and (asked_run is None or asked_run == slot.run_id))
+                        )
                     ):
                         slot.refusal = event
                         self._pending.pop(cmd_id, None)
@@ -1970,9 +2021,13 @@ class Serve:
                     handle._append_event(event, self._keep_logs)
                 if etype == "participant" and event.get("state") == "started":
                     p_name = event.get("name")
-                    p_pid = event.get("pid")
-                    if isinstance(p_name, str) and p_name and isinstance(p_pid, int) and not isinstance(p_pid, bool):
-                        handle._started_participants[_exact_str(p_name)] = _exact_int(p_pid)
+                    if isinstance(p_name, str) and p_name:
+                        name_exact = _exact_str(p_name)
+                        p_pid = event.get("pid")
+                        if isinstance(p_pid, int) and not isinstance(p_pid, bool):
+                            handle._started_participants[name_exact] = _exact_int(p_pid)
+                        else:
+                            handle._started_participants.setdefault(name_exact, None)
                 if etype == "command" and event.get("accepted") is True and event.get("command") == "stop":
                     cmd_id = event.get("id")
                     if isinstance(cmd_id, int) and not isinstance(cmd_id, bool):
@@ -2234,9 +2289,6 @@ class Serve:
             self._next_id = cmd_id + 1
         return cmd_id
 
-    def _next_command_id(self) -> int:
-        return self._claim_command_id_locked(None)
-
     def _register_pending_locked(
         self,
         cmd_id: int,
@@ -2378,6 +2430,7 @@ class Serve:
         op_name: str,
         command_id: Optional[int] = None,
         abort_check_locked: Optional[Callable[[], None]] = None,
+        write_started_out: Optional[List[bool]] = None,
     ) -> None:
         """Send one complete NDJSON frame through the single lazy writer within `deadline`.
 
@@ -2421,46 +2474,43 @@ class Serve:
             self._active_send = op
             self._changed.notify_all()
 
-            while op.state in ("queued", "writing"):
-                if op.state == "queued":
-                    if abort_check_locked is not None:
-                        try:
-                            abort_check_locked()
-                        except BaseException:
-                            op.state = "cancelled"
-                            if self._active_send is op:
-                                self._active_send = None
-                            self._changed.notify_all()
-                            raise
-                    if self._closed or self._ended or self._stdin_closed or self._stdin_poisoned:
-                        op.state = "cancelled"
-                        if self._active_send is op:
-                            self._active_send = None
-                        self._changed.notify_all()
-                        self._raise_if_not_sendable_locked(command_id=command_id)
-                left = _remaining(deadline)
-                if left <= 0:
+            try:
+                while op.state in ("queued", "writing"):
                     if op.state == "queued":
-                        op.state = "cancelled"
-                        if self._active_send is op:
-                            self._active_send = None
-                        self._changed.notify_all()
+                        if abort_check_locked is not None:
+                            abort_check_locked()
+                        if self._closed or self._ended or self._stdin_closed or self._stdin_poisoned:
+                            self._raise_if_not_sendable_locked(command_id=command_id)
+                    left = _remaining(deadline)
+                    if left <= 0:
+                        if op.state == "queued":
+                            raise ServeError(
+                                f"{op_name} timed out before write started within {timeout_label} s ({id_note}unsent)",
+                                reason=REASON_SEND_TIMEOUT_UNSENT,
+                                command_id=command_id,
+                                unsent=True,
+                            )
                         raise ServeError(
-                            f"{op_name} timed out before write started within {timeout_label} s ({id_note}unsent)",
-                            reason=REASON_SEND_TIMEOUT_UNSENT,
+                            f"{op_name} timed out while writing/flushing within {timeout_label} s "
+                            f"({id_note}outcome unknown)",
+                            reason=REASON_SEND_TIMEOUT_UNKNOWN,
                             command_id=command_id,
-                            unsent=True,
+                            unsent=False,
                         )
-                    raise ServeError(
-                        f"{op_name} timed out while writing/flushing within {timeout_label} s "
-                        f"({id_note}outcome unknown)",
-                        reason=REASON_SEND_TIMEOUT_UNKNOWN,
-                        command_id=command_id,
-                        unsent=False,
-                    )
-                self._changed.wait(_wait_arg(left))
+                    self._changed.wait(_wait_arg(left))
+            except BaseException:
+                if op.state == "queued":
+                    op.state = "cancelled"
+                    if self._active_send is op:
+                        self._active_send = None
+                    self._changed.notify_all()
+                elif op.state != "cancelled" and write_started_out is not None:
+                    write_started_out[0] = True
+                raise
 
             if op.state == "flushed":
+                if write_started_out is not None:
+                    write_started_out[0] = True
                 return
             if op.state == "cancelled":
                 if abort_check_locked is not None:
@@ -2474,6 +2524,8 @@ class Serve:
                 )
             write_exc = op.error
             poisoned = op.poisoned
+            if poisoned and write_started_out is not None:
+                write_started_out[0] = True
 
         if self._stderr_reader is not None and not self._closed and self._stderr_reader.is_alive():
             join_left = _remaining(deadline)
@@ -2488,42 +2540,6 @@ class Serve:
             command_id=command_id,
             unsent=not poisoned,
         ) from write_exc
-
-    def _write_wire(
-        self,
-        wire: bytes,
-        *,
-        deadline: Optional[float] = None,
-        timeout_label: float = 30.0,
-        op_name: str = "command",
-        command_id: Optional[int] = None,
-    ) -> None:
-        if deadline is None:
-            timeout_label, deadline = _make_deadline(timeout_label)
-        self._send_frame(
-            wire,
-            deadline=deadline,
-            timeout_label=timeout_label,
-            op_name=op_name,
-            command_id=command_id,
-        )
-
-    def _write_line(
-        self,
-        line_bytes: bytes,
-        *,
-        deadline: Optional[float] = None,
-        timeout_label: float = 30.0,
-        op_name: str = "command",
-        command_id: Optional[int] = None,
-    ) -> None:
-        self._write_wire(
-            line_bytes + b"\n",
-            deadline=deadline,
-            timeout_label=timeout_label,
-            op_name=op_name,
-            command_id=command_id,
-        )
 
     def _begin_stdin_close_locked(self) -> bool:
         """Stop admitting new sends, cancel queued unsent work, and claim stdin.close() if writer is not writing.
@@ -2845,6 +2861,7 @@ class Serve:
             raise
 
         temp_to_delete: Optional[str] = None
+        write_started = [False]
         try:
             try:
                 self._send_frame(
@@ -2853,15 +2870,17 @@ class Serve:
                     timeout_label=timeout_val,
                     op_name="run",
                     command_id=cmd_id,
+                    write_started_out=write_started,
                 )
             except ServeError as exc:
-                if exc.reason != REASON_SEND_TIMEOUT_UNKNOWN:
+                if exc.unsent is True:
                     temp_to_delete = temp_request_path
                     temp_request_path = None
                 raise
             except BaseException:
-                temp_to_delete = temp_request_path
-                temp_request_path = None
+                if not write_started[0]:
+                    temp_to_delete = temp_request_path
+                    temp_request_path = None
                 raise
 
             with self._changed:
@@ -2995,39 +3014,45 @@ class Serve:
         self._check_not_reader_thread("close()")
         timeout_val, deadline = _make_deadline(timeout)
         with self._changed:
-            if self._close_done:
-                if self._close_error is not None:
-                    raise self._close_error
-                return self._process.poll()
-            if self._closing:
-                while not self._close_done:
-                    left = _remaining(deadline)
-                    if left <= 0:
-                        raise ServeError(
-                            f"vehicle_sil_launch serve close did not finish within {timeout_val} s",
-                            reason=REASON_TIMEOUT,
-                        )
-                    self._changed.wait(_wait_arg(left))
-                if self._close_error is not None:
-                    raise self._close_error
-                return self._process.poll()
-            self._closing = True
-            self._closed = True
-            do_close = self._begin_stdin_close_locked()
-            writer_stuck = not do_close and self._writer_writing
-        self._finish_stdin_close(do_close)
+            while True:
+                if self._close_done:
+                    if self._close_error is not None:
+                        raise _copy_serve_error(self._close_error)
+                    return self._process.poll()
+                if not self._closing:
+                    self._closing = True
+                    self._closed = True
+                    do_close = self._begin_stdin_close_locked()
+                    writer_stuck = not do_close and self._writer_writing
+                    break
+                left = _remaining(deadline)
+                if left <= 0:
+                    raise ServeError(
+                        f"vehicle_sil_launch serve close did not finish within {timeout_val} s",
+                        reason=REASON_TIMEOUT,
+                    )
+                self._changed.wait(_wait_arg(left))
 
         try:
+            self._finish_stdin_close(do_close)
             if writer_stuck:
-                # Writer holds BufferedWriter lock in a blocking write; EOF cannot be delivered
-                # until the child drains or exits. Wait only a brief grace window before killing.
+                # Writer holds BufferedWriter lock in a blocking write; wait up to a brief grace
+                # window for a normal write to complete and deliver stdin EOF before treating the
+                # pipe as wedged and escalating straight to kill().
                 grace = min(_remaining(deadline), _BLOCKED_WRITER_GRACE_S)
                 if grace > 0:
-                    try:
-                        self._process.wait(timeout=grace)
-                    except subprocess.TimeoutExpired:
-                        pass
-            else:
+                    grace_deadline = time.monotonic() + grace
+                    with self._changed:
+                        while self._writer_writing:
+                            grace_left = grace_deadline - time.monotonic()
+                            if grace_left <= 0:
+                                break
+                            self._changed.wait(grace_left)
+                        writer_stuck = self._writer_writing
+                else:
+                    with self._changed:
+                        writer_stuck = self._writer_writing
+            if not writer_stuck:
                 left = _remaining(deadline)
                 try:
                     self._process.wait(0.0 if left <= 0 else _wait_arg(left))
@@ -3095,7 +3120,7 @@ class Serve:
                 self._close_done = True
                 self._changed.notify_all()
             if close_error is not None:
-                raise close_error
+                raise _copy_serve_error(close_error)
             return rc
         except BaseException:
             with self._changed:

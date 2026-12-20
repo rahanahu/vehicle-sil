@@ -5163,6 +5163,12 @@ class SendAuthorityAndDeadlineUnitTest(unittest.TestCase):
         in_write = threading.Event()
         unblock_write = threading.Event()
         stdin_closed_during_write = [False]
+        runner_ref: list[Serve] = []
+        clock_offset = [0.0]
+        real_monotonic = time.monotonic
+
+        def fake_monotonic() -> float:
+            return real_monotonic() + clock_offset[0]
 
         def blocking_popen(cmd, **kw):
             proc = _FakeProcess(cmd, on_eof=lambda _p: None)
@@ -5171,6 +5177,10 @@ class SendAuthorityAndDeadlineUnitTest(unittest.TestCase):
 
             def blocking_write(data: bytes) -> int:
                 in_write.set()
+                clock_offset[0] += scaled(10.0)
+                if runner_ref:
+                    with runner_ref[0]._changed:
+                        runner_ref[0]._changed.notify_all()
                 unblock_write.wait(timeout=scaled(10.0))
                 raise BrokenPipeError("pipe broken on kill")
 
@@ -5189,51 +5199,59 @@ class SendAuthorityAndDeadlineUnitTest(unittest.TestCase):
             return proc
 
         with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=blocking_popen):
-            runner = Serve("/fake/launch", "sim.yaml")
-            writer_err: list[ServeError] = []
-            waiter_err: list[ServeError] = []
-            waiter_entered = threading.Event()
+            with mock.patch("vehicle_sil_control.serve.time.monotonic", side_effect=fake_monotonic):
+                runner = Serve("/fake/launch", "sim.yaml")
+                runner_ref.append(runner)
+                writer_err: list[ServeError] = []
+                waiter_err: list[ServeError] = []
+                waiter_entered = threading.Event()
 
-            def holder() -> None:
-                try:
-                    runner.status(id=1, timeout=0.05)
-                except ServeError as exc:
-                    writer_err.append(exc)
+                def holder() -> None:
+                    try:
+                        runner.status(id=1, timeout=scaled(5.0))
+                    except ServeError as exc:
+                        writer_err.append(exc)
 
-            t_hold = threading.Thread(target=holder)
-            t_hold.start()
-            self.assertTrue(in_write.wait(timeout=scaled(5.0)))
-            t_hold.join(timeout=scaled(5.0))
-            self.assertEqual(writer_err[0].reason, REASON_SEND_TIMEOUT_UNKNOWN)
-            self.assertEqual(writer_err[0].command_id, 1)
+                t_hold = threading.Thread(target=holder)
+                t_hold.start()
+                self.assertTrue(in_write.wait(timeout=scaled(5.0)))
+                t_hold.join(timeout=scaled(5.0))
+                self.assertEqual(writer_err[0].reason, REASON_SEND_TIMEOUT_UNKNOWN)
+                self.assertEqual(writer_err[0].command_id, 1)
+                clock_offset[0] = 0.0
 
-            def slot_waiter() -> None:
-                waiter_entered.set()
-                try:
-                    runner.status(id=2, timeout=30.0)
-                except ServeError as exc:
-                    waiter_err.append(exc)
+                def slot_waiter() -> None:
+                    waiter_entered.set()
+                    try:
+                        runner.status(id=2, timeout=30.0)
+                    except ServeError as exc:
+                        waiter_err.append(exc)
 
-            t_wait = threading.Thread(target=slot_waiter)
-            t_wait.start()
-            self.assertTrue(waiter_entered.wait(timeout=scaled(5.0)))
+                t_wait = threading.Thread(target=slot_waiter)
+                t_wait.start()
+                self.assertTrue(waiter_entered.wait(timeout=scaled(5.0)))
 
-            # close() stops new sends, wakes waiter without waiting 30s, does NOT call stdin.close() while writing,
-            # kills hung child which unblocks writer, and joins writer thread.
-            runner.close(timeout=0.05)
-            t_wait.join(timeout=scaled(5.0))
-            self.assertFalse(t_wait.is_alive())
-            self.assertEqual(len(waiter_err), 1)
-            self.assertFalse(stdin_closed_during_write[0])
-            self.assertIsNotNone(runner._writer)
-            assert runner._writer is not None
-            self.assertFalse(runner._writer.is_alive())
-            self.assertTrue(runner._process.stdin.closed)
+                # close() stops new sends, wakes waiter without waiting 30s, does NOT call stdin.close() while writing,
+                # kills hung child which unblocks writer, and joins writer thread.
+                runner.close(timeout=0.05)
+                t_wait.join(timeout=scaled(5.0))
+                self.assertFalse(t_wait.is_alive())
+                self.assertEqual(len(waiter_err), 1)
+                self.assertFalse(stdin_closed_during_write[0])
+                self.assertIsNotNone(runner._writer)
+                assert runner._writer is not None
+                self.assertFalse(runner._writer.is_alive())
+                self.assertTrue(runner._process.stdin.closed)
 
         # 2. Oversized start() temp file: kept on send-timeout-unknown, deleted immediately on send-timeout-unsent.
         in_write2 = threading.Event()
         unblock_write2 = threading.Event()
         spilled_paths: list[str] = []
+        runner2_ref: list[Serve] = []
+        clock_offset2 = [0.0]
+
+        def fake_monotonic2() -> float:
+            return real_monotonic() + clock_offset2[0]
 
         def blocking_popen2(cmd, **kw):
             proc = _FakeProcess(cmd, on_eof=lambda _p: None)
@@ -5241,6 +5259,10 @@ class SendAuthorityAndDeadlineUnitTest(unittest.TestCase):
 
             def blocking_write(data: bytes) -> int:
                 in_write2.set()
+                clock_offset2[0] += scaled(10.0)
+                if runner2_ref:
+                    with runner2_ref[0]._changed:
+                        runner2_ref[0]._changed.notify_all()
                 unblock_write2.wait(timeout=scaled(10.0))
                 raise BrokenPipeError("broken")
 
@@ -5254,26 +5276,29 @@ class SendAuthorityAndDeadlineUnitTest(unittest.TestCase):
 
         big = "x" * (MAX_COMMAND_LINE + 1024)
         with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=blocking_popen2):
-            runner = Serve("/fake/launch", "sim.yaml")
-            try:
-                # First oversized start blocks mid-write -> outcome unknown -> temp file MUST remain until close().
-                with self.assertRaises(ServeError) as unk_ctx:
-                    runner.start(intent={"scenario": "s.yaml", "params": {"pad": big}}, timeout=0.05)
-                self.assertEqual(unk_ctx.exception.reason, REASON_SEND_TIMEOUT_UNKNOWN)
-                self.assertTrue(in_write2.is_set())
-                self.assertEqual(len(runner._temp_files), 1)
-                unk_path = next(iter(runner._temp_files))
-                spilled_paths.append(unk_path)
-                self.assertTrue(pathlib.Path(unk_path).exists())
+            with mock.patch("vehicle_sil_control.serve.time.monotonic", side_effect=fake_monotonic2):
+                runner = Serve("/fake/launch", "sim.yaml")
+                runner2_ref.append(runner)
+                try:
+                    # First oversized start blocks mid-write -> outcome unknown -> temp file MUST remain until close().
+                    with self.assertRaises(ServeError) as unk_ctx:
+                        runner.start(intent={"scenario": "s.yaml", "params": {"pad": big}}, timeout=scaled(5.0))
+                    self.assertEqual(unk_ctx.exception.reason, REASON_SEND_TIMEOUT_UNKNOWN)
+                    self.assertTrue(in_write2.is_set())
+                    self.assertEqual(len(runner._temp_files), 1)
+                    unk_path = next(iter(runner._temp_files))
+                    spilled_paths.append(unk_path)
+                    self.assertTrue(pathlib.Path(unk_path).exists())
+                    clock_offset2[0] = 0.0
 
-                # Second oversized start expires waiting for send slot -> unsent -> its temp file deleted immediately!
-                with self.assertRaises(ServeError) as unsent_ctx:
-                    runner.start(intent={"scenario": "s.yaml", "params": {"pad": big}}, timeout=0.05)
-                self.assertEqual(unsent_ctx.exception.reason, REASON_SEND_TIMEOUT_UNSENT)
-                self.assertEqual(runner._temp_files, {unk_path})
-            finally:
-                runner.close(timeout=0.05)
-            self.assertFalse(pathlib.Path(spilled_paths[0]).exists())
+                    # Second oversized start expires waiting for send slot -> unsent -> its temp file deleted immediately!
+                    with self.assertRaises(ServeError) as unsent_ctx:
+                        runner.start(intent={"scenario": "s.yaml", "params": {"pad": big}}, timeout=0.05)
+                    self.assertEqual(unsent_ctx.exception.reason, REASON_SEND_TIMEOUT_UNSENT)
+                    self.assertEqual(runner._temp_files, {unk_path})
+                finally:
+                    runner.close(timeout=0.05)
+                self.assertFalse(pathlib.Path(spilled_paths[0]).exists())
 
     def test_real_subprocess_full_pipe_mid_write_unsent_and_recovery(self) -> None:
         """Real OS pipe + real child process:
@@ -5390,7 +5415,7 @@ os.replace(tmp, summary_path)
                     pad = "p" * 16384
                     for cid in range(2, 200):
                         try:
-                            run.send({"command": "noop", "id": cid, "pad": pad}, timeout=0.05)
+                            run.send({"command": "noop", "id": cid, "pad": pad}, timeout=scaled(0.25))
                         except ServeError as exc:
                             self.assertEqual(exc.reason, REASON_SEND_TIMEOUT_UNKNOWN)
                             self.assertEqual(exc.command_id, cid)
@@ -5454,7 +5479,7 @@ os.replace(tmp, summary_path)
                     got_blocked = False
                     for cid in range(2, 200):
                         try:
-                            run2.send({"command": "noop", "id": cid, "pad": pad}, timeout=0.05)
+                            run2.send({"command": "noop", "id": cid, "pad": pad}, timeout=scaled(0.25))
                         except ServeError as exc:
                             self.assertEqual(exc.reason, REASON_SEND_TIMEOUT_UNKNOWN)
                             got_blocked = True
@@ -5641,16 +5666,16 @@ class RunTerminationAndReapingUnitTest(unittest.TestCase):
             with Serve("/fake/launch", "sim.yaml") as runner:
                 r = runner.start()
                 with self.assertRaises(ServeError) as u_ctx:
-                    r.request_stop(timeout=0.05)
+                    r.request_stop(timeout=scaled(0.25))
                 self.assertEqual(u_ctx.exception.reason, REASON_REPLY_TIMEOUT_UNKNOWN)
                 self.assertIs(u_ctx.exception.unsent, False)
                 # Subsequent request_stop and stop must NOT stack another stop!
                 with self.assertRaises(ServeError) as no_stack1:
-                    r.request_stop(force=True, timeout=0.05)
+                    r.request_stop(force=True, timeout=scaled(0.25))
                 self.assertEqual(no_stack1.exception.reason, REASON_STOP_UNKNOWN)
                 self.assertIs(no_stack1.exception.unsent, True)
                 with self.assertRaises(ServeError) as no_stack2:
-                    r.stop(timeout=0.05)
+                    r.stop(timeout=scaled(0.25))
                 self.assertEqual(no_stack2.exception.reason, REASON_STOP_UNKNOWN)
                 self.assertEqual(len([c for c in procs_u[0].stdin.commands if c["command"] == "stop"]), 1)
                 # Delayed result still settles via wait(); afterwards request_stop() is a clean no-op.
@@ -5826,6 +5851,78 @@ class RunTerminationAndReapingUnitTest(unittest.TestCase):
                 "pre_start_contradicts_started",
                 ["Engine"],
                 {"result": "check_failed", "simulation": None, "end": None, "participants": []},
+            ),
+            (
+                "internal_error_unreadable_top_finding",
+                [],
+                {
+                    "result": "unreadable",
+                    "simulation": None,
+                    "end": None,
+                    "participants": [],
+                    "findings": [{"code": "internal", "message": "uncaught exception"}],
+                },
+            ),
+            (
+                "internal_error_unreadable_check_finding",
+                [],
+                {
+                    "result": "unreadable",
+                    "simulation": None,
+                    "end": None,
+                    "participants": [],
+                    "check": {"findings": [{"code": "internal", "message": "uncaught exception"}]},
+                },
+            ),
+            (
+                "malformed_top_reap_unconfirmed_int",
+                [],
+                {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "reap_unconfirmed": 1, "participants": []},
+            ),
+            (
+                "malformed_top_reap_unconfirmed_zero",
+                [],
+                {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "reap_unconfirmed": 0, "participants": []},
+            ),
+            (
+                "malformed_top_reap_unconfirmed_str",
+                [],
+                {"result": "passed", "simulation": "reached_stop_at", "end": "completed", "reap_unconfirmed": "true", "participants": []},
+            ),
+            (
+                "malformed_participant_reap_unconfirmed_str",
+                ["Engine"],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "participants": [{**self._part("Engine", ended="exited", exit_code=0), "reap_unconfirmed": "yes"}],
+                },
+            ),
+            (
+                "manual_participant_reap_unconfirmed_true",
+                [],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "participants": [self._part("ManualEcu", enabled=True, manual=True, ended="not_started", exit_code=None, reap_unconfirmed=True)],
+                },
+            ),
+            (
+                "disabled_participant_reap_unconfirmed_true",
+                [],
+                {
+                    "result": "passed",
+                    "simulation": "reached_stop_at",
+                    "end": "completed",
+                    "participants": [self._part("DisabledEcu", enabled=False, ended="not_started", exit_code=None, reap_unconfirmed=True)],
+                },
+            ),
+            (
+                "simulation_without_end",
+                [],
+                {"result": "passed", "simulation": "reached_stop_at", "end": None, "participants": []},
             ),
         ]
 
@@ -6189,11 +6286,859 @@ class RunTerminationAndReapingUnitTest(unittest.TestCase):
                 with self.assertRaises(ServeError) as imm_ctx:
                     launch.wait(timeout=0.05)
                 self.assertEqual(imm_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
-                # Serve.close() also refuses to report success while child is un-reaped!
+                # Serve.close() also refuses to report success while child is un-reaped,
+                # and repeated close() calls raise fresh distinct ServeError copies.
                 with self.assertRaises(ServeError) as close_ctx:
                     launch._serve.close(timeout=0.05)
                 self.assertEqual(close_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
+                with self.assertRaises(ServeError) as close_ctx2:
+                    launch._serve.close(timeout=0.05)
+                self.assertEqual(close_ctx2.exception.reason, REASON_REAP_UNCONFIRMED)
+                self.assertIsNot(close_ctx.exception, close_ctx2.exception)
                 immortal.stdout.close()
+
+    def test_serve_init_startup_deadline_honored_when_child_ignores_stdin_eof(self) -> None:
+        from vehicle_sil_control.protocol import REASON_TIMEOUT
+
+        child_script = """
+import json, sys, time
+mode = sys.argv[1]
+if mode == "check_failed_then_hang":
+    ev = {
+        "event": "result",
+        "seq": 0,
+        "t_ms": 0,
+        "result": {"result": "check_failed", "findings": [{"code": "check", "message": "bad cfg"}]},
+    }
+    sys.stdout.buffer.write((json.dumps(ev) + "\\n").encode("ascii"))
+    sys.stdout.buffer.flush()
+time.sleep(30)
+"""
+        real_popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = os.path.join(tmpdir, "ignore_eof_child.py")
+            with open(script_path, "w", encoding="utf-8") as fh:
+                fh.write(child_script)
+
+            for mode, expected_reason in (
+                ("hang", REASON_TIMEOUT),
+                ("check_failed_then_hang", "check_failed"),
+            ):
+                with self.subTest(mode=mode):
+                    spawned: list[subprocess.Popen] = []
+
+                    def launch_child(_cmd, _mode=mode, **kw):
+                        p = real_popen(
+                            [sys.executable, "-S", "-u", script_path, _mode],
+                            stdin=kw["stdin"],
+                            stdout=kw["stdout"],
+                            stderr=kw["stderr"],
+                        )
+                        spawned.append(p)
+                        return p
+
+                    t0 = time.monotonic()
+                    with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_child):
+                        with self.assertRaises(ServeError) as ctx:
+                            Serve("/fake/launch", "sim.yaml", startup_timeout=0.15)
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(ctx.exception.reason, expected_reason)
+                    # Must NOT hang for 10 s waiting for a child that ignores stdin EOF.
+                    self.assertLess(elapsed, scaled(3.0))
+                    self.assertEqual(len(spawned), 1)
+                    self.assertIsNotNone(spawned[0].poll())
+
+    def test_concurrent_stop_unsent_timeout_and_force_escalation_refusal(self) -> None:
+        from vehicle_sil_control.protocol import REASON_SEND_TIMEOUT_UNSENT
+
+        # 1. Concurrent request_stop(short) + request_stop(long) and request_stop(short) + stop(long):
+        #    Caller 1 expires unsent while send slot is busy; Caller 2 loops and succeeds once slot frees!
+        in_write = threading.Event()
+        release_write = threading.Event()
+        block_next_write = [False]
+        procs: list[_FakeProcess] = []
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                rid = f"r-conc-{cmd['id']}"
+                proc.stdout.push_event({"event": "run_start", "seq": 10 + cmd["id"], "t_ms": 1, "run": rid, "id": cmd["id"]})
+            elif cmd["command"] == "status":
+                proc.stdout.push_event({"event": "status", "seq": 20 + cmd["id"], "t_ms": 2, "id": cmd["id"], "launcher_state": "running"})
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "command",
+                    "seq": 30 + cmd["id"],
+                    "t_ms": 3,
+                    "run": cmd["run"],
+                    "command": "stop",
+                    "source": "stdin",
+                    "accepted": True,
+                    "id": cmd["id"],
+                })
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 40 + cmd["id"],
+                    "t_ms": 4,
+                    "run": cmd["run"],
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                }, raw=True)
+
+        def make_proc(argv, **kw):
+            proc = _FakeProcess(argv, handler)
+            orig_write = proc.stdin.write
+
+            def gated_write(data: bytes) -> int:
+                if block_next_write[0]:
+                    block_next_write[0] = False
+                    in_write.set()
+                    release_write.wait(timeout=scaled(10.0))
+                return orig_write(data)
+
+            proc.stdin.write = gated_write  # type: ignore[method-assign]
+            procs.append(proc)
+            return proc
+
+        for caller2_mode in ("request_stop", "stop"):
+            with self.subTest(caller2_mode=caller2_mode):
+                in_write.clear()
+                release_write.clear()
+                block_next_write[0] = False
+                procs.clear()
+                with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_proc):
+                    with Serve("/fake/launch", "sim.yaml") as runner:
+                        run = runner.start()
+                        # Occupy send slot with a gated status() call.
+                        block_next_write[0] = True
+                        status_done = threading.Event()
+
+                        def run_status() -> None:
+                            try:
+                                runner.status(timeout=scaled(10.0))
+                            finally:
+                                status_done.set()
+
+                        t_slot = threading.Thread(target=run_status)
+                        t_slot.start()
+                        self.assertTrue(in_write.wait(timeout=scaled(5.0)))
+
+                        c1_err: list[ServeError] = []
+                        c2_res: list[object] = []
+                        c2_err: list[BaseException] = []
+                        c1_done = threading.Event()
+                        c2_waiting = threading.Event()
+                        t2_holder: list[threading.Thread] = []
+                        orig_wait = runner._changed.wait
+
+                        def track_c2_wait(timeout=None):
+                            if t2_holder and threading.get_ident() == t2_holder[0].ident:
+                                c2_waiting.set()
+                            return orig_wait(timeout)
+
+                        # Caller 1 claims _stop_state="pending" then blocks on send slot with a short timeout.
+                        def caller1() -> None:
+                            try:
+                                run.request_stop(timeout=scaled(0.2))
+                            except ServeError as exc:
+                                c1_err.append(exc)
+                            finally:
+                                c1_done.set()
+
+                        with mock.patch.object(runner._changed, "wait", side_effect=track_c2_wait):
+                            t1 = threading.Thread(target=caller1)
+                            t1.start()
+                            # Wait until Caller 1 has claimed _stop_state == "pending".
+                            deadline = time.monotonic() + scaled(5.0)
+                            while time.monotonic() < deadline:
+                                with runner._changed:
+                                    if run._stop_state == "pending":
+                                        break
+                                time.sleep(0.002)
+                            self.assertEqual(run._stop_state, "pending")
+
+                            # Caller 2 enters while Caller 1 is pending; it must NOT abort with Caller 1's unsent error.
+                            def caller2() -> None:
+                                try:
+                                    if caller2_mode == "request_stop":
+                                        c2_res.append(run.request_stop(timeout=scaled(5.0)))
+                                    else:
+                                        c2_res.append(run.stop(timeout=scaled(5.0)))
+                                except BaseException as exc:
+                                    c2_err.append(exc)
+
+                            t2 = threading.Thread(target=caller2)
+                            t2_holder.append(t2)
+                            t2.start()
+                            self.assertTrue(c2_waiting.wait(timeout=scaled(5.0)))
+                            # Wait for Caller 1 to expire unsent, then free the send slot.
+                            self.assertTrue(c1_done.wait(timeout=scaled(5.0)))
+                            self.assertEqual(len(c1_err), 1)
+                            self.assertEqual(c1_err[0].reason, REASON_SEND_TIMEOUT_UNSENT)
+                            self.assertIs(c1_err[0].unsent, True)
+
+                            release_write.set()
+                            t_slot.join(timeout=scaled(5.0))
+                            t2.join(timeout=scaled(5.0))
+                            t1.join(timeout=scaled(5.0))
+                        self.assertEqual(c2_err, [])
+                        self.assertEqual(len(c2_res), 1)
+                        if caller2_mode == "stop":
+                            assert isinstance(c2_res[0], dict)
+                            self.assertEqual(c2_res[0]["result"], "stopped")
+                        else:
+                            self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "stopped")
+
+        # 2. Concurrent force=True escalation refused by launcher:
+        #    Exactly ONE force=True stop sent on wire; both concurrent force=True callers receive distinct
+        #    ServeError copies; concurrent force=False caller gets accepted reply; subsequent force=True succeeds.
+        force_seen = threading.Event()
+        release_refusal = threading.Event()
+        force_count = [0]
+        procs_f: list[_FakeProcess] = []
+
+        def force_refuse_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-force", "id": cmd["id"]})
+            elif cmd["command"] == "stop":
+                cid = cmd["id"]
+                rid = cmd["run"]
+                if cmd.get("force") is not True:
+                    proc.stdout.push_event({
+                        "event": "command", "seq": 20 + cid, "t_ms": 2, "run": rid,
+                        "command": "stop", "source": "stdin", "accepted": True, "id": cid,
+                    })
+                    return
+                force_count[0] += 1
+                attempt = force_count[0]
+                if attempt == 1:
+                    force_seen.set()
+
+                    def emit_refusal() -> None:
+                        release_refusal.wait(timeout=scaled(5.0))
+                        proc.stdout.push_event({
+                            "event": "command", "seq": 30 + cid, "t_ms": 3, "run": rid,
+                            "command": "stop", "source": "stdin", "accepted": False,
+                            "reason": "busy", "message": "force refused once", "id": cid,
+                        })
+
+                    threading.Thread(target=emit_refusal, daemon=True).start()
+                else:
+                    proc.stdout.push_event({
+                        "event": "command", "seq": 40 + cid, "t_ms": 4, "run": rid,
+                        "command": "stop", "source": "stdin", "accepted": True, "id": cid,
+                    })
+                    proc.stdout.push_event({
+                        "event": "result", "seq": 41 + cid, "t_ms": 5, "run": rid,
+                        "launcher_ends": False, "status": {"launcher_state": "ready"},
+                        "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                    }, raw=True)
+
+        def make_f(argv, **kw):
+            p = _FakeProcess(argv, force_refuse_handler)
+            procs_f.append(p)
+            return p
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_f):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                run = runner.start()
+                graceful_rep = run.request_stop(force=False, timeout=scaled(5.0))
+                self.assertIsNotNone(graceful_rep)
+
+                err_a: list[ServeError] = []
+                err_b: list[ServeError] = []
+                res_c: list[object] = []
+
+                def call_force(out: list[ServeError]) -> None:
+                    try:
+                        run.request_stop(force=True, timeout=scaled(5.0))
+                    except ServeError as exc:
+                        out.append(exc)
+
+                def call_graceful() -> None:
+                    res_c.append(run.request_stop(force=False, timeout=scaled(5.0)))
+
+                ta = threading.Thread(target=call_force, args=(err_a,))
+                ta.start()
+                self.assertTrue(force_seen.wait(timeout=scaled(5.0)))
+
+                # Launch concurrent force=True (tb) and force=False (tc) while ta is pending.
+                tb_waiting = threading.Event()
+                tc_waiting = threading.Event()
+                tb = threading.Thread(target=call_force, args=(err_b,))
+                tc = threading.Thread(target=call_graceful)
+                orig_wait_f = runner._changed.wait
+
+                def track_peers_wait(timeout=None):
+                    tid = threading.get_ident()
+                    if tid == tb.ident:
+                        tb_waiting.set()
+                    elif tid == tc.ident:
+                        tc_waiting.set()
+                    return orig_wait_f(timeout)
+
+                with mock.patch.object(runner._changed, "wait", side_effect=track_peers_wait):
+                    tb.start()
+                    tc.start()
+                    self.assertTrue(tb_waiting.wait(timeout=scaled(5.0)))
+                    self.assertTrue(tc_waiting.wait(timeout=scaled(5.0)))
+                    release_refusal.set()
+                    for t in (ta, tb, tc):
+                        t.join(timeout=scaled(5.0))
+                        self.assertFalse(t.is_alive())
+
+                self.assertEqual(len(err_a), 1)
+                self.assertEqual(len(err_b), 1)
+                self.assertEqual(err_a[0].reason, "busy")
+                self.assertEqual(err_b[0].reason, "busy")
+                self.assertIsNot(err_a[0], err_b[0])
+                self.assertEqual(res_c, [graceful_rep])
+                force_cmds = [c for c in procs_f[0].stdin.commands if c["command"] == "stop" and c.get("force") is True]
+                self.assertEqual(len(force_cmds), 1)
+
+                # Subsequent force=True after refusal settles works cleanly and settles via wait().
+                rep2 = run.request_stop(force=True, timeout=scaled(5.0))
+                self.assertIsNotNone(rep2)
+                self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "stopped")
+
+    def test_keyboard_interrupt_and_flush_poison_temp_file_and_stop_dedup(self) -> None:
+        from vehicle_sil_control.protocol import REASON_STOP_UNKNOWN, REASON_STREAM_POISONED
+
+        big_pad = "x" * (MAX_COMMAND_LINE + 1024)
+        big_yaml = "steps: []\n# " + ("y" * (MAX_COMMAND_LINE + 1024)) + "\n"
+
+        # 1. KeyboardInterrupt while op.state == "queued": cancelled atomically, never written, temp file deleted,
+        #    and stop rolls back cleanly to "idle".
+        written_frames: list[bytes] = []
+
+        def recording_popen(argv, **kw):
+            proc = _FakeProcess(argv, lambda p, c: (
+                p.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-kiq", "id": c["id"]})
+                if c.get("command") == "run" else
+                p.stdout.push_event({"event": "command", "seq": 11, "t_ms": 2, "run": c["run"], "command": "stop", "accepted": True, "id": c["id"]})
+                if c.get("command") == "stop" else None
+            ))
+            orig_write = proc.stdin.write
+
+            def rec_write(data: bytes) -> int:
+                written_frames.append(data)
+                return orig_write(data)
+
+            proc.stdin.write = rec_write  # type: ignore[method-assign]
+            return proc
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=recording_popen):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                # Hold a fake already-started writer thread that never drains so op stays strictly "queued".
+                allow_exit = threading.Event()
+                dummy_writer = threading.Thread(target=allow_exit.wait, daemon=True)
+                dummy_writer.start()
+                runner._writer = dummy_writer
+
+                orig_wait = runner._changed.wait
+
+                def interrupt_when_queued(timeout=None):
+                    if runner._active_send is not None and runner._active_send.state == "queued":
+                        raise KeyboardInterrupt("interrupted while queued")
+                    return orig_wait(timeout)
+
+                with mock.patch.object(runner._changed, "wait", side_effect=interrupt_when_queued):
+                    with self.assertRaises(KeyboardInterrupt):
+                        runner.start(intent={"scenario": "s.yaml", "params": {"pad": big_pad}}, timeout=scaled(5.0))
+                self.assertIsNone(runner._active_send)
+                self.assertEqual(runner._temp_files, set())
+                self.assertEqual(written_frames, [])
+
+                # Restore real writer, start a run, then interrupt request_stop while queued.
+                allow_exit.set()
+                dummy_writer.join(timeout=scaled(5.0))
+                runner._writer = None
+                run = runner.start()
+                written_frames.clear()
+
+                # Re-install dummy paused writer so stop op stays "queued".
+                allow_exit2 = threading.Event()
+                dummy_writer2 = threading.Thread(target=allow_exit2.wait, daemon=True)
+                dummy_writer2.start()
+                orig_real_writer = runner._writer
+                runner._writer = dummy_writer2
+
+                with mock.patch.object(runner._changed, "wait", side_effect=interrupt_when_queued):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run.request_stop(timeout=scaled(5.0))
+                self.assertIsNone(runner._active_send)
+                self.assertEqual(run._stop_state, "idle")
+                self.assertEqual(written_frames, [])
+
+                # Restore real writer and verify subsequent request_stop succeeds.
+                allow_exit2.set()
+                dummy_writer2.join(timeout=scaled(5.0))
+                runner._writer = orig_real_writer
+                rep = run.request_stop(timeout=scaled(5.0))
+                self.assertIsNotNone(rep)
+                runner._process.stdout.push_event({
+                    "event": "result", "seq": 50, "t_ms": 5, "run": "r-kiq",
+                    "launcher_ends": False, "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                }, raw=True)
+                self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "stopped")
+
+        # 2. KeyboardInterrupt while op.state == "writing":
+        #    (a) Oversized start() and run_scenario() preserve spilled temp file until close().
+        #    (b) request_stop() latches _stop_state == "unknown" so no duplicate stop is stacked.
+        for case in ("start", "run_scenario", "request_stop"):
+            with self.subTest(interrupt_while_writing=case):
+                in_w = threading.Event()
+                release_w = threading.Event()
+                file_exists_on_receive: list[bool] = []
+                stop_writes: list[dict] = []
+                block_target = [False]
+                runner_box: list[Serve] = []
+
+                def make_w_proc(argv, **kw):
+                    def w_handler(p: _FakeProcess, c: dict) -> None:
+                        if c.get("command") == "run":
+                            if "request" in c:
+                                file_exists_on_receive.append(os.path.exists(c["request"]))
+                            p.stdout.push_event({"event": "run_start", "seq": 10 + c["id"], "t_ms": 1, "run": f"r-kiw-{c['id']}", "id": c["id"]})
+                        elif c.get("command") == "run_scenario":
+                            if "scenario" in c:
+                                file_exists_on_receive.append(os.path.exists(c["scenario"]))
+                        elif c.get("command") == "stop":
+                            stop_writes.append(c)
+
+                    proc = _FakeProcess(argv, w_handler)
+                    orig_write = proc.stdin.write
+
+                    def gated_write(data: bytes) -> int:
+                        if block_target[0]:
+                            block_target[0] = False
+                            in_w.set()
+                            if runner_box:
+                                with runner_box[0]._changed:
+                                    runner_box[0]._changed.notify_all()
+                            release_w.wait(timeout=scaled(10.0))
+                        return orig_write(data)
+
+                    proc.stdin.write = gated_write  # type: ignore[method-assign]
+                    return proc
+
+                with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_w_proc):
+                    runner = Serve("/fake/launch", "sim.yaml")
+                    runner_box.append(runner)
+                    try:
+                        run = None
+                        if case in ("run_scenario", "request_stop"):
+                            run = runner.start()
+
+                        orig_wait = runner._changed.wait
+
+                        def interrupt_when_writing(timeout=None):
+                            res = orig_wait(timeout)
+                            if in_w.is_set():
+                                raise KeyboardInterrupt("interrupted while writing")
+                            return res
+
+                        block_target[0] = True
+                        with mock.patch.object(runner._changed, "wait", side_effect=interrupt_when_writing):
+                            with self.assertRaises(KeyboardInterrupt):
+                                if case == "start":
+                                    runner.start(intent={"scenario": "s.yaml", "params": {"pad": big_pad}}, timeout=scaled(5.0))
+                                elif case == "run_scenario":
+                                    assert run is not None
+                                    run.run_scenario(yaml=big_yaml, timeout=scaled(5.0))
+                                else:
+                                    assert run is not None
+                                    run.request_stop(timeout=scaled(5.0))
+
+                        # Release writer so child receives the frame.
+                        release_w.set()
+                        deadline = time.monotonic() + scaled(5.0)
+                        while runner._is_writer_writing() and time.monotonic() < deadline:
+                            time.sleep(0.002)
+
+                        if case in ("start", "run_scenario"):
+                            self.assertEqual(len(runner._temp_files), 1)
+                            spilled = next(iter(runner._temp_files))
+                            self.assertTrue(os.path.exists(spilled))
+                            self.assertEqual(file_exists_on_receive, [True])
+                            runner.close(timeout=scaled(5.0))
+                            self.assertFalse(os.path.exists(spilled))
+                        else:
+                            assert run is not None
+                            self.assertEqual(run._stop_state, "unknown")
+                            self.assertEqual(len(stop_writes), 1)
+                            with self.assertRaises(ServeError) as dup_ctx:
+                                run.request_stop(timeout=scaled(5.0))
+                            self.assertEqual(dup_ctx.exception.reason, REASON_STOP_UNKNOWN)
+                            self.assertEqual(len(stop_writes), 1)
+                            runner._process.stdout.push_event({
+                                "event": "result", "seq": 99, "t_ms": 9, "run": run.id,
+                                "launcher_ends": False, "status": {"launcher_state": "ready"},
+                                "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                            }, raw=True)
+                            self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "stopped")
+                            runner.close(timeout=scaled(5.0))
+                    finally:
+                        release_w.set()
+                        runner.close(timeout=scaled(5.0))
+
+        # 3. flush() OSError -> REASON_STREAM_POISONED (unsent=False) MUST preserve spilled temp file until close()!
+        for case in ("start", "run_scenario"):
+            with self.subTest(flush_poison=case):
+                fail_next_flush = [False]
+
+                def make_fp_proc(argv, **kw):
+                    proc = _FakeProcess(argv, lambda p, c: (
+                        p.stdout.push_event({"event": "run_start", "seq": 10 + c["id"], "t_ms": 1, "run": f"r-fp-{c['id']}", "id": c["id"]})
+                        if c.get("command") == "run" else None
+                    ))
+                    orig_flush = proc.stdin.flush
+
+                    def flaky_flush() -> None:
+                        if fail_next_flush[0]:
+                            fail_next_flush[0] = False
+                            raise OSError("flush failed after write")
+                        orig_flush()
+
+                    proc.stdin.flush = flaky_flush  # type: ignore[method-assign]
+                    return proc
+
+                with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_fp_proc):
+                    runner = Serve("/fake/launch", "sim.yaml")
+                    spilled_path: str | None = None
+                    try:
+                        run = runner.start() if case == "run_scenario" else None
+                        fail_next_flush[0] = True
+                        with self.assertRaises(ServeError) as ctx:
+                            if case == "start":
+                                runner.start(intent={"scenario": "s.yaml", "params": {"pad": big_pad}}, timeout=scaled(5.0))
+                            else:
+                                assert run is not None
+                                run.run_scenario(yaml=big_yaml, timeout=scaled(5.0))
+                        self.assertEqual(ctx.exception.reason, REASON_STREAM_POISONED)
+                        self.assertIs(ctx.exception.unsent, False)
+                        self.assertEqual(len(runner._temp_files), 1)
+                        spilled_path = next(iter(runner._temp_files))
+                        self.assertTrue(os.path.exists(spilled_path))
+                    finally:
+                        runner.close(timeout=scaled(5.0))
+                    assert spilled_path is not None
+                    self.assertFalse(os.path.exists(spilled_path))
+
+    def test_participant_started_without_pid_tracked_for_reaping_only(self) -> None:
+        from vehicle_sil_control.protocol import REASON_REAP_UNCONFIRMED
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-nopid", "id": cmd["id"]})
+                proc.stdout.push_event({"event": "participant", "seq": 11, "t_ms": 2, "run": "r-nopid", "name": "GhostECU", "state": "started"})
+                proc.stdout.push_event({"event": "participant", "seq": 12, "t_ms": 2, "run": "r-nopid", "name": "Engine", "state": "started", "pid": 4242})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 13,
+                    "t_ms": 3,
+                    "run": "r-nopid",
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {
+                        "result": "passed",
+                        "simulation": "reached_stop_at",
+                        "end": "completed",
+                        "participants": [self._part("Engine", ended="exited", exit_code=0)],
+                    },
+                }, raw=True)
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, handler)):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                run = runner.start()
+                with self.assertRaises(ServeError) as ctx:
+                    run.wait(timeout=scaled(5.0))
+                self.assertEqual(ctx.exception.reason, REASON_REAP_UNCONFIRMED)
+                self.assertIn("GhostECU", str(ctx.exception))
+                # participant_pids still returns only valid int PIDs.
+                self.assertEqual(run.participant_pids, {"Engine": 4242})
+
+    def test_serve_close_racing_brief_write_allows_graceful_shutdown_and_takeover_on_interrupt(self) -> None:
+        # 1. Serve.close(timeout=5.0) racing with a brief normal write MUST NOT SIGKILL at 0.25 s;
+        #    both idle child and active run taking ~0.45 s after EOF exit cleanly (rc == 0).
+        child_script = """
+import json, sys, time
+
+mode = sys.argv[1]  # "idle" or "active_run"
+seq = 0
+def emit(obj):
+    global seq
+    obj["seq"] = seq
+    seq += 1
+    sys.stdout.buffer.write((json.dumps(obj, separators=(",", ":")) + "\\n").encode("ascii"))
+    sys.stdout.buffer.flush()
+
+emit({"event": "hello", "t_ms": 0, "vehicle_sil_events": 4, "launcher": "grace00000000001"})
+emit({"event": "status", "t_ms": 1, "id": None, "launcher_state": "ready"})
+
+active_run = None
+for raw in sys.stdin.buffer:
+    cmd = json.loads(raw.decode("ascii"))
+    cid = cmd.get("id")
+    if cmd.get("command") == "run":
+        active_run = "grace-run-1"
+        emit({"event": "run_start", "t_ms": 2, "run": active_run, "id": cid})
+        emit({"event": "participant", "t_ms": 3, "run": active_run, "name": "ECU1", "state": "started", "pid": 12345})
+    elif cmd.get("command") == "status":
+        emit({"event": "status", "t_ms": 4, "id": cid, "launcher_state": "running" if active_run else "ready"})
+
+# Stdin EOF received: simulate 0.45 s clean teardown (> _BLOCKED_WRITER_GRACE_S = 0.25 s).
+time.sleep(0.45)
+if mode == "active_run" and active_run is not None:
+    emit({
+        "event": "result",
+        "t_ms": 500,
+        "run": active_run,
+        "launcher_ends": True,
+        "status": {"launcher_state": "ending"},
+        "result": {
+            "result": "stopped",
+            "simulation": "interrupted",
+            "end": "stopped",
+            "participants": [{
+                "name": "ECU1", "required": True, "enabled": True, "manual": False,
+                "for_network": None, "ended": "stopped", "exit_code": 0, "signal": None,
+                "left_processes": False,
+            }],
+        },
+    })
+sys.exit(0)
+"""
+        real_popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = os.path.join(tmpdir, "graceful_child.py")
+            with open(script_path, "w", encoding="utf-8") as fh:
+                fh.write(child_script)
+
+            for mode in ("idle", "active_run"):
+                with self.subTest(mode=mode):
+                    in_brief_write = threading.Event()
+                    release_brief_write = threading.Event()
+                    gate_next_write = [False]
+
+                    def launch_graceful(_cmd, _mode=mode, **kw):
+                        proc = real_popen(
+                            [sys.executable, "-S", "-u", script_path, _mode],
+                            stdin=kw["stdin"],
+                            stdout=kw["stdout"],
+                            stderr=kw["stderr"],
+                        )
+                        orig_stdin = proc.stdin
+                        assert orig_stdin is not None
+
+                        class _BriefDelayStdin:
+                            def __getattr__(self, name: str):
+                                return getattr(orig_stdin, name)
+
+                            @property
+                            def closed(self) -> bool:
+                                return orig_stdin.closed
+
+                            def write(self, data: bytes) -> int:
+                                if gate_next_write[0]:
+                                    gate_next_write[0] = False
+                                    in_brief_write.set()
+                                    release_brief_write.wait(timeout=scaled(5.0))
+                                return orig_stdin.write(data)
+
+                            def flush(self) -> None:
+                                orig_stdin.flush()
+
+                            def close(self) -> None:
+                                orig_stdin.close()
+
+                        proc.stdin = _BriefDelayStdin()  # type: ignore[assignment]
+                        return proc
+
+                    with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=launch_graceful):
+                        runner = Serve("/fake/launch", "sim.yaml", startup_timeout=scaled(10.0))
+                        run = runner.start(timeout=scaled(10.0)) if mode == "active_run" else None
+
+                        gate_next_write[0] = True
+
+                        def send_status_during_close() -> None:
+                            try:
+                                runner.status(timeout=scaled(5.0))
+                            except ServeError:
+                                pass
+
+                        t_st = threading.Thread(target=send_status_during_close)
+                        t_st.start()
+                        self.assertTrue(in_brief_write.wait(timeout=scaled(5.0)))
+
+                        # Release the brief write right after close() begins so close() sees writer_stuck=True initially,
+                        # then writer finishes within grace window and delivers clean stdin EOF.
+                        def release_soon() -> None:
+                            deadline = time.monotonic() + scaled(5.0)
+                            while not runner._closing and time.monotonic() < deadline:
+                                time.sleep(0.002)
+                            time.sleep(0.015)
+                            release_brief_write.set()
+
+                        t_rel = threading.Thread(target=release_soon)
+                        t_rel.start()
+                        rc = runner.close(timeout=scaled(5.0))
+                        t_rel.join(timeout=scaled(5.0))
+                        t_st.join(timeout=scaled(5.0))
+
+                        self.assertEqual(rc, 0)
+                        if run is not None:
+                            self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "stopped")
+
+        # 2. Concurrent Serve.close() takes over immediately if 1st closer aborts with KeyboardInterrupt.
+        c1_in_wait = threading.Event()
+        release_c1_interrupt = threading.Event()
+
+        def interrupt_close_popen(argv, **kw):
+            proc = _FakeProcess(argv, on_eof=lambda _p: None)
+            orig_wait = proc.wait
+            first_wait = [True]
+
+            def wait_once_interrupted(timeout=None):
+                if first_wait[0]:
+                    first_wait[0] = False
+                    c1_in_wait.set()
+                    release_c1_interrupt.wait(timeout=scaled(5.0))
+                    raise KeyboardInterrupt("simulated Ctrl-C during close")
+                proc.finish(0)
+                return orig_wait(timeout)
+
+            proc.wait = wait_once_interrupted  # type: ignore[method-assign]
+            return proc
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=interrupt_close_popen):
+            runner = Serve("/fake/launch", "sim.yaml")
+            c1_exc: list[BaseException] = []
+            c2_rc: list[int | None] = []
+            c2_exc: list[BaseException] = []
+
+            def closer1() -> None:
+                try:
+                    runner.close(timeout=scaled(5.0))
+                except BaseException as exc:
+                    c1_exc.append(exc)
+
+            def closer2() -> None:
+                try:
+                    c2_rc.append(runner.close(timeout=scaled(5.0)))
+                except BaseException as exc:
+                    c2_exc.append(exc)
+
+            t1 = threading.Thread(target=closer1)
+            t1.start()
+            self.assertTrue(c1_in_wait.wait(timeout=scaled(5.0)))
+
+            c2_waiting = threading.Event()
+            t2 = threading.Thread(target=closer2)
+            orig_wait_c = runner._changed.wait
+
+            def track_closer2_wait(timeout=None):
+                if threading.get_ident() == t2.ident:
+                    c2_waiting.set()
+                return orig_wait_c(timeout)
+
+            with mock.patch.object(runner._changed, "wait", side_effect=track_closer2_wait):
+                t2.start()
+                self.assertTrue(c2_waiting.wait(timeout=scaled(5.0)))
+                release_c1_interrupt.set()
+
+                t1.join(timeout=scaled(5.0))
+                t2.join(timeout=scaled(5.0))
+            self.assertEqual(len(c1_exc), 1)
+            self.assertIsInstance(c1_exc[0], KeyboardInterrupt)
+            self.assertEqual(c2_exc, [])
+            self.assertEqual(c2_rc, [0])
+            self.assertTrue(runner._close_done)
+
+    def test_large_finite_timeout_asked_run_isolation_and_launch_validation(self) -> None:
+        from vehicle_sil_control.serve import _wait_arg
+
+        # 1. Huge finite floats clamp to None (no PyTime_t OverflowError).
+        self.assertIsNone(_wait_arg(1e12))
+        self.assertIsNone(_wait_arg(1e20))
+        self.assertIsNone(_wait_arg(float("inf")))
+        self.assertEqual(_wait_arg(5.0), 5.0)
+
+        # 2. Non-run slot (status) ignores refusal carrying asked_run != None.
+        def asked_run_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "status":
+                # Forged refusal naming an unrelated run must NOT match a top-level status slot!
+                proc.stdout.push_event({
+                    "event": "command", "seq": 10, "t_ms": 1, "id": cmd["id"],
+                    "accepted": False, "reason": "run-changed", "asked_run": "other-run",
+                })
+                proc.stdout.push_event({
+                    "event": "status", "seq": 11, "t_ms": 2, "id": cmd["id"], "launcher_state": "ready",
+                })
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda argv, **kw: _FakeProcess(argv, asked_run_handler)):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                st = runner.status(timeout=1e20)
+                self.assertEqual(st["launcher_state"], "ready")
+
+        # 3. Launch.wait_for_event validates timeout via _make_deadline, and Launch.wait() checks reader thread.
+        reentry_errors: list[BaseException] = []
+        killed = [False]
+
+        def launch_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({"event": "run_start", "seq": 2, "t_ms": 1, "run": "r-lv", "id": cmd["id"]})
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": 3, "t_ms": 2, "run": "r-lv", "launcher_ends": True,
+                    "status": {"launcher_state": "ending"},
+                    "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                }, raw=True)
+
+        def make_l_proc(argv, **kw):
+            proc = _FakeProcess(argv, launch_handler)
+            orig_kill = proc.kill
+
+            def track_kill() -> None:
+                killed[0] = True
+                orig_kill()
+
+            proc.kill = track_kill  # type: ignore[method-assign]
+            return proc
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=make_l_proc):
+            with Launch("/fake/launch", "sim.yaml") as launch:
+                with self.assertRaises(ValueError):
+                    launch.wait_for_event("control_server", timeout=float("nan"))
+                with self.assertRaises(ValueError):
+                    launch.wait_for_event("control_server", timeout=-1.0)
+                with self.assertRaises(TypeError):
+                    launch.wait_for_event("control_server", timeout=True)  # type: ignore[arg-type]
+
+                # Calling Launch.wait() on the reader thread fails fast with ServeError and does NOT kill child!
+                orig_on_event = launch._serve._on_event
+                checked = threading.Event()
+
+                def reentry_on_event(ev: dict) -> None:
+                    if orig_on_event is not None:
+                        orig_on_event(ev)
+                    if ev.get("event") == "note":
+                        try:
+                            launch.wait(timeout=scaled(5.0))
+                        except BaseException as exc:
+                            reentry_errors.append(exc)
+                        finally:
+                            checked.set()
+
+                launch._serve._on_event = reentry_on_event
+                launch._serve._process.stdout.push_event({"event": "note", "seq": 20, "t_ms": 2, "run": "r-lv"})
+                self.assertTrue(checked.wait(timeout=scaled(5.0)))
+                self.assertEqual(len(reentry_errors), 1)
+                self.assertIsInstance(reentry_errors[0], ServeError)
+                self.assertIn("on_event", str(reentry_errors[0]))
+                self.assertFalse(killed[0])
+                launch.stop(timeout=scaled(5.0))
 
 
 if __name__ == "__main__":
