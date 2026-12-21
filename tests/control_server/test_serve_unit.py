@@ -9183,7 +9183,7 @@ os.replace(tmp, summary_path)
                         self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "stopped")
 
     def test_samples_validation_in_protocol_serve_and_launch(self) -> None:
-        from vehicle_sil_control.protocol import validate_samples
+        from vehicle_sil_control.protocol import validate_name_sequence, validate_samples
         from vehicle_sil_control.serve import _build_run_intent
 
         # Direct validate_samples contract
@@ -9211,6 +9211,17 @@ os.replace(tmp, summary_path)
         self.assertEqual(norm_list, ["Engine", "Dashboard"])
         self.assertTrue(all(type(x) is str for x in norm_list))
         self.assertEqual(validate_samples(["every_step"]), ["every_step"])
+
+        class _TruthyEmptyStr(str):
+            def __bool__(self) -> bool:
+                return True
+
+        with self.assertRaises(ValueError):
+            validate_name_sequence([_TruthyEmptyStr("")], "samples")
+        with self.assertRaises(ValueError):
+            validate_samples([_TruthyEmptyStr("")])
+        with self.assertRaises(ValueError):
+            validate_samples(_TruthyEmptyStr(""))
 
         # _build_run_intent omits samples when None, normalizes kwarg and raw intent dict
         self.assertIsNone(_build_run_intent())

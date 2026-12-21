@@ -943,6 +943,7 @@ class Control:
         highest_conn: Dict[str, int] = {}
         disconnected_conn: Dict[str, int] = {}
         removed_at_conn: Dict[str, int] = {}
+        removed_without_peer: set[str] = set()
         latest_time: Optional[TimeState] = None
         seen_holding = False
 
@@ -966,7 +967,9 @@ class Control:
                         f"(connection {disconnected_conn[name]}, expected {expected_conn})",
                         reason="peer-disconnected",
                     )
-                if removed_at_conn.get(name, -1) >= expected_conn:
+                if removed_at_conn.get(name, -1) >= expected_conn or (
+                    initial_done and name in removed_without_peer
+                ):
                     raise ControlError(
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"startup preparation failed: expected peer {name!r} was removed",
@@ -1083,6 +1086,8 @@ class Control:
                             reason="invalid-peer",
                         )
                     latest_peers[peer.participant] = peer
+                    if peer.has_agent and peer.connection_id > 0:
+                        removed_without_peer.discard(peer.participant)
                     if peer.has_agent or peer.connection_id > 0:
                         latest_peer_errors[peer.participant] = _validate_peer_definition(raw_p, peer)
                     else:
@@ -1098,7 +1103,18 @@ class Control:
                     name = u.removed_peer
                     latest_peers.pop(name, None)
                     latest_peer_errors.pop(name, None)
-                    removed_at_conn[name] = max(removed_at_conn.get(name, -1), highest_conn.get(name, 0))
+                    seen_conn = highest_conn.get(name, 0)
+                    removed_at_conn[name] = max(removed_at_conn.get(name, -1), seen_conn)
+                    if seen_conn == 0:
+                        removed_without_peer.add(name)
+                    if catalog is not None and name in catalog and (
+                        seen_conn == 0 or seen_conn >= catalog[name]
+                    ):
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"startup preparation failed: expected peer {name!r} was removed",
+                            reason="peer-removed",
+                        )
                 elif kind == "time":
                     latest_time = _time(u.time)
                     _check_time_state(latest_time)

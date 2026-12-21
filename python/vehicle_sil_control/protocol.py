@@ -78,9 +78,12 @@ def validate_name_sequence(seq: Sequence[str], name: str, *, kind: str = "partic
         raise TypeError(f"{name} must be a sequence of {kind}, not {type(seq).__name__}")
     out: list[str] = []
     for item in seq:
-        if not isinstance(item, str) or not item:
+        if not isinstance(item, str):
             raise ValueError(f"{name} elements must be non-empty strings")
-        out.append(item if type(item) is str else str.__str__(item))
+        exact = item if type(item) is str else str.__str__(item)
+        if not exact:
+            raise ValueError(f"{name} elements must be non-empty strings")
+        out.append(exact)
     return out
 
 

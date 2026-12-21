@@ -706,10 +706,14 @@ class StartupPreparationTest(unittest.TestCase):
                         self.assertEqual(c.prepared_peers["Engine"].connection_id, 3)
                         self.assertEqual(c.prepared_peers["Engine"].incarnation, "cur3")
 
-        # Older connection removed_peer is arrival-order independent across all 3 orderings with StartCatalog(conn=2).
+        # Older connection removed_peer is arrival-order independent across all 3 orderings with StartCatalog(conn=2),
+        # and removed_peer without a prior PeerInfo still succeeds when a live PeerInfo(has_agent=True, conn>0) arrives
+        # before initial_done (R2b).
         removed_orders = [
             (
                 "peer1_rem_peer2_cat2",
+                2,
+                "new2",
                 [
                     pb.Update(peer=_make_peer_info("Engine", connection_id=1, connected=False)),
                     pb.Update(removed_peer="Engine"),
@@ -720,6 +724,8 @@ class StartupPreparationTest(unittest.TestCase):
             ),
             (
                 "peer1_rem_cat2_peer2",
+                2,
+                "new2",
                 [
                     pb.Update(peer=_make_peer_info("Engine", connection_id=1, connected=False)),
                     pb.Update(removed_peer="Engine"),
@@ -730,6 +736,8 @@ class StartupPreparationTest(unittest.TestCase):
             ),
             (
                 "cat2_peer1_rem_peer2",
+                2,
+                "new2",
                 [
                     pb.Update(initial=_make_catalog([("Engine", 2, "")])),
                     pb.Update(peer=_make_peer_info("Engine", connection_id=1, connected=False)),
@@ -738,8 +746,30 @@ class StartupPreparationTest(unittest.TestCase):
                     pb.Update(initial_done=True),
                 ],
             ),
+            (
+                "rem_without_peer_peer1_cat1",
+                1,
+                "live1",
+                [
+                    pb.Update(removed_peer="Engine"),
+                    pb.Update(peer=_make_peer_info("Engine", connection_id=1, incarnation="live1")),
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(initial_done=True),
+                ],
+            ),
+            (
+                "rem_without_peer_cat1_peer1",
+                1,
+                "live1",
+                [
+                    pb.Update(removed_peer="Engine"),
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(peer=_make_peer_info("Engine", connection_id=1, incarnation="live1")),
+                    pb.Update(initial_done=True),
+                ],
+            ),
         ]
-        for label, seq in removed_orders:
+        for label, expected_conn, expected_inc, seq in removed_orders:
             with self.subTest(removed_order=label):
                 def _wh_rem(req: Any, ctx: Any, idx: int, updates: Sequence[Any] = seq) -> Iterator[Any]:
                     for u in updates:
@@ -756,8 +786,11 @@ class StartupPreparationTest(unittest.TestCase):
                     with Serve("/fake/launch", "sim.yaml", control=True) as runner:
                         with runner.start() as run:
                             with run.control(timeout=scaled(5.0)) as c:
-                                self.assertEqual(c.prepared_peers["Engine"].connection_id, 2)
-                                self.assertEqual(c.prepared_peers["Engine"].incarnation, "new2")
+                                self.assertEqual(c.prepared_peers["Engine"].connection_id, expected_conn)
+                                self.assertEqual(c.prepared_peers["Engine"].incarnation, expected_inc)
+                                # Next valid operation after preparation succeeds with pre-populated schemas.
+                                c.snapshot(["Engine"])
+                                self.assertEqual(srv_rem.list_peers_calls, 0)
 
     def test_invalid_catalog_peer_definitions_and_lifecycle_conflicts_fail(self) -> None:
         scenarios: List[Tuple[str, Sequence[Any], str]] = [
@@ -824,6 +857,51 @@ class StartupPreparationTest(unittest.TestCase):
                 [
                     pb.Update(peer=_make_peer_info("Engine", connection_id=1)),
                     pb.Update(removed_peer="Engine"),
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(initial_done=True),
+                ],
+                "peer-removed",
+            ),
+            (
+                "removed_peer_after_catalog_without_peer",
+                [
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(removed_peer="Engine"),
+                    pb.Update(initial_done=True),
+                ],
+                "peer-removed",
+            ),
+            (
+                "removed_peer_after_catalog_without_peer_before_initial_done",
+                [
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(removed_peer="Engine"),
+                ],
+                "peer-removed",
+            ),
+            (
+                "removed_peer_before_catalog_without_peer",
+                [
+                    pb.Update(removed_peer="Engine"),
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(initial_done=True),
+                ],
+                "peer-removed",
+            ),
+            (
+                "removed_peer_without_peer_placeholder_does_not_clear",
+                [
+                    pb.Update(removed_peer="Engine"),
+                    pb.Update(
+                        peer=_make_peer_info(
+                            "Engine",
+                            has_agent=False,
+                            connected=False,
+                            connection_id=0,
+                            incarnation="",
+                            schema=[],
+                        )
+                    ),
                     pb.Update(initial=_make_catalog([("Engine", 1, "")])),
                     pb.Update(initial_done=True),
                 ],

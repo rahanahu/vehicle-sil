@@ -85,7 +85,7 @@
 - **省略時（既定）**: 既存の選択（`--timeline` 付きの `--record`、`--allow-scenarios`）をそのまま保ちます。
 - **`"every_step"`**: 有効で `--describe` 済み、かつ `sample-every-step` に対応する全仮想時刻 participant に `--sample-every-step` を渡します。任意 participant（`required: false`）は必須に昇格させず、controller の `time_step_ms` も変更しません。
 - **空でない participant 名の一覧**: 指定した participant に `--sample-every-step` を追加します（`--timeline` 付きの `record` や `allow_scenarios` との和集合を取り、初出順を保って重複除去します）。
-- **実行前の拒否条件**: 空リスト `[]`、空文字列、`"every_step"` 以外の文字列、不正な型や `null`、静的 `scenario` との併用、`test` での指定を拒否します。完全な照合では、未知（`samples-unknown-participant`）、無効（`samples-disabled-participant`）、非対応（`samples-unsupported-participant`: `describe: false`、`--describe` 失敗、仮想時刻ステップなしの実時間 participant、`--describe` の `features` に `sample-every-step` なし）も拒否します。
+- **実行前の拒否条件**: 空リスト `[]`、空文字列、`"every_step"` 以外の文字列、不正な型や `null`、静的 `scenario` との併用、`test` での指定を拒否します。完全な照合では、未知（`samples-unknown-participant`）、無効（`samples-disabled-participant`）、非対応（`samples-unsupported-participant`: `describe: false`、`--describe` 失敗、仮想時刻ステップなしの実時間 participant、制御リンクなしまたは非互換、`--describe` の `features` に `sample-every-step` なし）も拒否します。
 - **`manual` の participant**: ランチャーは表示する手動起動コマンド例（および `participant_manual` イベントの引数）に `--sample-every-step` を含めます。接続した agent の実効 `PeerInfo` が `sample_period > 0` かつ（`step <= 0` または `sample_period > step`）を返した場合、ランチャーは診断メッセージを出して警告 `sample-every-step-mismatch` を報告します（静的シナリオがすでに `scenario-not-observed` を報告している場合を除きます）。
 
 ## 中断する条件とタイムアウト
