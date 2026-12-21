@@ -109,19 +109,135 @@ bool is_ns_section_header(std::string_view stmt) noexcept
     return c.eof() || is_ns_symbol_line(c.rest());
 }
 
+enum class TrailingScanMode
+{
+    Strict,    // VERSION, BS_:, non-header NS_: cannot hold a bare `SIG_VALTYPE_` identifier.
+    IdentList, // BU_:, SG_ receivers: may hold bare `SIG_VALTYPE_` node/receiver; never `;`-terminated.
+    AttrSemi,  // BA_, BA_REL_: `;`-terminated; allows `<num_token>;` scalar attribute on `SIG_VALTYPE_`.
+    OtherSemi, // VAL_, CM_, BO_TX_BU_, SIG_GROUP_, etc.: `;`-terminated; allows bare `SIG_VALTYPE_` before `;`/`,`.
+};
+
 struct TrailingSigValtype
 {
     std::size_t pos = 0;         // Offset immediately after `SIG_VALTYPE_` in `statements[idx].text`.
     std::size_t line_offset = 0; // Number of `\n` characters before `SIG_VALTYPE_` in `statements[idx].text`.
 };
 
+// Skip the leading object-name slot for DBC declarations whose object/signal/table name may
+// literally be `SIG_VALTYPE_`, while preserving detection of any trailing `SIG_VALTYPE_`
+// declaration glued after the slot.
+std::size_t fallback_scan_from(std::string_view stmt, std::string_view keyword, std::size_t kw_end,
+                               bool kw_word_boundary) noexcept
+{
+    if (!kw_word_boundary)
+    {
+        return 0;
+    }
+    Cursor c{stmt, kw_end};
+    if (keyword == "EV_" || keyword == "ENVVAR_DATA_" || keyword == "SIGTYPE_VALTYPE_")
+    {
+        std::string_view name;
+        if ((c.skip_ws() > 0) && c.read_ident(name))
+        {
+            const std::size_t after_name = c.pos;
+            c.skip_ws();
+            if (!c.eof() && c.peek() == ':')
+            {
+                return after_name;
+            }
+        }
+        return 0;
+    }
+    if (keyword == "SGTYPE_")
+    {
+        std::string_view tok;
+        if (c.skip_ws() == 0)
+        {
+            return 0;
+        }
+        if (c.read_uint_token(tok))
+        {
+            if ((c.skip_ws() == 0) || !c.read_ident(tok))
+            {
+                return 0;
+            }
+        }
+        else if (!c.read_ident(tok))
+        {
+            return 0;
+        }
+        const std::size_t after_name = c.pos;
+        c.skip_ws();
+        if (!c.eof() && c.peek() == ':')
+        {
+            return after_name;
+        }
+        return 0;
+    }
+    if (keyword == "SIG_TYPE_REF_")
+    {
+        std::string_view raw_id_tok, sig_name;
+        if ((c.skip_ws() > 0) && c.read_uint_token(raw_id_tok) && (c.skip_ws() > 0) && c.read_ident(sig_name))
+        {
+            const std::size_t after_name = c.pos;
+            c.skip_ws();
+            if (!c.eof() && c.peek() == ':')
+            {
+                return after_name;
+            }
+        }
+        return 0;
+    }
+    if (keyword == "SIG_GROUP_")
+    {
+        std::string_view raw_id_tok, grp_name, reps_tok;
+        if ((c.skip_ws() > 0) && c.read_uint_token(raw_id_tok) && (c.skip_ws() > 0) && c.read_ident(grp_name))
+        {
+            const std::size_t after_name = c.pos;
+            if ((c.skip_ws() > 0) && c.read_uint_token(reps_tok))
+            {
+                c.skip_ws();
+                if (!c.eof() && c.peek() == ':')
+                {
+                    return after_name;
+                }
+            }
+        }
+        return 0;
+    }
+    if (keyword == "VAL_TABLE_" || keyword == "VAL_")
+    {
+        std::string_view name;
+        if ((c.skip_ws() > 0) && c.read_ident(name))
+        {
+            const std::size_t after_name = c.pos;
+            c.skip_ws();
+            if (!c.eof() && c.peek() == ';')
+            {
+                return after_name;
+            }
+            std::string_view int_tok;
+            if (c.read_int_token(int_tok))
+            {
+                c.skip_ws();
+                if (!c.eof() && c.peek() == '"')
+                {
+                    return after_name;
+                }
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
 // Quote-aware O(len(stmt)) scan for a trailing `SIG_VALTYPE_` declaration glued onto another statement.
 // Preserves bare objects literally named `SIG_VALTYPE_` (signals/nodes in `BU_:`, `BO_TX_BU_`,
-// `SIG_GROUP_`, `CM_`, `BA_`, and `SG_` receivers) while catching real same-line and EOL-split
-// `SIG_VALTYPE_` declarations.
+// `SIG_GROUP_`, `CM_`, `BA_`/`BA_REL_`, and `SG_` receivers) while catching real and malformed
+// same-line and EOL-split `SIG_VALTYPE_` declarations.
 std::optional<TrailingSigValtype> find_trailing_sig_valtype(const std::vector<detail::Statement>& statements,
                                                             std::size_t idx, std::size_t scan_from,
-                                                            bool allow_bare_before_semi) noexcept
+                                                            TrailingScanMode mode) noexcept
 {
     const std::string_view stmt = statements[idx].text;
     std::size_t line_offset = 0;
@@ -181,6 +297,10 @@ std::optional<TrailingSigValtype> find_trailing_sig_valtype(const std::vector<de
             {
                 continue;
             }
+            if (mode == TrailingScanMode::Strict)
+            {
+                return TrailingSigValtype{pos, line_offset};
+            }
             std::size_t p = pos;
             while (p < stmt.size() && detail::is_ascii_space(stmt[p]))
             {
@@ -190,36 +310,74 @@ std::optional<TrailingSigValtype> find_trailing_sig_valtype(const std::vector<de
             if (p < stmt.size())
             {
                 const char next = stmt[p];
-                if (is_digit(next))
+                if (is_digit(next) || next == '+' || next == '-')
                 {
-                    std::size_t p2 = p;
-                    while (p2 < stmt.size() && is_digit(stmt[p2]))
+                    if (mode == TrailingScanMode::AttrSemi)
                     {
-                        ++p2;
+                        Cursor num_c{stmt, p};
+                        std::string_view num_tok;
+                        if (num_c.read_num_token(num_tok))
+                        {
+                            num_c.skip_ws();
+                            // Distinguish `BA_ "Attr" SG_ 256 SIG_VALTYPE_ 12.5;` (scalar attribute + `;`)
+                            // from `BA_ "X" 100 SIG_VALTYPE_ 256 V : 1;` or `-256 V : 1;`.
+                            is_decl = (num_c.eof() || num_c.peek() != ';');
+                        }
+                        else
+                        {
+                            is_decl = true;
+                        }
                     }
-                    while (p2 < stmt.size() && detail::is_ascii_space(stmt[p2]))
+                    else
                     {
-                        ++p2;
+                        is_decl = true;
                     }
-                    // Distinguish `BA_ "Attr" BU_ SIG_VALTYPE_ 1;` (object name + scalar + `;`)
-                    // from `... SIG_VALTYPE_ 256 V : 1;` or truncated `... SIG_VALTYPE_ 256`.
-                    is_decl = (p2 == stmt.size() || stmt[p2] != ';');
                 }
                 else if (next == ':')
                 {
                     is_decl = true;
                 }
-                else if (next == ';' && !allow_bare_before_semi)
+                else if (next == ';' && mode == TrailingScanMode::IdentList)
                 {
                     is_decl = true;
+                }
+                else if (detail::is_ident_start(next))
+                {
+                    // Catch malformed non-digit message IDs like `SIG_VALTYPE_ bad V : 1;`
+                    // while preserving plain identifier lists (`BU_: SIG_VALTYPE_ ECU2`,
+                    // `SIG_GROUP_ 256 G 1 : SIG_VALTYPE_ V;`, `BA_REL_ ... SIG_VALTYPE_ SG_ 256 ...`).
+                    Cursor look{stmt, p};
+                    std::string_view tok;
+                    (void)look.read_ident(tok);
+                    look.skip_ws();
+                    if (!look.eof() && detail::is_ident_start(look.peek()))
+                    {
+                        (void)look.read_ident(tok);
+                        look.skip_ws();
+                    }
+                    const auto is_decl_punct = [&](char c) noexcept {
+                        return c == ':' || (c == ';' && mode == TrailingScanMode::IdentList);
+                    };
+                    if (!look.eof())
+                    {
+                        is_decl = is_decl_punct(look.peek());
+                    }
+                    else if (idx + 1 < statements.size() && !statements[idx + 1].text.empty())
+                    {
+                        is_decl = is_decl_punct(statements[idx + 1].text[0]);
+                    }
                 }
             }
             else if (idx + 1 < statements.size())
             {
                 const std::string_view next_stmt = statements[idx + 1].text;
-                if (!next_stmt.empty() && is_digit(next_stmt[0]))
+                if (!next_stmt.empty())
                 {
-                    is_decl = true;
+                    const char n0 = next_stmt[0];
+                    if (is_digit(n0) || n0 == '+' || n0 == '-' || n0 == ':' || n0 == ';')
+                    {
+                        is_decl = true;
+                    }
                 }
             }
             if (is_decl)
@@ -1103,6 +1261,7 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
 
         std::string_view keyword;
         const bool has_ident_kw = c.read_ident(keyword);
+        const std::size_t kw_end = c.pos;
         const bool kw_word_boundary = has_ident_kw && (c.eof() || detail::is_ascii_space(c.peek()));
 
         // Recognize `SIG_VALTYPE_` as a standalone identifier at declaration position even if
@@ -1137,7 +1296,8 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
                 c.skip_ws();
                 std::string_view orphan_name;
                 (void)c.read_ident(orphan_name);
-                if (const auto trailing = find_trailing_sig_valtype(statements, idx, c.pos, false))
+                if (const auto trailing =
+                        find_trailing_sig_valtype(statements, idx, c.pos, TrailingScanMode::IdentList))
                 {
                     skipping_independent = false;
                     if (auto err = parse_sig_valtype_declaration(statements, idx, trailing->pos,
@@ -1156,7 +1316,7 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
             {
                 return *err;
             }
-            if (const auto trailing = find_trailing_sig_valtype(statements, idx, c.pos, false))
+            if (const auto trailing = find_trailing_sig_valtype(statements, idx, c.pos, TrailingScanMode::IdentList))
             {
                 current_msg_idx.reset();
                 skipping_independent = false;
@@ -1183,7 +1343,27 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
                 st.pending_mul_val.push_back(PendingMulVal{line_no, raw_id, std::string(sig_name)});
                 if (raw_id == kIndependentSigMsgId)
                 {
-                    if (const auto trailing = find_trailing_sig_valtype(statements, idx, c.pos, true))
+                    std::size_t scan_from = c.pos;
+                    Cursor look{stmt.text, scan_from};
+                    std::string_view mux_switch, range_lo, range_hi;
+                    if ((look.skip_ws() > 0) && look.read_ident(mux_switch))
+                    {
+                        const std::size_t after_switch = look.pos;
+                        if ((look.skip_ws() > 0) && look.read_uint_token(range_lo))
+                        {
+                            look.skip_ws();
+                            if (look.consume_char('-'))
+                            {
+                                look.skip_ws();
+                                if (look.read_uint_token(range_hi))
+                                {
+                                    scan_from = after_switch;
+                                }
+                            }
+                        }
+                    }
+                    if (const auto trailing =
+                            find_trailing_sig_valtype(statements, idx, scan_from, TrailingScanMode::OtherSemi))
                     {
                         if (auto err = parse_sig_valtype_declaration(statements, idx, trailing->pos,
                                                                      line_no + trailing->line_offset, filename, st))
@@ -1204,13 +1384,14 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
 
         if (kw_word_boundary && keyword == "VAL_")
         {
-            std::uint64_t raw_id = 0;
+            std::string_view raw_id_tok;
             std::string_view sig_name;
-            if ((c.skip_ws() > 0) && c.read_u64(raw_id) && (c.skip_ws() > 0) && c.read_ident(sig_name) &&
+            if ((c.skip_ws() > 0) && c.read_uint_token(raw_id_tok) && (c.skip_ws() > 0) && c.read_ident(sig_name) &&
                 (c.skip_ws() > 0))
             {
                 const std::size_t body_start = c.pos;
-                if (const auto trailing = find_trailing_sig_valtype(statements, idx, body_start, true))
+                if (const auto trailing =
+                        find_trailing_sig_valtype(statements, idx, body_start, TrailingScanMode::OtherSemi))
                 {
                     if (auto err = parse_sig_valtype_declaration(statements, idx, trailing->pos,
                                                                  line_no + trailing->line_offset, filename, st))
@@ -1220,7 +1401,8 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
                     continue;
                 }
                 std::string_view body = c.s.substr(body_start);
-                if (strip_trailing_semicolon(body))
+                std::uint64_t raw_id = 0;
+                if (strip_trailing_semicolon(body) && parse_u64_decimal(raw_id_tok, raw_id))
                 {
                     st.pending_val.push_back(PendingVal{line_no, raw_id, std::string(sig_name), std::string(body)});
                 }
@@ -1280,9 +1462,24 @@ ParseDocumentResult parse_dbc_to_document(std::string_view dbc_text, std::string
 
         // Unified quote-aware fallback for `VERSION`, `BS_:`, `BU_:`, non-header `NS_:`,
         // unknown keywords, and semicolon-less / partial statements that may carry a trailing `SIG_VALTYPE_`.
-        const bool allow_bare_before_semi =
-            !(has_ident_kw && (keyword == "VERSION" || keyword == "BS_" || keyword == "BU_" || keyword == "NS_"));
-        if (const auto trailing = find_trailing_sig_valtype(statements, idx, 0, allow_bare_before_semi))
+        TrailingScanMode scan_mode = TrailingScanMode::OtherSemi;
+        if (has_ident_kw)
+        {
+            if (keyword == "VERSION" || keyword == "BS_" || keyword == "NS_")
+            {
+                scan_mode = TrailingScanMode::Strict;
+            }
+            else if (keyword == "BU_")
+            {
+                scan_mode = TrailingScanMode::IdentList;
+            }
+            else if (keyword == "BA_" || keyword == "BA_REL_")
+            {
+                scan_mode = TrailingScanMode::AttrSemi;
+            }
+        }
+        const std::size_t scan_from = fallback_scan_from(stmt.text, keyword, kw_end, kw_word_boundary);
+        if (const auto trailing = find_trailing_sig_valtype(statements, idx, scan_from, scan_mode))
         {
             if (auto err = parse_sig_valtype_declaration(statements, idx, trailing->pos,
                                                          line_no + trailing->line_offset, filename, st))
