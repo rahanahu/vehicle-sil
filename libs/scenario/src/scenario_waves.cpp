@@ -142,8 +142,8 @@ std::optional<std::uint64_t> Reader::seed_of(const YamlNode& node, const std::st
     return static_cast<std::uint64_t>(value);
 }
 
-std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, const std::string& key,
-                                    const std::string& what, StepReadState* state, LevelKind kind)
+std::optional<Reader::LevelValue> Reader::level(const YamlNode& node, std::size_t variable, const std::string& key,
+                                                const std::string& what, StepReadState* state, LevelKind kind)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
     if (is_standalone())
@@ -163,7 +163,7 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
             bool b = false;
             if (plain_bool(node, b))
             {
-                return b ? 1.0 : 0.0;
+                return LevelValue{b ? 1.0 : 0.0, std::nullopt};
             }
             double d = 0.0;
             if (number_of(node, variable, d))
@@ -172,12 +172,12 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
                 {
                     note_base(*state, variable, d, node.location.line, key == "to");
                 }
-                return d;
+                return LevelValue{d, std::nullopt};
             }
             std::string s;
             if (plain_string(node, s) && !s.empty())
             {
-                return 0.0;
+                return LevelValue{0.0, std::nullopt};
             }
             error_at("scenario-value", node,
                      key + " of " + what + " of " + var.text + " must be a valid scalar value, not " +
@@ -189,7 +189,7 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
             bool b = false;
             if (plain_bool(node, b))
             {
-                return b ? 1.0 : 0.0;
+                return LevelValue{b ? 1.0 : 0.0, std::nullopt};
             }
             double d = 0.0;
             if (number_of(node, variable, d))
@@ -198,7 +198,7 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
                 {
                     note_base(*state, variable, d, node.location.line, key == "to");
                 }
-                return d;
+                return LevelValue{d, std::nullopt};
             }
             error_at("scenario-value", node,
                      key + " of " + what + " of " + var.text + " must be a number or boolean, not " +
@@ -211,7 +211,16 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
     if (!is_standalone() && (var.type == control::ValueType::Bool || var.type == control::ValueType::Enum))
     {
         const auto value = value_of(node, variable, key + " of " + what, true, state);
-        return value ? std::optional<double>{as_number(*value)} : std::nullopt;
+        if (!value)
+        {
+            return std::nullopt;
+        }
+        std::optional<std::int64_t> exact;
+        if (const auto* iv = std::get_if<std::int64_t>(&*value))
+        {
+            exact = *iv;
+        }
+        return LevelValue{as_number(*value), exact};
     }
     record_direct_param_usage(node, ParamType::Number);
     if (has_contract_error_at(node))
@@ -233,9 +242,9 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
             const double d = static_cast<double>(i);
             if (state != nullptr)
             {
-                note_base(*state, variable, d, node.location.line, key == "to");
+                note_base(*state, variable, d, node.location.line, key == "to", i);
             }
-            return d;
+            return LevelValue{d, i};
         }
         if (is_int64_overflow(node))
         {
@@ -264,7 +273,7 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
     {
         note_base(*state, variable, d, node.location.line, key == "to");
     }
-    return d;
+    return LevelValue{d, std::nullopt};
 }
 
 std::optional<detail::Periodic> Reader::periodic_of(const Parts& parts, const std::string& what, std::size_t line,
@@ -728,11 +737,14 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
     }
     else if (shape == "square")
     {
-        std::optional<double> low;
-        std::optional<double> high;
+        std::optional<LevelValue> low;
+        std::optional<LevelValue> high;
         std::optional<double> amplitude;
         const bool levels = has("low") || has("high");
         const bool isDither = state == nullptr;
+        const auto levelText = [](const LevelValue& lv) {
+            return lv.exact ? std::to_string(*lv.exact) : number_text(lv.number);
+        };
         if (isBool)
         {
             for (const char* key : {"low", "high", "amplitude"})
@@ -745,8 +757,8 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
                     good = false;
                 }
             }
-            low = 0.0;
-            high = 1.0;
+            low = LevelValue{0.0, std::nullopt};
+            high = LevelValue{1.0, std::nullopt};
         }
         else if (levels && has("amplitude"))
         {
@@ -766,14 +778,14 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
                 low = level(*parts->at("low"), *v, "low", "the square", state);
                 high = level(*parts->at("high"), *v, "high", "the square", state);
                 good = good && low && high;
-                text += low && high ? " low " + number_text(*low) + " high " + number_text(*high) : "";
+                text += low && high ? " low " + levelText(*low) + " high " + levelText(*high) : "";
             }
         }
         else if (is_standalone() && !isDither && !has("amplitude"))
         {
             // Unbound square wave omitting low/high/amplitude (valid for bool variables).
-            low = 0.0;
-            high = 1.0;
+            low = LevelValue{0.0, std::nullopt};
+            high = LevelValue{1.0, std::nullopt};
         }
         else
         {
@@ -804,23 +816,27 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
             }
             else if (low && high)
             {
-                make = [=](SimDuration) { return detail::square_levels_shape(*low, *high, *periodic, duty); };
+                make = [=](SimDuration) {
+                    return detail::square_levels_shape(low->number, high->number, *periodic, duty, low->exact, high->exact);
+                };
             }
         }
     }
     else if (shape == "pulse")
     {
-        std::optional<double> value;
+        std::optional<LevelValue> value;
         if ((isBool || is_standalone()) && !has("value"))
         {
-            value = 1.0;
+            value = LevelValue{1.0, std::nullopt};
         }
         else if (need("value", "the value during the pulse"))
         {
             value = level(*parts->at("value"), *v, "value", "the pulse", state, LevelKind::NumericOrBool);
             good = good && value.has_value();
         }
-        text += value ? " " + (isBool ? std::string(*value != 0.0 ? "true" : "false") : number_text(*value)) : "";
+        text += value ? " " + (isBool ? std::string(value->number != 0.0 ? "true" : "false")
+                                      : (value->exact ? std::to_string(*value->exact) : number_text(value->number)))
+                      : "";
         if (need("width_ms", "how long the pulse lasts, in milliseconds of virtual time"))
         {
             length = millis(*parts->at("width_ms"), "width_ms", 1, "milliseconds of virtual time the pulse lasts");
@@ -831,7 +847,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         if (isBool)
         {
             noAround = "a bool has no middle (the pulse returns to the other value)";
-            out.base = value.value_or(1.0) != 0.0 ? 0.0 : 1.0;
+            out.base = (value ? value->number : 1.0) != 0.0 ? 0.0 : 1.0;
         }
         else
         {
@@ -845,7 +861,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         if (value)
         {
-            make = [=](SimDuration) { return detail::pulse_shape(*value); };
+            make = [=](SimDuration) { return detail::pulse_shape(value->number, value->exact); };
         }
     }
     else if (shape == "noise")
@@ -938,7 +954,10 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
     }
     else if (shape == "lag")
     {
-        std::optional<double> to;
+        const auto levelText = [](const LevelValue& lv) {
+            return lv.exact ? std::to_string(*lv.exact) : number_text(lv.number);
+        };
+        std::optional<LevelValue> to;
         if (need("to", "the value it goes towards"))
         {
             to = level(*parts->at("to"), *v, "to", "the lag", state);
@@ -946,11 +965,16 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         if (has("from"))
         {
-            out.base = level(*parts->at("from"), *v, "from", "the lag", state);
-            good = good && out.base.has_value();
-            text += out.base ? " from " + number_text(*out.base) : "";
+            const auto from = level(*parts->at("from"), *v, "from", "the lag", state);
+            good = good && from.has_value();
+            if (from)
+            {
+                out.base = from->number;
+                out.exact_base = from->exact;
+                text += " from " + levelText(*from);
+            }
         }
-        text += to ? " to " + number_text(*to) : "";
+        text += to ? " to " + levelText(*to) : "";
         std::optional<std::int64_t> tau;
         if (need("tau_ms", "its time constant in milliseconds of virtual time: after this long it has gone 63 % of the way"))
         {
@@ -970,12 +994,17 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         out.hint = "give the lag from: <value>";
         if (to && tau)
         {
-            make = [=](SimDuration all) { return detail::lag_shape(*to, std::chrono::milliseconds(*tau), all, settle); };
+            make = [=](SimDuration all) {
+                return detail::lag_shape(to->number, std::chrono::milliseconds(*tau), all, settle, to->exact);
+            };
         }
     }
     else // chatter
     {
-        std::optional<double> to;
+        const auto levelText = [](const LevelValue& lv) {
+            return lv.exact ? std::to_string(*lv.exact) : number_text(lv.number);
+        };
+        std::optional<LevelValue> to;
         bool toIsBool = false;
         if (need("to", "the value it comes to rest at"))
         {
@@ -992,15 +1021,20 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (has("from"))
         {
-            out.base = level(*parts->at("from"), *v, "from", "the chatter", state, LevelKind::NumericOrBool);
-            good = good && out.base.has_value();
-            text += out.base ? " from " + number_text(*out.base) : "";
+            const auto from = level(*parts->at("from"), *v, "from", "the chatter", state, LevelKind::NumericOrBool);
+            good = good && from.has_value();
+            if (from)
+            {
+                out.base = from->number;
+                out.exact_base = from->exact;
+                text += " from " + levelText(*from);
+            }
         }
         else if (isBool && to)
         {
-            out.base = *to != 0.0 ? 0.0 : 1.0;
+            out.base = to->number != 0.0 ? 0.0 : 1.0;
         }
-        text += to ? " to " + (isBool ? std::string(*to != 0.0 ? "true" : "false") : number_text(*to)) : "";
+        text += to ? " to " + (isBool ? std::string(to->number != 0.0 ? "true" : "false") : levelText(*to)) : "";
         std::optional<std::int64_t> interval;
         if (need("interval_ms", "how long it stays at a value between two changes, in milliseconds of virtual time"))
         {
@@ -1075,7 +1109,9 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         if (to && interval)
         {
             const std::optional<std::uint64_t> mixed = seed ? std::optional{detail::seed_of_variable(*seed, name)} : std::nullopt;
-            make = [=](SimDuration) { return detail::chatter_shape(*to, std::chrono::milliseconds(*interval), mixed); };
+            make = [=](SimDuration) {
+                return detail::chatter_shape(to->number, std::chrono::milliseconds(*interval), mixed, to->exact);
+            };
         }
     }
     if (v)
@@ -1188,7 +1224,7 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
               "wave of " + name + " needs for_ms: how long the " + shape + " lasts, in milliseconds of virtual time");
         good = false;
     }
-    std::optional<double> around;
+    std::optional<LevelValue> around;
     if (top->count("around") > 0)
     {
         if (!noAround.empty())
@@ -1200,16 +1236,62 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         {
             around = level(*top->at("around"), v, "around", "the " + shape, &state);
             good = good && around.has_value();
-            out.base = around;
+            if (around)
+            {
+                out.base = around->number;
+                out.exact_base = around->exact;
+            }
         }
     }
-    if (good && around && swing && (!in_range(*around - *swing, v) || !in_range(*around + *swing, v)))
+    if (good && around && swing)
     {
-        error("scenario-value", line,
-              what + " goes from " + number_text(*around - *swing) + " to " + number_text(*around + *swing) +
-                  " (around " + number_text(*around) + ", amplitude " + number_text(*swing) + "), outside its range (" +
-                  range_text(*info_of(v)) + "): lower the amplitude, or move around");
-        good = false;
+        bool outside = false;
+        std::string loText;
+        std::string hiText;
+        const bool exactInt = !is_standalone() && var.type == control::ValueType::Integer && around->exact.has_value();
+        if (exactInt)
+        {
+            const std::int64_t base = *around->exact;
+            const auto lo = detail::add_exact_int64(base, -*swing);
+            const auto hi = detail::add_exact_int64(base, *swing);
+            const bool exactOut = !lo || !hi || !in_range(*lo, v) || !in_range(*hi, v);
+            constexpr std::int64_t kSafeIntDouble = std::int64_t{1} << 51;
+            const bool safeDouble = base > -kSafeIntDouble && base < kSafeIntDouble &&
+                                    *swing < static_cast<double>(kSafeIntDouble);
+            const bool rawOut = safeDouble && (!in_range(around->number - *swing, v) || !in_range(around->number + *swing, v));
+            outside = exactOut || rawOut;
+            if (outside)
+            {
+                if (safeDouble)
+                {
+                    loText = number_text(around->number - *swing);
+                    hiText = number_text(around->number + *swing);
+                }
+                else
+                {
+                    loText = lo ? std::to_string(*lo) : number_text(around->number - *swing);
+                    hiText = hi ? std::to_string(*hi) : number_text(around->number + *swing);
+                }
+            }
+        }
+        else
+        {
+            outside = !in_range(around->number - *swing, v) || !in_range(around->number + *swing, v);
+            if (outside)
+            {
+                loText = number_text(around->number - *swing);
+                hiText = number_text(around->number + *swing);
+            }
+        }
+        if (outside)
+        {
+            const std::string aroundText = around->exact ? std::to_string(*around->exact) : number_text(around->number);
+            error("scenario-value", line,
+                  what + " goes from " + loText + " to " + hiText + " (around " + aroundText + ", amplitude " +
+                      number_text(*swing) + "), outside its range (" + range_text(*info_of(v)) +
+                      "): lower the amplitude, or move around");
+            good = false;
+        }
     }
     if (!good || !length || !make)
     {
@@ -1217,9 +1299,13 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
     }
     if (around && swing)
     {
-        note_base(state, v, *around - *swing, line, false);
-        note_base(state, v, *around + *swing, line, false);
-        note_base(state, v, *around, line, true);
+        const std::optional<std::int64_t> loExact =
+            around->exact ? detail::add_exact_int64(*around->exact, -*swing) : std::nullopt;
+        const std::optional<std::int64_t> hiExact =
+            around->exact ? detail::add_exact_int64(*around->exact, *swing) : std::nullopt;
+        note_base(state, v, around->number - *swing, line, false, loExact);
+        note_base(state, v, around->number + *swing, line, false, hiExact);
+        note_base(state, v, around->number, line, true, around->exact);
     }
     out.length_ms = *length;
     if (wantsFor)
@@ -1227,7 +1313,8 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         out.described.values.emplace_back("for_ms", *length);
     }
     out.shape = make(std::chrono::milliseconds(*length));
-    out.text = text + (around ? " around " + number_text(*around) : "") +
+    out.text = text +
+               (around ? " around " + (around->exact ? std::to_string(*around->exact) : number_text(around->number)) : "") +
                (shape == "pulse" || shape == "points" ? ""
                                                       : (shape == "chatter" && !wantsFor
                                                              ? ""
@@ -1295,10 +1382,12 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
         }
     }
     std::vector<signal::Point> points;
+    std::vector<std::optional<std::int64_t>> exact_values;
+    bool has_exact = false;
     std::vector<std::string> names;
     std::optional<std::int64_t> before;
     std::optional<std::pair<std::int64_t, std::int64_t>> closest;
-    const auto add = [&](std::int64_t at, double value, std::string name, const std::string& after, std::size_t line) {
+    const auto add = [&](std::int64_t at, LevelValue value, std::string name, const std::string& after, std::size_t line) {
         if (before && at <= *before)
         {
             error("value", line,
@@ -1314,7 +1403,9 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
             closest = std::pair{*before, at};
         }
         before = at;
-        points.push_back(signal::Point{std::chrono::milliseconds(at), value});
+        points.push_back(signal::Point{std::chrono::milliseconds(at), value.number});
+        exact_values.push_back(value.exact);
+        has_exact = has_exact || value.exact.has_value();
         names.push_back(std::move(name));
         return true;
     };
@@ -1394,7 +1485,13 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
     out.described.values.insert(
         out.described.values.begin(),
         {{"points", static_cast<std::int64_t>(points.size())}, {"interpolate", std::string(hold ? "hold" : "linear")}});
-    make = [points = std::move(points), hold](SimDuration) { return detail::points_shape(points, hold); };
+    if (!has_exact)
+    {
+        exact_values.clear();
+    }
+    make = [points = std::move(points), exact_values = std::move(exact_values), hold](SimDuration) {
+        return detail::points_shape(points, hold, exact_values);
+    };
     return true;
 }
 
@@ -1445,8 +1542,8 @@ std::optional<std::int64_t> cell_ms(const std::string& cell, bool seconds, doubl
     return static_cast<std::int64_t>(whole);
 }
 
-std::optional<double> Reader::cell_value(const std::string& cell, std::size_t variable, const std::string& where,
-                                         std::size_t line, StepReadState& state)
+std::optional<Reader::LevelValue> Reader::cell_value(const std::string& cell, std::size_t variable, const std::string& where,
+                                                     std::size_t line, StepReadState& state)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
     if (is_standalone() || info_of(variable) == nullptr)
@@ -1461,25 +1558,25 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
         if (CsvCellParsers::read_number(cell, d))
         {
             note_base(state, variable, d, line, false);
-            return d;
+            return LevelValue{d, std::nullopt};
         }
         const CsvCellParsers::Hex hex = CsvCellParsers::read_hex(cell);
         if (hex.kind == CsvCellParsers::Hex::Kind::Read)
         {
             d = static_cast<double>(hex.magnitude);
             note_base(state, variable, d, line, false);
-            return d;
+            return LevelValue{d, std::nullopt};
         }
         if (cell == "true")
         {
-            return 1.0;
+            return LevelValue{1.0, std::nullopt};
         }
         if (cell == "false")
         {
-            return 0.0;
+            return LevelValue{0.0, std::nullopt};
         }
         // Unbound string cell (e.g., enum item name).
-        return 0.0;
+        return LevelValue{0.0, std::nullopt};
     }
     const control::VariableInfo& info = *info_of(variable);
     const std::string pre = "the value on " + where + " for " + var.text + " (" + type_name(var.type) + ")";
@@ -1489,7 +1586,7 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
     case control::ValueType::Bool:
         if (cell == "true" || cell == "1" || cell == "false" || cell == "0")
         {
-            return cell == "true" || cell == "1" ? 1.0 : 0.0;
+            return LevelValue{cell == "true" || cell == "1" ? 1.0 : 0.0, std::nullopt};
         }
         error("scenario-value", line, pre + " must be true, false, 1 or 0, not " + detail::shown_cell(cell));
         return std::nullopt;
@@ -1512,7 +1609,7 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
                           range_text(info) + ")");
                 return std::nullopt;
             }
-            return static_cast<double>(item->value);
+            return LevelValue{static_cast<double>(item->value), item->value};
         }
         error("scenario-value", line,
               pre + " must be one of its items, by name or by value, not " + detail::shown_cell(cell) +
@@ -1535,8 +1632,8 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
                 return std::nullopt;
             }
             const double d = static_cast<double>(i);
-            note_base(state, variable, d, line, false);
-            return d;
+            note_base(state, variable, d, line, false, i);
+            return LevelValue{d, i};
         }
         if (hex.kind == CsvCellParsers::Hex::Kind::TooLarge || is_decimal_integer_text(cell))
         {
@@ -1562,7 +1659,7 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
         return std::nullopt;
     }
     note_base(state, variable, d, line, false);
-    return d;
+    return LevelValue{d, std::nullopt};
 }
 
 template <class Add>

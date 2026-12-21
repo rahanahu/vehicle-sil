@@ -142,6 +142,23 @@ public:
     [[nodiscard]] virtual double end(double base) const = 0;
     /// Whether value() or end() looks at `base`: if so, the step fails when no value is known.
     [[nodiscard]] virtual bool uses_base() const { return true; }
+    /// Optional exact evaluation for integer/enum motions at `t`. Returns std::nullopt to fall
+    /// back to `value(t, base)` + `detail::value_of_type()`. May return an out-of-range `double`
+    /// when an exact integer addition overflows `int64_t`, so `Agent` rejects without saturating.
+    [[nodiscard]] virtual std::optional<control::Value> exact_value(SimDuration t,
+                                                                    std::optional<std::int64_t> base) const
+    {
+        (void)t;
+        (void)base;
+        return std::nullopt;
+    }
+    /// Optional exact end value for integer/enum motions. Returns std::nullopt to fall back to
+    /// `end(base)` + `detail::value_of_type()`.
+    [[nodiscard]] virtual std::optional<std::int64_t> exact_end(std::optional<std::int64_t> base) const
+    {
+        (void)base;
+        return std::nullopt;
+    }
 };
 
 /// The shape of a ramp or a wave as the step's text gives it, for what shows a motion without
@@ -170,6 +187,8 @@ struct ScenarioMotion
     /// The base as the step names it (a ramp's from, a wave's around, the other value of a bool);
     /// empty: the value the variable has when the step begins.
     std::optional<double> base{};
+    /// Exact integer base when the step names a whole-number / enum base; empty when unnamed or non-exact.
+    std::optional<std::int64_t> exact_base{};
     /// What to do when no base is known, for the message that says so: "give the ramp from: <value>".
     std::string hint;
     /// As in the step's text: "Body.level from 10 to 20 over 100 ms".

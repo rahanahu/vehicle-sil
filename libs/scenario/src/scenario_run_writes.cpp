@@ -163,7 +163,8 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
             return false;
         }
         const double number = detail::motion_number(*placed, write.at);
-        write.writes.push_back(ScenarioWrite{motion.motion.variable, lines_->lines[motion.motion.variable].written(number, write.at)});
+        write.writes.push_back(
+            ScenarioWrite{motion.motion.variable, lines_->lines[motion.motion.variable].written(*placed, write.at)});
         write.bases.push_back(number);
     }
     else
@@ -689,8 +690,9 @@ void ScenarioEngine::place(const Write& write)
         return;
     }
     // A sample only if the scenario has put nothing on the line yet: the latest looked at.
-    const detail::LineMotion& placed = lines_->lines[v].move(write.at, motion.motion.shape, std::chrono::milliseconds(motion.motion.length_ms),
-                                                             motion.motion.base, variables_[v].value);
+    const detail::LineMotion& placed =
+        lines_->lines[v].move(write.at, motion.motion.shape, std::chrono::milliseconds(motion.motion.length_ms),
+                              motion.motion.base, variables_[v].value, motion.motion.exact_base);
     lines_->placed[*write.motion] = placed;
     if (record_ != nullptr)
     {
@@ -698,7 +700,11 @@ void ScenarioEngine::place(const Write& write)
         // what the line or the sample had as the variable's type has it.
         const control::ValueType type = scenario_.variables[v].type;
         std::optional<control::Value> base;
-        if (placed.base)
+        if (placed.exact_base && (type == control::ValueType::Integer || type == control::ValueType::Enum))
+        {
+            base = control::Value{*placed.exact_base};
+        }
+        else if (placed.base)
         {
             base = placed.source == detail::BaseSource::Written && type != control::ValueType::Bool
                        ? control::Value{*placed.base}

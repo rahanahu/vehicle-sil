@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -226,4 +227,40 @@ TEST_CASE(scenario_line_overlay_is_a_function_of_the_virtual_time_itself)
     CHECK(vehicle_sil::scenario::detail::sine_shape(1.0, Periodic{40ms, 0.0})->value(hour + 10ms, 0.0) > 0.999);
     const double late = noise->value(hour + 1ms, 0.0);
     CHECK(std::fabs(late) <= 0.07 && late == noise->value(hour + 9ms, 0.0) && late != noise->value(hour + 11ms, 0.0));
+}
+
+TEST_CASE(scenario_line_preserves_exact_int64_bases_and_overlays)
+{
+    using vehicle_sil::scenario::detail::Periodic;
+    constexpr std::int64_t k2p53 = 9007199254740992LL;
+    constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
+
+    // Inherited set base > 2^53 is preserved across pulse end() and written_value().
+    Line line(control::ValueType::Integer);
+    line.set(at(0ms), control::Value{k2p53 + 1});
+    const LineMotion m =
+        line.move(at(10ms), vehicle_sil::scenario::detail::pulse_shape(static_cast<double>(k2p53), k2p53), 20ms,
+                  std::nullopt, std::nullopt);
+    CHECK(m.source == BaseSource::Line && m.exact_base == std::optional<std::int64_t>{k2p53 + 1});
+    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(10ms))), k2p53);
+    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(30ms))), k2p53 + 1);
+
+    // Inherited sample base > 2^53 is preserved too.
+    Line fromSample(control::ValueType::Integer);
+    const LineMotion ms =
+        fromSample.move(at(0ms), vehicle_sil::scenario::detail::pulse_shape(static_cast<double>(k2p53), k2p53), 20ms,
+                        std::nullopt, control::Value{k2p53 + 1});
+    CHECK(ms.source == BaseSource::Sample && ms.exact_base == std::optional<std::int64_t>{k2p53 + 1});
+    CHECK_EQ(std::get<std::int64_t>(*fromSample.written_value(at(20ms))), k2p53 + 1);
+
+    // Overlay on exact int64 > 2^53 adds without precision loss; INT64_MIN - 1 returns out-of-range double.
+    line.overlay(vehicle_sil::scenario::detail::square_shape(1.0, Periodic{20ms, 0.0}, 50.0));
+    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(40ms))), k2p53 + 2);
+    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(50ms))), k2p53);
+
+    line.set(at(60ms), control::Value{kMinI64});
+    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(60ms))), kMinI64 + 1);
+    const control::Value underflow = *line.written_value(at(70ms));
+    CHECK(std::holds_alternative<double>(underflow));
+    CHECK(std::get<double>(underflow) < -9223372036854775808.0);
 }

@@ -285,6 +285,7 @@ struct InputBase
     std::string file{};
     std::size_t line;
     bool stays; ///< the input is left there when the step is over (a set's value, a ramp's to, a wave's middle)
+    std::optional<std::int64_t> exact{};
 };
 
 struct DitherRecord
@@ -582,10 +583,11 @@ private:
 
     // --- inputs, dithers & step actions ---
 
-    void note_base(StepReadState& state, std::size_t variable, double value, std::size_t line, bool stays);
+    void note_base(StepReadState& state, std::size_t variable, double value, std::size_t line, bool stays,
+                   std::optional<std::int64_t> exact = std::nullopt);
     void note_lines(const ScenarioStep& step, const StepReadState& state, const std::optional<std::int64_t>& time);
     double as_written(double value, std::size_t variable) const;
-    bool reaches_outside(double value, double reach, std::size_t variable) const;
+    bool reaches_outside(const InputBase& base, double reach, std::size_t variable) const;
     void check_dithers();
     void skip(ScenarioStep& step, const StepReadState& state);
     std::string skip_reason(const std::vector<std::string>& absent) const;
@@ -614,9 +616,14 @@ private:
         NumericOrBool,
         AnyScalar,
     };
-    std::optional<double> level(const YamlNode& node, std::size_t variable, const std::string& key,
-                                const std::string& what, StepReadState* state = nullptr,
-                                LevelKind kind = LevelKind::Numeric);
+    struct LevelValue
+    {
+        double number = 0.0;
+        std::optional<std::int64_t> exact{};
+    };
+    std::optional<LevelValue> level(const YamlNode& node, std::size_t variable, const std::string& key,
+                                    const std::string& what, StepReadState* state = nullptr,
+                                    LevelKind kind = LevelKind::Numeric);
     std::optional<detail::Periodic> periodic_of(const Parts& parts, const std::string& what, std::size_t line,
                                                 std::string& text);
     std::optional<SimDuration> sampling(std::optional<std::size_t> variable, const std::string& what, std::size_t line,
@@ -654,8 +661,8 @@ private:
                      std::optional<std::int64_t>& length,
                      std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, StepReadState& state);
     const CsvFile& csv(const std::string& path);
-    std::optional<double> cell_value(const std::string& cell, std::size_t variable, const std::string& where,
-                                     std::size_t line, StepReadState& state);
+    std::optional<LevelValue> cell_value(const std::string& cell, std::size_t variable, const std::string& where,
+                                         std::size_t line, StepReadState& state);
     template <class Add>
     bool file_points(const YamlNode& body, std::size_t v, const std::string& what, const Add& add, std::string& source,
                      ScenarioShapeText& described, StepReadState& state);

@@ -1828,17 +1828,48 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
     constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
     constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
 
-    // Direct detail::value_of_type saturation guards (no std::llround UB / INT64_MIN wrap-around).
+    // Direct detail::value_of_type non-saturation guards: out-of-int64 and non-finite doubles
+    // are returned as double (never saturated to INT64_MAX/INT64_MIN/0, never UB-cast) and
+    // deterministically rejected by control::Agent::submit().
     {
         const double kInf = std::numeric_limits<double>::infinity();
         const double kNan = std::numeric_limits<double>::quiet_NaN();
-        CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(control::kTwoPow63, control::ValueType::Integer)), kMaxI64);
-        CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(1e20, control::ValueType::Integer)), kMaxI64);
-        CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(kInf, control::ValueType::Integer)), kMaxI64);
-        CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(-control::kTwoPow63, control::ValueType::Integer)), kMinI64);
-        CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(-1e20, control::ValueType::Integer)), kMinI64);
-        CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(-kInf, control::ValueType::Integer)), kMinI64);
-        CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(kNan, control::ValueType::Integer)), std::int64_t{0});
+        const double kBelowMinI64 = std::nextafter(-control::kTwoPow63, -kInf); // -2^63 - 2048
+
+        std::int64_t guard_int = 0;
+        std::int64_t guard_enum = kMaxI64;
+        control::Agent guardEcu;
+        guardEcu.input("gi", &guard_int);
+        guardEcu.input_enum("ge", &guard_enum, {{"D", kMaxI64}, {"R", kMaxI64 - 1}});
+
+        const auto check_rejected_double = [&](double raw, control::ValueType type, const char* var_name,
+                                               bool expect_nan = false) {
+            const control::Value v = scenario::detail::value_of_type(raw, type);
+            CHECK(std::holds_alternative<double>(v));
+            if (expect_nan)
+            {
+                CHECK(std::isnan(std::get<double>(v)));
+            }
+            control::Command cmd;
+            cmd.seq = 1;
+            cmd.at = SimTime{};
+            cmd.writes.push_back(control::Write{var_name, v});
+            const control::SubmitResult ack = guardEcu.submit(cmd);
+            CHECK(ack.status == control::SubmitStatus::Invalid);
+        };
+
+        check_rejected_double(control::kTwoPow63, control::ValueType::Integer, "gi");
+        check_rejected_double(control::kTwoPow63, control::ValueType::Enum, "ge");
+        check_rejected_double(1e20, control::ValueType::Integer, "gi");
+        check_rejected_double(kInf, control::ValueType::Integer, "gi");
+        check_rejected_double(kBelowMinI64, control::ValueType::Integer, "gi");
+        check_rejected_double(-1e20, control::ValueType::Integer, "gi");
+        check_rejected_double(-kInf, control::ValueType::Integer, "gi");
+        check_rejected_double(kNan, control::ValueType::Integer, "gi", true);
+        check_rejected_double(kNan, control::ValueType::Enum, "ge", true);
+
+        CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(-control::kTwoPow63, control::ValueType::Integer)),
+                 kMinI64);
         CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(10.5, control::ValueType::Integer)), std::int64_t{11});
         CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(10.4, control::ValueType::Integer)), std::int64_t{10});
         CHECK_EQ(std::get<std::int64_t>(scenario::detail::value_of_type(-10.5, control::ValueType::Integer)), std::int64_t{-11});
@@ -2183,22 +2214,16 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
             CHECK(has_overflow_error(rSet));
         }
 
-        // Valid INT64_MIN and INT64_MAX through the same template parameter are accepted cleanly.
+        // Valid INT64_MIN and INT64_MAX through the same template parameter are accepted cleanly
+        // across ramp (to/from), pulse, and sine around with amplitude 0.
         for (const std::string& lit : {std::string("-9223372036854775808"), std::string("9223372036854775807")})
         {
-            for (const std::string& tmpl : {int_templates[0], int_templates[1], int_templates[2]})
+            for (const std::string& tmpl : int_templates)
             {
                 const ScenarioRead r = read_scenario(call_yaml, tmplCatalog, make_cli_ctx(lit, tmpl));
                 CHECK(r.scenario.has_value());
                 CHECK(r.findings.empty());
             }
-        }
-        // INT64_MIN also works in sine around (INT64_MAX + 0 rounds to 2^63 in double, so only INT64_MIN is tested here).
-        {
-            const ScenarioRead r =
-                read_scenario(call_yaml, tmplCatalog, make_cli_ctx("-9223372036854775808", int_templates[3]));
-            CHECK(r.scenario.has_value());
-            CHECK(r.findings.empty());
         }
 
         // Real variables continue to accept -9223372036854775809, 1.5, and 1e20 via type: number.
@@ -2219,5 +2244,577 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
                 CHECK(r.findings.empty());
             }
         }
+    }
+}
+
+TEST_CASE(scenario_exact_int64_motion_and_enum_preservation)
+{
+    constexpr std::int64_t k2p53 = 9007199254740992LL;
+    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
+
+    struct RecordedWrite
+    {
+        std::int64_t at_ms = 0;
+        std::string peer;
+        std::string name;
+        control::Value value{};
+        control::TargetStatus status = control::TargetStatus::Applied;
+    };
+
+    struct MultiAgentPort : ScenarioPort
+    {
+        std::map<std::string, control::Agent*> agents;
+        std::uint64_t next_ticket = 1;
+        std::map<std::uint64_t, control::OperationResult> results{};
+        std::vector<RecordedWrite> log{};
+
+        std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime at) override
+        {
+            const std::uint64_t ticket = next_ticket++;
+            control::OperationResult op;
+            op.seq = ticket;
+            std::map<std::string, std::vector<control::Write>> by_peer;
+            for (const auto& pw : writes)
+            {
+                if (pw.value)
+                {
+                    by_peer[pw.peer].push_back(control::Write{pw.name, *pw.value});
+                }
+            }
+            const std::int64_t at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(at - SimTime{}).count();
+            for (auto& [peer, peer_writes] : by_peer)
+            {
+                control::Command cmd;
+                cmd.seq = ticket;
+                cmd.at = at;
+                cmd.writes = peer_writes;
+                const control::SubmitResult ack = agents.at(peer)->submit(cmd);
+                control::TargetResult tr;
+                tr.peer = peer;
+                if (ack.status == control::SubmitStatus::Queued)
+                {
+                    tr.status = control::TargetStatus::Applied;
+                    tr.applied_at = at;
+                    tr.applied_writes = static_cast<std::uint32_t>(peer_writes.size());
+                }
+                else
+                {
+                    tr.status = control::TargetStatus::Rejected;
+                    tr.reason = ack.reason;
+                    tr.applied_writes = 0;
+                }
+                for (const auto& w : peer_writes)
+                {
+                    log.push_back(RecordedWrite{at_ms, peer, w.name, w.value, tr.status});
+                }
+                op.targets.push_back(std::move(tr));
+            }
+            results.emplace(ticket, std::move(op));
+            return ticket;
+        }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            const auto it = results.find(ticket);
+            return it == results.end() ? std::nullopt : std::optional<control::OperationResult>{it->second};
+        }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+    };
+
+    const std::vector<control::EnumItem> g_items = {{"D", k2p53}, {"R", k2p53 + 1}};
+    const std::vector<control::EnumItem> z_items = {{"D", kMaxI64}, {"R", kMaxI64 - 1}};
+    const std::vector<control::EnumItem> n_items = {{"L", kMinI64}, {"H", kMinI64 + 1}};
+
+    struct Fixture
+    {
+        std::int64_t v = 0;
+        std::int64_t cap = 0;
+        std::int64_t neg = 0;
+        std::int64_t unbounded = 0;
+        std::int64_t g = 0;
+        std::int64_t z = 0;
+        std::int64_t n = 0;
+        std::int64_t other_x = 0;
+        control::Agent ecuE;
+        control::Agent ecuOther;
+        ScenarioCatalog catalog;
+
+        Fixture(const std::vector<control::EnumItem>& gi, const std::vector<control::EnumItem>& zi,
+                const std::vector<control::EnumItem>& ni)
+        {
+            ecuE.input("v", &v, {.max = static_cast<double>(k2p53 + 2)});
+            ecuE.input("cap", &cap, {.min = static_cast<double>(-k2p53), .max = static_cast<double>(k2p53)});
+            ecuE.input("neg", &neg, {.min = static_cast<double>(-(k2p53 + 2)), .max = 0.0});
+            ecuE.input("unbounded", &unbounded);
+            ecuE.input_enum("g", &g, gi);
+            ecuE.input_enum("z", &z, zi);
+            ecuE.input_enum("n", &n, ni);
+            ecuOther.input("x", &other_x);
+
+            CatalogParticipant catE;
+            catE.name = "E";
+            catE.step = 10ms;
+            catE.variables = ecuE.schema();
+
+            CatalogParticipant catOther;
+            catOther.name = "Other";
+            catOther.step = 10ms;
+            catOther.variables = ecuOther.schema();
+
+            catalog = {catE, catOther};
+        }
+    };
+
+    const auto run_scenario = [&](const std::string& yaml, ScenarioContext ctx = {}, int max_ms = 60,
+                                  std::optional<std::pair<std::string, control::Value>> seed_sample = std::nullopt,
+                                  bool record_timeline = false) {
+        Fixture fx(g_items, z_items, n_items);
+        const ScenarioRead read = read_scenario(yaml, fx.catalog, ctx);
+        struct Outcome
+        {
+            bool accepted = false;
+            std::vector<Finding> findings{};
+            ScenarioStatus status = ScenarioStatus::Failed;
+            std::vector<RecordedWrite> log{};
+            std::int64_t v = 0;
+            std::int64_t neg = 0;
+            std::int64_t unbounded = 0;
+            std::int64_t g = 0;
+            std::int64_t z = 0;
+            std::int64_t n = 0;
+            std::int64_t other_x = 0;
+            std::vector<TimelineRecord::Line> timeline_lines{};
+        };
+        Outcome out;
+        out.accepted = read.scenario.has_value();
+        out.findings = read.findings;
+        if (!read.scenario)
+        {
+            return out;
+        }
+        MultiAgentPort port;
+        port.agents["E"] = &fx.ecuE;
+        port.agents["Other"] = &fx.ecuOther;
+        std::optional<TimelineRecord> rec;
+        if (record_timeline)
+        {
+            rec.emplace(*read.scenario);
+        }
+        ScenarioEngine engine(*read.scenario, 10ms, port, {}, rec ? &*rec : nullptr);
+        std::vector<EnginePeer> peers;
+        for (const auto& sp : read.scenario->participants)
+        {
+            peers.push_back(EnginePeer{true, sp.name == "E" ? fx.ecuE.schema() : fx.ecuOther.schema()});
+        }
+        engine.begin(std::move(peers));
+        if (seed_sample)
+        {
+            const auto schema = fx.ecuE.schema();
+            auto snap = std::make_shared<control::Snapshot>();
+            snap->time = SimTime{};
+            snap->sequence = 1;
+            snap->values.resize(schema.size(), control::Value{std::int64_t{0}});
+            for (std::size_t idx = 0; idx < schema.size(); ++idx)
+            {
+                if (schema[idx].name == seed_sample->first)
+                {
+                    snap->values[idx] = seed_sample->second;
+                }
+            }
+            for (std::size_t p_idx = 0; p_idx < read.scenario->participants.size(); ++p_idx)
+            {
+                if (read.scenario->participants[p_idx].name == "E")
+                {
+                    engine.sample(p_idx, std::move(snap));
+                    break;
+                }
+            }
+        }
+        for (int t_ms = 0; t_ms <= max_ms; t_ms += 10)
+        {
+            const SimTime now = SimTime{} + std::chrono::milliseconds(t_ms);
+            fx.ecuE.on_step_begin(now);
+            fx.ecuOther.on_step_begin(now);
+            fx.ecuE.on_step_end(now);
+            fx.ecuOther.on_step_end(now);
+            if (engine.tick(now))
+            {
+                break;
+            }
+        }
+        out.status = engine.run().status;
+        out.log = std::move(port.log);
+        out.v = fx.v;
+        out.neg = fx.neg;
+        out.unbounded = fx.unbounded;
+        out.g = fx.g;
+        out.z = fx.z;
+        out.n = fx.n;
+        out.other_x = fx.other_x;
+        if (rec)
+        {
+            out.timeline_lines = rec->lines();
+        }
+        return out;
+    };
+
+    // 1. All X4-01 repros: exact values sent, Applied, ECU actual matches, Scenario Passed.
+    {
+        // 1a. E.v ramp [2^53 -> 2^53+1] over 20ms
+        const auto o = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - ramp: { E.v: { from: 9007199254740992, to: 9007199254740993, over_ms: 20 } }\n",
+            {}, 60, std::nullopt, true);
+        CHECK(o.accepted);
+        CHECK(o.status == ScenarioStatus::Passed);
+        CHECK_EQ(o.log.size(), std::size_t{3});
+        CHECK_EQ(std::get<std::int64_t>(o.log[0].value), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(o.log[1].value), k2p53 + 1);
+        CHECK_EQ(std::get<std::int64_t>(o.log[2].value), k2p53 + 1);
+        CHECK_EQ(o.v, k2p53 + 1);
+        CHECK_EQ(o.timeline_lines.size(), std::size_t{1});
+        CHECK(o.timeline_lines[0].base.has_value());
+        CHECK_EQ(std::get<std::int64_t>(*o.timeline_lines[0].base), k2p53);
+    }
+    {
+        // 1b. E.v points [[0, 0], [20, 2^53+1]]
+        const auto o = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.v: { points: [[0, 0], [20, 9007199254740993]] } }\n");
+        CHECK(o.accepted);
+        CHECK(o.status == ScenarioStatus::Passed);
+        CHECK_EQ(o.log.size(), std::size_t{3});
+        CHECK_EQ(std::get<std::int64_t>(o.log[0].value), std::int64_t{0});
+        CHECK_EQ(std::get<std::int64_t>(o.log[2].value), k2p53 + 1);
+        CHECK_EQ(o.v, k2p53 + 1);
+    }
+    {
+        // 1c. E.g points [[0, D], [20, R]] (by name) and numeric form
+        const auto oName = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.g: { points: [[0, D], [20, R]] } }\n");
+        CHECK(oName.accepted);
+        CHECK(oName.status == ScenarioStatus::Passed);
+        CHECK_EQ(oName.log.size(), std::size_t{3});
+        CHECK_EQ(std::get<std::int64_t>(oName.log[0].value), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(oName.log[1].value), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(oName.log[2].value), k2p53 + 1);
+        CHECK_EQ(oName.g, k2p53 + 1);
+
+        const auto oNum = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.g: { points: [[0, 9007199254740992], [20, 9007199254740993]] } }\n");
+        CHECK(oNum.accepted);
+        CHECK(oNum.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(oNum.log[2].value), k2p53 + 1);
+        CHECK_EQ(oNum.g, k2p53 + 1);
+    }
+    {
+        // 1d. E.z points [[0, D], [20, R]] (INT64_MAX -> INT64_MAX - 1, name + numeric/hex)
+        const auto o = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.z: { points: [[0, D], [20, R]] } }\n");
+        CHECK(o.accepted);
+        CHECK(o.status == ScenarioStatus::Passed);
+        CHECK_EQ(o.log.size(), std::size_t{3});
+        CHECK_EQ(std::get<std::int64_t>(o.log[0].value), kMaxI64);
+        CHECK_EQ(std::get<std::int64_t>(o.log[1].value), kMaxI64);
+        CHECK_EQ(std::get<std::int64_t>(o.log[2].value), kMaxI64 - 1);
+        CHECK_EQ(o.z, kMaxI64 - 1);
+
+        const auto oHex = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.z: { points: [[0, 0x7FFFFFFFFFFFFFFF], [20, 0x7FFFFFFFFFFFFFFE]] } }\n");
+        CHECK(oHex.accepted);
+        CHECK(oHex.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(oHex.log[0].value), kMaxI64);
+        CHECK_EQ(std::get<std::int64_t>(oHex.log[2].value), kMaxI64 - 1);
+        CHECK_EQ(oHex.z, kMaxI64 - 1);
+    }
+    {
+        // 1e. Control set E.v = 2^53+1 and set E.g = R
+        const auto ov = run_scenario("vehicle_sil_scenario: 2\nsteps:\n  - set: { E.v: 9007199254740993 }\n");
+        CHECK(ov.accepted && ov.status == ScenarioStatus::Passed && ov.v == k2p53 + 1);
+        const auto og = run_scenario("vehicle_sil_scenario: 2\nsteps:\n  - set: { E.g: R }\n");
+        CHECK(og.accepted && og.status == ScenarioStatus::Passed && og.g == k2p53 + 1);
+    }
+
+    // 2. Positive & negative boundaries: +/-2^53, +/-2^53+1, +/-2^53+2, INT64_MIN/INT64_MAX & neighbors.
+    {
+        // Positive midpoint 2^53 + 1 between exact doubles 2^53 and 2^53 + 2
+        const auto pos = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - ramp: { E.v: { from: 9007199254740992, to: 9007199254740994, over_ms: 20 } }\n");
+        CHECK(pos.accepted && pos.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(pos.log[0].value), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(pos.log[1].value), k2p53 + 1);
+        CHECK_EQ(std::get<std::int64_t>(pos.log[2].value), k2p53 + 2);
+        CHECK_EQ(pos.v, k2p53 + 2);
+
+        // Negative midpoint -(2^53 + 1) and endpoint -(2^53 + 2)
+        const auto neg = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - ramp: { E.neg: { from: -9007199254740992, to: -9007199254740994, over_ms: 20 } }\n");
+        CHECK(neg.accepted && neg.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(neg.log[0].value), -k2p53);
+        CHECK_EQ(std::get<std::int64_t>(neg.log[1].value), -(k2p53 + 1));
+        CHECK_EQ(std::get<std::int64_t>(neg.log[2].value), -(k2p53 + 2));
+        CHECK_EQ(neg.neg, -(k2p53 + 2));
+
+        // Full-span INT64_MIN -> INT64_MAX ramp (overflow-free uint64 lerp) and INT64_MIN/INT64_MIN+1 enum
+        const auto full = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - ramp: { E.unbounded: { from: -9223372036854775808, to: 9223372036854775807, over_ms: 20 } }\n");
+        CHECK(full.accepted && full.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(full.log[0].value), kMinI64);
+        CHECK_EQ(std::get<std::int64_t>(full.log[1].value), std::int64_t{0});
+        CHECK_EQ(std::get<std::int64_t>(full.log[2].value), kMaxI64);
+        CHECK_EQ(full.unbounded, kMaxI64);
+
+        const auto negEnum = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.n: { points: [[0, L], [20, H]] } }\n");
+        CHECK(negEnum.accepted && negEnum.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(negEnum.log[0].value), kMinI64);
+        CHECK_EQ(std::get<std::int64_t>(negEnum.log[2].value), kMinI64 + 1);
+        CHECK_EQ(negEnum.n, kMinI64 + 1);
+    }
+
+    // 3. CSV points for Integer and Enum (both name and numeric values).
+    {
+        ScenarioContext csvCtx;
+        csvCtx.read_file = [](const std::string&, std::string&) -> std::optional<std::string> {
+            return std::string(
+                "ms,vi,gn,zn,zv\n"
+                "0,9007199254740992,D,D,9223372036854775807\n"
+                "20,9007199254740993,R,R,9223372036854775806\n");
+        };
+        const auto o = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave:\n"
+            "      E.v: { points: { file: p.csv, value: vi } }\n"
+            "      E.g: { points: { file: p.csv, value: gn } }\n"
+            "      E.z: { points: { file: p.csv, value: zv } }\n",
+            csvCtx);
+        CHECK(o.accepted && o.status == ScenarioStatus::Passed);
+        CHECK_EQ(o.v, k2p53 + 1);
+        CHECK_EQ(o.g, k2p53 + 1);
+        CHECK_EQ(o.z, kMaxI64 - 1);
+    }
+
+    // 4. pulse, square (low/high), lag, chatter, inherited set base, inherited sample base.
+    {
+        // pulse with inherited set base (2^53 + 1)
+        const auto o = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - set: { E.v: 9007199254740993 }\n"
+            "  - at_ms: 10\n"
+            "    wave: { E.v: { pulse: { value: 9007199254740992, width_ms: 20 } } }\n",
+            {}, 60, std::nullopt, true);
+        CHECK(o.accepted && o.status == ScenarioStatus::Passed);
+        CHECK_EQ(o.log.size(), std::size_t{4});
+        CHECK_EQ(std::get<std::int64_t>(o.log[0].value), k2p53 + 1);
+        CHECK_EQ(std::get<std::int64_t>(o.log[1].value), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(o.log[2].value), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(o.log[3].value), k2p53 + 1);
+        CHECK_EQ(o.v, k2p53 + 1);
+        CHECK_EQ(o.timeline_lines.size(), std::size_t{2});
+        CHECK_EQ(std::get<std::int64_t>(*o.timeline_lines[1].base), k2p53 + 1);
+
+        // pulse with inherited sample base (2^53 + 1)
+        const auto oSample = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 20\n"
+            "    wave: { E.v: { pulse: { value: 9007199254740992, width_ms: 20 } } }\n",
+            {}, 80, std::pair<std::string, control::Value>{"v", control::Value{k2p53 + 1}}, true);
+        CHECK(oSample.accepted && oSample.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(oSample.log.back().value), k2p53 + 1);
+        CHECK_EQ(oSample.v, k2p53 + 1);
+        CHECK_EQ(oSample.timeline_lines.size(), std::size_t{1});
+        CHECK(oSample.timeline_lines[0].base.has_value());
+        CHECK_EQ(std::get<std::int64_t>(*oSample.timeline_lines[0].base), k2p53 + 1);
+        CHECK(std::string(oSample.timeline_lines[0].base_source) == "sample");
+
+        // points with inherited set base on Enum (set E.g = R then points [[20, D]])
+        const auto oEnumBase = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - set: { E.g: R }\n"
+            "  - at_ms: 10\n"
+            "    wave: { E.g: { points: [[20, D]] } }\n");
+        CHECK(oEnumBase.accepted && oEnumBase.status == ScenarioStatus::Passed);
+        CHECK_EQ(oEnumBase.log.size(), std::size_t{4});
+        CHECK_EQ(std::get<std::int64_t>(oEnumBase.log[1].value), k2p53 + 1);
+        CHECK_EQ(std::get<std::int64_t>(oEnumBase.log[2].value), k2p53 + 1);
+        CHECK_EQ(std::get<std::int64_t>(oEnumBase.log[3].value), k2p53);
+        CHECK_EQ(oEnumBase.g, k2p53);
+
+        // square (low/high)
+        const auto oSq = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.v: { square: { low: 9007199254740993, high: 9007199254740994, period_ms: 20 }, for_ms: 20 } }\n");
+        CHECK(oSq.accepted && oSq.status == ScenarioStatus::Passed);
+        CHECK_EQ(oSq.log.size(), std::size_t{3});
+        CHECK_EQ(std::get<std::int64_t>(oSq.log[0].value), k2p53 + 2);
+        CHECK_EQ(std::get<std::int64_t>(oSq.log[1].value), k2p53 + 1);
+        CHECK_EQ(std::get<std::int64_t>(oSq.log[2].value), k2p53 + 1);
+        CHECK_EQ(oSq.v, k2p53 + 1);
+
+        // lag (with settle: true)
+        const auto oLag = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.v: { lag: { from: 9007199254740992, to: 9007199254740993, tau_ms: 10, settle: true }, for_ms: 20 } }\n");
+        CHECK(oLag.accepted && oLag.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(oLag.log.front().value), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(oLag.log.back().value), k2p53 + 1);
+        CHECK_EQ(oLag.v, k2p53 + 1);
+
+        // chatter
+        const auto oChat = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.v: { chatter: { from: 9007199254740993, to: 9007199254740994, bounces: 1, interval_ms: 10 } } }\n");
+        CHECK(oChat.accepted && oChat.status == ScenarioStatus::Passed);
+        CHECK_EQ(oChat.log.size(), std::size_t{3});
+        CHECK_EQ(std::get<std::int64_t>(oChat.log[0].value), k2p53 + 2);
+        CHECK_EQ(std::get<std::int64_t>(oChat.log[1].value), k2p53 + 1);
+        CHECK_EQ(std::get<std::int64_t>(oChat.log[2].value), k2p53 + 2);
+        CHECK_EQ(oChat.v, k2p53 + 2);
+    }
+
+    // 5. around +/- amplitude at 2^53 & INT64_MIN/INT64_MAX + dither overlay + runtime non-saturation.
+    {
+        // E.cap (max = 2^53): around 2^53, amplitude 1 -> REJECTED at pre-check, 0 writes (including sibling ECU).
+        for (const bool is_dynamic : {false, true})
+        {
+            ScenarioContext ctx;
+            ctx.dynamic = is_dynamic;
+            const auto rej = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - wave: { E.cap: { square: { amplitude: 1, period_ms: 20 }, around: 9007199254740992, for_ms: 20 } }\n",
+                ctx);
+            CHECK(!rej.accepted);
+            CHECK(rej.log.empty());
+            CHECK_EQ(rej.other_x, std::int64_t{0});
+            CHECK(std::any_of(rej.findings.begin(), rej.findings.end(),
+                              [](const Finding& f) { return f.code == "scenario-value"; }));
+
+            // Negative bound -2^53 - 1 also rejected at pre-check
+            const auto rejNeg = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - wave: { E.cap: { square: { amplitude: 1, period_ms: 20 }, around: -9007199254740992, for_ms: 20 } }\n",
+                ctx);
+            CHECK(!rejNeg.accepted);
+            CHECK(rejNeg.log.empty());
+            CHECK_EQ(rejNeg.other_x, std::int64_t{0});
+        }
+
+        // E.v (max = 2^53 + 2): around 2^53, amplitude 1 -> ACCEPTED and exact values written.
+        const auto okAround = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.v: { square: { amplitude: 1, period_ms: 20 }, around: 9007199254740992, for_ms: 20 } }\n");
+        CHECK(okAround.accepted && okAround.status == ScenarioStatus::Passed);
+        CHECK_EQ(okAround.log.size(), std::size_t{3});
+        CHECK_EQ(std::get<std::int64_t>(okAround.log[0].value), k2p53 + 1);
+        CHECK_EQ(std::get<std::int64_t>(okAround.log[1].value), k2p53 - 1);
+        CHECK_EQ(std::get<std::int64_t>(okAround.log[2].value), k2p53);
+        CHECK_EQ(okAround.v, k2p53);
+
+        // around: INT64_MAX, amplitude: 0 -> ACCEPTED and writes exact INT64_MAX.
+        const auto okMaxZero = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.unbounded: { sine: { amplitude: 0, period_ms: 80 }, around: 9223372036854775807, for_ms: 20 } }\n");
+        CHECK(okMaxZero.accepted && okMaxZero.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(okMaxZero.log.back().value), kMaxI64);
+        CHECK_EQ(okMaxZero.unbounded, kMaxI64);
+
+        // around: INT64_MAX / INT64_MIN with amplitude: 1 -> REJECTED at pre-check.
+        const auto rejMax = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.unbounded: { square: { amplitude: 1, period_ms: 20 }, around: 9223372036854775807, for_ms: 20 } }\n");
+        CHECK(!rejMax.accepted);
+        const auto rejMin = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave: { E.unbounded: { square: { amplitude: 1, period_ms: 20 }, around: -9223372036854775808, for_ms: 20 } }\n");
+        CHECK(!rejMin.accepted);
+
+        // Runtime non-saturation: inherited INT64_MIN + square(-1) overflows int64_t -> Agent rejects (never saturates).
+        const auto runtimeMinOverflow = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - set: { E.unbounded: -9223372036854775808 }\n"
+            "  - at_ms: 10\n"
+            "    wave: { E.unbounded: { square: { amplitude: 1, period_ms: 20 }, for_ms: 20 } }\n");
+        CHECK(runtimeMinOverflow.accepted);
+        CHECK(runtimeMinOverflow.status == ScenarioStatus::Failed);
+        CHECK(std::any_of(runtimeMinOverflow.log.begin(), runtimeMinOverflow.log.end(), [](const RecordedWrite& rw) {
+            return rw.status == control::TargetStatus::Rejected && std::holds_alternative<double>(rw.value);
+        }));
+
+        // Active dither overlay on exact int64_t > 2^53 preserves precision, and overflows cleanly on INT64_MIN - 1.
+        const auto okDither = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - set: { E.v: 9007199254740993 }\n"
+            "  - dither: { E.v: { square: { amplitude: 1, period_ms: 20 } } }\n"
+            "  - at_ms: 20\n"
+            "    dither: { E.v: none }\n");
+        CHECK(okDither.accepted && okDither.status == ScenarioStatus::Passed);
+        CHECK(std::any_of(okDither.log.begin(), okDither.log.end(), [&](const RecordedWrite& rw) {
+            return std::holds_alternative<std::int64_t>(rw.value) && std::get<std::int64_t>(rw.value) == k2p53 + 2;
+        }));
+        CHECK_EQ(okDither.v, k2p53 + 1);
+
+        const auto rejDither = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - set: { E.unbounded: -9223372036854775808 }\n"
+            "  - dither: { E.unbounded: { square: { amplitude: 1, period_ms: 20 } } }\n"
+            "  - at_ms: 20\n"
+            "    dither: { E.unbounded: none }\n");
+        CHECK(rejDither.accepted);
+        CHECK(rejDither.status == ScenarioStatus::Failed);
+        CHECK(std::any_of(rejDither.log.begin(), rejDither.log.end(), [](const RecordedWrite& rw) {
+            return rw.status == control::TargetStatus::Rejected && std::holds_alternative<double>(rw.value);
+        }));
+    }
+
+    // 6. Dynamic scenario valid exact execution (context.dynamic = true).
+    {
+        ScenarioContext dynCtx;
+        dynCtx.dynamic = true;
+        const auto o = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - ramp: { E.v: { from: 9007199254740992, to: 9007199254740993, over_ms: 20 } }\n"
+            "  - wave: { E.z: { points: [[0, D], [20, R]] } }\n",
+            dynCtx);
+        CHECK(o.accepted && o.status == ScenarioStatus::Passed);
+        CHECK_EQ(o.v, k2p53 + 1);
+        CHECK_EQ(o.z, kMaxI64 - 1);
     }
 }

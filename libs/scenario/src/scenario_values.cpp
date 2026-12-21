@@ -505,7 +505,9 @@ std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t
     }
     if (out && write && state != nullptr && (v.type == control::ValueType::Integer || v.type == control::ValueType::Real))
     {
-        note_base(*state, variable, as_number(*out), line, true);
+        const auto* iv = std::get_if<std::int64_t>(&*out);
+        note_base(*state, variable, as_number(*out), line, true,
+                  iv != nullptr ? std::optional<std::int64_t>{*iv} : std::nullopt);
     }
     return out;
 }

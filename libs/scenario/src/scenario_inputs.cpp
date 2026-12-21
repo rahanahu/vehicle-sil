@@ -6,9 +6,10 @@
 
 namespace vehicle_sil::scenario::reader {
 
-void Reader::note_base(StepReadState& state, std::size_t variable, double value, std::size_t line, bool stays)
+void Reader::note_base(StepReadState& state, std::size_t variable, double value, std::size_t line, bool stays,
+                       std::optional<std::int64_t> exact)
 {
-    state.bases.push_back(InputBase{variable, value, current_file(), line, stays});
+    state.bases.push_back(InputBase{variable, value, current_file(), line, stays, exact});
 }
 
 void Reader::note_lines(const ScenarioStep& step, const StepReadState& state, const std::optional<std::int64_t>& time)
@@ -69,9 +70,16 @@ double Reader::as_written(double value, std::size_t variable) const
     return type == control::ValueType::Integer ? detail::number_of(detail::value_of_type(value, type)) : value;
 }
 
-bool Reader::reaches_outside(double value, double reach, std::size_t variable) const
+bool Reader::reaches_outside(const InputBase& base, double reach, std::size_t variable) const
 {
-    return !in_range(as_written(value - reach, variable), variable) || !in_range(as_written(value + reach, variable), variable);
+    if (scenario_.variables[variable].type == control::ValueType::Integer && base.exact)
+    {
+        const auto lo = detail::add_exact_int64(*base.exact, -reach);
+        const auto hi = detail::add_exact_int64(*base.exact, reach);
+        return !lo || !hi || !in_range(*lo, variable) || !in_range(*hi, variable);
+    }
+    return !in_range(as_written(base.value - reach, variable), variable) ||
+           !in_range(as_written(base.value + reach, variable), variable);
 }
 
 void Reader::check_dithers()
@@ -131,9 +139,10 @@ void Reader::check_dithers()
         std::vector<const InputBase*> outside;
         for (const InputBase& base : under[i])
         {
-            const bool said = std::any_of(outside.begin(), outside.end(),
-                                          [&base](const InputBase* b) { return b->value == base.value && b->file == base.file && b->line == base.line; });
-            if (!said && reaches_outside(base.value, dither.reach, dither.variable))
+            const bool said = std::any_of(outside.begin(), outside.end(), [&base](const InputBase* b) {
+                return b->exact == base.exact && b->value == base.value && b->file == base.file && b->line == base.line;
+            });
+            if (!said && reaches_outside(base, dither.reach, dither.variable))
             {
                 outside.push_back(&base);
             }
@@ -174,11 +183,23 @@ void Reader::check_dithers()
                                       : std::string(" (line") + (where.size() > 1 ? "s " : " ") + config::detail::join(where) + ")";
                 }
             }
+            const auto baseText = [](const InputBase& b) {
+                return b.exact ? std::to_string(*b.exact) : number_text(b.value);
+            };
+            const auto boundText = [&](double delta) {
+                if (var.type == control::ValueType::Integer && first.exact)
+                {
+                    if (const auto sum = detail::add_exact_int64(*first.exact, delta))
+                    {
+                        return std::to_string(*sum);
+                    }
+                }
+                return number_text(as_written(first.value + delta, dither.variable));
+            };
             add_at(config::Severity::Warning, "scenario-dither-range", dither.file, dither.line,
-                   "the dither of " + var.text + " may take it out of its range (" + range + "): on the " + number_text(first.value) +
+                   "the dither of " + var.text + " may take it out of its range (" + range + "): on the " + baseText(first) +
                        " of " + loc_text(first.file, first.line) + ", the values written go " + (dither.about ? "about " : "") + "from " +
-                       number_text(as_written(first.value - dither.reach, dither.variable)) + " to " +
-                       number_text(as_written(first.value + dither.reach, dither.variable)) +
+                       boundText(-dither.reach) + " to " + boundText(dither.reach) +
                        (dither.about ? " (three times the amplitude of a gaussian noise, which is its standard deviation)" : "") + others +
                        ". This is an estimate from the text (the dither that is on when the step comes, not the times): if it is "
                        "right, the run fails at the write that is outside. Lower the amplitude, keep the values of " + var.text +
@@ -188,14 +209,15 @@ void Reader::check_dithers()
         if (var.type == control::ValueType::Integer && dither.swing && *dither.swing < 0.5 && !dither.quiet)
         {
             const auto end = std::find_if(under[i].begin(), under[i].end(),
-                                          [&](const InputBase& base) { return reaches_outside(base.value, 0.5, dither.variable); });
+                                          [&](const InputBase& base) { return reaches_outside(base, 0.5, dither.variable); });
             add_at(config::Severity::Warning, "scenario-wave-undersampled", dither.file, dither.line,
                    "the " + dither.shape + " dither of " + var.text + " has an amplitude of " + number_text(*dither.swing) + ", but " +
                        var.text +
                        " is an integer: on a whole value every sum is rounded back to that value, so the ECU sees no dither there (only "
                        "where a ramp or a wave is between two whole values). " +
                        (end == under[i].end() ? std::string("Make the amplitude 0.5 or more")
-                                              : "An amplitude of 0.5 or more would show, but on the " + number_text(end->value) + " of " +
+                                              : "An amplitude of 0.5 or more would show, but on the " +
+                                                    (end->exact ? std::to_string(*end->exact) : number_text(end->value)) + " of " +
                                                     loc_text(end->file, end->line) + " it would leave the range (" + range +
                                                     "): keep that value further from the end of the range first, or remove the dither") +
                        dither.as_it_is,

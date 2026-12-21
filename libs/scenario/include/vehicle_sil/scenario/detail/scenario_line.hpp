@@ -32,7 +32,20 @@ namespace vehicle_sil::scenario::detail {
 /// library and 0.5 with another) then rounds the same way everywhere. What can still differ by
 /// one between platforms is a value that close to the middle between two points of the grid,
 /// which a scenario does not meet by writing round numbers.
+///
+/// For Integer/Enum, non-finite values and rounded values outside [-2^63, 2^63) are returned as
+/// `double` without saturating or invoking out-of-range casts, so `Agent::check()` rejects them
+/// deterministically.
 [[nodiscard]] control::Value value_of_type(double value, control::ValueType type);
+
+/// Adds `delta` to an exact `int64_t` base using the same 2^-30 grid cleanup and halves-away-from-zero
+/// rounding as `value_of_type()`. Returns std::nullopt if `delta` is non-finite or the rounded sum
+/// overflows `[INT64_MIN, INT64_MAX]`.
+[[nodiscard]] std::optional<std::int64_t> add_exact_int64(std::int64_t base, double delta) noexcept;
+
+/// Like `add_exact_int64()`, returning `control::Value{int64_t}` on success or a non-finite /
+/// out-of-range `double` (never saturating into `int64_t`) on overflow so `Agent::check()` rejects it.
+[[nodiscard]] control::Value add_exact_int64_or_overflow(std::int64_t base, double delta) noexcept;
 
 /// Where the base of a motion comes from.
 enum class BaseSource
@@ -54,6 +67,8 @@ struct LineMotion
     control::ValueType type = control::ValueType::Real;
     /// What the shape starts from or swings around (Waveform's base); empty: see `source`.
     std::optional<double> base{};
+    /// Exact integer base when known (from `exact_named`, a prior exact line value, or an int64 sample).
+    std::optional<std::int64_t> exact_base{};
     BaseSource source = BaseSource::None;
 
     /// Whether it can give values: it has a base, or its shape uses none.
@@ -84,7 +99,8 @@ public:
     /// is one). A shape that uses no base has none.
     /// @returns the motion as it was put (LineMotion::has_value() says whether it found its base).
     const LineMotion& move(SimTime t, std::shared_ptr<const Waveform> shape, SimDuration length, std::optional<double> named,
-                           const std::optional<control::Value>& sample);
+                           const std::optional<control::Value>& sample,
+                           std::optional<std::int64_t> exact_named = std::nullopt);
 
     /// The overlay from here on: a shape around 0 without an end, whose value at a virtual time t
     /// is shape->value(t, 0) (t itself, not the time since it was put: putting the same shape
@@ -109,6 +125,8 @@ public:
     [[nodiscard]] control::Value written(double number, SimTime t) const;
     /// The same for a value of the variable's type (a set's): without an overlay the value itself.
     [[nodiscard]] control::Value written(const control::Value& value, SimTime t) const;
+    /// The same for a placed motion at `t`, preserving exact `int64_t` values when available.
+    [[nodiscard]] control::Value written(const LineMotion& motion, SimTime t) const;
     /// written(number(t), t): what a write at `t` of the line as it stands carries. Empty where
     /// number() is.
     [[nodiscard]] std::optional<control::Value> written_value(SimTime t) const;
