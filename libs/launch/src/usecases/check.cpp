@@ -17,9 +17,12 @@
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/launch/request.hpp"
 #include "vehicle_sil/config/time_plan.hpp"
+#include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/registry_uri.hpp"
+#include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/process/paths.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 
@@ -77,6 +80,134 @@ std::vector<config::FaultEntry> collect_fault_entries(const config::SimulationCo
         out.push_back(config::FaultEntry{intent.faults[i], file, i});
     }
     return out;
+}
+
+/// Validates explicit `samples` participant list against the checked configuration (and, when
+/// `!file_only`, against the participants' `--describe` outputs).
+void check_samples_selection(Checked& report, const RunIntent& intent, const config::RequestOrigin& origin,
+                             bool file_only)
+{
+    if (!report.config || intent.samples.mode != SamplesSelection::Mode::Participants)
+    {
+        return;
+    }
+    const std::string samples_ref = origin.named("samples", "samples", "samples");
+    std::vector<std::string> all_names;
+    all_names.reserve(report.config->participants.size());
+    for (const config::ParticipantConfig& p : report.config->participants)
+    {
+        all_names.push_back(p.name);
+    }
+    std::vector<std::string> seen_names;
+    seen_names.reserve(intent.samples.participants.size());
+    for (const std::string& name : intent.samples.participants)
+    {
+        if (std::find(seen_names.begin(), seen_names.end(), name) != seen_names.end())
+        {
+            continue;
+        }
+        seen_names.push_back(name);
+        const auto it = std::find_if(report.config->participants.begin(), report.config->participants.end(),
+                                     [&name](const config::ParticipantConfig& p) { return p.name == name; });
+        if (it == report.config->participants.end())
+        {
+            const std::string guess = config::detail::closest(name, all_names);
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unknown-participant",
+                samples_ref + ": unknown participant '" + name + "'" +
+                    (guess.empty() ? (all_names.empty() ? std::string(": the configuration has no participants")
+                                                        : ": its participants are " + config::detail::join(all_names))
+                                   : " (did you mean '" + guess + "'?)"),
+                0, "", ""});
+            continue;
+        }
+        const std::size_t idx = static_cast<std::size_t>(it - report.config->participants.begin());
+        const config::ParticipantConfig& p = *it;
+        if (!p.enabled)
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-disabled-participant",
+                samples_ref + ": participant '" + name +
+                    "' is disabled in this run and cannot be selected for every-step sampling",
+                p.line, p.name, ""});
+            continue;
+        }
+        if (!p.describe)
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name +
+                    "' has describe: false, so the launcher cannot verify or pass --sample-every-step",
+                p.line, p.name, ""});
+            continue;
+        }
+        if (file_only)
+        {
+            continue;
+        }
+        if (idx >= report.participants.size() ||
+            report.participants[idx].status != config::ParticipantStatus::Described || !report.participants[idx].ecu)
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name +
+                    "' could not be described, so every-step sampling (--sample-every-step) cannot be verified",
+                p.line, p.name, ""});
+            continue;
+        }
+        const config::SeenEcu seen(p, *report.participants[idx].ecu);
+        if (!seen.step().has_value())
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name +
+                    "' runs in real time (no virtual-time step), so it does not support every-step sampling "
+                    "(--sample-every-step)",
+                p.line, p.name, ""});
+            continue;
+        }
+        if (!seen.control())
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name +
+                    "' does not offer a control link (--no-control, or an executable of an earlier vehicle-sil), "
+                    "so it cannot send every-step samples",
+                p.line, p.name, ""});
+            continue;
+        }
+        if (seen.control()->transport != "silkit")
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name + "' offers its control link over transport '" +
+                    seen.control()->transport +
+                    "', and vehicle_sil_launch only reads samples over silkit",
+                p.line, p.name, ""});
+            continue;
+        }
+        if (seen.control()->wire_version != static_cast<int>(control::wire::kVersion))
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name + "' offers control messages of version " +
+                    std::to_string(seen.control()->wire_version) + ", and this vehicle_sil_launch speaks version " +
+                    std::to_string(control::wire::kVersion) + ": " +
+                    config::detail::control_version_fix(seen.control()->wire_version),
+                p.line, p.name, ""});
+            continue;
+        }
+        if (!seen.takes(ecu_executable::kFeatureSampleEveryStep))
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name + "' does not support " +
+                    std::string(ecu_executable::kSampleEveryStepArgument) + " (no \"" +
+                    std::string(ecu_executable::kFeatureSampleEveryStep) + "\" in the features of its --describe)",
+                p.line, p.name, ""});
+            continue;
+        }
+    }
 }
 
 /// Empties NetworkOutside::arguments of a network that an error about connecting it is about: a
@@ -552,6 +683,35 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         finalize(report);
         return report;
     }
+    if (intent.samples.is_explicit())
+    {
+        const std::string samples_opt = request.origin.named("samples", "samples", "samples");
+        if (intent.samples.mode == SamplesSelection::Mode::Participants &&
+            (intent.samples.participants.empty() ||
+             std::any_of(intent.samples.participants.begin(), intent.samples.participants.end(),
+                         [](const std::string& name) { return name.empty(); })))
+        {
+            report.usage = true;
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "usage",
+                samples_opt + " must be \"every_step\" or a non-empty list of non-empty participant names", 0, "", ""});
+            finalize(report);
+            return report;
+        }
+        if (intent.scenario && !intent.scenario->empty())
+        {
+            const std::string scenario_opt = request.origin.named("scenario", "--scenario", "scenario");
+            report.usage = true;
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "usage",
+                samples_opt + " cannot be used with " + scenario_opt +
+                    ": explicit samples selection is for free-runs only; in a static scenario, set samples inside "
+                    "the scenario file",
+                0, "", ""});
+            finalize(report);
+            return report;
+        }
+    }
     if (!host.external_registry_uri.empty())
     {
         if (const std::string err = external_registry_uri_error(host.external_registry_uri); !err.empty())
@@ -694,6 +854,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             report.findings.push_back(std::move(f));
         }
+        check_samples_selection(report, intent, request.origin, /*file_only=*/true);
     }
     if (!report.config || options.file_only)
     {
@@ -972,6 +1133,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             report.findings.push_back(std::move(finding));
         }
     }
+    check_samples_selection(report, intent, request.origin, /*file_only=*/false);
     if (options.note_unused_record && host.timeline.empty() && !request.origin.file.empty())
     {
         std::vector<std::string> unused_record;

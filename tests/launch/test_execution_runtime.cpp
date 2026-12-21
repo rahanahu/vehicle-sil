@@ -159,10 +159,12 @@ public:
         cv_.notify_all();
     }
 
-    std::unique_ptr<RunEventSink> open_run(const std::string& run_id, std::optional<std::int64_t>) override
+    std::unique_ptr<RunEventSink> open_run(const std::string& run_id, std::optional<std::int64_t>,
+                                           bool start_paused) override
     {
         const std::lock_guard lock(mu_);
         opened_runs_.push_back(run_id);
+        opened_start_paused_.emplace_back(run_id, start_paused);
         return std::make_unique<MockRunWindow>(run_id, mu_, command_events_);
     }
 
@@ -257,12 +259,26 @@ public:
         return finished_runs_;
     }
 
+    std::optional<bool> opened_start_paused(const std::string& run_id) const
+    {
+        const std::lock_guard lock(mu_);
+        for (const auto& [id, paused] : opened_start_paused_)
+        {
+            if (id == run_id)
+            {
+                return paused;
+            }
+        }
+        return std::nullopt;
+    }
+
 private:
     mutable std::mutex mu_;
     mutable std::condition_variable cv_;
     std::vector<ExecutionStatus> statuses_;
     std::vector<RecordedRefusal> refusals_;
     std::vector<std::string> opened_runs_;
+    std::vector<std::pair<std::string, bool>> opened_start_paused_;
     std::vector<FinishedRun> finished_runs_;
     std::vector<RecordedCommandEvent> command_events_;
     std::atomic<bool> closed_{false};
@@ -1665,4 +1681,106 @@ TEST_CASE(execution_runtime_single_run_untargeted_commands_refused_not_running_a
         CHECK(!r_stop.run_id.has_value());
         CHECK(!end.requested());
     }
+}
+
+TEST_CASE(execution_runtime_publishes_effective_start_paused_to_open_run)
+{
+    const std::filesystem::path dir = scratch_dir("start_paused_authoritative");
+    const std::filesystem::path strict_req = dir / "strict_paused.json";
+    const std::filesystem::path bom_req = dir / "bom_paused.json";
+    const std::filesystem::path trailing_comma_req = dir / "trailing_comma_paused.json";
+    const std::filesystem::path false_req = dir / "false_req.json";
+    const std::filesystem::path bad_req = dir / "malformed.json";
+
+    {
+        std::ofstream(strict_req, std::ios::binary) << R"({"vehicle_sil_run_request":1,"start_paused":true})";
+        std::ofstream(bom_req, std::ios::binary)
+            << "\xEF\xBB\xBF" << R"({"vehicle_sil_run_request":1,"start_paused":true})";
+        std::ofstream(trailing_comma_req, std::ios::binary)
+            << R"({"vehicle_sil_run_request":1,"start_paused":true,})";
+        std::ofstream(false_req, std::ios::binary) << R"({"vehicle_sil_run_request":1,"start_paused":false})";
+        std::ofstream(bad_req, std::ios::binary) << R"({"vehicle_sil_run_request":1,"start_paused":)";
+    }
+
+    MockExecutionSink sink;
+    LauncherEnd end;
+    ExecutionRuntimeOptions opts;
+    opts.instance = "0011223344556677";
+    opts.base.host.config = "sim.yaml";
+    opts.base.host.stdin_commands = true;
+
+    std::vector<std::pair<bool, bool>> seen_runs; // (request.intent.start_paused, controls->state().paused)
+    opts.run = [&](const RunRequest& req, const RunObservers&, const RunLent& lent) {
+        seen_runs.emplace_back(req.intent.start_paused, lent.controls->state().paused);
+        lent.controls->set_phase(Phase::Running);
+        lent.controls->set_phase(Phase::Ended);
+        return passed_report();
+    };
+
+    ExecutionRuntime rt(sink, end, std::move(opts));
+    auto loop_future = std::async(std::launch::async, [&] { return rt.run_loop(); });
+
+    const auto submit_and_check = [&](RunSubmission sub, bool expected_paused, RunResult expected_result) {
+        const CommandReply reply = rt.start_run(std::move(sub));
+        CHECK(reply.accepted);
+        CHECK(reply.run_id.has_value());
+        CHECK(sink.wait_last_run(*reply.run_id));
+        CHECK(sink.opened_start_paused(*reply.run_id) == std::optional<bool>(expected_paused));
+        const auto finished = sink.finished_run(*reply.run_id);
+        CHECK(finished.has_value());
+        CHECK(finished->report.result() == expected_result);
+    };
+
+    // 1. Inline intent: start_paused true / false / omitted.
+    {
+        RunSubmission sub;
+        sub.intent_json = R"({"start_paused":true})";
+        submit_and_check(std::move(sub), true, RunResult::Passed);
+    }
+    {
+        RunSubmission sub;
+        sub.intent_json = R"({"start_paused":false})";
+        submit_and_check(std::move(sub), false, RunResult::Passed);
+    }
+    {
+        RunSubmission sub;
+        submit_and_check(std::move(sub), false, RunResult::Passed);
+    }
+
+    // 2. Request files: strict JSON, UTF-8 BOM, trailing comma (accepted by read_request_file), explicit false.
+    {
+        RunSubmission sub;
+        sub.request_file = strict_req.string();
+        submit_and_check(std::move(sub), true, RunResult::Passed);
+    }
+    {
+        RunSubmission sub;
+        sub.request_file = bom_req.string();
+        submit_and_check(std::move(sub), true, RunResult::Passed);
+    }
+    {
+        RunSubmission sub;
+        sub.request_file = trailing_comma_req.string();
+        submit_and_check(std::move(sub), true, RunResult::Passed);
+    }
+    {
+        RunSubmission sub;
+        sub.request_file = false_req.string();
+        submit_and_check(std::move(sub), false, RunResult::Passed);
+    }
+
+    // 3. Usage-error run (malformed JSON): emits start_paused: false cleanly and settles as usage.
+    {
+        RunSubmission sub;
+        sub.request_file = bad_req.string();
+        submit_and_check(std::move(sub), false, RunResult::Usage);
+    }
+
+    rt.request_shutdown(stop_source::kEndOfInput);
+    CHECK_EQ(loop_future.get().code, 0);
+
+    const std::vector<std::pair<bool, bool>> expected_seen{
+        {true, true}, {false, false}, {false, false}, {true, true}, {true, true}, {true, true}, {false, false},
+    };
+    CHECK(seen_runs == expected_seen);
 }

@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     from .client import Control
@@ -58,6 +58,7 @@ _PER_RUN_FLAG_TO_KWARG: Dict[str, str] = {
     "--late-tolerance-ms": "late_tolerance_ms=...",
     "--after-scenario": "after_scenario=...",
     "--allow-scenarios": "allow_scenarios=True",
+    "--samples": "samples=...",
     "--record": "record=[...]",
     "--record-after-fail-ms": "record_after_fail_ms=...",
     "--record-events": "record_events=True",
@@ -142,6 +143,7 @@ class Launch:
         late_tolerance_ms: Optional[Union[int, SimTime]] = None,
         after_scenario: Optional[str] = None,
         allow_scenarios: Optional[bool] = None,
+        samples: Optional[Union[Literal["every_step"], Sequence[str]]] = None,
         record: Sequence[str] = (),
         record_after_fail_ms: Optional[Union[int, SimTime]] = None,
         record_events: Optional[bool] = None,
@@ -187,6 +189,7 @@ class Launch:
             late_tolerance_ms=late_tolerance_ms,
             after_scenario=after_scenario,
             allow_scenarios=allow_scenarios,
+            samples=samples,
         )
 
         self._keep_logs = keep_logs
@@ -317,9 +320,9 @@ class Launch:
         """Where the control server listens (waits for the event "control_server")."""
         return self._run.address
 
-    def control(self, **options: Any) -> "Control":
-        """Connect a gRPC `Control` client bound to this run (`run=self.id`)."""
-        return self._run.control(**options)
+    def control(self, *, timeout: Optional[float] = None, **options: Any) -> "Control":
+        """Connect a prepared gRPC `Control` client bound to this run (`run=self.id`)."""
+        return self._run.control(timeout=timeout, **options)
 
     def timeline(self) -> "Timeline":
         """Load and verify the recorded `Timeline` attributed to this run (delegates to `RunHandle.timeline()`)."""

@@ -854,7 +854,8 @@ void EventStream::refused(const runner::Command& command, std::string_view sourc
          }));
 }
 
-std::unique_ptr<EventStream> EventStream::open_run(const std::string& run, std::optional<std::int64_t> id)
+std::unique_ptr<EventStream> EventStream::open_run(const std::string& run, std::optional<std::int64_t> id,
+                                                   bool start_paused)
 {
     auto window = std::make_shared<Window>();
     window->run = run;
@@ -872,6 +873,7 @@ std::unique_ptr<EventStream> EventStream::open_run(const std::string& run, std::
                   {
                       w.null("id");
                   }
+                  w.boolean("start_paused", start_paused);
               }),
               Kind::Open);
     return out;

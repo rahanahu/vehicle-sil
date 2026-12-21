@@ -50,6 +50,24 @@ struct RunLimits
     std::chrono::milliseconds ecu_start_margin{10000};
 };
 
+/// Free-run every-step sampling selection passed to plan_run() (RunIntent::samples).
+struct SamplesSelection
+{
+    enum class Mode
+    {
+        Default,      ///< omitted: preserve existing selection behavior
+        EveryStep,    ///< "every_step": every enabled, described, supporting virtual-time participant
+        Participants, ///< non-empty list of participant names
+    };
+
+    Mode mode = Mode::Default;
+    std::vector<std::string> participants{};
+
+    [[nodiscard]] bool is_explicit() const noexcept { return mode != Mode::Default; }
+
+    friend bool operator==(const SamplesSelection&, const SamplesSelection&) = default;
+};
+
 /// What the caller chose for one run, as plan_run() takes it: the request's fields that the plan
 /// reads (RunIntent and RunHost of request.hpp, which the launcher copies here: run_choices()).
 /// The plan, and so the Runner, reads nothing else of the request.
@@ -90,6 +108,8 @@ struct RunChoices
     std::uint64_t can_max_bytes = 0;
     /// Opt-in dynamic scenario execution (RunIntent::allow_scenarios).
     bool allow_scenarios = false;
+    /// Opt-in free-run every-step sampling selection (RunIntent::samples).
+    SamplesSelection samples{};
     /// Opt-in live CAN event streaming (RunIntent::record_can when RunLent::events is present).
     bool live_can = false;
     /// Per-run selective CAN fault rules from RunIntent::faults.
@@ -110,9 +130,8 @@ struct RunMember
     /// waited for, and stops the run when it ends. Empty for a participant of the file, also one
     /// whose role in the file is bridge.
     std::optional<config::NetworkOutside> outside{};
-    /// run --scenario: the run gives the participant's executable --sample-every-step, because the
-    /// scenario reads its values and judges with every step (sample_every_step_participants()).
-    /// What the scenario and the description say, not a choice of the caller.
+    /// The run gives the participant's executable --sample-every-step (union of static scenario
+    /// reads, allow_scenarios, recorded timeline variables, and explicit free-run `samples`).
     bool sample_every_step = false;
 };
 

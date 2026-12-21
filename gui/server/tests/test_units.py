@@ -1849,11 +1849,20 @@ def test_events_v4_validators_reject_contract_drift() -> None:
     with pytest.raises(AssertionError):
         validate_events_v4_event(no_caution)
 
-    validate_events_v4_event({"event": "run_start", "seq": 2, "t_ms": 20, "run": "inst-1", "id": 1})
-    with pytest.raises(AssertionError):
-        validate_events_v4_event(
-            {"event": "run_start", "seq": 2, "t_ms": 20, "run": "inst-1", "id": 1, "timeline": "/tmp/t.json"}
-        )
+    validate_events_v4_event(
+        {"event": "run_start", "seq": 2, "t_ms": 20, "run": "inst-1", "id": 1, "start_paused": False}
+    )
+    validate_events_v4_event(
+        {"event": "run_start", "seq": 2, "t_ms": 20, "run": "inst-1", "id": 1, "start_paused": True}
+    )
+    for bad_rs in (
+        {"event": "run_start", "seq": 2, "t_ms": 20, "run": "inst-1", "id": 1},
+        {"event": "run_start", "seq": 2, "t_ms": 20, "run": "inst-1", "id": 1, "start_paused": None},
+        {"event": "run_start", "seq": 2, "t_ms": 20, "run": "inst-1", "id": 1, "start_paused": 1},
+        {"event": "run_start", "seq": 2, "t_ms": 20, "run": "inst-1", "id": 1, "start_paused": False, "timeline": "/tmp/t.json"},
+    ):
+        with pytest.raises(AssertionError):
+            validate_events_v4_event(bad_rs)
 
     validate_events_v4_event({
         "event": "command", "seq": 3, "t_ms": 30, "run": "inst-1",

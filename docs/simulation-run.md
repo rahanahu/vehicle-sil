@@ -78,6 +78,16 @@ With `--allow-scenarios` (or `"allow_scenarios": true` in a `--request` file or 
 - **Runtime effect**: Enables `--sample-every-step` on all enabled `describe: true` participants that declare an ECU step and support `sample-every-step`, without overriding an explicit `time_step_ms`. Dynamic scenarios do not record into `--timeline`.
 - **Lifecycle and roll-up**: While a dynamic scenario runs, Control Server `Write` and `ForgetPeer` calls are refused with `scenario-running`, then unlocked automatically when `scenario_result` is emitted and the simulation continues in free-run (whether the scenario passed, failed, or ended `not-observed`). Findings from failed or incomplete dynamic scenarios appear in `findings[]` prefixed with `[scenario #<id>] `, each scenario entry is recorded in `result.scenarios[]`, any dynamic failure fails the run (`"failed"`, exit code 1), and an incomplete dynamic scenario on an otherwise clean stop or `stop_at_ms` completion makes the run `"incomplete"` (exit code 5).
 
+### Free-run every-step sampling (`samples`)
+
+In a free-run (no static `scenario`), `samples` in a `--request` file or `serve` `intent` selects which participants receive `--sample-every-step` (request JSON / `serve` `intent` only; no CLI flag).
+
+- **Omitted (default)**: preserves the existing selection (`--record` with `--timeline`, and `--allow-scenarios`).
+- **`"every_step"`**: passes `--sample-every-step` to every enabled, described, virtual-time participant that supports `sample-every-step`. Optional participants (`required: false`) are not promoted to required, and the controller's `time_step_ms` is unchanged.
+- **Non-empty list of participant names**: adds `--sample-every-step` to the named participants (unioned with `record` + `--timeline` and `allow_scenarios`, deduplicated preserving first-seen order).
+- **Pre-run rejections**: rejects an empty list `[]`, empty names, non-`"every_step"` strings, wrong types or `null`, combination with a static `scenario`, and `test`. Full checks also reject unknown (`samples-unknown-participant`), disabled (`samples-disabled-participant`), and unsupported (`samples-unsupported-participant`: `describe: false`, failed description, real-time / no virtual-time step, missing or incompatible control link, or missing `sample-every-step` in `--describe` `features`) participants.
+- **`manual` participants**: the launcher includes `--sample-every-step` in the printed manual command line (and `participant_manual` event arguments). If the connected agent's effective `PeerInfo` reports `sample_period > 0` with `step <= 0` or `sample_period > step`, the launcher logs a diagnostic and emits the warning `sample-every-step-mismatch` (unless a static scenario already reports `scenario-not-observed`).
+
 ## Abort conditions and timeouts
 
 ### Before the start
@@ -364,7 +374,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 - An argument wins over the file, field by field (see [Arguments together with a request file](#arguments-together-with-a-request-file)).
 - The launcher reads only the file that `--request` names. It never looks for one: not next to the configuration file, not in the working directory or the home directory, and not through an environment variable.
 - `check --request` judges the same request as `run --request`, the speed, `start_paused`, and `after_scenario` for the [time lock](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy) included (as well as checking that `after_scenario: "pause"` has a scenario and no `stop_at_ms`). Check first, then run. One rule is left to `run`: that `start_paused` and `after_scenario: "pause"` need `--stdin-commands` or `--control`, which are arguments of `run` only.
-- `test` accepts a request file with shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless default values (`start_paused: false`, `after_scenario: "stop"`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`). Batch-incompatible settings (`scenario`, `case`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`) are rejected with a usage error (exit code 4). CLI arguments override request fields (including `--strict=false`, `--time-policy realtime`, `--variant`, `--param`, `--disable`/`--enable`, `--stop-at-ms`). Unused parameters from `--request` emit the note `request-params-unused` (while unused CLI `--param` remains a usage error).
+- `test` accepts a request file with shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless default values (`start_paused: false`, `after_scenario: "stop"`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`). Batch-incompatible settings (`scenario`, `case`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, `samples`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`) are rejected with a usage error (exit code 4). CLI arguments override request fields (including `--strict=false`, `--time-policy realtime`, `--variant`, `--param`, `--disable`/`--enable`, `--stop-at-ms`). Unused parameters from `--request` emit the note `request-params-unused` (while unused CLI `--param` remains a usage error).
 - Write the file as JSON. The launcher may read a looser form, but that is no promise: the schema and the other tools that read the file take JSON only.
 - A mistake in the file (an unknown key, a key written twice, a value of the wrong type, `null`, another version) is a usage error (exit code 4) that names the file and the line; nothing is checked or started. Leave a key out to not set it.
 - The JSON Schema is [schema/run-request.schema.json](../schema/run-request.schema.json). An editor completes and checks a file that names it in `"$schema"`.
@@ -382,6 +392,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `scenario` | The path of the scenario file. A relative path is from the directory of the configuration file. | `--scenario` |
 | `case` | The named case of the scenario (its `cases:`) to check or run. Requires `scenario`. | `--case` |
 | `allow_scenarios` | `true` or `false` (default `false`). Allows dynamic `run_scenario` stdin commands during free-run. Cannot be combined with `scenario`; `run` needs `--stdin-commands`. | `--allow-scenarios[=true\|false]` |
+| `samples` | Free-run every-step sampling: `"every_step"` (all enabled, described, supporting virtual-time participants without promoting optional participants or changing `time_step_ms`) or a non-empty list of participant names (unioned with `record` + `--timeline` and `allow_scenarios`). Cannot be combined with `scenario` or `test`; omit to keep the default selection. | Request JSON / `serve` `intent` only (no CLI flag) |
 | `disable` | A list of participant names | `--disable` |
 | `enable` | A list of participant names | `--enable` |
 | `manual` | A list of participant names | `--manual` |
@@ -413,7 +424,7 @@ An argument wins over the file, field by field (including bidirectional override
 | `disable`, `enable`, `manual` | The names of the file and of the arguments add up. Where they disagree about a name (the file's `disable` and `--enable`, the file's `enable` or `manual` and `--disable`, the file's `disable` and `--manual`), the argument wins. |
 | `record` | The variable names of the file come first, followed by `--record` arguments, deduplicated while preserving first-seen order. |
 
-No argument takes away the file's `scenario` or one of its `params` (`--scenario` and `--param` only replace them): for a run without them, use a request file that does not have them. `late_tolerance_ms` and `faults` have no CLI options and are set only in the request file or `serve` `intent` (`faults` can also be declared in `simulation.yaml` and scenario files).
+No argument takes away the file's `scenario` or one of its `params` (`--scenario` and `--param` only replace them): for a run without them, use a request file that does not have them. `late_tolerance_ms`, `samples`, and `faults` have no CLI options and are set only in the request file or `serve` `intent` (`faults` can also be declared in `simulation.yaml` and scenario files).
 
 Where a request file differs from the arguments:
 
@@ -822,6 +833,7 @@ Because the `traffic:` table counts J1939 counters only, raw CAN networks show `
 | `behind-real-time` | Warning | Some of the paced time steps were later than `late_tolerance_ms` |
 | `coarse-time-step` | Warning | A speed is set, and the controller's time step is coarser than the ECU steps |
 | `scenario-not-observed` | Error | The scenario was not begun: an ECU whose values it reads sends them less often than its step |
+| `sample-every-step-mismatch` | Warning | `--sample-every-step` was requested for a participant (for example via `samples` on a `manual` ECU), but its connected agent's `PeerInfo` reported `sample_period > 0` with `step <= 0` or `sample_period > step` |
 | `timeline-write` | Error | The `--timeline` file was opened but could not be written after the run |
 | `timeline-limit` | Note | The `--timeline` file dropped older points at its limits |
 | `request-record-unused` | Note | During `run` without `--timeline`, effective recording fields (`record`, `record_after_fail_ms`, `record_events`, `record_can`) came from `--request` and are unused because no `--timeline` file was given |
@@ -1366,7 +1378,7 @@ Every run is `skipped`, for example, when the variants selected with `--variant`
 | `--variant <name>` | Runs only matching variants in configuration file order (repeatable; overrides `variant` in `--request`). |
 | `--case <name>` | Runs only matching cases in file order (repeatable; skips caseless scenarios; usage error if no scenario defines `<name>`). |
 | `--param <name>=<value>` | Applied only to scenarios that declare or use that parameter (overrides `params` in `--request` by name). |
-| `--request <file>` | Loads shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults (`start_paused: false`, `after_scenario: "stop"`, `allow_scenarios: false`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`); rejects batch-incompatible settings (`scenario`, `case`, `allow_scenarios: true`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`). |
+| `--request <file>` | Loads shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults (`start_paused: false`, `after_scenario: "stop"`, `allow_scenarios: false`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`); rejects batch-incompatible settings (`scenario`, `case`, `allow_scenarios: true`, `samples`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`). |
 | `--speed`, `--connect`, `--log-dir`, `--stdin-commands`, `--control`, `--manual`, `--timeline`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--can-max-bytes`, `--after-scenario`, `--allow-scenarios` | Usage error on the `test` CLI (`speed` and `connect` may be set in `--request`). |
 | `--scenario`, `--scenarios` | Usage error (pass scenarios positionally after `<config>`). |
 

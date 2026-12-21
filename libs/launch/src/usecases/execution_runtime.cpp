@@ -494,7 +494,7 @@ CommandReply ExecutionRuntime::start_run(RunSubmission submission)
             config::Finding{config::Severity::Error, "usage", std::string("run: ") + e.what(), 0, "", ""}};
     }
     const RunRequest& request = run->prepared.request;
-    run->window = sink_.open_run(run->id, submission.command_id);
+    run->window = sink_.open_run(run->id, submission.command_id, request.intent.start_paused);
     RunEventSink* const window = run->window.get();
     runner::RunControls::Observers observers;
     observers.on_phase = [window](runner::Phase phase) { window->phase(phase); };

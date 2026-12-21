@@ -698,9 +698,18 @@ class ServeUnitTest(unittest.TestCase):
     def test_run_control_lazy_import_and_run_id_binding(self) -> None:
         calls: list[tuple[tuple, dict]] = []
 
+        prep_calls: list[dict] = []
+
         class _FakeControl:
             def __init__(self, address: str, **kwargs) -> None:
                 calls.append(((address,), kwargs))
+                self.closed = False
+
+            def _prepare_startup(self, **kwargs) -> None:
+                prep_calls.append(kwargs)
+
+            def close(self) -> None:
+                self.closed = True
 
         fake_client = types.ModuleType("vehicle_sil_control.client")
         fake_client.Control = _FakeControl  # type: ignore[attr-defined]
@@ -708,7 +717,14 @@ class ServeUnitTest(unittest.TestCase):
         def handler(proc: _FakeProcess, cmd: dict) -> None:
             if cmd["command"] == "run":
                 run_id = f"0123456789abcdef-{cmd['id']}"
-                proc.stdout.push_event({"event": "run_start", "seq": 40, "t_ms": 2, "run": run_id, "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "run_start",
+                    "seq": 40,
+                    "t_ms": 2,
+                    "run": run_id,
+                    "id": cmd["id"],
+                    "start_paused": False,
+                })
                 if cmd["id"] == 1:
                     proc.stdout.push_event({
                         "event": "control_server",
@@ -746,6 +762,8 @@ class ServeUnitTest(unittest.TestCase):
                     ctrl = r1.control(token="secret", timeout=5.0)
                     self.assertIsInstance(ctrl, _FakeControl)
                     self.assertEqual(calls, [(("127.0.0.1:45678",), {"run": r1.id, "token": "secret", "timeout": 5.0})])
+                    self.assertEqual(len(prep_calls), 1)
+                    self.assertFalse(prep_calls[0]["require_initial_hold"])
                     with self.assertRaises(TypeError):
                         r1.control(run="other")
 
@@ -6626,18 +6644,31 @@ class RunTerminationAndReapingUnitTest(unittest.TestCase):
                 self.address = address
                 self.kwargs = kwargs
 
+            def _prepare_startup(self, **kwargs) -> None:
+                pass
+
+            def close(self) -> None:
+                closed_control[0] = True
+
             def __enter__(self) -> "_FakeControl":
                 return self
 
             def __exit__(self, *exc) -> None:
-                closed_control[0] = True
+                self.close()
 
         fake_client = types.ModuleType("vehicle_sil_control.client")
         fake_client.Control = _FakeControl  # type: ignore[attr-defined]
 
         def ctrl_handler(proc: _FakeProcess, cmd: dict) -> None:
             if cmd["command"] == "run":
-                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-ctrl", "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "run_start",
+                    "seq": 10,
+                    "t_ms": 1,
+                    "run": "r-ctrl",
+                    "id": cmd["id"],
+                    "start_paused": False,
+                })
                 proc.stdout.push_event({"event": "control_server", "seq": 11, "t_ms": 2, "run": "r-ctrl", "address": "127.0.0.1:5050"})
             elif cmd["command"] == "stop":
                 proc.stdout.push_event({
@@ -9164,6 +9195,212 @@ os.replace(tmp, summary_path)
                             "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
                         }, raw=True)
                         self.assertEqual(run.wait(timeout=scaled(5.0))["result"], "stopped")
+
+    def test_samples_validation_in_protocol_serve_and_launch(self) -> None:
+        from vehicle_sil_control.protocol import validate_name_sequence, validate_samples
+        from vehicle_sil_control.serve import _build_run_intent
+
+        # Direct validate_samples contract
+        self.assertEqual(validate_samples("every_step"), "every_step")
+        self.assertEqual(validate_samples(["Engine", "Dashboard"]), ["Engine", "Dashboard"])
+        self.assertEqual(validate_samples(("Engine", "Dashboard", "Engine")), ["Engine", "Dashboard"])
+        with self.assertRaises(ValueError) as bad_str:
+            validate_samples("Hyd")
+        self.assertIn("every_step", str(bad_str.exception))
+        self.assertIn("['Hyd']", str(bad_str.exception))
+        for bad_val in ("", [], (), [""], ["Engine", ""], [123], [None], [True]):
+            with self.assertRaises(ValueError, msg=repr(bad_val)):
+                validate_samples(bad_val)
+        for bad_type in (None, 123, True, False, b"every_step", bytearray(b"x"), memoryview(b"abc"), {"Engine"}, {"a": 1}):
+            with self.assertRaises(TypeError, msg=repr(bad_type)):
+                validate_samples(bad_type)
+
+        class _StrSub(str):
+            pass
+
+        norm_mode = validate_samples(_StrSub("every_step"))
+        self.assertEqual(norm_mode, "every_step")
+        self.assertIs(type(norm_mode), str)
+        norm_list = validate_samples([_StrSub("Engine"), _StrSub("Dashboard")])
+        self.assertEqual(norm_list, ["Engine", "Dashboard"])
+        self.assertTrue(all(type(x) is str for x in norm_list))
+        self.assertEqual(validate_samples(["every_step"]), ["every_step"])
+
+        class _TruthyEmptyStr(str):
+            def __bool__(self) -> bool:
+                return True
+
+        with self.assertRaises(ValueError):
+            validate_name_sequence([_TruthyEmptyStr("")], "samples")
+        with self.assertRaises(ValueError):
+            validate_samples([_TruthyEmptyStr("")])
+        with self.assertRaises(ValueError):
+            validate_samples(_TruthyEmptyStr(""))
+
+        # _build_run_intent omits samples when None, normalizes kwarg and raw intent dict
+        self.assertIsNone(_build_run_intent())
+        self.assertEqual(_build_run_intent(samples="every_step"), {"samples": "every_step"})
+        self.assertEqual(_build_run_intent(samples=("Hyd", "Eng", "Hyd")), {"samples": ["Hyd", "Eng"]})
+        self.assertEqual(_build_run_intent(intent={"samples": "every_step"}), {"samples": "every_step"})
+        self.assertEqual(_build_run_intent(intent={"samples": ["A", "A", "B"]}), {"samples": ["A", "B"]})
+        with self.assertRaises(ValueError):
+            _build_run_intent(samples=[])
+        with self.assertRaises(ValueError):
+            _build_run_intent(samples="Hyd")
+        with self.assertRaises(TypeError):
+            _build_run_intent(samples=42)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            _build_run_intent(intent={"samples": None})
+        with self.assertRaises(ValueError):
+            _build_run_intent(intent={"samples": []})
+        with self.assertRaises(ValueError):
+            _build_run_intent(intent={"samples": "Hyd"})
+
+        # Serve.start and Launch wire samples through intent and reject --samples in arguments=
+        sent_cmds: list[dict] = []
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            sent_cmds.append(cmd)
+            if cmd["command"] == "run":
+                run_id = f"r-samp-{cmd['id']}"
+                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": run_id, "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 11,
+                    "t_ms": 2,
+                    "run": run_id,
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {"result": "passed", "simulation": "completed", "end": "stopped", "participants": []},
+                }, raw=True)
+
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, handler)):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                with runner.start() as r_omitted:
+                    r_omitted.wait(timeout=scaled(5.0))
+                with runner.start(samples="every_step") as r_all:
+                    r_all.wait(timeout=scaled(5.0))
+                with runner.start(samples=["Engine", "Dashboard", "Engine"]) as r_list:
+                    r_list.wait(timeout=scaled(5.0))
+
+            with Launch("/fake/launch", "sim.yaml", samples=["Engine"]) as launch:
+                launch.wait(timeout=scaled(5.0))
+
+        run_cmds = [c for c in sent_cmds if c["command"] == "run"]
+        self.assertEqual(len(run_cmds), 4)
+        self.assertNotIn("intent", run_cmds[0])
+        self.assertEqual(run_cmds[1]["intent"], {"samples": "every_step"})
+        self.assertEqual(run_cmds[2]["intent"], {"samples": ["Engine", "Dashboard"]})
+        self.assertEqual(run_cmds[3]["intent"], {"samples": ["Engine"]})
+
+        with self.assertRaises(ValueError) as flag_exc:
+            Launch("/fake/launch", "sim.yaml", arguments=["--samples=every_step"])
+        self.assertIn("samples=...", str(flag_exc.exception))
+
+    def test_run_handle_start_paused_from_run_start_and_control_failure_cleanup(self) -> None:
+        prep_log: list[dict] = []
+        created_ctrls: list[Any] = []
+        fail_next = [False]
+        next_start_paused: list[Any] = [True]
+        _OMIT = object()
+
+        class _FakeControl:
+            def __init__(self, address: str, **kwargs: Any) -> None:
+                self.address = address
+                self.kwargs = kwargs
+                self.closed = False
+                created_ctrls.append(self)
+
+            def _prepare_startup(self, **kwargs: Any) -> None:
+                prep_log.append(kwargs)
+                if fail_next[0]:
+                    raise RuntimeError("simulated startup failure")
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_client = types.ModuleType("vehicle_sil_control.client")
+        fake_client.Control = _FakeControl  # type: ignore[attr-defined]
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                run_id = f"r-sp-{cmd['id']}"
+                ev: dict[str, Any] = {"event": "run_start", "seq": 10, "t_ms": 1, "run": run_id, "id": cmd["id"]}
+                sp = next_start_paused[0]
+                if sp is not _OMIT:
+                    ev["start_paused"] = sp
+                proc.stdout.push_event(ev)
+                proc.stdout.push_event({
+                    "event": "control_server",
+                    "seq": 11,
+                    "t_ms": 2,
+                    "run": run_id,
+                    "address": "127.0.0.1:45679",
+                })
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result",
+                    "seq": 12,
+                    "t_ms": 3,
+                    "run": cmd["run"],
+                    "launcher_ends": False,
+                    "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
+                }, raw=True)
+
+        # Verify Serve has no duplicate request-file parser helper.
+        self.assertFalse(hasattr(Serve, "_detect_start_paused"))
+
+        with mock.patch.dict(sys.modules, {"vehicle_sil_control.client": fake_client}), \
+             mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, handler)):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                # 1. run_start start_paused=True: failed 1st control() closes channel & does NOT clear require_initial_hold;
+                #    external mutation of run.start_event["start_paused"] cannot bypass initial-hold enforcement.
+                next_start_paused[0] = True
+                with runner.start(start_paused=True) as r1:
+                    r1.start_event["start_paused"] = False
+                    fail_next[0] = True
+                    with self.assertRaisesRegex(RuntimeError, "simulated startup failure"):
+                        r1.control(timeout=5.0)
+                    self.assertTrue(created_ctrls[-1].closed)
+                    self.assertTrue(prep_log[-1]["require_initial_hold"])
+
+                    fail_next[0] = False
+                    c1 = r1.control(timeout=5.0)
+                    self.assertFalse(c1.closed)
+                    self.assertTrue(prep_log[-1]["require_initial_hold"])
+
+                    # 2nd control() after success does NOT require initial hold again
+                    c2 = r1.control(timeout=5.0)
+                    self.assertFalse(c2.closed)
+                    self.assertFalse(prep_log[-1]["require_initial_hold"])
+                    c1.close()
+                    c2.close()
+
+                # 2. run_start start_paused=False -> does NOT require initial hold even if request path isn't readable
+                next_start_paused[0] = False
+                with runner.start(request="/nonexistent/unopened.json") as r2:
+                    c = r2.control(timeout=5.0)
+                    self.assertFalse(prep_log[-1]["require_initial_hold"])
+                    c.close()
+
+                # 3. Missing or non-bool start_paused in run_start -> rejected BEFORE creating Control / gRPC!
+                for bad_label, bad_val in (
+                    ("omitted", _OMIT),
+                    ("none", None),
+                    ("str_true", "true"),
+                    ("int_one", 1),
+                    ("int_zero", 0),
+                ):
+                    with self.subTest(bad_start_paused=bad_label):
+                        before_ctrls = len(created_ctrls)
+                        next_start_paused[0] = bad_val
+                        with runner.start() as r_bad:
+                            with self.assertRaises(ServeError) as err:
+                                r_bad.control(timeout=5.0)
+                            self.assertEqual(err.exception.reason, "unknown-start-paused")
+                            self.assertEqual(len(created_ctrls), before_ctrls)
+                            self.assertFalse(r_bad._initial_prep_done)
 
 
 if __name__ == "__main__":

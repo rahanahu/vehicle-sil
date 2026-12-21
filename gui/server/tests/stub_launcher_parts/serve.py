@@ -191,13 +191,15 @@ def serve_main(argv: list[str]) -> int:
             if isinstance(req_file, str) and req_file:
                 record_seen_request(argv, req_file)
                 try:
-                    req_dict = json.loads(Path(req_file).read_text(encoding="utf-8"))
+                    req_dict = json.loads(Path(req_file).read_text(encoding="utf-8-sig"))
                 except Exception:
                     req_dict = {}
+            elif isinstance(cmd.get("intent"), dict):
+                req_dict = dict(cmd["intent"])
 
-            emit(next_ev("run_start", run=run_id, id=cmd.get("id")))
             state_rev = 1
-            start_paused = bool(req_dict.get("start_paused", False))
+            start_paused = req_dict.get("start_paused") is True
+            emit(next_ev("run_start", run=run_id, id=cmd.get("id"), start_paused=start_paused))
             speed: float | str = req_dict.get("speed") if req_dict.get("speed") is not None else 1
             has_scenario = bool(req_dict.get("scenario"))
             cur_run_state = {

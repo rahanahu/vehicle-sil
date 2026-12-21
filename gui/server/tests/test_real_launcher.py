@@ -309,7 +309,8 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
     stub_rs_all = [e for e in stub_events if e["event"] == "run_start"]
     assert len(real_rs_all) == 2 and len(stub_rs_all) == 2
     for rs in (*real_rs_all, *stub_rs_all):
-        assert set(rs.keys()) == {"event", "seq", "t_ms", "run", "id"}, rs
+        assert set(rs.keys()) == {"event", "seq", "t_ms", "run", "id", "start_paused"}, rs
+        assert rs["start_paused"] is False, rs
     real_rs, stub_rs = real_rs_all[0], stub_rs_all[0]
 
     # running status + state + participant parity
@@ -352,6 +353,12 @@ def test_real_launcher_events_v4_contract_and_stub_parity(tmp_path: Path) -> Non
     paused_req.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}), encoding="utf-8")
     real_once = _run_once_stop_sequence(real_prefix, configs / "forever.yaml", paused_req)
     stub_once = _run_once_stop_sequence(stub_prefix, configs / "forever.yaml", paused_req, env=stub_env)
+
+    real_once_rs = first_of(real_once, "run_start")
+    stub_once_rs = first_of(stub_once, "run_start")
+    assert set(real_once_rs.keys()) == {"event", "seq", "t_ms", "run", "id", "start_paused"}, real_once_rs
+    assert set(stub_once_rs.keys()) == {"event", "seq", "t_ms", "run", "id", "start_paused"}, stub_once_rs
+    assert real_once_rs["start_paused"] is True and stub_once_rs["start_paused"] is True
 
     real_step_cmd = next(e for e in real_once if e["event"] == "command" and e.get("id") == 11)
     stub_step_cmd = next(e for e in stub_once if e["event"] == "command" and e.get("id") == 11)

@@ -94,6 +94,19 @@ runner::RunChoices run_choices(const RunRequest& request)
     choices.record_can = request.intent.record_can;
     choices.can_max_bytes = request.intent.can_max_bytes.value_or(kDefaultCanMaxBytes);
     choices.allow_scenarios = request.intent.allow_scenarios;
+    switch (request.intent.samples.mode)
+    {
+    case SamplesSelection::Mode::Default:
+        choices.samples.mode = runner::SamplesSelection::Mode::Default;
+        break;
+    case SamplesSelection::Mode::EveryStep:
+        choices.samples.mode = runner::SamplesSelection::Mode::EveryStep;
+        break;
+    case SamplesSelection::Mode::Participants:
+        choices.samples.mode = runner::SamplesSelection::Mode::Participants;
+        choices.samples.participants = request.intent.samples.participants;
+        break;
+    }
     choices.faults = request.intent.faults;
     if (request.origin.has("faults") && !request.origin.file.empty())
     {

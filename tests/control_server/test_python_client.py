@@ -97,7 +97,7 @@ class LaunchedTest(unittest.TestCase):
         cls.launch = Launch(os.environ["VEHICLE_SIL_LAUNCH_EXE"], config, start_paused=True, stop_at_ms=600000)
         cls.addClassCleanup(cls.launch.close)
         cls.address = cls.launch.address
-        cls.c = Control(cls.address)
+        cls.c = cls.launch.control()
         cls.addClassCleanup(cls.c.close)
 
     def cli(self, *args, expected_code=0, subprocess_run=False):
@@ -1223,6 +1223,36 @@ class ReleaseTest(unittest.TestCase):
                          f"FAILED_PRECONDITION: the control server is vehicle-sil 0.0.1; this vehicle_sil_control is "
                          f"{vehicle_sil_control.__version__}: use the vehicle_sil_control of the same release as the "
                          "launcher")
+
+    def test_unsupported_protocol_version_is_refused(self):
+        from concurrent import futures
+        import grpc
+        import vehicle_sil_control
+        from vehicle_sil_control._stubs import pb, rpc
+
+        pings = []
+
+        class Service(rpc.ControlServiceServicer):
+            def Ping(self, request, context):
+                pings.append(request.text)
+                return pb.PingReply(
+                    text=request.text,
+                    server_version="vehicle-sil control v999",
+                    vehicle_sil=vehicle_sil_control.__version__,
+                )
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        rpc.add_ControlServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, None)
+        with Control(f"127.0.0.1:{port}") as c:
+            with self.assertRaises(ControlError) as refused:
+                c.peers()
+            self.assertEqual(refused.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("protocol version", str(refused.exception))
+            self.assertFalse(c._checked)
+        self.assertEqual(pings, [""])
 
 
 def run_server(test, run, required=False):

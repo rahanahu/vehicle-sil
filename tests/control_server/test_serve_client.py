@@ -14,18 +14,21 @@ import os
 import pathlib
 import sys
 import tempfile
+from types import MappingProxyType
 import unittest
 import weakref
 
 import grpc
 
 from vehicle_sil_control import (
+    Control,
     ControlError,
     Launch,
     LaunchError,
     Serve,
     ServeError,
     ServeReply,
+    SimTime,
     Timeline,
     TimelineError,
     WriteError,
@@ -1298,6 +1301,374 @@ class ServeClientTest(unittest.TestCase):
             run_launch.stop()
             final_l = run_launch.wait(timeout=scaled(120.0))
             self.assertEqual(final_l["result"], "stopped", final_l)
+
+    def test_a3_samples_selection_real_serve_and_launch(self) -> None:
+        """End-to-end A3 `samples` selection on real `vehicle_sil_launch` (`Serve.start` and `Launch`)."""
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        engine = (EXAMPLE / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
+        dashboard = (EXAMPLE / "dashboard" / f"vehicle_sil_dashboard_ecu{EXE}").as_posix()
+        py_exe = pathlib.Path(sys.executable).as_posix()
+        cfg = SCRATCH / "a3_samples.yaml"
+        cfg.write_text(
+            f"vehicle_sil_simulation: 3\n"
+            f"networks:\n"
+            f"  - name: J1939_CAN\n"
+            f"    kind: can\n"
+            f"participants:\n"
+            f"  - name: Engine\n"
+            f"    command: ['{engine}']\n"
+            f"    step_ms: 10\n"
+            f"  - name: Dashboard\n"
+            f"    command: ['{dashboard}']\n"
+            f"    step_ms: 5\n"
+            f"  - name: OptionalTool\n"
+            f"    command: ['{py_exe}', '-c', 'import time; time.sleep(60)']\n"
+            f"    describe: false\n"
+            f"    required: false\n"
+            f"  - name: DisabledEcu\n"
+            f"    command: ['{dashboard}']\n"
+            f"    step_ms: 5\n"
+            f"    enabled: false\n",
+            encoding="utf-8",
+        )
+        scenario_file = SCRATCH / "a3_samples_static.yaml"
+        scenario_file.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: static smoke\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 10 }\n",
+            encoding="utf-8",
+        )
+
+        def _started_commands(events: list[dict]) -> dict[str, list[str]]:
+            return {
+                e["name"]: list(e.get("command") or [])
+                for e in events
+                if e.get("event") == "participant" and e.get("state") == "started"
+            }
+
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            # 1. Omitted samples preserves default sample_period (Engine=10ms, Dashboard=5ms) and baseline time_step.
+            baseline_time_step: SimTime | None = None
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run_default:
+                with run_default.control(timeout=scaled(20.0)) as c:
+                    cmds = _started_commands(run_default.events)
+                    self.assertNotIn("--sample-every-step", cmds["Engine"])
+                    self.assertNotIn("--sample-every-step", cmds["Dashboard"])
+                    self.assertEqual(c.prepared_peers["Engine"].sample_period, ms(10))
+                    self.assertEqual(c.prepared_peers["Dashboard"].sample_period, ms(5))
+                    baseline_time_step = c.sim.time().time_step
+                    self.assertIsNotNone(baseline_time_step)
+                run_default.stop(timeout=scaled(60.0))
+
+            # 2. samples=["Engine"]: only Engine gets --sample-every-step & sample_period==0; Dashboard stays 5ms; time_step unchanged.
+            with runner.start(start_paused=True, speed="max", samples=["Engine"], timeout=scaled(60.0)) as run_eng:
+                with run_eng.control(timeout=scaled(20.0)) as c:
+                    cmds = _started_commands(run_eng.events)
+                    self.assertEqual(cmds["Engine"].count("--sample-every-step"), 1)
+                    self.assertNotIn("--sample-every-step", cmds["Dashboard"])
+                    self.assertEqual(c.prepared_peers["Engine"].sample_period, SimTime(0))
+                    self.assertEqual(c.prepared_peers["Dashboard"].sample_period, ms(5))
+                    self.assertEqual(c.sim.time().time_step, baseline_time_step)
+                run_eng.stop(timeout=scaled(60.0))
+
+            # 3. samples="every_step": both Engine & Dashboard get --sample-every-step; OptionalTool is NOT promoted to required.
+            with runner.start(start_paused=True, speed="max", samples="every_step", timeout=scaled(60.0)) as run_all:
+                with run_all.control(timeout=scaled(20.0)) as c:
+                    cmds = _started_commands(run_all.events)
+                    self.assertEqual(cmds["Engine"].count("--sample-every-step"), 1)
+                    self.assertEqual(cmds["Dashboard"].count("--sample-every-step"), 1)
+                    self.assertNotIn("--sample-every-step", cmds.get("OptionalTool", []))
+                    self.assertEqual(c.prepared_peers["Engine"].sample_period, SimTime(0))
+                    self.assertEqual(c.prepared_peers["Dashboard"].sample_period, SimTime(0))
+                    self.assertNotIn("OptionalTool", c.prepared_peers)
+                    self.assertEqual(c.sim.time().time_step, baseline_time_step)
+                run_all.stop(timeout=scaled(60.0))
+
+            # 4. Union with record=[...] + timeline=... (Engine from samples, Dashboard from record+timeline).
+            tl_union = SCRATCH / "a3_samples_union.timeline.json"
+            if tl_union.exists():
+                tl_union.unlink()
+            with runner.start(
+                start_paused=True,
+                speed="max",
+                samples=["Engine"],
+                record=["Dashboard.dashboard.engine_speed"],
+                timeline=tl_union,
+                timeout=scaled(60.0),
+            ) as run_rec:
+                with run_rec.control(timeout=scaled(20.0)) as c:
+                    cmds = _started_commands(run_rec.events)
+                    self.assertEqual(cmds["Engine"].count("--sample-every-step"), 1)
+                    self.assertEqual(cmds["Dashboard"].count("--sample-every-step"), 1)
+                    self.assertEqual(c.prepared_peers["Engine"].sample_period, SimTime(0))
+                    self.assertEqual(c.prepared_peers["Dashboard"].sample_period, SimTime(0))
+                run_rec.stop(timeout=scaled(60.0))
+
+            # 5. Union with allow_scenarios=True (no duplicate --sample-every-step in argv).
+            with runner.start(
+                start_paused=True,
+                speed="max",
+                allow_scenarios=True,
+                samples=["Engine"],
+                timeout=scaled(60.0),
+            ) as run_dyn:
+                with run_dyn.control(timeout=scaled(20.0)) as c:
+                    cmds = _started_commands(run_dyn.events)
+                    self.assertEqual(cmds["Engine"].count("--sample-every-step"), 1)
+                    self.assertEqual(cmds["Dashboard"].count("--sample-every-step"), 1)
+                    self.assertEqual(c.prepared_peers["Engine"].sample_period, SimTime(0))
+                    self.assertEqual(c.prepared_peers["Dashboard"].sample_period, SimTime(0))
+                run_dyn.stop(timeout=scaled(60.0))
+
+            # 6. Rejections: empty list (client-side), unknown, disabled, unsupported, static scenario + samples.
+            with self.assertRaises(ValueError):
+                runner.start(samples=[])
+
+            for bad_kwargs, expected_code in (
+                ({"samples": ["NoSuchEcu"]}, "samples-unknown-participant"),
+                ({"samples": ["DisabledEcu"]}, "samples-disabled-participant"),
+                ({"samples": ["OptionalTool"]}, "samples-unsupported-participant"),
+            ):
+                with runner.start(**bad_kwargs, timeout=scaled(60.0)) as bad_run:
+                    bad_res = bad_run.wait(timeout=scaled(60.0))
+                    self.assertEqual(bad_res["result"], "check_failed", bad_res)
+                    findings = list(bad_res.get("findings") or []) + list((bad_res.get("check") or {}).get("findings") or [])
+                    codes = [f.get("code") for f in findings]
+                    self.assertIn(expected_code, codes, findings)
+
+            with runner.start(scenario=scenario_file, samples=["Engine"], timeout=scaled(60.0)) as bad_scn_run:
+                bad_scn_res = bad_scn_run.wait(timeout=scaled(60.0))
+                self.assertEqual(bad_scn_res["result"], "usage", bad_scn_res)
+                findings = list(bad_scn_res.get("findings") or []) + list(
+                    (bad_scn_res.get("check") or {}).get("findings") or []
+                )
+                self.assertTrue(
+                    any("samples" in str(f.get("message", "")).lower() for f in findings),
+                    findings,
+                )
+
+        # 7. Launch(..., samples=...) mirrors Serve.start.
+        with Launch(LAUNCH, cfg, start_paused=True, speed="max", samples=["Dashboard"]) as launch_samp:
+            with launch_samp.control(timeout=scaled(20.0)) as c:
+                cmds = _started_commands(launch_samp.events)
+                self.assertNotIn("--sample-every-step", cmds["Engine"])
+                self.assertEqual(cmds["Dashboard"].count("--sample-every-step"), 1)
+                self.assertEqual(c.prepared_peers["Engine"].sample_period, ms(10))
+                self.assertEqual(c.prepared_peers["Dashboard"].sample_period, SimTime(0))
+
+    def test_a3_startup_preparation_real_launcher_hold_reacquire_and_watch_cleanup(self) -> None:
+        """End-to-end A3 `run.control()` against real `vehicle_sil_launch`: initial hold, re-acquire,
+        immutable prepared_peers matching live PeerInfo, already-released rejection, and Watch cleanup on timeout."""
+        cfg = _config("a3_startup_prep")
+
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            # 1. start_paused=True: 1st run.control() confirms holding at t=0 + immutable prepared_peers;
+            #    after stepping past t=0, 2nd run.control() succeeds without re-waiting for holding.
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run:
+                with run.control(timeout=scaled(20.0)) as c1:
+                    t0 = c1.sim.time()
+                    self.assertTrue(t0.available and t0.holding and t0.paused and not t0.running and not t0.ended)
+                    self.assertEqual(t0.now, SimTime(0))
+
+                    self.assertIsInstance(c1.prepared_peers, MappingProxyType)
+                    self.assertEqual(set(c1.prepared_peers.keys()), {"Engine", "Dashboard"})
+                    live = {p.participant: p for p in c1.peers()}
+                    for name, prep in c1.prepared_peers.items():
+                        self.assertGreater(prep.connection_id, 0)
+                        self.assertTrue(prep.incarnation)
+                        self.assertIsInstance(prep.schema, tuple)
+                        self.assertEqual(prep.connection_id, live[name].connection_id)
+                        self.assertEqual(prep.incarnation, live[name].incarnation)
+                        self.assertEqual(prep.step, live[name].step)
+                        self.assertEqual(prep.sample_period, live[name].sample_period)
+                        self.assertEqual(list(prep.schema), list(live[name].schema))
+
+                    t1 = c1.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                    self.assertFalse(t1.holding)
+                    self.assertTrue(t1.running)
+                    self.assertEqual(t1.now, ms(10))
+
+                with run.control(timeout=scaled(20.0)) as c2:
+                    self.assertEqual(set(c2.prepared_peers.keys()), {"Engine", "Dashboard"})
+                    self.assertEqual(c2.sim.time().now, ms(10))
+                run.stop(timeout=scaled(60.0))
+
+            # 2. If another client releases the initial hold before 1st run.control(), 1st run.control() fails!
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run_ext:
+                addr = run_ext.address
+                with Control(addr, run=run_ext.id, timeout=scaled(10.0)) as external:
+                    external.sim.wait_paused(timeout=scaled(20.0))
+                    external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                with self.assertRaises(ControlError) as rel_err:
+                    run_ext.control(timeout=scaled(10.0))
+                self.assertEqual(rel_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(rel_err.exception.reason, "initial-hold-released")
+                run_ext.stop(timeout=scaled(60.0))
+
+            # 2b. UTF-8 BOM request file with start_paused: true enforces initial-hold verification on real launcher.
+            bom_req = SCRATCH / "a3_start_paused_bom.json"
+            bom_req.write_bytes(
+                b"\xef\xbb\xbf"
+                + json.dumps({"vehicle_sil_run_request": 1, "start_paused": True, "speed": "max"}).encode("utf-8")
+            )
+            with runner.start(request=bom_req, timeout=scaled(60.0)) as run_bom:
+                addr = run_bom.address
+                with Control(addr, run=run_bom.id, timeout=scaled(10.0)) as external:
+                    external.sim.wait_paused(timeout=scaled(20.0))
+                    external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                with self.assertRaises(ControlError) as bom_err:
+                    run_bom.control(timeout=scaled(10.0))
+                self.assertEqual(bom_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(bom_err.exception.reason, "initial-hold-released")
+                run_bom.stop(timeout=scaled(60.0))
+
+        # 3. Repeated timeouts while a 2nd ECU is gated before connecting release Watch subscriptions cleanly,
+        #    and once the 2nd ECU connects, the next run.control() still verifies holding at t=0 and succeeds!
+        gate_file = SCRATCH / "a3_delay_dash.go"
+        if gate_file.exists():
+            gate_file.unlink()
+        wrapper = SCRATCH / "a3_delay_dash.py"
+        dashboard = (EXAMPLE / "dashboard" / f"vehicle_sil_dashboard_ecu{EXE}").as_posix()
+        engine = (EXAMPLE / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
+        py_exe = pathlib.Path(sys.executable).as_posix()
+        wrapper.write_text(
+            "import os, pathlib, subprocess, sys, time\n"
+            f"dash = {dashboard!r}\n"
+            f"gate = pathlib.Path({str(gate_file)!r})\n"
+            "if '--describe' in sys.argv[1:]:\n"
+            "    raise SystemExit(subprocess.call([dash, *sys.argv[1:]]))\n"
+            "while not gate.exists():\n"
+            "    time.sleep(0.02)\n"
+            "raise SystemExit(subprocess.call([dash, *sys.argv[1:]]))\n",
+            encoding="utf-8",
+        )
+        cfg_delay = SCRATCH / "a3_startup_delay.yaml"
+        cfg_delay.write_text(
+            f"vehicle_sil_simulation: 3\n"
+            f"networks:\n"
+            f"  - name: J1939_CAN\n"
+            f"    kind: can\n"
+            f"participants:\n"
+            f"  - name: Engine\n"
+            f"    command: ['{engine}']\n"
+            f"    step_ms: 10\n"
+            f"  - name: Dashboard\n"
+            f"    command: ['{py_exe}', '{wrapper.as_posix()}']\n"
+            f"    step_ms: 5\n",
+            encoding="utf-8",
+        )
+        with Serve(LAUNCH, cfg_delay, control=True, startup_timeout=scaled(30.0)) as runner_delay:
+            with runner_delay.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run_wait:
+                _ = run_wait.address
+                for _ in range(4):
+                    with self.assertRaises(ControlError) as to_err:
+                        run_wait.control(timeout=scaled(0.25))
+                    self.assertEqual(to_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                self.assertFalse(run_wait._initial_prep_done)
+                # Release Dashboard -> next run.control() succeeds and verifies initial hold at t=0!
+                tmp_gate = gate_file.with_suffix(".tmp")
+                tmp_gate.write_text("go\n", encoding="utf-8")
+                os.replace(tmp_gate, gate_file)
+                with run_wait.control(timeout=scaled(20.0)) as c_ok:
+                    self.assertTrue(run_wait._initial_prep_done)
+                    self.assertEqual(set(c_ok.prepared_peers.keys()), {"Engine", "Dashboard"})
+                    t0 = c_ok.sim.time()
+                    self.assertTrue(t0.holding and t0.paused and not t0.running and t0.now == SimTime(0))
+                run_wait.stop(timeout=scaled(60.0))
+
+    def test_a3_01_authoritative_start_paused_real_launcher(self) -> None:
+        """Real-launcher A3-01 regression: `run_start.start_paused` is authoritative across strict JSON,
+        UTF-8 BOM JSON, trailing-comma JSON, inline intent, kwargs, effective False, Serve.start, and Launch."""
+        cfg = _config("a3_01_start_paused")
+
+        strict_true = SCRATCH / "a301_strict_true.json"
+        strict_true.write_text(
+            '{"vehicle_sil_run_request":1,"start_paused":true,"speed":"max"}',
+            encoding="utf-8",
+        )
+        trailing_comma_true = SCRATCH / "a301_trailing_comma_true.json"
+        trailing_comma_true.write_text(
+            '{"vehicle_sil_run_request":1,"start_paused":true,"speed":"max",}',
+            encoding="utf-8",
+        )
+        bom_true = SCRATCH / "a301_bom_true.json"
+        bom_true.write_bytes(
+            b'\xef\xbb\xbf{"vehicle_sil_run_request":1,"start_paused":true,"speed":"max"}'
+        )
+        trailing_comma_false = SCRATCH / "a301_trailing_comma_false.json"
+        trailing_comma_false.write_text(
+            '{"vehicle_sil_run_request":1,"start_paused":false,"speed":"max",}',
+            encoding="utf-8",
+        )
+
+        # 1. Serve.start: trailing-comma JSON, strict JSON, BOM JSON, and inline intent all emit
+        #    run_start.start_paused=True and reject already-released initial hold on 1st control().
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            for label, start_kwargs in (
+                ("trailing_comma_true", {"request": trailing_comma_true}),
+                ("strict_true", {"request": strict_true}),
+                ("bom_true", {"request": bom_true}),
+                ("intent_true", {"intent": {"start_paused": True, "speed": "max"}}),
+            ):
+                with self.subTest(serve_true=label):
+                    with runner.start(timeout=scaled(60.0), **start_kwargs) as run:
+                        self.assertIs(run.start_event.get("start_paused"), True)
+                        addr = run.address
+                        with Control(addr, run=run.id, timeout=scaled(10.0)) as external:
+                            external.sim.wait_paused(timeout=scaled(20.0))
+                            external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                        with self.assertRaises(ControlError) as err:
+                            run.control(timeout=scaled(10.0))
+                        self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                        self.assertEqual(err.exception.reason, "initial-hold-released")
+                        self.assertFalse(run._initial_prep_done)
+                        run.stop(timeout=scaled(60.0))
+
+            # Effective start_paused=False (kwarg and trailing-comma request file):
+            # run_start.start_paused is False and run.control() succeeds without waiting for holding.
+            for label, start_kwargs in (
+                ("kwarg_false", {"start_paused": False, "speed": "max"}),
+                ("trailing_comma_false", {"request": trailing_comma_false}),
+            ):
+                with self.subTest(serve_false=label):
+                    with runner.start(timeout=scaled(60.0), **start_kwargs) as run:
+                        self.assertIs(run.start_event.get("start_paused"), False)
+                        with run.control(timeout=scaled(20.0)) as c:
+                            self.assertTrue(run._initial_prep_done)
+                            self.assertEqual(set(c.prepared_peers.keys()), {"Engine", "Dashboard"})
+                        run.stop(timeout=scaled(60.0))
+
+        # 2. Launch with trailing-comma start_paused=true: confirms holding at t=0, 2nd control() after step succeeds.
+        with Launch(LAUNCH, cfg, request=trailing_comma_true) as launch_tc:
+            self.assertIs(launch_tc._run.start_event.get("start_paused"), True)
+            with launch_tc.control(timeout=scaled(20.0)) as c1:
+                t0 = c1.sim.time()
+                self.assertTrue(t0.holding and t0.paused and not t0.running and t0.now == SimTime(0))
+                t1 = c1.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                self.assertFalse(t1.holding)
+                self.assertEqual(t1.now, ms(10))
+            with launch_tc.control(timeout=scaled(20.0)) as c2:
+                self.assertEqual(c2.sim.time().now, ms(10))
+
+        # 3. Launch with trailing-comma start_paused=true + external hold release -> rejected!
+        with Launch(LAUNCH, cfg, request=trailing_comma_true) as launch_rel:
+            self.assertIs(launch_rel._run.start_event.get("start_paused"), True)
+            addr = launch_rel.address
+            with Control(addr, run=launch_rel.id, timeout=scaled(10.0)) as external:
+                external.sim.wait_paused(timeout=scaled(20.0))
+                external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+            with self.assertRaises(ControlError) as err:
+                launch_rel.control(timeout=scaled(10.0))
+            self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(err.exception.reason, "initial-hold-released")
+
+        # 4. Launch with effective start_paused=False -> does not wait for initial holding.
+        with Launch(LAUNCH, cfg, start_paused=False, speed="max") as launch_false:
+            self.assertIs(launch_false._run.start_event.get("start_paused"), False)
+            with launch_false.control(timeout=scaled(20.0)) as c:
+                self.assertEqual(set(c.prepared_peers.keys()), {"Engine", "Dashboard"})
 
 
 if __name__ == "__main__":
