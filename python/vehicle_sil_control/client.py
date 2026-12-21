@@ -6,7 +6,7 @@ import dataclasses
 import math
 import sys
 import threading
-from time import monotonic as _monotonic
+import time
 from types import MappingProxyType
 import warnings
 from typing import Any, Callable, Dict, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple, Union
@@ -51,6 +51,9 @@ _VALID_CAUSALITIES = frozenset((
     pb.CAUSALITY_OUTPUT,
     pb.CAUSALITY_PARAMETER,
 ))
+
+
+_time_mod = time
 
 
 class ControlWarning(UserWarning):
@@ -638,7 +641,7 @@ def _validate_optional_timeout(timeout: Optional[float], *, name: str = "timeout
 def _remaining_timeout(deadline: Optional[float], *, default: float, label: str) -> float:
     if deadline is None:
         return default
-    left = deadline - _monotonic()
+    left = deadline - time.monotonic()
     if left <= 0:
         raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, f"{label} timed out")
     return left
@@ -845,7 +848,7 @@ class Control:
                 raise ValueError("timeout must not be NaN")
             if timeout <= 0:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
-            lock_deadline = _monotonic() + timeout
+            lock_deadline = time.monotonic() + timeout
             if not self._check_lock.acquire(timeout=min(timeout, threading.TIMEOUT_MAX)):
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
         try:
@@ -854,7 +857,7 @@ class Control:
             if lock_deadline is None:
                 ping_timeout = self._timeout
             else:
-                ping_timeout = lock_deadline - _monotonic()
+                ping_timeout = lock_deadline - time.monotonic()
                 if ping_timeout <= 0:
                     raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
             try:
@@ -897,7 +900,7 @@ class Control:
         def _remaining_budget(stage: str) -> Optional[float]:
             if math.isinf(deadline):
                 return None
-            left = deadline - _monotonic()
+            left = deadline - time.monotonic()
             if left <= 0:
                 raise ControlError(
                     grpc.StatusCode.DEADLINE_EXCEEDED,
@@ -1159,12 +1162,21 @@ class Control:
 
         assert catalog is not None
         frozen_peers = {name: _freeze_peer(peer) for name, peer in ready_peers.items()}
-        self._prepared_peers = MappingProxyType(frozen_peers)
-        self._start_catalog = MappingProxyType(dict(catalog))
+        prepared_schemas: Dict[tuple, List[Variable]] = {}
+        prepared_enum_maps: Dict[tuple, Dict[str, Dict[int, str]]] = {}
         for peer in frozen_peers.values():
             key = (peer.participant, peer.incarnation)
-            self._schemas[key] = list(peer.schema)
-            self._enum_maps[key] = _enum_lookup(peer.schema)
+            prepared_schemas[key] = list(peer.schema)
+            prepared_enum_maps[key] = _enum_lookup(peer.schema)
+        if not math.isinf(deadline) and time.monotonic() >= deadline:
+            raise ControlError(
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                f"control startup preparation timed out after {timeout_label} s",
+            )
+        self._prepared_peers = MappingProxyType(frozen_peers)
+        self._start_catalog = MappingProxyType(dict(catalog))
+        self._schemas.update(prepared_schemas)
+        self._enum_maps.update(prepared_enum_maps)
 
     def _call(self, method, request, timeout: Optional[float] = None, *, check_run: bool = True):
         self._check_release(check_run=check_run)
@@ -1379,7 +1391,7 @@ class Control:
             if until_ms > STEP_MS_MAX:
                 raise ValueError(f"until must be at most {STEP_MS_MAX} ms, got {until_t}")
         budget = _validate_optional_timeout(timeout)
-        deadline = (_monotonic() + budget) if budget is not None else None
+        deadline = (time.monotonic() + budget) if budget is not None else None
 
         if step_t is not None:
             _remaining_timeout(deadline, default=30.0, label="write_and_apply")
@@ -1527,7 +1539,7 @@ class Control:
         if not isinstance(collect, bool):
             raise TypeError(f"collect must be a bool, got {type(collect).__name__}")
         budget = _validate_optional_timeout(timeout)
-        deadline = (_monotonic() + budget) if budget is not None else None
+        deadline = (time.monotonic() + budget) if budget is not None else None
 
         snap = self.snapshot(
             peers=peers,
@@ -1645,10 +1657,10 @@ class Control:
                 raise ValueError("timeout must not be NaN")
             if timeout <= 0:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "watch timeout expired")
-            deadline = _monotonic() + timeout
+            deadline = _time_mod.monotonic() + timeout
             ping_timeout = timeout if self._timeout is None else min(self._timeout, timeout)
             self._check_release(timeout=ping_timeout)
-            watch_timeout = deadline - _monotonic()
+            watch_timeout = deadline - _time_mod.monotonic()
             if watch_timeout <= 0:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "watch timeout expired")
         schemas: Dict[tuple, List[Variable]] = {}

@@ -717,7 +717,14 @@ class ServeUnitTest(unittest.TestCase):
         def handler(proc: _FakeProcess, cmd: dict) -> None:
             if cmd["command"] == "run":
                 run_id = f"0123456789abcdef-{cmd['id']}"
-                proc.stdout.push_event({"event": "run_start", "seq": 40, "t_ms": 2, "run": run_id, "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "run_start",
+                    "seq": 40,
+                    "t_ms": 2,
+                    "run": run_id,
+                    "id": cmd["id"],
+                    "start_paused": False,
+                })
                 if cmd["id"] == 1:
                     proc.stdout.push_event({
                         "event": "control_server",
@@ -6654,7 +6661,14 @@ class RunTerminationAndReapingUnitTest(unittest.TestCase):
 
         def ctrl_handler(proc: _FakeProcess, cmd: dict) -> None:
             if cmd["command"] == "run":
-                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": "r-ctrl", "id": cmd["id"]})
+                proc.stdout.push_event({
+                    "event": "run_start",
+                    "seq": 10,
+                    "t_ms": 1,
+                    "run": "r-ctrl",
+                    "id": cmd["id"],
+                    "start_paused": False,
+                })
                 proc.stdout.push_event({"event": "control_server", "seq": 11, "t_ms": 2, "run": "r-ctrl", "address": "127.0.0.1:5050"})
             elif cmd["command"] == "stop":
                 proc.stdout.push_event({
@@ -9283,10 +9297,12 @@ os.replace(tmp, summary_path)
             Launch("/fake/launch", "sim.yaml", arguments=["--samples=every_step"])
         self.assertIn("samples=...", str(flag_exc.exception))
 
-    def test_run_handle_start_paused_detection_and_control_failure_cleanup(self) -> None:
+    def test_run_handle_start_paused_from_run_start_and_control_failure_cleanup(self) -> None:
         prep_log: list[dict] = []
         created_ctrls: list[Any] = []
         fail_next = [False]
+        next_start_paused: list[Any] = [True]
+        _OMIT = object()
 
         class _FakeControl:
             def __init__(self, address: str, **kwargs: Any) -> None:
@@ -9309,7 +9325,11 @@ os.replace(tmp, summary_path)
         def handler(proc: _FakeProcess, cmd: dict) -> None:
             if cmd["command"] == "run":
                 run_id = f"r-sp-{cmd['id']}"
-                proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": run_id, "id": cmd["id"]})
+                ev: dict[str, Any] = {"event": "run_start", "seq": 10, "t_ms": 1, "run": run_id, "id": cmd["id"]}
+                sp = next_start_paused[0]
+                if sp is not _OMIT:
+                    ev["start_paused"] = sp
+                proc.stdout.push_event(ev)
                 proc.stdout.push_event({
                     "event": "control_server",
                     "seq": 11,
@@ -9328,63 +9348,59 @@ os.replace(tmp, summary_path)
                     "result": {"result": "stopped", "simulation": "interrupted", "end": "stopped", "participants": []},
                 }, raw=True)
 
-        with tempfile.TemporaryDirectory() as td:
-            req_paused = pathlib.Path(td) / "req_paused.json"
-            req_paused.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}), encoding="utf-8")
-            req_paused_bom = pathlib.Path(td) / "req_paused_bom.json"
-            req_paused_bom.write_bytes(
-                b"\xef\xbb\xbf" + json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}).encode("utf-8")
-            )
-            req_running = pathlib.Path(td) / "req_running.json"
-            req_running.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": False}), encoding="utf-8")
+        # Verify Serve has no duplicate request-file parser helper.
+        self.assertFalse(hasattr(Serve, "_detect_start_paused"))
 
-            with mock.patch.dict(sys.modules, {"vehicle_sil_control.client": fake_client}), \
-                 mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, handler)):
-                with Serve("/fake/launch", "sim.yaml", control=True) as runner:
-                    # 1. start_paused=True kwarg: failed 1st control() closes channel & does NOT clear require_initial_hold
-                    with runner.start(start_paused=True) as r1:
-                        fail_next[0] = True
-                        with self.assertRaisesRegex(RuntimeError, "simulated startup failure"):
-                            r1.control(timeout=5.0)
-                        self.assertTrue(created_ctrls[-1].closed)
-                        self.assertTrue(prep_log[-1]["require_initial_hold"])
+        with mock.patch.dict(sys.modules, {"vehicle_sil_control.client": fake_client}), \
+             mock.patch("vehicle_sil_control.serve.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeProcess(cmd, handler)):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                # 1. run_start start_paused=True: failed 1st control() closes channel & does NOT clear require_initial_hold;
+                #    external mutation of run.start_event["start_paused"] cannot bypass initial-hold enforcement.
+                next_start_paused[0] = True
+                with runner.start(start_paused=True) as r1:
+                    r1.start_event["start_paused"] = False
+                    fail_next[0] = True
+                    with self.assertRaisesRegex(RuntimeError, "simulated startup failure"):
+                        r1.control(timeout=5.0)
+                    self.assertTrue(created_ctrls[-1].closed)
+                    self.assertTrue(prep_log[-1]["require_initial_hold"])
 
-                        fail_next[0] = False
-                        c1 = r1.control(timeout=5.0)
-                        self.assertFalse(c1.closed)
-                        self.assertTrue(prep_log[-1]["require_initial_hold"])
+                    fail_next[0] = False
+                    c1 = r1.control(timeout=5.0)
+                    self.assertFalse(c1.closed)
+                    self.assertTrue(prep_log[-1]["require_initial_hold"])
 
-                        # 2nd control() after success does NOT require initial hold again
-                        c2 = r1.control(timeout=5.0)
-                        self.assertFalse(c2.closed)
-                        self.assertFalse(prep_log[-1]["require_initial_hold"])
-                        c1.close()
-                        c2.close()
+                    # 2nd control() after success does NOT require initial hold again
+                    c2 = r1.control(timeout=5.0)
+                    self.assertFalse(c2.closed)
+                    self.assertFalse(prep_log[-1]["require_initial_hold"])
+                    c1.close()
+                    c2.close()
 
-                    # 2. intent={"start_paused": True}
-                    with runner.start(intent={"start_paused": True}) as r2:
-                        c = r2.control(timeout=5.0)
-                        self.assertTrue(prep_log[-1]["require_initial_hold"])
-                        c.close()
+                # 2. run_start start_paused=False -> does NOT require initial hold even if request path isn't readable
+                next_start_paused[0] = False
+                with runner.start(request="/nonexistent/unopened.json") as r2:
+                    c = r2.control(timeout=5.0)
+                    self.assertFalse(prep_log[-1]["require_initial_hold"])
+                    c.close()
 
-                    # 3. request=<file> with start_paused: true (even if file mutated after start)
-                    with runner.start(request=req_paused) as r3:
-                        req_paused.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": False}), encoding="utf-8")
-                        c = r3.control(timeout=5.0)
-                        self.assertTrue(prep_log[-1]["require_initial_hold"])
-                        c.close()
-
-                    # 3b. request=<file> with UTF-8 BOM and start_paused: true
-                    with runner.start(request=req_paused_bom) as r3b:
-                        c = r3b.control(timeout=5.0)
-                        self.assertTrue(prep_log[-1]["require_initial_hold"])
-                        c.close()
-
-                    # 4. request=<file> with start_paused: false
-                    with runner.start(request=req_running) as r4:
-                        c = r4.control(timeout=5.0)
-                        self.assertFalse(prep_log[-1]["require_initial_hold"])
-                        c.close()
+                # 3. Missing or non-bool start_paused in run_start -> rejected BEFORE creating Control / gRPC!
+                for bad_label, bad_val in (
+                    ("omitted", _OMIT),
+                    ("none", None),
+                    ("str_true", "true"),
+                    ("int_one", 1),
+                    ("int_zero", 0),
+                ):
+                    with self.subTest(bad_start_paused=bad_label):
+                        before_ctrls = len(created_ctrls)
+                        next_start_paused[0] = bad_val
+                        with runner.start() as r_bad:
+                            with self.assertRaises(ServeError) as err:
+                                r_bad.control(timeout=5.0)
+                            self.assertEqual(err.exception.reason, "unknown-start-paused")
+                            self.assertEqual(len(created_ctrls), before_ctrls)
+                            self.assertFalse(r_bad._initial_prep_done)
 
 
 if __name__ == "__main__":

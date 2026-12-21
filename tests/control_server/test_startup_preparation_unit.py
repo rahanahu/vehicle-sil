@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from concurrent import futures
 import json
+import os
 import pathlib
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -302,16 +304,35 @@ def _wait_cancelled(context: Any, max_s: float = 10.0) -> None:
     done.wait(scaled(max_s))
 
 
+_OMIT_START_PAUSED = object()
+
+
+def _parse_cpp_like_request_start_paused(req_path: str) -> bool:
+    """Mimic C++ `read_request_file` (UTF-8 BOM + trailing commas accepted) for fake-Launcher tests."""
+    text = pathlib.Path(req_path).read_text(encoding="utf-8-sig")
+    cleaned = re.sub(r",(\s*[}\]])", r"\1", text)
+    data = json.loads(cleaned)
+    return bool(isinstance(data, dict) and data.get("start_paused") is True)
+
+
 def _make_serve_handler(
     address: str,
     run_id: str = "run-1",
     *,
     control_server_delay: float = 0.0,
     on_run_started: Optional[Callable[[_FakeProcess], None]] = None,
+    start_paused: Any = False,
+    on_run_cmd: Optional[Callable[[dict], None]] = None,
 ) -> Callable[[_FakeProcess, dict], None]:
     def handler(proc: _FakeProcess, cmd: dict) -> None:
         if cmd["command"] == "run":
-            proc.stdout.push_event({"event": "run_start", "seq": 10, "t_ms": 1, "run": run_id, "id": cmd["id"]})
+            if on_run_cmd is not None:
+                on_run_cmd(cmd)
+            sp_val = start_paused(cmd) if callable(start_paused) else start_paused
+            ev: Dict[str, Any] = {"event": "run_start", "seq": 10, "t_ms": 1, "run": run_id, "id": cmd["id"]}
+            if sp_val is not _OMIT_START_PAUSED:
+                ev["start_paused"] = sp_val
+            proc.stdout.push_event(ev)
 
             def _emit_ctrl() -> None:
                 if control_server_delay > 0:
@@ -544,7 +565,9 @@ class StartupPreparationTest(unittest.TestCase):
         srv = self._start_server(run_id="r-hold", watch_handler=watch_handler)
         with mock.patch(
             "vehicle_sil_control.serve.subprocess.Popen",
-            side_effect=lambda cmd, **kw: _FakeProcess(cmd, _make_serve_handler(srv.address, run_id="r-hold")),
+            side_effect=lambda cmd, **kw: _FakeProcess(
+                cmd, _make_serve_handler(srv.address, run_id="r-hold", start_paused=True)
+            ),
         ):
             with Serve("/fake/launch", "sim.yaml", control=True) as runner:
                 with runner.start(start_paused=True) as run:
@@ -588,7 +611,7 @@ class StartupPreparationTest(unittest.TestCase):
                 with mock.patch(
                     "vehicle_sil_control.serve.subprocess.Popen",
                     side_effect=lambda cmd, **kw: _FakeProcess(
-                        cmd, _make_serve_handler(srv.address, run_id=f"r-rel-{label}")
+                        cmd, _make_serve_handler(srv.address, run_id=f"r-rel-{label}", start_paused=True)
                     ),
                 ):
                     with Serve("/fake/launch", "sim.yaml", control=True) as runner:
@@ -618,7 +641,7 @@ class StartupPreparationTest(unittest.TestCase):
                 with mock.patch(
                     "vehicle_sil_control.serve.subprocess.Popen",
                     side_effect=lambda cmd, **kw: _FakeProcess(
-                        cmd, _make_serve_handler(srv_ns.address, run_id=f"r-ns-{ns_label}")
+                        cmd, _make_serve_handler(srv_ns.address, run_id=f"r-ns-{ns_label}", start_paused=True)
                     ),
                 ):
                     with Serve("/fake/launch", "sim.yaml", control=True) as runner:
@@ -628,39 +651,136 @@ class StartupPreparationTest(unittest.TestCase):
                             self.assertEqual(err.exception.reason, "initial-hold-released")
                             self.assertFalse(run._initial_prep_done)
 
-    def test_start_paused_detected_from_request_file_and_intent_dict(self) -> None:
-        # Both request JSON and intent dict with start_paused=True must enforce initial hold.
+    def test_a3_01_authoritative_run_start_paused_trailing_comma_toctou_and_unknown_rejection(self) -> None:
+        """A3-01 regression: single authoritative `run_start.start_paused` eliminates double-read drift."""
         def watch_released(req: Any, ctx: Any, idx: int) -> Iterator[Any]:
-            yield pb.Update(initial=_make_catalog([]))
-            yield pb.Update(time=_make_time(available=True, now_ns=0, paused=False, running=True, holding=False, time_epoch=1))
+            yield pb.Update(initial=_make_catalog([("Engine", 1, "")]))
+            yield pb.Update(peer=_make_peer_info("Engine", connection_id=1))
+            yield pb.Update(
+                time=_make_time(available=True, now_ns=10_000_000, paused=False, running=True, holding=False, time_epoch=1)
+            )
             yield pb.Update(initial_done=True)
             _wait_cancelled(ctx)
 
-        srv = self._start_server(run_id="r-req-sp", watch_handler=watch_released)
+        def _effective_sp_from_cmd(cmd: dict) -> bool:
+            if "request" in cmd:
+                return _parse_cpp_like_request_start_paused(cmd["request"])
+            intent = cmd.get("intent")
+            return bool(isinstance(intent, dict) and intent.get("start_paused") is True)
+
+        srv = self._start_server(run_id="r-a301", watch_handler=watch_released)
         with tempfile.TemporaryDirectory() as td:
-            req_file = pathlib.Path(td) / "req.json"
-            req_file.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}), encoding="utf-8")
-            req_bom_file = pathlib.Path(td) / "req_bom.json"
-            req_bom_file.write_bytes(
-                b"\xef\xbb\xbf" + json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}).encode("utf-8")
+            td_path = pathlib.Path(td)
+            req_strict = td_path / "req_strict.json"
+            req_strict.write_text('{"vehicle_sil_run_request":1,"start_paused":true}', encoding="utf-8")
+            req_bom = td_path / "req_bom.json"
+            req_bom.write_bytes(b'\xef\xbb\xbf{"vehicle_sil_run_request":1,"start_paused":true}')
+            req_trailing_comma = td_path / "req_trailing_comma.json"
+            req_trailing_comma.write_text('{"vehicle_sil_run_request":1,"start_paused":true,}', encoding="utf-8")
+            req_false = td_path / "req_false.json"
+            req_false.write_text('{"vehicle_sil_run_request":1,"start_paused":false}', encoding="utf-8")
+
+            # TOCTOU files swapped atomically upon receiving `run` before C++ reader reads them!
+            swap_f_to_t = td_path / "swap_f_to_t.json"
+            swap_f_to_t.write_text('{"vehicle_sil_run_request":1,"start_paused":false}', encoding="utf-8")
+            swap_t_to_f = td_path / "swap_t_to_f.json"
+            swap_t_to_f.write_text('{"vehicle_sil_run_request":1,"start_paused":true}', encoding="utf-8")
+
+            def _swap_before_cpp_reads(cmd: dict) -> None:
+                req = cmd.get("request")
+                if req == str(swap_f_to_t):
+                    tmp = td_path / "swap_f_to_t.tmp"
+                    tmp.write_text('{"vehicle_sil_run_request":1,"start_paused":true}', encoding="utf-8")
+                    os.replace(tmp, swap_f_to_t)
+                elif req == str(swap_t_to_f):
+                    tmp = td_path / "swap_t_to_f.tmp"
+                    tmp.write_text('{"vehicle_sil_run_request":1,"start_paused":false}', encoding="utf-8")
+                    os.replace(tmp, swap_t_to_f)
+
+            handler = _make_serve_handler(
+                srv.address,
+                run_id="r-a301",
+                start_paused=_effective_sp_from_cmd,
+                on_run_cmd=_swap_before_cpp_reads,
             )
             with mock.patch(
                 "vehicle_sil_control.serve.subprocess.Popen",
-                side_effect=lambda cmd, **kw: _FakeProcess(cmd, _make_serve_handler(srv.address, run_id="r-req-sp")),
+                side_effect=lambda cmd, **kw: _FakeProcess(cmd, handler),
             ):
+                # 1. Serve.start across strict JSON, BOM JSON, trailing-comma JSON, kwarg, intent, and TOCTOU both ways.
                 with Serve("/fake/launch", "sim.yaml", control=True) as runner:
-                    with runner.start(request=req_file) as r1:
-                        with self.assertRaises(ControlError) as e1:
-                            r1.control(timeout=scaled(5.0))
-                        self.assertEqual(e1.exception.reason, "initial-hold-released")
-                    with runner.start(request=req_bom_file) as r1b:
-                        with self.assertRaises(ControlError) as e1b:
-                            r1b.control(timeout=scaled(5.0))
-                        self.assertEqual(e1b.exception.reason, "initial-hold-released")
-                    with runner.start(intent={"start_paused": True}) as r2:
-                        with self.assertRaises(ControlError) as e2:
-                            r2.control(timeout=scaled(5.0))
-                        self.assertEqual(e2.exception.reason, "initial-hold-released")
+                    for label, kwargs in (
+                        ("strict_json_true", {"request": req_strict}),
+                        ("bom_json_true", {"request": req_bom}),
+                        ("trailing_comma_json_true", {"request": req_trailing_comma}),
+                        ("kwarg_true", {"start_paused": True}),
+                        ("intent_true", {"intent": {"start_paused": True}}),
+                        ("toctou_false_to_true", {"request": swap_f_to_t}),
+                    ):
+                        with self.subTest(serve_case=label):
+                            with runner.start(**kwargs) as run:
+                                with self.assertRaises(ControlError) as err:
+                                    run.control(timeout=scaled(5.0))
+                                self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                                self.assertEqual(err.exception.reason, "initial-hold-released")
+                                self.assertFalse(run._initial_prep_done)
+
+                    # Effective start_paused=False (strict false, kwarg false, intent false, TOCTOU true->false):
+                    # must NOT wait for initial hold and succeeds even when running=True, holding=False, now=10ms!
+                    for label, kwargs in (
+                        ("strict_json_false", {"request": req_false}),
+                        ("kwarg_false", {"start_paused": False}),
+                        ("intent_false", {"intent": {"start_paused": False}}),
+                        ("toctou_true_to_false", {"request": swap_t_to_f}),
+                    ):
+                        with self.subTest(serve_false_case=label):
+                            with runner.start(**kwargs) as run:
+                                with run.control(timeout=scaled(5.0)) as c:
+                                    self.assertEqual(c.prepared_peers["Engine"].connection_id, 1)
+                                    self.assertTrue(run._initial_prep_done)
+
+                # 2. Launch mirrors Serve.start for trailing-comma JSON, BOM, intent, kwarg, and effective false.
+                for label, kwargs, expect_reject in (
+                    ("launch_trailing_comma_true", {"request": req_trailing_comma}, True),
+                    ("launch_bom_true", {"request": req_bom}, True),
+                    ("launch_kwarg_true", {"start_paused": True}, True),
+                    ("launch_intent_true", {"intent": {"start_paused": True}}, True),
+                    ("launch_kwarg_false", {"start_paused": False}, False),
+                    ("launch_request_false", {"request": req_false}, False),
+                ):
+                    with self.subTest(launch_case=label):
+                        with Launch("/fake/launch", "sim.yaml", **kwargs) as launch:
+                            if expect_reject:
+                                with self.assertRaises(ControlError) as err:
+                                    launch.control(timeout=scaled(5.0))
+                                self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                                self.assertEqual(err.exception.reason, "initial-hold-released")
+                            else:
+                                with launch.control(timeout=scaled(5.0)) as c:
+                                    self.assertEqual(c.prepared_peers["Engine"].connection_id, 1)
+
+        # 3. Missing / non-bool `start_paused` on `run_start` MUST fail with `unknown-start-paused` before gRPC!
+        srv_unused = self._start_server(run_id="r-a301-bad", watch_handler=watch_released)
+        for bad_label, bad_val in (
+            ("omitted", _OMIT_START_PAUSED),
+            ("none", None),
+            ("str_true", "true"),
+            ("int_one", 1),
+        ):
+            with self.subTest(unknown_start_paused=bad_label):
+                bad_handler = _make_serve_handler(srv_unused.address, run_id="r-a301-bad", start_paused=bad_val)
+                with mock.patch(
+                    "vehicle_sil_control.serve.subprocess.Popen",
+                    side_effect=lambda cmd, **kw: _FakeProcess(cmd, bad_handler),
+                ):
+                    with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                        with runner.start() as run:
+                            with self.assertRaises(ServeError) as err:
+                                run.control(timeout=scaled(5.0))
+                            self.assertEqual(err.exception.reason, "unknown-start-paused")
+                            self.assertFalse(run._initial_prep_done)
+        self.assertEqual(srv_unused.ping_calls, [])
+        self.assertEqual(srv_unused.watch_requests, [])
 
     def test_arrival_order_inversion_placeholder_older_conn_and_empty_schema(self) -> None:
         # PeerInfo arrives BEFORE StartCatalog; includes placeholder (conn=0), older conn=1 + disconnect at 1,
@@ -1154,7 +1274,7 @@ class StartupPreparationTest(unittest.TestCase):
                 with mock.patch(
                     "vehicle_sil_control.serve.subprocess.Popen",
                     side_effect=lambda cmd, **kw: _FakeProcess(
-                        cmd, _make_serve_handler(srv.address, run_id=f"r-tail-{label}")
+                        cmd, _make_serve_handler(srv.address, run_id=f"r-tail-{label}", start_paused=True)
                     ),
                 ):
                     with Serve("/fake/launch", "sim.yaml", control=True) as runner:
@@ -1261,6 +1381,268 @@ class StartupPreparationTest(unittest.TestCase):
                     self.assertEqual(list(c.prepared_peers.keys()), ["Engine"])
                     self.assertNotIn("OptionalEcu", c.prepared_peers)
                     self.assertFalse(srv.watch_requests[0].values)
+
+    def test_a3_02_deadline_rechecked_after_watch_freeze_and_before_commit(self) -> None:
+        """A3-02 regression (deterministic monotonic clock, 10 ECUs x 300 vars):
+        shared deadline is re-checked after definition freezing in client._prepare_startup()
+        and before committing `_initial_prep_done = True` in RunHandle.control()."""
+        import vehicle_sil_control.client as client_mod
+
+        ecu_names = [f"Ecu{i}" for i in range(1, 11)]
+        large_peers = [
+            _make_peer_info(
+                name,
+                incarnation=f"inc-{idx}",
+                connection_id=idx,
+                schema=[
+                    _make_var(f"var_{j}", vtype=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_INPUT)
+                    if j % 10 != 0
+                    else _make_var(
+                        f"enum_{j}",
+                        vtype=pb.VALUE_TYPE_ENUM,
+                        causality=pb.CAUSALITY_INPUT,
+                        items=[("off", 0), ("on", 1)],
+                    )
+                    for j in range(300)
+                ],
+            )
+            for idx, name in enumerate(ecu_names, start=1)
+        ]
+        large_catalog = _make_catalog([(name, idx, "") for idx, name in enumerate(ecu_names, start=1)])
+
+        real_monotonic = time.monotonic
+        caller_tid = threading.get_ident()
+        budget_s = scaled(5.0)
+        base_t = 1000.0
+        deadline_t = base_t + budget_s
+
+        def _make_clock(box: List[float]) -> Callable[[], float]:
+            def _clock() -> float:
+                if threading.get_ident() == caller_tid:
+                    return box[0]
+                return real_monotonic()
+
+            return _clock
+
+        # Helper: run one scenario with controlled clock & configurable hold release on retry.
+        def _build_watch_handler(hold_released: List[bool]) -> Callable[[Any, Any, int], Iterator[Any]]:
+            def _wh(req: Any, ctx: Any, idx: int) -> Iterator[Any]:
+                if not hold_released[0]:
+                    yield pb.Update(
+                        time=_make_time(available=True, now_ns=0, paused=True, running=False, holding=True, time_epoch=0)
+                    )
+                else:
+                    yield pb.Update(
+                        time=_make_time(
+                            available=True, now_ns=10_000_000, paused=False, running=True, holding=False, time_epoch=1
+                        )
+                    )
+                yield pb.Update(simulation=pb.SimulationState(available=True))
+                yield pb.Update(initial_done=True)
+                for p in large_peers:
+                    yield pb.Update(peer=p)
+                # Final notification: StartCatalog arrives just before deadline.
+                yield pb.Update(initial=large_catalog)
+                _wait_cancelled(ctx)
+
+            return _wh
+
+        # Case 1: Clock stays < deadline through freeze and commit -> normal control succeeds,
+        #         _initial_prep_done=True, and 2nd control() succeeds after hold release.
+        hold_rel_ok = [False]
+        srv_ok = self._start_server(run_id="r-a302-ok", watch_handler=_build_watch_handler(hold_rel_ok))
+        fake_now_ok = [base_t]
+        orig_freeze = client_mod._freeze_peer
+
+        def _freeze_within_budget(peer: Peer) -> Peer:
+            fake_now_ok[0] = deadline_t - 0.002  # 2 ms before deadline
+            return orig_freeze(peer)
+
+        with mock.patch(
+            "vehicle_sil_control.serve.subprocess.Popen",
+            side_effect=lambda cmd, **kw: _FakeProcess(
+                cmd, _make_serve_handler(srv_ok.address, run_id="r-a302-ok", start_paused=True)
+            ),
+        ):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                with runner.start(start_paused=True) as run:
+                    _ = run.address
+                    with mock.patch("time.monotonic", side_effect=_make_clock(fake_now_ok)), \
+                         mock.patch.object(client_mod, "_freeze_peer", side_effect=_freeze_within_budget):
+                        with run.control(timeout=budget_s) as c1:
+                            self.assertTrue(run._initial_prep_done)
+                            self.assertEqual(len(c1.prepared_peers), 10)
+                            self.assertEqual(len(c1.prepared_peers["Ecu1"].schema), 300)
+                    hold_rel_ok[0] = True
+                    with run.control(timeout=scaled(5.0)) as c2:
+                        self.assertEqual(len(c2.prepared_peers), 10)
+
+        # Case 2: Final Watch notification arrives before deadline, clock crosses deadline during
+        #         definition freeze (inside _prepare_startup, before return) -> DEADLINE_EXCEEDED,
+        #         Watch cancelled, channel closed, _initial_prep_done stays False, immediate retry
+        #         after hold release fails with initial-hold-released!
+        hold_rel_freeze = [False]
+        srv_freeze = self._start_server(run_id="r-a302-freeze", watch_handler=_build_watch_handler(hold_rel_freeze))
+        fake_now_freeze = [base_t]
+        closed_count_freeze = [0]
+        orig_close = Control.close
+        created_ctrls_freeze: List[Control] = []
+        orig_init = Control.__init__
+
+        def _spy_init_freeze(self_c: Control, *args: Any, **kwargs: Any) -> None:
+            orig_init(self_c, *args, **kwargs)
+            created_ctrls_freeze.append(self_c)
+
+        def _spy_close_freeze(self_c: Control) -> None:
+            closed_count_freeze[0] += 1
+            orig_close(self_c)
+
+        def _freeze_crossing_deadline(peer: Peer) -> Peer:
+            if peer.participant == "Ecu10":
+                fake_now_freeze[0] = deadline_t + 0.010  # cross deadline during final freeze!
+            return orig_freeze(peer)
+
+        with mock.patch(
+            "vehicle_sil_control.serve.subprocess.Popen",
+            side_effect=lambda cmd, **kw: _FakeProcess(
+                cmd, _make_serve_handler(srv_freeze.address, run_id="r-a302-freeze", start_paused=True)
+            ),
+        ):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                with runner.start(start_paused=True) as run:
+                    _ = run.address
+                    with mock.patch("time.monotonic", side_effect=_make_clock(fake_now_freeze)), \
+                         mock.patch.object(client_mod, "_freeze_peer", side_effect=_freeze_crossing_deadline), \
+                         mock.patch.object(Control, "__init__", _spy_init_freeze), \
+                         mock.patch.object(Control, "close", _spy_close_freeze):
+                        with self.assertRaises(ControlError) as err:
+                            run.control(timeout=budget_s)
+                        self.assertEqual(err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                    self.assertTrue(srv_freeze.watch_exited.wait(scaled(5.0)))
+                    self.assertEqual(closed_count_freeze[0], 1)
+                    self.assertEqual(dict(created_ctrls_freeze[-1].prepared_peers), {})
+                    self.assertFalse(run._initial_prep_done)
+
+                    # Immediate retry after external hold release MUST still be rejected!
+                    hold_rel_freeze[0] = True
+                    with self.assertRaises(ControlError) as retry_err:
+                        run.control(timeout=scaled(5.0))
+                    self.assertEqual(retry_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(retry_err.exception.reason, "initial-hold-released")
+                    self.assertFalse(run._initial_prep_done)
+
+        # Case 3: Watch + _prepare_startup finish before deadline, clock crosses deadline AFTER
+        #         _prepare_startup returns and BEFORE `with self._serve._changed:` commit in serve.py ->
+        #         DEADLINE_EXCEEDED, Watch cancelled, channel closed, _initial_prep_done stays False,
+        #         immediate retry after hold release fails with initial-hold-released!
+        hold_rel_commit = [False]
+        srv_commit = self._start_server(run_id="r-a302-commit", watch_handler=_build_watch_handler(hold_rel_commit))
+        fake_now_commit = [base_t]
+        closed_count_commit = [0]
+        orig_prepare = Control._prepare_startup
+
+        def _prepare_then_expire(self_c: Control, *args: Any, **kwargs: Any) -> None:
+            orig_prepare(self_c, *args, **kwargs)
+            # _prepare_startup completed while clock was still < deadline; now advance past deadline
+            # before RunHandle.control() re-acquires `with self._serve._changed:`.
+            fake_now_commit[0] = deadline_t + 0.005
+
+        def _spy_close_commit(self_c: Control) -> None:
+            closed_count_commit[0] += 1
+            orig_close(self_c)
+
+        with mock.patch(
+            "vehicle_sil_control.serve.subprocess.Popen",
+            side_effect=lambda cmd, **kw: _FakeProcess(
+                cmd, _make_serve_handler(srv_commit.address, run_id="r-a302-commit", start_paused=True)
+            ),
+        ):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                with runner.start(start_paused=True) as run:
+                    _ = run.address
+                    with mock.patch("time.monotonic", side_effect=_make_clock(fake_now_commit)), \
+                         mock.patch.object(Control, "_prepare_startup", _prepare_then_expire), \
+                         mock.patch.object(Control, "close", _spy_close_commit):
+                        with self.assertRaises(ControlError) as err:
+                            run.control(timeout=budget_s)
+                        self.assertEqual(err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                    self.assertTrue(srv_commit.watch_exited.wait(scaled(5.0)))
+                    self.assertEqual(closed_count_commit[0], 1)
+                    self.assertFalse(run._initial_prep_done)
+
+                    # Immediate retry after external hold release MUST still be rejected!
+                    hold_rel_commit[0] = True
+                    with self.assertRaises(ControlError) as retry_err:
+                        run.control(timeout=scaled(5.0))
+                    self.assertEqual(retry_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(retry_err.exception.reason, "initial-hold-released")
+                    self.assertFalse(run._initial_prep_done)
+
+        # Case 4 (prior success preservation): after 1st control() succeeds (_initial_prep_done=True),
+        #         a 2nd control() expiring after Watch (both freeze expiry AND commit expiry) raises
+        #         DEADLINE_EXCEEDED, closes its channel, and MUST NOT erase _initial_prep_done;
+        #         a 3rd control() after hold release still succeeds without re-waiting for holding!
+        for sub_label, expiry_mode in (("freeze_expiry", "freeze"), ("commit_expiry", "commit")):
+            with self.subTest(prior_success=sub_label):
+                hold_rel_prev = [False]
+                srv_prev = self._start_server(
+                    run_id=f"r-a302-prev-{sub_label}", watch_handler=_build_watch_handler(hold_rel_prev)
+                )
+                fake_now_prev = [base_t]
+                closed_prev = [0]
+
+                def _spy_close_prev(self_c: Control) -> None:
+                    closed_prev[0] += 1
+                    orig_close(self_c)
+
+                def _freeze_expire_prev(peer: Peer) -> Peer:
+                    if peer.participant == "Ecu10":
+                        fake_now_prev[0] = deadline_t + 0.010
+                    return orig_freeze(peer)
+
+                def _prepare_expire_prev(self_c: Control, *args: Any, **kwargs: Any) -> None:
+                    orig_prepare(self_c, *args, **kwargs)
+                    fake_now_prev[0] = deadline_t + 0.010
+
+                with mock.patch(
+                    "vehicle_sil_control.serve.subprocess.Popen",
+                    side_effect=lambda cmd, **kw: _FakeProcess(
+                        cmd,
+                        _make_serve_handler(srv_prev.address, run_id=f"r-a302-prev-{sub_label}", start_paused=True),
+                    ),
+                ):
+                    with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                        with runner.start(start_paused=True) as run:
+                            # 1st control() succeeds -> _initial_prep_done = True.
+                            with run.control(timeout=scaled(5.0)) as c1:
+                                self.assertTrue(run._initial_prep_done)
+                                self.assertEqual(len(c1.prepared_peers), 10)
+
+                            # Release initial hold externally.
+                            hold_rel_prev[0] = True
+                            srv_prev.watch_exited.clear()
+
+                            # 2nd control() expires after Watch -> DEADLINE_EXCEEDED, channel closed,
+                            # _initial_prep_done remains True!
+                            patch_target = (
+                                mock.patch.object(client_mod, "_freeze_peer", side_effect=_freeze_expire_prev)
+                                if expiry_mode == "freeze"
+                                else mock.patch.object(Control, "_prepare_startup", _prepare_expire_prev)
+                            )
+                            with mock.patch("time.monotonic", side_effect=_make_clock(fake_now_prev)), \
+                                 patch_target, \
+                                 mock.patch.object(Control, "close", _spy_close_prev):
+                                with self.assertRaises(ControlError) as err2:
+                                    run.control(timeout=budget_s)
+                                self.assertEqual(err2.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                            self.assertTrue(srv_prev.watch_exited.wait(scaled(5.0)))
+                            self.assertEqual(closed_prev[0], 1)
+                            self.assertTrue(run._initial_prep_done)
+
+                            # 3rd control() still succeeds without re-waiting for initial hold!
+                            with run.control(timeout=scaled(5.0)) as c3:
+                                self.assertEqual(len(c3.prepared_peers), 10)
+                                self.assertTrue(run._initial_prep_done)
 
 
 if __name__ == "__main__":

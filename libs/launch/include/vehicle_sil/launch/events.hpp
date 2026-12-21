@@ -252,9 +252,11 @@ public:
     /// serve: spontaneous status transition or reply to {"command":"status"} (no "run").
     void status(const ExecutionStatus& status, std::optional<std::int64_t> id = std::nullopt);
     /// serve: opens the window of the run `run` (see above) and writes its "run_start" with "id",
-    /// the run command's number (null without one). The window is open until its result() or
-    /// until it is destroyed; it may outlive this object (it shares the stream's state).
-    [[nodiscard]] std::unique_ptr<EventStream> open_run(const std::string& run, std::optional<std::int64_t> id);
+    /// the run command's number (null without one), and "start_paused", the run's effective
+    /// start_paused boolean. The window is open until its result() or until it is destroyed; it may
+    /// outlive this object (it shares the stream's state).
+    [[nodiscard]] std::unique_ptr<EventStream> open_run(const std::string& run, std::optional<std::int64_t> id,
+                                                        bool start_paused = false);
     void phase(runner::Phase phase) override;
     /// The check's result, as `check --json` writes it.
     void check(const Checked& report) override;

@@ -1578,6 +1578,98 @@ class ServeClientTest(unittest.TestCase):
                     self.assertTrue(t0.holding and t0.paused and not t0.running and t0.now == SimTime(0))
                 run_wait.stop(timeout=scaled(60.0))
 
+    def test_a3_01_authoritative_start_paused_real_launcher(self) -> None:
+        """Real-launcher A3-01 regression: `run_start.start_paused` is authoritative across strict JSON,
+        UTF-8 BOM JSON, trailing-comma JSON, inline intent, kwargs, effective False, Serve.start, and Launch."""
+        cfg = _config("a3_01_start_paused")
+
+        strict_true = SCRATCH / "a301_strict_true.json"
+        strict_true.write_text(
+            '{"vehicle_sil_run_request":1,"start_paused":true,"speed":"max"}',
+            encoding="utf-8",
+        )
+        trailing_comma_true = SCRATCH / "a301_trailing_comma_true.json"
+        trailing_comma_true.write_text(
+            '{"vehicle_sil_run_request":1,"start_paused":true,"speed":"max",}',
+            encoding="utf-8",
+        )
+        bom_true = SCRATCH / "a301_bom_true.json"
+        bom_true.write_bytes(
+            b'\xef\xbb\xbf{"vehicle_sil_run_request":1,"start_paused":true,"speed":"max"}'
+        )
+        trailing_comma_false = SCRATCH / "a301_trailing_comma_false.json"
+        trailing_comma_false.write_text(
+            '{"vehicle_sil_run_request":1,"start_paused":false,"speed":"max",}',
+            encoding="utf-8",
+        )
+
+        # 1. Serve.start: trailing-comma JSON, strict JSON, BOM JSON, and inline intent all emit
+        #    run_start.start_paused=True and reject already-released initial hold on 1st control().
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            for label, start_kwargs in (
+                ("trailing_comma_true", {"request": trailing_comma_true}),
+                ("strict_true", {"request": strict_true}),
+                ("bom_true", {"request": bom_true}),
+                ("intent_true", {"intent": {"start_paused": True, "speed": "max"}}),
+            ):
+                with self.subTest(serve_true=label):
+                    with runner.start(timeout=scaled(60.0), **start_kwargs) as run:
+                        self.assertIs(run.start_event.get("start_paused"), True)
+                        addr = run.address
+                        with Control(addr, run=run.id, timeout=scaled(10.0)) as external:
+                            external.sim.wait_paused(timeout=scaled(20.0))
+                            external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                        with self.assertRaises(ControlError) as err:
+                            run.control(timeout=scaled(10.0))
+                        self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                        self.assertEqual(err.exception.reason, "initial-hold-released")
+                        self.assertFalse(run._initial_prep_done)
+                        run.stop(timeout=scaled(60.0))
+
+            # Effective start_paused=False (kwarg and trailing-comma request file):
+            # run_start.start_paused is False and run.control() succeeds without waiting for holding.
+            for label, start_kwargs in (
+                ("kwarg_false", {"start_paused": False, "speed": "max"}),
+                ("trailing_comma_false", {"request": trailing_comma_false}),
+            ):
+                with self.subTest(serve_false=label):
+                    with runner.start(timeout=scaled(60.0), **start_kwargs) as run:
+                        self.assertIs(run.start_event.get("start_paused"), False)
+                        with run.control(timeout=scaled(20.0)) as c:
+                            self.assertTrue(run._initial_prep_done)
+                            self.assertEqual(set(c.prepared_peers.keys()), {"Engine", "Dashboard"})
+                        run.stop(timeout=scaled(60.0))
+
+        # 2. Launch with trailing-comma start_paused=true: confirms holding at t=0, 2nd control() after step succeeds.
+        with Launch(LAUNCH, cfg, request=trailing_comma_true) as launch_tc:
+            self.assertIs(launch_tc._run.start_event.get("start_paused"), True)
+            with launch_tc.control(timeout=scaled(20.0)) as c1:
+                t0 = c1.sim.time()
+                self.assertTrue(t0.holding and t0.paused and not t0.running and t0.now == SimTime(0))
+                t1 = c1.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                self.assertFalse(t1.holding)
+                self.assertEqual(t1.now, ms(10))
+            with launch_tc.control(timeout=scaled(20.0)) as c2:
+                self.assertEqual(c2.sim.time().now, ms(10))
+
+        # 3. Launch with trailing-comma start_paused=true + external hold release -> rejected!
+        with Launch(LAUNCH, cfg, request=trailing_comma_true) as launch_rel:
+            self.assertIs(launch_rel._run.start_event.get("start_paused"), True)
+            addr = launch_rel.address
+            with Control(addr, run=launch_rel.id, timeout=scaled(10.0)) as external:
+                external.sim.wait_paused(timeout=scaled(20.0))
+                external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+            with self.assertRaises(ControlError) as err:
+                launch_rel.control(timeout=scaled(10.0))
+            self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(err.exception.reason, "initial-hold-released")
+
+        # 4. Launch with effective start_paused=False -> does not wait for initial holding.
+        with Launch(LAUNCH, cfg, start_paused=False, speed="max") as launch_false:
+            self.assertIs(launch_false._run.start_event.get("start_paused"), False)
+            with launch_false.control(timeout=scaled(20.0)) as c:
+                self.assertEqual(set(c.prepared_peers.keys()), {"Engine", "Dashboard"})
+
 
 if __name__ == "__main__":
     unittest.main()

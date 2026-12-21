@@ -788,7 +788,8 @@ class RunHandle:
         self.launcher_ends: Optional[bool] = None
         self._requested_timeline_raw: Optional[str] = None
         self._requested_timeline_abs: Optional[str] = None
-        self._start_paused: bool = False
+        raw_sp = run_start_event.get("start_paused")
+        self._start_paused: Optional[bool] = raw_sp if isinstance(raw_sp, bool) else None
         self._initial_prep_done: bool = False
         self._startup_cancels: List[Callable[[], None]] = []
 
@@ -1172,13 +1173,32 @@ class RunHandle:
         self._serve._check_not_reader_thread("RunHandle.control()")
         prep_timeout = 60.0 if timeout is None else timeout
         timeout_val, deadline = _make_deadline(prep_timeout)
+        with self._serve._changed:
+            pre_ended = self._startup_run_ended_reason_locked()
+            pre_prep_done = self._initial_prep_done
+            pre_start_paused = self._start_paused
+        if pre_ended is None and not pre_prep_done and pre_start_paused is None:
+            raise ServeError(
+                f"run {self._id}: run_start event did not report a boolean 'start_paused' state",
+                reason="unknown-start-paused",
+            )
         ev = self._wait_for_event_until("control_server", deadline=deadline, timeout_label=timeout_val)
         addr = ev["address"]
         with self._serve._changed:
             ended_reason = self._startup_run_ended_reason_locked()
-            require_initial_hold = self._start_paused and not self._initial_prep_done
+            initial_prep_done = self._initial_prep_done
+            start_paused = self._start_paused
         if ended_reason is not None:
             raise ServeError(f"run {self._id} ended before control startup preparation: {ended_reason}")
+        if initial_prep_done:
+            require_initial_hold = False
+        elif start_paused is None:
+            raise ServeError(
+                f"run {self._id}: run_start event did not report a boolean 'start_paused' state",
+                reason="unknown-start-paused",
+            )
+        else:
+            require_initial_hold = start_paused
         from .client import Control
 
         ctrl_options = dict(options)
@@ -1198,6 +1218,14 @@ class RunHandle:
                 if ended_reason is not None:
                     raise ServeError(
                         f"run {self._id} ended during control startup preparation: {ended_reason}"
+                    )
+                if _remaining(deadline) <= 0:
+                    from .client import ControlError
+                    import grpc
+
+                    raise ControlError(
+                        grpc.StatusCode.DEADLINE_EXCEEDED,
+                        f"control startup preparation timed out after {timeout_val} s",
                     )
                 self._initial_prep_done = True
             return ctrl
@@ -2904,27 +2932,6 @@ class Serve:
                 if self._pending.get(cmd_id) is slot:
                     self._pending.pop(cmd_id, None)
 
-    def _detect_start_paused(
-        self,
-        *,
-        request: Optional[Union[str, os.PathLike]],
-        intent_dict: Optional[Mapping[str, Any]],
-    ) -> bool:
-        if intent_dict is not None:
-            return intent_dict.get("start_paused") is True
-        if request is not None:
-            try:
-                raw_req = os.fspath(request)
-                if isinstance(raw_req, str) and raw_req and "\x00" not in raw_req:
-                    req_path = self._resolve_child_path(raw_req)
-                    with open(req_path, "r", encoding="utf-8-sig") as fh:
-                        data = json.load(fh)
-                    if isinstance(data, Mapping):
-                        return data.get("start_paused") is True
-            except (OSError, ValueError, TypeError):
-                pass
-        return False
-
     def start(
         self,
         *,
@@ -2995,7 +3002,6 @@ class Serve:
             allow_scenarios=allow_scenarios,
             samples=samples,
         )
-        run_start_paused = self._detect_start_paused(request=request, intent_dict=intent_dict)
 
         requested_timeline_raw: Optional[str] = None
         requested_timeline_abs: Optional[str] = None
@@ -3092,7 +3098,6 @@ class Serve:
                         run_handle = slot.reply
                         run_handle._requested_timeline_raw = requested_timeline_raw
                         run_handle._requested_timeline_abs = requested_timeline_abs
-                        run_handle._start_paused = run_start_paused
                         temp_to_delete = temp_request_path
                         temp_request_path = None
                         break

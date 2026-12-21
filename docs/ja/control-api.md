@@ -742,12 +742,12 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 | `prepared_peers` | `run.control()` の起動準備で捕捉した不変な `Mapping[str, Peer]` です（直接 `Control(...)` を作った場合は空のマッピング）。 |
 | `current_run()` | サーバーの今の実行の ID です（`PingReply.run`。なければ空）。実行を理由に断られることはありません。`run` と比べると、`Control` がまだ自分の実行に届くかが分かります。 |
 
-`run.control(*, timeout=None, **options)`（および `launch.control(...)`）は、`control_server` イベント待ち、`Ping`、1 回の短命 `Watch` を通じて単一の単調 `timeout` 予算（既定 `60.0` 秒）を使い、`run.id` に結びつけた起動準備済み `Control` を返します。
+`run.control(*, timeout=None, **options)`（および `launch.control(...)`）は、`control_server` イベント待ち、`Ping`、1 回の短命 `Watch`、定義の凍結、最終的な準備完了確定までを通じて単一の単調 `timeout` 予算（既定 `60.0` 秒）を使い、`run.id` に結びつけた起動準備済み `Control` を返します。
 
 - `Ping` では、プロトコル版 `"vehicle-sil control v1"`、リリース版の一致、および `run` の明示一致を確認します（不一致時は `reason="run-changed"`）。
 - 短命 `Watch` は `start_catalog=True`、`simulation=True`、`time=True`（`values=False`、`events=False`、`operations=False`）で開始し、到着順に依存せず `initial_done` と有効な `StartCatalog` 一致（`connection_id` と完全な Peer 定義）を待ちます。初期値や一覧外の任意 ECU は待ちません。
-- `start_paused=True` では、その Run の初回 `run.control()` のみ `t=0` での実 `holding`（`holding=True`、`paused=True`、`running=False`、`ended=False`、`now == SimTime(0)`）も検証し、すでに解放済みなら失敗します（`reason="initial-hold-released"`）。同じ Run での 2 回目以降の `run.control()` は、初回 `holding` を再待機せず同じ `StartCatalog` を再利用します。
-- 短命 `Watch` は成功・失敗・期限切れの全経路でキャンセルされ、失敗や期限切れ時は新規チャネルも閉じてから例外を上げます。
+- 初回保持の要否は、ランチャーが `run_start` イベントで通知する単一の実効 `start_paused` 真偽値に従います（欠落や非真偽値は `False` 扱いせず `ServeError(..., reason="unknown-start-paused")` で拒否します）。実効 `start_paused` が `True` のとき、その Run の初回 `run.control()` のみ `t=0` での実 `holding`（`holding=True`、`paused=True`、`running=False`、`ended=False`、`now == SimTime(0)`）も検証し、すでに解放済みなら失敗します（`reason="initial-hold-released"`）。同じ Run での 2 回目以降の `run.control()` は、初回 `holding` を再待機せず同じ `StartCatalog` を再利用します。
+- 共通の単調期限は定義の凍結後および初回準備完了を確定する直前にも再確認されるため、`Watch` 完了後に期限を超えた場合も `ControlError`（`DEADLINE_EXCEEDED`）となり、初回準備完了扱いにはしません（過去に正常な初回準備完了がある場合はその事実を維持します）。短命 `Watch` は成功・失敗・期限切れの全経路でキャンセルされ、失敗や期限切れ時は新規チャネルも閉じてから例外を上げます。
 - 起動準備で検証・捕捉した期待 Peer は、不変な `Control.prepared_peers` から参照できます。
 
 `vehicle_sil_control` は、ランチャーと同じ vehicle-sil のリリースのものを使います。直接 `Control(address, ...)` を呼ぶ使い方は低レベル API として残り、作っただけでは接続せず、最初の呼び出しか watch のときに `Ping` を 1 回送ってプロトコル版 `"vehicle-sil control v1"`・リリース版・（結び付け時は）実行 ID を確かめます。別のリリースのサーバーは、`ControlError`（`code` は `FAILED_PRECONDITION`）で断ります。メッセージは `the control server is vehicle-sil <X>; this vehicle_sil_control is <Y>; use the vehicle_sil_control of the same release as the launcher` です。`Ping` が失敗したとき（サーバーがまだない）は、次の呼び出しでもう一度確かめます。

@@ -31,9 +31,10 @@ public:
     }
 
     std::unique_ptr<RunEventSink> open_run(const std::string& run_id,
-                                           std::optional<std::int64_t> command_id) override
+                                           std::optional<std::int64_t> command_id,
+                                           bool start_paused) override
     {
-        return events_.open_run(run_id, command_id);
+        return events_.open_run(run_id, command_id, start_paused);
     }
 
     void on_run_result(RunEventSink& window, const RunReport& report, bool launcher_ends,
