@@ -1131,4 +1131,101 @@ describe('<vsil-bus-gates>', () => {
     expect(part.dataset['writeStatus']).toBe('idle');
     expect(rowAfter.dataset['writeStatus']).toBe('idle');
   });
+
+  it('distinguishes cancelled applied_writes (0 vs null vs positive) in <vsil-bus-gates> status, event phase, and message', async () => {
+    const cases: readonly {
+      seq: number;
+      appliedWrites: number | null;
+      expectedPhase: 'not-applied' | 'unknown';
+      expectedOutcome: 'refused' | 'unknown';
+      expectedSnippet: string;
+    }[] = [
+      {
+        seq: 60,
+        appliedWrites: 0,
+        expectedPhase: 'not-applied',
+        expectedOutcome: 'refused',
+        expectedSnippet: 'did not apply: cancelled',
+      },
+      {
+        seq: 61,
+        appliedWrites: null,
+        expectedPhase: 'unknown',
+        expectedOutcome: 'unknown',
+        expectedSnippet: 'applied count unknown',
+      },
+      {
+        seq: 62,
+        appliedWrites: 1,
+        expectedPhase: 'unknown',
+        expectedOutcome: 'unknown',
+        expectedSnippet: '1 applied',
+      },
+    ];
+
+    for (const tc of cases) {
+      const front = fakeFront();
+      (front as { enqueueVariables?: unknown }).enqueueVariables = undefined;
+      startRunning(front, [busPeer('Engine', ['CAN1'])], {
+        Engine: {
+          'ecu.connected': reading(true),
+          'ecu.bus.CAN1.connected': reading(true),
+          'ecu.bus.CAN1.tx': reading(true),
+          'ecu.bus.CAN1.rx': reading(true),
+        },
+      });
+      const part = await mount(front);
+      const results: WriteOutcome[] = [];
+      part.addEventListener('vsil-write-result', (e) => {
+        results.push((e as CustomEvent<WriteOutcome>).detail);
+      });
+
+      let onSettledCb: ((outcome: OperationView | ActionError | WriteError) => void) | null = null;
+      const queuedOp = {
+        run_id: 'r1',
+        seq: tc.seq,
+        applied: () => new Promise<OperationView>(() => undefined),
+        [QUEUED_ON_SETTLED_SYMBOL]: (
+          cb: (outcome: OperationView | ActionError | WriteError) => void,
+        ) => {
+          onSettledCb = cb;
+          return () => undefined;
+        },
+      } as unknown as QueuedOperation;
+      front.enqueueBatch.mockResolvedValueOnce(queuedOp);
+      part.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!.click();
+      await settle();
+
+      expect(onSettledCb).not.toBeNull();
+      onSettledCb!({
+        run_id: 'r1',
+        seq: tc.seq,
+        state: 'cancelled',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'cancelled',
+            applied_at_ms: null,
+            late: false,
+            reason: 'the simulation ended',
+            applied_writes: tc.appliedWrites,
+            failed_write: null,
+          },
+        },
+      });
+      await settle();
+
+      expect(part.dataset['writeStatus']).toBe(tc.expectedPhase);
+      expect(results).toHaveLength(1);
+      const r = results[0]!;
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.phase).toBe(tc.expectedPhase);
+        expect(r.error.outcome).toBe(tc.expectedOutcome);
+        expect(r.error.message).toContain(tc.expectedSnippet);
+        expect(r.error.operation?.peers['Engine']?.applied_writes).toBe(tc.appliedWrites);
+      }
+      part.remove();
+    }
+  });
 });

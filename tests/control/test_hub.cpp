@@ -2991,3 +2991,208 @@ TEST_CASE(hub_start_catalog_publication_opt_in_ordering_non_starvation_and_clean
         CHECK_EQ(received.load(), 6);
     }
 }
+
+// Real Agent -> Hub integration: Scenarios 1, 2, 5, 6 (interrupted before start, interrupted after
+// pre_step gate write before regular write, and multi-ECU sibling completion after Cancelled).
+TEST_CASE(control_hub_real_agent_cancelled_preserves_applied_writes_across_pre_step_and_multi_ecu)
+{
+    // Scenario 1 (real Agent): interrupted before processing starts -> explicit applied_writes == 0.
+    {
+        Hub hub;
+        FakePeer engine("Engine", "e1", hub);
+        bool gate_rx = true;
+        engine.agent->pre_step_input("ecu.bus.CAN0.rx", &gate_rx);
+        engine.connect();
+
+        const auto seq = hub.write(req({{"Engine", "ecu.bus.CAN0.rx", false}, {"Engine", "level", 42.0}}, at(10ms)));
+        engine.pump();
+        CHECK(counts(target(*hub.operation(seq), "Engine")) == "Queued applied - failed -");
+
+        engine.agent->finish();
+        engine.report();
+        CHECK(gate_rx);
+        CHECK_EQ(engine.level, 0.0);
+        CHECK(counts(target(*hub.operation(seq), "Engine")) == "Cancelled applied 0 failed -");
+    }
+
+    // Scenario 2 (real Agent): mixed command interrupted after on_pre_step() closed the gate and
+    // before on_step_begin() applied regular inputs -> Agent emits nullopt, Hub preserves nullopt
+    // (must NOT coerce missing to 0).
+    for (const bool pre_step_first : {true, false})
+    {
+        Hub hub;
+        FakePeer engine("Engine", "e2", hub);
+        bool gate_rx = true;
+        engine.agent->pre_step_input("ecu.bus.CAN0.rx", &gate_rx);
+        engine.connect();
+
+        std::vector<PeerWrite> writes =
+            pre_step_first
+                ? std::vector<PeerWrite>{{"Engine", "ecu.bus.CAN0.rx", false}, {"Engine", "level", 42.0}}
+                : std::vector<PeerWrite>{{"Engine", "level", 42.0}, {"Engine", "ecu.bus.CAN0.rx", false}};
+        const auto seq = hub.write(req(std::move(writes), at(0ms)));
+        engine.pump();
+        CHECK(counts(target(*hub.operation(seq), "Engine")) == "Queued applied - failed -");
+
+        engine.agent->on_pre_step(at(0ms));
+        CHECK(!gate_rx);
+        CHECK_EQ(engine.level, 0.0);
+        engine.agent->finish();
+        engine.report();
+        CHECK(counts(target(*hub.operation(seq), "Engine")) == "Cancelled applied - failed -");
+    }
+
+    // Scenario 5 + 6 (real Agent, multi-ECU): Engine cancels after pre_step (applied_writes == nullopt)
+    // while Body completes later as Applied (applied_writes == 1). Subsequent Hub::target_changed()
+    // triggered by Body must NOT overwrite Engine's settled Cancelled applied_writes.
+    {
+        Hub hub;
+        FakePeer engine("Engine", "e3", hub);
+        FakePeer body("Body", "b1", hub);
+        bool gate_rx = true;
+        engine.agent->pre_step_input("ecu.bus.CAN0.rx", &gate_rx);
+        engine.connect();
+        body.connect();
+
+        auto sub = hub.subscribe({.values = false, .events = false, .operations = true});
+        const auto seq = hub.write(
+            req({{"Engine", "ecu.bus.CAN0.rx", false}, {"Engine", "level", 55.0}, {"Body", "lamp", true}}, at(0ms)));
+        engine.pump();
+        body.pump();
+
+        engine.agent->on_pre_step(at(0ms));
+        CHECK(!gate_rx);
+        engine.agent->finish();
+        engine.report();
+        {
+            const OperationResult mid = *hub.operation(seq);
+            CHECK(!mid.done());
+            CHECK(counts(target(mid, "Engine")) == "Cancelled applied - failed -");
+            CHECK(counts(target(mid, "Body")) == "Queued applied - failed -");
+        }
+
+        body.step(at(0ms));
+        CHECK(body.lamp);
+        const OperationResult done = *hub.operation(seq);
+        CHECK(done.done());
+        CHECK(counts(target(done, "Engine")) == "Cancelled applied - failed -");
+        CHECK(counts(target(done, "Body")) == "Applied applied 1 failed -");
+
+        // Subscription also observes the final OperationResult without clobbering.
+        std::optional<OperationResult> observed;
+        for (const auto& u : sub->poll(0, 10ms))
+        {
+            if (const auto* op_u = std::get_if<OperationUpdate>(&u); op_u != nullptr && op_u->operation.seq == seq)
+            {
+                observed = op_u->operation;
+            }
+        }
+        CHECK(observed.has_value());
+        if (observed)
+        {
+            CHECK(counts(target(*observed, "Engine")) == "Cancelled applied - failed -");
+            CHECK(counts(target(*observed, "Body")) == "Applied applied 1 failed -");
+        }
+    }
+}
+
+// Simulated/mock CommandResult via ScriptedPeer: Scenarios 3, 4, 5, 7 (explicit 0, known positive k,
+// impossible >= n, missing/nullopt on multi- and single-write, multi-ECU stability, finality).
+TEST_CASE(control_hub_cancelled_applied_writes_contract_and_multi_ecu_stability)
+{
+    Hub hub;
+    ScriptedPeer engine(hub, "Engine");
+    ScriptedPeer body(hub, "Body");
+    const std::vector<std::string> three{"level", "lamp", "level"};
+
+    // Scenario 3 (mock): explicit 0 -> 0; known positive k < n -> k; impossible >= n -> nullopt.
+    {
+        auto seq = engine.write(three);
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{0});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied 0 failed -");
+
+        seq = engine.write({"level"});
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{0});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied 0 failed -");
+
+        seq = engine.write(three);
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{1});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied 1 failed -");
+
+        seq = engine.write(three);
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{2});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied 2 failed -");
+
+        // Impossible counts (>= n) are not trusted and become nullopt (never 0, never >= n).
+        seq = engine.write(three);
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{3});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied - failed -");
+
+        seq = engine.write(three);
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{99});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied - failed -");
+
+        seq = engine.write({"level"});
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{1});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied - failed -");
+    }
+
+    // Scenario 4 (mock): missing/nullopt stays nullopt for both multi-write AND single-write commands.
+    {
+        auto seq = engine.write(three);
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", kNone);
+        CHECK(counts(engine.target(seq)) == "Cancelled applied - failed -");
+
+        seq = engine.write({"level"});
+        engine.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", kNone);
+        CHECK(counts(engine.target(seq)) == "Cancelled applied - failed -");
+    }
+
+    // Scenario 5 + 6 + 7 (mock, multi-ECU): Engine settles Cancelled with (1, nullopt, 0) while Body
+    // completes later as Applied / Late / Rejected. Later target_changed() must preserve Engine's
+    // applied_writes, and a duplicate result for Engine after Cancelled must be ignored.
+    const auto multi = [&]() {
+        return hub.write(req({{"Engine", "level", 1.0}, {"Engine", "lamp", true}, {"Engine", "level", 2.0},
+                              {"Body", "level", 3.0}, {"Body", "lamp", false}}));
+    };
+    {
+        const auto seq = multi();
+        engine.queued(seq);
+        body.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{1});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied 1 failed -");
+        // Duplicate late result on an already-final Cancelled target is ignored.
+        engine.result(seq, CommandStatus::Cancelled, "late duplicate", Count{0});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied 1 failed -");
+        body.result(seq, CommandStatus::Applied, "", Count{2});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied 1 failed -");
+        CHECK(counts(body.target(seq)) == "Applied applied 2 failed -");
+    }
+    {
+        const auto seq = multi();
+        engine.queued(seq);
+        body.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", kNone);
+        body.result(seq, CommandStatus::Late, "its time had passed", Count{0});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied - failed -");
+        CHECK(counts(body.target(seq)) == "Late applied 0 failed -");
+    }
+    {
+        const auto seq = multi();
+        engine.queued(seq);
+        body.queued(seq);
+        engine.result(seq, CommandStatus::Cancelled, "the simulation ended", Count{0});
+        body.result(seq, CommandStatus::Rejected, "lamp: a setter threw: bad", Count{1});
+        CHECK(counts(engine.target(seq)) == "Cancelled applied 0 failed -");
+        CHECK(counts(body.target(seq)) == "Rejected applied 1 failed 1");
+    }
+}

@@ -156,7 +156,7 @@ TEST_CASE(control_convert_says_which_writes_took_effect_and_leaves_out_what_is_n
     in.request.writes = {{"Engine", "engine.level", std::int64_t{7}}, {"Engine", "engine.fault", true},
                          {"Body", "cabin.lamp", true},           {"Body", "cabin.speed", std::int64_t{3}},
                          {"Cabin", "cabin.fan", true},           {"Gate", "gate.open", true}};
-    in.targets.resize(4);
+    in.targets.resize(7);
     TargetResult& engine = in.targets[0];
     engine.peer = "Engine";
     engine.status = TargetStatus::Rejected;
@@ -176,12 +176,26 @@ TEST_CASE(control_convert_says_which_writes_took_effect_and_leaves_out_what_is_n
     cabin.applied_writes = 0; // 0 is said, the position is not
     in.targets[3].peer = "Gate";
     in.targets[3].status = TargetStatus::Queued;
+    TargetResult& cancel_zero = in.targets[4];
+    cancel_zero.peer = "CancelZero";
+    cancel_zero.status = TargetStatus::Cancelled;
+    cancel_zero.reason = "the simulation ended";
+    cancel_zero.applied_writes = 0;
+    TargetResult& cancel_partial = in.targets[5];
+    cancel_partial.peer = "CancelPartial";
+    cancel_partial.status = TargetStatus::Cancelled;
+    cancel_partial.reason = "the simulation ended";
+    cancel_partial.applied_writes = 1;
+    TargetResult& cancel_unknown = in.targets[6];
+    cancel_unknown.peer = "CancelUnknown";
+    cancel_unknown.status = TargetStatus::Cancelled;
+    cancel_unknown.reason = "the simulation ended";
     v1::Operation wire;
     to_proto(in, wire);
     // Through the bytes, as a client reads it: 0 stays told apart from absent.
     v1::Operation out;
     CHECK(out.ParseFromString(wire.SerializeAsString()));
-    CHECK_EQ(out.targets_size(), 4);
+    CHECK_EQ(out.targets_size(), 7);
     CHECK(out.targets(0).status() == v1::TARGET_STATUS_REJECTED);
     CHECK(out.targets(0).has_applied_writes() && out.targets(0).applied_writes() == 1);
     CHECK(out.targets(0).has_failed_write() && out.targets(0).failed_write() == 1);
@@ -190,6 +204,14 @@ TEST_CASE(control_convert_says_which_writes_took_effect_and_leaves_out_what_is_n
     CHECK(out.targets(2).has_applied_writes() && out.targets(2).applied_writes() == 0);
     CHECK(!out.targets(2).has_failed_write());
     CHECK(!out.targets(3).has_applied_writes() && !out.targets(3).has_failed_write());
+    CHECK(out.targets(4).status() == v1::TARGET_STATUS_CANCELLED);
+    CHECK(out.targets(4).has_applied_writes() && out.targets(4).applied_writes() == 0);
+    CHECK(!out.targets(4).has_failed_write());
+    CHECK(out.targets(5).status() == v1::TARGET_STATUS_CANCELLED);
+    CHECK(out.targets(5).has_applied_writes() && out.targets(5).applied_writes() == 1);
+    CHECK(!out.targets(5).has_failed_write());
+    CHECK(out.targets(6).status() == v1::TARGET_STATUS_CANCELLED);
+    CHECK(!out.targets(6).has_applied_writes() && !out.targets(6).has_failed_write());
 }
 
 TEST_CASE(control_convert_names_both_reasons_when_the_simulation_cannot_be_read)

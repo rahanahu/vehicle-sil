@@ -177,8 +177,11 @@ struct CommandResult
     /// How many of the command's writes were applied, counted from the first: the writes
     /// [0, applied_writes) of Command::writes took effect and the rest did not. Applied: all of
     /// them. Rejected: the position of the write whose setter threw, or 0 for a Parameter after
-    /// the first step (no setter was called). Late and Cancelled: 0. Empty: not known (a transport of
-    /// its own left it out). Tell which writes took effect from this number, not from `reason`.
+    /// the first step (no setter was called). Late: 0. Cancelled: 0 if no write ran before
+    /// cancellation, a known prefix count < n if reported, or empty when unknown (e.g. a mixed
+    /// command cancelled after pre-step writes already ran). Empty: not known (non-contiguous
+    /// partial apply, pre-step already applied before cancellation, or omitted by a transport).
+    /// Tell which writes took effect from this number, not from `reason`.
     std::optional<std::uint32_t> applied_writes = std::nullopt; // an initializer: the lists that end before it stay complete
 };
 

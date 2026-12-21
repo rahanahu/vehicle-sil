@@ -427,13 +427,14 @@ private:
 |---|---|
 | Agent がコマンドを受け取ったときの確認（名前、型、範囲、書き込めるか）で失敗: `invalid` | そのコマンドの書き込みは、どれも反映されません。 |
 | ECU のステップで setter が例外を投げた: `rejected` | コマンドの中でそれより前の書き込みは、もう反映されていて、そのまま残ります。その書き込みと後ろの書き込みは反映されません。 |
+| コマンドの完了前にシミュレーションが終わった: `cancelled` | 中断前に何も実行されていなければ `applied_writes` は `0`、先頭から反映済みの数がわかっていればその数、不明なとき（たとえば事前ステップ書き込みがすでに実行された混在コマンドの中断）は空です。 |
 
 ECU ごとの結果は、どの書き込みが反映されたかを返します。ECU の書き込みは、リクエストのうちその ECU への書き込みを、書いた順に 0 から数えたものです。
 
 | 項目（gRPC の `TargetResult`、Python の `Target`） | 意味 |
 |---|---|
-| `applied_writes` | 先頭から数えて、反映された書き込みの数。`applied` は全部、`rejected` は setter が例外を投げた書き込みの位置、`invalid`、`late`、`cancelled`、`busy` は 0。 |
-| `failed_write` | `reason` が言っている書き込みの位置。確認で失敗した書き込み（`invalid`）か、setter が例外を投げた書き込み（`rejected`）。 |
+| `applied_writes` | 先頭から数えて、反映された書き込みの数。`applied` は全部、`rejected` は setter が例外を投げた書き込みの位置、`cancelled` は ECU の報告値（未実行なら `0`、既知なら `n` 未満の先頭数、不明なら空）、`invalid`、`late`、`busy` は 0。 |
+| `failed_write` | `reason` が言っている書き込みの位置。確認で失敗した書き込み（`invalid`）か、setter が例外を投げた書き込み（`rejected`）。`cancelled` を含むその他の状態では空。 |
 
 わからないときは空です（gRPC では設定なし、Python では `None`）。書き込みが確定する前、`unknown` のとき、`control.proto` の `TargetResult` のコメントに挙げた場合です。どの書き込みが反映されたかは、`reason` ではなく、この 2 つで判断します（`reason` は人が読むための文です）。setter は取り消せないので、Agent は前の書き込みを元に戻しません。いくつかの値を「全部か無か」で反映したいときは、1 つの setter でまとめて確かめるか、ECU の側で使う前に確かめます。
 

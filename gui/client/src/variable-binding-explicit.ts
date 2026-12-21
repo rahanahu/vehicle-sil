@@ -600,7 +600,23 @@ export class ExplicitAdmissionCoordinator {
       }
       const code =
         peerResult && peerResult.state !== 'applied' ? peerResult.state : operation.state;
-      const message = peerResult?.reason ?? 'write operation did not apply';
+      let message: string;
+      if (peerResult?.state === 'cancelled' && itemPhase === 'unknown') {
+        const k = peerResult.applied_writes;
+        const detail =
+          typeof k === 'number' && Number.isInteger(k) && k > 0
+            ? `${k} applied`
+            : 'applied count unknown';
+        message = peerResult.reason
+          ? `cancelled (${detail}; ${peerResult.reason})`
+          : `cancelled (${detail})`;
+      } else {
+        message =
+          peerResult?.reason ??
+          (itemPhase === 'unknown'
+            ? 'write operation outcome unknown'
+            : 'write operation did not apply');
+      }
       const errOutcome = itemPhase === 'unknown' ? 'unknown' : 'refused';
       const actionErr = new ActionError(code, message, errOutcome, [], undefined, operation);
       const tSeq = this.host.recordTransition(entry, {
@@ -623,7 +639,7 @@ export class ExplicitAdmissionCoordinator {
         entry,
         owner.ownerId,
         attachWriteStatusMeta(
-          { kind: 'failed', message, code, seq: operation.seq, value: val },
+          { kind: 'failed', message, code, seq: operation.seq, value: val, phase: itemPhase },
           {
             transitionSeq: tSeq,
             run_id: runId,

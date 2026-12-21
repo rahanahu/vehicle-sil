@@ -411,7 +411,7 @@ The `kind` of a `WriteError`:
 | `kind` | Meaning | Safe to resend? |
 | --- | --- | --- |
 | `refused` | The server or client rejected the write before it reached the launcher | Yes, after fixing the cause |
-| `failed` | Accepted, but not applied (`invalid`, `busy`, `late`, `rejected`, `cancelled`, `unknown`, `mixed`) | Yes when no target applied it; check `operation.peers` if `mixed` or `unknown` |
+| `failed` | Accepted, but did not fully apply (`invalid`, `busy`, `late`, `rejected`, `cancelled`, `unknown`, `mixed`) | Only when every target is confirmed not applied (`applied_writes === 0`); check `operation.peers` if `mixed`, `rejected`, `cancelled`, or `unknown` |
 | `no-answer` | **Unknown whether it was applied** | **Do not resend as is** (see below) |
 | `closed` | `close()` was called before the result | Same as above |
 

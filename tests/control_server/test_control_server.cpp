@@ -1406,12 +1406,139 @@ TEST_CASE(control_server_standalone_stop_while_paused_clears_paused_and_refuses_
     }
     {
         grpc::ClientContext ctx;
+        v1::GetTimeRequest req;
         v1::TimeState rep;
-        CHECK(stub->GetTime(&ctx, v1::GetTimeRequest{}, &rep).ok());
+        CHECK(stub->GetTime(&ctx, req, &rep).ok());
         CHECK(!rep.paused());
         CHECK(!rep.has_pause_target_ns());
     }
 
     controller.stop("done");
     plain.stop("done");
+}
+
+// gRPC round-trip of TARGET_STATUS_CANCELLED with applied_writes = 0, positive k, and unset (both
+// simulated CommandResult and real Agent pre-step cancellation via ControlServer).
+TEST_CASE(control_server_cancelled_applied_writes_round_trips_zero_positive_and_absent)
+{
+    struct RecordingLink final : control::AgentLink
+    {
+        bool send(const control::Command&) override { return true; }
+    };
+
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0"});
+    auto& hub = server.hub();
+
+    // Real Agent for Engine (with pre-step gate + regular input) and mock peer Body.
+    control::Agent engine_agent;
+    bool gate_rx = true;
+    double level = 0.0;
+    engine_agent.pre_step_input("ecu.bus.CAN0.rx", &gate_rx);
+    engine_agent.input("engine.level", &level);
+    engine_agent.complete_schema();
+    struct AgentLinkAdapter final : control::AgentLink
+    {
+        control::Agent* agent = nullptr;
+        std::vector<control::Command> sent;
+        bool send(const control::Command& cmd) override
+        {
+            sent.push_back(cmd);
+            return true;
+        }
+    };
+    auto engine_link = std::make_shared<AgentLinkAdapter>();
+    engine_link->agent = &engine_agent;
+    const auto engine_conn =
+        hub.agent_connected(control::PeerHello{"Engine", "e1", engine_agent.schema(), 64}, engine_link);
+
+    control::VariableInfo body_a;
+    body_a.name = "body.a";
+    body_a.type = control::ValueType::Integer;
+    body_a.causality = control::Causality::Input;
+    control::VariableInfo body_b;
+    body_b.name = "body.b";
+    body_b.type = control::ValueType::Integer;
+    body_b.causality = control::Causality::Input;
+    auto body_link = std::make_shared<RecordingLink>();
+    const auto body_conn =
+        hub.agent_connected(control::PeerHello{"Body", "b1", {body_a, body_b}, 64}, body_link);
+
+    const auto stub = v1::ControlService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials()));
+
+    const auto send_write = [&](std::initializer_list<std::tuple<const char*, const char*, std::variant<bool, std::int64_t, double>>> items) {
+        grpc::ClientContext ctx;
+        v1::WriteRequest req;
+        req.set_at_ns(0);
+        for (const auto& [peer, name, val] : items)
+        {
+            auto* w = req.add_writes();
+            w->set_peer(peer);
+            w->set_name(name);
+            if (const auto* b = std::get_if<bool>(&val))
+            {
+                w->mutable_value()->set_b(*b);
+            }
+            else if (const auto* i = std::get_if<std::int64_t>(&val))
+            {
+                w->mutable_value()->set_i(*i);
+            }
+            else
+            {
+                w->mutable_value()->set_d(std::get<double>(val));
+            }
+        }
+        v1::WriteReply rep;
+        CHECK(stub->Write(&ctx, req, &rep).ok());
+        return rep.seq();
+    };
+    const auto get_op = [&](std::uint64_t seq) {
+        grpc::ClientContext ctx;
+        v1::GetOperationRequest req;
+        req.set_seq(seq);
+        v1::Operation op;
+        CHECK(stub->GetOperation(&ctx, req, &op).ok());
+        return op;
+    };
+
+    // 1. Real Agent pre-step cancellation -> unset applied_writes; mock Body Cancelled with k=1 -> 1.
+    const auto seq1 = send_write({
+        {"Engine", "ecu.bus.CAN0.rx", false},
+        {"Engine", "engine.level", 12.0},
+        {"Body", "body.a", std::int64_t{1}},
+        {"Body", "body.b", std::int64_t{2}},
+    });
+    CHECK_EQ(engine_link->sent.size(), std::size_t{1});
+    hub.agent_submitted(engine_conn, seq1, engine_agent.submit(engine_link->sent.back()));
+    hub.agent_submitted(body_conn, seq1, control::SubmitResult{control::SubmitStatus::Queued, {}});
+    engine_agent.on_pre_step(SimTime{});
+    engine_agent.finish();
+    std::vector<control::CommandResult> drained;
+    engine_agent.drain_results(drained);
+    CHECK_EQ(drained.size(), std::size_t{1});
+    hub.agent_result(engine_conn, drained[0]);
+    hub.agent_result(body_conn,
+                     control::CommandResult{seq1, control::CommandStatus::Cancelled, std::nullopt, false,
+                                            "the simulation ended", std::uint32_t{1}});
+
+    const v1::Operation op1 = get_op(seq1);
+    CHECK(op1.done());
+    CHECK_EQ(op1.targets_size(), 2);
+    CHECK(op1.targets(0).peer() == "Engine" && op1.targets(0).status() == v1::TARGET_STATUS_CANCELLED);
+    CHECK(!op1.targets(0).has_applied_writes() && !op1.targets(0).has_failed_write());
+    CHECK(op1.targets(1).peer() == "Body" && op1.targets(1).status() == v1::TARGET_STATUS_CANCELLED);
+    CHECK(op1.targets(1).has_applied_writes() && op1.targets(1).applied_writes() == 1);
+    CHECK(!op1.targets(1).has_failed_write());
+
+    // 2. Mock Body Cancelled with explicit 0 -> has_applied_writes() == true && applied_writes() == 0.
+    const auto seq2 = send_write({{"Body", "body.a", std::int64_t{3}}, {"Body", "body.b", std::int64_t{4}}});
+    hub.agent_submitted(body_conn, seq2, control::SubmitResult{control::SubmitStatus::Queued, {}});
+    hub.agent_result(body_conn,
+                     control::CommandResult{seq2, control::CommandStatus::Cancelled, std::nullopt, false,
+                                            "the simulation ended", std::uint32_t{0}});
+    const v1::Operation op2 = get_op(seq2);
+    CHECK(op2.done());
+    CHECK(op2.targets(0).status() == v1::TARGET_STATUS_CANCELLED);
+    CHECK(op2.targets(0).has_applied_writes() && op2.targets(0).applied_writes() == 0);
+    CHECK(!op2.targets(0).has_failed_write());
 }

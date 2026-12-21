@@ -278,6 +278,7 @@ export type WriteStatus =
       readonly code: string | null;
       readonly seq?: number | null | undefined;
       readonly value?: WriteValue | null | undefined;
+      readonly phase?: Extract<WriteOutcomePhase, 'not-applied' | 'unknown'> | undefined;
     }
   | {
       readonly kind: 'no-answer';

@@ -1355,6 +1355,7 @@ export class VariableBinder {
                 code: outcome.code,
                 seq: outcome.operation.seq,
                 value,
+                phase: itemPhase,
               },
               {
                 transitionSeq: tSeq,
@@ -1504,6 +1505,7 @@ export class VariableBinder {
                 code: failed.code,
                 seq: outcome.seq,
                 value,
+                phase: itemPhase,
               },
               {
                 transitionSeq: tSeq,

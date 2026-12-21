@@ -2469,4 +2469,92 @@ describe('<vsil-meter>', () => {
 
     front.close();
   });
+
+  it('distinguishes cancelled applied_writes (0 vs null vs positive) in <vsil-write> data-write-status, event phase, and subsequent write recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const { front, http, deliver, pushValues } = await openRealFront([
+        { name: 'E', variables: [makeVarDef('e.cmd', { type: 'integer', min: 0, max: 10 })] },
+      ]);
+      const part = await mount('vsil-write', front, { variable: 'E.e.cmd', value: '1' });
+      await pushValues({ E: { 'e.cmd': 0 } });
+      const button = part.querySelector('button')!;
+      const results: WriteOutcome[] = [];
+      part.addEventListener('vsil-write-result', (e) => {
+        results.push((e as CustomEvent<WriteOutcome>).detail);
+      });
+
+      // 1. cancelled with applied_writes: 0 -> not-applied
+      button.click();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 70 });
+      await settle();
+      await deliver(
+        opMsg('1', 70, 'cancelled', {
+          E: { state: 'cancelled', reason: 'the simulation ended', applied_writes: 0 },
+        }),
+      );
+      await settle();
+      expect(part.dataset['writeStatus']).toBe('not-applied');
+      expect(results.at(-1)).toMatchObject({
+        ok: false,
+        phase: 'not-applied',
+        error: { outcome: 'refused' },
+      });
+
+      // 2. cancelled with applied_writes: null -> unknown (never not-applied)
+      button.click();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 71 });
+      await settle();
+      await deliver(
+        opMsg('1', 71, 'cancelled', {
+          E: { state: 'cancelled', reason: 'the simulation ended', applied_writes: null },
+        }),
+      );
+      await settle();
+      expect(part.dataset['writeStatus']).toBe('unknown');
+      const rNull = results.at(-1)!;
+      expect(rNull.ok).toBe(false);
+      if (!rNull.ok) {
+        expect(rNull.phase).toBe('unknown');
+        expect(rNull.error.outcome).toBe('unknown');
+        expect(rNull.error.message).toContain('applied count unknown');
+      }
+
+      // 3. cancelled with applied_writes: 1 (positive on 1-write op) -> unknown (never not-applied)
+      button.click();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 72 });
+      await settle();
+      await deliver(
+        opMsg('1', 72, 'cancelled', {
+          E: { state: 'cancelled', reason: 'the simulation ended', applied_writes: 1 },
+        }),
+      );
+      await settle();
+      expect(part.dataset['writeStatus']).toBe('unknown');
+      const rPos = results.at(-1)!;
+      expect(rPos.ok).toBe(false);
+      if (!rPos.ok) {
+        expect(rPos.phase).toBe('unknown');
+        expect(rPos.error.outcome).toBe('unknown');
+        expect(rPos.error.message).toContain('1 applied');
+      }
+
+      // 4. Subsequent legitimate write succeeds cleanly.
+      button.click();
+      http.expectOne('api/write').flush({ run_id: '1', operation: 73 });
+      await settle();
+      await deliver(
+        opMsg('1', 73, 'applied', {
+          E: { state: 'applied', applied_at_ms: 50, late: false, applied_writes: 1 },
+        }),
+      );
+      await settle();
+      expect(part.dataset['writeStatus']).toBe('applied');
+      expect(results.at(-1)).toMatchObject({ ok: true, seq: 73, applied_at_ms: 50 });
+
+      front.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

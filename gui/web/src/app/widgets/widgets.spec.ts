@@ -286,6 +286,44 @@ describe('variable widgets', () => {
     );
   });
 
+  it('distinguishes cancelled applied_writes (0 vs null vs positive) in widget error text', async () => {
+    const fixture = await render(SwitchWidget, 'engine.enabled');
+    const toggle = () => element<HTMLButtonElement>(fixture, 'button[role="switch"]').click();
+
+    // 1. Explicit 0 -> confirmed not applied (✗ 反映されませんでした:)
+    toggle();
+    writes()[0].flush({ run_id: '1', operation: 30 });
+    await deliver(
+      fixture,
+      operation(30, 'cancelled', true, { reason: 'the simulation ended', applied_writes: 0 }),
+    );
+    expect(text(fixture, 'widget-error')).toBe(
+      '✗ 反映されませんでした: the write (operation 30) was not applied: Engine: cancelled (the simulation ended)',
+    );
+
+    // 2. Missing / null -> unknown (? 反映されたかわかりません:)
+    toggle();
+    writes()[0].flush({ run_id: '1', operation: 31 });
+    await deliver(
+      fixture,
+      operation(31, 'cancelled', true, { reason: 'the simulation ended', applied_writes: null }),
+    );
+    expect(text(fixture, 'widget-error')).toBe(
+      '? 反映されたかわかりません: the write (operation 31) was cancelled (applied count unknown): Engine: cancelled (applied count unknown; the simulation ended)',
+    );
+
+    // 3. Known positive count -> unknown / partially applied (? 反映されたかわかりません: ... 1 applied)
+    toggle();
+    writes()[0].flush({ run_id: '1', operation: 32 });
+    await deliver(
+      fixture,
+      operation(32, 'cancelled', true, { reason: 'the simulation ended', applied_writes: 1 }),
+    );
+    expect(text(fixture, 'widget-error')).toBe(
+      '? 反映されたかわかりません: the write (operation 32) was cancelled (partially applied): Engine: cancelled (1 applied; the simulation ended)',
+    );
+  });
+
   it('sends only the last position of a slider let go while the write before it is not taken yet', async () => {
     const fixture = await render(SliderWidget, 'engine.demand');
     await deliver(fixture, values(100, false, { 'engine.demand': 20 }));

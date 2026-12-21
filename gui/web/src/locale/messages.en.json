@@ -4402,6 +4402,10 @@
       "source": "サーバーが断りました:",
       "target": "Rejected by the server:"
     },
+    "writeOutcomeUnknown": {
+      "source": "反映されたかわかりません:",
+      "target": "Write outcome unknown:"
+    },
     "3661994736773855664": {
       "source": "反映されませんでした:",
       "target": "Not applied:"

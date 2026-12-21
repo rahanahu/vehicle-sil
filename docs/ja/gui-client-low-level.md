@@ -411,7 +411,7 @@ watch.close();
 | `kind` | 意味 | 送り直してよいか |
 | --- | --- | --- |
 | `refused` | サーバーまたはクライアントがランチャーへ渡す前に拒否した | 原因を直してから、よい |
-| `failed` | 受け付けたが反映されなかった（`invalid`、`busy`、`late`、`rejected`、`cancelled`、`unknown`、`mixed`） | どの対象にも反映していなければよい（`mixed` や `unknown` は `operation.peers` を確認） |
+| `failed` | 受け付けたが完全には反映されなかった（`invalid`、`busy`、`late`、`rejected`、`cancelled`、`unknown`、`mixed`） | すべての対象で未反映（`applied_writes === 0`）が確認できた場合のみよい（`mixed`、`rejected`、`cancelled`、`unknown` は `operation.peers` を確認） |
 | `no-answer` | **反映されたかどうかわからない** | **そのままは送り直さない**（下） |
 | `closed` | 結果の前に `close()` した | 同上 |
 

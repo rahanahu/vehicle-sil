@@ -155,9 +155,10 @@ enum class TargetStatus
 /// | status                               | applied_writes        | failed_write                      |
 /// |--------------------------------------|-----------------------|-----------------------------------|
 /// | Applied                              | n                     | empty                             |
-/// | Late, Cancelled, Busy                | 0                     | empty                             |
+/// | Late, Busy                           | 0                     | empty                             |
 /// | Invalid                              | 0                     | the write that was refused, if one |
 /// | Rejected                             | what the agent says   | the write whose setter threw      |
+/// | Cancelled                            | what the agent says   | empty                             |
 /// | Sent, Queued, Disconnected, Unknown  | empty                 | empty                             |
 ///
 /// Invalid: the write at which the hub's own check stopped, or the one the agent names; empty
@@ -169,8 +170,12 @@ enum class TargetStatus
 /// agent gives applied_writes 0 and an empty failed_write: the hub cannot tell which of the two
 /// happened. A number from the agent that is n or larger is not believed (a rejected command has
 /// a write that did not take effect): both are empty. An agent that does not say (a transport of
-/// its own): both are 0 for a command of one write, and empty otherwise. The reason is never read
-/// to find a write.
+/// its own): both are 0 for a command of one write, and empty otherwise.
+/// Cancelled: preserves what the agent reported when it is below n (0 when nothing ran before
+/// cancellation, or a known prefix count < n). Empty when the agent left it out (e.g. a mixed
+/// command cancelled after pre-step writes already ran, or a transport that omitted it) or gave
+/// a number of n or larger; never coerced to 0, even for a command of one write. failed_write is
+/// always empty. The reason is never read to find a write.
 struct TargetResult
 {
     std::string peer;

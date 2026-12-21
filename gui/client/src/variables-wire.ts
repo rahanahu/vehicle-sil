@@ -126,13 +126,46 @@ export function validateWriteWaitOptions(options: unknown): WriteError | null {
   return null;
 }
 
+function formatPeerFailureDetail(name: string, peer: OperationPeer): string {
+  if (peer.state === 'cancelled') {
+    const k = peer.applied_writes;
+    if (k === 0) {
+      return `${name}: cancelled${peer.reason ? ` (${peer.reason})` : ''}`;
+    }
+    if (typeof k === 'number' && Number.isInteger(k) && k > 0) {
+      return `${name}: cancelled (${k} applied${peer.reason ? `; ${peer.reason}` : ''})`;
+    }
+    return `${name}: cancelled (applied count unknown${peer.reason ? `; ${peer.reason}` : ''})`;
+  }
+  return `${name}: ${peer.state}${peer.reason ? ` (${peer.reason})` : ''}`;
+}
+
 export function failedWriteError(outcome: OperationView): WriteError {
-  const reasons = Object.entries(outcome.peers)
+  const peerEntries = Object.entries(outcome.peers);
+  const reasons = peerEntries
     .filter(([, p]) => p.state !== 'applied')
-    .map(([name, p]) => `${name}: ${p.state}${p.reason ? ` (${p.reason})` : ''}`);
+    .map(([name, p]) => formatPeerFailureDetail(name, p));
+  const cancelledNonZeroPeers = peerEntries
+    .map(([, p]) => p)
+    .filter((p) => p.state === 'cancelled' && p.applied_writes !== 0);
+  const emptyCancelled = peerEntries.length === 0 && outcome.state === 'cancelled';
+  let prefix: string;
+  if (cancelledNonZeroPeers.length > 0 || emptyCancelled) {
+    const hasPositiveApplied = cancelledNonZeroPeers.some(
+      (p) =>
+        typeof p.applied_writes === 'number' &&
+        Number.isInteger(p.applied_writes) &&
+        p.applied_writes > 0,
+    );
+    prefix = hasPositiveApplied
+      ? `the write (operation ${outcome.seq}) was cancelled (partially applied)`
+      : `the write (operation ${outcome.seq}) was cancelled (applied count unknown)`;
+  } else {
+    prefix = `the write (operation ${outcome.seq}) was not applied`;
+  }
   return new WriteError(
     'failed',
-    `the write (operation ${outcome.seq}) was not applied: ${reasons.join('; ') || outcome.state}`,
+    `${prefix}: ${reasons.join('; ') || outcome.state}`,
     outcome.state,
     outcome,
   );
