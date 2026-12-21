@@ -1714,6 +1714,533 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             self.assertIsNotNone(ctx_mid.exception.operation)
             self.assertEqual([t.peer for t in ctx_mid.exception.failed], ["Dash"])
 
+    def test_mixed_fault_disconnect_and_generation_change_persists_disconnect(self) -> None:
+        def _peer_pb(
+            name: str,
+            step_ns: int,
+            *,
+            conn_id: int,
+            connected: bool = True,
+            incarnation: Optional[str] = None,
+        ) -> Any:
+            return pb.PeerInfo(
+                participant=name,
+                incarnation=incarnation or f"{name}-inc1",
+                connected=connected,
+                has_agent=True,
+                simulation_state="Running",
+                virtual_time=True,
+                step_ns=step_ns,
+                sample_period_ns=step_ns,
+                connection_id=conn_id,
+                schema=[pb.VariableInfo(name="v0", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT)],
+            )
+
+        # 1. ListPeers path (_publish_bound_definitions) in both peer orderings.
+        for order in (("Dash", "Aux"), ("Aux", "Dash")):
+            with self.subTest(path="ListPeers", order=order):
+                srv = self._start(
+                    peers=[
+                        ("Engine", True, ms(10).ns),
+                        ("Dash", True, ms(5).ns),
+                        ("Aux", True, ms(10).ns),
+                        ("Extra", True, ms(10).ns),
+                    ]
+                )
+                state = {"dash_connected": True, "aux_conn_id": 3, "aux_inc": "Aux-inc1"}
+
+                def _on_list_peers(
+                    req: Any,
+                    ctx: Any,
+                    s: _A5MockServer,
+                    _order: Tuple[str, str] = order,
+                    _state: Dict[str, Any] = state,
+                ) -> Any:
+                    rows = {
+                        "Engine": _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True),
+                        "Dash": _peer_pb("Dash", ms(5).ns, conn_id=2, connected=_state["dash_connected"]),
+                        "Aux": _peer_pb(
+                            "Aux",
+                            ms(10).ns,
+                            conn_id=_state["aux_conn_id"],
+                            connected=True,
+                            incarnation=_state["aux_inc"],
+                        ),
+                        "Extra": _peer_pb("Extra", ms(10).ns, conn_id=5, connected=True),
+                    }
+                    return pb.ListPeersReply(peers=[rows["Engine"], rows[_order[0]], rows[_order[1]], rows["Extra"]])
+
+                srv.on_list_peers = _on_list_peers
+
+                with Control.for_current_run(srv.address) as c:
+                    c._resolve_and_bind_peers(["Engine", "Dash", "Aux"], deadline=None, label="init")
+                    state["dash_connected"] = False
+                    state["aux_conn_id"] = 4
+                    state["aux_inc"] = "Aux-inc2"
+
+                    # Trigger ListPeers resolution for unbound Extra: fails on Aux connection-changed,
+                    # must NOT publish Extra, MUST invalidate Aux AND persist Dash connected=False.
+                    with self.assertRaises(WriteError) as trig:
+                        c.write(updates={"Extra": {"v0": 1}}, step=ms(10))
+                    self.assertEqual(
+                        (trig.exception.stage, trig.exception.outcome, trig.exception.reason),
+                        ("preflight", "not-sent", "connection-changed"),
+                    )
+                    self.assertNotIn("Extra", c._bound_peers)
+                    self.assertFalse(c._all_peers_discovered)
+
+                    # Aux stays persistently invalidated (0 RPCs).
+                    srv.clear_calls()
+                    with self.assertRaises(ControlError) as aux_err:
+                        c.snapshot(["Aux"])
+                    self.assertEqual(aux_err.exception.reason, "connection-changed")
+                    self.assertEqual(srv.rpc_names(), [])
+
+                    # Batch write targeting Engine + disconnected Dash fails preflight (0 Write/Step RPCs, 0 Engine effects).
+                    srv.clear_calls()
+                    srv.side_effects.clear()
+                    with self.assertRaises(WriteError) as batch_err:
+                        c.write(updates={"Engine": {"v0": 42}, "Dash": {"v0": 11}}, step=ms(10))
+                    self.assertEqual(
+                        (batch_err.exception.stage, batch_err.exception.outcome, batch_err.exception.code, batch_err.exception.reason),
+                        ("preflight", "not-sent", grpc.StatusCode.FAILED_PRECONDITION, "peer-disconnected"),
+                    )
+                    self.assertEqual(srv.rpc_names(), [])
+                    c.sim.step(ms(10))
+                    self.assertEqual(srv.side_effects, [])
+
+                    # Solo Engine write succeeds in exact 6 RPCs (0 ListPeers).
+                    srv.clear_calls()
+                    op_eng = c.write(updates={"Engine": {"v0": 42}}, step=ms(10))
+                    self.assertTrue(op_eng.ok)
+                    self.assertEqual(
+                        srv.rpc_names(),
+                        ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                    )
+
+        # 2. GetSnapshot path (snapshot()) in both peer orderings.
+        for order in (("Dash", "Aux"), ("Aux", "Dash")):
+            with self.subTest(path="GetSnapshot", order=order):
+                srv = self._start(
+                    peers=[
+                        ("Engine", True, ms(10).ns),
+                        ("Dash", True, ms(5).ns),
+                        ("Aux", True, ms(10).ns),
+                    ]
+                )
+                state = {"dash_connected": True, "aux_inc": "Aux-inc1", "aux_extra_val": False}
+                srv.on_list_peers = lambda req, ctx, s: pb.ListPeersReply(peers=[
+                    _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True),
+                    _peer_pb("Dash", ms(5).ns, conn_id=2, connected=True),
+                    _peer_pb("Aux", ms(10).ns, conn_id=3, connected=True),
+                ])
+
+                def _on_get_snapshot(
+                    req: Any,
+                    ctx: Any,
+                    s: _A5MockServer,
+                    _order: Tuple[str, str] = order,
+                    _state: Dict[str, Any] = state,
+                ) -> Any:
+                    aux_vals = [pb.Value(i=0), pb.Value(i=9)] if _state["aux_extra_val"] else [pb.Value(i=0)]
+                    rows = {
+                        "Engine": pb.PeerValues(
+                            peer="Engine",
+                            incarnation="Engine-inc1",
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                        ),
+                        "Dash": pb.PeerValues(
+                            peer="Dash",
+                            incarnation="Dash-inc1",
+                            connected=_state["dash_connected"],
+                            virtual_time=True,
+                            settled=True,
+                            **(
+                                {"snapshot": pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)])}
+                                if _state["dash_connected"]
+                                else {}
+                            ),
+                        ),
+                        "Aux": pb.PeerValues(
+                            peer="Aux",
+                            incarnation=_state["aux_inc"],
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=aux_vals),
+                        ),
+                    }
+                    ordered = [rows["Engine"], rows[_order[0]], rows[_order[1]]]
+                    return pb.GetSnapshotReply(
+                        time=s._time_pb(),
+                        consistent=True,
+                        settled=True,
+                        values=[r for r in ordered if not req.peers or r.peer in req.peers],
+                    )
+
+                srv.on_get_snapshot = _on_get_snapshot
+
+                with Control(srv.address) as c:
+                    init_snap = c.snapshot()
+                    self.assertTrue(init_snap.peers["Dash"].connected)
+
+                    # Dash disconnects (same incarnation) while Aux reconnects with new incarnation & altered schema values.
+                    state["dash_connected"] = False
+                    state["aux_inc"] = "Aux-inc2"
+                    state["aux_extra_val"] = True
+
+                    with self.assertRaises(ControlError) as snap_err:
+                        c.snapshot()
+                    self.assertEqual(snap_err.exception.reason, "incarnation-changed")
+
+                    # Aux stays persistently invalidated (0 RPCs).
+                    srv.clear_calls()
+                    with self.assertRaises(ControlError) as aux_err:
+                        c.snapshot(["Aux"])
+                    self.assertEqual(aux_err.exception.reason, "incarnation-changed")
+                    self.assertEqual(srv.rpc_names(), [])
+
+                    # Batch write targeting Engine + disconnected Dash fails preflight (0 Write/Step RPCs, 0 Engine effects).
+                    srv.clear_calls()
+                    srv.side_effects.clear()
+                    with self.assertRaises(WriteError) as batch_err:
+                        c.write(updates={"Engine": {"v0": 42}, "Dash": {"v0": 11}}, step=ms(10))
+                    self.assertEqual(
+                        (batch_err.exception.stage, batch_err.exception.outcome, batch_err.exception.code, batch_err.exception.reason),
+                        ("preflight", "not-sent", grpc.StatusCode.FAILED_PRECONDITION, "peer-disconnected"),
+                    )
+                    self.assertEqual(srv.rpc_names(), [])
+                    c.sim.step(ms(10))
+                    self.assertEqual(srv.side_effects, [])
+
+                    # Explicit snapshot excluding Aux still observes Engine connected and Dash disconnected.
+                    snap_ok = c.snapshot(["Engine", "Dash"])
+                    self.assertTrue(snap_ok.peers["Engine"].connected)
+                    self.assertFalse(snap_ok.peers["Dash"].connected)
+
+                    # Solo Engine write succeeds in exact 6 RPCs (0 ListPeers).
+                    srv.clear_calls()
+                    op_eng = c.write(updates={"Engine": {"v0": 42}}, step=ms(10))
+                    self.assertTrue(op_eng.ok)
+                    self.assertEqual(
+                        srv.rpc_names(),
+                        ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                    )
+
+        # 3. Malformed GetSnapshot (invalid-snapshot) MUST NOT mutate _bound_peers (neither disconnect Dash nor invalidate Aux).
+        for order in (("Dash", "Aux"), ("Aux", "Dash")):
+            with self.subTest(path="GetSnapshot-malformed", order=order):
+                srv = self._start(
+                    peers=[
+                        ("Engine", True, ms(10).ns),
+                        ("Dash", True, ms(5).ns),
+                        ("Aux", True, ms(10).ns),
+                    ]
+                )
+                malformed = {"active": False}
+                srv.on_list_peers = lambda req, ctx, s: pb.ListPeersReply(peers=[
+                    _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True),
+                    _peer_pb("Dash", ms(5).ns, conn_id=2, connected=True),
+                    _peer_pb("Aux", ms(10).ns, conn_id=3, connected=True),
+                ])
+
+                def _on_malformed_snapshot(
+                    req: Any,
+                    ctx: Any,
+                    s: _A5MockServer,
+                    _order: Tuple[str, str] = order,
+                    _malformed: Dict[str, bool] = malformed,
+                ) -> Any:
+                    if not _malformed["active"]:
+                        rows = {
+                            "Engine": pb.PeerValues(
+                                peer="Engine",
+                                incarnation="Engine-inc1",
+                                connected=True,
+                                virtual_time=True,
+                                settled=True,
+                                snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                            ),
+                            "Dash": pb.PeerValues(
+                                peer="Dash",
+                                incarnation="Dash-inc1",
+                                connected=True,
+                                virtual_time=True,
+                                settled=True,
+                                snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                            ),
+                            "Aux": pb.PeerValues(
+                                peer="Aux",
+                                incarnation="Aux-inc1",
+                                connected=True,
+                                virtual_time=True,
+                                settled=True,
+                                snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                            ),
+                        }
+                    else:
+                        # Put Dash & Aux BEFORE malformed Engine (settled=False while reply.settled=True)
+                        # to verify loop collects both before raising invalid-snapshot without mutating _bound_peers.
+                        rows = {
+                            "Dash": pb.PeerValues(
+                                peer="Dash",
+                                incarnation="Dash-inc1",
+                                connected=False,
+                                virtual_time=True,
+                                settled=True,
+                            ),
+                            "Aux": pb.PeerValues(
+                                peer="Aux",
+                                incarnation="Aux-inc2",
+                                connected=True,
+                                virtual_time=True,
+                                settled=True,
+                                snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                            ),
+                            "Engine": pb.PeerValues(
+                                peer="Engine",
+                                incarnation="Engine-inc1",
+                                connected=True,
+                                virtual_time=True,
+                                settled=False,
+                                snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                            ),
+                        }
+                    ordered = [rows[_order[0]], rows[_order[1]], rows["Engine"]]
+                    return pb.GetSnapshotReply(
+                        time=s._time_pb(),
+                        consistent=True,
+                        settled=True,
+                        values=[r for r in ordered if not req.peers or r.peer in req.peers],
+                    )
+
+                srv.on_get_snapshot = _on_malformed_snapshot
+
+                with Control(srv.address) as c:
+                    c.snapshot()
+                    malformed["active"] = True
+                    with self.assertRaises(ControlError) as bad_err:
+                        c.snapshot()
+                    self.assertEqual(bad_err.exception.reason, "invalid-snapshot")
+
+                    # Neither Dash nor Aux was mutated by the malformed reply.
+                    self.assertIsInstance(c._bound_peers["Dash"], client_mod._BoundPeerDefinition)
+                    self.assertTrue(c._bound_peers["Dash"].peer.connected)  # type: ignore[union-attr]
+                    self.assertIsInstance(c._bound_peers["Aux"], client_mod._BoundPeerDefinition)
+                    self.assertTrue(c._bound_peers["Aux"].peer.connected)  # type: ignore[union-attr]
+
+        # 4. Close race right before commit in snapshot() (mixed and solo) and values() raises CANCELLED(closed)
+        # with zero _bound_peers mutation.
+        for mode in ("snapshot-mixed", "snapshot-solo", "values"):
+            with self.subTest(path="close-before-commit", mode=mode):
+                srv = self._start(
+                    peers=[
+                        ("Engine", True, ms(10).ns),
+                        ("Dash", True, ms(5).ns),
+                        ("Aux", True, ms(10).ns),
+                    ]
+                )
+                state = {"dash_connected": True, "aux_inc": "Aux-inc1"}
+                srv.on_list_peers = lambda req, ctx, s: pb.ListPeersReply(peers=[
+                    _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True),
+                    _peer_pb("Dash", ms(5).ns, conn_id=2, connected=True),
+                    _peer_pb("Aux", ms(10).ns, conn_id=3, connected=True),
+                ])
+
+                def _on_close_snap(
+                    req: Any,
+                    ctx: Any,
+                    s: _A5MockServer,
+                    _state: Dict[str, Any] = state,
+                ) -> Any:
+                    rows = [
+                        pb.PeerValues(
+                            peer="Engine",
+                            incarnation="Engine-inc1",
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                        ),
+                        pb.PeerValues(
+                            peer="Dash",
+                            incarnation="Dash-inc1",
+                            connected=_state["dash_connected"],
+                            virtual_time=True,
+                            settled=True,
+                            **(
+                                {"snapshot": pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)])}
+                                if _state["dash_connected"]
+                                else {}
+                            ),
+                        ),
+                        pb.PeerValues(
+                            peer="Aux",
+                            incarnation=_state["aux_inc"],
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                        ),
+                    ]
+                    return pb.GetSnapshotReply(
+                        time=s._time_pb(),
+                        consistent=True,
+                        settled=True,
+                        values=[r for r in rows if not req.peers or r.peer in req.peers],
+                    )
+
+                srv.on_get_snapshot = _on_close_snap
+
+                c = Control(srv.address)
+                try:
+                    c.snapshot()
+                    state["dash_connected"] = False
+                    state["aux_inc"] = "Aux-inc2"
+
+                    # Close Control immediately after the post-RPC _ensure_open() check returns
+                    # (simulating concurrent close() right before _defs_lock commit).
+                    orig_invoke = c._invoke
+                    orig_ensure_open = c._ensure_open
+                    rpc_returned = {"done": False, "closed": False}
+
+                    def _wrap_invoke(*args: Any, **kwargs: Any) -> Any:
+                        res = orig_invoke(*args, **kwargs)
+                        rpc_returned["done"] = True
+                        return res
+
+                    def _wrap_ensure_open() -> None:
+                        orig_ensure_open()
+                        if rpc_returned["done"] and not rpc_returned["closed"]:
+                            rpc_returned["closed"] = True
+                            c.close()
+
+                    with (
+                        mock.patch.object(c, "_invoke", side_effect=_wrap_invoke),
+                        mock.patch.object(c, "_ensure_open", side_effect=_wrap_ensure_open),
+                    ):
+                        with self.assertRaises(ControlError) as close_err:
+                            if mode == "snapshot-mixed":
+                                c.snapshot()
+                            elif mode == "snapshot-solo":
+                                c.snapshot(["Aux"])
+                            else:
+                                with mock.patch.object(
+                                    c._stub,
+                                    "GetValues",
+                                    return_value=pb.GetValuesReply(
+                                        incarnation="Aux-inc2",
+                                        has_values=True,
+                                        snapshot=pb.Snapshot(time_ns=100_000_000, sequence=2, values=[pb.Value(i=0)]),
+                                    ),
+                                ):
+                                    c.values("Aux")
+                    self.assertEqual(
+                        (close_err.exception.code, close_err.exception.reason),
+                        (grpc.StatusCode.CANCELLED, "closed"),
+                    )
+                    self.assertIsInstance(c._bound_peers["Aux"], client_mod._BoundPeerDefinition)
+                    self.assertIsInstance(c._bound_peers["Dash"], client_mod._BoundPeerDefinition)
+                    self.assertTrue(c._bound_peers["Dash"].peer.connected)  # type: ignore[union-attr]
+                finally:
+                    c.close()
+
+        # 5. Atomic visibility in snapshot(): _defs_lock stays held across Aux invalidation and Dash disconnect,
+        # so a concurrent submit_write cannot observe Aux invalidated while Dash is still connected.
+        srv_atom = self._start(
+            peers=[
+                ("Engine", True, ms(10).ns),
+                ("Dash", True, ms(5).ns),
+                ("Aux", True, ms(10).ns),
+            ]
+        )
+        atom_state = {"dash_connected": True, "aux_inc": "Aux-inc1"}
+        srv_atom.on_list_peers = lambda req, ctx, s: pb.ListPeersReply(peers=[
+            _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True),
+            _peer_pb("Dash", ms(5).ns, conn_id=2, connected=True),
+            _peer_pb("Aux", ms(10).ns, conn_id=3, connected=True),
+        ])
+        srv_atom.on_get_snapshot = lambda req, ctx, s: pb.GetSnapshotReply(
+            time=s._time_pb(),
+            consistent=True,
+            settled=True,
+            values=[
+                pb.PeerValues(
+                    peer="Engine",
+                    incarnation="Engine-inc1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                ),
+                pb.PeerValues(
+                    peer="Aux",
+                    incarnation=atom_state["aux_inc"],
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                ),
+                pb.PeerValues(
+                    peer="Dash",
+                    incarnation="Dash-inc1",
+                    connected=atom_state["dash_connected"],
+                    virtual_time=True,
+                    settled=True,
+                    **(
+                        {"snapshot": pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)])}
+                        if atom_state["dash_connected"]
+                        else {}
+                    ),
+                ),
+            ],
+        )
+
+        with Control(srv_atom.address) as c_atom:
+            c_atom.snapshot()
+            atom_state["dash_connected"] = False
+            atom_state["aux_inc"] = "Aux-inc2"
+            srv_atom.clear_calls()
+
+            lock_held_between = {"held": False}
+            writer_started = threading.Event()
+            writer_result: List[Any] = []
+
+            def _concurrent_writer() -> None:
+                writer_started.set()
+                try:
+                    writer_result.append(c_atom.low.submit_write({"Engine": {"v0": 42}, "Dash": {"v0": 11}}))
+                except Exception as exc:  # noqa: BLE001
+                    writer_result.append(exc)
+
+            writer_thread = threading.Thread(target=_concurrent_writer)
+            orig_inv_locked = c_atom._invalidate_peer_if_bound_locked
+
+            def _hook_inv_locked(*args: Any, **kwargs: Any) -> ControlError:
+                err = orig_inv_locked(*args, **kwargs)
+                lock_held_between["held"] = c_atom._defs_lock.locked()
+                writer_thread.start()
+                self.assertTrue(writer_started.wait(timeout=5.0))
+                return err
+
+            with mock.patch.object(c_atom, "_invalidate_peer_if_bound_locked", side_effect=_hook_inv_locked):
+                with self.assertRaises(ControlError) as snap_atom_err:
+                    c_atom.snapshot()
+            writer_thread.join(timeout=5.0)
+            self.assertFalse(writer_thread.is_alive())
+            self.assertEqual(snap_atom_err.exception.reason, "incarnation-changed")
+            self.assertTrue(lock_held_between["held"])
+            self.assertEqual(len(writer_result), 1)
+            self.assertIsInstance(writer_result[0], WriteError)
+            self.assertEqual(
+                (writer_result[0].stage, writer_result[0].outcome, writer_result[0].reason),
+                ("preflight", "not-sent", "peer-disconnected"),
+            )
+            self.assertEqual(srv_atom.rpc_names(), ["GetSnapshot"])
+
     def test_write_and_submit_write_deadline_includes_input_conversion(self) -> None:
         class _ClockAdvancingMapping(AbcMapping):  # type: ignore[type-arg]
             def __init__(

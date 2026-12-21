@@ -1862,21 +1862,50 @@ class Control:
                     reason="peer-disconnected",
                 )
 
+    def _mark_bound_peer_disconnected_locked(self, name: str, expected: _BoundPeerDefinition) -> None:
+        """Monotonically record `connected=False` for `name` if still bound to `expected`.
+        Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
+        existing = self._bound_peers.get(name)
+        if (
+            isinstance(existing, _BoundPeerDefinition)
+            and existing.connection_id == expected.connection_id
+            and existing.incarnation == expected.incarnation
+            and existing.peer.connected
+        ):
+            self._bound_peers[name] = dataclasses.replace(
+                existing,
+                peer=dataclasses.replace(existing.peer, connected=False),
+            )
+
     def _mark_bound_peer_disconnected(self, name: str, expected: _BoundPeerDefinition) -> None:
         """Monotonically record `connected=False` for `name` if still bound to `expected`."""
         with self._defs_lock:
             self._ensure_open()
-            existing = self._bound_peers.get(name)
-            if (
-                isinstance(existing, _BoundPeerDefinition)
-                and existing.connection_id == expected.connection_id
-                and existing.incarnation == expected.incarnation
-                and existing.peer.connected
-            ):
-                self._bound_peers[name] = dataclasses.replace(
-                    existing,
-                    peer=dataclasses.replace(existing.peer, connected=False),
-                )
+            self._mark_bound_peer_disconnected_locked(name, expected)
+
+    def _invalidate_peer_if_bound_locked(
+        self,
+        name: str,
+        expected: _BoundPeerDefinition,
+        *,
+        reason: str,
+        message: str,
+    ) -> ControlError:
+        """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`.
+        Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
+        existing = self._bound_peers.get(name)
+        if isinstance(existing, _InvalidatedPeer):
+            return existing.to_error()
+        if existing is expected or (
+            isinstance(existing, _BoundPeerDefinition)
+            and existing.connection_id == expected.connection_id
+            and existing.incarnation == expected.incarnation
+        ):
+            inv = _InvalidatedPeer(reason=reason, message=message)
+            self._bound_peers[name] = inv
+            self._checked_no_agent.discard(name)
+            return inv.to_error()
+        return ControlError(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
 
     def _invalidate_peer_if_bound(
         self,
@@ -1888,19 +1917,8 @@ class Control:
     ) -> ControlError:
         """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`."""
         with self._defs_lock:
-            existing = self._bound_peers.get(name)
-            if isinstance(existing, _InvalidatedPeer):
-                return existing.to_error()
-            if existing is expected or (
-                isinstance(existing, _BoundPeerDefinition)
-                and existing.connection_id == expected.connection_id
-                and existing.incarnation == expected.incarnation
-            ):
-                inv = _InvalidatedPeer(reason=reason, message=message)
-                self._bound_peers[name] = inv
-                self._checked_no_agent.discard(name)
-                return inv.to_error()
-        return ControlError(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
+            self._ensure_open()
+            return self._invalidate_peer_if_bound_locked(name, expected, reason=reason, message=message)
 
     def _publish_bound_definitions(
         self,
@@ -1972,6 +1990,8 @@ class Control:
                     if first_error is None:
                         first_error = inv.to_error()
                     continue
+                if existing.peer.connected and not cand.peer.connected:
+                    self._bound_peers[name] = cand
             for name in no_agent_rows:
                 existing = self._bound_peers.get(name)
                 if existing is None:
@@ -1991,17 +2011,7 @@ class Control:
             if first_error is not None:
                 raise first_error
             for name, cand in candidates.items():
-                existing = self._bound_peers.get(name)
-                if existing is None:
-                    self._bound_peers[name] = cand
-                elif (
-                    isinstance(existing, _BoundPeerDefinition)
-                    and cand.connection_id == existing.connection_id
-                    and cand.incarnation == existing.incarnation
-                    and cand.schema == existing.schema
-                    and existing.peer.connected
-                    and not cand.peer.connected
-                ):
+                if name not in self._bound_peers:
                     self._bound_peers[name] = cand
                 self._checked_no_agent.discard(name)
             for name in no_agent_names:
@@ -2366,6 +2376,7 @@ class Control:
         values: Dict[str, Values] = {}
         peer_snapshots: Dict[str, PeerSnapshot] = {}
         newly_disconnected: List[Tuple[str, _BoundPeerDefinition]] = []
+        incarnation_mismatches: List[Tuple[str, _BoundPeerDefinition, str]] = []
 
         for v in reply.values:
             if reply.settled and not v.settled:
@@ -2374,19 +2385,6 @@ class Control:
                     f"GetSnapshot returned settled=True while peer {v.peer!r} has settled=False",
                     reason="invalid-snapshot",
                 )
-            bound = bound_snapshot.get(v.peer)
-            if bound is not None and (v.connected or v.incarnation):
-                if v.incarnation != bound.incarnation:
-                    raise self._invalidate_peer_if_bound(
-                        v.peer,
-                        bound,
-                        reason="incarnation-changed",
-                        message=(
-                            f"peer {v.peer!r} incarnation changed from {bound.incarnation!r} to "
-                            f"{v.incarnation!r} within the same run; start a new run instead of reusing this Control"
-                        ),
-                    )
-
             if not v.connected:
                 if v.HasField("snapshot"):
                     raise ControlError(
@@ -2400,6 +2398,26 @@ class Control:
                         f"peer {v.peer!r} is disconnected but GetSnapshot included availability states",
                         reason="invalid-snapshot",
                     )
+            elif (
+                v.HasField("snapshot")
+                and reply.consistent
+                and v.virtual_time
+                and v.snapshot.time_ns > reply.time.now_ns
+            ):
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"GetSnapshot returned consistent=True with future virtual-time sample for peer {v.peer!r} "
+                    f"(sample_ns={v.snapshot.time_ns} > now_ns={reply.time.now_ns})",
+                    reason="invalid-snapshot",
+                )
+
+            bound = bound_snapshot.get(v.peer)
+            if bound is not None and (v.connected or v.incarnation):
+                if v.incarnation != bound.incarnation:
+                    incarnation_mismatches.append((v.peer, bound, v.incarnation))
+                    continue
+
+            if not v.connected:
                 matched_bound = bound is not None and bool(v.incarnation) and v.incarnation == bound.incarnation
                 if matched_bound and bound is not None and bound.peer.connected:
                     newly_disconnected.append((v.peer, bound))
@@ -2420,13 +2438,6 @@ class Control:
             peer_avail = _decode_bound_availability(bound, v.availability, builtin=builtin)
             peer_vals: Optional[Values] = None
             if v.HasField("snapshot"):
-                if reply.consistent and v.virtual_time and v.snapshot.time_ns > reply.time.now_ns:
-                    raise ControlError(
-                        grpc.StatusCode.FAILED_PRECONDITION,
-                        f"GetSnapshot returned consistent=True with future virtual-time sample for peer {v.peer!r} "
-                        f"(sample_ns={v.snapshot.time_ns} > now_ns={reply.time.now_ns})",
-                        reason="invalid-snapshot",
-                    )
                 peer_vals = _decode_bound_values(
                     bound,
                     v.snapshot.time_ns,
@@ -2448,12 +2459,30 @@ class Control:
                 _schema_names=bound.schema_names,
             )
 
-        for peer_name, expected_bound in newly_disconnected:
-            self._mark_bound_peer_disconnected(peer_name, expected_bound)
-
+        first_gen_error: Optional[ControlError] = None
         with self._defs_lock:
             self._ensure_open()
-            self._check_not_invalidated_locked(tuple(seen_peers) if explicit else None)
+            for peer_name, expected_bound, seen_incarnation in incarnation_mismatches:
+                err = self._invalidate_peer_if_bound_locked(
+                    peer_name,
+                    expected_bound,
+                    reason="incarnation-changed",
+                    message=(
+                        f"peer {peer_name!r} incarnation changed from {expected_bound.incarnation!r} to "
+                        f"{seen_incarnation!r} within the same run; start a new run instead of reusing this Control"
+                    ),
+                )
+                if first_gen_error is None:
+                    first_gen_error = err
+
+            for peer_name, expected_bound in newly_disconnected:
+                self._mark_bound_peer_disconnected_locked(peer_name, expected_bound)
+
+            if first_gen_error is None:
+                self._check_not_invalidated_locked(tuple(seen_peers) if explicit else None)
+
+        if first_gen_error is not None:
+            raise first_gen_error
         _remaining_from_deadline(deadline, label="snapshot")
 
         return Snapshot(
