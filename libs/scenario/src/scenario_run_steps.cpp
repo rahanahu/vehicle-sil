@@ -63,7 +63,7 @@ std::size_t failed_line_for(const ScenarioStep& def, const TimelineFailure& fail
 
 } // namespace
 
-void ScenarioEngine::issue()
+void ScenarioEngine::issue(std::optional<SimTime> /*window_end*/)
 {
     while (phase_ == Phase::Running && base_ && next_ < scenario_.steps.size())
     {
@@ -221,7 +221,7 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
     return false;
 }
 
-void ScenarioEngine::issue_step(std::size_t index, SimTime time)
+void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_base*/)
 {
     const ScenarioStep& step = scenario_.steps[index];
     run_.steps[index].start = time;

@@ -78,6 +78,8 @@ struct StepFailedWrite
     std::optional<control::Value> value{};
     std::optional<bool> applied{false};
     std::string reason{};
+    std::optional<SimTime> expected_apply_at{};
+    std::optional<SimTime> actual_apply_at{};
 };
 
 /// Self-contained failure detail of a failed step (populated even without --timeline).
@@ -147,8 +149,13 @@ struct ScenarioStepRun
     std::string file{};
     std::size_t line = 0;
     StepKind kind = StepKind::Set;
-    std::string text; ///< ScenarioStep::text
     StepStatus status = StepStatus::NotRun;
+    /// True once at least one Hub write request was issued for this step (including immediate Busy/refusal;
+    /// does not guarantee delivery, acceptance, full issuance of split writes, or application).
+    bool issued = false;
+    /// Non-zero `(group, branch, leaf)` 1-based coordinates when inside a `parallel` group.
+    ParallelLeafRef parallel{};
+    std::string text; ///< ScenarioStep::text
     /// Its time (at_ms, or after_ms from the end of the step before it), once that is known.
     std::optional<SimTime> start{};
     /// The virtual time that decided it. Passed: the start of the ECU step that applied a set (the
@@ -191,6 +198,19 @@ enum class ScenarioStatus
 /// "not_run", "passed", "failed", "incomplete".
 [[nodiscard]] const char* scenario_status_name(ScenarioStatus status);
 
+/// Runtime summary for one `parallel` group (stored once per parent, never duplicated onto leaves).
+struct ScenarioParallelGroupRun
+{
+    std::size_t group = 0;                ///< 1-based group index
+    std::string name{};                   ///< optional parent `name:`
+    std::string file{};                   ///< origin file path if from a template
+    std::size_t line = 0;                 ///< 1-based line of the parallel parent
+    std::vector<SourceFrame> call_stack{};
+    std::optional<SimTime> origin{};      ///< resolved absolute origin G (empty if never opened)
+    std::optional<SimTime> join{};        ///< planned join time G + L (empty if never opened)
+    StepStatus status = StepStatus::NotRun;
+};
+
 struct ScenarioRun
 {
     std::string file; ///< as the user named it
@@ -199,6 +219,8 @@ struct ScenarioRun
     std::vector<config::ParamValue> params{};
     ScenarioStatus status = ScenarioStatus::NotRun;
     std::vector<ScenarioStepRun> steps{};
+    /// Runtime summaries for each `parallel` group in source order (empty for sequential scenarios).
+    std::vector<ScenarioParallelGroupRun> parallel_groups{};
     std::optional<std::int64_t> end_ms{};
     /// Dynamic scenarios: absolute virtual time origin T_base (= P + step); empty for static `--scenario`.
     std::optional<SimTime> start_at{};
@@ -247,6 +269,11 @@ struct ScenarioRun
 /// Smallest multiple of `align_ms` greater than or equal to `min_origin_ms`, or empty on overflow
 /// past `config::kMaxMillis` or invalid arguments.
 [[nodiscard]] std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int64_t align_ms) noexcept;
+
+/// True when anchoring `scenario` at `origin` keeps every nominal time (end_ms, steps, parallel
+/// groups) AND every active write/motion's reflected ECU apply time within `config::kMaxMillis`.
+/// Shared by static/dynamic preparation, dynamic post-alignment origin checks, and post-wait checks.
+[[nodiscard]] bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept;
 
 /// What the engine writes through (the run: the hub; a test: a model).
 class ScenarioPort
@@ -569,8 +596,8 @@ private:
     };
 
     void bind_peers(const std::vector<EnginePeer>& peers);
-    void issue();
-    void issue_step(std::size_t index, SimTime time);
+    void issue(std::optional<SimTime> window_end = std::nullopt);
+    void issue_step(std::size_t index, SimTime time, bool update_base = true);
     void submit(SimTime from_exclusive, SimTime to_inclusive, bool at_start);
     /// Puts on the lines what `write` begins, if it is the first write of its step for a
     /// variable: before any write of its time is sent.
@@ -691,8 +718,16 @@ private:
     std::vector<std::string> extra_participants_;
     std::vector<ExtraVariable> extra_variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> extra_samples_;
-    std::size_t next_ = 0;           ///< the next step to issue
+    std::size_t next_ = 0;           ///< the next step to issue (or start_order row inside active_group_)
     std::optional<SimTime> base_{SimTime{}}; ///< the end of the step before it; empty while that step waits
+    /// Active `parallel` group currently being progressively registered across windows (Plan A cursor).
+    std::optional<std::size_t> active_group_{};
+    SimTime active_group_origin_{};
+    SimTime active_group_join_{};
+    /// Latest planned join time (G + L) among opened parallel groups so scenario completion waits until G + L.
+    std::optional<SimTime> max_parallel_join_{};
+    /// For parallel scenarios: true once a failure independent of participant loss is established.
+    bool independent_failure_established_ = false;
     std::deque<Watch> watches_;      ///< in step order
     std::deque<CanWatch> can_watches_; ///< active `expect_can` watches in step order
     std::deque<QueuedCanObservation> can_observations_; ///< queued CAN/J1939 observations in exact arrival order

@@ -351,6 +351,47 @@ struct ScenarioStep
     [[nodiscard]] bool waits() const noexcept { return within_ms.has_value(); }
 };
 
+/// 1-based coordinates of a leaf step within its enclosing `parallel` group (all 0 for non-parallel steps).
+struct ParallelLeafRef
+{
+    std::uint32_t group = 0;  ///< 1-based index into Scenario::parallel_groups (0 = not in a parallel group)
+    std::uint32_t branch = 0; ///< 1-based branch index within the group
+    std::uint32_t leaf = 0;   ///< 1-based leaf index within the branch
+
+    [[nodiscard]] constexpr bool active() const noexcept { return group != 0; }
+    friend bool operator==(const ParallelLeafRef&, const ParallelLeafRef&) = default;
+};
+
+/// One leaf entry in a `parallel` group's start-time-ordered schedule.
+struct ParallelStartEntry
+{
+    std::int64_t offset_ms = 0; ///< Fixed offset from the group's origin G (ms >= 0)
+    std::size_t leaf_index = 0; ///< Index into Scenario::steps in [first_step, first_step + step_count)
+
+    friend bool operator==(const ParallelStartEntry&, const ParallelStartEntry&) = default;
+};
+
+/// Metadata and start-order schedule for one fixed-time `parallel` block spanning contiguous leaves
+/// `[first_step, first_step + step_count)` in `Scenario::steps` (source order).
+struct ScenarioParallelGroup
+{
+    std::string name{};                    ///< optional `name:` on the parallel parent step
+    std::string file{};                    ///< origin file path if from a template ("" if root scenario)
+    std::size_t line = 0;                  ///< 1-based line of the parallel parent step
+    std::vector<SourceFrame> call_stack{}; ///< outermost -> immediate caller (empty for root)
+    /// Timing of the parent relative to prior step (same semantics as ScenarioStep::at_ms / after_ms).
+    std::optional<std::int64_t> at_ms{};
+    std::int64_t after_ms = 0;
+    std::size_t first_step = 0; ///< first leaf index in Scenario::steps
+    std::size_t step_count = 0; ///< total leaf count across all branches (>= 1)
+    /// Planned duration L = max branch end offset (ms >= 0, including known-length skipped leaves).
+    std::int64_t length_ms = 0;
+    /// 0-based start leaf index in Scenario::steps for each branch (strictly increasing within [first_step, first_step + step_count)).
+    std::vector<std::size_t> branch_first_steps{};
+    /// Leaves sorted stably by `(offset_ms, branch, leaf_in_branch)` == `(offset_ms, leaf_index)`.
+    std::vector<ParallelStartEntry> start_order{};
+};
+
 /// One thing a scenario puts on an input, as the text says it, for the list of the lines that the
 /// check shows. The members that a line of a timeline file has too (TimelineRecord::Line, which
 /// is what a run did) mean the same here: variable, kind, line, step, from_ms, to_ms, shape, text.
@@ -417,6 +458,8 @@ struct Scenario
     /// (a note of the check says so).
     std::vector<ScenarioOverlay> inputs{};
     std::vector<ScenarioStep> steps{};
+    /// Metadata for fixed-time `parallel` blocks in source order (empty for sequential scenarios).
+    std::vector<ScenarioParallelGroup> parallel_groups{};
     /// The file has "inputs" or a dither step that runs: its outputs for people then list `inputs`
     /// and `lines` (the JSON always has them: empty without).
     bool has_dither = false;
@@ -436,6 +479,81 @@ struct Scenario
     [[nodiscard]] bool uses_can_raw(std::string_view network) const noexcept;
     /// True if any non-skipped `expect_can` step targets J1939 on `network`.
     [[nodiscard]] bool uses_can_j1939(std::string_view network) const noexcept;
+
+    /// Index into `parallel_groups` enclosing `step_index`, or std::nullopt if sequential.
+    [[nodiscard]] std::optional<std::size_t> parallel_group_index(std::size_t step_index) const noexcept
+    {
+        for (std::size_t g = 0; g < parallel_groups.size(); ++g)
+        {
+            const ScenarioParallelGroup& grp = parallel_groups[g];
+            if (step_index >= grp.first_step && step_index < grp.first_step + grp.step_count)
+            {
+                return g;
+            }
+            if (step_index < grp.first_step)
+            {
+                break;
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// 1-based `(group, branch, leaf)` coordinates for `step_index`, or all-zero when sequential.
+    [[nodiscard]] ParallelLeafRef parallel_leaf_ref(std::size_t step_index) const noexcept
+    {
+        const auto gi = parallel_group_index(step_index);
+        if (!gi)
+        {
+            return {};
+        }
+        const ScenarioParallelGroup& grp = parallel_groups[*gi];
+        std::size_t branch = 0;
+        for (std::size_t b = 0; b < grp.branch_first_steps.size(); ++b)
+        {
+            if (grp.branch_first_steps[b] <= step_index)
+            {
+                branch = b;
+            }
+            else
+            {
+                break;
+            }
+        }
+        const std::size_t branch_start =
+            branch < grp.branch_first_steps.size() ? grp.branch_first_steps[branch] : grp.first_step;
+        return ParallelLeafRef{static_cast<std::uint32_t>(*gi + 1), static_cast<std::uint32_t>(branch + 1),
+                               static_cast<std::uint32_t>(step_index - branch_start + 1)};
+    }
+
+    /// Returns step indices in execution start order (leaves within each `parallel` group follow `start_order`).
+    [[nodiscard]] std::vector<std::size_t> execution_step_order() const
+    {
+        std::vector<std::size_t> out;
+        out.reserve(steps.size());
+        std::size_t g = 0;
+        for (std::size_t i = 0; i < steps.size();)
+        {
+            while (g < parallel_groups.size() && parallel_groups[g].first_step + parallel_groups[g].step_count <= i)
+            {
+                ++g;
+            }
+            if (g < parallel_groups.size() && i == parallel_groups[g].first_step)
+            {
+                for (const ParallelStartEntry& entry : parallel_groups[g].start_order)
+                {
+                    out.push_back(entry.leaf_index);
+                }
+                i = parallel_groups[g].first_step + parallel_groups[g].step_count;
+                ++g;
+            }
+            else
+            {
+                out.push_back(i);
+                ++i;
+            }
+        }
+        return out;
+    }
 };
 
 /// What a scenario may use of one participant of the configuration.
@@ -520,6 +638,9 @@ struct ScenarioContext
     std::function<std::optional<std::string>(const std::string& path, std::string& problem)> read_codec{};
     /// Explicitly selects YAML vs JSON input mode (Auto resolves from `scenario_file` extension when set).
     config::ConfigInputFormat input_format = config::ConfigInputFormat::Auto;
+    /// Optional controller virtual-time step C used for post-wait parallel phase analysis (`Q = C`).
+    /// When empty (or <= 0), post-wait phase analysis conservatively assumes arbitrary phase (`Q = 1 ns`).
+    std::optional<SimDuration> controller_step{};
 };
 
 struct ScenarioRead

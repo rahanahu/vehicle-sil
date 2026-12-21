@@ -292,6 +292,22 @@ std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int
     return min_origin_ms + add;
 }
 
+bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept
+{
+    const std::int64_t origin_ns = to_ns(origin);
+    if (origin_ns < 0)
+    {
+        return false;
+    }
+    const std::int64_t origin_ms = origin_ns / detail::kNanosPerMilli;
+    if (origin_ms > config::kMaxMillis)
+    {
+        return false;
+    }
+    const std::int64_t max_nominal = scenario_max_nominal_ms(scenario);
+    return max_nominal <= config::kMaxMillis - origin_ms;
+}
+
 ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, ScenarioPort& port, OnStep on_step,
                                TimelineRecord* record, std::optional<SimTime> stop_at,
                                std::optional<std::chrono::milliseconds> record_after_fail, SimTime origin) :

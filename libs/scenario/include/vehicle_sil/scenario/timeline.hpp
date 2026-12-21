@@ -103,6 +103,10 @@ struct TimelineFailedWrite
     /// Why this write failed or was refused (empty when applied, skipped after an earlier refusal,
     /// or no reason is known). Used by run --json; not emitted in timeline.json v2.
     std::string reason{};
+    /// For strict parallel write verification: expected ECU apply time and actual ECU-reported apply
+    /// time (empty for legacy sequential failures or when not applicable).
+    std::optional<SimTime> expected_apply_at{};
+    std::optional<SimTime> actual_apply_at{};
 };
 
 /// What a failed step failed of, as numbers (its message says the same for people).

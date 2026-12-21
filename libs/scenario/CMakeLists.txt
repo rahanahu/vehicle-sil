@@ -20,6 +20,7 @@ add_library(vehicle_sil_scenario STATIC
   src/scenario_failure.cpp
   src/scenario_inputs.cpp
   src/scenario_line.cpp
+  src/scenario_parallel_conflict.cpp
   src/scenario_param_constraints.cpp
   src/scenario_run.cpp
   src/scenario_run_can.cpp
