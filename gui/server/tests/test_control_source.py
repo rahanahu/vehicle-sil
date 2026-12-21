@@ -1069,3 +1069,400 @@ def test_read_operation_rejects_out_of_uint64_range_without_value_error(fake) ->
     asyncio.run(main())
 
 
+def test_grpc_source_write_uses_shared_ordered_builder_and_single_deadline(
+    control_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GrpcSource.write shares build_write_request (preserving order, duplicate keys, at_ns=0 vs None,
+    late='apply'/'reject') and wait_queued/write/read_snapshot enforce single monotonic deadlines without
+    +0.5s padding or expired-deadline resurrection."""
+    lib = library()
+    pb = lib.pb
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        fake_now = [50.0]
+        monkeypatch.setattr(loop, "time", lambda: fake_now[0])
+
+        source = control.GrpcSource(lib, "127.0.0.1:1", None)
+        dispatched: list[tuple[str, object, float]] = []
+
+        async def fake_unary(method, request, timeout_s: float, **_kw):
+            name = "Write" if method is source._stub.Write else (
+                "WaitOperation" if method is source._stub.WaitOperation else "GetSnapshot"
+            )
+            dispatched.append((name, request, timeout_s))
+            if name == "Write":
+                return pb.WriteReply(seq=len(dispatched))
+            if name == "WaitOperation":
+                return pb.Operation(
+                    seq=request.seq,
+                    done=False,
+                    targets=[pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_QUEUED)],
+                )
+            fake_now[0] += 5.0
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: the snapshot did not settle in time")
+
+        source._unary = fake_unary  # type: ignore[method-assign]
+        try:
+            # 1. Duplicate (peer, name) rows and exact ordering are preserved; at_ns=0 vs None distinct;
+            #    late="apply" -> LATE_POLICY_APPLY_NEXT, late="reject" -> LATE_POLICY_REJECT.
+            seq1 = await source.write(
+                [("Engine", "x", 10), ("Body", "flag", True), ("Engine", "x", 20), ("Engine", "mode", "on")],
+                0,
+                "apply",
+                1.5,
+            )
+            assert seq1 == 1
+            _, req1, t1 = dispatched[-1]
+            assert t1 == pytest.approx(1.5)
+            assert req1.HasField("at_ns") and req1.at_ns == 0
+            assert req1.late == pb.LATE_POLICY_APPLY_NEXT
+            assert [(w.peer, w.name) for w in req1.writes] == [
+                ("Engine", "x"),
+                ("Body", "flag"),
+                ("Engine", "x"),
+                ("Engine", "mode"),
+            ]
+            assert (req1.writes[0].value.i, req1.writes[1].value.b, req1.writes[2].value.i, req1.writes[3].item) == (
+                10,
+                True,
+                20,
+                "on",
+            )
+
+            seq2 = await source.write([("Engine", "x", 30)], None, "reject", 2.0)
+            assert seq2 == 2
+            _, req2, t2 = dispatched[-1]
+            assert t2 == pytest.approx(2.0)
+            assert not req2.HasField("at_ns")
+            assert req2.late == pb.LATE_POLICY_REJECT
+
+            with pytest.raises(ValueError, match="late"):
+                await source.write([("Engine", "x", 1)], None, "bogus", 1.0)
+
+            # 2. wait_queued passes exact remaining timeout (NO +0.5s padding) and exact ceil ms.
+            op_info = await source.wait_queued(1, 0.25)
+            assert op_info is not None and op_info.seq == 1
+            name_w, req_w, t_w = dispatched[-1]
+            assert name_w == "WaitOperation"
+            assert req_w.timeout_ms == 250
+            assert t_w == pytest.approx(0.25)
+
+            # 3. Non-positive timeout_s fails before dispatch with 0 RPCs (no 1 ms resurrection).
+            before = len(dispatched)
+            for bad_timeout in (0.0, -0.5, float("nan"), float("inf")):
+                with pytest.raises(SourceError) as e_write:
+                    await source.write([("Engine", "x", 1)], None, "reject", bad_timeout)
+                assert e_write.value.kind == "timeout"
+                with pytest.raises(SourceError) as e_wait:
+                    await source.wait_queued(1, bad_timeout)
+                assert e_wait.value.kind == "timeout"
+                with pytest.raises(SourceError) as e_snap:
+                    await source.read_snapshot(["Engine"], bad_timeout)
+                assert e_snap.value.kind == "timeout"
+            assert len(dispatched) == before
+
+            # 4. read_snapshot does NOT resurrect a 0.2s fallback RPC when overall deadline already expired.
+            before_snap = len(dispatched)
+            with pytest.raises(SourceError) as e_snap_exp:
+                await source.read_snapshot(["Engine"], 1.0, settle=True)
+            assert e_snap_exp.value.kind == "timeout"
+            assert len(dispatched) == before_snap + 1
+
+            # 5. Clock expiring during build_write_request prevents physical _unary dispatch.
+            orig_builder = control.build_write_request
+
+            def slow_builder(*args, **kwargs):
+                fake_now[0] += 2.0
+                return orig_builder(*args, **kwargs)
+
+            monkeypatch.setattr(control, "build_write_request", slow_builder)
+            before_slow = len(dispatched)
+            with pytest.raises(SourceError) as e_slow:
+                await source.write([("Engine", "x", 1)], None, "reject", 1.0)
+            assert e_slow.value.kind == "timeout"
+            assert len(dispatched) == before_slow
+        finally:
+            await source.close()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("path", ["normal", "step-write"])
+@pytest.mark.parametrize("order", ["before", "batch", "split"])
+def test_x6_recording_apply_order_across_paths_and_notification_orderings(
+    control_env, path: str, order: str
+) -> None:
+    """X6 permanent regression: request 9 ms value 10 and 1 ms value 20 both applied at 10 ms produce
+    1 YAML entry at 10 ms with final value 10 across all 3 notification orderings (pre-ack before Write
+    reply, reverse-order batched, reverse-order split) on both normal write x2 and normal write +
+    StepCoordinator._run_stage_write."""
+    from types import SimpleNamespace as NS
+    import yaml
+
+    from vehicle_sil_gui.recording import Recording
+    from vehicle_sil_gui.run_manager import RunManager
+    from vehicle_sil_gui.step_coordinator import StepCoordinator
+    from vehicle_sil_gui.variables import READY, Variables
+
+    lib = library()
+    pb = lib.pb
+
+    async def main() -> None:
+        rec = Recording()
+
+        def emit(messages: list[dict]) -> None:
+            for msg in messages:
+                if msg.get("type") == "operation":
+                    rec.on_operation(msg)
+
+        v = Variables("run-x6", emit)
+        v.state = READY
+        src = control.GrpcSource(lib, "127.0.0.1:1", None)
+        v.source = src
+        v.check_write = lambda body: (  # type: ignore[method-assign]
+            [("Engine", "x", body["writes"]["Engine"]["x"])],
+            body["at_ms"] * MS,
+            "reject",
+        )
+        run = NS(
+            variables=v,
+            recording=rec,
+            session=NS(
+                id="run-x6",
+                state="running",
+                launcher_running=True,
+                launcher_state=None,
+                scenario=None,
+                scenario_handed_over=False,
+                stop="none",
+                phase="running",
+                result=None,
+            ),
+            handle=NS(can_send=lambda: True),
+        )
+        host = NS(current=run, closing=False, instance="inst-1", _starting=False, _normal_writes_in_flight={})
+        host.step_coord = StepCoordinator(host)
+
+        def proto_op(seq: int, *, done: bool) -> object:
+            if done:
+                target = pb.TargetResult(
+                    peer="Engine",
+                    status=pb.TARGET_STATUS_APPLIED,
+                    applied_at_ns=10 * MS,
+                    applied_writes=1,
+                )
+            else:
+                target = pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_QUEUED)
+            return pb.Operation(seq=seq, done=done, targets=[target])
+
+        seq_counter = 0
+        encoded_writes: list[tuple[int, int, int, int]] = []
+
+        async def fake_unary(method, request, timeout_s: float, **_kw):
+            nonlocal seq_counter
+            if method is src._stub.Write:
+                seq_counter += 1
+                encoded_writes.append((seq_counter, request.at_ns, request.writes[0].value.i, request.late))
+                if order == "before":
+                    v.on_operations([src._operation(proto_op(seq_counter, done=True))])
+                return pb.WriteReply(seq=seq_counter)
+            return proto_op(request.seq, done=False)
+
+        src._unary = fake_unary  # type: ignore[method-assign]
+        try:
+            r1 = await RunManager.write_variables(
+                host, {"instance": "inst-1", "run_id": "run-x6", "writes": {"Engine": {"x": 10}}, "at_ms": 9}
+            )
+            assert r1["operation"] == 1 and r1["all_queued"] is True
+
+            if path == "normal":
+                r2 = await RunManager.write_variables(
+                    host, {"instance": "inst-1", "run_id": "run-x6", "writes": {"Engine": {"x": 20}}, "at_ms": 1}
+                )
+                seq2 = r2["operation"]
+                assert r2["all_queued"] is True
+            else:
+                step = NS(
+                    deadline=asyncio.get_running_loop().time() + 3.0,
+                    stop_event=asyncio.Event(),
+                    shutdown_event=asyncio.Event(),
+                    stop_requested=False,
+                    pause_requested=False,
+                    run_ended=False,
+                    mutated=False,
+                    operation_seq=None,
+                    expected_epoch=None,
+                    confirmed_window=None,
+                    is_caller_gone=lambda: False,
+                )
+                await host.step_coord._run_stage_write(run, step, [("Engine", "x", 20)], 1 * MS, "reject", 3000)
+                seq2 = step.operation_seq
+            assert seq2 == 2
+
+            assert encoded_writes == [
+                (1, 9 * MS, 10, pb.LATE_POLICY_REJECT),
+                (2, 1 * MS, 20, pb.LATE_POLICY_REJECT),
+            ]
+
+            if order == "batch":
+                v.on_operations([src._operation(proto_op(2, done=True)), src._operation(proto_op(1, done=True))])
+            elif order == "split":
+                v.on_operations([src._operation(proto_op(2, done=True))])
+                v.on_operations([src._operation(proto_op(1, done=True))])
+
+            rendered = rec.to_json("run-x6", "sim.yaml", "running", {})
+            assert (rendered["writes"], rendered["omitted"], rendered["steps"]) == (1, 0, 1)
+            loaded = yaml.safe_load(rendered["yaml"])
+            assert loaded["steps"] == [{"at_ms": 10, "set": {"Engine.x": 10}}]
+        finally:
+            await src.close()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("path", ["normal", "step-write"])
+def test_a5_expired_deadline_after_write_skips_wait_preserves_seq_and_recovers(
+    control_env, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """When monotonic clock advances past deadline right after Write returns seq=1:
+    - fails with 504 write-timeout preserving seq=1 (and operation_record for step-write),
+    - issues 0 WaitOperation RPCs for seq=1,
+    - late Watch notification does not turn seq=1 into success while still recording into Recording,
+    - immediate next independent write succeeds with seq=2 (and X6 apply order keeps value 10)."""
+    from types import SimpleNamespace as NS
+    import yaml
+
+    from vehicle_sil_gui.recording import Recording
+    from vehicle_sil_gui.refusal import Refused
+    from vehicle_sil_gui.run_manager import RunManager
+    from vehicle_sil_gui.step_coordinator import StepCoordinator
+    from vehicle_sil_gui.variables import READY, Variables
+
+    lib = library()
+    pb = lib.pb
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        fake_now = [10.0]
+        monkeypatch.setattr(loop, "time", lambda: fake_now[0])
+
+        rec = Recording()
+
+        def emit(messages: list[dict]) -> None:
+            for msg in messages:
+                if msg.get("type") == "operation":
+                    rec.on_operation(msg)
+
+        v = Variables("run-exp", emit)
+        v.state = READY
+        src = control.GrpcSource(lib, "127.0.0.1:1", None)
+        v.source = src
+        v.check_write = lambda body: (  # type: ignore[method-assign]
+            [("Engine", "x", body["writes"]["Engine"]["x"])],
+            body["at_ms"] * MS,
+            "reject",
+        )
+        run = NS(
+            variables=v,
+            recording=rec,
+            session=NS(
+                id="run-exp",
+                state="running",
+                launcher_running=True,
+                launcher_state=None,
+                scenario=None,
+                scenario_handed_over=False,
+                stop="none",
+                phase="running",
+                result=None,
+            ),
+            handle=NS(can_send=lambda: True),
+        )
+        host = NS(current=run, closing=False, instance="inst-1", _starting=False, _normal_writes_in_flight={})
+        host.step_coord = StepCoordinator(host)
+
+        def proto_op(seq: int, *, done: bool) -> object:
+            if done:
+                target = pb.TargetResult(
+                    peer="Engine",
+                    status=pb.TARGET_STATUS_APPLIED,
+                    applied_at_ns=10 * MS,
+                    applied_writes=1,
+                )
+            else:
+                target = pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_QUEUED)
+            return pb.Operation(seq=seq, done=done, targets=[target])
+
+        seq_counter = 0
+        wait_rpcs: list[tuple[int, float]] = []
+
+        async def fake_unary(method, request, timeout_s: float, **_kw):
+            nonlocal seq_counter
+            if method is src._stub.Write:
+                seq_counter += 1
+                if seq_counter == 1:
+                    fake_now[0] += 60.0
+                return pb.WriteReply(seq=seq_counter)
+            wait_rpcs.append((request.seq, timeout_s))
+            return proto_op(request.seq, done=False)
+
+        src._unary = fake_unary  # type: ignore[method-assign]
+        try:
+            if path == "normal":
+                with pytest.raises(Refused) as exc:
+                    await RunManager.write_variables(
+                        host, {"instance": "inst-1", "run_id": "run-exp", "writes": {"Engine": {"x": 10}}, "at_ms": 9}
+                    )
+                assert (exc.value.status, exc.value.code, exc.value.detail) == (
+                    504,
+                    "write-timeout",
+                    {"operation": 1, "state": "sent"},
+                )
+                assert host._normal_writes_in_flight == {}
+            else:
+                step = NS(
+                    deadline=fake_now[0] + 3.0,
+                    stop_event=asyncio.Event(),
+                    shutdown_event=asyncio.Event(),
+                    stop_requested=False,
+                    pause_requested=False,
+                    run_ended=False,
+                    mutated=False,
+                    operation_seq=None,
+                    expected_epoch=None,
+                    confirmed_window=None,
+                    is_caller_gone=lambda: False,
+                )
+                with pytest.raises(Refused) as exc:
+                    await host.step_coord._run_stage_write(run, step, [("Engine", "x", 10)], 9 * MS, "reject", 3000)
+                assert (exc.value.status, exc.value.code) == (504, "write-timeout")
+                assert exc.value.detail is not None
+                assert exc.value.detail["mutated"] is True
+                assert exc.value.detail["operation"]["seq"] == 1
+                assert exc.value.detail["operation"]["state"] == "sent"
+
+            # Zero WaitOperation RPCs sent for expired seq=1, and FIFO locks released.
+            assert wait_rpcs == []
+            assert not v._writing.locked() and not v._write_slots.locked()
+
+            # Immediate subsequent independent write succeeds with seq=2 (exact budget, no +0.5s padding).
+            r2 = await RunManager.write_variables(
+                host, {"instance": "inst-1", "run_id": "run-exp", "writes": {"Engine": {"x": 20}}, "at_ms": 1}
+            )
+            assert r2["operation"] == 2 and r2["all_queued"] is True
+            assert len(wait_rpcs) == 1
+            assert wait_rpcs[0][0] == 2 and wait_rpcs[0][1] == pytest.approx(v.limits.write_timeout_s)
+
+            # Late Watch notifications arrive in reverse order -> both recorded with X6 priority (10 wins).
+            v.on_operations([src._operation(proto_op(2, done=True))])
+            v.on_operations([src._operation(proto_op(1, done=True))])
+            rendered = rec.to_json("run-exp", "sim.yaml", "running", {})
+            assert (rendered["writes"], rendered["omitted"], rendered["steps"]) == (1, 0, 1)
+            assert yaml.safe_load(rendered["yaml"])["steps"] == [{"at_ms": 10, "set": {"Engine.x": 10}}]
+        finally:
+            await src.close()
+
+    asyncio.run(main())
+
+

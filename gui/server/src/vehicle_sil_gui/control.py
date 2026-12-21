@@ -50,8 +50,8 @@ from vehicle_sil_control.grpc_helpers import (
     RUN_METADATA,
     SCENARIO_CLIENT,
     STUBS_VARIABLE,
-    add_proto_peer_write,
     build_can_filter_proto as _build_can_filter_proto,
+    build_write_request,
     can_buckets_from_proto as _can_buckets_from_proto,
     can_frames_from_proto as _can_frames_from_proto,
     can_j1939_message_detail_from_proto as _can_j1939_message_detail_from_proto,
@@ -693,7 +693,12 @@ class GrpcSource:
         return [self._peer(p) for p in reply.peers]
 
     async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
-        deadline = time.monotonic() + timeout_s
+        if getattr(self, "_closed", False):
+            raise SourceError("unavailable", "the connection to the control server is closed")
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: snapshot read timed out before dispatch")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
         if settle:
             # Cap settle_timeout_ms strictly below timeout_s so short-timeout callers retain margin for
             # the server's settle timeout response and immediate settle_timeout_ms=0 fallback.
@@ -708,14 +713,13 @@ class GrpcSource:
             except SourceError as e:
                 if e.kind not in ("timeout", "wait-exhausted"):
                     raise
-                remaining = deadline - time.monotonic()
-                if e.kind == "timeout" and remaining <= 0 and "settle" not in str(e).lower():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
                     raise
-                fallback_timeout = max(0.2, remaining) if remaining <= 0 else remaining
                 reply = await self._unary(
                     self._stub.GetSnapshot,
                     self._pb.GetSnapshotRequest(peers=peers),
-                    fallback_timeout,
+                    remaining,
                     exhausted="too-large",
                 )
         else:
@@ -780,23 +784,34 @@ class GrpcSource:
     async def wait_queued(self, seq: int, timeout_s: float) -> OperationInfo | None:
         if not _is_valid_uint64(seq):
             return None
-        if timeout_s <= 0:
+        if getattr(self, "_closed", False):
+            raise SourceError("unavailable", "the connection to the control server is closed")
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise SourceError("timeout", "DEADLINE_EXCEEDED: wait for queued timed out")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
         pb = self._pb
-        timeout_ms = max(1, min(2 ** 31 - 1, math.ceil(timeout_s * 1000)))
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: wait for queued timed out")
+        timeout_ms = min(2 ** 31 - 1, math.ceil(remaining * 1000))
         request = pb.WaitOperationRequest(seq=seq, until=pb.WAIT_FOR_QUEUED, timeout_ms=timeout_ms)
-        reply = await self._unary(self._stub.WaitOperation, request, timeout_s + 0.5, missing=None)
+        reply = await self._unary(self._stub.WaitOperation, request, remaining, missing=None)
         return None if reply is None else self._operation(reply)
 
     async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
                     timeout_s: float) -> int:
-        pb = self._pb
-        request = pb.WriteRequest(late=pb.LATE_POLICY_APPLY_NEXT if late == "apply" else pb.LATE_POLICY_REJECT)
-        if at_ns is not None:
-            request.at_ns = at_ns
-        for peer, name, value in writes:
-            add_proto_peer_write(request, peer, name, value, pb)  # type: ignore[arg-type]
-        return (await self._unary(self._stub.Write, request, timeout_s)).seq
+        if getattr(self, "_closed", False):
+            raise SourceError("unavailable", "the connection to the control server is closed")
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        request = build_write_request(writes, self._pb, at_ns=at_ns, late=late, allow_gui_late=True)
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: write timed out before dispatch")
+        return (await self._unary(self._stub.Write, request, remaining)).seq
 
     async def can_summary(self, *, timeout_s: float = 5.0) -> dict[str, Any] | None:
         """Read live CAN ring-buffer retention and network summary, or None if unsupported by the server/stubs."""
@@ -1055,6 +1070,8 @@ class GrpcSource:
         grpc = self._grpc
         if self._closed:
             raise SourceError("unavailable", "the connection to the control server is closed")
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: deadline expired before RPC dispatch")
         loop = asyncio.get_running_loop()
         result: asyncio.Future = loop.create_future()
         try:

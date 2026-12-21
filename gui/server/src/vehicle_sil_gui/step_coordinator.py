@@ -686,7 +686,9 @@ class StepCoordinator:
         assert step.stop_event is not None and step.shutdown_event is not None and step.caller_gone_event is not None
         try:
             outcome, pre_merged = await _race_bounded(
-                run.variables.read_snapshot_for_api(readable_peers, settle=False, timeout_s=rem),
+                run.variables.read_snapshot_for_api(
+                    readable_peers, settle=False, timeout_s=rem, deadline=step.deadline
+                ),
                 timeout_s=rem,
                 events=(step.stop_event, step.shutdown_event, step.caller_gone_event),
             )
@@ -801,15 +803,16 @@ class StepCoordinator:
                     late,
                     on_wrote=_on_wrote,
                     before_dispatch=_before_dispatch,
-                    timeout_s=rem,
+                    timeout_s=timeout_ms / 1000.0,
+                    deadline=step.deadline,
                 ),
                 timeout_s=rem,
                 events=(step.stop_event, step.shutdown_event),
             )
         except Rejected as exc:
-            if not step.mutated and exc.code in ("write-busy", "variables-not-ready"):
+            if not step.mutated and exc.code in ("write-busy", "write-timeout", "variables-not-ready"):
                 self._check_pre_step_interrupt(run, step, phase="write")
-                if exc.code == "write-busy" and step.deadline - loop.time() <= 0:
+                if exc.code in ("write-busy", "write-timeout") and step.deadline - loop.time() <= 0:
                     self._fail_op(run, step, 504, "step-timeout",
                                   f"step-and-read timed out after {timeout_ms} ms before submitting writes",
                                   phase="write", mutated=False)
@@ -979,7 +982,9 @@ class StepCoordinator:
             assert step.stop_event is not None and step.shutdown_event is not None and step.caller_gone_event is not None
             try:
                 outcome, merged = await _race_bounded(
-                    run.variables.read_snapshot_for_api(readable_peers, settle=True, timeout_s=rem),
+                    run.variables.read_snapshot_for_api(
+                        readable_peers, settle=True, timeout_s=rem, deadline=step.deadline
+                    ),
                     timeout_s=rem,
                     events=(step.stop_event, step.shutdown_event, step.caller_gone_event),
                 )
@@ -1119,7 +1124,7 @@ class StepCoordinator:
         assert step.shutdown_event is not None and step.caller_gone_event is not None
         try:
             outcome, record = await _race_bounded(
-                run.variables.wait_operation_done(seq, timeout_s=rem),
+                run.variables.wait_operation_done(seq, timeout_s=rem, deadline=step.deadline),
                 timeout_s=rem,
                 events=(step.shutdown_event, step.caller_gone_event),
             )
