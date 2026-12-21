@@ -80,7 +80,8 @@ struct LineMotion
     control::ValueType type = control::ValueType::Real;
     /// What the shape starts from or swings around (Waveform's base); empty: see `source`.
     std::optional<double> base{};
-    /// Exact `int64_t` base for `ValueType::Enum` motions (inherited from prior line value or sample).
+    /// Exact `int64_t` base for `ValueType::Integer` and `ValueType::Enum` motions inherited from
+    /// the prior line value or ECU sample.
     std::optional<std::int64_t> exact_base{};
     BaseSource source = BaseSource::None;
 

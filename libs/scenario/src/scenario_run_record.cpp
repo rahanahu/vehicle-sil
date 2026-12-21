@@ -40,7 +40,6 @@ void ScenarioEngine::begin_failing_tail(SimTime at)
     to_send_.clear();
     motions_.clear();
     lines_->placed.clear();
-    lines_->motion_base_overflow.clear();
     lines_->active_motions.clear();
     sent_.clear();
     watches_.clear();

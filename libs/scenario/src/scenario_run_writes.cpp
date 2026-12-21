@@ -59,49 +59,26 @@ std::string range_text(const ScenarioVariable& v)
                                   : v.min ? "(" + text(*v.min, true) + " at least)" : std::string{};
 }
 
-/// Checks whether applying `line.overlay()` on an Integer variable at `at` stays within
-/// `[kMinWaveformInt, kMaxWaveformInt]`. Returns an actionable error message if out of bounds.
-std::optional<std::string> dither_int_range_error(const ScenarioVariable& v, const detail::Line& line, SimTime at,
-                                                  const std::optional<control::Value>& explicit_val = std::nullopt)
+enum class WriteViolation
 {
-    if (v.type != control::ValueType::Integer || !line.overlay())
+    None,
+    WaveformBaseRange,  ///< Direct integer `set` base is outside int32_t when a dither overlay is active
+    WaveformValueRange, ///< Quantized integer waveform/dither value is outside int32_t (or not representable as int64)
+    NonIntegerValue,    ///< Value for an Integer/Enum variable is not an int64_t
+    UnknownEnumItem,    ///< Enum int64_t value is not one of the declared items
+    DeclaredRange,      ///< Integer/Enum int64_t value is outside declared [min, max]
+};
+
+std::string overlay_location_text(const ScenarioOverlay* overlay)
+{
+    if (overlay == nullptr)
     {
-        return std::nullopt;
+        return {};
     }
-    std::optional<std::int64_t> base_i;
-    std::optional<double> num;
-    if (explicit_val)
-    {
-        if (const auto* iv = std::get_if<std::int64_t>(&*explicit_val))
-        {
-            base_i = *iv;
-        }
-        num = detail::number_of(*explicit_val);
-    }
-    else
-    {
-        num = line.number(at);
-        if (!line.motion() && line.base())
-        {
-            if (const auto* iv = std::get_if<std::int64_t>(&*line.base()))
-            {
-                base_i = *iv;
-            }
-        }
-    }
-    if (!num)
-    {
-        return std::nullopt;
-    }
-    const double combined = *num + line.overlay_delta(at);
-    if ((base_i && !detail::in_waveform_int_range(*base_i)) || !detail::in_waveform_int_range(combined))
-    {
-        const std::string shown = base_i ? std::to_string(*base_i) : value_text(control::Value{*num});
-        return "the dither of " + v.text + " cannot be applied to " + shown + " at " + ms_text(at) +
-               " ms: outside the supported integer waveform range (-2147483648 to 2147483647); "
-               "take the dither off before writing larger 64-bit integers";
-    }
-    return std::nullopt;
+    return " (" +
+           (overlay->file.empty() ? "line " + std::to_string(overlay->line)
+                                  : overlay->file + ":" + std::to_string(overlay->line)) +
+           ")";
 }
 
 } // namespace
@@ -136,9 +113,27 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
     // sent: a write after one that was refused at once leaves its step NotRun.
     bool omitted_overlay = false;
     bool usable_overlay = false;
+    // Exact int64_t direct-set base per candidate write (empty for motion-derived writes),
+    // preserved before overlay application so range checks and diagnostics never round via double.
+    std::vector<std::optional<std::int64_t>> exact_set_bases;
+    const auto line_set_int_base = [](const detail::Line& line) -> std::optional<std::int64_t> {
+        if (!line.motion() && line.base())
+        {
+            if (const auto* iv = std::get_if<std::int64_t>(&*line.base()))
+            {
+                return *iv;
+            }
+        }
+        return std::nullopt;
+    };
     if (write.grid)
     {
         // Its values were worked out when it was made (submit()).
+        exact_set_bases.reserve(write.writes.size());
+        for (const ScenarioWrite& w : write.writes)
+        {
+            exact_set_bases.push_back(line_set_int_base(lines_->lines[w.variable]));
+        }
     }
     else if (write.dither)
     {
@@ -146,38 +141,24 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
         // the dither the step put (none: the line's value alone). An input the scenario has put
         // nothing on yet is not written: its dither waits for the first set, ramp or wave.
         const std::vector<ScenarioOverlay>& overlays = scenario_.steps[write.step].overlays;
-        std::optional<std::pair<std::size_t, std::string>> dither_int_error;
         const auto check_overlay = [&](const ScenarioOverlay& overlay) {
-            if (dither_int_error || at_or_after_stop(overlay.variable))
+            if (at_or_after_stop(overlay.variable))
             {
-                if (at_or_after_stop(overlay.variable))
-                {
-                    omitted_overlay = true;
-                }
+                omitted_overlay = true;
                 return;
             }
             usable_overlay = true;
             const detail::Line& line = lines_->lines[overlay.variable];
-            if (auto err = dither_int_range_error(scenario_.variables[overlay.variable], line, write.at))
-            {
-                dither_int_error = std::pair{overlay.variable, std::move(*err)};
-                return;
-            }
             if (const auto value = line.written_value(write.at))
             {
                 write.writes.push_back(ScenarioWrite{overlay.variable, *value});
                 write.bases.push_back(*line.number(write.at));
+                exact_set_bases.push_back(line_set_int_base(line));
             }
         };
         for_each_overlay(overlays, write.parts, [&](std::size_t, const ScenarioOverlay& overlay) {
             check_overlay(overlay);
         });
-        if (dither_int_error)
-        {
-            return fail_step_write(unchecked, write.step, write.at, dither_int_error->first,
-                                   "dithered value is outside the supported integer waveform range",
-                                   std::move(dither_int_error->second));
-        }
         if (write.writes.empty())
         {
             if (!usable_overlay)
@@ -198,13 +179,37 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
     else if (write.motion)
     {
         // The motion's value at this time. It was put on its line before the writes of its
-        // first time went out (place()); without a base it fails here, at its first write.
+        // first time went out (place()); without a valid base it fails here, at its first write.
         const Motion& motion = motions_[*write.motion];
         const ScenarioVariable& v = scenario_.variables[motion.motion.variable];
         const std::optional<detail::LineMotion>& placed = lines_->placed[*write.motion];
         if (!placed || !placed->has_value())
         {
             const std::string kind = step_kind_name(scenario_.steps[write.step].kind);
+            if (placed && placed->exact_base)
+            {
+                const std::string base_str = std::to_string(*placed->exact_base);
+                const std::string reason =
+                    "base " + base_str + " is outside the supported integer waveform range (-2147483648 to 2147483647)";
+                return fail_step_write(
+                    unchecked, write.step, write.at, motion.motion.variable, reason,
+                    "the " + kind + " of " + v.text + " at " + ms_text(write.at) + " ms cannot start from base " +
+                        base_str +
+                        ": outside the supported integer waveform range (-2147483648 to 2147483647); command not sent "
+                        "(use set for larger 64-bit integers, or " +
+                        motion.motion.hint + ")",
+                    control::Value{*placed->exact_base});
+            }
+            if (placed && (placed->source == detail::BaseSource::Line || placed->source == detail::BaseSource::Sample))
+            {
+                const std::string from_where = placed->source == detail::BaseSource::Sample ? "ECU sample" : "line";
+                const std::string expected_type = v.type == control::ValueType::Enum ? "enum" : "integer";
+                const std::string reason = "inherited base from " + from_where + " has the wrong type for " + expected_type;
+                return fail_step_write(
+                    unchecked, write.step, write.at, motion.motion.variable, reason,
+                    "the " + kind + " of " + v.text + " at " + ms_text(write.at) + " ms cannot start: " + reason +
+                        "; command not sent (" + motion.motion.hint + ")");
+            }
             const Variable& var = variables_[motion.motion.variable];
             const std::string& peer = scenario_.participants[v.participant].name;
             return fail_step_write(
@@ -218,58 +223,22 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
                     : "the " + kind + " of " + v.text + " has no value to start from: no sample of its ECU has arrived before " +
                           ms_text(write.at) + " ms and the scenario has not written it; " + motion.motion.hint);
         }
-        if (const auto bad = lines_->motion_base_overflow.find(*write.motion);
-            bad != lines_->motion_base_overflow.end())
-        {
-            const std::string kind = step_kind_name(scenario_.steps[write.step].kind);
-            return fail_step_write(
-                unchecked, write.step, write.at, motion.motion.variable,
-                "base value " + std::to_string(bad->second) + " is outside the supported integer waveform range",
-                "the " + kind + " of " + v.text + " cannot start from " + std::to_string(bad->second) +
-                    ": outside the supported integer waveform range (-2147483648 to 2147483647); "
-                    "use set for larger 64-bit integers, or " +
-                    motion.motion.hint);
-        }
         const double number = detail::motion_number(*placed, write.at);
         const detail::Line& line = lines_->lines[motion.motion.variable];
-        if (v.type == control::ValueType::Integer)
-        {
-            const double combined = line.overlay() ? number + line.overlay_delta(write.at) : number;
-            if (!detail::in_waveform_int_range(combined))
-            {
-                const std::string kind = step_kind_name(scenario_.steps[write.step].kind);
-                return fail_step_write(
-                    unchecked, write.step, write.at, motion.motion.variable,
-                    "waveform value is outside the supported integer waveform range",
-                    "the " + kind + " of " + v.text + " reached " + value_text(control::Value{combined}) + " at " +
-                        ms_text(write.at) +
-                        " ms: outside the supported integer waveform range (-2147483648 to 2147483647); "
-                        "use set for larger 64-bit integers");
-            }
-        }
         const control::Value written =
             line.overlay() ? line.written(number, write.at) : detail::motion_value(*placed, write.at);
         write.writes.push_back(ScenarioWrite{motion.motion.variable, written});
         write.bases.push_back(number);
+        exact_set_bases.push_back(std::nullopt);
     }
     else
     {
         // A set: its value, with what is on top of the line at this time (written()).
-        for (const ScenarioWrite& w : write.writes)
-        {
-            if (at_or_after_stop(w.variable))
-            {
-                continue;
-            }
-            if (auto err =
-                    dither_int_range_error(scenario_.variables[w.variable], lines_->lines[w.variable], write.at, w.value))
-            {
-                return fail_step_write(unchecked, write.step, write.at, w.variable,
-                                       "dithered value is outside the supported integer waveform range", std::move(*err));
-            }
-        }
+        exact_set_bases.reserve(write.writes.size());
         for (ScenarioWrite& w : write.writes)
         {
+            const auto* iv = std::get_if<std::int64_t>(&w.value);
+            exact_set_bases.push_back(iv != nullptr ? std::optional<std::int64_t>{*iv} : std::nullopt);
             write.bases.push_back(detail::number_of(w.value));
             w.value = lines_->lines[w.variable].written(w.value, write.at);
         }
@@ -280,12 +249,14 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
     {
         std::vector<ScenarioWrite> before_stop;
         std::vector<double> before_stop_bases;
+        std::vector<std::optional<std::int64_t>> before_stop_exact_bases;
         for (std::size_t i = 0; i < write.writes.size(); ++i)
         {
             if (!at_or_after_stop(write.writes[i].variable))
             {
                 before_stop.push_back(std::move(write.writes[i]));
                 before_stop_bases.push_back(write.bases[i]);
+                before_stop_exact_bases.push_back(exact_set_bases[i]);
             }
         }
         if (before_stop.empty())
@@ -300,6 +271,146 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
         }
         write.writes = std::move(before_stop);
         write.bases = std::move(before_stop_bases);
+        exact_set_bases = std::move(before_stop_exact_bases);
+    }
+    // Single pre-send validation gate: check every candidate item in this command after stop_at_
+    // filtering and before recording or sending any item.
+    for (std::size_t i = 0; i < write.writes.size(); ++i)
+    {
+        const ScenarioWrite& w = write.writes[i];
+        const ScenarioVariable& v = scenario_.variables[w.variable];
+        if (v.type != control::ValueType::Integer && v.type != control::ValueType::Enum)
+        {
+            continue;
+        }
+        const detail::Line& line = lines_->lines[w.variable];
+        const auto* iv = std::get_if<std::int64_t>(&w.value);
+        const bool is_integer = (v.type == control::ValueType::Integer);
+        const bool is_enum = (v.type == control::ValueType::Enum);
+        const bool has_overlay = static_cast<bool>(line.overlay());
+        // Pure int64 set re-sent by `dither: none` when `!line.motion()` is NOT restricted to int32_t.
+        const bool is_waveform_write =
+            is_integer && (write.motion.has_value() || has_overlay || (write.dither && line.motion().has_value()));
+        const bool is_set_with_overlay =
+            is_integer && has_overlay && !write.motion.has_value() && (!(write.grid || write.dither) || !line.motion().has_value());
+
+        WriteViolation violation = WriteViolation::None;
+        if (is_set_with_overlay)
+        {
+            const bool bad_set_base = exact_set_bases[i] ? !detail::in_waveform_int_range(*exact_set_bases[i])
+                                                         : !detail::in_waveform_int_range(write.bases[i]);
+            if (bad_set_base)
+            {
+                violation = WriteViolation::WaveformBaseRange;
+            }
+        }
+        if (violation == WriteViolation::None && is_waveform_write && (!iv || !detail::in_waveform_int_range(*iv)))
+        {
+            violation = WriteViolation::WaveformValueRange;
+        }
+        if (violation == WriteViolation::None && !iv)
+        {
+            violation = WriteViolation::NonIntegerValue;
+        }
+        if (violation == WriteViolation::None && is_enum &&
+            std::none_of(v.items.begin(), v.items.end(), [iv](const control::EnumItem& e) { return e.value == *iv; }))
+        {
+            violation = WriteViolation::UnknownEnumItem;
+        }
+        if (violation == WriteViolation::None && !control::integer_in_range(*iv, v.min, v.max))
+        {
+            violation = WriteViolation::DeclaredRange;
+        }
+        if (violation == WriteViolation::None)
+        {
+            continue;
+        }
+
+        const ScenarioOverlay* dither_source = (write.grid || has_overlay) ? lines_->dither[w.variable] : nullptr;
+        const std::string dither_loc = overlay_location_text(dither_source);
+        const std::string not_sent =
+            write.writes.size() > 1
+                ? "; command not sent (none of the " + std::to_string(write.writes.size()) +
+                      " writes in this command was sent)"
+                : "; command not sent";
+        std::string reason;
+        std::string message;
+        std::optional<control::Value> failed_value;
+        switch (violation)
+        {
+        case WriteViolation::WaveformBaseRange:
+        {
+            const std::string base_str =
+                exact_set_bases[i] ? std::to_string(*exact_set_bases[i]) : value_text(control::Value{write.bases[i]});
+            if (exact_set_bases[i])
+            {
+                failed_value = control::Value{*exact_set_bases[i]};
+            }
+            reason = "dither base " + base_str +
+                     " is outside the supported integer waveform range (-2147483648 to 2147483647)";
+            message = "the dither of " + v.text + dither_loc + " at " + ms_text(write.at) +
+                      " ms cannot be applied to base " + base_str +
+                      ": outside the supported integer waveform range (-2147483648 to 2147483647)" + not_sent +
+                      " (take the dither off before writing larger 64-bit integers)";
+            break;
+        }
+        case WriteViolation::WaveformValueRange:
+        {
+            const std::string val_str = iv != nullptr ? std::to_string(*iv) : value_text(w.value);
+            if (iv != nullptr)
+            {
+                failed_value = control::Value{*iv};
+            }
+            const std::string subject = has_overlay ? "combined value " + val_str : "waveform value " + val_str;
+            reason = subject + " is outside the supported integer waveform range (-2147483648 to 2147483647)";
+            message = (has_overlay ? "the dither of " : "") + v.text + dither_loc + " at " + ms_text(write.at) +
+                      " ms: " + subject +
+                      " is outside the supported integer waveform range (-2147483648 to 2147483647)" + not_sent;
+            break;
+        }
+        case WriteViolation::NonIntegerValue:
+        {
+            reason = "value " + value_text(w.value) + " cannot be represented as a 64-bit integer";
+            message = v.text + dither_loc + " at " + ms_text(write.at) + " ms: " + reason + not_sent;
+            break;
+        }
+        case WriteViolation::UnknownEnumItem:
+        {
+            failed_value = control::Value{*iv};
+            reason = "value " + std::to_string(*iv) + " is not a declared enum item";
+            message = v.text + " at " + ms_text(write.at) + " ms: " + reason + not_sent;
+            break;
+        }
+        case WriteViolation::DeclaredRange:
+        {
+            failed_value = control::Value{*iv};
+            const std::string range = range_text(v);
+            const bool above = v.max && !control::integer_in_range(*iv, std::nullopt, v.max);
+            const bool below = v.min && !control::integer_in_range(*iv, v.min, std::nullopt);
+            const std::string dir = above ? "above" : below ? "below" : "outside";
+            const std::string val_kind = has_overlay ? "combined value " : (write.motion ? "waveform value " : "value ");
+            reason = val_kind + value_text(w.value, &v) + " is " + dir + " its range " + range;
+            message = (has_overlay ? "the dither of " : "") + v.text + dither_loc + " at " + ms_text(write.at) +
+                      " ms: " + reason + not_sent;
+            break;
+        }
+        case WriteViolation::None:
+            break;
+        }
+        if (!write.grid)
+        {
+            return fail_step_write(unchecked, write.step, write.at, w.variable, std::move(reason), std::move(message),
+                                   std::move(failed_value));
+        }
+        if (taken_at_once(unchecked))
+        {
+            TimelineFailure failure;
+            failure.writes.push_back(TimelineFailedWrite{w.variable, write.at, std::move(failed_value), std::nullopt,
+                                                         false, std::move(reason)});
+            failure.write = 0;
+            fail_grid_write(write.at, std::move(message), std::move(failure), lines_->dither[w.variable]);
+        }
+        return false;
     }
     std::vector<control::PeerWrite> out;
     for (std::size_t i = 0; i < write.writes.size(); ++i)
@@ -564,19 +675,6 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
                 {
                     continue;
                 }
-                if (auto err = dither_int_range_error(scenario_.variables[v], line, t))
-                {
-                    if (taken_at_once(unchecked))
-                    {
-                        TimelineFailure failure;
-                        failure.writes.push_back(TimelineFailedWrite{
-                            v, t, std::nullopt, std::nullopt, false,
-                            "dithered value is outside the supported integer waveform range"});
-                        failure.write = 0;
-                        fail_grid_write(t, std::move(*err), std::move(failure), lines_->dither[v]);
-                    }
-                    return;
-                }
                 if (const auto value = line.written_value(t))
                 {
                     write.writes.push_back(ScenarioWrite{v, *value});
@@ -693,14 +791,16 @@ void ScenarioEngine::fail_grid(const Write& write, const control::OperationResul
 }
 
 bool ScenarioEngine::fail_step_write(std::size_t unchecked, std::size_t step, SimTime at, std::size_t variable,
-                                     std::string reason, std::string message)
+                                     std::string reason, std::string message,
+                                     std::optional<control::Value> failed_value)
 {
     if (!taken_at_once(unchecked))
     {
         return false;
     }
     TimelineFailure failure;
-    failure.writes.push_back(TimelineFailedWrite{variable, at, std::nullopt, std::nullopt, false, std::move(reason)});
+    failure.writes.push_back(
+        TimelineFailedWrite{variable, at, std::move(failed_value), std::nullopt, false, std::move(reason)});
     failure.write = 0;
     fail(step, at, "scenario-write", std::move(message), std::move(failure));
     return false;
@@ -793,23 +893,6 @@ void ScenarioEngine::place(const Write& write)
     {
         return;
     }
-    // Guard Integer motions inheriting an out-of-range int64_t base from the line or ECU sample.
-    std::optional<std::int64_t> bad_int_base;
-    if (scenario_.variables[v].type == control::ValueType::Integer && motion.motion.shape->uses_base() &&
-        !motion.motion.base)
-    {
-        const std::optional<control::Value> inherited =
-            lines_->lines[v].value(write.at) ? lines_->lines[v].value(write.at) : variables_[v].value;
-        if (inherited)
-        {
-            if (const auto* iv = std::get_if<std::int64_t>(&*inherited);
-                iv != nullptr && !detail::in_waveform_int_range(*iv))
-            {
-                bad_int_base = *iv;
-                lines_->motion_base_overflow[*write.motion] = *iv;
-            }
-        }
-    }
     // A sample only if the scenario has put nothing on the line yet: the latest looked at.
     const detail::LineMotion& placed =
         lines_->lines[v].move(write.at, motion.motion.shape, std::chrono::milliseconds(motion.motion.length_ms),
@@ -821,11 +904,7 @@ void ScenarioEngine::place(const Write& write)
         // what the line or the sample had as the variable's type has it.
         const control::ValueType type = scenario_.variables[v].type;
         std::optional<control::Value> base;
-        if (bad_int_base)
-        {
-            base = control::Value{*bad_int_base};
-        }
-        else if (placed.exact_base && type == control::ValueType::Enum)
+        if (placed.exact_base)
         {
             base = control::Value{*placed.exact_base};
         }

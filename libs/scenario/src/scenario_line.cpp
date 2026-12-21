@@ -114,31 +114,28 @@ const LineMotion& Line::move(SimTime t, std::shared_ptr<const Waveform> shape, S
     {
         motion.source = BaseSource::None;
     }
-    else if (before)
+    else if (before || sample)
     {
         // Where the scenario left the variable, whatever the samples since say (another writer
-        // does not move the start).
-        motion.base = number_of(*before);
-        if (type_ == control::ValueType::Enum)
+        // does not move the start); otherwise the latest ECU sample.
+        const control::Value& input = before ? *before : *sample;
+        if (type_ == control::ValueType::Integer || type_ == control::ValueType::Enum)
         {
-            if (const auto* iv = std::get_if<std::int64_t>(&*before))
+            if (const auto* iv = std::get_if<std::int64_t>(&input))
             {
                 motion.exact_base = *iv;
             }
         }
-        motion.source = BaseSource::Line;
-    }
-    else if (sample)
-    {
-        motion.base = number_of(*sample);
-        if (type_ == control::ValueType::Enum)
+        // An invalid inherited origin (out-of-int32 Integer or type-mismatched Integer/Enum)
+        // must never become an evaluable motion or leak into same-time operations reading the line.
+        const bool valid_integer_base =
+            type_ != control::ValueType::Integer || (motion.exact_base && in_waveform_int_range(*motion.exact_base));
+        const bool valid_enum_base = type_ != control::ValueType::Enum || motion.exact_base.has_value();
+        if (valid_integer_base && valid_enum_base)
         {
-            if (const auto* iv = std::get_if<std::int64_t>(&*sample))
-            {
-                motion.exact_base = *iv;
-            }
+            motion.base = number_of(input);
         }
-        motion.source = BaseSource::Sample;
+        motion.source = before ? BaseSource::Line : BaseSource::Sample;
     }
     base_ = before;
     placed_ = t;
