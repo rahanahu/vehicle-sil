@@ -111,6 +111,12 @@ inline bool is_decimal_integer_text(std::string_view text) noexcept
 /// With one decimal at most: "33.3".
 inline std::string rounded_text(double value) { return number_text(std::round(value * 10.0) / 10.0); }
 
+/// Formats a level value preserving all digits of an exact `int64_t` when available.
+inline std::string level_text(double number, const std::optional<std::int64_t>& exact)
+{
+    return exact ? std::to_string(*exact) : number_text(number);
+}
+
 /// For a key in whole milliseconds: the first that is not shorter than `d`.
 inline std::string whole_ms(SimDuration d) { return std::to_string((d.count() + 999'999) / 1'000'000); }
 

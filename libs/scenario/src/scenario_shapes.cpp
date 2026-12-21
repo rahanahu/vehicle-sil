@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/scenario/detail/scenario_shapes.hpp"
+#include "vehicle_sil/control/range.hpp"
 #include "vehicle_sil/scenario/detail/scenario_line.hpp"
 
 #include <algorithm>
@@ -11,65 +12,138 @@ namespace vehicle_sil::scenario::detail {
 
 namespace {
 
-inline constexpr std::int64_t kSafeIntDouble = std::int64_t{1} << 51;
-inline constexpr double kTwoPow64 = 18446744073709551616.0; // 2^64
-
-[[nodiscard]] bool exact_pair_safe_in_double(std::int64_t a, std::int64_t b) noexcept
+[[nodiscard]] bool exact_pair_safe_in_double(std::int64_t a, std::int64_t b, double overlay_delta) noexcept
 {
-    return a > -kSafeIntDouble && a < kSafeIntDouble && b > -kSafeIntDouble && b < kSafeIntDouble;
+    return a > -kExactDoubleFastPath && a < kExactDoubleFastPath &&
+           b > -kExactDoubleFastPath && b < kExactDoubleFastPath &&
+           std::fabs(overlay_delta) < static_cast<double>(kExactDoubleFastPath);
 }
 
-/// Overflow-free integer linear interpolation strictly within `[min(a, b), max(a, b)]`
-/// matching `value_of_type()` halves-away-from-zero rounding.
-[[nodiscard]] std::int64_t lerp_exact_int64(std::int64_t a, std::int64_t b, double share) noexcept
+[[nodiscard]] std::optional<control::Value> exact_with_overlay(std::optional<std::int64_t> value,
+                                                               double overlay_delta) noexcept
 {
-    if (a == b || !(share > 0.0))
+    if (!value)
     {
-        return a;
+        return std::nullopt;
+    }
+    if (overlay_delta == 0.0)
+    {
+        return control::Value{*value};
+    }
+    return add_exact_int64_or_overflow(*value, overlay_delta);
+}
+
+/// Overflow-free integer linear interpolation with `extra` (fractional endpoint contribution plus
+/// overlay delta) folded into a single rounding step matching `value_of_type()`.
+[[nodiscard]] control::Value lerp_exact_int64_with_delta(std::int64_t a, std::int64_t b, double share,
+                                                         double extra) noexcept
+{
+    if (!std::isfinite(extra))
+    {
+        return control::Value{extra};
+    }
+    if (!std::isfinite(share))
+    {
+        return control::Value{share};
+    }
+    if (a == b || share <= 0.0)
+    {
+        return add_exact_int64_or_overflow(a, extra);
     }
     if (share >= 1.0)
     {
-        return b;
+        return add_exact_int64_or_overflow(b, extra);
     }
     const bool up = b > a;
     const auto ua = static_cast<std::uint64_t>(a);
     const auto ub = static_cast<std::uint64_t>(b);
     const std::uint64_t dist = up ? (ub - ua) : (ua - ub);
-    double d_step = static_cast<double>(dist) * share;
-    if (d_step < 0x1p22)
+    const double d_step = static_cast<double>(dist) * share;
+    if (!std::isfinite(d_step) || d_step >= kTwoPow64)
     {
-        d_step = std::round(d_step * 0x1p30) * 0x1p-30;
+        return add_exact_int64_or_overflow(b, extra);
     }
-    std::uint64_t step = 0;
-    if (d_step < 0x1p52)
+    const double fl = std::floor(d_step);
+    const auto fl_u = static_cast<std::uint64_t>(fl);
+    if (fl_u >= dist)
     {
-        const double fl = std::floor(d_step);
-        const auto fl_u = static_cast<std::uint64_t>(fl);
-        if (d_step - fl == 0.5)
+        return add_exact_int64_or_overflow(b, extra);
+    }
+    const auto base_i = static_cast<std::int64_t>(up ? (ua + fl_u) : (ua - fl_u));
+    const double frac = d_step - fl;
+    const double signed_frac = up ? frac : -frac;
+    return add_exact_int64_or_overflow(base_i, signed_frac + extra);
+}
+
+/// Exact or mixed (one exact `int64_t` + one finite `double` in `[-2^63, 2^63)`) linear
+/// interpolation with `overlay_delta` folded in before rounding. Returns std::nullopt when neither
+/// endpoint is exact or when both integer parts and `overlay_delta` lie inside the double fast path.
+[[nodiscard]] std::optional<control::Value> lerp_mixed_exact_int64(
+    std::optional<double> a_num, std::optional<std::int64_t> a_exact,
+    double b_num, std::optional<std::int64_t> b_exact,
+    double share, double overlay_delta) noexcept
+{
+    if (!a_exact && !b_exact)
+    {
+        return std::nullopt;
+    }
+    if (a_exact && b_exact)
+    {
+        if (exact_pair_safe_in_double(*a_exact, *b_exact, overlay_delta))
         {
-            if (up)
-            {
-                const auto at = static_cast<std::int64_t>(ua + std::min(dist, fl_u));
-                step = at >= 0 ? fl_u + 1 : fl_u;
-            }
-            else
-            {
-                const auto at = static_cast<std::int64_t>(ua - std::min(dist, fl_u));
-                step = at <= 0 ? fl_u + 1 : fl_u;
-            }
+            return std::nullopt;
         }
-        else
-        {
-            step = static_cast<std::uint64_t>(std::round(d_step));
-        }
+        return lerp_exact_int64_with_delta(*a_exact, *b_exact, share, overlay_delta);
     }
-    else
+    if (!std::isfinite(share))
     {
-        const double rounded = std::round(d_step);
-        step = (!std::isfinite(rounded) || rounded >= kTwoPow64) ? dist : static_cast<std::uint64_t>(rounded);
+        return control::Value{share};
     }
-    step = std::min(step, dist);
-    return static_cast<std::int64_t>(up ? (ua + step) : (ua - step));
+    if (share <= 0.0 && a_exact)
+    {
+        return exact_with_overlay(a_exact, overlay_delta);
+    }
+    if (share >= 1.0 && b_exact)
+    {
+        return exact_with_overlay(b_exact, overlay_delta);
+    }
+    const auto split_double = [](double v, std::int64_t& i_out, double& frac_out) noexcept -> bool {
+        if (!std::isfinite(v) || v < -control::kTwoPow63 || v >= control::kTwoPow63)
+        {
+            return false;
+        }
+        const double t = std::trunc(v);
+        i_out = static_cast<std::int64_t>(t);
+        frac_out = v - t;
+        return true;
+    };
+    std::int64_t a_i = 0;
+    double a_frac = 0.0;
+    if (a_exact)
+    {
+        a_i = *a_exact;
+    }
+    else if (!a_num || !split_double(*a_num, a_i, a_frac))
+    {
+        return std::nullopt;
+    }
+    std::int64_t b_i = 0;
+    double b_frac = 0.0;
+    if (b_exact)
+    {
+        b_i = *b_exact;
+    }
+    else if (!split_double(b_num, b_i, b_frac))
+    {
+        return std::nullopt;
+    }
+    if (exact_pair_safe_in_double(a_i, b_i, overlay_delta))
+    {
+        return std::nullopt;
+    }
+    const double clamped = share <= 0.0 ? 0.0 : (share >= 1.0 ? 1.0 : share);
+    const double extra = a_frac * (1.0 - clamped) + b_frac * clamped + overlay_delta;
+    return lerp_exact_int64_with_delta(a_i, b_i, clamped, extra);
 }
 
 class Ramp final : public Waveform
@@ -84,32 +158,25 @@ public:
         return base + (to_ - base) * share;
     }
     double end(double) const override { return to_; }
-    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base) const override
+    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base,
+                                              double overlay_delta, std::optional<double> base_num) const override
     {
         if (t <= SimDuration::zero())
         {
-            return base ? std::optional<control::Value>{control::Value{*base}} : std::nullopt;
+            return exact_with_overlay(base, overlay_delta);
         }
         if (t >= length_)
         {
-            return exact_to_ ? std::optional<control::Value>{control::Value{*exact_to_}} : std::nullopt;
-        }
-        if (!base || !exact_to_)
-        {
-            return std::nullopt;
-        }
-        if (*base == *exact_to_)
-        {
-            return control::Value{*base};
-        }
-        if (exact_pair_safe_in_double(*base, *exact_to_))
-        {
-            return std::nullopt;
+            return exact_with_overlay(exact_to_, overlay_delta);
         }
         const double share = static_cast<double>(t.count()) / static_cast<double>(length_.count());
-        return control::Value{lerp_exact_int64(*base, *exact_to_, share)};
+        return lerp_mixed_exact_int64(base_num, base, to_, exact_to_, share, overlay_delta);
     }
-    std::optional<std::int64_t> exact_end(std::optional<std::int64_t>) const override { return exact_to_; }
+    std::optional<control::Value> exact_end(std::optional<std::int64_t>, double overlay_delta,
+                                            std::optional<double>) const override
+    {
+        return exact_with_overlay(exact_to_, overlay_delta);
+    }
 
 private:
     double to_;
@@ -126,25 +193,21 @@ public:
 
     double value(SimDuration t, double base) const override { return base + amplitude_ * factor_(t); }
     double end(double base) const override { return base; }
-    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base) const override
+    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base,
+                                              double overlay_delta, std::optional<double>) const override
     {
         if (!base)
         {
             return std::nullopt;
         }
-        const double delta = amplitude_ * factor_(t);
-        if (delta == 0.0)
-        {
-            return control::Value{*base};
-        }
-        if (*base > -kSafeIntDouble && *base < kSafeIntDouble &&
-            std::fabs(delta) < static_cast<double>(kSafeIntDouble))
-        {
-            return std::nullopt;
-        }
-        return add_exact_int64_or_overflow(*base, delta);
+        const double total_delta = amplitude_ * factor_(t) + overlay_delta;
+        return add_exact_int64_or_overflow(*base, total_delta);
     }
-    std::optional<std::int64_t> exact_end(std::optional<std::int64_t> base) const override { return base; }
+    std::optional<control::Value> exact_end(std::optional<std::int64_t> base, double overlay_delta,
+                                            std::optional<double>) const override
+    {
+        return exact_with_overlay(base, overlay_delta);
+    }
 
 private:
     double amplitude_;
@@ -164,11 +227,16 @@ public:
 
     double value(SimDuration, double) const override { return value_; }
     double end(double base) const override { return base; }
-    std::optional<control::Value> exact_value(SimDuration, std::optional<std::int64_t>) const override
+    std::optional<control::Value> exact_value(SimDuration, std::optional<std::int64_t>, double overlay_delta,
+                                              std::optional<double>) const override
     {
-        return exact_value_ ? std::optional<control::Value>{control::Value{*exact_value_}} : std::nullopt;
+        return exact_with_overlay(exact_value_, overlay_delta);
     }
-    std::optional<std::int64_t> exact_end(std::optional<std::int64_t> base) const override { return base; }
+    std::optional<control::Value> exact_end(std::optional<std::int64_t> base, double overlay_delta,
+                                            std::optional<double>) const override
+    {
+        return exact_with_overlay(base, overlay_delta);
+    }
 
 private:
     double value_;
@@ -188,12 +256,17 @@ public:
     }
     double end(double) const override { return low_; }
     bool uses_base() const override { return false; }
-    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t>) const override
+    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t>, double overlay_delta,
+                                              std::optional<double>) const override
     {
         const auto chosen = signal::square(t, periodic_.period, duty_, periodic_.phase_deg) ? exact_high_ : exact_low_;
-        return chosen ? std::optional<control::Value>{control::Value{*chosen}} : std::nullopt;
+        return exact_with_overlay(chosen, overlay_delta);
     }
-    std::optional<std::int64_t> exact_end(std::optional<std::int64_t>) const override { return exact_low_; }
+    std::optional<control::Value> exact_end(std::optional<std::int64_t>, double overlay_delta,
+                                            std::optional<double>) const override
+    {
+        return exact_with_overlay(exact_low_, overlay_delta);
+    }
 
 private:
     double low_;
@@ -212,40 +285,36 @@ public:
 
     double value(SimDuration t, double base) const override { return base + (to_ - base) * signal::lag(t, tau_); }
     double end(double base) const override { return settle_ ? to_ : value(length_, base); }
-    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base) const override
+    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base,
+                                              double overlay_delta, std::optional<double> base_num) const override
     {
-        const auto exact = eval_exact(t, base);
-        return exact ? std::optional<control::Value>{control::Value{*exact}} : std::nullopt;
+        return eval_exact(t, base, overlay_delta, base_num);
     }
-    std::optional<std::int64_t> exact_end(std::optional<std::int64_t> base) const override
+    std::optional<control::Value> exact_end(std::optional<std::int64_t> base, double overlay_delta,
+                                            std::optional<double> base_num) const override
     {
-        return settle_ ? exact_to_ : eval_exact(length_, base);
+        return settle_ ? exact_with_overlay(exact_to_, overlay_delta)
+                       : eval_exact(length_, base, overlay_delta, base_num);
     }
 
 private:
-    std::optional<std::int64_t> eval_exact(SimDuration t, std::optional<std::int64_t> base) const
+    std::optional<control::Value> eval_exact(SimDuration t, std::optional<std::int64_t> base,
+                                             double overlay_delta, std::optional<double> base_num) const
     {
         if (tau_ <= SimDuration::zero())
         {
-            return exact_to_;
+            return exact_with_overlay(exact_to_, overlay_delta);
         }
-        if (t == SimDuration::zero())
+        if (t <= SimDuration::zero())
         {
-            return base;
+            return exact_with_overlay(base, overlay_delta);
         }
-        if (!base || !exact_to_)
+        const double share = signal::lag(t, tau_);
+        if (share >= 1.0 && exact_to_)
         {
-            return std::nullopt;
+            return exact_with_overlay(exact_to_, overlay_delta);
         }
-        if (*base == *exact_to_)
-        {
-            return *base;
-        }
-        if (exact_pair_safe_in_double(*base, *exact_to_))
-        {
-            return std::nullopt;
-        }
-        return lerp_exact_int64(*base, *exact_to_, signal::lag(t, tau_));
+        return lerp_mixed_exact_int64(base_num, base, to_, exact_to_, share, overlay_delta);
     }
 
     double to_;
@@ -263,12 +332,17 @@ public:
 
     double value(SimDuration t, double base) const override { return signal::chatter(t, interval_, seed_) ? to_ : base; }
     double end(double) const override { return to_; }
-    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base) const override
+    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base,
+                                              double overlay_delta, std::optional<double>) const override
     {
         const auto chosen = signal::chatter(t, interval_, seed_) ? exact_to_ : base;
-        return chosen ? std::optional<control::Value>{control::Value{*chosen}} : std::nullopt;
+        return exact_with_overlay(chosen, overlay_delta);
     }
-    std::optional<std::int64_t> exact_end(std::optional<std::int64_t>) const override { return exact_to_; }
+    std::optional<control::Value> exact_end(std::optional<std::int64_t>, double overlay_delta,
+                                            std::optional<double>) const override
+    {
+        return exact_with_overlay(exact_to_, overlay_delta);
+    }
 
 private:
     double to_;
@@ -289,62 +363,56 @@ public:
     }
     double end(double base) const override { return points_.empty() ? base : points_.back().value; }
     bool uses_base() const override { return points_.empty() || points_.front().time > SimDuration::zero(); }
-    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base) const override
+    std::optional<control::Value> exact_value(SimDuration t, std::optional<std::int64_t> base,
+                                              double overlay_delta, std::optional<double> base_num) const override
     {
         if (points_.empty())
         {
-            return base ? std::optional<control::Value>{control::Value{*base}} : std::nullopt;
+            return exact_with_overlay(base, overlay_delta);
         }
-        const auto wrap = [](std::optional<std::int64_t> v) -> std::optional<control::Value> {
-            return v ? std::optional<control::Value>{control::Value{*v}} : std::nullopt;
-        };
         if (hold_)
         {
             const auto next = std::upper_bound(points_.begin(), points_.end(), t,
                                                [](SimDuration time, const signal::Point& p) { return time < p.time; });
             if (next == points_.begin())
             {
-                return wrap(base);
+                return exact_with_overlay(base, overlay_delta);
             }
-            return wrap(exact_at(static_cast<std::size_t>((next - 1) - points_.begin())));
+            return exact_with_overlay(exact_at(static_cast<std::size_t>((next - 1) - points_.begin())), overlay_delta);
         }
         if (t >= points_.back().time)
         {
-            return wrap(exact_at(points_.size() - 1));
+            return exact_with_overlay(exact_at(points_.size() - 1), overlay_delta);
         }
         const auto next = std::upper_bound(points_.begin(), points_.end(), t,
                                            [](SimDuration time, const signal::Point& p) { return time < p.time; });
         const auto next_idx = static_cast<std::size_t>(next - points_.begin());
         const SimDuration a_time = next == points_.begin() ? SimDuration::zero() : points_[next_idx - 1].time;
+        const std::optional<double> a_num =
+            next == points_.begin() ? base_num : std::optional<double>{points_[next_idx - 1].value};
         const std::optional<std::int64_t> a_exact = next == points_.begin() ? base : exact_at(next_idx - 1);
         const SimDuration b_time = points_[next_idx].time;
+        const double b_num = points_[next_idx].value;
         const std::optional<std::int64_t> b_exact = exact_at(next_idx);
         if (b_time <= a_time)
         {
-            return wrap(b_exact);
+            return exact_with_overlay(b_exact, overlay_delta);
         }
         if (t == a_time)
         {
-            return wrap(a_exact);
+            return exact_with_overlay(a_exact, overlay_delta);
         }
-        if (t < a_time || !a_exact || !b_exact)
-        {
-            return std::nullopt;
-        }
-        if (*a_exact == *b_exact)
-        {
-            return control::Value{*a_exact};
-        }
-        if (exact_pair_safe_in_double(*a_exact, *b_exact))
+        if (t < a_time)
         {
             return std::nullopt;
         }
         const double share = static_cast<double>((t - a_time).count()) / static_cast<double>((b_time - a_time).count());
-        return control::Value{lerp_exact_int64(*a_exact, *b_exact, share)};
+        return lerp_mixed_exact_int64(a_num, a_exact, b_num, b_exact, share, overlay_delta);
     }
-    std::optional<std::int64_t> exact_end(std::optional<std::int64_t> base) const override
+    std::optional<control::Value> exact_end(std::optional<std::int64_t> base, double overlay_delta,
+                                            std::optional<double>) const override
     {
-        return points_.empty() ? base : exact_at(points_.size() - 1);
+        return exact_with_overlay(points_.empty() ? base : exact_at(points_.size() - 1), overlay_delta);
     }
 
 private:

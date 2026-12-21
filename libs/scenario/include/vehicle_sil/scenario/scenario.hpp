@@ -142,21 +142,32 @@ public:
     [[nodiscard]] virtual double end(double base) const = 0;
     /// Whether value() or end() looks at `base`: if so, the step fails when no value is known.
     [[nodiscard]] virtual bool uses_base() const { return true; }
-    /// Optional exact evaluation for integer/enum motions at `t`. Returns std::nullopt to fall
-    /// back to `value(t, base)` + `detail::value_of_type()`. May return an out-of-range `double`
-    /// when an exact integer addition overflows `int64_t`, so `Agent` rejects without saturating.
-    [[nodiscard]] virtual std::optional<control::Value> exact_value(SimDuration t,
-                                                                    std::optional<std::int64_t> base) const
+    /// Optional exact evaluation for integer/enum motions at `t`, with an optional `overlay_delta`
+    /// folded in before rounding (so overlays never double-round or cancel overflow sentinels).
+    /// `base_num` carries the motion's numeric base when `base` is non-exact (e.g. fractional `from`).
+    /// Returns std::nullopt to fall back to `value(t, base) + overlay_delta` + `detail::value_of_type()`.
+    /// May return an out-of-range `double` when an exact integer addition overflows `int64_t`, so
+    /// `Agent` rejects without saturating.
+    [[nodiscard]] virtual std::optional<control::Value> exact_value(
+        SimDuration t, std::optional<std::int64_t> base, double overlay_delta = 0.0,
+        std::optional<double> base_num = std::nullopt) const
     {
         (void)t;
         (void)base;
+        (void)overlay_delta;
+        (void)base_num;
         return std::nullopt;
     }
-    /// Optional exact end value for integer/enum motions. Returns std::nullopt to fall back to
-    /// `end(base)` + `detail::value_of_type()`.
-    [[nodiscard]] virtual std::optional<std::int64_t> exact_end(std::optional<std::int64_t> base) const
+    /// Optional exact end value for integer/enum motions, with an optional `overlay_delta` folded in
+    /// before rounding. Returns std::nullopt to fall back to `end(base) + overlay_delta` +
+    /// `detail::value_of_type()`.
+    [[nodiscard]] virtual std::optional<control::Value> exact_end(
+        std::optional<std::int64_t> base, double overlay_delta = 0.0,
+        std::optional<double> base_num = std::nullopt) const
     {
         (void)base;
+        (void)overlay_delta;
+        (void)base_num;
         return std::nullopt;
     }
 };

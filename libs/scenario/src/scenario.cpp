@@ -1655,11 +1655,8 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
             ramp.described.values = {
                 {"to", to.exact ? ScenarioShapeText::Value{*to.exact} : ScenarioShapeText::Value{to.number}},
                 {"over_ms", ramp.length_ms}};
-            const auto levelText = [](double num, const std::optional<std::int64_t>& exact) {
-                return exact ? std::to_string(*exact) : number_text(num);
-            };
-            ramp.text = var.text + (ramp.base ? " from " + levelText(*ramp.base, ramp.exact_base) : "") + " to " +
-                        levelText(to.number, to.exact) + " over " + std::to_string(ramp.length_ms) + " ms";
+            ramp.text = var.text + (ramp.base ? " from " + level_text(*ramp.base, ramp.exact_base) : "") + " to " +
+                        level_text(to.number, to.exact) + " over " + std::to_string(ramp.length_ms) + " ms";
             step.motions.push_back(std::move(ramp));
         }
     }

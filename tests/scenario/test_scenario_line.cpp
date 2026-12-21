@@ -263,4 +263,84 @@ TEST_CASE(scenario_line_preserves_exact_int64_bases_and_overlays)
     const control::Value underflow = *line.written_value(at(70ms));
     CHECK(std::holds_alternative<double>(underflow));
     CHECK(std::get<double>(underflow) < -9223372036854775808.0);
+
+    // Overflow sentinel passed to Line::written(Value, t) must never be pulled back in range by an overlay.
+    line.overlay(vehicle_sil::scenario::detail::square_shape(2048.0, Periodic{80ms, 180.0}, 50.0));
+    const control::Value sentinel = line.written(control::Value{9223372036854775808.0}, at(0ms));
+    CHECK(std::holds_alternative<double>(sentinel));
+    CHECK(std::get<double>(sentinel) >= 9223372036854775808.0);
+
+    // Around + overlay combines deltas once: no sentinel cancellation, no false rejection, no double rounding.
+    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    {
+        Line ov(control::ValueType::Integer);
+        ov.set(at(0ms), control::Value{kMaxI64});
+        ov.overlay(vehicle_sil::scenario::detail::square_shape(2048.0, Periodic{80ms, 180.0}, 50.0));
+        ov.move(at(10ms), vehicle_sil::scenario::detail::square_shape(1e20, Periodic{40ms, 0.0}, 50.0), 10ms,
+                std::nullopt, std::nullopt);
+        const control::Value v = *ov.written_value(at(10ms));
+        CHECK(std::holds_alternative<double>(v));
+        CHECK(std::get<double>(v) >= 9223372036854775808.0);
+
+        // In-range cancellation: INT64_MAX + 1 + (-1) == INT64_MAX; INT64_MIN + (-1) + (+2) == INT64_MIN + 1.
+        ov.set(at(10ms), control::Value{kMaxI64});
+        ov.overlay(vehicle_sil::scenario::detail::square_shape(1.0, Periodic{80ms, 180.0}, 50.0));
+        ov.move(at(10ms), vehicle_sil::scenario::detail::square_shape(1.0, Periodic{40ms, 0.0}, 50.0), 10ms,
+                std::nullopt, std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*ov.written_value(at(10ms))), kMaxI64);
+
+        ov.set(at(20ms), control::Value{kMinI64});
+        ov.overlay(vehicle_sil::scenario::detail::square_shape(2.0, Periodic{80ms, 0.0}, 50.0));
+        ov.move(at(20ms), vehicle_sil::scenario::detail::square_shape(1.0, Periodic{40ms, 180.0}, 50.0), 10ms,
+                std::nullopt, std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*ov.written_value(at(20ms))), kMinI64 + 1);
+    }
+
+    // Single rounding when combining motion fractional part + overlay at >= 2^53.
+    {
+        Line single(control::ValueType::Integer);
+        single.overlay(vehicle_sil::scenario::detail::square_shape(0.4, Periodic{200ms, 0.0}, 50.0));
+        single.set(at(0ms), control::Value{k2p53});
+        single.move(at(0ms), vehicle_sil::scenario::detail::square_shape(0.4, Periodic{200ms, 0.0}, 50.0), 100ms,
+                    std::nullopt, std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*single.written_value(at(10ms))), k2p53 + 1);
+
+        single.set(at(0ms), control::Value{k2p53});
+        single.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(k2p53 + 1), 100ms, k2p53 + 1),
+                    100ms, std::nullopt, std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*single.written_value(at(40ms))), k2p53 + 1);
+    }
+
+    // No ULP drift in [2^48, 2^51): 2^50 + 0.4 and (2^51 - 1) + 0.4 round back to base.
+    {
+        constexpr std::int64_t k2p50 = std::int64_t{1} << 50;
+        constexpr std::int64_t k2p51m1 = (std::int64_t{1} << 51) - 1;
+        Line drift(control::ValueType::Integer);
+        drift.overlay(vehicle_sil::scenario::detail::square_shape(0.4, Periodic{40ms, 0.0}, 50.0));
+        drift.set(at(0ms), control::Value{k2p50});
+        CHECK_EQ(std::get<std::int64_t>(*drift.written_value(at(0ms))), k2p50);
+        drift.set(at(10ms), control::Value{k2p51m1});
+        CHECK_EQ(std::get<std::int64_t>(*drift.written_value(at(10ms))), k2p51m1);
+
+        drift.overlay(nullptr);
+        drift.set(at(20ms), control::Value{k2p50});
+        drift.move(at(20ms), vehicle_sil::scenario::detail::square_shape(0.4, Periodic{40ms, 0.0}, 50.0), 20ms,
+                   std::nullopt, std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*drift.written_value(at(20ms))), k2p50);
+    }
+
+    // add_exact_int64 agrees with value_of_type on small integers, 2^-30 grid cleanup, and halves away from zero.
+    {
+        for (const std::int64_t base : {-10LL, -1LL, 0LL, 1LL, 10LL})
+        {
+            for (const double delta : {-1.5, -0.5, -0.49999999999999994, -0.4, 0.0, 0.4, 0.49999999999999994, 0.5, 1.5})
+            {
+                const auto exact = vehicle_sil::scenario::detail::add_exact_int64(base, delta);
+                const auto viaDouble =
+                    vehicle_sil::scenario::detail::value_of_type(static_cast<double>(base) + delta, control::ValueType::Integer);
+                CHECK(exact.has_value());
+                CHECK_EQ(*exact, std::get<std::int64_t>(viaDouble));
+            }
+        }
+    }
 }

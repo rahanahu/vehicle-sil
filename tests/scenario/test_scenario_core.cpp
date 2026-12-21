@@ -2330,6 +2330,11 @@ TEST_CASE(scenario_exact_int64_motion_and_enum_preservation)
     {
         std::int64_t v = 0;
         std::int64_t cap = 0;
+        std::int64_t cap50 = 0;
+        std::int64_t cap51 = 0;
+        std::int64_t cap100 = 0;
+        std::int64_t frac106 = 0;
+        std::int64_t min_i64 = 0;
         std::int64_t neg = 0;
         std::int64_t unbounded = 0;
         std::int64_t g = 0;
@@ -2345,6 +2350,11 @@ TEST_CASE(scenario_exact_int64_motion_and_enum_preservation)
         {
             ecuE.input("v", &v, {.max = static_cast<double>(k2p53 + 2)});
             ecuE.input("cap", &cap, {.min = static_cast<double>(-k2p53), .max = static_cast<double>(k2p53)});
+            ecuE.input("cap50", &cap50, {.min = 0.0, .max = static_cast<double>(std::int64_t{1} << 50)});
+            ecuE.input("cap51", &cap51, {.min = 0.0, .max = static_cast<double>(std::int64_t{1} << 51)});
+            ecuE.input("cap100", &cap100, {.min = 0.0, .max = 100.0});
+            ecuE.input("frac106", &frac106, {.min = -10.6, .max = 10.6});
+            ecuE.input("min_i64", &min_i64, {.min = -control::kTwoPow63});
             ecuE.input("neg", &neg, {.min = static_cast<double>(-(k2p53 + 2)), .max = 0.0});
             ecuE.input("unbounded", &unbounded);
             ecuE.input_enum("g", &g, gi);
@@ -2816,5 +2826,187 @@ TEST_CASE(scenario_exact_int64_motion_and_enum_preservation)
         CHECK(o.accepted && o.status == ScenarioStatus::Passed);
         CHECK_EQ(o.v, k2p53 + 1);
         CHECK_EQ(o.z, kMaxI64 - 1);
+    }
+
+    // 7. Round-2 regressions: Around overflow + opposite-sign dither, no 2^50 ULP drift,
+    //    mixed float/fractional + INT64_MAX endpoints, float around, and uniform around +/- swing.
+    {
+        // 7a. Around overflow/underflow + opposite-sign dither must still be REJECTED at Agent.
+        const auto ovfDither = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "inputs:\n"
+            "  E.unbounded: { dither: { square: { amplitude: 2048, period_ms: 80, phase_deg: 180 } } }\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { E.unbounded: 9223372036854775807 }\n"
+            "  - at_ms: 10\n"
+            "    wave: { E.unbounded: { square: { amplitude: 1e20, period_ms: 40 }, for_ms: 10 } }\n");
+        CHECK(ovfDither.accepted);
+        CHECK(ovfDither.status == ScenarioStatus::Failed);
+        CHECK(std::any_of(ovfDither.log.begin(), ovfDither.log.end(), [](const RecordedWrite& rw) {
+            return rw.status == control::TargetStatus::Rejected && std::holds_alternative<double>(rw.value);
+        }));
+
+        const auto udfDither = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "inputs:\n"
+            "  E.unbounded: { dither: { square: { amplitude: 4096, period_ms: 80 } } }\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { E.unbounded: -9223372036854775808 }\n"
+            "  - at_ms: 10\n"
+            "    wave: { E.unbounded: { square: { amplitude: 1e20, period_ms: 40, phase_deg: 180 }, for_ms: 10 } }\n");
+        CHECK(udfDither.accepted);
+        CHECK(udfDither.status == ScenarioStatus::Failed);
+        CHECK(std::any_of(udfDither.log.begin(), udfDither.log.end(), [](const RecordedWrite& rw) {
+            return rw.status == control::TargetStatus::Rejected && std::holds_alternative<double>(rw.value);
+        }));
+
+        // Genuinely in-range cancellation: INT64_MAX + wave(+1) + dither(-1) == INT64_MAX.
+        const auto cancelOk = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "inputs:\n"
+            "  E.unbounded: { dither: { square: { amplitude: 1, period_ms: 80, phase_deg: 180 } } }\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { E.unbounded: 9223372036854775807 }\n"
+            "  - at_ms: 10\n"
+            "    wave: { E.unbounded: { square: { amplitude: 1, period_ms: 40 }, for_ms: 10 } }\n",
+            {}, 30);
+        CHECK(cancelOk.accepted);
+        CHECK(cancelOk.status == ScenarioStatus::Passed);
+        CHECK(std::any_of(cancelOk.log.begin(), cancelOk.log.end(), [&](const RecordedWrite& rw) {
+            return rw.at_ms == 10 && rw.status == control::TargetStatus::Applied &&
+                   std::holds_alternative<std::int64_t>(rw.value) && std::get<std::int64_t>(rw.value) == kMaxI64;
+        }));
+
+        // 7b. 2^50 + dither(0.4) matches check_dithers() (no range warning, no +1 ULP drift, passes).
+        const auto noDrift = run_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "inputs:\n"
+            "  E.cap50: { dither: { square: { amplitude: 0.4, period_ms: 20 } } }\n"
+            "steps:\n"
+            "  - set: { E.cap50: 1125899906842624 }\n",
+            {}, 30);
+        CHECK(noDrift.accepted);
+        CHECK(noDrift.status == ScenarioStatus::Passed);
+        CHECK(std::none_of(noDrift.findings.begin(), noDrift.findings.end(),
+                           [](const Finding& f) { return f.code == "scenario-dither-range"; }));
+        CHECK(!noDrift.log.empty());
+        for (const auto& rw : noDrift.log)
+        {
+            CHECK(rw.status == control::TargetStatus::Applied);
+            CHECK_EQ(std::get<std::int64_t>(rw.value), std::int64_t{1} << 50);
+        }
+
+        // 7c. Mixed float/fractional + INT64_MAX across Lag, Ramp, Points, CSV, and float-spelled around.
+        for (const char* settle : {"true", "false"})
+        {
+            const auto oLagFrac = run_scenario(
+                std::string("vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { lag: { from: 0.5, "
+                            "to: 9223372036854775807, tau_ms: 1, settle: ") +
+                    settle + " }, for_ms: 50 } }\n",
+                {}, 60);
+            CHECK(oLagFrac.accepted && oLagFrac.status == ScenarioStatus::Passed);
+            CHECK_EQ(oLagFrac.unbounded, kMaxI64);
+        }
+        {
+            const auto oLagRev = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - wave: { E.unbounded: { lag: { from: 9223372036854775807, to: 100.5, tau_ms: 1, settle: false }, "
+                "for_ms: 50 } }\n",
+                {}, 60);
+            CHECK(oLagRev.accepted && oLagRev.status == ScenarioStatus::Passed);
+            CHECK_EQ(oLagRev.unbounded, std::int64_t{101});
+        }
+        {
+            const auto oLagZero = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - wave: { E.unbounded: { lag: { from: 0.0, to: 9223372036854775807, tau_ms: 1 }, for_ms: 50 } }\n",
+                {}, 60);
+            CHECK(oLagZero.accepted && oLagZero.status == ScenarioStatus::Passed);
+            CHECK_EQ(oLagZero.unbounded, kMaxI64);
+        }
+        {
+            const auto oRampFloat = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - ramp: { E.unbounded: { from: 9223372036854774784.0, to: 9223372036854775807, over_ms: 20 } }\n");
+            CHECK(oRampFloat.accepted && oRampFloat.status == ScenarioStatus::Passed);
+            CHECK_EQ(oRampFloat.log.size(), std::size_t{3});
+            CHECK_EQ(std::get<std::int64_t>(oRampFloat.log[0].value), std::int64_t{9223372036854774784LL});
+            CHECK_EQ(std::get<std::int64_t>(oRampFloat.log[1].value), std::int64_t{9223372036854775296LL});
+            CHECK_EQ(std::get<std::int64_t>(oRampFloat.log[2].value), kMaxI64);
+            CHECK_EQ(oRampFloat.unbounded, kMaxI64);
+        }
+        {
+            const auto oPtsFloat = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - wave: { E.unbounded: { points: [[0, 9223372036854774784.0], [20, 9223372036854775807]] } }\n");
+            CHECK(oPtsFloat.accepted && oPtsFloat.status == ScenarioStatus::Passed);
+            CHECK_EQ(std::get<std::int64_t>(oPtsFloat.log[1].value), std::int64_t{9223372036854775296LL});
+            CHECK_EQ(oPtsFloat.unbounded, kMaxI64);
+        }
+        {
+            const auto oRampFrac = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - ramp: { E.unbounded: { from: 0.5, to: 9223372036854775807, over_ms: 20 } }\n");
+            CHECK(oRampFrac.accepted && oRampFrac.status == ScenarioStatus::Passed);
+            CHECK_EQ(std::get<std::int64_t>(oRampFrac.log[0].value), std::int64_t{1});
+            CHECK_EQ(std::get<std::int64_t>(oRampFrac.log[2].value), kMaxI64);
+            CHECK_EQ(oRampFrac.unbounded, kMaxI64);
+        }
+        {
+            ScenarioContext csvFloatCtx;
+            csvFloatCtx.read_file = [](const std::string&, std::string&) -> std::optional<std::string> {
+                return std::string("ms,u\n0,9223372036854774784.0\n20,9223372036854775807\n");
+            };
+            const auto oCsv = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - wave: { E.unbounded: { points: { file: p.csv, value: u } } }\n",
+                csvFloatCtx);
+            CHECK(oCsv.accepted && oCsv.status == ScenarioStatus::Passed);
+            CHECK_EQ(oCsv.unbounded, kMaxI64);
+        }
+        {
+            // Float-spelled around: 2^53.0 with amp: 1 on max = 2^53 must be REJECTED at pre-check.
+            const auto rejFloatAround = run_scenario(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - wave: { E.cap: { square: { amplitude: 1, period_ms: 40 }, around: 9007199254740992.0, for_ms: 40 } }\n");
+            CHECK(!rejFloatAround.accepted);
+        }
+
+        // 7d. Uniform around +/- swing pre-check across all scales (no threshold flip).
+        const std::vector<std::string> uniformRejected = {
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.cap100: { square: { amplitude: 0.4, period_ms: 40 }, around: 100, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.cap51: { square: { amplitude: 0.4, period_ms: 40 }, around: 2251799813685248, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.cap: { square: { amplitude: 0.4, period_ms: 40 }, around: 9007199254740992, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.cap: { square: { amplitude: 0.4, period_ms: 40 }, around: -9007199254740992, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.min_i64: { square: { amplitude: 0.4, period_ms: 40 }, around: -9223372036854775808, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.frac106: { square: { amplitude: 0.6, period_ms: 40 }, around: 10, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { square: { amplitude: 0.5, period_ms: 40 }, around: 9223372036854775807, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { square: { amplitude: 0.5, period_ms: 40 }, around: -9223372036854775808, for_ms: 40 } }\n",
+        };
+        for (const std::string& yaml : uniformRejected)
+        {
+            const auto rej = run_scenario(yaml);
+            CHECK(!rej.accepted);
+        }
+        const std::vector<std::string> uniformAccepted = {
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.frac106: { square: { amplitude: 0.4, period_ms: 40 }, around: 10, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { square: { amplitude: 0.4, period_ms: 40 }, around: 9223372036854775807, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { square: { amplitude: 0.4, period_ms: 40 }, around: -9223372036854775808, for_ms: 40 } }\n",
+        };
+        for (const std::string& yaml : uniformAccepted)
+        {
+            const auto acc = run_scenario(yaml);
+            CHECK(acc.accepted && acc.status == ScenarioStatus::Passed);
+        }
     }
 }

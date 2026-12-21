@@ -25,8 +25,26 @@ double number_of(const control::Value& value)
 
 namespace {
 
-inline constexpr std::int64_t kSafeIntDouble = std::int64_t{1} << 51;
-inline constexpr double kTwoPow64 = 18446744073709551616.0; // 2^64
+[[nodiscard]] control::Value eval_motion(const LineMotion& motion, SimTime t,
+                                         const std::shared_ptr<const Waveform>& overlay, SimTime origin)
+{
+    const bool has_overlay = overlay != nullptr;
+    const double overlay_delta =
+        has_overlay ? overlay->value(t > origin ? (t - origin) : SimDuration::zero(), 0.0) : 0.0;
+    if (motion.type == control::ValueType::Integer || motion.type == control::ValueType::Enum)
+    {
+        const SimDuration since = t - motion.from;
+        const auto exact = since >= motion.length
+                               ? motion.shape->exact_end(motion.exact_base, overlay_delta, motion.base)
+                               : motion.shape->exact_value(since, motion.exact_base, overlay_delta, motion.base);
+        if (exact)
+        {
+            return *exact;
+        }
+    }
+    const double number = motion_number(motion, t);
+    return value_of_type(has_overlay ? number + overlay_delta : number, motion.type);
+}
 
 } // namespace
 
@@ -154,22 +172,7 @@ double motion_number(const LineMotion& motion, SimTime t)
 
 control::Value motion_value(const LineMotion& motion, SimTime t)
 {
-    if (motion.type == control::ValueType::Integer || motion.type == control::ValueType::Enum)
-    {
-        const SimDuration since = t - motion.from;
-        if (since >= motion.length)
-        {
-            if (const auto exact = motion.shape->exact_end(motion.exact_base))
-            {
-                return control::Value{*exact};
-            }
-        }
-        else if (const auto exact = motion.shape->exact_value(since, motion.exact_base))
-        {
-            return *exact;
-        }
-    }
-    return value_of_type(motion_number(motion, t), motion.type);
+    return eval_motion(motion, t, nullptr, SimTime{});
 }
 
 void Line::set(SimTime t, control::Value value)
@@ -270,13 +273,14 @@ control::Value Line::written(const control::Value& value, SimTime t) const
         if (const auto* iv = std::get_if<std::int64_t>(&value))
         {
             const SimDuration rel = t > origin_ ? (t - origin_) : SimDuration::zero();
-            const double delta = overlay_->value(rel, 0.0);
-            if (*iv > -kSafeIntDouble && *iv < kSafeIntDouble &&
-                std::fabs(delta) < static_cast<double>(kSafeIntDouble))
+            return add_exact_int64_or_overflow(*iv, overlay_->value(rel, 0.0));
+        }
+        if (const auto* dv = std::get_if<double>(&value))
+        {
+            if (!std::isfinite(*dv) || *dv < -control::kTwoPow63 || *dv >= control::kTwoPow63)
             {
-                return value_of_type(static_cast<double>(*iv) + delta, type_);
+                return value;
             }
-            return add_exact_int64_or_overflow(*iv, delta);
         }
     }
     return written(number_of(value), t);
@@ -284,31 +288,7 @@ control::Value Line::written(const control::Value& value, SimTime t) const
 
 control::Value Line::written(const LineMotion& motion, SimTime t) const
 {
-    if (!overlay_)
-    {
-        return motion_value(motion, t);
-    }
-    if (motion.type == control::ValueType::Integer || motion.type == control::ValueType::Enum)
-    {
-        const SimDuration since = t - motion.from;
-        std::optional<control::Value> exact;
-        if (since >= motion.length)
-        {
-            if (const auto e = motion.shape->exact_end(motion.exact_base))
-            {
-                exact = control::Value{*e};
-            }
-        }
-        else
-        {
-            exact = motion.shape->exact_value(since, motion.exact_base);
-        }
-        if (exact)
-        {
-            return written(*exact, t);
-        }
-    }
-    return written(motion_number(motion, t), t);
+    return eval_motion(motion, t, overlay_, origin_);
 }
 
 std::optional<control::Value> Line::written_value(SimTime t) const

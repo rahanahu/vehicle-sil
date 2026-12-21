@@ -21,6 +21,12 @@
 
 namespace vehicle_sil::scenario::detail {
 
+/// Threshold below which linear interpolation of exact integers + overlays stays strictly inside
+/// `value_of_type()`'s `0x1p22` grid-cleanup bound (`|a|, |b|, |delta| < 2^21`, ULP <= 2^-31).
+inline constexpr std::int64_t kExactDoubleFastPath = std::int64_t{1} << 21;
+/// 2^64 as an exact IEEE-754 double (upper sentinel for `uint64_t` range checks).
+inline constexpr double kTwoPow64 = 18446744073709551616.0;
+
 /// A value as a number: a bool is 0 or 1.
 [[nodiscard]] double number_of(const control::Value& value);
 
