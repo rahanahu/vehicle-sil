@@ -75,8 +75,10 @@ void Reader::check_wide_set_inheritance()
     }
     const std::size_t before = findings_.size();
     std::vector<bool> wide_set(scenario_.variables.size(), false);
-    for (const ScenarioStep& step : scenario_.steps)
+    const std::vector<std::size_t> order = scenario_.execution_step_order();
+    for (const std::size_t idx : order)
     {
+        const ScenarioStep& step = scenario_.steps[idx];
         if (!step.skipped.empty())
         {
             continue;
@@ -147,8 +149,27 @@ void Reader::check_dithers()
     const auto base_text = [](const InputBase& b) {
         return b.exact ? std::to_string(*b.exact) : number_text(b.value);
     };
-    for (const InputFlowEntry& flow : input_flow_.flow)
+    const std::vector<std::size_t> stepOrder = scenario_.execution_step_order();
+    std::vector<std::size_t> execRank(scenario_.steps.size(), 0);
+    for (std::size_t pos = 0; pos < stepOrder.size(); ++pos)
     {
+        execRank[stepOrder[pos]] = pos;
+    }
+    std::vector<std::size_t> flowOrder(input_flow_.flow.size());
+    std::iota(flowOrder.begin(), flowOrder.end(), std::size_t{0});
+    if (!scenario_.parallel_groups.empty())
+    {
+        std::stable_sort(flowOrder.begin(), flowOrder.end(), [&](std::size_t a, std::size_t b) {
+            const std::size_t sa = input_flow_.flow[a].step;
+            const std::size_t sb = input_flow_.flow[b].step;
+            const std::size_t ra = sa < execRank.size() ? execRank[sa] : sa;
+            const std::size_t rb = sb < execRank.size() ? execRank[sb] : sb;
+            return ra < rb;
+        });
+    }
+    for (const std::size_t fi : flowOrder)
+    {
+        const InputFlowEntry& flow = input_flow_.flow[fi];
         if (flow.value)
         {
             const InputBase& base = *flow.value;

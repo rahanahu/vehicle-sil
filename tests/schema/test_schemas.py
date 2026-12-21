@@ -248,6 +248,8 @@ def scenario_mappings() -> dict[str, dict]:
         "expect_can j1939": definitions["expect_can_j1939"],
         "expect_can raw": definitions["expect_can_raw"],
         "expect_can signal": expect_can_signal,
+        "parallel": definitions["parallel"],
+        "parallel branch": definitions["parallel_branch"],
         "fault": definitions["can_fault"],
     }
 
@@ -1169,6 +1171,64 @@ SCENARIO_SAMPLES = [
      S + "  - expect: { Engine.engine.speed: { availability: active, near: 5 } }\n", "invalid"),
     ("availability with tolerance without near",
      S + "  - expect: { Engine.engine.speed: { availability: active, tolerance: 1 } }\n", "invalid"),
+    ("parallel step with set, ramp, wave, after_steps, and template",
+     "vehicle_sil_scenario: 2\nparams: { hold: 20, label: 'b1' }\nsteps:\n"
+     "  - name: combined parallel\n"
+     "    at_ms: 0\n"
+     "    parallel:\n"
+     "      branches:\n"
+     "        - steps:\n"
+     "            - name: \"${label}\"\n"
+     "              ramp: { Engine.engine.throttle: { from: 0, to: 80, over_ms: 200 } }\n"
+     "            - after_steps: 1\n"
+     "              wave: { Engine.engine.throttle: { pulse: { value: 50, width_ms: \"${hold}\" } } }\n"
+     "              undersampled: ok\n"
+     "        - steps:\n"
+     "            - after_ms: 50\n"
+     "              set: { Engine.ecu.connected: true }\n"
+     "            - after_ms: 250\n"
+     "              template: templates/noop.yaml\n"
+     "              params: { ms: 10, label: ok }\n"
+     "  - after_ms: 10\n"
+     "    set: { Engine.engine.throttle: 0 }\n", "valid"),
+    ("parallel single branch",
+     S + "  - after_ms: 10\n    parallel:\n      branches:\n        - steps:\n            - set: { Engine.engine.throttle: 10 }\n",
+     "valid"),
+    ("parallel empty branches",
+     S + "  - parallel: { branches: [] }\n", "invalid"),
+    ("parallel missing branches",
+     S + "  - parallel: {}\n", "invalid"),
+    ("parallel unknown key",
+     S + "  - parallel: { branches: [{ steps: [{ set: { Engine.engine.throttle: 10 } }] }], mode: fast }\n", "invalid"),
+    ("parallel branch empty steps",
+     S + "  - parallel: { branches: [{ steps: [] }] }\n", "invalid"),
+    ("parallel branch missing steps",
+     S + "  - parallel: { branches: [{}] }\n", "invalid"),
+    ("parallel branch unknown key",
+     S + "  - parallel: { branches: [{ steps: [{ set: { Engine.engine.throttle: 10 } }], name: b1 }] }\n", "invalid"),
+    ("parallel with after_steps on parent",
+     S + "  - after_steps: 1\n    parallel: { branches: [{ steps: [{ set: { Engine.engine.throttle: 10 } }] }] }\n", "invalid"),
+    ("parallel nested inside branch",
+     S + "  - parallel:\n      branches:\n        - steps:\n            - parallel: { branches: [{ steps: [{ set: { Engine.engine.throttle: 10 } }] }] }\n",
+     "invalid"),
+    ("parallel branch with at_ms",
+     S + "  - parallel: { branches: [{ steps: [{ at_ms: 10, set: { Engine.engine.throttle: 10 } }] }] }\n", "invalid"),
+    ("parallel branch with expect",
+     S + "  - parallel: { branches: [{ steps: [{ expect: { Engine.engine.speed: { ge: 0 } } }] }] }\n", "invalid"),
+    ("parallel branch with wait_until",
+     S + "  - parallel: { branches: [{ steps: [{ wait_until: { Engine.engine.speed: { ge: 0 } }, timeout_ms: 10 }] }] }\n", "invalid"),
+    ("parallel branch with dither",
+     S + "  - parallel: { branches: [{ steps: [{ dither: { Engine.engine.throttle: none } }] }] }\n", "invalid"),
+    ("parallel branch with expect_can",
+     S + "  - parallel: { branches: [{ steps: [{ within_ms: 10, expect_can: { network: J1939_CAN, j1939: { pgn: 0xEF00 }, match: first } }] }] }\n", "invalid"),
+    ("parallel branch ramp with beside expect",
+     S + "  - parallel: { branches: [{ steps: [{ ramp: { Engine.engine.throttle: { to: 50, over_ms: 10 } }, expect: { Engine.engine.speed: { ge: 0 } } }] }] }\n", "invalid"),
+    ("parallel branch wave with beside expect",
+     S + "  - parallel: { branches: [{ steps: [{ wave: { Engine.engine.throttle: { pulse: { value: 50, width_ms: 10 } } }, expect: { Engine.engine.speed: { ge: 0 } } }] }] }\n", "invalid"),
+    ("parallel branch template with after_steps",
+     S + "  - parallel: { branches: [{ steps: [{ after_steps: 1, template: templates/noop.yaml }] }] }\n", "invalid"),
+    ("parallel branch step with after_ms and after_steps",
+     S + "  - parallel: { branches: [{ steps: [{ after_ms: 10, after_steps: 1, set: { Engine.engine.throttle: 10 } }] }] }\n", "invalid"),
 ]
 
 T = "vehicle_sil_scenario_template: 2\n"
@@ -1241,6 +1301,20 @@ TEMPLATE_SAMPLES = [
      "  - expect: { Engine.engine.turbo: { availability: \"${avail}\", near: 0.5, tolerance: 0.1 } }\n", "valid"),
     ("availability with invalid word in template",
      T + "steps:\n  - expect: { Engine.engine.speed: { availability: bogus } }\n", "invalid"),
+    ("parallel step inside template with relative template path",
+     T + "parameters:\n  ms: { type: integer, default: 20 }\nsteps:\n"
+     "  - name: tpl parallel\n"
+     "    parallel:\n"
+     "      branches:\n"
+     "        - steps:\n"
+     "            - after_ms: \"${ms}\"\n"
+     "              set: { Engine.engine.throttle: 25 }\n"
+     "        - steps:\n"
+     "            - after_ms: 10\n"
+     "              template: ../templates/noop.yaml\n", "valid"),
+    ("nested parallel inside template branch",
+     T + "steps:\n  - parallel: { branches: [{ steps: [{ parallel: { branches: [{ steps: [{ set: { Engine.engine.throttle: 5 } }] }] } }] }] }\n",
+     "invalid"),
 ]
 
 
@@ -1620,6 +1694,8 @@ class SchemaAndLauncher(unittest.TestCase):
             "expect_can signal": "vehicle_sil_scenario: 2\ncodecs: [{ network: J1939_CAN, file: codecs/test.yaml }]\nsteps:\n"
                                  "  - within_ms: 50\n    expect_can: { network: J1939_CAN, j1939: { message: SpeedResp }, match: first, "
                                  "expect: { Speed: { ge: 0, zz_probe: 1 } } }\n",
+            "parallel": S + "  - parallel: { branches: [{ steps: [{ set: { Engine.engine.throttle: 10 } }] }], zz_probe: 1 }\n",
+            "parallel branch": S + "  - parallel: { branches: [{ steps: [{ set: { Engine.engine.throttle: 10 } }], zz_probe: 1 }] }\n",
             "fault": "vehicle_sil_scenario: 2\nfaults: [{ network: J1939_CAN, participant: Engine, direction: both, from_ms: 0, until_ms: 100, zz_probe: 1 }]\nsteps:\n" + SET,
         }
         mappings = scenario_mappings()

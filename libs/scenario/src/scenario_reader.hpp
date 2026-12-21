@@ -18,6 +18,7 @@
 
 #include "scenario_compare.hpp"
 #include "scenario_declaration.hpp"
+#include "scenario_parallel_conflict.hpp"
 #include "scenario_param_constraints.hpp"
 #include "vehicle_sil/scenario/detail/read_counters.hpp"
 #include "vehicle_sil/scenario/detail/scenario_csv.hpp"
@@ -47,8 +48,10 @@ using YamlNodeKind = config::detail::YamlNodeKind;
 // kTopKeys and kCaseKeys live in scenario_declaration.hpp (the single authoritative header grammar).
 inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",       "after_ms",   "after_steps", "set",        "ramp",
                                                    "wave",       "dither",      "wait_until", "timeout_ms",  "expect",     "expect_can",
-                                                   "within_ms",  "hold_for_ms", "undersampled", "template",  "params"};
-inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template"};
+                                                   "within_ms",  "hold_for_ms", "undersampled", "template",  "params",     "parallel"};
+inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template", "parallel"};
+inline const std::vector<std::string> kParallelKeys = {"branches"};
+inline const std::vector<std::string> kParallelBranchKeys = {"steps"};
 inline const std::vector<std::string> kTemplateTopKeys = {"vehicle_sil_scenario_template", "name", "parameters", "steps"};
 inline const std::vector<std::string> kParameterDefKeys = {"type", "default", "values", "description"};
 inline const std::vector<std::string> kParameterTypes = {"integer", "number", "boolean", "string"};
@@ -330,10 +333,53 @@ struct StepTimelineState
     std::int64_t latest_ms = 0;
     bool too_long = false; ///< said once
     bool unverified_after_steps = false; ///< standalone mode saw an unverified positive after_steps without a wait step
+    /// True once a real (non-skipped) wait step has executed (switches parallel conflict analysis to Q = C lattice).
+    bool has_real_wait = false;
+    /// True while exact phase time is known pre-wait (even across skipped waits, which do not shift the runtime lattice).
+    bool phase_time_known = true;
+    std::int64_t phase_time_ms = 0;
+    /// Fixed virtual-time offset accumulated since the most recent real (non-skipped) wait step completed.
+    std::int64_t fixed_delay_since_wait_ms = 0;
     std::map<std::size_t, SameTimeRead> same_time_reads{};
     std::set<std::size_t> same_time_warned{};
     std::optional<std::int64_t> same_time_at{};
     bool same_time_active = false;
+};
+
+/// Source location and timing metadata for one write/motion span inside an active `parallel` parent.
+struct ParallelSpanMeta
+{
+    std::size_t variable = 0;       ///< index in Scenario::variables
+    std::size_t branch = 0;         ///< 0-based branch index within the parallel parent
+    std::size_t leaf_in_branch = 0; ///< 0-based leaf index within the branch
+    std::size_t step_index = 0;     ///< 0-based leaf index in Scenario::steps
+    std::string file{};
+    std::size_t line = 0;
+    std::vector<SourceFrame> call_stack{};
+    std::int64_t start_ms = 0; ///< relative start offset from parent origin G (ms)
+    std::int64_t end_ms = 0;   ///< relative end offset from parent origin G (ms)
+    std::int64_t period_ns = 0;
+};
+
+/// Scoped state while reading the branches of a single `parallel` parent step.
+struct ActiveParallelContext
+{
+    bool active = false;
+    std::size_t parent_line = 0;
+    bool parent_time_known = true;
+    std::int64_t parent_time_ms = 0;
+    std::size_t branch_index = 0;
+    std::size_t branch_leaf_count = 0;
+    std::int64_t branch_offset_ms = 0;
+    bool branch_time_unknown = false;
+    bool any_unverified_after_steps = false;
+    bool branch_error = false;
+    bool overflow_reported = false;
+    std::vector<ParallelStartEntry> start_entries{};
+    std::vector<bool> start_offset_known{}; ///< parallel to start_entries (false for standalone unverified after_steps)
+    std::vector<parallel_conflict::Span> spans{};
+    std::vector<ParallelSpanMeta> span_metas{};
+    std::map<std::pair<std::size_t, std::string>, std::size_t> canonical_io_ids{};
 };
 
 /// A numeric value a step puts on an input, for check_dithers()'s warning estimate.
@@ -640,6 +686,16 @@ private:
     void read_steps(const YamlNode& node, std::optional<InheritedTiming> first_timing = std::nullopt,
                     bool* aborted = nullptr);
     void read_step(const YamlNode& node, std::optional<InheritedTiming> inherited = std::nullopt);
+    void read_parallel_step(const YamlNode& step_node, const YamlNode& parallel_node, const std::string& step_name,
+                            std::optional<std::int64_t> parent_at_ms, std::int64_t parent_after_ms,
+                            std::optional<std::int64_t> parent_time, std::optional<InheritedTiming> inherited,
+                            bool valid_call_time, std::size_t step_line);
+    void check_parallel_same_time_order(const ScenarioParallelGroup& group, std::optional<std::int64_t> parent_time,
+                                        std::int64_t parent_after_ms, bool any_unverified_after_steps,
+                                        const std::map<std::size_t, bool>& offset_known_by_leaf);
+    void check_parallel_conflicts(const YamlNode& parallel_node, std::size_t step_line,
+                                  std::optional<std::int64_t> parent_at_ms, std::int64_t parent_after_ms);
+    void mark_timeline_unknown() noexcept;
     void read_template_step(const std::map<std::string, const YamlNode*>& nodes, const std::string& step_name,
                             std::optional<InheritedTiming> inherited, bool valid_call_time, std::size_t step_line);
     const CachedTemplate* load_template(const std::string& normalized_rel, std::size_t call_line,
@@ -815,6 +871,7 @@ private:
     ParamConstraintTracker param_constraints_{};
     VariableBindings variables_{};
     StepTimelineState timeline_{};
+    ActiveParallelContext parallel_{};
     InputFlowState input_flow_{};
     std::shared_ptr<can_codec::CodecRegistry> codec_registry_{};
     Scenario scenario_{};
