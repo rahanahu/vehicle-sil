@@ -446,9 +446,12 @@ TEST_CASE(signal_points_linear_exact_int32_and_overflow_safe)
     const std::array<Point, 2> fracRevSeg{Point{0ms, 10000000.0}, Point{110ms, 0.1}};
     CHECK_EQ(snap_and_round(detail::points_linear_impl(fracFwdSeg, 60ms, 0.0, true)), 5454546LL);
     CHECK_EQ(snap_and_round(detail::points_linear_impl(fracRevSeg, 50ms, 0.0, true)), 5454546LL);
-    // Real path (int_grid_margin == false) keeps the direct formula unchanged.
+    // Real path (int_grid_margin == false) matches public points_linear within FP contraction
+    // tolerance (Clang -O1 default -ffp-contract=on can differ by 1 ULP across call sites).
     const double realFrac = detail::linear_interpolate(0.1, 10000000.0, 60ms, 110ms, false);
-    CHECK_EQ(realFrac, 0.1 + (10000000.0 - 0.1) * (60.0 / 110.0));
+    const double realFracSeg = points_linear(fracFwdSeg, 60ms);
+    CHECK(near(realFrac, realFracSeg, 1e-8));
+    CHECK(near(realFrac, 5454545.5, 1e-8));
 
     // Huge Real spans remain finite and accurate via the double formula.
     const std::array<Point, 2> hugeReal{Point{0ms, -1e307}, Point{1000ms, 1e307}};
