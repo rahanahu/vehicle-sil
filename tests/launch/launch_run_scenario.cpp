@@ -1522,4 +1522,64 @@ void dynamic_scenarios(const Options& o)
         }
         log("CHECK mixed absent parity across check/run/test/dynamic (strict + non-strict) -> ok");
     }
+
+    // 7. Dynamic run_scenario rejects out-of-range integer (> 2^53) and enum (R / 2 > max 1) writes
+    //    before submission so writes to another ECU in the same step are never applied.
+    {
+        const fs::path rangeDir = hand_dir(
+            o, "dynamic_range_validation",
+            "vehicle_sil_simulation: 3\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: E\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: Other\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"E", "range-variables"}, {"Other", "scenario-variables"}});
+
+        Live once(o, rangeDir, {"serve", "--once", "--allow-scenarios", "--speed", "max", "sim.yaml"});
+        once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+
+        // 7a. Invalid integer (2^53 + 1) alongside valid write to Other -> refused at pre-check.
+        once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                   "  - set: { Other.level: 42, E.big: 9007199254740993 }\\n\"}\n");
+        const std::string refBig = once.wait_for({"\"event\":\"command\"", "\"id\":1"});
+        require(contains(refBig, "\"accepted\":false") && contains(refBig, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(refBig, "\"code\":\"scenario-value\"") && contains(refBig, "9007199254740993"),
+                "dynamic run_scenario rejects E.big=2^53+1 at pre-check:\n" + refBig);
+
+        // 7b. Invalid enum by name (R) alongside valid write to Other -> refused at pre-check.
+        once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                   "  - set: { Other.level: 42, E.gear: R }\\n\"}\n");
+        const std::string refGearName = once.wait_for({"\"event\":\"command\"", "\"id\":2"});
+        require(contains(refGearName, "\"accepted\":false") && contains(refGearName, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(refGearName, "\"code\":\"scenario-value\"") && contains(refGearName, "R (2)"),
+                "dynamic run_scenario rejects E.gear=R at pre-check:\n" + refGearName);
+
+        // 7c. Invalid enum by number (2) alongside valid write to Other -> refused at pre-check.
+        once.write("{\"command\":\"run_scenario\",\"id\":3,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                   "  - set: { Other.level: 42, E.gear: 2 }\\n\"}\n");
+        const std::string refGearNum = once.wait_for({"\"event\":\"command\"", "\"id\":3"});
+        require(contains(refGearNum, "\"accepted\":false") && contains(refGearNum, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(refGearNum, "\"code\":\"scenario-value\"") && contains(refGearNum, "R (2)"),
+                "dynamic run_scenario rejects E.gear=2 at pre-check:\n" + refGearNum);
+
+        // 7d. Verify Other.level remained untouched (0), then valid boundary writes succeed.
+        once.write("{\"command\":\"run_scenario\",\"id\":4,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                   "  - expect: { Other.level: 0 }\\n"
+                   "  - after_ms: 10\\n"
+                   "    set: { Other.level: 42, E.big: 9007199254740992, E.neg: -9007199254740992, E.gear: D }\\n"
+                   "  - expect: { Other.level: 42, E.big: 9007199254740992, E.neg: -9007199254740992, E.gear: 1 }\\n\"}\n");
+        const std::string accOk = once.wait_for({"\"event\":\"command\"", "\"id\":4"});
+        require(contains(accOk, "\"accepted\":true"), "valid boundary dynamic scenario accepted:\n" + accOk);
+        const std::string resOk = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+        require(contains(resOk, "\"status\":\"passed\"") && !contains(resOk, "\"status\":\"failed\""),
+                "Other.level remained 0 and valid boundary writes succeeded:\n" + resOk);
+
+        once.write("{\"command\":\"stop\",\"id\":5}\n");
+        const auto [status, lines] = once.finish();
+        require(status && status->code == 0,
+                "dynamic range validation run exits 0, got " + code_text(status) + ":\n" + out_of(lines));
+        log("CHECK dynamic run_scenario integer/enum range pre-check prevents cross-ECU partial writes -> ok");
+    }
 }

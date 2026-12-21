@@ -2,6 +2,7 @@
 #include "vehicle_sil/control/agent.hpp"
 
 #include "diagnostics.hpp"
+#include "vehicle_sil/control/range.hpp"
 #include "vehicle_sil/trace/trace.hpp"
 
 #include <algorithm>
@@ -16,8 +17,6 @@
 
 namespace vehicle_sil::control {
 namespace {
-
-constexpr double kTwoPow63 = 9223372036854775808.0;
 
 std::string describe(const Value& value)
 {
@@ -38,28 +37,6 @@ double as_double(const Value& value)
                                                        : std::get<double>(value);
 }
 
-/// The smallest integer >= `bound`, saturated to int64.
-std::int64_t integer_at_least(double bound)
-{
-    const double c = std::ceil(bound);
-    if (c <= -kTwoPow63)
-    {
-        return std::numeric_limits<std::int64_t>::lowest();
-    }
-    return c >= kTwoPow63 ? std::numeric_limits<std::int64_t>::max() : static_cast<std::int64_t>(c);
-}
-
-/// The largest integer <= `bound`, saturated to int64.
-std::int64_t integer_at_most(double bound)
-{
-    const double f = std::floor(bound);
-    if (f >= kTwoPow63)
-    {
-        return std::numeric_limits<std::int64_t>::max();
-    }
-    return f <= -kTwoPow63 ? std::numeric_limits<std::int64_t>::lowest() : static_cast<std::int64_t>(f);
-}
-
 std::string number_text(double value)
 {
     if (value == 0.0)
@@ -73,10 +50,14 @@ std::string number_text(double value)
 
 std::string format_range(const VariableInfo& info, bool as_integer)
 {
+    const bool empty_integer = as_integer && integer_range_is_empty(info.min, info.max);
     const auto bound = [&](double value, bool is_min) {
-        if (as_integer)
+        if (as_integer && !empty_integer)
         {
-            return std::to_string(is_min ? integer_at_least(value) : integer_at_most(value));
+            if (const auto exact = is_min ? integer_at_least(value) : integer_at_most(value))
+            {
+                return std::to_string(*exact);
+            }
         }
         return number_text(value);
     };
@@ -191,8 +172,7 @@ void Agent::add(VariableInfo info, Variable variable)
         throw bad("has min > max");
     }
     if ((info.type == ValueType::Integer || info.type == ValueType::Enum)
-        && ((info.min && *info.min > static_cast<double>(variable.int_max))
-            || (info.max && *info.max < static_cast<double>(variable.int_min))))
+        && !integer_limits_fit_type(info.min, info.max, variable.int_min, variable.int_max))
     {
         throw bad("has limits outside its type");
     }
@@ -287,7 +267,7 @@ std::optional<std::string> Agent::check(const Write& write, std::pair<std::size_
             return fail(describe(value) + " does not fit its type");
         }
         // Compared as integers: a double comparison loses precision above 2^53.
-        if ((info.min && v < integer_at_least(*info.min)) || (info.max && v > integer_at_most(*info.max)))
+        if (!integer_in_range(v, info))
         {
             return fail(describe(value) + " is out of range (allowed: " + format_range(info, true) + ")");
         }

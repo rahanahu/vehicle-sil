@@ -3,13 +3,17 @@
 // Core scenario file reading, validation errors, engine execution, tick write batching,
 // arrival-order invariance, stop boundaries, ramp, end_ms, step names, and provenance.
 #include "scenario_test_support.hpp"
+#include "vehicle_sil/control/agent.hpp"
+#include "vehicle_sil/control/range.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -1557,5 +1561,263 @@ TEST_CASE(scenario_engine_populates_step_failure_without_timeline_and_clears_on_
         CHECK(sup.status == ScenarioStatus::Incomplete);
         CHECK(sup.steps[0].status == StepStatus::Unfinished);
         CHECK(!sup.steps[0].failure.has_value());
+    }
+}
+
+TEST_CASE(scenario_integer_and_enum_write_range_validation_matches_agent_and_preserves_absent)
+{
+    constexpr std::int64_t kTwo53 = 9007199254740992LL;
+    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
+    const double kBelowTwo63 = std::nextafter(control::kTwoPow63, 0.0);
+    const double kInf = std::numeric_limits<double>::infinity();
+
+    std::int64_t big = 0;
+    std::int64_t neg = 0;
+    std::int64_t both = 0;
+    std::int64_t unbounded = 0;
+    std::int64_t i64_hi = 0;
+    std::int64_t i64_lo = 0;
+    std::int64_t i64_cap = 0;
+    std::int64_t frac_one = 0;
+    std::int64_t frac_empty = 0;
+    std::int64_t inf_ok = 0;
+    std::int64_t gear = 1;
+    std::int64_t other_x = 0;
+
+    control::Agent ecu;
+    ecu.input("big", &big, {.max = static_cast<double>(kTwo53)});
+    ecu.input("neg", &neg, {.min = static_cast<double>(-kTwo53)});
+    ecu.input("both", &both, {.min = static_cast<double>(-kTwo53), .max = static_cast<double>(kTwo53)});
+    ecu.input("unbounded", &unbounded);
+    ecu.input("i64_hi", &i64_hi, {.min = kBelowTwo63});
+    ecu.input("i64_lo", &i64_lo, {.max = -control::kTwoPow63});
+    ecu.input("i64_cap", &i64_cap, {.max = control::kTwoPow63});
+    ecu.input("frac_one", &frac_one, {.min = 0.2, .max = 1.8});
+    ecu.input("frac_empty", &frac_empty, {.min = 0.2, .max = 0.8});
+    ecu.input("inf_ok", &inf_ok, {.min = -kInf, .max = kInf});
+    ecu.input_enum("gear", &gear, {{"D", 1}, {"R", 2}}, {.max = 1.0});
+
+    control::Agent other;
+    other.input("x", &other_x);
+
+    CatalogParticipant catE;
+    catE.name = "E";
+    catE.step = 10ms;
+    catE.variables = ecu.schema();
+    catE.absent = {"missing"};
+
+    CatalogParticipant catOther;
+    catOther.name = "Other";
+    catOther.step = 10ms;
+    catOther.variables = other.schema();
+
+    const ScenarioCatalog catalog{catE, catOther};
+
+    std::uint64_t seq = 0;
+    const auto agent_accepts = [&](const std::string& var, std::int64_t v) {
+        return ecu.submit(control::Command{++seq, {{var, control::Value{v}}}, std::nullopt}).status ==
+               control::SubmitStatus::Queued;
+    };
+
+    const auto check_parity = [&](const std::string& var, const std::string& yaml_val, std::int64_t numeric_val,
+                                  bool expected_ok, bool dynamic = false) {
+        ScenarioContext ctx;
+        ctx.dynamic = dynamic;
+        const std::string yaml = "vehicle_sil_scenario: 2\nsteps:\n  - set: { E." + var + ": " + yaml_val + " }\n";
+        const ScenarioRead r = read_scenario(yaml, catalog, ctx);
+        const bool precheck_ok = r.scenario.has_value() && r.findings.empty();
+        const bool runtime_ok = agent_accepts(var, numeric_val);
+        CHECK_EQ(precheck_ok, expected_ok);
+        CHECK_EQ(runtime_ok, expected_ok);
+        CHECK_EQ(precheck_ok, runtime_ok);
+        if (!expected_ok)
+        {
+            CHECK(!r.findings.empty());
+            CHECK(r.findings[0].severity == Severity::Error);
+            CHECK(r.findings[0].code == "scenario-value");
+            CHECK(r.findings[0].message.find("outside its range") != std::string::npos);
+        }
+        return r;
+    };
+
+    // 1. max = 2^53 boundary: 2^53 - 1, 2^53, 2^53 + 1, 2^53 + 2 (static + dynamic + hex).
+    check_parity("big", "9007199254740991", kTwo53 - 1, true);
+    check_parity("big", "9007199254740992", kTwo53, true);
+    {
+        const ScenarioRead r = check_parity("big", "9007199254740993", kTwo53 + 1, false);
+        check_text(lines(r.findings),
+                   "E 3 scenario-value: the value of E.big (integer) is 9007199254740993, outside its range (up to 9007199254740992)\n");
+    }
+    check_parity("big", "9007199254740994", kTwo53 + 2, false);
+    check_parity("big", "9007199254740993", kTwo53 + 1, false, /*dynamic=*/true);
+    {
+        const ScenarioRead r = check_parity("big", "0x20000000000001", kTwo53 + 1, false);
+        check_text(lines(r.findings),
+                   "E 3 scenario-value: the value of E.big (integer) is 0x20000000000001 (9007199254740993), outside its range (up to 9007199254740992)\n");
+    }
+
+    // 2. min = -2^53 boundary: -2^53 + 1, -2^53, -2^53 - 1, -2^53 - 2 (static + dynamic).
+    check_parity("neg", "-9007199254740991", -kTwo53 + 1, true);
+    check_parity("neg", "-9007199254740992", -kTwo53, true);
+    {
+        const ScenarioRead r = check_parity("neg", "-9007199254740993", -kTwo53 - 1, false);
+        check_text(lines(r.findings),
+                   "E 3 scenario-value: the value of E.neg (integer) is -9007199254740993, outside its range (from -9007199254740992)\n");
+    }
+    check_parity("neg", "-9007199254740994", -kTwo53 - 2, false);
+    check_parity("neg", "-9007199254740993", -kTwo53 - 1, false, /*dynamic=*/true);
+
+    // 3. Both bounds [-2^53, 2^53] and unbounded (neither min nor max).
+    check_parity("both", "-9007199254740992", -kTwo53, true);
+    check_parity("both", "9007199254740992", kTwo53, true);
+    check_parity("both", "-9007199254740993", -kTwo53 - 1, false);
+    check_parity("both", "9007199254740993", kTwo53 + 1, false);
+    check_parity("unbounded", "-9223372036854775808", kMinI64, true);
+    check_parity("unbounded", "9223372036854775807", kMaxI64, true);
+
+    // 4. Near int64_t representable limits (±2^63, nextafter(2^63, 0), ±inf).
+    const auto below_i64_hi = static_cast<std::int64_t>(kBelowTwo63);
+    check_parity("i64_hi", std::to_string(below_i64_hi - 1), below_i64_hi - 1, false);
+    check_parity("i64_hi", std::to_string(below_i64_hi), below_i64_hi, true);
+    check_parity("i64_hi", "9223372036854775807", kMaxI64, true);
+    check_parity("i64_lo", "-9223372036854775808", kMinI64, true);
+    check_parity("i64_lo", "-9223372036854775807", kMinI64 + 1, false);
+    check_parity("i64_cap", "9223372036854775807", kMaxI64, true);
+    check_parity("i64_cap", "-9223372036854775808", kMinI64, true);
+    check_parity("inf_ok", "-9223372036854775808", kMinI64, true);
+    check_parity("inf_ok", "9223372036854775807", kMaxI64, true);
+
+    // 5. Fractional bounds: [0.2, 1.8] accepts only 1; empty integer range [0.2, 0.8] rejects all integers.
+    check_parity("frac_one", "0", 0, false);
+    check_parity("frac_one", "1", 1, true);
+    check_parity("frac_one", "2", 2, false);
+    {
+        const ScenarioRead r = check_parity("frac_empty", "0", 0, false);
+        check_text(lines(r.findings),
+                   "E 3 scenario-value: the value of E.frac_empty (integer) is 0, outside its range (from 0.2 to 0.8)\n");
+    }
+    check_parity("frac_empty", "1", 1, false);
+
+    // 6. Enum range checks (both name-resolved and direct numeric forms, static and dynamic).
+    check_parity("gear", "D", 1, true);
+    check_parity("gear", "1", 1, true);
+    check_parity("gear", "D", 1, true, /*dynamic=*/true);
+    check_parity("gear", "1", 1, true, /*dynamic=*/true);
+    {
+        const ScenarioRead r = check_parity("gear", "R", 2, false);
+        check_text(lines(r.findings),
+                   "E 3 scenario-value: the value of E.gear (enum) is R (2), outside its range (up to 1)\n");
+    }
+    {
+        const ScenarioRead r = check_parity("gear", "2", 2, false);
+        check_text(lines(r.findings),
+                   "E 3 scenario-value: the value of E.gear (enum) is R (2), outside its range (up to 1)\n");
+    }
+    check_parity("gear", "R", 2, false, /*dynamic=*/true);
+    check_parity("gear", "2", 2, false, /*dynamic=*/true);
+    {
+        const ScenarioRead r = check_parity("gear", "0x2", 2, false);
+        check_text(lines(r.findings),
+                   "E 3 scenario-value: the value of E.gear (enum) is 0x2 (2), outside its range (up to 1)\n");
+    }
+
+    // 7. Read conditions (expect / wait_until, write == false) are NOT restricted by write range checks.
+    {
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - expect: { E.big: 9007199254740993, E.gear: R }\n"
+            "  - wait_until: { E.gear: 2, E.neg: -9007199254740993 }\n"
+            "    timeout_ms: 100\n";
+        const ScenarioRead r = read_scenario(yaml, catalog, ScenarioContext{});
+        CHECK(r.scenario.has_value());
+        check_text(lines(r.findings), "");
+    }
+
+    // 8. Parameter substitution, ramp, wave, and CSV points enforce the same exact integer/enum checks.
+    {
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\n"
+            "params:\n"
+            "  over: 9007199254740993\n"
+            "  rev: R\n"
+            "steps:\n"
+            "  - set: { E.big: \"${over}\", E.gear: \"${rev}\" }\n"
+            "  - ramp: { E.big: { to: 9007199254740993, over_ms: 20 } }\n"
+            "  - wave: { E.big: { pulse: { value: 9007199254740993, width_ms: 20 } }, E.gear: { points: [[0, D], [20, R]] } }\n";
+        const ScenarioRead r = read_scenario(yaml, catalog, ScenarioContext{});
+        CHECK(!r.scenario.has_value());
+        check_text(lines(r.findings),
+                   "E 6 scenario-value: the value of E.big (integer) is 9007199254740993, outside its range (up to 9007199254740992)\n"
+                   "E 6 scenario-value: the value of E.gear (enum) is R (2), outside its range (up to 1)\n"
+                   "E 7 scenario-value: to of the ramp of E.big is 9007199254740993, outside its range (up to 9007199254740992)\n"
+                   "E 8 scenario-value: value of the pulse of E.big is 9007199254740993, outside its range (up to 9007199254740992)\n"
+                   "E 8 scenario-value: the value of point 2 of the points of E.gear (enum) is R (2), outside its range (up to 1)\n");
+    }
+    {
+        ScenarioContext ctx;
+        ctx.read_file = [](const std::string&, std::string&) -> std::optional<std::string> {
+            return std::string("ms,big,gear\n0,9007199254740992,D\n10,9007199254740993,R\n");
+        };
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - wave:\n"
+            "      E.big: { points: { file: p.csv, value: big } }\n"
+            "      E.gear: { points: { file: p.csv, value: gear } }\n";
+        const ScenarioRead r = read_scenario(yaml, catalog, ctx);
+        CHECK(!r.scenario.has_value());
+        CHECK(lines(r.findings).find("for E.big (integer) is 9007199254740993, outside its range (up to 9007199254740992)") !=
+              std::string::npos);
+        CHECK(lines(r.findings).find("for E.gear (enum) is R (2), outside its range (up to 1)") != std::string::npos);
+    }
+
+    // 9. Multi-ECU step with one invalid integer/enum write is rejected before any submission to Other.
+    {
+        const ScenarioRead r1 = read_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.big: 9007199254740993 }\n",
+            catalog, ScenarioContext{});
+        CHECK(!r1.scenario.has_value());
+        CHECK_EQ(r1.findings.size(), std::size_t{1});
+        CHECK(r1.findings[0].code == "scenario-value");
+
+        const ScenarioRead r2 = read_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.gear: R }\n",
+            catalog, ScenarioContext{});
+        CHECK(!r2.scenario.has_value());
+        CHECK_EQ(r2.findings.size(), std::size_t{1});
+        CHECK(r2.findings[0].code == "scenario-value");
+    }
+
+    // 10. B1 absent classification and diagnostics remain preserved alongside range validation.
+    {
+        // All-absent step: still Note scenario-step-skipped.
+        const ScenarioRead all_absent = read_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.missing: 99 }\n  - expect: { E.gear: D }\n",
+            catalog, ScenarioContext{});
+        CHECK(all_absent.scenario.has_value());
+        CHECK_EQ(all_absent.findings.size(), std::size_t{1});
+        CHECK(all_absent.findings[0].severity == Severity::Note);
+        CHECK(all_absent.findings[0].code == "scenario-step-skipped");
+
+        // Mixed present (valid) + absent: still Warning scenario-mixed-absent.
+        const ScenarioRead mixed_valid = read_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.big: 9007199254740992, E.gear: D, E.missing: 1 }\n  - expect: { E.gear: D }\n",
+            catalog, ScenarioContext{});
+        CHECK(mixed_valid.scenario.has_value());
+        CHECK_EQ(mixed_valid.findings.size(), std::size_t{1});
+        CHECK(mixed_valid.findings[0].severity == Severity::Warning);
+        CHECK(mixed_valid.findings[0].code == "scenario-mixed-absent");
+
+        // Mixed present (out-of-range) + absent: emits Error scenario-value AND Warning scenario-mixed-absent.
+        const ScenarioRead mixed_bad = read_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.big: 9007199254740993, E.gear: R, E.missing: 1 }\n",
+            catalog, ScenarioContext{});
+        CHECK(!mixed_bad.scenario.has_value());
+        const std::string out = lines(mixed_bad.findings);
+        CHECK(out.find("E 3 scenario-value: the value of E.big (integer) is 9007199254740993") != std::string::npos);
+        CHECK(out.find("E 3 scenario-value: the value of E.gear (enum) is R (2)") != std::string::npos);
+        CHECK(out.find("W 3 scenario-mixed-absent:") != std::string::npos);
     }
 }

@@ -3,6 +3,7 @@
 // Input line placement, dither grid, write batching, and write-result judgment of ScenarioEngine
 // (scenario_run.hpp).
 #include "scenario_run_internal.hpp"
+#include "vehicle_sil/control/range.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -24,13 +25,21 @@ namespace {
 /// "0 to 100", "100 at most", "0 at least".
 std::string range_text(const ScenarioVariable& v)
 {
-    const auto text = [&v](double end) {
-        return value_text(v.type == control::ValueType::Real ? control::Value{end}
-                                                             : control::Value{static_cast<std::int64_t>(end)});
+    const bool as_integer = v.type == control::ValueType::Integer || v.type == control::ValueType::Enum;
+    const bool empty_integer = as_integer && control::integer_range_is_empty(v.min, v.max);
+    const auto text = [&](double end, bool is_min) {
+        if (as_integer && !empty_integer)
+        {
+            if (const auto exact = is_min ? control::integer_at_least(end) : control::integer_at_most(end))
+            {
+                return value_text(control::Value{*exact});
+            }
+        }
+        return value_text(control::Value{end});
     };
-    return v.min && v.max ? text(*v.min) + " to " + text(*v.max)
-                          : v.max ? "(" + text(*v.max) + " at most)"
-                                  : v.min ? "(" + text(*v.min) + " at least)" : std::string{};
+    return v.min && v.max ? text(*v.min, true) + " to " + text(*v.max, false)
+                          : v.max ? "(" + text(*v.max, false) + " at most)"
+                                  : v.min ? "(" + text(*v.min, true) + " at least)" : std::string{};
 }
 
 } // namespace
@@ -520,9 +529,19 @@ void ScenarioEngine::fail_grid(const Write& write, const control::OperationResul
         // This find("out of range") is the one place left that reads a reason's text to learn
         // what kind of refusal it is: a result has no field for the kind yet (a later revision
         // of the control messages can add one; then compare that field here).
-        const double number = detail::number_of(named->value);
-        const bool above = v.max && number > *v.max;
-        const bool below = v.min && number < *v.min;
+        bool above = false;
+        bool below = false;
+        if (const auto* iv = std::get_if<std::int64_t>(&named->value))
+        {
+            above = v.max && !control::integer_in_range(*iv, std::nullopt, v.max);
+            below = v.min && !control::integer_in_range(*iv, v.min, std::nullopt);
+        }
+        else
+        {
+            const double number = detail::number_of(named->value);
+            above = v.max && number > *v.max;
+            below = v.min && number < *v.min;
+        }
         if (target.status == control::TargetStatus::Invalid && target.reason.find("out of range") != std::string::npos && (above || below))
         {
             message += std::string(above ? "above" : "below") + " its range " + range_text(v) + " (" + target.reason +

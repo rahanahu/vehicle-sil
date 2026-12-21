@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/control/variable_map.hpp"
 
+#include "vehicle_sil/control/range.hpp"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -14,8 +16,6 @@
 namespace vehicle_sil::control {
 
 namespace {
-
-constexpr double kTwoPow63 = 9223372036854775808.0;
 
 /// The shortest text that reads back to `value` (the same on every platform and in every locale).
 std::string number_text(double value)
@@ -106,10 +106,24 @@ std::string form_error(const VariableMapping& m)
 /// A value of `map` that the variable cannot take, or "".
 std::string value_error(const VariableMapping& m, const VariableInfo& info)
 {
+    const bool empty_integer = integer_range_is_empty(info.min, info.max);
+    const auto bound = [&](const std::optional<double>& limit, bool is_min) -> std::string {
+        if (!limit)
+        {
+            return "any";
+        }
+        if (!empty_integer)
+        {
+            if (const auto exact = is_min ? integer_at_least(*limit) : integer_at_most(*limit))
+            {
+                return std::to_string(*exact);
+            }
+        }
+        return number_text(*limit);
+    };
     for (const auto& item : *m.map)
     {
-        const auto v = static_cast<double>(item.value);
-        const bool in_range = !(info.min && v < *info.min) && !(info.max && v > *info.max);
+        const bool in_range = integer_in_range(item.value, info);
         const bool an_item = info.type != ValueType::Enum ||
                              std::any_of(info.items.begin(), info.items.end(),
                                          [&](const EnumItem& e) { return e.value == item.value; });
@@ -118,14 +132,13 @@ std::string value_error(const VariableMapping& m, const VariableInfo& info)
             continue;
         }
         std::string allowed;
-        if (info.type == ValueType::Enum)
+        if (!an_item)
         {
             allowed = "its values are " + items_text(info.items);
         }
         else
         {
-            allowed = "its range is " + (info.min ? number_text(*info.min) : std::string("any")) + " to " +
-                      (info.max ? number_text(*info.max) : std::string("any"));
+            allowed = "its range is " + bound(info.min, true) + " to " + bound(info.max, false);
         }
         return "map gives " + item.name + " the value " + std::to_string(item.value) + ", which the executable's '" +
                m.from + "' cannot take (" + allowed + "): correct the value";

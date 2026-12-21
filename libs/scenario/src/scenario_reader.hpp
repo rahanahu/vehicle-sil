@@ -514,6 +514,7 @@ private:
     bool whole_number(const YamlNode& node, std::int64_t& value) const;
     bool number_of(const YamlNode& node, std::size_t variable, double& value) const;
     std::string overflow_hint(const YamlNode& node) const;
+    std::string written(const YamlNode& node, std::int64_t value) const;
     std::string written(const YamlNode& node, double value) const;
 
     /// A whole number of milliseconds from `least` to kMaxMillis, or empty (and an error).
@@ -539,6 +540,7 @@ private:
                                                    bool write = false, StepReadState* state = nullptr);
     std::optional<control::Value> value_of(const YamlNode& node, std::size_t variable, const std::string& what,
                                            bool write, StepReadState* state = nullptr);
+    bool in_range(std::int64_t value, std::size_t variable) const;
     bool in_range(double value, std::size_t variable) const;
     bool writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time,
                   const char* over_time = nullptr);

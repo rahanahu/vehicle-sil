@@ -1597,7 +1597,32 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
                     continue;
                 }
                 double d = 0;
-                if (!number_of(part, *v, d))
+                std::int64_t i = 0;
+                if (!is_standalone() && var.type == control::ValueType::Integer && whole_number(part, i))
+                {
+                    if (!in_range(i, *v))
+                    {
+                        error_at("scenario-value", part,
+                                 key + " of the ramp of " + var.text + " is " + written(part, i) +
+                                     ", outside its range (" + range_text(*info_of(*v)) + ")");
+                        good = false;
+                    }
+                    else
+                    {
+                        d = static_cast<double>(i);
+                        if (key == "to")
+                        {
+                            to = d;
+                            note_base(state, *v, d, part.location.line, true);
+                        }
+                        else
+                        {
+                            ramp.base = d;
+                            note_base(state, *v, d, part.location.line, false);
+                        }
+                    }
+                }
+                else if (!number_of(part, *v, d))
                 {
                     error_at("scenario-value", part,
                              key + " of the ramp of " + var.text + " must be a number, not " + shown_value(part) +

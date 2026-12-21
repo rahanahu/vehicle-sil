@@ -218,6 +218,26 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
     {
         return std::nullopt;
     }
+    if (!is_standalone() && var.type == control::ValueType::Integer)
+    {
+        std::int64_t i = 0;
+        if (whole_number(node, i))
+        {
+            if (!in_range(i, variable))
+            {
+                error_at("scenario-value", node,
+                         key + " of " + what + " of " + var.text + " is " + written(node, i) + ", outside its range (" +
+                             range_text(*info_of(variable)) + ")");
+                return std::nullopt;
+            }
+            const double d = static_cast<double>(i);
+            if (state != nullptr)
+            {
+                note_base(*state, variable, d, node.location.line, key == "to");
+            }
+            return d;
+        }
+    }
     double d = 0;
     if (!number_of(node, variable, d))
     {
@@ -1478,6 +1498,13 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
                                        [&](const control::EnumItem& e) { return number ? e.value == i : e.name == cell; });
         if (item != info.items.end())
         {
+            if (!in_range(item->value, variable))
+            {
+                error("scenario-value", line,
+                      pre + " is " + value_text(control::Value{item->value}, &var) + ", outside its range (" +
+                          range_text(info) + ")");
+                return std::nullopt;
+            }
             return static_cast<double>(item->value);
         }
         error("scenario-value", line,
@@ -1486,6 +1513,26 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
         return std::nullopt;
     }
     case control::ValueType::Integer:
+    {
+        std::int64_t i = 0;
+        if (CsvCellParsers::read_integer(cell, i) || hex.kind == CsvCellParsers::Hex::Kind::Read)
+        {
+            if (hex.kind == CsvCellParsers::Hex::Kind::Read)
+            {
+                i = static_cast<std::int64_t>(hex.magnitude);
+            }
+            if (!in_range(i, variable))
+            {
+                error("scenario-value", line,
+                      pre + " is " + std::to_string(i) + ", outside its range (" + range_text(info) + ")");
+                return std::nullopt;
+            }
+            const double d = static_cast<double>(i);
+            note_base(state, variable, d, line, false);
+            return d;
+        }
+        break;
+    }
     case control::ValueType::Real:
         break;
     }

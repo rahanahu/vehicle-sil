@@ -3,6 +3,7 @@
 // The scenario's reader (scenario_reader.hpp): variables and their values, hexadecimal included.
 #include "scenario_reader.hpp"
 #include "scenario_variable_hint.hpp"
+#include "vehicle_sil/control/range.hpp"
 #include "vehicle_sil/ecu/describe.hpp"
 
 namespace vehicle_sil::scenario::reader {
@@ -67,6 +68,16 @@ std::string Reader::overflow_hint(const YamlNode& node) const
         return ": it is more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)";
     }
     return {};
+}
+
+std::string Reader::written(const YamlNode& node, std::int64_t value) const
+{
+    if (is_hex_node(node))
+    {
+        const std::string raw = param_at(node) != nullptr ? param_at(node)->text : node.raw;
+        return raw + " (" + std::to_string(value) + ")";
+    }
+    return std::to_string(value);
 }
 
 std::string Reader::written(const YamlNode& node, double value) const
@@ -465,19 +476,43 @@ std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t
         break;
     }
     }
-    if (out && write && v.type != control::ValueType::Bool && v.type != control::ValueType::Enum &&
-        !in_range(as_number(*out), variable))
+    if (out && write)
     {
-        error_at("scenario-value", node,
-                 pre + " is " + (is_hex_node(node) ? written(node, as_number(*out)) : text) +
-                     ", outside its range (" + range_text(info) + ")");
-        return std::nullopt;
+        if (v.type == control::ValueType::Integer || v.type == control::ValueType::Enum)
+        {
+            const auto i = std::get<std::int64_t>(*out);
+            if (!in_range(i, variable))
+            {
+                const std::string shown =
+                    is_hex_node(node) ? written(node, i)
+                                      : (v.type == control::ValueType::Enum ? value_text(*out, &v) : std::to_string(i));
+                error_at("scenario-value", node,
+                         pre + " is " + shown + ", outside its range (" + range_text(info) + ")");
+                return std::nullopt;
+            }
+        }
+        else if (v.type == control::ValueType::Real && !in_range(std::get<double>(*out), variable))
+        {
+            error_at("scenario-value", node,
+                     pre + " is " + (is_hex_node(node) ? written(node, as_number(*out)) : text) +
+                         ", outside its range (" + range_text(info) + ")");
+            return std::nullopt;
+        }
     }
     if (out && write && state != nullptr && (v.type == control::ValueType::Integer || v.type == control::ValueType::Real))
     {
         note_base(*state, variable, as_number(*out), line, true);
     }
     return out;
+}
+
+bool Reader::in_range(std::int64_t value, std::size_t variable) const
+{
+    if (is_standalone() || info_of(variable) == nullptr)
+    {
+        return true;
+    }
+    return control::integer_in_range(value, *info_of(variable));
 }
 
 bool Reader::in_range(double value, std::size_t variable) const

@@ -245,7 +245,7 @@ The kind of declaration decides which variables a scenario can write.
 | Parameter | Can be written only with a `set` at time 0 (applied before the first simulation step); rejected at check time in dynamic scenarios (`run_scenario`, since step 0 has already passed). | Yes. |
 | Output | Cannot be written. | Yes. |
 
-Values of `set`, `ramp` and `wave` must be within the variable's range (`min`, `max`). `ramp` works only on integer and real variables (integer values are rounded). Each waveform of `wave` works on certain types only.
+Values of `set`, `ramp` and `wave` must be within the variable's range (`min`, `max`), checked using exact integer bounds for `integer` and `enum` (both by item name and by value) without floating-point rounding above `2^53`. `ramp` works only on integer and real variables (integer values are rounded). Each waveform of `wave` works on certain types only.
 
 ### Conditions
 
