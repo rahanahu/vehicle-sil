@@ -2058,3 +2058,303 @@ TEST_CASE(scenario_parallel_lost_ticket_and_batched_refusal_issued_steps)
         CHECK(!run.steps[1].end.has_value());
     }
 }
+
+TEST_CASE(scenario_parallel_deferred_skipped_order_judge_failure_and_stop_boundary)
+{
+    // R2.A1: Same-window G1(set X=1) -> G2(all-skip L=0) -> Step 3(set Z=3) at 0ms.
+    // on_step_ must fire G2's skipped leaf (#2) exactly once and BEFORE Step 3 (#3) starts!
+    {
+        ScenarioBuilder b;
+        const std::size_t p_body = b.add_participant("Body", 10ms);
+        const std::size_t v_x = b.add_var(p_body, "x", control::ValueType::Integer);
+        const std::size_t v_z = b.add_var(p_body, "z", control::ValueType::Integer);
+
+        b.add_parallel_group(
+            10, 0, {{{{0, ScenarioBuilder::make_set(11, {ScenarioWrite{v_x, control::Value{std::int64_t{1}}}})}}}});
+        b.add_parallel_group(20, 0, {{{{0, ScenarioBuilder::make_skipped(21, 0)}}}}, 0);
+        b.s.steps.push_back(ScenarioBuilder::make_set(30, {ScenarioWrite{v_z, control::Value{std::int64_t{3}}}}, 0));
+
+        SpyPort port;
+        port.peer_steps["Body"] = 10ms;
+        std::vector<std::pair<std::size_t, StepStatus>> evs;
+        ScenarioEngine eng(b.s, 10ms, port, [&](const ScenarioStepRun& st) { evs.emplace_back(st.index, st.status); });
+        eng.begin(b.connected_peers());
+        port.apply_due(at(0ms));
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(eng.tick(at(10ms)));
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+        const auto skip_count = static_cast<std::size_t>(std::count_if(
+            evs.begin(), evs.end(), [](const auto& ev) { return ev.first == 2U && ev.second == StepStatus::Skipped; }));
+        CHECK_EQ(skip_count, 1U);
+        const auto it1 = std::find_if(evs.begin(), evs.end(), [](const auto& ev) { return ev.first == 1U; });
+        const auto it2 = std::find_if(evs.begin(), evs.end(), [](const auto& ev) { return ev.first == 2U; });
+        const auto it3 = std::find_if(evs.begin(), evs.end(), [](const auto& ev) { return ev.first == 3U; });
+        CHECK(it1 != evs.end() && it2 != evs.end() && it3 != evs.end());
+        CHECK(it1 < it2 && it2 < it3);
+    }
+
+    // R2.A9: Same-window G1(set X=1, Queued) -> G2(all-skip L=0) -> G3(set Z=3, immediate Busy).
+    // G2 must fire on_step_(#2: skipped) before G3 fails and finalize as Skipped!
+    {
+        ScenarioBuilder b;
+        const std::size_t p_body = b.add_participant("Body", 10ms);
+        const std::size_t v_x = b.add_var(p_body, "x", control::ValueType::Integer);
+        const std::size_t v_z = b.add_var(p_body, "z", control::ValueType::Integer);
+
+        b.add_parallel_group(
+            10, 0, {{{{0, ScenarioBuilder::make_set(11, {ScenarioWrite{v_x, control::Value{std::int64_t{1}}}})}}}});
+        b.add_parallel_group(20, 0, {{{{0, ScenarioBuilder::make_skipped(21, 0)}}}}, 0);
+        b.add_parallel_group(
+            30, 0, {{{{0, ScenarioBuilder::make_set(31, {ScenarioWrite{v_z, control::Value{std::int64_t{3}}}})}}}}, 0);
+
+        SpyPort port;
+        port.peer_steps["Body"] = 10ms;
+        port.on_write = [](std::uint64_t ticket, const std::vector<control::PeerWrite>&, SimTime,
+                           control::OperationResult& op) {
+            if (ticket == 2)
+            {
+                op.targets[0].status = control::TargetStatus::Busy;
+                op.targets[0].applied_writes = 0U;
+            }
+        };
+        std::vector<std::pair<std::size_t, StepStatus>> evs;
+        ScenarioEngine eng(b.s, 10ms, port, [&](const ScenarioStepRun& st) { evs.emplace_back(st.index, st.status); });
+        eng.begin(b.connected_peers());
+        const ScenarioRun run = eng.run();
+        CHECK(eng.over());
+        CHECK(run.parallel_groups[0].status == StepStatus::Unfinished);
+        CHECK(run.parallel_groups[1].status == StepStatus::Skipped);
+        CHECK(run.parallel_groups[1].origin == at(0ms));
+        CHECK(run.parallel_groups[1].join == at(0ms));
+        CHECK(run.parallel_groups[2].status == StepStatus::Failed);
+        const auto it2 = std::find_if(evs.begin(), evs.end(),
+                                      [](const auto& ev) { return ev.first == 2U && ev.second == StepStatus::Skipped; });
+        const auto it3 = std::find_if(evs.begin(), evs.end(), [](const auto& ev) { return ev.first == 3U; });
+        CHECK(it2 != evs.end() && it3 != evs.end() && it2 < it3);
+    }
+
+    // R2.A4: G1(set X=1 @0ms) accepted in begin() -> G2(all-skip L=0 @0ms) announced -> G1 Rejected in judge(10ms).
+    // G2 already executed and announced; judge() failure of G1 must NOT wipe G2 back to NotRun!
+    {
+        ScenarioBuilder b;
+        const std::size_t p_body = b.add_participant("Body", 10ms);
+        const std::size_t v_x = b.add_var(p_body, "x", control::ValueType::Integer);
+
+        b.add_parallel_group(
+            10, 0, {{{{0, ScenarioBuilder::make_set(11, {ScenarioWrite{v_x, control::Value{std::int64_t{1}}}})}}}});
+        b.add_parallel_group(20, 0, {{{{0, ScenarioBuilder::make_skipped(21, 0)}}}}, 0);
+
+        SpyPort port;
+        port.peer_steps["Body"] = 10ms;
+        bool g2_announced = false;
+        ScenarioEngine eng(b.s, 10ms, port, [&](const ScenarioStepRun& st) {
+            if (st.index == 2U && st.status == StepStatus::Skipped && st.start == at(0ms))
+            {
+                g2_announced = true;
+            }
+        });
+        eng.begin(b.connected_peers());
+        CHECK(g2_announced);
+        port.results[1].targets[0].status = control::TargetStatus::Rejected;
+        port.results[1].targets[0].applied_writes = 0U;
+        port.results[1].targets[0].failed_write = 0U;
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(eng.tick(at(10ms)));
+        const ScenarioRun run = eng.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+        CHECK(run.parallel_groups[1].status == StepStatus::Skipped);
+        CHECK(run.parallel_groups[1].origin == at(0ms));
+        CHECK(run.parallel_groups[1].join == at(0ms));
+        CHECK(run.steps[1].start == at(0ms));
+    }
+
+    // R2.A5: S08 + all-skip G2(G=3000ms, L=0) -> Step 3(3010ms, issued). G1 Y@3000 Rejected at judge(3010ms).
+    // G2 must stay Skipped (origin=3000ms) while Step 3 is Unfinished (issued=true)!
+    {
+        ScenarioBuilder b;
+        const std::size_t p_body = b.add_participant("Body", 10ms);
+        const std::size_t v_y = b.add_var(p_body, "Y", control::ValueType::Real);
+        const std::size_t v_c = b.add_var(p_body, "complete", control::ValueType::Bool);
+
+        b.add_parallel_group(10, 3000, {{{{0, ScenarioBuilder::make_ramp(11, v_y, 0.0, 80.0, 3000)}}}});
+        b.add_parallel_group(20, 0, {{{{0, ScenarioBuilder::make_skipped(21, 0)}}}}, 0);
+        b.s.steps.push_back(ScenarioBuilder::make_set(30, {ScenarioWrite{v_c, control::Value{true}}}, 10));
+
+        SpyPort port;
+        port.peer_steps["Body"] = 10ms;
+        std::optional<std::uint64_t> y_end_ticket;
+        port.on_write = [&](std::uint64_t ticket, const std::vector<control::PeerWrite>& ws, SimTime at_t,
+                            control::OperationResult&) {
+            if (at_t == at(3000ms) && ws.size() == 1 && ws[0].name == "Y")
+            {
+                y_end_ticket = ticket;
+            }
+        };
+        bool g2_announced_3000 = false;
+        ScenarioEngine eng(b.s, 10ms, port, [&](const ScenarioStepRun& st) {
+            if (st.index == 2U && st.status == StepStatus::Skipped && st.start == at(3000ms))
+            {
+                g2_announced_3000 = true;
+            }
+        });
+        eng.begin(b.connected_peers());
+        for (SimTime t{}; !eng.over() && t <= at(3050ms); t += 10ms)
+        {
+            port.apply_due(t);
+            if (y_end_ticket && t == at(3000ms))
+            {
+                auto& tr = port.results[*y_end_ticket].targets[0];
+                tr.status = control::TargetStatus::Rejected;
+                tr.applied_at.reset();
+                tr.applied_writes = 0U;
+                tr.failed_write = 0U;
+            }
+            if (eng.tick(t))
+            {
+                break;
+            }
+        }
+        const ScenarioRun run = eng.run();
+        CHECK(g2_announced_3000);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Failed);
+        CHECK(run.parallel_groups[1].status == StepStatus::Skipped);
+        CHECK(run.parallel_groups[1].origin == at(3000ms));
+        CHECK(run.steps[1].start == at(3000ms));
+        CHECK(run.steps[2].status == StepStatus::Unfinished);
+        CHECK(run.steps[2].issued);
+    }
+
+    // R2.A6: Step 0(Slow.x @1ms, P=20ms, due=20ms) -> G1(all-skip @1ms) -> Step 2(Fast.y @1ms, P=5ms, Passed at 10ms).
+    // Step 0 fails at judge(25ms): G1 (preceding Passed Step 2) MUST stay Skipped!
+    {
+        ScenarioBuilder b;
+        const std::size_t p_slow = b.add_participant("Slow", 20ms);
+        const std::size_t p_fast = b.add_participant("Fast", 5ms);
+        const std::size_t v_x = b.add_var(p_slow, "x", control::ValueType::Integer);
+        const std::size_t v_y = b.add_var(p_fast, "y", control::ValueType::Integer);
+
+        b.s.steps.push_back(ScenarioBuilder::make_set(1, {ScenarioWrite{v_x, control::Value{std::int64_t{1}}}}, 0, 1));
+        b.add_parallel_group(10, 0, {{{{0, ScenarioBuilder::make_skipped(11, 0)}}}}, 0);
+        b.s.steps.push_back(ScenarioBuilder::make_set(20, {ScenarioWrite{v_y, control::Value{std::int64_t{2}}}}, 0));
+
+        SpyPort port;
+        port.peer_steps["Slow"] = 20ms;
+        port.peer_steps["Fast"] = 5ms;
+        ScenarioEngine eng(b.s, 5ms, port);
+        eng.begin(b.connected_peers());
+        for (SimTime t{}; !eng.over() && t <= at(40ms); t += 5ms)
+        {
+            port.apply_due(t);
+            if (t == at(20ms) && port.results.count(2))
+            {
+                auto& tr = port.results[2].targets[0];
+                tr.status = control::TargetStatus::Rejected;
+                tr.applied_at.reset();
+                tr.applied_writes = 0U;
+            }
+            if (eng.tick(t))
+            {
+                break;
+            }
+        }
+        const ScenarioRun run = eng.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].status == StepStatus::Failed);
+        CHECK(run.parallel_groups[0].status == StepStatus::Skipped);
+        CHECK(run.parallel_groups[0].origin == at(1ms));
+        CHECK(run.steps[2].status == StepStatus::Passed);
+    }
+
+    // R2.A7: Cross-window deferral + stop_at_=15ms before Slow.x(due=20ms) ever sends ->
+    // G1 NotRun, G2 still deferred so G2 also finalizes as NotRun (never Skipped without on_step_)!
+    {
+        ScenarioBuilder b;
+        const std::size_t p_slow = b.add_participant("Slow", 20ms);
+        const std::size_t v_x = b.add_var(p_slow, "x", control::ValueType::Integer);
+
+        b.add_parallel_group(
+            10, 0, {{{{0, ScenarioBuilder::make_set(11, {ScenarioWrite{v_x, control::Value{std::int64_t{1}}}})}}}}, 0,
+            1);
+        b.add_parallel_group(20, 0, {{{{0, ScenarioBuilder::make_skipped(21, 0)}}}}, 0);
+
+        SpyPort port;
+        port.peer_steps["Slow"] = 20ms;
+        std::vector<std::pair<std::size_t, StepStatus>> evs;
+        ScenarioEngine eng(
+            b.s, 10ms, port, [&](const ScenarioStepRun& st) { evs.emplace_back(st.index, st.status); }, nullptr,
+            at(15ms));
+        eng.begin(b.connected_peers());
+        CHECK(!eng.tick(at(0ms)));
+        CHECK(!eng.tick(at(10ms)));
+        eng.stopped_at(at(15ms));
+        const ScenarioRun run = eng.run();
+        CHECK(run.status == ScenarioStatus::Incomplete);
+        CHECK(run.parallel_groups[0].status == StepStatus::NotRun);
+        CHECK(run.parallel_groups[1].status == StepStatus::NotRun);
+        CHECK(!run.parallel_groups[1].origin.has_value());
+        CHECK(!run.steps[1].start.has_value());
+        CHECK(evs.empty());
+    }
+
+    // Adjacent path: begin_failing_tail() with a still-deferred all-skip G2 clears deferred_skipped_steps
+    // and finalizes G2 as NotRun (0 post-fail queries/writes/on_step_ notifications).
+    {
+        ScenarioBuilder b;
+        const std::size_t p_slow = b.add_participant("Slow", 30ms);
+        const std::size_t p_body = b.add_participant("Body", 10ms);
+        const std::size_t v_a = b.add_var(p_slow, "a", control::ValueType::Integer);
+        const std::size_t v_out = b.add_var(p_body, "out", control::ValueType::Integer);
+
+        ScenarioStep exp_st;
+        exp_st.kind = StepKind::Expect;
+        exp_st.line = 5;
+        exp_st.at_ms = 0;
+        exp_st.text = "expect Body.out == 99";
+        ScenarioCondition cond;
+        cond.variable = v_out;
+        cond.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{99}}});
+        exp_st.conditions.push_back(std::move(cond));
+        b.s.steps.push_back(std::move(exp_st));
+
+        // G1 at 1ms (Slow.a due=30ms, still unsubmitted at tick(10ms)) + G2 all-skip at 1ms (deferred!).
+        b.add_parallel_group(
+            10, 0, {{{{0, ScenarioBuilder::make_set(11, {ScenarioWrite{v_a, control::Value{std::int64_t{1}}}})}}}}, 1);
+        b.add_parallel_group(20, 0, {{{{0, ScenarioBuilder::make_skipped(21, 0)}}}}, 0);
+
+        SpyPort port;
+        port.peer_steps["Slow"] = 30ms;
+        port.peer_steps["Body"] = 10ms;
+        TimelineRecord rec(b.s);
+        std::vector<std::pair<std::size_t, StepStatus>> evs;
+        ScenarioEngine eng(
+            b.s, 10ms, port, [&](const ScenarioStepRun& st) { evs.emplace_back(st.index, st.status); }, &rec,
+            std::nullopt, 30ms);
+        eng.begin(b.connected_peers());
+        CHECK(!eng.tick(at(0ms)));
+        auto s0 = std::make_shared<control::Snapshot>();
+        s0->time = at(0ms);
+        s0->values = {control::Value{std::int64_t{0}}};
+        eng.sample(1, s0);
+        CHECK(!eng.tick(at(10ms))); // expect fails at 0ms -> enters FailingTail while G2 is still deferred!
+        CHECK(eng.in_failing_tail());
+        const std::size_t q_at_tail = port.result_calls;
+        const std::size_t w_at_tail = port.sent.size();
+        for (SimTime t = at(20ms); !eng.over() && t <= at(50ms); t += 10ms)
+        {
+            eng.tick(t);
+        }
+        const ScenarioRun run = eng.run();
+        CHECK(eng.over());
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK_EQ(port.result_calls, q_at_tail);
+        CHECK_EQ(port.sent.size(), w_at_tail);
+        CHECK_EQ(port.wait_done_calls, 0U);
+        CHECK(run.parallel_groups[0].status == StepStatus::NotRun);
+        CHECK(run.parallel_groups[1].status == StepStatus::NotRun);
+        CHECK(!run.parallel_groups[1].origin.has_value());
+        CHECK(!run.steps[2].start.has_value());
+        CHECK(std::none_of(evs.begin(), evs.end(), [](const auto& ev) { return ev.first == 3U; }));
+    }
+}

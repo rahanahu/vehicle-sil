@@ -915,14 +915,56 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
             });
         }
     }
+    const bool is_grid = write.grid;
     sent_.push_back(std::move(write));
+    if (!is_grid && lines_->pending_due_cursor < lines_->pending_due_steps.size())
+    {
+        ++lines_->pending_due_cursor;
+    }
     return !refused || taken_at_once(unchecked);
 }
 
 bool ScenarioEngine::taken_at_once(std::size_t from)
 {
+    const auto flush_deferred_skipped = [&](std::optional<std::size_t> before_step) {
+        if (phase_ != Phase::Running || lines_->deferred_skipped_steps.empty())
+        {
+            return;
+        }
+        std::vector<std::size_t> remaining;
+        for (const std::size_t idx : lines_->deferred_skipped_steps)
+        {
+            if (before_step && idx >= *before_step)
+            {
+                remaining.push_back(idx);
+                continue;
+            }
+            const auto gi = scenario_.parallel_group_index(idx);
+            const std::size_t limit = gi ? scenario_.parallel_groups[*gi].first_step : idx;
+            const bool pending_earlier =
+                std::any_of(to_send_.begin(), to_send_.end(),
+                            [limit](const Write& w) { return w.step < limit; }) ||
+                std::any_of(lines_->active_motions.begin(), lines_->active_motions.end(),
+                            [this, limit](std::size_t mi) { return motions_[mi].step < limit; }) ||
+                std::any_of(lines_->pending_due_steps.begin() +
+                                static_cast<std::ptrdiff_t>(lines_->pending_due_cursor),
+                            lines_->pending_due_steps.end(),
+                            [limit](std::size_t s) { return s < limit; });
+            if (pending_earlier)
+            {
+                remaining.push_back(idx);
+                continue;
+            }
+            if (on_step_)
+            {
+                on_step_(run_.steps[idx]);
+            }
+        }
+        lines_->deferred_skipped_steps = std::move(remaining);
+    };
     if (from >= sent_.size())
     {
+        flush_deferred_skipped(std::nullopt);
         return true;
     }
     port_.settle();
@@ -933,6 +975,7 @@ bool ScenarioEngine::taken_at_once(std::size_t from)
         const SimTime write_at = write.at;
         if (!write.grid)
         {
+            flush_deferred_skipped(step_idx);
             started(step_idx);
         }
         if (write.writes.empty())
@@ -1007,6 +1050,7 @@ bool ScenarioEngine::taken_at_once(std::size_t from)
             }
         }
     }
+    flush_deferred_skipped(std::nullopt);
     return true;
 }
 
@@ -1088,6 +1132,22 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
     std::stable_sort(due.begin(), due.end(), [](const Write& a, const Write& b) {
         return a.at != b.at ? a.at < b.at : a.step < b.step;
     });
+    lines_->pending_due_steps.clear();
+    lines_->pending_due_steps.reserve(due.size());
+    for (const Write& w : due)
+    {
+        lines_->pending_due_steps.push_back(w.step);
+    }
+    lines_->pending_due_cursor = 0;
+    struct PendingDueGuard
+    {
+        Lines* lines;
+        ~PendingDueGuard()
+        {
+            lines->pending_due_steps.clear();
+            lines->pending_due_cursor = 0;
+        }
+    } pending_due_guard{lines_.get()};
     // The times at which a dither alone may write: the steps of the ECUs of the inputs that ever
     // have one, k x step. (None without a dither in the scenario: the loop below is then the
     // writes of the steps alone.)
@@ -1158,10 +1218,12 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
         }
         for (; first < end; ++first)
         {
+            lines_->pending_due_cursor = first;
             if (!submit_one(std::move(due[first]), unchecked))
             {
                 return;
             }
+            lines_->pending_due_cursor = first + 1;
         }
         if (onGrid)
         {
@@ -1195,33 +1257,7 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
             }
         }
     }
-    if (!taken_at_once(unchecked))
-    {
-        return;
-    }
-    if (phase_ == Phase::Running && !lines_->deferred_skipped_steps.empty())
-    {
-        std::vector<std::size_t> remaining;
-        for (const std::size_t idx : lines_->deferred_skipped_steps)
-        {
-            const auto gi = scenario_.parallel_group_index(idx);
-            const std::size_t limit = gi ? scenario_.parallel_groups[*gi].first_step : idx;
-            const bool pending_earlier =
-                std::any_of(to_send_.begin(), to_send_.end(), [limit](const Write& w) { return w.step < limit; }) ||
-                std::any_of(lines_->active_motions.begin(), lines_->active_motions.end(),
-                            [this, limit](std::size_t mi) { return motions_[mi].step < limit; });
-            if (pending_earlier)
-            {
-                remaining.push_back(idx);
-                continue;
-            }
-            if (on_step_)
-            {
-                on_step_(run_.steps[idx]);
-            }
-        }
-        lines_->deferred_skipped_steps = std::move(remaining);
-    }
+    taken_at_once(unchecked);
 }
 
 void ScenarioEngine::fail_grid(const Write& write, const control::OperationResult* result, const control::TargetResult& target,

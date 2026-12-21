@@ -648,7 +648,7 @@ void ScenarioEngine::finish(ScenarioStatus status)
     phase_ = Phase::Over;
     run_.status = status;
     detail::finalize_open_steps(run_);
-    detail::finalize_parallel_groups(run_, scenario_, std::max(now_, origin_));
+    detail::finalize_parallel_groups(run_, scenario_, std::max(now_, origin_), lines_->deferred_skipped_steps);
     if (record_ != nullptr && !record_closed_)
     {
         // Not looked at, and nothing is decided by them any more: for the record (close_record()).
@@ -689,6 +689,8 @@ void ScenarioEngine::finish(ScenarioStatus status)
     lines_->placed.clear();
     lines_->active_motions.clear();
     lines_->deferred_skipped_steps.clear();
+    lines_->pending_due_steps.clear();
+    lines_->pending_due_cursor = 0;
     sent_.clear();
     watches_.clear();
     can_watches_.clear();

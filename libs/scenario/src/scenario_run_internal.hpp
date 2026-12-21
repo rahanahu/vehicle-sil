@@ -35,6 +35,10 @@ struct ScenarioEngine::Lines
     /// Skipped parallel leaf indices whose `on_step_` notification is deferred until earlier
     /// unsubmitted writes in the same window are accepted by `submit()` / `taken_at_once()`.
     std::vector<std::size_t> deferred_skipped_steps;
+    /// Step indices of writes moved from `to_send_`/`active_motions` into `submit()`'s local `due`
+    /// batch that have not yet been handed to `port_.write()` (slice `[pending_due_cursor, end)`).
+    std::vector<std::size_t> pending_due_steps;
+    std::size_t pending_due_cursor = 0;
 };
 
 namespace detail {
@@ -238,7 +242,11 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
 
 /// Derives each `ScenarioParallelGroupRun::status` once at finalization from its leaves in
 /// `[first_step, first_step + step_count)` and whether its planned join `G + L` was reached.
-inline void finalize_parallel_groups(ScenarioRun& run, const Scenario& scenario, SimTime reached) noexcept
+/// `deferred_skipped_steps` lists skipped parallel leaf indices that have not yet been released
+/// past earlier unsubmitted writes (so an all-skip group whose leaf is still deferred finalizes
+/// as `NotRun` rather than `Skipped`).
+inline void finalize_parallel_groups(ScenarioRun& run, const Scenario& scenario, SimTime reached,
+                                     const std::vector<std::size_t>& deferred_skipped_steps = {}) noexcept
 {
     const std::size_t count = std::min(run.parallel_groups.size(), scenario.parallel_groups.size());
     for (std::size_t g = 0; g < count; ++g)
@@ -286,25 +294,13 @@ inline void finalize_parallel_groups(ScenarioRun& run, const Scenario& scenario,
                 any_unfinished = true;
             }
         }
-        bool earlier_failed = false;
-        const std::size_t earlier_step_end = std::min(first, run.steps.size());
-        for (std::size_t j = 0; j < earlier_step_end; ++j)
+        bool any_leaf_still_deferred = false;
+        for (const std::size_t idx : deferred_skipped_steps)
         {
-            if (run.steps[j].status == StepStatus::Failed)
+            if (idx >= first && idx < end)
             {
-                earlier_failed = true;
+                any_leaf_still_deferred = true;
                 break;
-            }
-        }
-        if (!earlier_failed)
-        {
-            for (std::size_t pg = 0; pg < g; ++pg)
-            {
-                if (run.parallel_groups[pg].status == StepStatus::Failed)
-                {
-                    earlier_failed = true;
-                    break;
-                }
             }
         }
         const bool opened = gr.origin.has_value() && gr.join.has_value();
@@ -339,7 +335,7 @@ inline void finalize_parallel_groups(ScenarioRun& run, const Scenario& scenario,
         }
         else if (all_skipped)
         {
-            if (earlier_failed && no_leaf_activity)
+            if (any_leaf_still_deferred)
             {
                 mark_not_run();
             }
