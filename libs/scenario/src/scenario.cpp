@@ -29,6 +29,8 @@ namespace {
 struct UnresolvedCliParsers : private config::detail::YamlReader
 {
 public:
+    using YamlReader::Hex;
+    using YamlReader::read_hex;
     using YamlReader::read_integer;
     using YamlReader::read_number;
 };
@@ -800,6 +802,24 @@ bool Reader::is_uint64_overflow_i64(const YamlNode& node) const
         return param->kind == config::ParamValueKind::Int && param->int_is_unsigned;
     }
     return node.is_int() && !node.int_value.fits_int64() && node.int_value.fits_uint64();
+}
+
+bool Reader::is_int64_overflow(const YamlNode& node) const
+{
+    if (const config::ParamValue* param = param_at(node))
+    {
+        if (param->kind == config::ParamValueKind::Int && param->int_is_unsigned)
+        {
+            return true;
+        }
+        if (param->kind == config::ParamValueKind::Unresolved && !param->quoted && !exact_int64_value(*param))
+        {
+            return is_decimal_integer_text(param->text) ||
+                   UnresolvedCliParsers::read_hex(param->text).kind == UnresolvedCliParsers::Hex::Kind::TooLarge;
+        }
+        return false;
+    }
+    return node.is_int() && !node.int_value.fits_int64();
 }
 
 std::string Reader::shown_value(const YamlNode& node) const
@@ -1622,7 +1642,8 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
                         }
                     }
                 }
-                else if (!number_of(part, *v, d))
+                else if ((!is_standalone() && var.type == control::ValueType::Integer && is_int64_overflow(part)) ||
+                         !number_of(part, *v, d))
                 {
                     error_at("scenario-value", part,
                              key + " of the ramp of " + var.text + " must be a number, not " + shown_value(part) +

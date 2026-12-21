@@ -237,6 +237,13 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
             }
             return d;
         }
+        if (is_int64_overflow(node))
+        {
+            error_at("scenario-value", node,
+                     key + " of " + what + " of " + var.text + " must be a number, not " + shown_value(node) +
+                         (quoted(node) ? ": write the number without quotes" : overflow_hint(node)));
+            return std::nullopt;
+        }
     }
     double d = 0;
     if (!number_of(node, variable, d))
@@ -1531,6 +1538,13 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
             note_base(state, variable, d, line, false);
             return d;
         }
+        if (hex.kind == CsvCellParsers::Hex::Kind::TooLarge || is_decimal_integer_text(cell))
+        {
+            error("scenario-value", line,
+                  pre + " is " + detail::shown_cell(cell) +
+                      ", outside what a 64-bit integer holds (-9223372036854775808 to 9223372036854775807)");
+            return std::nullopt;
+        }
         break;
     }
     case control::ValueType::Real:
@@ -1539,12 +1553,8 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
     double d = 0;
     if (!CsvCellParsers::read_number(cell, d))
     {
-        if (var.type != control::ValueType::Integer || hex.kind != CsvCellParsers::Hex::Kind::Read)
-        {
-            error("scenario-value", line, pre + " must be a number, not " + detail::shown_cell(cell));
-            return std::nullopt;
-        }
-        d = static_cast<double>(hex.magnitude);
+        error("scenario-value", line, pre + " must be a number, not " + detail::shown_cell(cell));
+        return std::nullopt;
     }
     if (!in_range(d, variable))
     {

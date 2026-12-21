@@ -61,6 +61,11 @@ std::string items_text(const std::vector<control::EnumItem>& items)
 std::string range_text(const control::VariableInfo& info)
 {
     const bool as_integer = info.type == control::ValueType::Integer || info.type == control::ValueType::Enum;
+    if (!info.min && !info.max && as_integer)
+    {
+        return "from " + std::to_string(std::numeric_limits<std::int64_t>::lowest()) + " to " +
+               std::to_string(std::numeric_limits<std::int64_t>::max()) + (info.unit.empty() ? "" : " " + info.unit);
+    }
     const bool empty_integer = as_integer && control::integer_range_is_empty(info.min, info.max);
     const auto bound = [&](double value, bool is_min) {
         if (as_integer && !empty_integer)

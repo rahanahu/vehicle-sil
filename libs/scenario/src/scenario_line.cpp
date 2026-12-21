@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/scenario/detail/scenario_line.hpp"
 
+#include "vehicle_sil/control/range.hpp"
+
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace vehicle_sil::scenario::detail {
@@ -26,6 +29,23 @@ control::Value value_of_type(double value, control::ValueType type)
     {
     case control::ValueType::Integer:
     case control::ValueType::Enum:
+        if (!std::isfinite(value))
+        {
+            if (std::isnan(value))
+            {
+                return control::Value{std::int64_t{0}};
+            }
+            return control::Value{value > 0.0 ? std::numeric_limits<std::int64_t>::max()
+                                              : std::numeric_limits<std::int64_t>::lowest()};
+        }
+        if (value >= control::kTwoPow63)
+        {
+            return control::Value{std::numeric_limits<std::int64_t>::max()};
+        }
+        if (value <= -control::kTwoPow63)
+        {
+            return control::Value{std::numeric_limits<std::int64_t>::lowest()};
+        }
         if (std::fabs(value) < 0x1p22) // (times 2^30 it still has bits below one)
         {
             value = std::round(value * 0x1p30) * 0x1p-30;

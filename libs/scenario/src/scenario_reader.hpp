@@ -95,6 +95,19 @@ std::optional<std::string> resolve_scoped_path(const std::string& dir_rel, const
 
 std::string span_text(SimDuration d);
 
+/// True when `text` is an optional '-' followed by one or more ASCII digits.
+inline bool is_decimal_integer_text(std::string_view text) noexcept
+{
+    if (text.empty())
+    {
+        return false;
+    }
+    const std::size_t start = text.front() == '-' ? 1 : 0;
+    return start < text.size() &&
+           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(start), text.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+}
+
 /// With one decimal at most: "33.3".
 inline std::string rounded_text(double value) { return number_text(std::round(value * 10.0) / 10.0); }
 
@@ -506,6 +519,7 @@ private:
     bool plain_string(const YamlNode& node, std::string& value) const;
     bool is_hex_node(const YamlNode& node) const;
     bool is_uint64_overflow_i64(const YamlNode& node) const;
+    bool is_int64_overflow(const YamlNode& node) const;
     std::string shown_value(const YamlNode& node) const;
 
     // --- scalar values ---

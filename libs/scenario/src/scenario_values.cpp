@@ -67,6 +67,10 @@ std::string Reader::overflow_hint(const YamlNode& node) const
     {
         return ": it is more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)";
     }
+    if (is_int64_overflow(node))
+    {
+        return ": it is outside what a 64-bit integer holds (-9223372036854775808 to 9223372036854775807)";
+    }
     return {};
 }
 
@@ -529,7 +533,25 @@ bool Reader::in_range(double value, std::size_t variable) const
             return *decided;
         }
     }
-    return !(info.min && value < *info.min) && !(info.max && value > *info.max);
+    if (!std::isfinite(value) || (info.min && value < *info.min) || (info.max && value > *info.max))
+    {
+        return false;
+    }
+    if (info.type == control::ValueType::Integer)
+    {
+        double cleaned = value;
+        if (std::fabs(cleaned) < 0x1p22)
+        {
+            cleaned = std::round(cleaned * 0x1p30) * 0x1p-30;
+        }
+        const double rounded = std::round(cleaned);
+        if (!std::isfinite(rounded) || rounded < -control::kTwoPow63 || rounded >= control::kTwoPow63)
+        {
+            return false;
+        }
+        return control::integer_in_range(static_cast<std::int64_t>(rounded), info);
+    }
+    return true;
 }
 
 bool Reader::writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time,
