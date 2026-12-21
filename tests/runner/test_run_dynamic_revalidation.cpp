@@ -127,11 +127,13 @@ struct ReconnectingWirePeer
 {
     static constexpr const char* kMediaType = "application/vnd.vehicle-sil.control";
     static constexpr const char* kHelloTopic = "vehicle_sil.control.hello";
+    static constexpr const char* kStepTopic = "vehicle_sil.control.step";
     static constexpr const char* kSubmittedTopic = "vehicle_sil.control.submitted";
     static constexpr const char* kCommandTopic = "vehicle_sil.control.command";
 
     std::unique_ptr<SilKit::IParticipant> participant;
     SilKit::Services::PubSub::IDataPublisher* hello_pub = nullptr;
+    SilKit::Services::PubSub::IDataPublisher* step_pub = nullptr;
     SilKit::Services::PubSub::IDataPublisher* submitted_pub = nullptr;
     std::atomic<std::uint64_t> active_session{0};
     std::atomic<int> commands_received{0};
@@ -142,6 +144,7 @@ struct ReconnectingWirePeer
             SilKit::Config::ParticipantConfigurationFromString(vehicle_sil::default_participant_configuration(registry_uri)),
             silkit_name, registry_uri);
         hello_pub = participant->CreateDataPublisher(kHelloTopic, {kHelloTopic, kMediaType}, 1);
+        step_pub = participant->CreateDataPublisher(kStepTopic, {kStepTopic, kMediaType}, 0);
         submitted_pub = participant->CreateDataPublisher(kSubmittedTopic, {kSubmittedTopic, kMediaType}, 0);
         participant->CreateDataSubscriber(
             kCommandTopic, {kCommandTopic, kMediaType},
@@ -165,7 +168,8 @@ struct ReconnectingWirePeer
             });
     }
 
-    void reconnect(std::uint64_t session, SimDuration step, SimDuration sample_period, const std::string& var_name)
+    void reconnect(std::uint64_t session, SimDuration step, SimDuration sample_period, const std::string& var_name,
+                   control::Causality causality = control::Causality::Input)
     {
         active_session.store(session, std::memory_order_release);
         control::wire::Hello h;
@@ -177,12 +181,27 @@ struct ReconnectingWirePeer
         control::VariableInfo v;
         v.name = var_name;
         v.type = control::ValueType::Integer;
-        v.causality = control::Causality::Input;
+        v.causality = causality;
         h.schema = {std::move(v)};
         control::wire::Bytes bytes;
         std::string err;
         CHECK(control::wire::encode_hello(h, bytes, err));
         hello_pub->Publish({bytes.data(), bytes.size()});
+    }
+
+    void disconnect()
+    {
+        const std::uint64_t session = active_session.exchange(0, std::memory_order_acq_rel);
+        if (session == 0)
+        {
+            return;
+        }
+        control::wire::Bytes scratch;
+        control::wire::encode_step(session, SimTime{}, /*final=*/true, {}, {}, nullptr, nullptr,
+                                   control::wire::kMaxMessageBytes, scratch,
+                                   [this](const control::wire::Bytes& msg) {
+                                       step_pub->Publish({msg.data(), msg.size()});
+                                   });
     }
 };
 
@@ -227,6 +246,118 @@ ScenarioCheck make_dynamic_check(std::string file, std::string participant_name,
         ex.conditions.push_back(cond);
         sc.steps.push_back(ex);
     }
+
+    ScenarioCheck chk;
+    chk.file = std::move(file);
+    chk.steps = sc.steps.size();
+    chk.scenario = std::move(sc);
+    return chk;
+}
+
+ScenarioCheck make_two_peer_parallel_check(std::string file, SimDuration ecu_step)
+{
+    Scenario sc;
+    sc.samples = ScenarioSamples::EveryStep;
+    sc.participants.push_back(ScenarioParticipant{"Body", ecu_step});
+    sc.participants.push_back(ScenarioParticipant{"Good", ecu_step});
+
+    ScenarioVariable body_lvl;
+    body_lvl.participant = 0;
+    body_lvl.name = "level";
+    body_lvl.source = "level";
+    body_lvl.type = control::ValueType::Integer;
+    body_lvl.text = "Body.level";
+    sc.variables.push_back(body_lvl);
+
+    ScenarioVariable good_lvl;
+    good_lvl.participant = 1;
+    good_lvl.name = "level";
+    good_lvl.source = "level";
+    good_lvl.type = control::ValueType::Integer;
+    good_lvl.text = "Good.level";
+    sc.variables.push_back(good_lvl);
+
+    // Branch 1 writes Good.level at offset 0 ms; Branch 2 writes Body.level at offset 40 ms.
+    // Any pre-start failure on Body MUST reject before begin_at() so Good receives 0 writes.
+    ScenarioStep b1;
+    b1.kind = StepKind::Set;
+    b1.line = 4;
+    b1.text = "set Good.level = 10";
+    b1.writes.push_back(ScenarioWrite{1, control::Value{std::int64_t{10}}, "Good.level = 10", 4});
+    sc.steps.push_back(b1);
+
+    ScenarioStep b2;
+    b2.kind = StepKind::Set;
+    b2.line = 6;
+    b2.after_ms = 40;
+    b2.text = "set Body.level = 25";
+    b2.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{25}}, "Body.level = 25", 6});
+    sc.steps.push_back(b2);
+
+    ScenarioParallelGroup grp;
+    grp.line = 3;
+    grp.first_step = 0;
+    grp.step_count = 2;
+    grp.length_ms = 40;
+    grp.branch_first_steps = {0, 1};
+    grp.start_order = {{0, 0}, {40, 1}};
+    sc.parallel_groups.push_back(grp);
+
+    ScenarioCheck chk;
+    chk.file = std::move(file);
+    chk.steps = sc.steps.size();
+    chk.scenario = std::move(sc);
+    return chk;
+}
+
+ScenarioCheck make_good_write_and_output_read_check(std::string file, SimDuration ecu_step)
+{
+    Scenario sc;
+    sc.samples = ScenarioSamples::EveryStep;
+    sc.participants.push_back(ScenarioParticipant{"Good", ecu_step});
+
+    ScenarioVariable lvl;
+    lvl.participant = 0;
+    lvl.name = "level";
+    lvl.source = "level";
+    lvl.type = control::ValueType::Integer;
+    lvl.text = "Good.level";
+    sc.variables.push_back(lvl);
+
+    ScenarioVariable status;
+    status.participant = 0;
+    status.name = "status";
+    status.source = "status";
+    status.type = control::ValueType::Integer;
+    status.text = "Good.status";
+    sc.variables.push_back(status);
+
+    ScenarioStep w;
+    w.kind = StepKind::Set;
+    w.line = 3;
+    w.text = "set Good.level = 7";
+    w.writes.push_back(ScenarioWrite{0, control::Value{std::int64_t{7}}, "Good.level = 7", 3});
+    sc.steps.push_back(w);
+
+    // Adjacent check: reading a Causality::Output variable (Good.status) must remain allowed.
+    ScenarioStep ex;
+    ex.kind = StepKind::Expect;
+    ex.line = 4;
+    ex.after_ms = 20;
+    ex.text = "expect Good.level == 7 and Good.status == 7";
+    ScenarioCondition c1;
+    c1.variable = 0;
+    c1.text = "Good.level == 7";
+    c1.line = 4;
+    c1.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{7}}, 0.0, std::nullopt});
+    ex.conditions.push_back(c1);
+    ScenarioCondition c2;
+    c2.variable = 1;
+    c2.text = "Good.status == 7";
+    c2.line = 4;
+    c2.all.push_back(ScenarioComparison{Compare::Eq, control::Value{std::int64_t{7}}, 0.0, std::nullopt});
+    ex.conditions.push_back(c2);
+    sc.steps.push_back(ex);
 
     ScenarioCheck chk;
     chk.file = std::move(file);
@@ -298,12 +429,24 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
         }
         else if (kind == 4)
         {
+            out.check = make_dynamic_check("dyn_step_read.yaml", "Body", 20ms, /*include_read=*/true);
+        }
+        else if (kind == 5)
+        {
+            out.check = make_two_peer_parallel_check("dyn_causality.yaml", 20ms);
+        }
+        else if (kind == 6)
+        {
+            out.check = make_two_peer_parallel_check("dyn_disconnect.yaml", 20ms);
+        }
+        else if (kind == 7)
+        {
             out.check = make_dynamic_check("dyn_overflow.yaml", "Body", 20ms, /*include_read=*/false,
                                            /*extra_after_ms=*/config::kMaxMillis);
         }
         else
         {
-            out.check = make_dynamic_check("dyn_ok.yaml", "Good", 20ms, /*include_read=*/true);
+            out.check = make_good_write_and_output_read_check("dyn_ok.yaml", 20ms);
         }
         return out;
     };
@@ -347,6 +490,7 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
             good_writes.fetch_add(1);
             good_level.store(v);
         });
+    good_agent.output("status", [&good_level]() -> std::int64_t { return good_level.load(); });
     control_silkit::AgentTransportOptions good_topts;
     good_topts.step = 20ms;
     control_silkit::AgentTransport good_transport(good_agent, good_peer, good_topts);
@@ -418,7 +562,8 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
 
     control::ConnectionId body_conn_id = 0;
     const auto wait_body_ready = [&](SimDuration expected_step, SimDuration expected_period,
-                                     const std::string& expected_var) {
+                                     const std::string& expected_var,
+                                     control::Causality expected_causality = control::Causality::Input) {
         return vehicle_sil::unit::eventually(
             [&] {
                 bool link_ok = false;
@@ -444,7 +589,7 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
                     {
                         for (const auto& v : p.schema)
                         {
-                            if (v.name == expected_var)
+                            if (v.name == expected_var && v.causality == expected_causality)
                             {
                                 body_conn_id = next_conn;
                                 return true;
@@ -453,6 +598,20 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
                     }
                 }
                 return false;
+            },
+            vehicle_sil::test::scaled_timeout(15s));
+    };
+    const auto wait_body_disconnected = [&] {
+        return vehicle_sil::unit::eventually(
+            [&] {
+                for (const auto& p : control.hub().peers())
+                {
+                    if (p.participant == "Body" && p.connected)
+                    {
+                        return false;
+                    }
+                }
+                return true;
             },
             vehicle_sil::test::scaled_timeout(15s));
     };
@@ -488,117 +647,263 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK(controls.submit_dynamic_scenario(req1, "api").accepted);
     CHECK(controls.write_refusal().has_value());
 
+    // Advance one controller step (5ms -> 10ms) to prove pre-alignment validation succeeded and
+    // run_dynamic_job is parked inside the alignment-wait loop before mutating Body.
+    controller.step(5ms);
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return !controller.time_state().step_guarded; },
+        [&] { return controller.time_state().now == SimTime{} + 10ms && controller.time_state().settled_paused(); },
         vehicle_sil::test::scaled_timeout(15s)));
 
     body_wire.reconnect(102, 20ms, 50ms, "level");
     CHECK(wait_body_ready(20ms, 50ms, "level"));
 
     // Step to p = 15 ms (origin = 20 ms): post-alignment re-validation MUST catch scenario-not-observed with 0 writes!
-    controller.step(10ms);
+    controller.step(5ms);
     const auto res1 = events.wait_result(1, vehicle_sil::test::scaled_timeout(15s));
     CHECK(res1.has_value());
     CHECK(res1->status == ScenarioStatus::Failed);
     CHECK(!res1->over_at.has_value());
-    CHECK(res1->start_at == std::optional<SimTime>(SimTime{} + 20ms));
+    CHECK(!res1->start_at.has_value());
+    CHECK(res1->code.empty());
     CHECK_EQ(body_wire.commands_received.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 15ms && controller.time_state().paused; },
+        [&] { return controller.time_state().now == SimTime{} + 15ms && controller.time_state().settled_paused(); },
         vehicle_sil::test::scaled_timeout(15s)));
 
-    // --- Case 2: Schema mismatch during alignment wait -> scenario-peer-schema, 0 writes ---
+    // --- Case 2: Schema mismatch (dropped variable) during alignment wait -> scenario-peer-schema, 0 writes ---
     body_wire.reconnect(103, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
     controller.step(10ms);
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 25ms && controller.time_state().paused; },
+        [&] { return controller.time_state().now == SimTime{} + 25ms && controller.time_state().settled_paused(); },
         vehicle_sil::test::scaled_timeout(15s)));
 
     prepared_kind.store(2);
     DynamicScenarioRequest req2;
     req2.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req2, "api").accepted);
+    controller.step(5ms);
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return !controller.time_state().step_guarded; },
+        [&] { return controller.time_state().now == SimTime{} + 30ms && controller.time_state().settled_paused(); },
         vehicle_sil::test::scaled_timeout(15s)));
 
     body_wire.reconnect(104, 20ms, 0ms, "other");
     CHECK(wait_body_ready(20ms, 0ms, "other"));
 
-    controller.step(10ms);
+    controller.step(5ms);
     const auto res2 = events.wait_result(2, vehicle_sil::test::scaled_timeout(15s));
     CHECK(res2.has_value());
     CHECK(res2->status == ScenarioStatus::Failed);
+    CHECK(!res2->start_at.has_value());
     CHECK(!res2->over_at.has_value());
     CHECK(res2->code == "scenario-peer-schema");
     CHECK_EQ(body_wire.commands_received.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 35ms && controller.time_state().paused; },
+        [&] { return controller.time_state().now == SimTime{} + 35ms && controller.time_state().settled_paused(); },
         vehicle_sil::test::scaled_timeout(15s)));
 
-    // --- Case 3: Peer step drift during alignment wait -> scenario-peer-step, 0 writes ---
+    // --- Case 3: Peer step drift during alignment wait (write-only) -> scenario-peer-step, 0 writes ---
     body_wire.reconnect(105, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
     controller.step(10ms);
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 45ms && controller.time_state().paused; },
+        [&] { return controller.time_state().now == SimTime{} + 45ms && controller.time_state().settled_paused(); },
         vehicle_sil::test::scaled_timeout(15s)));
 
     prepared_kind.store(3);
     DynamicScenarioRequest req3;
     req3.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req3, "api").accepted);
+    controller.step(5ms);
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return !controller.time_state().step_guarded; },
+        [&] { return controller.time_state().now == SimTime{} + 50ms && controller.time_state().settled_paused(); },
         vehicle_sil::test::scaled_timeout(15s)));
 
     body_wire.reconnect(106, 40ms, 0ms, "level");
     CHECK(wait_body_ready(40ms, 0ms, "level"));
 
-    controller.step(10ms);
+    controller.step(5ms);
     const auto res3 = events.wait_result(3, vehicle_sil::test::scaled_timeout(15s));
     CHECK(res3.has_value());
     CHECK(res3->status == ScenarioStatus::Failed);
+    CHECK(!res3->start_at.has_value());
     CHECK(!res3->over_at.has_value());
     CHECK(res3->code == "scenario-peer-step");
     CHECK_EQ(body_wire.commands_received.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
     CHECK(vehicle_sil::unit::eventually(
-        [&] { return controller.time_state().now == SimTime{} + 55ms && controller.time_state().paused; },
+        [&] { return controller.time_state().now == SimTime{} + 55ms && controller.time_state().settled_paused(); },
         vehicle_sil::test::scaled_timeout(15s)));
 
-    // --- Case 4: Pre-start scenario-time-overflow -> Failed, over_at == nullopt, 0 writes ---
+    // --- Case 4: Step-period drift (20ms -> 40ms, sample_period = 40ms) on EveryStep read scenario ---
+    // MUST classify as scenario-peer-step (NOT scenario-not-observed), start_at == nullopt, 0 writes.
     body_wire.reconnect(107, 20ms, 0ms, "level");
     CHECK(wait_body_ready(20ms, 0ms, "level"));
+    controller.step(10ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 65ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
     prepared_kind.store(4);
     DynamicScenarioRequest req4;
     req4.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req4, "api").accepted);
+    controller.step(5ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 70ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
 
+    body_wire.reconnect(108, 40ms, 40ms, "level");
+    CHECK(wait_body_ready(40ms, 40ms, "level"));
+
+    controller.step(5ms);
     const auto res4 = events.wait_result(4, vehicle_sil::test::scaled_timeout(15s));
     CHECK(res4.has_value());
     CHECK(res4->status == ScenarioStatus::Failed);
+    CHECK(!res4->start_at.has_value());
     CHECK(!res4->over_at.has_value());
-    CHECK(res4->code == "scenario-time-overflow");
+    CHECK(res4->code == "scenario-peer-step");
+    CHECK(!res4->message.empty());
     CHECK_EQ(body_wire.commands_received.load(), 0);
     CHECK(!controls.write_refusal().has_value());
 
-    // --- Case 5: Valid dynamic scenario #5 succeeds right after earlier failures ---
-    prepared_kind.store(0);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 75ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    // --- Case 5: Causality drift (Input -> Output) on 2-peer parallel scenario during alignment wait ---
+    // MUST reject pre-start with scenario-peer-schema, start_at == nullopt, 0 writes to BOTH Body and Good!
+    body_wire.reconnect(109, 20ms, 0ms, "level", control::Causality::Input);
+    CHECK(wait_body_ready(20ms, 0ms, "level", control::Causality::Input));
+    controller.step(10ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 85ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    prepared_kind.store(5);
     DynamicScenarioRequest req5;
     req5.yaml = "dummy";
     CHECK(controls.submit_dynamic_scenario(req5, "api").accepted);
+    controller.step(5ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 90ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
 
-    controller.resume();
+    body_wire.reconnect(110, 20ms, 0ms, "level", control::Causality::Output);
+    CHECK(wait_body_ready(20ms, 0ms, "level", control::Causality::Output));
+
+    controller.step(5ms);
     const auto res5 = events.wait_result(5, vehicle_sil::test::scaled_timeout(15s));
     CHECK(res5.has_value());
-    CHECK(res5->status == ScenarioStatus::Passed);
+    CHECK(res5->status == ScenarioStatus::Failed);
+    CHECK(!res5->start_at.has_value());
+    CHECK(!res5->over_at.has_value());
+    CHECK(res5->code == "scenario-peer-schema");
+    CHECK(!res5->message.empty());
+    CHECK_EQ(body_wire.commands_received.load(), 0);
+    CHECK_EQ(good_writes.load(), 0);
+    CHECK(!controls.write_refusal().has_value());
+
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 95ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    // --- Case 6: Peer disconnect during alignment wait on 2-peer parallel scenario ---
+    // MUST reject pre-start with scenario-peer-disconnected, start_at == nullopt, 0 writes to Good and Body!
+    body_wire.reconnect(111, 20ms, 0ms, "level", control::Causality::Input);
+    CHECK(wait_body_ready(20ms, 0ms, "level", control::Causality::Input));
+    controller.step(10ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 105ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    prepared_kind.store(6);
+    DynamicScenarioRequest req6;
+    req6.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req6, "api").accepted);
+    controller.step(5ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 110ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    body_wire.disconnect();
+    CHECK(wait_body_disconnected());
+
+    controller.step(5ms);
+    const auto res6 = events.wait_result(6, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res6.has_value());
+    CHECK(res6->status == ScenarioStatus::Failed);
+    CHECK(!res6->start_at.has_value());
+    CHECK(!res6->over_at.has_value());
+    CHECK(res6->code == "scenario-peer-disconnected");
+    CHECK(!res6->message.empty());
+    CHECK_EQ(body_wire.commands_received.load(), 0);
+    CHECK_EQ(good_writes.load(), 0);
+    CHECK(!controls.write_refusal().has_value());
+
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 115ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    // --- Case 7: Pre-alignment failure while paused at unaligned p (Body already disconnected) ---
+    // MUST fail immediately without advancing virtual time, with start_at == nullopt (never candidate origin!).
+    controller.step(10ms);
+    CHECK(vehicle_sil::unit::eventually(
+        [&] { return controller.time_state().now == SimTime{} + 125ms && controller.time_state().settled_paused(); },
+        vehicle_sil::test::scaled_timeout(15s)));
+
+    prepared_kind.store(6);
+    DynamicScenarioRequest req7;
+    req7.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req7, "api").accepted);
+
+    const auto res7 = events.wait_result(7, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res7.has_value());
+    CHECK(res7->status == ScenarioStatus::Failed);
+    CHECK(!res7->start_at.has_value());
+    CHECK(!res7->over_at.has_value());
+    CHECK(res7->code == "scenario-peer-disconnected");
+    CHECK(!res7->message.empty());
+    CHECK(controller.time_state().now == SimTime{} + 125ms);
+    CHECK_EQ(body_wire.commands_received.load(), 0);
+    CHECK_EQ(good_writes.load(), 0);
+    CHECK(!controls.write_refusal().has_value());
+
+    // --- Case 8: Pre-start scenario-time-overflow -> Failed, start_at == nullopt, over_at == nullopt, 0 writes ---
+    body_wire.reconnect(112, 20ms, 0ms, "level");
+    CHECK(wait_body_ready(20ms, 0ms, "level"));
+    prepared_kind.store(7);
+    DynamicScenarioRequest req8;
+    req8.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req8, "api").accepted);
+
+    const auto res8 = events.wait_result(8, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res8.has_value());
+    CHECK(res8->status == ScenarioStatus::Failed);
+    CHECK(!res8->start_at.has_value());
+    CHECK(!res8->over_at.has_value());
+    CHECK(res8->code == "scenario-time-overflow");
+    CHECK_EQ(body_wire.commands_received.load(), 0);
+    CHECK_EQ(good_writes.load(), 0);
+    CHECK(!controls.write_refusal().has_value());
+
+    // --- Case 9: Valid dynamic scenario #9 (writing Input + reading Output) succeeds after earlier failures ---
+    prepared_kind.store(0);
+    DynamicScenarioRequest req9;
+    req9.yaml = "dummy";
+    CHECK(controls.submit_dynamic_scenario(req9, "api").accepted);
+
+    controller.resume();
+    const auto res9 = events.wait_result(9, vehicle_sil::test::scaled_timeout(15s));
+    CHECK(res9.has_value());
+    CHECK(res9->status == ScenarioStatus::Passed);
+    CHECK(res9->start_at.has_value());
+    CHECK(res9->over_at.has_value());
     CHECK(good_writes.load() >= 1);
     CHECK(!controls.write_refusal().has_value());
 
@@ -613,14 +918,16 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     samples.untap();
     cleaned_up = true;
 
-    CHECK_EQ(outcome.scenario.dynamic_results.size(), std::size_t{5});
+    CHECK_EQ(outcome.scenario.dynamic_results.size(), std::size_t{9});
     CHECK(!outcome.scenario.dynamic_results[0].not_observed.empty());
-    CHECK(outcome.scenario.dynamic_results[4].result.status == ScenarioStatus::Passed);
+    CHECK(outcome.scenario.dynamic_results[3].not_observed.empty());
+    CHECK(outcome.scenario.dynamic_results[8].result.status == ScenarioStatus::Passed);
 
     const std::vector<Finding> findings = assess_run(outcome);
     bool saw_not_observed = false;
     bool saw_schema = false;
     bool saw_step = false;
+    bool saw_disconnected = false;
     bool saw_overflow = false;
     for (const Finding& f : findings)
     {
@@ -636,6 +943,10 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
         {
             saw_step = true;
         }
+        if (f.severity == Severity::Error && f.code == "scenario-peer-disconnected")
+        {
+            saw_disconnected = true;
+        }
         if (f.severity == Severity::Error && f.code == "scenario-time-overflow")
         {
             saw_overflow = true;
@@ -644,5 +955,6 @@ TEST_CASE(runner_dynamic_alignment_wait_revalidates_sample_period_schema_and_rel
     CHECK(saw_not_observed);
     CHECK(saw_schema);
     CHECK(saw_step);
+    CHECK(saw_disconnected);
     CHECK(saw_overflow);
 }

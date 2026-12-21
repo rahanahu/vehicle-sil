@@ -1215,6 +1215,17 @@ void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_v
     {
         w.null("end_ms");
     }
+    const bool has_failed_step =
+        std::any_of(scenario.steps.begin(), scenario.steps.end(),
+                    [](const scenario::ScenarioStepRun& step) { return step.status == scenario::StepStatus::Failed; });
+    if (scenario.status == scenario::ScenarioStatus::Failed && !has_failed_step && !scenario.code.empty())
+    {
+        w.string("code", scenario.code);
+        if (!scenario.message.empty())
+        {
+            w.string("message", scenario.message);
+        }
+    }
     if (scenario.skipped() > 0)
     {
         // Only then: a result without skipped steps is as it was before them.

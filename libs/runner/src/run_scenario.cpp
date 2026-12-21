@@ -22,29 +22,6 @@ namespace {
 
 namespace orch = SilKit::Services::Orchestration;
 
-bool enum_items_match(const std::vector<control::EnumItem>& a, const std::vector<control::EnumItem>& b)
-{
-    if (a.size() != b.size())
-    {
-        return false;
-    }
-    const auto by_key = [](const control::EnumItem& x, const control::EnumItem& y) {
-        return x.value != y.value ? x.value < y.value : x.name < y.name;
-    };
-    std::vector<control::EnumItem> sa = a;
-    std::vector<control::EnumItem> sb = b;
-    std::sort(sa.begin(), sa.end(), by_key);
-    std::sort(sb.begin(), sb.end(), by_key);
-    for (std::size_t i = 0; i < sa.size(); ++i)
-    {
-        if (sa[i].value != sb[i].value || sa[i].name != sb[i].name)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 /// One step in words, as a line of the run's output says it when the step is decided:
 /// "line 4: set ...: ok at 100 ms", with the step's message for one that failed or was skipped.
 std::string scenario_step_text(const scenario::ScenarioStepRun& step)
@@ -676,10 +653,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             scenario::ScenarioRun run = scenario::scenario_not_run(sc);
             run.file = file;
             run.status = scenario::ScenarioStatus::Failed;
-            if (has_target_origin && target_origin_ms <= config::kMaxMillis)
-            {
-                run.start_at = SimTime{} + std::chrono::milliseconds(target_origin_ms);
-            }
+            run.start_at = std::nullopt;
             run.over_at = std::nullopt;
             run.code = "scenario-time-overflow";
             run.message = "the scenario anchored at " + std::to_string(shown_ms) +
@@ -699,6 +673,60 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                                   : std::nullopt);
         }
 
+        std::vector<bool> active_participants(sc.participants.size(), false);
+        std::vector<bool> written_vars(sc.variables.size(), false);
+        const auto mark_active_var = [&](std::size_t var_idx) {
+            if (var_idx < sc.variables.size())
+            {
+                const std::size_t p_idx = sc.variables[var_idx].participant;
+                if (p_idx < active_participants.size())
+                {
+                    active_participants[p_idx] = true;
+                }
+            }
+        };
+        const auto mark_written_var = [&](std::size_t var_idx) {
+            if (var_idx < written_vars.size())
+            {
+                written_vars[var_idx] = true;
+            }
+            mark_active_var(var_idx);
+        };
+        for (const scenario::ScenarioOverlay& overlay : sc.inputs)
+        {
+            mark_written_var(overlay.variable);
+        }
+        for (const scenario::ScenarioStep& step : sc.steps)
+        {
+            if (!step.skipped.empty())
+            {
+                continue;
+            }
+            for (const scenario::ScenarioWrite& w : step.writes)
+            {
+                mark_written_var(w.variable);
+            }
+            for (const scenario::ScenarioMotion& m : step.motions)
+            {
+                mark_written_var(m.variable);
+            }
+            for (const scenario::ScenarioOverlay& o : step.overlays)
+            {
+                mark_written_var(o.variable);
+            }
+            for (const scenario::ScenarioCondition& c : step.conditions)
+            {
+                mark_active_var(c.variable);
+                for (const scenario::ScenarioComparison& cmp : c.all)
+                {
+                    if (cmp.rhs_variable)
+                    {
+                        mark_active_var(*cmp.rhs_variable);
+                    }
+                }
+            }
+        }
+
         std::vector<scenario::EnginePeer> found;
         std::vector<std::string> incarnations;
         std::vector<const control_silkit::LinkInfo*> ready_links;
@@ -707,9 +735,10 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         const std::vector<bool> read_participants =
             sc.samples == scenario::ScenarioSamples::EveryStep ? scenario::participants_read(sc) : std::vector<bool>{};
         // Shared pre-start validation used both before alignment waiting and immediately after
-        // alignment waiting (before ScenarioEngine::begin_at), so peer reconnection, period drift,
-        // schema mismatch, or coarser sample_period during the wait fails cleanly with 0 writes.
-        const auto query_and_validate_peers = [&](SimTime check_origin) -> bool {
+        // alignment waiting (before ScenarioEngine::begin_at), so peer disconnect, period drift,
+        // coarser sample_period, or schema/causality mismatch fails cleanly with 0 writes and
+        // start_at = nullopt.
+        const auto query_and_validate_peers = [&]() -> bool {
             peers = control_.hub().peers();
             links = transport_->links();
             found.assign(sc.participants.size(), scenario::EnginePeer{});
@@ -737,6 +766,46 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                             incarnations[place] = peer->incarnation;
                         }
                     }
+                }
+            }
+
+            for (std::size_t i = 0; i < found.size(); ++i)
+            {
+                if (active_participants[i] && !found[i].connected)
+                {
+                    scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                    run.file = file;
+                    run.status = scenario::ScenarioStatus::Failed;
+                    run.start_at = std::nullopt;
+                    run.over_at = std::nullopt;
+                    run.code = "scenario-peer-disconnected";
+                    run.message = "participant '" + sc.participants[i].name +
+                                  "' has no connected control link before the scenario began";
+                    finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+                    return false;
+                }
+            }
+
+            // Check live ECU step drift before EveryStep sample_period so step drift (e.g. 10ms -> 20ms
+            // with sample_period = 20ms) reports scenario-peer-step rather than scenario-not-observed.
+            for (std::size_t i = 0; i < found.size(); ++i)
+            {
+                const scenario::ScenarioParticipant& participant = sc.participants[i];
+                const control_silkit::LinkInfo* link = ready_links[i];
+                if (link != nullptr && link->step > SimDuration::zero() && participant.step > SimDuration::zero() &&
+                    link->step != participant.step)
+                {
+                    scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                    run.file = file;
+                    run.status = scenario::ScenarioStatus::Failed;
+                    run.start_at = std::nullopt;
+                    run.over_at = std::nullopt;
+                    run.code = "scenario-peer-step";
+                    run.message = "participant '" + participant.name + "' reported step " +
+                                  config::detail::millis_text(link->step.count()) + " ms, which differs from the checked step " +
+                                  config::detail::millis_text(participant.step.count()) + " ms";
+                    finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+                    return false;
                 }
             }
 
@@ -772,7 +841,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                     scenario::ScenarioRun run = scenario::scenario_not_run(sc);
                     run.file = file;
                     run.status = scenario::ScenarioStatus::Failed;
-                    run.start_at = check_origin;
+                    run.start_at = std::nullopt;
                     run.over_at = std::nullopt;
                     finish_dynamic_job(controller,
                                        DynamicScenarioResult{scenario_id, std::move(run), std::move(not_observed), {}});
@@ -780,29 +849,9 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 }
             }
 
-            for (std::size_t i = 0; i < found.size(); ++i)
+            for (std::size_t vi = 0; vi < sc.variables.size(); ++vi)
             {
-                const scenario::ScenarioParticipant& participant = sc.participants[i];
-                const control_silkit::LinkInfo* link = ready_links[i];
-                if (link != nullptr && link->step > SimDuration::zero() && participant.step > SimDuration::zero() &&
-                    link->step != participant.step)
-                {
-                    scenario::ScenarioRun run = scenario::scenario_not_run(sc);
-                    run.file = file;
-                    run.status = scenario::ScenarioStatus::Failed;
-                    run.start_at = check_origin;
-                    run.over_at = std::nullopt;
-                    run.code = "scenario-peer-step";
-                    run.message = "participant '" + participant.name + "' reported step " +
-                                  config::detail::millis_text(link->step.count()) + " ms, which differs from the checked step " +
-                                  config::detail::millis_text(participant.step.count()) + " ms";
-                    finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
-                    return false;
-                }
-            }
-
-            for (const scenario::ScenarioVariable& v : sc.variables)
-            {
+                const scenario::ScenarioVariable& v = sc.variables[vi];
                 if (v.participant >= found.size() || !found[v.participant].connected)
                 {
                     continue;
@@ -810,18 +859,25 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 const auto& schema = found[v.participant].schema;
                 const auto it = std::find_if(schema.begin(), schema.end(),
                                              [&v](const control::VariableInfo& info) { return info.name == v.name; });
+                const bool causality_mismatch =
+                    written_vars[vi] && it != schema.end() && it->causality != control::Causality::Input;
                 if (it == schema.end() || it->type != v.type ||
-                    (v.type == control::ValueType::Enum && !enum_items_match(it->items, v.items)))
+                    (v.type == control::ValueType::Enum && !scenario::enum_items_match(it->items, v.items)) ||
+                    causality_mismatch)
                 {
                     scenario::ScenarioRun run = scenario::scenario_not_run(sc);
                     run.file = file;
                     run.status = scenario::ScenarioStatus::Failed;
-                    run.start_at = check_origin;
+                    run.start_at = std::nullopt;
                     run.over_at = std::nullopt;
                     run.code = "scenario-peer-schema";
-                    run.message = "participant '" + sc.participants[v.participant].name +
-                                  "' does not offer the variable '" + v.name +
-                                  "' as --describe said it would (is the executable the one that was checked?)";
+                    run.message = causality_mismatch
+                                      ? "participant '" + sc.participants[v.participant].name +
+                                            "' offers variable '" + v.name +
+                                            "' as non-input (cannot be written by a dynamic scenario; is the executable the one that was checked?)"
+                                      : "participant '" + sc.participants[v.participant].name +
+                                            "' does not offer the variable '" + v.name +
+                                            "' as --describe said it would (is the executable the one that was checked?)";
                     finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
                     return false;
                 }
@@ -829,7 +885,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             return true;
         };
 
-        if (!query_and_validate_peers(SimTime{} + std::chrono::milliseconds(target_origin_ms)))
+        if (!query_and_validate_peers())
         {
             return;
         }
@@ -868,10 +924,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             scenario::ScenarioRun run = scenario::scenario_not_run(sc);
             run.file = file;
             run.status = scenario::ScenarioStatus::Failed;
-            if (origin_ms <= config::kMaxMillis)
-            {
-                run.start_at = origin;
-            }
+            run.start_at = std::nullopt;
             run.over_at = std::nullopt;
             run.code = "scenario-time-overflow";
             run.message = "the scenario anchored at " + std::to_string(origin_ms) +
@@ -879,7 +932,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
             return;
         }
-        if (advanced && !query_and_validate_peers(origin))
+        if (advanced && !query_and_validate_peers())
         {
             return;
         }
@@ -889,18 +942,6 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         std::vector<std::shared_ptr<const control::AvailabilitySnapshot>> raw_avail_seeds;
         std::vector<std::shared_ptr<const control::Snapshot>> raw_seeds =
             samples_.dynamic_scenario_begins(incarnations, p, uses_availability_ ? &raw_avail_seeds : nullptr);
-        if (sc.uses_can_assertions())
-        {
-            if (can_recorder_.ring_recording())
-            {
-                can_recorder_.enable_ring_gating();
-            }
-            can_recorder_.scenario_begins(/*gated=*/true, /*from=*/origin);
-            can_bridge_ = std::make_unique<RunScenarioCanBridge>(sc, can_recorder_.can_networks(),
-                                                                 can_recorder_.has_ring_log());
-            dynamic_origin_ = origin;
-            dynamic_tp_seeded_to_.reset();
-        }
         std::vector<std::shared_ptr<const control::Snapshot>> seed_samples(sc.participants.size());
         std::vector<std::shared_ptr<const control::AvailabilitySnapshot>> seed_availability(sc.participants.size());
         for (std::size_t place = 0; place < places_.size(); ++place)
@@ -914,13 +955,14 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 seed_availability[*places_[place]] = std::move(raw_avail_seeds[place]);
             }
         }
-        // Close the window between query_peers() and dynamic_scenario_begins(): if a peer
-        // disconnected in between, bind it as disconnected and discard any seed snapshots.
+        // Close the window between query_and_validate_peers() and dynamic_scenario_begins(): if an
+        // active peer disconnected or changed incarnation in between, reject before begin_at() with
+        // 0 writes so parallel peers do not receive partial writes.
         {
             const std::vector<control::PeerInfo> current_peers = control_.hub().peers();
             for (std::size_t place = 0; place < places_.size(); ++place)
             {
-                if (!places_[place] || incarnations[place].empty())
+                if (!places_[place] || !found[*places_[place]].connected)
                 {
                     continue;
                 }
@@ -928,15 +970,41 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 const std::string& name = sc.participants[idx].name;
                 const bool still_connected =
                     std::any_of(current_peers.begin(), current_peers.end(), [&](const control::PeerInfo& info) {
-                        return info.participant == name && info.connected && info.incarnation == incarnations[place];
+                        return info.participant == name && info.connected &&
+                               (incarnations[place].empty() || info.incarnation == incarnations[place]);
                     });
                 if (!still_connected)
                 {
                     found[idx].connected = false;
                     seed_samples[idx].reset();
                     seed_availability[idx].reset();
+                    if (active_participants[idx])
+                    {
+                        scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                        run.file = file;
+                        run.status = scenario::ScenarioStatus::Failed;
+                        run.start_at = std::nullopt;
+                        run.over_at = std::nullopt;
+                        run.code = "scenario-peer-disconnected";
+                        run.message = "participant '" + name +
+                                      "' disconnected before the scenario began";
+                        finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+                        return;
+                    }
                 }
             }
+        }
+        if (sc.uses_can_assertions())
+        {
+            if (can_recorder_.ring_recording())
+            {
+                can_recorder_.enable_ring_gating();
+            }
+            can_recorder_.scenario_begins(/*gated=*/true, /*from=*/origin);
+            can_bridge_ = std::make_unique<RunScenarioCanBridge>(sc, can_recorder_.can_networks(),
+                                                                 can_recorder_.has_ring_log());
+            dynamic_origin_ = origin;
+            dynamic_tp_seeded_to_.reset();
         }
 
         port_ = std::make_unique<HubPort>(control_.hub());

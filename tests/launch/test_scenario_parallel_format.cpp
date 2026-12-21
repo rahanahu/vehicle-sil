@@ -435,12 +435,12 @@ TEST_CASE(scenario_parallel_assess_run_and_report_verdicts)
         CHECK(report.exit_code() != 0);
     }
 
-    // 2. Parallel scenario-level overflow failure (over_at == nullopt, code == scenario-time-overflow)
+    // 2. Parallel scenario-level overflow failure (start_at == nullopt, over_at == nullopt, code == scenario-time-overflow)
     {
         ScenarioRun run;
         run.file = "scenarios/overflow.yaml";
         run.status = ScenarioStatus::Failed;
-        run.start_at = ms(1'000'000'000'000LL);
+        run.start_at = std::nullopt;
         run.over_at = std::nullopt;
         run.code = "scenario-time-overflow";
         run.message = "the scenario anchored at 1000000000000 ms would exceed the maximum virtual time";
@@ -475,13 +475,13 @@ TEST_CASE(scenario_parallel_assess_run_and_report_verdicts)
         CHECK(report.findings[0].message.find("parallel group #1 ('sync block')") != std::string::npos);
     }
 
-    // 4. Pre-start scenario-not-observed (over_at == nullopt, empty code, non-empty not_observed)
+    // 4. Pre-start scenario-not-observed (start_at == nullopt, over_at == nullopt, empty code, non-empty not_observed)
     //    emits ONLY scenario-not-observed (no spurious duplicate fallback finding) and fails RunReport.
     {
         ScenarioRun run;
         run.file = "scenarios/dyn.yaml";
         run.status = ScenarioStatus::Failed;
-        run.start_at = ms(20);
+        run.start_at = std::nullopt;
         run.over_at = std::nullopt;
         DynamicScenarioResult dyn1;
         dyn1.scenario_id = 1;
@@ -522,5 +522,114 @@ TEST_CASE(scenario_parallel_assess_run_and_report_verdicts)
         CHECK(report.result() == RunResult::Failed);
         CHECK_EQ(report.errors(), std::size_t{1});
         CHECK(report.findings[0].message.find("[scenario #1]") != std::string::npos);
+    }
+}
+
+TEST_CASE(scenario_prestart_failure_json_emits_code_message_and_null_start_ms)
+{
+    // 1. Pre-start dynamic failure (no failed step, non-empty scenario.code, start_at == nullopt, over_at == nullopt)
+    //    emits "code", "message", "start_ms": null, and "over_at_ms": null in both write_scenario_json
+    //    (used by serve scenario_result events) and format_run_json (scenarios[]).
+    {
+        ScenarioRun run;
+        run.file = "scenarios/dyn_prestart.yaml";
+        run.name = "prestart drift";
+        run.status = ScenarioStatus::Failed;
+        run.start_at = std::nullopt;
+        run.over_at = std::nullopt;
+        run.code = "scenario-peer-step";
+        run.message = "participant 'Body' reported step 20 ms, which differs from the checked step 10 ms";
+
+        ScenarioStepRun st;
+        st.index = 1;
+        st.line = 3;
+        st.kind = StepKind::Set;
+        st.status = StepStatus::NotRun;
+        st.text = "set Body.level = 7";
+        run.steps.push_back(st);
+
+        // Live serve scenario_result event serialization path
+        vehicle_sil::json::JsonWriter w(true);
+        w.begin_object();
+        launch::detail::write_scenario_json(w, "scenario", run, /*include_start_ms=*/true);
+        w.end_object();
+        const ryml::Tree ev_tree = parse_json_tree(w.take());
+        const ryml::ConstNodeRef ev_sc = ev_tree.rootref()["scenario"];
+        CHECK(std::string(ev_sc["status"].val().str, ev_sc["status"].val().len) == "failed");
+        CHECK(std::string(ev_sc["start_ms"].val().str, ev_sc["start_ms"].val().len) == "null");
+        CHECK(std::string(ev_sc["over_at_ms"].val().str, ev_sc["over_at_ms"].val().len) == "null");
+        CHECK(ev_sc.has_child("code"));
+        CHECK(std::string(ev_sc["code"].val().str, ev_sc["code"].val().len) == "scenario-peer-step");
+        CHECK(ev_sc.has_child("message"));
+        CHECK(std::string(ev_sc["message"].val().str, ev_sc["message"].val().len) == run.message);
+
+        // RunReport format_run_json path (scenarios[])
+        DynamicScenarioResult dyn;
+        dyn.scenario_id = 1;
+        dyn.result = run;
+        RunOutcome outcome;
+        outcome.scenario.allow_scenarios = true;
+        outcome.scenario.dynamic_results.push_back(std::move(dyn));
+        const RunReport report = make_report_with_outcome(outcome);
+        CHECK(report.result() == RunResult::Failed);
+        const ryml::Tree run_tree = parse_json_tree(format_run_json(report));
+        const ryml::ConstNodeRef sc_node = run_tree.rootref()["scenarios"][0]["scenario"];
+        CHECK(std::string(sc_node["start_ms"].val().str, sc_node["start_ms"].val().len) == "null");
+        CHECK(std::string(sc_node["over_at_ms"].val().str, sc_node["over_at_ms"].val().len) == "null");
+        CHECK(std::string(sc_node["code"].val().str, sc_node["code"].val().len) == "scenario-peer-step");
+        CHECK(std::string(sc_node["message"].val().str, sc_node["message"].val().len) == run.message);
+    }
+
+    // 2. Sequential step-failure JSON and passing JSON must NOT emit top-level scenario.code or scenario.message.
+    {
+        ScenarioRun step_fail;
+        step_fail.file = "scenarios/step_fail.yaml";
+        step_fail.status = ScenarioStatus::Failed;
+        step_fail.start_at = ms(10);
+        step_fail.over_at = ms(20);
+        step_fail.code = "should-not-emit-when-step-failed";
+        step_fail.message = "should-not-emit-when-step-failed";
+        ScenarioStepRun fs;
+        fs.index = 1;
+        fs.line = 3;
+        fs.kind = StepKind::Expect;
+        fs.status = StepStatus::Failed;
+        fs.text = "expect Body.level == 1";
+        fs.code = "scenario-failed";
+        fs.message = "was 0";
+        step_fail.steps.push_back(fs);
+
+        vehicle_sil::json::JsonWriter w(true);
+        w.begin_object();
+        launch::detail::write_scenario_json(w, "scenario", step_fail, /*include_start_ms=*/true);
+        w.end_object();
+        const ryml::Tree tree = parse_json_tree(w.take());
+        const ryml::ConstNodeRef sc_node = tree.rootref()["scenario"];
+        CHECK(!sc_node.has_child("code"));
+        CHECK(!sc_node.has_child("message"));
+        CHECK(std::string(sc_node["start_ms"].val().str, sc_node["start_ms"].val().len) == "10");
+    }
+    {
+        ScenarioRun passed;
+        passed.file = "scenarios/pass.yaml";
+        passed.status = ScenarioStatus::Passed;
+        passed.start_at = ms(10);
+        passed.over_at = ms(20);
+        ScenarioStepRun ps;
+        ps.index = 1;
+        ps.line = 3;
+        ps.kind = StepKind::Set;
+        ps.status = StepStatus::Passed;
+        ps.text = "set Body.level = 1";
+        passed.steps.push_back(ps);
+
+        vehicle_sil::json::JsonWriter w(true);
+        w.begin_object();
+        launch::detail::write_scenario_json(w, "scenario", passed, /*include_start_ms=*/true);
+        w.end_object();
+        const ryml::Tree tree = parse_json_tree(w.take());
+        const ryml::ConstNodeRef sc_node = tree.rootref()["scenario"];
+        CHECK(!sc_node.has_child("code"));
+        CHECK(!sc_node.has_child("message"));
     }
 }
