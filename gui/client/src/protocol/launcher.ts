@@ -1107,7 +1107,12 @@ export type LauncherEvent =
       file: string | null;
       arguments: string[];
     })
-  | (EventBase & { event: 'run_start'; id: number | null; run: string | null; start_paused?: boolean | null })
+  | (EventBase & {
+      event: 'run_start';
+      id: number | null;
+      run: string | null;
+      start_paused?: boolean | null;
+    })
   | (EventBase & { event: 'phase'; phase: Phase })
   | (EventBase & { event: 'check'; check: CheckResult | null })
   | (EventBase & { event: 'registry'; uri: string | null })
