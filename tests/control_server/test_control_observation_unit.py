@@ -500,17 +500,15 @@ class ControlObservationUnitTest(unittest.TestCase):
 
     def test_04_concurrent_first_reads_same_vs_conflicting_generation_and_no_lock_during_rpc(self) -> None:
         # 4a. Same generation concurrent first reads succeed without holding _defs_lock during RPCs.
-        both_in_list = threading.Barrier(2, timeout=scaled(5.0))
-        lock_free_in_rpc: List[bool] = []
-        ctrl_ref: List[Optional[Control]] = [None]
+        # Probe only while both readers are in the same RPC. Otherwise the other
+        # reader can legitimately hold the lock while preparing its request.
+        def check_unlocked() -> None:
+            self.assertFalse(same_control._defs_lock.locked())
+
+        both_in_list = threading.Barrier(2, action=check_unlocked, timeout=scaled(5.0))
+        both_in_snapshot = threading.Barrier(2, action=check_unlocked, timeout=scaled(5.0))
 
         def list_same(req: Any, ctx: Any) -> Any:
-            c_obj = ctrl_ref[0]
-            if c_obj is not None:
-                acquired = c_obj._defs_lock.acquire(blocking=False)
-                if acquired:
-                    c_obj._defs_lock.release()
-                lock_free_in_rpc.append(acquired)
             both_in_list.wait()
             return pb.ListPeersReply(
                 peers=[
@@ -524,12 +522,7 @@ class ControlObservationUnitTest(unittest.TestCase):
             )
 
         def snap_same(req: Any, ctx: Any) -> Any:
-            c_obj = ctrl_ref[0]
-            if c_obj is not None:
-                acquired = c_obj._defs_lock.acquire(blocking=False)
-                if acquired:
-                    c_obj._defs_lock.release()
-                lock_free_in_rpc.append(acquired)
+            both_in_snapshot.wait()
             return pb.GetSnapshotReply(
                 time=_make_time(running=True, paused=True, now_ns=10_000_000),
                 consistent=True,
@@ -548,34 +541,26 @@ class ControlObservationUnitTest(unittest.TestCase):
 
         srv_same = self._start(run_id="R-c1", list_peers_handler=list_same, snapshot_handler=snap_same)
         # Fresh Control (not yet Pinged!) with concurrent first reads exercises both _check_lock and _defs_lock.
-        with Control(srv_same.address, run="R-c1") as c:
-            ctrl_ref[0] = c
+        with Control(srv_same.address, run="R-c1") as same_control:
             with futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f1 = pool.submit(c.snapshot, ["Optional"])
-                f2 = pool.submit(c.snapshot, ["Optional"])
+                f1 = pool.submit(same_control.snapshot, ["Optional"])
+                f2 = pool.submit(same_control.snapshot, ["Optional"])
                 s1, s2 = f1.result(timeout=scaled(5.0)), f2.result(timeout=scaled(5.0))
             self.assertEqual(srv_same.count("Ping"), 1)
+            self.assertEqual(srv_same.count("ListPeers"), 2)
+            self.assertEqual(srv_same.count("GetSnapshot"), 2)
             self.assertEqual(s1.values["Optional"].values["v"], 42)
             self.assertEqual(s2.values["Optional"].values["v"], 42)
             self.assertEqual(s1.peers["Optional"].connection_id, 50)
             self.assertEqual(s2.peers["Optional"].connection_id, 50)
-            self.assertTrue(all(lock_free_in_rpc) and len(lock_free_in_rpc) >= 4)
 
-        # 4b. Conflicting generation on concurrent first reads:
-        #     When thread 1 completes with conn=50 and thread 2 later returns conn=51 (> 50),
-        #     thread 2 detects forward replacement (connection-changed) and persistently invalidates
-        #     "Optional" without mixing definitions.
+        # 4b. Both ListPeers calls must be in flight before either reply. Assign
+        # generations at the barrier, independently of client submission order.
         conflict_barrier = threading.Barrier(2, timeout=scaled(5.0))
-        second_gate = threading.Event()
-        call_no = [0]
-        call_lock = threading.Lock()
+        first_read_done = threading.Event()
 
         def list_conflict(req: Any, ctx: Any) -> Any:
-            with call_lock:
-                call_no[0] += 1
-                idx = call_no[0]
-            conflict_barrier.wait()
-            if idx == 1:
+            if conflict_barrier.wait() == 0:
                 return pb.ListPeersReply(
                     peers=[
                         _peer_info(
@@ -586,8 +571,7 @@ class ControlObservationUnitTest(unittest.TestCase):
                         )
                     ]
                 )
-            # Let thread 1 finish publishing & reading connection_id=50 first, then return forward connection_id=51!
-            second_gate.wait(scaled(5.0))
+            self.assertTrue(first_read_done.wait(scaled(5.0)), "read of connection 50 did not finish")
             return pb.ListPeersReply(
                 peers=[
                     _peer_info(
@@ -620,29 +604,23 @@ class ControlObservationUnitTest(unittest.TestCase):
         with Control(srv_conf.address, run="R-c2") as c:
             c.ping()
 
-            def _run_first() -> Snapshot:
-                snap_res = c.snapshot(["Optional"])
-                second_gate.set()
-                return snap_res
-
             with futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f1 = pool.submit(_run_first)
-                f2 = pool.submit(c.snapshot, ["Optional"])
-                outcomes: List[Any] = []
-                for f in (f1, f2):
-                    try:
-                        outcomes.append(("ok", f.result(timeout=scaled(5.0))))
-                    except Exception as exc:
-                        outcomes.append(("err", exc))
-            oks = [val for kind, val in outcomes if kind == "ok"]
-            errs = [val for kind, val in outcomes if kind == "err"]
-            self.assertEqual(len(oks), 1)
-            self.assertEqual(len(errs), 1)
-            self.assertEqual(oks[0].peers["Optional"].connection_id, 50)
-            self.assertEqual(oks[0].values["Optional"].values, {"v1": 7})
-            self.assertIsInstance(errs[0], ControlError)
-            self.assertEqual(errs[0].code, grpc.StatusCode.FAILED_PRECONDITION)
-            self.assertEqual(errs[0].reason, "connection-changed")
+                reads = [pool.submit(c.snapshot, ["Optional"]) for _ in range(2)]
+                completed = futures.as_completed(reads, timeout=scaled(5.0))
+                # Either caller can receive 50. Release 51 only after that read finishes.
+                try:
+                    first = next(completed).result()
+                finally:
+                    first_read_done.set()
+                with self.assertRaises(ControlError) as changed:
+                    next(completed).result()
+
+            self.assertEqual(srv_conf.count("ListPeers"), 2)
+            self.assertEqual(srv_conf.count("GetSnapshot"), 1)
+            self.assertEqual(first.peers["Optional"].connection_id, 50)
+            self.assertEqual(first.values["Optional"].values, {"v1": 7})
+            self.assertEqual(changed.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(changed.exception.reason, "connection-changed")
             # Forward replacement 50 -> 51 persistently invalidated "Optional" (never mixed v2 into v1).
             self.assertIsInstance(c._bound_peers["Optional"], client_mod._InvalidatedPeer)
             srv_conf.clear_log()
@@ -2263,12 +2241,15 @@ class ControlObservationUnitTest(unittest.TestCase):
             values_handler=lambda req, ctx: val_reply[0],
         )
 
-        # 19a. Controlled fake monotonic clock at timeout=50ms:
-        #      49ms (strictly inside) succeeds; 50ms (exact) & 51ms (past) raise DEADLINE_EXCEEDED.
-        with Control(srv.address, run="R-a401", timeout=0.050) as c:
+        # 19a. gRPC uses a real deadline even when the SDK clock is fake.
+        # Give the transport a normal budget and drive the SDK clock to 1 ms
+        # before, exactly at, and 1 ms after the deadline during decode.
+        budget = scaled(2.0)
+        boundaries = ((budget - 0.001, True), (budget, False), (budget + 0.001, False))
+        with Control(srv.address, run="R-a401", timeout=budget) as c:
             c.snapshot(["Engine"])  # warm up binding
             orig_decode = client_mod._decode_bound_values
-            for delta_s, expect_ok in ((0.049, True), (0.050, False), (0.051, False)):
+            for delta_s, expect_ok in boundaries:
                 with self.subTest(mode="decode_boundary", delta_ms=int(delta_s * 1000)):
                     now_t = [100.0]
                     fake_time = mock.Mock()
@@ -2284,7 +2265,7 @@ class ControlObservationUnitTest(unittest.TestCase):
                         mock.patch.object(client_mod, "_decode_bound_values", side_effect=_advance_in_decode),
                     ):
                         if expect_ok:
-                            snap = c.snapshot(["Engine"], timeout=0.050)
+                            snap = c.snapshot(["Engine"], timeout=budget)
                             self.assertEqual(snap.values["Engine"].values["engine.throttle"], 12.5)
                             now_t[0] = 200.0
                             vals = c.values("Engine")
@@ -2292,15 +2273,17 @@ class ControlObservationUnitTest(unittest.TestCase):
                             self.assertEqual(vals.values["engine.throttle"], 12.5)
                         else:
                             with self.assertRaises(ControlError) as s_err:
-                                c.snapshot(["Engine"], timeout=0.050)
+                                c.snapshot(["Engine"], timeout=budget)
+                            self.assertEqual(now_t[0], 100.0 + delta_s)
                             self.assertEqual(s_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
                             now_t[0] = 200.0
                             with self.assertRaises(ControlError) as v_err:
                                 c.values("Engine")
+                            self.assertEqual(now_t[0], 200.0 + delta_s)
                             self.assertEqual(v_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
 
             # 19b. values() early return (has_values=False) also enforces exact deadline boundary!
-            for delta_s, expect_ok in ((0.049, True), (0.050, False), (0.051, False)):
+            for delta_s, expect_ok in boundaries:
                 with self.subTest(mode="values_none_boundary", delta_ms=int(delta_s * 1000)):
                     now_t = [300.0]
                     fake_time = mock.Mock()
@@ -2317,6 +2300,7 @@ class ControlObservationUnitTest(unittest.TestCase):
                         else:
                             with self.assertRaises(ControlError) as vn_err:
                                 c.values("Engine")
+                            self.assertEqual(now_t[0], 300.0 + delta_s)
                             self.assertEqual(vn_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
             srv.values_handler = lambda req, ctx: val_reply[0]
 
@@ -2382,7 +2366,7 @@ class ControlObservationUnitTest(unittest.TestCase):
         fake_time_rel.monotonic = lambda: now_rel[0]
 
         def _slow_ping(req: Any, ctx: Any) -> Any:
-            now_rel[0] += 0.050  # exact deadline reached during Ping
+            now_rel[0] += budget  # exact deadline reached during Ping
             return pb.PingReply(
                 text=req.text,
                 server_version="vehicle-sil control v1",
@@ -2391,17 +2375,17 @@ class ControlObservationUnitTest(unittest.TestCase):
             )
 
         srv_rel = self._start(run_id="R-a401", ping_handler=_slow_ping)
-        with Control(srv_rel.address, run="R-a401", timeout=0.050) as c_rel:
+        with Control(srv_rel.address, run="R-a401", timeout=budget) as c_rel:
             with mock.patch.object(client_mod, "_time_mod", fake_time_rel):
                 with self.assertRaises(ControlError) as rel_err:
-                    c_rel._check_release(timeout=0.050)
+                    c_rel._check_release(timeout=budget)
                 self.assertEqual(rel_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
                 # Verified release evidence was recorded before failing on expired deadline.
                 self.assertTrue(c_rel._checked)
 
         # 19e. 10 ECU x 300 variables (3,000 values) over real in-process gRPC:
         #      succeeds within budget (0 steady-state ListPeers, _defs_lock NOT held during decode),
-        #      and fails with DEADLINE_EXCEEDED when monotonic clock crosses 50ms during final ECU decode.
+        #      and fails with DEADLINE_EXCEEDED when monotonic clock crosses the deadline during final ECU decode.
         num_ecus = 10
         vars_per_ecu = 300
         big_peers = [
@@ -2465,7 +2449,7 @@ class ControlObservationUnitTest(unittest.TestCase):
             self.assertTrue(all(lock_free_flags))
             self.assertEqual(s_steady.values["ECU_09"].values["v_299"], 9299.0)
 
-            # Crossing 50ms budget while decoding the 10th ECU raises DEADLINE_EXCEEDED!
+            # Crossing the deadline while decoding the 10th ECU raises DEADLINE_EXCEEDED!
             now_big = [500.0]
             fake_time_big = mock.Mock()
             fake_time_big.monotonic = lambda: now_big[0]
@@ -2475,7 +2459,7 @@ class ControlObservationUnitTest(unittest.TestCase):
                 decode_idx[0] += 1
                 res = orig_decode(*args, **kwargs)
                 if decode_idx[0] == num_ecus:
-                    now_big[0] += 0.051
+                    now_big[0] += budget + 0.001
                 return res
 
             with (
@@ -2483,7 +2467,8 @@ class ControlObservationUnitTest(unittest.TestCase):
                 mock.patch.object(client_mod, "_decode_bound_values", side_effect=_cross_budget_on_last),
             ):
                 with self.assertRaises(ControlError) as big_err:
-                    c_big.snapshot(timeout=0.050)
+                    c_big.snapshot(timeout=budget)
+                self.assertEqual(decode_idx[0], num_ecus)
                 self.assertEqual(big_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
 
     # ------------------------------------------------------------------
@@ -3160,6 +3145,8 @@ class ControlObservationUnitTest(unittest.TestCase):
         # 23a. values("Unknown") after ListPeers omits "Unknown":
         #      deadline expiry -> DEADLINE_EXCEEDED; close() -> CANCELLED (reason="closed");
         #      open & within deadline -> NOT_FOUND.
+        # Advance only the SDK clock. Leave gRPC's transport clock untouched.
+        budget = scaled(2.0)
         clock_now = [1000.0]
         lp_advance = [0.0]
 
@@ -3168,23 +3155,25 @@ class ControlObservationUnitTest(unittest.TestCase):
             return pb.ListPeersReply(peers=[])
 
         srv_v = self._start(run_id="R-p2-val", list_peers_handler=lp_missing)
-        with mock.patch.object(client_mod._time_mod, "monotonic", side_effect=lambda: clock_now[0]):
-            with Control(srv_v.address, run="R-p2-val", timeout=0.05) as c_v:
+        with mock.patch.object(client_mod, "_time_mod", mock.Mock(monotonic=lambda: clock_now[0])):
+            with Control(srv_v.address, run="R-p2-val", timeout=budget) as c_v:
                 c_v.ping()
-                lp_advance[0] = 0.01
+                lp_advance[0] = budget / 5
                 with self.assertRaises(ControlError) as nf_err:
                     c_v.values("Unknown")
                 self.assertEqual(nf_err.exception.code, grpc.StatusCode.NOT_FOUND)
 
-                lp_advance[0] = 0.05
+                lp_advance[0] = budget
+                before = clock_now[0]
                 with self.assertRaises(ControlError) as dl_err:
                     c_v.values("Unknown")
+                self.assertEqual(clock_now[0], before + budget)
                 self.assertEqual(dl_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
 
             # Simultaneous close() + expired deadline after _resolve_and_bind_peers -> closed wins!
-            with Control(srv_v.address, run="R-p2-val", timeout=0.05) as c_v2:
+            with Control(srv_v.address, run="R-p2-val", timeout=budget) as c_v2:
                 c_v2.ping()
-                lp_advance[0] = 0.05
+                lp_advance[0] = budget
                 orig_resolve = c_v2._resolve_and_bind_peers
 
                 def _resolve_then_close(*args: Any, **kwargs: Any) -> Any:
@@ -3232,10 +3221,10 @@ class ControlObservationUnitTest(unittest.TestCase):
             list_peers_handler=lp_ghost,
             snapshot_handler=sn_ghost,
         )
-        with mock.patch.object(client_mod._time_mod, "monotonic", side_effect=lambda: clock_snap[0]):
+        with mock.patch.object(client_mod, "_time_mod", mock.Mock(monotonic=lambda: clock_snap[0])):
             lp_calls[0] = 0
-            snap_lp_advance[0] = 0.01
-            with Control(srv_s.address, run="R-p2-snap", timeout=0.05) as c_s:
+            snap_lp_advance[0] = budget / 5
+            with Control(srv_s.address, run="R-p2-snap", timeout=budget) as c_s:
                 c_s.ping()
                 with self.assertRaises(ControlError) as ub_err:
                     c_s.snapshot(["Ghost"])
@@ -3243,11 +3232,12 @@ class ControlObservationUnitTest(unittest.TestCase):
                 self.assertEqual(ub_err.exception.reason, "unbound-peer")
 
             lp_calls[0] = 0
-            snap_lp_advance[0] = 0.05
-            with Control(srv_s.address, run="R-p2-snap", timeout=0.05) as c_s2:
+            snap_lp_advance[0] = budget
+            with Control(srv_s.address, run="R-p2-snap", timeout=budget) as c_s2:
                 c_s2.ping()
                 with self.assertRaises(ControlError) as s_dl_err:
                     c_s2.snapshot(["Ghost"])
+                self.assertEqual(lp_calls[0], 2)
                 self.assertEqual(s_dl_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
 
         # 23c. _prepare_startup() clean EOF after close() -> CANCELLED (reason="closed"), not stream-ended.
