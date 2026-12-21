@@ -108,6 +108,8 @@ class _A5MockServer:
         self.on_run_until: Optional[Callable[..., Any]] = None
         self.on_pause: Optional[Callable[..., Any]] = None
         self.on_wait_paused: Optional[Callable[..., Any]] = None
+        self.on_resume: Optional[Callable[..., Any]] = None
+        self.on_can_summary: Optional[Callable[..., Any]] = None
 
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
         rpc.add_ControlServiceServicer_to_server(self._make_servicer(), self._server)
@@ -370,6 +372,25 @@ class _A5MockServer:
                         return res
                 return outer._time_pb()
 
+            def Resume(self, request: Any, context: Any) -> Any:
+                meta = outer._check_auth_and_run(context)
+                outer.calls.append(("Resume", context.time_remaining(), meta))
+                if outer.on_resume is not None:
+                    res = outer.on_resume(request, context, outer)
+                    if res is not None:
+                        return res
+                outer.time_box["paused"] = False
+                return outer._time_pb()
+
+            def GetCanSummary(self, request: Any, context: Any) -> Any:
+                meta = outer._check_auth_and_run(context)
+                outer.calls.append(("GetCanSummary", context.time_remaining(), meta))
+                if outer.on_can_summary is not None:
+                    res = outer.on_can_summary(request, context, outer)
+                    if res is not None:
+                        return res
+                return pb.GetCanSummaryReply()
+
         return _Svc()
 
 
@@ -536,12 +557,23 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 "pause_target_ns": None, "time_step_ns": ms(10).ns, "time_epoch": 8,
             })
 
-            # 99 ms is past (rejected before RunUntil); 99 ms + 1 ns rounds to 100 ms (stay_paused).
+            # 99 ms is past (rejected before RunUntil with INVALID_ARGUMENT); 99 ms + 1 ns rounds to 100 ms (stay_paused).
             srv.clear_calls()
             with self.assertRaises(ControlError) as past_ctx:
                 c.sim.run_until(ms(99))
+            self.assertEqual(past_ctx.exception.code, grpc.StatusCode.INVALID_ARGUMENT)
             self.assertEqual(past_ctx.exception.reason, "out-of-range")
             self.assertEqual(srv.rpc_names(), ["GetTime"])
+
+            # Post-start composite write(..., until=0) and past until also raise INVALID_ARGUMENT (not FAILED_PRECONDITION).
+            for bad_until in (ms(0), ms(99), ms(100)):
+                srv.clear_calls()
+                with self.assertRaises(WriteError) as w_past:
+                    c.write(updates={"Engine": {"v0": 1}}, until=bad_until)
+                self.assertEqual(w_past.exception.code, grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertEqual(w_past.exception.reason, "out-of-range")
+                self.assertEqual((w_past.exception.stage, w_past.exception.outcome), ("preflight", "not-sent"))
+                self.assertNotIn("Write", srv.rpc_names())
 
             # Standalone run_until(P) with reservation 1000 ms succeeds when reservation stays 1000 ms.
             srv.time_box["pause_target_ns"] = ms(1000).ns
@@ -1139,6 +1171,228 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             with self.assertRaises(ControlError) as wait_err:
                 c.low.wait(seq, until="done", timeout=2.0)
             self.assertIn(str(seq), str(wait_err.exception))
+
+    def test_unrecognized_wire_target_status_rejected_across_sdk(self) -> None:
+        from vehicle_sil_control.grpc_helpers import proto_target_fields
+
+        # proto_target_fields: SDK (unspecified_as_unknown=False) marks unrecognized enum values invalid(...),
+        # while GUI (unspecified_as_unknown=True) preserves "unknown".
+        for bad_raw in (99, -1):
+            t_msg = pb.TargetResult(peer="Engine", status=bad_raw)
+            self.assertEqual(proto_target_fields(t_msg, pb, unspecified_as_unknown=False)[1], f"invalid({bad_raw})")
+            self.assertEqual(proto_target_fields(t_msg, pb, unspecified_as_unknown=True)[1], "unknown")
+        self.assertEqual(
+            proto_target_fields(pb.TargetResult(peer="Engine", status=0), pb, unspecified_as_unknown=False)[1],
+            "unspecified",
+        )
+        self.assertEqual(
+            proto_target_fields(pb.TargetResult(peer="Engine", status=0), pb, unspecified_as_unknown=True)[1],
+            "unknown",
+        )
+
+        srv = self._start(peers=[("Engine", True, ms(10).ns)])
+        with Control.for_current_run(srv.address) as c:
+            c._resolve_and_bind_peers(["Engine"], deadline=None, label="prep")
+            for bad_raw in (99, -1, 0):
+                seq = c.low.submit_write({"Engine": {"v0": 1}})
+                corrupt_op = pb.Operation(
+                    seq=seq,
+                    request=srv.sent_requests[seq],
+                    done=True,
+                    targets=[pb.TargetResult(peer="Engine", status=bad_raw)],
+                )
+                srv.on_get_operation = lambda req, ctx, s, op=corrupt_op: op
+                srv.on_wait_operation = lambda req, ctx, s, op=corrupt_op: op
+
+                with self.assertRaises(ControlError, msg=f"low.operation status={bad_raw}") as op_err:
+                    c.low.operation(seq)
+                self.assertEqual(op_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(op_err.exception.reason, "inconsistent-operation")
+
+                for until in ("done", "queued"):
+                    with self.assertRaises(ControlError, msg=f"low.wait({until}) status={bad_raw}") as w_err:
+                        c.low.wait(seq, until=until, timeout=2.0)  # type: ignore[arg-type]
+                    self.assertEqual(w_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(w_err.exception.reason, "inconsistent-operation")
+
+                # c.write() must classify corrupt wire enum as outcome="unknown", reason="inconsistent-operation"
+                # (NEVER outcome="reported"), whether encountered at queued or done stage.
+                def _corrupt_write_wait(req: Any, ctx: Any, s: _A5MockServer, raw_st: int = bad_raw) -> Any:
+                    return pb.Operation(
+                        seq=req.seq,
+                        request=s.sent_requests[req.seq],
+                        done=True,
+                        targets=[pb.TargetResult(peer="Engine", status=raw_st)],
+                    )
+
+                srv.on_wait_operation = _corrupt_write_wait
+                with self.assertRaises(WriteError, msg=f"c.write queued status={bad_raw}") as we_q:
+                    c.write(updates={"Engine": {"v0": 1}}, step=ms(10))
+                self.assertEqual((we_q.exception.outcome, we_q.exception.reason), ("unknown", "inconsistent-operation"))
+
+                def _corrupt_write_done_only(req: Any, ctx: Any, s: _A5MockServer, raw_st: int = bad_raw) -> Any:
+                    if req.until == pb.WAIT_FOR_QUEUED:
+                        return pb.Operation(
+                            seq=req.seq,
+                            request=s.sent_requests[req.seq],
+                            done=False,
+                            targets=[pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_QUEUED)],
+                        )
+                    return pb.Operation(
+                        seq=req.seq,
+                        request=s.sent_requests[req.seq],
+                        done=True,
+                        targets=[pb.TargetResult(peer="Engine", status=raw_st)],
+                    )
+
+                srv.on_wait_operation = _corrupt_write_done_only
+                with self.assertRaises(WriteError, msg=f"c.write done status={bad_raw}") as we_d:
+                    c.write(updates={"Engine": {"v0": 1}}, step=ms(10))
+                self.assertEqual((we_d.exception.stage, we_d.exception.outcome, we_d.exception.reason), ("done", "unknown", "inconsistent-operation"))
+
+    def test_call_single_deadline_across_ping_and_followup_rpc(self) -> None:
+        clock = _FakeClock(start=2000.0)
+        srv = self._start(peers=[("Engine", True, ms(10).ns)])
+
+        with mock.patch.object(client_mod, "_time_mod", clock):
+            # 2.3a: Slow Ping exceeding caller timeout -> DEADLINE_EXCEEDED with 0 follow-up RPCs.
+            def _slow_ping(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+                clock.advance(0.12)
+                return None
+
+            srv.on_ping = _slow_ping
+            with Control(srv.address, timeout=10.0) as c_a:
+                srv.clear_calls()
+                with self.assertRaises(ControlError) as err_a:
+                    c_a.can_summary(timeout=0.05)
+                self.assertEqual(err_a.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                self.assertEqual(srv.rpc_names(), ["Ping"])
+
+                # Next valid operation with sufficient timeout succeeds cleanly on the same Control.
+                srv.on_ping = None
+                srv.clear_calls()
+                summary = c_a.can_summary(timeout=1.0)
+                self.assertIn("retention", summary)
+                self.assertEqual(srv.rpc_names(), ["GetCanSummary"])
+
+            # 2.3b: Ping consumes part of single deadline -> follow-up RPC receives only remaining budget (not 2x).
+            def _part_ping(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+                clock.advance(0.10)
+                return None
+
+            srv.on_ping = _part_ping
+            with Control(srv.address, timeout=0.14) as c_b:
+                seen_timeouts: List[Optional[float]] = []
+                orig_invoke = c_b._invoke
+
+                def _spy_invoke(method: Any, request: Any, timeout: Optional[float] = None) -> Any:
+                    seen_timeouts.append(timeout)
+                    return orig_invoke(method, request, timeout=timeout)
+
+                srv.clear_calls()
+                with mock.patch.object(c_b, "_invoke", side_effect=_spy_invoke):
+                    c_b.sim.resume()
+                self.assertEqual(srv.rpc_names(), ["Ping", "Resume"])
+                self.assertEqual(len(seen_timeouts), 2)
+                self.assertAlmostEqual(seen_timeouts[0], 0.14, places=6)  # type: ignore[arg-type]
+                self.assertAlmostEqual(seen_timeouts[1], 0.04, places=6)  # type: ignore[arg-type]
+                # Server-side gRPC remaining deadline also bounded by remaining budget.
+                resume_server_rem = srv.calls[1][1]
+                self.assertLessEqual(resume_server_rem, 0.045)
+
+            # Post-reply expiry inside _call fails with DEADLINE_EXCEEDED rather than returning stale success.
+            srv.on_ping = None
+            srv.on_resume = lambda req, ctx, s: (clock.advance(0.20), s._time_pb())[1]
+            with Control.for_current_run(srv.address, timeout=0.10) as c_post:
+                with self.assertRaises(ControlError) as post_err:
+                    c_post.sim.resume()
+                self.assertEqual(post_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+    def test_invalid_ping_run_id_rejected_before_followup_rpc(self) -> None:
+        for bad_run in ("bad run\nid", "has space", "x" * 129, "bad\x7frun", "bad\trun"):
+            srv = self._start(run_id=bad_run, peers=[("Engine", True, ms(10).ns)])
+            with self.assertRaises(ControlError, msg=f"for_current_run {bad_run!r}") as err_fc:
+                Control.for_current_run(srv.address)
+            self.assertEqual(err_fc.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(err_fc.exception.reason, "invalid-run")
+
+            srv.clear_calls()
+            with Control(srv.address) as c:
+                with self.assertRaises(ControlError, msg=f"sim.time {bad_run!r}") as err_t:
+                    c.sim.time()
+                self.assertEqual(err_t.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(err_t.exception.reason, "invalid-run")
+                self.assertEqual(srv.rpc_names(), ["Ping"])
+                self.assertFalse(c._checked)
+                self.assertIsNone(c.run)
+
+                # Diagnostic current_run() returns raw PingReply.run without pinning invalid ID.
+                self.assertEqual(c.current_run(), bad_run)
+                self.assertFalse(c._checked)
+                self.assertIsNone(c.run)
+
+    def test_low_wait_and_operation_post_reply_close_names_seq(self) -> None:
+        srv = self._start(peers=[("Engine", True, ms(10).ns)])
+        for method_name in ("wait", "operation"):
+            with Control.for_current_run(srv.address) as c:
+                seq = c.low.submit_write({"Engine": {"v0": 1}})
+                orig_invoke = c._invoke
+
+                def _close_after_invoke(method: Any, request: Any, timeout: Optional[float] = None) -> Any:
+                    res = orig_invoke(method, request, timeout=timeout)
+                    c.close()
+                    return res
+
+                with mock.patch.object(c, "_invoke", side_effect=_close_after_invoke):
+                    with self.assertRaises(ControlError, msg=method_name) as ctx:
+                        if method_name == "wait":
+                            c.low.wait(seq, until="done", timeout=2.0)
+                        else:
+                            c.low.operation(seq)
+                self.assertEqual(ctx.exception.code, grpc.StatusCode.CANCELLED)
+                self.assertEqual(ctx.exception.reason, "closed")
+                self.assertIn(f"seq {seq}", str(ctx.exception))
+
+    def test_verify_low_operation_reply_rejects_malformed_request_writes(self) -> None:
+        srv = self._start(peers=[("Engine", True, ms(10).ns)])
+        with Control.for_current_run(srv.address) as c:
+            seq = c.low.submit_write({"Engine": {"v0": 1}})
+            bad_writes = [
+                ("neither-value-nor-item", pb.PeerWrite(peer="Engine", name="v0")),
+                ("both-value-and-item", pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(i=1), item="drive")),
+                ("empty-item", pb.PeerWrite(peer="Engine", name="v0", item="")),
+                ("unset-value-kind", pb.PeerWrite(peer="Engine", name="v0", value=pb.Value())),
+                ("nan-float", pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(d=float("nan")))),
+                ("inf-float", pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(d=float("inf")))),
+            ]
+            for label, bad_w in bad_writes:
+                bad_op = pb.Operation(
+                    seq=seq,
+                    request=pb.WriteRequest(writes=[bad_w]),
+                    done=True,
+                    targets=[pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_APPLIED, applied_at_ns=ms(110).ns, applied_writes=1)],
+                )
+                srv.on_get_operation = lambda req, ctx, s, op=bad_op: op
+                srv.on_wait_operation = lambda req, ctx, s, op=bad_op: op
+                with self.assertRaises(ControlError, msg=f"operation:{label}") as op_ctx:
+                    c.low.operation(seq)
+                self.assertEqual(op_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(op_ctx.exception.reason, "inconsistent-operation")
+                with self.assertRaises(ControlError, msg=f"wait:{label}") as wait_ctx:
+                    c.low.wait(seq, until="done", timeout=2.0)
+                self.assertEqual(wait_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(wait_ctx.exception.reason, "inconsistent-operation")
+
+            # Valid item write passes verification cleanly.
+            good_op = pb.Operation(
+                seq=seq,
+                request=pb.WriteRequest(writes=[pb.PeerWrite(peer="Engine", name="gear", item="drive")]),
+                done=True,
+                targets=[pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_APPLIED, applied_at_ns=ms(110).ns, applied_writes=1)],
+            )
+            srv.on_get_operation = lambda req, ctx, s, op=good_op: op
+            op_ok = c.low.operation(seq)
+            self.assertTrue(op_ok.ok)
 
 
 class StaticTypingAndPublicExportTest(unittest.TestCase):

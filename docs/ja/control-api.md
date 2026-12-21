@@ -354,7 +354,7 @@ private:
 | 列挙のルール | 内容 |
 |---|---|
 | 項目 | 1 つ以上です。名前と値はそれぞれ重複せず、値は C++ の型に収まります。そうでなければ、宣言が `std::invalid_argument` を投げます。 |
-| 書き込み | クライアントは整数の値（`PeerWrite.value`）か項目名（`PeerWrite.item`。Python の `write()` では `str`、CLI の `set` では項目名をそのまま渡す）を書きます。サーバーが宛先の incarnation のスキーマで項目名を解決します。知らない項目名、項目にない値、列挙でない変数への `item` は `invalid` です。`value` と `item` を両方指定、またはどちらも未指定にすると `INVALID_ARGUMENT` になります。 |
+| 書き込み | クライアントは整数の値（`PeerWrite.value`）か項目名（`PeerWrite.item`。Python の `write(updates=...)` や `low.submit_write()` では `str`、CLI の `set` では項目名をそのまま渡す）を書きます。サーバーが宛先の incarnation のスキーマで項目名を解決します。知らない項目名、項目にない値、列挙でない変数への `item` は `invalid` です。`value` と `item` を両方指定、またはどちらも未指定にすると `INVALID_ARGUMENT` になります。 |
 | 読み取り | クライアントは整数の値を読みます。Python では、`Variable.items`（`peers()` から）が名前から値への対応を持ち、`Values.text(name)` が読んだ値の名前を返します。 |
 
 | C++ の型 | 変数の型（`ValueType`） | `input()` / `output()` | `input_enum()` / `output_enum()` | 補足 |
@@ -590,10 +590,10 @@ python -m vehicle_sil_control.generate          # スタブを python/vehicle_si
 from vehicle_sil_control import Launch, ms
 
 with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
-    with launch.control() as c:          # prepared, bound to launch.id, and already holding at 0 ms
+    with launch.control() as c:          # 起動準備済み・launch.id に固定済み・0 ms で初期停止済み
         ...
-    launch.stop()                        # stops the run and verifies reaping (leaving with also stops it if running)
-    print(launch.wait()["result"])       # the same result as run --json
+    launch.stop()                        # 実行を止めて終了回収まで検証（with を抜けるときも実行中なら停止）
+    print(launch.wait()["result"])       # run --json と同じ結果
 ```
 
 `Launch(launcher, config, *, address="0", credentials=None, tls_cert=None, tls_key=None, audit_log=None, log_dir=None, timeout_ms=None, describe_timeout_ms=None, participant_start_timeout_ms=None, participant_stop_timeout_ms=None, events_stall_ms=None, request=None, intent=None, variant=None, params=None, scenario=None, case=None, disable=(), enable=(), manual=(), connect=None, time_policy=None, speed=None, start_paused=None, strict=None, stop_at=None, stop_at_ms=None, late_tolerance_ms=None, after_scenario=None, allow_scenarios=None, samples=None, record=(), record_after_fail_ms=None, record_events=None, record_can=None, can_max_bytes=None, timeline=None, arguments=(), cwd=None, stderr=None, keep_logs=True)` の `config` より後の引数はすべてキーワード専用です。ホスト設定のキーワード引数は `Serve(...)` と同じで、実行ごとのキーワード引数は `Serve.start(...)` と同じです。`request`、`intent`、実行ごとのキーワード引数（`variant`、`params`、`scenario`、`case`、`disable`、`enable`、`manual`、`connect`、`time_policy`、`speed`、`start_paused`、`strict`、`stop_at`、`stop_at_ms`、`late_tolerance_ms`、`after_scenario`、`allow_scenarios`、`samples`、`record`、`record_after_fail_ms`、`record_events`、`record_can`、`can_max_bytes`）は最大 1 つだけ渡せ、`timeline` は併用できます。`samples` は `"every_step"` または空でない participant 名列（初出順を保って重複除去。[自由実行での毎ステップ採取（`samples`）](simulation-run.md#自由実行での毎ステップ採取samples)）を受け付けます。実行ごとの時間引数 `stop_at`（`stop_at_ms` のキーワード別名。両方同時指定すると `ValueError`）、`stop_at_ms`、`late_tolerance_ms`、`record_after_fail_ms` は整数ミリ秒（`int`）または整数ミリ秒の `SimTime`（`ms(500)` や `s(1)` など）を受け付けます（`ns(500)` のような 1 ms 未満の端数を含む `SimTime` や範囲外の値は `ValueError`、`bool`/`float` は `TypeError`）。ホスト側の壁時計タイムアウト引数（`timeout_ms`、`describe_timeout_ms`、`participant_start_timeout_ms`、`participant_stop_timeout_ms`、`events_stall_ms`）は整数ミリ秒（`int`）を取り、`SimTime` を渡すと `TypeError` になります。`arguments` は `serve --once` のホスト側 CLI 引数専用で、`--speed`、`--stop-at-ms`、`--scenario`、`--param`、`--request` などの実行ごとの CLI 引数を渡すと `ValueError` になります。
@@ -682,9 +682,9 @@ from vehicle_sil_control import Control, ms
 
 with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "rb").read()) as c:
     print([p.participant for p in c.peers()])
-    c.low.wait_paused()                               # passive wait if another owner paused the run
+    c.low.wait_paused()                               # 別の所有者が一時停止している場合は受動待機
     op = c.write(updates={"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, until=ms(500))
-    print(op.target("Engine").applied_at)             # first applicable step after the paused time
+    print(op.target("Engine").applied_at)             # 一時停止時刻の後で最初に反映可能なステップ
     print(c.values("Engine").values["engine.speed"])
     for update in c.watch(peers=["Body"]):            # Peer, Values, EventInfo, Operation
         print(update)
@@ -888,8 +888,8 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # pins the c
 
 ```python
 c.sim.step(ms(100))
-snap = c.snapshot()                       # all peers; c.snapshot(["Engine", "Body"]) to narrow it down
-if snap.consistent:                       # the values are those of the paused time snap.time.now
+snap = c.snapshot()                       # 全 Peer。絞るときは c.snapshot(["Engine", "Body"])
+if snap.consistent:                       # 値は一時停止時刻 snap.time.now のもの
     print(snap.time.now, snap.values["Engine"].values["engine.speed"])
 ```
 
@@ -950,7 +950,7 @@ if snap.consistent:                       # the values are those of the paused t
 ```python
 from vehicle_sil_control import ms, s
 
-# c from launch.control() / run.control() with start_paused=True (already holding at 0 ms)
+# start_paused=True の launch.control() / run.control() から取得した c（0 ms で初期停止済み）
 res = c.step_until(
     lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 1000,
     step=ms(10),

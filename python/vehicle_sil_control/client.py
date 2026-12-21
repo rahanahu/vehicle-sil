@@ -21,6 +21,7 @@ from ._time_plan import (
     TimePlanError,
     is_initial_hold as _is_initial_hold,
     plan_pause as _plan_pause,
+    plan_pause_at as _plan_pause_at,
     plan_run_until as _plan_run_until,
     plan_running_write as _plan_running_write,
     plan_step as _plan_step,
@@ -975,6 +976,17 @@ def _resolve_wait_until(until: str) -> int:
     raise ValueError(f"until must be 'done' or 'queued', got {until!r}")
 
 
+def _time_plan_error_code(reason: str) -> grpc.StatusCode:
+    if reason == "out-of-range":
+        return grpc.StatusCode.INVALID_ARGUMENT
+    return grpc.StatusCode.FAILED_PRECONDITION
+
+
+def _is_valid_run_id(run: str) -> bool:
+    """Match C++ `ServerOptions.run` validation: 1..128 printable ASCII chars without spaces."""
+    return 1 <= len(run) <= 128 and all(0x21 <= ord(ch) <= 0x7E for ch in run)
+
+
 class _Simulation:
     """High-level simulation time control (`step`, `run_until`, and `pause` wait for their verified real stop)."""
 
@@ -1104,6 +1116,16 @@ class _LowLevel:
                 pb.WaitOperationRequest(seq=valid_seq, until=pb_until, timeout_ms=wait_ms),
                 timeout=rem,
             )
+            op = _operation(raw)
+            inconsistency = _verify_low_operation_reply(raw, op, expected_seq=valid_seq, wait_until=until)
+            if inconsistency is not None:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"inconsistent WaitOperation reply for seq {valid_seq}: {inconsistency}",
+                    reason="inconsistent-operation",
+                )
+            self._c._ensure_open()
+            _remaining_from_deadline(deadline, label=label)
         except ControlError as err:
             if f"seq {valid_seq}" not in str(err) and f"seq={valid_seq}" not in str(err):
                 raise ControlError(
@@ -1112,16 +1134,6 @@ class _LowLevel:
                     reason=err.reason,
                 ) from err
             raise
-        op = _operation(raw)
-        inconsistency = _verify_low_operation_reply(raw, op, expected_seq=valid_seq, wait_until=until)
-        if inconsistency is not None:
-            raise ControlError(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                f"inconsistent WaitOperation reply for seq {valid_seq}: {inconsistency}",
-                reason="inconsistent-operation",
-            )
-        self._c._ensure_open()
-        _remaining_from_deadline(deadline, label=label)
         return op
 
     def operation(self, seq: int, *, timeout: Optional[float] = None) -> Operation:
@@ -1144,6 +1156,16 @@ class _LowLevel:
                 pb.GetOperationRequest(seq=valid_seq),
                 timeout=rem,
             )
+            op = _operation(raw)
+            inconsistency = _verify_low_operation_reply(raw, op, expected_seq=valid_seq, wait_until=None)
+            if inconsistency is not None:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"inconsistent GetOperation reply for seq {valid_seq}: {inconsistency}",
+                    reason="inconsistent-operation",
+                )
+            self._c._ensure_open()
+            _remaining_from_deadline(deadline, label=label)
         except ControlError as err:
             if f"seq {valid_seq}" not in str(err) and f"seq={valid_seq}" not in str(err):
                 raise ControlError(
@@ -1152,16 +1174,6 @@ class _LowLevel:
                     reason=err.reason,
                 ) from err
             raise
-        op = _operation(raw)
-        inconsistency = _verify_low_operation_reply(raw, op, expected_seq=valid_seq, wait_until=None)
-        if inconsistency is not None:
-            raise ControlError(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                f"inconsistent GetOperation reply for seq {valid_seq}: {inconsistency}",
-                reason="inconsistent-operation",
-            )
-        self._c._ensure_open()
-        _remaining_from_deadline(deadline, label=label)
         return op
 
     def pause(self, *, at: Optional[SimTime] = None, timeout: Optional[float] = None) -> TimeState:
@@ -1438,6 +1450,16 @@ class Control:
                                    f"the control server is vehicle-sil {reply.vehicle_sil}; this vehicle_sil_control is "
                                    f"{__version__}: use the vehicle_sil_control of the same release as the launcher")
             server_run = reply.run or ""
+            if server_run and not _is_valid_run_id(server_run):
+                if check_run:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"control server returned invalid PingReply.run {server_run!r}: "
+                        "expected 1..128 printable ASCII characters without spaces",
+                        reason="invalid-run",
+                    )
+                # Diagnostic ping/current_run never pin an invalid run ID or mark _checked=True.
+                return
             if self._explicit_run is not None:
                 if server_run != self._explicit_run:
                     if check_run:
@@ -1787,9 +1809,23 @@ class Control:
                 self._checked_no_agent.discard(name)
 
     def _call(self, method, request, timeout: Optional[float] = None, *, check_run: bool = True):
+        parsed_timeout = _validate_optional_timeout(timeout)
+        eff_timeout = self._timeout if parsed_timeout is None else parsed_timeout
+        deadline = (_time_mod.monotonic() + eff_timeout) if eff_timeout is not None else None
+        raw_method = getattr(method, "_method", None)
+        if isinstance(raw_method, bytes):
+            label = raw_method.decode("utf-8", errors="ignore").rsplit("/", 1)[-1] or "rpc"
+        elif isinstance(raw_method, str):
+            label = raw_method.rsplit("/", 1)[-1] or "rpc"
+        else:
+            label = "rpc"
         self._ensure_open()
-        self._check_release(check_run=check_run)
-        return self._invoke(method, request, timeout=self._timeout if timeout is None else timeout)
+        self._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=check_run)
+        rem = self._prepare_rpc(deadline=deadline, label=label)
+        reply = self._invoke(method, request, timeout=rem)
+        self._ensure_open()
+        _remaining_from_deadline(deadline, label=label)
+        return reply
 
     def _check_not_invalidated_locked(self, peers: Optional[Sequence[str]]) -> None:
         """Raise if any requested peer (or any bound/invalidated peer when `peers is None`) is invalidated.
@@ -2378,7 +2414,7 @@ class Control:
     def _execute_time_command(
         self,
         *,
-        kind: Literal["step", "run_until", "pause"],
+        kind: Literal["step", "run_until", "pause", "pause_at"],
         amount: Optional[SimTime],
         deadline: float,
         label: str,
@@ -2395,10 +2431,13 @@ class Control:
             elif kind == "run_until":
                 assert amount is not None
                 plan = _plan_run_until(start, amount, composite=False)
+            elif kind == "pause_at":
+                assert amount is not None
+                plan = _plan_pause_at(start, amount)
             else:
                 plan = _plan_pause(start)
         except TimePlanError as err:
-            raise ControlError(grpc.StatusCode.FAILED_PRECONDITION, err.message, reason=err.reason) from None
+            raise ControlError(_time_plan_error_code(err.reason), err.message, reason=err.reason) from None
 
         rem = self._prepare_rpc(deadline=deadline, label=label)
         if kind == "step":
@@ -2407,6 +2446,9 @@ class Control:
         elif kind == "run_until":
             assert amount is not None
             raw_acc = self._invoke(self._stub.RunUntil, pb.RunUntilRequest(at_ns=amount.ns), timeout=rem)
+        elif kind == "pause_at":
+            assert amount is not None
+            raw_acc = self._invoke(self._stub.Pause, pb.PauseRequest(at_ns=amount.ns), timeout=rem)
         else:
             raw_acc = self._invoke(self._stub.Pause, pb.PauseRequest(), timeout=rem)
         accepted = _time(raw_acc)
@@ -2426,6 +2468,18 @@ class Control:
         self._ensure_open()
         _remaining_from_deadline(deadline, label=label)
         return stopped
+
+    def _pause_at_and_wait(self, at: SimTime, *, timeout: Optional[float] = None) -> TimeState:
+        """Execute CLI `pause --at-ms T --wait` under one absolute deadline without auto-resuming."""
+        at_t = require_sim_time(at, name="at")
+        _validate_until_target(at_t)
+        budget = _validate_wait_timeout(timeout)
+        return self._execute_time_command(
+            kind="pause_at",
+            amount=at_t,
+            deadline=_time_mod.monotonic() + budget,
+            label="pause",
+        )
 
     def _submit_write_request(
         self,
@@ -2670,6 +2724,7 @@ class Control:
                 err.message,
                 stage="preflight",
                 outcome="not-sent",
+                code=_time_plan_error_code(err.reason),
                 reason=err.reason,
             ) from None
         except ControlError as err:
@@ -2974,6 +3029,7 @@ class Control:
             watch_timeout = deadline - _time_mod.monotonic()
             if watch_timeout <= 0:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "watch timeout expired")
+        self._ensure_open()
         schemas: Dict[tuple, List[Variable]] = {}
         enum_maps: Dict[tuple, Dict[str, Dict[int, str]]] = {}
         request = pb.WatchRequest(peers=list(peers), values=values, events=events, operations=operations,

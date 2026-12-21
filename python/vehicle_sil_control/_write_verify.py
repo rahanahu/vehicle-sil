@@ -20,6 +20,8 @@ FINAL_STATUSES: frozenset[str] = frozenset((
     "unknown",
 ))
 VALID_STATUSES: frozenset[str] = OPEN_STATUSES | FINAL_STATUSES
+# Valid non-unspecified wire pb.TargetStatus enum values (control.proto: 1..10).
+VALID_RAW_TARGET_STATUSES: frozenset[int] = frozenset(range(1, 11))
 
 
 class TargetLike(Protocol):
@@ -253,6 +255,22 @@ def _check_target_invariants(
     return f"unhandled target status {st!r}"
 
 
+def _check_raw_targets(raw_reply: Any, op: OperationLike) -> Optional[str]:
+    raw_targets = getattr(raw_reply, "targets", None)
+    if raw_targets is None:
+        return None
+    if len(raw_targets) != len(op.targets):
+        return (
+            f"operation {op.seq} raw target count {len(raw_targets)} does not match "
+            f"decoded target count {len(op.targets)}"
+        )
+    for raw_t in raw_targets:
+        raw_status = raw_t.status
+        if isinstance(raw_status, bool) or not isinstance(raw_status, int) or raw_status not in VALID_RAW_TARGET_STATUSES:
+            return f"target {raw_t.peer!r} has invalid wire TargetStatus {raw_status!r}"
+    return None
+
+
 def _check_targets_and_done(
     op: OperationLike,
     *,
@@ -349,14 +367,16 @@ def verify_write_operation(
     req_at_ns = int(sent_request.at_ns) if sent_request.HasField("at_ns") else None
     req_late_is_reject = int(sent_request.late) != 2  # LATE_POLICY_APPLY_NEXT == 2
 
-    struct_err = _check_targets_and_done(
-        op,
-        peer_write_counts=peer_write_counts,
-        req_at_ns=req_at_ns,
-        req_late_is_reject=req_late_is_reject,
-        applied_window=applied_window,
-        prev_applied=prev_applied,
-    )
+    struct_err = _check_raw_targets(raw_reply, op)
+    if struct_err is None:
+        struct_err = _check_targets_and_done(
+            op,
+            peer_write_counts=peer_write_counts,
+            req_at_ns=req_at_ns,
+            req_late_is_reject=req_late_is_reject,
+            applied_window=applied_window,
+            prev_applied=prev_applied,
+        )
     if struct_err is not None:
         return OperationCheck(
             ok=False,
@@ -433,6 +453,22 @@ def verify_low_operation_reply(
     for idx, w in enumerate(raw_reply.request.writes):
         if not w.peer or not w.name:
             return f"operation {expected_seq} request write[{idx}] has empty peer or variable name"
+        has_val = w.HasField("value")
+        has_item = w.HasField("item")
+        if has_val == has_item:
+            return (
+                f"operation {expected_seq} request write[{idx}] must set exactly one of value or item "
+                f"(value={has_val}, item={has_item})"
+            )
+        if has_item:
+            if not w.item:
+                return f"operation {expected_seq} request write[{idx}] has empty item name"
+        else:
+            vk = w.value.WhichOneof("kind")
+            if not vk:
+                return f"operation {expected_seq} request write[{idx}] has unset Value kind"
+            if vk == "d" and not math.isfinite(w.value.d):
+                return f"operation {expected_seq} request write[{idx}] has non-finite float value {w.value.d!r}"
         counts[w.peer] = counts.get(w.peer, 0) + 1
     req_late = int(raw_reply.request.late)
     if req_late not in (0, 1, 2):
@@ -440,14 +476,16 @@ def verify_low_operation_reply(
     req_at_ns = int(raw_reply.request.at_ns) if raw_reply.request.HasField("at_ns") else None
     req_late_is_reject = req_late != 2
 
-    struct_err = _check_targets_and_done(
-        op,
-        peer_write_counts=counts,
-        req_at_ns=req_at_ns,
-        req_late_is_reject=req_late_is_reject,
-        applied_window=None,
-        prev_applied=None,
-    )
+    struct_err = _check_raw_targets(raw_reply, op)
+    if struct_err is None:
+        struct_err = _check_targets_and_done(
+            op,
+            peer_write_counts=counts,
+            req_at_ns=req_at_ns,
+            req_late_is_reject=req_late_is_reject,
+            applied_window=None,
+            prev_applied=None,
+        )
     if struct_err is not None:
         return struct_err
 

@@ -14,6 +14,10 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 from typing import Any
 from unittest import mock
@@ -605,6 +609,75 @@ class CliA5UnitTest(unittest.TestCase):
         rc_ok, out_ok, err_ok = self._run_cli(["pause", "--at-ms", "1000", "--wait"], s_p_run_ok)
         self.assertEqual(rc_ok, 0, err_ok)
         self.assertIn("paused at 1000 ms", out_ok)
+
+        # Past targets while paused at 100 ms must fail preflight with INVALID_ARGUMENT and 0 mutating RPCs.
+        for cmd in (["pause", "--at-ms", "50", "--wait"], ["run-until", "50"]):
+            s_past = _FakeStub(run="R-t")
+            s_past.get_time_handler = lambda r, t: _time_pb(now_ns=100_000_000, paused=True, time_epoch=3)
+            rc_p, _, err_p = self._run_cli(cmd, s_past)
+            self.assertEqual(rc_p, 1, f"{cmd} must reject past target")
+            self.assertIn("INVALID_ARGUMENT", err_p)
+            self.assertEqual([c[0] for c in s_past.calls], ["Ping", "GetTime"])
+
+    def test_unrecognized_wire_target_status_and_set_at_ms_overflow_stdlib(self) -> None:
+        # Unrecognized TargetStatus wire integers (99, -1) must fail with inconsistent-operation
+        # on both CLI `set --wait done|queued` (outcome="unknown", never "reported") and CLI `operation`.
+        for bad_raw in (99, -1):
+            for wait_mode in ("done", "queued"):
+                s_set = _FakeStub(run="R-bad")
+                s_set.write_handler = lambda r, t: pb.WriteReply(seq=11)
+                s_set.wait_op_handler = lambda r, t, st=bad_raw: pb.Operation(
+                    seq=11,
+                    request=pb.WriteRequest(
+                        writes=[pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(i=1))],
+                        late=pb.LATE_POLICY_REJECT,
+                    ),
+                    done=True,
+                    targets=[pb.TargetResult(peer="Engine", status=st)],
+                )
+                rc, out, err = self._run_cli(
+                    ["set", "Engine", "v0=1", "--wait", wait_mode, "--json"],
+                    s_set,
+                )
+                self.assertEqual(rc, 1, f"set --wait {wait_mode} status={bad_raw} must fail")
+                payload = json.loads(out)
+                self.assertEqual(payload["error"]["outcome"], "unknown")
+                self.assertEqual(payload["error"]["reason"], "inconsistent-operation")
+                self.assertIn("invalid wire targetstatus", err.lower())
+                self.assertIn(str(bad_raw), err)
+
+            s_op = _FakeStub(run="R-bad")
+            s_op.get_op_handler = lambda r, t, st=bad_raw: pb.Operation(
+                seq=11,
+                request=pb.WriteRequest(
+                    writes=[pb.PeerWrite(peer="Engine", name="v0", value=pb.Value(i=1))],
+                ),
+                done=True,
+                targets=[pb.TargetResult(peer="Engine", status=st)],
+            )
+            rc_op, _, err_op = self._run_cli(["operation", "11"], s_op)
+            self.assertEqual(rc_op, 1, f"operation status={bad_raw} must fail")
+            self.assertIn("inconsistent", err_op.lower())
+
+        # CLI `set --at-ms 1e20` (int64 ns overflow) fails pre-connect with exit 2 and 0 RPCs,
+        # including under `python -S` (no gRPC import).
+        s_ovf = _FakeStub(run="R-ovf")
+        rc_ovf, _, err_ovf = self._run_cli(["set", "Engine", "v0=1", "--at-ms", "1e20"], s_ovf)
+        self.assertEqual(rc_ovf, 2, err_ovf)
+        self.assertEqual(s_ovf.calls, [])
+
+        repo_python = str(Path(__file__).resolve().parents[2] / "python")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = repo_python
+        proc = subprocess.run(
+            [sys.executable, "-S", "-m", "vehicle_sil_control", "set", "Engine", "v0=1", "--at-ms", "1e20"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15.0,
+        )
+        self.assertEqual(proc.returncode, 2, f"stderr={proc.stderr!r}")
+        self.assertIn("64-bit", proc.stderr)
 
 
 if __name__ == "__main__":

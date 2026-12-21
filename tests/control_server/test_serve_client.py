@@ -590,7 +590,7 @@ class ServeClientTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.start(stop_at=ms(200), stop_at_ms=200)
 
-            # 3. Live gRPC write_and_apply across t=0 pre-Step-0, t=0 post-Step-0, and paused t=P
+            # 3. Live gRPC write() across t=0 pre-Step-0, t=0 post-Step-0, and paused t=P
             #    using SimTime stop_at / late_tolerance_ms.
             with runner.start(
                 start_paused=True,

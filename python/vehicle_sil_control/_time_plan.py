@@ -9,7 +9,15 @@ from typing import Literal, Mapping, Optional, Protocol
 from .protocol import STEP_MS_MAX
 from .sim_time import NS_PER_MS, SimTime, _INT64_MAX as INT64_MAX
 
-TimePlanMode = Literal["running_write", "advance", "stay_paused", "running_run_until", "pause"]
+TimePlanMode = Literal[
+    "running_write",
+    "advance",
+    "stay_paused",
+    "running_run_until",
+    "pause",
+    "reserve_pause",
+    "hold_pause",
+]
 TimeCommandKind = Literal["none", "step", "run_until", "pause"]
 WriteLateName = Literal["reject", "apply_next"]
 
@@ -456,6 +464,47 @@ def plan_pause(start: TimeStateLike) -> TimePlan:
     )
 
 
+def plan_pause_at(start: TimeStateLike, at: SimTime) -> TimePlan:
+    """Plan CLI `pause --at-ms T --wait` (confirms reservation while paused without auto-resuming)."""
+    at_ms = validate_until_target(at)
+    _check_base_time_state(start, op_label="pause")
+    holding = is_initial_hold(start)
+    if not holding and not start.running:
+        raise TimePlanError(
+            "not-running",
+            "pause requires a started simulation or initial hold",
+        )
+    grid_ns = _require_grid_ns(start, op_label="pause --at-ms --wait")
+    if holding or start.paused:
+        standing_ms = start.now.ns // NS_PER_MS
+        if at_ms < standing_ms or at_ms * NS_PER_MS < start.now.ns:
+            raise TimePlanError(
+                "out-of-range",
+                f"pause target {at} ({at_ms} ms) is before current paused time {start.now}",
+            )
+    target_ns = ceil_to_grid(at_ms * NS_PER_MS, grid_ns)
+    if target_ns > INT64_MAX:
+        raise TimePlanError(
+            "out-of-range",
+            "pause rounded target overflows signed 64-bit nanoseconds",
+        )
+    if is_settled_paused(start):
+        mode: TimePlanMode = "reserve_pause"
+    elif holding:
+        mode = "hold_pause" if target_ns == 0 else "advance"
+    elif is_free_running(start):
+        mode = "running_run_until"
+    else:
+        raise TimePlanError("invalid-time-state", "pause observed unexpected simulation state")
+    return TimePlan(
+        mode=mode,
+        command="pause",
+        start=start,
+        target_ns=target_ns,
+        grid_ns=grid_ns,
+    )
+
+
 def verify_stop(
     plan: TimePlan,
     accepted: TimeStateLike,
@@ -565,6 +614,43 @@ def verify_stop(
             return f"simulation time moved backwards on pause: start {start.now}, stop {stopped.now}"
         if has_future_pause_target(stopped):
             return f"future pause_target {stopped.pause_target} remained after immediate pause"
+        return None
+
+    if plan.mode == "reserve_pause":
+        assert plan.target_ns is not None
+        if not stopped.running or stopped.holding:
+            return "pause reservation did not remain in settled paused state"
+        if stopped.now.ns != start.now.ns:
+            return (
+                f"pause --at-ms while paused moved from {start.now} to {stopped.now} "
+                f"(expected paused at {start.now} with reservation {SimTime(plan.target_ns)})"
+            )
+        if plan.target_ns > start.now.ns and (
+            stopped.pause_target is None or stopped.pause_target.ns != plan.target_ns
+        ):
+            return (
+                f"pause reservation mismatch: expected pause_target {SimTime(plan.target_ns)}, "
+                f"got {stopped.pause_target}"
+            )
+        if (
+            plan.target_ns == start.now.ns
+            and stopped.pause_target is not None
+            and stopped.pause_target.ns != plan.target_ns
+        ):
+            return (
+                f"pause reservation mismatch: expected pause_target {SimTime(plan.target_ns)} or None, "
+                f"got {stopped.pause_target}"
+            )
+        return None
+
+    if plan.mode == "hold_pause":
+        if not is_initial_hold(stopped):
+            return (
+                f"pause --at-ms 0 from initial hold produced unexpected state "
+                f"(holding={stopped.holding}, running={stopped.running}, now={stopped.now})"
+            )
+        if stopped.pause_target is not None and stopped.pause_target.ns != 0:
+            return f"unexpected pause_target {stopped.pause_target} after initial-hold pause at 0"
         return None
 
     return f"unsupported time plan mode {plan.mode!r}"

@@ -37,7 +37,7 @@ from ._cli_can import (
     run_timeline_j1939 as _run_timeline_j1939,
     validate_da_and_da_kind as _validate_da_and_da_kind,
 )
-from .sim_time import NS_PER_MS, SimTime
+from .sim_time import NS_PER_MS, SimTime, require_sim_time
 
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
@@ -1666,155 +1666,6 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
     return 0
 
 
-def _run_pause_at_wait(c: Any, parsed_at: SimTime, *, deadline: float, client_mod: Any) -> Any:
-    """Execute `pause --at-ms T --wait` under one absolute deadline without auto-resuming.
-
-    - Already paused at P: confirms reservation T at current P (matching `epoch + 1`, `now == P`,
-      `pause_target == rounded(T)`), never claiming arrival at T and never auto-resuming.
-    - Initial hold with rounded(T) == 0: confirms initial hold with `epoch + 1`.
-    - Initial hold with rounded(T) > 0: verifies release and real stop at `rounded(T)`.
-    - Running: verifies stop at `rounded(T)` (or late-accept window) with `epoch + 1`.
-    """
-    from ._time_plan import (
-        TimePlan,
-        ceil_to_grid as _ceil_to_grid,
-        is_free_running as _is_free_running,
-        is_initial_hold as _is_initial_hold,
-        is_settled_paused as _is_settled_paused,
-        validate_until_target as _validate_until_target,
-        verify_stop as _verify_stop,
-    )
-
-    ControlError = client_mod.ControlError
-    pb = client_mod.pb
-    grpc_status = client_mod.grpc.StatusCode
-    label = "pause"
-
-    c._ensure_open()
-    c._check_release(timeout=client_mod._remaining_from_deadline(deadline, label=label), check_run=True)
-    rem = c._prepare_rpc(deadline=deadline, label=label)
-    start = client_mod._time(c._invoke(c._stub.GetTime, pb.GetTimeRequest(), timeout=rem))
-
-    if not start.available:
-        raise ControlError(
-            grpc_status.FAILED_PRECONDITION,
-            "pause requires time control, which this server does not provide",
-            reason="not-available",
-        )
-    if start.ended:
-        raise ControlError(
-            grpc_status.FAILED_PRECONDITION,
-            "pause cannot proceed because the simulation has ended",
-            reason="not-running",
-        )
-    holding = _is_initial_hold(start)
-    if start.holding and not holding:
-        raise ControlError(
-            grpc_status.FAILED_PRECONDITION,
-            f"pause observed contradictory initial-hold TimeState "
-            f"(holding={start.holding}, paused={start.paused}, running={start.running}, now={start.now})",
-            reason="invalid-time-state",
-        )
-    if not holding and not start.running:
-        raise ControlError(
-            grpc_status.FAILED_PRECONDITION,
-            "pause requires a started simulation or initial hold",
-            reason="not-running",
-        )
-    if start.time_step is None or start.time_step.ns <= 0:
-        raise ControlError(
-            grpc_status.FAILED_PRECONDITION,
-            "pause --at-ms --wait requires a positive controller TimeState.time_step from the server",
-            reason="no-time-step",
-        )
-    grid_ns = start.time_step.ns
-    at_ms = _validate_until_target(parsed_at)
-    if holding or start.paused:
-        standing_ms = start.now.ns // NS_PER_MS
-        if at_ms < standing_ms or at_ms * NS_PER_MS < start.now.ns:
-            raise ControlError(
-                grpc_status.FAILED_PRECONDITION,
-                f"pause target {parsed_at} ({at_ms} ms) is before current paused time {start.now}",
-                reason="out-of-range",
-            )
-    target_ns = _ceil_to_grid(at_ms * NS_PER_MS, grid_ns)
-    if target_ns > _INT64_MAX:
-        raise ControlError(
-            grpc_status.FAILED_PRECONDITION,
-            "pause rounded target overflows signed 64-bit nanoseconds",
-            reason="out-of-range",
-        )
-
-    rem = c._prepare_rpc(deadline=deadline, label=label)
-    accepted = client_mod._time(c._invoke(c._stub.Pause, pb.PauseRequest(at_ns=parsed_at.ns), timeout=rem))
-
-    rem = c._prepare_rpc(deadline=deadline, label=label)
-    assert rem is not None
-    wait_ms = client_mod._deadline_wait_ms(rem, label=label)
-    stopped = client_mod._time(
-        c._invoke(c._stub.WaitPaused, pb.WaitPausedRequest(timeout_ms=wait_ms), timeout=rem)
-    )
-
-    expected_epoch = start.time_epoch + 1
-    if _is_settled_paused(start):
-        if not stopped.available:
-            err = "WaitPaused returned unavailable TimeState"
-        elif stopped.ended:
-            err = "simulation ended while confirming pause reservation"
-        elif not stopped.paused or not stopped.running or stopped.holding:
-            err = "pause reservation did not remain in settled paused state"
-        elif stopped.time_epoch != expected_epoch:
-            err = (
-                f"unexpected time_epoch after pause reservation: expected {expected_epoch} "
-                f"(from start epoch {start.time_epoch}), got {stopped.time_epoch}"
-            )
-        elif stopped.time_step is None or stopped.time_step.ns != grid_ns:
-            err = f"controller time_step changed during pause reservation: expected {SimTime(grid_ns)}, got {stopped.time_step}"
-        elif stopped.now.ns != start.now.ns:
-            err = (
-                f"pause --at-ms while paused moved from {start.now} to {stopped.now} "
-                f"(expected paused at {start.now} with reservation {SimTime(target_ns)})"
-            )
-        elif target_ns > start.now.ns and (stopped.pause_target is None or stopped.pause_target.ns != target_ns):
-            err = f"pause reservation mismatch: expected pause_target {SimTime(target_ns)}, got {stopped.pause_target}"
-        elif target_ns == start.now.ns and stopped.pause_target is not None and stopped.pause_target.ns != target_ns:
-            err = f"pause reservation mismatch: expected pause_target {SimTime(target_ns)} or None, got {stopped.pause_target}"
-        else:
-            err = None
-    elif holding:
-        if target_ns == 0:
-            if not _is_initial_hold(stopped):
-                err = (
-                    f"pause --at-ms 0 from initial hold produced unexpected state "
-                    f"(holding={stopped.holding}, running={stopped.running}, now={stopped.now})"
-                )
-            elif stopped.time_epoch != expected_epoch:
-                err = (
-                    f"unexpected time_epoch after initial-hold pause: expected {expected_epoch}, "
-                    f"got {stopped.time_epoch}"
-                )
-            elif stopped.time_step is None or stopped.time_step.ns != grid_ns:
-                err = f"controller time_step changed: expected {SimTime(grid_ns)}, got {stopped.time_step}"
-            elif stopped.pause_target is not None and stopped.pause_target.ns != 0:
-                err = f"unexpected pause_target {stopped.pause_target} after initial-hold pause at 0"
-            else:
-                err = None
-        else:
-            plan = TimePlan(mode="advance", command="pause", start=start, target_ns=target_ns, grid_ns=grid_ns)
-            err = _verify_stop(plan, accepted, stopped)
-    elif _is_free_running(start):
-        plan = TimePlan(mode="running_run_until", command="pause", start=start, target_ns=target_ns, grid_ns=grid_ns)
-        err = _verify_stop(plan, accepted, stopped)
-    else:
-        err = "pause observed unexpected simulation state"
-
-    if err is not None:
-        raise ControlError(grpc_status.FAILED_PRECONDITION, err, reason="stop-unverified")
-    c._ensure_open()
-    client_mod._remaining_from_deadline(deadline, label=label)
-    return stopped
-
-
 def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_json: bool) -> int:
     # Validate pure CLI arguments before importing gRPC or making RPC calls.
     parsed_entries: list[tuple[str, str, Any]] = []
@@ -1843,6 +1694,7 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                 parsed_entries.append((args.peer, name, val))
             if args.at_ms is not None:
                 parsed_at = _parse_ms(args.at_ms, "--at-ms")
+                require_sim_time(parsed_at, name="--at-ms")
         elif args.command == "pause":
             if args.at_ms is not None:
                 from ._time_plan import validate_until_target as _validate_until_target
@@ -1887,11 +1739,11 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
 
     from .can_codec import CanCodecError
     try:
-        from . import client as client_mod
         from .client import Control, ControlError, EventInfo, Operation, Peer, Values
     except ImportError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    client_mod = sys.modules[f"{__package__}.client"]
     WriteError = getattr(client_mod, "WriteError", ControlError)
 
     try:
@@ -2155,9 +2007,7 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                 elif parsed_at is None:
                     t = c.sim.pause()
                 else:
-                    clock = getattr(client_mod, "_time_mod", time)
-                    budget = float(getattr(client_mod, "_DEFAULT_WAIT_TIMEOUT_S", 30.0))
-                    t = _run_pause_at_wait(c, parsed_at, deadline=clock.monotonic() + budget, client_mod=client_mod)
+                    t = c._pause_at_and_wait(parsed_at)
                 if use_json:
                     _dump_json(_time_to_dict(t))
                 else:

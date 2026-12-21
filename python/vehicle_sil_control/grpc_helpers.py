@@ -383,7 +383,12 @@ def proto_target_fields(
     unspecified_as_unknown: bool = False,
 ) -> tuple[str, str, int | None, bool, str, int | None, int | None]:
     """Extract `(peer, status, applied_at_ns, late, reason, applied_writes, failed_write)` from a `TargetResult`."""
-    status = enum_name(pb.TargetStatus, t.status, "TARGET_STATUS_")
+    status = enum_name(
+        pb.TargetStatus,
+        t.status,
+        "TARGET_STATUS_",
+        default="unknown" if unspecified_as_unknown else f"invalid({t.status})",
+    )
     if unspecified_as_unknown and status == "unspecified":
         status = "unknown"
     applied_at = t.applied_at_ns if t.HasField("applied_at_ns") else None

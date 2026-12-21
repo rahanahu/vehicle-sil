@@ -583,7 +583,7 @@ class LaunchedTest(unittest.TestCase):
                 for b in burners:
                     b.join(timeout=2.0)
 
-        # Cross-run determinism check: two fresh launches with identical write_and_apply + step_until match at the exact same SimTime & rpm.
+        # Cross-run determinism check: two fresh launches with identical write() + step_until match at the exact same SimTime & rpm.
         def _run_probe_once():
             with Launch(
                 os.environ["VEHICLE_SIL_LAUNCH_EXE"],
