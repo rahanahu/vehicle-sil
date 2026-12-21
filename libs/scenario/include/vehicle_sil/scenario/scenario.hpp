@@ -142,8 +142,6 @@ public:
     [[nodiscard]] virtual double end(double base) const = 0;
     /// Whether value() or end() looks at `base`: if so, the step fails when no value is known.
     [[nodiscard]] virtual bool uses_base() const { return true; }
-    /// Whether end() depends on `base` (defaults to uses_base()).
-    [[nodiscard]] virtual bool end_uses_base() const { return uses_base(); }
     /// Optional exact integer value at `t` (used by `EnumPoints` for full 64-bit enum items).
     /// Returns std::nullopt to fall back to `value(t, base)` (or `LineMotion::exact_base` for
     /// `Enum` before the first point).

@@ -206,6 +206,7 @@ void Reader::read()
                                               : "the earliest possible end of the steps (") +
                          std::to_string(timeline_.min_end_ms) + " ms): raise end_ms or shorten the steps");
         }
+        check_wide_set_inheritance();
         check_dithers();
         if (scopes_.caller_template_params_incomplete || rootParamsIncomplete || decl.cases_incomplete)
         {
@@ -1515,9 +1516,8 @@ void Reader::read_set(const YamlNode& node, ScenarioStep& step, StepReadState& s
                 const auto* iv = std::get_if<std::int64_t>(&*value);
                 if (!is_standalone() || iv != nullptr || std::holds_alternative<double>(*value))
                 {
-                    state.sets.push_back(InputSet{
-                        *v, InputValue{as_number(*value), current_file(), valNode.location.line,
-                                       iv != nullptr ? std::optional<std::int64_t>{*iv} : std::nullopt}});
+                    note_base(state, *v, as_number(*value), valNode.location.line, true,
+                              iv != nullptr ? std::optional<std::int64_t>{*iv} : std::nullopt);
                 }
             }
             step.writes.push_back(
@@ -1590,8 +1590,9 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
         ramp.variable = *v;
         ramp.line = line;
         double to = 0.0;
-        InputValue toVal;
-        std::optional<InputValue> fromVal;
+        std::size_t toLine = line;
+        std::optional<std::int64_t> toExact;
+        std::optional<std::tuple<double, std::size_t, std::optional<std::int64_t>>> fromVal;
         bool hasTo = false;
         bool hasOver = false;
         std::set<std::string> keys;
@@ -1623,17 +1624,18 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
                     continue;
                 }
                 std::optional<std::int64_t> exact;
-                if (const auto d = level(part, *v, key, "the ramp", LevelKind::Numeric, &exact))
+                if (const auto d = level(part, *v, key, "the ramp", nullptr, LevelKind::Numeric, &exact))
                 {
                     if (key == "to")
                     {
                         to = *d;
-                        toVal = InputValue{*d, current_file(), part.location.line, exact};
+                        toLine = part.location.line;
+                        toExact = exact;
                     }
                     else
                     {
                         ramp.base = *d;
-                        fromVal = InputValue{*d, current_file(), part.location.line, exact};
+                        fromVal = std::tuple{*d, part.location.line, exact};
                     }
                 }
                 else
@@ -1670,18 +1672,11 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
             ramp.described.values = {{"to", to}, {"over_ms", ramp.length_ms}};
             ramp.text = var.text + (ramp.base ? " from " + number_text(*ramp.base) : "") + " to " +
                         number_text(to) + " over " + std::to_string(ramp.length_ms) + " ms";
-            InputMotion flow;
-            flow.variable = *v;
-            flow.shape = ramp.shape;
-            flow.file = current_file();
-            flow.line = line;
-            flow.what = "the ramp of " + var.text;
-            flow.call_stack = step.call_stack;
-            flow.explicit_base = std::move(fromVal);
-            flow.end_line = toVal.line;
-            flow.end_exact = toVal.exact;
-            flow.levels.push_back(std::move(toVal));
-            state.motions.push_back(std::move(flow));
+            if (fromVal)
+            {
+                note_base(state, *v, std::get<0>(*fromVal), std::get<1>(*fromVal), false, std::get<2>(*fromVal));
+            }
+            note_base(state, *v, to, toLine, true, toExact);
             step.motions.push_back(std::move(ramp));
         }
     }
