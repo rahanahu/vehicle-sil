@@ -435,6 +435,21 @@ TEST_CASE(signal_points_linear_exact_int32_and_overflow_safe)
     CHECK_EQ(snap_and_round(detail::linear_interpolate(10.0, 11.0, kFiveBillion, kTenBillionPlus1, true)), 10LL);
     CHECK_EQ(snap_and_round(detail::linear_interpolate(10.0, 11.0, kFiveBillionPlus1, kTenBillionPlus1, true)), 11LL);
 
+    // Fractional endpoints for integer signals (int_grid_margin == true) canonicalize direction
+    // and use std::fma so forward and reverse ramps/segments agree at symmetric times.
+    const double fracFwd = detail::linear_interpolate(0.1, 10000000.0, 60ms, 110ms, true);
+    const double fracRev = detail::linear_interpolate(10000000.0, 0.1, 50ms, 110ms, true);
+    CHECK_EQ(fracFwd, fracRev);
+    CHECK_EQ(snap_and_round(fracFwd), 5454546LL);
+    CHECK_EQ(snap_and_round(fracRev), 5454546LL);
+    const std::array<Point, 2> fracFwdSeg{Point{0ms, 0.1}, Point{110ms, 10000000.0}};
+    const std::array<Point, 2> fracRevSeg{Point{0ms, 10000000.0}, Point{110ms, 0.1}};
+    CHECK_EQ(snap_and_round(detail::points_linear_impl(fracFwdSeg, 60ms, 0.0, true)), 5454546LL);
+    CHECK_EQ(snap_and_round(detail::points_linear_impl(fracRevSeg, 50ms, 0.0, true)), 5454546LL);
+    // Real path (int_grid_margin == false) keeps the direct formula unchanged.
+    const double realFrac = detail::linear_interpolate(0.1, 10000000.0, 60ms, 110ms, false);
+    CHECK_EQ(realFrac, 0.1 + (10000000.0 - 0.1) * (60.0 / 110.0));
+
     // Huge Real spans remain finite and accurate via the double formula.
     const std::array<Point, 2> hugeReal{Point{0ms, -1e307}, Point{1000ms, 1e307}};
     const double midHuge = points_linear(hugeReal, 333ms);

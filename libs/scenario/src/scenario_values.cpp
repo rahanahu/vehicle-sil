@@ -524,17 +524,9 @@ bool Reader::in_range(double value, std::size_t variable) const
     }
     if (info.type == control::ValueType::Integer)
     {
-        double cleaned = value;
-        if (std::fabs(cleaned) < 0x1p22)
-        {
-            cleaned = std::round(cleaned * 0x1p30) * 0x1p-30;
-        }
-        const double rounded = std::round(cleaned);
-        if (!std::isfinite(rounded) || rounded < -control::kTwoPow63 || rounded >= control::kTwoPow63)
-        {
-            return false;
-        }
-        return control::integer_in_range(static_cast<std::int64_t>(rounded), info);
+        const control::Value typed = detail::value_of_type(value, info.type);
+        const auto* i = std::get_if<std::int64_t>(&typed);
+        return i != nullptr && control::integer_in_range(*i, info);
     }
     return true;
 }

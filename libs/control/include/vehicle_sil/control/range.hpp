@@ -97,8 +97,10 @@ inline constexpr double kTwoPow63 = 9223372036854775808.0; // 2^63 = INT64_MAX +
     return !lo || !hi || *lo > *hi;
 }
 
-/// Exact check of whether an integer variable's range `[min, max]` intersects `[type_min, type_max]`.
-/// Returns false if `min > type_max` or `max < type_min` (or either bound is NaN).
+/// Exact check of whether each declared bound of an integer variable's range `[min, max]` is
+/// compatible with `[type_min, type_max]` (returns false if `min > type_max`, `max < type_min`,
+/// or either bound is NaN). Does not check whether `[min, max]` itself contains an integer (see
+/// `integer_range_is_empty()`).
 [[nodiscard]] inline bool integer_limits_fit_type(const std::optional<double>& min, const std::optional<double>& max,
                                                   std::int64_t type_min, std::int64_t type_max) noexcept
 {

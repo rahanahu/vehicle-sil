@@ -190,7 +190,15 @@ struct QuotRem
         }
         return res;
     }
-    return a + (b - a) * (static_cast<double>(dt.count()) / static_cast<double>(span.count()));
+    // Canonicalize direction for fractional endpoints of integer signals so forward and reverse
+    // ramps/segments evaluate the same fused multiply-add at symmetric times.
+    if (int_grid_margin && a > b)
+    {
+        std::swap(a, b);
+        dt = span - dt;
+    }
+    const double fraction = static_cast<double>(dt.count()) / static_cast<double>(span.count());
+    return int_grid_margin ? std::fma(b - a, fraction, a) : a + (b - a) * fraction;
 }
 
 } // namespace detail
