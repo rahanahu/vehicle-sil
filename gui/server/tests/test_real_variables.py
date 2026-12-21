@@ -1254,6 +1254,139 @@ def test_real_start_catalog_initial_ready_and_optional_step0_eligibility(tmp_pat
     run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
 
 
+def test_real_recording_matches_agent_apply_order_for_reversed_requested_times(tmp_path: Path) -> None:
+    """G22 real-launcher cross-check: sending at_ms=9 (10.0) then at_ms=1 (20.0) to Engine (10 ms step)
+    both apply at 10 ms; actual C++ Agent final value (10.0), GET /api/recording YAML, and scenario replay match."""
+    configs = tmp_path / "configs"
+    write(configs, EXAMPLES)
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+        before_run = len(ws.received)
+        st, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
+        assert st == 200, started
+        sid, inst = started["run_id"], started["instance"]
+        target = {"run_id": sid, "instance": inst}
+
+        def _ready_at_start(_: dict | None = None) -> bool:
+            return any(
+                m["type"] == "variables"
+                and m.get("run_id") == sid
+                and len(m["variables"]["peers"]) == 2
+                and all(p["connected"] and p["variables"] for p in m["variables"]["peers"])
+                for m in ws.received[before_run:]
+            ) and any(
+                m["type"] == "event"
+                and m.get("run_id") == sid
+                and m["event"]["event"] == "state"
+                and m["event"].get("paused") is True
+                and m["event"].get("holding") is True
+                and m["event"].get("paused_at_ms") == 0
+                for m in ws.received[before_run:]
+            )
+
+        if not _ready_at_start():
+            await ws.until(_ready_at_start)
+
+        # Advance past step 0 (0 ms) to paused at 5 ms (Dashboard's 5 ms tick) so Engine's last_step_ is 0 ms
+        # and its next step is 10 ms.
+        before_step0 = len(ws.received)
+        st_s0, s0 = await c.post("api/time", {"command": "step", "ms": 5, **target})
+        assert st_s0 == 200, s0
+
+        def _paused_at(at_ms: int, start: int):
+            return lambda _=None: any(
+                m["type"] == "event"
+                and m.get("run_id") == sid
+                and m["event"]["event"] == "state"
+                and m["event"].get("paused") is True
+                and m["event"].get("paused_at_ms") == at_ms
+                for m in ws.received[start:]
+            )
+
+        if not _paused_at(5, before_step0)():
+            await ws.until(_paused_at(5, before_step0))
+
+        # Queue reversed requested times before Engine's 10 ms step: req1 at_ms=9 (10.0), req2 at_ms=1 (20.0)
+        before_writes = len(ws.received)
+        st1, w1 = await c.post("api/write", {**target, "at_ms": 9, "writes": {"Engine": {"engine.throttle": 10.0}}})
+        st2, w2 = await c.post("api/write", {**target, "at_ms": 1, "writes": {"Engine": {"engine.throttle": 20.0}}})
+        assert (st1, st2) == (200, 200), (w1, w2)
+        assert w1["all_queued"] is True and w2["all_queued"] is True
+
+        # Step 10 ms (5 -> 15 ms) so Engine runs its 10 ms step and applies both writes.
+        st_s1, s1 = await c.post("api/time", {"command": "step", "ms": 10, **target})
+        assert st_s1 == 200, s1
+        seq1, seq2 = w1["operation"], w2["operation"]
+        wanted = (
+            lambda m: m["type"] == "operation" and m["seq"] == seq1 and m["done"],
+            lambda m: m["type"] == "operation" and m["seq"] == seq2 and m["done"],
+            lambda m: m["type"] == "event" and m.get("run_id") == sid and m["event"]["event"] == "state"
+            and m["event"].get("paused") is True and m["event"].get("paused_at_ms") == 15,
+        )
+
+        def _step_done(_: dict | None = None) -> bool:
+            return all(any(w(m) for m in ws.received[before_writes:]) for w in wanted)
+
+        if not _step_done():
+            await ws.until(_step_done)
+
+        ops = {m["seq"]: m["peers"]["Engine"] for m in ws.received[before_writes:]
+               if m["type"] == "operation" and m["done"] and m["seq"] in (seq1, seq2)}
+        assert ops[seq1]["state"] == "applied" and ops[seq1]["applied_at_ms"] == 10, ops[seq1]
+        assert ops[seq2]["state"] == "applied" and ops[seq2]["applied_at_ms"] == 10, ops[seq2]
+
+        # Read actual C++ Agent value from authoritative snapshot
+        st_snap, snap = await c.get(f"api/runs/{sid}/snapshot?peer=Engine")
+        assert st_snap == 200, snap
+        actual_throttle = snap["peers"]["Engine"]["values"]["engine.throttle"]
+        assert actual_throttle == 10.0, snap
+
+        # Stop run and cross-check GET /api/recording against actual C++ Agent value
+        await c.post("api/stop-session", target)
+        await ws.until(lambda m: is_ended(m) and m["session"].get("id") == sid)
+
+        _, rec_body = await c.get("api/recording")
+        rec = rec_body["recording"]
+        assert (rec["available"], rec["writes"], rec["omitted"], rec["steps"]) == (True, 1, 0, 1), rec
+        doc = yaml.safe_load(rec["yaml"])
+        assert doc["steps"] == [{"at_ms": 10, "set": {"Engine.engine.throttle": 10.0}}]
+        assert doc["steps"][0]["set"]["Engine.engine.throttle"] == actual_throttle
+
+        # Check and replay recorded scenario through real launcher, verifying matching Agent value
+        (configs / "scenarios" / "g22_recorded.yaml").write_text(rec["yaml"], encoding="utf-8")
+        st_chk, chk = await c.post("api/check", {"file": "simulation.yaml", "scenario": "scenarios/g22_recorded.yaml"})
+        assert st_chk == 200 and chk["check"]["result"] == "passed", chk
+        before_replay = len(ws.received)
+        st_rep, rep = await c.post("api/run", {
+            "file": "simulation.yaml", "scenario": "scenarios/g22_recorded.yaml", "after_scenario": "pause",
+        })
+        assert st_rep == 200, rep
+        rep_id, rep_inst = rep["run_id"], rep["instance"]
+
+        def _replay_handed_over(_: dict | None = None) -> bool:
+            return any(
+                m["type"] == "event"
+                and m.get("run_id") == rep_id
+                and m["event"]["event"] == "state"
+                and m["event"].get("handed_over") is True
+                and m["event"].get("paused") is True
+                for m in ws.received[before_replay:]
+            )
+
+        if not _replay_handed_over():
+            await ws.until(_replay_handed_over)
+        st_rsnap, rsnap = await c.get(f"api/runs/{rep_id}/snapshot?peer=Engine")
+        assert st_rsnap == 200, rsnap
+        assert rsnap["peers"]["Engine"]["values"]["engine.throttle"] == actual_throttle
+        await c.post("api/stop-session", {"run_id": rep_id, "instance": rep_inst})
+        await ws.until(lambda m: is_ended(m) and m["session"].get("id") == rep_id)
+        await ws.close()
+
+    run_stub_gui(talk, tmp_path, root=configs, launcher=Path(LAUNCHER))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts & chmod")
 def test_non_control_launcher_fails_instead_of_skipping(tmp_path: Path) -> None:
     """Real variable suites fail (never silently skip) when VEHICLE_SIL_GUI_LAUNCHER lacks control-server or initial-control-v1."""

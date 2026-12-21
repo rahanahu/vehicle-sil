@@ -24,10 +24,12 @@ The YAML is made by hand, not by a YAML library, so that what is written is exac
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .launcher import STEP_MS_MAX
 from .paths import ConfigRoot
@@ -39,6 +41,42 @@ MAX_OPEN = 512  # writes waiting for their result; the oldest are given up beyon
 
 # A plain key: a letter or '_' first, and a '.' (as every `<participant>.<name>` has): never a bool, null or number
 PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z0-9_\-]*)+$")
+
+_Priority = int | tuple[int, int, int]
+_Entry = tuple[int, Any, str, str, object]
+_FINAL_STATES = frozenset({"applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown"})
+
+
+def _valid_ms(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= STEP_MS_MAX:
+        return value
+    return None
+
+
+def _merge_entry(
+    merged: dict[tuple[int, str, str], tuple[Any, object]],
+    at_ms: int,
+    priority: Any,
+    peer: str,
+    name: str,
+    value: object,
+    *,
+    max_entries: int | None = None,
+) -> bool:
+    """Merges one applied write by `(at_ms, peer, name)`, keeping the higher priority value.
+
+    Returns True if kept (inserted or compared against an existing entry), False if omitted by `max_entries`.
+    """
+    slot = (at_ms, peer, name)
+    existing = merged.get(slot)
+    if existing is not None:
+        if priority >= existing[0]:
+            merged[slot] = (priority, value)
+        return True
+    if max_entries is not None and len(merged) >= max_entries:
+        return False
+    merged[slot] = (priority, value)
+    return True
 
 
 def recordings_directory(root: ConfigRoot) -> str | None:
@@ -62,7 +100,8 @@ def resolve_recordings_dir(root: ConfigRoot) -> Path | None:
 
 @dataclass
 class _Open:
-    writes: dict[str, dict[str, object]]  # peer -> name -> value, as the write gave them
+    writes: dict[str, dict[str, tuple[int, object]]]  # peer -> name -> (write_order, value)
+    requested_at_ms: int | None = None
     done_peers: set[str] = field(default_factory=set)
 
 
@@ -72,20 +111,33 @@ class Recording:
     recorded (no variables, or a scenario that the launcher plays)."""
     available: bool = True
     reason: str | None = None
-    entries: list[tuple[int, int, str, str, object]] = field(default_factory=list)  # (at_ms, order, peer, name, value)
     omitted: int = 0
+    _entries: dict[tuple[int, str, str], tuple[tuple[int, int, int], object]] = field(default_factory=dict)
     _open: dict[int, _Open] = field(default_factory=dict)
-    _order: int = 0
 
-    def wrote(self, seq: int, writes: list[tuple[str, str, object]], operation: dict | None) -> None:
-        """A write the control server took (its operation's number), and its operation as known now (its result
-        may have come before the write's answer)."""
+    @property
+    def entries(self) -> list[tuple[int, tuple[int, int, int], str, str, object]]:
+        """Merged applied writes as `(applied_at_ms, priority, peer, name, value)` tuples."""
+        return [
+            (at_ms, priority, peer, name, value)
+            for (at_ms, peer, name), (priority, value) in self._entries.items()
+        ]
+
+    def wrote(
+        self,
+        seq: int,
+        writes: list[tuple[str, str, object]],
+        operation: dict | None,
+        requested_at_ms: int | None = None,
+    ) -> None:
+        """A write the control server took (its operation's number), its operation as known now (its result
+        may have come before the write's answer), and the requested virtual time in ms (None when omitted)."""
         if not self.available:
             return
-        by_peer: dict[str, dict[str, object]] = {}
-        for peer, name, value in writes:
-            by_peer.setdefault(peer, {})[name] = value
-        self._open[seq] = _Open(by_peer)
+        by_peer: dict[str, dict[str, tuple[int, object]]] = {}
+        for write_order, (peer, name, value) in enumerate(writes):
+            by_peer.setdefault(peer, {})[name] = (write_order, value)
+        self._open[seq] = _Open(by_peer, _valid_ms(requested_at_ms))
         while len(self._open) > MAX_OPEN:
             del self._open[next(iter(self._open))]
         if operation is not None:
@@ -93,30 +145,31 @@ class Recording:
 
     def on_operation(self, operation: dict) -> None:
         """An operation's state (the `operation` message): the peers whose part is applied are kept."""
-        entry = self._open.get(operation.get("seq"))  # type: ignore[arg-type]
+        seq = operation.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            return
+        entry = self._open.get(seq)
         if entry is None:
             return
         peers = operation.get("peers") or {}
         for peer, result in peers.items():
             if peer in entry.done_peers or not isinstance(result, dict) or peer not in entry.writes:
                 continue
-            at_ms = result.get("applied_at_ms")
-            if (result.get("state") == "applied" and isinstance(at_ms, int)
-                    and not isinstance(at_ms, bool) and 0 <= at_ms <= STEP_MS_MAX):
+            state = result.get("state")
+            at_ms = _valid_ms(result.get("applied_at_ms"))
+            if state == "applied" and at_ms is not None:
                 entry.done_peers.add(peer)
-                for name, value in entry.writes[peer].items():
-                    self._keep(at_ms, peer, name, value)
-            elif operation.get("done"):
+                effective_at_ms = at_ms if entry.requested_at_ms is None else entry.requested_at_ms
+                for name, (write_order, value) in entry.writes[peer].items():
+                    self._keep(at_ms, (effective_at_ms, seq, write_order), peer, name, value)
+            elif state in _FINAL_STATES or operation.get("done"):
                 entry.done_peers.add(peer)
         if operation.get("done"):
-            del self._open[operation["seq"]]
+            del self._open[seq]
 
-    def _keep(self, at_ms: int, peer: str, name: str, value: object) -> None:
-        if len(self.entries) >= MAX_WRITES:
+    def _keep(self, at_ms: int, priority: tuple[int, int, int], peer: str, name: str, value: object) -> None:
+        if not _merge_entry(self._entries, at_ms, priority, peer, name, value, max_entries=MAX_WRITES):
             self.omitted += 1
-            return
-        self._order += 1
-        self.entries.append((at_ms, self._order, peer, name, value))
 
     def to_json(self, run_id: str, file: str, state: str, enums: dict[tuple[str, str], list[dict]],
                 end_ms: int | None = None, directory: str | None = None) -> dict:
@@ -127,9 +180,9 @@ class Recording:
         reason = self.reason
         final_end_ms = _valid_end_ms(end_ms) if self.available else None
         if self.available:
-            if self.entries:
-                text, steps, skipped, used_end_ms = _build_scenario_yaml(
-                    self.entries, f"recorded from {file} (run {run_id})", enums, self.omitted, final_end_ms)
+            if self._entries:
+                text, steps, skipped, used_end_ms = _render_scenario_yaml(
+                    self._entries, f"recorded from {file} (run {run_id})", enums, self.omitted, final_end_ms)
                 if steps > 0:
                     final_end_ms = used_end_ms
             if steps == 0:
@@ -137,7 +190,7 @@ class Recording:
                           "(the variables screen, or POST api/write), then save again")
         out: dict[str, object] = {
             "run_id": str(run_id), "file": file, "state": state, "available": self.available,
-            "reason": reason if text is None else None, "writes": len(self.entries) - skipped,
+            "reason": reason if text is None else None, "writes": len(self._entries) - skipped,
             "omitted": self.omitted + skipped, "steps": steps, "end_ms": final_end_ms, "yaml": text,
         }
         if directory is not None:
@@ -218,13 +271,18 @@ def _valid_end_ms(end_ms: object, last: int | None = None) -> int | None:
     return end_ms
 
 
-def _build_scenario_yaml(entries: list[tuple[int, int, str, str, object]], name: str,
-                         enums: dict[tuple[str, str], list[dict]], omitted: int,
-                         end_ms: int | None = None) -> tuple[str | None, int, int, int | None]:
+def _render_scenario_yaml(
+    merged: Mapping[tuple[int, str, str], tuple[Any, object]],
+    name: str,
+    enums: dict[tuple[str, str], list[dict]],
+    omitted: int,
+    end_ms: int | None = None,
+) -> tuple[str | None, int, int, int | None]:
     by_time: dict[int, dict[str, str]] = {}
     skipped = 0
     dotted: dict[str, None] = {}  # variables left out: the participant's name has a '.'
-    for at_ms, _, peer, var, value in sorted(entries):
+    ordered = sorted(merged.items(), key=lambda item: (item[0][0], item[1][0]))
+    for (at_ms, peer, var), (_, value) in ordered:
         try:
             line_key = key(f"{peer}.{var}")
             text = value_text(value, enums.get((peer, var)))
@@ -235,9 +293,7 @@ def _build_scenario_yaml(entries: list[tuple[int, int, str, str, object]], name:
             skipped += 1
             dotted[line_key] = None
             continue
-        writes = by_time.setdefault(at_ms, {})
-        writes.pop(line_key, None)  # the last value at this time, in its place in the order
-        writes[line_key] = text
+        by_time.setdefault(at_ms, {})[line_key] = text
     if not by_time:
         return None, 0, skipped, None
     last = max(by_time)
@@ -282,7 +338,16 @@ def _build_scenario_yaml(entries: list[tuple[int, int, str, str, object]], name:
     return "\n".join(lines) + "\n", len(by_time), skipped, valid_end
 
 
-def scenario_yaml(entries: list[tuple[int, int, str, str, object]], name: str,
+def _build_scenario_yaml(entries: Sequence[_Entry], name: str,
+                         enums: dict[tuple[str, str], list[dict]], omitted: int,
+                         end_ms: int | None = None) -> tuple[str | None, int, int, int | None]:
+    merged: dict[tuple[int, str, str], tuple[Any, object]] = {}
+    for at_ms, priority, peer, var, value in entries:
+        _merge_entry(merged, at_ms, priority, peer, var, value)
+    return _render_scenario_yaml(merged, name, enums, omitted, end_ms)
+
+
+def scenario_yaml(entries: Sequence[_Entry], name: str,
                   enums: dict[tuple[str, str], list[dict]], omitted: int,
                   end_ms: int | None = None) -> tuple[str | None, int, int]:
     """(the scenario, its number of steps, values left out): one `set` per time a value was applied, in the order

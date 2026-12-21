@@ -162,6 +162,20 @@ def test_variables_ops_value_validation_and_operation_lifecycle() -> None:
     with pytest.raises(variables_state.Rejected):
         variables_ops.check_value("Ecu", int_entry, 9000, {})
 
+    real_entry = {"name": "free", "type": "real", "min": None, "max": None}
+    assert variables_ops.check_value("Ecu", real_entry, 10 ** 308, {}) == 1e308
+    assert variables_ops.check_value("Ecu", real_entry, -(10 ** 308), {}) == -1e308
+    with pytest.raises(variables_state.Rejected) as real_ovf:
+        variables_ops.check_value("Ecu", real_entry, 10 ** 309, {})
+    assert (real_ovf.value.status, real_ovf.value.code) == (400, "invalid-field")
+    assert variables_state.finite_or_none(10 ** 400) is None
+    assert variables_state.normalize_variable(
+        {"name": "mode", "type": "enum", "role": "input", "enum": [("x" * 256, 0)]}, variables_state.Limits(),
+    ) is not None
+    assert variables_state.normalize_variable(
+        {"name": "mode", "type": "enum", "role": "input", "enum": [("x" * 257, 0)]}, variables_state.Limits(),
+    ) is None
+
     op1 = OperationInfo(
         seq=1,
         targets=[TargetInfo(peer="A", status="queued"), TargetInfo(peer="B", status="sent")],

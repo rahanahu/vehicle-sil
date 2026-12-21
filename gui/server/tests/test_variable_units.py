@@ -1025,6 +1025,8 @@ def ready():
     ({"throttle": True}, "invalid-field"), ({"throttle": None}, "invalid-field"), ({"throttle": [1]}, "invalid-field"),
     ({"throttle": math.nan}, "invalid-field"), ({"throttle": math.inf}, "invalid-field"),
     ({"throttle": 10 ** 400}, "invalid-field"), ({"free": 10 ** 400}, "invalid-field"), ({"free": -1e308}, -1e308),
+    ({"free": 1e308}, 1e308), ({"free": 10 ** 308}, 1e308), ({"free": -10 ** 308}, -1e308),
+    ({"free": 10 ** 309}, "invalid-field"), ({"free": -10 ** 309}, "invalid-field"),
     ({"free": 2 ** 70}, float(2 ** 70)), ({"free": -math.inf}, "invalid-field"),
     ({"gear": 3}, 3), ({"gear": "D"}, "D"), ({"gear": 1}, "invalid-field"), ({"gear": "R"}, "invalid-field"),
     ({"gear": 3.0}, "invalid-field"), ({"gear": True}, "invalid-field"),
@@ -1720,3 +1722,200 @@ def test_write_before_dispatch_exception_releases_locks_and_preserves_fifo(monke
         await v.close()
 
     asyncio.run(main())
+
+
+def test_enum_item_name_length_limit_and_collision_handling() -> None:
+    """G12: Enum item names up to 256 chars round-trip verbatim; >=257 chars and prefix collisions
+    are excluded via the same `limits.name_chars` / `schema_limit_hit` mechanism without truncation."""
+    import yaml
+    from vehicle_sil_gui.recording import Recording
+    from vehicle_sil_gui.variables_state import _Peer, apply_peer_schema, normalize_variable, peer_schema_complete
+
+    name_255 = "a" * 255
+    name_256 = "b" * 256
+    prefix_255_a = "c" * 255 + "A"
+    prefix_255_b = "c" * 255 + "B"
+    prefix_256_1 = "d" * 256 + "1"
+    prefix_256_2 = "d" * 256 + "2"
+    exact_256 = "e" * 256
+    over_257 = "e" * 256 + "X"
+
+    # 1. 255-char and 256-char enum item names round-trip across schema, write, record, and YAML reload
+    #    (even when text_chars < name_chars: enum item names use name_chars, never cut by text_chars).
+    limits = Limits(name_chars=256, text_chars=16)
+    schema_ok = [
+        {"name": "mode_255", "type": "enum", "role": "input", "unit": "", "min": None, "max": None,
+         "step": None, "description": "d" * 40, "enum": [(name_255, 0), ("OFF", 1)]},
+        {"name": "mode_256", "type": "enum", "role": "input", "unit": "", "min": None, "max": None,
+         "step": None, "description": "", "enum": [(name_256, 0), (prefix_255_a, 1), (prefix_255_b, 2)]},
+    ]
+    v_ok, _, _ = make(limits)
+    v_ok.on_peers([PeerInfo("Engine", "e1", True, schema_ok, has_agent=True, virtual_time=True, connection_id=1)], [])
+    v_ok.on_synced()
+    s_ok = v_ok.summary()
+    assert s_ok["variables_omitted"] == 0
+    assert peer_schema_complete(v_ok.peers["Engine"]) is True
+    by_name = {var["name"]: var for var in s_ok["peers"][0]["variables"]}
+    assert by_name["mode_255"]["enum"] == [{"name": name_255, "value": 0}, {"name": "OFF", "value": 1}]
+    assert by_name["mode_255"]["description"] == "d" * 16 + "..."
+    assert by_name["mode_256"]["enum"] == [
+        {"name": name_256, "value": 0},
+        {"name": prefix_255_a, "value": 1},
+        {"name": prefix_255_b, "value": 2},
+    ]
+
+    # Write by name and by integer value, record, and reload YAML
+    w1, _, _ = v_ok.check_write({"writes": {"Engine": {"mode_255": name_255, "mode_256": name_256}}})
+    w2, _, _ = v_ok.check_write({"writes": {"Engine": {"mode_255": 0, "mode_256": 2}}})
+    assert w1 == [("Engine", "mode_255", name_255), ("Engine", "mode_256", name_256)]
+    assert w2 == [("Engine", "mode_255", 0), ("Engine", "mode_256", 2)]
+    with pytest.raises(Rejected) as bad_write:
+        v_ok.check_write({"writes": {"Engine": {"mode_256": name_256 + "..."}}})
+    assert (bad_write.value.status, bad_write.value.code) == (400, "invalid-field")
+
+    rec = Recording()
+    rec.wrote(1, w1, {"seq": 1, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": 0}}})
+    rec.wrote(2, w2, {"seq": 2, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": 10}}})
+    enums = {("Engine", n): entry["enum"] for n, entry in v_ok.peers["Engine"].index.items() if entry.get("enum")}
+    out = rec.to_json("1", "sim.yaml", "ended", enums)
+    assert (out["writes"], out["omitted"], out["steps"]) == (4, 0, 2)
+    doc = yaml.safe_load(out["yaml"])
+    assert doc["steps"] == [
+        {"at_ms": 0, "set": {"Engine.mode_255": name_255, "Engine.mode_256": name_256}},
+        {"after_ms": 10, "set": {"Engine.mode_255": name_255, "Engine.mode_256": prefix_255_b}},
+    ]
+
+    # 2. 257-char item name and prefix collisions excluded via the exact same schema_limit_hit mechanism
+    over_cases = [
+        ("single_257", [("x" * 257, 0), ("OK", 1)]),
+        ("two_257_same_prefix", [(prefix_256_1, 0), (prefix_256_2, 1)]),
+        ("256_and_257_same_prefix", [(exact_256, 0), (over_257, 1)]),
+    ]
+    for case_name, items in over_cases:
+        var_over = {"name": f"enum_{case_name}", "type": "enum", "role": "input", "unit": "",
+                    "min": None, "max": None, "step": None, "description": "", "enum": items}
+        var_good = {"name": "keep_me", "type": "real", "role": "input", "unit": "",
+                    "min": None, "max": None, "step": None, "description": "", "enum": []}
+        assert normalize_variable(var_over, Limits()) is None, case_name
+
+        peer = _Peer("Body")
+        apply_peer_schema(peer, [var_over, var_good], room=10, limits=Limits())
+        assert peer.schema_limit_hit is True and peer.schema_invalid is False, case_name
+        assert peer_schema_complete(peer) is False, case_name
+        assert [v["name"] for v in peer.variables] == ["keep_me"], case_name
+        assert peer.slots[0] is None and peer.types == ["enum", "real"], case_name
+
+        v_over, _, _ = make(Limits())
+        v_over.on_peers([PeerInfo("Body", "b1", True, [var_over, var_good])], [])
+        v_over.on_synced()
+        assert v_over.summary()["variables_omitted"] == 1, case_name
+        # Sample decoding stays slot-aligned for sibling variables
+        v_over.on_samples({"Body": ListSample("b1", 0, 1, [0, 12.5])})
+        assert message(v_over)["peers"]["Body"]["values"] == {"keep_me": 12.5}
+        # Cannot write by full 257-char name, 256-char prefix, truncated `...` name, or integer value
+        for candidate in (items[0][0], items[0][0][:256], items[0][0][:256] + "...", 0):
+            with pytest.raises(Rejected) as rej:
+                v_over.check_write({"writes": {"Body": {f"enum_{case_name}": candidate}}})
+            assert (rej.value.status, rej.value.code) == (400, "unknown-variable"), (case_name, candidate)
+
+    # 3. Malformed enum item marks schema_invalid (not schema_limit_hit)
+    bad_peer = _Peer("Bad")
+    apply_peer_schema(
+        bad_peer,
+        [{"name": "broken", "type": "enum", "role": "input", "enum": [(123, 0)]}],
+        room=10,
+        limits=Limits(),
+    )
+    assert bad_peer.schema_invalid is True and bad_peer.schema_limit_hit is False
+    assert bad_peer.variables == []
+
+
+def test_real_numeric_validation_ieee754_parity_and_overflow() -> None:
+    """G09: Equivalent integer and scientific notations validate identically for `real` targets,
+    matching IEEE-754 double / JSON boundaries cleanly without uncaught OverflowError; `integer` rules unchanged."""
+    import sys
+    from vehicle_sil_gui.variables_ops import check_value
+    from vehicle_sil_gui.variables_state import finite_float_or_none, finite_or_none, normalize_variable
+
+    fmax = sys.float_info.max
+    fmax_int = int(fmax)  # 2**1024 - 2**971
+    overflow_threshold = 2 ** 1024 - (2 ** 971 // 2)  # 2**1024 - 2**970: exact tie-to-even -> inf
+    free_real = {"name": "free", "type": "real", "min": None, "max": None}
+    bounded_fmax = {"name": "bounded", "type": "real", "min": -fmax, "max": fmax}
+    bounded_100 = {"name": "throttle", "type": "real", "min": 0.0, "max": 100.0}
+    int_var = {"name": "count", "type": "integer", "min": None, "max": None}
+
+    # 1. Exact equivalence between integer notation and scientific notation
+    for raw_int, raw_float, expected in (
+        (10 ** 308, 1e308, 1e308),
+        (-(10 ** 308), -1e308, -1e308),
+        (fmax_int, fmax, fmax),
+        (-fmax_int, -fmax, -fmax),
+        (int("17976931348623158" + "0" * 292), 1.7976931348623158e308, fmax),
+        (-int("17976931348623158" + "0" * 292), -1.7976931348623158e308, -fmax),
+        (overflow_threshold - 1, fmax, fmax),
+        (-(overflow_threshold - 1), -fmax, -fmax),
+    ):
+        got_int = check_value("Engine", free_real, raw_int, {})
+        got_float = check_value("Engine", free_real, raw_float, {})
+        assert type(got_int) is float and got_int == expected
+        assert got_int == got_float
+
+    # 2. Overflow and non-finite rejected cleanly with 400 invalid-field (never OverflowError)
+    for bad in (
+        overflow_threshold,
+        -overflow_threshold,
+        2 ** 1024,
+        -(2 ** 1024),
+        10 ** 309,
+        -(10 ** 309),
+        10 ** 400,
+        -(10 ** 400),
+        float("1.7976931348623159e308"),
+        float("-1.7976931348623159e308"),
+        math.nan,
+        math.inf,
+        -math.inf,
+    ):
+        with pytest.raises(Rejected) as exc:
+            check_value("Engine", free_real, bad, {})
+        assert (exc.value.status, exc.value.code) == (400, "invalid-field"), repr(bad)[:40]
+
+    # 3. Explicit min/max bounds remain exact for integers near/outside max
+    assert check_value("Engine", bounded_fmax, fmax_int, {}) == fmax
+    assert check_value("Engine", bounded_fmax, -fmax_int, {}) == -fmax
+    for out_of_bound in (fmax_int + 1, -(fmax_int + 1)):
+        with pytest.raises(Rejected) as exc:
+            check_value("Engine", bounded_fmax, out_of_bound, {})
+        assert (exc.value.status, exc.value.code) == (400, "invalid-field")
+    for too_big in (10 ** 308, 10 ** 400):
+        with pytest.raises(Rejected) as exc:
+            check_value("Engine", bounded_100, too_big, {})
+        assert (exc.value.status, exc.value.code) == (400, "invalid-field")
+
+    # 4. Shared helpers handle huge ints without raising OverflowError
+    assert finite_or_none(10 ** 308) == 10 ** 308
+    assert finite_or_none(-(10 ** 308)) == -(10 ** 308)
+    assert finite_or_none(overflow_threshold - 1) == overflow_threshold - 1
+    assert finite_or_none(overflow_threshold) is None
+    assert finite_or_none(-overflow_threshold) is None
+    assert finite_or_none(10 ** 400) is None
+    assert finite_or_none(math.nan) is None
+    assert finite_or_none(math.inf) is None
+    assert finite_or_none(True) is None
+    assert finite_float_or_none(10 ** 308) == 1e308
+    assert finite_float_or_none(overflow_threshold) is None
+    norm = normalize_variable(
+        {"name": "x", "type": "real", "role": "input", "min": -(10 ** 400), "max": 10 ** 400, "step": 10 ** 400},
+        Limits(),
+    )
+    assert norm is not None and (norm["min"], norm["max"], norm["step"]) == (None, None, None)
+
+    # 5. Integer target rules are completely unchanged
+    assert check_value("Engine", int_var, -(2 ** 63), {}) == -(2 ** 63)
+    assert check_value("Engine", int_var, 2 ** 63 - 1, {}) == 2 ** 63 - 1
+    assert check_value("Engine", int_var, 5.0, {}) == 5
+    for bad_int in (10 ** 308, -(10 ** 308), 2 ** 63, -(2 ** 63) - 1, 1e308, 1.5, float(2 ** 53 + 2)):
+        with pytest.raises(Rejected) as exc:
+            check_value("Engine", int_var, bad_int, {})
+        assert (exc.value.status, exc.value.code) == (400, "invalid-field"), bad_int

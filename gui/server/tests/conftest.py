@@ -131,6 +131,7 @@ async def in_process_stub_gui(
     save: bool = True,
     command_changes_allowed: bool = False,
     auth: bool = True,
+    source: Callable | None = None,
 ) -> AsyncIterator[tuple[Gui, object, "Client"]]:
     """Runs the real GuiServer + ServeRuntime + stub/custom launcher in-process over BoundTestServer (127.0.0.1:0).
 
@@ -194,6 +195,7 @@ async def in_process_stub_gui(
             save=save,
             command_changes_allowed=command_changes_allowed,
             auth=auth,
+            source=source,
         ))
         test_server = BoundTestServer(server)
         await test_server.start_server()
