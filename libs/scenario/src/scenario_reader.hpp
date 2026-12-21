@@ -45,9 +45,9 @@ using YamlMapEntry = config::detail::YamlMapEntry;
 using YamlNodeKind = config::detail::YamlNodeKind;
 
 // kTopKeys and kCaseKeys live in scenario_declaration.hpp (the single authoritative header grammar).
-inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",      "after_ms", "set",        "ramp",       "wave",
-                                                   "dither",     "wait_until", "timeout_ms", "expect",  "expect_can", "within_ms",
-                                                   "hold_for_ms", "undersampled", "template", "params"};
+inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",       "after_ms",   "after_steps", "set",        "ramp",
+                                                   "wave",       "dither",      "wait_until", "timeout_ms",  "expect",     "expect_can",
+                                                   "within_ms",  "hold_for_ms", "undersampled", "template",  "params"};
 inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template"};
 inline const std::vector<std::string> kTemplateTopKeys = {"vehicle_sil_scenario_template", "name", "parameters", "steps"};
 inline const std::vector<std::string> kParameterDefKeys = {"type", "default", "values", "description"};
@@ -96,6 +96,62 @@ std::optional<std::string> resolve_scoped_path(const std::string& dir_rel, const
                                                std::string& normalized_out, bool is_template = false);
 
 std::string span_text(SimDuration d);
+
+/// Failure reasons for converting `after_steps: count` with a known period into a fixed millisecond delay.
+/// Shared by sequential steps (B3) and parallel branches (B4).
+enum class FixedDelayError
+{
+    None,
+    UnknownPeriod,          ///< Target period is <= 0 (unknown)
+    MultiplicationOverflow, ///< count * period exceeds config::kMaxMillis (or int64_t)
+    SubMillisecondUnit,     ///< count * period is not an exact whole number of milliseconds
+};
+
+/// Result of converting `after_steps: count` and an authoritative target period `period` into a fixed ms delay.
+struct FixedDelayResult
+{
+    FixedDelayError error = FixedDelayError::None;
+    std::int64_t delay_ms = 0; ///< Exact whole milliseconds when `error == FixedDelayError::None`
+    SimDuration exact_ns{};    ///< Exact `count * period` when within range (for diagnostics)
+};
+
+/// Converts `after_steps: count` (count >= 0) with unique effective target period `period` into an exact
+/// fixed millisecond delay `count * period`. Performs UB-free overflow checks before unit conversion and
+/// never rounds or falls back to controller `time_step_ms` or `1 ms`.
+[[nodiscard]] FixedDelayResult convert_after_steps_to_delay_ms(std::int64_t count, SimDuration period) noexcept;
+
+/// Effective step period resolved for one write target of a `set`, `ramp`, or `wave` step.
+struct WriteTargetPeriod
+{
+    std::string variable{};    ///< "<participant>.<name>"
+    std::string participant{}; ///< "<participant>"
+    SimDuration period{};      ///< Authoritative step period (> 0) when known, <= 0 otherwise
+    bool not_in_variant = false;
+};
+
+/// Result of resolving the effective write-target period for a step (reusable by B4 parallel branches).
+struct StepPeriodResolution
+{
+    enum class Status
+    {
+        Resolved,       ///< All write targets share one unique authoritative period > 0
+        Unverified,     ///< Standalone mode (no simulation catalog): period cannot be verified
+        Mixed,          ///< Write targets span multiple distinct authoritative periods
+        Unknown,        ///< At least one write target has unknown period (not_in_variant or step <= 0)
+        SkippedOnError, ///< Malformed action mapping, inspect mode, or variable resolution already errored
+    };
+    Status status = Status::SkippedOnError;
+    SimDuration period{};
+    std::vector<WriteTargetPeriod> targets{};
+};
+
+/// Outcome of resolving `after_steps` for a step (shared entry point for sequential and B4 parallel steps).
+enum class AfterStepsResolution
+{
+    Resolved,   ///< Converted cleanly into an exact whole-millisecond delay
+    Unverified, ///< Standalone mode: emitted `scenario-after-steps-unverified` note without guessing
+    Error,      ///< Rejected (diagnostic already emitted)
+};
 
 /// True when `text` is an optional '-' followed by one or more ASCII digits.
 inline bool is_decimal_integer_text(std::string_view text) noexcept
@@ -273,6 +329,7 @@ struct StepTimelineState
     /// The latest the step before can end, in milliseconds (a wait counted with its whole time).
     std::int64_t latest_ms = 0;
     bool too_long = false; ///< said once
+    bool unverified_after_steps = false; ///< standalone mode saw an unverified after_steps without a wait step
     std::map<std::size_t, SameTimeRead> same_time_reads{};
     std::set<std::size_t> same_time_warned{};
     std::optional<std::int64_t> same_time_at{};
@@ -537,6 +594,18 @@ private:
     /// A whole number of milliseconds from `least` to kMaxMillis, or empty (and an error).
     std::optional<std::int64_t> millis(const YamlNode& node, const std::string& key, std::int64_t least,
                                        const std::string& meaning);
+
+    /// A non-negative whole step count (`after_steps`), or empty (and an error).
+    std::optional<std::int64_t> after_steps_count(const YamlNode& node);
+
+    /// Resolves the write targets of a `set`, `ramp`, or `wave` action node and checks whether they
+    /// share one unique authoritative ECU period (reusable by B4 parallel branches).
+    StepPeriodResolution resolve_write_targets_period(const YamlNode& action_node);
+
+    /// Resolves `after_steps: count` against the write targets of `action_node` into an exact fixed
+    /// millisecond delay (or reports unverified in standalone / rejects in bound mode).
+    AfterStepsResolution resolve_after_steps_delay(const YamlNode& after_steps_node, std::int64_t count,
+                                                   const YamlNode& action_node, std::int64_t& delay_ms_out);
 
     // --- variables ---
 
