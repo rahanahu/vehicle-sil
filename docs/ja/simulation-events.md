@@ -203,7 +203,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `time_epoch` | 実行内で判定したコマンドにあります: コマンドの適用または拒否後の 0 以上の単調増加する時間エポック（`uint64`）。実行の外で拒否したコマンドでは省略されます |
 | `findings` | 拒否されたコマンドに指摘がある場合のみ存在（`--strict` 警告を含む `run_scenario` の `scenario-check-failed` 等）: `check --json` と同じ `severity`・`code`・`file`・`line`・`message` を持つ C++ 指摘配列 |
 
-`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の整数）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。相対 `step` は（`if_time_epoch` の有無、標準入力・Control Server を問わず）実際に一時停止中または開始前の初期保持（`holding`）のときだけ受け付け、未来の一時停止予約（`pause_target > now`）がある場合は副作用なしで `future-pause` で拒否します。停止要求の受理後は、最新の `if_time_epoch` を指定しても時間のコマンドと `run_scenario` は `not-running` で拒否されます（追加の `stop` は引き続き受け付けます）。
+`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の `int64`、`0` から `2^63 - 1`、すなわち `9223372036854775807`）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。相対 `step` は（`if_time_epoch` の有無、標準入力・Control Server を問わず）実際に一時停止中または開始前の初期保持（`holding`）のときだけ受け付け、未来の一時停止予約（`pause_target > now`）がある場合は副作用なしで `future-pause` で拒否します。停止要求の受理後は、最新の `if_time_epoch` を指定しても時間のコマンドと `run_scenario` は `not-running` で拒否されます（追加の `stop` は引き続き受け付けます）。
 
 コマンドを送って答えを待つプログラムは、自分の番号を `id` に入れ、同じ `id` の `command` のイベントを待ちます。`id` がないと、同じ名前の `command` のイベントが、ほかのプログラムが送った行への答えかもしれません。
 
@@ -643,8 +643,8 @@ participant の `log` の終わりの側には、保証がありません。part
 | `{"command":"stop"}` | 順に止めます（1 回目の Ctrl+C と同じ）。 |
 | `{"command":"pause"}` | 一時停止します。 |
 | `{"command":"resume"}` | 一時停止をやめて進みます。 |
-| `{"command":"step","ms":<ms>}` | 実際に一時停止している間（または開始前の初期保持 `holding` 中）かつ未来の一時停止予約（`pause_target > now`、競合時は `future-pause`）がない間だけ: 現在の一時停止時刻から仮想時間を `<ms>`（1 以上 10^12 以下の整数）だけ進めて、また止まります。任意の `"if_time_epoch":<epoch>`（0 以上の整数）で `state.time_epoch == <epoch>`（不一致時は `epoch-mismatch`）を要求します。 |
-| `{"command":"run_until","at_ms":<ms>}` | 進み続けて、仮想時刻 `<ms>`（0 以上 10^12 以下の整数。タイムステップの倍数に切り上げます）で一時停止します。[Control API](control-api.md) の `RunUntil` と同じで、`--control` は要りません。任意の `"if_time_epoch":<epoch>`（0 以上の整数）で `state.time_epoch == <epoch>` を要求し、不一致時は `epoch-mismatch` で拒否します。 |
+| `{"command":"step","ms":<ms>}` | 実際に一時停止している間（または開始前の初期保持 `holding` 中）かつ未来の一時停止予約（`pause_target > now`、競合時は `future-pause`）がない間だけ: 現在の一時停止時刻から仮想時間を `<ms>`（1 以上 10^12 以下の整数）だけ進めて、また止まります。任意の `"if_time_epoch":<epoch>`（0 以上の `int64`、`0` から `2^63 - 1`）で `state.time_epoch == <epoch>`（不一致時は `epoch-mismatch`）を要求します。 |
+| `{"command":"run_until","at_ms":<ms>}` | 進み続けて、仮想時刻 `<ms>`（0 以上 10^12 以下の整数。タイムステップの倍数に切り上げます）で一時停止します。[Control API](control-api.md) の `RunUntil` と同じで、`--control` は要りません。任意の `"if_time_epoch":<epoch>`（0 以上の `int64`、`0` から `2^63 - 1`）で `state.time_epoch == <epoch>` を要求し、不一致時は `epoch-mismatch` で拒否します。 |
 | `{"command":"speed","value":<速度>}` | 速度を変えます（`<速度>` は数か `"max"`。`run --speed` と同じ範囲）。 |
 | `{"command":"run_scenario",...}` | `--allow-scenarios`（`allow_scenarios: true`）で開始した実行の自由実行中に動的シナリオを実行します。`"scenario"`（設定ファイルのディレクトリ基準の相対パスまたは絶対パス）か `"yaml"`（インライン YAML 文字列）のどちらか一方と、任意の `"case"`・`"params"`・`"cli_params"`・`"files_beside"` を指定します。 |
 | 上のどれかに `"id":<id>` を付けたもの | 同じです。`<id>`（0 以上 2^53 以下の整数）が、その行の `command` のイベントの `id`（`run_scenario` では `scenario_start` の `id` にも）に返ります。 |

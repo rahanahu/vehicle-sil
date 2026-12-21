@@ -493,7 +493,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 | `POST api/stop-session` `{"force": <bool>, "run_id": "<run_id>", "instance": "<instance>"}` | 指定した実行の停止（`{instance, run_id}` の Ack を返す。非ターゲットの `POST api/stop` は廃止） |
 | `POST api/prepare` `{"file": ...}` | 常駐ランチャーの準備（`{instance}` の Ack を返す） |
 
-`api/time` は、ほかの API と同じ検査（トークン、`Host`、`Origin`、JSON の本文）を通ります。サーバーはコマンドをランチャーの標準入力に 1 行で書いて `{run_id, command}` をすぐ返し、ランチャーの応答は待ちません（止まっているランチャーでリクエストが固まらないように。入力を読まないランチャーでも、長くて約 2 秒で返ります）。状態の更新は `(instance, run_id, stream_seq)`（`run_id` は `"<instance>-<n>"`）で番号付けされた単一の WebSocket ストリームで届きます（再接続の差分ログ再生は `auth` の `{token, instance, run_id, after_stream_seq}` と `hello.replay.after_stream_seq` を使い、`GET api/session` は静止読み取りエンドポイントとして残ります）。受け付けたかどうかは、ランチャーの `command` のイベントで届きます。コマンドには `id`（0 から 2^53 までの整数）を付けられ、ランチャーはその答えの `command` のイベントに同じ `id` を返すので、画面は、ほかのコマンドへの答えと見分けられます。形とエラーの `code` は [gui/protocol/README.md](../../gui/protocol/README.ja.md) にあります。
+`api/time` は、ほかの API と同じ検査（トークン、`Host`、`Origin`、JSON の本文）を通ります。サーバーはコマンドをランチャーの標準入力に 1 行で書いて `{run_id, command}` をすぐ返し、ランチャーの応答は待ちません（止まっているランチャーでリクエストが固まらないように。入力を読まないランチャーでも、長くて約 2 秒で返ります）。状態の更新は `(instance, run_id, stream_seq)`（`run_id` は `"<instance>-<n>"`）で番号付けされた単一の WebSocket ストリームで届きます（再接続の差分ログ再生は `auth` の `{token, instance, run_id, after_stream_seq}` と `hello.replay.after_stream_seq` を使い、`GET api/session` は静止読み取りエンドポイントとして残ります）。受け付けたかどうかは、ランチャーの `command` のイベントで届きます。コマンドには `id`（0 から 2^53 までの整数）を付けられ、ランチャーはその答えの `command` のイベントに同じ `id` を返すので、画面は、ほかのコマンドへの答えと見分けられます。`step` と `run_until` は任意の `if_time_epoch`（0 以上の `int64`、`0` から `2^63 - 1`。検査を省くときは省略し、`null` は拒否）も受け付けます。形とエラーの `code` は [gui/protocol/README.md](../../gui/protocol/README.ja.md) にあります。
 
 ## シナリオ
 
@@ -616,7 +616,7 @@ steps:
 |---|---|
 | 入るもの | この実行で GUI サーバーを通したすべての書き込みのうち、反映されたものです。 |
 | 入らないもの | 一時停止とステップ実行、反映されなかった書き込み、確認する手順（`expect`、`wait_until`）、GUI サーバーを通さずに Control Server に直接書き込んだものです。 |
-| 手順の形 | 反映したステップの仮想時間ごとの `set` だけです。最初の手順は `at_ms`、2 番目以降の手順は前の手順からの相対時間 `after_ms` で出力するため、手順の間に `expect`（`within_ms`）や `wait_until`（`timeout_ms`）を差し込んでも `scenario-time` になりません。`ramp` にまとめることもしません。 |
+| 手順の形 | 実適用時刻ごとの `set` だけです。最初の手順は `at_ms`、2 番目以降の手順は前の手順からの相対時間 `after_ms` で出力するため、手順の間に `expect`（`within_ms`）や `wait_until`（`timeout_ms`）を差し込んでも `scenario-time` になりません。`ramp` にまとめることもしません。同じ ECU・変数・実適用時刻への複数の適用済み書き込みは、Agent の適用優先順（要求時刻〔省略時は実適用時刻扱い〕、`seq`、リクエスト内順序）でマージします。 |
 | 上限 | 1 回の実行で記録するのは 2000 個の値までです。 |
 
 - 同じ GUI サーバーを開いているほかの画面（ほかの人）の書き込みも、`api/write` を使うツール（リポジトリの `examples/gui_client/variables.mjs` など）の書き込みも入ります。画面や人ごとには分けません。
@@ -647,7 +647,7 @@ ECU が宣言した変数（[control-api.md](control-api.md) の「ECU の変数
   - ちょうど `sim_ms` に始まるステップの値は、止まっている間に後から届くことがあり、そのときは同じ時刻の通知がもう 1 回届きます。
   - 動いている間は偽です。前提と制限は、[gui/protocol/README.md](../../gui/protocol/README.ja.md) の「ECU の変数」に書いてあります。
   - `GetSnapshot` を持たない古いランチャーでは、変数の機能は `failed`（理由つき）になります。
-- **書き込みの検査**: サーバーは、`run_id`（または `instance`）が実行中の実行のものでなければ拒否します（`session-changed`。実行が替わる間に送った書き込みを、次の実行に書き込まないため）。シナリオを実行している実行にも書き込めません（`scenario-running`）。サーバーが、変数の一覧と照合して型と範囲を確認してから、ランチャーに渡します。
+- **書き込みの検査**: サーバーは、`run_id`（または `instance`）が実行中の実行のものでなければ拒否します（`session-changed`。実行が替わる間に送った書き込みを、次の実行に書き込まないため）。シナリオを実行している実行にも書き込めません（`scenario-running`）。サーバーが、変数の一覧と照合して型と範囲を確認してから、ランチャーに渡します（`integer` 入力では浮動小数点表記が `±2^53` 以内の厳密な整数値に限られるため整数表記を推奨し、`POST api/write` と `step-and-read` では `at_ms: null` を省略と同じ扱いとします）。
 - **書き込みの結果**: 結果（操作）は、受け付けた（`queued`）、反映された（`applied` と、そのステップの時刻）、間に合わなかった（`late`）、ECU が拒否した（`rejected`、`invalid`）などとして、全部の画面に届きます。結果は捨てません。実行が終わるまでに結果が来なかった操作は、`unknown` で確定します。シナリオ自身の書き込みの結果は届きません。
 
 | 調べたいこと | 読む所 |

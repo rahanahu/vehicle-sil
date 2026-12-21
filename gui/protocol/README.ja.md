@@ -94,7 +94,7 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 | `POST api/write` `{run_id, instance, writes, at_ms, late}` | 全対象 ECU がキュー投入または確定した時点での `{run_id, operation, all_queued, operation_record?}`（最終結果は WebSocket の `operation`） | `write.json` |
 | `GET api/session` | `{instance, session, allowed, runtime, timelines}`（`session` は実行がなければ `null`。`allowed` は下の「サーバーが受け付けること（`allowed`）」、`timelines` は保持中の `RetainedTimelineSummary` 一覧・古い順） | `session-*.json` |
 | `GET api/runs/<run_id>/snapshot`（任意の `?instance=<id>&peer=<name>`） | `{instance, run_id, run_state, sim_ms, sim_ns, time_epoch, holding, reason, peers}`: 一時停止中の実行（走行中は `409 not-paused`、読取り中の時刻・世代・スキーマ遷移は `409 snapshot-inconsistent`、Control Server RPC または Availability 射影の失敗は `502 snapshot-failed` / `504 snapshot-timeout`、正しい形式の未知 `?peer=` 参照は `status: "missing"`・空の `values`/`availability` で全未知時は gRPC 0 回、空文字・不正形式は `400 invalid-field`）または直近終了 1 Run の凍結最終スナップショット（gRPC 0 回、完全な最終読取りを取得できなかった場合は `409 snapshot-unavailable`）の権威変数スナップショット | — |
-| `POST api/runs/<run_id>/step-and-read` `{instance, step_ms?, run_until_ms?, writes?, at_ms?, late?, read?, staged_operation_seq?, timeout_ms?}` | `{status, instance, run_id, time_epoch, all_writes_applied, time, writes, readings, staged_writes, operation, error}`: 単一 HTTP 往復での複合書込み・`if_time_epoch` CAS 付き時間進行・停止確定・スナップショット読取り・書込み結果照合（`read` はエイリアスに対し `"<peer>.<variable>"` 文字列と `{peer, name}` オブジェクトの両形式を受理しドット付き peer 名を分割せず保持。正しい形式の未知参照は `status: "missing"` で全未知時は `GetSnapshot` RPC 0 回、不正構文は `400 invalid-field`、`staged_operation_seq` は `uint64` 範囲 `1..18446744073709551615`。`time` は厳密 6 キー `{from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold}`。`writes` と `staged_writes` は peer ネスト `{peer: {var: StepWriteOutcomeWire}}` で、先行書込み項目が未知のフォールバックは変数キー `""` を使用。未キューの `sent` は `status: "unknown"`（応答 `status: "partial"`・`error.outcome: "unknown"`）、キュー済みの `queued` は `status: "queued"` に射影。非キュー単一スロット排他により競合操作は `409 step-in-progress`・`detail.mutated: false` で即拒否） | — |
+| `POST api/runs/<run_id>/step-and-read` `{instance, step_ms?, run_until_ms?, writes?, at_ms?, late?, read?, staged_operation_seq?, timeout_ms?}` | `{status, instance, run_id, time_epoch, all_writes_applied, time, writes, readings, staged_writes, operation, error}`: 単一 HTTP 往復での複合書込み・`if_time_epoch` CAS 付き時間進行・停止確定・スナップショット読取り・書込み結果照合（`at_ms: null` は `at_ms` の省略と同じ扱い。`read` はエイリアスに対し `"<peer>.<variable>"` 文字列と `{peer, name}` オブジェクトの両形式を受理しドット付き peer 名を分割せず保持。正しい形式の未知参照は `status: "missing"` で全未知時は `GetSnapshot` RPC 0 回、不正構文は `400 invalid-field`、`staged_operation_seq` は `uint64` 範囲 `1..18446744073709551615`。`time` は厳密 6 キー `{from_ms, to_ms, delta_ms, from_ns, to_ns, initial_hold}`。`writes` と `staged_writes` は peer ネスト `{peer: {var: StepWriteOutcomeWire}}` で、先行書込み項目が未知のフォールバックは変数キー `""` を使用。未キューの `sent` は `status: "unknown"`（応答 `status: "partial"`・`error.outcome: "unknown"`）、キュー済みの `queued` は `status: "queued"` に射影。非キュー単一スロット排他により競合操作は `409 step-in-progress`・`detail.mutated: false` で即拒否） | — |
 | `POST api/prepare` `{file, variant, disable, enable, manual}` | `{instance}`: 条件を満たせば常駐ランチャーを準備する（`runtime` の変化は WebSocket で届く） | — |
 | `GET api/dashboard?file=<configuration file>` | 設定ファイルの隣のダッシュボードのファイル: `{file, path, found, errors, dashboard}` | `dashboard*.json` |
 | `GET api/scenarios?file=<configuration file>` | 設定ファイルの隣の `scenarios`（または `vehicle-sil.yaml` の `paths.scenarios`）のシナリオ: `{file, directory, found, scenarios, truncated}` | `scenarios.json` |
@@ -233,8 +233,8 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 |---|---|
 | `{"command": "pause"}` | |
 | `{"command": "resume"}` | |
-| `{"command": "step", "ms": <integer>, "if_time_epoch"?: <整数>}` | `ms`: 1 から `limits.step_ms_max`、任意 `if_time_epoch`: 0 以上の整数 |
-| `{"command": "run_until", "at_ms": <整数>, "if_time_epoch"?: <整数>}` | `at_ms`: 0 から `limits.step_ms_max`、任意 `if_time_epoch`: 0 以上の整数 |
+| `{"command": "step", "ms": <integer>, "if_time_epoch"?: <整数>}` | `ms`: 1 から `limits.step_ms_max`、任意 `if_time_epoch`: 0 以上の `int64`（`0` から `2^63 - 1`、すなわち `9223372036854775807`）。省略すると検査しない（`null` は 400 `invalid-field`） |
+| `{"command": "run_until", "at_ms": <整数>, "if_time_epoch"?: <整数>}` | `at_ms`: 0 から `limits.step_ms_max`、任意 `if_time_epoch`: 0 以上の `int64`（`0` から `2^63 - 1`、すなわち `9223372036854775807`）。省略すると検査しない（`null` は 400 `invalid-field`） |
 | `{"command": "speed", "value": <"max" or a number>}` | `speed` と同じ範囲 |
 
 どの本体にも `"id"`（0 から 2^53 までの整数）、任意の `"wait"`（`true` / `false`、既定 `false`、`null` 不可）、および `"wait_timeout_ms"`（1..60000 ms、既定 5000 ms、`null` 不可、`wait: true` 必須）を付けられます。`wait` 省略時または `false` のときは従来どおりクライアントの `id` をそのままランチャーへ渡し、ランチャーの判断を待たずに `{run_id, command}` を返します。`wait: true` のときは、サーバーが `StepCoordinator` と共有する単調増加の内部ワイヤ `id` を採番して（複数タブが同じ `id` を送ったり省略したりしても衝突しません）標準入力書き込み前にワンショット待機を登録し、時間を進めるコマンド（`step` / `run_until` / `resume`）の変数 `unsettle` もランチャー受理時のみ行い、HTTP 200 `{run_id, command, decision}`（`decision`: `{accepted, command, id, seq, reason, message, ms?, at_ms?, time_epoch?}`）を返します。ランチャー側拒否（`epoch-mismatch`、`future-pause`、`not-paused`、`not-running`、`not-set-up` 等）は HTTP 200 の `decision.accepted: false` として返ります。送信後の成否不明エラー（`504 command-timeout`、`503 shutting-down`、送信後の入力閉鎖・実行終了による `409 not-running`）には `detail: {mutated: true, id, command, reason}` が付き、送信前拒否（`409 step-in-progress` や `wait: true` の送信前 `409 session-changed` / `not-running`）には `detail.mutated: false` が付きます。不正な型・範囲・`null` は 400 `invalid-field` です。
@@ -685,13 +685,13 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 | `run_id`（必須） | 書き込みを向ける実行の id（要約の `id`） |
 | `instance`（必須） | `api/app`・`hello`・`api/run` のサーバー `instance`。一致しなければ 409 `session-changed` |
 | `writes` | 変数の型に合わせた値。1 回のリクエストは `limits.writes_per_request`（256）個まで |
-| `at_ms` | 反映する仮想時間（0 から `limits.write_at_ms_max`）。省くと次のステップ |
+| `at_ms` | 反映する仮想時間（0 から `limits.write_at_ms_max`）。省くか `null` のときは次のステップ |
 | `late` | 届いたときにその時刻のステップがもう実行されていたときの扱い: `reject`（既定）か `apply` |
 
 - **`run_id` と `instance`**: 両方必須です（欠落・空文字列・非文字列は 400 `invalid-field`）。`instance` が現在のサーバーの `instance` と違うとき、または `run_id` が動いている実行の id と違えば、409 `session-changed` で拒否し、何も書きません。ある実行やサーバープロセスを見ながら送った書き込みが、切り替わり後に誤って書かれないようにするためです。拒否されたら、いまの実行の変数を見てから書き直します。
-- **`writes` の値**: `bool` は `true` / `false`、`integer` は整数（整数値の実数も可）、`real` は有限の数、`enum` は項目の値（数）か項目の名前（文字列）です。`min` と `max` があれば、その範囲（両端を含む）にします。
+- **`writes` の値**: `bool` は `true` / `false`、`integer` は符号付き 64 ビット整数（`-2^63` から `2^63 - 1`）です。浮動小数点表記（例: `1.0`、`1e20`）は `±2^53`（`±9007199254740992`）以内の厳密な整数値に限り受理され、それ以外は 400 `invalid-field` で拒否されるため、**整数表記を使ってください**。`real` は有限の数、`enum` は項目の値（数）か項目の名前（文字列）です。`min` と `max` があれば、その範囲（両端を含む）にします。
 - サーバーは、変数の一覧と照合して、合わないものを 400 で拒否します（`invalid-field`、`unknown-variable`、`not-writable`）。1 つでも合わなければ、全部を送りません。
-- **`at_ms`**: その時刻以後に始まる最初のステップで反映されます。
+- **`at_ms`**: その時刻以後に始まる最初のステップで反映されます。`POST api/write` と `POST api/runs/<run_id>/step-and-read` のどちらでも、`at_ms: null` は `at_ms` の省略と同じ（次のステップで反映）として扱います（`step-and-read` では `at_ms: null` は `writes` 非空の要件を発動しません）。一方、`late` は省略専用（明示的な `null` は 400 `invalid-field`）で、`POST api/time` の `run_until` の `at_ms` は必須かつ非 `null` です。
 - **`late`**: `reject` は、反映せず、結果が `late` になります。`apply` は、次のステップで反映し、結果の `late` が `true` になります。
 - 1 回のリクエストの書き込みは、participant ごとに、同じステップでまとめて反映されます。ランチャーへの操作登録は届いた順に直列で行い、各 ECU のキュー到達待ちは並列に行うため、応答しない ECU がほかの ECU への書き込みを塞ぎません。
 - レスポンスは、すべての対象 ECU が `sent` を抜けた時点（`queued` または確定、`WAIT_FOR_QUEUED`）で返ります。反映されたかは `operation` の通知で届き、レスポンスより先に届くこともあります。
@@ -940,7 +940,7 @@ GUI サーバーは、実行ごとに、自分を通した書き込み（`api/wr
 
 - 入れなかった理由は YAML の先頭のコメントに書きます。理由は、上限の 2000 個を超えた、participant の名前に `.` がある、のどちらかです。シナリオでは最初の `.` までが participant の名前なので、`.` を含む名前の participant は指定できません。
 - `end_ms` が `null` のとき（実行中、または確定した `result.timing.sim_ms` がないとき）は、YAML から `end_ms` を省き、先頭のコメントに最後の手順（`<last> ms`）で終了することを記します。実行終了後に確定すると、トップレベルに `end_ms: <end_ms>` が入り、ダミーの書き込みや常に成功する `expect` 手順なしで記録元の終了仮想時刻まで再生されます。
-- YAML は `vehicle_sil_scenario: 2`、`name`、任意の `end_ms`、`steps` で、最初の手順は `at_ms`（反映したステップの仮想時間）、2 番目以降の手順は前の手順からの相対時間 `after_ms`（手順の間に `expect` や `wait_until` を差し込んでも `scenario-time` にならない）、各手順の中身は `set` だけです。先頭コメントには `expect`（`within_ms`）と `wait_until`（`timeout_ms`）のコメントアウト例も含まれます。同じ時刻に反映された値は 1 つの `set` にまとめ、同じ変数の 2 つ目はその時刻の最後の値にします。
+- YAML は `vehicle_sil_scenario: 2`、`name`、任意の `end_ms`、`steps` で、最初の手順は `at_ms`（反映したステップの仮想時間）、2 番目以降の手順は前の手順からの相対時間 `after_ms`（手順の間に `expect` や `wait_until` を差し込んでも `scenario-time` にならない）、各手順の中身は `set` だけです。先頭コメントには `expect`（`within_ms`）と `wait_until`（`timeout_ms`）のコメントアウト例も含まれます。同じ実適用時刻に反映された値は 1 つの `set` にまとめます。同じ ECU・同じ変数・同じ実適用時刻（`applied_at_ms`）に複数の書き込みが反映された場合は、Agent の適用優先順（要求時刻 `at_ms`〔省略時は実適用時刻扱い〕、操作の `seq`、リクエスト内の書き込み順）で勝者を決め、マージされた最終値をその実適用時刻に記録します。
 - 変数は `<participant>.<variable name>`、列挙は項目の名前（いつも引用符つき。名前が 1 つに決まらなければ値）です。
 
 YAML の書き方は次のとおりです（[docs/ja/yaml-input-contract.md](../../docs/ja/yaml-input-contract.md) に準拠）。
@@ -1055,10 +1055,10 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 |---|---|---|
 | 一覧の participant | 256 人 | `peers_omitted` に数える |
 | 一覧の変数（全部で） | 10000 個 | `variables_omitted` に数える |
-| 変数の名前 | 256 文字 | 一覧に入れない |
+| 変数の名前、列挙の項目の名前 | 256 文字 | 一覧に入れない |
 | 列挙の項目 | 256 個 | 一覧に入れない |
 | 知らない型の変数 | | 一覧に入れない |
-| 単位、説明、列挙の項目の名前 | 256 文字 | 切る |
+| 単位、説明 | 256 文字 | 切る |
 | 理由の文 | 500 文字 | 切る |
 | 値 | participant ごとに最後の 1 組だけ | |
 | 利用状態 | 変数ごとに最後の状態だけ。50 ms の間の変化を 1 つの `availability` の通知に | |
