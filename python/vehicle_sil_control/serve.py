@@ -1163,10 +1163,11 @@ class RunHandle:
         """Connect a prepared gRPC `Control` client bound to this run (`run=self.id`).
 
         Uses one shared monotonic deadline (`timeout`, default 60.0 s) across waiting for the
-        `control_server` event, Ping protocol/release/run verification, and a single short-lived
-        Watch that confirms `StartCatalog`, `initial_done`, live matching `PeerInfo` definitions,
-        and (on the first `control()` of a `start_paused=True` run) actual initial pre-step-0
-        holding. On any failure or timeout, the newly created channel is closed before raising.
+        `control_server` event, Ping protocol/release/run verification, a single short-lived
+        Watch (confirming `StartCatalog`, `initial_done`, live matching `PeerInfo` definitions,
+        and on the first `control()` of an authoritative `run_start.start_paused=True` run,
+        actual initial pre-step-0 holding), definition freezing, and final readiness commit.
+        On any failure or timeout, the newly created channel is closed before raising.
         """
         if "run" in options:
             raise TypeError("control() binds to this run itself: do not pass run=...")
@@ -1192,12 +1193,8 @@ class RunHandle:
             raise ServeError(f"run {self._id} ended before control startup preparation: {ended_reason}")
         if initial_prep_done:
             require_initial_hold = False
-        elif start_paused is None:
-            raise ServeError(
-                f"run {self._id}: run_start event did not report a boolean 'start_paused' state",
-                reason="unknown-start-paused",
-            )
         else:
+            assert start_paused is not None
             require_initial_hold = start_paused
         from .client import Control
 
