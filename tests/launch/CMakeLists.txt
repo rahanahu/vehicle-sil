@@ -445,6 +445,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       quitter
       realtime
       scenario
+      scenario_after_steps
       scenario_disconnect
       scenario_dither
       scenario_each_write

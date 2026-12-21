@@ -1754,3 +1754,284 @@ void dynamic_scenarios(const Options& o)
         log("CHECK Plan D static & dynamic Launcher integration tests -> ok");
     }
 }
+
+void scenario_after_steps(const Options& o)
+{
+    // 1. 10 ms & 20 ms static run parity: compare after_steps: 1 against after_ms: P on BOTH
+    //    pre-rounding requested time (start_ms) AND applied time (at_ms, Body.level_changed_at_ms).
+    for (const int step_ms : {10, 20})
+    {
+        const fs::path dir = o.work_dir / ("step_" + std::to_string(step_ms));
+        fs::create_directories(dir);
+        write_file(dir / "test-ecu-step-ms", std::to_string(step_ms) + "\n");
+        write_file(dir / "Body.behaviour", "scenario-variables\n");
+        write_file(dir / "sim.yaml",
+                   "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+                   "  - name: Body\n    command: [" +
+                       ecu(o) + "]\n");
+        const int applied1 = step_ms;
+        const int req2 = 3 + step_ms;
+        const int applied2 = 2 * step_ms;
+        const std::string ref_yaml =
+            "vehicle_sil_scenario: 2\nname: after_ms ref\nsteps:\n"
+            "  - at_ms: 3\n    set: { Body.level: 1 }\n"
+            "  - after_ms: " +
+            std::to_string(step_ms) +
+            "\n    set: { Body.level: 0 }\n"
+            "  - at_ms: " +
+            std::to_string(applied2) +
+            "\n    expect: { Body.level: 0, Body.level_changed_at_ms: " + std::to_string(applied2) + " }\n";
+        const std::string new_yaml =
+            "vehicle_sil_scenario: 2\nname: after_steps\nsteps:\n"
+            "  - at_ms: 3\n    set: { Body.level: 1 }\n"
+            "  - after_steps: 1\n    set: { Body.level: 0 }\n"
+            "  - at_ms: " +
+            std::to_string(applied2) +
+            "\n    expect: { Body.level: 0, Body.level_changed_at_ms: " + std::to_string(applied2) + " }\n";
+        write_file(dir / "ref.yaml", ref_yaml);
+        write_file(dir / "new.yaml", new_yaml);
+
+        const Captured run_ref = launch(o, {"run", "sim.yaml", "--scenario", "ref.yaml", "--json"}, dir);
+        const Captured run_new = launch(o, {"run", "sim.yaml", "--scenario", "new.yaml", "--json"}, dir);
+        expect_code(run_ref, 0, "static run ref.yaml step=" + std::to_string(step_ms));
+        expect_code(run_new, 0, "static run new.yaml step=" + std::to_string(step_ms));
+        const std::string j_ref = scenario_json(lf(run_ref.standard_output));
+        const std::string j_new = scenario_json(lf(run_new.standard_output));
+        const std::string want_step1 = "\"start_ms\": 3,\n        \"at_ms\": " + std::to_string(applied1) +
+                                       ",\n        \"end_ms\": 3,";
+        const std::string want_step2 = "\"start_ms\": " + std::to_string(req2) +
+                                       ",\n        \"at_ms\": " + std::to_string(applied2) +
+                                       ",\n        \"end_ms\": " + std::to_string(req2) + ",";
+        require(contains(j_ref, want_step1) && contains(j_ref, want_step2), "ref timing:\n" + j_ref);
+        require(contains(j_new, want_step1) && contains(j_new, want_step2), "after_steps timing:\n" + j_new);
+    }
+    log("CHECK 10 ms & 20 ms after_steps vs after_ms requested & applied parity -> ok");
+
+    // 2. Same-input parity across standalone check (--scenario-only), bound check, static run,
+    //    dynamic file run_scenario, and dynamic inline run_scenario (using examples/ecu_main where
+    //    Engine = 10 ms and Dashboard = 5 ms, plus a request-counting Body ECU for 0-writes proof).
+    const fs::path mixed_dir = example_copy(o);
+    const std::string mixed_yaml =
+        "vehicle_sil_scenario: 2\n"
+        "name: mixed periods\n"
+        "steps:\n"
+        "  - after_steps: 1\n"
+        "    set: { Engine.engine.throttle: 50, Dashboard.ecu.connected: false }\n";
+    const std::string bad_mul_yaml =
+        "vehicle_sil_scenario: 2\n"
+        "name: mul overflow\n"
+        "steps:\n"
+        "  - after_steps: 100000000001\n"
+        "    set: { Engine.engine.throttle: 50 }\n";
+    const std::string valid_engine_yaml =
+        "vehicle_sil_scenario: 2\n"
+        "name: valid engine after_steps\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    set: { Engine.engine.throttle: 40 }\n"
+        "  - after_steps: 2\n"
+        "    set: { Engine.engine.throttle: 60 }\n"
+        "  - at_ms: 20\n"
+        "    expect: { Engine.engine.throttle: 60 }\n";
+    write_file(mixed_dir / "mixed.yaml", mixed_yaml);
+    write_file(mixed_dir / "bad_mul.yaml", bad_mul_yaml);
+    write_file(mixed_dir / "valid_engine.yaml", valid_engine_yaml);
+
+    // Standalone check (--scenario-only): unverified Note, exit 0 even with --strict!
+    const Captured standalone_ok = launch(o, {"check", "--scenario-only", "--strict", "mixed.yaml"}, mixed_dir);
+    expect_code(standalone_ok, 0, "standalone check --strict on mixed.yaml");
+    require(contains(standalone_ok.standard_output, "[scenario-after-steps-unverified]"),
+            "standalone reports unverified note:\n" + standalone_ok.standard_output);
+
+    // Standalone check --strict parity for after_steps: 0 vs after_ms: 0 same-time-order warnings
+    // (direct step, template step, and integer ${param}), while after_steps: 1 stays clean.
+    write_file(mixed_dir / "same_time_after_ms_0.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_ms: 0\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+    write_file(mixed_dir / "same_time_after_steps_0.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_steps: 0\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+    write_file(mixed_dir / "same_time_tpl.yaml",
+               "vehicle_sil_scenario_template: 2\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_steps: 0\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+    write_file(mixed_dir / "same_time_call_tpl.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - template: same_time_tpl.yaml\n");
+    write_file(mixed_dir / "same_time_param_0.yaml",
+               "vehicle_sil_scenario: 2\nparams: { n: 0 }\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_steps: \"${n}\"\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+    write_file(mixed_dir / "same_time_after_steps_1.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_steps: 1\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+
+    const Captured strict_ms0 = launch(o, {"check", "--scenario-only", "--strict", "same_time_after_ms_0.yaml"}, mixed_dir);
+    expect_code(strict_ms0, 1, "standalone --strict after_ms: 0 fails on same-time-order warning");
+    require(contains(strict_ms0.standard_output, "[scenario-same-time-order]"),
+            "standalone --strict after_ms: 0 warning:\n" + strict_ms0.standard_output);
+
+    for (const char* name : {"same_time_after_steps_0.yaml", "same_time_call_tpl.yaml", "same_time_param_0.yaml"})
+    {
+        const Captured strict_s0 = launch(o, {"check", "--scenario-only", "--strict", name}, mixed_dir);
+        expect_code(strict_s0, 1, std::string("standalone --strict ") + name + " fails on same-time-order warning");
+        require(contains(strict_s0.standard_output, "[scenario-same-time-order]") &&
+                    contains(strict_s0.standard_output, "[scenario-after-steps-unverified]"),
+                std::string("standalone --strict ") + name + " findings:\n" + strict_s0.standard_output);
+    }
+
+    const Captured strict_s1 = launch(o, {"check", "--scenario-only", "--strict", "same_time_after_steps_1.yaml"}, mixed_dir);
+    expect_code(strict_s1, 0, "standalone --strict after_steps: 1 passes without false same-time warning");
+    require(contains(strict_s1.standard_output, "[scenario-after-steps-unverified]") &&
+                !contains(strict_s1.standard_output, "[scenario-same-time-order]"),
+            "standalone --strict after_steps: 1 findings:\n" + strict_s1.standard_output);
+
+    // Bound check rejects mixed periods and multiplication overflow; accepts valid_engine.yaml.
+    const Captured bound_mixed = launch(o, {"check", "simulation.yaml", "--scenario", "mixed.yaml"}, mixed_dir);
+    expect_code(bound_mixed, 1, "bound check rejects mixed periods");
+    require(contains(bound_mixed.standard_output, "[scenario-time]") &&
+                contains(bound_mixed.standard_output, "Engine.engine.throttle") &&
+                contains(bound_mixed.standard_output, "Dashboard.ecu.connected"),
+            "bound check mixed message:\n" + bound_mixed.standard_output);
+
+    const Captured bound_mul = launch(o, {"check", "simulation.yaml", "--scenario", "bad_mul.yaml"}, mixed_dir);
+    expect_code(bound_mul, 1, "bound check rejects multiplication overflow");
+    require(contains(bound_mul.standard_output, "[scenario-time]"), "bound check mul overflow:\n" + bound_mul.standard_output);
+
+    const Captured bound_valid = launch(o, {"check", "simulation.yaml", "--scenario", "valid_engine.yaml"}, mixed_dir);
+    expect_code(bound_valid, 0, "bound check accepts valid_engine.yaml");
+
+    // Static run rejects mixed periods before starting.
+    const Captured static_mixed = launch(o, {"run", "simulation.yaml", "--scenario", "mixed.yaml"}, mixed_dir);
+    expect_code(static_mixed, 1, "static run rejects mixed periods");
+    require(contains(static_mixed.standard_output, "[scenario-time]"), "static run mixed:\n" + static_mixed.standard_output);
+
+    // 3. Dynamic file & inline run_scenario parity: rejected inputs send 0 writes and leave run healthy.
+    {
+        const fs::path dyn_dir = o.work_dir / "dynamic_parity";
+        fs::create_directories(dyn_dir);
+        write_file(dyn_dir / "Body.behaviour", "request\n");
+        write_file(dyn_dir / "sim.yaml",
+                   "vehicle_sil_simulation: 3\n"
+                   "networks:\n"
+                   "  - { name: J1939_CAN, kind: can }\n"
+                   "participants:\n"
+                   "  - name: Body\n    command: [" +
+                       ecu(o) + "]\n"
+                   "  - name: Engine\n    command: [" +
+                       yaml_quote((mixed_dir / "engine" / (std::string("vehicle_sil_engine_ecu") +
+#ifdef _WIN32
+                                                           ".exe"
+#else
+                                                           ""
+#endif
+                                                           ))
+                                      .string()) +
+                       "]\n"
+                   "  - name: Dashboard\n    command: [" +
+                       yaml_quote((mixed_dir / "dashboard" / (std::string("vehicle_sil_dashboard_ecu") +
+#ifdef _WIN32
+                                                              ".exe"
+#else
+                                                              ""
+#endif
+                                                              ))
+                                      .string()) +
+                       "]\n");
+        // Engine = 10 ms, Body = 10 ms, Dashboard = 5 ms.
+        write_file(dyn_dir / "bad_mixed_file.yaml",
+                   "vehicle_sil_scenario: 2\nsteps:\n"
+                   "  - set: { Body.request: true }\n"
+                   "  - after_steps: 1\n"
+                   "    set: { Body.request: true, Dashboard.ecu.connected: false }\n");
+        write_file(dyn_dir / "bad_overflow_file.yaml",
+                   "vehicle_sil_scenario: 2\nsteps:\n"
+                   "  - set: { Body.request: true }\n"
+                   "  - after_steps: 100000000001\n"
+                   "    set: { Body.request: true }\n");
+        write_file(dyn_dir / "good_file.yaml",
+                   "vehicle_sil_scenario: 2\nsteps:\n"
+                   "  - set: { Body.request: true }\n"
+                   "  - after_steps: 2\n"
+                   "    set: { Body.request: true }\n"
+                   "  - at_ms: 20\n"
+                   "    expect: { Body.requests: 2 }\n");
+
+        Live serve(Live::Raw{}, o, dyn_dir, {"serve", "sim.yaml"});
+        serve.wait_for({"\"event\":\"hello\""});
+        serve.write("{\"command\":\"prepare\",\"id\":1}\n");
+        require(contains(serve.wait_for({"\"event\":\"prepare\"", "\"id\":1"}), "\"accepted\":true"), "prepare accepted");
+        serve.write("{\"command\":\"run\",\"id\":2,\"intent\":{\"allow_scenarios\":true,\"speed\":\"max\"}}\n");
+        const std::string run_id = value_of(serve.wait_for({"\"event\":\"run_start\"", "\"id\":2"}), "run");
+        serve.wait_for({"\"run\":\"" + run_id + "\"", "\"event\":\"phase\"", "\"phase\":\"running\""});
+
+        // Rejected dynamic FILE scenarios (mixed periods & mul overflow) -> scenario-check-failed, 0 writes.
+        serve.write("{\"command\":\"run_scenario\",\"id\":10,\"run\":\"" + run_id +
+                    "\",\"scenario\":\"bad_mixed_file.yaml\"}\n");
+        const std::string c10 = serve.wait_for({"\"event\":\"command\"", "\"id\":10"});
+        require(contains(c10, "\"accepted\":false") && contains(c10, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(c10, "different periods") && contains(c10, "Body.request") &&
+                    contains(c10, "Dashboard.ecu.connected"),
+                "dynamic file mixed rejected:\n" + c10);
+
+        serve.write("{\"command\":\"run_scenario\",\"id\":11,\"run\":\"" + run_id +
+                    "\",\"scenario\":\"bad_overflow_file.yaml\"}\n");
+        const std::string c11 = serve.wait_for({"\"event\":\"command\"", "\"id\":11"});
+        require(contains(c11, "\"accepted\":false") && contains(c11, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(c11, "after_steps"),
+                "dynamic file overflow rejected:\n" + c11);
+
+        // Rejected dynamic INLINE scenarios (mixed periods & negative) -> scenario-check-failed, 0 writes.
+        serve.write("{\"command\":\"run_scenario\",\"id\":12,\"run\":\"" + run_id +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.request: true }\\n"
+                    "  - after_steps: 1\\n    set: { Body.request: true, Dashboard.ecu.connected: false }\\n\"}\n");
+        const std::string c12 = serve.wait_for({"\"event\":\"command\"", "\"id\":12"});
+        require(contains(c12, "\"accepted\":false") && contains(c12, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(c12, "different periods") && contains(c12, "Body.request") &&
+                    contains(c12, "Dashboard.ecu.connected"),
+                "dynamic inline mixed rejected:\n" + c12);
+
+        serve.write("{\"command\":\"run_scenario\",\"id\":13,\"run\":\"" + run_id +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.request: true }\\n"
+                    "  - after_steps: -1\\n    set: { Body.request: true }\\n\"}\n");
+        const std::string c13 = serve.wait_for({"\"event\":\"command\"", "\"id\":13"});
+        require(contains(c13, "\"accepted\":false") && contains(c13, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(c13, "after_steps"),
+                "dynamic inline negative rejected:\n" + c13);
+
+        // Subsequent valid FILE scenario proves 0 writes were sent by all 4 rejected submissions (Body.requests == 2, not > 2)!
+        serve.write("{\"command\":\"run_scenario\",\"id\":14,\"run\":\"" + run_id +
+                    "\",\"scenario\":\"good_file.yaml\"}\n");
+        const std::string c14 = serve.wait_for({"\"event\":\"command\"", "\"id\":14"});
+        require(contains(c14, "\"accepted\":true"), "dynamic valid file accepted:\n" + c14);
+        const std::string s1 = serve.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+        require(contains(s1, "\"status\":\"passed\""), "dynamic valid file passed with 0 prior writes:\n" + s1);
+
+        // Subsequent valid INLINE scenario with after_steps succeeds too (Body.requests becomes 4).
+        serve.write("{\"command\":\"run_scenario\",\"id\":15,\"run\":\"" + run_id +
+                    "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.request: true }\\n"
+                    "  - after_steps: 1\\n    set: { Body.request: true }\\n"
+                    "  - at_ms: 10\\n    expect: { Body.requests: 4 }\\n\"}\n");
+        const std::string c15 = serve.wait_for({"\"event\":\"command\"", "\"id\":15"});
+        require(contains(c15, "\"accepted\":true"), "dynamic valid inline accepted:\n" + c15);
+        const std::string s2 = serve.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2"});
+        require(contains(s2, "\"status\":\"passed\""), "dynamic valid inline passed:\n" + s2);
+
+        serve.write("{\"command\":\"stop\",\"id\":16,\"run\":\"" + run_id + "\"}\n");
+        const std::string r_end = serve.wait_for({"\"run\":\"" + run_id + "\"", "\"event\":\"result\""});
+        require(contains(r_end, "\"result\":\"stopped\"") && contains(r_end, "\"ok\":true"),
+                "dynamic parity run ended cleanly:\n" + r_end);
+        serve.process().close_input();
+        const auto [status, lines] = serve.finish_unchecked();
+        require(status && status->code == 0, "serve exited 0:\n" + out_of(lines));
+    }
+    log("CHECK standalone/bound/static/dynamic(file+inline) parity + 0 writes on rejection -> ok");
+}

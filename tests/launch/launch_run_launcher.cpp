@@ -117,6 +117,7 @@ int main(int argc, char** argv)
             {"quitter", quitter},
             {"realtime", realtime},
             {"scenario", scenario},
+            {"scenario_after_steps", scenario_after_steps},
             {"scenario_disconnect", scenario_disconnect},
             {"scenario_each_write", scenario_each_write},
             {"scenario_failures", scenario_failures},

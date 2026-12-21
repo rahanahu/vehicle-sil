@@ -104,7 +104,51 @@ int param_source_rank(config::ParamSource source) noexcept
     return 0;
 }
 
+/// Saturating addition for non-negative millisecond totals (prevents signed int64 overflow UB).
+std::int64_t saturating_add_i64(std::int64_t a, std::int64_t b) noexcept
+{
+    if (a <= 0)
+    {
+        return b;
+    }
+    if (b <= 0)
+    {
+        return a;
+    }
+    const std::int64_t maxVal = std::numeric_limits<std::int64_t>::max();
+    return a > maxVal - b ? maxVal : a + b;
+}
+
 } // namespace
+
+FixedDelayResult convert_after_steps_to_delay_ms(std::int64_t count, SimDuration period) noexcept
+{
+    if (period <= SimDuration::zero())
+    {
+        return FixedDelayResult{FixedDelayError::UnknownPeriod, 0, {}};
+    }
+    if (count < 0)
+    {
+        return FixedDelayResult{FixedDelayError::MultiplicationOverflow, 0, {}};
+    }
+    if (count == 0)
+    {
+        return FixedDelayResult{FixedDelayError::None, 0, SimDuration::zero()};
+    }
+    constexpr std::int64_t kNanosPerMilli = 1'000'000LL;
+    constexpr std::int64_t kMaxDelayNs = config::kMaxMillis * kNanosPerMilli;
+    const std::int64_t periodNs = period.count();
+    if (count > kMaxDelayNs / periodNs)
+    {
+        return FixedDelayResult{FixedDelayError::MultiplicationOverflow, 0, {}};
+    }
+    const std::int64_t totalNs = count * periodNs;
+    if (totalNs % kNanosPerMilli != 0)
+    {
+        return FixedDelayResult{FixedDelayError::SubMillisecondUnit, 0, SimDuration{totalNs}};
+    }
+    return FixedDelayResult{FixedDelayError::None, totalNs / kNanosPerMilli, SimDuration{totalNs}};
+}
 
 void Reader::read()
 {
@@ -865,6 +909,229 @@ std::optional<std::int64_t> Reader::millis(const YamlNode& node, const std::stri
     return value;
 }
 
+std::optional<std::int64_t> Reader::after_steps_count(const YamlNode& node)
+{
+    record_direct_param_usage(node, ParamType::Integer);
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
+    std::int64_t value = 0;
+    if (!plain_integer(node, value))
+    {
+        error_at("value", node,
+                 "after_steps must be a whole number (0 or more ECU steps from the end of the step before it), not " +
+                     shown_value(node) +
+                     (quoted(node) ? ": write the number without quotes" : overflow_hint(node)));
+        return std::nullopt;
+    }
+    if (value < 0)
+    {
+        error_at("value", node,
+                 "after_steps is " + std::to_string(value) +
+                     ", but it must be 0 or more (ECU steps from the end of the step before it)");
+        return std::nullopt;
+    }
+    return value;
+}
+
+StepPeriodResolution Reader::resolve_write_targets_period(const YamlNode& action_node)
+{
+    StepPeriodResolution out;
+    if (!action_node.is_mapping() || action_node.mapping_entries.empty())
+    {
+        out.status = StepPeriodResolution::Status::SkippedOnError;
+        return out;
+    }
+    if (is_inspect())
+    {
+        out.status = StepPeriodResolution::Status::SkippedOnError;
+        return out;
+    }
+    std::set<std::string> seen;
+    std::vector<std::string> probeAbsent;
+    bool hadVariableError = false;
+    for (const YamlMapEntry& entry : action_node.mapping_entries)
+    {
+        if (!seen.insert(entry.key).second)
+        {
+            continue; // yaml-duplicate-key already emitted
+        }
+        const std::size_t absentBefore = probeAbsent.size();
+        const auto v = variable_by_name(entry.key, entry.key_location.line, probeAbsent);
+        if (v)
+        {
+            if (is_standalone())
+            {
+                continue;
+            }
+            const ScenarioVariable& var = scenario_.variables[*v];
+            const ScenarioParticipant& sp = scenario_.participants[var.participant];
+            const CatalogParticipant* cp = variables_.catalog_participants[*v];
+            const SimDuration period = cp != nullptr ? cp->step : sp.step;
+            out.targets.push_back(WriteTargetPeriod{entry.key, sp.name, period, false});
+        }
+        else if (probeAbsent.size() > absentBefore)
+        {
+            const std::string& participant = variables_.absent.at(entry.key);
+            const auto cp = std::find_if(catalog_.begin(), catalog_.end(),
+                                         [&participant](const CatalogParticipant& c) { return c.name == participant; });
+            if (cp != catalog_.end() && !cp->not_in_variant && cp->unusable.empty() && cp->step > SimDuration::zero())
+            {
+                out.targets.push_back(WriteTargetPeriod{entry.key, participant, cp->step, false});
+            }
+            else
+            {
+                out.targets.push_back(
+                    WriteTargetPeriod{entry.key, participant, SimDuration::zero(), cp != catalog_.end() && cp->not_in_variant});
+            }
+        }
+        else
+        {
+            hadVariableError = true;
+        }
+    }
+    if (hadVariableError)
+    {
+        out.status = StepPeriodResolution::Status::SkippedOnError;
+        return out;
+    }
+    if (is_standalone())
+    {
+        out.status = StepPeriodResolution::Status::Unverified;
+        return out;
+    }
+    if (out.targets.empty())
+    {
+        out.status = StepPeriodResolution::Status::SkippedOnError;
+        return out;
+    }
+    const bool anyUnknown = std::any_of(out.targets.begin(), out.targets.end(),
+                                        [](const WriteTargetPeriod& t) { return t.period <= SimDuration::zero(); });
+    if (anyUnknown)
+    {
+        out.status = StepPeriodResolution::Status::Unknown;
+        return out;
+    }
+    const SimDuration firstPeriod = out.targets.front().period;
+    const bool anyDifferent = std::any_of(out.targets.begin(), out.targets.end(),
+                                          [firstPeriod](const WriteTargetPeriod& t) { return t.period != firstPeriod; });
+    if (anyDifferent)
+    {
+        out.status = StepPeriodResolution::Status::Mixed;
+        return out;
+    }
+    out.status = StepPeriodResolution::Status::Resolved;
+    out.period = firstPeriod;
+    return out;
+}
+
+AfterStepsResolution Reader::resolve_after_steps_delay(const YamlNode& after_steps_node, std::int64_t count,
+                                                       const YamlNode& action_node, std::int64_t& delay_ms_out)
+{
+    delay_ms_out = 0;
+    const StepPeriodResolution res = resolve_write_targets_period(action_node);
+    switch (res.status)
+    {
+    case StepPeriodResolution::Status::SkippedOnError:
+        return AfterStepsResolution::Error;
+    case StepPeriodResolution::Status::Unverified:
+        add(config::Severity::Note, "scenario-after-steps-unverified", after_steps_node.location.line,
+            "after_steps (" + std::to_string(count) +
+                ") is not verified without a configuration file: target ECU step periods are unknown here, so "
+                "after_steps is not converted to a millisecond delay; run check with simulation.yaml to verify "
+                "periods and timing",
+            {}, {}, after_steps_node.location.column, after_steps_node.path);
+        return AfterStepsResolution::Unverified;
+    case StepPeriodResolution::Status::Unknown:
+    {
+        std::vector<std::string> items;
+        for (const WriteTargetPeriod& t : res.targets)
+        {
+            if (t.period <= SimDuration::zero())
+            {
+                items.push_back(t.variable + " (participant '" + t.participant + "': " +
+                                (t.not_in_variant
+                                     ? (context_.variant.empty() ? std::string("not in variant")
+                                                                 : "not in variant " + context_.variant)
+                                     : std::string("step period is not known")) +
+                                ")");
+            }
+        }
+        error_at("scenario-time", after_steps_node,
+                 "after_steps cannot determine the target step period because " + config::detail::join(items) +
+                     " has no known period (after_steps does not fall back to time_step_ms or 1 ms): use after_ms "
+                     "instead, or restrict the scenario with only");
+        return AfterStepsResolution::Error;
+    }
+    case StepPeriodResolution::Status::Mixed:
+    {
+        struct Group
+        {
+            std::string participant;
+            SimDuration period;
+            std::vector<std::string> variables;
+        };
+        std::vector<Group> groups;
+        for (const WriteTargetPeriod& t : res.targets)
+        {
+            auto it = std::find_if(groups.begin(), groups.end(), [&](const Group& g) {
+                return g.participant == t.participant && g.period == t.period;
+            });
+            if (it == groups.end())
+            {
+                groups.push_back(Group{t.participant, t.period, {t.variable}});
+            }
+            else
+            {
+                it->variables.push_back(t.variable);
+            }
+        }
+        std::vector<std::string> described;
+        described.reserve(groups.size());
+        for (const Group& g : groups)
+        {
+            described.push_back(config::detail::join(g.variables) + " (participant '" + g.participant + "', " +
+                                span_text(g.period) + ")");
+        }
+        error_at("scenario-time", after_steps_node,
+                 "after_steps cannot be used when a step writes targets with different periods: " +
+                     config::detail::join(described) +
+                     "; split into separate steps per period (or per-period branches), or use after_ms");
+        return AfterStepsResolution::Error;
+    }
+    case StepPeriodResolution::Status::Resolved:
+    {
+        const FixedDelayResult conv = convert_after_steps_to_delay_ms(count, res.period);
+        switch (conv.error)
+        {
+        case FixedDelayError::None:
+            delay_ms_out = conv.delay_ms;
+            return AfterStepsResolution::Resolved;
+        case FixedDelayError::UnknownPeriod:
+            error_at("scenario-time", after_steps_node,
+                     "after_steps cannot determine the target step period (after_steps does not fall back to "
+                     "time_step_ms or 1 ms): use after_ms instead");
+            return AfterStepsResolution::Error;
+        case FixedDelayError::MultiplicationOverflow:
+            error_at("scenario-time", after_steps_node,
+                     "after_steps (" + std::to_string(count) + ") x " + span_text(res.period) +
+                         " exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                         " ms): lower after_steps");
+            return AfterStepsResolution::Error;
+        case FixedDelayError::SubMillisecondUnit:
+            error_at("scenario-time", after_steps_node,
+                     "after_steps (" + std::to_string(count) + ") x " + span_text(res.period) + " is " +
+                         span_text(conv.exact_ns) +
+                         ", which cannot be converted to a whole number of milliseconds without rounding: use a "
+                         "step count that equals whole milliseconds, or specify after_ms");
+            return AfterStepsResolution::Error;
+        }
+    }
+    }
+    return AfterStepsResolution::Error;
+}
+
 void Reader::read_steps(const YamlNode& node, std::optional<InheritedTiming> first_timing, bool* aborted)
 {
     if (!node.is_sequence() || node.sequence_items.empty())
@@ -1065,6 +1332,9 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
             }
         }
     }
+    only_with("after_steps",
+              !isTemplate && (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave),
+              "set, ramp and wave");
     only_with("timeout_ms", !isTemplate && step.kind == StepKind::WaitUntil, "wait_until");
     only_with("within_ms", !isTemplate && (step.kind == StepKind::Expect || step.kind == StepKind::ExpectCan),
               "expect and expect_can");
@@ -1099,12 +1369,35 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     std::optional<std::int64_t> time; // as far as it is known before the run
     const bool hasAt = nodes.count("at_ms") > 0;
     const bool hasAfter = nodes.count("after_ms") > 0;
+    const bool hasAfterSteps = nodes.count("after_steps") > 0;
+    const int timeKeyCount = (hasAt ? 1 : 0) + (hasAfter ? 1 : 0) + (hasAfterSteps ? 1 : 0);
     bool validCallTime = true;
-    if (hasAt && hasAfter)
+    bool unverifiedAfterSteps = false;
+    if (timeKeyCount > 1)
     {
-        error_at("value", *nodes.at("after_ms"),
-                 "the step has at_ms and after_ms: give it one time, at_ms (the virtual time) or after_ms (from the "
-                 "end of the step before it)");
+        if (hasAt && hasAfter && !hasAfterSteps)
+        {
+            error_at("value", *nodes.at("after_ms"),
+                     "the step has at_ms and after_ms: give it one time, at_ms (the virtual time) or after_ms (from the "
+                     "end of the step before it)");
+        }
+        else if (hasAt && hasAfter && hasAfterSteps)
+        {
+            error_at("value", *nodes.at("after_steps"),
+                     "the step has at_ms, after_ms and after_steps: give it one time, at_ms, after_ms or after_steps");
+        }
+        else if (hasAt && hasAfterSteps)
+        {
+            error_at("value", *nodes.at("after_steps"),
+                     "the step has at_ms and after_steps: give it one time, at_ms (the virtual time) or after_steps "
+                     "(ECU steps from the end of the step before it)");
+        }
+        else
+        {
+            error_at("value", *nodes.at("after_steps"),
+                     "the step has after_ms and after_steps: give it one time, after_ms or after_steps (from the end "
+                     "of the step before it)");
+        }
         validCallTime = false;
     }
     else if (hasAt)
@@ -1135,12 +1428,38 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                              "): when that step ends is not known before the run; give this step after_ms (from the "
                              "end of the step before it) instead" +
                              templateHint);
+                validCallTime = false;
             }
-            validCallTime = false;
+            else if (timeline_.unverified_after_steps)
+            {
+                const std::int64_t minPrev =
+                    saturating_add_i64(timeline_.min_end_ms, inherited ? inherited->after_ms : 0);
+                if (*ownAt < minPrev)
+                {
+                    error_at("scenario-time", atNode,
+                             "at_ms is " + std::to_string(*ownAt) + ", before the end of the step before it (" +
+                                 std::to_string(minPrev) +
+                                 " ms): the steps run in the order of the file, and time does not go back; reorder the "
+                                 "steps or raise at_ms" +
+                                 templateHint);
+                    validCallTime = false;
+                }
+                else
+                {
+                    step.at_ms = ownAt;
+                    time = *ownAt;
+                    timeline_.end_known = true;
+                    timeline_.unverified_after_steps = false;
+                }
+            }
+            else
+            {
+                validCallTime = false;
+            }
         }
         else
         {
-            const std::int64_t prevEnd = timeline_.end_ms + (inherited ? inherited->after_ms : 0);
+            const std::int64_t prevEnd = saturating_add_i64(timeline_.end_ms, inherited ? inherited->after_ms : 0);
             if (*ownAt < prevEnd)
             {
                 error_at("scenario-time", atNode,
@@ -1167,9 +1486,37 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                               "milliseconds of virtual time from the end of the step before it")
                            .value_or(0);
         }
+        else if (hasAfterSteps)
+        {
+            const YamlNode& afterStepsNode = *nodes.at("after_steps");
+            if (const auto count = after_steps_count(afterStepsNode))
+            {
+                const AfterStepsResolution res =
+                    resolve_after_steps_delay(afterStepsNode, *count, *nodes.at(action), ownAfter);
+                if (res == AfterStepsResolution::Unverified && *count > 0)
+                {
+                    unverifiedAfterSteps = true;
+                    if (timeline_.end_known)
+                    {
+                        timeline_.end_known = false;
+                        timeline_.unverified_after_steps = true;
+                    }
+                }
+                else if (res == AfterStepsResolution::Error)
+                {
+                    timeline_.end_known = false;
+                    timeline_.unverified_after_steps = false;
+                }
+            }
+            else
+            {
+                timeline_.end_known = false;
+                timeline_.unverified_after_steps = false;
+            }
+        }
         if (inherited && inherited->at_ms)
         {
-            step.at_ms = *inherited->at_ms + ownAfter;
+            step.at_ms = saturating_add_i64(*inherited->at_ms, ownAfter);
             if (timeline_.end_known)
             {
                 time = *step.at_ms;
@@ -1177,10 +1524,10 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         }
         else
         {
-            step.after_ms = (inherited ? inherited->after_ms : 0) + ownAfter;
+            step.after_ms = saturating_add_i64(inherited ? inherited->after_ms : 0, ownAfter);
             if (timeline_.end_known)
             {
-                time = timeline_.end_ms + step.after_ms;
+                time = saturating_add_i64(timeline_.end_ms, step.after_ms);
             }
         }
     }
@@ -1290,8 +1637,16 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         }
     }
     // The latest and earliest times this step can end.
-    timeline_.min_end_ms = (time ? *time : timeline_.min_end_ms + step.after_ms) + length;
-    timeline_.latest_ms = (time ? *time : timeline_.latest_ms + step.after_ms) + length + step.within_ms.value_or(0);
+    const std::int64_t minBase =
+        time ? *time
+             : (inherited && inherited->at_ms ? std::max(timeline_.min_end_ms, *inherited->at_ms)
+                                              : saturating_add_i64(timeline_.min_end_ms, step.after_ms));
+    const std::int64_t latestBase =
+        time ? *time
+             : (inherited && inherited->at_ms ? std::max(timeline_.latest_ms, *inherited->at_ms)
+                                              : saturating_add_i64(timeline_.latest_ms, step.after_ms));
+    timeline_.min_end_ms = saturating_add_i64(minBase, length);
+    timeline_.latest_ms = saturating_add_i64(saturating_add_i64(latestBase, length), step.within_ms.value_or(0));
     if (timeline_.latest_ms > config::kMaxMillis && !timeline_.too_long)
     {
         timeline_.too_long = true;
@@ -1303,20 +1658,28 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     }
     if (step.waits() || step.kind == StepKind::WaitUntil || step.kind == StepKind::ExpectCan)
     {
-        if (timeline_.end_known)
+        if (timeline_.end_known || timeline_.wait_line == 0)
         {
             timeline_.wait_file = current_file();
             timeline_.wait_line = line;
         }
         timeline_.end_known = false;
+        timeline_.unverified_after_steps = false;
     }
     else if (time)
     {
-        timeline_.end_ms = *time + length;
+        timeline_.end_ms = saturating_add_i64(*time, length);
     }
     if (step.skipped.empty())
     {
         note_lines(step, state, time);
+    }
+    if (unverifiedAfterSteps)
+    {
+        timeline_.same_time_reads.clear();
+        timeline_.same_time_warned.clear();
+        timeline_.same_time_at.reset();
+        timeline_.same_time_active = false;
     }
     check_same_time_order(step, time, length);
     scenario_.steps.push_back(std::move(step));

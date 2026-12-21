@@ -189,6 +189,7 @@ steps:
 | `name` | どれでも | 手順につける任意の名前です。実行結果や失敗メッセージに表示します。空文字や空白のみ、および制御文字は書けません。文字列内で `${name}` のパラメーター展開が使えます。 |
 | `at_ms` | どれでも | 手順の時刻です（仮想時間、ミリ秒、0 以上）。 |
 | `after_ms` | どれでも | 手順の時刻を、前の手順が終わった時刻からのミリ秒（0 以上）で書きます。 |
+| `after_steps` | `set`、`ramp`、`wave` | 手順の時刻を、前の手順の予定終了時刻からの対象 ECU ステップ数（0 以上の整数、`n × P` の固定ミリ秒遅延へ変換）で書きます。`at_ms`・`after_ms` と同時指定できません（[時刻](#時刻)）。 |
 | `params` | `template` | テンプレートが宣言した `parameters` へ渡す引数（`名前: 値`）です。 |
 | `timeout_ms: <ms>` | `wait_until`（必須） | この間に条件が成り立たなければ、失敗です。 |
 | `within_ms: <ms>` | `expect`、`expect_can`（必須） | `expect` では `[T, T + within_ms]` の間に 1 度でも成り立てば成功です。`expect_can` では一致する CAN・J1939 メッセージを待つ両端含む仮想時刻区間 `[T, T + within_ms]` を指定します。どちらも成功した時点で次の手順へ進みます。 |
@@ -196,7 +197,7 @@ steps:
 | `expect: { <変数>: <条件>, ... }` | `ramp`、`wave` | 動かしている間ずっと（手順の時刻から終わりまで）、条件が成り立つことを確認します。 |
 | `undersampled: ok` | `wave`、`dither` | その手順の波形が ECU のステップより細かくても、照合で指摘しません。 |
 
-`at_ms` も `after_ms` もない手順は、`after_ms: 0` と同じです。待つ手順（`wait_until`、`within_ms` つきの `expect`、`expect_can`）より後ろには `at_ms` を書けません（`check` が `[scenario-time]` で拒否するため、`after_ms` を使ってください。[時刻](#時刻) を参照）。
+`at_ms`、`after_ms`、`after_steps` のいずれもない手順は、`after_ms: 0` と同じです。`at_ms`、`after_ms`、`after_steps` は同時指定できません。待つ手順（`wait_until`、`within_ms` つきの `expect`、`expect_can`）より後ろには `at_ms` を書けません（`check` が `[scenario-time]` で拒否するため、`after_ms` または `after_steps` を使ってください。[時刻](#時刻) を参照）。
 
 `within_ms` の区間は、その手順の時刻 `T` を起点とする `[T, T + within_ms]` です。`at_ms` のない連続した手順は前の手順の終了時刻（`after_ms: 0`）から始まるため、待ち区間は同じ `T` を起点にせず直列に積み上がります。
 
@@ -318,7 +319,9 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 
 ## 時刻
 
-手順の時刻 T は、`at_ms` か、前の手順が終わった時刻 + `after_ms` です。最初の手順の前の「終わった時刻」は 0 です。`--allow-scenarios` の実行中に `run_scenario` で開始する動的シナリオでは、シナリオ内の相対入力時刻（`at_ms`、`end_ms`、`dither` の位相）は動的開始時刻 `start_ms`（ガードされた controller ステップ `P` の後の `P + time_step_ms` 以降で、`time_step_ms` と非スキップ手順または `inputs` が使う participant 周期の最小公倍数に整合する最初の共通ステップ境界）を基準とし、出力の時刻（`start_ms`、`over_at_ms`、`steps[].start_ms` / `steps[].at_ms` / `steps[].end_ms`）は絶対仮想時刻になります（`over_at_ms` は開始前失敗時は `null`、開始後は `>= start_ms` です）。
+手順の時刻 T は、`at_ms` か、前の手順の予定終了時刻 + `after_ms`（または書き込み先の一意な周期 `P` による `after_steps` × `P`）です。最初の手順の前の「終わった時刻」は 0 です。`--allow-scenarios` の実行中に `run_scenario` で開始する動的シナリオでは、シナリオ内の相対入力時刻（`at_ms`、`end_ms`、`dither` の位相）は動的開始時刻 `start_ms`（ガードされた controller ステップ `P` の後の `P + time_step_ms` 以降で、`time_step_ms` と非スキップ手順または `inputs` が使う participant 周期の最小公倍数に整合する最初の共通ステップ境界）を基準とし、出力の時刻（`start_ms`、`over_at_ms`、`steps[].start_ms` / `steps[].at_ms` / `steps[].end_ms`）は絶対仮想時刻になります（`over_at_ms` は開始前失敗時は `null`、開始後は `>= start_ms` です）。
+
+**`after_steps` の固定遅延への変換**: `set`、`ramp`、`wave` の手順（テンプレート内を含む）では、`after_steps: n`（0 以上の整数、`${param}` 対応）は変数解決後に書き込み先 ECU の実効周期 `P` を取得し、`n × P` の固定ミリ秒遅延として直前の手順の予定終了時刻に加算します（`after_ms` と同じ基準を用い、ECU 別の時計・前回書き込みの実適用時刻・ACK 待ちは持ちません）。たとえば 10 ms 周期 ECU へ `at_ms: 3` で ON を書き込んだ場合（要求 3 ms・反映 10 ms）、続く `after_steps: 1` の OFF は要求 13 ms・反映 20 ms になり、20 ms 周期 ECU なら要求 23 ms・反映 40 ms になります。別周期の ECU へ切り替えるときは新しい手順の書き込み先の周期 `P` を使い、前の ECU の実行完了は保証しません。`ramp`/`wave` の横に `expect` を並べた場合、周期 `P` は書き込み先（`ramp`/`wave`）だけで決まります。1 手順に異なる周期の書き込み先が混在する場合、対象周期が不明な場合（機種で除外された participant など）、`n × P` が整数ミリ秒に正確に収まらない場合、または乗算が上限（1000000000000 ms）を超える場合は、`time_step_ms` や仮の 1 ms へフォールバックせず `scenario-time` で拒否します（記述済み participant 上の明示的な `absent: true` 変数で周期が一意に既知の場合は、既知長スキップの時刻計算を維持します）。設定ファイルなしの `check --scenario-only` では構文・型・範囲・手順種別・同時指定を検証し、未解決の `after_steps` を注記（`scenario-after-steps-unverified`）として報告します。
 
 | 手順 | 終わる時刻 | 実行の前にわかるか |
 |---|---|---|
@@ -336,7 +339,7 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 
 待つ手順が P + タイムステップで終わるのは、次の理由です。ランチャーは、時刻 t のサンプルを、その次の controller のステップ P で確実に持っています。次の手順の書き込みが間に合う最初の時刻が P + タイムステップなので、そこを終わりとします。例では、回転数が 1700 になったサンプルが 330 ms、P が 335 ms、終わりが 340 ms です。
 
-そのため、待つ手順より後ろには `at_ms` を書けません（`after_ms` で書きます）。時刻が戻る `at_ms` もエラーです。
+そのため、待つ手順より後ろには `at_ms` を書けません（`after_ms`、または `set`/`ramp`/`wave` では `after_steps` で書きます）。時刻が戻る `at_ms` もエラーです。
 
 締切の境界など正確な仮想時間の間隔をテストするときは、`wait_until` ではなく固定の `at_ms` と（`within_ms` なしの）`expect` を組み合わせます。
 
@@ -1394,7 +1397,8 @@ failed: 5 errors, 0 warnings, 0 notes
 | `scenario-param` | エラー | `${name}` に値がない、テンプレート呼び出し引数が `type`・`values`・必須指定に違反している、または `${...}` がキー・変数名・`template` パス・許可されない部分文字列にある（シナリオにない名前の `--param` は、引数のエラー `usage`）。 |
 | `scenario-template-file`、`scenario-template-cycle`、`scenario-template-depth`、`scenario-template-steps` | エラー | テンプレートファイルが読めないかシナリオディレクトリ外へ出る（`scenario-template-file`）、循環呼び出しになる（`scenario-template-cycle`）、入れ子深さ 16 を超える（`scenario-template-depth`）、または展開後の手順数が 10,000 を超える（`scenario-template-steps`）。 |
 | `scenario-variant` | エラー | シナリオの `only`（または `cases.<名前>.only` との積集合）に選んだ機種がない、`cases.<名前>.only` との積集合が空、または `only` の名前が設定ファイルの機種にない。 |
-| `scenario-time` | エラー | `at_ms` が前の手順の終わりより前、待つ手順より後ろに `at_ms` がある、`end_ms` が手順の終わりうる最も早い時刻より前、または手順の時間を合計すると時刻の上限（1000000000000 ms）を超える。 |
+| `scenario-time` | エラー | `at_ms` が前の手順の終わりより前、待つ手順より後ろに `at_ms` がある、`end_ms` が手順の終わりうる最も早い時刻より前、手順の時間を合計すると時刻の上限（1000000000000 ms）を超える、または `after_steps` で対象周期の混在・周期不明・整数ミリ秒へ変換できない `n × P`・乗算オーバーフロー（`n × P > 1000000000000 ms`）がある。 |
+| `scenario-after-steps-unverified` | 注記 | 設定ファイルなしの単独照合（`check --scenario-only`）では対象 ECU の周期が不明なため、`after_steps` をミリ秒遅延へ変換せず未照合として報告する。`--strict` では失敗しない。周期と時刻の検証には `check <config> --scenario <file>` を実行する。 |
 | `scenario-wave-undersampled`、`scenario-wave-duty` | 警告 | `wave` か `dither` が相手の ECU のステップより細かい（[ECU のステップより細かい波形](#ecu-のステップより細かい波形)）。integer の入力に、振幅が 0.5 より小さい `dither` も `scenario-wave-undersampled` です（下）。 |
 | `scenario-wave-coarse`、`scenario-wave-not-checked` | 注記 | 同じ節にあります。 |
 | `scenario-dither-range` | 警告 | `dither` が入力を範囲の外へ出すかもしれない（文面からの見積もり。下）。 |

@@ -142,7 +142,7 @@
     "steps": {
       "type": "array",
       "minItems": 1,
-      "description": "What to do, in order. A step does one thing (set, ramp, wave, dither, wait_until, expect, expect_can or template) at its time: at_ms, or after_ms from the end of the step before it (without either: after_ms: 0). A ramp or a wave may have an expect beside it, which must be true all through it.",
+      "description": "What to do, in order. A step does one thing (set, ramp, wave, dither, wait_until, expect, expect_can or template) at its time: at_ms, after_ms, or (for set, ramp and wave) after_steps from the end of the step before it (without any of them: after_ms: 0). A ramp or a wave may have an expect beside it, which must be true all through it.",
       "items": { "$ref": "#/definitions/step" }
     }
   },
@@ -150,8 +150,12 @@
     "step": {
       "type": "object",
       "not": {
-        "required": ["at_ms", "after_ms"],
-        "description": "A step has one time: at_ms or after_ms, not both."
+        "anyOf": [
+          { "required": ["at_ms", "after_ms"] },
+          { "required": ["at_ms", "after_steps"] },
+          { "required": ["after_ms", "after_steps"] }
+        ],
+        "description": "A step has at most one time key: at_ms, after_ms, or after_steps."
       },
       "oneOf": [
         { "$ref": "#/definitions/step_set" },
@@ -178,6 +182,7 @@
         "name": { "$ref": "#/definitions/step_name" },
         "at_ms": { "$ref": "#/definitions/at_ms" },
         "after_ms": { "$ref": "#/definitions/after_ms" },
+        "after_steps": { "$ref": "#/definitions/after_steps" },
         "set": {
           "type": "object",
           "minProperties": 1,
@@ -196,6 +201,7 @@
         "name": { "$ref": "#/definitions/step_name" },
         "at_ms": { "$ref": "#/definitions/at_ms" },
         "after_ms": { "$ref": "#/definitions/after_ms" },
+        "after_steps": { "$ref": "#/definitions/after_steps" },
         "ramp": {
           "type": "object",
           "minProperties": 1,
@@ -237,6 +243,7 @@
         "name": { "$ref": "#/definitions/step_name" },
         "at_ms": { "$ref": "#/definitions/at_ms" },
         "after_ms": { "$ref": "#/definitions/after_ms" },
+        "after_steps": { "$ref": "#/definitions/after_steps" },
         "wave": {
           "type": "object",
           "minProperties": 1,
@@ -891,6 +898,13 @@
       "default": 0,
       "anyOf": [
         { "type": "integer", "minimum": 0, "maximum": 1000000000000 },
+        { "$ref": "#/definitions/parameter" }
+      ]
+    },
+    "after_steps": {
+      "description": "The time of the step, as a non-negative integer count of the target ECU's steps after the planned end of the step before it (converted to a fixed delay n x P using the write targets' unique period P). Allowed on set, ramp, and wave steps only; mutually exclusive with at_ms and after_ms.",
+      "anyOf": [
+        { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
         { "$ref": "#/definitions/parameter" }
       ]
     },
