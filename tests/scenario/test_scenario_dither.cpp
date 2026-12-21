@@ -264,10 +264,14 @@ TEST_CASE(scenario_dither_write_that_is_refused_says_the_input_only_if_it_is_kno
 {
     const std::string head = kDitherHead + "inputs:\n"
                                            "  Body.level: { dither: { square: { amplitude: 2, period_ms: 100, phase_deg: 180 } } }\n";
-    const std::string steps = "steps:\n"
-                              "  - set: { Body.level: 99, Body.ratio: 0.5 }\n"
-                              "  - at_ms: 100\n"
-                              "    expect: { Body.level: 97 }\n";
+    const std::string legalSteps = "steps:\n"
+                                   "  - set: { Body.level: 90, Body.ratio: 0.5 }\n"
+                                   "  - at_ms: 100\n"
+                                   "    expect: { Body.level: 88 }\n";
+    const std::string overflowSteps = "steps:\n"
+                                      "  - set: { Body.level: 99, Body.ratio: 0.5 }\n"
+                                      "  - at_ms: 100\n"
+                                      "    expect: { Body.level: 97 }\n";
     const auto failure = [](const ScenarioRun& run) {
         // (Of the step that failed, whichever it is: the first that was not decided.)
         for (const ScenarioStepRun& step : run.steps)
@@ -279,8 +283,8 @@ TEST_CASE(scenario_dither_write_that_is_refused_says_the_input_only_if_it_is_kno
         }
         return std::string("no step failed\n");
     };
-    // The write of 50 ms is 101, beyond the range, but the agent has no room for the command:
-    // that is what the message says, not the range (lowering the amplitude would not help).
+    // 1. A legal write (92 at 50 ms) that reaches the agent, which has no room (Busy):
+    //    reports the Busy status/reason, not range (lowering amplitude would not help).
     {
         World world;
         world.refuse = [](const std::string& peer, SimTime at) -> std::optional<control::TargetResult> {
@@ -290,11 +294,11 @@ TEST_CASE(scenario_dither_write_that_is_refused_says_the_input_only_if_it_is_kno
             }
             return std::nullopt;
         };
-        check_text(failure(world.run(read(head + steps))),
-                   "scenario-write: the dither of Body.level (line 3) wrote 101 at 50 ms, and participant 'Body' did not take the write: "
+        check_text(failure(world.run(read(head + legalSteps))),
+                   "scenario-write: the dither of Body.level (line 3) wrote 92 at 50 ms, and participant 'Body' did not take the write: "
                    "the ECU's agent had too many commands waiting (the peer has too many commands in flight)\n");
     }
-    // A value within the range that the agent refuses for a reason of its own: status and reason.
+    // 2. A value within the range that the agent refuses for a reason of its own: status and reason.
     {
         World world;
         world.refuse = [](const std::string& peer, SimTime at) -> std::optional<control::TargetResult> {
@@ -304,19 +308,50 @@ TEST_CASE(scenario_dither_write_that_is_refused_says_the_input_only_if_it_is_kno
             }
             return std::nullopt;
         };
-        check_text(failure(world.run(read(head + steps))),
+        check_text(failure(world.run(read(head + overflowSteps))),
                    "scenario-write: the dither of Body.level (line 3) wrote 97 at 10 ms, and participant 'Body' did not take the write: "
                    "the ECU's agent refused it (level: the simulation has ended)\n");
     }
-    // Two dithered inputs of Body in one command, and the agent says which one it refuses (the
-    // result points at its position in the command): that input and its range, though it is the
-    // second of the command.
+    // 3. Known integer declared-range violation (Body.level = 101 at 50 ms) in a 2-write grid
+    //    command: stopped BEFORE sending or recording ANY item of that command.
     {
+        const Scenario s = read(head + "  Body.ratio: { dither: { square: { amplitude: 0.1, period_ms: 20 } } }\n" + overflowSteps);
         World world;
-        const ScenarioRun run = world.run(read(head + "  Body.ratio: { dither: { square: { amplitude: 0.1, period_ms: 20 } } }\n" + steps));
-        check_text(failure(run), "scenario-write: the dither of Body.level (line 3) wrote 101 at 50 ms, above its range 0 to 100 (level: out of "
-                                 "range): lower its amplitude, or keep the value further from the end of the range; the dither of 1 other "
-                                 "input of that participant was in the same command; none of the 2 writes of that command was applied\n");
+        TimelineRecord record(s);
+        world.record = &record;
+        const ScenarioRun run = world.run(s);
+        check_text(failure(run),
+                   "scenario-write: the dither of Body.level (line 3) at 50 ms: combined value 101 is above its range 0 to 100; "
+                   "command not sent (none of the 2 writes in this command was sent)\n");
+        // Neither Body.level nor Body.ratio was sent at 50 ms, and neither was recorded at 50 ms.
+        CHECK(written_to(world, "Body.level", 60ms).find("@50>") == std::string::npos);
+        CHECK(written_to(world, "Body.ratio", 60ms).find("@50>") == std::string::npos);
+        for (const auto& sr : record.series())
+        {
+            for (const auto& pt : sr.written)
+            {
+                CHECK(pt.at < SimTime{} + 50ms);
+            }
+        }
+    }
+    // 4. Two dithered inputs of Body in one command reaching the agent (Real Body.ratio out of
+    //    range at 50 ms while Integer Body.level is legal), and the agent points at Body.ratio:
+    //    names Body.ratio, its range, the sibling input, and that none of the 2 writes was applied.
+    {
+        const std::string realHead =
+            kDitherHead + "inputs:\n"
+                          "  Body.level: { dither: { square: { amplitude: 2, period_ms: 20 } } }\n"
+                          "  Body.ratio: { dither: { square: { amplitude: 0.1, period_ms: 100, phase_deg: 180 } } }\n"
+                          "steps:\n"
+                          "  - set: { Body.level: 50, Body.ratio: 0.95 }\n"
+                          "  - at_ms: 100\n"
+                          "    expect: { Body.level: 52 }\n";
+        World world;
+        const ScenarioRun run = world.run(read(realHead));
+        check_text(failure(run),
+                   "scenario-write: the dither of Body.ratio (line 4) wrote 1.05 at 50 ms, above its range 0 to 1 (ratio: out of "
+                   "range): lower its amplitude, or keep the value further from the end of the range; the dither of 1 other "
+                   "input of that participant was in the same command; none of the 2 writes of that command was applied\n");
     }
 }
 
@@ -662,26 +697,65 @@ TEST_CASE(scenario_dither_writes_of_no_step_do_not_decide_a_step)
 
 TEST_CASE(scenario_dither_range_warning_matches_inherited_around_and_lag_end_value)
 {
-    const auto findings = [](const std::string& text) { return lines(read_scenario(kDitherHead + text, catalog()).findings); };
-    // Inherited around wave warns identically to explicit around.
-    const std::string explicitWave = findings(
-        "inputs:\n  Door.level: { dither: { square: { amplitude: 3, period_ms: 80 } } }\n"
-        "steps:\n  - set: { Door.level: 7 }\n"
-        "  - wave: { Door.level: { sine: { amplitude: 5, period_ms: 80 }, around: 7, for_ms: 80 } }\n");
-    const std::string inheritedWave = findings(
-        "inputs:\n  Door.level: { dither: { square: { amplitude: 3, period_ms: 80 } } }\n"
-        "steps:\n  - set: { Door.level: 7 }\n"
-        "  - wave: { Door.level: { sine: { amplitude: 5, period_ms: 80 }, for_ms: 80 } }\n");
-    check_text(inheritedWave, explicitWave);
-    CHECK(inheritedWave.find("W 3 scenario-dither-range:") != std::string::npos);
-    // Lag with settle: false stops around 87.8 (safely inside 0..100 with amplitude 2): no false warning.
-    check_text(findings("inputs:\n  Body.level: { dither: { triangle: { amplitude: 2, period_ms: 80 } } }\n"
-                        "steps:\n  - wave: { Body.level: { lag: { from: 10, to: 100, tau_ms: 20 }, for_ms: 40 } }\n"),
-               "");
-    // Lag with settle: true reaches 100 -> warns accurately.
-    const std::string settledWarn = findings(
-        "inputs:\n  Body.level: { dither: { triangle: { amplitude: 2, period_ms: 80 } } }\n"
-        "steps:\n  - wave: { Body.level: { lag: { from: 10, to: 100, tau_ms: 20, settle: true }, for_ms: 40 } }\n");
-    CHECK(settledWarn.find("W 3 scenario-dither-range:") != std::string::npos);
-    CHECK(settledWarn.find("on the 100 of line 5") != std::string::npos);
+    // Plan D: check_dithers() is warning-only (scenario-dither-range, estimate from text), emits
+    // at most one range warning per dither, and does not simulate lag/motion end values in Reader.
+    // Lag settle: false (ends ~87.8, inside 0..100 with amp 2) warns from text on to=100 yet
+    // passes at runtime; settle: true (ends at 100 -> 102) fails at runtime before sending 102.
+    {
+        const ScenarioRead rFalse = read_scenario(
+            kDitherHead + "inputs:\n  Body.level: { dither: { triangle: { amplitude: 2, period_ms: 80 } } }\n"
+                          "steps:\n  - wave: { Body.level: { lag: { from: 10, to: 100, tau_ms: 20 }, for_ms: 40 } }\n",
+            catalog());
+        CHECK(rFalse.scenario.has_value());
+        CHECK_EQ(rFalse.findings.size(), std::size_t{1});
+        CHECK(rFalse.findings[0].severity == Severity::Warning && rFalse.findings[0].code == "scenario-dither-range");
+        CHECK(rFalse.findings[0].message.find("This is an estimate from the text") != std::string::npos);
+        World wFalse;
+        CHECK(wFalse.run(*rFalse.scenario).status == ScenarioStatus::Passed);
+
+        const ScenarioRead rTrue = read_scenario(
+            kDitherHead + "inputs:\n  Body.level: { dither: { triangle: { amplitude: 2, period_ms: 80, phase_deg: 90 } } }\n"
+                          "steps:\n  - wave: { Body.level: { lag: { from: 10, to: 100, tau_ms: 20, settle: true }, for_ms: 80 } }\n",
+            catalog());
+        CHECK(rTrue.scenario.has_value());
+        CHECK_EQ(rTrue.findings.size(), std::size_t{1});
+        CHECK(rTrue.findings[0].severity == Severity::Warning && rTrue.findings[0].code == "scenario-dither-range");
+        World wTrue;
+        const ScenarioRun runTrue = wTrue.run(*rTrue.scenario);
+        CHECK(runTrue.status == ScenarioStatus::Failed);
+        CHECK(runTrue.steps[0].code == "scenario-write");
+        CHECK(runTrue.steps[0].message.find("command not sent") != std::string::npos);
+        CHECK(written_to(wTrue, "Body.level", 100ms).find("@80>") == std::string::npos);
+    }
+    // Integer waveform int32_t dither risk is warning-only (scenario-dither-range, stating it is
+    // an estimate) and deduplicated to one warning per dither even when declared range is also hit.
+    {
+        ScenarioCatalog cat = catalog();
+        control::VariableInfo wide;
+        wide.name = "wide";
+        wide.type = control::ValueType::Integer;
+        wide.causality = control::Causality::Input;
+        wide.min = 0.0;
+        cat[0].variables.push_back(wide);
+
+        const ScenarioRead r = read_scenario(
+            kDitherHead + "inputs:\n  Body.wide: { dither: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                          "steps:\n  - set: { Body.wide: 0 }\n"
+                          "  - set: { Body.wide: 2147483647 }\n"
+                          "  - set: { Body.wide: 9007199254740993 }\n",
+            cat);
+        CHECK(r.scenario.has_value());
+        std::size_t rangeWarnings = 0;
+        for (const Finding& f : r.findings)
+        {
+            CHECK(f.severity != Severity::Error);
+            if (f.code == "scenario-dither-range")
+            {
+                ++rangeWarnings;
+                CHECK(f.message.find("This is an estimate from the text") != std::string::npos);
+                CHECK(f.message.find("-2147483648 to 2147483647") != std::string::npos);
+            }
+        }
+        CHECK_EQ(rangeWarnings, std::size_t{1});
+    }
 }

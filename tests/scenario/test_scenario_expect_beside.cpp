@@ -158,10 +158,11 @@ TEST_CASE(scenario_expect_beside_a_motion_decides_the_step_with_its_writes)
 
 TEST_CASE(scenario_expect_beside_a_wave_fails_with_what_the_launcher_learns_first)
 {
-    // The wave around 90 writes 102 for 110 ms, which the agent refuses at once (out of range);
-    // the expect is already false at 100 ms. With a tick of 10 ms the write for 110 ms goes out
-    // (and is refused) at 100 ms, before the sample of 100 ms is looked at (at 110 ms); with a
-    // tick of 5 ms that sample is looked at first, at 105 ms.
+    // The wave around 90 produces 102 for 110 ms, which the pre-send validation gate catches
+    // before sending (above Body.level's declared range 0 to 100); the expect is already false at
+    // 100 ms. With a tick of 10 ms the write for 110 ms is prepared (and rejected) at 100 ms,
+    // before the sample of 100 ms is looked at (at 110 ms); with a tick of 5 ms that sample is
+    // looked at first, at 105 ms.
     const auto run = [](SimDuration tick) {
         return one_result(read(kHead + "  - set: { Body.level: 90 }\n"
                                        "  - at_ms: 100\n"
@@ -171,12 +172,31 @@ TEST_CASE(scenario_expect_beside_a_wave_fails_with_what_the_launcher_learns_firs
     };
     check_text(run(10ms), "failed over=100\n"
                           "3 passed start=0 at=0 end=0\n"
-                          "4 failed start=100 at=110 end=200 scenario-write: the write for 110 ms was not taken by participant "
-                          "'Body': the ECU's agent refused it (level: out of range)\n");
+                          "4 failed start=100 at=110 end=200 scenario-write: Body.level at 110 ms: waveform value 102 is above its "
+                          "range 0 to 100; command not sent\n");
     check_text(run(5ms), "failed over=105\n"
                          "3 passed start=0 at=0 end=0\n"
                          "4 failed start=100 at=100 end=200 scenario-failed: not true during the wave (from 100 ms to 200 ms): at "
                          "100 ms Body.level le 80, but it was 90 (its sample of 100 ms)\n");
+    // The same ordering holds when the write reaches the agent and the agent refuses it at once
+    // (Real variable Body.ratio exceeding 0..1 at runtime with inherited around).
+    const auto runAgentRefusal = [](SimDuration tick) {
+        return one_result(read(kHead + "  - set: { Body.ratio: 0.9 }\n"
+                                       "  - at_ms: 100\n"
+                                       "    wave: { Body.ratio: { sine: { amplitude: 0.2, period_ms: 100 }, for_ms: 100 } }\n"
+                                       "    expect: { Body.ratio: { le: 0.8 } }\n"),
+                          [tick](World& w) { w.tick = tick; });
+    };
+    check_text(runAgentRefusal(10ms),
+               "failed over=100\n"
+               "3 passed start=0 at=0 end=0\n"
+               "4 failed start=100 at=110 end=200 scenario-write: the write for 110 ms was not taken by participant "
+               "'Body': the ECU's agent refused it (ratio: out of range)\n");
+    check_text(runAgentRefusal(5ms),
+               "failed over=105\n"
+               "3 passed start=0 at=0 end=0\n"
+               "4 failed start=100 at=100 end=200 scenario-failed: not true during the wave (from 100 ms to 200 ms): at "
+               "100 ms Body.ratio le 0.8, but it was 0.9 (its sample of 100 ms)\n");
     // A variable of the expect without a link fails the step as a read, not as a write.
     World alone;
     alone.ecus.pop_back();
