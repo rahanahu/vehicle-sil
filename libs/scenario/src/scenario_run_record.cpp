@@ -39,6 +39,8 @@ void ScenarioEngine::begin_failing_tail(SimTime at)
     // Suppress all further scenario writes, motions, dithers, and condition evaluations.
     to_send_.clear();
     motions_.clear();
+    lines_->placed.clear();
+    lines_->active_motions.clear();
     sent_.clear();
     watches_.clear();
     can_watches_.clear();

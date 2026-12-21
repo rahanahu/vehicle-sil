@@ -547,7 +547,6 @@ private:
         /// Per write, once sent: what the record named its point (TimelineRecord::written()).
         std::vector<std::optional<std::uint64_t>> sent{};
         std::optional<std::size_t> motion{}; ///< of motions_: its value is worked out when it is sent
-        bool motion_last = false;            ///< the motion's end value
         /// A dither step's one write: its values (of the inputs that have one) are worked out
         /// when it is sent. It may have none, and is then decided at `judge` all the same.
         bool dither = false;
@@ -567,7 +566,6 @@ private:
         SimTime from_time{};
         SimDuration period{};
         std::int64_t next = 0; ///< the next write is at from_time + next * period (or the end)
-        bool done = false;
     };
 
     void bind_peers(const std::vector<EnginePeer>& peers);

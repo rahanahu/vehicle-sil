@@ -335,8 +335,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time)
             const std::int64_t end = to_ns(time) + over;
             lastApplied = std::max(lastApplied, SimTime{} + SimDuration((end + motion.period.count() - 1) / motion.period.count() *
                                                                         motion.period.count()));
+            const std::size_t motion_index = motions_.size();
             motions_.push_back(std::move(motion));
             lines_->placed.emplace_back();
+            lines_->active_motions.push_back(motion_index);
             longest = std::max(longest, r.length_ms);
         }
         run_.steps[index].end = time + std::chrono::milliseconds(longest);
