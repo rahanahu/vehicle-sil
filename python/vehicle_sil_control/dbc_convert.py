@@ -38,59 +38,72 @@ _MAX_J1939_LENGTH = 1785
 
 _NUM_PAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _DEC_SCI_RE = re.compile(
-    r"^[+-]?(?:(?P<int>\d+)(?:\.(?P<frac>\d*))?|\.(?P<frac2>\d+))(?:[eE](?P<exp>[+-]?\d+))?$"
+    r"^[+-]?(?:(?P<int>\d+)(?:\.(?P<frac>\d*))?|\.(?P<frac2>\d+))(?:[eE](?P<exp>[+-]?\d+))?$",
+    re.ASCII,
 )
 _MAX_SAFE_DECIMAL_EXP = 1_000_000
 
 _BO_RE = re.compile(
-    r"^BO_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\d+)\s+(\S+)\s*$"
+    r"^BO_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\d+)\s+(\S+)\s*$",
+    re.ASCII,
 )
 _SG_RE = re.compile(
     r"^SG_\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+([mM][0-9]*[mM]?|[mM]))?\s*:\s*"
     r"(\d+)\s*\|\s*(\d+)\s*@\s*([01])\s*([+-])\s*"
     r"\(\s*(" + _NUM_PAT + r")\s*,\s*(" + _NUM_PAT + r")\s*\)\s*"
     r"\[\s*(" + _NUM_PAT + r")\s*\|\s*(" + _NUM_PAT + r")\s*\]\s*"
-    r'"((?:[^"\\]|\\.)*)"\s*(.*)$'
+    r'"((?:[^"\\]|\\.)*)"\s*(.*)$',
+    re.DOTALL | re.ASCII,
 )
 _NS_HEADER_RE = re.compile(
-    r"^NS_\s*:(?:\s*$|\s+[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s*$)"
+    r"^NS_\s*:\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*\s*)?$",
+    re.ASCII,
 )
-_NS_SYMBOL_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*$")
-_IDENT_AT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_UINT_AT_RE = re.compile(r"[0-9]+")
+_NS_SYMBOL_LINE_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*$",
+    re.ASCII,
+)
+_IDENT_AT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
+_UINT_AT_RE = re.compile(r"[0-9]+", re.ASCII)
 _ASCII_WS = " \t\r\n\v\f"
 _MAX_U64 = (1 << 64) - 1
 _SG_MUL_VAL_RE = re.compile(
-    r"^SG_MUL_VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"^SG_MUL_VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.ASCII,
 )
 _VAL_HEADER_RE = re.compile(
-    r"^VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*);\s*$", re.DOTALL
+    r"^VAL_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*);\s*$",
+    re.DOTALL | re.ASCII,
 )
-_VAL_ITEM_RE = re.compile(r'(-?\d+)\s+"((?:[^"\\]|\\.)*)"')
+_VAL_ITEM_RE = re.compile(r'(-?\d+)\s+"((?:[^"\\]|\\.)*)"', re.DOTALL | re.ASCII)
 _CM_BO_RE = re.compile(
-    r'^CM_\s+BO_\s+(\d+)\s+"((?:[^"\\]|\\.)*)"\s*;\s*$', re.DOTALL
+    r'^CM_\s+BO_\s+(\d+)\s+"((?:[^"\\]|\\.)*)"\s*;\s*$',
+    re.DOTALL | re.ASCII,
 )
 _CM_SG_RE = re.compile(
     r'^CM_\s+SG_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+"((?:[^"\\]|\\.)*)"\s*;\s*$',
-    re.DOTALL,
+    re.DOTALL | re.ASCII,
 )
 _BA_GLOBAL_STR_RE = re.compile(
-    r'^BA_\s+"([^"]+)"\s+"((?:[^"\\]|\\.)*)"\s*;\s*$', re.DOTALL
+    r'^BA_\s+"([^"]+)"\s+"((?:[^"\\]|\\.)*)"\s*;\s*$',
+    re.DOTALL | re.ASCII,
 )
 _BA_DEF_DEF_STR_RE = re.compile(
-    r'^BA_DEF_DEF_\s+"([^"]+)"\s+"((?:[^"\\]|\\.)*)"\s*;\s*$', re.DOTALL
+    r'^BA_DEF_DEF_\s+"([^"]+)"\s+"((?:[^"\\]|\\.)*)"\s*;\s*$',
+    re.DOTALL | re.ASCII,
 )
 _BA_BO_INT_RE = re.compile(
-    r'^BA_\s+"([^"]+)"\s+BO_\s+(\d+)\s+(-?\d+)\s*;\s*$'
+    r'^BA_\s+"([^"]+)"\s+BO_\s+(\d+)\s+(-?\d+)\s*;\s*$',
+    re.ASCII,
 )
 _BA_BO_STR_RE = re.compile(
-    r'^BA_\s+"([^"]+)"\s+BO_\s+(\d+)\s+"((?:[^"\\]|\\.)*)"\s*;\s*$', re.DOTALL
+    r'^BA_\s+"([^"]+)"\s+BO_\s+(\d+)\s+"((?:[^"\\]|\\.)*)"\s*;\s*$',
+    re.DOTALL | re.ASCII,
 )
 _BA_SG_INT_RE = re.compile(
-    r'^BA_\s+"([^"]+)"\s+SG_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+(-?\d+)\s*;\s*$'
+    r'^BA_\s+"([^"]+)"\s+SG_\s+(\d+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+(-?\d+)\s*;\s*$',
+    re.ASCII,
 )
-_QUOTED_AT_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-_INT_AT_RE = re.compile(r"-?[0-9]+")
 
 
 class CanCodecError(ValueError):
@@ -241,9 +254,13 @@ def _bit_positions(start_bit: int, length: int, byte_order: Literal["little", "b
     return positions
 
 
-def _iter_dbc_statements(text: str) -> list[tuple[int, str]]:
+def _iter_dbc_statements(text: str) -> tuple[list[tuple[int, str]], int | None]:
     """Split DBC text into logical statements while keeping multi-line quoted strings together
-    and separating semicolon-terminated statements on the same line."""
+    and separating semicolon-terminated statements on the same line.
+
+    Returns `(statements, unterminated_quote_line)` where `unterminated_quote_line` is set if a
+    quoted string remains unclosed at EOF.
+    """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
     out: list[tuple[int, str]] = []
@@ -309,9 +326,11 @@ def _iter_dbc_statements(text: str) -> list[tuple[int, str]]:
             if not in_quote:
                 flush_stmt()
 
+    if in_quote:
+        return out, start_line
     if has_buf:
         out.append((start_line, "".join(parts)))
-    return out
+    return out, None
 
 
 def _skip_ascii_ws(text: str, pos: int) -> int:
@@ -321,157 +340,85 @@ def _skip_ascii_ws(text: str, pos: int) -> int:
     return pos
 
 
-def _match_standalone_keyword(text: str, pos: int, kw: str) -> int | None:
-    m = _IDENT_AT_RE.match(text, pos)
-    if m is not None and m.group(0) == kw:
-        return m.end()
-    return None
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
 
 
-def _find_trailing_sig_valtype_after_sg(stmt: str, after_unit_pos: int) -> int | None:
+def _is_ident_start(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_"
+
+
+def _is_ident_char(ch: str) -> bool:
+    return _is_ident_start(ch) or _is_ascii_digit(ch)
+
+
+def _find_trailing_sig_valtype(
+    statements: list[tuple[int, str]],
+    idx: int,
+    scan_from: int,
+    allow_bare_before_semi: bool,
+) -> tuple[int, int] | None:
+    """Quote-aware O(len(stmt)) scan for a trailing `SIG_VALTYPE_` declaration glued onto another statement.
+
+    Returns `(pos_after_keyword, line_offset)` or `None`. Mirrors C++ `find_trailing_sig_valtype`.
+    """
+    stmt = statements[idx][1]
     n = len(stmt)
-    pos = _skip_ascii_ws(stmt, after_unit_pos)
-    if pos >= n:
-        return None
-    after_kw = _match_standalone_keyword(stmt, pos, "SIG_VALTYPE_")
-    if after_kw is not None:
-        probe = _skip_ascii_ws(stmt, after_kw)
-        if probe < n and stmt[probe] != ",":
-            return after_kw
-    while pos < n and stmt[pos] not in _ASCII_WS and stmt[pos] != ",":
-        pos += 1
-    while True:
-        pos = _skip_ascii_ws(stmt, pos)
-        if pos >= n or stmt[pos] != ",":
-            break
-        pos = _skip_ascii_ws(stmt, pos + 1)
-        while pos < n and stmt[pos] not in _ASCII_WS and stmt[pos] != ",":
+    line_offset = stmt.count("\n", 0, min(scan_from, n))
+
+    pos = scan_from
+    while pos < n:
+        ch = stmt[pos]
+        if ch == '"':
             pos += 1
-    pos = _skip_ascii_ws(stmt, pos)
-    if pos < n:
-        return _match_standalone_keyword(stmt, pos, "SIG_VALTYPE_")
+            while pos < n:
+                q = stmt[pos]
+                if q == "\\" and pos + 1 < n:
+                    if stmt[pos + 1] == "\n":
+                        line_offset += 1
+                    pos += 2
+                    continue
+                if q == "\n":
+                    line_offset += 1
+                pos += 1
+                if q == '"':
+                    break
+            continue
+        if ch == "\n":
+            line_offset += 1
+            pos += 1
+            continue
+        if _is_ident_start(ch):
+            start = pos
+            pos += 1
+            while pos < n and _is_ident_char(stmt[pos]):
+                pos += 1
+            if stmt[start:pos] != "SIG_VALTYPE_":
+                continue
+            p = _skip_ascii_ws(stmt, pos)
+            is_decl = False
+            if p < n:
+                nxt = stmt[p]
+                if _is_ascii_digit(nxt):
+                    p2 = p
+                    while p2 < n and _is_ascii_digit(stmt[p2]):
+                        p2 += 1
+                    p2 = _skip_ascii_ws(stmt, p2)
+                    # Distinguish `BA_ "Attr" BU_ SIG_VALTYPE_ 1;` from `... SIG_VALTYPE_ 256 V : 1;`.
+                    is_decl = p2 == n or stmt[p2] != ";"
+                elif nxt == ":":
+                    is_decl = True
+                elif nxt == ";" and not allow_bare_before_semi:
+                    is_decl = True
+            elif idx + 1 < len(statements):
+                next_stmt = statements[idx + 1][1]
+                if next_stmt and _is_ascii_digit(next_stmt[0]):
+                    is_decl = True
+            if is_decl:
+                return pos, line_offset
+            continue
+        pos += 1
     return None
-
-
-def _find_trailing_sig_valtype_after_semicolon_stmt(stmt: str, keyword: str) -> int | None:
-    """Detect a trailing `SIG_VALTYPE_` on the same line after a statement missing `;`."""
-    n = len(stmt)
-    pos = _skip_ascii_ws(stmt, len(keyword))
-    if pos >= n:
-        return None
-
-    def check_at(p: int) -> int | None:
-        p = _skip_ascii_ws(stmt, p)
-        if p < n and stmt[p] == ";":
-            return None
-        if p < n:
-            return _match_standalone_keyword(stmt, p, "SIG_VALTYPE_")
-        return None
-
-    if keyword == "CM_":
-        if stmt[pos] == '"':
-            mq = _QUOTED_AT_RE.match(stmt, pos)
-            return check_at(mq.end()) if mq else None
-        tok_end = pos
-        while tok_end < n and stmt[tok_end] not in _ASCII_WS:
-            tok_end += 1
-        target = stmt[pos:tok_end]
-        pos = _skip_ascii_ws(stmt, tok_end)
-        if target == "BO_":
-            mu = _UINT_AT_RE.match(stmt, pos)
-            if not mu:
-                return None
-            pos = _skip_ascii_ws(stmt, mu.end())
-            mq = _QUOTED_AT_RE.match(stmt, pos)
-            return check_at(mq.end()) if mq else None
-        if target == "SG_":
-            mu = _UINT_AT_RE.match(stmt, pos)
-            if not mu:
-                return None
-            pos = _skip_ascii_ws(stmt, mu.end())
-            mi = _IDENT_AT_RE.match(stmt, pos)
-            if not mi:
-                return None
-            pos = _skip_ascii_ws(stmt, mi.end())
-            mq = _QUOTED_AT_RE.match(stmt, pos)
-            return check_at(mq.end()) if mq else None
-        if target in ("BU_", "EV_"):
-            mi = _IDENT_AT_RE.match(stmt, pos)
-            if not mi:
-                return None
-            pos = _skip_ascii_ws(stmt, mi.end())
-            mq = _QUOTED_AT_RE.match(stmt, pos)
-            return check_at(mq.end()) if mq else None
-        return None
-
-    if keyword == "BA_DEF_DEF_":
-        m1 = _QUOTED_AT_RE.match(stmt, pos)
-        if not m1:
-            return None
-        pos = _skip_ascii_ws(stmt, m1.end())
-        m2 = _QUOTED_AT_RE.match(stmt, pos)
-        return check_at(m2.end()) if m2 else None
-
-    if keyword == "BA_":
-        m1 = _QUOTED_AT_RE.match(stmt, pos)
-        if not m1:
-            return None
-        pos = _skip_ascii_ws(stmt, m1.end())
-        if pos >= n:
-            return None
-        if stmt[pos] == '"':
-            m2 = _QUOTED_AT_RE.match(stmt, pos)
-            return check_at(m2.end()) if m2 else None
-        tok_end = pos
-        while tok_end < n and stmt[tok_end] not in _ASCII_WS:
-            tok_end += 1
-        target = stmt[pos:tok_end]
-        pos = _skip_ascii_ws(stmt, tok_end)
-        if target == "BO_":
-            mu = _UINT_AT_RE.match(stmt, pos)
-            if not mu:
-                return None
-            pos = _skip_ascii_ws(stmt, mu.end())
-            if pos >= n:
-                return None
-            mv = _QUOTED_AT_RE.match(stmt, pos) if stmt[pos] == '"' else _INT_AT_RE.match(stmt, pos)
-            return check_at(mv.end()) if mv else None
-        if target == "SG_":
-            mu = _UINT_AT_RE.match(stmt, pos)
-            if not mu:
-                return None
-            pos = _skip_ascii_ws(stmt, mu.end())
-            mi = _IDENT_AT_RE.match(stmt, pos)
-            if not mi:
-                return None
-            pos = _skip_ascii_ws(stmt, mi.end())
-            mv = _INT_AT_RE.match(stmt, pos)
-            return check_at(mv.end()) if mv else None
-        return None
-
-    return None
-
-
-def _find_trailing_sig_valtype_in_val(stmt: str, body_start: int) -> int | None:
-    n = len(stmt)
-    pos = body_start
-    while True:
-        pos = _skip_ascii_ws(stmt, pos)
-        if pos >= n or stmt[pos] == ";":
-            return None
-        after_kw = _match_standalone_keyword(stmt, pos, "SIG_VALTYPE_")
-        if after_kw is not None:
-            return after_kw
-        mi = _INT_AT_RE.match(stmt, pos)
-        if mi is None:
-            return None
-        next_pos = _skip_ascii_ws(stmt, mi.end())
-        if next_pos == mi.end():
-            return None
-        mq = _QUOTED_AT_RE.match(stmt, next_pos)
-        if mq is None:
-            return None
-        pos = mq.end()
 
 
 def _parse_sig_valtype_declaration(
@@ -542,10 +489,7 @@ def _parse_sig_valtype_declaration(
     skip_ws_across()
     if pos >= len(text) or text[pos] != ";":
         raise syntax_err("missing ';' terminator")
-    pos = _skip_ascii_ws(text, pos + 1)
-    if pos < len(text):
-        raise syntax_err("unexpected trailing tokens after ';'")
-
+    # `_iter_dbc_statements` splits immediately after every `;` outside quotes, so no tokens remain.
     pending_valtype.append((start_line, raw_id, sig_name, val_type))
     return idx
 
@@ -604,7 +548,14 @@ def dbc_to_codec_json(
     if text.startswith("\ufeff"):
         text = text[1:]
 
-    statements = _iter_dbc_statements(text)
+    statements, unterminated_quote_line = _iter_dbc_statements(text)
+    if unterminated_quote_line is not None:
+        raise CanCodecDbcError(
+            f"{filename}:{unterminated_quote_line}: unterminated quoted string",
+            filename=filename,
+            line=unterminated_quote_line,
+            reason="syntax-error",
+        )
     messages: list[_DbcMessage] = []
     by_raw_id: dict[int, _DbcMessage] = {}
     seen_names: set[str] = set()
@@ -638,19 +589,22 @@ def dbc_to_codec_json(
                 continue
             in_ns_block = False
 
+        m_kw = _IDENT_AT_RE.match(stmt, 0)
+        keyword = m_kw.group(0) if m_kw is not None else ""
+        kw_end = m_kw.end() if m_kw is not None else 0
+        kw_word_boundary = m_kw is not None and (kw_end == len(stmt) or stmt[kw_end] in _ASCII_WS)
+
         # Recognize `SIG_VALTYPE_` as a standalone identifier at declaration position even if
         # immediately followed by `;` or `:` (e.g. `SIG_VALTYPE_;`, `SIG_VALTYPE_: 1;`), while
         # ignoring identifier substrings such as `MY_SIG_VALTYPE_` or `SIG_VALTYPE_2`.
-        after_svt = _match_standalone_keyword(stmt, 0, "SIG_VALTYPE_")
-        if after_svt is not None:
+        if keyword == "SIG_VALTYPE_":
             current_msg = None
             skipping_independent = False
-            idx = _parse_sig_valtype_declaration(statements, idx, after_svt, line_no, filename, pending_valtype)
+            idx = _parse_sig_valtype_declaration(statements, idx, kw_end, line_no, filename, pending_valtype)
             idx += 1
             continue
 
-        keyword = stmt.split(None, 1)[0]
-        if keyword == "BO_":
+        if kw_word_boundary and keyword == "BO_":
             m = _BO_RE.match(stmt)
             if not m:
                 raise CanCodecDbcError(
@@ -720,8 +674,18 @@ def dbc_to_codec_json(
             idx += 1
             continue
 
-        if keyword == "SG_":
+        if kw_word_boundary and keyword == "SG_":
             if skipping_independent:
+                scan_pos = _skip_ascii_ws(stmt, kw_end)
+                m_orphan = _IDENT_AT_RE.match(stmt, scan_pos)
+                if m_orphan is not None:
+                    scan_pos = m_orphan.end()
+                trailing = _find_trailing_sig_valtype(statements, idx, scan_pos, False)
+                if trailing is not None:
+                    skipping_independent = False
+                    idx = _parse_sig_valtype_declaration(
+                        statements, idx, trailing[0], line_no + trailing[1], filename, pending_valtype
+                    )
                 idx += 1
                 continue
             if current_msg is None:
@@ -804,11 +768,13 @@ def dbc_to_codec_json(
                     unit=unit,
                 )
             )
-            trailing_svt = _find_trailing_sig_valtype_after_sg(stmt, m.end(11) + 1)
-            if trailing_svt is not None:
+            trailing = _find_trailing_sig_valtype(statements, idx, m.end(11) + 1, False)
+            if trailing is not None:
                 current_msg = None
                 skipping_independent = False
-                idx = _parse_sig_valtype_declaration(statements, idx, trailing_svt, line_no, filename, pending_valtype)
+                idx = _parse_sig_valtype_declaration(
+                    statements, idx, trailing[0], line_no + trailing[1], filename, pending_valtype
+                )
             idx += 1
             continue
 
@@ -816,10 +782,17 @@ def dbc_to_codec_json(
         current_msg = None
         skipping_independent = False
 
-        if keyword == "SG_MUL_VAL_":
+        if kw_word_boundary and keyword == "SG_MUL_VAL_":
             m = _SG_MUL_VAL_RE.match(stmt)
             if m:
-                pending_mul_val.append((line_no, int(m.group(1), 10), m.group(2)))
+                raw_id = int(m.group(1), 10)
+                pending_mul_val.append((line_no, raw_id, m.group(2)))
+                if raw_id == _INDEPENDENT_SIG_MSG_ID:
+                    trailing = _find_trailing_sig_valtype(statements, idx, m.end(), True)
+                    if trailing is not None:
+                        idx = _parse_sig_valtype_declaration(
+                            statements, idx, trailing[0], line_no + trailing[1], filename, pending_valtype
+                        )
             else:
                 raise CanCodecDbcError(
                     f"{filename}:{line_no}: extended DBC multiplexing (SG_MUL_VAL_) is not supported in v0.10.0; "
@@ -831,32 +804,28 @@ def dbc_to_codec_json(
             idx += 1
             continue
 
-        if keyword == "VAL_":
-            m = _VAL_HEADER_RE.match(stmt)
-            if m:
-                trailing_svt = _find_trailing_sig_valtype_in_val(stmt, m.start(3))
-                if trailing_svt is not None:
-                    idx = _parse_sig_valtype_declaration(
-                        statements, idx, trailing_svt, line_no, filename, pending_valtype
-                    )
-                else:
-                    pending_val.append((line_no, int(m.group(1), 10), m.group(2), m.group(3)))
-            else:
-                pos = _skip_ascii_ws(stmt, len("VAL_"))
-                mu = _UINT_AT_RE.match(stmt, pos)
-                if mu is not None:
-                    pos = _skip_ascii_ws(stmt, mu.end())
-                    mi = _IDENT_AT_RE.match(stmt, pos)
-                    if mi is not None and _skip_ascii_ws(stmt, mi.end()) > mi.end():
-                        trailing_svt = _find_trailing_sig_valtype_in_val(stmt, _skip_ascii_ws(stmt, mi.end()))
-                        if trailing_svt is not None:
+        if kw_word_boundary and keyword == "VAL_":
+            pos = _skip_ascii_ws(stmt, kw_end)
+            mu = _UINT_AT_RE.match(stmt, pos) if pos > kw_end else None
+            if mu is not None:
+                pos2 = _skip_ascii_ws(stmt, mu.end())
+                mi = _IDENT_AT_RE.match(stmt, pos2) if pos2 > mu.end() else None
+                if mi is not None:
+                    body_start = _skip_ascii_ws(stmt, mi.end())
+                    if body_start > mi.end():
+                        trailing = _find_trailing_sig_valtype(statements, idx, body_start, True)
+                        if trailing is not None:
                             idx = _parse_sig_valtype_declaration(
-                                statements, idx, trailing_svt, line_no, filename, pending_valtype
+                                statements, idx, trailing[0], line_no + trailing[1], filename, pending_valtype
                             )
-            idx += 1
-            continue
-
-        if keyword == "CM_":
+                            idx += 1
+                            continue
+                        m = _VAL_HEADER_RE.match(stmt)
+                        if m:
+                            pending_val.append((line_no, int(m.group(1), 10), m.group(2), m.group(3)))
+                        idx += 1
+                        continue
+        elif kw_word_boundary and keyword == "CM_":
             m_bo = _CM_BO_RE.match(stmt)
             if m_bo:
                 pending_cm_bo.append((int(m_bo.group(1), 10), _unescape_dbc_string(m_bo.group(2))))
@@ -867,27 +836,14 @@ def dbc_to_codec_json(
                 pending_cm_sg.append((int(m_sg.group(1), 10), m_sg.group(2), _unescape_dbc_string(m_sg.group(3))))
                 idx += 1
                 continue
-            trailing_svt = _find_trailing_sig_valtype_after_semicolon_stmt(stmt, "CM_")
-            if trailing_svt is not None:
-                idx = _parse_sig_valtype_declaration(statements, idx, trailing_svt, line_no, filename, pending_valtype)
-            idx += 1
-            continue
-
-        if keyword == "BA_DEF_DEF_":
+        elif kw_word_boundary and keyword == "BA_DEF_DEF_":
             m = _BA_DEF_DEF_STR_RE.match(stmt)
             if m:
                 if m.group(1) == "ProtocolType":
                     protocol_type_default = _unescape_dbc_string(m.group(2))
-            else:
-                trailing_svt = _find_trailing_sig_valtype_after_semicolon_stmt(stmt, "BA_DEF_DEF_")
-                if trailing_svt is not None:
-                    idx = _parse_sig_valtype_declaration(
-                        statements, idx, trailing_svt, line_no, filename, pending_valtype
-                    )
-            idx += 1
-            continue
-
-        if keyword == "BA_":
+                idx += 1
+                continue
+        elif kw_word_boundary and keyword == "BA_":
             m_g = _BA_GLOBAL_STR_RE.match(stmt)
             if m_g:
                 if m_g.group(1) == "ProtocolType":
@@ -912,67 +868,15 @@ def dbc_to_codec_json(
                     pending_spn.append((line_no, int(m_si.group(2), 10), m_si.group(3), int(m_si.group(4), 10)))
                 idx += 1
                 continue
-            trailing_svt = _find_trailing_sig_valtype_after_semicolon_stmt(stmt, "BA_")
-            if trailing_svt is not None:
-                idx = _parse_sig_valtype_declaration(statements, idx, trailing_svt, line_no, filename, pending_valtype)
-            idx += 1
-            continue
 
-        if keyword == "VERSION":
-            pos = _skip_ascii_ws(stmt, len("VERSION"))
-            mq = _QUOTED_AT_RE.match(stmt, pos)
-            if mq is not None:
-                pos = _skip_ascii_ws(stmt, mq.end())
-                trailing_svt = _match_standalone_keyword(stmt, pos, "SIG_VALTYPE_")
-                if trailing_svt is not None:
-                    idx = _parse_sig_valtype_declaration(
-                        statements, idx, trailing_svt, line_no, filename, pending_valtype
-                    )
-            idx += 1
-            continue
-
-        if keyword in ("BS_:", "BS_"):
-            pos = len(keyword)
-            if keyword == "BS_":
-                pos = _skip_ascii_ws(stmt, pos)
-                if pos >= len(stmt) or stmt[pos] != ":":
-                    idx += 1
-                    continue
-                pos += 1
-            while pos < len(stmt) and (stmt[pos] in _ASCII_WS or stmt[pos].isdigit() or stmt[pos] in ":,"):
-                pos += 1
-            trailing_svt = _match_standalone_keyword(stmt, pos, "SIG_VALTYPE_")
-            if trailing_svt is not None:
-                idx = _parse_sig_valtype_declaration(statements, idx, trailing_svt, line_no, filename, pending_valtype)
-            idx += 1
-            continue
-
-        if keyword in ("BU_:", "BU_", "NS_:", "NS_"):
-            pos = len(keyword)
-            if keyword in ("BU_", "NS_"):
-                pos = _skip_ascii_ws(stmt, pos)
-                if pos >= len(stmt) or stmt[pos] != ":":
-                    idx += 1
-                    continue
-                pos += 1
-            while True:
-                pos = _skip_ascii_ws(stmt, pos)
-                if pos >= len(stmt):
-                    break
-                mi = _IDENT_AT_RE.match(stmt, pos)
-                if mi is None:
-                    break
-                pos = mi.end()
-                if mi.group(0) == "SIG_VALTYPE_":
-                    probe = _skip_ascii_ws(stmt, pos)
-                    if probe < len(stmt):
-                        idx = _parse_sig_valtype_declaration(
-                            statements, idx, pos, line_no, filename, pending_valtype
-                        )
-                        break
-            idx += 1
-            continue
-
+        # Unified quote-aware fallback for `VERSION`, `BS_:`, `BU_:`, non-header `NS_:`,
+        # unknown keywords, and semicolon-less / partial statements that may carry a trailing `SIG_VALTYPE_`.
+        allow_bare_before_semi = keyword not in ("VERSION", "BS_", "BU_", "NS_")
+        trailing = _find_trailing_sig_valtype(statements, idx, 0, allow_bare_before_semi)
+        if trailing is not None:
+            idx = _parse_sig_valtype_declaration(
+                statements, idx, trailing[0], line_no + trailing[1], filename, pending_valtype
+            )
         idx += 1
 
     # Reject any SG_MUL_VAL_ extended multiplexing declarations with explicit message/signal names.
@@ -1248,7 +1152,7 @@ def dbc_file_to_codec_json(
     p = pathlib.Path(path)
     raw = p.read_bytes()
     try:
-        text = raw.decode("utf-8-sig")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError:
         try:
             text = raw.decode("cp1252")

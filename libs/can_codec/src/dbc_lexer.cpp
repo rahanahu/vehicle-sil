@@ -499,9 +499,10 @@ bool check_end_semicolon(Cursor& c) noexcept
     return c.eof();
 }
 
-std::vector<Statement> iter_dbc_statements(std::string_view text)
+LexResult iter_dbc_statements(std::string_view text)
 {
-    std::vector<Statement> out;
+    LexResult result{};
+    auto& out = result.statements;
     std::string buf;
     std::size_t start_line = 1;
     bool in_quote = false;
@@ -635,11 +636,15 @@ std::vector<Statement> iter_dbc_statements(std::string_view text)
         }
     }
 
-    if (has_buf)
+    if (in_quote)
+    {
+        result.unterminated_quote_line = start_line;
+    }
+    else if (has_buf)
     {
         out.push_back(Statement{start_line, std::move(buf)});
     }
-    return out;
+    return result;
 }
 
 } // namespace vehicle_sil::can_codec::detail

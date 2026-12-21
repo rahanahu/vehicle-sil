@@ -700,6 +700,168 @@
       "mode": "auto",
       "dbc": "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n SG_ Orphan : 0|32@1- (1,0) [0|0] \"\" Vector__XXX\nSIG_VALTYPE_ 3221225472 Orphan : 1\n",
       "expect": "error"
+    },
+    {
+      "id": "ns-tight-colon-and-bu-bare-node-named-sig-valtype",
+      "filename": "ns_tight_bu_node.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"\"\nNS_:CM_\n\tSIG_VALTYPE_\n\tSG_MUL_VAL_\nBS_:\nBU_: SIG_VALTYPE_ ECU2\nBO_ 256 M: 8 SIG_VALTYPE_\n SG_ SIG_VALTYPE_ : 0|16@1+ (1,0) [0|0] \"\" SIG_VALTYPE_, ECU2\nCM_ BU_ SIG_VALTYPE_ \"node doc\";\nCM_ SG_ 256 SIG_VALTYPE_ \"sig doc\";\nVAL_ 256 SIG_VALTYPE_ 0 \"Zero\" ;\nBA_ \"SPN\" SG_ 256 SIG_VALTYPE_ 190;\nBA_ \"Tag\" BU_ SIG_VALTYPE_ 1;\nBA_ \"Tag\" SG_ 256 SIG_VALTYPE_ \"hi\";\nBO_TX_BU_ 256 : SIG_VALTYPE_;\nSIG_GROUP_ 256 G 1 : SIG_VALTYPE_;\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "ns_tight_bu_node.dbc",
+        "messages": [
+          {
+            "name": "M",
+            "kind": "raw",
+            "can_id": 256,
+            "extended": false,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "SIG_VALTYPE_",
+                "start_bit": 0,
+                "length": 16,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "enum",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "0",
+                "unit": "",
+                "spn": 190,
+                "comment": "sig doc",
+                "enumerators": [
+                  { "name": "Zero", "value": "0" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "ns-tight-colon-starting-with-sig-valtype",
+      "filename": "ns_tight_svt.dbc",
+      "mode": "auto",
+      "dbc": "NS_:SIG_VALTYPE_\n\tSG_MUL_VAL_\nBS_:\nBU_: ECU1 SIG_VALTYPE_ ECU2\nBO_ 256 M: 8 ECU1\n SG_ V : 0|8@1+ (1,0) [0|0] \"\" ECU2\n",
+      "expect": "ok",
+      "expected": {
+        "schema_version": 1,
+        "source_name": "ns_tight_svt.dbc",
+        "messages": [
+          {
+            "name": "M",
+            "kind": "raw",
+            "can_id": 256,
+            "extended": false,
+            "length": 8,
+            "comment": "",
+            "signals": [
+              {
+                "name": "V",
+                "start_bit": 0,
+                "length": 8,
+                "byte_order": "little",
+                "signed": false,
+                "kind": "numeric",
+                "scale": 1.0,
+                "offset": 0.0,
+                "raw_min": "0",
+                "raw_max": "255",
+                "unit": "",
+                "comment": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "err-sig-valtype-after-tight-bs-baud",
+      "filename": "tight_bs.dbc",
+      "mode": "auto",
+      "dbc": "BS_:500:1,2 SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-after-tight-bu-and-ns",
+      "filename": "tight_bu.dbc",
+      "mode": "auto",
+      "dbc": "BU_:ECU SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-after-tight-ns-symbol",
+      "filename": "tight_ns.dbc",
+      "mode": "auto",
+      "dbc": "NS_:NS_DESC_ SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-after-independent-msg-sg",
+      "filename": "indep_sg_trailing.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n SG_ Orphan : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-after-tight-version-and-bsnl",
+      "filename": "version_bsnl.dbc",
+      "mode": "auto",
+      "dbc": "VERSION \"line1\\\nline2\" SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-after-ba-def-def-numeric-and-ba-big-int",
+      "filename": "ba_misc_trailing.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBA_DEF_DEF_ \"Cycle\" 100 SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-after-ba-sg-string-and-bigint",
+      "filename": "ba_sg_str_trailing.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBA_ \"Tag\" SG_ 256 V \"hi\" SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-after-ba-gt64-int",
+      "filename": "ba_gt64.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBA_ \"X\" BO_ 256 99999999999999999999999999 SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-eol-split-after-bu",
+      "filename": "bu_eol_split.dbc",
+      "mode": "auto",
+      "dbc": "BU_: ECU SIG_VALTYPE_\n 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sig-valtype-eol-split-after-sg",
+      "filename": "sg_eol_split.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" SIG_VALTYPE_\n 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-unterminated-quote-swallowing-sig-valtype",
+      "filename": "unclosed_quote.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nCM_ \"unclosed quote\nSIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-escaped-quote-typo-unterminated-at-eof",
+      "filename": "escaped_quote_eof.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nCM_ BO_ 256 \"foo\\\";\nSIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
     }
   ]
 }

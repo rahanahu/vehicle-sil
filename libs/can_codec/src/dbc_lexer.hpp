@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,6 +69,12 @@ struct Statement
     std::string text{};
 };
 
-[[nodiscard]] std::vector<Statement> iter_dbc_statements(std::string_view text);
+struct LexResult
+{
+    std::vector<Statement> statements{};
+    std::optional<std::size_t> unterminated_quote_line{};
+};
+
+[[nodiscard]] LexResult iter_dbc_statements(std::string_view text);
 
 } // namespace vehicle_sil::can_codec::detail

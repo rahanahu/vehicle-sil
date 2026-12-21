@@ -355,6 +355,59 @@ class TestDbcConvertStdlib(unittest.TestCase):
                 self.assertEqual(ctx_m.exception.line, 3)
                 self.assertIn("SIG_VALTYPE_", str(ctx_m.exception))
 
+        # Exact line reporting after multiline CM_ missing ';'.
+        cm_ml = (
+            'BO_ 256 M: 8 ECU\n'
+            ' SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            'CM_ BO_ 256 "line1\n'
+            'line2" SIG_VALTYPE_ 256 V : 1;\n'
+        )
+        with self.assertRaises(CanCodecDbcError) as ctx_ml:
+            dbc_to_codec_json(cm_ml, filename="cm_ml.dbc")
+        self.assertEqual((ctx_ml.exception.reason, ctx_ml.exception.line), ("float-signal-unsupported", 4))
+
+        # Unterminated quoted string at EOF rejected citing opening quote line.
+        unclosed = (
+            'BO_ 256 M: 8 ECU\n'
+            ' SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            'CM_ "unclosed quote\n'
+            'SIG_VALTYPE_ 256 V : 1;\n'
+        )
+        with self.assertRaises(CanCodecDbcError) as ctx_u:
+            dbc_to_codec_json(unclosed, filename="unclosed.dbc")
+        self.assertEqual((ctx_u.exception.reason, ctx_u.exception.line), ("syntax-error", 3))
+        self.assertIn("unterminated quoted string", str(ctx_u.exception))
+
+        # Double UTF-8 BOM, CP1252 non-ASCII digit, and NBSP parity with C++.
+        with tempfile.TemporaryDirectory() as tmp:
+            p_bom2 = pathlib.Path(tmp) / "double_bom.dbc"
+            p_bom2.write_bytes(
+                b"\xef\xbb\xbf\xef\xbb\xbfSIG_VALTYPE_ 256 V : 1;\n"
+                b'BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            )
+            with self.assertRaises(CanCodecDbcError) as ctx_b2:
+                dbc_file_to_codec_json(p_bom2)
+            self.assertEqual((ctx_b2.exception.reason, ctx_b2.exception.line), ("float-signal-unsupported", 1))
+
+            p_cp1252_bs = pathlib.Path(tmp) / "cp1252_bs.dbc"
+            p_cp1252_bs.write_bytes(
+                b"BS_: \xb2 SIG_VALTYPE_ 256 V : 1;\n"
+                b'BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            )
+            with self.assertRaises(CanCodecDbcError) as ctx_b1252:
+                dbc_file_to_codec_json(p_cp1252_bs)
+            self.assertEqual(ctx_b1252.exception.reason, "float-signal-unsupported")
+
+            # ASCII-only NS_ matching: NBSP (\xa0) is NOT treated as ASCII whitespace (matches C++).
+            p_nbsp = pathlib.Path(tmp) / "ns_nbsp.dbc"
+            p_nbsp.write_bytes(
+                b"NS_\xa0:\n\tSIG_VALTYPE_\nBS_:\n"
+                b'BO_ 256 M: 8 ECU\n SG_ V : 0|8@1+ (1,0) [0|0] "" ECU\n'
+            )
+            with self.assertRaises(CanCodecDbcError) as ctx_nbsp:
+                dbc_file_to_codec_json(p_nbsp)
+            self.assertEqual((ctx_nbsp.exception.reason, ctx_nbsp.exception.line), ("syntax-error", 2))
+
     def test_shared_dbc_corpus(self) -> None:
         import time
 

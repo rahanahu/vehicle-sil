@@ -809,6 +809,60 @@ TEST_CASE(dbc_sig_valtype_multiline_sameline_malformed_and_benign_contexts)
         CHECK(r.ok());
         CHECK_EQ(r.document->messages.size(), std::size_t{2});
     }
+
+    // Tight delimiters, independent-msg SG_, multiline CM_ exact line offset, >64-bit BA_,
+    // double UTF-8 BOM, CP1252 non-ASCII chars, and unterminated quotes at EOF.
+    {
+        const std::string cm_ml_missing_semi =
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+            "CM_ BO_ 256 \"line1\n"
+            "line2\" SIG_VALTYPE_ 256 V : 1;\n";
+        const auto r = parse_dbc_to_document(cm_ml_missing_semi, "cm_ml.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("cm_ml.dbc:4:") != std::string::npos);
+        CHECK(r.error.find("SIG_VALTYPE_ 1") != std::string::npos);
+        CHECK_EQ(r.diagnostics[0].line, std::size_t{4});
+    }
+    {
+        const std::string double_bom =
+            "\xEF\xBB\xBF\xEF\xBB\xBFSIG_VALTYPE_ 256 V : 1;\n"
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n";
+        const auto r = parse_dbc_to_document(double_bom, "double_bom.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("double_bom.dbc:1:") != std::string::npos);
+        CHECK(r.error.find("SIG_VALTYPE_ 1") != std::string::npos);
+    }
+    {
+        const std::string cp1252_bs =
+            "BS_: \xB2 SIG_VALTYPE_ 256 V : 1;\n"
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n";
+        const auto r = parse_dbc_to_document(cp1252_bs, "cp1252_bs.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("SIG_VALTYPE_ 1") != std::string::npos);
+    }
+    {
+        const std::string unclosed =
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+            "CM_ \"unclosed quote\n"
+            "SIG_VALTYPE_ 256 V : 1;\n";
+        const auto r = parse_dbc_to_document(unclosed, "unclosed.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("unclosed.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("unterminated quoted string") != std::string::npos);
+        CHECK_EQ(r.diagnostics[0].line, std::size_t{3});
+    }
+    {
+        const std::string indep_named_svt =
+            "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n"
+            " SG_ SIG_VALTYPE_ : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n"
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
+        CHECK(parse_dbc_to_document(indep_named_svt, "indep_svt_name.dbc").ok());
+    }
 }
 
 TEST_CASE(dbc_failed_parse_and_registration_preserve_registry_revision_and_allow_reload)
