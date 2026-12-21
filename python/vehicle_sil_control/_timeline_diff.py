@@ -28,8 +28,7 @@ if TYPE_CHECKING:
 _PathLike = Union[str, os.PathLike[str]]
 
 
-_EXACT_FLOAT_INT_LIMIT: int = 1 << 53
-_SAFE_MIXED_INT_LIMIT: int = 1 << 52
+_MAX_SAFE_INT: int = (1 << 53) - 1
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -42,16 +41,6 @@ def _is_finite_number(value: Any) -> bool:
     return isinstance(value, float) and math.isfinite(value)
 
 
-def _exact_diff_to_display(diff: Any) -> tuple[float | None, bool]:
-    try:
-        diff_f = float(diff)
-    except OverflowError:
-        return None, True
-    if not math.isfinite(diff_f):
-        return None, True
-    return diff_f, False
-
-
 def _values_close_exact(
     a: int | float,
     b: int | float,
@@ -59,15 +48,25 @@ def _values_close_exact(
     atol: float,
     rtol: float,
 ) -> tuple[bool, float | None, bool]:
-    """Exact arbitrary-precision comparison for precision-loss, boundary, or float-overflow cases."""
+    """Exact arbitrary-precision comparison when an integer operand exceeds IEEE-754 safe-int range."""
+    if a == b:
+        return True, 0.0, False
     from fractions import Fraction
 
     fa = Fraction(a)
     fb = Fraction(b)
     diff = abs(fb - fa)
-    if diff == 0:
-        return True, 0.0, False
-    diff_f, overflowed = _exact_diff_to_display(diff)
+    try:
+        diff_f: float | None = float(diff)
+    except OverflowError:
+        diff_f = None
+        overflowed = True
+    else:
+        if not math.isfinite(diff_f):
+            diff_f = None
+            overflowed = True
+        else:
+            overflowed = False
     if (math.isinf(atol) and atol > 0.0) or (math.isinf(rtol) and rtol > 0.0):
         return True, diff_f, overflowed
     tol = Fraction(atol)
@@ -75,28 +74,6 @@ def _values_close_exact(
         max_mag = abs(fa) if abs(fa) >= abs(fb) else abs(fb)
         tol += Fraction(rtol) * max_mag
     return diff <= tol, diff_f, overflowed
-
-
-def _int_values_close(a: int, b: int, *, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
-    if a == b:
-        return True, 0.0, False
-    diff_int = abs(b - a)
-    if rtol == 0.0:
-        is_close = True if (math.isinf(atol) and atol > 0.0) else diff_int <= atol
-        diff_f, overflowed = _exact_diff_to_display(diff_int)
-        return is_close, diff_f, overflowed
-    max_mag_int = abs(a) if abs(a) >= abs(b) else abs(b)
-    if diff_int <= _EXACT_FLOAT_INT_LIMIT and max_mag_int <= _EXACT_FLOAT_INT_LIMIT:
-        diff_f = float(diff_int)
-        max_f = float(max_mag_int)
-        tol = atol + rtol * max_f
-        if math.isinf(tol):
-            return True, diff_f, False
-        if diff_f < tol * (1.0 - 1e-12):
-            return True, diff_f, False
-        if tol > 0.0 and diff_f > tol * (1.0 + 1e-12):
-            return False, diff_f, False
-    return _values_close_exact(a, b, atol=atol, rtol=rtol)
 
 
 def _float_values_close(a: float, b: float, *, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
@@ -115,7 +92,11 @@ def _float_values_close(a: float, b: float, *, atol: float, rtol: float) -> tupl
 
 
 def _values_close(a: Any, b: Any, *, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
-    """Compare two values with ``atol``/``rtol`` without IEEE-754 overflow or int/float precision loss.
+    """Compare two values with ``atol``/``rtol`` without IEEE-754 overflow or large-int precision loss.
+
+    Finite floats and safe integers (``-(2**53 - 1) .. (2**53 - 1)``) share the standard
+    IEEE-754 float64 comparison path for representation invariance and TypeScript parity.
+    Only comparisons involving an integer with ``abs(n) > 2**53 - 1`` use exact arithmetic.
 
     Returns ``(is_close, abs_diff_or_none, overflowed)`` where ``abs_diff_or_none`` is
     always a finite ``float`` or ``None`` (never ``inf`` or ``nan``).
@@ -133,37 +114,27 @@ def _values_close(a: Any, b: Any, *, atol: float, rtol: float) -> tuple[bool, fl
             return bool(a == b), None, False
         return _float_values_close(a, b, atol=atol, rtol=rtol)
     if ta is int and tb is int:
-        return _int_values_close(a, b, atol=atol, rtol=rtol)
-    if _is_finite_number(a) and _is_finite_number(b):
-        if _is_strict_int(a) and _is_strict_int(b):
-            return _int_values_close(int(a), int(b), atol=atol, rtol=rtol)
-        if isinstance(a, float) and isinstance(b, float):
+        if -_MAX_SAFE_INT <= a <= _MAX_SAFE_INT and -_MAX_SAFE_INT <= b <= _MAX_SAFE_INT:
             return _float_values_close(float(a), float(b), atol=atol, rtol=rtol)
-        # Mixed strict int and finite float: normalize (n, f) for strict symmetry.
-        if _is_strict_int(a):
-            n = int(a)
-            f = float(b)
-        else:
-            n = int(b)
-            f = float(a)
-        if n == f:
-            return True, 0.0, False
-        if f.is_integer():
-            return _int_values_close(n, int(f), atol=atol, rtol=rtol)
-        # Non-integer finite float always satisfies abs(f) < 2**52; use float fast path when n is small
-        # and clearly away from the tolerance boundary.
-        if abs(n) < _SAFE_MIXED_INT_LIMIT:
-            fa = float(n)
-            diff = abs(f - fa)
-            max_mag = abs(fa) if abs(fa) >= abs(f) else abs(f)
-            tol = atol + rtol * max_mag
-            if math.isinf(tol):
-                return True, diff, False
-            if diff < tol * (1.0 - 1e-12):
-                return True, diff, False
-            if (tol > 0.0 or rtol == 0.0) and diff > tol * (1.0 + 1e-12):
-                return False, diff, False
-        return _values_close_exact(n, f, atol=atol, rtol=rtol)
+        return _values_close_exact(a, b, atol=atol, rtol=rtol)
+    if ta is int and tb is float:
+        if not math.isfinite(b):
+            return False, None, False
+        if -_MAX_SAFE_INT <= a <= _MAX_SAFE_INT:
+            return _float_values_close(float(a), b, atol=atol, rtol=rtol)
+        return _values_close_exact(a, b, atol=atol, rtol=rtol)
+    if ta is float and tb is int:
+        if not math.isfinite(a):
+            return False, None, False
+        if -_MAX_SAFE_INT <= b <= _MAX_SAFE_INT:
+            return _float_values_close(a, float(b), atol=atol, rtol=rtol)
+        return _values_close_exact(a, b, atol=atol, rtol=rtol)
+    if _is_finite_number(a) and _is_finite_number(b):
+        if (_is_strict_int(a) and abs(a) > _MAX_SAFE_INT) or (_is_strict_int(b) and abs(b) > _MAX_SAFE_INT):
+            na: int | float = int(a) if _is_strict_int(a) else float(a)
+            nb: int | float = int(b) if _is_strict_int(b) else float(b)
+            return _values_close_exact(na, nb, atol=atol, rtol=rtol)
+        return _float_values_close(float(a), float(b), atol=atol, rtol=rtol)
     return bool(a == b), None, False
 
 

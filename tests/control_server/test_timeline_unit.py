@@ -3308,12 +3308,143 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
             self.assertIn("events (0, recording state unknown):", w_unk.stdout)
             self.assertNotIn("events", w_no_ev.stdout)
 
+    def test_values_close_normal_range_float64_parity_and_representation_invariance(self) -> None:
+        from vehicle_sil_control._timeline_diff import _values_close
+
+        def _float64_oracle(a: float, b: float, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
+            """Independent IEEE-754 float64 oracle matching pre-fix Python and TypeScript diff.ts."""
+            fa = float(a)
+            fb = float(b)
+            diff = abs(fb - fa)
+            if math.isfinite(diff):
+                tol = atol + rtol * max(abs(fa), abs(fb))
+                return (True if math.isinf(tol) else diff <= tol), diff, False
+            half_diff = abs((fb * 0.5) - (fa * 0.5))
+            half_max = max(abs(fa * 0.5), abs(fb * 0.5))
+            half_tol = (atol * 0.5) + rtol * half_max
+            return (True if math.isinf(half_tol) else half_diff <= half_tol), None, True
+
+        def _assert_all_four_representations(a_int: int, b_int: int, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
+            exp = _float64_oracle(float(a_int), float(b_int), atol, rtol)
+            combos = (
+                ("int/int", a_int, b_int),
+                ("int/float", a_int, float(b_int)),
+                ("float/int", float(a_int), b_int),
+                ("float/float", float(a_int), float(b_int)),
+            )
+            for label, lhs, rhs in combos:
+                res_ab = _values_close(lhs, rhs, atol=atol, rtol=rtol)
+                res_ba = _values_close(rhs, lhs, atol=atol, rtol=rtol)
+                self.assertEqual(res_ab, res_ba, f"asymmetry ({label}) for ({lhs!r}, {rhs!r}, atol={atol}, rtol={rtol})")
+                self.assertEqual(res_ab, exp, f"float64 parity mismatch ({label}) for ({lhs!r}, {rhs!r}, atol={atol}, rtol={rtol})")
+            return exp
+
+        # Core X8-01 regression: exact rtol boundaries on normal safe integers must match float64 & TS.
+        self.assertEqual(_assert_all_four_representations(800, 776, 0.0, 0.03), (True, 24.0, False))
+        self.assertEqual(_assert_all_four_representations(-800, -776, 0.0, 0.03), (True, 24.0, False))
+        self.assertEqual(_assert_all_four_representations(100, 97, 0.0, 0.03), (True, 3.0, False))
+        self.assertEqual(_assert_all_four_representations(-100, -97, 0.0, 0.03), (True, 3.0, False))
+        self.assertEqual(_assert_all_four_representations(0, 0, 0.0, 0.03), (True, 0.0, False))
+
+        # 1..30% sweep: matches pre-fix Python & TypeScript mismatch set ([29] only) across all 4 representations.
+        mismatches_by_rep: dict[str, list[int]] = {"ii": [], "if": [], "fi": [], "ff": []}
+        for i in range(1, 31):
+            rtol = i / 100.0
+            a_i, b_i = 800, 800 - 8 * i
+            exp = _assert_all_four_representations(a_i, b_i, 0.0, rtol)
+            if not _values_close(a_i, b_i, atol=0.0, rtol=rtol)[0]:
+                mismatches_by_rep["ii"].append(i)
+            if not _values_close(a_i, float(b_i), atol=0.0, rtol=rtol)[0]:
+                mismatches_by_rep["if"].append(i)
+            if not _values_close(float(a_i), b_i, atol=0.0, rtol=rtol)[0]:
+                mismatches_by_rep["fi"].append(i)
+            if not _values_close(float(a_i), float(b_i), atol=0.0, rtol=rtol)[0]:
+                mismatches_by_rep["ff"].append(i)
+            self.assertEqual(exp[0], i != 29)
+        for rep, indices in mismatches_by_rep.items():
+            self.assertEqual(indices, [29], f"unexpected sweep mismatches for {rep}")
+
+        # Immediately below, at, and above tolerance boundary + math.nextafter() around tolerance.
+        for base, target, rtol in ((800, 776, 0.03), (100, 97, 0.03), (-800, -776, 0.03)):
+            _assert_all_four_representations(base, target, 0.0, math.nextafter(rtol, 0.0))
+            _assert_all_four_representations(base, target, 0.0, rtol)
+            _assert_all_four_representations(base, target, 0.0, math.nextafter(rtol, math.inf))
+            self.assertFalse(_values_close(base, target, atol=0.0, rtol=math.nextafter(rtol, 0.0))[0])
+            self.assertTrue(_values_close(base, target, atol=0.0, rtol=rtol)[0])
+            self.assertTrue(_values_close(base, target, atol=0.0, rtol=math.nextafter(rtol, math.inf))[0])
+        for a_i, b_i, atol in ((42, 45, 3.0), (-42, -45, 3.0), (0, 3, 3.0)):
+            self.assertFalse(_assert_all_four_representations(a_i, b_i, math.nextafter(atol, 0.0), 0.0)[0])
+            self.assertTrue(_assert_all_four_representations(a_i, b_i, atol, 0.0)[0])
+            self.assertTrue(_assert_all_four_representations(a_i, b_i, math.nextafter(atol, math.inf), 0.0)[0])
+
+        # Safe-int pairs whose difference exceeds 2**53 - 1 still use normal float64 parity & stay representation-invariant.
+        max_safe = (1 << 53) - 1
+        safe_large_diff_cases = (
+            (max_safe, -2, float(1 << 53), 0.0),
+            (-max_safe, 2, float(1 << 53), 0.0),
+            (-max_safe, 1, 0.5, 1.0),
+            (6_000_000_000_000_000, -4_200_000_000_000_000, 0.0, 1.7),
+            (6_000_000_000_000_001, -4_200_000_000_000_000, 10_200_000_000_000_000.0, 0.0),
+            (max_safe, -max_safe, 0.0, 2.0),
+            (max_safe, -max_safe, 0.0, math.nextafter(2.0, 0.0)),
+        )
+        for a_i, b_i, atol, rtol in safe_large_diff_cases:
+            _assert_all_four_representations(a_i, b_i, atol, rtol)
+
+        # Safe int vs large finite float must match float/float (representation invariance in normal range).
+        self.assertEqual(
+            _values_close(-1, 1e16, atol=1e16, rtol=0.0),
+            _values_close(-1.0, 1e16, atol=1e16, rtol=0.0),
+        )
+        self.assertEqual(_values_close(-1, 1e16, atol=1e16, rtol=0.0), (True, 1e16, False))
+        self.assertEqual(_values_close(1e16, -1, atol=1e16, rtol=0.0), (True, 1e16, False))
+
+        # Int and float subclasses stay consistent with plain int and float.
+        class _SubInt(int):
+            pass
+
+        class _SubFloat(float):
+            pass
+
+        self.assertEqual(_values_close(_SubInt(800), 776, atol=0.0, rtol=0.03), (True, 24.0, False))
+        self.assertEqual(_values_close(800, _SubFloat(776.0), atol=0.0, rtol=0.03), (True, 24.0, False))
+        self.assertEqual(_values_close(_SubInt(800), _SubFloat(776.0), atol=0.0, rtol=0.03), (True, 24.0, False))
+        self.assertEqual(_values_close(_SubInt(10**16 + 1), 1e16, atol=0.0, rtol=0.0), (False, 1.0, False))
+
+        # Verify normal-range comparisons never import fractions (python -S safe & zero Fraction overhead).
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(_PYTHON_DIR)
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                (
+                    "import sys; "
+                    "from vehicle_sil_control._timeline_diff import _values_close; "
+                    "assert _values_close(800, 776, atol=0.0, rtol=0.03) == (True, 24.0, False); "
+                    "assert _values_close(800, 776.0, atol=0.0, rtol=0.03) == (True, 24.0, False); "
+                    "assert _values_close(776.0, 800, atol=0.0, rtol=0.03) == (True, 24.0, False); "
+                    "assert _values_close(800.0, 776.0, atol=0.0, rtol=0.03) == (True, 24.0, False); "
+                    "assert _values_close((1<<53)-1, -2, atol=float(1<<53), rtol=0.0) == (True, float(1<<53), False); "
+                    "assert 'fractions' not in sys.modules, 'fractions imported on normal path'"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
     def test_values_close_mixed_int_float_precision_and_overflow(self) -> None:
         from fractions import Fraction
 
         from vehicle_sil_control._timeline_diff import _values_close
 
-        def _oracle(a: int | float, b: int | float, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
+        max_safe = (1 << 53) - 1
+
+        def _exact_oracle(a: int | float, b: int | float, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
             fa = Fraction(a)
             fb = Fraction(b)
             diff = abs(fb - fa)
@@ -3327,37 +3458,54 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
                 return is_close, None, True
             return is_close, diff_f, False
 
-        def _check_exact(a: int | float, b: int | float, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
-            exp = _oracle(a, b, atol, rtol)
+        def _float64_oracle(a: int | float, b: int | float, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
+            fa = float(a)
+            fb = float(b)
+            diff = abs(fb - fa)
+            if math.isfinite(diff):
+                tol = atol + rtol * max(abs(fa), abs(fb))
+                return (True if math.isinf(tol) else diff <= tol), diff, False
+            half_diff = abs((fb * 0.5) - (fa * 0.5))
+            half_max = max(abs(fa * 0.5), abs(fb * 0.5))
+            half_tol = (atol * 0.5) + rtol * half_max
+            return (True if math.isinf(half_tol) else half_diff <= half_tol), None, True
+
+        def _check_large_int_exact(a: int | float, b: int | float, atol: float, rtol: float) -> tuple[bool, float | None, bool]:
+            self.assertTrue(
+                (type(a) is int and abs(a) > max_safe) or (type(b) is int and abs(b) > max_safe),
+                f"_check_large_int_exact requires an int operand with |n| > 2^53 - 1, got ({a!r}, {b!r})",
+            )
+            exp = _exact_oracle(a, b, atol, rtol)
             res_ab = _values_close(a, b, atol=atol, rtol=rtol)
             res_ba = _values_close(b, a, atol=atol, rtol=rtol)
             self.assertEqual(res_ab, res_ba, f"asymmetry for ({a!r}, {b!r}, atol={atol}, rtol={rtol})")
-            self.assertEqual(res_ab, exp, f"oracle mismatch for ({a!r}, {b!r}, atol={atol}, rtol={rtol})")
+            self.assertEqual(res_ab, exp, f"exact oracle mismatch for ({a!r}, {b!r}, atol={atol}, rtol={rtol})")
             return res_ab
 
         # Core R01 regression: 10**16 + 1 vs 1e16 (mathematical diff == 1).
-        self.assertEqual(_check_exact(10000000000000001, 1e16, 0.0, 0.0), (False, 1.0, False))
-        self.assertEqual(_check_exact(10000000000000001, 1e16, 1.0, 0.0), (True, 1.0, False))
-        self.assertEqual(_check_exact(10000000000000001, 1e16, 0.9999999999999999, 0.0), (False, 1.0, False))
+        self.assertEqual(_check_large_int_exact(10000000000000001, 1e16, 0.0, 0.0), (False, 1.0, False))
+        self.assertEqual(_check_large_int_exact(10000000000000001, 1e16, 1.0, 0.0), (True, 1.0, False))
+        self.assertEqual(_check_large_int_exact(10000000000000001, 1e16, 0.9999999999999999, 0.0), (False, 1.0, False))
 
-        # Mathematically equal int & float (including > 2**53).
-        for n in (0, 1, -1, 2**53, -(2**53), 10**16, -(10**16), 2**60, -(2**100), 2**200):
-            res = _check_exact(n, float(n), 0.0, 0.0)
+        # Mathematically equal large int & float (|n| > 2**53 - 1).
+        for n in (2**53, -(2**53), 10**16, -(10**16), 2**60, -(2**100), 2**200):
+            res = _check_large_int_exact(n, float(n), 0.0, 0.0)
             self.assertEqual(res, (True, 0.0, False))
 
         # Difference of 2 around 1e16 and 2**53.
-        self.assertEqual(_check_exact(10000000000000002, 1e16, 1.0, 0.0), (False, 2.0, False))
-        self.assertEqual(_check_exact(10000000000000002, 1e16, 2.0, 0.0), (True, 2.0, False))
-        self.assertEqual(_check_exact(2**53 + 2, float(2**53), 1.0, 0.0), (False, 2.0, False))
-        self.assertEqual(_check_exact(2**53 + 2, float(2**53), 2.0, 0.0), (True, 2.0, False))
+        self.assertEqual(_check_large_int_exact(10000000000000002, 1e16, 1.0, 0.0), (False, 2.0, False))
+        self.assertEqual(_check_large_int_exact(10000000000000002, 1e16, 2.0, 0.0), (True, 2.0, False))
+        self.assertEqual(_check_large_int_exact(2**53 + 2, float(2**53), 1.0, 0.0), (False, 2.0, False))
+        self.assertEqual(_check_large_int_exact(2**53 + 2, float(2**53), 2.0, 0.0), (True, 2.0, False))
 
         # Negative large integers.
-        self.assertEqual(_check_exact(-10000000000000001, -1e16, 0.0, 0.0), (False, 1.0, False))
-        self.assertEqual(_check_exact(-10000000000000001, -1e16, 1.0, 0.0), (True, 1.0, False))
-        self.assertEqual(_check_exact(-10000000000000002, -1e16, 1.0, 0.0), (False, 2.0, False))
-        self.assertEqual(_check_exact(-10000000000000002, -1e16, 2.0, 0.0), (True, 2.0, False))
+        self.assertEqual(_check_large_int_exact(-10000000000000001, -1e16, 0.0, 0.0), (False, 1.0, False))
+        self.assertEqual(_check_large_int_exact(-10000000000000001, -1e16, 1.0, 0.0), (True, 1.0, False))
+        self.assertEqual(_check_large_int_exact(-10000000000000002, -1e16, 1.0, 0.0), (False, 2.0, False))
+        self.assertEqual(_check_large_int_exact(-10000000000000002, -1e16, 2.0, 0.0), (True, 2.0, False))
 
-        # Boundaries around 2**53 (positive & negative, int-vs-int, int-vs-float, fractional floats).
+        # Boundaries around 2**53: large ints (|n| > 2**53 - 1) follow exact Fraction oracle;
+        # safe ints (|n| <= 2**53 - 1) follow float64 oracle.
         boundary_ints = [
             -(2**53 + 2),
             -(2**53 + 1),
@@ -3400,49 +3548,74 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
         for a in boundary_ints:
             for b in boundary_floats:
                 for atol, rtol in tols:
-                    _check_exact(a, b, atol, rtol)
+                    if abs(a) > max_safe:
+                        _check_large_int_exact(a, b, atol, rtol)
+                    else:
+                        exp = _float64_oracle(a, b, atol, rtol)
+                        res_ab = _values_close(a, b, atol=atol, rtol=rtol)
+                        res_ba = _values_close(b, a, atol=atol, rtol=rtol)
+                        self.assertEqual(res_ab, res_ba)
+                        self.assertEqual(res_ab, exp)
 
-        # Int-vs-int precision-loss edge cases where diff_int or max_mag_int exceeds 2**53.
+        # Large int-vs-int cases (including decoupled display float rounding vs pass/fail).
         for a, b, atol, rtol in (
             (0, 2**53 + 1, float(2**53), 0.0),
             (2**53 + 3, -1, 0.0, 1.0),
             (2**53 + 3, -1, 1.0, 1.0),
-            (-(2**53 - 1), 1, 0.5, 1.0),
-            (-(2**53 - 1), 2, float(2**53), 0.0),
             (10000000000000001, 10000000000000000, 0.0, 0.0),
             (10000000000000001, 10000000000000000, 0.0, 1e-16),
             (9999999999999999, 10000000000000000, 0.0, 1e-16),
             (10000000000000003, 10000000000000000, 2.0, 1e-16),
         ):
-            _check_exact(a, b, atol, rtol)
+            _check_large_int_exact(a, b, atol, rtol)
+        # Display rounding of diff (2**53 + 1 -> float(2**53) == atol) must NOT cause a false match.
+        self.assertEqual(_values_close(0, 2**53 + 1, atol=float(2**53), rtol=0.0), (False, float(2**53), False))
+
+        # int64_t extremes.
+        i64_min = -(1 << 63)
+        i64_max = (1 << 63) - 1
+        self.assertEqual(_check_large_int_exact(i64_min, i64_min, 0.0, 0.0), (True, 0.0, False))
+        self.assertEqual(_check_large_int_exact(i64_max, i64_max, 0.0, 0.0), (True, 0.0, False))
+        self.assertEqual(_check_large_int_exact(i64_max, i64_max - 1, 0.0, 0.0), (False, 1.0, False))
+        self.assertEqual(_check_large_int_exact(i64_max, i64_max - 1, 1.0, 0.0), (True, 1.0, False))
+        self.assertEqual(_check_large_int_exact(i64_min, i64_min + 1, 0.0, 0.0), (False, 1.0, False))
+        self.assertEqual(_check_large_int_exact(i64_min, i64_max, 0.0, 0.0), (False, float((1 << 64) - 1), False))
+        self.assertEqual(_check_large_int_exact(i64_min, i64_max, 0.0, 2.0), (True, float((1 << 64) - 1), False))
+        self.assertEqual(_check_large_int_exact(i64_max, float(1 << 63), 0.0, 0.0), (False, 1.0, False))
+        self.assertEqual(_check_large_int_exact(i64_max, float(1 << 63), 1.0, 0.0), (True, 1.0, False))
 
         # Relative tolerance & combined atol + rtol on large mixed int/float.
-        self.assertEqual(_check_exact(10000000000000001, 1e16, 0.0, 1e-17), (False, 1.0, False))
-        self.assertEqual(_check_exact(10000000000000001, 1e16, 0.0, 1e-16), (True, 1.0, False))
-        self.assertEqual(_check_exact(9999999999999999, 1e16, 0.0, 1e-16), (False, 1.0, False))
-        self.assertEqual(_check_exact(10000000000000002, 1e16, 1.0, 1e-16), (True, 2.0, False))
-        self.assertEqual(_check_exact(10000000000000003, 1e16, 1.0, 1e-16), (False, 3.0, False))
-        self.assertEqual(_check_exact(-1, 1e16, 1e16, 0.0), (False, 1e16, False))
+        self.assertEqual(_check_large_int_exact(10000000000000001, 1e16, 0.0, 1e-17), (False, 1.0, False))
+        self.assertEqual(_check_large_int_exact(10000000000000001, 1e16, 0.0, 1e-16), (True, 1.0, False))
+        self.assertEqual(_check_large_int_exact(9999999999999999, 1e16, 0.0, 1e-16), (False, 1.0, False))
+        self.assertEqual(_check_large_int_exact(10000000000000002, 1e16, 1.0, 1e-16), (True, 2.0, False))
+        self.assertEqual(_check_large_int_exact(10000000000000003, 1e16, 1.0, 1e-16), (False, 3.0, False))
 
-        # Huge integers not convertible to float (both rtol == 0 and rtol > 0) + display overflow.
+        # Huge integers & float overflow threshold (10**400, (1<<1024)-(1<<970), sys.float_info.max).
         huge = 10**400
-        self.assertEqual(_check_exact(huge, huge, 0.0, 0.0), (True, 0.0, False))
-        self.assertEqual(_check_exact(huge, huge + 5, 4.0, 0.0), (False, 5.0, False))
-        self.assertEqual(_check_exact(huge, huge + 5, 5.0, 0.0), (True, 5.0, False))
-        self.assertEqual(_check_exact(huge, huge + 5, 0.0, 1e-300), (True, 5.0, False))
-        self.assertEqual(_check_exact(huge, 1.0, 0.0, 0.0), (False, None, True))
-        self.assertEqual(_check_exact(huge, 1.0, 0.0, 1.0), (True, None, True))
-        self.assertEqual(_check_exact(huge, -1.0, 0.0, 1.0), (False, None, True))
-        self.assertEqual(_check_exact(huge, -1.0, 1.0, 1.0), (True, None, True))
-        self.assertEqual(_check_exact(huge, 0.5, 0.0, 1.0), (True, None, True))
-        self.assertEqual(_check_exact(huge, -0.5, 0.0, 1.0), (False, None, True))
-        self.assertEqual(_check_exact(huge, -0.5, 0.5, 1.0), (True, None, True))
-        self.assertEqual(_check_exact(huge, 1e308, 0.0, 0.0), (False, None, True))
-        self.assertEqual(_check_exact(huge, 1e308, 0.0, 1.0), (True, None, True))
-        self.assertEqual(_check_exact(huge, -huge, 0.0, 2.0), (True, None, True))
-        self.assertEqual(_check_exact(huge, -huge, 0.0, 1.5), (False, None, True))
-        self.assertEqual(_check_exact(huge, -1, 0.0, 1.0), (False, None, True))
-        self.assertEqual(_check_exact(huge, -1, 1.0, 1.0), (True, None, True))
+        near_fmax_overflow = (1 << 1024) - (1 << 970)
+        int_fmax = int(sys.float_info.max)
+        self.assertEqual(_check_large_int_exact(near_fmax_overflow, 0, 0.0, 0.0), (False, None, True))
+        self.assertEqual(_check_large_int_exact(near_fmax_overflow, 0, 0.0, 1.0), (True, None, True))
+        self.assertEqual(_check_large_int_exact(near_fmax_overflow, -1, 0.0, 1.0), (False, None, True))
+        self.assertEqual(_check_large_int_exact(int_fmax, -1, sys.float_info.max, 0.0), (False, sys.float_info.max, False))
+        self.assertEqual(_check_large_int_exact(huge, huge, 0.0, 0.0), (True, 0.0, False))
+        self.assertEqual(_check_large_int_exact(huge, huge + 5, 4.0, 0.0), (False, 5.0, False))
+        self.assertEqual(_check_large_int_exact(huge, huge + 5, 5.0, 0.0), (True, 5.0, False))
+        self.assertEqual(_check_large_int_exact(huge, huge + 5, 0.0, 1e-300), (True, 5.0, False))
+        self.assertEqual(_check_large_int_exact(huge, 1.0, 0.0, 0.0), (False, None, True))
+        self.assertEqual(_check_large_int_exact(huge, 1.0, 0.0, 1.0), (True, None, True))
+        self.assertEqual(_check_large_int_exact(huge, -1.0, 0.0, 1.0), (False, None, True))
+        self.assertEqual(_check_large_int_exact(huge, -1.0, 1.0, 1.0), (True, None, True))
+        self.assertEqual(_check_large_int_exact(huge, 0.5, 0.0, 1.0), (True, None, True))
+        self.assertEqual(_check_large_int_exact(huge, -0.5, 0.0, 1.0), (False, None, True))
+        self.assertEqual(_check_large_int_exact(huge, -0.5, 0.5, 1.0), (True, None, True))
+        self.assertEqual(_check_large_int_exact(huge, 1e308, 0.0, 0.0), (False, None, True))
+        self.assertEqual(_check_large_int_exact(huge, 1e308, 0.0, 1.0), (True, None, True))
+        self.assertEqual(_check_large_int_exact(huge, -huge, 0.0, 2.0), (True, None, True))
+        self.assertEqual(_check_large_int_exact(huge, -huge, 0.0, 1.5), (False, None, True))
+        self.assertEqual(_check_large_int_exact(huge, -1, 0.0, 1.0), (False, None, True))
+        self.assertEqual(_check_large_int_exact(huge, -1, 1.0, 1.0), (True, None, True))
 
         # Float-vs-float overflow display & normal paths.
         self.assertEqual(_values_close(1e308, -1e308, atol=1e-9, rtol=0.0), (False, None, True))
@@ -3456,7 +3629,7 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
         self.assertEqual(_values_close(42, 45, atol=2.0, rtol=0.0), (False, 3.0, False))
         self.assertEqual(_values_close(42, 45, atol=3.0, rtol=0.0), (True, 3.0, False))
 
-        # Existing bool, None, non-finite float, and non-numeric behavior.
+        # Existing bool, None, non-finite float (including int vs inf/nan), and non-numeric behavior.
         self.assertEqual(_values_close(None, None, atol=0.0, rtol=0.0), (True, None, False))
         self.assertEqual(_values_close(None, 0, atol=1.0, rtol=1.0), (False, None, False))
         self.assertEqual(_values_close(0, None, atol=1.0, rtol=1.0), (False, None, False))
@@ -3470,9 +3643,29 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
         self.assertEqual(_values_close("drive", "park", atol=10.0, rtol=10.0), (False, None, False))
         self.assertEqual(_values_close("1", 1, atol=10.0, rtol=10.0), (False, None, False))
         self.assertEqual(_values_close(float("inf"), float("inf"), atol=0.0, rtol=0.0), (True, None, False))
+        self.assertEqual(_values_close(float("inf"), float("-inf"), atol=0.0, rtol=0.0), (False, None, False))
         self.assertEqual(_values_close(float("nan"), float("nan"), atol=10.0, rtol=10.0), (False, None, False))
+        self.assertEqual(_values_close(800, float("inf"), atol=10.0, rtol=10.0), (False, None, False))
+        self.assertEqual(_values_close(float("inf"), 800, atol=10.0, rtol=10.0), (False, None, False))
+        self.assertEqual(_values_close(huge, float("inf"), atol=10.0, rtol=10.0), (False, None, False))
+        self.assertEqual(_values_close(float("nan"), huge, atol=10.0, rtol=10.0), (False, None, False))
 
-        # End-to-end reproduction through public Timeline.diff() and diff_timelines().
+    def test_timeline_diff_end_to_end_normal_and_large_int_paths(self) -> None:
+        # 1. manual_run.timeline.json fixture: 800 -> 776 at rtol=0.03, atol=0 across all 4 representations.
+        fixture_path = _GUI_FIXTURES_DIR / "manual_run.timeline.json"
+        base_doc = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(base_doc["series"][0]["points"][0], [0, 800])
+        for a_val, b_val in ((800, 776), (800, 776.0), (800.0, 776), (800.0, 776.0)):
+            doc_a = copy.deepcopy(base_doc)
+            doc_b = copy.deepcopy(base_doc)
+            doc_a["series"][0]["points"][0][1] = a_val
+            doc_b["series"][0]["points"][0][1] = b_val
+            self.assertTrue(diff_timelines(doc_a, doc_b, atol=0.0, rtol=0.03)["identical"])
+            self.assertTrue(diff_timelines(doc_b, doc_a, atol=0.0, rtol=0.03)["identical"])
+            self.assertTrue(Timeline.from_dict(doc_a).diff(Timeline.from_dict(doc_b), atol=0.0, rtol=0.03)["identical"])
+            self.assertTrue(Timeline.from_dict(doc_b).diff(Timeline.from_dict(doc_a), atol=0.0, rtol=0.03)["identical"])
+
+        # 2. Large-int end-to-end reproduction through public Timeline.diff() and diff_timelines().
         tl_int_raw = _minimal_timeline(
             recorded_to_ms=10,
             variables=[{"name": "E.big", "participant": "E", "type": "real"}],
@@ -3500,7 +3693,8 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
         self.assertTrue(diff_timelines(tl_int_raw, tl_flt_raw, atol=0.0, rtol=1e-16)["identical"])
         self.assertFalse(diff_timelines(tl_int_raw, tl_flt_raw, atol=0.0, rtol=1e-17)["identical"])
 
-        # Huge int vs float end-to-end stays strict RFC 8259 JSON without OverflowError.
+        # 3. Huge int vs float end-to-end stays strict RFC 8259 JSON without OverflowError.
+        huge = 10**400
         tl_huge_raw = _minimal_timeline(
             recorded_to_ms=10,
             variables=[{"name": "E.big", "participant": "E", "type": "real"}],
@@ -3511,6 +3705,69 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
         self.assertIsNone(d_huge["variables"]["items"][0]["max_abs_diff"])
         json.dumps(d_huge, allow_nan=False)
         self.assertTrue(diff_timelines(tl_huge_raw, tl_flt_raw, atol=0.0, rtol=1.0)["identical"])
+
+        # 4. Offline CLI `python3 -S -m vehicle_sil_control timeline diff` on both X8-01 and R01 cases.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(_PYTHON_DIR)
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_manual = copy.deepcopy(base_doc)
+            mod_manual["series"][0]["points"][0][1] = 776
+            p_mod = pathlib.Path(tmp) / "manual_mod.timeline.json"
+            p_int = pathlib.Path(tmp) / "big_int.timeline.json"
+            p_flt = pathlib.Path(tmp) / "big_flt.timeline.json"
+            p_mod.write_text(json.dumps(mod_manual), encoding="utf-8")
+            p_int.write_text(json.dumps(tl_int_raw), encoding="utf-8")
+            p_flt.write_text(json.dumps(tl_flt_raw), encoding="utf-8")
+
+            r_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "vehicle_sil_control",
+                    "timeline",
+                    "diff",
+                    str(fixture_path),
+                    str(p_mod),
+                    "--atol",
+                    "0",
+                    "--rtol",
+                    "0.03",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertTrue(json.loads(r_ok.stdout)["identical"])
+
+            r_big = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "vehicle_sil_control",
+                    "timeline",
+                    "diff",
+                    str(p_int),
+                    str(p_flt),
+                    "--atol",
+                    "0",
+                    "--rtol",
+                    "0",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_big.returncode, 0, r_big.stderr)
+            big_payload = json.loads(r_big.stdout)
+            self.assertFalse(big_payload["identical"])
+            self.assertEqual(big_payload["variables"]["items"][0]["max_abs_diff"], 1.0)
 
 
 if __name__ == "__main__":
