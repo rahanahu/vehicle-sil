@@ -896,7 +896,23 @@ class StartupPreparationTest(unittest.TestCase):
                         yield u
                     _wait_cancelled(ctx)
 
-                srv_rem = self._start_server(run_id=f"r-{label}", watch_handler=_wh_rem)
+                def _snap_rem(req: Any, ctx: Any, inc: str = expected_inc) -> Any:
+                    return pb.GetSnapshotReply(
+                        time=_make_time(),
+                        consistent=True,
+                        settled=True,
+                        values=[
+                            pb.PeerValues(
+                                peer="Engine",
+                                incarnation=inc,
+                                connected=True,
+                                virtual_time=True,
+                                settled=True,
+                            )
+                        ],
+                    )
+
+                srv_rem = self._start_server(run_id=f"r-{label}", watch_handler=_wh_rem, snapshot_handler=_snap_rem)
                 with mock.patch(
                     "vehicle_sil_control.serve.subprocess.Popen",
                     side_effect=lambda cmd, **kw: _FakeProcess(

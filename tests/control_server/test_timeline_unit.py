@@ -1594,6 +1594,21 @@ class _MockTimeState:
     speed: float | None = None
     running: bool = True
     ended: bool = False
+    holding: bool = False
+    time_epoch: int = 3
+
+
+@dataclasses.dataclass
+class _MockPeerSnapshot:
+    peer: str
+    incarnation: str
+    connected: bool
+    virtual_time: bool
+    values: _MockValues | None = None
+    settled: bool = True
+    availability: dict[str, str] = dataclasses.field(default_factory=dict)
+    connection_id: int = 0
+    _schema_names: frozenset[str] = dataclasses.field(default_factory=frozenset)
 
 
 @dataclasses.dataclass
@@ -1601,6 +1616,9 @@ class _MockSnapshot:
     time: _MockTimeState
     values: dict[str, _MockValues]
     consistent: bool = True
+    settled: bool = True
+    peers: dict[str, _MockPeerSnapshot] = dataclasses.field(default_factory=dict)
+    run: str | None = "R1"
 
 
 @dataclasses.dataclass
@@ -1657,6 +1675,9 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         )
         all_peers = [peer_obj, dash_peer] if include_dashboard else [peer_obj]
         all_vals = {"Engine": vals_obj, "Dashboard": dash_vals} if include_dashboard else {"Engine": vals_obj}
+        all_peers_by_name = {p.participant: p for p in all_peers}
+        peers_calls: list[bool] = []
+        snapshot_calls: list[tuple[tuple[str, ...], bool, bool]] = []
         time_state = _MockTimeState()
 
         class _FakeSim:
@@ -1701,6 +1722,7 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                 pass
 
             def peers(self) -> list[_MockPeer]:
+                peers_calls.append(True)
                 return list(all_peers)
 
             def peer(self, name: str) -> _MockPeer:
@@ -1732,15 +1754,36 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                     ],
                 )
 
-            def snapshot(self, peers: Any = (), builtin: bool = True) -> _MockSnapshot:
-                if empty_snapshot:
-                    return _MockSnapshot(time=time_state, values={}, consistent=True)
+            def snapshot(self, peers: Any = (), builtin: bool = True, *, settle: bool = False) -> _MockSnapshot:
+                snapshot_calls.append((tuple(peers), builtin, settle))
                 selected_names = list(peers) if peers else list(all_vals)
+                out_peers: dict[str, _MockPeerSnapshot] = {}
+                if empty_snapshot:
+                    for idx, pname in enumerate(selected_names, start=1):
+                        pobj = all_peers_by_name.get(pname)
+                        if pobj is not None:
+                            snames = frozenset(v.name for v in pobj.schema)
+                            avail = {v.name: "active" for v in pobj.schema if builtin or not v.builtin}
+                            out_peers[pname] = _MockPeerSnapshot(
+                                peer=pname,
+                                incarnation=pobj.incarnation,
+                                connected=True,
+                                virtual_time=True,
+                                values=None,
+                                settled=True,
+                                availability=avail,
+                                connection_id=idx,
+                                _schema_names=snames,
+                            )
+                    return _MockSnapshot(time=time_state, values={}, consistent=True, settled=True, peers=out_peers)
                 out_vals: dict[str, _MockValues] = {}
-                for pname in selected_names:
+                for idx, pname in enumerate(selected_names, start=1):
                     vobj = all_vals.get(pname)
-                    if vobj is None:
+                    pobj = all_peers_by_name.get(pname)
+                    if vobj is None or pobj is None:
                         continue
+                    snames = frozenset(v.name for v in pobj.schema)
+                    avail = {v.name: "active" for v in pobj.schema if builtin or not v.builtin}
                     if builtin:
                         out_vals[pname] = vobj
                     else:
@@ -1752,7 +1795,18 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                             {k: v for k, v in vobj.values.items() if not k.startswith(("ecu.", "peer."))},
                             _enums=vobj._enums,
                         )
-                return _MockSnapshot(time=time_state, values=out_vals, consistent=True)
+                    out_peers[pname] = _MockPeerSnapshot(
+                        peer=pname,
+                        incarnation=vobj.incarnation,
+                        connected=True,
+                        virtual_time=True,
+                        values=out_vals[pname],
+                        settled=True,
+                        availability=avail,
+                        connection_id=idx,
+                        _schema_names=snames,
+                    )
+                return _MockSnapshot(time=time_state, values=out_vals, consistent=True, settled=True, peers=out_peers)
 
             def operation(self, seq: int) -> _MockOperation:
                 return _MockOperation(
@@ -1792,6 +1846,8 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                     rc = cli_mod.main(argv)
             finally:
                 sys.modules.pop("vehicle_sil_control.__main__", None)
+        self._last_peers_calls = peers_calls
+        self._last_snapshot_calls = snapshot_calls
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
     def test_set_nonzero_exit_on_failed_write_status(self) -> None:
@@ -1856,9 +1912,26 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
 
         rc, out, _ = self._run_with_mock(["--json", "snapshot", "--no-builtin"])
         self.assertEqual(rc, 0)
+        self.assertEqual(self._last_peers_calls, [])
+        self.assertEqual(self._last_snapshot_calls, [((), False, False)])
         snap = json.loads(out)
+        self.assertEqual(snap["run"], "R1")
         self.assertTrue(snap["consistent"])
+        self.assertTrue(snap["settled"])
+        self.assertEqual(snap["time"]["time_epoch"], 3)
         self.assertEqual(snap["values"]["Engine"]["text"]["engine.mode"], "run")
+        self.assertEqual(snap["peers"]["Engine"]["connection_id"], 1)
+        self.assertEqual(snap["peers"]["Engine"]["sample_ns"], 500_000_000)
+        self.assertEqual(snap["peers"]["Engine"]["sequence"], 42)
+        self.assertEqual(
+            snap["peers"]["Engine"]["availability"],
+            {"engine.throttle": "active", "engine.mode": "active"},
+        )
+
+        rc, out, _ = self._run_with_mock(["--json", "snapshot", "Engine", "--settle"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._last_peers_calls, [])
+        self.assertEqual(self._last_snapshot_calls, [(("Engine",), True, True)])
 
         # operation text & json & negative seq error.
         rc, out, _ = self._run_with_mock(["operation", "7"])
