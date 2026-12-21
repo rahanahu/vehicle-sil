@@ -354,7 +354,21 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
             base_ = run_.steps[index].end;
         }
         ++done_;
-        if (on_step_)
+        bool defer_notify = false;
+        if (run_.steps[index].parallel.active())
+        {
+            const auto gi = scenario_.parallel_group_index(index);
+            const std::size_t limit = gi ? scenario_.parallel_groups[*gi].first_step : index;
+            defer_notify =
+                std::any_of(to_send_.begin(), to_send_.end(), [limit](const Write& w) { return w.step < limit; }) ||
+                std::any_of(lines_->active_motions.begin(), lines_->active_motions.end(),
+                            [this, limit](std::size_t mi) { return motions_[mi].step < limit; });
+        }
+        if (defer_notify)
+        {
+            lines_->deferred_skipped_steps.push_back(index);
+        }
+        else if (on_step_)
         {
             on_step_(run_.steps[index]);
         }
@@ -674,6 +688,7 @@ void ScenarioEngine::finish(ScenarioStatus status)
     motions_.clear();
     lines_->placed.clear();
     lines_->active_motions.clear();
+    lines_->deferred_skipped_steps.clear();
     sent_.clear();
     watches_.clear();
     can_watches_.clear();

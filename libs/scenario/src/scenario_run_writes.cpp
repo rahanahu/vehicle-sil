@@ -892,11 +892,11 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
         run_.steps[write.step].issued = true;
     }
     write.judge = judge_time(write.writes, write.at);
-    // Refused by the hub (no link, an unknown variable, no room): known now, without waiting.
-    // Nothing more goes out; the writes before it come first (taken_at_once()).
+    // Refused by the hub (no link, an unknown variable, no room) or immediately lost ticket:
+    // known now, without waiting. Nothing more goes out; the writes before it come first (taken_at_once()).
     const auto result = port_.result(write.ticket);
     const bool is_parallel = !write.grid && write.step < run_.steps.size() && run_.steps[write.step].parallel.active();
-    bool refused = false;
+    bool refused = !result.has_value();
     if (result)
     {
         if (is_parallel)
@@ -1195,7 +1195,33 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
             }
         }
     }
-    taken_at_once(unchecked);
+    if (!taken_at_once(unchecked))
+    {
+        return;
+    }
+    if (phase_ == Phase::Running && !lines_->deferred_skipped_steps.empty())
+    {
+        std::vector<std::size_t> remaining;
+        for (const std::size_t idx : lines_->deferred_skipped_steps)
+        {
+            const auto gi = scenario_.parallel_group_index(idx);
+            const std::size_t limit = gi ? scenario_.parallel_groups[*gi].first_step : idx;
+            const bool pending_earlier =
+                std::any_of(to_send_.begin(), to_send_.end(), [limit](const Write& w) { return w.step < limit; }) ||
+                std::any_of(lines_->active_motions.begin(), lines_->active_motions.end(),
+                            [this, limit](std::size_t mi) { return motions_[mi].step < limit; });
+            if (pending_earlier)
+            {
+                remaining.push_back(idx);
+                continue;
+            }
+            if (on_step_)
+            {
+                on_step_(run_.steps[idx]);
+            }
+        }
+        lines_->deferred_skipped_steps = std::move(remaining);
+    }
 }
 
 void ScenarioEngine::fail_grid(const Write& write, const control::OperationResult* result, const control::TargetResult& target,

@@ -32,6 +32,9 @@ struct ScenarioEngine::Lines
     std::vector<const ScenarioOverlay*> dither;
     /// The variables that the scenario ever puts a dither on, in the order of Scenario::variables.
     std::vector<std::size_t> dithered;
+    /// Skipped parallel leaf indices whose `on_step_` notification is deferred until earlier
+    /// unsubmitted writes in the same window are accepted by `submit()` / `taken_at_once()`.
+    std::vector<std::size_t> deferred_skipped_steps;
 };
 
 namespace detail {
@@ -55,8 +58,12 @@ constexpr std::int64_t kNanosPerMilli = 1'000'000;
 
 /// Marks in-flight steps Unfinished and clears nominal start/end on NotRun steps when the
 /// scenario stops advancing (terminal finish or entry into post-failure tail recording).
+/// In parallel scenarios, a step that already issued a write (`issued == true`) cannot be
+/// reported as NotRun even if a same-window batched refusal stopped `taken_at_once()` before
+/// `started()` ran on it: it finalizes as Unfinished with `start` preserved and `end` cleared.
 inline void finalize_open_steps(ScenarioRun& run) noexcept
 {
+    const bool has_parallel = !run.parallel_groups.empty();
     for (ScenarioStepRun& step : run.steps)
     {
         if (step.status == StepStatus::Running)
@@ -66,8 +73,16 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
         }
         else if (step.status == StepStatus::NotRun)
         {
-            step.start.reset();
-            step.end.reset();
+            if (has_parallel && step.issued)
+            {
+                step.status = StepStatus::Unfinished;
+                step.end.reset();
+            }
+            else
+            {
+                step.start.reset();
+                step.end.reset();
+            }
         }
     }
 }
@@ -233,11 +248,12 @@ inline void finalize_parallel_groups(ScenarioRun& run, const Scenario& scenario,
         const std::size_t first = def.first_step;
         const std::size_t end = std::min(def.first_step + def.step_count, run.steps.size());
         bool any_failed = (gr.status == StepStatus::Failed);
-        bool all_not_run = true;
         bool any_issued = false;
-        bool all_skipped = true;
+        bool all_skipped = (first < end);
         bool all_passed_or_skipped = true;
         bool any_passed = false;
+        bool any_running = false;
+        bool any_unfinished = false;
         for (std::size_t i = first; i < end; ++i)
         {
             const ScenarioStepRun& st = run.steps[i];
@@ -248,10 +264,6 @@ inline void finalize_parallel_groups(ScenarioRun& run, const Scenario& scenario,
             if (st.status == StepStatus::Failed)
             {
                 any_failed = true;
-            }
-            if (st.status != StepStatus::NotRun)
-            {
-                all_not_run = false;
             }
             if (st.status != StepStatus::Skipped)
             {
@@ -265,24 +277,71 @@ inline void finalize_parallel_groups(ScenarioRun& run, const Scenario& scenario,
             {
                 all_passed_or_skipped = false;
             }
+            if (st.status == StepStatus::Running)
+            {
+                any_running = true;
+            }
+            if (st.status == StepStatus::Unfinished)
+            {
+                any_unfinished = true;
+            }
+        }
+        bool earlier_failed = false;
+        const std::size_t earlier_step_end = std::min(first, run.steps.size());
+        for (std::size_t j = 0; j < earlier_step_end; ++j)
+        {
+            if (run.steps[j].status == StepStatus::Failed)
+            {
+                earlier_failed = true;
+                break;
+            }
+        }
+        if (!earlier_failed)
+        {
+            for (std::size_t pg = 0; pg < g; ++pg)
+            {
+                if (run.parallel_groups[pg].status == StepStatus::Failed)
+                {
+                    earlier_failed = true;
+                    break;
+                }
+            }
         }
         const bool opened = gr.origin.has_value() && gr.join.has_value();
         const bool join_reached = opened && reached >= *gr.join;
+        const bool no_leaf_activity = !any_issued && !any_passed && !any_failed && !any_running && !any_unfinished;
+        const auto mark_not_run = [&]() noexcept {
+            gr.status = StepStatus::NotRun;
+            gr.origin.reset();
+            gr.join.reset();
+            for (std::size_t i = first; i < end; ++i)
+            {
+                if (run.steps[i].status == StepStatus::NotRun || run.steps[i].status == StepStatus::Skipped)
+                {
+                    run.steps[i].start.reset();
+                    run.steps[i].end.reset();
+                }
+            }
+        };
         if (any_failed)
         {
             gr.status = StepStatus::Failed;
         }
-        else if (all_not_run && !any_issued)
+        else if (!opened && no_leaf_activity)
         {
-            gr.status = StepStatus::NotRun;
-            gr.origin.reset();
-            gr.join.reset();
+            mark_not_run();
+        }
+        else if (!all_skipped && no_leaf_activity)
+        {
+            // Every non-skipped leaf is NotRun and no write was issued (covers all-NotRun and
+            // mixed Skipped + NotRun groups whose valid leaves never issued).
+            mark_not_run();
         }
         else if (all_skipped)
         {
-            if (!opened)
+            if (earlier_failed && no_leaf_activity)
             {
-                gr.status = StepStatus::NotRun;
+                mark_not_run();
             }
             else if (join_reached)
             {
