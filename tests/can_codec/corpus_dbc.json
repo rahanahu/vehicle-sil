@@ -867,7 +867,7 @@
       "id": "ok-val-gt-u64-id-and-sig-valtype-object-names",
       "filename": "sig_valtype_object_names.dbc",
       "mode": "auto",
-      "dbc": "VERSION \"\"\nBO_ 256 M: 8 ECU\n SG_ SIG_VALTYPE_ : 0|16@1+ (1,0) [0|0] \"kPa\" ECU\nBO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n SG_ Orphan : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\nVAL_ 999999999999999999999999999 SIG_VALTYPE_ 0 \"a\";\nBA_ \"GenSigStartValue\" SG_ 256 SIG_VALTYPE_ 12.5;\nBA_ \"GenSigStartValue\" SG_ 256 SIG_VALTYPE_ 1e-3;\nBA_ \"GenSigStartValue\" SG_ 256 SIG_VALTYPE_ -1.5;\nBA_ \"NodeFloatAttr\" BU_ SIG_VALTYPE_ 12.5;\nBA_ \"EvFloatAttr\" EV_ SIG_VALTYPE_ 12.5;\nBA_REL_ \"RelAttr\" BU_SG_REL_ ECU SG_ 256 SIG_VALTYPE_ 12.5;\nSIG_TYPE_REF_ 256 SIG_VALTYPE_: MyType;\nVAL_TABLE_ SIG_VALTYPE_ 0 \"Zero\" 1 \"One\";\nVAL_ SIG_VALTYPE_ 0 \"Off\" 1 \"On\";\nEV_ SIG_VALTYPE_: 0 [0|1] \"\" 0 2 DUMMY_NODE_VECTOR0 ECU;\nENVVAR_DATA_ SIG_VALTYPE_: 4;\nSGTYPE_ SIG_VALTYPE_: 8@1+ (1,0) [0|0] \"\" 0, MyTable;\nSIGTYPE_VALTYPE_ SIG_VALTYPE_: 0;\nSIG_GROUP_ 256 SIG_VALTYPE_ 1 : SIG_VALTYPE_;\nSG_MUL_VAL_ 3221225472 Orphan SIG_VALTYPE_ 0-1;\n",
+      "dbc": "VERSION \"\"\nBO_ 256 M: 8 ECU\n SG_ SIG_VALTYPE_ : 0|16@1+ (1,0) [0|0] \"kPa\" ECU\nBO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n SG_ Orphan : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n SG_ SIG_VALTYPE_ : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n SG_ SIG_VALTYPE_ m0 : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\nVAL_ 999999999999999999999999999 SIG_VALTYPE_ 0 \"a\";\nVAL_ 256 SIG_VALTYPE_ ;\nBA_ \"GenSigStartValue\" SG_ 256 SIG_VALTYPE_ 12.5;\nBA_ \"GenSigStartValue\" SG_ 256 SIG_VALTYPE_ .5;\nBA_ \"GenSigStartValue\" SG_ 256 SIG_VALTYPE_ 1e-3;\nBA_ \"GenSigStartValue\" SG_ 256 SIG_VALTYPE_ -1.5;\nBA_ \"NodeFloatAttr\" BU_ SIG_VALTYPE_ 12.5;\nBA_ \"EvFloatAttr\" EV_ SIG_VALTYPE_ 12.5;\nBA_REL_ \"RelAttr\" BU_SG_REL_ SIG_VALTYPE_ SG_ 256 SIG_VALTYPE_ 12.5;\nBA_REL_ \"RelBoAttr\" BU_BO_REL_ SIG_VALTYPE_ 256 100;\nBA_REL_ \"RelEvAttr\" BU_EV_REL_ SIG_VALTYPE_ SIG_VALTYPE_ 12.5;\nBA_DEF_SGTYPE_ \"SIG_VALTYPE_\" INT 0 5;\nBA_SGTYPE_ \"Attr\" SIG_VALTYPE_ 0;\nBA_SGTYPE_ \"Attr\" SIG_VALTYPE_ 12.5;\nBA_SGTYPE_ \"Attr\" SIG_VALTYPE_ -1.5e-3;\nCAT_DEF_ SIG_VALTYPE_ 1;\nCAT_ BU_ SIG_VALTYPE_ 1;\nCAT_ EV_ SIG_VALTYPE_ 1;\nCAT_ SG_ 256 SIG_VALTYPE_ 1;\nCAT_ SIG_VALTYPE_ 256;\nSIG_TYPE_REF_ 256 SIG_VALTYPE_: SIG_VALTYPE_;\nVAL_TABLE_ SIG_VALTYPE_ 0 \"Zero\" 1 \"One\";\nSGTYPE_VAL_ SIG_VALTYPE_ 0 \"Zero\" 1 \"One\";\nVAL_ SIG_VALTYPE_ 0 \"Off\" 1 \"On\";\nEV_ SIG_VALTYPE_: 0 [0|1] \"\" 0 2 DUMMY_NODE_VECTOR0 SIG_VALTYPE_;\nEV_DATA_ SIG_VALTYPE_: 8;\nENVVAR_DATA_ SIG_VALTYPE_: 4;\nSGTYPE_ SIG_VALTYPE_: 8@1+ (1,0) [0|0] \"\" 0, SIG_VALTYPE_;\nSIGTYPE_VALTYPE_ SIG_VALTYPE_: 0;\nSIG_GROUP_ 256 SIG_VALTYPE_ 1 : SIG_VALTYPE_;\nSG_MUL_VAL_ 3221225472 Orphan SIG_VALTYPE_ 0-1;\nSG_MUL_VAL_ 3221225472 SIG_VALTYPE_ MuxSw 0-1;\n",
       "expect": "ok",
       "expected": {
         "schema_version": 1,
@@ -982,6 +982,104 @@
       "filename": "val_trunc_id_semi.dbc",
       "mode": "auto",
       "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nVAL_ 256 V 0 \"a\" SIG_VALTYPE_ 256;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-val-msg-sig-slot-smuggled-float",
+      "filename": "val_msg_smuggle_float.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nVAL_ 256 SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-val-msg-gt-u64-sig-slot-smuggled-float",
+      "filename": "val_msg_u64ovf_smuggle_float.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nVAL_ 999999999999999999999999999 SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-val-msg-sig-slot-truncated-id-semi",
+      "filename": "val_msg_sig_slot_trunc.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nVAL_ 256 SIG_VALTYPE_ 256;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sg-mul-val-indep-sig-slot-smuggled-float",
+      "filename": "sg_mul_val_indep_smuggle_float.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nSG_MUL_VAL_ 3221225472 SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-sg-mul-val-indep-sig-slot-truncated-id-semi",
+      "filename": "sg_mul_val_indep_sig_slot_trunc.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nSG_MUL_VAL_ 3221225472 SIG_VALTYPE_ 256;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-indep-sg-sig-slot-smuggled-float",
+      "filename": "indep_sg_smuggle_float.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n SG_ SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-indep-sg-sig-slot-truncated-id-semi",
+      "filename": "indep_sg_sig_slot_trunc.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n SG_ SIG_VALTYPE_ 256;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-bu-trailing-sig-valtype-dot-id",
+      "filename": "bu_dot_id.dbc",
+      "mode": "auto",
+      "dbc": "BU_: ECU SIG_VALTYPE_ .5 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-ba-colon-non-word-boundary-truncated-sig-valtype",
+      "filename": "ba_colon_trunc.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBA_: SIG_VALTYPE_ 256;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-trailing-sig-valtype-after-ba-sgtype-named-sig-valtype",
+      "filename": "ba_sgtype_svt_trailing.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBA_SGTYPE_ \"Attr\" SIG_VALTYPE_ 12.5 SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-trailing-sig-valtype-after-cat-named-sig-valtype",
+      "filename": "cat_svt_trailing.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nCAT_ BU_ SIG_VALTYPE_ 1 SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-trailing-sig-valtype-after-sgtype-val-named-sig-valtype",
+      "filename": "sgtype_val_svt_trailing.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nSGTYPE_VAL_ SIG_VALTYPE_ 0 \"Zero\" SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-trailing-sig-valtype-after-ev-data-named-sig-valtype",
+      "filename": "ev_data_svt_trailing.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nEV_DATA_ SIG_VALTYPE_: 8 SIG_VALTYPE_ 256 V : 1;\n",
+      "expect": "error"
+    },
+    {
+      "id": "err-ba-rel-bu-bo-rel-smuggled-sig-valtype-float",
+      "filename": "ba_rel_bu_bo_smuggle_float.dbc",
+      "mode": "auto",
+      "dbc": "BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\nBA_REL_ \"RelBoAttr\" BU_BO_REL_ SIG_VALTYPE_ 256 V : 1;\n",
       "expect": "error"
     }
   ]
