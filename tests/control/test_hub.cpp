@@ -2998,9 +2998,9 @@ TEST_CASE(control_hub_real_agent_cancelled_preserves_applied_writes_across_pre_s
 {
     // Scenario 1 (real Agent): interrupted before processing starts -> explicit applied_writes == 0.
     {
+        bool gate_rx = true;
         Hub hub;
         FakePeer engine("Engine", "e1", hub);
-        bool gate_rx = true;
         engine.agent->pre_step_input("ecu.bus.CAN0.rx", &gate_rx);
         engine.connect();
 
@@ -3020,16 +3020,24 @@ TEST_CASE(control_hub_real_agent_cancelled_preserves_applied_writes_across_pre_s
     // (must NOT coerce missing to 0).
     for (const bool pre_step_first : {true, false})
     {
+        bool gate_rx = true;
         Hub hub;
         FakePeer engine("Engine", "e2", hub);
-        bool gate_rx = true;
         engine.agent->pre_step_input("ecu.bus.CAN0.rx", &gate_rx);
         engine.connect();
 
-        std::vector<PeerWrite> writes =
-            pre_step_first
-                ? std::vector<PeerWrite>{{"Engine", "ecu.bus.CAN0.rx", false}, {"Engine", "level", 42.0}}
-                : std::vector<PeerWrite>{{"Engine", "level", 42.0}, {"Engine", "ecu.bus.CAN0.rx", false}};
+        std::vector<PeerWrite> writes;
+        writes.reserve(2);
+        if (pre_step_first)
+        {
+            writes.push_back({"Engine", "ecu.bus.CAN0.rx", false});
+            writes.push_back({"Engine", "level", 42.0});
+        }
+        else
+        {
+            writes.push_back({"Engine", "level", 42.0});
+            writes.push_back({"Engine", "ecu.bus.CAN0.rx", false});
+        }
         const auto seq = hub.write(req(std::move(writes), at(0ms)));
         engine.pump();
         CHECK(counts(target(*hub.operation(seq), "Engine")) == "Queued applied - failed -");
@@ -3046,10 +3054,10 @@ TEST_CASE(control_hub_real_agent_cancelled_preserves_applied_writes_across_pre_s
     // while Body completes later as Applied (applied_writes == 1). Subsequent Hub::target_changed()
     // triggered by Body must NOT overwrite Engine's settled Cancelled applied_writes.
     {
+        bool gate_rx = true;
         Hub hub;
         FakePeer engine("Engine", "e3", hub);
         FakePeer body("Body", "b1", hub);
-        bool gate_rx = true;
         engine.agent->pre_step_input("ecu.bus.CAN0.rx", &gate_rx);
         engine.connect();
         body.connect();
