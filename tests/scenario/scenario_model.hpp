@@ -192,7 +192,11 @@ public:
             {
                 target->status = refused->status;
                 target->reason = refused->reason;
-                target->applied_writes = 0;
+                target->applied_writes = refused->status == control::TargetStatus::Cancelled ||
+                                         refused->status == control::TargetStatus::Rejected ||
+                                         refused->status == control::TargetStatus::Unknown
+                                             ? refused->applied_writes
+                                             : refused->applied_writes.value_or(0U);
                 target->failed_write = refused->failed_write;
                 continue;
             }

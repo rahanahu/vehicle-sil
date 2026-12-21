@@ -6,7 +6,8 @@ import dataclasses
 import math
 import sys
 import threading
-from time import monotonic as _monotonic
+import time
+from types import MappingProxyType
 import warnings
 from typing import Any, Callable, Dict, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
@@ -32,12 +33,39 @@ from .grpc_helpers import (
     to_proto_value,
     trailing_reason,
 )
-from .protocol import REASON_RUN_REQUIRED, STEP_MS_MAX
+from .protocol import REASON_RUN_CHANGED, REASON_RUN_REQUIRED, STEP_MS_MAX
 from .sim_time import NS_PER_MS as _NS_PER_MS, SimTime, require_sim_time
 
 Number = Union[bool, int, float]
 WriteValue = Union[bool, int, float, str]
 _DEFAULT_LATE: Any = object()
+_EXPECTED_SERVER_VERSION = "vehicle-sil control v1"
+_VALID_VALUE_TYPES = frozenset((
+    pb.VALUE_TYPE_BOOL,
+    pb.VALUE_TYPE_INTEGER,
+    pb.VALUE_TYPE_REAL,
+    pb.VALUE_TYPE_ENUM,
+))
+_VALID_CAUSALITIES = frozenset((
+    pb.CAUSALITY_INPUT,
+    pb.CAUSALITY_OUTPUT,
+    pb.CAUSALITY_PARAMETER,
+))
+_VALUE_TYPE_TO_ONEOF: Dict[str, str] = {
+    "bool": "b",
+    "integer": "i",
+    "enum": "i",
+    "real": "d",
+}
+_AvailabilityName = Literal["unknown", "active", "inactive"]
+_AVAILABILITY_NAMES: Mapping[int, _AvailabilityName] = MappingProxyType({
+    pb.AVAILABILITY_UNKNOWN: "unknown",
+    pb.AVAILABILITY_ACTIVE: "active",
+    pb.AVAILABILITY_INACTIVE: "inactive",
+})
+
+
+_time_mod = time
 
 
 class ControlWarning(UserWarning):
@@ -87,7 +115,10 @@ _WRITE_STATUS_HINTS: Dict[str, str] = {
     ),
     "disconnected": "hint: the target peer disconnected before applying the write",
     "unknown": "hint: the target peer is no longer tracked by the server",
-    "cancelled": "hint: the write was cancelled before it could be applied (for example, the simulation ended)",
+    "cancelled": (
+        "hint: the write was cancelled before completion (for example, the simulation ended); "
+        "check applied_writes (None means unknown)"
+    ),
     "busy": "hint: the target peer's write queue was full; retry after advancing simulation time",
     "sent": (
         "hint: the peer has not acknowledged the write yet; verify the peer is connected and responsive"
@@ -166,6 +197,8 @@ class Variable:
     # the name the executable declared it under, if the simulation's configuration maps it (the
     # participant's "variables"); "" if it is not mapped. Everything else is as mapped.
     source: str = ""
+    # initial declared availability state if the variable reports availability; None if undeclared (always active)
+    availability: Optional[_AvailabilityName] = None
 
     @property
     def writable(self) -> bool:
@@ -179,7 +212,7 @@ class Peer:
     participant: str
     incarnation: str
     connected: bool
-    schema: List[Variable]
+    schema: Sequence[Variable]
     has_agent: bool = False  # an agent has connected for it (else it is known from SIL Kit only)
     simulation_state: str = ""  # the SIL Kit lifecycle state the server sees ("" if unknown)
     # its agent runs on the simulation's time (false: in real time, or no agent); Snapshot.consistent
@@ -187,6 +220,7 @@ class Peer:
     virtual_time: bool = False
     step: Optional[SimTime] = None  # fixed virtual-time step size (None: real-time, no agent, or unspecified)
     sample_period: Optional[SimTime] = None  # agent sampling period (SimTime(0): every step; None: no agent)
+    connection_id: int = 0  # Hub's non-zero ConnectionId (0 for SIL-Kit-only placeholder rows)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -316,7 +350,9 @@ class PeerSnapshot:
     virtual_time: bool
     values: Optional[Values] = None
     settled: bool = False
-    availability: Tuple[Literal["unknown", "active", "inactive"], ...] = ()
+    availability: Mapping[str, _AvailabilityName] = dataclasses.field(default_factory=dict)
+    connection_id: int = 0
+    _schema_names: frozenset[str] = dataclasses.field(default_factory=frozenset, repr=False, compare=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -346,6 +382,32 @@ class Snapshot:
     consistent: bool
     settled: bool = False
     peers: Dict[str, PeerSnapshot] = dataclasses.field(default_factory=dict)
+    run: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _BoundPeerDefinition:
+    """Authoritative immutable definition record bound to one (peer, incarnation, connection_id) in a Run."""
+    peer: Peer
+    incarnation: str
+    connection_id: int
+    schema: Tuple[Variable, ...]
+    schema_names: frozenset[str]
+    enum_maps: Mapping[str, Mapping[int, str]]
+    reports_availability: bool
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _InvalidatedPeer:
+    """Terminal per-peer generation mismatch stored in `_bound_peers` (no silent rebind)."""
+    reason: str
+    message: str
+
+    def to_error(self) -> ControlError:
+        return ControlError(grpc.StatusCode.FAILED_PRECONDITION, self.message, reason=self.reason)
+
+
+_PeerBindingEntry = Union[_BoundPeerDefinition, _InvalidatedPeer]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -399,6 +461,7 @@ def _build_values(
 
 
 def _variable(v) -> Variable:
+    raw_av = int(getattr(v, "availability", pb.AVAILABILITY_UNSPECIFIED))
     return Variable(
         name=v.name,
         type=_enum_name(pb.ValueType, v.type, "VALUE_TYPE_"),
@@ -411,14 +474,269 @@ def _variable(v) -> Variable:
         items={i.name: i.value for i in v.items},
         builtin=v.builtin,
         source=v.source,
+        availability=_AVAILABILITY_NAMES.get(raw_av),
     )
 
 
 def _peer(p) -> Peer:
     step = SimTime(p.step_ns) if p.step_ns > 0 else None
     sample_period = SimTime(p.sample_period_ns) if p.has_agent else None
-    return Peer(p.participant, p.incarnation, p.connected, [_variable(v) for v in p.schema], p.has_agent,
-                p.simulation_state, p.virtual_time, step, sample_period)
+    return Peer(
+        p.participant,
+        p.incarnation,
+        p.connected,
+        [_variable(v) for v in p.schema],
+        p.has_agent,
+        p.simulation_state,
+        p.virtual_time,
+        step,
+        sample_period,
+        int(getattr(p, "connection_id", 0)),
+    )
+
+
+def _freeze_variable(v: Variable) -> Variable:
+    return Variable(
+        name=v.name,
+        type=v.type,
+        causality=v.causality,
+        unit=v.unit,
+        min=v.min,
+        max=v.max,
+        step=v.step,
+        description=v.description,
+        items=MappingProxyType(dict(v.items)),
+        builtin=v.builtin,
+        source=v.source,
+        availability=v.availability,
+    )
+
+
+def _freeze_peer(p: Peer) -> Peer:
+    return Peer(
+        participant=p.participant,
+        incarnation=p.incarnation,
+        connected=p.connected,
+        schema=tuple(_freeze_variable(v) for v in p.schema),
+        has_agent=p.has_agent,
+        simulation_state=p.simulation_state,
+        virtual_time=p.virtual_time,
+        step=p.step,
+        sample_period=p.sample_period,
+        connection_id=p.connection_id,
+    )
+
+
+def _make_bound_definition_from_peer(peer: Peer) -> _BoundPeerDefinition:
+    frozen = _freeze_peer(peer)
+    schema = tuple(frozen.schema)
+    raw_enums = _enum_lookup(schema)
+    frozen_enums: Mapping[str, Mapping[int, str]] = MappingProxyType({
+        k: MappingProxyType(dict(v)) for k, v in raw_enums.items()
+    })
+    return _BoundPeerDefinition(
+        peer=frozen,
+        incarnation=frozen.incarnation,
+        connection_id=frozen.connection_id,
+        schema=schema,
+        schema_names=frozenset(v.name for v in schema),
+        enum_maps=frozen_enums,
+        reports_availability=any(v.availability is not None for v in schema),
+    )
+
+
+def _validate_peer_definition(raw_peer: Any, peer: Peer) -> Optional[str]:
+    if not peer.participant:
+        return "PeerInfo has empty participant name"
+    if not peer.has_agent:
+        return f"peer {peer.participant!r} has connection_id={peer.connection_id} without has_agent=True"
+    if peer.connection_id <= 0:
+        return f"peer {peer.participant!r} has non-positive connection_id={peer.connection_id}"
+    if not peer.incarnation:
+        return f"peer {peer.participant!r} has empty incarnation"
+    if raw_peer.step_ns < 0:
+        return f"peer {peer.participant!r} has negative step_ns={raw_peer.step_ns}"
+    if raw_peer.sample_period_ns < 0:
+        return f"peer {peer.participant!r} has negative sample_period_ns={raw_peer.sample_period_ns}"
+    seen_names: set[str] = set()
+    for raw_v, var in zip(raw_peer.schema, peer.schema):
+        if not var.name:
+            return f"peer {peer.participant!r} schema contains a variable with an empty name"
+        if var.name in seen_names:
+            return f"peer {peer.participant!r} schema contains duplicate variable {var.name!r}"
+        seen_names.add(var.name)
+        if raw_v.type not in _VALID_VALUE_TYPES:
+            return f"peer {peer.participant!r} variable {var.name!r} has invalid type {var.type!r}"
+        if raw_v.causality not in _VALID_CAUSALITIES:
+            return f"peer {peer.participant!r} variable {var.name!r} has invalid causality {var.causality!r}"
+        raw_av = int(getattr(raw_v, "availability", pb.AVAILABILITY_UNSPECIFIED))
+        if raw_av != pb.AVAILABILITY_UNSPECIFIED and raw_av not in _AVAILABILITY_NAMES:
+            return f"peer {peer.participant!r} variable {var.name!r} has invalid availability {raw_av!r}"
+        seen_items: set[str] = set()
+        for raw_item in raw_v.items:
+            if not raw_item.name:
+                return f"peer {peer.participant!r} variable {var.name!r} has an enum item with an empty name"
+            if raw_item.name in seen_items:
+                return (
+                    f"peer {peer.participant!r} variable {var.name!r} has duplicate enum item "
+                    f"{raw_item.name!r}"
+                )
+            seen_items.add(raw_item.name)
+        if raw_v.type == pb.VALUE_TYPE_ENUM and not seen_items:
+            return f"peer {peer.participant!r} enum variable {var.name!r} declares no enum items"
+    return None
+
+
+def _make_bound_definition(raw_peer: Any) -> _BoundPeerDefinition:
+    peer = _peer(raw_peer)
+    err = _validate_peer_definition(raw_peer, peer)
+    if err is not None:
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"invalid peer definition: {err}",
+            reason="invalid-peer",
+        )
+    return _make_bound_definition_from_peer(peer)
+
+
+def _decode_bound_values(
+    bound: _BoundPeerDefinition,
+    time_ns: int,
+    sequence: int,
+    raw_values: Sequence[Any],
+    *,
+    builtin: bool = True,
+) -> Values:
+    """Validate EVERY wire Value against the full bound schema before applying `builtin` filtering."""
+    if len(raw_values) != len(bound.schema):
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"peer {bound.peer.participant!r} snapshot value count {len(raw_values)} "
+            f"does not match bound schema length {len(bound.schema)}",
+            reason="invalid-snapshot",
+        )
+    named: Dict[str, Number] = {}
+    for var, raw_val in zip(bound.schema, raw_values):
+        expected_type = var.type
+        expected_kind = _VALUE_TYPE_TO_ONEOF.get(expected_type)
+        kind = raw_val.WhichOneof("kind")
+        if not kind:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"peer {bound.peer.participant!r} variable {var.name!r} (type {expected_type!r}) "
+                "has an unset Value",
+                reason="invalid-snapshot",
+            )
+        if kind != expected_kind:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"peer {bound.peer.participant!r} variable {var.name!r} expects {expected_type!r} "
+                f"(Value.{expected_kind}), got Value.{kind}",
+                reason="invalid-snapshot",
+            )
+        decoded = getattr(raw_val, kind)
+        if expected_type == "real" and not math.isfinite(decoded):
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"peer {bound.peer.participant!r} variable {var.name!r} has non-finite real value {decoded!r}",
+                reason="invalid-snapshot",
+            )
+        if builtin or not var.builtin:
+            named[var.name] = decoded
+    return Values(
+        bound.peer.participant,
+        bound.incarnation,
+        SimTime(time_ns),
+        sequence,
+        named,
+        _enums=bound.enum_maps,
+    )
+
+
+def _decode_bound_availability(
+    bound: _BoundPeerDefinition,
+    raw_availability: Sequence[int],
+    *,
+    builtin: bool = True,
+) -> Dict[str, _AvailabilityName]:
+    """Validate EVERY availability state against the full bound schema before applying `builtin` filtering."""
+    count = len(raw_availability)
+    schema_len = len(bound.schema)
+    if count == 0:
+        if bound.reports_availability:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"peer {bound.peer.participant!r} declares variable availability in schema, "
+                f"but GetSnapshot returned an empty availability array (expected {schema_len})",
+                reason="invalid-snapshot",
+            )
+        full: Dict[str, _AvailabilityName] = {var.name: "active" for var in bound.schema}
+    else:
+        if not bound.reports_availability:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"peer {bound.peer.participant!r} does not declare variable availability in schema, "
+                f"but GetSnapshot returned {count} availability entries",
+                reason="invalid-snapshot",
+            )
+        if count != schema_len:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"peer {bound.peer.participant!r} availability count {count} "
+                f"does not match bound schema length {schema_len}",
+                reason="invalid-snapshot",
+            )
+        full = {}
+        for var, raw_a in zip(bound.schema, raw_availability):
+            state = _AVAILABILITY_NAMES.get(raw_a)
+            if state is None:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"peer {bound.peer.participant!r} variable {var.name!r} has invalid availability {raw_a!r}",
+                    reason="invalid-snapshot",
+                )
+            if var.availability is None and raw_a != pb.AVAILABILITY_ACTIVE:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"peer {bound.peer.participant!r} variable {var.name!r} does not declare availability in schema, "
+                    f"expected AVAILABILITY_ACTIVE, got {state!r}",
+                    reason="invalid-snapshot",
+                )
+            full[var.name] = state
+    if builtin:
+        return full
+    return {var.name: full[var.name] for var in bound.schema if not var.builtin}
+
+
+def _parse_start_catalog(raw_catalog: Any) -> Dict[str, int]:
+    parsed: Dict[str, int] = {}
+    for row in raw_catalog.rows:
+        if not row.peer:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "startup preparation failed: StartCatalog row has empty peer name",
+                reason="invalid-start-catalog",
+            )
+        if row.peer in parsed:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"startup preparation failed: duplicate peer {row.peer!r} in StartCatalog",
+                reason="invalid-start-catalog",
+            )
+        if row.reason:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"startup preparation failed: expected peer {row.peer!r} failed startup ({row.reason})",
+                reason=row.reason,
+            )
+        if row.connection <= 0:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"startup preparation failed: expected peer {row.peer!r} has invalid connection id {row.connection}",
+                reason="invalid-start-catalog",
+            )
+        parsed[row.peer] = int(row.connection)
+    return parsed
 
 
 def _to_value(x: Number):
@@ -432,16 +750,6 @@ def _operation(o) -> Operation:
         applied_at = SimTime(applied_at_ns) if applied_at_ns is not None else None
         targets.append(Target(peer, status, applied_at, late, reason, applied_writes, failed_write))
     return Operation(o.seq, targets, o.done)
-
-
-def _availability_state(value: int) -> Literal["unknown", "active", "inactive"]:
-    if value == pb.AVAILABILITY_UNKNOWN:
-        return "unknown"
-    if value == pb.AVAILABILITY_ACTIVE:
-        return "active"
-    if value == pb.AVAILABILITY_INACTIVE:
-        return "inactive"
-    return "unknown"
 
 
 def _time(t) -> TimeState:
@@ -513,7 +821,16 @@ def _validate_optional_timeout(timeout: Optional[float], *, name: str = "timeout
 def _remaining_timeout(deadline: Optional[float], *, default: float, label: str) -> float:
     if deadline is None:
         return default
-    left = deadline - _monotonic()
+    left = deadline - _time_mod.monotonic()
+    if left <= 0:
+        raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, f"{label} timed out")
+    return left
+
+
+def _remaining_from_deadline(deadline: Optional[float], *, label: str) -> Optional[float]:
+    if deadline is None or math.isinf(deadline):
+        return None
+    left = deadline - _time_mod.monotonic()
     if left <= 0:
         raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, f"{label} timed out")
     return left
@@ -666,11 +983,21 @@ class Control:
             self._channel = grpc.intercept_channel(self._channel, _MetadataInterceptor(metadata))
         self._stub = rpc.ControlServiceStub(self._channel)
         self._timeout = timeout
-        self._schemas: Dict[tuple, List[Variable]] = {}  # (peer, incarnation) -> schema, for snapshot()
-        self._enum_maps: Dict[tuple, Dict[str, Dict[int, str]]] = {}  # (peer, incarnation) -> {var: {int: name}}
+        self._closed = False
+        self._defs_lock = threading.Lock()
+        self._bound_peers: Dict[str, _PeerBindingEntry] = {}
+        self._checked_no_agent: set[str] = set()
+        self._all_peers_discovered = False
+        self._prepared_peers: Mapping[str, Peer] = MappingProxyType({})
+        self._start_catalog: Optional[Mapping[str, int]] = None
         self._checked = False  # the server's release was compared with this client's (_check_release)
         self._check_lock = threading.Lock()
         self.sim = _Simulation(self)
+
+    @property
+    def prepared_peers(self) -> Mapping[str, Peer]:
+        """Immutable map of validated expected peers captured during `run.control()` startup preparation."""
+        return self._prepared_peers
 
     @classmethod
     def for_current_run(cls, address: str, **options) -> "Control":
@@ -697,15 +1024,49 @@ class Control:
 
     def close(self) -> None:
         """Close the underlying gRPC channel."""
-        self._channel.close()
+        with self._defs_lock:
+            already_closed = self._closed
+            self._closed = True
+        if not already_closed:
+            self._channel.close()
 
-    def _check_release(self, timeout: Optional[float] = None) -> None:
-        """Before the first call: the server must be of this client's vehicle-sil release (one Ping, once
-        per Control; a Ping that fails is tried again at the next call). Another release:
-        ControlError FAILED_PRECONDITION."""
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ControlError(
+                grpc.StatusCode.CANCELLED,
+                "control client is closed",
+                reason="closed",
+            )
+
+    def _invoke(self, method, request, *, timeout: Optional[float]):
+        self._ensure_open()
+        try:
+            return method(request, timeout=timeout)
+        except grpc.RpcError as e:
+            if self._closed:
+                raise ControlError(
+                    grpc.StatusCode.CANCELLED,
+                    "control client is closed",
+                    reason="closed",
+                ) from None
+            raise _error(e, run=self.run) from None
+        except ValueError as e:
+            if self._closed or "closed channel" in str(e).lower():
+                raise ControlError(
+                    grpc.StatusCode.CANCELLED,
+                    "control client is closed",
+                    reason="closed",
+                ) from None
+            raise
+
+    def _check_release(self, timeout: Optional[float] = None, *, check_run: bool = True) -> None:
+        """Before the first call: verify the server's protocol version, vehicle-sil release, and
+        (when `self.run` is set and `check_run` is True) explicit `PingReply.run == self.run` match
+        (one Ping, once per Control; a Ping that fails or mismatches is tried again at the next call)."""
+        self._ensure_open()
         if self._checked:
             return
-        if timeout is None:
+        if timeout is None or (math.isinf(timeout) and timeout > 0):
             lock_deadline: Optional[float] = None
             self._check_lock.acquire()
         else:
@@ -713,46 +1074,579 @@ class Control:
                 raise ValueError("timeout must not be NaN")
             if timeout <= 0:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
-            lock_deadline = _monotonic() + timeout
+            lock_deadline = _time_mod.monotonic() + timeout
             if not self._check_lock.acquire(timeout=min(timeout, threading.TIMEOUT_MAX)):
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
         try:
+            self._ensure_open()
             if self._checked:
+                if lock_deadline is not None and _time_mod.monotonic() >= lock_deadline:
+                    raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
                 return
             if lock_deadline is None:
                 ping_timeout = self._timeout
             else:
-                ping_timeout = lock_deadline - _monotonic()
+                ping_timeout = lock_deadline - _time_mod.monotonic()
                 if ping_timeout <= 0:
                     raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
-            try:
-                reply = self._stub.Ping(pb.PingRequest(), timeout=ping_timeout)
-            except grpc.RpcError as e:
-                raise _error(e, run=self.run) from None
+            reply = self._invoke(self._stub.Ping, pb.PingRequest(), timeout=ping_timeout)
+            self._ensure_open()
+            if reply.server_version != _EXPECTED_SERVER_VERSION:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"unsupported control server protocol version {reply.server_version!r}; "
+                    f"expected {_EXPECTED_SERVER_VERSION!r}",
+                )
             if reply.vehicle_sil != __version__:
                 raise ControlError(grpc.StatusCode.FAILED_PRECONDITION,
                                    f"the control server is vehicle-sil {reply.vehicle_sil}; this vehicle_sil_control is "
                                    f"{__version__}: use the vehicle_sil_control of the same release as the launcher")
-            self._checked = True
+            if self.run is not None and reply.run != self.run:
+                if check_run:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"the call is for the run '{self.run}', but the control server belongs to run '{reply.run}'",
+                        reason=REASON_RUN_CHANGED,
+                    )
+                # Ping/current_run are allowed on another run, but do not mark _checked=True.
+                return
+            with self._defs_lock:
+                self._ensure_open()
+                self._checked = True
+            if lock_deadline is not None and _time_mod.monotonic() >= lock_deadline:
+                raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
         finally:
             self._check_lock.release()
 
-    def _call(self, method, request, timeout: Optional[float] = None):
-        self._check_release()
+    def _prepare_startup(
+        self,
+        *,
+        deadline: float,
+        timeout_label: float,
+        require_initial_hold: bool,
+        check_run_ended: Optional[Callable[[], Optional[str]]] = None,
+        register_cancel: Optional[Callable[[Callable[[], None]], Callable[[], None]]] = None,
+    ) -> None:
+        """Complete startup readiness synchronization over 1 Ping + 1 short-lived Watch within `deadline`."""
+        def _remaining_budget(stage: str) -> Optional[float]:
+            if math.isinf(deadline):
+                return None
+            left = deadline - _time_mod.monotonic()
+            if left <= 0:
+                raise ControlError(
+                    grpc.StatusCode.DEADLINE_EXCEEDED,
+                    f"startup preparation timed out during {stage} within {timeout_label} s",
+                )
+            return left
+
+        def _ensure_run_active() -> None:
+            if check_run_ended is None:
+                return
+            ended_reason = check_run_ended()
+            if ended_reason is not None:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"startup preparation failed: {ended_reason}",
+                    reason="not-running",
+                )
+
+        self._ensure_open()
+        _ensure_run_active()
+        ping_budget = _remaining_budget("ping")
+        self._check_release(timeout=ping_budget, check_run=True)
+        _ensure_run_active()
+
+        watch_timeout = _remaining_budget("watch")
+        request = pb.WatchRequest(
+            peers=[],
+            values=False,
+            events=False,
+            operations=False,
+            capacity=0,
+            time=True,
+            simulation=True,
+            availability=False,
+            start_catalog=True,
+        )
+        stream = self._invoke(self._stub.Watch, request, timeout=watch_timeout)
+        unregister = register_cancel(stream.cancel) if register_cancel is not None else (lambda: None)
+
+        initial_done = False
+        catalog: Optional[Dict[str, int]] = None
+        latest_peers: Dict[str, Peer] = {}
+        latest_peer_errors: Dict[str, Optional[str]] = {}
+        highest_conn: Dict[str, int] = {}
+        disconnected_conn: Dict[str, int] = {}
+        removed_at_conn: Dict[str, int] = {}
+        removed_without_peer: set[str] = set()
+        latest_time: Optional[TimeState] = None
+        seen_holding = False
+
+        def _validate_catalog_peers() -> Optional[Dict[str, Peer]]:
+            if catalog is None:
+                return None
+            matched: Dict[str, Peer] = {}
+            for name, expected_conn in catalog.items():
+                seen_max = highest_conn.get(name, 0)
+                if seen_max > expected_conn:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: expected peer {name!r} advanced to connection "
+                        f"{seen_max} (expected {expected_conn})",
+                        reason="connection-changed",
+                    )
+                if disconnected_conn.get(name, 0) >= expected_conn:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: expected peer {name!r} disconnected "
+                        f"(connection {disconnected_conn[name]}, expected {expected_conn})",
+                        reason="peer-disconnected",
+                    )
+                if removed_at_conn.get(name, -1) >= expected_conn or (
+                    initial_done and name in removed_without_peer
+                ):
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: expected peer {name!r} was removed",
+                        reason="peer-removed",
+                    )
+                p = latest_peers.get(name)
+                if p is None:
+                    continue
+                if seen_max >= expected_conn and p.connection_id < expected_conn:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: expected peer {name!r} regressed from connection "
+                        f"{expected_conn} to has_agent={p.has_agent}, connection_id={p.connection_id}",
+                        reason="connection-changed",
+                    )
+                if not p.has_agent and p.connection_id == 0:
+                    continue
+                if p.connection_id <= 0:
+                    zero_err = (
+                        latest_peer_errors.get(name)
+                        or f"peer {name!r} has non-positive connection_id={p.connection_id}"
+                    )
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: invalid peer definition: {zero_err}",
+                        reason="invalid-peer",
+                    )
+                if p.connection_id < expected_conn:
+                    continue
+                err = latest_peer_errors.get(name)
+                if err is not None:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: invalid peer definition: {err}",
+                        reason="invalid-peer",
+                    )
+                matched[name] = p
+            if len(matched) == len(catalog):
+                return matched
+            return None
+
+        def _check_time_state(t: TimeState) -> None:
+            nonlocal seen_holding
+            if t.ended:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "startup preparation failed: simulation has already ended",
+                    reason="not-running",
+                )
+            if require_initial_hold:
+                if t.running:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "startup preparation failed: initial hold was already released (simulation is running)",
+                        reason="initial-hold-released",
+                    )
+                if t.now > SimTime(0):
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: initial hold was already released (simulation time is {t.now})",
+                        reason="initial-hold-released",
+                    )
+                if t.time_epoch > 0 and not t.holding:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: initial hold was already released (time_epoch={t.time_epoch})",
+                        reason="initial-hold-released",
+                    )
+                if seen_holding and not t.holding:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "startup preparation failed: initial hold ended before startup synchronization completed",
+                        reason="initial-hold-released",
+                    )
+                if t.available and t.holding and t.paused and not t.running and not t.ended and t.now == SimTime(0):
+                    seen_holding = True
+
+        def _holding_ready() -> bool:
+            if not require_initial_hold:
+                return True
+            return (
+                latest_time is not None
+                and latest_time.available
+                and latest_time.holding
+                and latest_time.paused
+                and not latest_time.running
+                and not latest_time.ended
+                and latest_time.now == SimTime(0)
+            )
+
+        ready_peers: Optional[Dict[str, Peer]] = None
         try:
-            return method(request, timeout=timeout or self._timeout)
+            for u in stream:
+                _ensure_run_active()
+                kind = u.WhichOneof("kind")
+                if kind == "initial":
+                    parsed = _parse_start_catalog(u.initial)
+                    if catalog is not None:
+                        if parsed != catalog:
+                            raise ControlError(
+                                grpc.StatusCode.FAILED_PRECONDITION,
+                                "startup preparation failed: received conflicting second StartCatalog",
+                                reason="conflicting-start-catalog",
+                            )
+                    else:
+                        catalog = parsed
+                elif kind == "peer":
+                    raw_p = u.peer
+                    peer = _peer(raw_p)
+                    if not peer.participant:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "startup preparation failed: PeerInfo has empty participant name",
+                            reason="invalid-peer",
+                        )
+                    latest_peers[peer.participant] = peer
+                    if peer.has_agent and peer.connection_id > 0:
+                        removed_without_peer.discard(peer.participant)
+                    if peer.has_agent or peer.connection_id > 0:
+                        latest_peer_errors[peer.participant] = _validate_peer_definition(raw_p, peer)
+                    else:
+                        latest_peer_errors[peer.participant] = None
+                    if peer.connection_id > highest_conn.get(peer.participant, 0):
+                        highest_conn[peer.participant] = peer.connection_id
+                    if peer.connection_id > 0 and not peer.connected:
+                        disconnected_conn[peer.participant] = max(
+                            disconnected_conn.get(peer.participant, 0),
+                            peer.connection_id,
+                        )
+                elif kind == "removed_peer":
+                    name = u.removed_peer
+                    latest_peers.pop(name, None)
+                    latest_peer_errors.pop(name, None)
+                    seen_conn = highest_conn.get(name, 0)
+                    removed_at_conn[name] = max(removed_at_conn.get(name, -1), seen_conn)
+                    if seen_conn == 0:
+                        removed_without_peer.add(name)
+                    if catalog is not None and name in catalog and (
+                        seen_conn == 0 or seen_conn >= catalog[name]
+                    ):
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"startup preparation failed: expected peer {name!r} was removed",
+                            reason="peer-removed",
+                        )
+                elif kind == "time":
+                    latest_time = _time(u.time)
+                    _check_time_state(latest_time)
+                elif kind == "simulation":
+                    sim = _simulation(u.simulation)
+                    if sim.failed_participant:
+                        detail = sim.failure_reason or sim.failed_state or "failed"
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"startup preparation failed: participant {sim.failed_participant!r} failed ({detail})",
+                            reason="participant-failed",
+                        )
+                    if sim.ended:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "startup preparation failed: simulation has already ended",
+                            reason="not-running",
+                        )
+                elif kind == "initial_done":
+                    if u.initial_done:
+                        initial_done = True
+
+                matched = _validate_catalog_peers()
+                if initial_done and matched is not None and _holding_ready():
+                    _ensure_run_active()
+                    ready_peers = matched
+                    break
         except grpc.RpcError as e:
+            if self._closed:
+                raise ControlError(
+                    grpc.StatusCode.CANCELLED,
+                    "control client is closed",
+                    reason="closed",
+                ) from None
+            _ensure_run_active()
             raise _error(e, run=self.run) from None
+        except ValueError as e:
+            if self._closed or "closed channel" in str(e).lower():
+                raise ControlError(
+                    grpc.StatusCode.CANCELLED,
+                    "control client is closed",
+                    reason="closed",
+                ) from None
+            raise
+        finally:
+            unregister()
+            stream.cancel()
+
+        self._ensure_open()
+        if ready_peers is None:
+            _ensure_run_active()
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "startup preparation failed: watch stream ended before startup readiness was confirmed",
+                reason="stream-ended",
+            )
+
+        assert catalog is not None
+        bound_defs: Dict[str, _BoundPeerDefinition] = {}
+        frozen_peers: Dict[str, Peer] = {}
+        for name, peer in ready_peers.items():
+            bdef = _make_bound_definition_from_peer(peer)
+            bound_defs[name] = bdef
+            frozen_peers[name] = bdef.peer
+        self._ensure_open()
+        if not math.isinf(deadline) and _time_mod.monotonic() >= deadline:
+            raise ControlError(
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                f"control startup preparation timed out after {timeout_label} s",
+            )
+        with self._defs_lock:
+            self._ensure_open()
+            self._prepared_peers = MappingProxyType(frozen_peers)
+            self._start_catalog = MappingProxyType(dict(catalog))
+            self._bound_peers.update(bound_defs)
+            self._all_peers_discovered = True
+            for name in bound_defs:
+                self._checked_no_agent.discard(name)
+
+    def _call(self, method, request, timeout: Optional[float] = None, *, check_run: bool = True):
+        self._ensure_open()
+        self._check_release(check_run=check_run)
+        return self._invoke(method, request, timeout=self._timeout if timeout is None else timeout)
+
+    def _check_not_invalidated_locked(self, peers: Optional[Sequence[str]]) -> None:
+        """Raise if any requested peer (or any bound/invalidated peer when `peers is None`) is invalidated.
+        Caller MUST hold `self._defs_lock`."""
+        if peers is None:
+            for entry in self._bound_peers.values():
+                if isinstance(entry, _InvalidatedPeer):
+                    raise entry.to_error()
+        else:
+            for name in peers:
+                entry = self._bound_peers.get(name)
+                if isinstance(entry, _InvalidatedPeer):
+                    raise entry.to_error()
+
+    def _invalidate_peer_if_bound(
+        self,
+        name: str,
+        expected: _BoundPeerDefinition,
+        *,
+        reason: str,
+        message: str,
+    ) -> ControlError:
+        """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`."""
+        with self._defs_lock:
+            existing = self._bound_peers.get(name)
+            if isinstance(existing, _InvalidatedPeer):
+                return existing.to_error()
+            if existing is expected or (
+                isinstance(existing, _BoundPeerDefinition)
+                and existing.connection_id == expected.connection_id
+                and existing.incarnation == expected.incarnation
+            ):
+                inv = _InvalidatedPeer(reason=reason, message=message)
+                self._bound_peers[name] = inv
+                self._checked_no_agent.discard(name)
+                return inv.to_error()
+        return ControlError(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
+
+    def _publish_bound_definitions(
+        self,
+        candidates: Mapping[str, _BoundPeerDefinition],
+        *,
+        no_agent_rows: Sequence[str] = (),
+        no_agent_names: Sequence[str] = (),
+        mark_all_discovered: bool = False,
+    ) -> None:
+        """Atomically validate and publish immutable peer definitions under minimal in-memory lock."""
+        with self._defs_lock:
+            self._ensure_open()
+            first_error: Optional[ControlError] = None
+            for name, cand in candidates.items():
+                existing = self._bound_peers.get(name)
+                if existing is None:
+                    continue
+                if isinstance(existing, _InvalidatedPeer):
+                    if first_error is None:
+                        first_error = existing.to_error()
+                    continue
+                if cand.connection_id > existing.connection_id:
+                    inv = _InvalidatedPeer(
+                        reason="connection-changed",
+                        message=(
+                            f"peer {name!r} connection_id changed from {existing.connection_id} to "
+                            f"{cand.connection_id} within the same run; start a new run instead of reusing this Control"
+                        ),
+                    )
+                    self._bound_peers[name] = inv
+                    self._checked_no_agent.discard(name)
+                    if first_error is None:
+                        first_error = inv.to_error()
+                    continue
+                if cand.connection_id < existing.connection_id:
+                    # Stale late-arriving ListPeers from a concurrent first read (older connection_id):
+                    # fail ONLY this stale caller without poisoning the newer healthy binding.
+                    if first_error is None:
+                        first_error = ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"peer {name!r} connection_id changed from {existing.connection_id} to "
+                            f"{cand.connection_id} within the same run; start a new run instead of reusing this Control",
+                            reason="connection-changed",
+                        )
+                    continue
+                if existing.incarnation != cand.incarnation:
+                    inv = _InvalidatedPeer(
+                        reason="incarnation-changed",
+                        message=(
+                            f"peer {name!r} incarnation changed from {existing.incarnation!r} to "
+                            f"{cand.incarnation!r} within the same run; start a new run instead of reusing this Control"
+                        ),
+                    )
+                    self._bound_peers[name] = inv
+                    self._checked_no_agent.discard(name)
+                    if first_error is None:
+                        first_error = inv.to_error()
+                    continue
+                if existing.schema != cand.schema:
+                    inv = _InvalidatedPeer(
+                        reason="schema-changed",
+                        message=(
+                            f"peer {name!r} schema changed within the same generation "
+                            f"(incarnation={existing.incarnation!r}, connection_id={existing.connection_id})"
+                        ),
+                    )
+                    self._bound_peers[name] = inv
+                    self._checked_no_agent.discard(name)
+                    if first_error is None:
+                        first_error = inv.to_error()
+                    continue
+            for name in no_agent_rows:
+                existing = self._bound_peers.get(name)
+                if existing is None:
+                    continue
+                if isinstance(existing, _InvalidatedPeer):
+                    if first_error is None:
+                        first_error = existing.to_error()
+                    continue
+                # ListPeers returned has_agent=False / connection_id=0 for an already-bound peer:
+                # fail ONLY this caller without poisoning a healthy concurrent binding.
+                if first_error is None:
+                    first_error = ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"bound peer {name!r} lost its agent definition within the same run",
+                        reason="connection-changed",
+                    )
+            if first_error is not None:
+                raise first_error
+            for name, cand in candidates.items():
+                if name not in self._bound_peers:
+                    self._bound_peers[name] = cand
+                self._checked_no_agent.discard(name)
+            for name in no_agent_names:
+                if name not in self._bound_peers:
+                    self._checked_no_agent.add(name)
+            if mark_all_discovered:
+                self._all_peers_discovered = True
+
+    def _resolve_and_bind_peers(
+        self,
+        target_peers: Optional[Sequence[str]],
+        *,
+        deadline: Optional[float],
+        label: str,
+    ) -> set[str]:
+        """Resolve and bind full `PeerInfo` via one `ListPeers` RPC (outside `_defs_lock`).
+
+        Returns the set of participant names present in `ListPeersReply`.
+        """
+        rem = _remaining_from_deadline(deadline, label=label)
+        reply = self._invoke(self._stub.ListPeers, pb.ListPeersRequest(), timeout=rem)
+        self._ensure_open()
+        with self._defs_lock:
+            existing_names = frozenset(self._bound_peers.keys())
+            invalidated_names = frozenset(
+                k for k, v in self._bound_peers.items() if isinstance(v, _InvalidatedPeer)
+            )
+
+        target_set = set(target_peers) if target_peers is not None else None
+        seen_names: set[str] = set()
+        candidates: Dict[str, _BoundPeerDefinition] = {}
+        no_agent_rows: List[str] = []
+        no_agent_found: List[str] = []
+
+        for raw_p in reply.peers:
+            name = raw_p.participant
+            if not name:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "ListPeers returned a PeerInfo with an empty participant name",
+                    reason="invalid-peer",
+                )
+            if name in seen_names:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"ListPeers returned duplicate participant {name!r}",
+                    reason="invalid-peer",
+                )
+            seen_names.add(name)
+            has_agent_evidence = bool(raw_p.has_agent) or int(getattr(raw_p, "connection_id", 0)) != 0
+            if name in invalidated_names:
+                no_agent_rows.append(name)
+            elif name in existing_names:
+                if not has_agent_evidence:
+                    no_agent_rows.append(name)
+                else:
+                    candidates[name] = _make_bound_definition(raw_p)
+            elif target_set is None or name in target_set:
+                if has_agent_evidence:
+                    candidates[name] = _make_bound_definition(raw_p)
+                else:
+                    no_agent_rows.append(name)
+                    no_agent_found.append(name)
+
+        if target_set is not None:
+            for name in target_set:
+                if name not in candidates and name not in existing_names and name not in no_agent_found:
+                    no_agent_found.append(name)
+
+        self._publish_bound_definitions(
+            candidates,
+            no_agent_rows=no_agent_rows,
+            no_agent_names=no_agent_found,
+            mark_all_discovered=(target_peers is None),
+        )
+        return seen_names
 
     def ping(self, text: str = "") -> str:
         """Ping the server (echoing `text`) and return its `server_version` string."""
-        return self._call(self._stub.Ping, pb.PingRequest(text=text)).server_version
+        return self._call(self._stub.Ping, pb.PingRequest(text=text), check_run=False).server_version
 
     def current_run(self) -> str:
         """The ID of the run the server belongs to now (PingReply.run; "" if none). Not refused for
         a Control bound to another run: compare it with `run` to see whether this Control still
         reaches its run."""
-        return self._call(self._stub.Ping, pb.PingRequest()).run
+        return self._call(self._stub.Ping, pb.PingRequest(), check_run=False).run
 
     def peers(self) -> List[Peer]:
         """The peers. If the server could not read the simulation's participants, it warns
@@ -772,22 +1666,91 @@ class Control:
     def values(self, peer: str, builtin: bool = True) -> Optional[Values]:
         """The peer's latest sample, by variable name (None if there is none yet).
         With `builtin=False`, returns only application-declared variables (`not v.builtin`)."""
-        for _ in range(3):
-            info = self.peer(peer)
-            reply = self._call(self._stub.GetValues, pb.GetValuesRequest(peer=peer))
-            if not reply.has_values:
-                return None
-            if reply.incarnation == info.incarnation:
-                break  # the schema fits the values
-        else:
-            raise ControlError(grpc.StatusCode.UNAVAILABLE, f"{peer} keeps restarting")
-        key = (peer, reply.incarnation)
-        enums = self._enum_maps.get(key)
-        if enums is None:
-            enums = _enum_lookup(info.schema)
-            self._enum_maps[key] = enums
-        return _build_values(peer, reply.incarnation, reply.snapshot.time_ns, reply.snapshot.sequence,
-                             info.schema, reply.snapshot.values, builtin=builtin, enums=enums)
+        if not isinstance(peer, str):
+            raise TypeError(f"peer must be a str, got {type(peer).__name__}")
+        if not peer:
+            raise ValueError("peer name must not be empty")
+        if not isinstance(builtin, bool):
+            raise TypeError(f"builtin must be a bool, got {type(builtin).__name__}")
+        self._ensure_open()
+        deadline = (_time_mod.monotonic() + self._timeout) if self._timeout is not None else None
+        self._check_release(timeout=_remaining_from_deadline(deadline, label="values"), check_run=True)
+
+        with self._defs_lock:
+            self._ensure_open()
+            entry = self._bound_peers.get(peer)
+            if isinstance(entry, _InvalidatedPeer):
+                raise entry.to_error()
+            bound: Optional[_BoundPeerDefinition] = entry
+        if bound is None:
+            listed = self._resolve_and_bind_peers([peer], deadline=deadline, label="values")
+            if peer not in listed:
+                self._ensure_open()
+                _remaining_from_deadline(deadline, label="values")
+                raise ControlError(grpc.StatusCode.NOT_FOUND, f"no peer {peer}")
+            with self._defs_lock:
+                self._ensure_open()
+                entry = self._bound_peers.get(peer)
+                if isinstance(entry, _InvalidatedPeer):
+                    raise entry.to_error()
+                bound = entry
+
+        reply = self._invoke(
+            self._stub.GetValues,
+            pb.GetValuesRequest(peer=peer),
+            timeout=_remaining_from_deadline(deadline, label="values"),
+        )
+        self._ensure_open()
+        if not reply.has_values:
+            if bound is not None and reply.incarnation and reply.incarnation != bound.incarnation:
+                raise self._invalidate_peer_if_bound(
+                    peer,
+                    bound,
+                    reason="incarnation-changed",
+                    message=(
+                        f"peer {peer!r} incarnation changed from {bound.incarnation!r} to "
+                        f"{reply.incarnation!r} within the same run; start a new run instead of reusing this Control"
+                    ),
+                )
+            with self._defs_lock:
+                self._ensure_open()
+                self._check_not_invalidated_locked((peer,))
+            _remaining_from_deadline(deadline, label="values")
+            return None
+        if bound is None:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"GetValues returned values for unbound peer {peer!r}",
+                reason="unbound-peer",
+            )
+        if reply.incarnation != bound.incarnation:
+            raise self._invalidate_peer_if_bound(
+                peer,
+                bound,
+                reason="incarnation-changed",
+                message=(
+                    f"peer {peer!r} incarnation changed from {bound.incarnation!r} to "
+                    f"{reply.incarnation!r} within the same run; start a new run instead of reusing this Control"
+                ),
+            )
+        if not reply.HasField("snapshot"):
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"GetValues returned has_values=True without a snapshot for peer {peer!r}",
+                reason="invalid-snapshot",
+            )
+        decoded = _decode_bound_values(
+            bound,
+            reply.snapshot.time_ns,
+            reply.snapshot.sequence,
+            reply.snapshot.values,
+            builtin=builtin,
+        )
+        with self._defs_lock:
+            self._ensure_open()
+            self._check_not_invalidated_locked((peer,))
+        _remaining_from_deadline(deadline, label="values")
+        return decoded
 
     def snapshot(
         self,
@@ -803,59 +1766,257 @@ class Control:
         simulation stands still at, and `settled` says that every connected virtual-time peer with
         a sample scheduled at `time.now` has already delivered it. Pass `settle=True` to wait
         deterministically on the server (bounded by `timeout`, default 30 s) for scheduled samples
-        at `time.now` before replying. With `builtin=False`, each peer's `Values` includes only
-        application-declared variables (`not v.builtin`)."""
+        at `time.now` before replying. With `builtin=False`, each peer's `Values` and
+        `PeerSnapshot.availability` include only application-declared variables (`not v.builtin`),
+        after validating all raw wire values and availability entries against the full bound schema."""
         if isinstance(peers, (str, bytes)):
             raise TypeError("peers is a sequence of names, not one name: pass [name]")
+        if not isinstance(builtin, bool):
+            raise TypeError(f"builtin must be a bool, got {type(builtin).__name__}")
         if not isinstance(settle, bool):
             raise TypeError(f"settle must be a bool, got {type(settle).__name__}")
+        raw_peers = list(peers)
+        for p_name in raw_peers:
+            if not isinstance(p_name, str):
+                raise TypeError(f"peer names must be str, got {type(p_name).__name__}")
+            if not p_name:
+                raise ValueError("peer name must not be empty")
+        expected_peers = list(dict.fromkeys(raw_peers))
+        expected_peer_set = set(expected_peers)
+        explicit = len(expected_peers) > 0
+
         budget = _validate_optional_timeout(timeout)
-        if settle:
-            settle_s = 30.0 if budget is None else budget
-            settle_timeout_ms = min(0xFFFFFFFF, max(1, int(math.ceil(settle_s * 1000))))
-            rpc_timeout: Optional[float] = settle_s + 5.0
-        else:
-            settle_timeout_ms = 0
-            rpc_timeout = budget
-        reply = self._call(
-            self._stub.GetSnapshot,
-            pb.GetSnapshotRequest(peers=list(peers), settle_timeout_ms=settle_timeout_ms),
-            timeout=rpc_timeout,
-        )
-        sampled = [v for v in reply.values if v.HasField("snapshot")]
-        if any((v.peer, v.incarnation) not in self._schemas for v in sampled):
-            # The names of the values: a schema belongs to an incarnation and does not change.
-            for p in self._call(self._stub.ListPeers, pb.ListPeersRequest()).peers:
-                if p.has_agent:
-                    schema = [_variable(v) for v in p.schema]
-                    key = (p.participant, p.incarnation)
-                    self._schemas[key] = schema
-                    self._enum_maps[key] = _enum_lookup(schema)
+        effective_budget: Optional[float] = budget if budget is not None else (30.0 if settle else self._timeout)
+        deadline = (_time_mod.monotonic() + effective_budget) if effective_budget is not None else None
+
+        self._ensure_open()
+        self._check_release(timeout=_remaining_from_deadline(deadline, label="snapshot"), check_run=True)
+
+        # Bind missing definitions strictly BEFORE GetSnapshot so steady-state reads issue 0 ListPeers.
+        with self._defs_lock:
+            self._ensure_open()
+            self._check_not_invalidated_locked(expected_peers if explicit else None)
+            if explicit:
+                missing_pre = [
+                    name
+                    for name in expected_peers
+                    if name not in self._bound_peers and name not in self._checked_no_agent
+                ]
+                need_all_pre = False
+            else:
+                missing_pre = []
+                need_all_pre = not self._all_peers_discovered
+
+        if explicit and missing_pre:
+            self._resolve_and_bind_peers(missing_pre, deadline=deadline, label="snapshot")
+        elif need_all_pre:
+            self._resolve_and_bind_peers(None, deadline=deadline, label="snapshot")
+
+        reply = None
+        bound_snapshot: Dict[str, _BoundPeerDefinition] = {}
+        seen_peers: set[str] = set()
+        for attempt in range(2):
+            with self._defs_lock:
+                self._ensure_open()
+                self._check_not_invalidated_locked(expected_peers if explicit else None)
+                bound_snapshot = {
+                    k: v
+                    for k, v in self._bound_peers.items()
+                    if isinstance(v, _BoundPeerDefinition)
+                }
+
+            rem = _remaining_from_deadline(deadline, label="snapshot")
+            if settle:
+                settle_s = 30.0 if rem is None else rem
+                settle_timeout_ms = min(0xFFFFFFFF, max(1, int(math.ceil(settle_s * 1000.0))))
+            else:
+                settle_timeout_ms = 0
+            reply = self._invoke(
+                self._stub.GetSnapshot,
+                pb.GetSnapshotRequest(peers=expected_peers, settle_timeout_ms=settle_timeout_ms),
+                timeout=rem,
+            )
+            self._ensure_open()
+
+            # Validate peer names & explicit target set against the pre-send `bound_snapshot`.
+            seen_peers = set()
+            unbound_agents: List[str] = []
+            for v in reply.values:
+                if not v.peer:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "GetSnapshot returned an entry with an empty peer name",
+                        reason="invalid-snapshot",
+                    )
+                if v.peer in seen_peers:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"GetSnapshot returned duplicate peer {v.peer!r}",
+                        reason="invalid-snapshot",
+                    )
+                seen_peers.add(v.peer)
+                has_agent_evidence = (
+                    bool(v.connected)
+                    or bool(v.incarnation)
+                    or v.HasField("snapshot")
+                    or len(v.availability) > 0
+                )
+                if has_agent_evidence and v.peer not in bound_snapshot:
+                    unbound_agents.append(v.peer)
+
+            if explicit and seen_peers != expected_peer_set:
+                missing_rep = [p for p in expected_peers if p not in seen_peers]
+                extra_rep = [p for p in seen_peers if p not in expected_peer_set]
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"GetSnapshot target peer mismatch (missing={missing_rep!r}, unexpected={extra_rep!r})",
+                    reason="invalid-snapshot",
+                )
+
+            if not unbound_agents:
+                break
+            if attempt == 1:
+                self._ensure_open()
+                _remaining_from_deadline(deadline, label="snapshot")
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"GetSnapshot returned unbound agent peer(s): {', '.join(repr(p) for p in unbound_agents)}",
+                    reason="unbound-peer",
+                )
+            # Never decode pre-fetched values using post-hoc definitions: discard this reply.
+            # If another thread already bound all `unbound_agents`, reuse those definitions directly
+            # on attempt 1 (0 extra ListPeers); otherwise resolve via ListPeers first.
+            with self._defs_lock:
+                self._ensure_open()
+                self._check_not_invalidated_locked(expected_peers if explicit else None)
+                still_missing = [p for p in unbound_agents if p not in self._bound_peers]
+            if still_missing:
+                resolve_targets = [p for p in expected_peers if p not in bound_snapshot] if explicit else None
+                self._resolve_and_bind_peers(resolve_targets, deadline=deadline, label="snapshot")
+                with self._defs_lock:
+                    self._ensure_open()
+                    self._check_not_invalidated_locked(expected_peers if explicit else None)
+                    still_unbound = [p for p in unbound_agents if p not in self._bound_peers]
+                if still_unbound:
+                    self._ensure_open()
+                    _remaining_from_deadline(deadline, label="snapshot")
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"GetSnapshot returned unbound peer(s) missing valid PeerInfo in ListPeers: "
+                        f"{', '.join(repr(p) for p in still_unbound)}",
+                        reason="unbound-peer",
+                    )
+
+        assert reply is not None
+        if reply.settled and not reply.consistent:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "GetSnapshot returned settled=True with consistent=False",
+                reason="invalid-snapshot",
+            )
+        if reply.consistent and not (reply.time.available and reply.time.paused and not reply.time.ended):
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"GetSnapshot returned consistent=True with invalid time state "
+                f"(available={reply.time.available}, paused={reply.time.paused}, ended={reply.time.ended})",
+                reason="invalid-snapshot",
+            )
+
         values: Dict[str, Values] = {}
-        for v in sampled:
-            key = (v.peer, v.incarnation)
-            schema = self._schemas.get(key)
-            if schema is None:
-                raise ControlError(grpc.StatusCode.UNAVAILABLE, f"{v.peer} restarted during the call: ask again")
-            enums = self._enum_maps.get(key)
-            if enums is None:
-                enums = _enum_lookup(schema)
-                self._enum_maps[key] = enums
-            values[v.peer] = _build_values(v.peer, v.incarnation, v.snapshot.time_ns, v.snapshot.sequence,
-                                           schema, v.snapshot.values, builtin=builtin, enums=enums)
-        peer_snapshots: Dict[str, PeerSnapshot] = {
-            v.peer: PeerSnapshot(
+        peer_snapshots: Dict[str, PeerSnapshot] = {}
+
+        for v in reply.values:
+            if reply.settled and not v.settled:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"GetSnapshot returned settled=True while peer {v.peer!r} has settled=False",
+                    reason="invalid-snapshot",
+                )
+            bound = bound_snapshot.get(v.peer)
+            if bound is not None and (v.connected or v.incarnation):
+                if v.incarnation != bound.incarnation:
+                    raise self._invalidate_peer_if_bound(
+                        v.peer,
+                        bound,
+                        reason="incarnation-changed",
+                        message=(
+                            f"peer {v.peer!r} incarnation changed from {bound.incarnation!r} to "
+                            f"{v.incarnation!r} within the same run; start a new run instead of reusing this Control"
+                        ),
+                    )
+
+            if not v.connected:
+                if v.HasField("snapshot"):
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"peer {v.peer!r} is disconnected but GetSnapshot included a sample snapshot",
+                        reason="invalid-snapshot",
+                    )
+                if len(v.availability) > 0:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"peer {v.peer!r} is disconnected but GetSnapshot included availability states",
+                        reason="invalid-snapshot",
+                    )
+                matched_bound = bound is not None and v.incarnation == bound.incarnation
+                peer_snapshots[v.peer] = PeerSnapshot(
+                    peer=v.peer,
+                    incarnation=v.incarnation,
+                    connected=False,
+                    virtual_time=bool(v.virtual_time),
+                    values=None,
+                    settled=bool(v.settled),
+                    availability={},
+                    connection_id=bound.connection_id if matched_bound else 0,
+                    _schema_names=bound.schema_names if matched_bound else frozenset(),
+                )
+                continue
+
+            assert bound is not None
+            peer_avail = _decode_bound_availability(bound, v.availability, builtin=builtin)
+            peer_vals: Optional[Values] = None
+            if v.HasField("snapshot"):
+                if reply.consistent and v.virtual_time and v.snapshot.time_ns > reply.time.now_ns:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"GetSnapshot returned consistent=True with future virtual-time sample for peer {v.peer!r} "
+                        f"(sample_ns={v.snapshot.time_ns} > now_ns={reply.time.now_ns})",
+                        reason="invalid-snapshot",
+                    )
+                peer_vals = _decode_bound_values(
+                    bound,
+                    v.snapshot.time_ns,
+                    v.snapshot.sequence,
+                    v.snapshot.values,
+                    builtin=builtin,
+                )
+                values[v.peer] = peer_vals
+
+            peer_snapshots[v.peer] = PeerSnapshot(
                 peer=v.peer,
                 incarnation=v.incarnation,
-                connected=bool(v.connected),
+                connected=True,
                 virtual_time=bool(v.virtual_time),
-                values=values.get(v.peer),
+                values=peer_vals,
                 settled=bool(v.settled),
-                availability=tuple(_availability_state(a) for a in v.availability),
+                availability=peer_avail,
+                connection_id=bound.connection_id,
+                _schema_names=bound.schema_names,
             )
-            for v in reply.values
-        }
-        return Snapshot(_time(reply.time), values, bool(reply.consistent), bool(reply.settled), peer_snapshots)
+
+        with self._defs_lock:
+            self._ensure_open()
+            self._check_not_invalidated_locked(tuple(seen_peers) if explicit else None)
+        _remaining_from_deadline(deadline, label="snapshot")
+
+        return Snapshot(
+            _time(reply.time),
+            values,
+            bool(reply.consistent),
+            bool(reply.settled),
+            peer_snapshots,
+            run=self.run,
+        )
 
     def write(
         self,
@@ -950,7 +2111,7 @@ class Control:
             if until_ms > STEP_MS_MAX:
                 raise ValueError(f"until must be at most {STEP_MS_MAX} ms, got {until_t}")
         budget = _validate_optional_timeout(timeout)
-        deadline = (_monotonic() + budget) if budget is not None else None
+        deadline = (time.monotonic() + budget) if budget is not None else None
 
         if step_t is not None:
             _remaining_timeout(deadline, default=30.0, label="write_and_apply")
@@ -1098,7 +2259,7 @@ class Control:
         if not isinstance(collect, bool):
             raise TypeError(f"collect must be a bool, got {type(collect).__name__}")
         budget = _validate_optional_timeout(timeout)
-        deadline = (_monotonic() + budget) if budget is not None else None
+        deadline = (time.monotonic() + budget) if budget is not None else None
 
         snap = self.snapshot(
             peers=peers,
@@ -1208,6 +2369,7 @@ class Control:
         the server ends the stream, or `timeout` wall-clock seconds pass (raising ControlError with
         code `DEADLINE_EXCEEDED`; `None` waits indefinitely). When `timeout` is given, it bounds both
         the initial release check (if not yet performed) and the stream."""
+        self._ensure_open()
         if timeout is None or (math.isinf(timeout) and timeout > 0):
             self._check_release()
             watch_timeout: Optional[float] = None
@@ -1216,24 +2378,24 @@ class Control:
                 raise ValueError("timeout must not be NaN")
             if timeout <= 0:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "watch timeout expired")
-            deadline = _monotonic() + timeout
+            deadline = _time_mod.monotonic() + timeout
             ping_timeout = timeout if self._timeout is None else min(self._timeout, timeout)
             self._check_release(timeout=ping_timeout)
-            watch_timeout = deadline - _monotonic()
+            watch_timeout = deadline - _time_mod.monotonic()
             if watch_timeout <= 0:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "watch timeout expired")
         schemas: Dict[tuple, List[Variable]] = {}
         enum_maps: Dict[tuple, Dict[str, Dict[int, str]]] = {}
         request = pb.WatchRequest(peers=list(peers), values=values, events=events, operations=operations,
                                   capacity=capacity, time=time, simulation=simulation)
-        stream = self._stub.Watch(request, timeout=watch_timeout)
+        stream = self._invoke(self._stub.Watch, request, timeout=watch_timeout)
         try:
             for u in stream:
                 kind = u.WhichOneof("kind")
                 if kind == "peer":
                     peer = _peer(u.peer)
                     key = (peer.participant, peer.incarnation)
-                    schemas[key] = peer.schema
+                    schemas[key] = list(peer.schema)
                     enum_maps[key] = _enum_lookup(peer.schema)
                     yield peer
                 elif kind == "removed_peer":

@@ -159,6 +159,8 @@ def _time_to_dict(t: Any) -> dict[str, Any]:
             "speed": None,
             "running": False,
             "ended": False,
+            "holding": False,
+            "time_epoch": 0,
         }
     return {
         "available": True,
@@ -170,6 +172,8 @@ def _time_to_dict(t: Any) -> dict[str, Any]:
         "speed": t.speed,
         "running": bool(t.running),
         "ended": bool(getattr(t, "ended", False)),
+        "holding": bool(getattr(t, "holding", False)),
+        "time_epoch": int(getattr(t, "time_epoch", 0)),
     }
 
 
@@ -209,7 +213,16 @@ def _print_operation(op: Any, names: Sequence[str] = ()) -> None:
         extra = f" at {_fmt_ms(t.applied_at)}" if t.applied_at is not None else ""
         reason = f" ({t.reason})" if t.reason else ""
         writes = ""
-        if len(names) > 1 and t.applied_writes is not None and t.status in ("rejected", "invalid"):
+        if t.status == "cancelled":
+            if t.applied_writes is None:
+                writes = ", applied writes unknown"
+            elif len(names) > 1 or t.applied_writes > 0:
+                if len(names) > 0:
+                    writes = f", {t.applied_writes} of {len(names)} writes took effect"
+                else:
+                    noun = "write" if t.applied_writes == 1 else "writes"
+                    writes = f", {t.applied_writes} {noun} took effect"
+        elif len(names) > 1 and t.applied_writes is not None and t.status in ("rejected", "invalid"):
             writes = f", {t.applied_writes} of {len(names)} writes took effect"
             if t.failed_write is not None and 0 <= t.failed_write < len(names):
                 writes += f", refused: {names[t.failed_write]}"
@@ -1241,6 +1254,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("peers", nargs="*", help="peer names to read (default: all peers with an agent)")
     p.add_argument("--no-builtin", action="store_true", help="exclude vehicle-sil built-in variables")
     p.add_argument(
+        "--settle",
+        action="store_true",
+        help="wait on the server for scheduled samples at the paused simulation time",
+    )
+    p.add_argument(
         "--var",
         action="append",
         default=[],
@@ -1730,20 +1748,20 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                 if op is not None and _operation_failed(op, args.wait):
                     return 1
             elif args.command == "snapshot":
-                snap = c.snapshot(peers=args.peers, builtin=not args.no_builtin)
+                snap = c.snapshot(peers=args.peers, builtin=not args.no_builtin, settle=bool(args.settle))
                 wanted_vars = set(args.var) if args.var else None
+                snap_peers = getattr(snap, "peers", {})
                 if wanted_vars is not None:
-                    requested_peers = set(args.peers) if args.peers else None
                     known_names: set[str] = set()
-                    for p in c.peers():
-                        if requested_peers is not None:
-                            if p.participant not in requested_peers:
-                                continue
-                        elif not p.has_agent:
-                            continue
-                        for v in p.schema:
-                            known_names.add(v.name)
-                            known_names.add(f"{p.participant}.{v.name}")
+                    for peer_name, peer_snap in snap_peers.items():
+                        for k in getattr(peer_snap, "_schema_names", ()):
+                            known_names.add(k)
+                            known_names.add(f"{peer_name}.{k}")
+                        peer_avail = getattr(peer_snap, "availability", {})
+                        if isinstance(peer_avail, Mapping):
+                            for k in peer_avail:
+                                known_names.add(k)
+                                known_names.add(f"{peer_name}.{k}")
                     for peer_name, vals in snap.values.items():
                         for k in vals.values:
                             known_names.add(k)
@@ -1770,9 +1788,32 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                     for peer_name, vals in snap.values.items()
                 }
                 if use_json:
+                    peers_json: dict[str, Any] = {}
+                    for peer_name, peer_snap in snap_peers.items():
+                        peer_vals = peer_snap.values
+                        raw_avail = getattr(peer_snap, "availability", {})
+                        avail_dict = dict(raw_avail) if isinstance(raw_avail, Mapping) else {}
+                        if wanted_vars is not None:
+                            avail_dict = {
+                                k: v
+                                for k, v in avail_dict.items()
+                                if k in wanted_vars or f"{peer_name}.{k}" in wanted_vars
+                            }
+                        peers_json[peer_name] = {
+                            "connected": bool(peer_snap.connected),
+                            "incarnation": peer_snap.incarnation,
+                            "connection_id": int(getattr(peer_snap, "connection_id", 0)),
+                            "virtual_time": bool(peer_snap.virtual_time),
+                            "settled": bool(getattr(peer_snap, "settled", False)),
+                            "sample_ns": _time_ns(peer_vals.time) if peer_vals is not None else None,
+                            "sequence": peer_vals.sequence if peer_vals is not None else None,
+                            "availability": avail_dict,
+                        }
                     _dump_json({
-                        "consistent": bool(snap.consistent),
+                        "run": getattr(snap, "run", None),
                         "time": _time_to_dict(snap.time),
+                        "consistent": bool(snap.consistent),
+                        "settled": bool(getattr(snap, "settled", False)),
                         "values": {
                             peer_name: {
                                 "peer": vals.peer,
@@ -1789,6 +1830,7 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                             }
                             for peer_name, vals in snap.values.items()
                         },
+                        "peers": peers_json,
                     })
                 else:
                     cons = "consistent" if snap.consistent else "inconsistent"

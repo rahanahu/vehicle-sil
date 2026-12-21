@@ -11,6 +11,7 @@ import {
   WriteError,
   isObject,
 } from './variables-types';
+import { failedOutcome } from './write-outcome';
 
 const WRITE_OPTION_FIELDS = new Set([
   'instance',
@@ -126,13 +127,53 @@ export function validateWriteWaitOptions(options: unknown): WriteError | null {
   return null;
 }
 
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+function formatPeerFailureDetail(name: string, peer: OperationPeer): string {
+  if (peer.state === 'cancelled' || peer.state === 'rejected') {
+    const k = peer.applied_writes;
+    if (k === 0) {
+      return `${name}: ${peer.state}${peer.reason ? ` (${peer.reason})` : ''}`;
+    }
+    if (isPositiveInteger(k)) {
+      return `${name}: ${peer.state} (${k} applied${peer.reason ? `; ${peer.reason}` : ''})`;
+    }
+    return `${name}: ${peer.state} (applied count unknown${peer.reason ? `; ${peer.reason}` : ''})`;
+  }
+  return `${name}: ${peer.state}${peer.reason ? ` (${peer.reason})` : ''}`;
+}
+
 export function failedWriteError(outcome: OperationView): WriteError {
-  const reasons = Object.entries(outcome.peers)
+  const peerEntries = Object.entries(outcome.peers);
+  const reasons = peerEntries
     .filter(([, p]) => p.state !== 'applied')
-    .map(([name, p]) => `${name}: ${p.state}${p.reason ? ` (${p.reason})` : ''}`);
+    .map(([name, p]) => formatPeerFailureDetail(name, p));
+  let prefix: string;
+  if (failedOutcome(outcome) === 'refused') {
+    prefix = `the write (operation ${outcome.seq}) was not applied`;
+  } else {
+    const peers = peerEntries.map(([, p]) => p);
+    const hasPartialApplied = peers.some(
+      (p) =>
+        p.state === 'applied' ||
+        ((p.state === 'cancelled' || p.state === 'rejected') &&
+          isPositiveInteger(p.applied_writes)),
+    );
+    if (outcome.state === 'cancelled') {
+      prefix = hasPartialApplied
+        ? `the write (operation ${outcome.seq}) was cancelled (partially applied)`
+        : `the write (operation ${outcome.seq}) was cancelled (applied count unknown)`;
+    } else {
+      prefix = hasPartialApplied
+        ? `the write (operation ${outcome.seq}) was partially applied`
+        : `the write (operation ${outcome.seq}) outcome is unknown (applied count unknown)`;
+    }
+  }
   return new WriteError(
     'failed',
-    `the write (operation ${outcome.seq}) was not applied: ${reasons.join('; ') || outcome.state}`,
+    `${prefix}: ${reasons.join('; ') || outcome.state}`,
     outcome.state,
     outcome,
   );

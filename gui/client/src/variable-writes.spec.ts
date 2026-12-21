@@ -598,4 +598,156 @@ describe('mergeOperationView & WriteTracker monotonic operation reconciliation',
       vi.useRealTimers();
     }
   });
+
+  it('preserves cancelled applied_writes (null, 0, positive) across multi-ECU monotonic merges in both HTTP/WS orders', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const [idx, appliedWrites] of ([null, 0, 1] as const).entries()) {
+        const fake = new FakeWebSockets();
+        const http = new FakeHttp();
+        const client = createClient({
+          baseUrl: 'http://127.0.0.1:8765/',
+          token: 'secret',
+          socket: fake.factory,
+          http: http.transport,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        client.connect();
+        const socket = () => fake.sockets[fake.sockets.length - 1];
+        socket().open();
+        const deliver = createStreamDeliver(socket);
+        const twoPeers = makeVariablesSummary(
+          [
+            {
+              name: 'Engine',
+              connected: true,
+              variables: [makeVarDef('engine.offset', { unit: 'rpm' })],
+            },
+            {
+              name: 'Receiver',
+              connected: true,
+              variables: [makeVarDef('rx.gain', { unit: '' })],
+            },
+          ],
+          'ready',
+        );
+        await deliver(
+          makeVarHello(makeVarSession('1', { variables: twoPeers, launcher_state: TAKES_WRITES })),
+          synced('1'),
+        );
+
+        const seq = 30 + idx;
+        // Order A: HTTP operation_record arrives with Engine=cancelled(appliedWrites), Receiver=queued;
+        // then WS operation settles Receiver=applied -> merged view preserves Engine's exact applied_writes.
+        const enqP = client.variables.enqueue({
+          Engine: { 'engine.offset': 1 },
+          Receiver: { 'rx.gain': 2 },
+        });
+        const [reqA] = http.requests.splice(0);
+        reqA.flush({
+          run_id: '1',
+          operation: seq,
+          all_queued: false,
+          operation_record: {
+            seq,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: peer('cancelled', {
+                reason: 'the simulation ended',
+                applied_writes: appliedWrites,
+                failed_write: null,
+              }),
+              Receiver: peer('queued'),
+            },
+          },
+        });
+        const queued = await enqP;
+        const appliedErrP = queued.applied({ timeoutMs: 2000 }).catch((e: unknown) => e);
+        await deliver({
+          type: 'operation',
+          run_id: '1',
+          seq,
+          state: 'mixed',
+          done: true,
+          peers: {
+            Engine: peer('cancelled', {
+              reason: 'the simulation ended',
+              applied_writes: appliedWrites,
+              failed_write: null,
+            }),
+            Receiver: peer('applied', { applied_at_ms: 20, applied_writes: 1 }),
+          },
+        });
+        const err = (await appliedErrP) as WriteError;
+        expect(err).toBeInstanceOf(WriteError);
+        expect(err.kind).toBe('failed');
+        expect(err.code).toBe('mixed');
+        expect(err.phase).toBe('unknown');
+        expect(err.message).toContain('partially applied');
+        expect(err.message).not.toContain('was not applied');
+        expect(err.operation?.peers['Engine']).toMatchObject({
+          state: 'cancelled',
+          applied_writes: appliedWrites,
+          failed_write: null,
+        });
+        expect(err.operation?.peers['Receiver']).toMatchObject({
+          state: 'applied',
+          applied_writes: 1,
+        });
+
+        // Order B: WS done=true mixed arrives BEFORE HTTP 200 stale queued operation_record -> WS settled peers win.
+        const seqB = 40 + idx;
+        const enqB = client.variables.enqueue({
+          Engine: { 'engine.offset': 3 },
+          Receiver: { 'rx.gain': 4 },
+        });
+        const [reqB] = http.requests.splice(0);
+        await deliver({
+          type: 'operation',
+          run_id: '1',
+          seq: seqB,
+          state: 'mixed',
+          done: true,
+          peers: {
+            Engine: peer('cancelled', {
+              reason: 'the simulation ended',
+              applied_writes: appliedWrites,
+              failed_write: null,
+            }),
+            Receiver: peer('applied', { applied_at_ms: 30, applied_writes: 1 }),
+          },
+        });
+        reqB.flush({
+          run_id: '1',
+          operation: seqB,
+          all_queued: true,
+          operation_record: {
+            seq: seqB,
+            state: 'queued',
+            done: false,
+            peers: {
+              Engine: peer('queued'),
+              Receiver: peer('queued'),
+            },
+          },
+        });
+        const errB = (await enqB.catch((e: unknown) => e)) as WriteError;
+        expect(errB).toBeInstanceOf(WriteError);
+        expect(errB.message).toContain('partially applied');
+        expect(errB.message).not.toContain('was not applied');
+        expect(errB.operation?.done).toBe(true);
+        expect(errB.operation?.peers['Engine']).toMatchObject({
+          state: 'cancelled',
+          applied_writes: appliedWrites,
+          failed_write: null,
+        });
+        client.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

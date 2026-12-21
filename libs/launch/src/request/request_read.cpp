@@ -21,7 +21,7 @@ const std::vector<std::string> kKeys{"vehicle_sil_run_request", "variant",      
                                      "connect",                 "time_policy",  "speed",       "start_paused",
                                      "strict",                  "stop_at_ms",   "late_tolerance_ms", "after_scenario",
                                      "record",                  "record_after_fail_ms", "record_events", "record_can",
-                                     "can_max_bytes",           "allow_scenarios",      "faults"};
+                                     "can_max_bytes",           "allow_scenarios",      "samples",       "faults"};
 
 class Reader : private config::detail::YamlReader
 {
@@ -233,6 +233,10 @@ public:
             {
                 intent.allow_scenarios = flag(child, key);
             }
+            else if (key == "samples")
+            {
+                intent.samples = read_samples(child);
+            }
             else if (key == "faults")
             {
                 intent.faults = read_faults(child, "", /*require_quoted_strings=*/true);
@@ -350,6 +354,60 @@ private:
                 continue;
             }
             out.push_back(config::detail::to_string(tree().val(child)));
+        }
+        return out;
+    }
+
+    /// "samples": "every_step" or a non-empty list of non-empty participant names.
+    SamplesSelection read_samples(ryml::id_type node)
+    {
+        SamplesSelection out;
+        if (quoted(node))
+        {
+            if (config::detail::to_string(tree().val(node)) == "every_step")
+            {
+                out.mode = SamplesSelection::Mode::EveryStep;
+                return out;
+            }
+            error("value", doc().line(node),
+                  "samples must be \"every_step\" or a non-empty list of participant names (samples: [\"Engine\"]), not " +
+                      shown_value(node));
+            return out;
+        }
+        if (!tree().is_seq(node))
+        {
+            error("value", doc().line(node),
+                  "samples must be \"every_step\" or a non-empty list of participant names (samples: [\"Engine\"]), not " +
+                      shown_value(node));
+            return out;
+        }
+        if (!tree().has_children(node))
+        {
+            error("value", doc().line(node),
+                  "samples must be \"every_step\" or a non-empty list of participant names (samples: [\"Engine\"]), not "
+                  "an empty list");
+            return out;
+        }
+        const std::size_t before = findings_.size();
+        for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+        {
+            if (!quoted(child) || tree().val(child).empty())
+            {
+                error("value", doc().line(child),
+                      "samples must be \"every_step\" or a non-empty list of participant names, each a non-empty text; "
+                      "one of them is " +
+                          shown_value(child));
+                continue;
+            }
+            std::string name = config::detail::to_string(tree().val(child));
+            if (std::find(out.participants.begin(), out.participants.end(), name) == out.participants.end())
+            {
+                out.participants.push_back(std::move(name));
+            }
+        }
+        if (findings_.size() == before)
+        {
+            out.mode = SamplesSelection::Mode::Participants;
         }
         return out;
     }

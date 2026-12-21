@@ -18,10 +18,12 @@ export const PRE_SEND_503_CODES: ReadonlySet<string> = new Set([
 /** Settled peer states guaranteed to have applied zero writes. */
 const DEFINITIVELY_ZERO_APPLIED_PEER_STATES: ReadonlySet<string> = new Set([
   'late',
-  'cancelled',
   'invalid',
   'busy',
 ]);
+
+/** Settled peer states that may have applied a partial prefix or an unknown count (`applied_writes`). */
+const PARTIAL_APPLY_CAPABLE_PEER_STATES: ReadonlySet<string> = new Set(['rejected', 'cancelled']);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -140,9 +142,10 @@ export function classifyHttpWriteFailure(
 
 /**
  * Returns `'refused'` ONLY when every peer in a failed operation is definitively 0-applied
- * (`state ∈ {'late', 'cancelled', 'invalid', 'busy'}` OR `state === 'rejected' && appliedWrites === 0`).
+ * (`state ∈ {'late', 'invalid', 'busy'}` OR `(state ∈ {'rejected', 'cancelled'} && applied_writes === 0)`).
  * Returns `'unknown'` for `null` operation, `'unknown'`/`'mixed'` overall state, missing/negative/non-integer/positive
- * `appliedWrites`, or any non-definitive peer state (`sent`, `queued`, `disconnected`, `unknown`, `applied`).
+ * `applied_writes`, empty `peers` for `rejected`/`cancelled`, or any non-definitive peer state
+ * (`sent`, `queued`, `disconnected`, `unknown`, `applied`).
  */
 export function failedOutcome(operation: OperationView | null): 'refused' | 'unknown' {
   if (!operation) return 'unknown';
@@ -155,7 +158,7 @@ export function failedOutcome(operation: OperationView | null): 'refused' | 'unk
     if (DEFINITIVELY_ZERO_APPLIED_PEER_STATES.has(peer.state)) {
       continue;
     }
-    if (peer.state === 'rejected' && peer.applied_writes === 0) {
+    if (PARTIAL_APPLY_CAPABLE_PEER_STATES.has(peer.state) && peer.applied_writes === 0) {
       continue;
     }
     return 'unknown';
@@ -181,7 +184,7 @@ export function settleItemPhase(
   if (DEFINITIVELY_ZERO_APPLIED_PEER_STATES.has(peerResult.state)) {
     return 'not-applied';
   }
-  if (peerResult.state === 'rejected') {
+  if (PARTIAL_APPLY_CAPABLE_PEER_STATES.has(peerResult.state)) {
     const names = wirePeerKeys.get(peer);
     const n = names ? names.length : 0;
     const idx = names ? names.indexOf(name) : -1;

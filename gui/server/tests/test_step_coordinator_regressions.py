@@ -3746,3 +3746,135 @@ def test_parse_read_refs_dual_format_and_known_dotted_peer_omission_not_missing(
 
     asyncio.run(scenario())
 
+
+def test_project_one_write_cancelled_tri_state_and_adjacent_statuses() -> None:
+    """project_one_write distinguishes cancelled applied_writes (None vs 0 vs positive prefix) without misclassifying unknown/partial as not-applied."""
+    from vehicle_sil_gui.step_coordinator_payload import (
+        build_step_and_read_response,
+        build_write_outcomes,
+        project_one_write,
+    )
+
+    # 1. cancelled + applied_writes=None -> unknown (never not-applied).
+    r_null = project_one_write(
+        seq=1, peer_name="Engine", var_name="v", value=1, idx=0, peer_total=1,
+        peer_res={"state": "cancelled", "applied_writes": None, "reason": "the simulation ended"},
+    )
+    assert r_null["status"] == "unknown"
+    assert r_null["peer_state"] == "cancelled"
+
+    # 2. cancelled + applied_writes=0 -> confirmed not-applied (with peer_total=1 and fallback peer_total=None).
+    r_zero = project_one_write(
+        seq=2, peer_name="Engine", var_name="v", value=1, idx=0, peer_total=1,
+        peer_res={"state": "cancelled", "applied_writes": 0, "reason": "the simulation ended"},
+    )
+    assert r_zero["status"] == "not-applied"
+    r_zero_fallback = project_one_write(
+        seq=2, peer_name="Engine", var_name="", value=None, idx=0, peer_total=None,
+        peer_res={"state": "cancelled", "applied_writes": 0, "reason": "the simulation ended"},
+    )
+    assert r_zero_fallback["status"] == "not-applied"
+
+    # 3. cancelled + known positive prefix 0 < k < n -> [0, k) applied, [k, n) not-applied.
+    outcomes_partial = build_write_outcomes(
+        3,
+        [("Engine", "gate", False), ("Engine", "demand", 50)],
+        {
+            "seq": 3,
+            "state": "cancelled",
+            "done": True,
+            "peers": {
+                "Engine": {
+                    "state": "cancelled",
+                    "applied_at_ms": None,
+                    "late": False,
+                    "reason": "the simulation ended",
+                    "applied_writes": 1,
+                    "failed_write": None,
+                },
+            },
+        },
+    )
+    assert outcomes_partial["Engine"]["gate"]["status"] == "applied"
+    assert outcomes_partial["Engine"]["demand"]["status"] == "not-applied"
+
+    # 4. cancelled + positive count at/above peer_total or peer_total=None -> unknown (never not-applied).
+    for peer_total, k in ((1, 1), (1, 2), (None, 1), (2, -1), (2, True)):
+        r_bad = project_one_write(
+            seq=4, peer_name="Engine", var_name="v", value=1, idx=0, peer_total=peer_total,
+            peer_res={"state": "cancelled", "applied_writes": k, "reason": "the simulation ended"},
+        )
+        assert r_bad["status"] == "unknown", (peer_total, k, r_bad)
+    # Out-of-range idx (< 0 or >= peer_total) -> unknown (never falsely applied or not-applied).
+    for bad_idx in (-1, 2):
+        r_bad_idx = project_one_write(
+            seq=4, peer_name="Engine", var_name="v", value=1, idx=bad_idx, peer_total=2,
+            peer_res={"state": "cancelled", "applied_writes": 1, "reason": "the simulation ended"},
+        )
+        assert r_bad_idx["status"] == "unknown", (bad_idx, r_bad_idx)
+
+    # 5. build_step_and_read_response with only unknown cancelled write emits code='write-failed' (not 'write-not-applied').
+    writes_unknown = build_write_outcomes(
+        5,
+        [("Engine", "v", 1)],
+        {
+            "seq": 5,
+            "state": "cancelled",
+            "done": True,
+            "peers": {
+                "Engine": {
+                    "state": "cancelled",
+                    "applied_at_ms": None,
+                    "late": False,
+                    "reason": "the simulation ended",
+                    "applied_writes": None,
+                    "failed_write": None,
+                },
+            },
+        },
+    )
+    resp = build_step_and_read_response(
+        instance="inst-1",
+        run_id="r-1",
+        final_epoch=2,
+        from_ms=0,
+        from_ns=0,
+        to_ns=10 * MS,
+        initial_hold=False,
+        writes_out=writes_unknown,
+        staged_out=None,
+        readings={},
+        op_record=None,
+    )
+    assert resp["status"] == "partial"
+    assert resp["all_writes_applied"] is False
+    assert resp["error"] is not None
+    assert resp["error"]["code"] == "write-failed"
+    assert resp["error"]["outcome"] == "unknown"
+    assert "unknown outcome" in resp["error"]["message"]
+
+    # 6. Pre-rejection statuses (late, invalid, busy), rejected, and applied remain intact.
+    for st in ("late", "invalid", "busy"):
+        r = project_one_write(
+            seq=6, peer_name="Engine", var_name="v", value=1, idx=0, peer_total=1,
+            peer_res={"state": st, "applied_writes": 0, "reason": st},
+        )
+        assert r["status"] == "not-applied", st
+    assert project_one_write(
+        seq=7, peer_name="Engine", var_name="v", value=1, idx=0, peer_total=1,
+        peer_res={"state": "applied", "applied_at_ms": 10, "applied_writes": 1},
+    )["status"] == "applied"
+    assert project_one_write(
+        seq=8, peer_name="Engine", var_name="v", value=1, idx=0, peer_total=2,
+        peer_res={"state": "rejected", "applied_writes": 1, "failed_write": 1, "reason": "setter threw"},
+    )["status"] == "applied"
+    assert project_one_write(
+        seq=8, peer_name="Engine", var_name="w", value=2, idx=1, peer_total=2,
+        peer_res={"state": "rejected", "applied_writes": 1, "failed_write": 1, "reason": "setter threw"},
+    )["status"] == "not-applied"
+    assert project_one_write(
+        seq=9, peer_name="Engine", var_name="v", value=1, idx=0, peer_total=1,
+        peer_res={"state": "rejected", "applied_writes": None, "reason": "setter threw"},
+    )["status"] == "unknown"
+
+

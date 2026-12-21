@@ -716,12 +716,12 @@ The per-participant `state`:
 | `applied` | Yes | Applied in the step at `applied_at_ms` |
 | `late` | Yes | |
 | `rejected` | Yes | The ECU's setter failed |
-| `cancelled` | Yes | The simulation ended before it was applied |
+| `cancelled` | Yes | The simulation ended before the write finished (`applied_writes`: `0` when confirmed not applied, a positive integer for a known applied prefix, or `null` when unknown; `failed_write` is `null`) |
 | `invalid` | Yes | The ECU refused it: a `parameter` after the first step, for example (the reason is in `reason`) |
 | `busy` | Yes | |
 | `unknown` | Yes | Unknown whether it was applied |
 
-- `applied_writes` and `failed_write` are the Control Server's `TargetResult` values, passed on as they are: how many of the participant's writes took effect (from the first) and the position (from 0) of the write `reason` is about. The participant's writes are those of the `api/write` request for it, in the order given. `null` when not known or not said (see "When a write is applied" in [docs/control-api.md](../../docs/control-api.md#when-a-write-is-applied)).
+- `applied_writes` and `failed_write` are the Control Server's `TargetResult` values, passed on as they are: how many of the participant's writes took effect (from the first) and the position (from 0) of the write `reason` is about. The participant's writes are those of the `api/write` request for it, in the order given. `null` when not known or not said—including `cancelled` operations whose applied count could not be determined (never treat `null` as `0`, and never assume `cancelled` applied zero writes without `applied_writes === 0`; see "When a write is applied" in [docs/control-api.md](../../docs/control-api.md#when-a-write-is-applied)).
 - The overall `state`: while in progress, `sent` (some ECU has not received it yet) or `queued`. Once final (`done` is `true`), it is the participants' state if they all agree, otherwise `mixed`. A final operation does not change.
 - Each time the state changes, the server sends it to every connection (operations that other clients wrote directly to the Control Server arrive too). The operations of a scenario's own writes do not arrive: the GUI server does not receive them from the Control Server.
 - `operation` is never dropped, even for a slow connection. But if that connection's queue overflows and a `resync` (sending everything again from `hello`) happens, only the operations in `operations` of the summary (the open ones and the last 32) arrive again. Results of operations that completed before that do not reach that connection (`operations_from_seq` of the summary tells which).

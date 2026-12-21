@@ -402,6 +402,9 @@ def build_readings(
     return out
 
 
+_ZERO_APPLIED_FINAL_STATES = frozenset({"late", "invalid", "busy"})
+
+
 def project_one_write(
     *,
     seq: int,
@@ -450,9 +453,14 @@ def project_one_write(
             "applied_at_ms": None,
             "late": False,
         }
-    if pstate == "rejected":
-        if type(applied_writes) is int and peer_total is not None and 0 <= applied_writes < peer_total:
-            if idx < applied_writes:
+    if pstate in ("rejected", "cancelled"):
+        if (
+            type(applied_writes) is int
+            and peer_total is not None
+            and 0 <= applied_writes < peer_total
+            and 0 <= idx < peer_total
+        ):
+            if 0 <= idx < applied_writes:
                 return {
                     "status": "applied",
                     "peer": peer_name,
@@ -462,6 +470,18 @@ def project_one_write(
                     "applied_at_ms": applied_at_ms,
                     "late": late,
                 }
+            return {
+                "status": "not-applied",
+                "peer": peer_name,
+                "name": var_name,
+                "value": value,
+                "seq": seq,
+                "applied_at_ms": applied_at_ms,
+                "late": late,
+                "reason": reason or pstate,
+                "peer_state": pstate,
+            }
+        if type(applied_writes) is int and applied_writes == 0 and peer_total is None:
             return {
                 "status": "not-applied",
                 "peer": peer_name,
@@ -484,17 +504,7 @@ def project_one_write(
             "reason": reason or pstate,
             "peer_state": pstate,
         }
-    if pstate in FINAL and pstate != "unknown":
-        if type(applied_writes) is int and peer_total is not None and 0 < applied_writes < peer_total and idx < applied_writes:
-            return {
-                "status": "applied",
-                "peer": peer_name,
-                "name": var_name,
-                "value": value,
-                "seq": seq,
-                "applied_at_ms": applied_at_ms,
-                "late": late,
-            }
+    if pstate in _ZERO_APPLIED_FINAL_STATES:
         return {
             "status": "not-applied",
             "peer": peer_name,
@@ -611,9 +621,14 @@ def build_step_and_read_response(
             f"{item['peer']}.{item['name'] or '*'}: {item.get('reason') or item['status']}"
             for item in failed_writes[:5]
         ]
+        prefix = (
+            "one or more writes were not applied after advancing virtual time: "
+            if code == "write-not-applied"
+            else "one or more writes had an unknown outcome after advancing virtual time: "
+        )
         inline_error = {
             "code": code,
-            "message": "one or more writes were not applied after advancing virtual time: " + "; ".join(reasons),
+            "message": prefix + "; ".join(reasons),
             "outcome": "unknown",
         }
 

@@ -422,20 +422,26 @@ TEST_CASE(wire_v2_messages_round_trip_and_say_their_version)
         {1, CommandStatus::Rejected, std::nullopt, false, "x: a setter threw", 0U},
         {2, CommandStatus::Applied, at(1ms), false, {}, 65535U},
         {3, CommandStatus::Late, std::nullopt, true, "its time had passed", 0U},
+        {4, CommandStatus::Cancelled, std::nullopt, false, "the simulation ended", 0U},
+        {5, CommandStatus::Cancelled, std::nullopt, false, "the simulation ended", 2U},
+        {6, CommandStatus::Cancelled, std::nullopt, false, "the simulation ended", std::nullopt},
     };
     wire::StepMessage step;
     CHECK(!wire::decode_step(step_bytes(1, at(1ms), false, counted, {}, nullptr, wire::kMaxMessageBytes).at(0), step));
     CHECK_EQ(step.results.size(), counted.size());
     for (std::size_t i = 0; i < counted.size(); ++i)
     {
+        CHECK(step.results[i].status == counted[i].status);
         CHECK(step.results[i].applied_writes == counted[i].applied_writes);
         CHECK(step.results[i].reason == counted[i].reason);
     }
     // Not said: empty, also in an object that had a number from a message before.
     std::vector<CommandResult> unsaid = counted;
     unsaid[0].applied_writes.reset();
+    unsaid[3].applied_writes.reset();
     CHECK(!wire::decode_step(step_bytes(1, at(1ms), false, unsaid, {}, nullptr, wire::kMaxMessageBytes).at(0), step));
     CHECK(!step.results.at(0).applied_writes);
+    CHECK(!step.results.at(3).applied_writes);
 
     // Probe, ready, last word received: the session and nothing else.
     for (const wire::Kind kind : {wire::Kind::Probe, wire::Kind::Ready, wire::Kind::LastWordReceived})

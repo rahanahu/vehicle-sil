@@ -2879,6 +2879,350 @@ describe('the front door: a variable', () => {
       ctx.front.close();
     });
 
+    it('X3 cancelled applied_writes tri-state (0 vs positive prefix vs null/missing/invalid) + wording + subsequent write recovery', async () => {
+      const ctx = await setupRun(stateEvent(1));
+      const binder = clientVariableBinder(getLowClient(ctx.front))!;
+      const v2 = ctx.front.variable('Engine.2');
+      const v10 = ctx.front.variable('Engine.10');
+
+      // 1. cancelled with applied_writes: 0 -> refused / not-applied for both items.
+      {
+        const qP = ctx.front.enqueueVariables({ 'Engine.10': 1, 'Engine.2': 2 });
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 180 });
+        const q = await qP;
+        const appResult = q.applied().catch((e: unknown) => e);
+        ctx.send({
+          type: 'operation',
+          run_id: 'x-1',
+          seq: 180,
+          state: 'cancelled',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const err = (await appResult) as ActionError;
+        expect(err.code).toBe('cancelled');
+        expect(err.outcome).toBe('refused');
+        expect(err.message).toContain('was not applied');
+        expect(err.operation?.peers['Engine']?.applied_writes).toBe(0);
+        expect(binder.phase({ peer: 'Engine', name: '10' })).toBe('not-applied');
+        expect(binder.phase({ peer: 'Engine', name: '2' })).toBe('not-applied');
+        expect(v2.get().write_status).toMatchObject({ kind: 'failed', phase: 'not-applied' });
+      }
+
+      // 2. cancelled with applied_writes: null (missing/unknown) -> unknown (NEVER refused / not-applied).
+      {
+        const qP = ctx.front.enqueueVariables({ 'Engine.10': 3, 'Engine.2': 4 });
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 181 });
+        const q = await qP;
+        const appResult = q.applied().catch((e: unknown) => e);
+        ctx.send({
+          type: 'operation',
+          run_id: 'x-1',
+          seq: 181,
+          state: 'cancelled',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const err = (await appResult) as ActionError;
+        expect(err.code).toBe('cancelled');
+        expect(err.outcome).toBe('unknown');
+        expect(err.message).toContain('applied count unknown');
+        expect(err.message).not.toContain('was not applied');
+        expect(err.operation?.peers['Engine']?.applied_writes).toBeNull();
+        expect(binder.phase({ peer: 'Engine', name: '10' })).toBe('unknown');
+        expect(binder.phase({ peer: 'Engine', name: '2' })).toBe('unknown');
+        expect(v2.get().write_status).toMatchObject({ kind: 'failed', phase: 'unknown' });
+      }
+
+      // 3. cancelled with known positive prefix applied_writes: 1 of 2 (wire order: '2', then '10'):
+      //    operation-level outcome is 'unknown' (not refused!), item[0] ('2') is 'applied', item[1] ('10') is 'not-applied'.
+      {
+        const qP = ctx.front.enqueueVariables({ 'Engine.10': 5, 'Engine.2': 6 });
+        ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 182 });
+        const q = await qP;
+        const appResult = q.applied().catch((e: unknown) => e);
+        ctx.send({
+          type: 'operation',
+          run_id: 'x-1',
+          seq: 182,
+          state: 'cancelled',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: 1,
+              failed_write: null,
+            },
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const err = (await appResult) as ActionError;
+        expect(err.code).toBe('cancelled');
+        expect(err.outcome).toBe('unknown');
+        expect(err.message).toContain('1 applied');
+        expect(err.message).not.toContain('was not applied');
+        expect(err.operation?.peers['Engine']?.applied_writes).toBe(1);
+        // JS numeric keys sort ascending: '2' is index 0, '10' is index 1
+        expect(binder.phase({ peer: 'Engine', name: '2' })).toBe('applied');
+        expect(binder.phase({ peer: 'Engine', name: '10' })).toBe('not-applied');
+        expect(v2.get().write_phase).toBe('applied');
+        expect(v10.get().write_phase).toBe('not-applied');
+      }
+
+      // 4. Out-of-domain / empty-peers cancelled -> strictly 'unknown' (never 'refused' / 'not-applied').
+      const wireKeys = new Map<string, readonly string[]>([['Engine', ['2', '10']]]);
+      for (const badK of [2, 3, -1, 1.5, null] as const) {
+        const op = {
+          run_id: 'x-1',
+          seq: 183,
+          state: 'cancelled',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: badK,
+              failed_write: null,
+            },
+          },
+        };
+        const err = writeFailure(failedWriteError(op));
+        expect(err.outcome).toBe('unknown');
+        expect(settleItemPhase(op, 'Engine', '2', wireKeys)).toBe('unknown');
+        expect(settleItemPhase(op, 'Engine', '10', wireKeys)).toBe('unknown');
+      }
+      const emptyCancelled = {
+        run_id: 'x-1',
+        seq: 184,
+        state: 'cancelled',
+        done: true,
+        peers: {},
+      };
+      expect(writeFailure(failedWriteError(emptyCancelled)).outcome).toBe('unknown');
+      expect(failedWriteError(emptyCancelled).message).toContain('applied count unknown');
+
+      // 4b. B1: Mixed multi-ECU and partial/unknown rejected operations NEVER emit "was not applied".
+      {
+        const mixedAppliedCancelledZero = {
+          run_id: 'x-1',
+          seq: 1841,
+          state: 'mixed',
+          done: true,
+          peers: {
+            ECU1: {
+              state: 'applied',
+              applied_at_ms: 20,
+              late: false,
+              reason: null,
+              applied_writes: 2,
+              failed_write: null,
+            },
+            ECU2: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        };
+        const err1 = writeFailure(failedWriteError(mixedAppliedCancelledZero));
+        expect(err1.outcome).toBe('unknown');
+        expect(err1.message).toContain('partially applied');
+        expect(err1.message).toContain('ECU2: cancelled (the simulation ended)');
+        expect(err1.message).not.toContain('was not applied');
+
+        const mixedRejectedPartialCancelledZero = {
+          run_id: 'x-1',
+          seq: 1842,
+          state: 'mixed',
+          done: true,
+          peers: {
+            ECU1: {
+              state: 'rejected',
+              applied_at_ms: null,
+              late: false,
+              reason: 'setter failed',
+              applied_writes: 1,
+              failed_write: 1,
+            },
+            ECU2: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        };
+        const err2 = writeFailure(failedWriteError(mixedRejectedPartialCancelledZero));
+        expect(err2.outcome).toBe('unknown');
+        expect(err2.message).toContain('partially applied');
+        expect(err2.message).toContain('ECU1: rejected (1 applied; setter failed)');
+        expect(err2.message).toContain('ECU2: cancelled (the simulation ended)');
+        expect(err2.message).not.toContain('was not applied');
+
+        const mixedUnknownCancelledZero = {
+          run_id: 'x-1',
+          seq: 1843,
+          state: 'mixed',
+          done: true,
+          peers: {
+            ECU1: {
+              state: 'unknown',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+            ECU2: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        };
+        const err3 = writeFailure(failedWriteError(mixedUnknownCancelledZero));
+        expect(err3.outcome).toBe('unknown');
+        expect(err3.message).toContain('applied count unknown');
+        expect(err3.message).not.toContain('was not applied');
+
+        const singleRejectedOne = {
+          run_id: 'x-1',
+          seq: 1844,
+          state: 'rejected',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'rejected',
+              applied_at_ms: null,
+              late: false,
+              reason: 'setter failed',
+              applied_writes: 1,
+              failed_write: 1,
+            },
+          },
+        };
+        const err4 = writeFailure(failedWriteError(singleRejectedOne));
+        expect(err4.outcome).toBe('unknown');
+        expect(err4.message).toContain('partially applied');
+        expect(err4.message).toContain('1 applied');
+        expect(err4.message).not.toContain('was not applied');
+
+        const singleRejectedNull = {
+          run_id: 'x-1',
+          seq: 1845,
+          state: 'rejected',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'rejected',
+              applied_at_ms: null,
+              late: false,
+              reason: 'setter failed',
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        };
+        const err5 = writeFailure(failedWriteError(singleRejectedNull));
+        expect(err5.outcome).toBe('unknown');
+        expect(err5.message).toContain('applied count unknown');
+        expect(err5.message).not.toContain('was not applied');
+
+        const emptyRejected = {
+          run_id: 'x-1',
+          seq: 1846,
+          state: 'rejected',
+          done: true,
+          peers: {},
+        };
+        const err6 = writeFailure(failedWriteError(emptyRejected));
+        expect(err6.outcome).toBe('unknown');
+        expect(err6.message).toContain('applied count unknown');
+        expect(err6.message).not.toContain('was not applied');
+      }
+
+      // 5. Adjacent statuses (late, invalid, busy) stay definitively refused/not-applied even with empty peers.
+      for (const st of ['late', 'invalid', 'busy'] as const) {
+        const op = {
+          run_id: 'x-1',
+          seq: 185,
+          state: st,
+          done: true,
+          peers: {
+            Engine: {
+              state: st,
+              applied_at_ms: null,
+              late: st === 'late',
+              reason: st,
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        };
+        expect(writeFailure(failedWriteError(op)).outcome).toBe('refused');
+        expect(settleItemPhase(op, 'Engine', '2', wireKeys)).toBe('not-applied');
+      }
+
+      // 6. One step beyond the transition: a subsequent legitimate write succeeds cleanly.
+      const nextP = v2.write(9);
+      ctx.http.expectOne('api/write').flush({ run_id: 'x-1', operation: 186 });
+      await vi.advanceTimersByTimeAsync(0);
+      ctx.send({
+        type: 'operation',
+        run_id: 'x-1',
+        seq: 186,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 40,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(nextP).resolves.toMatchObject({ seq: 186, value: 9, applied_at_ms: 40 });
+      expect(v2.get().write_phase).toBe('applied');
+      ctx.front.close();
+    });
+
     it('RC-04: stationary-pause 0-HTTP run-paused on write/writeVariables, standalone applied() refused keeping queued, and binder passive queued', async () => {
       const ctx = await setupRun({
         ...pausedState(1, 0),

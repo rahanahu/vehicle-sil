@@ -97,7 +97,7 @@ class LaunchedTest(unittest.TestCase):
         cls.launch = Launch(os.environ["VEHICLE_SIL_LAUNCH_EXE"], config, start_paused=True, stop_at_ms=600000)
         cls.addClassCleanup(cls.launch.close)
         cls.address = cls.launch.address
-        cls.c = Control(cls.address)
+        cls.c = cls.launch.control()
         cls.addClassCleanup(cls.c.close)
 
     def cli(self, *args, expected_code=0, subprocess_run=False):
@@ -126,8 +126,12 @@ class LaunchedTest(unittest.TestCase):
         snap0 = c.snapshot(settle=True)
         self.assertTrue(snap0.time.holding)
         self.assertEqual(snap0.time.time_epoch, 0)
+        self.assertEqual(snap0.run, self.launch.id)
         self.assertTrue(snap0.peers["Engine"].settled)
-        self.assertEqual(snap0.peers["Engine"].availability, ())
+        self.assertGreater(snap0.peers["Engine"].connection_id, 0)
+        self.assertIsInstance(snap0.peers["Engine"].availability, dict)
+        self.assertEqual(snap0.peers["Engine"].availability.get("engine.throttle"), "active")
+        self.assertTrue(all(v == "active" for v in snap0.peers["Engine"].availability.values()))
         peers = {p.participant: p for p in c.peers()}
         self.assertEqual(set(peers), {"Engine", "Dashboard"})
         self.assertTrue(all(p.connected for p in peers.values()))
@@ -507,13 +511,16 @@ class LaunchedTest(unittest.TestCase):
             self.assertTrue(snap_with_unknown.peers["Engine"].connected)
             self.assertTrue(snap_with_unknown.peers["Engine"].virtual_time)
             self.assertTrue(snap_with_unknown.peers["Engine"].settled)
-            self.assertEqual(snap_with_unknown.peers["Engine"].availability, ())
+            self.assertGreater(snap_with_unknown.peers["Engine"].connection_id, 0)
+            self.assertEqual(snap_with_unknown.peers["Engine"].availability.get("engine.throttle"), "active")
+            self.assertTrue(all(v == "active" for v in snap_with_unknown.peers["Engine"].availability.values()))
             self.assertIs(snap_with_unknown.peers["Engine"].values, snap_with_unknown.values["Engine"])
             self.assertIn("Unknown", snap_with_unknown.peers)
             self.assertFalse(snap_with_unknown.peers["Unknown"].connected)
             self.assertFalse(snap_with_unknown.peers["Unknown"].virtual_time)
             self.assertTrue(snap_with_unknown.peers["Unknown"].settled)
-            self.assertEqual(snap_with_unknown.peers["Unknown"].availability, ())
+            self.assertEqual(snap_with_unknown.peers["Unknown"].connection_id, 0)
+            self.assertEqual(snap_with_unknown.peers["Unknown"].availability, {})
             self.assertIsNone(snap_with_unknown.peers["Unknown"].values)
             self.assertNotIn("Unknown", snap_with_unknown.values)
             self.assertFalse(snap_with_unknown.time.holding)
@@ -956,15 +963,49 @@ class ConversionTest(unittest.TestCase):
             self.assertEqual((type(back), back), (type(value), value))
 
     def test_which_writes_took_effect(self):
+        import contextlib
+        import io
+        from vehicle_sil_control import __main__ as cli
         from vehicle_sil_control import client
         from vehicle_sil_control._stubs import pb
         op = client._operation(pb.Operation(seq=4, done=True, targets=[
             pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_REJECTED, reason="engine.fault: a setter threw: no",
                             applied_writes=1, failed_write=1),
             pb.TargetResult(peer="Body", status=pb.TARGET_STATUS_INVALID, applied_writes=0),
-            pb.TargetResult(peer="Gate", status=pb.TARGET_STATUS_UNKNOWN)]))
-        self.assertEqual([(t.status, t.applied_writes, t.failed_write) for t in op.targets],
-                         [("rejected", 1, 1), ("invalid", 0, None), ("unknown", None, None)])
+            pb.TargetResult(peer="Gate", status=pb.TARGET_STATUS_UNKNOWN),
+            pb.TargetResult(peer="CancelZero", status=pb.TARGET_STATUS_CANCELLED, reason="the simulation ended",
+                            applied_writes=0),
+            pb.TargetResult(peer="CancelPartial", status=pb.TARGET_STATUS_CANCELLED, reason="the simulation ended",
+                            applied_writes=1),
+            pb.TargetResult(peer="CancelUnknown", status=pb.TARGET_STATUS_CANCELLED, reason="the simulation ended")]))
+        self.assertEqual(
+            [(t.status, t.applied_writes, t.failed_write) for t in op.targets],
+            [
+                ("rejected", 1, 1),
+                ("invalid", 0, None),
+                ("unknown", None, None),
+                ("cancelled", 0, None),
+                ("cancelled", 1, None),
+                ("cancelled", None, None),
+            ],
+        )
+        # CLI JSON and human output preserve 0 vs positive vs None for cancelled.
+        as_dict = cli._operation_to_dict(op, ["pre.rx", "app.x"])
+        self.assertEqual(
+            [(t["peer"], t["status"], t["applied_writes"], t["failed_write"]) for t in as_dict["targets"][3:]],
+            [
+                ("CancelZero", "cancelled", 0, None),
+                ("CancelPartial", "cancelled", 1, None),
+                ("CancelUnknown", "cancelled", None, None),
+            ],
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli._print_operation(op, ["pre.rx", "app.x"])
+        out = buf.getvalue()
+        self.assertIn("CancelZero: cancelled (the simulation ended), 0 of 2 writes took effect", out)
+        self.assertIn("CancelPartial: cancelled (the simulation ended), 1 of 2 writes took effect", out)
+        self.assertIn("CancelUnknown: cancelled (the simulation ended), applied writes unknown", out)
 
     def test_values_text_equality_and_repr(self):
         plain = Values("Body", "inc1", ms(10), 1, {"cabin.lamp": 2, "cabin.ok": True, "cabin.speed": 50.0})
@@ -1003,7 +1044,8 @@ class ConversionTest(unittest.TestCase):
 
         default_peer = PeerSnapshot(peer="Engine", incarnation="e1", connected=True, virtual_time=True)
         self.assertFalse(default_peer.settled)
-        self.assertEqual(default_peer.availability, ())
+        self.assertEqual(default_peer.availability, {})
+        self.assertEqual(default_peer.connection_id, 0)
 
         projected_time = client._time(pb.TimeState(
             available=True, now_ns=ms(5).ns, paused=True, running=False, ended=False,
@@ -1024,14 +1066,26 @@ class ConversionTest(unittest.TestCase):
                 return pb.ListPeersReply(peers=[
                     pb.PeerInfo(
                         participant="Engine", incarnation="e1", connected=True, has_agent=True, virtual_time=True,
+                        connection_id=10,
                         schema=[
-                            pb.VariableInfo(name="a", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
+                            pb.VariableInfo(
+                                name="a",
+                                type=pb.VALUE_TYPE_INTEGER,
+                                causality=pb.CAUSALITY_INPUT,
+                                availability=pb.AVAILABILITY_UNKNOWN,
+                            ),
                             pb.VariableInfo(name="b", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT),
-                            pb.VariableInfo(name="c", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT),
+                            pb.VariableInfo(
+                                name="c",
+                                type=pb.VALUE_TYPE_INTEGER,
+                                causality=pb.CAUSALITY_OUTPUT,
+                                availability=pb.AVAILABILITY_INACTIVE,
+                            ),
                         ],
                     ),
                     pb.PeerInfo(
                         participant="Body", incarnation="b1", connected=True, has_agent=True, virtual_time=True,
+                        connection_id=11,
                         schema=[pb.VariableInfo(name="x", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
                     ),
                 ])
@@ -1071,13 +1125,15 @@ class ConversionTest(unittest.TestCase):
             self.assertTrue(snap.time.holding)
             self.assertEqual(snap.time.time_epoch, 9)
             self.assertTrue(snap.peers["Engine"].settled)
-            self.assertEqual(snap.peers["Engine"].availability, ("unknown", "active", "inactive"))
+            self.assertEqual(snap.peers["Engine"].connection_id, 10)
+            self.assertEqual(snap.peers["Engine"].availability, {"a": "unknown", "b": "active", "c": "inactive"})
             self.assertFalse(snap.peers["Body"].settled)
-            self.assertEqual(snap.peers["Body"].availability, ())
+            self.assertEqual(snap.peers["Body"].connection_id, 11)
+            self.assertEqual(snap.peers["Body"].availability, {"x": "active"})
             calls_after_first = list_peers_calls
             snap2 = c.snapshot(["Engine", "Body"])
             self.assertEqual(list_peers_calls, calls_after_first)
-            self.assertEqual(snap2.peers["Engine"].availability, ("unknown", "active", "inactive"))
+            self.assertEqual(snap2.peers["Engine"].availability, {"a": "unknown", "b": "active", "c": "inactive"})
 
     def test_public_client_methods_have_docstrings(self):
         from vehicle_sil_control import check, client, launcher, serve, sim_time
@@ -1223,6 +1279,36 @@ class ReleaseTest(unittest.TestCase):
                          f"FAILED_PRECONDITION: the control server is vehicle-sil 0.0.1; this vehicle_sil_control is "
                          f"{vehicle_sil_control.__version__}: use the vehicle_sil_control of the same release as the "
                          "launcher")
+
+    def test_unsupported_protocol_version_is_refused(self):
+        from concurrent import futures
+        import grpc
+        import vehicle_sil_control
+        from vehicle_sil_control._stubs import pb, rpc
+
+        pings = []
+
+        class Service(rpc.ControlServiceServicer):
+            def Ping(self, request, context):
+                pings.append(request.text)
+                return pb.PingReply(
+                    text=request.text,
+                    server_version="vehicle-sil control v999",
+                    vehicle_sil=vehicle_sil_control.__version__,
+                )
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        rpc.add_ControlServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, None)
+        with Control(f"127.0.0.1:{port}") as c:
+            with self.assertRaises(ControlError) as refused:
+                c.peers()
+            self.assertEqual(refused.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("protocol version", str(refused.exception))
+            self.assertFalse(c._checked)
+        self.assertEqual(pings, [""])
 
 
 def run_server(test, run, required=False):
@@ -1429,6 +1515,7 @@ def mock_values_server(
         has_agent=True,
         simulation_state="Running",
         virtual_time=True,
+        connection_id=1,
     )
     snap_pb = pb.Snapshot(
         time_ns=ms(100).ns,
@@ -1471,6 +1558,7 @@ def mock_values_server(
                         incarnation="inc-1",
                         connected=True,
                         virtual_time=True,
+                        settled=True,
                         snapshot=snap_pb,
                     )
                 ],
@@ -2209,11 +2297,11 @@ class ClientSdkUnitTest(unittest.TestCase):
             def __init__(self):
                 self.now_ns = ms(0).ns
                 self.peers = {
-                    "Engine": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "e1", "step_ns": ms(10).ns, "sample_period_ns": ms(10).ns, "sample_time_ns": 0, "val": 1},
-                    "Dash": {"connected": True, "has_agent": True, "virtual_time": True, "incarnation": "d1", "step_ns": ms(5).ns, "sample_period_ns": ms(10).ns, "sample_time_ns": 0, "val": 2},
-                    "RealTime": {"connected": True, "has_agent": True, "virtual_time": False, "incarnation": "r1", "step_ns": 0, "sample_period_ns": 0, "sample_time_ns": 0, "val": 3},
-                    "Offline": {"connected": False, "has_agent": True, "virtual_time": True, "incarnation": "o1", "step_ns": ms(10).ns, "sample_period_ns": ms(10).ns, "sample_time_ns": None, "val": 0},
-                    "NoAgent": {"connected": True, "has_agent": False, "virtual_time": False, "incarnation": "", "step_ns": 0, "sample_period_ns": 0, "sample_time_ns": None, "val": 0},
+                    "Engine": {"connected": True, "has_agent": True, "connection_id": 1, "virtual_time": True, "incarnation": "e1", "step_ns": ms(10).ns, "sample_period_ns": ms(10).ns, "sample_time_ns": 0, "val": 1},
+                    "Dash": {"connected": True, "has_agent": True, "connection_id": 2, "virtual_time": True, "incarnation": "d1", "step_ns": ms(5).ns, "sample_period_ns": ms(10).ns, "sample_time_ns": 0, "val": 2},
+                    "RealTime": {"connected": True, "has_agent": True, "connection_id": 3, "virtual_time": False, "incarnation": "r1", "step_ns": 0, "sample_period_ns": 0, "sample_time_ns": 0, "val": 3},
+                    "Offline": {"connected": False, "has_agent": True, "connection_id": 4, "virtual_time": True, "incarnation": "o1", "step_ns": ms(10).ns, "sample_period_ns": ms(10).ns, "sample_time_ns": None, "val": 0},
+                    "NoAgent": {"connected": True, "has_agent": False, "connection_id": 0, "virtual_time": False, "incarnation": "", "step_ns": 0, "sample_period_ns": 0, "sample_time_ns": None, "val": 0},
                 }
                 self.snapshot_requests = []
                 self.list_peers_calls = 0
@@ -2242,6 +2330,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                         virtual_time=p["virtual_time"],
                         step_ns=p["step_ns"],
                         sample_period_ns=p["sample_period_ns"],
+                        connection_id=p["connection_id"],
                     )
                     for name, p in world.peers.items()
                 ]
@@ -2267,16 +2356,18 @@ class ClientSdkUnitTest(unittest.TestCase):
                 world.snapshot_requests.append((list(request.peers), request.settle_timeout_ms))
                 names = list(request.peers) if request.peers else [n for n, p in world.peers.items() if p["has_agent"]]
                 values = []
+                settled = request.settle_timeout_ms > 0
                 for name in names:
                     p = world.peers.get(name)
                     if p is None or not p["has_agent"]:
-                        values.append(pb.PeerValues(peer=name, connected=False, virtual_time=False))
+                        values.append(pb.PeerValues(peer=name, connected=False, virtual_time=False, settled=settled))
                         continue
                     pv = pb.PeerValues(
                         peer=name,
                         incarnation=p["incarnation"],
                         connected=p["connected"],
                         virtual_time=p["virtual_time"],
+                        settled=settled,
                     )
                     if p["connected"] and p["sample_time_ns"] is not None:
                         pv.snapshot.CopyFrom(
@@ -2291,7 +2382,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                     time=pb.TimeState(available=True, now_ns=world.now_ns, paused=True, running=True, time_step_ns=ms(5).ns),
                     values=values,
                     consistent=True,
-                    settled=(request.settle_timeout_ms > 0),
+                    settled=settled,
                 )
 
         server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
@@ -2326,7 +2417,8 @@ class ClientSdkUnitTest(unittest.TestCase):
             self.assertFalse(snap0.peers["Unknown"].connected or snap0.peers["Unknown"].virtual_time)
 
             snap_s = c.snapshot(["Engine"], settle=True, timeout=2.5)
-            self.assertEqual(world.snapshot_requests[-1][1], 2500)
+            self.assertGreater(world.snapshot_requests[-1][1], 0)
+            self.assertLessEqual(world.snapshot_requests[-1][1], 2500)
             self.assertTrue(snap_s.settled)
 
             with self.assertRaises(TypeError):
@@ -2384,6 +2476,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                                 virtual_time=True,
                                 step_ns=world.get("time_step_ns", ms(10).ns),
                                 sample_period_ns=world.get("time_step_ns", ms(10).ns),
+                                connection_id=1,
                             )
                         ]
                     )
@@ -2453,6 +2546,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                                 incarnation="e1",
                                 connected=True,
                                 virtual_time=True,
+                                settled=settled,
                                 snapshot=pb.Snapshot(time_ns=now_ns, sequence=idx + 1, values=[pb.Value(i=val)]),
                             )
                         ],

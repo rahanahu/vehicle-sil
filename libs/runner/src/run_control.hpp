@@ -84,6 +84,12 @@ public:
 private:
     /// The line of the run about `run.variable_map_problems`; `late`: said after the simulation.
     void say_map_problems(const ParticipantRun& run, bool late) const;
+    /// Checks actual PeerInfo `step` / `sample_period` against requested `sample_every_step` for
+    /// participant `i`, recording `run.sample_every_step_mismatch` and emitting a diagnostic line on
+    /// mismatch (skipped for participants already handled by static-scenario `scenario-not-observed`).
+    void check_sample_every_step(std::size_t i, ParticipantRun& run, const control::PeerInfo& peer, bool late) const;
+    /// The line of the run about `run.sample_every_step_mismatch`; `late`: said after the simulation.
+    void say_sample_every_step_mismatch(const ParticipantRun& run, bool late) const;
 
     const RunContext& ctx_;
     RunOutput& out_;

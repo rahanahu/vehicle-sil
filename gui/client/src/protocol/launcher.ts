@@ -1107,7 +1107,12 @@ export type LauncherEvent =
       file: string | null;
       arguments: string[];
     })
-  | (EventBase & { event: 'run_start'; id: number | null; run: string | null })
+  | (EventBase & {
+      event: 'run_start';
+      id: number | null;
+      run: string | null;
+      start_paused?: boolean | null;
+    })
   | (EventBase & { event: 'phase'; phase: Phase })
   | (EventBase & { event: 'check'; check: CheckResult | null })
   | (EventBase & { event: 'registry'; uri: string | null })
@@ -1470,6 +1475,7 @@ function readEventFields(
         event: kind,
         id: field(f, path, 'id', soft(nullable(integer), null, u)),
         run: field(f, path, 'run', soft(nullable(string), null, u)),
+        start_paused: field(f, path, 'start_paused', soft(nullable(boolean), null, u)),
       };
     case 'phase':
       return { ...base, event: kind, phase: field(f, path, 'phase', string) };

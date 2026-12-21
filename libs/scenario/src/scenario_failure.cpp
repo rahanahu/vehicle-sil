@@ -597,18 +597,18 @@ TimelineFailure ScenarioEngine::failed_write(const Write& write, const control::
             all(true);
             break;
         case control::TargetStatus::Late:
-        case control::TargetStatus::Cancelled:
         case control::TargetStatus::Invalid:
         case control::TargetStatus::Busy:
             // The command as a whole was refused, or never came to its step.
             all(false);
             break;
         case control::TargetStatus::Rejected:
-            // The ECU applies the writes of a command one after the other and stops at the one
-            // whose setter throws: the ones before it are applied. Not known when the result
-            // does not say how many (a transport of its own that leaves the number out, for a
-            // command of several writes).
-            if (target.applied_writes && *target.applied_writes <= command.size())
+        case control::TargetStatus::Cancelled:
+            // Rejected: the ECU applies writes in order and stops at the setter that threw.
+            // Cancelled: 0 when nothing ran before cancellation, a prefix count < n when known, or
+            // absent when unknown (e.g. a mixed command cancelled after pre-step writes ran).
+            // Never coerce absent or out-of-range (>= n) counts to false.
+            if (target.applied_writes && *target.applied_writes < command.size())
             {
                 for (std::size_t k = 0; k < command.size(); ++k)
                 {

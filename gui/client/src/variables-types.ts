@@ -1,5 +1,7 @@
 import type { ConnectionState } from './connection';
 import type { AbortSignalLike } from './front-types';
+import type { WriteOutcomePhase } from './variable-state';
+import { failedOutcome } from './write-outcome';
 import type { SessionView } from './session-state';
 import type { Readable } from './values';
 import type { BindOptions, VariableBinding } from './variable-binding';
@@ -163,6 +165,15 @@ export class WriteError extends Error {
   ) {
     super(message);
     this.name = 'WriteError';
+  }
+
+  /** Lossless settlement phase (`'not-applied'` only when zero writes were definitively applied, else `'unknown'`). */
+  get phase(): Extract<WriteOutcomePhase, 'not-applied' | 'unknown'> {
+    if (this.kind === 'refused') return 'not-applied';
+    if (this.kind === 'failed') {
+      return failedOutcome(this.operation) === 'refused' ? 'not-applied' : 'unknown';
+    }
+    return 'unknown';
   }
 }
 

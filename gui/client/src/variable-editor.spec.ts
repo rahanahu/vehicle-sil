@@ -338,4 +338,74 @@ describe('createVariableEditor', () => {
     intEditor.close();
     realEditor.close();
   });
+
+  it('B3: reflects write_phase accurately for failed writes (not-applied for late/cancelled(0)/rejected(0) vs unknown for cancelled(null)/cancelled(1)) and recovers on next write', async () => {
+    await deliver(hello(1), synced(1));
+    const editor = createVariableEditor(front, 'Engine.engine.demand', { visible: true });
+    await Promise.resolve();
+
+    const cases: readonly {
+      seq: number;
+      value: number;
+      state: string;
+      peerOverrides: Record<string, unknown>;
+      expectedPhase: 'not-applied' | 'unknown';
+    }[] = [
+      {
+        seq: 20,
+        value: 10,
+        state: 'late',
+        peerOverrides: { late: true, reason: 'past sim time', applied_writes: 0 },
+        expectedPhase: 'not-applied',
+      },
+      {
+        seq: 21,
+        value: 20,
+        state: 'cancelled',
+        peerOverrides: { reason: 'the simulation ended', applied_writes: 0 },
+        expectedPhase: 'not-applied',
+      },
+      {
+        seq: 22,
+        value: 30,
+        state: 'rejected',
+        peerOverrides: { reason: 'setter failed', applied_writes: 0 },
+        expectedPhase: 'not-applied',
+      },
+      {
+        seq: 23,
+        value: 40,
+        state: 'cancelled',
+        peerOverrides: { reason: 'the simulation ended', applied_writes: null },
+        expectedPhase: 'unknown',
+      },
+      {
+        seq: 24,
+        value: 50,
+        state: 'cancelled',
+        peerOverrides: { reason: 'the simulation ended', applied_writes: 1 },
+        expectedPhase: 'unknown',
+      },
+    ];
+
+    for (const tc of cases) {
+      expect(editor.write(tc.value)).toBe(true);
+      http.expectOne('api/write').flush({ run_id: '1', operation: tc.seq });
+      await deliver(makeOperationMsg(tc.seq, tc.state, true, tc.peerOverrides, 1));
+      expect(editor.state.get().view.write_status).toMatchObject({
+        kind: 'failed',
+        phase: tc.expectedPhase,
+      });
+      expect(editor.state.get().view.write_phase).toBe(tc.expectedPhase);
+    }
+
+    // Subsequent legitimate write recovers cleanly to 'applied'.
+    expect(editor.write(60)).toBe(true);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 25 });
+    await deliver(operation(25, 'applied', true));
+    expect(editor.state.get().view.write_phase).toBe('applied');
+    expect(editor.state.get().view.write_status).toMatchObject({ kind: 'applied' });
+
+    editor.close();
+  });
 });

@@ -554,7 +554,7 @@ Vector `.dbc` ファイルは、`vehicle_sil_launch` がシナリオの `expect_
 - **文字コード**: `.dbc` ファイルは UTF-8（BOM 付き可）を読み取り、UTF-8 でない場合は Windows-1252（`cp1252`）へフォールバックします。
 - **ビット配置とスケール**: `@1` は `"little"`（Intel）、`@0` は `"big"`（Motorola、`codec.hpp` と 1:1 対応）に対応します。`[0|0]` は範囲未指定として扱い、負の `scale` にも対応します。`VAL_`、`CM_`、`BA_ "SPN"` も引き継ぎます。
 - **Raw と J1939 の切替（`mode`）**: `"auto"`（既定）では既定で Raw `can_id` 定義を出力し、`BA_ "ProtocolType" "J1939"` またはメッセージごとの `BA_ "VFrameFormat" BO_ <id> 3` が付いた 29 ビットメッセージは J1939 定義として出力します（SA `0xFE`/`0xFF` と PDU1 の DA `0xFE`/`0xFF` はワイルドカード扱い）。`"raw"` または `"j1939"` で明示指定もできます。
-- **マルチプレクス未対応**: DBC マルチプレクス（`M`、`m0`、`m1`、`m0M`、およびトップレベルの `SG_MUL_VAL_` レコード）と IEEE-754 浮動小数点信号（`SIG_VALTYPE_` 1 または 2）はファイル名・行番号・メッセージ名・信号名付きで明示的に拒否します。Vector CANdb++／`cantools` が出力する `BS_:` 前の `NS_ :` シンボル宣言ブロック（`SG_MUL_VAL_` の予約語列挙を含む）はスキップします。識別値でレイアウトが分かれるメッセージは YAML の `selector` で別メッセージ定義に分けて記述してください。
+- **マルチプレクス・浮動小数点信号未対応**: DBC マルチプレクス（`M`、`m0`、`m1`、`m0M`、およびトップレベルの `SG_MUL_VAL_` レコード）と IEEE-754 浮動小数点・未対応値型（`SIG_VALTYPE_` の `0` 以外、例: `1` float・`2` double）はファイル名・行番号・メッセージ名・信号名付きで明示的に拒否します。`SIG_VALTYPE_` 宣言は改行をまたぐ記述や同一行の前後宣言も含めて厳密に解析し、有効な整数型 `0` のみを受理し、構文不正・途中切れ・`:` や `;` の欠落した `SIG_VALTYPE_` は黙殺せずファイル名・行番号付きで拒否します。Vector CANdb++／`cantools` が出力する `BS_:` 前の `NS_ :` シンボル宣言ブロック（`SG_MUL_VAL_` や `SIG_VALTYPE_` の予約語列挙を含む）、コメント（`CM_`）、引用符内文字列、未知キーワード（`EV_`、`CAT_`、`SIG_GROUP_` 等）、および識別子の部分文字列（`MY_SIG_VALTYPE_`、`SIG_VALTYPE_2` 等）は誤拒否しません。識別値でレイアウトが分かれるメッセージは YAML の `selector` で別メッセージ定義に分けて記述してください。
 
 ### 正準 JSON 契約（`schema_version: 1`）
 
@@ -612,7 +612,16 @@ with CanCodecRegistry() as codecs:
     )
 ```
 
-補助メソッド `decode_frame(item)` と `decode_j1939_message(item)` には `CanLogReader`、`Control`、`Timeline` が返す行辞書をそのまま渡せます。
+補助メソッド `decode_frame(item)`、`decode_j1939_message(item)`、`decode_summary_batch(items, *, max_signals=6, stringified=False)` には `CanLogReader`、`Control`、`Timeline` が返す行辞書をそのまま渡せます。
+
+`decode_frame()` や `decode_summary_batch()`（`"kind": "raw"`）へ Python の生 CAN フレーム辞書を手動で渡す場合は、次の正準形式に従ってください。
+
+- `network`: 空でない `str` の CAN ネットワーク名。
+- `id` **または** `can_id`: `int` の CAN ID（`extended` が `False` なら `0..0x7FF`、`True` なら `0..0x1FFFFFFF`）。`id` と `can_id` は**どちらか一方だけ**を指定してください（両方同時には指定しない）。
+- `extended`: Python の `bool`（29 ビット拡張は `True`、11 ビット標準は `False`、既定 `False`）。整数や truthy 値ではなく必ず `bool` を指定してください。
+- `rtr`: Python の `bool`（リモートフレームは `True`、既定 `False`）。必ず `bool` を指定してください。
+- `data`: `bytes`、`bytearray`、`memoryview`、または 16 進 `str`（最大 64 バイト、既定 `b""`）。
+- `kind`（`decode_summary_batch()` のみ）: 生 CAN フレームは `"raw"`、再構成済み J1939 メッセージは `"j1939"`。
 
 ### CLI（ライブ `can` / `j1939`・オフライン `timeline can` / `timeline j1939`）
 

@@ -293,9 +293,10 @@ def validate_events_v4_event(ev: dict) -> None:
         _validate_status_members(ev["status"], exact_keys=True)
         assert isinstance(ev["findings"], list), ev
     elif kind == "run_start":
-        assert set(ev.keys()) == envelope | {"run", "id"}, ev
+        assert set(ev.keys()) == envelope | {"run", "id", "start_paused"}, ev
         assert isinstance(ev["run"], str) and ev["run"], ev
         assert ev["id"] is None or type(ev["id"]) is int, ev
+        assert isinstance(ev["start_paused"], bool), ev
     elif kind == "command":
         required = envelope | {"command", "source", "accepted", "message", "reason", "id"}
         optional = {"run", "ms", "at_ms", "asked_run", "time_epoch"}

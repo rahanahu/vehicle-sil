@@ -716,12 +716,12 @@ participant ごとの `state` は次のとおりです。
 | `applied` | 確定 | `applied_at_ms` のステップで反映した |
 | `late` | 確定 | |
 | `rejected` | 確定 | ECU の setter が失敗した |
-| `cancelled` | 確定 | 反映の前にシミュレーションが終わった |
+| `cancelled` | 確定 | 完了前にシミュレーションが終わった（`applied_writes`: 未反映が確定なら `0`、既知の部分反映なら正の整数、不明なら `null`。`failed_write` は `null`） |
 | `invalid` | 確定 | ECU が拒否した: 最初のステップの後の `parameter` など（`reason` に理由） |
 | `busy` | 確定 | |
 | `unknown` | 確定 | 反映されたかわからない |
 
-- `applied_writes` と `failed_write` は、Control Server の `TargetResult` の値をそのまま渡したものです。participant の書き込みのうち先頭から反映された数と、`reason` が言っている書き込みの位置（0 から）です。participant の書き込みは、`api/write` のリクエストのうちその participant への書き込みを、書いた順に並べたものです。わからないとき、言われないときは `null` です（[docs/ja/control-api.md](../../docs/ja/control-api.md#書き込みが反映される時点) の「書き込みが反映される時点」）。
+- `applied_writes` と `failed_write` は、Control Server の `TargetResult` の値をそのまま渡したものです。participant の書き込みのうち先頭から反映された数と、`reason` が言っている書き込みの位置（0 から）です。participant の書き込みは、`api/write` のリクエストのうちその participant への書き込みを、書いた順に並べたものです。わからないとき、言われないときは `null` です—反映数が不明な `cancelled` を含みます（`null` を `0` として扱わず、`applied_writes === 0` が明示されない限り `cancelled` を未反映確定とみなさないでください。[docs/ja/control-api.md](../../docs/ja/control-api.md#書き込みが反映される時点) の「書き込みが反映される時点」）。
 - 全体の `state`: 途中は `sent`（まだ受け取っていない ECU がある）か `queued` です。確定（`done` が `true`）したら、全部の participant が同じならその状態、違えば `mixed` です。確定した操作は変わりません。
 - 状態が変わるたびに、全部の接続へ送ります（ほかのクライアントが Control Server に直接書いた操作も届きます）。シナリオ自身の書き込みの操作は届きません。GUI サーバーが Control Server から受け取らないからです。
 - 受信の遅い接続でも、`operation` は落としません。ただし、その接続の待ち行列があふれて `resync`（`hello` からの送り直し）になったときは、要約の `operations`（未確定の操作と、最後の 32 件）にあるものだけが届き直します。それより前に確定した操作の結果は、その接続には届きません（どれがそうかは、要約の `operations_from_seq` でわかります）。

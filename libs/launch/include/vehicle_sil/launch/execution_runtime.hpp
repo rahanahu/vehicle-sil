@@ -265,7 +265,8 @@ public:
     virtual void on_refused(const runner::Command& command, std::string_view source,
                             const std::optional<std::string>& asked_run) = 0;
     virtual std::unique_ptr<RunEventSink> open_run(const std::string& run_id,
-                                                   std::optional<std::int64_t> command_id) = 0;
+                                                   std::optional<std::int64_t> command_id,
+                                                   bool start_paused = false) = 0;
     /// Called under ExecutionRuntime::mutex_ in Step 2 right after ActiveRun teardown and state_
     /// transition, before ExecutionRuntime::mutex_ is released and before finish_run() waits for
     /// output flush. Must be noexcept and non-blocking (leaf lock only).

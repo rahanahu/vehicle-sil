@@ -189,6 +189,7 @@ struct JsonLine
     std::optional<std::string> asked_run;
     std::optional<bool> accepted;
     std::optional<bool> launcher_ends;
+    std::optional<bool> start_paused;
     std::optional<std::int64_t> id;
     std::optional<std::string> launcher_state;
     std::optional<std::string> status_launcher_state;
@@ -209,6 +210,7 @@ JsonLine parse_line(const std::string& raw)
     out.asked_run = json_string(top_field(raw, "asked_run"));
     out.accepted = json_bool(top_field(raw, "accepted"));
     out.launcher_ends = json_bool(top_field(raw, "launcher_ends"));
+    out.start_paused = json_bool(top_field(raw, "start_paused"));
     out.id = json_int(top_field(raw, "id"));
     out.launcher_state = json_string(top_field(raw, "launcher_state"));
     if (const auto st = top_field(raw, "status"); st && !st->empty() && st->front() == '{')
@@ -1510,4 +1512,74 @@ TEST_CASE(serve_intent_supports_case_cli_params_and_keeps_ready_across_case_swit
     CHECK_EQ(seen_cases.size(), std::size_t{2});
     CHECK(seen_cases[0] == std::optional<std::string>("low"));
     CHECK(seen_cases[1] == std::optional<std::string>("high"));
+}
+
+TEST_CASE(serve_run_start_emits_authoritative_start_paused)
+{
+    const std::filesystem::path dir = scratch_dir("serve_run_start_paused");
+    const std::filesystem::path strict_req = dir / "strict_paused.json";
+    const std::filesystem::path bom_req = dir / "bom_paused.json";
+    const std::filesystem::path trailing_comma_req = dir / "trailing_comma_paused.json";
+    const std::filesystem::path bad_req = dir / "malformed.json";
+
+    {
+        std::ofstream(strict_req, std::ios::binary) << R"({"vehicle_sil_run_request":1,"start_paused":true})";
+        std::ofstream(bom_req, std::ios::binary)
+            << "\xEF\xBB\xBF" << R"({"vehicle_sil_run_request":1,"start_paused":true})";
+        std::ofstream(trailing_comma_req, std::ios::binary)
+            << R"({"vehicle_sil_run_request":1,"start_paused":true,})";
+        std::ofstream(bad_req, std::ios::binary) << R"({"vehicle_sil_run_request":1,"start_paused":)";
+    }
+
+    CaptureStream cap;
+    const std::string instance = "fedcba9876543210";
+    cap.stream().hello(1, "sim.yaml", {"serve", "sim.yaml"}, instance);
+    LauncherEnd end;
+    ServeOptions options;
+    options.instance = instance;
+    options.base.host.config = "sim.yaml";
+    options.base.host.stdin_commands = true;
+
+    std::vector<bool> observed_controls_paused;
+    options.run = [&](const RunRequest& req, const RunObservers&, const RunLent& lent) {
+        CHECK_EQ(req.intent.start_paused, lent.controls->state().paused);
+        observed_controls_paused.push_back(lent.controls->state().paused);
+        lent.controls->set_phase(Phase::Running);
+        lent.controls->set_phase(Phase::Ended);
+        return passed_report();
+    };
+
+    Serve serve(cap.stream(), end, std::move(options));
+    auto done = std::async(std::launch::async, [&] { return serve.run(); });
+    cap.wait_for([](const JsonLine& l) { return l.event == "status" && l.launcher_state == "unprepared"; });
+
+    const auto run_case = [&](std::int64_t cmd_id, const std::string& json_cmd, bool expected_paused,
+                              const std::string& expected_result) {
+        const std::size_t before = cap.lines().size();
+        serve.command(cmd(json_cmd));
+        const JsonLine rs = cap.wait_for(
+            [cmd_id](const JsonLine& l) { return l.event == "run_start" && l.id == cmd_id; }, before);
+        CHECK(rs.start_paused == std::optional<bool>(expected_paused));
+        const std::string expected_tail =
+            std::string(R"("id":)") + std::to_string(cmd_id) + R"(,"start_paused":)" +
+            (expected_paused ? "true}" : "false}");
+        CHECK(rs.raw.ends_with(expected_tail));
+        const JsonLine res = cap.wait_for(
+            [&](const JsonLine& l) { return l.event == "result" && l.run == rs.run; }, before);
+        CHECK(res.result_status == expected_result);
+        CHECK(res.launcher_ends == false);
+    };
+
+    run_case(1, R"({"command":"run","id":1,"intent":{"start_paused":true}})", true, "passed");
+    run_case(2, R"({"command":"run","id":2,"intent":{"start_paused":false}})", false, "passed");
+    run_case(3, R"({"command":"run","id":3})", false, "passed");
+    run_case(4, R"({"command":"run","id":4,"request":")" + strict_req.generic_string() + R"("})", true, "passed");
+    run_case(5, R"({"command":"run","id":5,"request":")" + bom_req.generic_string() + R"("})", true, "passed");
+    run_case(6, R"({"command":"run","id":6,"request":")" + trailing_comma_req.generic_string() + R"("})", true, "passed");
+    run_case(7, R"({"command":"run","id":7,"request":")" + bad_req.generic_string() + R"("})", false, "usage");
+
+    serve.end_of_input();
+    CHECK_EQ(done.get().code, 0);
+    const std::vector<bool> expected_observed{true, false, false, true, true, true};
+    CHECK(observed_controls_paused == expected_observed);
 }

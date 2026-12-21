@@ -2326,7 +2326,7 @@ TEST_CASE(event_stream_can_live_wire_format_and_slow_reader_drop_coalescing)
         const auto lines = sink.lines();
         CHECK_EQ(lines.size(), std::size_t{6});
         check_text(shape(lines).substr(0, shape(lines).rfind("result ")),
-                   R"(run_start "run":"run-42","id":7}
+                   R"(run_start "run":"run-42","id":7,"start_paused":false}
 can_status "run":"run-42","state":"recording","networks":["CAN_A","CAN_B"]}
 can_batch "run":"run-42","networks":["CAN_A","CAN_B"],"frames":[[0,0,291,0,2,"0ABC"],[12.5,1,419361024,5,9,"101112131415161718191A1B"],[25,0,801,2,4,""]]}
 can_dropped "run":"run-42","count":12,"queue":{"CAN_A":10},"stream":{},"untimed":{"CAN_B":2}}
@@ -2359,7 +2359,7 @@ can_status "run":"run-42","state":"ended","networks":["CAN_A","CAN_B"]}
         const auto lines = sink.lines();
         CHECK_EQ(lines.size(), std::size_t{4});
         check_text(shape(lines).substr(0, shape(lines).rfind("result ")),
-                   R"(run_start "run":"run-43","id":8}
+                   R"(run_start "run":"run-43","id":8,"start_paused":false}
 can_status "run":"run-43","state":"recording","networks":["CAN_A"],"max_bytes":67108864}
 can_batch "run":"run-43","networks":["CAN_A"],"frames":[[10,0,256,0,1,"42"],[20,0,256,0,1,"42"]],"seqs":[101,102]}
 )");
@@ -2827,4 +2827,29 @@ TEST_CASE(if_time_epoch_is_parsed_for_step_and_run_until_and_command_time_epoch_
     CHECK(lines[1].find(R"("reason":"run-changed","id":11,"asked_run":"old-run")") != std::string::npos);
     CHECK(lines[1].find("time_epoch") == std::string::npos);
     CHECK(lines[2].find(R"("ms":10,"at_ms":35,"id":12,"time_epoch":7})") != std::string::npos);
+}
+
+TEST_CASE(event_stream_open_run_emits_start_paused_boolean)
+{
+    Sink sink;
+    EventStream& stream = sink.start();
+
+    {
+        auto win = stream.open_run("inst-1", 1, true);
+        CHECK(win->result(format_result_event(RunReport{}, false), {}, false));
+    }
+    {
+        auto win = stream.open_run("inst-2", std::nullopt, false);
+        CHECK(win->result(format_result_event(RunReport{}, false), {}, false));
+    }
+    {
+        auto win = stream.open_run("inst-3", 3);
+        CHECK(win->result(format_result_event(RunReport{}, true), {}, true));
+    }
+
+    const auto lines = sink.lines();
+    CHECK_EQ(lines.size(), std::size_t{6});
+    CHECK(lines[0] == R"({"event":"run_start","seq":0,"t_ms":7,"run":"inst-1","id":1,"start_paused":true})");
+    CHECK(lines[2] == R"({"event":"run_start","seq":2,"t_ms":7,"run":"inst-2","id":null,"start_paused":false})");
+    CHECK(lines[4] == R"({"event":"run_start","seq":4,"t_ms":7,"run":"inst-3","id":3,"start_paused":false})");
 }

@@ -7,6 +7,7 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/config/check.hpp"
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
 
@@ -486,4 +487,142 @@ TEST_CASE(plan_run_allow_scenarios_enables_sample_every_step_without_altering_ti
         thrown = true;
     }
     CHECK(thrown);
+}
+
+TEST_CASE(plan_run_samples_selection_union_and_validation)
+{
+    // Ecu0: enabled, required, supports sample-every-step + silkit control (step 1ms)
+    // Ecu1: enabled, required, lacks sample-every-step (step 10ms)
+    // Ecu2: enabled, OPTIONAL (required=false), supports sample-every-step + silkit control (step 10ms)
+    // Ecu3: disabled, supports sample-every-step
+    // Ecu4: enabled, describe=false
+    // Ecu5: enabled, real-time (no step), supports sample-every-step
+    // Ecu6: enabled, supports sample-every-step, NO control offer (--no-control)
+    // Ecu7: enabled, supports sample-every-step, old control wire version (1)
+    // Ecu8: enabled, supports sample-every-step, non-silkit control transport ("other")
+    Given check = checked({1000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000});
+    const vehicle_sil::ControlOffer good_control{"silkit", static_cast<int>(vehicle_sil::control::wire::kVersion),
+                                                 static_cast<int>(vehicle_sil::control::wire::kRevision)};
+    check.report.participants[0].ecu->description.features = {"sample-every-step"};
+    check.report.participants[0].ecu->description.control = good_control;
+    // Ecu1 intentionally lacks "sample-every-step".
+    check.report.participants[1].ecu->description.control = good_control;
+    check.report.config->participants[2].required = false;
+    check.report.participants[2].ecu->description.features = {"sample-every-step"};
+    check.report.participants[2].ecu->description.control = good_control;
+    check.report.config->participants[3].enabled = false;
+    check.report.participants[3].status = ParticipantStatus::Disabled;
+    check.report.participants[3].ecu.reset();
+    check.report.config->participants[4].describe = false;
+    check.report.participants[4].status = ParticipantStatus::NotChecked;
+    check.report.participants[4].ecu.reset();
+    check.report.participants[5].ecu->description.step.reset();
+    check.report.participants[5].ecu->description.features = {"sample-every-step"};
+    check.report.participants[5].ecu->description.control = good_control;
+    check.report.participants[6].ecu->description.features = {"sample-every-step"};
+    // Ecu6 intentionally leaves control unset (--no-control).
+    check.report.participants[7].ecu->description.features = {"sample-every-step"};
+    check.report.participants[7].ecu->description.control = vehicle_sil::ControlOffer{"silkit", 1, 0};
+    check.report.participants[8].ecu->description.features = {"sample-every-step"};
+    check.report.participants[8].ecu->description.control =
+        vehicle_sil::ControlOffer{"other", static_cast<int>(vehicle_sil::control::wire::kVersion),
+                                  static_cast<int>(vehicle_sil::control::wire::kRevision)};
+
+    const RunPlan baseline = plan_run(check.report, nullptr, "dir", RunChoices{});
+    for (const RunMember& m : baseline.members)
+    {
+        CHECK(!m.sample_every_step);
+    }
+
+    // 1. Explicit list selects ONLY named participants without changing time_step_ms or required.
+    {
+        RunChoices picked;
+        picked.samples.mode = SamplesSelection::Mode::Participants;
+        picked.samples.participants = {"Ecu2"};
+        const RunPlan plan = plan_run(check.report, nullptr, "dir", picked);
+        CHECK(!plan.members[0].sample_every_step);
+        CHECK(!plan.members[1].sample_every_step);
+        CHECK(plan.members[2].sample_every_step);
+        CHECK(!plan.members[3].sample_every_step);
+        CHECK(!plan.members[4].sample_every_step);
+        CHECK(!plan.members[5].sample_every_step);
+        CHECK_EQ(plan.timing.time_step_ms, baseline.timing.time_step_ms);
+        CHECK(!plan.config().participants[2].required); // No required promotion!
+    }
+
+    // 2. "every_step" selects all enabled, described, supporting virtual-time ECUs without promoting optional ECUs.
+    {
+        RunChoices all;
+        all.samples.mode = SamplesSelection::Mode::EveryStep;
+        const RunPlan plan = plan_run(check.report, nullptr, "dir", all);
+        CHECK(plan.members[0].sample_every_step);
+        CHECK(!plan.members[1].sample_every_step);
+        CHECK(plan.members[2].sample_every_step);
+        CHECK(!plan.members[3].sample_every_step);
+        CHECK(!plan.members[4].sample_every_step);
+        CHECK(!plan.members[5].sample_every_step);
+        CHECK_EQ(plan.timing.time_step_ms, baseline.timing.time_step_ms);
+        CHECK(!plan.config().participants[2].required);
+    }
+
+    // 3. Union (OR) with --record + --timeline: record selects Ecu0, samples selects Ecu2 -> both get it.
+    {
+        RecordedVariable rv0;
+        rv0.participant = "Ecu0";
+        rv0.name = "speed";
+        rv0.text = "Ecu0.speed";
+        RunChoices unionRec;
+        unionRec.timeline = "out.json";
+        unionRec.recorded_variables = {rv0};
+        unionRec.samples.mode = SamplesSelection::Mode::Participants;
+        unionRec.samples.participants = {"Ecu2"};
+        const RunPlan plan = plan_run(check.report, nullptr, "dir", unionRec);
+        CHECK(plan.members[0].sample_every_step);
+        CHECK(!plan.members[1].sample_every_step);
+        CHECK(plan.members[2].sample_every_step);
+        CHECK_EQ(plan.timing.time_step_ms, baseline.timing.time_step_ms);
+    }
+
+    // 4. Union (OR) with allow_scenarios: allow_scenarios selects Ecu0 & Ecu2 even when samples names only Ecu0.
+    {
+        RunChoices unionDyn;
+        unionDyn.allow_scenarios = true;
+        unionDyn.samples.mode = SamplesSelection::Mode::Participants;
+        unionDyn.samples.participants = {"Ecu0"};
+        const RunPlan plan = plan_run(check.report, nullptr, "dir", unionDyn);
+        CHECK(plan.members[0].sample_every_step);
+        CHECK(!plan.members[1].sample_every_step);
+        CHECK(plan.members[2].sample_every_step);
+    }
+
+    // 5. Defensive rejections in plan_run(): static scenario conflict, empty list, unknown/disabled/unsupported.
+    const auto refused = [](const Given& g, const RunChoices& c) {
+        try
+        {
+            static_cast<void>(plan_run(g.report, g.scenario_check(), "dir", c));
+            return false;
+        }
+        catch (const std::invalid_argument&)
+        {
+            return true;
+        }
+    };
+    {
+        Given withSc = with_scenario(check);
+        RunChoices every;
+        every.samples.mode = SamplesSelection::Mode::EveryStep;
+        CHECK(refused(withSc, every));
+        RunChoices listOne;
+        listOne.samples.mode = SamplesSelection::Mode::Participants;
+        listOne.samples.participants = {"Ecu0"};
+        CHECK(refused(withSc, listOne));
+    }
+    for (const std::vector<std::string>& bad : std::vector<std::vector<std::string>>{
+             {}, {""}, {"NoSuchEcu"}, {"Ecu1"}, {"Ecu3"}, {"Ecu4"}, {"Ecu5"}, {"Ecu6"}, {"Ecu7"}, {"Ecu8"}})
+    {
+        RunChoices c;
+        c.samples.mode = SamplesSelection::Mode::Participants;
+        c.samples.participants = bad;
+        CHECK(refused(check, c));
+    }
 }

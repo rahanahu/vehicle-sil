@@ -426,6 +426,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       manual_fails
       manual_frozen
       manual_late
+      manual_samples
       manual_stop
       manual_stranger
       manual_thawed
@@ -453,6 +454,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       scenario_paused_timeout
       scenario_same
       scenario_samples
+      free_run_samples
       scenario_time_commands_same
       scenario_wave
       run_until_stdin

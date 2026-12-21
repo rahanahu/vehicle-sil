@@ -201,12 +201,16 @@ function statusDisplayOf(state: BusGateState): {
 
 function writeStatusFromError(error: unknown): WriteStatus {
   if (error instanceof WriteError) {
+    if (error.kind === 'failed') {
+      return { kind: error.kind, message: error.message, code: error.code, phase: error.phase };
+    }
     return { kind: error.kind, message: error.message, code: error.code };
   }
   return {
     kind: 'failed',
     message: error instanceof Error ? error.message : String(error),
     code: null,
+    phase: 'unknown',
   };
 }
 

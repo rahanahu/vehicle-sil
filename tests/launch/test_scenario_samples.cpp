@@ -566,3 +566,47 @@ TEST_CASE(extra_recorded_participants_use_best_effort_sampling_without_triggerin
         check_text(lines(scenario_samples_findings(oldDoor, s, "0.2.0")), "");
     }
 }
+
+TEST_CASE(participant_arguments_deduplicates_sample_every_step_and_assess_run_warns_on_mismatch)
+{
+    // participant_arguments() avoids duplicating --sample-every-step if already present.
+    SimulationConfig cfg;
+    ParticipantConfig p;
+    p.name = "Body";
+    p.command = {"bin/body", "--sample-every-step"};
+    p.describe = true;
+    cfg.participants.push_back(p);
+    const std::vector<std::string> args =
+        runner::detail::participant_arguments(cfg, p, "silkit://127.0.0.1:8500", false, true, 30000, 10000, 10000);
+    const auto count = std::count(args.begin(), args.end(), std::string(ecu_executable::kSampleEveryStepArgument));
+    CHECK_EQ(count, std::ptrdiff_t{1});
+
+    // assess_run() emits warning sample-every-step-mismatch when PeerInfo does not satisfy every-step sampling.
+    RunOutcome outcome;
+    outcome.end.simulation = SimulationEnd::ReachedStopAt;
+    ParticipantRun pr;
+    pr.name = "Hand";
+    pr.manual = true;
+    pr.line = 12;
+    pr.sample_every_step_mismatch = SampleEveryStepMismatch{10ms, 1ms};
+    outcome.participants.push_back(pr);
+    const std::vector<Finding> findings = assess_run(outcome);
+    CHECK_EQ(findings.size(), std::size_t{1});
+    if (!findings.empty())
+    {
+        CHECK(findings[0].severity == Severity::Warning);
+        CHECK(findings[0].code == "sample-every-step-mismatch");
+        CHECK(findings[0].participant == "Hand");
+        CHECK(findings[0].message.find("sample_period 10 ms") != std::string::npos);
+        CHECK(findings[0].message.find("step 1 ms") != std::string::npos);
+        CHECK(findings[0].message.find("--sample-every-step") != std::string::npos);
+    }
+
+    // If the same participant is already reported in scenario.not_observed, no duplicate warning is emitted.
+    outcome.scenario.result.emplace();
+    outcome.scenario.result->status = ScenarioStatus::Failed;
+    outcome.scenario.not_observed.push_back(ScenarioNotObserved{"Hand", 10ms, 1ms, true});
+    const std::vector<Finding> withNotObserved = assess_run(outcome);
+    CHECK(std::none_of(withNotObserved.begin(), withNotObserved.end(),
+                       [](const Finding& f) { return f.code == "sample-every-step-mismatch"; }));
+}

@@ -320,9 +320,10 @@ void Hub::announce_availability(const PeerEntry& entry)
 
 void Hub::target_changed(Operation& op)
 {
-    // What a status says about the writes by itself (TargetResult): here, where every change of
-    // a status passes, so that no place that sets one can leave it out. What only a result of the
-    // agent or the hub's check knows (Rejected; the write an Invalid is about) is set there.
+    // Status-derived counts (Applied, Late, Busy, Invalid::applied_writes, non-final/Unknown) are
+    // normalized here where every status change passes. Agent-reported counts (Rejected, Cancelled)
+    // and validation-reported positions (Invalid::failed_write) are settled at transition time and
+    // preserved across later target_changed() calls when sibling targets update.
     for (Target& t : op.targets)
     {
         switch (t.result.status)
@@ -332,7 +333,6 @@ void Hub::target_changed(Operation& op)
             t.result.failed_write.reset();
             break;
         case TargetStatus::Late:
-        case TargetStatus::Cancelled:
         case TargetStatus::Busy:
             t.result.applied_writes = 0;
             t.result.failed_write.reset();
@@ -341,6 +341,7 @@ void Hub::target_changed(Operation& op)
             t.result.applied_writes = 0;
             break;
         case TargetStatus::Rejected:
+        case TargetStatus::Cancelled:
             break;
         case TargetStatus::Sent:
         case TargetStatus::Queued:
@@ -842,33 +843,33 @@ void Hub::agent_result(ConnectionId id, const CommandResult& result)
         t->result.status = TargetStatus::Late;
         break;
     case CommandStatus::Rejected:
-        t->result.status = TargetStatus::Rejected;
+    case CommandStatus::Cancelled:
+    {
+        const bool is_rejected = result.status == CommandStatus::Rejected;
+        t->result.status = is_rejected ? TargetStatus::Rejected : TargetStatus::Cancelled;
         t->result.applied_writes.reset();
         t->result.failed_write.reset();
         if (result.applied_writes)
         {
-            // The writes before the one whose setter threw took effect, and that one did not (a
-            // number of n or more says otherwise: not believed). A parameter after the first step
-            // is refused with nothing applied and no setter called: then no write is the one,
-            // unless there is one only.
+            // Neither Rejected nor Cancelled applied all n writes, so a count >= n is not believed.
             if (const std::uint32_t applied = *result.applied_writes; applied < t->writes)
             {
                 t->result.applied_writes = applied;
-                if (!(applied == 0 && t->writes_parameter && t->writes > 1))
+                // Only Rejected identifies a failing write; a parameter after the first step in a
+                // multi-write command has applied == 0 with no setter called, so failed_write stays empty.
+                if (is_rejected && !(applied == 0 && t->writes_parameter && t->writes > 1))
                 {
                     t->result.failed_write = applied;
                 }
             }
         }
-        else if (t->writes == 1)
+        else if (is_rejected && t->writes == 1)
         {
             t->result.applied_writes = 0;
             t->result.failed_write = 0;
         }
         break;
-    case CommandStatus::Cancelled:
-        t->result.status = TargetStatus::Cancelled;
-        break;
+    }
     }
     t->result.applied_at = result.applied_at;
     t->result.late = result.late;
