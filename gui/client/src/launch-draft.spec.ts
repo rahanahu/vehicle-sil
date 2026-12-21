@@ -2649,4 +2649,95 @@ describe('createLaunchDraft', () => {
     stopEarlyStatus();
     draft.dispose();
   });
+
+  it('suppresses auto-check, explicit check(), and start() with 0 HTTP while scenario paramInvalid is true, and recovers cleanly (U07)', async () => {
+    const scenario = 'scenarios/u07.yaml';
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'selector',
+      initialFilePolicy: 'default',
+      checkMode: 'auto',
+      checkDelayMs: 300,
+    });
+    const configsReq = rig.http.expectOne('api/configs');
+    configsReq.flush(makeConfigsResponse(['sim.yaml']));
+    await rig.turn();
+    draft.setFile('sim.yaml');
+    const scenReq = rig.http.expectOne('api/scenarios?file=sim.yaml');
+    scenReq.flush(makeScenariosResponse('sim.yaml', [scenario]));
+    await rig.turn();
+    await vi.advanceTimersByTimeAsync(300);
+    rig.http.expectOne('api/check').flush(makeCheckResponse('sim.yaml'));
+    await rig.turn();
+
+    draft.update({ scenario });
+    await vi.advanceTimersByTimeAsync(300);
+    const initialCheck = rig.http.expectOne('api/check');
+    initialCheck.flush(
+      makeCheckResponse('sim.yaml', {
+        scenario: {
+          file: scenario,
+          name: 'u07',
+          steps: 1,
+          params: [{ name: 'count', value: 1, from: 'default' }],
+        },
+      }),
+    );
+    await rig.turn();
+
+    // Update to a valid override, then mark paramInvalid BEFORE debounce completes
+    draft.update({ params: { count: 900719925474099 } });
+    draft.setValidation({ paramInvalid: true });
+    await vi.advanceTimersByTimeAsync(600);
+    await rig.turn();
+    rig.http.expectNone('api/check');
+
+    // Explicit check() and start() both refuse with invalid-scenario-param and 0 HTTP
+    await expect(draft.check({ fresh: true })).rejects.toMatchObject({
+      code: 'invalid-scenario-param',
+      outcome: 'refused',
+    });
+    await expect(draft.start()).rejects.toMatchObject({
+      code: 'invalid-scenario-param',
+      outcome: 'refused',
+    });
+    rig.http.expectNone('api/check');
+    rig.http.expectNone('api/run');
+
+    // Recover to valid bound -> auto-check fires with exact value and start succeeds
+    draft.update({ params: { count: 9007199254740991 } });
+    draft.setValidation({ paramInvalid: false });
+    await vi.advanceTimersByTimeAsync(300);
+    const recoveredCheck = rig.http.expectOne('api/check');
+    expect(recoveredCheck.request.body).toMatchObject({
+      file: 'sim.yaml',
+      scenario,
+      params: { count: 9007199254740991 },
+    });
+    recoveredCheck.flush(
+      makeCheckResponse('sim.yaml', {
+        scenario: {
+          file: scenario,
+          name: 'u07',
+          steps: 1,
+          params: [{ name: 'count', value: 9007199254740991, from: 'request' }],
+        },
+      }),
+    );
+    await rig.turn();
+
+    const startP = draft.start();
+    const runReq = rig.http.expectOne('api/run');
+    expect(runReq.request.body).toMatchObject({
+      file: 'sim.yaml',
+      scenario,
+      params: { count: 9007199254740991 },
+    });
+    runReq.flush({ instance: 'x', run_id: 'r1' });
+    await rig.deliver({ type: 'session', session: summary({}, 'r1') });
+    await expect(startP).resolves.toMatchObject({ run_id: 'r1' });
+
+    draft.dispose();
+  });
 });

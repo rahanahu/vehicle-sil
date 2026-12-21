@@ -44,6 +44,13 @@ export type {
 } from './variable-state';
 
 export {
+  DEFAULT_RUN_UNTIL_MS_MAX,
+  parseRunUntilMsText,
+  validateRunUntilMs,
+} from './time-validation';
+export type { RunUntilValidationResult } from './time-validation';
+
+export {
   buildScenarioParamRows,
   caseOptionsFor,
   checkSelectionGuidance,
@@ -57,8 +64,10 @@ export {
 export type {
   CaseOption,
   ParamControlKind,
+  ParamInvalidReason,
   ParamProvenance,
   ParamRow,
+  ScenarioParamParseResult,
   SelectionGuidance,
 } from './scenario-params';
 

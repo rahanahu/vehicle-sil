@@ -43,7 +43,6 @@ import {
   buildScenarioParamRows,
   caseOptionsFor,
   checkSelectionGuidance,
-  coerceSelectParamValue,
   createWaveforms,
   formatParamValue,
   parseScenarioParamText,
@@ -652,10 +651,16 @@ export class Workbench {
 
   onParamSelect(row: ParamRow, value: string) {
     if (value === this.paramUnsetValue) return;
-    this.clearParamDraft(row.name);
-    const typed = coerceSelectParamValue(value, row.type, row.resolvedValue);
-    this.paramOverrides.update((current) => ({ ...current, [row.name]: typed }));
-    this.check.set(null);
+    const parsed = parseScenarioParamText(value, 'select', row.type, row.resolvedValue);
+    if (parsed.ok) {
+      this.clearParamDraft(row.name);
+      this.paramOverrides.update((current) => ({ ...current, [row.name]: parsed.value }));
+      this.check.set(null);
+    } else {
+      this.cancelInspect();
+      this.paramDrafts.update((current) => ({ ...current, [row.name]: value }));
+      this.check.set(null);
+    }
   }
 
   onParamBoolean(row: ParamRow, value: string) {
@@ -670,6 +675,9 @@ export class Workbench {
     const parsed = parseScenarioParamText(raw, row.control, row.type, row.resolvedValue);
     if (parsed.ok) {
       this.paramOverrides.update((current) => ({ ...current, [row.name]: parsed.value }));
+      this.check.set(null);
+    } else {
+      this.cancelInspect();
       this.check.set(null);
     }
   }
@@ -721,7 +729,15 @@ export class Workbench {
     this.cancelInspect();
     const front = this.front();
     const file = this.selectedFile();
-    if (!front || !file || this.live() || this.fixedPeer || this.detachedWave) return;
+    if (
+      !front ||
+      !file ||
+      this.live() ||
+      this.fixedPeer ||
+      this.detachedWave ||
+      !this.validParams()
+    )
+      return;
     const variant = this.selectedVariant();
     const scenario = this.selectedScenario();
     const scenarioCase = this.selectedCase();
@@ -762,7 +778,16 @@ export class Workbench {
   async start(record: boolean, pin: RunInputPin) {
     if (!this.isCurrent(pin)) return;
     const front = this.front()!;
-    if (this.pending() || !this.controls()?.start?.ok) return;
+    if (
+      this.pending() ||
+      !this.controls()?.start?.ok ||
+      !this.selectedFile() ||
+      !this.validStopAt() ||
+      !this.validParams() ||
+      (this.selectedScenario() && this.startPaused()) ||
+      this.selectionGuidance() !== null
+    )
+      return;
     this.pending.set(true);
     this.recordNext.set(record);
     this.recordingMeta.set(null);
@@ -803,22 +828,26 @@ export class Workbench {
 
   async assess() {
     this.cancelInspect();
+    if (!this.selectedFile() || !this.validStopAt() || !this.validParams() || this.live()) return;
     const file = this.selectedFile();
     const variant = this.selectedVariant();
     const scenario = this.selectedScenario();
     const scenarioCase = this.selectedCase();
     const params = JSON.stringify(this.paramOverrides());
+    const drafts = JSON.stringify(this.paramDrafts());
     const afterScenario = this.afterScenario();
     const stopAt = this.stopAt();
     const speed = this.speed();
     const paused = this.startPaused();
     const check = await this.front()!.check(this.intent(), { file, fresh: true });
     if (
+      this.validParams() &&
       file === this.selectedFile() &&
       variant === this.selectedVariant() &&
       scenario === this.selectedScenario() &&
       scenarioCase === this.selectedCase() &&
       params === JSON.stringify(this.paramOverrides()) &&
+      drafts === JSON.stringify(this.paramDrafts()) &&
       afterScenario === this.afterScenario() &&
       stopAt === this.stopAt() &&
       speed === this.speed() &&

@@ -556,6 +556,15 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     }
 
     const snap = buildSnapshot();
+    if (snap.scenario !== null && snap.validation.paramInvalid) {
+      return Promise.reject(
+        new ActionError(
+          'invalid-scenario-param',
+          'one or more scenario parameter values are invalid',
+          'refused',
+        ),
+      );
+    }
     const req = snap.checkRequest;
     if (req === null) {
       const refusal = snap.startRefusal ?? {
@@ -644,10 +653,25 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         rejectImmediate(abortedReason(opts.signal, 'the check was aborted before it was sent'));
         return;
       }
+      const latestSnap = currentSnapshot();
+      if (latestSnap.scenario !== null && latestSnap.validation.paramInvalid) {
+        if (checking?.ac === ac) {
+          checking = null;
+          commit();
+        }
+        rejectImmediate(
+          new ActionError(
+            'invalid-scenario-param',
+            'one or more scenario parameter values are invalid',
+            'refused',
+          ),
+        );
+        return;
+      }
       if (
         draftAbortCause === 'draft-changed' ||
         revision !== entryRevision ||
-        currentSnapshot().checkRequest?.key !== req.key
+        latestSnap.checkRequest?.key !== req.key
       ) {
         if (checking?.ac === ac) {
           checking = null;
@@ -771,7 +795,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     // lets an outer call cancel or overwrite the newer timer.
     const snap = currentSnapshot();
     const req = snap.checkRequest;
-    if (req === null) {
+    if (req === null || (snap.scenario !== null && snap.validation.paramInvalid)) {
       cancelAutoCheckTimer();
       if (checking?.auto) {
         abortInFlightCheck(
@@ -819,6 +843,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       if (liveStatus.link !== 'online') return;
       if (deferCheckWhileRunning && isRunBusy(liveStatus.run)) return;
       const latest = buildSnapshot();
+      if (latest.scenario !== null && latest.validation.paramInvalid) return;
       if (latest.checkRequest?.key !== targetKey) return;
       if (latest.check.matchesCurrent || checking?.key === targetKey) return;
       void runCheckInternal({ fresh: false, auto: true }).catch(() => undefined);

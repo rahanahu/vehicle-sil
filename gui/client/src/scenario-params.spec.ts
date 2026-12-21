@@ -111,14 +111,23 @@ describe('scenario-params', () => {
         ok: true,
         value: 31,
       });
-      expect(parseScenarioParamText('3.5', 'integer', 'integer', 10)).toEqual({ ok: false });
-      expect(parseScenarioParamText('', 'integer', 'integer', 10)).toEqual({ ok: false });
+      expect(parseScenarioParamText('3.5', 'integer', 'integer', 10)).toEqual({
+        ok: false,
+        reason: 'integer',
+      });
+      expect(parseScenarioParamText('', 'integer', 'integer', 10)).toEqual({
+        ok: false,
+        reason: 'integer',
+      });
 
       expect(parseScenarioParamText('3.5', 'number', 'number', 1)).toEqual({
         ok: true,
         value: 3.5,
       });
-      expect(parseScenarioParamText('abc', 'number', 'number', 1)).toEqual({ ok: false });
+      expect(parseScenarioParamText('abc', 'number', 'number', 1)).toEqual({
+        ok: false,
+        reason: 'number',
+      });
 
       expect(parseScenarioParamText('true', 'boolean', 'boolean', false)).toEqual({
         ok: true,
@@ -128,10 +137,204 @@ describe('scenario-params', () => {
         ok: true,
         value: false,
       });
-      expect(parseScenarioParamText('yes', 'boolean', 'boolean', true)).toEqual({ ok: false });
+      expect(parseScenarioParamText('yes', 'boolean', 'boolean', true)).toEqual({
+        ok: false,
+        reason: 'boolean',
+      });
 
       expect(coerceSelectParamValue('100', 'integer', 50)).toBe(100);
       expect(coerceSelectParamValue('true', 'boolean', false)).toBe(true);
+    });
+
+    it('rejects unsafe integers across integer, number, untyped, and select paths without silent rounding or string fallback (U07)', () => {
+      const safeBounds: readonly [string, number][] = [
+        ['-9007199254740991', -9007199254740991],
+        ['-9007199254740990', -9007199254740990],
+        ['-2147483648', -2147483648],
+        ['0', 0],
+        ['2147483647', 2147483647],
+        ['9007199254740990', 9007199254740990],
+        ['9007199254740991', 9007199254740991],
+      ];
+      const unsafeInts = [
+        '-9007199254740993',
+        '-9007199254740992',
+        '9007199254740992',
+        '9007199254740993',
+        '99999999999999999999',
+      ];
+
+      // 1. Explicit integer, explicit number, untyped with numeric default, and untyped with NO default
+      for (const [text, expected] of safeBounds) {
+        expect(parseScenarioParamText(text, 'integer', 'integer', 1)).toEqual({
+          ok: true,
+          value: expected,
+        });
+        expect(parseScenarioParamText(text, 'number', 'number', 1)).toEqual({
+          ok: true,
+          value: expected,
+        });
+        expect(parseScenarioParamText(text, 'number', null, 1)).toEqual({
+          ok: true,
+          value: expected,
+        });
+        expect(parseScenarioParamText(text, 'string', null, undefined)).toEqual({
+          ok: true,
+          value: expected,
+        });
+      }
+      for (const raw of unsafeInts) {
+        expect(parseScenarioParamText(raw, 'integer', 'integer', 1)).toEqual({
+          ok: false,
+          reason: 'unsafe-integer',
+        });
+        expect(parseScenarioParamText(raw, 'number', 'number', 1)).toEqual({
+          ok: false,
+          reason: 'unsafe-integer',
+        });
+        expect(parseScenarioParamText(raw, 'number', null, 1)).toEqual({
+          ok: false,
+          reason: 'unsafe-integer',
+        });
+        // Untyped with NO default must reject as invalid, NEVER fall back to string
+        expect(parseScenarioParamText(raw, 'string', null, undefined)).toEqual({
+          ok: false,
+          reason: 'unsafe-integer',
+        });
+      }
+
+      // Hex/octal/binary safe vs unsafe integer literals
+      expect(parseScenarioParamText('0x1fffffffffffff', 'integer', 'integer', 1)).toEqual({
+        ok: true,
+        value: 9007199254740991,
+      });
+      expect(parseScenarioParamText('0x20000000000000', 'integer', 'integer', 1)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('0x20000000000001', 'number', 'number', 1)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('0o400000000000000000', 'number', 'number', 1)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText(`0b1${'0'.repeat(53)}`, 'number', 'number', 1)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('+9007199254740993', 'number', null, 1)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+
+      // 2. Valid decimals and floating-point scientific notation remain accepted on number controls
+      for (const [text, expected] of [
+        ['1.5', 1.5],
+        ['-0.001', -0.001],
+        ['1e10', 1e10],
+        ['1.5e-5', 1.5e-5],
+      ] as const) {
+        expect(parseScenarioParamText(text, 'number', 'number', 1)).toEqual({
+          ok: true,
+          value: expected,
+        });
+        expect(parseScenarioParamText(text, 'number', null, 1)).toEqual({
+          ok: true,
+          value: expected,
+        });
+      }
+      expect(parseScenarioParamText('1.5', 'string', null, undefined)).toEqual({
+        ok: true,
+        value: 1.5,
+      });
+      expect(parseScenarioParamText('-0.001', 'string', null, undefined)).toEqual({
+        ok: true,
+        value: -0.001,
+      });
+
+      // 3. Explicit string preserves large numeric strings and leading zeros; untyped preserves leading zeros
+      expect(parseScenarioParamText('9007199254740993', 'string', 'string', '0')).toEqual({
+        ok: true,
+        value: '9007199254740993',
+      });
+      expect(parseScenarioParamText('0123', 'string', 'string', '0')).toEqual({
+        ok: true,
+        value: '0123',
+      });
+      expect(parseScenarioParamText('0123', 'string', null, undefined)).toEqual({
+        ok: true,
+        value: '0123',
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', 'string', '0')).toEqual({
+        ok: true,
+        value: '9007199254740993',
+      });
+
+      // 4. Select path: rejects unsafe integers / invalid representations (never rounds or falls back to string)
+      expect(parseScenarioParamText('9007199254740993', 'select', 'integer', 1)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', 'number', 1)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', null, 1)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', null, undefined)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('not_a_num', 'select', 'number', 1)).toEqual({
+        ok: false,
+        reason: 'number',
+      });
+      expect(parseScenarioParamText('yes', 'select', 'boolean', true)).toEqual({
+        ok: false,
+        reason: 'boolean',
+      });
+      expect(coerceSelectParamValue('9007199254740993', 'integer', 1)).toBeUndefined();
+      expect(coerceSelectParamValue('9007199254740993', 'number', 1)).toBeUndefined();
+      expect(coerceSelectParamValue('9007199254740993', null, 1)).toBeUndefined();
+      expect(coerceSelectParamValue('9007199254740993', null, undefined)).toBeUndefined();
+      expect(coerceSelectParamValue('9007199254740991', 'integer', 1)).toBe(9007199254740991);
+      expect(coerceSelectParamValue('1.5', 'number', 1)).toBe(1.5);
+
+      // 5. Explicit declared type on select takes precedence over mismatched resolvedValue
+      expect(parseScenarioParamText('9007199254740993', 'select', 'integer', 'oops')).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('10', 'select', 'integer', 'oops')).toEqual({
+        ok: true,
+        value: 10,
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', 'number', 'oops')).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('1.5', 'select', 'number', 'oops')).toEqual({
+        ok: true,
+        value: 1.5,
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', 'integer', true)).toEqual({
+        ok: false,
+        reason: 'unsafe-integer',
+      });
+      expect(parseScenarioParamText('true', 'select', 'boolean', 'oops')).toEqual({
+        ok: true,
+        value: true,
+      });
+      expect(parseScenarioParamText('9007199254740993', 'select', 'string', 1)).toEqual({
+        ok: true,
+        value: '9007199254740993',
+      });
+      expect(coerceSelectParamValue('9007199254740993', 'integer', 'oops')).toBeUndefined();
+      expect(coerceSelectParamValue('10', 'integer', 'oops')).toBe(10);
     });
 
     it('handles untyped missing parameters without corrupting leading-zero codes', () => {
@@ -188,6 +391,7 @@ describe('scenario-params', () => {
         control: 'integer',
         displayText: 'bad',
         invalid: true,
+        invalidReason: 'integer',
       });
       expect(rows[2]).toMatchObject({
         provenance: 'scenario',
@@ -228,6 +432,36 @@ describe('scenario-params', () => {
         overridden: true,
         effectiveValue: 0,
         displayText: '0.0',
+        invalid: false,
+        invalidReason: null,
+      });
+
+      // Untyped param with numeric default + unsafe integer draft marks row invalid with 'unsafe-integer'
+      const untypedScenario: CheckScenario = {
+        file: 'scenarios/untyped.yaml',
+        name: null,
+        steps: 1,
+        params: [{ name: 'count', value: 1, from: 'default' }],
+        missing_params: ['raw_id'],
+      };
+      const invalidRows = buildScenarioParamRows(
+        untypedScenario,
+        {},
+        { count: '9007199254740993', raw_id: '-9007199254740992' },
+      );
+      expect(invalidRows[0]).toMatchObject({
+        name: 'raw_id',
+        control: 'string',
+        displayText: '-9007199254740992',
+        invalid: true,
+        invalidReason: 'unsafe-integer',
+      });
+      expect(invalidRows[1]).toMatchObject({
+        name: 'count',
+        control: 'number',
+        displayText: '9007199254740993',
+        invalid: true,
+        invalidReason: 'unsafe-integer',
       });
     });
   });

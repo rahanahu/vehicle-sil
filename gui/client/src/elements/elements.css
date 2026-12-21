@@ -200,7 +200,8 @@ vsil-status[data-problem] .vsil-problem,
 }
 
 [data-problem]:not(vsil-status),
-[data-error] {
+[data-error],
+.vsil [aria-invalid='true'] {
   border-color: light-dark(#cf222e, #f85149);
 }
 

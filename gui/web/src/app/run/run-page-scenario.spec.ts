@@ -1013,14 +1013,12 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       harness.type(rpmInput(), 'bad');
       input().focus();
 
-      // Check response transitions scenario.case null -> 'normal' while input holds '0x'
-      const interim = await checkRequest();
-      expect(body(interim)['case']).toBe('normal');
-      expect(body(interim)['params']).toEqual({ throttle: 0 });
-      interim.flush(checkCase('normal', 0, 40));
+      // While parameter drafts are invalid, LaunchDraft MUST NOT send api/check or api/run with stale values
+      await advance(500);
       await settle();
+      harness.http.expectNone('api/check');
 
-      // Drafts, focus, and Start refusal MUST survive the check arrival
+      // Drafts, focus, and Start refusal MUST survive while invalid
       expect(input().value).toBe('0x');
       expect(document.activeElement).toBe(input());
       expect(rpmInput().value).toBe('bad');
@@ -1087,9 +1085,10 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       harness.type(throttleInput, 'xxx');
       expect(disabled(button(fixture, 'start'))).toBe(true);
       harness.type(rpmInput, '88');
-      await passCheck(checkParams(88));
-      await advance(1);
+      await advance(500);
       await settle();
+      // Zero api/check and api/run while throttle is invalid (never sends stale throttle=40)
+      harness.http.expectNone('api/check');
       expect(throttleInput.value).toBe('xxx');
       button(fixture, 'start').click();
       harness.http.expectNone('api/run');
@@ -1097,6 +1096,69 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       harness.type(throttleInput, '75');
       await passCheck(checkParams(88, 75));
       expect(body(await harness.startRun(fixture))['params']).toEqual({ rpm: 88, throttle: 75 });
+    });
+
+    it('rejects unsafe large integers on untyped numeric/no-default params with 0 check/run sends and recovers cleanly (U07)', async () => {
+      const scenario = harness.scenarioPath();
+      const checkParams = (count = 1, extra?: number) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'untyped',
+            case: null,
+            cases: [],
+            steps: 1,
+            params: [
+              { name: 'count', value: count, from: 'default' },
+              ...(extra !== undefined ? [{ name: 'extra', value: extra, from: 'request' }] : []),
+            ],
+            missing_params: extra === undefined ? ['extra'] : [],
+          },
+        });
+      const fixture = await openWithFiles();
+      await passCheck();
+      const page = harness.runPage<Page & { recheck(): void }>(fixture);
+      page.selectScenario(scenario);
+      await passCheck(checkParams());
+
+      const countInput = element<HTMLInputElement>(fixture, 'param-input-count');
+      const extraInput = element<HTMLInputElement>(fixture, 'param-input-extra');
+
+      // Type a valid value then immediately an unsafe integer before debounce completes -> 0 check/run requests
+      harness.type(countInput, '900719925474099');
+      harness.type(countInput, '9007199254740993');
+      expect(countInput.getAttribute('aria-invalid')).toBe('true');
+      expect(text(fixture, 'param-error-count')).toContain('9007199254740991');
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+      page.recheck();
+      await advance(500);
+      await settle();
+      harness.http.expectNone('api/check');
+      button(fixture, 'start').click();
+      harness.http.expectNone('api/run');
+
+      // Also verify untyped parameter with NO default rejects unsafe integer (never string fallback)
+      harness.type(extraInput, '-9007199254740993');
+      expect(extraInput.getAttribute('aria-invalid')).toBe('true');
+      expect(text(fixture, 'param-error-extra')).toContain('9007199254740991');
+
+      // Recover both to safe bounds -> single check & run send exact unrounded values
+      harness.type(countInput, '9007199254740991');
+      harness.type(extraInput, '-9007199254740991');
+      expect(countInput.getAttribute('aria-invalid')).toBe('false');
+      expect(extraInput.getAttribute('aria-invalid')).toBe('false');
+      const recoveredCheck = await checkRequest();
+      expect(body(recoveredCheck)['params']).toEqual({
+        count: 9007199254740991,
+        extra: -9007199254740991,
+      });
+      recoveredCheck.flush(checkParams(9007199254740991, -9007199254740991));
+      await advance(1);
+      await settle();
+      expect(body(await harness.startRun(fixture))['params']).toEqual({
+        count: 9007199254740991,
+        extra: -9007199254740991,
+      });
     });
 
     it('hides stale scenario/case param inputs while check is deferred on scenario or case switch', async () => {
@@ -1191,6 +1253,228 @@ describe('RunPage: scenarios, handover, variants, and parameters', () => {
       const started = body(await harness.startRun(remounted));
       expect(started['stop_at_ms']).toBe(400);
       expect(started['record_after_fail_ms']).toBe(50);
+    });
+
+    it('preserves invalid scenario param drafts across refresh-lists, route remount, and FreeRun toggle without leaking stale valid overrides (U07)', async () => {
+      const scenario = harness.scenarioPath();
+      const scenarioCheck = (countValue: number, from: string) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'fails',
+            case: null,
+            cases: [],
+            steps: 1,
+            params: [{ name: 'count', value: countValue, from }],
+            param_meta: [{ name: 'count', type: 'integer' }],
+          },
+        });
+
+      const fixture = await openWithFiles();
+      const commands = TestBed.inject(RunCommands);
+      await passCheck();
+
+      harness.runPage<Page>(fixture).selectScenario(scenario);
+      (await checkRequest()).flush(scenarioCheck(10, 'default'));
+      await settle();
+
+      // Enter valid 20 and let check pass so LaunchDraft holds { count: 20 }
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '20');
+      const validReq = await checkRequest();
+      expect(body(validReq)['params']).toEqual({ count: 20 });
+      validReq.flush(scenarioCheck(20, 'request'));
+      await settle();
+      expect(disabled(button(fixture, 'start'))).toBe(false);
+
+      // Now type unsafe integer 9007199254740993 -> paramInvalid: true, Start disabled, 0 checks
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '9007199254740993');
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(commands.draft.get().checkRequest).toBeNull();
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+
+      // 3A: Click refresh-lists ("一覧を更新") -> scenariosState cycles through loading -> remounts ScenarioParamsPanel
+      button(fixture, 'refresh-lists').click();
+      await settle();
+      harness.http.expectOne('api/configs').flush(response('configs'));
+      await settle();
+      const scenReqs = harness.http.match((r) => r.url.startsWith('api/scenarios'));
+      expect(scenReqs.length).toBeGreaterThan(0);
+      for (const req of scenReqs) {
+        if (!req.cancelled) req.flush(response('scenarios'));
+      }
+      await advance(500);
+      await settle();
+      expect(harness.http.match('api/check')).toHaveLength(0);
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+      expect(element<HTMLInputElement>(fixture, 'param-input-count').value).toBe(
+        '9007199254740993',
+      );
+      expect(element(fixture, 'param-error-count')).toBeTruthy();
+
+      // 3B: Route remount (/run -> other route -> /run) preserves invalid draft and blocks check/start
+      fixture.destroy();
+      const remounted = harness.createFixture();
+      await advance(500);
+      await settle();
+      expect(harness.http.match('api/check')).toHaveLength(0);
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(disabled(button(remounted, 'start'))).toBe(true);
+      expect(element<HTMLInputElement>(remounted, 'param-input-count').value).toBe(
+        '9007199254740993',
+      );
+      expect(element(remounted, 'param-error-count')).toBeTruthy();
+
+      // 3C: FreeRun ON (FreeRun auto-check completes with scenario: null) -> FreeRun OFF
+      commands.draft.setFreeRun(true);
+      const freeReq = await checkRequest();
+      expect(body(freeReq)['scenario']).toBeUndefined();
+      freeReq.flush(checkWith({ scenario: null }));
+      await settle();
+
+      commands.draft.setFreeRun(false);
+      await advance(500);
+      await settle();
+      expect(harness.http.match('api/check')).toHaveLength(0);
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(disabled(button(remounted, 'start'))).toBe(true);
+      expect(element<HTMLInputElement>(remounted, 'param-input-count').value).toBe(
+        '9007199254740993',
+      );
+      expect(element(remounted, 'param-error-count')).toBeTruthy();
+
+      // Recovery: fixing draft to valid 42 checks and starts with { count: 42 } (never stale 20)
+      type(element<HTMLInputElement>(remounted, 'param-input-count'), '42');
+      const recoveredReq = await checkRequest();
+      expect(body(recoveredReq)['params']).toEqual({ count: 42 });
+      recoveredReq.flush(scenarioCheck(42, 'request'));
+      await settle();
+      expect(disabled(button(remounted, 'start'))).toBe(false);
+
+      // Switching scenario clears param drafts and paramInvalid synchronously
+      type(element<HTMLInputElement>(remounted, 'param-input-count'), '9007199254740993');
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(commands.paramDrafts()).toEqual({ count: '9007199254740993' });
+      harness.runPage<Page>(remounted).selectScenario(null);
+      expect(commands.paramDrafts()).toEqual({});
+      expect(commands.draft.get().validation.paramInvalid).toBe(false);
+    });
+
+    it('keeps parameter panel mounted and recoverable on invalid edit and FreeRun toggle when config supplies a default case (U07)', async () => {
+      const scenario = harness.scenarioPath();
+      const defaultCaseCheck = (countValue: number, from: string) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'fails',
+            case: 'fast',
+            cases: [
+              { name: 'fast', only: null },
+              { name: 'slow', only: null },
+            ],
+            steps: 1,
+            params: [{ name: 'count', value: countValue, from }],
+            param_meta: [{ name: 'count', type: 'integer' }],
+          },
+        });
+
+      const fixture = await openWithFiles();
+      const commands = TestBed.inject(RunCommands);
+      await passCheck();
+
+      // Select scenario without picking an explicit case (selection.case === null, check.scenario.case === 'fast')
+      harness.runPage<Page>(fixture).selectScenario(scenario);
+      (await checkRequest()).flush(defaultCaseCheck(10, 'scenario'));
+      await settle();
+      expect(commands.draft.get().selection.case).toBeNull();
+      expect(element<HTMLInputElement>(fixture, 'param-input-count').value).toBe('10');
+
+      // Typing an unsafe integer must NOT unmount the parameter panel or deadlock paramInvalid
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '9007199254740993');
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(commands.draft.get().checkRequest).toBeNull();
+      expect(element(fixture, 'scenario-params-panel')).toBeTruthy();
+      expect(element<HTMLInputElement>(fixture, 'param-input-count').value).toBe(
+        '9007199254740993',
+      );
+      expect(element(fixture, 'param-error-count')).toBeTruthy();
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+
+      // Toggling FreeRun ON (with FreeRun check completing) -> OFF keeps the panel rendered and blocked
+      commands.draft.setFreeRun(true);
+      const freeReq = await checkRequest();
+      expect(body(freeReq)['scenario']).toBeUndefined();
+      freeReq.flush(checkWith({ scenario: null }));
+      await settle();
+
+      commands.draft.setFreeRun(false);
+      await advance(500);
+      await settle();
+      expect(harness.http.match('api/check')).toHaveLength(0);
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(element(fixture, 'scenario-params-panel')).toBeTruthy();
+      expect(element<HTMLInputElement>(fixture, 'param-input-count').value).toBe(
+        '9007199254740993',
+      );
+      expect(element(fixture, 'param-error-count')).toBeTruthy();
+      expect(disabled(button(fixture, 'start'))).toBe(true);
+
+      // Recovering to valid integer re-enables auto-check and Start cleanly
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '25');
+      const recovered = await checkRequest();
+      expect(body(recovered)['params']).toEqual({ count: 25 });
+      recovered.flush(defaultCaseCheck(25, 'request'));
+      await settle();
+      expect(commands.draft.get().validation.paramInvalid).toBe(false);
+      expect(disabled(button(fixture, 'start'))).toBe(false);
+    });
+
+    it('clears paramInvalid and resumes auto-check when draft.update({ params }) is called externally while RunPage is unmounted (U07)', async () => {
+      const scenario = harness.scenarioPath();
+      const scenarioCheck = (countValue: number, from: string) =>
+        checkWith({
+          scenario: {
+            file: scenario,
+            name: 'fails',
+            case: null,
+            cases: [],
+            steps: 1,
+            params: [{ name: 'count', value: countValue, from }],
+            param_meta: [{ name: 'count', type: 'integer' }],
+          },
+        });
+
+      const fixture = await openWithFiles();
+      const commands = TestBed.inject(RunCommands);
+      await passCheck();
+
+      harness.runPage<Page>(fixture).selectScenario(scenario);
+      (await checkRequest()).flush(scenarioCheck(10, 'default'));
+      await settle();
+
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '20');
+      const validReq = await checkRequest();
+      validReq.flush(scenarioCheck(20, 'request'));
+      await settle();
+
+      type(element<HTMLInputElement>(fixture, 'param-input-count'), '9007199254740993');
+      expect(commands.draft.get().validation.paramInvalid).toBe(true);
+      expect(commands.paramDrafts()).toEqual({ count: '9007199254740993' });
+
+      // Unmount RunPage (e.g. navigated to /design or /variables), then update params externally
+      fixture.destroy();
+      commands.draft.update({ params: { count: 40 } });
+
+      expect(commands.paramDrafts()).toEqual({});
+      expect(commands.draft.get().validation.paramInvalid).toBe(false);
+      expect(commands.draft.get().checkRequest).not.toBeNull();
+
+      const externalReq = await checkRequest();
+      expect(body(externalReq)['params']).toEqual({ count: 40 });
+      externalReq.flush(scenarioCheck(40, 'request'));
+      await settle();
+      expect(commands.draft.get().startRefusal).toBeNull();
+      expect(commands.draft.get().canStart).toBe(true);
     });
 
     it('restores carried preferred speed without sending POST /api/time when WS is active before RunPage mounts', async () => {

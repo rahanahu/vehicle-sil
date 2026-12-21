@@ -1292,7 +1292,8 @@ export function buildCanonicalLaunchRequest(
   const canBuildCheck =
     fileEval.status === 'confirmed' &&
     fileEval.file !== null &&
-    (scenarioEval.status === 'none' || scenarioEval.status === 'confirmed');
+    (scenarioEval.status === 'none' || scenarioEval.status === 'confirmed') &&
+    !(effectiveScenario !== null && validation.paramInvalid);
 
   const key = canBuildCheck ? JSON.stringify({ file: fileEval.file, intent }) : null;
   const checkRequest: CanonicalCheckRequest | null =

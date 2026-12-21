@@ -455,7 +455,7 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
   test('regressions: hex typing, active scenario lock, invalid stop-at across routes, and confirmed speed after language reload', async ({
     page,
   }) => {
-    // 1. Key-by-key hex 0x10 immediately after case selection (before case check settles) survives interim check arrival at '0x' and submits throttle: 16
+    // 1. Key-by-key hex 0x10 immediately after case selection keeps '0x' draft/focus without sending stale throttle=0 check, then submits throttle: 16
     await openRunOnServer(page);
     await selectOption(
       page,
@@ -470,21 +470,31 @@ test.describe('Angular GUI LaunchDraft & SpeedPreference (D4/D6/D7)', () => {
     const throttleInput = page.getByTestId('param-input-throttle');
     await expect(throttleInput).toBeEditable();
     await throttleInput.selectText();
-    const interimCheck = page.waitForResponse(
-      (res) =>
-        res.url().endsWith('/api/check') &&
-        (res.request().postDataJSON() as { params?: { throttle?: number } })?.params?.throttle ===
-          0,
-      { timeout: scaled(10_000) },
-    );
+    const staleZeroChecks: unknown[] = [];
+    const onCheckReq = (req: { url(): string; method(): string; postDataJSON(): unknown }) => {
+      if (req.url().endsWith('/api/check') && req.method() === 'POST') {
+        const body = req.postDataJSON() as { params?: { throttle?: number } };
+        if (body?.params?.throttle === 0) staleZeroChecks.push(body);
+      }
+    };
+    page.on('request', onCheckReq);
     await page.keyboard.press('0');
     await page.keyboard.press('x');
-    expect((await interimCheck).status()).toBe(200);
     await expect(throttleInput).toHaveValue('0x');
     await expect(throttleInput).toBeFocused();
     await expect(startButton(page)).toHaveAttribute('aria-disabled', 'true');
+    const hexCheck = page.waitForResponse(
+      (res) =>
+        res.url().endsWith('/api/check') &&
+        (res.request().postDataJSON() as { params?: { throttle?: number } })?.params?.throttle ===
+          16,
+      { timeout: scaled(10_000) },
+    );
     await page.keyboard.press('1');
     await page.keyboard.press('0');
+    expect((await hexCheck).status()).toBe(200);
+    page.off('request', onCheckReq);
+    expect(staleZeroChecks).toHaveLength(0);
     await expect(throttleInput).toHaveValue('0x10');
     await expect(startButton(page)).toHaveAttribute('data-armed', 'true');
     const hexRunReq = page.waitForRequest(

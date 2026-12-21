@@ -523,6 +523,22 @@ describe('the front door: time operations (Candidate 1)', () => {
       });
       await expect(rig.front.time.setSpeed(-1)).rejects.toMatchObject({ code: 'invalid-argument' });
       await expect(rig.front.time.runUntil(-5)).rejects.toMatchObject({ code: 'invalid-argument' });
+      await expect(rig.front.time.runUntil(Number.NaN)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(rig.front.time.runUntil(1.5)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(rig.front.time.runUntil(1_000_000_000_001)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(rig.front.time.runUntil(Number.POSITIVE_INFINITY)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
       rig.http.expectNone('api/time');
     });
 

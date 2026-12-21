@@ -442,6 +442,18 @@ def _wait_before_running(ctx: _RunContext, *, has_manual_wait: bool) -> tuple[bo
             emit(ctx.next_ev("time", run=ctx.run_id, sim_ms=ctx.sim_ms, actual_speed=None,
                              late_steps=0, max_late_ms=0, slipped_ms=0, late_ms=0))
             ctx.emit_state("running")
+        elif ctx.holding and cname == "run_until":
+            target_ms = int(cmd.get("at_ms", 0))
+            ctx.holding = False
+            ctx.paused = True
+            ctx.paused_ms_total += 50
+            ctx.sim_ms = max(0, target_ms)
+            ctx.emit_accepted_command("run_until", cmd.get("id"), at_ms=ctx.sim_ms)
+            emit(ctx.next_ev("phase", run=ctx.run_id, phase="running"))
+            ctx.ctrl_step_to(ctx.sim_ms, is_paused=True)
+            emit(ctx.next_ev("time", run=ctx.run_id, sim_ms=ctx.sim_ms, actual_speed=None,
+                             late_steps=0, max_late_ms=0, slipped_ms=0, late_ms=0))
+            ctx.emit_state("running")
         elif ctx.holding and cname == "resume":
             ctx.holding = False
             ctx.paused = False

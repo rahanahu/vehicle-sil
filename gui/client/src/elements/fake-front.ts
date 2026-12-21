@@ -234,7 +234,12 @@ export interface FakeFront extends Front {
     session: Cell<SessionView | null>;
     outside: Cell<readonly Outside[]>;
     app: Cell<AppInfo | null>;
-    limits: Cell<{ speed_min: number; speed_max: number; speed_default: number }>;
+    limits: Cell<{
+      speed_min: number;
+      speed_max: number;
+      speed_default: number;
+      step_ms_max: number;
+    }>;
     variablesState: Cell<VariablesState>;
     watchValues: Cell<WatchValues>;
   };
@@ -320,7 +325,12 @@ export function fakeFront(): FakeFront {
   const session = new Cell<SessionView | null>(null);
   const outside = new Cell<readonly Outside[]>([]);
   const app = new Cell<AppInfo | null>(null);
-  const limits = new Cell({ speed_min: 1e-6, speed_max: 1_000_000, speed_default: 1 });
+  const limits = new Cell({
+    speed_min: 1e-6,
+    speed_max: 1_000_000,
+    speed_default: 1,
+    step_ms_max: 1_000_000_000_000,
+  });
   const variablesState = new Cell<VariablesState>({
     run_id: null,
     status: 'unknown',
