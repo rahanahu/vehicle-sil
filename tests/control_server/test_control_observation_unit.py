@@ -32,6 +32,7 @@ from vehicle_sil_control import (
     Variable,
     ms,
 )
+import vehicle_sil_control.client as client_mod
 from vehicle_sil_control.__main__ import main as cli_main
 from vehicle_sil_control._stubs import pb, rpc
 
@@ -1173,13 +1174,27 @@ class ControlObservationUnitTest(unittest.TestCase):
             with self.assertRaises(ControlError) as enum_err:
                 c.snapshot(["Aux"], builtin=False)
             self.assertEqual(enum_err.exception.reason, "invalid-snapshot")
+
+            # Non-ACTIVE state on non-reporting variable (ecu.connected has availability=None) -> STILL rejected!
+            for bad_non_rep in (pb.AVAILABILITY_INACTIVE, pb.AVAILABILITY_UNKNOWN):
+                aux_avail[:] = [bad_non_rep, pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_ACTIVE]
+                with self.assertRaises(ControlError) as nr_err:
+                    c.snapshot(["Aux"], builtin=False)
+                self.assertEqual(nr_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(nr_err.exception.reason, "invalid-snapshot")
             aux_avail[:] = [pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_INACTIVE, pb.AVAILABILITY_UNKNOWN]
 
-            # Undeclared peer with non-empty wrong-length wire availability -> diagnostic ControlError!
-            plain_avail[:] = [pb.AVAILABILITY_ACTIVE]
-            with self.assertRaises(ControlError) as plen_err:
-                c.snapshot(["Plain"])
-            self.assertEqual(plen_err.exception.reason, "invalid-snapshot")
+            # Undeclared peer with non-empty wire availability (wrong-length OR equal-length) -> diagnostic ControlError!
+            for bad_plain in (
+                [pb.AVAILABILITY_ACTIVE],
+                [pb.AVAILABILITY_INACTIVE, pb.AVAILABILITY_UNKNOWN],
+                [pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_ACTIVE],
+            ):
+                plain_avail[:] = bad_plain
+                with self.assertRaises(ControlError) as plen_err:
+                    c.snapshot(["Plain"])
+                self.assertEqual(plen_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(plen_err.exception.reason, "invalid-snapshot")
             plain_avail[:] = []
 
             # Disconnected peer carrying snapshot or availability -> rejected!
@@ -1357,12 +1372,17 @@ class ControlObservationUnitTest(unittest.TestCase):
             schema=[_var("off.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
         )
 
-        ping_delay = [0.0]
-        list_delay = [0.0]
+        clock_now = [1000.0]
+        ping_advance = [0.0]
+        list_advance = [0.0]
+
+        class _FakeClock:
+            @staticmethod
+            def monotonic() -> float:
+                return clock_now[0]
 
         def ping_h(req: Any, ctx: Any) -> Any:
-            if ping_delay[0] > 0:
-                time.sleep(ping_delay[0])
+            clock_now[0] += ping_advance[0]
             return pb.PingReply(
                 text=req.text,
                 server_version="vehicle-sil control v1",
@@ -1371,8 +1391,7 @@ class ControlObservationUnitTest(unittest.TestCase):
             )
 
         def list_peers(req: Any, ctx: Any) -> Any:
-            if list_delay[0] > 0:
-                time.sleep(list_delay[0])
+            clock_now[0] += list_advance[0]
             return pb.ListPeersReply(peers=[hyd_peer, idle_peer, disc_peer])
 
         def snapshot(req: Any, ctx: Any) -> Any:
@@ -1420,59 +1439,77 @@ class ControlObservationUnitTest(unittest.TestCase):
             snapshot_handler=snapshot,
         )
 
-        # Case 12 & 13: SDK immediate vs settle=True + 30ms paused / 20ms sample fidelity.
-        with Control(srv.address, run="R17") as c:
-            snap_imm = c.snapshot(["Hyd", "Idle", "Offline"])
-            self.assertEqual(srv.snapshot_requests[-1][1], 0)
-            self.assertEqual(snap_imm.run, "R17")
-            self.assertEqual(snap_imm.time.now, ms(30))
-            self.assertEqual(snap_imm.time.time_epoch, 8)
-            self.assertTrue(snap_imm.consistent and snap_imm.settled)
-            # Sample timestamp stays 20 ms — NEVER conflated with paused time 30 ms!
-            self.assertEqual(snap_imm.values["Hyd"].time, ms(20))
-            self.assertEqual(snap_imm.values["Hyd"].sequence, 3)
-            self.assertEqual(snap_imm.values["Hyd"].values["pressure"], 100)
-            self.assertEqual(snap_imm.values["Hyd"].text("valve"), "open")
-            self.assertEqual(snap_imm.peers["Hyd"].connection_id, 18)
-            self.assertEqual(
-                snap_imm.peers["Hyd"].availability,
-                {"ecu.connected": "active", "pressure": "active", "valve": "inactive"},
-            )
-            self.assertNotIn("Idle", snap_imm.values)
-            self.assertIsNone(snap_imm.peers["Idle"].values)
-            self.assertEqual(snap_imm.peers["Idle"].availability, {"idle.v": "active"})
-            self.assertNotIn("Offline", snap_imm.values)
-            self.assertEqual(snap_imm.peers["Offline"].availability, {})
+        # Case 12 & 13: SDK immediate vs settle=True + 30ms paused / 20ms sample fidelity + zero-sleep fake clock.
+        with mock.patch.object(client_mod, "_time_mod", _FakeClock()):
+            with Control(srv.address, run="R17") as c:
+                snap_imm = c.snapshot(["Hyd", "Idle", "Offline"])
+                self.assertEqual(srv.snapshot_requests[-1][1], 0)
+                self.assertEqual(snap_imm.run, "R17")
+                self.assertEqual(snap_imm.time.now, ms(30))
+                self.assertEqual(snap_imm.time.time_epoch, 8)
+                self.assertTrue(snap_imm.consistent and snap_imm.settled)
+                # Sample timestamp stays 20 ms — NEVER conflated with paused time 30 ms!
+                self.assertEqual(snap_imm.values["Hyd"].time, ms(20))
+                self.assertEqual(snap_imm.values["Hyd"].sequence, 3)
+                self.assertEqual(snap_imm.values["Hyd"].values["pressure"], 100)
+                self.assertEqual(snap_imm.values["Hyd"].text("valve"), "open")
+                self.assertEqual(snap_imm.peers["Hyd"].connection_id, 18)
+                self.assertEqual(
+                    snap_imm.peers["Hyd"].availability,
+                    {"ecu.connected": "active", "pressure": "active", "valve": "inactive"},
+                )
+                self.assertNotIn("Idle", snap_imm.values)
+                self.assertIsNone(snap_imm.peers["Idle"].values)
+                self.assertEqual(snap_imm.peers["Idle"].availability, {"idle.v": "active"})
+                self.assertNotIn("Offline", snap_imm.values)
+                self.assertEqual(snap_imm.peers["Offline"].availability, {})
 
-            # settle=True sends positive settle_timeout_ms and NO +5.0 gRPC timeout inflation!
+                # settle=True sends exact settle_timeout_ms and NO +5.0 gRPC timeout inflation!
+                srv.clear_log()
+                seen_timeouts_1: List[Optional[float]] = []
+                orig_snap_1 = c._stub.GetSnapshot
+                c._stub.GetSnapshot = lambda req, **kw: (seen_timeouts_1.append(kw.get("timeout")), orig_snap_1(req, **kw))[1]
+                try:
+                    c.snapshot(["Hyd"], settle=True, timeout=12.0)
+                finally:
+                    c._stub.GetSnapshot = orig_snap_1
+                _, settle_ms, grpc_rem = srv.snapshot_requests[-1]
+                self.assertEqual(settle_ms, 12000)
+                self.assertEqual(seen_timeouts_1, [12.0])
+                # Allow gRPC HTTP/2 timeout header rounding (~100 ms) while still rejecting +5 s inflation.
+                self.assertLess(grpc_rem, 13.5)
+
+            # Case 13 (deadline propagation): Ping (+3.0 s) + ListPeers (+3.0 s) reduce remaining budget for GetSnapshot.
+            ping_advance[0] = 3.0
+            list_advance[0] = 3.0
             srv.clear_log()
-            c.snapshot(["Hyd"], settle=True, timeout=1.2)
-            _, settle_ms, grpc_rem = srv.snapshot_requests[-1]
-            self.assertGreater(settle_ms, 0)
-            self.assertLessEqual(settle_ms, 1200)
-            self.assertLessEqual(grpc_rem, 1.25)
+            with Control(srv.address, run="R17") as c_budget:
+                seen_timeouts_2: List[Optional[float]] = []
+                orig_snap_2 = c_budget._stub.GetSnapshot
+                c_budget._stub.GetSnapshot = lambda req, **kw: (
+                    seen_timeouts_2.append(kw.get("timeout")),
+                    orig_snap_2(req, **kw),
+                )[1]
+                try:
+                    c_budget.snapshot(["Hyd"], settle=True, timeout=10.0)
+                finally:
+                    c_budget._stub.GetSnapshot = orig_snap_2
+                _, settle_ms, grpc_rem = srv.snapshot_requests[-1]
+                # Exactly 6.0 s elapsed on fake monotonic clock -> 4.0 s left (not fresh 10.0 s or 15.0 s).
+                self.assertEqual(settle_ms, 4000)
+                self.assertEqual(seen_timeouts_2, [4.0])
+                self.assertLess(grpc_rem, 5.5)
 
-        # Case 13 (deadline propagation): slow Ping + slow ListPeers reduce remaining budget for GetSnapshot.
-        ping_delay[0] = 0.15
-        list_delay[0] = 0.15
-        srv.clear_log()
-        with Control(srv.address, run="R17") as c_budget:
-            c_budget.snapshot(["Hyd"], settle=True, timeout=0.9)
-            _, settle_ms, grpc_rem = srv.snapshot_requests[-1]
-            # 0.30 s was spent in Ping + ListPeers, so GetSnapshot gets <= ~0.65 s (not fresh 0.9 s or 5.9 s).
-            self.assertLess(settle_ms, 700)
-            self.assertLess(grpc_rem, 0.70)
+            # Exhausted deadline in Ping + ListPeers raises DEADLINE_EXCEEDED without calling GetSnapshot.
+            srv.clear_log()
+            with Control(srv.address, run="R17") as c_expired:
+                with self.assertRaises(ControlError) as exp_err:
+                    c_expired.snapshot(["Hyd"], settle=True, timeout=5.0)
+                self.assertEqual(exp_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+            self.assertEqual(srv.count("GetSnapshot"), 0)
 
-        # Exhausted deadline in Ping/ListPeers raises DEADLINE_EXCEEDED without calling GetSnapshot.
-        srv.clear_log()
-        with Control(srv.address, run="R17") as c_expired:
-            with self.assertRaises(ControlError) as exp_err:
-                c_expired.snapshot(["Hyd"], settle=True, timeout=0.2)
-            self.assertEqual(exp_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
-        self.assertEqual(srv.count("GetSnapshot"), 0)
-
-        ping_delay[0] = 0.0
-        list_delay[0] = 0.0
+            ping_advance[0] = 0.0
+            list_advance[0] = 0.0
 
         # Case 14: CLI --json snapshot parity with SDK + --var validation with 0 extra ListPeers!
         srv.clear_log()
@@ -1576,6 +1613,511 @@ class ControlObservationUnitTest(unittest.TestCase):
         self.assertEqual(rc_bad, 2)
         self.assertIn("unknown variable", err_bad.getvalue())
         self.assertEqual(srv.rpc_log, ["Ping", "ListPeers", "GetSnapshot"])
+
+        # CLI --json snapshot without --run outputs "run": null (never unverified PingReply.run).
+        srv.clear_log()
+        out_ub, err_ub = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_ub), contextlib.redirect_stderr(err_ub):
+            rc_ub = cli_main(["--server", srv.address, "--json", "snapshot", "Hyd"])
+        self.assertEqual(rc_ub, 0, err_ub.getvalue())
+        self.assertIsNone(json.loads(out_ub.getvalue())["run"])
+
+    # ------------------------------------------------------------------
+    # Case 15: Unbound Control(address) reports Snapshot.run == None
+    #          even when PingReply.run is non-empty and across same-address run switches
+    # ------------------------------------------------------------------
+
+    def test_15_unbound_control_snapshot_run_is_none_across_run_switches(self) -> None:
+        eng_r1 = _peer_info("Engine", incarnation="e-r1", connection_id=1)
+        eng_r2 = _peer_info("Engine", incarnation="e-r2", connection_id=1)
+        active_peer = [eng_r1]
+
+        def list_peers(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[active_peer[0]])
+
+        def snapshot(req: Any, ctx: Any) -> Any:
+            p = active_peer[0]
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="Engine",
+                        incarnation=p.incarnation,
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(
+                            time_ns=10_000_000,
+                            sequence=1,
+                            values=[pb.Value(b=True), pb.Value(d=5.0), pb.Value(i=0)],
+                        ),
+                    )
+                ],
+            )
+
+        srv = self._start(
+            run_id="R-1",
+            require_run_match=True,
+            list_peers_handler=list_peers,
+            snapshot_handler=snapshot,
+        )
+
+        # Unbound Control pings while server is on R-1, then server switches to R-2 before first snapshot.
+        with Control(srv.address) as c:
+            self.assertIsNone(c.run)
+            self.assertEqual(c.current_run(), "R-1")
+
+            srv.run_id = "R-2"
+            active_peer[0] = eng_r2
+            snap = c.snapshot(["Engine"])
+            self.assertIsNone(snap.run)
+            self.assertEqual(snap.values["Engine"].incarnation, "e-r2")
+            self.assertEqual(c.current_run(), "R-2")
+
+        # Unbound Control reading R-1 directly still returns snap.run is None.
+        srv.run_id = "R-1"
+        active_peer[0] = eng_r1
+        with Control(srv.address) as c1:
+            snap1 = c1.snapshot(["Engine"])
+            self.assertIsNone(snap1.run)
+
+    # ------------------------------------------------------------------
+    # Case 16: Staggered late-joining optional ECUs (explicit & peers=() modes),
+    #          _checked_no_agent eviction, and deduplicated wire peers
+    # ------------------------------------------------------------------
+
+    def test_16_staggered_late_joining_optional_ecus_and_deduplicated_peers(self) -> None:
+        eng_peer = _peer_info("Engine", incarnation="e-1", connection_id=10)
+        opt_peer = _peer_info(
+            "Opt",
+            incarnation="o-1",
+            connection_id=20,
+            schema=[_var("opt.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        opt1_peer = _peer_info(
+            "Opt1",
+            incarnation="o1-1",
+            connection_id=21,
+            schema=[_var("opt1.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        opt2_peer = _peer_info(
+            "Opt2",
+            incarnation="o2-1",
+            connection_id=22,
+            schema=[_var("opt2.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+
+        # (a) Explicit snapshot(["Opt"]) before-join -> negative cached -> after-join recovery + deduplicated wire peers.
+        opt_joined = [False]
+        seq_a = [0]
+
+        def list_a(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[opt_peer] if opt_joined[0] else [])
+
+        def snap_a(req: Any, ctx: Any) -> Any:
+            seq_a[0] += 1
+            if opt_joined[0]:
+                row = pb.PeerValues(
+                    peer="Opt",
+                    incarnation="o-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(time_ns=10_000_000, sequence=seq_a[0], values=[pb.Value(i=42)]),
+                )
+            else:
+                row = pb.PeerValues(peer="Opt", connected=False)
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[row],
+            )
+
+        srv_a = self._start(run_id="R-opt-a", list_peers_handler=list_a, snapshot_handler=snap_a)
+        with Control(srv_a.address, run="R-opt-a") as c_a:
+            # First read while absent: ListPeers caches "Opt" in _checked_no_agent.
+            s0 = c_a.snapshot(["Opt", "Opt"])
+            self.assertEqual(srv_a.rpc_log, ["Ping", "ListPeers", "GetSnapshot"])
+            self.assertEqual(srv_a.snapshot_requests[-1][0], ["Opt"])  # deduplicated on wire!
+            self.assertNotIn("Opt", s0.values)
+            self.assertFalse(s0.peers["Opt"].connected)
+
+            # Second read while absent: 0 ListPeers due to _checked_no_agent.
+            srv_a.clear_log()
+            c_a.snapshot(["Opt"])
+            self.assertEqual(srv_a.rpc_log, ["GetSnapshot"])
+
+            # Opt joins: attempt 0 sees connected agent -> discards reply -> ListPeers binds + evicts _checked_no_agent -> fresh GetSnapshot.
+            opt_joined[0] = True
+            seq_a[0] = 0
+            srv_a.clear_log()
+            s1 = c_a.snapshot(["Opt"])
+            self.assertEqual(srv_a.rpc_log, ["GetSnapshot", "ListPeers", "GetSnapshot"])
+            self.assertEqual(s1.values["Opt"].sequence, 2)
+            self.assertEqual(s1.values["Opt"].values["opt.v"], 42)
+            self.assertEqual(s1.peers["Opt"].connection_id, 20)
+
+            # Steady-state read: 0 ListPeers.
+            srv_a.clear_log()
+            c_a.snapshot(["Opt"])
+            self.assertEqual(srv_a.rpc_log, ["GetSnapshot"])
+
+        # (b) Staggered ["Opt1", "Opt2"] join in peers=() mode on a prepared Control.
+        opt1_joined_b = [False]
+        opt2_joined_b = [False]
+
+        def watch_b(req: Any, ctx: Any, idx: int) -> Iterator[Any]:
+            yield pb.Update(initial=_make_catalog([("Engine", 10, "")]))
+            yield pb.Update(peer=eng_peer)
+            yield pb.Update(simulation=pb.SimulationState(available=True))
+            yield pb.Update(time=_make_time(running=True, paused=True, now_ns=10_000_000, time_epoch=1))
+            yield pb.Update(initial_done=True)
+            _wait_cancelled(ctx)
+
+        def list_b(req: Any, ctx: Any) -> Any:
+            # Opt2 joins right before ListPeers runs!
+            opt2_joined_b[0] = True
+            return pb.ListPeersReply(peers=[eng_peer, opt1_peer, opt2_peer])
+
+        def snap_b(req: Any, ctx: Any) -> Any:
+            rows = [
+                pb.PeerValues(
+                    peer="Engine",
+                    incarnation="e-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(
+                        time_ns=10_000_000,
+                        sequence=1,
+                        values=[pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=0)],
+                    ),
+                )
+            ]
+            if opt1_joined_b[0]:
+                rows.append(
+                    pb.PeerValues(
+                        peer="Opt1",
+                        incarnation="o1-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(i=11)]),
+                    )
+                )
+            if opt2_joined_b[0]:
+                rows.append(
+                    pb.PeerValues(
+                        peer="Opt2",
+                        incarnation="o2-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(i=22)]),
+                    )
+                )
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000, time_epoch=1),
+                consistent=True,
+                settled=True,
+                values=rows,
+            )
+
+        srv_b = self._start(
+            run_id="R-stag-all",
+            watch_handler=watch_b,
+            list_peers_handler=list_b,
+            snapshot_handler=snap_b,
+        )
+        with mock.patch(
+            "vehicle_sil_control.serve.subprocess.Popen",
+            side_effect=lambda cmd, **kw: _FakeProcess(cmd, _make_serve_handler(srv_b.address, run_id="R-stag-all")),
+        ):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                with runner.start() as run:
+                    with run.control(timeout=scaled(5.0)) as c_b:
+                        opt1_joined_b[0] = True
+                        srv_b.clear_log()
+                        snap = c_b.snapshot()
+                        # Attempt 0 saw Opt1, ListPeers bound BOTH Opt1 and Opt2, Attempt 1 succeeded!
+                        self.assertEqual(srv_b.rpc_log, ["GetSnapshot", "ListPeers", "GetSnapshot"])
+                        self.assertEqual(snap.values["Opt1"].values["opt1.v"], 11)
+                        self.assertEqual(snap.values["Opt2"].values["opt2.v"], 22)
+                        self.assertEqual(snap.peers["Opt1"].connection_id, 21)
+                        self.assertEqual(snap.peers["Opt2"].connection_id, 22)
+
+                        srv_b.clear_log()
+                        c_b.snapshot()
+                        self.assertEqual(srv_b.rpc_log, ["GetSnapshot"])
+
+        # (c) Staggered ["Opt1", "Opt2"] join in explicit peers=["Opt1", "Opt2"] mode after negative caching.
+        opt1_joined_c = [False]
+        opt2_joined_c = [False]
+        list_calls_c = [0]
+
+        def list_c(req: Any, ctx: Any) -> Any:
+            list_calls_c[0] += 1
+            if list_calls_c[0] == 1:
+                return pb.ListPeersReply(peers=[])
+            # On retry ListPeers, Opt2 has also joined!
+            opt2_joined_c[0] = True
+            return pb.ListPeersReply(peers=[opt1_peer, opt2_peer])
+
+        def snap_c(req: Any, ctx: Any) -> Any:
+            rows = []
+            for name in req.peers:
+                if name == "Opt1" and opt1_joined_c[0]:
+                    rows.append(
+                        pb.PeerValues(
+                            peer="Opt1",
+                            incarnation="o1-1",
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(i=101)]),
+                        )
+                    )
+                elif name == "Opt2" and opt2_joined_c[0]:
+                    rows.append(
+                        pb.PeerValues(
+                            peer="Opt2",
+                            incarnation="o2-1",
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(i=202)]),
+                        )
+                    )
+                else:
+                    rows.append(pb.PeerValues(peer=name, connected=False))
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=rows,
+            )
+
+        srv_c = self._start(run_id="R-stag-exp", list_peers_handler=list_c, snapshot_handler=snap_c)
+        with Control(srv_c.address, run="R-stag-exp") as c_c:
+            # Initial read caches both Opt1 and Opt2 in _checked_no_agent.
+            s0 = c_c.snapshot(["Opt1", "Opt2"])
+            self.assertEqual(srv_c.rpc_log, ["Ping", "ListPeers", "GetSnapshot"])
+            self.assertEqual(s0.values, {})
+
+            # Opt1 joins before attempt 0; Opt2 joins before retry ListPeers -> both bound together!
+            opt1_joined_c[0] = True
+            srv_c.clear_log()
+            s1 = c_c.snapshot(["Opt1", "Opt2"])
+            self.assertEqual(srv_c.rpc_log, ["GetSnapshot", "ListPeers", "GetSnapshot"])
+            self.assertEqual(s1.values["Opt1"].values["opt1.v"], 101)
+            self.assertEqual(s1.values["Opt2"].values["opt2.v"], 202)
+
+            srv_c.clear_log()
+            c_c.snapshot(["Opt1", "Opt2"])
+            self.assertEqual(srv_c.rpc_log, ["GetSnapshot"])
+
+    # ------------------------------------------------------------------
+    # Case 17: consistent=True / settled=True time invariants & real-time exemption
+    # ------------------------------------------------------------------
+
+    def test_17_consistent_and_settled_time_invariants(self) -> None:
+        vt_peer = _peer_info("VT", incarnation="vt-1", connection_id=1, virtual_time=True)
+        rt_peer = _peer_info(
+            "RT",
+            incarnation="rt-1",
+            connection_id=2,
+            virtual_time=False,
+            schema=[_var("rt.val", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        reply_factory: List[Callable[[], Any]] = []
+
+        def list_peers(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[vt_peer, rt_peer])
+
+        def snapshot(req: Any, ctx: Any) -> Any:
+            return reply_factory[0]()
+
+        srv = self._start(run_id="R-inv", list_peers_handler=list_peers, snapshot_handler=snapshot)
+        with Control(srv.address, run="R-inv") as c:
+            # 1. Valid consistent=True snapshot with real-time peer sample_ns > now_ns (exempt!).
+            reply_factory[:] = [
+                lambda: pb.GetSnapshotReply(
+                    time=_make_time(running=True, paused=True, now_ns=20_000_000),
+                    consistent=True,
+                    settled=True,
+                    values=[
+                        pb.PeerValues(
+                            peer="VT",
+                            incarnation="vt-1",
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(
+                                time_ns=20_000_000,
+                                sequence=1,
+                                values=[pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=0)],
+                            ),
+                        ),
+                        pb.PeerValues(
+                            peer="RT",
+                            incarnation="rt-1",
+                            connected=True,
+                            virtual_time=False,
+                            settled=True,
+                            snapshot=pb.Snapshot(time_ns=50_000_000, sequence=1, values=[pb.Value(i=7)]),
+                        ),
+                    ],
+                )
+            ]
+            ok_snap = c.snapshot(["VT", "RT"])
+            self.assertTrue(ok_snap.consistent and ok_snap.settled)
+            self.assertEqual(ok_snap.values["RT"].time, ms(50))
+
+            # 2. Invalid cases must all fail closed with ControlError(FAILED_PRECONDITION, reason="invalid-snapshot").
+            bad_cases: List[Tuple[str, Any]] = [
+                (
+                    "future virtual-time sample under consistent=True",
+                    pb.GetSnapshotReply(
+                        time=_make_time(running=True, paused=True, now_ns=20_000_000),
+                        consistent=True,
+                        settled=True,
+                        values=[
+                            pb.PeerValues(
+                                peer="VT",
+                                incarnation="vt-1",
+                                connected=True,
+                                virtual_time=True,
+                                settled=True,
+                                snapshot=pb.Snapshot(
+                                    time_ns=30_000_000,
+                                    sequence=2,
+                                    values=[pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=0)],
+                                ),
+                            )
+                        ],
+                    ),
+                ),
+                (
+                    "consistent=True while paused=False",
+                    pb.GetSnapshotReply(
+                        time=_make_time(running=True, paused=False, now_ns=20_000_000),
+                        consistent=True,
+                        settled=False,
+                        values=[pb.PeerValues(peer="VT", incarnation="vt-1", connected=True, virtual_time=True)],
+                    ),
+                ),
+                (
+                    "consistent=True while ended=True",
+                    pb.GetSnapshotReply(
+                        time=_make_time(running=False, paused=True, ended=True, now_ns=20_000_000),
+                        consistent=True,
+                        settled=False,
+                        values=[pb.PeerValues(peer="VT", incarnation="vt-1", connected=True, virtual_time=True)],
+                    ),
+                ),
+                (
+                    "consistent=True while available=False",
+                    pb.GetSnapshotReply(
+                        time=pb.TimeState(available=False, paused=True, now_ns=20_000_000),
+                        consistent=True,
+                        settled=False,
+                        values=[pb.PeerValues(peer="VT", incarnation="vt-1", connected=True, virtual_time=True)],
+                    ),
+                ),
+                (
+                    "settled=True while consistent=False",
+                    pb.GetSnapshotReply(
+                        time=_make_time(running=True, paused=False, now_ns=20_000_000),
+                        consistent=False,
+                        settled=True,
+                        values=[pb.PeerValues(peer="VT", incarnation="vt-1", connected=True, virtual_time=True)],
+                    ),
+                ),
+            ]
+            for label, bad_reply in bad_cases:
+                with self.subTest(case=label):
+                    reply_factory[:] = [lambda r=bad_reply: r]
+                    with self.assertRaises(ControlError) as err:
+                        c.snapshot(["VT"])
+                    self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(err.exception.reason, "invalid-snapshot")
+
+    # ------------------------------------------------------------------
+    # Case 18: _prepare_startup() concurrent close() & values() wire hygiene
+    # ------------------------------------------------------------------
+
+    def test_18_prepare_startup_close_and_values_wire_hygiene(self) -> None:
+        # 18a. Concurrent close() during _prepare_startup() Watch raises reason="closed".
+        in_watch = threading.Event()
+
+        def watch_block(req: Any, ctx: Any, idx: int) -> Iterator[Any]:
+            in_watch.set()
+            _wait_cancelled(ctx)
+            if False:  # pragma: no cover - generator marker
+                yield pb.Update()
+
+        srv_w = self._start(run_id="R-prep-close", watch_handler=watch_block)
+        c_prep = Control(srv_w.address, run="R-prep-close")
+        prep_exc: List[BaseException] = []
+
+        def _run_prep() -> None:
+            try:
+                c_prep._prepare_startup(
+                    deadline=time.monotonic() + scaled(5.0),
+                    timeout_label=5.0,
+                    require_initial_hold=False,
+                )
+            except BaseException as exc:
+                prep_exc.append(exc)
+
+        t = threading.Thread(target=_run_prep)
+        t.start()
+        self.assertTrue(in_watch.wait(timeout=scaled(3.0)))
+        c_prep.close()
+        t.join(timeout=scaled(3.0))
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(prep_exc), 1)
+        self.assertIsInstance(prep_exc[0], ControlError)
+        assert isinstance(prep_exc[0], ControlError)
+        self.assertEqual(prep_exc[0].code, grpc.StatusCode.CANCELLED)
+        self.assertEqual(prep_exc[0].reason, "closed")
+
+        # 18b. values() wire hygiene: has_values=True without snapshot -> invalid-snapshot;
+        #      has_values=False with non-empty mismatched incarnation -> incarnation-changed;
+        #      has_values=False with empty or matching incarnation -> None.
+        eng = _peer_info("Engine", incarnation="e-1", connection_id=5)
+        val_reply: List[Any] = []
+
+        srv_v = self._start(
+            run_id="R-vals",
+            list_peers_handler=lambda req, ctx: pb.ListPeersReply(peers=[eng]),
+            values_handler=lambda req, ctx: val_reply[0],
+        )
+        with Control(srv_v.address, run="R-vals") as c_v:
+            # Empty incarnation on has_values=False -> None.
+            val_reply[:] = [pb.GetValuesReply(has_values=False)]
+            self.assertIsNone(c_v.values("Engine"))
+
+            # Matching incarnation on has_values=False -> None.
+            val_reply[:] = [pb.GetValuesReply(has_values=False, incarnation="e-1")]
+            self.assertIsNone(c_v.values("Engine"))
+
+            # Mismatched non-empty incarnation on has_values=False -> incarnation-changed!
+            val_reply[:] = [pb.GetValuesReply(has_values=False, incarnation="e-2")]
+            with self.assertRaises(ControlError) as inc_err:
+                c_v.values("Engine")
+            self.assertEqual(inc_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(inc_err.exception.reason, "incarnation-changed")
+
+            # has_values=True without snapshot field -> invalid-snapshot!
+            val_reply[:] = [pb.GetValuesReply(has_values=True, incarnation="e-1")]
+            with self.assertRaises(ControlError) as nosnap_err:
+                c_v.values("Engine")
+            self.assertEqual(nosnap_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(nosnap_err.exception.reason, "invalid-snapshot")
 
 
 if __name__ == "__main__":

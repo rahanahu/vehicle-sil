@@ -51,17 +51,6 @@ _VALID_CAUSALITIES = frozenset((
     pb.CAUSALITY_OUTPUT,
     pb.CAUSALITY_PARAMETER,
 ))
-_VALID_VARIABLE_AVAILABILITIES = frozenset((
-    pb.AVAILABILITY_UNSPECIFIED,
-    pb.AVAILABILITY_UNKNOWN,
-    pb.AVAILABILITY_ACTIVE,
-    pb.AVAILABILITY_INACTIVE,
-))
-_VALID_SNAPSHOT_AVAILABILITIES = frozenset((
-    pb.AVAILABILITY_UNKNOWN,
-    pb.AVAILABILITY_ACTIVE,
-    pb.AVAILABILITY_INACTIVE,
-))
 _VALUE_TYPE_TO_ONEOF: Dict[str, str] = {
     "bool": "b",
     "integer": "i",
@@ -69,6 +58,11 @@ _VALUE_TYPE_TO_ONEOF: Dict[str, str] = {
     "real": "d",
 }
 _AvailabilityName = Literal["unknown", "active", "inactive"]
+_AVAILABILITY_NAMES: Mapping[int, _AvailabilityName] = MappingProxyType({
+    pb.AVAILABILITY_UNKNOWN: "unknown",
+    pb.AVAILABILITY_ACTIVE: "active",
+    pb.AVAILABILITY_INACTIVE: "inactive",
+})
 
 
 _time_mod = time
@@ -396,7 +390,6 @@ class _BoundPeerDefinition:
     connection_id: int
     schema: Tuple[Variable, ...]
     schema_names: frozenset[str]
-    value_types: Tuple[str, ...]
     enum_maps: Mapping[str, Mapping[int, str]]
     reports_availability: bool
 
@@ -451,28 +444,6 @@ def _build_values(
     return Values(peer, incarnation, SimTime(time_ns), sequence, named, _enums=enum_map)
 
 
-def _parse_declared_availability(value: int) -> Optional[_AvailabilityName]:
-    if value == pb.AVAILABILITY_UNSPECIFIED:
-        return None
-    if value == pb.AVAILABILITY_UNKNOWN:
-        return "unknown"
-    if value == pb.AVAILABILITY_ACTIVE:
-        return "active"
-    if value == pb.AVAILABILITY_INACTIVE:
-        return "inactive"
-    return None
-
-
-def _strict_availability_state(value: int) -> _AvailabilityName:
-    if value == pb.AVAILABILITY_UNKNOWN:
-        return "unknown"
-    if value == pb.AVAILABILITY_ACTIVE:
-        return "active"
-    if value == pb.AVAILABILITY_INACTIVE:
-        return "inactive"
-    raise ValueError(f"invalid availability enum value: {value!r}")
-
-
 def _variable(v) -> Variable:
     raw_av = int(getattr(v, "availability", pb.AVAILABILITY_UNSPECIFIED))
     return Variable(
@@ -487,7 +458,7 @@ def _variable(v) -> Variable:
         items={i.name: i.value for i in v.items},
         builtin=v.builtin,
         source=v.source,
-        availability=_parse_declared_availability(raw_av),
+        availability=_AVAILABILITY_NAMES.get(raw_av),
     )
 
 
@@ -553,7 +524,6 @@ def _make_bound_definition_from_peer(peer: Peer) -> _BoundPeerDefinition:
         connection_id=frozen.connection_id,
         schema=schema,
         schema_names=frozenset(v.name for v in schema),
-        value_types=tuple(v.type for v in schema),
         enum_maps=frozen_enums,
         reports_availability=any(v.availability is not None for v in schema),
     )
@@ -584,7 +554,7 @@ def _validate_peer_definition(raw_peer: Any, peer: Peer) -> Optional[str]:
         if raw_v.causality not in _VALID_CAUSALITIES:
             return f"peer {peer.participant!r} variable {var.name!r} has invalid causality {var.causality!r}"
         raw_av = int(getattr(raw_v, "availability", pb.AVAILABILITY_UNSPECIFIED))
-        if raw_av not in _VALID_VARIABLE_AVAILABILITIES:
+        if raw_av != pb.AVAILABILITY_UNSPECIFIED and raw_av not in _AVAILABILITY_NAMES:
             return f"peer {peer.participant!r} variable {var.name!r} has invalid availability {raw_av!r}"
         seen_items: set[str] = set()
         for raw_item in raw_v.items:
@@ -630,7 +600,8 @@ def _decode_bound_values(
             reason="invalid-snapshot",
         )
     named: Dict[str, Number] = {}
-    for var, expected_type, raw_val in zip(bound.schema, bound.value_types, raw_values):
+    for var, raw_val in zip(bound.schema, raw_values):
+        expected_type = var.type
         expected_kind = _VALUE_TYPE_TO_ONEOF.get(expected_type)
         kind = raw_val.WhichOneof("kind")
         if not kind:
@@ -685,6 +656,13 @@ def _decode_bound_availability(
             )
         full: Dict[str, _AvailabilityName] = {var.name: "active" for var in bound.schema}
     else:
+        if not bound.reports_availability:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"peer {bound.peer.participant!r} does not declare variable availability in schema, "
+                f"but GetSnapshot returned {count} availability entries",
+                reason="invalid-snapshot",
+            )
         if count != schema_len:
             raise ControlError(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -694,13 +672,21 @@ def _decode_bound_availability(
             )
         full = {}
         for var, raw_a in zip(bound.schema, raw_availability):
-            if raw_a not in _VALID_SNAPSHOT_AVAILABILITIES:
+            state = _AVAILABILITY_NAMES.get(raw_a)
+            if state is None:
                 raise ControlError(
                     grpc.StatusCode.FAILED_PRECONDITION,
                     f"peer {bound.peer.participant!r} variable {var.name!r} has invalid availability {raw_a!r}",
                     reason="invalid-snapshot",
                 )
-            full[var.name] = _strict_availability_state(raw_a)
+            if var.availability is None and raw_a != pb.AVAILABILITY_ACTIVE:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"peer {bound.peer.participant!r} variable {var.name!r} does not declare availability in schema, "
+                    f"expected AVAILABILITY_ACTIVE, got {state!r}",
+                    reason="invalid-snapshot",
+                )
+            full[var.name] = state
     if builtin:
         return full
     return {var.name: full[var.name] for var in bound.schema if not var.builtin}
@@ -982,7 +968,6 @@ class Control:
         self._stub = rpc.ControlServiceStub(self._channel)
         self._timeout = timeout
         self._closed = False
-        self._close_lock = threading.Lock()
         self._defs_lock = threading.Lock()
         self._bound_peers: Dict[str, _BoundPeerDefinition] = {}
         self._checked_no_agent: set[str] = set()
@@ -990,7 +975,6 @@ class Control:
         self._prepared_peers: Mapping[str, Peer] = MappingProxyType({})
         self._start_catalog: Optional[Mapping[str, int]] = None
         self._checked = False  # the server's release was compared with this client's (_check_release)
-        self._verified_run: Optional[str] = run
         self._check_lock = threading.Lock()
         self.sim = _Simulation(self)
 
@@ -1024,7 +1008,7 @@ class Control:
 
     def close(self) -> None:
         """Close the underlying gRPC channel."""
-        with self._close_lock:
+        with self._defs_lock:
             already_closed = self._closed
             self._closed = True
         if not already_closed:
@@ -1108,10 +1092,6 @@ class Control:
                     )
                 # Ping/current_run are allowed on another run, but do not mark _checked=True.
                 return
-            if self.run is None:
-                self._verified_run = reply.run or None
-            else:
-                self._verified_run = self.run
             self._checked = True
         finally:
             self._check_lock.release()
@@ -1375,8 +1355,22 @@ class Control:
                     ready_peers = matched
                     break
         except grpc.RpcError as e:
+            if self._closed:
+                raise ControlError(
+                    grpc.StatusCode.CANCELLED,
+                    "control client is closed",
+                    reason="closed",
+                ) from None
             _ensure_run_active()
             raise _error(e, run=self.run) from None
+        except ValueError as e:
+            if self._closed or "closed channel" in str(e).lower():
+                raise ControlError(
+                    grpc.StatusCode.CANCELLED,
+                    "control client is closed",
+                    reason="closed",
+                ) from None
+            raise
         finally:
             unregister()
             stream.cancel()
@@ -1406,6 +1400,7 @@ class Control:
             self._prepared_peers = MappingProxyType(frozen_peers)
             self._start_catalog = MappingProxyType(dict(catalog))
             self._bound_peers.update(bound_defs)
+            self._all_peers_discovered = True
             for name in bound_defs:
                 self._checked_no_agent.discard(name)
 
@@ -1575,7 +1570,15 @@ class Control:
             pb.GetValuesRequest(peer=peer),
             timeout=_remaining_from_deadline(deadline, label="values"),
         )
+        self._ensure_open()
         if not reply.has_values:
+            if bound is not None and reply.incarnation and reply.incarnation != bound.incarnation:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"peer {peer!r} incarnation changed from {bound.incarnation!r} to "
+                    f"{reply.incarnation!r} within the same run; start a new run instead of reusing this Control",
+                    reason="incarnation-changed",
+                )
             return None
         if bound is None:
             raise ControlError(
@@ -1589,6 +1592,12 @@ class Control:
                 f"peer {peer!r} incarnation changed from {bound.incarnation!r} to "
                 f"{reply.incarnation!r} within the same run; start a new run instead of reusing this Control",
                 reason="incarnation-changed",
+            )
+        if not reply.HasField("snapshot"):
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"GetValues returned has_values=True without a snapshot for peer {peer!r}",
+                reason="invalid-snapshot",
             )
         return _decode_bound_values(
             bound,
@@ -1649,7 +1658,7 @@ class Control:
                 need_all_pre = False
             else:
                 missing_pre = []
-                need_all_pre = (self._start_catalog is None) and (not self._all_peers_discovered)
+                need_all_pre = not self._all_peers_discovered
 
         if explicit and missing_pre:
             self._resolve_and_bind_peers(missing_pre, deadline=deadline, label="snapshot")
@@ -1667,7 +1676,7 @@ class Control:
                 settle_timeout_ms = 0
             reply = self._invoke(
                 self._stub.GetSnapshot,
-                pb.GetSnapshotRequest(peers=raw_peers, settle_timeout_ms=settle_timeout_ms),
+                pb.GetSnapshotRequest(peers=expected_peers, settle_timeout_ms=settle_timeout_ms),
                 timeout=rem,
             )
             self._ensure_open()
@@ -1718,8 +1727,9 @@ class Control:
                     reason="unbound-peer",
                 )
             # Never decode pre-fetched values using post-hoc ListPeers: discard this reply,
-            # bind the newly discovered agent peer(s), and issue a fresh GetSnapshot within deadline.
-            self._resolve_and_bind_peers(unbound_agents, deadline=deadline, label="snapshot")
+            # bind ALL newly discovered target agent peers returned by ListPeers, and issue a fresh GetSnapshot.
+            resolve_targets = [p for p in expected_peers if p not in bound_snapshot] if explicit else None
+            self._resolve_and_bind_peers(resolve_targets, deadline=deadline, label="snapshot")
             with self._defs_lock:
                 still_unbound = [p for p in unbound_agents if p not in self._bound_peers]
             if still_unbound:
@@ -1731,6 +1741,20 @@ class Control:
                 )
 
         assert reply is not None
+        if reply.settled and not reply.consistent:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "GetSnapshot returned settled=True with consistent=False",
+                reason="invalid-snapshot",
+            )
+        if reply.consistent and not (reply.time.available and reply.time.paused and not reply.time.ended):
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"GetSnapshot returned consistent=True with invalid time state "
+                f"(available={reply.time.available}, paused={reply.time.paused}, ended={reply.time.ended})",
+                reason="invalid-snapshot",
+            )
+
         values: Dict[str, Values] = {}
         peer_snapshots: Dict[str, PeerSnapshot] = {}
 
@@ -1775,6 +1799,13 @@ class Control:
             peer_avail = _decode_bound_availability(bound, v.availability, builtin=builtin)
             peer_vals: Optional[Values] = None
             if v.HasField("snapshot"):
+                if reply.consistent and v.virtual_time and v.snapshot.time_ns > reply.time.now_ns:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"GetSnapshot returned consistent=True with future virtual-time sample for peer {v.peer!r} "
+                        f"(sample_ns={v.snapshot.time_ns} > now_ns={reply.time.now_ns})",
+                        reason="invalid-snapshot",
+                    )
                 peer_vals = _decode_bound_values(
                     bound,
                     v.snapshot.time_ns,
@@ -1796,14 +1827,13 @@ class Control:
                 _schema_names=bound.schema_names,
             )
 
-        observed_run = self.run if self.run is not None else self._verified_run
         return Snapshot(
             _time(reply.time),
             values,
             bool(reply.consistent),
             bool(reply.settled),
             peer_snapshots,
-            run=observed_run,
+            run=self.run,
         )
 
     def write(
