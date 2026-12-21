@@ -2999,6 +2999,541 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
     }
 }
 
+TEST_CASE(scenario_int32_precheck_flow_lag_and_inherited_dither)
+{
+    constexpr std::int64_t kMaxI32 = std::numeric_limits<std::int32_t>::max();
+    constexpr std::int64_t kMinI32 = std::numeric_limits<std::int32_t>::min();
+
+    struct RecordedWrite
+    {
+        std::int64_t at_ms = 0;
+        std::string peer;
+        std::string variable;
+        control::Value value{};
+        control::TargetStatus status = control::TargetStatus::Applied;
+    };
+
+    struct MultiAgentPort final : ScenarioPort
+    {
+        std::map<std::string, control::Agent*> agents;
+        std::uint64_t next_ticket = 1;
+        std::map<std::uint64_t, control::OperationResult> results{};
+        std::vector<RecordedWrite> log{};
+
+        std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime at) override
+        {
+            const std::uint64_t ticket = next_ticket++;
+            control::OperationResult op;
+            op.seq = ticket;
+            std::map<std::string, std::vector<control::Write>> by_peer;
+            for (const auto& pw : writes)
+            {
+                if (pw.value)
+                {
+                    by_peer[pw.peer].push_back(control::Write{pw.name, *pw.value});
+                }
+            }
+            const std::int64_t at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(at - SimTime{}).count();
+            for (auto& [peer, peer_writes] : by_peer)
+            {
+                control::Command cmd;
+                cmd.seq = ticket;
+                cmd.at = at;
+                cmd.writes = peer_writes;
+                const control::SubmitResult ack = agents.at(peer)->submit(cmd);
+                control::TargetResult tr;
+                tr.peer = peer;
+                if (ack.status == control::SubmitStatus::Queued)
+                {
+                    tr.status = control::TargetStatus::Applied;
+                    tr.applied_at = at;
+                    tr.applied_writes = static_cast<std::uint32_t>(peer_writes.size());
+                }
+                else
+                {
+                    tr.status = control::TargetStatus::Rejected;
+                    tr.reason = ack.reason;
+                    tr.applied_writes = 0;
+                }
+                for (const auto& w : peer_writes)
+                {
+                    log.push_back(RecordedWrite{at_ms, peer, w.name, w.value, tr.status});
+                }
+                op.targets.push_back(std::move(tr));
+            }
+            results.emplace(ticket, std::move(op));
+            return ticket;
+        }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            const auto it = results.find(ticket);
+            return it == results.end() ? std::nullopt : std::optional<control::OperationResult>{it->second};
+        }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+    };
+
+    struct Outcome
+    {
+        bool accepted = false;
+        std::vector<Finding> findings{};
+        ScenarioStatus status = ScenarioStatus::Failed;
+        std::string run_code{};
+        std::string run_message{};
+        std::vector<RecordedWrite> log{};
+        std::int64_t u = 0;
+        std::int64_t other_x = 0;
+    };
+
+    const auto run_two_ecus = [&](const std::string& yaml, bool dynamic, int max_ms = 120,
+                                  std::optional<std::int64_t> seed_u = std::nullopt) {
+        control::Agent ecuE;
+        control::Agent ecuOther;
+        std::int64_t u = 0;
+        std::int64_t other_x = 0;
+        ecuE.input("u", &u);
+        ecuOther.input("x", &other_x);
+
+        CatalogParticipant catE;
+        catE.name = "E";
+        catE.step = 10ms;
+        catE.variables = ecuE.schema();
+
+        CatalogParticipant catOther;
+        catOther.name = "Other";
+        catOther.step = 10ms;
+        catOther.variables = ecuOther.schema();
+
+        ScenarioContext ctx;
+        ctx.dynamic = dynamic;
+        const ScenarioRead read = read_scenario(yaml, {catE, catOther}, ctx);
+
+        Outcome out;
+        out.accepted = read.scenario.has_value();
+        out.findings = read.findings;
+        if (!read.scenario)
+        {
+            out.u = u;
+            out.other_x = other_x;
+            return out;
+        }
+        MultiAgentPort port;
+        port.agents["E"] = &ecuE;
+        port.agents["Other"] = &ecuOther;
+        ScenarioEngine engine(*read.scenario, 10ms, port);
+        std::vector<EnginePeer> peers;
+        for (const auto& sp : read.scenario->participants)
+        {
+            peers.push_back(EnginePeer{true, sp.name == "E" ? ecuE.schema() : ecuOther.schema()});
+        }
+        engine.begin(std::move(peers));
+        if (seed_u)
+        {
+            auto snap = std::make_shared<control::Snapshot>();
+            snap->time = SimTime{};
+            snap->sequence = 1;
+            snap->values = {control::Value{*seed_u}};
+            for (std::size_t idx = 0; idx < read.scenario->participants.size(); ++idx)
+            {
+                if (read.scenario->participants[idx].name == "E")
+                {
+                    engine.sample(idx, std::move(snap));
+                    break;
+                }
+            }
+        }
+        for (int t_ms = 0; t_ms <= max_ms; t_ms += 10)
+        {
+            const SimTime now = SimTime{} + std::chrono::milliseconds(t_ms);
+            ecuE.on_step_begin(now);
+            ecuOther.on_step_begin(now);
+            ecuE.on_step_end(now);
+            ecuOther.on_step_end(now);
+            if (engine.tick(now))
+            {
+                break;
+            }
+        }
+        out.status = engine.run().status;
+        out.run_code = engine.run().code;
+        out.run_message = engine.run().message;
+        if (out.run_code.empty())
+        {
+            for (const auto& st : engine.run().steps)
+            {
+                if (st.status == StepStatus::Failed)
+                {
+                    out.run_code = st.code;
+                    out.run_message = st.message;
+                    break;
+                }
+            }
+        }
+        out.log = std::move(port.log);
+        out.u = u;
+        out.other_x = other_x;
+        return out;
+    };
+
+    const auto has_int32_error = [](const Outcome& o) {
+        return std::any_of(o.findings.begin(), o.findings.end(), [](const Finding& f) {
+            return f.severity == Severity::Error && f.code == "scenario-value" &&
+                   f.message.find("-2147483648 to 2147483647") != std::string::npos;
+        });
+    };
+
+    for (const bool dyn : {false, true})
+    {
+        // P2-1a: lag (settle: false default) actual end at 20 ms rounds to 42523025, NOT to=INT32_MAX -> no false rejection.
+        {
+            const auto o = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - wave: { E.u: { lag: { from: 0, to: 2147483647, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(o.accepted && o.findings.empty());
+            CHECK(o.status == ScenarioStatus::Passed);
+            CHECK_EQ(o.u, std::int64_t{42523025});
+        }
+        // Negative INT32_MIN mirror of P2-1a.
+        {
+            const auto o = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - wave: { E.u: { lag: { from: 0, to: -2147483648, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(o.accepted && o.findings.empty());
+            CHECK(o.status == ScenarioStatus::Passed);
+            CHECK_EQ(o.u, std::int64_t{-42523025});
+        }
+        // P2-1b: lag (settle: false) actual end rounds to INT32_MAX, NOT to=INT32_MAX-1 -> pre-check rejects with 0 writes.
+        {
+            const auto o = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - wave: { E.u: { lag: { from: 2147483647, to: 2147483646, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80, phase_deg: 90 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(!o.accepted && has_int32_error(o));
+            CHECK(o.log.empty() && o.other_x == 0);
+        }
+        // Negative INT32_MIN mirror of P2-1b.
+        {
+            const auto o = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - wave: { E.u: { lag: { from: -2147483648, to: -2147483647, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(!o.accepted && has_int32_error(o));
+            CHECK(o.log.empty() && o.other_x == 0);
+        }
+        // P2-1 with settle: true vs settle: false and lag omitting from: (inherited base).
+        {
+            const auto rejSettle = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - wave: { E.u: { lag: { from: 0, to: 2147483647, tau_ms: 1000, settle: true }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(!rejSettle.accepted && has_int32_error(rejSettle));
+            CHECK(rejSettle.log.empty() && rejSettle.other_x == 0);
+
+            const auto okSettle = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - wave: { E.u: { lag: { from: 2147483647, to: 2147483646, tau_ms: 1000, settle: true }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80, phase_deg: 90 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(okSettle.accepted && okSettle.status == ScenarioStatus::Passed);
+            CHECK_EQ(okSettle.u, kMaxI32 - 1);
+
+            const auto okInhLag = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { E.u: 0 }\n"
+                "  - wave: { E.u: { lag: { to: 2147483647, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(okInhLag.accepted && okInhLag.status == ScenarioStatus::Passed);
+            CHECK_EQ(okInhLag.u, std::int64_t{42523025});
+
+            const auto rejInhLag = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42, E.u: 2147483647 }\n"
+                "  - wave: { E.u: { lag: { to: 2147483646, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80, phase_deg: 90 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(!rejInhLag.accepted && has_int32_error(rejInhLag));
+            CHECK(rejInhLag.log.empty() && rejInhLag.other_x == 0);
+
+            const auto rejInhSettle = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42, E.u: 0 }\n"
+                "  - wave: { E.u: { lag: { to: 2147483647, tau_ms: 1000, settle: true }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(!rejInhSettle.accepted && has_int32_error(rejInhSettle));
+            CHECK(rejInhSettle.log.empty() && rejInhSettle.other_x == 0);
+
+            const auto okInhSettle = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { E.u: 2147483647 }\n"
+                "  - wave: { E.u: { lag: { to: 2147483646, tau_ms: 1000, settle: true }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80, phase_deg: 90 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(okInhSettle.accepted && okInhSettle.status == ScenarioStatus::Passed);
+            CHECK_EQ(okInhSettle.u, kMaxI32 - 1);
+        }
+        // Unrounded Line::number() (dither while resting) vs rounded Line::value() (next motion inherited base).
+        {
+            // lag ends at ~2147483646.9802 (unrounded) and rounds to 2147483647.
+            // Dither amp 0.01 while resting: 2147483646.9802 + 0.01 <= 2147483647 -> valid!
+            const auto okRestDither = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - wave: { E.u: { lag: { from: 2147483647, to: 2147483646, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - dither: { E.u: { square: { amplitude: 0.01, period_ms: 80 } } }\n"
+                "    undersampled: ok\n",
+                dyn, 60);
+            CHECK(okRestDither.accepted && okRestDither.status == ScenarioStatus::Passed);
+
+            // Dither amp 0.03 while resting: 2147483646.9802 + 0.03 > 2147483647 -> pre-check rejects!
+            const auto rejRestDither = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - wave: { E.u: { lag: { from: 2147483647, to: 2147483646, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - dither: { E.u: { square: { amplitude: 0.03, period_ms: 80 } } }\n"
+                "    undersampled: ok\n",
+                dyn);
+            CHECK(!rejRestDither.accepted && has_int32_error(rejRestDither));
+            CHECK(rejRestDither.log.empty() && rejRestDither.other_x == 0);
+
+            // Dither amp 0.01 is valid on resting 2147483646.9802, then inherited ramp starts at rounded 2147483647
+            // -> 2147483647 + 0.01 = 2147483647.01 > INT32_MAX -> pre-check rejects!
+            const auto rejNextMotionDither = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - wave: { E.u: { lag: { from: 2147483647, to: 2147483646, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - dither: { E.u: { square: { amplitude: 0.01, period_ms: 80 } } }\n"
+                "    undersampled: ok\n"
+                "  - ramp: { E.u: { to: 0, over_ms: 20 } }\n",
+                dyn);
+            CHECK(!rejNextMotionDither.accepted && has_int32_error(rejNextMotionDither));
+            CHECK(rejNextMotionDither.log.empty() && rejNextMotionDither.other_x == 0);
+
+            // Active dither during lag(settle: false): never reaches to=INT32_MAX -> no false rejection!
+            const auto okDitherDuringLag = run_two_ecus(
+                "vehicle_sil_scenario: 2\n"
+                "inputs:\n  E.u: { dither: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                "steps:\n"
+                "  - wave: { E.u: { lag: { from: 0, to: 2147483647, tau_ms: 1000 }, for_ms: 20 } }\n",
+                dyn, 40);
+            CHECK(okDitherDuringLag.accepted && okDitherDuringLag.status == ScenarioStatus::Passed);
+
+            // Active dither during lag(settle: true): reaches to=INT32_MAX -> pre-check rejects!
+            const auto rejDitherDuringLagSettle = run_two_ecus(
+                "vehicle_sil_scenario: 2\n"
+                "inputs:\n  E.u: { dither: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                "steps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - wave: { E.u: { lag: { from: 0, to: 2147483647, tau_ms: 1000, settle: true }, for_ms: 20 } }\n",
+                dyn);
+            CHECK(!rejDitherDuringLagSettle.accepted && has_int32_error(rejDitherDuringLagSettle));
+            CHECK(rejDitherDuringLagSettle.log.empty() && rejDitherDuringLagSettle.other_x == 0);
+        }
+
+        // P2-2: explicit vs inherited wave + active dither equivalence (0 writes, Other.x == 0).
+        {
+            const auto exp = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42, E.u: 2147483646 }\n"
+                "  - at_ms: 10\n"
+                "    dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                "  - at_ms: 20\n"
+                "    wave: { E.u: { square: { amplitude: 1, period_ms: 80 }, around: 2147483646, for_ms: 80 } }\n",
+                dyn);
+            const auto inh = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42, E.u: 2147483646 }\n"
+                "  - at_ms: 10\n"
+                "    dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                "  - at_ms: 20\n"
+                "    wave: { E.u: { square: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(!exp.accepted && has_int32_error(exp) && exp.log.empty() && exp.other_x == 0);
+            CHECK(!inh.accepted && has_int32_error(inh) && inh.log.empty() && inh.other_x == 0);
+            CHECK_EQ(exp.findings.size(), inh.findings.size());
+            if (!exp.findings.empty() && !inh.findings.empty())
+            {
+                check_text(inh.findings[0].message, exp.findings[0].message);
+            }
+
+            // Disabling dither before the inherited wave makes it valid and pass.
+            const auto offOk = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42, E.u: 2147483646 }\n"
+                "  - at_ms: 10\n"
+                "    dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                "  - at_ms: 20\n"
+                "    dither: { E.u: none }\n"
+                "  - at_ms: 20\n"
+                "    wave: { E.u: { square: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(offOk.accepted && offOk.status == ScenarioStatus::Passed);
+            CHECK_EQ(offOk.other_x, std::int64_t{42});
+            CHECK_EQ(offOk.u, kMaxI32 - 1);
+
+            // Asymmetric INT32_MIN boundary: -2147483646 - 1 - 1 == -2147483648 (passes), -2147483647 - 1 - 1 == -2147483649 (rejected).
+            const auto minOk = run_two_ecus(
+                "vehicle_sil_scenario: 2\n"
+                "inputs:\n  E.u: { dither: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                "steps:\n"
+                "  - set: { E.u: -2147483646 }\n"
+                "  - at_ms: 20\n"
+                "    wave: { E.u: { square: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(minOk.accepted && minOk.status == ScenarioStatus::Passed);
+
+            const auto minRej = run_two_ecus(
+                "vehicle_sil_scenario: 2\n"
+                "inputs:\n  E.u: { dither: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                "steps:\n"
+                "  - set: { Other.x: 42, E.u: -2147483647 }\n"
+                "  - at_ms: 20\n"
+                "    wave: { E.u: { square: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+                dyn);
+            CHECK(!minRej.accepted && has_int32_error(minRej) && minRej.log.empty() && minRej.other_x == 0);
+        }
+
+        // Cross-cutting invariant 1: explicit == inherited equivalence across ALL around shapes + dither
+        // (including gaussian noise wave + square/gaussian dither).
+        {
+            const std::vector<std::pair<std::string, std::string>> shape_specs = {
+                {"2147483646", "sine: { amplitude: 1, period_ms: 80 }"},
+                {"2147483646", "triangle: { amplitude: 1, period_ms: 80 }"},
+                {"2147483646", "sawtooth: { amplitude: 1, period_ms: 80 }"},
+                {"2147483646", "square: { amplitude: 1, period_ms: 80 }"},
+                {"2147483646", "noise: { amplitude: 1, hold_ms: 10, seed: 1 }"},
+                {"2147483646", "chirp: { amplitude: 1, from_hz: 1, to_hz: 5 }"},
+                {"2147483617", "noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 1 }"},
+            };
+            for (const auto& [baseStr, shapeStr] : shape_specs)
+            {
+                const std::string expYaml =
+                    "vehicle_sil_scenario: 2\n"
+                    "inputs:\n  E.u: { dither: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                    "steps:\n"
+                    "  - set: { Other.x: 42, E.u: " + baseStr + " }\n"
+                    "  - wave: { E.u: { " + shapeStr + ", around: " + baseStr + ", for_ms: 80 } }\n";
+                const std::string inhYaml =
+                    "vehicle_sil_scenario: 2\n"
+                    "inputs:\n  E.u: { dither: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                    "steps:\n"
+                    "  - set: { Other.x: 42, E.u: " + baseStr + " }\n"
+                    "  - wave: { E.u: { " + shapeStr + ", for_ms: 80 } }\n";
+                const auto oExp = run_two_ecus(expYaml, dyn);
+                const auto oInh = run_two_ecus(inhYaml, dyn);
+                CHECK(!oExp.accepted && has_int32_error(oExp) && oExp.log.empty() && oExp.other_x == 0);
+                CHECK(!oInh.accepted && has_int32_error(oInh) && oInh.log.empty() && oInh.other_x == 0);
+            }
+            // Gaussian noise wave + gaussian noise dither (2147483590 + 30 + 30 = 2147483650 > INT32_MAX).
+            for (const bool withAround : {true, false})
+            {
+                const std::string yaml =
+                    "vehicle_sil_scenario: 2\n"
+                    "inputs:\n  E.u: { dither: { noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 2 } } }\n"
+                    "steps:\n"
+                    "  - set: { Other.x: 42, E.u: 2147483590 }\n"
+                    "  - wave: { E.u: { noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 1 }" +
+                    std::string(withAround ? ", around: 2147483590" : "") + ", for_ms: 80 } }\n";
+                const auto o = run_two_ecus(yaml, dyn);
+                CHECK(!o.accepted && has_int32_error(o) && o.log.empty() && o.other_x == 0);
+            }
+        }
+
+        // Cross-cutting invariant 2 & 3: non-base-using shapes reset prior int64 set; shapes with
+        // !end_uses_base() establish known end even when starting from unknown ECU sample.
+        {
+            // set INT64_MAX -> square levels / points(t0==0) resets line -> follow-up sine passes.
+            const auto okResetSquare = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { E.u: 9223372036854775807 }\n"
+                "  - wave: { E.u: { square: { low: 0, high: 2147483647, period_ms: 20 }, for_ms: 40 } }\n"
+                "  - dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n",
+                dyn, 60);
+            CHECK(okResetSquare.accepted && okResetSquare.status == ScenarioStatus::Passed);
+
+            const auto okResetPoints = run_two_ecus(
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { E.u: 9223372036854775807 }\n"
+                "  - wave: { E.u: { points: [[0, 2147483647], [20, 0]] } }\n"
+                "  - dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n",
+                dyn, 60);
+            CHECK(okResetPoints.accepted && okResetPoints.status == ScenarioStatus::Passed);
+
+            // Starting from unknown ECU sample, shapes with !end_uses_base() still produce a statically known end.
+            const std::vector<std::string> known_end_after_sample = {
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - at_ms: 20\n    ramp: { E.u: { to: 2147483647, over_ms: 20 } }\n"
+                "  - dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n",
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - at_ms: 20\n    wave: { E.u: { chatter: { to: 2147483647, bounces: 1, interval_ms: 10 } } }\n"
+                "  - dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n",
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - at_ms: 20\n    wave: { E.u: { points: [[20, 2147483647]] } }\n"
+                "  - dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n",
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - set: { Other.x: 42 }\n"
+                "  - at_ms: 20\n    wave: { E.u: { lag: { to: 2147483647, tau_ms: 1000, settle: true }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+            };
+            for (const std::string& yaml : known_end_after_sample)
+            {
+                const auto o = run_two_ecus(yaml, dyn);
+                CHECK(!o.accepted && has_int32_error(o) && o.log.empty() && o.other_x == 0);
+            }
+        }
+
+        // Cross-cutting invariant 4: ECU-sample runtime-only cases (no false pre-check rejection;
+        // runtime passes for valid sample and fails cleanly before sending out-of-range write).
+        {
+            const std::string sampleLagYaml =
+                "vehicle_sil_scenario: 2\nsteps:\n"
+                "  - at_ms: 20\n"
+                "    wave: { E.u: { lag: { to: 2147483647, tau_ms: 1000 }, for_ms: 20 } }\n"
+                "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80, phase_deg: 90 }, for_ms: 80 } }\n";
+            const auto okSample = run_two_ecus(sampleLagYaml, dyn, 140, std::int64_t{0});
+            CHECK(okSample.accepted && okSample.status == ScenarioStatus::Passed);
+            CHECK_EQ(okSample.u, std::int64_t{42523025});
+
+            const auto failSample = run_two_ecus(sampleLagYaml, dyn, 140, kMaxI32);
+            CHECK(failSample.accepted && failSample.status == ScenarioStatus::Failed);
+            CHECK(failSample.run_code == "scenario-write");
+            for (const auto& rw : failSample.log)
+            {
+                CHECK(std::get<std::int64_t>(rw.value) <= kMaxI32);
+                CHECK(std::get<std::int64_t>(rw.value) >= kMinI32);
+            }
+
+            // Unknown sample + active dither + lag(settle: false): accepted at pre-check, guarded at runtime.
+            const std::string sampleLagDitherYaml =
+                "vehicle_sil_scenario: 2\n"
+                "inputs:\n  E.u: { dither: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                "steps:\n"
+                "  - at_ms: 20\n"
+                "    wave: { E.u: { lag: { to: 2147483647, tau_ms: 1000 }, for_ms: 20 } }\n";
+            const auto okSampleDither = run_two_ecus(sampleLagDitherYaml, dyn, 60, std::int64_t{0});
+            CHECK(okSampleDither.accepted && okSampleDither.status == ScenarioStatus::Passed);
+
+            const auto failSampleDither = run_two_ecus(sampleLagDitherYaml, dyn, 60, kMaxI32);
+            CHECK(failSampleDither.accepted && failSampleDither.status == ScenarioStatus::Failed);
+            CHECK(failSampleDither.run_code == "scenario-write");
+            CHECK(failSampleDither.log.empty());
+        }
+    }
+}
+
 // Simulated TargetResult::Cancelled in ScenarioEngine::failed_write() / applied_text():
 // explicit 0, known positive count, unknown (nullopt), and impossible (>= n) counts.
 TEST_CASE(scenario_cancelled_write_preserves_known_and_unknown_applied_writes)

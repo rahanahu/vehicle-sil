@@ -1507,9 +1507,19 @@ void Reader::read_set(const YamlNode& node, ScenarioStep& step, StepReadState& s
             continue;
         }
         const YamlNode& valNode = *entry.value;
-        if (const auto value = value_of(valNode, *v, "the value", true, &state))
+        if (const auto value = value_of(valNode, *v, "the value", true))
         {
             const ScenarioVariable& var = scenario_.variables[*v];
+            if (var.type == control::ValueType::Integer || var.type == control::ValueType::Real)
+            {
+                const auto* iv = std::get_if<std::int64_t>(&*value);
+                if (!is_standalone() || iv != nullptr || std::holds_alternative<double>(*value))
+                {
+                    state.sets.push_back(InputSet{
+                        *v, InputValue{as_number(*value), current_file(), valNode.location.line,
+                                       iv != nullptr ? std::optional<std::int64_t>{*iv} : std::nullopt}});
+                }
+            }
             step.writes.push_back(
                 ScenarioWrite{*v, *value, var.text + " = " + value_text(*value, &var), entry.key_location.line});
         }
@@ -1580,6 +1590,8 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
         ramp.variable = *v;
         ramp.line = line;
         double to = 0.0;
+        InputValue toVal;
+        std::optional<InputValue> fromVal;
         bool hasTo = false;
         bool hasOver = false;
         std::set<std::string> keys;
@@ -1610,15 +1622,18 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
                     hasTo = hasTo || key == "to";
                     continue;
                 }
-                if (const auto d = level(part, *v, key, "the ramp", &state))
+                std::optional<std::int64_t> exact;
+                if (const auto d = level(part, *v, key, "the ramp", LevelKind::Numeric, &exact))
                 {
                     if (key == "to")
                     {
                         to = *d;
+                        toVal = InputValue{*d, current_file(), part.location.line, exact};
                     }
                     else
                     {
                         ramp.base = *d;
+                        fromVal = InputValue{*d, current_file(), part.location.line, exact};
                     }
                 }
                 else
@@ -1655,11 +1670,18 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
             ramp.described.values = {{"to", to}, {"over_ms", ramp.length_ms}};
             ramp.text = var.text + (ramp.base ? " from " + number_text(*ramp.base) : "") + " to " +
                         number_text(to) + " over " + std::to_string(ramp.length_ms) + " ms";
-            if (!ramp.base && !is_standalone() && var.type == control::ValueType::Integer)
-            {
-                state.inherited_motions.push_back(
-                    InheritedMotionRef{*v, current_file(), line, "the ramp of " + var.text, std::nullopt, step.call_stack});
-            }
+            InputMotion flow;
+            flow.variable = *v;
+            flow.shape = ramp.shape;
+            flow.file = current_file();
+            flow.line = line;
+            flow.what = "the ramp of " + var.text;
+            flow.call_stack = step.call_stack;
+            flow.explicit_base = std::move(fromVal);
+            flow.end_line = toVal.line;
+            flow.end_exact = toVal.exact;
+            flow.levels.push_back(std::move(toVal));
+            state.motions.push_back(std::move(flow));
             step.motions.push_back(std::move(ramp));
         }
     }

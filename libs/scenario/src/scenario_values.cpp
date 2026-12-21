@@ -305,10 +305,8 @@ std::string Reader::example_variable() const
 }
 
 std::optional<control::Value> Reader::untyped_value_of(const YamlNode& node, const std::string& lhs_text,
-                                                       const std::string& what, std::optional<std::size_t> variable,
-                                                       bool write, StepReadState* state)
+                                                       const std::string& what)
 {
-    const std::size_t line = node.location.line;
     const std::string pre = what + " of " + lhs_text;
     if (has_contract_error_at(node))
     {
@@ -327,19 +325,11 @@ std::optional<control::Value> Reader::untyped_value_of(const YamlNode& node, con
     std::int64_t i = 0;
     if (whole_number(node, i))
     {
-        if (write && state != nullptr && variable.has_value())
-        {
-            note_base(*state, *variable, static_cast<double>(i), line, true);
-        }
         return control::Value{i};
     }
     double d = 0.0;
     if (plain_number(node, d))
     {
-        if (write && state != nullptr && variable.has_value())
-        {
-            note_base(*state, *variable, d, line, true);
-        }
         return control::Value{d};
     }
     std::string s;
@@ -358,13 +348,12 @@ std::optional<control::Value> Reader::untyped_value_of(const YamlNode& node, con
 }
 
 std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t variable, const std::string& what,
-                                               bool write, StepReadState* state)
+                                               bool write)
 {
     const ScenarioVariable& v = scenario_.variables[variable];
-    const std::size_t line = node.location.line;
     if (is_standalone() || info_of(variable) == nullptr)
     {
-        return untyped_value_of(node, v.text, what, variable, write, state);
+        return untyped_value_of(node, v.text, what);
     }
     const control::VariableInfo& info = *info_of(variable);
     const std::string pre = what + " of " + v.text + " (" + type_name(v.type) + ")";
@@ -502,12 +491,6 @@ std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t
                          ", outside its range (" + range_text(info) + ")");
             return std::nullopt;
         }
-    }
-    if (out && write && state != nullptr && (v.type == control::ValueType::Integer || v.type == control::ValueType::Real))
-    {
-        const auto* iv = std::get_if<std::int64_t>(&*out);
-        note_base(*state, variable, as_number(*out), line, true,
-                  iv != nullptr ? std::optional<std::int64_t>{*iv} : std::nullopt);
     }
     return out;
 }

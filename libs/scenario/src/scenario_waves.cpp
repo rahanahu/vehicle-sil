@@ -144,8 +144,7 @@ std::optional<std::uint64_t> Reader::seed_of(const YamlNode& node, const std::st
 }
 
 std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, const std::string& key,
-                                    const std::string& what, StepReadState* state, LevelKind kind,
-                                    std::int64_t* exact_enum)
+                                    const std::string& what, LevelKind kind, std::optional<std::int64_t>* exact_int)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
     if (is_standalone())
@@ -170,10 +169,6 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
             double d = 0.0;
             if (number_of(node, variable, d))
             {
-                if (state != nullptr)
-                {
-                    note_base(*state, variable, d, node.location.line, key == "to");
-                }
                 return d;
             }
             std::string s;
@@ -196,10 +191,6 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
             double d = 0.0;
             if (number_of(node, variable, d))
             {
-                if (state != nullptr)
-                {
-                    note_base(*state, variable, d, node.location.line, key == "to");
-                }
                 return d;
             }
             error_at("scenario-value", node,
@@ -212,16 +203,16 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
     }
     if (!is_standalone() && (var.type == control::ValueType::Bool || var.type == control::ValueType::Enum))
     {
-        const auto value = value_of(node, variable, key + " of " + what, true, state);
+        const auto value = value_of(node, variable, key + " of " + what, true);
         if (!value)
         {
             return std::nullopt;
         }
-        if (exact_enum != nullptr)
+        if (exact_int != nullptr)
         {
             if (const auto* iv = std::get_if<std::int64_t>(&*value))
             {
-                *exact_enum = *iv;
+                *exact_int = *iv;
             }
         }
         return as_number(*value);
@@ -251,12 +242,11 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
                              "): use set for larger 64-bit integers");
                 return std::nullopt;
             }
-            const double d = static_cast<double>(i);
-            if (state != nullptr)
+            if (exact_int != nullptr)
             {
-                note_base(*state, variable, d, node.location.line, key == "to", i);
+                *exact_int = i;
             }
-            return d;
+            return static_cast<double>(i);
         }
         if (is_int64_overflow(node))
         {
@@ -288,10 +278,6 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
                      ", outside the supported integer waveform range (" + kWaveformIntRangeText +
                      "): use set for larger 64-bit integers");
         return std::nullopt;
-    }
-    if (state != nullptr)
-    {
-        note_base(*state, variable, d, node.location.line, key == "to");
     }
     return d;
 }
@@ -669,7 +655,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
                         std::optional<std::size_t> v, const std::string& name, const std::string& what,
                         std::size_t line, const std::optional<std::int64_t>& time, bool quiet, bool& good,
                         ScenarioMotion& out, std::string& text, std::optional<std::int64_t>& length, bool& wantsFor,
-                        std::string& noAround, std::optional<double>& swing, MakeShape& make, StepReadState* state,
+                        std::string& noAround, std::optional<double>& swing, MakeShape& make, InputMotion* flow,
                         std::optional<double>* waveform_reach)
 {
     const Parts* top = &top_parts;
@@ -772,7 +758,7 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         std::optional<double> high;
         std::optional<double> amplitude;
         const bool levels = has("low") || has("high");
-        const bool isDither = state == nullptr;
+        const bool isDither = flow == nullptr;
         if (isBool)
         {
             for (const char* key : {"low", "high", "amplitude"})
@@ -803,13 +789,19 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
             }
             if (need("low", "the value while it is low") && need("high", "the value while it is high"))
             {
-                const std::size_t lowBase = state != nullptr ? state->bases.size() : 0;
-                low = level(*parts->at("low"), *v, "low", "the square", state);
-                if (low && state != nullptr && state->bases.size() > lowBase && state->bases.back().variable == *v)
+                std::optional<std::int64_t> lowExact;
+                std::optional<std::int64_t> highExact;
+                const YamlNode& lowNode = *parts->at("low");
+                const YamlNode& highNode = *parts->at("high");
+                low = level(lowNode, *v, "low", "the square", LevelKind::Numeric, &lowExact);
+                high = level(highNode, *v, "high", "the square", LevelKind::Numeric, &highExact);
+                if (flow != nullptr && low && high)
                 {
-                    state->bases.back().stays = true;
+                    flow->levels.push_back(InputValue{*low, current_file(), lowNode.location.line, lowExact});
+                    flow->levels.push_back(InputValue{*high, current_file(), highNode.location.line, highExact});
+                    flow->end_line = lowNode.location.line;
+                    flow->end_exact = lowExact;
                 }
-                high = level(*parts->at("high"), *v, "high", "the square", state);
                 good = good && low && high;
                 text += low && high ? " low " + number_text(*low) + " high " + number_text(*high) : "";
             }
@@ -862,11 +854,12 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (need("value", "the value during the pulse"))
         {
-            const std::size_t pulseBase = state != nullptr ? state->bases.size() : 0;
-            value = level(*parts->at("value"), *v, "value", "the pulse", state, LevelKind::NumericOrBool);
-            if (value && state != nullptr && state->bases.size() > pulseBase && state->bases.back().variable == *v)
+            const YamlNode& valueNode = *parts->at("value");
+            std::optional<std::int64_t> valueExact;
+            value = level(valueNode, *v, "value", "the pulse", LevelKind::NumericOrBool, &valueExact);
+            if (flow != nullptr && value && !isBool)
             {
-                state->bases.back().preserves_left = true;
+                flow->levels.push_back(InputValue{*value, current_file(), valueNode.location.line, valueExact});
             }
             good = good && value.has_value();
         }
@@ -1002,18 +995,28 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
     else if (shape == "lag")
     {
         std::optional<double> to;
+        std::optional<std::int64_t> toExact;
+        std::size_t toLine = line;
         if (need("to", "the value it goes towards"))
         {
-            to = level(*parts->at("to"), *v, "to", "the lag", state);
+            const YamlNode& toNode = *parts->at("to");
+            toLine = toNode.location.line;
+            to = level(toNode, *v, "to", "the lag", LevelKind::Numeric, &toExact);
             good = good && to.has_value();
         }
         if (has("from"))
         {
-            const auto from = level(*parts->at("from"), *v, "from", "the lag", state);
+            const YamlNode& fromNode = *parts->at("from");
+            std::optional<std::int64_t> fromExact;
+            const auto from = level(fromNode, *v, "from", "the lag", LevelKind::Numeric, &fromExact);
             good = good && from.has_value();
             if (from)
             {
                 out.base = *from;
+                if (flow != nullptr)
+                {
+                    flow->explicit_base = InputValue{*from, current_file(), fromNode.location.line, fromExact};
+                }
                 text += " from " + number_text(*from);
             }
         }
@@ -1033,6 +1036,11 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
             settle = said.value_or(false);
             text += settle ? " settle" : "";
         }
+        if (flow != nullptr && settle)
+        {
+            flow->end_line = toLine;
+            flow->end_exact = toExact;
+        }
         noAround = "the value it starts from is its from (lag: { from: <value>, ... })";
         out.hint = "give the lag from: <value>";
         if (to && tau)
@@ -1048,9 +1056,17 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         bool toIsBool = false;
         if (need("to", "the value it comes to rest at"))
         {
+            const YamlNode& toNode = *parts->at("to");
             bool b = false;
-            toIsBool = is_standalone() && plain_bool(*parts->at("to"), b);
-            to = level(*parts->at("to"), *v, "to", "the chatter", state, LevelKind::NumericOrBool);
+            toIsBool = is_standalone() && plain_bool(toNode, b);
+            std::optional<std::int64_t> toExact;
+            to = level(toNode, *v, "to", "the chatter", LevelKind::NumericOrBool, &toExact);
+            if (flow != nullptr && to && !isBool && !toIsBool)
+            {
+                flow->levels.push_back(InputValue{*to, current_file(), toNode.location.line, toExact});
+                flow->end_line = toNode.location.line;
+                flow->end_exact = toExact;
+            }
             good = good && to.has_value();
         }
         if (has("from") && (isBool || toIsBool))
@@ -1061,11 +1077,17 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (has("from"))
         {
-            const auto from = level(*parts->at("from"), *v, "from", "the chatter", state, LevelKind::NumericOrBool);
+            const YamlNode& fromNode = *parts->at("from");
+            std::optional<std::int64_t> fromExact;
+            const auto from = level(fromNode, *v, "from", "the chatter", LevelKind::NumericOrBool, &fromExact);
             good = good && from.has_value();
             if (from)
             {
                 out.base = *from;
+                if (flow != nullptr && !isBool && !toIsBool)
+                {
+                    flow->explicit_base = InputValue{*from, current_file(), fromNode.location.line, fromExact};
+                }
                 text += " from " + number_text(*from);
             }
         }
@@ -1226,16 +1248,23 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
     std::optional<double> waveform_reach;
     MakeShape make;
 
+    InputMotion flow;
+    flow.variable = v;
+    flow.file = current_file();
+    flow.line = line;
+    flow.what = what;
+    flow.call_stack = scopes_.active_templates;
+
     if (shape == "points")
     {
         good = read_points(body, top->count("interpolate") > 0 ? top->at("interpolate") : nullptr, v, what, time, quiet,
-                           out, text, length, make, state) &&
+                           out, text, length, make, flow) &&
                good;
         wantsFor = false;
         noAround = "the points are the values themselves (for where it begins, start with a point at 0: [0, <value>])";
     }
     else if (!read_shape(shape, body, *top, v, name, what, line, time, quiet, good, out, text, length, wantsFor,
-                         noAround, swing, make, &state, &waveform_reach))
+                         noAround, swing, make, &flow, &waveform_reach))
     {
         return std::nullopt;
     }
@@ -1269,7 +1298,6 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         good = false;
     }
     std::optional<double> around;
-    std::optional<std::int64_t> around_exact;
     if (top->count("around") > 0)
     {
         if (!noAround.empty())
@@ -1279,16 +1307,14 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         }
         else
         {
-            const std::size_t aroundBase = state.bases.size();
-            around = level(*top->at("around"), v, "around", "the " + shape, &state);
+            const YamlNode& aroundNode = *top->at("around");
+            std::optional<std::int64_t> aroundExact;
+            around = level(aroundNode, v, "around", "the " + shape, LevelKind::Numeric, &aroundExact);
             good = good && around.has_value();
             if (around)
             {
                 out.base = *around;
-                if (state.bases.size() > aroundBase && state.bases.back().variable == v)
-                {
-                    around_exact = state.bases.back().exact;
-                }
+                flow.explicit_base = InputValue{*around, current_file(), aroundNode.location.line, aroundExact};
             }
         }
     }
@@ -1324,25 +1350,19 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
     {
         return std::nullopt;
     }
-    if (around)
-    {
-        if (swing)
-        {
-            note_base(state, v, *around - *swing, line, false);
-            note_base(state, v, *around + *swing, line, false);
-        }
-        note_base(state, v, *around, line, true, around_exact);
-    }
     out.length_ms = *length;
     if (wantsFor)
     {
         out.described.values.emplace_back("for_ms", *length);
     }
     out.shape = make(std::chrono::milliseconds(*length));
-    if (!out.base && out.shape->uses_base() && !is_standalone() && var.type == control::ValueType::Integer)
+    if (var.type == control::ValueType::Integer || var.type == control::ValueType::Real)
     {
-        state.inherited_motions.push_back(InheritedMotionRef{
-            v, current_file(), line, what, waveform_reach, scopes_.active_templates, !swing.has_value()});
+        flow.shape = out.shape;
+        flow.swing = swing;
+        flow.waveform_reach = waveform_reach;
+        flow.about = !swing.has_value();
+        state.motions.push_back(std::move(flow));
     }
     out.text = text + (around ? " around " + number_text(*around) : "") +
                (shape == "pulse" || shape == "points" ? ""
@@ -1385,7 +1405,7 @@ void Reader::check_chirp(std::size_t variable, const std::string& what, std::siz
 bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std::size_t v, const std::string& what,
                          const std::optional<std::int64_t>& time, bool quiet, ScenarioMotion& out, std::string& text,
                          std::optional<std::int64_t>& length,
-                         std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, StepReadState& state)
+                         std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, InputMotion& flow)
 {
     const ScenarioVariable& var = scenario_.variables[v];
     const bool number = var.type == control::ValueType::Integer || var.type == control::ValueType::Real;
@@ -1412,7 +1432,6 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
         }
     }
     const bool isEnum = !is_standalone() && var.type == control::ValueType::Enum;
-    const std::size_t basesBefore = state.bases.size();
     std::vector<signal::Point> points;
     std::vector<std::pair<SimDuration, std::int64_t>> enum_points;
     std::vector<std::string> names;
@@ -1446,7 +1465,7 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
     std::string source;
     if (body.is_mapping())
     {
-        const bool read = file_points(body, v, what, add, source, out.described, state);
+        const bool read = file_points(body, v, what, add, source, out.described, flow);
         if (!good || !read)
         {
             return false;
@@ -1482,14 +1501,17 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
             const YamlNode& timeNode = *item.sequence_items[0];
             const YamlNode& valueNode = *item.sequence_items[1];
             const auto at = millis(timeNode, "the time of " + label, 0, "milliseconds of virtual time since the step began");
-            std::int64_t exact_enum = 0;
-            const auto value = level(valueNode, v, "the value of " + label, "the points", &state, LevelKind::AnyScalar,
-                                     isEnum ? &exact_enum : nullptr);
+            std::optional<std::int64_t> exact;
+            const auto value = level(valueNode, v, "the value of " + label, "the points", LevelKind::AnyScalar, &exact);
             if (!at || !value ||
-                !add(*at, *value, isEnum ? std::optional<std::int64_t>{exact_enum} : std::nullopt, label,
+                !add(*at, *value, isEnum ? exact : std::nullopt, label,
                      "point " + std::to_string(index - 1), item.location.line))
             {
                 good = false;
+            }
+            else if (number)
+            {
+                flow.levels.push_back(InputValue{*value, current_file(), valueNode.location.line, exact});
             }
         }
         if (!good)
@@ -1504,9 +1526,10 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
                  what + " end at 0 ms: a wave takes time; give a later point, or use set for a value at one time");
         return false;
     }
-    if (state.bases.size() > basesBefore && state.bases.back().variable == v)
+    if (!flow.levels.empty())
     {
-        state.bases.back().stays = true;
+        flow.end_line = flow.levels.back().line;
+        flow.end_exact = flow.levels.back().exact;
     }
     length = points.back().time.count() / 1'000'000;
     text += source + " (" + std::to_string(points.size()) + (hold ? ", hold" : ", linear") + ") over " +
@@ -1591,7 +1614,7 @@ std::optional<std::int64_t> cell_ms(const std::string& cell, bool seconds, doubl
 }
 
 std::optional<double> Reader::cell_value(const std::string& cell, std::size_t variable, const std::string& where,
-                                         std::size_t line, StepReadState& state, std::int64_t* exact_enum)
+                                         std::size_t line, std::optional<std::int64_t>* exact_int)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
     if (is_standalone() || info_of(variable) == nullptr)
@@ -1605,15 +1628,12 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
         double d = 0;
         if (CsvCellParsers::read_number(cell, d))
         {
-            note_base(state, variable, d, line, false);
             return d;
         }
         const CsvCellParsers::Hex hex = CsvCellParsers::read_hex(cell);
         if (hex.kind == CsvCellParsers::Hex::Kind::Read)
         {
-            d = static_cast<double>(hex.magnitude);
-            note_base(state, variable, d, line, false);
-            return d;
+            return static_cast<double>(hex.magnitude);
         }
         if (cell == "true")
         {
@@ -1657,9 +1677,9 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
                           range_text(info) + ")");
                 return std::nullopt;
             }
-            if (exact_enum != nullptr)
+            if (exact_int != nullptr)
             {
-                *exact_enum = item->value;
+                *exact_int = item->value;
             }
             return static_cast<double>(item->value);
         }
@@ -1690,9 +1710,11 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
                           kWaveformIntRangeText + "): use set for larger 64-bit integers");
                 return std::nullopt;
             }
-            const double d = static_cast<double>(i);
-            note_base(state, variable, d, line, false, i);
-            return d;
+            if (exact_int != nullptr)
+            {
+                *exact_int = i;
+            }
+            return static_cast<double>(i);
         }
         if (hex.kind == CsvCellParsers::Hex::Kind::TooLarge || is_decimal_integer_text(cell))
         {
@@ -1724,13 +1746,12 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
                   kWaveformIntRangeText + "): use set for larger 64-bit integers");
         return std::nullopt;
     }
-    note_base(state, variable, d, line, false);
     return d;
 }
 
 template <class Add>
 bool Reader::file_points(const YamlNode& body, std::size_t v, const std::string& what, const Add& add,
-                         std::string& source, ScenarioShapeText& described, StepReadState& state)
+                         std::string& source, ScenarioShapeText& described, InputMotion& flow)
 {
     const auto parts =
         parts_of(body, what, kPointsFileKeys, std::string("a CSV file and its column (") + kPointsFileExample + ")");
@@ -1850,7 +1871,9 @@ bool Reader::file_points(const YamlNode& body, std::size_t v, const std::string&
                      (timeName ? "" : ", or the column of the times with time"));
         return false;
     }
-    const bool isEnum = !is_standalone() && scenario_.variables[v].type == control::ValueType::Enum;
+    const ScenarioVariable& var = scenario_.variables[v];
+    const bool isEnum = !is_standalone() && var.type == control::ValueType::Enum;
+    const bool isNumber = var.type == control::ValueType::Integer || var.type == control::ValueType::Real;
     std::string after;
     for (const detail::CsvRow& row : table.rows)
     {
@@ -1874,13 +1897,16 @@ bool Reader::file_points(const YamlNode& body, std::size_t v, const std::string&
                             std::to_string(config::kMaxMillis) + " (milliseconds of virtual time since the step began)");
             return false;
         }
-        std::int64_t exact_enum = 0;
+        std::optional<std::int64_t> exact;
         const auto value = cell_value(row.cells[*valueColumn], v,
-                                      at + " (column " + detail::shown_cell(*valueName) + ")", line, state,
-                                      isEnum ? &exact_enum : nullptr);
-        if (!value || !add(*time, *value, isEnum ? std::optional<std::int64_t>{exact_enum} : std::nullopt, at, after, line))
+                                      at + " (column " + detail::shown_cell(*valueName) + ")", line, &exact);
+        if (!value || !add(*time, *value, isEnum ? exact : std::nullopt, at, after, line))
         {
             return false;
+        }
+        if (isNumber)
+        {
+            flow.levels.push_back(InputValue{*value, current_file(), line, exact});
         }
         after = here;
     }

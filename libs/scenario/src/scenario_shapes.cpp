@@ -19,6 +19,7 @@ public:
         return signal::detail::linear_interpolate(base, to_, t, length_, integer_grid_);
     }
     double end(double) const override { return to_; }
+    bool end_uses_base() const override { return false; }
 
 private:
     double to_;
@@ -87,6 +88,7 @@ public:
 
     double value(SimDuration t, double base) const override { return base + (to_ - base) * signal::lag(t, tau_); }
     double end(double base) const override { return settle_ ? to_ : value(length_, base); }
+    bool end_uses_base() const override { return !settle_; }
 
 private:
     double to_;
@@ -103,6 +105,7 @@ public:
 
     double value(SimDuration t, double base) const override { return signal::chatter(t, interval_, seed_) ? to_ : base; }
     double end(double) const override { return to_; }
+    bool end_uses_base() const override { return false; }
 
 private:
     double to_;
@@ -123,6 +126,7 @@ public:
     }
     double end(double base) const override { return points_.empty() ? base : points_.back().value; }
     bool uses_base() const override { return points_.empty() || points_.front().time > SimDuration::zero(); }
+    bool end_uses_base() const override { return points_.empty(); }
 
 private:
     std::vector<signal::Point> points_;
@@ -145,6 +149,7 @@ public:
         return points_.empty() ? base : static_cast<double>(points_.back().second);
     }
     bool uses_base() const override { return points_.empty() || points_.front().first > SimDuration::zero(); }
+    bool end_uses_base() const override { return points_.empty(); }
     std::optional<std::int64_t> exact_at(SimDuration t) const override
     {
         const auto next = std::upper_bound(

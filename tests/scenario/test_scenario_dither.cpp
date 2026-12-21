@@ -659,3 +659,29 @@ TEST_CASE(scenario_dither_writes_of_no_step_do_not_decide_a_step)
         check_text(written_to(world, "Body.level", 60ms), "11@0>0 29@10>10 51@20>20 49@30>30 51@40>40 49@50>50 51@60>60 ");
     }
 }
+
+TEST_CASE(scenario_dither_range_warning_matches_inherited_around_and_lag_end_value)
+{
+    const auto findings = [](const std::string& text) { return lines(read_scenario(kDitherHead + text, catalog()).findings); };
+    // Inherited around wave warns identically to explicit around.
+    const std::string explicitWave = findings(
+        "inputs:\n  Door.level: { dither: { square: { amplitude: 3, period_ms: 80 } } }\n"
+        "steps:\n  - set: { Door.level: 7 }\n"
+        "  - wave: { Door.level: { sine: { amplitude: 5, period_ms: 80 }, around: 7, for_ms: 80 } }\n");
+    const std::string inheritedWave = findings(
+        "inputs:\n  Door.level: { dither: { square: { amplitude: 3, period_ms: 80 } } }\n"
+        "steps:\n  - set: { Door.level: 7 }\n"
+        "  - wave: { Door.level: { sine: { amplitude: 5, period_ms: 80 }, for_ms: 80 } }\n");
+    check_text(inheritedWave, explicitWave);
+    CHECK(inheritedWave.find("W 3 scenario-dither-range:") != std::string::npos);
+    // Lag with settle: false stops around 87.8 (safely inside 0..100 with amplitude 2): no false warning.
+    check_text(findings("inputs:\n  Body.level: { dither: { triangle: { amplitude: 2, period_ms: 80 } } }\n"
+                        "steps:\n  - wave: { Body.level: { lag: { from: 10, to: 100, tau_ms: 20 }, for_ms: 40 } }\n"),
+               "");
+    // Lag with settle: true reaches 100 -> warns accurately.
+    const std::string settledWarn = findings(
+        "inputs:\n  Body.level: { dither: { triangle: { amplitude: 2, period_ms: 80 } } }\n"
+        "steps:\n  - wave: { Body.level: { lag: { from: 10, to: 100, tau_ms: 20, settle: true }, for_ms: 40 } }\n");
+    CHECK(settledWarn.find("W 3 scenario-dither-range:") != std::string::npos);
+    CHECK(settledWarn.find("on the 100 of line 5") != std::string::npos);
+}

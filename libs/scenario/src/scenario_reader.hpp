@@ -279,16 +279,49 @@ struct StepTimelineState
     bool same_time_active = false;
 };
 
-/// What the steps that run put on the inputs, as the text says it (note_lines()).
-struct InputBase
+/// A numeric value exposed to dither/range checking, tagged with its source location.
+struct InputValue
 {
-    std::size_t variable;
-    double value;
+    double value = 0.0;
     std::string file{};
-    std::size_t line;
-    bool stays; ///< the input is left there when the step is over (a set's value, a ramp's to, a wave's middle)
+    std::size_t line = 0;
     std::optional<std::int64_t> exact{};
-    bool preserves_left = false; ///< transient value (e.g. pulse): does not overwrite where the input rests
+    /// True when this value is an upper/lower bound for int32_t waveform validation only
+    /// (e.g. gaussian noise ± 3*sigma), not for `scenario-dither-range` warnings.
+    bool waveform_int_only = false;
+};
+
+/// A set step's value put on a numeric input.
+struct InputSet
+{
+    std::size_t variable = 0;
+    InputValue value{};
+};
+
+/// A ramp or wave motion on a numeric input, unified across explicit and inherited bases.
+struct InputMotion
+{
+    std::size_t variable = 0;
+    std::shared_ptr<const Waveform> shape{};
+    std::string file{};
+    std::size_t line = 0;
+    std::string what{};
+    std::vector<SourceFrame> call_stack{};
+    /// Explicit base (`from` or `around`) if written by the step; empty if inherited from the line.
+    std::optional<InputValue> explicit_base{};
+    /// Explicit levels written by the motion itself (ramp `to`, square `low`/`high`, pulse `value`,
+    /// chatter `to`, points values). Empty for `around` shapes and `lag` (whose reached endpoints
+    /// are derived from `effective_base`, `swing`/`waveform_reach`, and `shape->end()`).
+    std::vector<InputValue> levels{};
+    /// Source line of the motion's resting value when `!shape->end_uses_base()` (falls back to `line` if 0).
+    std::size_t end_line = 0;
+    std::optional<std::int64_t> end_exact{};
+    /// Exact half-range for bounded `around` shapes; empty for gaussian `noise` and non-`around` shapes.
+    std::optional<double> swing{};
+    /// Reach for `int32_t` waveform checks (`amplitude` for bounded `around` shapes, `3 * sigma`
+    /// for gaussian `noise`); empty for non-`around` shapes.
+    std::optional<double> waveform_reach{};
+    bool about = false; ///< `waveform_reach` is an estimate (3x standard deviation of gaussian noise)
 };
 
 struct DitherRecord
@@ -306,26 +339,13 @@ struct DitherRecord
     std::vector<SourceFrame> call_stack{};
 };
 
-/// An Integer motion without an explicit from/around that inherits its base from the line.
-struct InheritedMotionRef
-{
-    std::size_t variable;
-    std::string file{};
-    std::size_t line = 0;
-    std::string what{};
-    std::optional<double> swing{};
-    std::vector<SourceFrame> call_stack{};
-    bool about = false; ///< `swing` is an estimate (3x standard deviation of gaussian noise)
-};
-
-/// In the order of the file, of the steps that run: a value put on an input, a dither
-/// step's dither (an index in InputFlowState::dithers), or an inherited-base Integer motion.
+/// In the order of the file, of the steps that run: a set value, a motion, or a dither
+/// step's dither (an index in InputFlowState::dithers).
 struct InputFlowEntry
 {
-    std::size_t step; ///< which step (a count)
-    std::optional<InputBase> value{};
+    std::optional<InputSet> set{};
+    std::optional<InputMotion> motion{};
     std::optional<std::size_t> dither{};
-    std::optional<InheritedMotionRef> inherited{};
 };
 
 /// Input lines and dither-flow tracking across `inputs:` and executed steps.
@@ -352,9 +372,9 @@ struct StepReadState
     bool beside = false;
     bool unchecked = false;
     std::size_t motion_absent = 0;
-    std::vector<InputBase> bases{};
+    std::vector<InputSet> sets{};
+    std::vector<InputMotion> motions{};
     std::vector<DitherRecord> dithers{};
-    std::vector<InheritedMotionRef> inherited_motions{};
 };
 
 /// Visitor driving the single authoritative step-sequence YAML/AST traversal (`Reader::walk_steps_ast`).
@@ -567,11 +587,9 @@ private:
     std::string example_variable() const;
 
     std::optional<control::Value> untyped_value_of(const YamlNode& node, const std::string& lhs_text,
-                                                   const std::string& what,
-                                                   std::optional<std::size_t> variable = std::nullopt,
-                                                   bool write = false, StepReadState* state = nullptr);
+                                                   const std::string& what);
     std::optional<control::Value> value_of(const YamlNode& node, std::size_t variable, const std::string& what,
-                                           bool write, StepReadState* state = nullptr);
+                                           bool write);
     bool in_range(std::int64_t value, std::size_t variable) const;
     bool in_range(double value, std::size_t variable) const;
     bool writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time,
@@ -600,11 +618,9 @@ private:
 
     // --- inputs, dithers & step actions ---
 
-    void note_base(StepReadState& state, std::size_t variable, double value, std::size_t line, bool stays,
-                   std::optional<std::int64_t> exact = std::nullopt);
     void note_lines(const ScenarioStep& step, const StepReadState& state, const std::optional<std::int64_t>& time);
     double as_written(double value, std::size_t variable) const;
-    bool reaches_outside(const InputBase& base, double reach, std::size_t variable) const;
+    bool reaches_outside(const InputValue& base, double reach, std::size_t variable) const;
     void check_dithers();
     void skip(ScenarioStep& step, const StepReadState& state);
     std::string skip_reason(const std::vector<std::string>& absent) const;
@@ -634,8 +650,8 @@ private:
         AnyScalar,
     };
     std::optional<double> level(const YamlNode& node, std::size_t variable, const std::string& key,
-                                const std::string& what, StepReadState* state = nullptr,
-                                LevelKind kind = LevelKind::Numeric, std::int64_t* exact_enum = nullptr);
+                                const std::string& what, LevelKind kind = LevelKind::Numeric,
+                                std::optional<std::int64_t>* exact_int = nullptr);
     std::optional<detail::Periodic> periodic_of(const Parts& parts, const std::string& what, std::size_t line,
                                                 std::string& text);
     std::optional<SimDuration> sampling(std::optional<std::size_t> variable, const std::string& what, std::size_t line,
@@ -664,7 +680,7 @@ private:
                     std::optional<std::size_t> v, const std::string& name, const std::string& what, std::size_t line,
                     const std::optional<std::int64_t>& time, bool quiet, bool& good, ScenarioMotion& out,
                     std::string& text, std::optional<std::int64_t>& length, bool& wantsFor, std::string& noAround,
-                    std::optional<double>& swing, MakeShape& make, StepReadState* state = nullptr,
+                    std::optional<double>& swing, MakeShape& make, InputMotion* flow = nullptr,
                     std::optional<double>* waveform_reach = nullptr);
     std::optional<ScenarioMotion> read_wave_of(const YamlNode& node, std::size_t v, StepReadState& state,
                                                const std::optional<std::int64_t>& time, bool quiet);
@@ -672,13 +688,13 @@ private:
     bool read_points(const YamlNode& body, const YamlNode* interpolate, std::size_t v, const std::string& what,
                      const std::optional<std::int64_t>& time, bool quiet, ScenarioMotion& out, std::string& text,
                      std::optional<std::int64_t>& length,
-                     std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, StepReadState& state);
+                     std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, InputMotion& flow);
     const CsvFile& csv(const std::string& path);
     std::optional<double> cell_value(const std::string& cell, std::size_t variable, const std::string& where,
-                                     std::size_t line, StepReadState& state, std::int64_t* exact_enum = nullptr);
+                                     std::size_t line, std::optional<std::int64_t>* exact_int = nullptr);
     template <class Add>
     bool file_points(const YamlNode& body, std::size_t v, const std::string& what, const Add& add, std::string& source,
-                     ScenarioShapeText& described, StepReadState& state);
+                     ScenarioShapeText& described, InputMotion& flow);
     void check_held_points(std::size_t variable, const std::string& what, std::size_t line, bool quiet,
                            const std::vector<signal::Point>& points, const std::vector<std::string>& names,
                            const std::optional<std::int64_t>& time);
