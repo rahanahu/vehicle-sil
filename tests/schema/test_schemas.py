@@ -1302,7 +1302,7 @@ TEMPLATE_SAMPLES = [
     ("availability with invalid word in template",
      T + "steps:\n  - expect: { Engine.engine.speed: { availability: bogus } }\n", "invalid"),
     ("parallel step inside template with relative template path",
-     T + "parameters:\n  ms: { type: integer, default: 20 }\nsteps:\n"
+     T + "parameters:\n  ms: { type: integer, default: 30 }\nsteps:\n"
      "  - name: tpl parallel\n"
      "    parallel:\n"
      "      branches:\n"

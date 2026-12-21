@@ -118,7 +118,7 @@ std::optional<Verdict> classify_pair(std::int64_t p, std::int64_t o, std::int64_
 }
 
 ScanResult scan_parent_conflicts(std::vector<Span> spans, std::int64_t origin_offset_ns, std::int64_t phase_step_ns,
-                                 std::int64_t cap_ns) noexcept
+                                 std::int64_t cap_ns)
 {
     ScanResult result;
     if (origin_offset_ns < 0 || phase_step_ns < 0 || cap_ns < 0)

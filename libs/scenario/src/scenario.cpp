@@ -1468,7 +1468,8 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                     parallel_.branch_time_unknown = true;
                 }
             }
-            else if (hasAfterSteps)
+            else if (hasAfterSteps && !isTemplate && !isParallel &&
+                     (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave))
             {
                 const YamlNode& afterStepsNode = *nodes.at("after_steps");
                 if (const auto count = after_steps_count(afterStepsNode))
@@ -1691,7 +1692,8 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                 validCallTime = false;
             }
         }
-        else if (hasAfterSteps)
+        else if (hasAfterSteps && !isTemplate && !isParallel &&
+                 (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave))
         {
             const YamlNode& afterStepsNode = *nodes.at("after_steps");
             if (const auto count = after_steps_count(afterStepsNode))

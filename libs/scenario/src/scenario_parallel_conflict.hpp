@@ -87,6 +87,6 @@ struct ScanResult
 /// Reports detected conflicting pairs without emitting all O(n^2) combinations.
 [[nodiscard]] ScanResult scan_parent_conflicts(std::vector<Span> spans, std::int64_t origin_offset_ns,
                                                std::int64_t phase_step_ns,
-                                               std::int64_t cap_ns = kMaxNanos) noexcept;
+                                               std::int64_t cap_ns = kMaxNanos);
 
 } // namespace vehicle_sil::scenario::parallel_conflict
