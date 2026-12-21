@@ -1926,13 +1926,16 @@ void scenario_after_steps(const Options& o)
         serve.write("{\"command\":\"run_scenario\",\"id\":10,\"run\":\"" + run_id +
                     "\",\"scenario\":\"bad_mixed_file.yaml\"}\n");
         const std::string c10 = serve.wait_for({"\"event\":\"command\"", "\"id\":10"});
-        require(contains(c10, "\"accepted\":false") && contains(c10, "\"reason\":\"scenario-check-failed\""),
+        require(contains(c10, "\"accepted\":false") && contains(c10, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(c10, "different periods") && contains(c10, "Body.request") &&
+                    contains(c10, "Dashboard.ecu.connected"),
                 "dynamic file mixed rejected:\n" + c10);
 
         serve.write("{\"command\":\"run_scenario\",\"id\":11,\"run\":\"" + run_id +
                     "\",\"scenario\":\"bad_overflow_file.yaml\"}\n");
         const std::string c11 = serve.wait_for({"\"event\":\"command\"", "\"id\":11"});
-        require(contains(c11, "\"accepted\":false") && contains(c11, "\"reason\":\"scenario-check-failed\""),
+        require(contains(c11, "\"accepted\":false") && contains(c11, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(c11, "after_steps"),
                 "dynamic file overflow rejected:\n" + c11);
 
         // Rejected dynamic INLINE scenarios (mixed periods & negative) -> scenario-check-failed, 0 writes.
@@ -1940,14 +1943,17 @@ void scenario_after_steps(const Options& o)
                     "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.request: true }\\n"
                     "  - after_steps: 1\\n    set: { Body.request: true, Dashboard.ecu.connected: false }\\n\"}\n");
         const std::string c12 = serve.wait_for({"\"event\":\"command\"", "\"id\":12"});
-        require(contains(c12, "\"accepted\":false") && contains(c12, "\"reason\":\"scenario-check-failed\""),
+        require(contains(c12, "\"accepted\":false") && contains(c12, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(c12, "different periods") && contains(c12, "Body.request") &&
+                    contains(c12, "Dashboard.ecu.connected"),
                 "dynamic inline mixed rejected:\n" + c12);
 
         serve.write("{\"command\":\"run_scenario\",\"id\":13,\"run\":\"" + run_id +
                     "\",\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n  - set: { Body.request: true }\\n"
                     "  - after_steps: -1\\n    set: { Body.request: true }\\n\"}\n");
         const std::string c13 = serve.wait_for({"\"event\":\"command\"", "\"id\":13"});
-        require(contains(c13, "\"accepted\":false") && contains(c13, "\"reason\":\"scenario-check-failed\""),
+        require(contains(c13, "\"accepted\":false") && contains(c13, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(c13, "after_steps"),
                 "dynamic inline negative rejected:\n" + c13);
 
         // Subsequent valid FILE scenario proves 0 writes were sent by all 4 rejected submissions (Body.requests == 2, not > 2)!

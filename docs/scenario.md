@@ -339,7 +339,7 @@ For example, `expect` with `hold_for_ms` checks the closed interval `[T, T + hol
 
 A wait step ends at P + time step because the launcher is sure to have the sample of time t at the next controller step, P. The earliest time at which a write of the next step can still be applied is P + time step, so the wait step ends there. In the example, the sample in which the engine speed reached 1700 is at 330 ms, P is 335 ms and the step ends at 340 ms.
 
-For this reason, a step after a wait step cannot have `at_ms` (write `after_ms`). An `at_ms` that goes back in time is also an error.
+For this reason, a step after a wait step cannot have `at_ms` (write `after_ms`, or `after_steps` on `set`/`ramp`/`wave`). An `at_ms` that goes back in time is also an error.
 
 When testing exact virtual-time intervals (such as deadline boundaries), use fixed `at_ms` steps with `expect` (without `within_ms`) instead of `wait_until`:
 

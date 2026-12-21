@@ -339,7 +339,7 @@ JSON Schema は [schema/scenario.schema.json](../../schema/scenario.schema.json)
 
 待つ手順が P + タイムステップで終わるのは、次の理由です。ランチャーは、時刻 t のサンプルを、その次の controller のステップ P で確実に持っています。次の手順の書き込みが間に合う最初の時刻が P + タイムステップなので、そこを終わりとします。例では、回転数が 1700 になったサンプルが 330 ms、P が 335 ms、終わりが 340 ms です。
 
-そのため、待つ手順より後ろには `at_ms` を書けません（`after_ms` で書きます）。時刻が戻る `at_ms` もエラーです。
+そのため、待つ手順より後ろには `at_ms` を書けません（`after_ms`、または `set`/`ramp`/`wave` では `after_steps` で書きます）。時刻が戻る `at_ms` もエラーです。
 
 締切の境界など正確な仮想時間の間隔をテストするときは、`wait_until` ではなく固定の `at_ms` と（`within_ms` なしの）`expect` を組み合わせます。
 
