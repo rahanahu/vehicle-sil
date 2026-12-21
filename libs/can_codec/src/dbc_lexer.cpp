@@ -507,6 +507,23 @@ std::vector<Statement> iter_dbc_statements(std::string_view text)
     bool in_quote = false;
     bool has_buf = false;
 
+    auto flush_stmt = [&]() {
+        if (!has_buf)
+        {
+            return;
+        }
+        while (!buf.empty() && is_ascii_space(buf.back()))
+        {
+            buf.pop_back();
+        }
+        if (!buf.empty())
+        {
+            out.push_back(Statement{start_line, std::move(buf)});
+        }
+        buf.clear();
+        has_buf = false;
+    };
+
     std::size_t line_no = 1;
     std::size_t pos = 0;
     while (pos <= text.size())
@@ -536,47 +553,79 @@ std::vector<Statement> iter_dbc_statements(std::string_view text)
             pos = text.size() + 1;
         }
 
-        if (!in_quote)
+        std::size_t i = 0;
+        if (in_quote)
         {
-            const std::string_view stripped = trim_ascii(raw_line);
-            if (stripped.empty())
-            {
-                ++line_no;
-                if (at_eof)
-                {
-                    break;
-                }
-                continue;
-            }
-            start_line = line_no;
-            buf.assign(stripped.data(), stripped.size());
-            has_buf = true;
+            buf.push_back('\n');
         }
         else
         {
-            buf.push_back('\n');
-            buf.append(raw_line.data(), raw_line.size());
+            while (i < raw_line.size() && is_ascii_space(raw_line[i]))
+            {
+                ++i;
+            }
+            if (i < raw_line.size())
+            {
+                start_line = line_no;
+                has_buf = true;
+            }
         }
 
-        for (std::size_t i = 0; i < raw_line.size(); ++i)
+        std::size_t seg_start = i;
+        while (i < raw_line.size())
         {
             const char ch = raw_line[i];
-            if (ch == '\\' && in_quote && i + 1 < raw_line.size())
+            if (in_quote)
             {
+                if (ch == '\\' && i + 1 < raw_line.size())
+                {
+                    i += 2;
+                    continue;
+                }
+                if (ch == '"')
+                {
+                    in_quote = false;
+                }
                 ++i;
                 continue;
             }
+
             if (ch == '"')
             {
-                in_quote = !in_quote;
+                in_quote = true;
+                ++i;
+                continue;
             }
+            if (ch == ';')
+            {
+                buf.append(raw_line.data() + seg_start, i - seg_start + 1);
+                flush_stmt();
+                ++i;
+                while (i < raw_line.size() && is_ascii_space(raw_line[i]))
+                {
+                    ++i;
+                }
+                seg_start = i;
+                if (i < raw_line.size())
+                {
+                    start_line = line_no;
+                    has_buf = true;
+                }
+                continue;
+            }
+            ++i;
         }
 
-        if (!in_quote && has_buf)
+        if (has_buf)
         {
-            out.push_back(Statement{start_line, std::move(buf)});
-            buf.clear();
-            has_buf = false;
+            if (seg_start < raw_line.size())
+            {
+                buf.append(raw_line.data() + seg_start, raw_line.size() - seg_start);
+            }
+            if (!in_quote)
+            {
+                flush_stmt();
+            }
         }
 
         ++line_no;

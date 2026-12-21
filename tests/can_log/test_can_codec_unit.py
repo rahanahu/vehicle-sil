@@ -574,6 +574,62 @@ messages:
         with self.assertRaises(CanCodecError):
             reg.decode_summary_batch([])
 
+    def test_failed_dbc_registration_preserves_revision_and_allows_reload(self) -> None:
+        valid_initial = (
+            'BO_ 512 InitialMsg: 8 ECU\n'
+            ' SG_ Count : 0|16@1+ (1,0) [0|0] "" ECU\n'
+        )
+        n03_bad_dbc = (
+            'BO_ 256 M: 8 ECU\n'
+            ' SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            'SIG_VALTYPE_ 256 V :\n'
+            ' 1;\n'
+        )
+        malformed_dbc = (
+            'BO_ 256 M: 8 ECU\n'
+            ' SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            'SIG_VALTYPE_ 256 V : 0\n'
+        )
+        valid_reloaded = (
+            'BO_ 256 M: 8 ECU\n'
+            ' SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            'SIG_VALTYPE_ 256 V :\n'
+            ' 0;\n'
+        )
+        with CanCodecRegistry() as reg:
+            self.assertEqual(reg.revision(), 0)
+            s1 = reg.register_dbc("CAN1", text=valid_initial, filename="initial.dbc", source_id="src-init")
+            self.assertEqual(s1["codec_revision"], 1)
+            self.assertEqual(reg.revision(), 1)
+
+            # Failed DBC registrations (multiline float + missing semicolon) preserve revision & existing codecs.
+            for bad_text, fname, expected_reason in (
+                (n03_bad_dbc, "repro_n03.dbc", "float-signal-unsupported"),
+                (malformed_dbc, "missing_semi.dbc", "syntax-error"),
+            ):
+                with self.assertRaises(CanCodecDbcError) as ctx:
+                    reg.register_dbc("CAN1", text=bad_text, filename=fname, source_id="src-bad")
+                self.assertEqual(ctx.exception.reason, expected_reason)
+                self.assertEqual(reg.revision(), 1)
+                rev_list, items = reg.list_with_revision("CAN1")
+                self.assertEqual(rev_list, 1)
+                self.assertEqual([it["id"] for it in items], ["src-init"])
+
+            # Existing registration continues to decode normally after failures.
+            dec1 = reg.decode_raw(network="CAN1", can_id=512, extended=False, data=bytes([42, 0, 0, 0, 0, 0, 0, 0]))
+            self.assertEqual(dec1["status"], "decoded")
+            self.assertEqual(dec1["codec_revision"], 1)
+            self.assertEqual(dec1["signals"][0]["physical"], 42.0)
+
+            # Re-registration with fixed valid DBC succeeds and advances revision to 2.
+            s2 = reg.register_dbc("CAN1", text=valid_reloaded, filename="fixed_n03.dbc", source_id="src-fixed")
+            self.assertEqual(s2["codec_revision"], 2)
+            self.assertEqual(reg.revision(), 2)
+            dec2 = reg.decode_raw(network="CAN1", can_id=256, extended=False, data=bytes([100, 0, 0, 0, 0, 0, 0, 0]))
+            self.assertEqual(dec2["status"], "decoded")
+            self.assertEqual(dec2["codec_revision"], 2)
+            self.assertEqual(dec2["signals"][0]["physical"], 100.0)
+
 
 if __name__ == "__main__":
     unittest.main()
