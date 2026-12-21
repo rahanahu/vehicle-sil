@@ -1881,17 +1881,43 @@ def test_real_numeric_validation_ieee754_parity_and_overflow() -> None:
             check_value("Engine", free_real, bad, {})
         assert (exc.value.status, exc.value.code) == (400, "invalid-field"), repr(bad)[:40]
 
-    # 3. Explicit min/max bounds remain exact for integers near/outside max
-    assert check_value("Engine", bounded_fmax, fmax_int, {}) == fmax
-    assert check_value("Engine", bounded_fmax, -fmax_int, {}) == -fmax
-    for out_of_bound in (fmax_int + 1, -(fmax_int + 1)):
+    # 3. Bounded `real` parity: integer and scientific literals rounding to the same double validate identically,
+    #    matching C++ Agent::check
+    bounded_max_1e23 = {"name": "r23_hi", "type": "real", "min": 0.0, "max": 1e23}
+    bounded_min_neg_1e23 = {"name": "r23_lo", "type": "real", "min": -1e23, "max": 0.0}
+    bounded_min_1e308 = {"name": "r308_lo", "type": "real", "min": 1e308, "max": None}
+    bounded_max_neg_1e308 = {"name": "r308_hi", "type": "real", "min": None, "max": -1e308}
+    for entry, sci, iv, expected in (
+        (bounded_max_1e23, 1e23, 10 ** 23, 1e23),
+        (bounded_min_neg_1e23, -1e23, -(10 ** 23), -1e23),
+        (bounded_min_1e308, 1e308, 10 ** 308, 1e308),
+        (bounded_max_neg_1e308, -1e308, -(10 ** 308), -1e308),
+        (bounded_fmax, 1.7976931348623158e308, 17976931348623158 * 10 ** 292, fmax),
+        (bounded_fmax, -1.7976931348623158e308, -(17976931348623158 * 10 ** 292), -fmax),
+        (bounded_fmax, fmax, fmax_int, fmax),
+        (bounded_fmax, -fmax, -fmax_int, -fmax),
+    ):
+        assert check_value("Engine", entry, sci, {}) == expected
+        assert check_value("Engine", entry, iv, {}) == expected
+    for out_of_bound in (overflow_threshold, -overflow_threshold):
         with pytest.raises(Rejected) as exc:
             check_value("Engine", bounded_fmax, out_of_bound, {})
         assert (exc.value.status, exc.value.code) == (400, "invalid-field")
-    for too_big in (10 ** 308, 10 ** 400):
+    for entry, too_far in (
+        (bounded_max_1e23, 11 * 10 ** 22),
+        (bounded_min_neg_1e23, -(11 * 10 ** 22)),
+        (bounded_100, 10 ** 308),
+        (bounded_100, 10 ** 400),
+    ):
         with pytest.raises(Rejected) as exc:
-            check_value("Engine", bounded_100, too_big, {})
+            check_value("Engine", entry, too_far, {})
         assert (exc.value.status, exc.value.code) == (400, "invalid-field")
+    # Direct Python call with >4300-digit integer must raise Rejected (not ValueError from repr)
+    for huge_int in (10 ** 5000, -(10 ** 5000)):
+        with pytest.raises(Rejected) as exc:
+            check_value("Engine", free_real, huge_int, {})
+        assert (exc.value.status, exc.value.code) == (400, "invalid-field")
+        assert "-bit integer>" in str(exc.value)
 
     # 4. Shared helpers handle huge ints without raising OverflowError
     assert finite_or_none(10 ** 308) == 10 ** 308
@@ -1911,11 +1937,18 @@ def test_real_numeric_validation_ieee754_parity_and_overflow() -> None:
     )
     assert norm is not None and (norm["min"], norm["max"], norm["step"]) == (None, None, None)
 
-    # 5. Integer target rules are completely unchanged
+    # 5. Integer target rules and exact int64 range checks above 2**53 are completely unchanged
     assert check_value("Engine", int_var, -(2 ** 63), {}) == -(2 ** 63)
     assert check_value("Engine", int_var, 2 ** 63 - 1, {}) == 2 ** 63 - 1
     assert check_value("Engine", int_var, 5.0, {}) == 5
-    for bad_int in (10 ** 308, -(10 ** 308), 2 ** 63, -(2 ** 63) - 1, 1e308, 1.5, float(2 ** 53 + 2)):
+    bounded_int_exact = {"name": "exact_int", "type": "integer", "min": -(2 ** 53), "max": 2 ** 53}
+    assert check_value("Engine", bounded_int_exact, 2 ** 53, {}) == 2 ** 53
+    assert check_value("Engine", bounded_int_exact, -(2 ** 53), {}) == -(2 ** 53)
+    for out_int in (2 ** 53 + 1, -(2 ** 53) - 1):
+        with pytest.raises(Rejected) as exc:
+            check_value("Engine", bounded_int_exact, out_int, {})
+        assert (exc.value.status, exc.value.code) == (400, "invalid-field"), out_int
+    for bad_int in (10 ** 308, -(10 ** 308), 10 ** 5000, 2 ** 63, -(2 ** 63) - 1, 1e308, 1.5, float(2 ** 53 + 2)):
         with pytest.raises(Rejected) as exc:
             check_value("Engine", int_var, bad_int, {})
         assert (exc.value.status, exc.value.code) == (400, "invalid-field"), bad_int

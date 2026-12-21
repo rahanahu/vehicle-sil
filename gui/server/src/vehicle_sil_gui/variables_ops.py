@@ -33,12 +33,18 @@ from .variables_state import (
 
 
 def check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | int | float | str:
-    """A value of the request as the variable's type takes it. Compared before any conversion: a whole number of
-    400 digits is out of range, not an overflow."""
+    """Validates and converts a write value for the variable's type before range checking.
+
+    Integers stay exact 64-bit ints; reals convert to finite IEEE-754 doubles (rejecting overflows cleanly)
+    before comparing against `min`/`max`, matching `Agent::check`.
+    """
     name, type_ = entry["name"], entry["type"]
 
     def bad(expected: str) -> Rejected:
-        shown = cut(repr(value), 60)
+        try:
+            shown = cut(repr(value), 60)
+        except ValueError:
+            shown = f"<{value.bit_length()}-bit integer>" if isinstance(value, int) else "<unrepresentable>"
         return Rejected(400, "invalid-field", f"{peer}'s {name} takes {expected}, not {shown}", detail)
 
     if type_ == "bool":
@@ -74,7 +80,7 @@ def check_value(peer: str, entry: dict, value: object, detail: dict) -> bool | i
         if real_value is None:
             raise bad("a number a double can hold")
         converted = real_value
-    if (low is not None and value < low) or (high is not None and value > high):
+    if (low is not None and converted < low) or (high is not None and converted > high):
         raise bad(f"a number from {'-inf' if low is None else format(low, 'g')} to "
                   f"{'inf' if high is None else format(high, 'g')}")
     return converted

@@ -43,7 +43,7 @@ MAX_OPEN = 512  # writes waiting for their result; the oldest are given up beyon
 PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z0-9_\-]*)+$")
 
 _Priority = int | tuple[int, int, int]
-_Entry = tuple[int, Any, str, str, object]
+_Entry = tuple[int, _Priority, str, str, object]
 _FINAL_STATES = frozenset({"applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown"})
 
 
