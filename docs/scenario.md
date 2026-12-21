@@ -182,6 +182,7 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `wait_until` | `wait_until: { <variable>: <condition>, ... }` | Waits until the condition holds. |
 | `expect` | `expect: { <variable>: <condition>, ... }` | Checks that the condition holds at the step's time. |
 | `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | Watches a CAN network for a matching J1939 or raw CAN message (and optional decoded signal expectations) within `within_ms`. See [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can). |
+| `parallel` | `parallel: { branches: [ { steps: [ ... ] }, ... ] }` | Runs fixed-duration branches from the same start time (see [Fixed-time parallel branches (`parallel`)](#fixed-time-parallel-branches-parallel)). |
 | `template` | `template: <path>` | Expands the steps of a scenario template file (`vehicle_sil_scenario_template: 2`). See [Step templates](#step-templates-template-vehicle_sil_scenario_template). |
 
 | Key that goes with an action | Actions | Meaning |
@@ -401,6 +402,37 @@ When `end_ms` is present:
 - **Exact settlement at `end_ms == last.at_ms`**: when the last step is a write at `end_ms`, the launcher drains and settles pending writes whose target ECU step is at or before `end_ms` at `P = end_ms` without advancing an extra controller step. If a misaligned ECU applies the write at a step after `end_ms`, the scenario waits until that write is settled so it never deadlocks.
 - **Interaction with `dither`**: `dither` writes continue on each ECU step while holding up to `end_ms`, and stop strictly before `end_ms` (no unjudged `dither` write is emitted at `t >= end_ms`). If a `dither` write that belongs to no step fails after all steps have already passed (between the last step and `end_ms`), the scenario fails at the scenario level with `scenario-write` (`over_at_ms` is recorded, while the already-decided steps keep their `passed` or `skipped` status).
 - **Interaction with `stop_at_ms`**: if `stop_at_ms < end_ms`, the simulation stops at `stop_at_ms` and the scenario becomes `incomplete` (exit code 5) even if all steps already passed, because `end_ms` was not reached. If `stop_at_ms >= end_ms` (including `stop_at_ms == end_ms` when all steps completed), the scenario passes.
+
+### Fixed-time parallel branches (`parallel`)
+
+A `parallel` step runs one or more `branches` starting from the same virtual time `G`. Within each branch, steps run sequentially using relative delays measured from that branch's previous planned end (`after_ms` or `after_steps`). The parent group's planned duration `L` is the longest branch end offset, and steps after the `parallel` block measure their relative delay from the planned join `G + L`.
+
+```yaml
+vehicle_sil_scenario: 2
+name: boom and arm
+steps:
+  - name: move both axes while toggling switch
+    parallel:
+      branches:
+        - steps:
+            - ramp:
+                Joystick.X: { from: 0, to: 100, over_ms: 1000 }
+                Joystick.Y: { from: 0, to: 80, over_ms: 3000 }
+        - steps:
+            - after_ms: 500
+              set: { Body.switch: true }
+            - after_ms: 1000
+              set: { Joystick.X: 0 }
+  - after_ms: 100
+    set: { Body.complete: true }
+```
+
+With 10 ms ECU periods and start time `0 ms`, `Joystick.X` writes 101 ramp points (`0..1000 ms`) plus `0` at `1500 ms`, `Joystick.Y` writes 301 ramp points (`0..3000 ms`), `Body.switch` writes `true` at `500 ms`, the planned join is `3000 ms`, and `Body.complete` writes `true` at `3100 ms` (405 writes total). Reversing the order of `branches` preserves the per-target write sequence and the planned join `G + L`.
+
+- **Structure and branch restrictions**: `parallel` accepts only `branches` (one or more entries), and each branch accepts only `steps` (one or more entries). The parent accepts optional `name`, `at_ms`, or `after_ms` (not `after_steps`). Inside branches, only fixed-length `set`, `ramp`, `wave`, and `template` calls that expand solely to those actions are allowed; `at_ms`, `wait_until`, `expect`, beside-`expect`, `expect_can`, `dither`, empty branches, and nested `parallel` are rejected even after template expansion. `Parameter` writes are allowed only when statically guaranteed to execute at Run absolute time `0` (never in dynamic `run_scenario`). Skipped leaves retain their known duration in `L` and do not participate in conflict checking; an all-skip group still holds its planned length `G + L` and finishes with status `skipped`.
+- **`after_steps` interaction**: each branch step may use `after_steps`, converted to a fixed delay (`n × P`) from that branch's previous planned end. Mixed target periods within a single step remain rejected; split them across separate branches when each target should advance by its own period. Following a `parallel` block with `after_steps: 1` (for example `Body.complete` on a 10 ms ECU after the `3000 ms` join above) requests `3010 ms` without waiting for earlier confirmation.
+- **Cross-branch conflict detection**: writes to the same real ECU input across *different* branches are rejected with `scenario-parallel-conflict` whenever their reflected ECU apply times `A(t)` can overlap (even if the written values are identical), using exact GCD lattice analysis for dynamic aligned origins (`Q = 0` or LCM) and post-wait origins (`Q = C`). For example, on a 10 ms ECU, `501 ms` and `509 ms` conflict at origin `0` (both reflect to `510 ms`), whereas shifting the parent by `after_ms: 5` reflects them to `510 ms` and `520 ms` and passes. In standalone `check --scenario-only`, syntax and known lengths are checked and reflection conflicts are reported as note `scenario-parallel-unverified` (not authorization to run).
+- **Planned join, confirmation, and post-failure continuation**: planned join `G + L` is distinct from write-application confirmation. When `Body.complete` at `3010 ms` is scheduled after a `3000 ms` ramp whose final write is rejected and only observed at `3010 ms`, `3010 ms` may already be issued (`unfinished`, `issued: true`) while an unissued `3020 ms` step remains `not_run` (`issued: false`). Upon the first confirmed failure, the scenario stops issuing new writes immediately and performs no extra diagnostic re-queries, automatic cancellation, retry, or rollback; the parent group, scenario, and Run are marked `failed`. In a live `serve` Run with `--allow-scenarios`, once the failed scenario ends and releases exclusion, manual writes and subsequent dynamic scenarios are allowed again, each judged under its own `scenario_id`, while the earlier failure and overall Run `FAILED` verdict remain. Because already-issued writes may still take effect later, use a fresh Run when full state isolation is required.
 
 ## Values that conditions see
 
@@ -1398,6 +1430,8 @@ The check lists every error; it does not stop at the first one. The exit code is
 | `scenario-template-file`, `scenario-template-cycle`, `scenario-template-depth`, `scenario-template-steps` | Error | A template file cannot be read or escapes the scenario directory (`scenario-template-file`), forms a cycle (`scenario-template-cycle`), exceeds nesting depth 16 (`scenario-template-depth`), or exceeds 10,000 expanded steps (`scenario-template-steps`). |
 | `scenario-variant` | Error | The scenario's `only` (or its intersection with `cases.<name>.only`) does not include the selected variant, a `cases.<name>.only` intersection is empty, or a name in `only` is not a variant of the configuration file. |
 | `scenario-time` | Error | `at_ms` is before the end of the previous step, `at_ms` comes after a wait step, `end_ms` is earlier than the earliest possible end of the steps, the durations of the steps add up to more than the time limit (1000000000000 ms), or `after_steps` has mixed target periods, an unknown target period, a sub-millisecond product `n × P` that is not an exact whole number of milliseconds, or a multiplication overflow (`n × P > 1000000000000 ms`). |
+| `scenario-parallel-conflict` | Error | Two writes to the same real ECU input in different branches of a `parallel` step reflect onto the same ECU step (confirmed conflict), or cannot be proven disjoint across possible start phases after a wait step. |
+| `scenario-parallel-unverified` | Note | In standalone scenario check (`check --scenario-only` without `simulation.yaml`), `parallel` cross-branch reflection conflicts, ECU periods, and real I/O mappings cannot be verified. Does not fail `--strict` and does not authorize execution; run `check <config> --scenario <file>` to verify. |
 | `scenario-after-steps-unverified` | Note | In standalone scenario check (`check --scenario-only` without `simulation.yaml`), `after_steps` cannot be converted because target ECU step periods are unknown without a configuration. Does not fail `--strict`; run `check <config> --scenario <file>` to verify periods and timing. |
 | `scenario-wave-undersampled`, `scenario-wave-duty` | Warning | A `wave` or `dither` is finer than the step of the target ECU (see [Waveforms finer than the ECU step](#waveforms-finer-than-the-ecu-step)). A `dither` with an amplitude below 0.5 on an integer input also gives `scenario-wave-undersampled` (see below). |
 | `scenario-wave-coarse`, `scenario-wave-not-checked` | Note | See the same section. |
@@ -1521,6 +1555,7 @@ Keys about the `dither`s:
 | `skipped_steps` | The number of skipped steps. The key is present only if there is at least 1. |
 | `unchecked_expects` | The number of `expect`s beside `ramp` and `wave` that were not checked. The key is present only if there is at least 1. |
 | `end_ms` | The scenario's top-level `end_ms` in virtual milliseconds (`null` if omitted). |
+| `parallel_groups[]` | Present only when the scenario contains `parallel` steps: one summary object per parent group (`group`, optional `name` / `file` / `call_stack`, `line`, `origin_ms`, `join_ms`, `status`). |
 | `steps[]` | The result of each step (next table). |
 | `case` | Present after `steps` only when a named case ran. |
 | `params[]` | Present after `steps` only when the scenario declares or uses parameters (`name`, `value`, `from`). |
@@ -1543,7 +1578,9 @@ Static `inputs[]` and `lines[]` are in `check.scenario` (not duplicated here), a
 | `expect_skipped` | Present only on a `ramp` or `wave` that ran with the `expect` beside it skipped: the reason it was skipped. |
 | `can_evidence` | Present only on a decided `expect_can` step (`passed` or `failed`): structured CAN/J1939 observation and decoded signal evidence (same object as `steps[].can_evidence` in [timeline.md](timeline.md#can-and-j1939-assertion-evidence-stepscan_evidence)). |
 | `call_stack` | Present only for steps expanded from templates: list of caller frames (`file`, `line`, `name`, `params`) from outermost to immediate caller. |
-| `failure` | Present only on a `failed` step in `run --json` (omitted on other statuses, not emitted in `scenario_step` events, and separate from `steps[].failed` in a `--timeline` file): self-contained structured failure detail `{ "at_ms", "code", "conditions", "writes" }`, populated even without `--timeline`. Each entry of `conditions[]` holds `variable`, `expected[]` (`{ "op", "value", "tolerance" }`, with `"value": null` and `"variable"` for variable-to-variable comparisons; empty `[]` for a pure availability condition), `actual`, `sample_ms`, optional `compared[]` (`{ "variable", "value", "sample_ms" }`), and—when the condition specifies `availability`—five additive availability fields (`expected_availability`, `actual_availability`, `availability_ms`, `availability_since_ms`, `availability_reason`; omitted when the condition has no `availability`). Each entry of `writes[]` holds `variable`, `at_ms`, `value`, `applied` (`true`, `false`, or `null`), and `reason` (string or `null`). On a failed `expect_can` step, `conditions` and `writes` are empty; inspect `can_evidence` and `message` for the CAN/J1939 details. |
+| `parallel` | Present only on leaves of a `parallel` step (omitted for sequential scenarios): `{ "group", "branch", "leaf" }` (1-based coordinates in source order). |
+| `issued` | Present only when the scenario contains `parallel` steps (omitted for sequential scenarios): `true` if at least one Hub write request was issued for the step (including immediate Busy/refusal; does not guarantee delivery, full issuance of split writes, or application), `false` otherwise. Missing `issued` in legacy results must not be interpreted as `false`. |
+| `failure` | Present only on a `failed` step in `run --json` (omitted on other statuses, not emitted in `scenario_step` events, and separate from `steps[].failed` in a `--timeline` file): self-contained structured failure detail `{ "at_ms", "code", "conditions", "writes" }`, populated even without `--timeline`. Each entry of `conditions[]` holds `variable`, `expected[]` (`{ "op", "value", "tolerance" }`, with `"value": null` and `"variable"` for variable-to-variable comparisons; empty `[]` for a pure availability condition), `actual`, `sample_ms`, optional `compared[]` (`{ "variable", "value", "sample_ms" }`), and—when the condition specifies `availability`—five additive availability fields (`expected_availability`, `actual_availability`, `availability_ms`, `availability_since_ms`, `availability_reason`; omitted when the condition has no `availability`). Each entry of `writes[]` holds `variable`, `at_ms`, `value`, `applied` (`true`, `false`, or `null`), and `reason` (string or `null`); in scenarios with `parallel` steps, it also includes `expected_apply_ms` and `actual_apply_ms` (preserving known apply facts even on timing mismatch). On a failed `expect_can` step, `conditions` and `writes` are empty; inspect `can_evidence` and `message` for the CAN/J1939 details. |
 
 | Step `status` | Meaning |
 |---|---|

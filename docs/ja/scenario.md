@@ -182,6 +182,7 @@ steps:
 | `wait_until` | `wait_until: { <変数>: <条件>, ... }` | 条件が成り立つまで待ちます。 |
 | `expect` | `expect: { <変数>: <条件>, ... }` | 手順の時刻に、条件が成り立つことを確認します。 |
 | `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | CAN ネットワークを監視し、`within_ms` の間に一致する J1939 または Raw CAN メッセージ（および任意のデコード済み信号の期待値）を確認します。[CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can)を参照。 |
+| `parallel` | `parallel: { branches: [ { steps: [ ... ] }, ... ] }` | 固定長の枝を同じ開始時刻から同時に実行します（[固定時間の並列枝（`parallel`）](#固定時間の並列枝parallel)を参照）。 |
 | `template` | `template: <パス>` | シナリオテンプレートファイル（`vehicle_sil_scenario_template: 2`）の手順を展開します。[手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)にあります。 |
 
 | 動作と一緒に書くキー | 書ける動作 | 意味 |
@@ -401,6 +402,37 @@ PYTHONPATH=python python3 -S examples/first_cycle_recovery/check_first_active_sa
 - **`end_ms == last.at_ms` での確定**: 最後の手順が `end_ms` の時刻への書き込みであるときは、対象の ECU ステップが `end_ms` 以前である未確定の書き込みを `P = end_ms` で確定させ、余分な 1 タイムステップを進めずに終了します。ECU のステップ幅が合わず `end_ms` より後のステップで反映される場合は、その書き込みが確定するまで待つためデッドロックしません。
 - **`dither` との関係**: `end_ms` まで進める間も各 ECU ステップで `dither` の書き込みを続け、`end_ms` より前で止めます（`t >= end_ms` には未判定の `dither` 書き込みを出しません）。全手順の成功後、`end_ms` までの間に手順に属さない `dither` の書き込みが失敗した場合は、決定済みの手順の `passed` / `skipped` を書き換えずにシナリオ全体の失敗（`scenario-write`、`over_at_ms` を記録）になります。
 - **`stop_at_ms` との関係**: `stop_at_ms < end_ms` のときは、手順がすべて成功していても `end_ms` に達する前に `stop_at_ms` で止まるため、シナリオは `incomplete`（終了コード 5）になります。`stop_at_ms >= end_ms`（`stop_at_ms == end_ms` で全手順完了時を含む）のときは成功します。
+
+### 固定時間の並列枝（`parallel`）
+
+`parallel` 手順は、1 本以上の `branches` を同じ仮想時刻 `G` から開始します。各枝の手順は、その枝の直前の予定終了時刻からの相対遅延（`after_ms` または `after_steps`）で順に進みます。親の予定長 `L` は最長枝の終了オフセットであり、後続手順の相対遅延は予定合流時刻 `G + L` を基準にします。
+
+```yaml
+vehicle_sil_scenario: 2
+name: ブームとアームを動かしながらスイッチを入れる
+steps:
+  - name: move both axes while toggling switch
+    parallel:
+      branches:
+        - steps:
+            - ramp:
+                Joystick.X: { from: 0, to: 100, over_ms: 1000 }
+                Joystick.Y: { from: 0, to: 80, over_ms: 3000 }
+        - steps:
+            - after_ms: 500
+              set: { Body.switch: true }
+            - after_ms: 1000
+              set: { Joystick.X: 0 }
+  - after_ms: 100
+    set: { Body.complete: true }
+```
+
+全対象が 10 ms 周期・開始時刻 `0 ms` のとき、`Joystick.X` はランプ 101 回（`0..1000 ms`）＋ `1500 ms` の `0`、`Joystick.Y` はランプ 301 回（`0..3000 ms`）、`Body.switch` は `500 ms` に `true`、予定合流は `3000 ms`、`Body.complete` は `3100 ms` に `true`（計 405 回）になります。`branches` の記載順を入れ替えても、対象別の書き込み列と予定合流時刻 `G + L` は変わりません。
+
+- **構文と枝の制限**: `parallel` の直下は `branches` のみ（1 枝以上）、各枝は `steps` のみ（1 手順以上）を許可します。親には任意の `name`、`at_ms`、`after_ms` を指定できます（`after_steps` は不可）。枝内では固定長の `set`、`ramp`、`wave`、およびこれらだけに展開される `template` 呼び出しのみ許可し、`at_ms`、`wait_until`、`expect`、併記 `expect`、`expect_can`、`dither`、空枝、入れ子の `parallel` はテンプレート展開後も拒否します。`Parameter` への書き込みは静的な Run 絶対時刻 `0` と証明できる場合のみ許可します（動的 `run_scenario` では拒否）。スキップされた手順も既知長を `L` に残し競合判定から除外されます。全手順スキップのグループも予定長 `G + L` を保持し、`skipped` で終了します。
+- **`after_steps` との関係**: 枝内の手順にも `after_steps` を指定でき、その枝の直前の予定終了時刻からの固定遅延（`n × P`）に変換されます。1 手順内での混在周期は拒否されるため、周期ごとに異なる遅れにする場合は別枝へ分けてください。`parallel` の直後に `after_steps: 1` を置く場合（上記 10 ms 周期 ECU の `Body.complete` など）は、先行確認を待たず `3010 ms` を要求します。
+- **枝間の競合検出**: 異なる枝から同じ実 ECU 入力への書き込みが、実効周期での反映時刻 `A(t)` 上で重なり得る場合は、同じ値であっても `scenario-parallel-conflict` で拒否します（動的開始や `wait_until` 後の起点位相も GCD 格子で検査）。たとえば 10 ms 周期の `501 ms` と `509 ms` は起点 `0` ではどちらも `510 ms` へ反映されるため拒否され、親に `after_ms: 5` を付けると `510 ms` と `520 ms` に分かれて許可されます。設定ファイルなしの `check --scenario-only` では構文と既知長のみを検証し、未照合の競合・周期・実 I/O を注記 `scenario-parallel-unverified` として報告します（実行許可には使えません）。
+- **予定合流・適用確認・失敗後の続行**: 予定合流 `G + L` と適用確認は別です。たとえば `3000 ms` の終端拒否が `3010 ms` で判明した時点で、後続の `3010 ms` は既に発行済みで確認不能なら `unfinished`（`issued: true`）、未発行の `3020 ms` は `not_run`（`issued: false`）になります。最初の確定失敗で当該試験の新規発行を止め、診断のためだけの追加照会・自動取消・再送・状態復元は行わず、親・シナリオ・Run を `failed` にします。`--allow-scenarios` の `serve` 実行では、失敗した試験の終了と排他解除を確認できれば、手動書き込みや次の動的試験を続行できます（各試験を個別の `scenario_id` で判定し、先の失敗と Run 全体の `FAILED` は残ります）。既発行入力が後から反映され得るため、状態独立な再試験には新しい Run を使用してください。
 
 ## 値の見え方
 
@@ -1398,6 +1430,8 @@ failed: 5 errors, 0 warnings, 0 notes
 | `scenario-template-file`、`scenario-template-cycle`、`scenario-template-depth`、`scenario-template-steps` | エラー | テンプレートファイルが読めないかシナリオディレクトリ外へ出る（`scenario-template-file`）、循環呼び出しになる（`scenario-template-cycle`）、入れ子深さ 16 を超える（`scenario-template-depth`）、または展開後の手順数が 10,000 を超える（`scenario-template-steps`）。 |
 | `scenario-variant` | エラー | シナリオの `only`（または `cases.<名前>.only` との積集合）に選んだ機種がない、`cases.<名前>.only` との積集合が空、または `only` の名前が設定ファイルの機種にない。 |
 | `scenario-time` | エラー | `at_ms` が前の手順の終わりより前、待つ手順より後ろに `at_ms` がある、`end_ms` が手順の終わりうる最も早い時刻より前、手順の時間を合計すると時刻の上限（1000000000000 ms）を超える、または `after_steps` で対象周期の混在・周期不明・整数ミリ秒へ変換できない `n × P`・乗算オーバーフロー（`n × P > 1000000000000 ms`）がある。 |
+| `scenario-parallel-conflict` | エラー | `parallel` の異なる枝から同じ実 ECU 入力への書き込みが同一の ECU ステップに反映される（確定競合）、または待つ手順の後の開始位相によって重なりを否定できない。 |
+| `scenario-parallel-unverified` | 注記 | 設定ファイルなしの `check --scenario-only` で、`parallel` の枝間競合・ECU 周期・実 I/O 対応を検証できない。`--strict` では失敗せず実行許可にもならないため、`check <config> --scenario <file>` を実行する。 |
 | `scenario-after-steps-unverified` | 注記 | 設定ファイルなしの単独照合（`check --scenario-only`）では対象 ECU の周期が不明なため、`after_steps` をミリ秒遅延へ変換せず未照合として報告する。`--strict` では失敗しない。周期と時刻の検証には `check <config> --scenario <file>` を実行する。 |
 | `scenario-wave-undersampled`、`scenario-wave-duty` | 警告 | `wave` か `dither` が相手の ECU のステップより細かい（[ECU のステップより細かい波形](#ecu-のステップより細かい波形)）。integer の入力に、振幅が 0.5 より小さい `dither` も `scenario-wave-undersampled` です（下）。 |
 | `scenario-wave-coarse`、`scenario-wave-not-checked` | 注記 | 同じ節にあります。 |
@@ -1521,6 +1555,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `skipped_steps` | スキップした手順の数です（1 つ以上あるときだけ、このキーがあります）。 |
 | `unchecked_expects` | 確認しなかった、`ramp` と `wave` の横の `expect` の数です（1 つ以上あるときだけ、このキーがあります）。 |
 | `end_ms` | シナリオ最上位の `end_ms`（仮想ミリ秒、省略時は `null`）。 |
+| `parallel_groups[]` | シナリオに `parallel` 手順があるときだけ出力。親ごとの要約オブジェクトの配列（`group`、任意の `name` / `file` / `call_stack`、`line`、`origin_ms`、`join_ms`、`status`）。 |
 | `steps[]` | 手順ごとの結果です（次の表）。 |
 | `case` | 名前付きケースを実行したときだけ `steps` の後ろに入ります。 |
 | `params[]` | シナリオがパラメーターを宣言または使用したときだけ `steps` の後ろに入ります（`name`、`value`、`from`）。 |
@@ -1543,7 +1578,9 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `expect_skipped` | 横の `expect` をスキップして動かした `ramp` と `wave` にだけあり、スキップした理由です。 |
 | `can_evidence` | 結果が決まった `expect_can` 手順（`passed` または `failed`）にだけあり、CAN・J1939 の観測情報と信号ごとのデコード証拠を持ちます（[timeline.md](timeline.md#canj1939-アサーションの証拠stepscan_evidence) の `steps[].can_evidence` と同じ構造）。 |
 | `call_stack` | テンプレートから展開された手順にだけあり、呼び出し元から直近の呼び出しまでのフレーム（`file`、`line`、`name`、`params`）の配列です。 |
-| `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`、状態単独条件では空配列 `[]`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）、および条件が `availability` を指定しているときの 5 つの追加フィールド（`expected_availability`、`actual_availability`、`availability_ms`、`availability_since_ms`、`availability_reason`。`availability` 指定のない条件では省略）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ちます。失敗した `expect_can` 手順では `conditions` と `writes` が空配列になり、CAN・J1939 の詳細は `can_evidence` と `message` に入ります。 |
+| `parallel` | `parallel` 手順内の葉にだけ出力（逐次シナリオでは省略）。原文順の 1 始まり座標 `{ "group", "branch", "leaf" }` です。 |
+| `issued` | `parallel` 手順を含むシナリオでだけ出力（逐次シナリオでは省略）。Hub に 1 件以上の書き込み要求を発行したかを表します（即時 Busy/拒否を含み、配送・分割書き込みの全件発行・適用は保証しません）。旧結果で欄が欠落していても未発行とはみなしません。 |
+| `failure` | `run --json` で `failed` になった手順にだけ入ります（他の状態では省略され、`scenario_step` イベントにも出ません。`--timeline` ファイルの `steps[].failed` とは別です）。`--timeline` 未指定時でも自己完結な構造化失敗詳細 `{ "at_ms", "code", "conditions", "writes" }` を持ちます。`conditions[]` の各要素は `variable`、`expected[]`（`{ "op", "value", "tolerance" }`、変数間比較では `"value": null` と `"variable"`、状態単独条件では空配列 `[]`）、`actual`、`sample_ms`、任意の `compared[]`（`{ "variable", "value", "sample_ms" }`）、および条件が `availability` を指定しているときの 5 つの追加フィールド（`expected_availability`、`actual_availability`、`availability_ms`、`availability_since_ms`、`availability_reason`。`availability` 指定のない条件では省略）を持ちます。`writes[]` の各要素は `variable`、`at_ms`、`value`、`applied`（`true`、`false`、または `null`）、`reason`（文字列または `null`）を持ち、`parallel` を含むシナリオでは `expected_apply_ms` と `actual_apply_ms` も含みます（時刻不一致でも適用済みの事実を保持）。失敗した `expect_can` 手順では `conditions` と `writes` が空配列になり、CAN・J1939 の詳細は `can_evidence` と `message` に入ります。 |
 
 | 手順の `status` | 意味 |
 |---|---|
