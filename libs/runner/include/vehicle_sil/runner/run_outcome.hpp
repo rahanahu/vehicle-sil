@@ -122,6 +122,16 @@ enum class ControlLink
 /// "version_mismatch", "not_offered").
 [[nodiscard]] const char* control_link_name(ControlLink link);
 
+/// Requested every-step sampling (`--sample-every-step`) was not satisfied by the connected
+/// agent's reported PeerInfo `step` and `sample_period`.
+struct SampleEveryStepMismatch
+{
+    SimDuration sample_period{}; ///< PeerInfo::sample_period (> 0)
+    SimDuration step{};          ///< PeerInfo::step (0 if unspecified/real-time)
+
+    friend bool operator==(const SampleEveryStepMismatch&, const SampleEveryStepMismatch&) = default;
+};
+
 /// What happened to one participant (in the order of the configuration).
 struct ParticipantRun
 {
@@ -176,6 +186,9 @@ struct ParticipantRun
     /// Connected: the mappings of its entry's variables that do not fit what its agent announced
     /// (control::PeerInfo::map_problems); they were not applied.
     std::vector<std::string> variable_map_problems{};
+    /// Connected: set when every-step sampling (`--sample-every-step`) was requested for this
+    /// participant, but PeerInfo reported `sample_period > 0 && (step <= 0 || sample_period > step)`.
+    std::optional<SampleEveryStepMismatch> sample_every_step_mismatch{};
     /// NoHello: its hello did arrive, but its agent did not answer that it receives commands.
     bool control_hello_seen = false;
     /// VersionMismatch: the version of the messages its agent speaks.

@@ -114,6 +114,12 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
     set_tests_properties(control_server.serve_unit PROPERTIES
       LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
       ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python")
+    add_test(NAME control_server.startup_preparation_unit
+             COMMAND "${_control_python}" -m unittest -v test_startup_preparation_unit
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(control_server.startup_preparation_unit PROPERTIES
+      LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
+      ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;VEHICLE_SIL_CONTROL_STUBS=${_stubs};VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
     set(_cli_live_can_env
         "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
         "VEHICLE_SIL_CONTROL_STUBS=${_stubs}")
@@ -126,12 +132,22 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
     set_tests_properties(control_server.cli_live_can_unit PROPERTIES
       LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
       ENVIRONMENT "${_cli_live_can_env}")
+    set(_serve_client_env
+        "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
+        "VEHICLE_SIL_CONTROL_STUBS=${_stubs}"
+        "VEHICLE_SIL_LAUNCH_EXE=$<TARGET_FILE:vehicle_sil_launch>"
+        "VEHICLE_SIL_EXAMPLE_DIR=${_example_dir}"
+        "VEHICLE_SIL_LAUNCH_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/serve_client_scratch"
+        "VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
+    if("${VEHICLE_SIL_SANITIZERS}" STREQUAL "")
+      list(APPEND _serve_client_env "VEHICLE_SIL_CAN_LOG_LIB=$<TARGET_FILE:vehicle_sil_can_log_c>")
+    endif()
     add_test(NAME control_server.serve_client
              COMMAND "${_control_python}" -m unittest -v test_serve_client
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(control_server.serve_client PROPERTIES
       LABELS "control;control_server;python;launch;integration" TIMEOUT ${_control_launcher_timeout} ${_vehicle_sil_tsan_processors} COST 12
-      ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;VEHICLE_SIL_CONTROL_STUBS=${_stubs};VEHICLE_SIL_LAUNCH_EXE=$<TARGET_FILE:vehicle_sil_launch>;VEHICLE_SIL_EXAMPLE_DIR=${_example_dir};VEHICLE_SIL_LAUNCH_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/serve_client_scratch;VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
+      ENVIRONMENT "${_serve_client_env}")
     add_test(NAME control_server.example_write_before_start
              COMMAND "${_control_python}" "${PROJECT_SOURCE_DIR}/examples/launch_control/write_before_start.py"
                      --launch $<TARGET_FILE:vehicle_sil_launch> $<TARGET_FILE_DIR:vehicle_sil_engine_ecu>/../simulation.yaml)

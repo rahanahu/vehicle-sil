@@ -128,3 +128,133 @@ void scenario_samples(const Options& o)
     fs::remove(dir / "test-ecu-own-sample-period");
     fs::remove(dir / "test-ecu-step-ms");
 }
+
+void free_run_samples(const Options& o)
+{
+    // Free-run `samples` selection end-to-end:
+    // - Fast & Other (required, 1ms step, 10ms sample_period), Off (disabled),
+    //   Raw (describe: false, required: false), Legacy (lacking sample-every-step feature).
+    const std::string simYaml =
+        "vehicle_sil_simulation: 3\n"
+        "# run-option --stop-at-ms 50\n"
+        "networks: []\n"
+        "participants:\n"
+        "  - name: Fast\n"
+        "    command: [" + ecu(o) + "]\n"
+        "  - name: Other\n"
+        "    command: [" + ecu(o) + "]\n"
+        "  - name: Off\n"
+        "    command: [" + ecu(o) + "]\n"
+        "    enabled: false\n"
+        "  - name: Raw\n"
+        "    command: [" + helper(o) + ", --uri, \"{registry_uri}\"]\n"
+        "    describe: false\n"
+        "    required: false\n"
+        "  - name: Legacy\n"
+        "    command: [" + ecu(o) + "]\n";
+    const fs::path dir = scenario_dir(
+        o, simYaml,
+        {{"Fast", "sample-ms 10 scenario-variables"},
+         {"Other", "sample-ms 10 scenario-variables"},
+         {"Legacy", "sample-ms 10 scenario-variables"}});
+    write_file(dir / "test-ecu-step-ms", "1\n");
+    write_file(dir / "test-ecu-old", "Legacy\n");
+    fs::remove(dir / "test-ecu-own-sample-period");
+
+    const auto starting_line = [](const std::string& stderr_text, const std::string& name) -> std::string {
+        const std::string prefix = "[vehicle_sil_launch] starting " + name + ": ";
+        const std::size_t pos = stderr_text.find(prefix);
+        if (pos == std::string::npos)
+        {
+            return {};
+        }
+        const std::size_t end = stderr_text.find('\n', pos);
+        return end == std::string::npos ? stderr_text.substr(pos) : stderr_text.substr(pos, end - pos);
+    };
+
+    // Baseline (omitted samples): neither Fast nor Other gets --sample-every-step.
+    const Captured baseline = launch(o, {"run", "sim.yaml", "--disable", "Legacy", "--json"}, dir);
+    expect_code(baseline, 0, "baseline free-run without samples");
+    const std::string baseErr = lf(baseline.standard_error);
+    require(!contains(starting_line(baseErr, "Fast"), "--sample-every-step") &&
+                !contains(starting_line(baseErr, "Other"), "--sample-every-step"),
+            "baseline must not pass --sample-every-step:\n" + baseErr);
+    require(contains(lf(baseline.standard_output), "\"time_step_ms\": 1,"),
+            "baseline time_step_ms is 1:\n" + lf(baseline.standard_output));
+
+    // 1. Explicit list ["Fast"]: only Fast gets --sample-every-step; time_step_ms unchanged; no mismatch warning.
+    write_file(dir / "req_fast.json", R"({"vehicle_sil_run_request": 1, "samples": ["Fast"]})");
+    const Captured onlyFast = launch(o, {"run", "--request", "req_fast.json", "sim.yaml", "--disable", "Legacy", "--json"}, dir);
+    expect_code(onlyFast, 0, "free-run with samples: [Fast]");
+    const std::string fastErr = lf(onlyFast.standard_error);
+    const std::string fastOut = lf(onlyFast.standard_output);
+    require(contains(starting_line(fastErr, "Fast"), "--sample-every-step") &&
+                !contains(starting_line(fastErr, "Other"), "--sample-every-step"),
+            "only Fast gets --sample-every-step:\n" + fastErr);
+    require(contains(fastOut, "\"time_step_ms\": 1,") && !contains(fastOut, "sample-every-step-mismatch"),
+            "time_step_ms unchanged and no mismatch:\n" + fastOut);
+
+    // 2. "every_step": selects Fast and Other without promoting optional Raw to required.
+    write_file(dir / "req_all.json", R"({"vehicle_sil_run_request": 1, "samples": "every_step"})");
+    const Captured allRun = launch(o, {"run", "--request", "req_all.json", "sim.yaml", "--disable", "Legacy", "--json"}, dir);
+    expect_code(allRun, 0, "free-run with samples: every_step");
+    const std::string allErr = lf(allRun.standard_error);
+    const std::string allOut = lf(allRun.standard_output);
+    require(contains(starting_line(allErr, "Fast"), "--sample-every-step") &&
+                contains(starting_line(allErr, "Other"), "--sample-every-step") &&
+                !contains(starting_line(allErr, "Raw"), "--sample-every-step"),
+            "every_step selects all enabled described supporting ECUs:\n" + allErr);
+    require(contains(allOut, "\"name\": \"Raw\",\n      \"required\": false,") &&
+                contains(allOut, "\"time_step_ms\": 1,") && !contains(allOut, "sample-every-step-mismatch"),
+            "Raw stays required: false and time_step_ms unchanged:\n" + allOut);
+
+    // 3. Union with --record + --timeline: samples=["Fast"] + --record Other.level --timeline tl.json -> BOTH get it!
+    const Captured unionRun = launch(
+        o,
+        {"run", "--request", "req_fast.json", "sim.yaml", "--disable", "Legacy", "--record", "Other.level",
+         "--timeline", "tl.json", "--json"},
+        dir);
+    expect_code(unionRun, 0, "union of samples: [Fast] and --record Other.level --timeline");
+    const std::string unionErr = lf(unionRun.standard_error);
+    require(contains(starting_line(unionErr, "Fast"), "--sample-every-step") &&
+                contains(starting_line(unionErr, "Other"), "--sample-every-step"),
+            "union of samples and --record + --timeline:\n" + unionErr);
+
+    // 4. Pre-run rejections: empty list, static scenario + samples, unknown, disabled, describe: false, unsupported.
+    write_file(dir / "req_empty.json", R"({"vehicle_sil_run_request": 1, "samples": []})");
+    expect_code(launch(o, {"check", "--request", "req_empty.json", "sim.yaml", "--json"}, dir), 4, "samples empty list");
+
+    write_file(dir / "s.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 0\n    set: { Fast.level: 1 }\n");
+    expect_code(launch(o, {"check", "--request", "req_fast.json", "--scenario", "s.yaml", "sim.yaml", "--json"}, dir),
+                4, "samples + static scenario");
+
+    const auto expect_check_error = [&](const std::string& filename, const std::string& json_body,
+                                        const std::string& expected_code, const std::string& what) {
+        write_file(dir / filename, json_body);
+        const Captured res = launch(o, {"check", "--request", filename, "sim.yaml", "--json"}, dir);
+        expect_code(res, 1, what);
+        require(contains(lf(res.standard_output), "\"code\": \"" + expected_code + "\""),
+                what + " expected " + expected_code + ":\n" + lf(res.standard_output));
+    };
+    expect_check_error("req_unknown.json", R"({"vehicle_sil_run_request": 1, "samples": ["NoSuchEcu"]})",
+                       "samples-unknown-participant", "unknown ECU in samples");
+    expect_check_error("req_disabled.json", R"({"vehicle_sil_run_request": 1, "samples": ["Off"]})",
+                       "samples-disabled-participant", "disabled ECU in samples");
+    expect_check_error("req_nodescribe.json", R"({"vehicle_sil_run_request": 1, "samples": ["Raw"]})",
+                       "samples-unsupported-participant", "describe:false ECU in samples");
+    expect_check_error("req_legacy.json", R"({"vehicle_sil_run_request": 1, "samples": ["Legacy"]})",
+                       "samples-unsupported-participant", "unsupported ECU lacking sample-every-step");
+
+    // 5. Effective PeerInfo mismatch warning when ECU ignores --sample-every-step in a free-run.
+    write_file(dir / "test-ecu-own-sample-period", "\n");
+    const Captured mismatch = launch(o, {"run", "--request", "req_fast.json", "sim.yaml", "--disable", "Legacy", "--json"}, dir);
+    expect_code(mismatch, 0, "free-run mismatch emits warning (exit 0 without --strict)");
+    require(contains(lf(mismatch.standard_output), "\"code\": \"sample-every-step-mismatch\"") &&
+                contains(lf(mismatch.standard_output), "\"severity\": \"warning\"") &&
+                contains(lf(mismatch.standard_error), "sample_period=10 ms with step=1 ms"),
+            "mismatch warning and stderr diagnostic:\n" + lf(mismatch.standard_output) + lf(mismatch.standard_error));
+
+    fs::remove(dir / "test-ecu-own-sample-period");
+    fs::remove(dir / "test-ecu-old");
+    fs::remove(dir / "test-ecu-step-ms");
+}

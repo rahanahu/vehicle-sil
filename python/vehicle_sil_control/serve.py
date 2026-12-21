@@ -31,7 +31,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 from .protocol import (
     MAX_COMMAND_ID,
@@ -56,6 +56,7 @@ from .protocol import (
     validate_ms_or_sim_time,
     validate_name_sequence,
     validate_record_after_fail_ms,
+    validate_samples,
     write_request_file,
     write_scenario_file,
 )
@@ -214,6 +215,7 @@ def _build_run_intent(
     late_tolerance_ms: Optional[Union[int, SimTime]] = None,
     after_scenario: Optional[str] = None,
     allow_scenarios: Optional[bool] = None,
+    samples: Optional[Union[Literal["every_step"], Sequence[str]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Validates execution-condition arguments and builds the inline `intent` dict (or `None`)."""
     disable_list = validate_name_sequence(disable, "disable")
@@ -241,6 +243,7 @@ def _build_run_intent(
                 late_tolerance_ms,
                 after_scenario,
                 allow_scenarios,
+                samples,
                 record_after_fail_ms,
                 record_events,
                 record_can,
@@ -263,6 +266,8 @@ def _build_run_intent(
             scenario=intent_dict.get("scenario"),
             allow_scenarios=bool(intent_dict.get("allow_scenarios")),
         )
+        if "samples" in intent_dict:
+            intent_dict["samples"] = validate_samples(intent_dict["samples"], "samples")
         return intent_dict
     if not has_kwargs:
         return None
@@ -339,6 +344,8 @@ def _build_run_intent(
         if not isinstance(allow_scenarios, bool):
             raise TypeError("allow_scenarios must be a bool")
         intent_dict["allow_scenarios"] = allow_scenarios
+    if samples is not None:
+        intent_dict["samples"] = validate_samples(samples, "samples")
     return intent_dict
 
 
@@ -781,6 +788,9 @@ class RunHandle:
         self.launcher_ends: Optional[bool] = None
         self._requested_timeline_raw: Optional[str] = None
         self._requested_timeline_abs: Optional[str] = None
+        self._start_paused: bool = False
+        self._initial_prep_done: bool = False
+        self._startup_cancels: List[Callable[[], None]] = []
 
     @property
     def id(self) -> str:
@@ -1063,9 +1073,15 @@ class RunHandle:
         timeout_val, deadline = _make_deadline(timeout)
         return self._wait_scenario_until(scenario_id, deadline=deadline, timeout_label=timeout_val)
 
-    def wait_for_event(self, event: str, timeout: float = 60.0, after: Optional[Mapping] = None, **keys) -> dict:
-        """The first event of this run named `event` whose keys have the values in `keys`."""
-        timeout_val, deadline = _make_deadline(timeout)
+    def _wait_for_event_until(
+        self,
+        event: str,
+        *,
+        deadline: float,
+        timeout_label: float,
+        after: Optional[Mapping] = None,
+        **keys,
+    ) -> dict:
         after_seq = -1 if after is None else after["seq"]
         with self._serve._changed:
             while True:
@@ -1087,24 +1103,107 @@ class RunHandle:
                 left = _remaining(deadline)
                 if left <= 0:
                     raise ServeError(
-                        f"run {self._id}: no {event} event{keys_suffix} within {timeout_val} s",
+                        f"run {self._id}: no {event} event{keys_suffix} within {timeout_label} s",
                         reason=REASON_TIMEOUT,
                     )
                 self._serve._changed.wait(_wait_arg(left))
+
+    def wait_for_event(self, event: str, timeout: float = 60.0, after: Optional[Mapping] = None, **keys) -> dict:
+        """The first event of this run named `event` whose keys have the values in `keys`."""
+        timeout_val, deadline = _make_deadline(timeout)
+        return self._wait_for_event_until(
+            event,
+            deadline=deadline,
+            timeout_label=timeout_val,
+            after=after,
+            **keys,
+        )
+
+    def _startup_run_ended_reason_locked(self) -> Optional[str]:
+        if self._result_event is not None:
+            return f"run {self._id} ended ({_why(self._result_event)})"
+        if self._serve._ended:
+            return f"vehicle_sil_launch serve ended{self._serve._exit_context_locked()}"
+        return None
+
+    def _startup_run_ended_reason(self) -> Optional[str]:
+        with self._serve._changed:
+            return self._startup_run_ended_reason_locked()
+
+    def _register_startup_cancel(self, cancel_fn: Callable[[], None]) -> Callable[[], None]:
+        already_ended = False
+        with self._serve._changed:
+            if self._result_event is not None or self._serve._ended:
+                already_ended = True
+            else:
+                self._startup_cancels.append(cancel_fn)
+        if already_ended:
+            try:
+                cancel_fn()
+            except Exception:
+                pass
+            return lambda: None
+
+        def _unregister() -> None:
+            with self._serve._changed:
+                try:
+                    self._startup_cancels.remove(cancel_fn)
+                except ValueError:
+                    pass
+
+        return _unregister
 
     @property
     def address(self) -> str:
         """Where this run's Control Server listens (waits for the `control_server` event)."""
         return self.wait_for_event("control_server")["address"]
 
-    def control(self, **options: Any) -> "Control":
-        """Connect a gRPC `Control` client bound to this run (`run=self.id`)."""
+    def control(self, *, timeout: Optional[float] = None, **options: Any) -> "Control":
+        """Connect a prepared gRPC `Control` client bound to this run (`run=self.id`).
+
+        Uses one shared monotonic deadline (`timeout`, default 60.0 s) across waiting for the
+        `control_server` event, Ping protocol/release/run verification, and a single short-lived
+        Watch that confirms `StartCatalog`, `initial_done`, live matching `PeerInfo` definitions,
+        and (on the first `control()` of a `start_paused=True` run) actual initial pre-step-0
+        holding. On any failure or timeout, the newly created channel is closed before raising.
+        """
         if "run" in options:
             raise TypeError("control() binds to this run itself: do not pass run=...")
-        addr = self.address
+        self._serve._check_not_reader_thread("RunHandle.control()")
+        prep_timeout = 60.0 if timeout is None else timeout
+        timeout_val, deadline = _make_deadline(prep_timeout)
+        ev = self._wait_for_event_until("control_server", deadline=deadline, timeout_label=timeout_val)
+        addr = ev["address"]
+        with self._serve._changed:
+            ended_reason = self._startup_run_ended_reason_locked()
+            require_initial_hold = self._start_paused and not self._initial_prep_done
+        if ended_reason is not None:
+            raise ServeError(f"run {self._id} ended before control startup preparation: {ended_reason}")
         from .client import Control
 
-        return Control(addr, run=self._id, **options)
+        ctrl_options = dict(options)
+        if timeout is not None and not math.isinf(timeout_val) and timeout_val > 0:
+            ctrl_options["timeout"] = timeout_val
+        ctrl = Control(addr, run=self._id, **ctrl_options)
+        try:
+            ctrl._prepare_startup(
+                deadline=deadline,
+                timeout_label=timeout_val,
+                require_initial_hold=require_initial_hold,
+                check_run_ended=self._startup_run_ended_reason,
+                register_cancel=self._register_startup_cancel,
+            )
+            with self._serve._changed:
+                ended_reason = self._startup_run_ended_reason_locked()
+                if ended_reason is not None:
+                    raise ServeError(
+                        f"run {self._id} ended during control startup preparation: {ended_reason}"
+                    )
+                self._initial_prep_done = True
+            return ctrl
+        except BaseException:
+            ctrl.close()
+            raise
 
     def timeline(self) -> "Timeline":
         """Load and verify the recorded `Timeline` attributed to this run.
@@ -1983,6 +2082,7 @@ class Serve:
                 self._on_event(cb_event)
             except Exception:
                 sys.excepthook(*sys.exc_info())
+        startup_cancels: List[Callable[[], None]] = []
         with self._changed:
             etype = event.get("event")
             run_id = event.get("run")
@@ -2154,9 +2254,17 @@ class Serve:
                     handle.launcher_ends = event.get("launcher_ends")
                     if isinstance(handle.status, dict):
                         self._latest_status = handle.status
+                    if handle._startup_cancels:
+                        startup_cancels.extend(handle._startup_cancels)
+                        handle._startup_cancels.clear()
                     self._active_run = None
                 handle = None
             self._changed.notify_all()
+        for cancel_fn in startup_cancels:
+            try:
+                cancel_fn()
+            except Exception:
+                pass
 
     def _read(self) -> None:
         try:
@@ -2186,13 +2294,23 @@ class Serve:
         finally:
             if self._stderr_reader is not None:
                 self._stderr_reader.join(0.2)
+            startup_cancels: List[Callable[[], None]] = []
             with self._changed:
                 active = self._active_run
-                if active is not None and active._result_event is None:
-                    self._unreported_reap_errors.setdefault(active._id, None)
+                if active is not None:
+                    if active._result_event is None:
+                        self._unreported_reap_errors.setdefault(active._id, None)
+                    if active._startup_cancels:
+                        startup_cancels.extend(active._startup_cancels)
+                        active._startup_cancels.clear()
                 self._active_run = None
                 self._ended = True
                 self._changed.notify_all()
+            for cancel_fn in startup_cancels:
+                try:
+                    cancel_fn()
+                except Exception:
+                    pass
 
     def _read_stderr(self) -> None:
         try:
@@ -2786,6 +2904,27 @@ class Serve:
                 if self._pending.get(cmd_id) is slot:
                     self._pending.pop(cmd_id, None)
 
+    def _detect_start_paused(
+        self,
+        *,
+        request: Optional[Union[str, os.PathLike]],
+        intent_dict: Optional[Mapping[str, Any]],
+    ) -> bool:
+        if intent_dict is not None:
+            return intent_dict.get("start_paused") is True
+        if request is not None:
+            try:
+                raw_req = os.fspath(request)
+                if isinstance(raw_req, str) and raw_req and "\x00" not in raw_req:
+                    req_path = self._resolve_child_path(raw_req)
+                    with open(req_path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    if isinstance(data, Mapping):
+                        return data.get("start_paused") is True
+            except (OSError, ValueError, TypeError):
+                pass
+        return False
+
     def start(
         self,
         *,
@@ -2813,6 +2952,7 @@ class Serve:
         late_tolerance_ms: Optional[Union[int, SimTime]] = None,
         after_scenario: Optional[str] = None,
         allow_scenarios: Optional[bool] = None,
+        samples: Optional[Union[Literal["every_step"], Sequence[str]]] = None,
         timeline: Optional[Union[str, os.PathLike]] = None,
         id: Optional[int] = None,
         timeout: float = 60.0,
@@ -2853,7 +2993,9 @@ class Serve:
             late_tolerance_ms=late_tolerance_ms,
             after_scenario=after_scenario,
             allow_scenarios=allow_scenarios,
+            samples=samples,
         )
+        run_start_paused = self._detect_start_paused(request=request, intent_dict=intent_dict)
 
         requested_timeline_raw: Optional[str] = None
         requested_timeline_abs: Optional[str] = None
@@ -2950,6 +3092,7 @@ class Serve:
                         run_handle = slot.reply
                         run_handle._requested_timeline_raw = requested_timeline_raw
                         run_handle._requested_timeline_abs = requested_timeline_abs
+                        run_handle._start_paused = run_start_paused
                         temp_to_delete = temp_request_path
                         temp_request_path = None
                         break

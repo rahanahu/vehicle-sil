@@ -822,3 +822,106 @@ void manual_external(const Options& o)
         require(contains(failed.standard_output, "[executable]"), failed.standard_output);
     }
 }
+
+void manual_samples(const Options& o)
+{
+    // Manual ECU selected via request-file `samples`:
+    // 1. `participant_manual` command argv and command_line include `--sample-every-step` (while Auto does not).
+    // 2. Starting Hand WITH `--sample-every-step` satisfies PeerInfo check (no mismatch warning).
+    // 3. Starting Hand WITHOUT `--sample-every-step` (step=1ms, sample_period=10ms) surfaces both stderr
+    //    diagnostic and `sample-every-step-mismatch` warning finding (and fails under `--strict`).
+    const fs::path dir = hand_dir(
+        o, "samples", hand_config(o, "", ""),
+        {{"Auto", "sample-ms 10 scenario-variables"}, {"Hand", "sample-ms 10 scenario-variables"}});
+    write_file(dir / "test-ecu-step-ms", "1\n");
+    write_file(dir / "req.json", R"({"vehicle_sil_run_request": 1, "stop_at_ms": 50, "samples": ["Hand"]})");
+
+    const auto strip_sample_flag = [](std::string cmd) {
+        const std::string flag = " --sample-every-step";
+        for (std::size_t pos = cmd.find(flag); pos != std::string::npos; pos = cmd.find(flag, pos))
+        {
+            cmd.erase(pos, flag.size());
+        }
+        return cmd;
+    };
+
+    // 1. Match: Hand started with the printed command_line (includes --sample-every-step).
+    {
+        Live live(o, dir, {"serve", "--once", "--request", "req.json", "sim.yaml"});
+        const std::string event = live.wait_for({"\"name\":\"Hand\"", "\"state\":\"manual\""});
+        require(contains(event, "\"--sample-every-step\""),
+                "participant_manual argv includes --sample-every-step:\n" + event);
+        const std::string cmdLine = json_text(event, "command_line");
+        require(contains(cmdLine, "--sample-every-step"),
+                "participant_manual command_line includes --sample-every-step:\n" + cmdLine);
+        ByHand byHand(cmdLine, json_text(event, "working_directory"));
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 0, "manual_samples match passes:\n" + out_of(lines));
+        const auto autoStarted = events_with(lines, {"\"name\":\"Auto\"", "\"state\":\"started\""});
+        require(autoStarted.size() == 1 && !contains(autoStarted.front(), "--sample-every-step"),
+                "Auto must not get --sample-every-step:\n" + out_of(lines));
+        require(!contains(lines.back(), "sample-every-step-mismatch"),
+                "no sample-every-step-mismatch warning when manual ECU honours --sample-every-step:\n" + lines.back());
+        require(!contains(live.err(), "sample_period="), "no mismatch diagnostic on stderr:\n" + live.err());
+        const auto ended = byHand.wait(30s);
+        require(ended && ended->code == 0, "Hand exited cleanly");
+    }
+
+    // 2. Mismatch under `serve --once`: Hand started WITHOUT --sample-every-step (PeerInfo reports step=1ms, sample_period=10ms).
+    {
+        Live live(o, dir, {"serve", "--once", "--request", "req.json", "sim.yaml"});
+        const std::string event = live.wait_for({"\"name\":\"Hand\"", "\"state\":\"manual\""});
+        const std::string withoutFlag = strip_sample_flag(json_text(event, "command_line"));
+        require(!contains(withoutFlag, "--sample-every-step"), "flag stripped: " + withoutFlag);
+        ByHand byHand(withoutFlag, json_text(event, "working_directory"));
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 0,
+                "manual_samples mismatch warns without failing non-strict run:\n" + out_of(lines));
+        require(contains(lines.back(), "\"code\":\"sample-every-step-mismatch\"") &&
+                    contains(lines.back(), "\"severity\":\"warning\"") &&
+                    contains(lines.back(), "\"participant\":\"Hand\"") &&
+                    contains(lines.back(), "sample_period 10 ms with step 1 ms"),
+                "result contains sample-every-step-mismatch warning for Hand:\n" + lines.back());
+        const auto ended = byHand.wait(30s);
+        require(ended && ended->code == 0, "Hand exited cleanly");
+    }
+
+    // 3. Mismatch under `run --request`: verifies manual command printed on stderr AND mismatch diagnostic on stderr.
+    {
+        Live live(o, dir, {"run", "--request", "req.json", "sim.yaml"});
+        const std::string err = live.wait_for_error(
+            [](const std::string& text) { return contains(text, "[vehicle_sil_launch] waiting for Hand to join (manual): "); });
+        const HandCommand hand = hand_command(err, "Hand");
+        require(contains(hand.line, "--sample-every-step"),
+                "run manual command line includes --sample-every-step:\n" + err);
+        ByHand byHand(strip_sample_flag(hand.line), hand.directory);
+        const auto [status, out] = live.finish_unchecked();
+        require(status && status->code == 0, "run manual_samples mismatch passes without --strict:\n" + out_of(out));
+        require(contains(live.err(), "participant 'Hand': every-step sampling (--sample-every-step) was requested") &&
+                    contains(live.err(), "sample_period=10 ms with step=1 ms"),
+                "run stderr contains clear mismatch diagnostic:\n" + live.err());
+        require(contains(out_of(out), "warning: sim.yaml:") &&
+                    contains(out_of(out), "[sample-every-step-mismatch]"),
+                "run text output reports sample-every-step-mismatch warning:\n" + out_of(out));
+        const auto ended = byHand.wait(30s);
+        require(ended && ended->code == 0, "Hand exited cleanly");
+    }
+
+    // 4. Strict mode turns the mismatch warning into a run failure (exit 1).
+    {
+        write_file(dir / "req_strict.json",
+                   R"({"vehicle_sil_run_request": 1, "stop_at_ms": 50, "strict": true, "samples": ["Hand"]})");
+        Live live(o, dir, {"serve", "--once", "--request", "req_strict.json", "sim.yaml"});
+        const std::string event = live.wait_for({"\"name\":\"Hand\"", "\"state\":\"manual\""});
+        ByHand byHand(strip_sample_flag(json_text(event, "command_line")), json_text(event, "working_directory"));
+        const auto [status, lines] = live.finish_unchecked();
+        require(status && status->code == 1,
+                "manual_samples mismatch fails under strict: true:\n" + out_of(lines));
+        require(contains(lines.back(), "\"result\":\"failed\"") &&
+                    contains(lines.back(), "\"code\":\"sample-every-step-mismatch\""),
+                "strict run reports failed with sample-every-step-mismatch:\n" + lines.back());
+        const auto ended = byHand.wait(30s);
+        require(ended && ended->code == 0, "Hand exited cleanly");
+    }
+    fs::remove(dir / "test-ecu-step-ms");
+}

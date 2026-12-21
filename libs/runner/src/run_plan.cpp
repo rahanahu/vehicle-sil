@@ -4,8 +4,10 @@
 #include "vehicle_sil/runner/run_plan.hpp"
 
 #include "vehicle_sil/can_log/can_log.hpp"
+#include "vehicle_sil/config/detail/seen_ecu.hpp"
 
 #include "vehicle_sil/core/registry_uri.hpp"
+#include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
 #include "vehicle_sil/process/paths.hpp"
@@ -95,6 +97,57 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     {
         throw std::invalid_argument("plan_run: allow_scenarios cannot be combined with a static scenario");
     }
+    if (choices.samples.is_explicit())
+    {
+        if (scenario != nullptr && scenario->scenario)
+        {
+            throw std::invalid_argument("plan_run: explicit samples selection cannot be combined with a static scenario");
+        }
+        if (choices.samples.mode == SamplesSelection::Mode::Participants)
+        {
+            if (choices.samples.participants.empty())
+            {
+                throw std::invalid_argument("plan_run: samples participant list cannot be empty");
+            }
+            for (const std::string& name : choices.samples.participants)
+            {
+                if (name.empty())
+                {
+                    throw std::invalid_argument("plan_run: samples participant name cannot be empty");
+                }
+                const auto it = std::find_if(check.config->participants.begin(), check.config->participants.end(),
+                                             [&name](const config::ParticipantConfig& p) { return p.name == name; });
+                if (it == check.config->participants.end())
+                {
+                    throw std::invalid_argument("plan_run: samples names unknown participant '" + name + "'");
+                }
+                const std::size_t idx = static_cast<std::size_t>(it - check.config->participants.begin());
+                const config::ParticipantConfig& p = *it;
+                if (!p.enabled)
+                {
+                    throw std::invalid_argument("plan_run: samples names disabled participant '" + name + "'");
+                }
+                if (!p.describe || idx >= check.participants.size() ||
+                    check.participants[idx].status != config::ParticipantStatus::Described ||
+                    !check.participants[idx].ecu)
+                {
+                    throw std::invalid_argument("plan_run: samples names unsupported participant '" + name +
+                                                "' (not described)");
+                }
+                const config::SeenEcu seen(p, *check.participants[idx].ecu);
+                if (!seen.step().has_value())
+                {
+                    throw std::invalid_argument("plan_run: samples names real-time participant '" + name +
+                                                "' without a virtual-time step");
+                }
+                if (!seen.takes(ecu_executable::kFeatureSampleEveryStep))
+                {
+                    throw std::invalid_argument("plan_run: samples names participant '" + name +
+                                                "' which does not support --sample-every-step");
+                }
+            }
+        }
+    }
     if (!choices.external_registry_uri.empty())
     {
         if (const std::string err = external_registry_uri_error(choices.external_registry_uri); !err.empty())
@@ -165,20 +218,42 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
             plan.members[i].sample_every_step = asked[i];
         }
     }
-    else if (plan.allow_scenarios)
+    else
     {
-        const std::vector<bool> asked = scenario::sample_every_step_all_participants(check);
-        for (std::size_t i = 0; i < asked.size(); ++i)
+        const auto merge_mask = [&](const std::vector<bool>& mask) {
+            for (std::size_t i = 0; i < mask.size() && i < plan.members.size(); ++i)
+            {
+                if (mask[i])
+                {
+                    plan.members[i].sample_every_step = true;
+                }
+            }
+        };
+        if (plan.allow_scenarios)
         {
-            plan.members[i].sample_every_step = asked[i];
+            merge_mask(scenario::sample_every_step_all_participants(check));
         }
-    }
-    else if (!choices.timeline.empty() && !plan.recorded_variables.empty())
-    {
-        const std::vector<bool> asked = scenario::sample_every_step_participants(check, plan.recorded_variables);
-        for (std::size_t i = 0; i < asked.size(); ++i)
+        if (!choices.timeline.empty() && !plan.recorded_variables.empty())
         {
-            plan.members[i].sample_every_step = asked[i];
+            merge_mask(scenario::sample_every_step_participants(check, plan.recorded_variables));
+        }
+        if (choices.samples.mode == SamplesSelection::Mode::EveryStep)
+        {
+            merge_mask(scenario::sample_every_step_all_participants(check));
+        }
+        else if (choices.samples.mode == SamplesSelection::Mode::Participants)
+        {
+            for (const std::string& name : choices.samples.participants)
+            {
+                for (std::size_t i = 0; i < check.config->participants.size(); ++i)
+                {
+                    if (check.config->participants[i].name == name)
+                    {
+                        plan.members[i].sample_every_step = true;
+                        break;
+                    }
+                }
+            }
         }
     }
     plan.base = std::move(base);

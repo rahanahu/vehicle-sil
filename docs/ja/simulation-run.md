@@ -78,6 +78,16 @@
 - **実行時の効果**: `describe: true` で有効かつ ECU ステップを持ち `sample-every-step` に対応する全 participant に `--sample-every-step` を渡します（明示された `time_step_ms` は上書きしません）。動的シナリオは `--timeline` には記録されません。
 - **ライフサイクルと集約**: 動的シナリオの実行中は Control Server の `Write` / `ForgetPeer` が `scenario-running` で拒否され、`scenario_result` 出力時に自動解放されて（成功・失敗・`not-observed` を問わず）自由実行を続けます。失敗または未完了の動的シナリオの指摘は `[scenario #<id>] ` を先頭に付けて `findings[]` に入り、各結果は `result.scenarios[]` に記録されます。動的シナリオに失敗・エラーが 1 つでもあれば実行結果は `"failed"`（終了コード 1）、エラーがなく通常の停止または `stop_at_ms` 到達で実行中の動的シナリオが未完了に終わった場合は `"incomplete"`（終了コード 5）になります。
 
+### 自由実行での毎ステップ採取（`samples`）
+
+静的 `scenario` のない自由実行では、`--request` ファイルまたは `serve` `intent` の `samples` で `--sample-every-step` を渡す participant を選べます（要求 JSON / `serve` `intent` 専用、CLI 引数なし）。
+
+- **省略時（既定）**: 既存の選択（`--timeline` 付きの `--record`、`--allow-scenarios`）をそのまま保ちます。
+- **`"every_step"`**: 有効で `--describe` 済み、かつ `sample-every-step` に対応する全仮想時刻 participant に `--sample-every-step` を渡します。任意 participant（`required: false`）は必須に昇格させず、controller の `time_step_ms` も変更しません。
+- **空でない participant 名の一覧**: 指定した participant に `--sample-every-step` を追加します（`--timeline` 付きの `record` や `allow_scenarios` との和集合を取り、初出順を保って重複除去します）。
+- **実行前の拒否条件**: 空リスト `[]`、空文字列、`"every_step"` 以外の文字列、不正な型や `null`、静的 `scenario` との併用、`test` での指定を拒否します。完全な照合では、未知（`samples-unknown-participant`）、無効（`samples-disabled-participant`）、非対応（`samples-unsupported-participant`: `describe: false`、`--describe` 失敗、仮想時刻ステップなしの実時間 participant、`--describe` の `features` に `sample-every-step` なし）も拒否します。
+- **`manual` の participant**: ランチャーは表示する手動起動コマンド例（および `participant_manual` イベントの引数）に `--sample-every-step` を含めます。接続した agent の実効 `PeerInfo` が `sample_period > 0` かつ（`step <= 0` または `sample_period > step`）を返した場合、ランチャーは診断メッセージを出して警告 `sample-every-step-mismatch` を報告します（静的シナリオがすでに `scenario-not-observed` を報告している場合を除きます）。
+
 ## 中断する条件とタイムアウト
 
 ### 始まる前
@@ -364,7 +374,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 - 欄ごとに、引数がファイルより優先されます（[引数と要求ファイルを一緒に使う](#引数と要求ファイルを一緒に使う)）。
 - ランチャーが読むのは、`--request` で指定したファイルだけです。設定ファイルの隣、作業ディレクトリ、ホームディレクトリ、環境変数から探すことはありません。
 - `check --request` は、`run --request` と同じ要求を照合します（[時間のロック](simulation-connect.md#外につながる実行の時間--time-policy)に関わる速さ、`start_paused`、`after_scenario` と、`after_scenario: "pause"` に `scenario` があり `stop_at_ms` がないことも含みます）。先に照合してから実行します。`run` だけが見る規則が 1 つあります。`start_paused` と `after_scenario: "pause"` には `--stdin-commands` か `--control` が要る、という規則です（どちらも `run` だけの引数のため）。
-- `test` は、ケース間で共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を含む要求ファイルを受け付けます。一括実行と相容れない設定（`scenario`、`case`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）は使い方の誤り（終了コード 4）で拒否します。CLI 引数が要求ファイルの欄を上書きします（`--strict=false`、`--time-policy realtime`、`--variant`、`--param`、`--disable`/`--enable`、`--stop-at-ms` を含む）。`--request` 由来の未使用パラメーターは注記 `request-params-unused` を出力します（CLI `--param` の未使用は引き続き使い方の誤りです）。
+- `test` は、ケース間で共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を含む要求ファイルを受け付けます。一括実行と相容れない設定（`scenario`、`case`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、`samples`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）は使い方の誤り（終了コード 4）で拒否します。CLI 引数が要求ファイルの欄を上書きします（`--strict=false`、`--time-policy realtime`、`--variant`、`--param`、`--disable`/`--enable`、`--stop-at-ms` を含む）。`--request` 由来の未使用パラメーターは注記 `request-params-unused` を出力します（CLI `--param` の未使用は引き続き使い方の誤りです）。
 - ファイルは JSON で書きます。ランチャーはそれより緩い書き方を読めることがありますが、約束しません。スキーマと、このファイルを読むほかのツールは、JSON だけを受けます。
 - ファイルの間違い（知らないキー、2 回書いたキー、型の違う値、`null`、別の版）は、ファイル名と行を示す使い方の誤り（終了コード 4）で、照合も起動もしません。指定しないキーは書きません。
 - JSON Schema は [schema/run-request.schema.json](../../schema/run-request.schema.json) です。`"$schema"` にそのパスを書いたファイルは、エディターが補完と検査をします。
@@ -382,6 +392,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `scenario` | シナリオのファイルのパス。相対パスは、設定ファイルのディレクトリから読みます。 | `--scenario` |
 | `case` | 照合・実行するシナリオの名前付きケース（`cases:` の名前）。`scenario` が必須です。 | `--case` |
 | `allow_scenarios` | `true` または `false`（既定 `false`）。自由実行中に標準入力の `run_scenario` コマンドを受け付けます。`scenario` とは併用できず、`run` では `--stdin-commands` が必須です。 | `--allow-scenarios[=true\|false]` |
+| `samples` | 自由実行での毎ステップ採取の選択: `"every_step"`（任意 participant の必須昇格や `time_step_ms` 変更を行わず、有効・記述済み・対応済みの全仮想時刻 participant に適用）または空でない participant 名の一覧（`--timeline` 付きの `record` や `allow_scenarios` との和集合）。`scenario` や `test` とは併用できません。省略時は既定の選択を維持します。 | 要求 JSON / `serve` `intent` 専用（CLI 引数なし） |
 | `disable` | participant の名前の一覧 | `--disable` |
 | `enable` | participant の名前の一覧 | `--enable` |
 | `manual` | participant の名前の一覧 | `--manual` |
@@ -413,7 +424,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `disable`、`enable`、`manual` | ファイルの名前と引数の名前を合わせます。同じ名前で食い違うとき（ファイルの `disable` と `--enable`、ファイルの `enable` や `manual` と `--disable`、ファイルの `disable` と `--manual`）は、引数が勝ちます。 |
 | `record` | ファイルの変数名の後ろに `--record` 引数を結合し、最初に現れた順を保って重複を除きます。 |
 
-ファイルの `scenario` と、`params` のパラメーターを外す引数はありません（`--scenario` と `--param` は置き換えるだけです）。それらのない実行には、それらを書いていない要求ファイルを使います。`late_tolerance_ms` と `faults` には CLI オプションがなく、要求ファイルまたは `serve` `intent` で指定します（`faults` は `simulation.yaml` やシナリオファイルにも書けます）。
+ファイルの `scenario` と、`params` のパラメーターを外す引数はありません（`--scenario` と `--param` は置き換えるだけです）。それらのない実行には、それらを書いていない要求ファイルを使います。`late_tolerance_ms`、`samples`、`faults` には CLI オプションがなく、要求ファイルまたは `serve` `intent` で指定します（`faults` は `simulation.yaml` やシナリオファイルにも書けます）。
 
 要求ファイルが引数と違うところ:
 
@@ -822,6 +833,7 @@ passed: 0 errors, 1 warning, 1 note
 | `behind-real-time` | 警告 | 速度を合わせたタイムステップのうち、遅れが `late_tolerance_ms` を超えたものがあった |
 | `coarse-time-step` | 警告 | 速度の指定があり、controller のタイムステップが ECU のステップより粗い |
 | `scenario-not-observed` | エラー | シナリオを始めなかった。シナリオが値を読む ECU が、ステップより粗い頻度で値を送信している |
+| `sample-every-step-mismatch` | 警告 | 対象 participant（例: `manual` ECU への `samples` 指定）に `--sample-every-step` を要求したが、接続した agent の `PeerInfo` が `sample_period > 0` かつ（`step <= 0` または `sample_period > step`）を報告した |
 | `timeline-write` | エラー | `--timeline` のファイルを、実行の後に書けなかった（開けたが、書き込みが失敗した） |
 | `timeline-limit` | 注記 | `--timeline` のファイルが、上限で古い側の点を捨てた |
 | `request-record-unused` | 注記 | `--timeline` なしの `run` で、要求ファイル（`--request`）由来の有効な記録設定（`record`、`record_after_fail_ms`、`record_events`、`record_can`）が `--timeline` 未指定のため使われなかった |
@@ -1366,7 +1378,7 @@ vehicle_sil_launch test simulation.yaml --variant medium a.yaml b.yaml  # 1 つ�
 | `--variant <名前>` | 一致する機種だけを設定ファイル順で実行します（繰り返せます。`--request` の `variant` を上書きします）。 |
 | `--case <名前>` | 一致するケースだけをファイル順で実行します（繰り返せます。ケースなしシナリオをスキップし、どのシナリオにも `<名前>` がなければ引数のエラー）。 |
 | `--param <名前>=<値>` | そのパラメーターを宣言しているか使っているシナリオにだけ適用します（`--request` の `params` を名前単位で上書きします）。 |
-| `--request <file>` | 共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`allow_scenarios: false`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を読み込み、一括実行と相容れない設定（`scenario`、`case`、`allow_scenarios: true`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）を拒否します。 |
+| `--request <file>` | 共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値（`start_paused: false`、`after_scenario: "stop"`、`allow_scenarios: false`、`record: []`、`record_events: false`、`record_can: false`、`manual: []`）を読み込み、一括実行と相容れない設定（`scenario`、`case`、`allow_scenarios: true`、`samples`、空でない `manual`、`start_paused: true`、`after_scenario: "pause"`、空でない `record`、`record_after_fail_ms`、`record_events: true`、`record_can: true`）を拒否します。 |
 | `--speed`、`--connect`、`--log-dir`、`--stdin-commands`、`--control`、`--manual`、`--timeline`、`--record`、`--record-after-fail-ms`、`--record-events`、`--record-can`、`--can-max-bytes`、`--after-scenario`、`--allow-scenarios` | `test` の CLI では引数のエラーです（`speed` と `connect` は `--request` で指定できます）。 |
 | `--scenario`、`--scenarios` | 引数のエラーです（シナリオは `<config>` の後ろに位置引数で渡します）。 |
 

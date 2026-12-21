@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "run_control.hpp"
 
+#include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 
 #include "vehicle_sil/control/wire.hpp"
+#include "vehicle_sil/scenario/scenario_check.hpp"
 
 #include <algorithm>
 
@@ -106,6 +108,46 @@ void RunControl::say_map_problems(const ParticipantRun& run, bool late) const
                      "a name of these mappings is refused"));
 }
 
+void RunControl::say_sample_every_step_mismatch(const ParticipantRun& run, bool late) const
+{
+    const SampleEveryStepMismatch& mismatch = *run.sample_every_step_mismatch;
+    const std::string step_text = mismatch.step > SimDuration::zero()
+                                      ? config::detail::millis_text(mismatch.step.count()) + " ms"
+                                      : "unspecified (0 ms)";
+    out_.say("participant '" + run.name + "': every-step sampling (--sample-every-step) was requested" +
+             (late ? ", and its control agent connected after the simulation had started" : "") +
+             ", but PeerInfo reports sample_period=" + config::detail::millis_text(mismatch.sample_period.count()) +
+             " ms with step=" + step_text +
+             (run.manual ? ": start the manual participant with --sample-every-step (as shown in the command above)"
+                         : ": the executable did not apply --sample-every-step (sample_period must be 0 or <= step)"));
+}
+
+void RunControl::check_sample_every_step(std::size_t i, ParticipantRun& run, const control::PeerInfo& peer,
+                                         bool late) const
+{
+    if (i >= ctx_.plan.members.size() || !ctx_.plan.members[i].sample_every_step || run.sample_every_step_mismatch)
+    {
+        return;
+    }
+    if (ctx_.scenario != nullptr && ctx_.scenario->samples == scenario::ScenarioSamples::EveryStep)
+    {
+        const std::vector<bool> read = scenario::participants_read(*ctx_.scenario);
+        for (std::size_t s = 0; s < ctx_.scenario->participants.size() && s < read.size(); ++s)
+        {
+            if (read[s] && ctx_.scenario->participants[s].name == run.name)
+            {
+                return; // Static scenario handles this as `scenario-not-observed`.
+            }
+        }
+    }
+    if (peer.sample_period > SimDuration::zero() &&
+        (peer.step <= SimDuration::zero() || peer.sample_period > peer.step))
+    {
+        run.sample_every_step_mismatch = SampleEveryStepMismatch{peer.sample_period, peer.step};
+        say_sample_every_step_mismatch(run, late);
+    }
+}
+
 void RunControl::note_links(RunOutcome& outcome, const std::optional<ControlStart>& start,
                             const std::vector<control_silkit::LinkInfo>& now,
                             const std::function<bool(std::size_t)>& in_run) const
@@ -157,6 +199,7 @@ void RunControl::note_links(RunOutcome& outcome, const std::optional<ControlStar
             if (peer != peers.end())
             {
                 run.variable_map_problems = peer->map_problems;
+                check_sample_every_step(i, run, *peer, false);
             }
             if (!run.variable_map_problems.empty())
             {
@@ -232,11 +275,17 @@ ControlTransportStats snapshot_transport_stats(const control_silkit::HubTranspor
 void RunControl::note_late_maps(RunOutcome& outcome) const
 {
     const std::vector<control::PeerInfo> peers = hub_->peers();
-    for (ParticipantRun& run : outcome.participants)
+    for (std::size_t i = 0; i < outcome.participants.size(); ++i)
     {
+        ParticipantRun& run = outcome.participants[i];
         const auto peer = std::find_if(peers.begin(), peers.end(),
                                        [&run](const control::PeerInfo& p) { return p.participant == run.name; });
-        if (!run.variable_map_problems.empty() || peer == peers.end() || peer->map_problems.empty())
+        if (peer == peers.end())
+        {
+            continue;
+        }
+        check_sample_every_step(i, run, *peer, true);
+        if (!run.variable_map_problems.empty() || peer->map_problems.empty())
         {
             continue;
         }

@@ -357,7 +357,8 @@ std::vector<std::string> participant_arguments(const config::SimulationConfig& c
     arguments.insert(arguments.end(), renames.begin(), renames.end());
     const std::vector<std::string> nodes = config::j1939_node_arguments(participant);
     arguments.insert(arguments.end(), nodes.begin(), nodes.end());
-    if (sample_every_step)
+    if (sample_every_step &&
+        std::find(arguments.begin(), arguments.end(), ecu_executable::kSampleEveryStepArgument) == arguments.end())
     {
         arguments.emplace_back(ecu_executable::kSampleEveryStepArgument);
     }

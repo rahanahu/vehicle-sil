@@ -570,6 +570,28 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                     "ecu_main executable describes)",
                 &p);
         }
+        if (p.sample_every_step_mismatch)
+        {
+            const bool already_not_observed = std::any_of(
+                outcome.scenario.not_observed.begin(), outcome.scenario.not_observed.end(),
+                [&p](const ScenarioNotObserved& n) { return n.participant == p.name; });
+            if (!already_not_observed)
+            {
+                const SampleEveryStepMismatch& m = *p.sample_every_step_mismatch;
+                const std::string step_text =
+                    m.step > SimDuration::zero() ? millis_text(m.step.count()) + " ms" : "unspecified (0 ms)";
+                add(config::Severity::Warning, "sample-every-step-mismatch",
+                    pre + "every-step sampling (--sample-every-step) was requested, but its control agent's PeerInfo "
+                          "reported sample_period " +
+                        millis_text(m.sample_period.count()) + " ms with step " + step_text +
+                        (p.manual
+                             ? ": start the manual participant with --sample-every-step (as shown in the manual "
+                               "command example)"
+                             : ": its executable did not apply --sample-every-step (set AgentOptions::sample_period "
+                               "to 0 or <= step)"),
+                    &p);
+            }
+        }
         if (p.control_late_messages > 0)
         {
             add(config::Severity::Warning, "control-link-late-values",

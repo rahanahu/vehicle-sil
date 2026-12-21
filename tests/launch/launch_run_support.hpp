@@ -738,6 +738,7 @@ void ethernet(const Options& o);
 void scenario_expect_beside(const Options& o);
 void scenario_failures(const Options& o);
 void scenario_samples(const Options& o);
+void free_run_samples(const Options& o);
 void dynamic_scenarios(const Options& o);
 
 // launch_run_scenario_time.cpp
@@ -782,6 +783,7 @@ void busy_port(const Options& o);
 void manual_stranger(const Options& o);
 void manual(const Options& o);
 void manual_external(const Options& o);
+void manual_samples(const Options& o);
 
 // launch_run_networks.cpp
 void traffic(const Options& o);

@@ -8,7 +8,7 @@ import os
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Union
 
 from .sim_time import NS_PER_MS, SimTime
 
@@ -82,6 +82,30 @@ def validate_name_sequence(seq: Sequence[str], name: str, *, kind: str = "partic
             raise ValueError(f"{name} elements must be non-empty strings")
         out.append(item)
     return out
+
+
+def validate_samples(value: Any, name: str = "samples") -> Union[Literal["every_step"], list[str]]:
+    """Validate `samples` (`'every_step'` or a non-empty sequence of non-empty participant names).
+
+    Deduplicates sequence elements preserving first-seen order.
+    """
+    if isinstance(value, str):
+        if value == "every_step":
+            return "every_step"
+        if value:
+            raise ValueError(
+                f"{name} must be 'every_step' or a non-empty sequence of participant names, "
+                f"got {value!r} (hint: pass [{value!r}] for a single participant)"
+            )
+        raise ValueError(f"{name} must be 'every_step' or a non-empty sequence of participant names, got ''")
+    if isinstance(value, (bytes, bytearray)) or not isinstance(value, Sequence):
+        raise TypeError(
+            f"{name} must be 'every_step' or a sequence of participant names, got {type(value).__name__}"
+        )
+    out = validate_name_sequence(value, name)
+    if not out:
+        raise ValueError(f"{name} must be a non-empty sequence of participant names, not an empty sequence")
+    return list(dict.fromkeys(out))
 
 
 def validate_ms_int(value: Any, name: str) -> int:

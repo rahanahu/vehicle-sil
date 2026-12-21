@@ -147,7 +147,7 @@ TEST_CASE(a_request_file_with_a_mistake_is_refused_with_the_file_and_the_line)
 {
     check_text(errors_of("{\n  \"vehicle_sil_run_request\": 1,\n  \"conect\": {}\n}"),
                "bench.json, line 3: unknown key 'conect': did you mean 'connect'? (the keys here: vehicle_sil_run_request, "
-               "variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can, can_max_bytes, allow_scenarios, faults)\n");
+               "variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed, start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record, record_after_fail_ms, record_events, record_can, can_max_bytes, allow_scenarios, samples, faults)\n");
     // What the caller decides is not in the file.
     CHECK(errors_of(with("\"timeline\": \"t.json\"")).find("unknown key 'timeline'") != std::string::npos);
     CHECK(errors_of(with("\"file\": \"sim.yaml\"")).find("unknown key 'file'") != std::string::npos);
@@ -1168,6 +1168,8 @@ TEST_CASE(validate_test_request_file_enforces_batch_compatibility_matrix)
         {"\"record_events\": true", "test does not accept record_events in bench.json:"},
         {"\"record_can\": true", "test does not accept record_can in bench.json:"},
         {"\"allow_scenarios\": true", "test does not accept allow_scenarios in bench.json:"},
+        {"\"samples\": \"every_step\"", "test does not accept samples in bench.json:"},
+        {"\"samples\": [\"Engine\"]", "test does not accept samples in bench.json:"},
     };
     for (const auto& [fragment, expectedPrefix] : rejected)
     {
@@ -1299,4 +1301,110 @@ TEST_CASE(request_file_reads_and_merges_can_faults)
               .find("unknown key 'bad'") != std::string::npos);
     CHECK(errors_of(with(R"("faults": [{"network": "CAN1", "direction": "tx", "from_ms": 0, "until_ms": 10}])"))
               .find("faults[0] has no participant") != std::string::npos);
+}
+
+TEST_CASE(samples_request_file_parsing_merge_validation_and_check)
+{
+    // Read "every_step" and participant lists (with first-seen deduplication) from request file and inline intent.
+    const RequestFile every = file_of(with(R"("samples": "every_step")"));
+    CHECK(every.intent.samples.mode == SamplesSelection::Mode::EveryStep);
+    CHECK(every.intent.samples.participants.empty());
+    CHECK(every.fields == list("samples"));
+
+    const RequestFile picked = file_of(with(R"("samples": ["Engine", "Dashboard", "Engine"])"));
+    CHECK(picked.intent.samples.mode == SamplesSelection::Mode::Participants);
+    CHECK(picked.intent.samples.participants == list("Engine", "Dashboard"));
+    CHECK(picked.fields == list("samples"));
+
+    const RequestFileRead inlineEvery = read_request_intent(R"({"samples": "every_step"})", "intent");
+    CHECK(inlineEvery.file && inlineEvery.file->intent.samples.mode == SamplesSelection::Mode::EveryStep);
+    const RequestFileRead inlineList = read_request_intent(R"({"samples": ["A", "B", "A"]})", "intent");
+    CHECK(inlineList.file && inlineList.file->intent.samples.mode == SamplesSelection::Mode::Participants &&
+          inlineList.file->intent.samples.participants == list("A", "B"));
+
+    // Reject invalid forms: null, empty array, wrong strings, empty items, non-strings, wrong types.
+    for (const char* bad : {R"("samples": null)", R"("samples": [])", R"("samples": "")",
+                            R"("samples": "as_sent")", R"("samples": "all")", R"("samples": [""])",
+                            R"("samples": ["Engine", ""])", R"("samples": [1])", R"("samples": true)",
+                            R"("samples": {})"})
+    {
+        CHECK(!errors_of(with(bad)).empty());
+    }
+
+    // Merge: request file applies when caller left samples default; explicit caller overrides file.
+    RunRequest base;
+    base.host.config = "sim.yaml";
+    const RunRequest merged = with_request_file(base, picked);
+    CHECK(merged.intent.samples == picked.intent.samples);
+    CHECK(merged.origin.has("samples"));
+
+    RunRequest callerExplicit = base;
+    callerExplicit.intent.samples.mode = SamplesSelection::Mode::EveryStep;
+    const RunRequest callerWins = with_request_file(callerExplicit, picked);
+    CHECK(callerWins.intent.samples.mode == SamplesSelection::Mode::EveryStep);
+    CHECK(!callerWins.origin.has("samples"));
+
+    // validate_request: free-run Run and Check accept samples (without requiring --stdin-commands).
+    CHECK(validate_request(merged, RequestCommand::Run).empty());
+    CHECK(validate_request(merged, RequestCommand::Check).empty());
+    CHECK(validate_request(with_request_file(base, every), RequestCommand::Run).empty());
+
+    // Reject combined with static scenario (both "every_step" and participant list, for Run and Check).
+    for (const RequestFile& f : {every, picked})
+    {
+        RunRequest withSc = with_request_file(base, f);
+        withSc.intent.scenario = "s.yaml";
+        CHECK(!messages(withSc, RequestCommand::Run).empty());
+        CHECK(!messages(withSc, RequestCommand::Check).empty());
+        CHECK(messages(withSc, RequestCommand::Run).front().find("samples in bench.json cannot be used with --scenario") !=
+              std::string::npos);
+        CHECK(!messages(with_request_file(base, f), RequestCommand::Test).empty());
+    }
+
+    // Programmatic empty participant list is rejected in validate_request().
+    {
+        RunRequest bad = base;
+        bad.intent.samples.mode = SamplesSelection::Mode::Participants;
+        CHECK(!messages(bad, RequestCommand::Run).empty());
+        bad.intent.samples.participants = {""};
+        CHECK(!messages(bad, RequestCommand::Run).empty());
+    }
+
+    // check_file() validates unknown, disabled, describe: false, and static scenario conflict.
+    {
+        const std::filesystem::path dir = project("samples_check");
+        std::ofstream(dir / "project" / "sim.yaml", std::ios::binary)
+            << "vehicle_sil_simulation: 3\n"
+            << "networks: []\n"
+            << "participants:\n"
+            << "  - name: Raw\n"
+            << "    command: [missing/a]\n"
+            << "    describe: false\n"
+            << "  - name: Off\n"
+            << "    command: [missing/b]\n"
+            << "    enabled: false\n";
+        CheckOptions fileOnly;
+        fileOnly.file_only = true;
+
+        RunRequest req;
+        req.host.config = (dir / "project" / "sim.yaml").string();
+
+        // Unknown, disabled, and describe: false are each rejected with their distinct finding codes.
+        const RequestFile badNames = file_of(with(R"("samples": ["Ghost", "Off", "Raw"])"));
+        const Checked checkedBad = check_file(with_request_file(req, badNames), fileOnly);
+        CHECK(!checkedBad.passed());
+        check_text(codes(checkedBad, "samples-"),
+                   "samples-unknown-participant samples-unsupported-participant samples-disabled-participant ");
+
+        // "every_step" passes file_only without rejecting Raw or Off.
+        const Checked checkedAll = check_file(with_request_file(req, every), fileOnly);
+        CHECK(checkedAll.passed());
+        check_text(codes(checkedAll, "samples-"), "");
+
+        // Static scenario + samples fails as usage in check_file() directly too.
+        RunRequest withSc = with_request_file(req, every);
+        withSc.intent.scenario = (dir / "project" / "scenarios" / "drive.yaml").string();
+        const Checked checkedConflict = check_file(withSc, fileOnly);
+        CHECK(checkedConflict.usage && !checkedConflict.passed());
+    }
 }

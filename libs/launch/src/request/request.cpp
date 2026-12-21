@@ -186,6 +186,30 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
             }
         }
     }
+    if (intent.samples.is_explicit())
+    {
+        const std::string samples_opt = origin.named("samples", "samples", "samples");
+        if (intent.samples.mode == SamplesSelection::Mode::Participants &&
+            (intent.samples.participants.empty() ||
+             std::any_of(intent.samples.participants.begin(), intent.samples.participants.end(),
+                         [](const std::string& name) { return name.empty(); })))
+        {
+            out.push_back(usage(samples_opt +
+                                " must be \"every_step\" or a non-empty list of non-empty participant names"));
+        }
+        if (command == RequestCommand::Test)
+        {
+            out.push_back(usage("test does not accept " + samples_opt +
+                                ": test runs static scenarios where each scenario controls its own samples; "
+                                "use samples in a free-run with vehicle_sil_launch run --request <file> or serve"));
+        }
+        else if (intent.scenario)
+        {
+            out.push_back(usage(samples_opt + " cannot be used with " + scenario +
+                                ": explicit samples selection is for free-runs only; in a static scenario, set "
+                                "samples inside the scenario file"));
+        }
+    }
     if (intent.record_after_fail_ms)
     {
         const std::string tail = origin.named("record_after_fail_ms", "--record-after-fail-ms", "record_after_fail_ms");
@@ -407,6 +431,11 @@ RunRequest with_request_file(const RunRequest& arguments, const RequestFile& fil
     {
         intent.allow_scenarios = true;
         origin.fields.emplace_back("allow_scenarios");
+    }
+    if (!given.samples.is_explicit() && written.samples.is_explicit())
+    {
+        intent.samples = written.samples;
+        origin.fields.emplace_back("samples");
     }
     bool params = false;
     for (const config::ParamValue& param : written.params)

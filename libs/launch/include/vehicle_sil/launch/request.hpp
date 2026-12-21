@@ -33,6 +33,24 @@ inline constexpr std::uint64_t kDefaultCanMaxBytes = std::uint64_t{64} * 1024 * 
 inline constexpr std::uint64_t kMinCanMaxBytes = std::uint64_t{64} * 1024;
 inline constexpr std::uint64_t kMaxCanMaxBytes = std::uint64_t{4} * 1024 * 1024 * 1024;
 
+/// Free-run every-step sampling selection ("samples" in schema/run-request.schema.json / serve intent).
+struct SamplesSelection
+{
+    enum class Mode
+    {
+        Default,      ///< omitted: preserve existing selection behavior
+        EveryStep,    ///< "every_step": every enabled, described, supporting virtual-time participant
+        Participants, ///< non-empty list of participant names (deduplicated preserving first-seen order)
+    };
+
+    Mode mode = Mode::Default;
+    std::vector<std::string> participants{};
+
+    [[nodiscard]] bool is_explicit() const noexcept { return mode != Mode::Default; }
+
+    friend bool operator==(const SamplesSelection&, const SamplesSelection&) = default;
+};
+
 /// What the user wants of the run: the same for every way to ask (the command line, and others).
 struct RunIntent
 {
@@ -81,6 +99,9 @@ struct RunIntent
     /// Prepare the run to execute dynamic scenarios submitted via `run_scenario` commands
     /// (opt-in; false by default; enables --sample-every-step on supporting participants).
     bool allow_scenarios = false;
+    /// Free-run every-step sampling selection ("samples"): omitted (default), "every_step", or a
+    /// non-empty list of participant names. Cannot be combined with static `scenario`.
+    SamplesSelection samples{};
     /// Selective CAN communication fault rules declared in the run request ("faults").
     std::vector<config::CanFaultConfig> faults{};
 };
@@ -218,7 +239,8 @@ struct RequestFileRead
 /// Reads the text of a request file named `shown`: a JSON object with "vehicle_sil_run_request": 1
 /// and any of variant, params, scenario, case, disable, enable, manual, connect, time_policy, speed,
 /// start_paused, strict, stop_at_ms, late_tolerance_ms, after_scenario, record,
-/// record_after_fail_ms, record_events and record_can. An unknown key, a key written twice, a value of the wrong type (null
+/// record_after_fail_ms, record_events, record_can, can_max_bytes, allow_scenarios, samples and
+/// faults. An unknown key, a key written twice, a value of the wrong type (null
 /// too: a key that is not meant is left out) and another version are errors. The format is JSON;
 /// the reader may take more than JSON (it is the YAML reader), which is no promise. Only the form is read: whether the file has the variant, the
 /// participants and the networks is the check's to say. No file system access.
