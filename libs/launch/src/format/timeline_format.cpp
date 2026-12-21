@@ -426,6 +426,11 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
                 w.null("applied");
             }
             write_text_or_null(w, "reason", write.reason);
+            if (write.expected_apply_at)
+            {
+                write_ms(w, "expected_apply_ms", write.expected_apply_at);
+                write_ms(w, "actual_apply_ms", write.actual_apply_at);
+            }
             w.end_object();
         }
     }
@@ -447,6 +452,11 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
                 w.null("applied");
             }
             write_text_or_null(w, "reason", write.reason);
+            if (write.expected_apply_at)
+            {
+                write_ms(w, "expected_apply_ms", write.expected_apply_at);
+                write_ms(w, "actual_apply_ms", write.actual_apply_at);
+            }
             w.end_object();
         }
     }
@@ -1398,6 +1408,30 @@ std::string format_timeline_json(const TimelineInput& input)
             }
             detail::write_call_stack_json(w, "failed_call_stack", run.failed_call_stack);
         }
+        if (!run.parallel_groups.empty())
+        {
+            w.begin_array("parallel_groups");
+            for (const scenario::ScenarioParallelGroupRun& grp : run.parallel_groups)
+            {
+                w.begin_object();
+                w.integer("group", static_cast<std::int64_t>(grp.group));
+                if (!grp.name.empty())
+                {
+                    w.string("name", grp.name);
+                }
+                if (!grp.file.empty())
+                {
+                    w.string("file", grp.file);
+                }
+                w.integer("line", static_cast<std::int64_t>(grp.line));
+                write_ms(w, "origin_ms", grp.origin);
+                write_ms(w, "join_ms", grp.join);
+                w.string("status", scenario::step_status_name(grp.status));
+                detail::write_call_stack_json(w, "call_stack", grp.call_stack);
+                w.end_object();
+            }
+            w.end_array();
+        }
         w.end_object();
     }
     else
@@ -1415,6 +1449,10 @@ std::string format_timeline_json(const TimelineInput& input)
         {
             w.begin_object();
             detail::write_scenario_step_members(w, run.steps[i]);
+            if (!run.parallel_groups.empty())
+            {
+                w.boolean("issued", run.steps[i].issued);
+            }
             write_step_lines(w, input, i);
             write_watch(w, scenario, scenario.steps[i], run.steps[i],
                         input.record != nullptr ? input.record->watches()[i] : std::nullopt);

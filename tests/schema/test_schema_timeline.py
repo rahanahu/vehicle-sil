@@ -58,12 +58,18 @@ class TimelineSchema(unittest.TestCase):
             ("scenario.", "failed_line"),
             ("scenario.", "failed_name"),
             ("scenario.", "failed_call_stack"),
+            ("scenario.", "parallel_groups"),
+            ("scenario.parallel_groups.", "name"),
+            ("scenario.parallel_groups.", "file"),
+            ("scenario.parallel_groups.", "call_stack"),
             ("variables.", "recorded"),
             ("steps.", "file"),
             ("steps.", "failed_line"),
             ("steps.", "name"),
             ("steps.", "expect_skipped"),
             ("steps.", "can_evidence"),
+            ("steps.", "parallel"),
+            ("steps.", "issued"),
             ("steps.can_evidence.", "message"),
             ("steps.can_evidence.", "can_id"),
             ("steps.can_evidence.", "extended"),
@@ -87,6 +93,8 @@ class TimelineSchema(unittest.TestCase):
             ("steps.failure.conditions.", "availability_since_ms"),
             ("steps.failure.conditions.", "availability_reason"),
             ("steps.failure.conditions.expected.", "variable"),
+            ("steps.failure.writes.", "expected_apply_ms"),
+            ("steps.failure.writes.", "actual_apply_ms"),
             ("series.", "availability"),
             ("lines.", "file"),
             ("findings.", "call_stack"),
@@ -289,6 +297,19 @@ class TimelineSchema(unittest.TestCase):
                 "network": "J1939_CAN", "kind": "j1939", "matched_count": 1,
                 "signals": [{"name": "Speed", "expected": "eq 1000", "actual": "1000 rpm", "state": "valid"}],
             }),
+            "parallel_groups entry missing status": lambda d: d["scenario"].update(
+                parallel_groups=[{"group": 1, "line": 4, "origin_ms": 0, "join_ms": 3000}]),
+            "parallel_groups entry with group zero": lambda d: d["scenario"].update(
+                parallel_groups=[{"group": 0, "line": 4, "origin_ms": 0, "join_ms": 3000, "status": "passed"}]),
+            "step parallel coordinate with branch zero": lambda d: d["steps"][0].update(
+                parallel={"group": 1, "branch": 0, "leaf": 1}),
+            "step issued as string": lambda d: d["steps"][0].update(issued="true"),
+            "failed write expected_apply_ms as string": lambda d: failed_step(d)["failure"].update(
+                writes=[{"variable": "Body.level", "at_ms": 20, "value": 13, "point": 2, "applied": True,
+                         "reason": "apply time mismatch", "expected_apply_ms": "20", "actual_apply_ms": 16}]),
+            "failed write actual_apply_ms as string": lambda d: failed_step(d)["failure"].update(
+                writes=[{"variable": "Body.level", "at_ms": 20, "value": 13, "point": 2, "applied": True,
+                         "reason": "apply time mismatch", "expected_apply_ms": 20, "actual_apply_ms": "16"}]),
         }
         for what, change in mistakes.items():
             self.assertNotEqual(changed(change), [], f"the schema passes a timeline with {what}")
@@ -466,9 +487,130 @@ class TimelineSchema(unittest.TestCase):
                     "matched_count": 0, "signals": [],
                 },
             ),
+            "parallel scenario with parallel_groups, leaf coordinates, issued flags, and apply-time evidence": lambda d: (
+                d["scenario"].update(
+                    parallel_groups=[
+                        {
+                            "group": 1,
+                            "name": "boom and arm",
+                            "file": "templates/op.yaml",
+                            "line": 4,
+                            "origin_ms": 0,
+                            "join_ms": 3000,
+                            "status": "failed",
+                            "call_stack": [{"file": "main.yaml", "line": 10, "name": "run op", "params": {"ms": 3000}}],
+                        },
+                        {
+                            "group": 2,
+                            "line": 15,
+                            "origin_ms": None,
+                            "join_ms": None,
+                            "status": "not_run",
+                        },
+                    ]
+                ),
+                d["steps"][0].update(parallel={"group": 1, "branch": 1, "leaf": 1}, issued=True),
+                d["steps"][-1].update(issued=False),
+                failed_step(d)["failure"].update(
+                    writes=[
+                        {
+                            "variable": "Body.level",
+                            "at_ms": 20,
+                            "value": 13,
+                            "point": 2,
+                            "applied": True,
+                            "reason": "applied at 16 ms instead of expected 20 ms",
+                            "expected_apply_ms": 20,
+                            "actual_apply_ms": 16,
+                        },
+                        {
+                            "variable": "Body.other",
+                            "at_ms": 20,
+                            "value": 1,
+                            "point": None,
+                            "applied": None,
+                            "reason": "cancelled (applied count unknown)",
+                            "expected_apply_ms": 20,
+                            "actual_apply_ms": None,
+                        },
+                    ]
+                ),
+            ),
         }
         for what, change in additions.items():
             self.assertEqual(changed(change), [], f"the schema refuses a timeline with {what}")
+
+    def test_python_timeline_loader_reads_parallel_timeline(self):
+        good = json.loads((TIMELINE_REFERENCES / "fails_beside.timeline.json").read_text(encoding="utf-8"))
+        failed = next(step for step in good["steps"] if step["failure"] is not None)
+        good["scenario"]["parallel_groups"] = [
+            {"group": 1, "name": "boom and arm", "line": 4, "origin_ms": 0, "join_ms": 3000, "status": "failed"},
+            {"group": 2, "line": 18, "origin_ms": None, "join_ms": None, "status": "not_run"},
+        ]
+        good["steps"][0]["parallel"] = {"group": 1, "branch": 1, "leaf": 1}
+        for i, step in enumerate(good["steps"]):
+            step["issued"] = i < len(good["steps"]) - 1
+        failed["failure"]["writes"] = [
+            {
+                "variable": "Body.level",
+                "at_ms": 20,
+                "value": 13,
+                "point": None,
+                "applied": True,
+                "reason": "applied at 16 ms instead of expected 20 ms",
+                "expected_apply_ms": 20,
+                "actual_apply_ms": 16,
+            },
+            {
+                "variable": "Body.level",
+                "at_ms": 20,
+                "value": 14,
+                "point": None,
+                "applied": None,
+                "reason": "cancelled (applied count unknown)",
+                "expected_apply_ms": 20,
+                "actual_apply_ms": None,
+            },
+        ]
+        self.assertEqual(problems(TIMELINE, good), [])
+
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-parallel-tl-") as directory:
+            path = Path(directory) / "parallel.timeline.json"
+            path.write_text(json.dumps(good, indent=2) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "from vehicle_sil_control import Timeline; "
+                    "tl = Timeline.load(sys.argv[2]); "
+                    "assert tl.scenario is not None and tl.scenario['status'] == 'failed'; "
+                    "raw = tl.to_dict(); "
+                    "assert len(raw['steps']) == int(sys.argv[3]); "
+                    "assert raw['scenario']['parallel_groups'][0]['join_ms'] == 3000; "
+                    "assert raw['steps'][0]['parallel'] == {'group': 1, 'branch': 1, 'leaf': 1}; "
+                    "assert raw['steps'][0]['issued'] is True; "
+                    "assert raw['steps'][-1]['issued'] is False",
+                    str(ROOT / "python"),
+                    str(path),
+                    str(len(good["steps"])),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"Timeline.load failed:\n{proc.stdout}\n{proc.stderr}")
+            cli = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "summary", str(path)],
+                env={"PYTHONPATH": str(ROOT / "python")},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(cli.returncode, 0, f"timeline CLI failed:\n{cli.stdout}\n{cli.stderr}")
 
 
 @needs_launcher

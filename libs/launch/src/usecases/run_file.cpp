@@ -491,6 +491,10 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
                 context.case_name = req.scenario_case;
             }
             context.dynamic = true;
+            if (step_ms > 0)
+            {
+                context.controller_step = std::chrono::milliseconds(step_ms);
+            }
 
             out.findings_file = file_label;
             const auto add_findings = [&out, &file_label](std::vector<config::Finding>&& src) {
@@ -551,8 +555,12 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
                     (align && align_ms > 0) ? scenario::align_origin_ms(*current_sim_ms + step_ms, align_ms)
                                             : std::nullopt;
                 const std::int64_t max_nominal = scenario::scenario_max_nominal_ms(*read.scenario);
-                if (!approx_origin || *approx_origin > config::kMaxMillis ||
-                    max_nominal > config::kMaxMillis - *approx_origin)
+                const bool fits_max =
+                    approx_origin && *approx_origin <= config::kMaxMillis &&
+                    max_nominal <= config::kMaxMillis - *approx_origin &&
+                    scenario::scenario_fits_within_max_time(
+                        *read.scenario, SimTime{} + std::chrono::milliseconds(*approx_origin));
+                if (!fits_max)
                 {
                     const std::int64_t shown_ms = (approx_origin && *approx_origin <= config::kMaxMillis)
                                                       ? *approx_origin

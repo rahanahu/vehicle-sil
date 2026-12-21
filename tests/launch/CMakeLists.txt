@@ -41,6 +41,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_run.cpp
     test_run_controls.cpp
     test_run_sink.cpp
+    test_scenario_parallel_format.cpp
     test_scenario_samples.cpp
     test_scenario_timeline.cpp
     test_serve.cpp

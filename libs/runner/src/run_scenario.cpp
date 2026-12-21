@@ -22,6 +22,29 @@ namespace {
 
 namespace orch = SilKit::Services::Orchestration;
 
+bool enum_items_match(const std::vector<control::EnumItem>& a, const std::vector<control::EnumItem>& b)
+{
+    if (a.size() != b.size())
+    {
+        return false;
+    }
+    const auto by_key = [](const control::EnumItem& x, const control::EnumItem& y) {
+        return x.value != y.value ? x.value < y.value : x.name < y.name;
+    };
+    std::vector<control::EnumItem> sa = a;
+    std::vector<control::EnumItem> sb = b;
+    std::sort(sa.begin(), sa.end(), by_key);
+    std::sort(sb.begin(), sb.end(), by_key);
+    for (std::size_t i = 0; i < sa.size(); ++i)
+    {
+        if (sa[i].value != sb[i].value || sa[i].name != sb[i].name)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// One step in words, as a line of the run's output says it when the step is decided:
 /// "line 4: set ...: ok at 100 ms", with the step's message for one that failed or was skipped.
 std::string scenario_step_text(const scenario::ScenarioStepRun& step)
@@ -642,8 +665,11 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         const bool has_target_origin = aligned_opt.has_value();
         const std::int64_t target_origin_ms = aligned_opt.value_or(0);
         const std::int64_t max_nominal_ms = scenario::scenario_max_nominal_ms(sc);
-        if (align_ns <= 0 || !has_target_origin || target_origin_ms > config::kMaxMillis ||
-            max_nominal_ms > config::kMaxMillis - target_origin_ms)
+        const bool target_fits =
+            align_ns > 0 && has_target_origin && target_origin_ms <= config::kMaxMillis &&
+            max_nominal_ms <= config::kMaxMillis - target_origin_ms &&
+            scenario::scenario_fits_within_max_time(sc, SimTime{} + std::chrono::milliseconds(target_origin_ms));
+        if (!target_fits)
         {
             const std::int64_t shown_ms =
                 (has_target_origin && target_origin_ms <= config::kMaxMillis) ? target_origin_ms : first_ms;
@@ -678,7 +704,12 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         std::vector<const control_silkit::LinkInfo*> ready_links;
         std::vector<control::PeerInfo> peers;
         std::vector<control_silkit::LinkInfo> links;
-        const auto query_peers = [&]() {
+        const std::vector<bool> read_participants =
+            sc.samples == scenario::ScenarioSamples::EveryStep ? scenario::participants_read(sc) : std::vector<bool>{};
+        // Shared pre-start validation used both before alignment waiting and immediately after
+        // alignment waiting (before ScenarioEngine::begin_at), so peer reconnection, period drift,
+        // schema mismatch, or coarser sample_period during the wait fails cleanly with 0 writes.
+        const auto query_and_validate_peers = [&](SimTime check_origin) -> bool {
             peers = control_.hub().peers();
             links = transport_->links();
             found.assign(sc.participants.size(), scenario::EnginePeer{});
@@ -708,47 +739,99 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                     }
                 }
             }
-        };
-        query_peers();
 
-        if (sc.samples == scenario::ScenarioSamples::EveryStep)
-        {
-            std::vector<ScenarioNotObserved> not_observed;
-            const std::vector<bool> read = scenario::participants_read(sc);
+            if (sc.samples == scenario::ScenarioSamples::EveryStep)
+            {
+                std::vector<ScenarioNotObserved> not_observed;
+                for (std::size_t i = 0; i < found.size(); ++i)
+                {
+                    const scenario::ScenarioParticipant& participant = sc.participants[i];
+                    const control_silkit::LinkInfo* link = ready_links[i];
+                    if (i < read_participants.size() && read_participants[i] && link != nullptr &&
+                        link->sample_period > participant.step)
+                    {
+                        bool asked = false;
+                        for (std::size_t place = 0; place < places_.size(); ++place)
+                        {
+                            asked = asked || (places_[place] == std::optional<std::size_t>(i) &&
+                                              ctx_.plan.members[place].sample_every_step);
+                        }
+                        not_observed.push_back(
+                            ScenarioNotObserved{participant.name, link->sample_period, participant.step, asked});
+                    }
+                }
+                if (!not_observed.empty())
+                {
+                    std::string names;
+                    for (const ScenarioNotObserved& coarse : not_observed)
+                    {
+                        names += (names.empty() ? "" : ", ") + coarse.participant;
+                    }
+                    out_.say("scenario #" + std::to_string(scenario_id) + ": not begun: the scenario reads values of " +
+                             names + ", which sends them less often than every step of its own (scenario-not-observed)");
+                    scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                    run.file = file;
+                    run.status = scenario::ScenarioStatus::Failed;
+                    run.start_at = check_origin;
+                    run.over_at = std::nullopt;
+                    finish_dynamic_job(controller,
+                                       DynamicScenarioResult{scenario_id, std::move(run), std::move(not_observed), {}});
+                    return false;
+                }
+            }
+
             for (std::size_t i = 0; i < found.size(); ++i)
             {
                 const scenario::ScenarioParticipant& participant = sc.participants[i];
                 const control_silkit::LinkInfo* link = ready_links[i];
-                if (read[i] && link != nullptr && link->sample_period > participant.step)
+                if (link != nullptr && link->step > SimDuration::zero() && participant.step > SimDuration::zero() &&
+                    link->step != participant.step)
                 {
-                    bool asked = false;
-                    for (std::size_t place = 0; place < places_.size(); ++place)
-                    {
-                        asked = asked || (places_[place] == std::optional<std::size_t>(i) &&
-                                          ctx_.plan.members[place].sample_every_step);
-                    }
-                    not_observed.push_back(
-                        ScenarioNotObserved{participant.name, link->sample_period, participant.step, asked});
+                    scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                    run.file = file;
+                    run.status = scenario::ScenarioStatus::Failed;
+                    run.start_at = check_origin;
+                    run.over_at = std::nullopt;
+                    run.code = "scenario-peer-step";
+                    run.message = "participant '" + participant.name + "' reported step " +
+                                  config::detail::millis_text(link->step.count()) + " ms, which differs from the checked step " +
+                                  config::detail::millis_text(participant.step.count()) + " ms";
+                    finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+                    return false;
                 }
             }
-            if (!not_observed.empty())
+
+            for (const scenario::ScenarioVariable& v : sc.variables)
             {
-                std::string names;
-                for (const ScenarioNotObserved& coarse : not_observed)
+                if (v.participant >= found.size() || !found[v.participant].connected)
                 {
-                    names += (names.empty() ? "" : ", ") + coarse.participant;
+                    continue;
                 }
-                out_.say("scenario #" + std::to_string(scenario_id) + ": not begun: the scenario reads values of " +
-                         names + ", which sends them less often than every step of its own (scenario-not-observed)");
-                scenario::ScenarioRun run = scenario::scenario_not_run(sc);
-                run.file = file;
-                run.status = scenario::ScenarioStatus::Failed;
-                run.start_at = SimTime{} + std::chrono::milliseconds(target_origin_ms);
-                run.over_at = std::nullopt;
-                finish_dynamic_job(controller,
-                                   DynamicScenarioResult{scenario_id, std::move(run), std::move(not_observed), {}});
-                return;
+                const auto& schema = found[v.participant].schema;
+                const auto it = std::find_if(schema.begin(), schema.end(),
+                                             [&v](const control::VariableInfo& info) { return info.name == v.name; });
+                if (it == schema.end() || it->type != v.type ||
+                    (v.type == control::ValueType::Enum && !enum_items_match(it->items, v.items)))
+                {
+                    scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                    run.file = file;
+                    run.status = scenario::ScenarioStatus::Failed;
+                    run.start_at = check_origin;
+                    run.over_at = std::nullopt;
+                    run.code = "scenario-peer-schema";
+                    run.message = "participant '" + sc.participants[v.participant].name +
+                                  "' does not offer the variable '" + v.name +
+                                  "' as --describe said it would (is the executable the one that was checked?)";
+                    finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+                    return false;
+                }
             }
+            return true;
+        };
+
+        if (!query_and_validate_peers(SimTime{} + std::chrono::milliseconds(target_origin_ms)))
+        {
+            return;
         }
 
         bool advanced = false;
@@ -779,7 +862,8 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         const SimTime origin = p + step_;
         const std::int64_t origin_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(origin.time_since_epoch()).count();
-        if (origin_ms > config::kMaxMillis || max_nominal_ms > config::kMaxMillis - origin_ms)
+        if (origin_ms > config::kMaxMillis || max_nominal_ms > config::kMaxMillis - origin_ms ||
+            !scenario::scenario_fits_within_max_time(sc, origin))
         {
             scenario::ScenarioRun run = scenario::scenario_not_run(sc);
             run.file = file;
@@ -795,9 +879,9 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
             return;
         }
-        if (advanced)
+        if (advanced && !query_and_validate_peers(origin))
         {
-            query_peers();
+            return;
         }
 
         pending_disconnects_.clear();
