@@ -1395,6 +1395,7 @@ class Control:
             unregister()
             stream.cancel()
 
+        self._ensure_open()
         if ready_peers is None:
             _ensure_run_active()
             raise ControlError(
@@ -1681,6 +1682,8 @@ class Control:
         if bound is None:
             listed = self._resolve_and_bind_peers([peer], deadline=deadline, label="values")
             if peer not in listed:
+                self._ensure_open()
+                _remaining_from_deadline(deadline, label="values")
                 raise ControlError(grpc.StatusCode.NOT_FOUND, f"no peer {peer}")
             with self._defs_lock:
                 self._ensure_open()
@@ -1870,6 +1873,8 @@ class Control:
             if not unbound_agents:
                 break
             if attempt == 1:
+                self._ensure_open()
+                _remaining_from_deadline(deadline, label="snapshot")
                 raise ControlError(
                     grpc.StatusCode.FAILED_PRECONDITION,
                     f"GetSnapshot returned unbound agent peer(s): {', '.join(repr(p) for p in unbound_agents)}",
@@ -1890,6 +1895,8 @@ class Control:
                     self._check_not_invalidated_locked(expected_peers if explicit else None)
                     still_unbound = [p for p in unbound_agents if p not in self._bound_peers]
                 if still_unbound:
+                    self._ensure_open()
+                    _remaining_from_deadline(deadline, label="snapshot")
                     raise ControlError(
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"GetSnapshot returned unbound peer(s) missing valid PeerInfo in ListPeers: "
@@ -1923,7 +1930,7 @@ class Control:
                     reason="invalid-snapshot",
                 )
             bound = bound_snapshot.get(v.peer)
-            if bound is not None:
+            if bound is not None and (v.connected or v.incarnation):
                 if v.incarnation != bound.incarnation:
                     raise self._invalidate_peer_if_bound(
                         v.peer,
@@ -1948,6 +1955,7 @@ class Control:
                         f"peer {v.peer!r} is disconnected but GetSnapshot included availability states",
                         reason="invalid-snapshot",
                     )
+                matched_bound = bound is not None and v.incarnation == bound.incarnation
                 peer_snapshots[v.peer] = PeerSnapshot(
                     peer=v.peer,
                     incarnation=v.incarnation,
@@ -1956,8 +1964,8 @@ class Control:
                     values=None,
                     settled=bool(v.settled),
                     availability={},
-                    connection_id=bound.connection_id if bound is not None else 0,
-                    _schema_names=bound.schema_names if bound is not None else frozenset(),
+                    connection_id=bound.connection_id if matched_bound else 0,
+                    _schema_names=bound.schema_names if matched_bound else frozenset(),
                 )
                 continue
 

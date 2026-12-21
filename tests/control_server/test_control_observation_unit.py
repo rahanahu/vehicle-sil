@@ -123,6 +123,7 @@ class _ProgrammableControlServer:
         watch_handler: Optional[Callable[[Any, Any, int], Iterator[Any]]] = None,
         write_handler: Optional[Callable[[Any, Any], Any]] = None,
         ping_handler: Optional[Callable[[Any, Any], Any]] = None,
+        forget_peer_handler: Optional[Callable[[Any, Any], Any]] = None,
     ) -> None:
         self.run_id = run_id
         self.require_run_match = require_run_match
@@ -132,6 +133,7 @@ class _ProgrammableControlServer:
         self.watch_handler = watch_handler
         self.write_handler = write_handler
         self.ping_handler = ping_handler
+        self.forget_peer_handler = forget_peer_handler
 
         self._lock = threading.Lock()
         self.rpc_log: List[str] = []
@@ -205,6 +207,14 @@ class _ProgrammableControlServer:
                 if outer.write_handler is not None:
                     return outer.write_handler(request, context)
                 return pb.WriteReply(seq=len(outer.write_requests))
+
+            def ForgetPeer(self, request: Any, context: Any) -> Any:
+                _check_run_metadata(context)
+                with outer._lock:
+                    outer.rpc_log.append("ForgetPeer")
+                if outer.forget_peer_handler is not None:
+                    return outer.forget_peer_handler(request, context)
+                return pb.ForgetPeerReply()
 
             def Watch(self, request: Any, context: Any) -> Iterator[Any]:
                 _check_run_metadata(context)
@@ -2867,6 +2877,403 @@ class ControlObservationUnitTest(unittest.TestCase):
                     assert v_after is not None
                     self.assertEqual(v_after.values["engine.throttle"], 99.0)
                     self.assertEqual(srv_stale.rpc_log, ["GetSnapshot", "GetValues"])
+
+    # ------------------------------------------------------------------
+    # Case 22: ForgetPeer / absent disconnected row (connected=False, incarnation="")
+    #          must not poison _bound_peers while real mismatches still invalidate
+    # ------------------------------------------------------------------
+
+    def test_22_forget_peer_absent_row_does_not_poison_and_contrasts(self) -> None:
+        dash_peer = _peer_info(
+            "Dashboard",
+            incarnation="d-1",
+            connection_id=30,
+            schema=[_var("dash.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        opt_peer = _peer_info(
+            "Optional",
+            incarnation="o-1",
+            connection_id=20,
+            schema=[_var("opt.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+
+        # 22a. Hub::latest_of contract after ForgetPeer("Engine"):
+        #      snapshot(["Engine", "Dashboard"]) -> forget_peer("Engine") -> snapshot() ->
+        #      snapshot(["Engine"]) returns empty absent PeerSnapshot(connection_id=0) without
+        #      poisoning _bound_peers["Engine"] -> snapshot() STILL succeeds on healthy Dashboard
+        #      (0 ListPeers) -> later rejoin as inc="e-2" OR conn=11 is STILL caught & invalidated!
+        for rejoin_mode in ("incarnation", "connection_id"):
+            with self.subTest(rejoin_mode=rejoin_mode):
+                present_peers: Dict[str, Any] = {
+                    "Engine": _peer_info("Engine", incarnation="e-1", connection_id=10),
+                    "Dashboard": dash_peer,
+                }
+                engine_row: List[Optional[Any]] = [
+                    pb.PeerValues(
+                        peer="Engine",
+                        incarnation="e-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(
+                            time_ns=10_000_000,
+                            sequence=1,
+                            values=[pb.Value(b=True), pb.Value(d=42.0), pb.Value(i=1)],
+                        ),
+                    )
+                ]
+
+                def lp_forget(req: Any, ctx: Any) -> Any:
+                    return pb.ListPeersReply(peers=list(present_peers.values()))
+
+                def fp_forget(req: Any, ctx: Any) -> Any:
+                    present_peers.pop(req.peer, None)
+                    if req.peer == "Engine":
+                        engine_row[0] = None
+                    return pb.ForgetPeerReply()
+
+                def sn_forget(req: Any, ctx: Any) -> Any:
+                    dash_row = pb.PeerValues(
+                        peer="Dashboard",
+                        incarnation="d-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(i=77)]),
+                    )
+                    rows: List[Any] = []
+                    if not req.peers:
+                        if engine_row[0] is not None:
+                            rows.append(engine_row[0])
+                        rows.append(dash_row)
+                    else:
+                        for name in req.peers:
+                            if name == "Dashboard":
+                                rows.append(dash_row)
+                            elif name == "Engine":
+                                if engine_row[0] is not None:
+                                    rows.append(engine_row[0])
+                                else:
+                                    # Exact C++ Hub::latest_of output for an absent/forgotten peer.
+                                    rows.append(
+                                        pb.PeerValues(
+                                            peer="Engine",
+                                            incarnation="",
+                                            connected=False,
+                                            virtual_time=False,
+                                            settled=True,
+                                        )
+                                    )
+                            elif name == "Optional":
+                                rows.append(
+                                    pb.PeerValues(
+                                        peer="Optional",
+                                        incarnation="o-1",
+                                        connected=True,
+                                        virtual_time=True,
+                                        settled=True,
+                                        snapshot=pb.Snapshot(
+                                            time_ns=10_000_000, sequence=1, values=[pb.Value(i=5)]
+                                        ),
+                                    )
+                                )
+                    return pb.GetSnapshotReply(
+                        time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                        consistent=True,
+                        settled=True,
+                        values=rows,
+                    )
+
+                srv = self._start(
+                    run_id="R-forget",
+                    list_peers_handler=lp_forget,
+                    snapshot_handler=sn_forget,
+                    forget_peer_handler=fp_forget,
+                )
+                with Control(srv.address, run="R-forget") as c:
+                    s0 = c.snapshot(["Engine", "Dashboard"])
+                    self.assertEqual(s0.peers["Engine"].connection_id, 10)
+                    self.assertEqual(s0.peers["Dashboard"].connection_id, 30)
+
+                    # Normal disconnected row with matching incarnation retains connection_id & schema_names.
+                    engine_row[0] = pb.PeerValues(
+                        peer="Engine",
+                        incarnation="e-1",
+                        connected=False,
+                        virtual_time=True,
+                        settled=True,
+                    )
+                    s_disc = c.snapshot(["Engine"])
+                    self.assertFalse(s_disc.peers["Engine"].connected)
+                    self.assertEqual(s_disc.peers["Engine"].incarnation, "e-1")
+                    self.assertEqual(s_disc.peers["Engine"].connection_id, 10)
+                    self.assertEqual(
+                        s_disc.peers["Engine"]._schema_names,
+                        frozenset({"ecu.connected", "engine.throttle", "engine.mode"}),
+                    )
+
+                    # Forget Engine -> server erases it.
+                    c.forget_peer("Engine")
+                    s_all_before = c.snapshot()
+                    self.assertEqual(list(s_all_before.peers.keys()), ["Dashboard"])
+
+                    # Named snapshot(["Engine"]) returns empty absent row with connection_id=0 and no schema_names,
+                    # and does NOT poison _bound_peers["Engine"].
+                    srv.clear_log()
+                    s_eng_absent = c.snapshot(["Engine"])
+                    self.assertEqual(srv.rpc_log, ["GetSnapshot"])
+                    eng_ps = s_eng_absent.peers["Engine"]
+                    self.assertEqual(eng_ps.peer, "Engine")
+                    self.assertFalse(eng_ps.connected)
+                    self.assertEqual(eng_ps.incarnation, "")
+                    self.assertEqual(eng_ps.connection_id, 0)
+                    self.assertIsNone(eng_ps.values)
+                    self.assertEqual(eng_ps.availability, {})
+                    self.assertEqual(eng_ps._schema_names, frozenset())
+                    self.assertIsInstance(c._bound_peers["Engine"], client_mod._BoundPeerDefinition)
+
+                    # Subsequent all-peers snapshot() STILL succeeds on healthy Dashboard with 0 ListPeers!
+                    srv.clear_log()
+                    s_all_after = c.snapshot()
+                    self.assertEqual(srv.rpc_log, ["GetSnapshot"])
+                    self.assertEqual(list(s_all_after.peers.keys()), ["Dashboard"])
+                    self.assertEqual(s_all_after.values["Dashboard"].values["dash.v"], 77)
+
+                    # If Engine later rejoins in the same Run with a new incarnation or connection_id,
+                    # the retained bound definition STILL catches and persistently invalidates it!
+                    if rejoin_mode == "incarnation":
+                        engine_row[0] = pb.PeerValues(
+                            peer="Engine",
+                            incarnation="e-2",
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(
+                                time_ns=10_000_000,
+                                sequence=2,
+                                values=[pb.Value(b=True), pb.Value(d=99.0), pb.Value(i=1)],
+                            ),
+                        )
+                        with self.assertRaises(ControlError) as rejo_err:
+                            c.snapshot(["Engine"])
+                        self.assertEqual(rejo_err.exception.reason, "incarnation-changed")
+                    else:
+                        present_peers["Engine"] = _peer_info("Engine", incarnation="e-1", connection_id=11)
+                        present_peers["Optional"] = opt_peer
+                        with self.assertRaises(ControlError) as rejo_err:
+                            c.snapshot(["Optional"])
+                        self.assertEqual(rejo_err.exception.reason, "connection-changed")
+
+                    self.assertIsInstance(c._bound_peers["Engine"], client_mod._InvalidatedPeer)
+                    srv.clear_log()
+                    with self.assertRaises(ControlError) as poisoned_err:
+                        c.snapshot(["Engine"])
+                    self.assertEqual(poisoned_err.exception.reason, rejo_err.exception.reason)
+                    self.assertEqual(srv.rpc_log, [])
+
+                    # Unrelated healthy Dashboard remains usable.
+                    s_dash = c.snapshot(["Dashboard"])
+                    self.assertEqual(s_dash.values["Dashboard"].values["dash.v"], 77)
+                    self.assertEqual(srv.rpc_log, ["GetSnapshot"])
+
+        # 22b. Contrasts: connected=False with non-empty mismatched incarnation ("e-2") AND
+        #      connected=True with empty incarnation ("") MUST still fail and persistently invalidate!
+        for case_name, bad_row in (
+            (
+                "disconnected_mismatched_incarnation",
+                pb.PeerValues(
+                    peer="Engine",
+                    incarnation="e-2",
+                    connected=False,
+                    virtual_time=True,
+                    settled=True,
+                ),
+            ),
+            (
+                "connected_empty_incarnation",
+                pb.PeerValues(
+                    peer="Engine",
+                    incarnation="",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                ),
+            ),
+        ):
+            with self.subTest(contrast=case_name):
+                phase = ["good"]
+
+                def sn_contrast(req: Any, ctx: Any, ph: List[str] = phase, row: Any = bad_row) -> Any:
+                    if ph[0] == "good":
+                        cur = pb.PeerValues(
+                            peer="Engine",
+                            incarnation="e-1",
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(
+                                time_ns=10_000_000,
+                                sequence=1,
+                                values=[pb.Value(b=True), pb.Value(d=10.0), pb.Value(i=0)],
+                            ),
+                        )
+                    else:
+                        cur = row
+                    return pb.GetSnapshotReply(
+                        time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                        consistent=True,
+                        settled=True,
+                        values=[cur],
+                    )
+
+                srv_c = self._start(
+                    run_id="R-contrast",
+                    list_peers_handler=lambda req, ctx: pb.ListPeersReply(
+                        peers=[_peer_info("Engine", incarnation="e-1", connection_id=10)]
+                    ),
+                    snapshot_handler=sn_contrast,
+                )
+                with Control(srv_c.address, run="R-contrast") as c_c:
+                    c_c.snapshot(["Engine"])
+                    phase[0] = "bad"
+                    srv_c.clear_log()
+                    with self.assertRaises(ControlError) as bad_err:
+                        c_c.snapshot(["Engine"])
+                    self.assertEqual(bad_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(bad_err.exception.reason, "incarnation-changed")
+                    self.assertEqual(srv_c.rpc_log, ["GetSnapshot"])
+                    self.assertIsInstance(c_c._bound_peers["Engine"], client_mod._InvalidatedPeer)
+
+                    # Persistently invalidated -> 0 RPCs on subsequent read even if server recovers.
+                    phase[0] = "good"
+                    srv_c.clear_log()
+                    with self.assertRaises(ControlError) as after_err:
+                        c_c.snapshot(["Engine"])
+                    self.assertEqual(after_err.exception.reason, "incarnation-changed")
+                    self.assertEqual(srv_c.rpc_log, [])
+
+    # ------------------------------------------------------------------
+    # Case 23: Close & deadline precedence on NOT_FOUND, still_unbound, and clean EOF
+    # ------------------------------------------------------------------
+
+    def test_23_close_and_deadline_precedence_on_not_found_unbound_and_clean_eof(self) -> None:
+        # 23a. values("Unknown") after ListPeers omits "Unknown":
+        #      deadline expiry -> DEADLINE_EXCEEDED; close() -> CANCELLED (reason="closed");
+        #      open & within deadline -> NOT_FOUND.
+        clock_now = [1000.0]
+        lp_advance = [0.0]
+
+        def lp_missing(req: Any, ctx: Any) -> Any:
+            clock_now[0] += lp_advance[0]
+            return pb.ListPeersReply(peers=[])
+
+        srv_v = self._start(run_id="R-p2-val", list_peers_handler=lp_missing)
+        with mock.patch.object(client_mod._time_mod, "monotonic", side_effect=lambda: clock_now[0]):
+            with Control(srv_v.address, run="R-p2-val", timeout=0.05) as c_v:
+                c_v.ping()
+                lp_advance[0] = 0.01
+                with self.assertRaises(ControlError) as nf_err:
+                    c_v.values("Unknown")
+                self.assertEqual(nf_err.exception.code, grpc.StatusCode.NOT_FOUND)
+
+                lp_advance[0] = 0.05
+                with self.assertRaises(ControlError) as dl_err:
+                    c_v.values("Unknown")
+                self.assertEqual(dl_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+            # Simultaneous close() + expired deadline after _resolve_and_bind_peers -> closed wins!
+            with Control(srv_v.address, run="R-p2-val", timeout=0.05) as c_v2:
+                c_v2.ping()
+                lp_advance[0] = 0.05
+                orig_resolve = c_v2._resolve_and_bind_peers
+
+                def _resolve_then_close(*args: Any, **kwargs: Any) -> Any:
+                    res = orig_resolve(*args, **kwargs)
+                    c_v2.close()
+                    return res
+
+                with mock.patch.object(c_v2, "_resolve_and_bind_peers", side_effect=_resolve_then_close):
+                    with self.assertRaises(ControlError) as cl_err:
+                        c_v2.values("Unknown")
+                    self.assertEqual(cl_err.exception.code, grpc.StatusCode.CANCELLED)
+                    self.assertEqual(cl_err.exception.reason, "closed")
+
+        # 23b. snapshot(["Ghost"]) when ListPeers omits Ghost (still_unbound):
+        #      deadline expiry -> DEADLINE_EXCEEDED; close() -> CANCELLED (reason="closed");
+        #      open & within deadline -> unbound-peer.
+        clock_snap = [2000.0]
+        snap_lp_advance = [0.0]
+        lp_calls = [0]
+
+        def lp_ghost(req: Any, ctx: Any) -> Any:
+            lp_calls[0] += 1
+            if lp_calls[0] >= 2:
+                clock_snap[0] += snap_lp_advance[0]
+            return pb.ListPeersReply(peers=[])
+
+        def sn_ghost(req: Any, ctx: Any) -> Any:
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="Ghost",
+                        incarnation="g-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                    )
+                ],
+            )
+
+        srv_s = self._start(
+            run_id="R-p2-snap",
+            list_peers_handler=lp_ghost,
+            snapshot_handler=sn_ghost,
+        )
+        with mock.patch.object(client_mod._time_mod, "monotonic", side_effect=lambda: clock_snap[0]):
+            lp_calls[0] = 0
+            snap_lp_advance[0] = 0.01
+            with Control(srv_s.address, run="R-p2-snap", timeout=0.05) as c_s:
+                c_s.ping()
+                with self.assertRaises(ControlError) as ub_err:
+                    c_s.snapshot(["Ghost"])
+                self.assertEqual(ub_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(ub_err.exception.reason, "unbound-peer")
+
+            lp_calls[0] = 0
+            snap_lp_advance[0] = 0.05
+            with Control(srv_s.address, run="R-p2-snap", timeout=0.05) as c_s2:
+                c_s2.ping()
+                with self.assertRaises(ControlError) as s_dl_err:
+                    c_s2.snapshot(["Ghost"])
+                self.assertEqual(s_dl_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+        # 23c. _prepare_startup() clean EOF after close() -> CANCELLED (reason="closed"), not stream-ended.
+        class _CleanEofStream:
+            def __init__(self, ctrl: Control) -> None:
+                self._ctrl = ctrl
+
+            def __iter__(self) -> Iterator[Any]:
+                self._ctrl.close()
+                return iter(())
+
+            def cancel(self) -> None:
+                pass
+
+        srv_eof = self._start(run_id="R-p2-eof")
+        c_eof = Control(srv_eof.address, run="R-p2-eof")
+        c_eof.ping()
+        with mock.patch.object(c_eof, "_invoke", return_value=_CleanEofStream(c_eof)):
+            with self.assertRaises(ControlError) as eof_cl_err:
+                c_eof._prepare_startup(
+                    deadline=time.monotonic() + scaled(5.0),
+                    timeout_label=5.0,
+                    require_initial_hold=False,
+                )
+            self.assertEqual(eof_cl_err.exception.code, grpc.StatusCode.CANCELLED)
+            self.assertEqual(eof_cl_err.exception.reason, "closed")
 
 
 if __name__ == "__main__":
