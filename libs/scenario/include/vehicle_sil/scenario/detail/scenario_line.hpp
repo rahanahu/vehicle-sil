@@ -117,6 +117,8 @@ public:
     /// move()) leaves it where it is.
     void overlay(std::shared_ptr<const Waveform> shape) { overlay_ = std::move(shape); }
     [[nodiscard]] const std::shared_ptr<const Waveform>& overlay() const noexcept { return overlay_; }
+    /// Overlay offset at virtual time `t` (0.0 when no overlay is active).
+    [[nodiscard]] double overlay_delta(SimTime t) const;
 
     /// The value at `t`, at or after the time of what was put last: of the motion (its end value
     /// once it is over), else where the line stands. Empty if nothing was put yet, or the motion

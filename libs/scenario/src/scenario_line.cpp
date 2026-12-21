@@ -172,11 +172,20 @@ std::optional<double> Line::number(SimTime t) const
     return motion_number(*motion_, t);
 }
 
+double Line::overlay_delta(SimTime t) const
+{
+    if (!overlay_)
+    {
+        return 0.0;
+    }
+    const SimDuration rel = t > origin_ ? (t - origin_) : SimDuration::zero();
+    return overlay_->value(rel, 0.0);
+}
+
 control::Value Line::written(double number, SimTime t) const
 {
     // (Nothing is added without an overlay: not even a zero, which would turn -0 into 0.)
-    const SimDuration rel = t > origin_ ? (t - origin_) : SimDuration::zero();
-    return value_of_type(overlay_ ? number + overlay_->value(rel, 0.0) : number, type_);
+    return value_of_type(overlay_ ? number + overlay_delta(t) : number, type_);
 }
 
 control::Value Line::written(const control::Value& value, SimTime t) const

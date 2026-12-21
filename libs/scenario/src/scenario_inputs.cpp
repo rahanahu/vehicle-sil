@@ -121,7 +121,9 @@ void Reader::check_dithers()
                         add_at(config::Severity::Error, "scenario-value", inherited.file, inherited.line,
                                inherited.what + " starts from " + base_text(base) + " (from " +
                                    loc_text(base.file, base.line) +
-                                   (inherited.swing ? ", amplitude " + number_text(*inherited.swing) : "") +
+                                   (inherited.swing
+                                        ? (inherited.about ? ", about ±" : ", amplitude ") + number_text(*inherited.swing)
+                                        : "") +
                                    "), outside the supported integer waveform range (" + kWaveformIntRangeText +
                                    "): use set for larger 64-bit integers",
                                owner_of(inherited.variable), {}, format_call_stack_text(inherited.call_stack),
@@ -134,10 +136,13 @@ void Reader::check_dithers()
         if (flow.value)
         {
             const InputBase& base = *flow.value;
-            if (const auto at = valued.find(base.variable); at == valued.end() || at->second != flow.step)
+            if (!base.preserves_left)
             {
-                valued[base.variable] = flow.step;
-                left.erase(base.variable);
+                if (const auto at = valued.find(base.variable); at == valued.end() || at->second != flow.step)
+                {
+                    valued[base.variable] = flow.step;
+                    left.erase(base.variable);
+                }
             }
             if (const auto dither = on.find(base.variable); dither != on.end())
             {

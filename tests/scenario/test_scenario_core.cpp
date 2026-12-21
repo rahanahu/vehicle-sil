@@ -2658,6 +2658,13 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
             "  - ramp: { E.real_val: { from: 0, to: 1e20, over_ms: 20 } }\n");
         CHECK(oReal.accepted && oReal.status == ScenarioStatus::Passed);
         CHECK_EQ(oReal.real_val, 1e20);
+
+        const auto oRealGauss = run_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - wave: { E.real_val: { noise: { distribution: gaussian, amplitude: 1, hold_ms: 10, seed: 1 }, "
+            "around: 1099511627776, for_ms: 20 } }\n");
+        CHECK(oRealGauss.accepted && oRealGauss.status == ScenarioStatus::Passed);
+        CHECK_EQ(oRealGauss.real_val, static_cast<double>(k2p40));
     }
 
     // 3. Explicit pre-check rejection of Integer waveforms/dithers outside ±2^40 (0 writes including sibling ECU,
@@ -2693,6 +2700,20 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
             "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627777 }\n  - wave: { E.unbounded: { lag: { to: 0, tau_ms: 10 }, for_ms: 20 } }\n",
             "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627777 }\n  - wave: { E.unbounded: { chatter: { to: 0, bounces: 1, interval_ms: 10 } } }\n",
             "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627776 }\n  - wave: { E.unbounded: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+            // points ending at 2^40 -> follow-up dither / inherited sine (with sibling ECU)
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { points: [[0, 10], [50, 1099511627776]] } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n  - set: { Other.x: 5 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { points: [[0, 10], [50, 1099511627776]] } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
+            // square(low: 2^40, high: 0) rests at low -> follow-up dither / inherited sine
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { low: 1099511627776, high: 0, period_ms: 20 }, for_ms: 40 } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { square: { low: 1099511627776, high: 0, period_ms: 20 }, for_ms: 40 } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
+            // set: 2^40 -> pulse(value: 0) restores base -> follow-up dither / inherited sine
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627776 }\n  - wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.unbounded: 1099511627776 }\n  - wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
+            // gaussian noise wave: around ± 3*sigma, inherited without around, and around stays=true
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 1099511627776, hold_ms: 10, seed: 1 }, around: 1099511627776, for_ms: 100 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 1 }, around: 1099511627776, for_ms: 100 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.unbounded: 1099511627776 }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 1 }, for_ms: 100 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { noise: { distribution: gaussian, amplitude: 0, hold_ms: 10, seed: 1 }, around: 1099511627776, for_ms: 40 } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n  - set: { Other.x: 5 }\n",
         };
         for (const bool is_dynamic : {false, true})
         {
@@ -2725,6 +2746,32 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
             return f.severity == Severity::Error && f.code == "scenario-value" &&
                    f.message.find("-1099511627776 to 1099511627776") != std::string::npos;
         }));
+
+        // CSV points ending at 2^40 -> follow-up dither and inherited sine rejected at pre-check (0 writes including sibling ECU)
+        ScenarioContext csvEdgeCtx;
+        csvEdgeCtx.read_file = [](const std::string&, std::string&) -> std::optional<std::string> {
+            return std::string("ms,u\n0,10\n50,1099511627776\n");
+        };
+        for (const std::string& yaml : {
+                 std::string("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - wave: { E.unbounded: { points: { file: p.csv, value: u } } }\n"
+                             "  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n"
+                             "  - set: { Other.x: 5 }\n"),
+                 std::string("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - wave: { E.unbounded: { points: { file: p.csv, value: u } } }\n"
+                             "  - wave:\n"
+                             "      Other.x: { points: [[0, 1], [100, 2]] }\n"
+                             "      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n")})
+        {
+            const auto rejCsvFollow = run_scenario(yaml, csvEdgeCtx);
+            CHECK(!rejCsvFollow.accepted);
+            CHECK(rejCsvFollow.log.empty());
+            CHECK_EQ(rejCsvFollow.other_x, std::int64_t{0});
+            CHECK(std::any_of(rejCsvFollow.findings.begin(), rejCsvFollow.findings.end(), [](const Finding& f) {
+                return f.severity == Severity::Error && f.code == "scenario-value" &&
+                       f.message.find("-1099511627776 to 1099511627776") != std::string::npos;
+            }));
+        }
     }
 
     // 4. Runtime guard: inherited ECU sample outside ±2^40 or dither pushing integer outside ±2^40
@@ -2755,12 +2802,12 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
         CHECK(rtSwing.run_code == "scenario-write");
         CHECK(rtSwing.log.empty());
 
-        // Dither turned on after points leaving line at +2^40 fails cleanly at the dither step with no bad write sent.
+        // Dither turned on after an inherited ECU sample at +2^40 fails cleanly at the dither step with no bad write sent.
         const auto rtDither = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n"
-            "  - wave: { E.unbounded: { points: [[0, 1099511627776], [20, 1099511627776]] } }\n"
+            "  - at_ms: 10\n    wave: { E.unbounded: { sine: { amplitude: 0, period_ms: 20 }, for_ms: 10 } }\n"
             "  - at_ms: 20\n    dither: { E.unbounded: { square: { amplitude: 1, period_ms: 20 } } }\n",
-            {}, 60);
+            {}, 60, std::pair<std::string, control::Value>{"unbounded", control::Value{k2p40}});
         CHECK(rtDither.accepted);
         CHECK(rtDither.status == ScenarioStatus::Failed);
         CHECK(rtDither.run_code == "scenario-write");
@@ -2773,9 +2820,9 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
         // Same with phase_deg: 180: t=20ms writes 2^40 - 1 cleanly, then t=30ms grid tick catches 2^40 + 1 before sending.
         const auto rtGrid = run_scenario(
             "vehicle_sil_scenario: 2\nend_ms: 50\nsteps:\n"
-            "  - wave: { E.unbounded: { points: [[0, 1099511627776], [20, 1099511627776]] } }\n"
+            "  - at_ms: 10\n    wave: { E.unbounded: { sine: { amplitude: 0, period_ms: 20 }, for_ms: 10 } }\n"
             "  - at_ms: 20\n    dither: { E.unbounded: { square: { amplitude: 1, period_ms: 20, phase_deg: 180 } } }\n",
-            {}, 60);
+            {}, 60, std::pair<std::string, control::Value>{"unbounded", control::Value{k2p40}});
         CHECK(rtGrid.accepted);
         CHECK(rtGrid.status == ScenarioStatus::Failed);
         CHECK(rtGrid.run_code == "scenario-write");

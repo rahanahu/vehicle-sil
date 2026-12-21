@@ -288,6 +288,7 @@ struct InputBase
     std::size_t line;
     bool stays; ///< the input is left there when the step is over (a set's value, a ramp's to, a wave's middle)
     std::optional<std::int64_t> exact{};
+    bool preserves_left = false; ///< transient value (e.g. pulse): does not overwrite where the input rests
 };
 
 struct DitherRecord
@@ -314,6 +315,7 @@ struct InheritedMotionRef
     std::string what{};
     std::optional<double> swing{};
     std::vector<SourceFrame> call_stack{};
+    bool about = false; ///< `swing` is an estimate (3x standard deviation of gaussian noise)
 };
 
 /// In the order of the file, of the steps that run: a value put on an input, a dither
@@ -662,7 +664,8 @@ private:
                     std::optional<std::size_t> v, const std::string& name, const std::string& what, std::size_t line,
                     const std::optional<std::int64_t>& time, bool quiet, bool& good, ScenarioMotion& out,
                     std::string& text, std::optional<std::int64_t>& length, bool& wantsFor, std::string& noAround,
-                    std::optional<double>& swing, MakeShape& make, StepReadState* state = nullptr);
+                    std::optional<double>& swing, MakeShape& make, StepReadState* state = nullptr,
+                    std::optional<double>* waveform_reach = nullptr);
     std::optional<ScenarioMotion> read_wave_of(const YamlNode& node, std::size_t v, StepReadState& state,
                                                const std::optional<std::int64_t>& time, bool quiet);
     void check_chirp(std::size_t variable, const std::string& what, std::size_t line, bool quiet, double top_hz);

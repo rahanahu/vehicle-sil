@@ -669,7 +669,8 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
                         std::optional<std::size_t> v, const std::string& name, const std::string& what,
                         std::size_t line, const std::optional<std::int64_t>& time, bool quiet, bool& good,
                         ScenarioMotion& out, std::string& text, std::optional<std::int64_t>& length, bool& wantsFor,
-                        std::string& noAround, std::optional<double>& swing, MakeShape& make, StepReadState* state)
+                        std::string& noAround, std::optional<double>& swing, MakeShape& make, StepReadState* state,
+                        std::optional<double>* waveform_reach)
 {
     const Parts* top = &top_parts;
     const bool isBool = v && scenario_.variables[*v].type == control::ValueType::Bool;
@@ -802,7 +803,12 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
             }
             if (need("low", "the value while it is low") && need("high", "the value while it is high"))
             {
+                const std::size_t lowBase = state != nullptr ? state->bases.size() : 0;
                 low = level(*parts->at("low"), *v, "low", "the square", state);
+                if (low && state != nullptr && state->bases.size() > lowBase && state->bases.back().variable == *v)
+                {
+                    state->bases.back().stays = true;
+                }
                 high = level(*parts->at("high"), *v, "high", "the square", state);
                 good = good && low && high;
                 text += low && high ? " low " + number_text(*low) + " high " + number_text(*high) : "";
@@ -856,7 +862,12 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (need("value", "the value during the pulse"))
         {
+            const std::size_t pulseBase = state != nullptr ? state->bases.size() : 0;
             value = level(*parts->at("value"), *v, "value", "the pulse", state, LevelKind::NumericOrBool);
+            if (value && state != nullptr && state->bases.size() > pulseBase && state->bases.back().variable == *v)
+            {
+                state->bases.back().preserves_left = true;
+            }
             good = good && value.has_value();
         }
         text += value ? " " + (isBool ? std::string(*value != 0.0 ? "true" : "false") : number_text(*value)) : "";
@@ -917,6 +928,19 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         if (!gaussian)
         {
             swing = amplitude;
+        }
+        else if (good && v && !is_standalone() && scenario_.variables[*v].type == control::ValueType::Integer &&
+                 3.0 * amplitude > static_cast<double>(detail::kMaxWaveformInt))
+        {
+            error_at("scenario-value", *parts->at("amplitude"),
+                     "amplitude of " + what + " is " + number_text(amplitude) + " (about ±" +
+                         number_text(3.0 * amplitude) + "), outside the supported integer waveform range (" +
+                         kWaveformIntRangeText + "): lower the amplitude, or use set for larger 64-bit integers");
+            good = false;
+        }
+        if (waveform_reach != nullptr)
+        {
+            *waveform_reach = gaussian ? 3.0 * amplitude : amplitude;
         }
         if (hold && seed)
         {
@@ -1129,6 +1153,10 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
             };
         }
     }
+    if (waveform_reach != nullptr && !waveform_reach->has_value() && swing)
+    {
+        *waveform_reach = *swing;
+    }
     if (v)
     {
         for (const std::string& key : kShapeKeys.at(shape))
@@ -1195,6 +1223,7 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
     bool wantsFor = true;
     std::string noAround;
     std::optional<double> swing;
+    std::optional<double> waveform_reach;
     MakeShape make;
 
     if (shape == "points")
@@ -1206,7 +1235,7 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         noAround = "the points are the values themselves (for where it begins, start with a point at 0: [0, <value>])";
     }
     else if (!read_shape(shape, body, *top, v, name, what, line, time, quiet, good, out, text, length, wantsFor,
-                         noAround, swing, make, &state))
+                         noAround, swing, make, &state, &waveform_reach))
     {
         return std::nullopt;
     }
@@ -1240,6 +1269,7 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         good = false;
     }
     std::optional<double> around;
+    std::optional<std::int64_t> around_exact;
     if (top->count("around") > 0)
     {
         if (!noAround.empty())
@@ -1249,11 +1279,16 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         }
         else
         {
+            const std::size_t aroundBase = state.bases.size();
             around = level(*top->at("around"), v, "around", "the " + shape, &state);
             good = good && around.has_value();
             if (around)
             {
                 out.base = *around;
+                if (state.bases.size() > aroundBase && state.bases.back().variable == v)
+                {
+                    around_exact = state.bases.back().exact;
+                }
             }
         }
     }
@@ -1269,12 +1304,17 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
                       range_text(*info_of(v)) + "): lower the amplitude, or move around");
             good = false;
         }
-        else if (!is_standalone() && var.type == control::ValueType::Integer &&
-                 (!detail::in_waveform_int_range(lo) || !detail::in_waveform_int_range(hi)))
+    }
+    if (good && around && waveform_reach && !is_standalone() && var.type == control::ValueType::Integer)
+    {
+        const double lo = *around - *waveform_reach;
+        const double hi = *around + *waveform_reach;
+        if (!detail::in_waveform_int_range(lo) || !detail::in_waveform_int_range(hi))
         {
             error("scenario-value", line,
-                  what + " goes from " + number_text(lo) + " to " + number_text(hi) + " (around " +
-                      number_text(*around) + ", amplitude " + number_text(*swing) +
+                  what + " goes " + (swing ? "" : "about ") + "from " + number_text(lo) + " to " + number_text(hi) +
+                      " (around " + number_text(*around) + ", amplitude " +
+                      number_text(swing ? *swing : *waveform_reach / 3.0) +
                       "), outside the supported integer waveform range (" + kWaveformIntRangeText +
                       "): lower the amplitude, move around, or use set for larger 64-bit integers");
             good = false;
@@ -1284,11 +1324,14 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
     {
         return std::nullopt;
     }
-    if (around && swing)
+    if (around)
     {
-        note_base(state, v, *around - *swing, line, false);
-        note_base(state, v, *around + *swing, line, false);
-        note_base(state, v, *around, line, true);
+        if (swing)
+        {
+            note_base(state, v, *around - *swing, line, false);
+            note_base(state, v, *around + *swing, line, false);
+        }
+        note_base(state, v, *around, line, true, around_exact);
     }
     out.length_ms = *length;
     if (wantsFor)
@@ -1298,8 +1341,8 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
     out.shape = make(std::chrono::milliseconds(*length));
     if (!out.base && out.shape->uses_base() && !is_standalone() && var.type == control::ValueType::Integer)
     {
-        state.inherited_motions.push_back(
-            InheritedMotionRef{v, current_file(), line, what, swing, scopes_.active_templates});
+        state.inherited_motions.push_back(InheritedMotionRef{
+            v, current_file(), line, what, waveform_reach, scopes_.active_templates, !swing.has_value()});
     }
     out.text = text + (around ? " around " + number_text(*around) : "") +
                (shape == "pulse" || shape == "points" ? ""
@@ -1369,6 +1412,7 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
         }
     }
     const bool isEnum = !is_standalone() && var.type == control::ValueType::Enum;
+    const std::size_t basesBefore = state.bases.size();
     std::vector<signal::Point> points;
     std::vector<std::pair<SimDuration, std::int64_t>> enum_points;
     std::vector<std::string> names;
@@ -1459,6 +1503,10 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
         error_at("value", body,
                  what + " end at 0 ms: a wave takes time; give a later point, or use set for a value at one time");
         return false;
+    }
+    if (state.bases.size() > basesBefore && state.bases.back().variable == v)
+    {
+        state.bases.back().stays = true;
     }
     length = points.back().time.count() / 1'000'000;
     text += source + " (" + std::to_string(points.size()) + (hold ? ", hold" : ", linear") + ") over " +
@@ -1801,6 +1849,7 @@ bool Reader::file_points(const YamlNode& body, std::size_t v, const std::string&
                      (timeName ? "" : ", or the column of the times with time"));
         return false;
     }
+    const bool isEnum = !is_standalone() && scenario_.variables[v].type == control::ValueType::Enum;
     std::string after;
     for (const detail::CsvRow& row : table.rows)
     {
@@ -1824,7 +1873,6 @@ bool Reader::file_points(const YamlNode& body, std::size_t v, const std::string&
                             std::to_string(config::kMaxMillis) + " (milliseconds of virtual time since the step began)");
             return false;
         }
-        const bool isEnum = !is_standalone() && scenario_.variables[v].type == control::ValueType::Enum;
         std::int64_t exact_enum = 0;
         const auto value = cell_value(row.cells[*valueColumn], v,
                                       at + " (column " + detail::shown_cell(*valueName) + ")", line, state,
