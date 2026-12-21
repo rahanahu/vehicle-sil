@@ -2478,6 +2478,123 @@ class CanLogUnitTest(unittest.TestCase):
             with self.assertRaises(CanLogError, msg=repr(bad_kwargs)):
                 normalize_can_j1939_query_args(**bad_kwargs)
 
+    def test_diff_can_logs_time_range_validation_and_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # Two differing logs with frames at t = 1ms (equal), 2ms (differing), 3ms (differing), 4ms (equal).
+            frames_a = [
+                [
+                    _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x100, data=b"\xAA\xBB"),
+                    _RawFrame(at_ns=2_000_000, net_idx=0, can_id=0x101, data=b"\x01\x02"),
+                ],
+                [
+                    _RawFrame(at_ns=3_000_000, net_idx=0, can_id=0x102, data=b"\x03\x04"),
+                    _RawFrame(at_ns=4_000_000, net_idx=0, can_id=0x103, data=b"\xCC\xDD"),
+                ],
+            ]
+            frames_b = [
+                [
+                    _RawFrame(at_ns=1_000_000, net_idx=0, can_id=0x100, data=b"\xAA\xBB"),
+                    _RawFrame(at_ns=2_000_000, net_idx=0, can_id=0x101, data=b"\xFF\xFE"),
+                ],
+                [
+                    _RawFrame(at_ns=3_000_000, net_idx=0, can_id=0x102, data=b"\xDE\xAD"),
+                    _RawFrame(at_ns=4_000_000, net_idx=0, can_id=0x103, data=b"\xCC\xDD"),
+                ],
+            ]
+            pa = write_test_canlog(tmp_dir / "a.canlog", ["CAN0"], frames_a)
+            pb = write_test_canlog(tmp_dir / "b.canlog", ["CAN0"], frames_b)
+            p_empty_a = write_test_canlog(tmp_dir / "empty_a.canlog", ["CAN0"], [])
+            p_empty_b = write_test_canlog(tmp_dir / "empty_b.canlog", ["CAN0"], [])
+            p_ev = write_test_canlog(
+                tmp_dir / "evicted.canlog",
+                ["CAN0"],
+                [[_RawFrame(at_ns=5_000_000, net_idx=0, can_id=0x100, data=b"\x01")]],
+                first_seq=6,
+                total_frames=6,
+                net_drops=[(6, 5, 0, 1_000_000, 5_000_000)],
+            )
+
+            with (
+                CanLogReader(pa) as ra,
+                CanLogReader(pb) as rb,
+                CanLogReader(p_empty_a) as rea,
+                CanLogReader(p_empty_b) as reb,
+                CanLogReader(p_ev) as rev,
+            ):
+                # 1. Reversed ranges explicitly rejected with exact CanLogError message.
+                for lo, hi in ((1, 0), (-1, -2), (0, -1), (2_000_000, 1_999_999)):
+                    with self.assertRaises(CanLogError) as cm:
+                        diff_can_logs(ra, rb, from_ns=lo, to_ns=hi)
+                    self.assertEqual(str(cm.exception), f"from_ns ({lo}) must be <= to_ns ({hi})")
+
+                # Reversed range rejected on empty logs as well.
+                with self.assertRaises(CanLogError) as cm_emp:
+                    diff_can_logs(rea, reb, from_ns=1, to_ns=0)
+                self.assertEqual(str(cm_emp.exception), "from_ns (1) must be <= to_ns (0)")
+
+                # 2. from_ns == to_ns with equal frames at that timestamp -> identical=True.
+                d_eq_pt = diff_can_logs(ra, rb, from_ns=1_000_000, to_ns=1_000_000)
+                self.assertTrue(d_eq_pt["identical"])
+                self.assertEqual((d_eq_pt["total_before"], d_eq_pt["total_after"], d_eq_pt["total"]), (0, 0, 0))
+
+                # 3. from_ns == to_ns with differing frames at that timestamp -> mismatch detected.
+                d_diff_pt = diff_can_logs(ra, rb, from_ns=2_000_000, to_ns=2_000_000)
+                self.assertFalse(d_diff_pt["identical"])
+                self.assertEqual((d_diff_pt["total_before"], d_diff_pt["total_after"], d_diff_pt["total"]), (1, 1, 2))
+                self.assertEqual(d_diff_pt["only_before"][0]["at_ns"], 2_000_000)
+                self.assertEqual(d_diff_pt["only_after"][0]["data"], "FFFE")
+
+                # 4. from_ns == to_ns with no frames at that timestamp -> identical=True.
+                d_no_pt = diff_can_logs(ra, rb, from_ns=1_500_000, to_ns=1_500_000)
+                self.assertTrue(d_no_pt["identical"])
+                self.assertEqual((d_no_pt["total_before"], d_no_pt["total_after"], d_no_pt["total"]), (0, 0, 0))
+
+                # 5. Single-sided ranges (from_ns only, to_ns only).
+                d_from_only_diff = diff_can_logs(ra, rb, from_ns=3_000_000)
+                self.assertFalse(d_from_only_diff["identical"])
+                self.assertEqual((d_from_only_diff["total_before"], d_from_only_diff["total_after"], d_from_only_diff["total"]), (1, 1, 2))
+                self.assertTrue(diff_can_logs(ra, rb, from_ns=4_000_000)["identical"])
+
+                d_to_only_diff = diff_can_logs(ra, rb, to_ns=2_000_000)
+                self.assertFalse(d_to_only_diff["identical"])
+                self.assertEqual((d_to_only_diff["total_before"], d_to_only_diff["total_after"], d_to_only_diff["total"]), (1, 1, 2))
+                self.assertTrue(diff_can_logs(ra, rb, to_ns=1_000_000)["identical"])
+
+                # 6. Valid empty range (0 matching frames) and empty logs compared against each other.
+                d_empty_win = diff_can_logs(ra, rb, from_ns=10_000_000, to_ns=20_000_000)
+                self.assertTrue(d_empty_win["identical"])
+                self.assertEqual((d_empty_win["total_before"], d_empty_win["total_after"], d_empty_win["total"]), (0, 0, 0))
+                for kw in ({}, {"from_ns": 0, "to_ns": 0}, {"from_ns": 0, "to_ns": 10_000_000}, {"from_ns": 0}, {"to_ns": 0}):
+                    d_emp = diff_can_logs(rea, reb, **kw)
+                    self.assertTrue(d_emp["identical"], msg=repr(kw))
+                    self.assertEqual(d_emp["total"], 0)
+
+                # 7. Full mismatch detection + counts + max_diffs truncation preserved.
+                d_all = diff_can_logs(ra, rb)
+                self.assertFalse(d_all["identical"])
+                self.assertEqual((d_all["total_before"], d_all["total_after"], d_all["total"]), (2, 2, 4))
+                self.assertFalse(d_all["truncated"])
+                self.assertFalse(d_all["requested_evicted_before"])
+                self.assertFalse(d_all["requested_evicted_after"])
+
+                d_trunc = diff_can_logs(ra, rb, max_diffs=1)
+                self.assertFalse(d_trunc["identical"])
+                self.assertEqual((d_trunc["total_before"], d_trunc["total_after"], d_trunc["total"]), (2, 2, 4))
+                self.assertEqual((len(d_trunc["only_before"]), len(d_trunc["only_after"])), (1, 1))
+                self.assertEqual(d_trunc["limit"], 1)
+                self.assertTrue(d_trunc["truncated"])
+
+                # 8. Eviction flags preserved across valid bounds (and reversed range still rejected).
+                d_ev_hit = diff_can_logs(rev, rev, from_ns=1_000_000, to_ns=5_000_000)
+                self.assertFalse(d_ev_hit["identical"])
+                self.assertTrue(d_ev_hit["requested_evicted_before"])
+                self.assertTrue(d_ev_hit["requested_evicted_after"])
+                d_ev_miss = diff_can_logs(rev, rev, from_ns=5_000_001, to_ns=6_000_000)
+                self.assertTrue(d_ev_miss["identical"])
+                self.assertFalse(d_ev_miss["requested_evicted_before"])
+                self.assertFalse(d_ev_miss["requested_evicted_after"])
+
 
 if __name__ == "__main__":
     unittest.main()

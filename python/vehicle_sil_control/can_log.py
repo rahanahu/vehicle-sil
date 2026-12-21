@@ -2044,7 +2044,8 @@ def diff_can_logs(
     Uses chunk-level CRC-32 + exact payload byte-compare fast-skip and suffix-min timestamp
     watermark flushing in C++ so memory stays O(1 chunk) with no 256-chunk cap and zero
     subprocess spawns or path reopens. Sets ``identical=False`` whenever any frame differs OR
-    either side evicted frames in ``[from_ns, to_ns]``.
+    either side evicted frames in ``[from_ns, to_ns]``. Raises ``CanLogError`` when both
+    ``from_ns`` and ``to_ns`` are provided with ``from_ns > to_ns``.
     """
     if not isinstance(before, CanLogReader) or not isinstance(after, CanLogReader):
         raise CanLogError("before and after must be CanLogReader instances")
@@ -2058,6 +2059,8 @@ def diff_can_logs(
         to_ns = _validate_ns(to_ns, "to_ns")
         if not (_INT64_MIN <= to_ns <= _INT64_MAX):
             raise CanLogError(f"to_ns out of int64 range: {to_ns!r}")
+    if from_ns is not None and to_ns is not None and from_ns > to_ns:
+        raise CanLogError(f"from_ns ({from_ns}) must be <= to_ns ({to_ns})")
     if not _is_strict_int(max_diffs) or max_diffs < 0:
         raise CanLogError(f"max_diffs must be a non-negative integer, got {max_diffs!r}")
 
