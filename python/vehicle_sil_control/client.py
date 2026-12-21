@@ -1071,12 +1071,12 @@ class _LowLevel:
         Raises `TypeError`/`ValueError` on invalid inputs before any RPC, or `WriteError`
         (`stage="preflight"` or `"submit"`) if submission fails.
         """
-        entries = _flatten_write_updates(data)
-        at_t = require_sim_time(at, name="at", allow_none=True)
-        _resolve_late_policy_proto(late, pb, allow_gui_alias=False)
         parsed_timeout = _validate_optional_timeout(timeout)
         eff_timeout = self._c._timeout if parsed_timeout is None else parsed_timeout
         deadline = (_time_mod.monotonic() + eff_timeout) if eff_timeout is not None else None
+        entries = _flatten_write_updates(data)
+        at_t = require_sim_time(at, name="at", allow_none=True)
+        _resolve_late_policy_proto(late, pb, allow_gui_alias=False)
         request = _build_write_request(
             entries,
             pb,
@@ -1360,12 +1360,15 @@ class Control:
         deadline: Optional[float],
         label: str,
         check_peers: Optional[Sequence[str]] = None,
+        check_connected: bool = False,
     ) -> Optional[float]:
         self._ensure_open()
         if check_peers is not None:
             with self._defs_lock:
                 self._ensure_open()
                 self._check_not_invalidated_locked(check_peers)
+                if check_connected:
+                    self._check_write_targets_connected_locked(check_peers)
         return _remaining_from_deadline(deadline, label=label)
 
     def _invoke_for_mutation(
@@ -1376,6 +1379,7 @@ class Control:
         deadline: Optional[float],
         label: str,
         check_peers: Optional[Sequence[str]] = None,
+        check_connected: bool = False,
     ) -> Any:
         """Execute one mutating RPC with a sharp pre-send vs post-send error boundary.
 
@@ -1383,7 +1387,12 @@ class Control:
         `ControlError` for any transport/server failure AFTER invoking `method`.
         """
         try:
-            rem = self._prepare_rpc(deadline=deadline, label=label, check_peers=check_peers)
+            rem = self._prepare_rpc(
+                deadline=deadline,
+                label=label,
+                check_peers=check_peers,
+                check_connected=check_connected,
+            )
         except ControlError as err:
             raise _PreSendControlError(err) from err
         try:
@@ -1840,6 +1849,35 @@ class Control:
                 if isinstance(entry, _InvalidatedPeer):
                     raise entry.to_error()
 
+    def _check_write_targets_connected_locked(self, peers: Sequence[str]) -> None:
+        """Raise if any target peer is already bound as disconnected (`connected=False`).
+        Caller MUST hold `self._defs_lock`."""
+        for name in peers:
+            entry = self._bound_peers.get(name)
+            if isinstance(entry, _BoundPeerDefinition) and not entry.peer.connected:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"target peer {name!r} is disconnected (connection_id={entry.connection_id}, "
+                    f"incarnation={entry.incarnation!r})",
+                    reason="peer-disconnected",
+                )
+
+    def _mark_bound_peer_disconnected(self, name: str, expected: _BoundPeerDefinition) -> None:
+        """Monotonically record `connected=False` for `name` if still bound to `expected`."""
+        with self._defs_lock:
+            self._ensure_open()
+            existing = self._bound_peers.get(name)
+            if (
+                isinstance(existing, _BoundPeerDefinition)
+                and existing.connection_id == expected.connection_id
+                and existing.incarnation == expected.incarnation
+                and existing.peer.connected
+            ):
+                self._bound_peers[name] = dataclasses.replace(
+                    existing,
+                    peer=dataclasses.replace(existing.peer, connected=False),
+                )
+
     def _invalidate_peer_if_bound(
         self,
         name: str,
@@ -1953,7 +1991,17 @@ class Control:
             if first_error is not None:
                 raise first_error
             for name, cand in candidates.items():
-                if name not in self._bound_peers:
+                existing = self._bound_peers.get(name)
+                if existing is None:
+                    self._bound_peers[name] = cand
+                elif (
+                    isinstance(existing, _BoundPeerDefinition)
+                    and cand.connection_id == existing.connection_id
+                    and cand.incarnation == existing.incarnation
+                    and cand.schema == existing.schema
+                    and existing.peer.connected
+                    and not cand.peer.connected
+                ):
                     self._bound_peers[name] = cand
                 self._checked_no_agent.discard(name)
             for name in no_agent_names:
@@ -2317,6 +2365,7 @@ class Control:
 
         values: Dict[str, Values] = {}
         peer_snapshots: Dict[str, PeerSnapshot] = {}
+        newly_disconnected: List[Tuple[str, _BoundPeerDefinition]] = []
 
         for v in reply.values:
             if reply.settled and not v.settled:
@@ -2351,7 +2400,9 @@ class Control:
                         f"peer {v.peer!r} is disconnected but GetSnapshot included availability states",
                         reason="invalid-snapshot",
                     )
-                matched_bound = bound is not None and v.incarnation == bound.incarnation
+                matched_bound = bound is not None and bool(v.incarnation) and v.incarnation == bound.incarnation
+                if matched_bound and bound is not None and bound.peer.connected:
+                    newly_disconnected.append((v.peer, bound))
                 peer_snapshots[v.peer] = PeerSnapshot(
                     peer=v.peer,
                     incarnation=v.incarnation,
@@ -2396,6 +2447,9 @@ class Control:
                 connection_id=bound.connection_id,
                 _schema_names=bound.schema_names,
             )
+
+        for peer_name, expected_bound in newly_disconnected:
+            self._mark_bound_peer_disconnected(peer_name, expected_bound)
 
         with self._defs_lock:
             self._ensure_open()
@@ -2490,7 +2544,7 @@ class Control:
     ) -> int:
         """Verify connection/run and submit one pre-built `pb.WriteRequest`, returning positive `seq`."""
         try:
-            self._ensure_open()
+            self._prepare_rpc(deadline=deadline, label="write", check_peers=check_peers, check_connected=True)
             self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
         except ControlError as err:
             raise WriteError(
@@ -2508,6 +2562,7 @@ class Control:
                 deadline=deadline,
                 label="write",
                 check_peers=check_peers,
+                check_connected=True,
             )
         except _PreSendControlError as pre:
             raise WriteError(
@@ -2641,6 +2696,7 @@ class Control:
         with self._defs_lock:
             self._ensure_open()
             self._check_not_invalidated_locked(target_peers)
+            self._check_write_targets_connected_locked(target_peers)
             missing = [
                 name
                 for name in target_peers
@@ -2651,6 +2707,7 @@ class Control:
         with self._defs_lock:
             self._ensure_open()
             self._check_not_invalidated_locked(target_peers)
+            self._check_write_targets_connected_locked(target_peers)
             peer_steps: Dict[str, Optional[SimTime]] = {}
             for name in target_peers:
                 entry = self._bound_peers.get(name)
@@ -2685,6 +2742,8 @@ class Control:
         Raises `TypeError`/`ValueError` for invalid arguments before any RPC, or `WriteError`
         preserving `stage`, `outcome`, known `seq`, last matching `operation`, and `failed` targets.
         """
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
         entries = _flatten_write_updates(updates)
         step_t = require_sim_time(step, name="step", allow_none=True)
         until_t = require_sim_time(until, name="until", allow_none=True)
@@ -2694,8 +2753,6 @@ class Control:
             _validate_step_duration(step_t)
         elif until_t is not None:
             _validate_until_target(until_t)
-        budget = _validate_wait_timeout(timeout)
-        deadline = _time_mod.monotonic() + budget
 
         target_peers = list(dict.fromkeys(peer for peer, _, _ in entries))
         peer_write_counts: Dict[str, int] = {}
@@ -2704,14 +2761,14 @@ class Control:
 
         # Stage 0/1: Preflight (single Ping if needed, A4 peer defs if unbound, GetTime, plan).
         try:
-            self._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers)
+            self._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers, check_connected=True)
             self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
             peer_steps: Mapping[str, Optional[SimTime]]
             if step_t is not None or until_t is not None:
                 peer_steps = self._resolve_write_peer_steps(target_peers, deadline=deadline)
             else:
                 peer_steps = {}
-            rem = self._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers)
+            rem = self._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers, check_connected=True)
             start_time = _time(self._invoke(self._stub.GetTime, pb.GetTimeRequest(), timeout=rem))
             if step_t is not None:
                 plan = _plan_step(start_time, step_t, composite=True, peer_steps=peer_steps)

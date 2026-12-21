@@ -256,6 +256,9 @@ class CliA5UnitTest(unittest.TestCase):
                 "k=false",
                 "l=2.5",
                 "m=DRIVE",
+                "n=900719925474099\uff13",
+                "o=+\uff11_\uff10\uff10\uff10",
+                "p=\uff10\uff11\uff10",
                 "--wait", "none",
             ],
             stub,
@@ -281,6 +284,12 @@ class CliA5UnitTest(unittest.TestCase):
         self.assertEqual(by_name["l"].value.d, 2.5)
         self.assertTrue(by_name["m"].HasField("item"))
         self.assertEqual(by_name["m"].item, "DRIVE")
+        self.assertEqual(by_name["n"].value.WhichOneof("kind"), "i")
+        self.assertEqual(by_name["n"].value.i, 9007199254740993)
+        self.assertEqual(by_name["o"].value.WhichOneof("kind"), "i")
+        self.assertEqual(by_name["o"].value.i, 1000)
+        self.assertEqual(by_name["p"].value.WhichOneof("kind"), "i")
+        self.assertEqual(by_name["p"].value.i, 10)
         self.assertEqual(stub.last_write_request.late, pb.LATE_POLICY_REJECT)
 
         # Out-of-range int64, conversion limit exceeded, non-finite floats -> exit 2 BEFORE connecting (0 RPCs).
@@ -289,6 +298,9 @@ class CliA5UnitTest(unittest.TestCase):
             "09223372036854775808",
             "-9223372036854775809",
             "-09223372036854775809",
+            "-\uff19\uff12\uff12\uff13\uff13\uff17\uff12\uff10\uff13\uff16\uff18\uff15\uff14\uff17\uff17\uff15\uff18\uff10\uff19",
+            "\uff19\uff12\uff12\uff13\uff13\uff17\uff12\uff10\uff13\uff16\uff18\uff15\uff14\uff17\uff17\uff15\uff18\uff10\uff18",
+            "\uff19" * 5000,
             "0x10000000000000000",
             "0" * 5000 + "1",
             "9" * 5000,

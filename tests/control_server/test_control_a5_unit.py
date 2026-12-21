@@ -8,6 +8,7 @@ structured `WriteError` evidence preservation, recovery, and typing/stdlib-only 
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping as AbcMapping
 from concurrent import futures
 import math
 import pathlib
@@ -110,6 +111,7 @@ class _A5MockServer:
         self.on_wait_paused: Optional[Callable[..., Any]] = None
         self.on_resume: Optional[Callable[..., Any]] = None
         self.on_can_summary: Optional[Callable[..., Any]] = None
+        self.on_get_snapshot: Optional[Callable[..., Any]] = None
 
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
         rpc.add_ControlServiceServicer_to_server(self._make_servicer(), self._server)
@@ -381,6 +383,15 @@ class _A5MockServer:
                         return res
                 outer.time_box["paused"] = False
                 return outer._time_pb()
+
+            def GetSnapshot(self, request: Any, context: Any) -> Any:
+                meta = outer._check_auth_and_run(context)
+                outer.calls.append(("GetSnapshot", tuple(request.peers), meta))
+                if outer.on_get_snapshot is not None:
+                    res = outer.on_get_snapshot(request, context, outer)
+                    if res is not None:
+                        return res
+                return pb.GetSnapshotReply(time=outer._time_pb(), consistent=True, settled=True, values=[])
 
             def GetCanSummary(self, request: Any, context: Any) -> Any:
                 meta = outer._check_auth_and_run(context)
@@ -1393,6 +1404,411 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             srv.on_get_operation = lambda req, ctx, s, op=good_op: op
             op_ok = c.low.operation(seq)
             self.assertTrue(op_ok.ok)
+
+    def test_known_disconnected_peer_rejected_preflight_and_monotone_tracking(self) -> None:
+        def _peer_pb(
+            name: str,
+            step_ns: int,
+            *,
+            conn_id: int,
+            connected: bool = True,
+            incarnation: Optional[str] = None,
+            with_availability: bool = False,
+        ) -> Any:
+            v0 = pb.VariableInfo(
+                name="v0",
+                type=pb.VALUE_TYPE_INTEGER,
+                causality=pb.CAUSALITY_INPUT,
+                **({"availability": pb.AVAILABILITY_ACTIVE} if with_availability else {}),
+            )
+            return pb.PeerInfo(
+                participant=name,
+                incarnation=incarnation or f"{name}-inc1",
+                connected=connected,
+                has_agent=True,
+                simulation_state="Running",
+                virtual_time=True,
+                step_ns=step_ns,
+                sample_period_ns=step_ns,
+                connection_id=conn_id,
+                schema=[v0],
+            )
+
+        # Case 1: Initial ListPeers has Engine(connected=True, 10ms) and Dash(connected=False, 5ms).
+        srv = self._start(peers=[("Engine", True, ms(10).ns), ("Dash", True, ms(5).ns)])
+        srv.on_list_peers = lambda req, ctx, s: pb.ListPeersReply(peers=[
+            _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True),
+            _peer_pb("Dash", ms(5).ns, conn_id=2, connected=False),
+        ])
+        srv.on_get_snapshot = lambda req, ctx, s: pb.GetSnapshotReply(
+            time=s._time_pb(),
+            consistent=True,
+            settled=True,
+            values=[
+                v
+                for v in (
+                    pb.PeerValues(
+                        peer="Engine",
+                        incarnation="Engine-inc1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=0)]),
+                    ),
+                    pb.PeerValues(
+                        peer="Dash",
+                        incarnation="Dash-inc1",
+                        connected=False,
+                        virtual_time=True,
+                        settled=True,
+                    ),
+                )
+                if not req.peers or v.peer in req.peers
+            ],
+        )
+
+        with Control(srv.address) as c:
+            with self.assertRaises(WriteError) as ctx1:
+                c.write(updates={"Engine": {"v0": 42}, "Dash": {"v0": 11}}, step=ms(10))
+            self.assertEqual(
+                (ctx1.exception.stage, ctx1.exception.outcome, ctx1.exception.code, ctx1.exception.reason),
+                ("preflight", "not-sent", grpc.StatusCode.FAILED_PRECONDITION, "peer-disconnected"),
+            )
+            self.assertEqual(srv.rpc_names(), ["Ping", "ListPeers"])
+            self.assertEqual(srv.side_effects, [])
+
+            # Stepping to 110 ms still applies 0 writes on Engine.
+            c.sim.step(ms(10))
+            self.assertEqual(srv.side_effects, [])
+
+            # low.submit_write & free-running write targeting Dash also reject preflight with 0 ListPeers & 0 Write.
+            srv.clear_calls()
+            with self.assertRaises(WriteError) as ctx_low:
+                c.low.submit_write({"Engine": {"v0": 42}, "Dash": {"v0": 11}})
+            self.assertEqual(
+                (ctx_low.exception.stage, ctx_low.exception.outcome, ctx_low.exception.code, ctx_low.exception.reason),
+                ("preflight", "not-sent", grpc.StatusCode.FAILED_PRECONDITION, "peer-disconnected"),
+            )
+            self.assertEqual(srv.rpc_names(), [])
+
+            srv.time_box["paused"] = False
+            with self.assertRaises(WriteError) as ctx_run:
+                c.write(updates={"Engine": {"v0": 42}, "Dash": {"v0": 11}})
+            self.assertEqual(
+                (ctx_run.exception.stage, ctx_run.exception.outcome, ctx_run.exception.code, ctx_run.exception.reason),
+                ("preflight", "not-sent", grpc.StatusCode.FAILED_PRECONDITION, "peer-disconnected"),
+            )
+            self.assertEqual(srv.rpc_names(), [])
+            srv.time_box["paused"] = True
+
+            # snapshot(["Dash"]) and snapshot() still succeed (Dash is NOT invalidated).
+            snap_dash = c.snapshot(["Dash"])
+            self.assertFalse(snap_dash.peers["Dash"].connected)
+            snap_all = c.snapshot()
+            self.assertEqual(snap_all.values["Engine"].values["v0"], 0)
+            self.assertFalse(snap_all.peers["Dash"].connected)
+
+            # Subsequent write targeting ONLY healthy Engine succeeds in exact 6 RPCs (0 ListPeers).
+            srv.clear_calls()
+            op_eng = c.write(updates={"Engine": {"v0": 99}}, step=ms(10))
+            self.assertTrue(op_eng.ok)
+            self.assertEqual(
+                srv.rpc_names(),
+                ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+            )
+
+        # Case 2: Initially connected -> snapshot() observes disconnect -> write fails preflight,
+        # snapshot still works, later reconnect still caught (no silent rebind), and inactive availability is allowed.
+        srv2 = self._start(peers=[("Engine", True, ms(10).ns), ("Dash", True, ms(5).ns)])
+        dash_state = {"connected": True, "inc": "Dash-inc1", "conn_id": 2}
+        eng_avail = {"state": pb.AVAILABILITY_ACTIVE}
+        srv2.on_list_peers = lambda req, ctx, s: pb.ListPeersReply(peers=[
+            _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True, with_availability=True),
+            _peer_pb("Dash", ms(5).ns, conn_id=dash_state["conn_id"], connected=dash_state["connected"], incarnation=dash_state["inc"]),
+        ])
+
+        def _snap2(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+            rows = [
+                pb.PeerValues(
+                    peer="Engine",
+                    incarnation="Engine-inc1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=1)]),
+                    availability=[eng_avail["state"]],
+                ),
+            ]
+            if dash_state["connected"]:
+                rows.append(
+                    pb.PeerValues(
+                        peer="Dash",
+                        incarnation=dash_state["inc"],
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=s.time_box["now_ns"], sequence=1, values=[pb.Value(i=2)]),
+                    )
+                )
+            else:
+                rows.append(
+                    pb.PeerValues(
+                        peer="Dash",
+                        incarnation=dash_state["inc"],
+                        connected=False,
+                        virtual_time=True,
+                        settled=True,
+                    )
+                )
+            return pb.GetSnapshotReply(
+                time=s._time_pb(),
+                consistent=True,
+                settled=True,
+                values=[r for r in rows if not req.peers or r.peer in req.peers],
+            )
+
+        srv2.on_get_snapshot = _snap2
+
+        with Control(srv2.address) as c2:
+            # Initial snapshot binds both peers as connected=True.
+            s_init = c2.snapshot()
+            self.assertTrue(s_init.peers["Dash"].connected)
+
+            # Diagnostic c.peers() showing connected=False MUST NOT mutate _bound_peers.
+            dash_state["connected"] = False
+            diag = c2.peers()
+            self.assertFalse(next(p for p in diag if p.participant == "Dash").connected)
+            self.assertTrue(c2._bound_peers["Dash"].peer.connected)  # type: ignore[union-attr]
+
+            # Absent/forgotten row (incarnation="") in snapshot() MUST NOT mutate _bound_peers.
+            dash_state["inc"] = ""
+            s_abs = c2.snapshot(["Dash"])
+            self.assertFalse(s_abs.peers["Dash"].connected)
+            self.assertTrue(c2._bound_peers["Dash"].peer.connected)  # type: ignore[union-attr]
+
+            # Real disconnect row (matching non-empty incarnation) monotonically marks Dash disconnected.
+            dash_state["inc"] = "Dash-inc1"
+            eng_avail["state"] = pb.AVAILABILITY_INACTIVE
+            s_disc = c2.snapshot()
+            self.assertFalse(s_disc.peers["Dash"].connected)
+            self.assertEqual(s_disc.peers["Engine"].availability["v0"], "inactive")
+
+            # Batch write including Dash is rejected preflight (0 ListPeers, 0 Write, 0 Step).
+            srv2.clear_calls()
+            with self.assertRaises(WriteError) as ctx2:
+                c2.write(updates={"Engine": {"v0": 42}, "Dash": {"v0": 11}}, step=ms(10))
+            self.assertEqual(
+                (ctx2.exception.stage, ctx2.exception.outcome, ctx2.exception.code, ctx2.exception.reason),
+                ("preflight", "not-sent", grpc.StatusCode.FAILED_PRECONDITION, "peer-disconnected"),
+            )
+            self.assertEqual(srv2.rpc_names(), [])
+
+            # availability="inactive" on connected=True Engine MUST NOT be rejected.
+            srv2.clear_calls()
+            op_inact = c2.write(updates={"Engine": {"v0": 5}}, step=ms(10))
+            self.assertTrue(op_inact.ok)
+            self.assertEqual(
+                srv2.rpc_names(),
+                ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+            )
+
+            # Later reconnect of Dash (new incarnation) is STILL caught (no silent rebind).
+            dash_state["connected"] = True
+            dash_state["inc"] = "Dash-inc2"
+            with self.assertRaises(ControlError) as inc_err:
+                c2.snapshot(["Dash"])
+            self.assertEqual(inc_err.exception.reason, "incarnation-changed")
+
+        # Case 3: Subsequent ListPeers (_publish_bound_definitions) monotone True -> False, never False -> True,
+        # and later connection_id increment still yields connection-changed.
+        srv3 = self._start(
+            peers=[
+                ("Engine", True, ms(10).ns),
+                ("Dash", True, ms(5).ns),
+                ("Body", True, ms(10).ns),
+                ("Chassis", True, ms(10).ns),
+            ]
+        )
+        list_dash = {"connected": True, "conn_id": 2}
+        srv3.on_list_peers = lambda req, ctx, s: pb.ListPeersReply(peers=[
+            _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True),
+            _peer_pb("Dash", ms(5).ns, conn_id=list_dash["conn_id"], connected=list_dash["connected"]),
+            _peer_pb("Body", ms(10).ns, conn_id=3, connected=True),
+            _peer_pb("Chassis", ms(10).ns, conn_id=4, connected=True),
+        ])
+
+        with Control.for_current_run(srv3.address) as c3:
+            c3._resolve_and_bind_peers(["Engine", "Dash"], deadline=None, label="prep")
+            # Resolving unbound Body via ListPeers sees Dash(conn=2, connected=False) -> monotone True -> False.
+            list_dash["connected"] = False
+            op_body = c3.write(updates={"Body": {"v0": 1}}, step=ms(10))
+            self.assertTrue(op_body.ok)
+
+            # Subsequent ListPeers (for Chassis) reporting stale connected=True for same conn_id=2 MUST NOT revert.
+            list_dash["connected"] = True
+            op_ch = c3.write(updates={"Chassis": {"v0": 2}}, step=ms(10))
+            self.assertTrue(op_ch.ok)
+
+            srv3.clear_calls()
+            with self.assertRaises(WriteError) as ctx_mono:
+                c3.write(updates={"Engine": {"v0": 42}, "Dash": {"v0": 11}}, step=ms(10))
+            self.assertEqual(
+                (ctx_mono.exception.stage, ctx_mono.exception.outcome, ctx_mono.exception.reason),
+                ("preflight", "not-sent", "peer-disconnected"),
+            )
+            self.assertEqual(srv3.rpc_names(), [])
+
+            # Later reconnect with higher connection_id on ListPeers still catches connection-changed.
+            list_dash["conn_id"] = 9
+            with self.assertRaises(ControlError) as conn_err:
+                c3._resolve_and_bind_peers(["Dash"], deadline=None, label="check")
+            self.assertEqual(conn_err.exception.reason, "connection-changed")
+
+        # Case 4: Mid-flight disconnect AFTER Write was sent preserves partial-receipt evidence (no peer-disconnected abort).
+        srv4 = self._start(peers=[("Engine", True, ms(10).ns), ("Dash", True, ms(5).ns)])
+        srv4.on_list_peers = lambda req, ctx, s: pb.ListPeersReply(peers=[
+            _peer_pb("Engine", ms(10).ns, conn_id=1, connected=True),
+            _peer_pb("Dash", ms(5).ns, conn_id=2, connected=True),
+        ])
+        srv4.on_get_snapshot = lambda req, ctx, s: pb.GetSnapshotReply(
+            time=s._time_pb(),
+            consistent=True,
+            settled=True,
+            values=[
+                pb.PeerValues(
+                    peer="Dash",
+                    incarnation="Dash-inc1",
+                    connected=False,
+                    virtual_time=True,
+                    settled=True,
+                ),
+            ],
+        )
+
+        with Control.for_current_run(srv4.address) as c4:
+            c4._resolve_and_bind_peers(["Engine", "Dash"], deadline=None, label="prep")
+
+            def _midflight_write(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+                # Simulate a concurrent snapshot observing Dash disconnect AFTER Write reached the server.
+                c4.snapshot(["Dash"])
+                return None
+
+            def _partial_queued(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+                req_pb = s.sent_requests[req.seq]
+                return pb.Operation(
+                    seq=req.seq,
+                    request=req_pb,
+                    done=False,
+                    targets=[
+                        pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_QUEUED),
+                        pb.TargetResult(peer="Dash", status=pb.TARGET_STATUS_INVALID, reason="peer disconnected"),
+                    ],
+                )
+
+            srv4.on_write = _midflight_write
+            srv4.on_wait_operation = _partial_queued
+            with self.assertRaises(WriteError) as ctx_mid:
+                c4.write(updates={"Engine": {"v0": 42}, "Dash": {"v0": 11}}, step=ms(10))
+            self.assertEqual((ctx_mid.exception.stage, ctx_mid.exception.outcome), ("queued", "reported"))
+            self.assertIsNotNone(ctx_mid.exception.seq)
+            self.assertIsNotNone(ctx_mid.exception.operation)
+            self.assertEqual([t.peer for t in ctx_mid.exception.failed], ["Dash"])
+
+    def test_write_and_submit_write_deadline_includes_input_conversion(self) -> None:
+        class _ClockAdvancingMapping(AbcMapping):  # type: ignore[type-arg]
+            def __init__(
+                self,
+                data: Dict[str, Any],
+                clock: _FakeClock,
+                *,
+                on_iter: float = 0.0,
+                on_getitem: float = 0.0,
+            ) -> None:
+                self._data = data
+                self._clock = clock
+                self._on_iter = on_iter
+                self._on_getitem = on_getitem
+
+            def __iter__(self) -> Any:
+                if self._on_iter:
+                    self._clock.advance(self._on_iter)
+                return iter(self._data)
+
+            def __len__(self) -> int:
+                return len(self._data)
+
+            def __getitem__(self, key: str) -> Any:
+                if self._on_getitem:
+                    self._clock.advance(self._on_getitem)
+                return self._data[key]
+
+        clock = _FakeClock(start=500.0)
+        srv = self._start(peers=[("Engine", True, ms(10).ns)])
+
+        with mock.patch.object(client_mod, "_time_mod", clock):
+            with Control(srv.address) as c:
+                # 1. c.write: outer Mapping.__iter__ consumes more than explicit timeout -> 0 RPCs!
+                slow_outer = _ClockAdvancingMapping({"Engine": {"v0": 1}}, clock, on_iter=2.0)
+                with self.assertRaises(WriteError) as w_iter:
+                    c.write(updates=slow_outer, step=ms(10), timeout=1.0)
+                self.assertEqual(
+                    (w_iter.exception.stage, w_iter.exception.outcome, w_iter.exception.code),
+                    ("preflight", "not-sent", grpc.StatusCode.DEADLINE_EXCEEDED),
+                )
+                self.assertEqual(srv.rpc_names(), [])
+
+                # 2. c.write: inner Mapping.__getitem__ consumes more than explicit timeout -> 0 RPCs!
+                slow_inner = {"Engine": _ClockAdvancingMapping({"v0": 1}, clock, on_getitem=1.5)}
+                with self.assertRaises(WriteError) as w_get:
+                    c.write(updates=slow_inner, step=ms(10), timeout=1.0)
+                self.assertEqual(
+                    (w_get.exception.stage, w_get.exception.outcome, w_get.exception.code),
+                    ("preflight", "not-sent", grpc.StatusCode.DEADLINE_EXCEEDED),
+                )
+                self.assertEqual(srv.rpc_names(), [])
+
+                # 3. c.write with timeout=None (default 30s) expires after 31s conversion -> 0 RPCs!
+                slow_default = _ClockAdvancingMapping({"Engine": {"v0": 1}}, clock, on_iter=31.0)
+                with self.assertRaises(WriteError) as w_def:
+                    c.write(updates=slow_default, step=ms(10))
+                self.assertEqual(
+                    (w_def.exception.stage, w_def.exception.outcome, w_def.exception.code),
+                    ("preflight", "not-sent", grpc.StatusCode.DEADLINE_EXCEEDED),
+                )
+                self.assertEqual(srv.rpc_names(), [])
+
+                # 4. c.low.submit_write with explicit timeout expiring during conversion -> 0 RPCs!
+                slow_low = _ClockAdvancingMapping({"Engine": {"v0": 2}}, clock, on_iter=2.0)
+                with self.assertRaises(WriteError) as lw_err:
+                    c.low.submit_write(slow_low, timeout=1.0)
+                self.assertEqual(
+                    (lw_err.exception.stage, lw_err.exception.outcome, lw_err.exception.code),
+                    ("preflight", "not-sent", grpc.StatusCode.DEADLINE_EXCEEDED),
+                )
+                self.assertEqual(srv.rpc_names(), [])
+
+                # 5. Argument validation errors still win (TypeError/ValueError, 0 RPCs) even if clock expires!
+                with self.assertRaises(ValueError):
+                    c.write(updates=_ClockAdvancingMapping({"Engine": {}}, clock, on_iter=2.0), step=ms(10), timeout=1.0)
+                with self.assertRaises(ValueError):
+                    c.write(updates=_ClockAdvancingMapping({"Engine": {"v0": 1}}, clock, on_iter=2.0), step=ms(0), timeout=1.0)
+                with self.assertRaises(ValueError):
+                    c.low.submit_write(_ClockAdvancingMapping({"Engine": {"v0": 1}}, clock, on_iter=2.0), late="bogus", timeout=1.0)  # type: ignore[arg-type]
+                self.assertEqual(srv.rpc_names(), [])
+
+                # 6. Immediate subsequent normal operations on the same Control succeed!
+                op_ok = c.write(updates={"Engine": {"v0": 10}}, step=ms(10), timeout=1.0)
+                self.assertTrue(op_ok.ok)
+                seq_ok = c.low.submit_write({"Engine": {"v0": 11}}, timeout=1.0)
+                self.assertGreater(seq_ok, 0)
+
+            # 7. Control(..., timeout=None) + low.submit_write(..., timeout=None) preserves no-deadline behavior.
+            srv.clear_calls()
+            with Control(srv.address, timeout=None) as c_no_to:
+                slow_no_to = _ClockAdvancingMapping({"Engine": {"v0": 3}}, clock, on_iter=100.0)
+                seq_no_to = c_no_to.low.submit_write(slow_no_to)
+                self.assertGreater(seq_no_to, 0)
+                self.assertEqual(srv.rpc_names(), ["Ping", "Write"])
 
 
 class StaticTypingAndPublicExportTest(unittest.TestCase):

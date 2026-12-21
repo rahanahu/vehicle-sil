@@ -42,7 +42,7 @@ from .sim_time import NS_PER_MS, SimTime, require_sim_time
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
-_DECIMAL_INT_RE = re.compile(r"^[+-]?[0-9](?:_?[0-9])*$")
+_DECIMAL_INT_RE = re.compile(r"^[+-]?\d(?:_?\d)*$")
 _RADIX_INT_RE = re.compile(
     r"^[+-]?0(?:[xX](?:_?[0-9a-fA-F])+|[oO](?:_?[0-7])+|[bB](?:_?[01])+)$"
 )
