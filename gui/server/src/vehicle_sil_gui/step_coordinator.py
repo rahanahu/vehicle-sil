@@ -785,7 +785,12 @@ class StepCoordinator:
 
         def _on_wrote(seq: int) -> None:
             step.operation_seq = seq
-            run.recording.wrote(seq, parsed_writes, run.variables.operations.get(seq))
+            run.recording.wrote(
+                seq,
+                parsed_writes,
+                run.variables.operations.get(seq),
+                requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
+            )
 
         assert step.stop_event is not None and step.shutdown_event is not None
         try:

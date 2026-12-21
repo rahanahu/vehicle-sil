@@ -91,7 +91,7 @@ from .step_coordinator import StepCoordinator
 from .time_command_waiters import ADVANCING_TIME_COMMANDS, TimeCommandWaiters, build_time_command_decision
 from .variables_state import SnapshotProjectionError, _time_is_holding
 from .timelines import KEPT as TIMELINES_KEPT, Timelines, api_path, remove_timeline_with_sidecar, written_whole
-from .variables import Limits as VariableLimits, Rejected, Variables
+from .variables import Limits as VariableLimits, NS_PER_MS, Rejected, Variables
 
 __all__ = [
     "END_BUDGET_S",
@@ -1588,7 +1588,12 @@ class RunManager:
                 writes,
                 at_ns,
                 late,
-                on_wrote=lambda seq: run.recording.wrote(seq, writes, run.variables.operations.get(seq)),
+                on_wrote=lambda seq: run.recording.wrote(
+                    seq,
+                    writes,
+                    run.variables.operations.get(seq),
+                    requested_at_ms=None if at_ns is None else at_ns // NS_PER_MS,
+                ),
             )
         except Rejected as e:
             raise Refused(e.status, e.code, str(e), e.detail) from None

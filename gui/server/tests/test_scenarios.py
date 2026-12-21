@@ -435,13 +435,290 @@ def test_the_record_is_bounded_and_waits_for_late_results() -> None:
     r.on_operation({"seq": 2, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 20},
                                                       "F": {"state": "late", "applied_at_ms": None}}})
     assert [(e[0], e[2], e[3], e[4]) for e in r.entries] == [(10, "E", "a", 1), (20, "E", "a", 2)]
-    for seq in range(3, 3 + recording.MAX_WRITES):
+    # Fill remaining slots up to MAX_WRITES using distinct applied times, then overflow by 2
+    for idx in range(recording.MAX_WRITES):
+        seq = 3 + idx
+        at_ms = 100 + idx
         r.wrote(seq, [("E", "a", seq)], {"seq": seq, "done": True,
-                                         "peers": {"E": {"state": "applied", "applied_at_ms": seq}}})
+                                         "peers": {"E": {"state": "applied", "applied_at_ms": at_ms}}})
     assert len(r.entries) == recording.MAX_WRITES and r.omitted == 2
     out = r.to_json(1, "s.yaml", "running", {})
     assert out["writes"] == recording.MAX_WRITES and out["omitted"] == 2
     assert "# 2 more applied writes are not here: the record keeps at most 2000." in out["yaml"]
+    loaded = yaml.safe_load(out["yaml"])
+    assert sum(len(step["set"]) for step in loaded["steps"]) == out["writes"]
+
+
+def test_recording_matches_agent_apply_priority_independent_of_arrival_order() -> None:
+    """G22: Recording resolves same-(applied_at_ms, peer, name) writes by Agent priority
+    (requested_at_ms or applied_at_ms, seq, write_order) regardless of notification order."""
+    # 1. Concrete bug: req1 (at_ms=9 -> 10) then req2 (at_ms=1 -> 20), both applied at 10 ms -> Agent final value is 10
+    def _run_arrival_order(order: str) -> dict:
+        r = Recording()
+        op1 = {"seq": 1, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": 10}}}
+        op2 = {"seq": 2, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": 10}}}
+        if order == "bulk_forward":
+            r.wrote(1, [("Engine", "throttle", 10.0), ("Engine", "flag", True)], None, requested_at_ms=9)
+            r.wrote(2, [("Engine", "throttle", 20.0), ("Engine", "aux", 2)], None, requested_at_ms=1)
+            for op in (op1, op2):
+                r.on_operation(op)
+        elif order == "bulk_reversed":
+            r.wrote(1, [("Engine", "throttle", 10.0), ("Engine", "flag", True)], None, requested_at_ms=9)
+            r.wrote(2, [("Engine", "throttle", 20.0), ("Engine", "aux", 2)], None, requested_at_ms=1)
+            for op in (op2, op1):
+                r.on_operation(op)
+        elif order == "split_partial":
+            r.wrote(1, [("Engine", "throttle", 10.0), ("Engine", "flag", True)], None, requested_at_ms=9)
+            r.wrote(2, [("Engine", "throttle", 20.0), ("Engine", "aux", 2)], None, requested_at_ms=1)
+            r.on_operation({"seq": 2, "done": False, "peers": {"Engine": {"state": "queued", "applied_at_ms": None}}})
+            r.on_operation({"seq": 2, "done": False, "peers": {"Engine": {"state": "applied", "applied_at_ms": 10}}})
+            r.on_operation(op1)
+            r.on_operation(op2)
+        elif order == "wrote_reversed_already_done":
+            r.wrote(2, [("Engine", "throttle", 20.0), ("Engine", "aux", 2)], op2, requested_at_ms=1)
+            r.wrote(1, [("Engine", "throttle", 10.0), ("Engine", "flag", True)], op1, requested_at_ms=9)
+        else:
+            raise AssertionError(order)
+        return r.to_json("1", "sim.yaml", "ended", {}, 50)
+
+    baseline = _run_arrival_order("bulk_forward")
+    for mode in ("bulk_reversed", "split_partial", "wrote_reversed_already_done"):
+        got = _run_arrival_order(mode)
+        assert got == baseline, (mode, got, baseline)
+    assert (baseline["writes"], baseline["omitted"], baseline["steps"]) == (3, 0, 1)
+    doc = yaml.safe_load(baseline["yaml"])
+    assert doc["steps"] == [{"at_ms": 10, "set": {"Engine.aux": 2, "Engine.throttle": 10.0, "Engine.flag": True}}]
+    assert list(doc["steps"][0]["set"].keys()) == ["Engine.aux", "Engine.throttle", "Engine.flag"]
+
+    # 2. Same requested_at_ms tie-breaks by seq (even under reversed notification order)
+    r_seq = Recording()
+    r_seq.wrote(1, [("E", "x", 10)], None, requested_at_ms=5)
+    r_seq.wrote(2, [("E", "x", 20)], None, requested_at_ms=5)
+    r_seq.on_operation({"seq": 2, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}})
+    r_seq.on_operation({"seq": 1, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}})
+    out_seq = r_seq.to_json("1", "s.yaml", "ended", {})
+    assert (out_seq["writes"], out_seq["omitted"], out_seq["steps"]) == (1, 0, 1)
+    assert yaml.safe_load(out_seq["yaml"])["steps"] == [{"at_ms": 10, "set": {"E.x": 20}}]
+
+    # 3. Write order within the same request (later write wins, preserving final relative order)
+    r_intra = Recording()
+    r_intra.wrote(
+        1,
+        [("E", "a", 10), ("E", "b", 1), ("E", "a", 20)],
+        {"seq": 1, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}},
+        requested_at_ms=4,
+    )
+    out_intra = r_intra.to_json("1", "s.yaml", "ended", {})
+    assert (out_intra["writes"], out_intra["omitted"], out_intra["steps"]) == (2, 0, 1)
+    intra_step = yaml.safe_load(out_intra["yaml"])["steps"][0]
+    assert intra_step == {"at_ms": 10, "set": {"E.b": 1, "E.a": 20}}
+    assert list(intra_step["set"].keys()) == ["E.b", "E.a"]
+
+    # 4. Omitted requested time (at_ms=None) uses actual applied_at_ms (matching Agent command.at.value_or(now))
+    r_none = Recording()
+    # seq=1 (at_ms=None -> effective 10) vs seq=2 (at_ms=9 -> effective 9): seq=1 wins
+    r_none.wrote(1, [("E", "v1", 100)], None, requested_at_ms=None)
+    r_none.wrote(2, [("E", "v1", 200)], None, requested_at_ms=9)
+    # seq=3 (at_ms=10 -> effective 10) vs seq=4 (at_ms=None -> effective 10): seq=4 wins
+    r_none.wrote(3, [("E", "v2", 300)], None, requested_at_ms=10)
+    r_none.wrote(4, [("E", "v2", 400)], None, requested_at_ms=None)
+    # seq=5 (at_ms=None -> effective 10) vs seq=6 (at_ms=10 -> effective 10): seq=6 wins
+    r_none.wrote(5, [("E", "v3", 500)], None, requested_at_ms=None)
+    r_none.wrote(6, [("E", "v3", 600)], None, requested_at_ms=10)
+    for seq in (6, 4, 2, 5, 3, 1):
+        r_none.on_operation({"seq": seq, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}})
+    out_none = r_none.to_json("1", "s.yaml", "ended", {})
+    assert (out_none["writes"], out_none["omitted"], out_none["steps"]) == (3, 0, 1)
+    assert yaml.safe_load(out_none["yaml"])["steps"] == [
+        {"at_ms": 10, "set": {"E.v1": 100, "E.v2": 400, "E.v3": 600}},
+    ]
+
+    # 5. Late policy: apply_next (state="applied", late=True) sorts by requested_at_ms;
+    #    reject (state="late") is never recorded and never overwrites applied writes.
+    r_late = Recording()
+    r_late.wrote(1, [("E", "x", 10)], None, requested_at_ms=15)
+    r_late.wrote(2, [("E", "x", 20), ("E", "y", 25)], None, requested_at_ms=5)
+    r_late.wrote(3, [("E", "x", 99)], None, requested_at_ms=19)
+    r_late.on_operation({"seq": 2, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 20, "late": True}}})
+    r_late.on_operation({"seq": 1, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 20, "late": False}}})
+    r_late.on_operation({"seq": 3, "done": True, "peers": {"E": {"state": "late", "applied_at_ms": None, "late": True}}})
+    out_late = r_late.to_json("1", "s.yaml", "ended", {})
+    assert (out_late["writes"], out_late["omitted"], out_late["steps"]) == (2, 0, 1)
+    assert yaml.safe_load(out_late["yaml"])["steps"] == [{"at_ms": 20, "set": {"E.y": 25, "E.x": 10}}]
+
+    # 6. Multiple ECUs with mixed periods + different inputs + different actual applied times
+    r_multi = Recording()
+    r_multi.wrote(1, [("Engine", "a", 10), ("Dashboard", "a", 100)], None, requested_at_ms=9)
+    r_multi.wrote(2, [("Engine", "a", 20), ("Dashboard", "a", 200)], None, requested_at_ms=1)
+    r_multi.wrote(3, [("Engine", "a", 30), ("Engine", "b", 40)], None, requested_at_ms=12)
+    # Dashboard (5 ms period) applies req2 at 5 ms and req1 at 10 ms; Engine (10 ms period) applies both at 10 ms
+    r_multi.on_operation({"seq": 2, "done": False, "peers": {
+        "Dashboard": {"state": "applied", "applied_at_ms": 5},
+        "Engine": {"state": "queued", "applied_at_ms": None},
+    }})
+    r_multi.on_operation({"seq": 2, "done": True, "peers": {
+        "Dashboard": {"state": "applied", "applied_at_ms": 5},
+        "Engine": {"state": "applied", "applied_at_ms": 10},
+    }})
+    r_multi.on_operation({"seq": 1, "done": True, "peers": {
+        "Dashboard": {"state": "applied", "applied_at_ms": 10},
+        "Engine": {"state": "applied", "applied_at_ms": 10},
+    }})
+    r_multi.on_operation({"seq": 3, "done": True, "peers": {
+        "Engine": {"state": "applied", "applied_at_ms": 20},
+    }})
+    out_multi = r_multi.to_json("1", "s.yaml", "ended", {})
+    assert (out_multi["writes"], out_multi["omitted"], out_multi["steps"]) == (5, 0, 3)
+    assert yaml.safe_load(out_multi["yaml"])["steps"] == [
+        {"at_ms": 5, "set": {"Dashboard.a": 200}},
+        {"after_ms": 5, "set": {"Engine.a": 10, "Dashboard.a": 100}},
+        {"after_ms": 10, "set": {"Engine.a": 30, "Engine.b": 40}},
+    ]
+
+
+def test_recording_max_writes_updates_existing_entry_and_preserves_x3_unconfirmed_contract() -> None:
+    """G22: Updating an existing (applied_at_ms, peer, name) at/near MAX_WRITES stays consistent with
+    writes/omitted/YAML; X3 cancelled and unknown applied_writes are never recorded as applied."""
+    # 1. Updating existing entry at MAX_WRITES (before and after omitted > 0)
+    r = Recording()
+    for i in range(recording.MAX_WRITES):
+        r.wrote(
+            i + 1,
+            [("E", "v", i)],
+            {"seq": i + 1, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": i * 10}}},
+            requested_at_ms=i * 10,
+        )
+    assert len(r.entries) == recording.MAX_WRITES and r.omitted == 0
+
+    # Higher priority update to existing slot (at_ms=10, "E", "v") at MAX_WRITES succeeds with omitted == 0
+    r.wrote(
+        recording.MAX_WRITES + 1,
+        [("E", "v", 9999)],
+        {"seq": recording.MAX_WRITES + 1, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}},
+        requested_at_ms=10,
+    )
+    assert len(r.entries) == recording.MAX_WRITES and r.omitted == 0
+
+    # Lower priority write to existing slot (at_ms=10, "E", "v") at MAX_WRITES keeps 9999 with omitted == 0
+    r.wrote(
+        recording.MAX_WRITES + 2,
+        [("E", "v", 1111)],
+        {"seq": recording.MAX_WRITES + 2, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}},
+        requested_at_ms=5,
+    )
+    assert len(r.entries) == recording.MAX_WRITES and r.omitted == 0
+
+    # New distinct slot overflows -> omitted == 1
+    r.wrote(
+        recording.MAX_WRITES + 3,
+        [("E", "extra", 1)],
+        {"seq": recording.MAX_WRITES + 3, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}},
+        requested_at_ms=10,
+    )
+    assert len(r.entries) == recording.MAX_WRITES and r.omitted == 1
+
+    # Updating existing slot again while omitted == 1 still updates value without changing omitted
+    r.wrote(
+        recording.MAX_WRITES + 4,
+        [("E", "v", 8888)],
+        {"seq": recording.MAX_WRITES + 4, "done": True, "peers": {"E": {"state": "applied", "applied_at_ms": 10}}},
+        requested_at_ms=10,
+    )
+    out = r.to_json("1", "s.yaml", "ended", {})
+    assert (out["writes"], out["omitted"], out["steps"]) == (recording.MAX_WRITES, 1, recording.MAX_WRITES)
+    doc = yaml.safe_load(out["yaml"])
+    assert len(doc["steps"]) == out["steps"]
+    assert sum(len(step["set"]) for step in doc["steps"]) == out["writes"]
+    # Step index 1 is at 10 ms (0 ms + after_ms 10)
+    assert doc["steps"][1] == {"after_ms": 10, "set": {"E.v": 8888}}
+
+    # 2. X3 contract: cancelled / rejected / unknown / invalid / busy / late (including unknown applied_writes=None
+    #    or partial applied_writes=1) are NEVER treated as confirmed applied.
+    r_x3 = Recording()
+    r_x3.wrote(
+        1,
+        [("Engine", "throttle", 42.0)],
+        {"seq": 1, "done": True, "peers": {"Engine": {"state": "applied", "applied_at_ms": 10, "applied_writes": 1}}},
+        requested_at_ms=10,
+    )
+    for idx, (state, applied_writes, at_ms) in enumerate((
+        ("cancelled", None, None),
+        ("cancelled", 0, None),
+        ("cancelled", 1, None),
+        ("cancelled", None, 10),
+        ("rejected", None, None),
+        ("rejected", 1, None),
+        ("unknown", None, None),
+        ("invalid", 0, None),
+        ("busy", 0, None),
+        ("late", 0, None),
+    ), start=2):
+        r_x3.wrote(
+            idx,
+            [("Engine", "throttle", float(idx * 100)), ("Engine", "other", float(idx))],
+            {"seq": idx, "done": True, "peers": {"Engine": {
+                "state": state, "applied_at_ms": at_ms, "applied_writes": applied_writes,
+            }}},
+            requested_at_ms=10,
+        )
+    # Multi-peer mixed operation: Engine cancelled (applied_writes=None) while Brake applies at 20 ms
+    r_x3.wrote(100, [("Engine", "throttle", 777.0), ("Brake", "pressure", 5.5)], None, requested_at_ms=15)
+    r_x3.on_operation({"seq": 100, "done": False, "peers": {
+        "Engine": {"state": "cancelled", "applied_at_ms": None, "applied_writes": None},
+        "Brake": {"state": "queued", "applied_at_ms": None, "applied_writes": None},
+    }})
+    r_x3.on_operation({"seq": 100, "done": True, "peers": {
+        "Engine": {"state": "cancelled", "applied_at_ms": None, "applied_writes": None},
+        "Brake": {"state": "applied", "applied_at_ms": 20, "applied_writes": 1},
+    }})
+    out_x3 = r_x3.to_json("1", "s.yaml", "ended", {})
+    assert (out_x3["writes"], out_x3["omitted"], out_x3["steps"]) == (2, 0, 2)
+    assert yaml.safe_load(out_x3["yaml"])["steps"] == [
+        {"at_ms": 10, "set": {"Engine.throttle": 42.0}},
+        {"after_ms": 10, "set": {"Brake.pressure": 5.5}},
+    ]
+
+
+def test_recording_api_write_and_step_and_read_forward_requested_at_ms(tmp_path: Path, control_env: dict) -> None:
+    """G22 end-to-end: POST /api/write and POST /api/step-and-read both forward requested at_ms to Recording."""
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+        status, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
+        assert status == 200, started
+        run_id, inst = started["run_id"], started["instance"]
+        target = {"run_id": run_id, "instance": inst}
+        await ws.until(is_variables("ready"))
+        # Step 100 ms so last_step is 100 ms; next 100 ms step applies at 200 ms.
+        await c.post("api/time", {"command": "step", "ms": 100, **target})
+        await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "state"
+                       and m["event"].get("paused") and m["event"].get("paused_at_ms") == 100)
+        # Reversed requested times via POST /api/write: at_ms=190 (val=10.0) then at_ms=110 (val=20.0)
+        st1, w1 = await c.post("api/write", {**target, "at_ms": 190, "writes": {"Engine": {"engine.demand": 10}}})
+        st2, w2 = await c.post("api/write", {**target, "at_ms": 110, "writes": {"Engine": {"engine.demand": 20}}})
+        assert (st1, st2) == (200, 200), (w1, w2)
+        await c.post("api/time", {"command": "step", "ms": 100, **target})
+        await ws.until(lambda m: m["type"] == "operation" and m["seq"] == w1["operation"] and m["done"])
+        if not any(m["type"] == "operation" and m["seq"] == w2["operation"] and m["done"] for m in ws.received):
+            await ws.until(lambda m: m["type"] == "operation" and m["seq"] == w2["operation"] and m["done"])
+        # Now stage at_ms=290 (val=30.0) via POST /api/write and step-and-read with at_ms=210 (val=40.0)
+        st3, w3 = await c.post("api/write", {**target, "at_ms": 290, "writes": {"Engine": {"engine.demand": 30}}})
+        assert st3 == 200, w3
+        st4, sr = await c.post(f"api/runs/{run_id}/step-and-read", {
+            "instance": inst, "step_ms": 100, "at_ms": 210, "writes": {"Engine": {"engine.demand": 40}},
+        })
+        assert st4 == 200, sr
+        _, rec_body = await c.get("api/recording")
+        rec = rec_body["recording"]
+        assert (rec["writes"], rec["omitted"], rec["steps"]) == (2, 0, 2), rec
+        doc = yaml.safe_load(rec["yaml"])
+        assert doc["steps"] == [
+            {"at_ms": 200, "set": {"Engine.engine.demand": 10.0}},
+            {"after_ms": 100, "set": {"Engine.engine.demand": 30.0}},
+        ]
+        await c.post("api/stop-session", {"run_id": run_id, "instance": inst, "force": False})
+        await ws.until(is_ended)
+    run_stub_gui(talk, tmp_path, env={**control_env, "REPLAY_TICK_MS": "100"})
 
 
 def test_recording_large_result_preserves_end_ms_and_not_started_omits_it(tmp_path: Path, control_env: dict) -> None:

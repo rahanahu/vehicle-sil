@@ -1474,7 +1474,8 @@ def test_real_tcp_disconnect_blocks_stage4_launch_records_once_and_preserves_nex
                 [OperationInfo(seq=2, done=True, targets=[TargetInfo(peer="Engine", status="applied", applied_at_ns=0)])]
             )
             rec_st2, rec2 = await env.client.get("api/recording")
-            assert rec_st2 == 200 and rec2["recording"]["writes"] == 2
+            assert rec_st2 == 200 and rec2["recording"]["writes"] == 1
+            assert "Engine.engine.throttle: 55.0" in (rec2["recording"]["yaml"] or "")
 
             # 3. Real TCP close during Stage 2 pre-step read blocks BOTH Stage 3 write and Stage 4 step.
             src.write_entered = asyncio.Event()
@@ -2950,9 +2951,9 @@ def _spy_recording_wrote(run: Any) -> list[int]:
     calls: list[int] = []
     orig_wrote = run.recording.wrote
 
-    def _wrapped(seq: int, writes: list[tuple[str, str, object]], operation: dict | None) -> None:
+    def _wrapped(seq: int, *args: Any, **kwargs: Any) -> None:
         calls.append(seq)
-        orig_wrote(seq, writes, operation)
+        orig_wrote(seq, *args, **kwargs)
 
     run.recording.wrote = _wrapped
     return calls
@@ -3639,7 +3640,9 @@ def test_stage3_pre_dispatch_interrupt_recovery_and_bidirectional_write_exclusio
                 assert recorded_seqs == [1, 2]
                 assert src.sink is not None
                 src.sink.on_operations([OperationInfo(2, True, [TargetInfo("Engine", "applied", 10 * MS)])])
-                assert await _recording_write_count(env) == 2
+                st_rec, rec_body = await env.client.get("api/recording")
+                assert st_rec == 200 and rec_body["recording"]["writes"] == 1
+                assert "Engine.engine.throttle: 30.0" in (rec_body["recording"]["yaml"] or "")
 
                 await fake_run.finish()
 

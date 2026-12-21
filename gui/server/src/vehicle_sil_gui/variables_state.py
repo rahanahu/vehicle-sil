@@ -46,8 +46,8 @@ class Limits:
     peers: int = 256
     variables: int = 10_000  # of all peers together; the others are counted in variables_omitted
     enum_items: int = 256  # of one variable; a variable with more is left out
-    name_chars: int = 256  # a peer's or a variable's name; one with a longer name is left out
-    text_chars: int = 256  # a unit, a description, an enum item's name: cut
+    name_chars: int = 256  # a peer's, variable's, or enum item's name; one with a longer name is left out
+    text_chars: int = 256  # a unit or a description: cut
     reason_chars: int = 500  # a reason from the source or from an ECU: cut
     operations: int = 256  # kept for the server's own use (results that were dropped, the end of the run)
     operations_in_summary: int = 32  # the last ones, for a screen opened later (the open ones are all in it)
@@ -84,10 +84,29 @@ def is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= EXACT
 
 
-def finite_or_none(value: object) -> float | int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+def finite_float_or_none(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value
+    try:
+        converted = float(value)
+    except OverflowError:
+        return None
+    return converted if math.isfinite(converted) else None
+
+
+def finite_or_none(value: object) -> float | int | None:
+    return value if finite_float_or_none(value) is not None else None
+
+
+def _valid_enum_items(items: object) -> bool:
+    return isinstance(items, (list, tuple)) and all(
+        isinstance(i, (list, tuple))
+        and len(i) == 2
+        and isinstance(i[0], str)
+        and isinstance(i[1], int)
+        and not isinstance(i[1], bool)
+        for i in items
+    )
 
 
 def peer_rank(state: str) -> int:
@@ -207,7 +226,9 @@ def check_watch(message: dict, limits: Limits) -> tuple[int, list[tuple[str, str
 def normalize_variable(v: dict, limits: Limits) -> dict | None:
     name, type_, role, items = v.get("name"), v.get("type"), v.get("role"), v.get("enum") or []
     if not isinstance(name, str) or not 0 < len(name) <= limits.name_chars or type_ not in TYPES or \
-            len(items) > limits.enum_items:
+            not isinstance(items, (list, tuple)) or len(items) > limits.enum_items:
+        return None
+    if type_ == "enum" and (not _valid_enum_items(items) or any(len(i[0]) > limits.name_chars for i in items)):
         return None
     n = limits.text_chars
     return {"name": name, "type": type_, "role": role if role in ROLES else "output",
@@ -215,7 +236,7 @@ def normalize_variable(v: dict, limits: Limits) -> dict | None:
             "unit": cut(v.get("unit"), n),
             "min": finite_or_none(v.get("min")), "max": finite_or_none(v.get("max")),
             "step": finite_or_none(v.get("step")), "description": cut(v.get("description"), n),
-            "enum": [{"name": cut(i[0], n), "value": i[1]} for i in items] if type_ == "enum" else None}
+            "enum": [{"name": i[0], "value": i[1]} for i in items] if type_ == "enum" else None}
 
 
 def apply_peer_schema(peer: _Peer, variables: list[dict], *, room: int, limits: Limits) -> bool:
@@ -238,7 +259,7 @@ def apply_peer_schema(peer: _Peer, variables: list[dict], *, room: int, limits: 
         items = v.get("enum") or []
         valid_name = isinstance(name, str) and len(name) > 0
         valid_type = type_ in TYPES
-        valid_items = isinstance(items, (list, tuple))
+        valid_items = isinstance(items, (list, tuple)) and (type_ != "enum" or _valid_enum_items(items))
         is_dup = valid_name and name in seen_names
         if valid_name:
             seen_names.add(name)
@@ -248,8 +269,9 @@ def apply_peer_schema(peer: _Peer, variables: list[dict], *, room: int, limits: 
         else:
             over_name = len(name) > limits.name_chars
             over_enum = len(items) > limits.enum_items
+            over_enum_name = type_ == "enum" and any(len(i[0]) > limits.name_chars for i in items)
             over_room = len(peer.variables) >= room
-            if over_name or over_enum or over_room:
+            if over_name or over_enum or over_enum_name or over_room:
                 peer.schema_limit_hit = True
                 entry = None
             else:

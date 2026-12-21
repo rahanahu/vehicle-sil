@@ -3025,4 +3025,102 @@ def test_cancelled_applied_writes_tri_state_and_multipeer_monotonic_merge() -> N
         assert second["peers"]["Brake"]["applied_writes"] == 1
 
 
+def test_api_write_real_integer_and_scientific_notation_parity(tmp_path: Path) -> None:
+    """G09 HTTP end-to-end: POST /api/write accepts equivalent integer and scientific literals for unbounded
+    `real` inputs and rejects overflow cleanly with 400 invalid-field (never 500 OverflowError)."""
+    import sys
+    from vehicle_sil_gui.source import OperationInfo, PeerInfo, SnapshotInfo, TargetInfo, TimeInfo
+
+    class _RealBoundSource:
+        def __init__(self) -> None:
+            self.sink = None
+            self.written: list[list[tuple[str, str, object]]] = []
+            self._seq = 0
+            self._schema = [
+                {"name": "free", "type": "real", "role": "input", "unit": "", "min": None, "max": None,
+                 "step": None, "description": "", "enum": []},
+                {"name": "count", "type": "integer", "role": "input", "unit": "", "min": None, "max": None,
+                 "step": None, "description": "", "enum": []},
+            ]
+
+        def start(self, sink) -> None:
+            self.sink = sink
+            sink.on_peers([PeerInfo("Engine", "i1", True, self._schema)], [])
+            sink.on_time(TimeInfo(0, True, False, False, holding=True))
+            sink.on_synced()
+
+        async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+            return [PeerInfo("Engine", "i1", True, self._schema)]
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            return SnapshotInfo(TimeInfo(0, True, False, False, holding=True), True, {p: None for p in peers})
+
+        async def read_operation(self, seq: int, timeout_s: float) -> OperationInfo | None:
+            return None
+
+        async def wait_queued(self, seq: int, timeout_s: float) -> OperationInfo | None:
+            return OperationInfo(seq, False, [TargetInfo("Engine", "queued")])
+
+        async def write(self, writes: list[tuple[str, str, object]], at_ns: int | None, late: str,
+                        timeout_s: float) -> int:
+            self._seq += 1
+            self.written.append(list(writes))
+            op = OperationInfo(self._seq, False, [TargetInfo("Engine", "queued")])
+            assert self.sink is not None
+            self.sink.on_operations([op])
+            return self._seq
+
+        async def close(self) -> None:
+            return None
+
+    source = _RealBoundSource()
+
+    async def talk(c: Client) -> None:
+        ws = await c.ws()
+        await ws.until(is_synced)
+        st, started = await c.post("api/run", {"file": "forever.yaml", "start_paused": True})
+        assert st == 200, started
+        sid = started["run_id"].encode("utf-8")
+        inst = started["instance"].encode("utf-8")
+        await ws.until(is_variables("ready"))
+
+        def _raw(var: str, literal: bytes) -> bytes:
+            return (
+                b'{"run_id": "' + sid + b'", "instance": "' + inst
+                + b'", "writes": {"Engine": {"' + var.encode("utf-8") + b'": ' + literal + b'}}}'
+            )
+
+        for ok_literal in (
+            b"1" + b"0" * 308,
+            b"1e308",
+            b"-1" + b"0" * 308,
+            b"-1e308",
+            b"17976931348623158" + b"0" * 292,
+            b"1.7976931348623158e308",
+        ):
+            status, body = await c.post("api/write", raw=_raw("free", ok_literal))
+            assert status == 200, (ok_literal[:30], body)
+
+        assert [w[0][2] for w in source.written] == [
+            1e308, 1e308, -1e308, -1e308, sys.float_info.max, sys.float_info.max,
+        ]
+
+        for bad_var, bad_literal in (
+            ("free", b"1" + b"0" * 309),
+            ("free", b"-1" + b"0" * 309),
+            ("free", b"1.7976931348623159e308"),
+            ("free", b"17976931348623159" + b"0" * 292),
+            ("free", b"NaN"),
+            ("free", b"Infinity"),
+            ("count", b"1" + b"0" * 308),
+        ):
+            status, body = await c.post("api/write", raw=_raw(bad_var, bad_literal))
+            assert (status, body["error"]["code"]) == (400, "invalid-field"), (bad_var, bad_literal[:30], body)
+
+        await c.post("api/stop-session", {"run_id": started["run_id"], "instance": started["instance"], "force": False})
+        await ws.until(is_ended)
+
+    run_stub_gui(talk, tmp_path, env={"REPLAY_CONTROL": "1"}, source=lambda address, token: source)
+
+
 
