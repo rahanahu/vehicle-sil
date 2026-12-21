@@ -118,7 +118,7 @@ class LaunchedTest(unittest.TestCase):
     def test_a_scenario(self):
         c = self.c
         # It stands still before its first step, with both agents connected.
-        t = c.sim.wait_paused(60)
+        t = c.low.wait_paused(timeout=60)
         self.assertTrue(t.available and t.paused and not t.running)
         self.assertEqual(t.now, ms(0))
         self.assertTrue(t.holding)
@@ -146,8 +146,7 @@ class LaunchedTest(unittest.TestCase):
         self.assertEqual((builtin.get("ecu.connected"), builtin["engine.throttle"]), (True, False))
 
         # On to 10 ms: it runs.
-        c.sim.run_until(ms(10))
-        t = c.sim.wait_paused(20)
+        t = c.sim.run_until(ms(10), timeout=20)
         self.assertEqual((t.now, t.running, t.ended), (ms(10), True, False))
         self.assertFalse(t.holding)
         self.assertEqual(t.time_epoch, 1)
@@ -219,21 +218,20 @@ class LaunchedTest(unittest.TestCase):
         self.assertTrue(has_initial, "watcher ended before initial_done")
 
         # Schedule a write at 100 ms, make sure it is queued, then run.
-        seq = c.write({"Engine": {"engine.throttle": 80.0}}, at=ms(100))
+        seq = c.low.submit_write({"Engine": {"engine.throttle": 80.0}}, at=ms(100))
         with seen_lock:
             seq_box[0] = seq
-        op = c.wait(seq, until="queued")
+        op = c.low.wait(seq, until="queued")
         self.assertEqual({t.status for t in op.targets}, {"queued"})
         self.assertEqual((op.target("Engine").applied_writes, op.target("Engine").failed_write), (None, None))
-        c.sim.run_until(ms(600))
-        self.assertEqual(c.sim.wait_paused(20).now, ms(600))
-        op = c.wait(seq)
+        self.assertEqual(c.sim.run_until(ms(600), timeout=20).now, ms(600))
+        op = c.low.wait(seq)
         self.assertTrue(op.done)
         self.assertEqual(op.target("Engine").applied_at, ms(100))
         self.assertEqual((op.target("Engine").applied_writes, op.target("Engine").failed_write), (1, None))
 
         # The second of two writes is refused (an output): none took effect, and the client hears which.
-        refused = c.wait(c.write({"Engine": {"engine.throttle": 30.0, "engine.speed": 5}}))
+        refused = c.low.wait(c.low.submit_write({"Engine": {"engine.throttle": 30.0, "engine.speed": 5}}))
         target = refused.target("Engine")
         self.assertEqual((target.status, target.applied_writes, target.failed_write), ("invalid", 0, 1))
         self.assertIn("engine.speed", target.reason)
@@ -258,9 +256,9 @@ class LaunchedTest(unittest.TestCase):
         self.assertEqual(u.participants, {"Engine": "Running", "Dashboard": "Running"})
         self.assertEqual((u.failed_participant, u.ended, u.error), ("", False, ""))
 
-        # A refused call raises ControlError (an operation that an agent refuses is a result instead).
-        with self.assertRaises(ControlError):
-            c.write({})
+        # Empty batch is rejected client-side before sending any RPC.
+        with self.assertRaises(ValueError):
+            c.low.submit_write({})
         watcher.join(scaled(10))
         timed_out = watcher.is_alive()
         if timed_out:
@@ -376,18 +374,18 @@ class LaunchedTest(unittest.TestCase):
         with self.launch.control() as bound:
             self.assertEqual(bound.run, self.launch.id)
 
-            # step_and_wait & run_until_and_wait return settled paused TimeState with SimTime.
+            # sim.step & sim.run_until return verified stopped TimeState with SimTime.
             t0 = bound.sim.time()
-            t1 = bound.sim.step_and_wait(ms(20))
+            t1 = bound.sim.step(ms(20))
             self.assertTrue(t1.paused)
             self.assertEqual(t1.now, t0.now + ms(20))
             target_t = t1.now + ms(20)
-            t2 = bound.sim.run_until_and_wait(target_t)
+            t2 = bound.sim.run_until(target_t)
             self.assertTrue(t2.paused)
             self.assertEqual(t2.now, target_t)
 
-            # write_and_apply succeeds while paused with step=SimTime.
-            op = bound.write_and_apply({"Engine": {"engine.throttle": 60.0}}, step=ms(20))
+            # write() succeeds while paused with step=SimTime.
+            op = bound.write(updates={"Engine": {"engine.throttle": 60.0}}, step=ms(20))
             self.assertTrue(op.ok)
             self.assertEqual(op.failed_targets(), [])
             eng_target = op.target("Engine")
@@ -398,24 +396,26 @@ class LaunchedTest(unittest.TestCase):
             with self.assertRaises(KeyError):
                 op.target("NoSuchPeer")
 
-            # write_and_apply fails fast on invalid output write (does not hang 30 s).
+            # write() fails fast on invalid output write (does not hang 30 s).
             wall_start = time.monotonic()
             with self.assertRaises(WriteError) as bad_ctx:
-                bound.write_and_apply({"Engine": {"engine.speed": 1234}}, step=ms(20))
+                bound.write(updates={"Engine": {"engine.speed": 1234}}, step=ms(20))
             self.assertLess(time.monotonic() - wall_start, scaled(5.0))
             self.assertIsInstance(bad_ctx.exception, ControlError)
+            self.assertEqual(bad_ctx.exception.stage, "queued")
+            self.assertEqual(bad_ctx.exception.outcome, "reported")
             self.assertEqual(bad_ctx.exception.reason, "invalid")
             self.assertEqual(bad_ctx.exception.failed[0].peer, "Engine")
             self.assertEqual(bad_ctx.exception.failed[0].status, "invalid")
 
-            # write_and_apply rejects non-positive step before issuing any write (no leaked ECU mutation).
+            # write() rejects non-positive step before issuing any write (no leaked ECU mutation).
             for bad_step in (ms(0), ms(-5)):
                 with self.assertRaises(ValueError):
-                    bound.write_and_apply({"Engine": {"engine.throttle": 77.0}}, step=bad_step)
-            bound.sim.step_and_wait(ms(10))
+                    bound.write(updates={"Engine": {"engine.throttle": 77.0}}, step=bad_step)
+            bound.sim.step(ms(10))
             self.assertEqual(bound.snapshot(["Engine"]).values["Engine"].values["engine.throttle"], 60.0)
 
-            # write_and_apply(..., step=...) while running fails fast without leaking a write.
+            # write(..., step=...) while running fails fast without leaking a write.
             import grpc
             bound.sim.set_speed(0.1)
             bound.sim.resume()
@@ -424,25 +424,28 @@ class LaunchedTest(unittest.TestCase):
                 while bound.sim.time().paused and time.monotonic() < deadline:
                     time.sleep(0.01)
                 self.assertFalse(bound.sim.time().paused)
-                with self.assertRaises(ControlError) as not_paused_ctx:
-                    bound.write_and_apply({"Engine": {"engine.throttle": 88.0}}, step=ms(10))
+                with self.assertRaises(WriteError) as not_paused_ctx:
+                    bound.write(updates={"Engine": {"engine.throttle": 88.0}}, step=ms(10))
                 self.assertEqual(not_paused_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(not_paused_ctx.exception.stage, "preflight")
+                self.assertEqual(not_paused_ctx.exception.outcome, "not-sent")
                 self.assertEqual(not_paused_ctx.exception.reason, "not-paused")
             finally:
                 bound.sim.pause()
-                bound.sim.wait_paused()
                 bound.sim.set_speed(None)
-            bound.sim.step_and_wait(ms(20))
+            bound.sim.step(ms(20))
             self.assertEqual(bound.snapshot(["Engine"]).values["Engine"].values["engine.throttle"], 60.0)
 
-            # write_and_apply on a past timestamp raises WriteError with `late` hint.
+            # Low-level write on a past timestamp raises WriteError with `late` hint via raise_for_status.
+            late_seq = bound.low.submit_write({"Engine": {"engine.throttle": 10.0}}, at=ms(0))
+            late_op = bound.low.wait(late_seq, until="queued")
             with self.assertRaises(WriteError) as late_ctx:
-                bound.write_and_apply({"Engine": {"engine.throttle": 10.0}}, at=ms(0), step=ms(20))
+                late_op.raise_for_status(allow_queued=True)
             self.assertEqual(late_ctx.exception.reason, "late")
             self.assertIn("now + ms(", str(late_ctx.exception))
 
             # step_until matches deterministically and collects snapshots (60% throttle caps at 2000 rpm; 90% drives to 2600 rpm).
-            bound.write_and_apply({"Engine": {"engine.throttle": 90.0}}, step=ms(10))
+            bound.write(updates={"Engine": {"engine.throttle": 90.0}}, step=ms(10))
             res = bound.step_until(
                 lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 2400,
                 step=ms(20),
@@ -488,18 +491,23 @@ class LaunchedTest(unittest.TestCase):
             self.assertIsNotNone(t_now.time_step)
             self.assertGreater(t_now.time_step, ms(0))
 
-            # B-7 against real C++ server: at > now + rounded_step raises ValueError BEFORE writing (no leaked write, no 30s hang).
+            # A5 reachability preflight against real C++ server: stepping 5 ms from a 10 ms-aligned
+            # paused time cannot reach Engine's next 10 ms cycle -> fails preflight BEFORE writing.
+            align0 = c.sim.time().now.ns % ms(10).ns
+            if align0:
+                c.sim.step(SimTime(ms(10).ns - align0))
             prev_throttle = c.snapshot(["Engine"], settle=True).values["Engine"].values["engine.throttle"]
             wall_b7 = time.monotonic()
-            with self.assertRaises(ValueError) as b7_ctx:
-                c.write_and_apply(
-                    {"Engine": {"engine.throttle": 12.0}},
-                    at=t_now.now + ms(100),
-                    step=ms(10),
+            with self.assertRaises(WriteError) as b7_ctx:
+                c.write(
+                    updates={"Engine": {"engine.throttle": 12.0}},
+                    step=ms(5),
                 )
             self.assertLess(time.monotonic() - wall_b7, scaled(2.0))
-            self.assertIn("beyond the stepped pause time", str(b7_ctx.exception))
-            c.sim.step_and_wait(ms(110))
+            self.assertEqual(b7_ctx.exception.stage, "preflight")
+            self.assertEqual(b7_ctx.exception.outcome, "not-sent")
+            self.assertEqual(b7_ctx.exception.reason, "unreachable-step")
+            c.sim.step(ms(110))
             after_b7 = c.snapshot(["Engine"], settle=True)
             self.assertTrue(after_b7.consistent and after_b7.settled)
             self.assertEqual(after_b7.values["Engine"].values["engine.throttle"], prev_throttle)
@@ -530,7 +538,7 @@ class LaunchedTest(unittest.TestCase):
             # and unknown peer completes fast with zero 50ms client-side stalls and exact deterministic timestamps.
             align_rem = c.sim.time().now.ns % ms(10).ns
             if align_rem:
-                c.sim.step_and_wait(SimTime(ms(10).ns - align_rem))
+                c.sim.step(SimTime(ms(10).ns - align_rem))
 
             stop_burn = threading.Event()
 
@@ -583,12 +591,11 @@ class LaunchedTest(unittest.TestCase):
                 speed="max",
             ) as run:
                 with run.control() as ctrl:
-                    ctrl.sim.wait_paused(scaled(30.0))
-                    # Pre-start hold (--start-paused): snapshot(settle=True) returns immediately with settled=True.
+                    # Pre-start hold (--start-paused): run.control() is already prepared at initial hold.
                     pre = ctrl.snapshot(["Engine", "Dashboard"], settle=True, timeout=scaled(5.0))
                     self.assertTrue(pre.time.paused and not pre.time.running)
                     self.assertTrue(pre.consistent and pre.settled)
-                    ctrl.write_and_apply({"Engine": {"engine.throttle": 80.0}}, at=ms(0), step=ms(10), timeout=scaled(30.0))
+                    ctrl.write(updates={"Engine": {"engine.throttle": 80.0}}, step=ms(10), timeout=scaled(30.0))
                     res = ctrl.step_until(
                         lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 1800,
                         step=ms(10),
@@ -636,7 +643,7 @@ class LaunchedTest(unittest.TestCase):
             speed="max",
         ) as run:
             with run.control() as c:
-                t0 = c.sim.wait_paused(scaled(30.0))
+                t0 = c.sim.time()
                 self.assertEqual(t0.now, ms(0))
                 self.assertEqual(t0.time_step, ms(10))
 
@@ -692,7 +699,7 @@ class LaunchedTest(unittest.TestCase):
             speed=1.0,
         ) as run:
             with run.control() as c, run.control() as c2:
-                c.sim.wait_paused(scaled(30.0))
+                self.assertTrue(c.sim.time().holding)
 
                 orig_get_snapshot = c._stub.GetSnapshot
                 snap_calls = [0]
@@ -787,8 +794,7 @@ class LaunchedTest(unittest.TestCase):
             timeline=tl_path,
         ) as run:
             with run.control() as c:
-                c.sim.wait_paused(scaled(30.0))
-                c.sim.step_and_wait(ms(150), timeout=scaled(30.0))
+                c.sim.step(ms(150), timeout=scaled(30.0))
 
                 # Live gRPC summary
                 live_sum = c.can_summary()
@@ -1058,7 +1064,12 @@ class ConversionTest(unittest.TestCase):
 
         class Service(rpc.ControlServiceServicer):
             def Ping(self, request, context):
-                return pb.PingReply(text=request.text, server_version="vehicle-sil control v1", vehicle_sil=__version__)
+                return pb.PingReply(
+                    text=request.text,
+                    server_version="vehicle-sil control v1",
+                    vehicle_sil=__version__,
+                    run="r-proj",
+                )
 
             def ListPeers(self, request, context):
                 nonlocal list_peers_calls
@@ -1143,6 +1154,7 @@ class ConversionTest(unittest.TestCase):
             client.ControlError,
             client.WriteError,
             client._Simulation,
+            client._LowLevel,
             client.Variable,
             client.Peer,
             client.Target,
@@ -1180,7 +1192,12 @@ class ConversionTest(unittest.TestCase):
 
         class Service(rpc.ControlServiceServicer):
             def Ping(self, request, context):
-                return pb.PingReply(text=request.text, server_version="vehicle-sil control v1", vehicle_sil=__version__)
+                return pb.PingReply(
+                    text=request.text,
+                    server_version="vehicle-sil control v1",
+                    vehicle_sil=__version__,
+                    run="r-enum",
+                )
 
             def Write(self, request, context):
                 received.append(request)
@@ -1194,7 +1211,7 @@ class ConversionTest(unittest.TestCase):
         address = f"127.0.0.1:{port}"
 
         with Control(address) as c:
-            seq = c.write({"Vcu": {"vcu.gear": "D", "vcu.speed": 42, "vcu.ok": True, "vcu.gain": 1.5}})
+            seq = c.low.submit_write({"Vcu": {"vcu.gear": "D", "vcu.speed": 42, "vcu.ok": True, "vcu.gain": 1.5}})
             self.assertEqual(seq, 1)
 
         self.assertEqual(len(received), 1)
@@ -1227,10 +1244,10 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual(cli_by_name["vcu.gain"].value.d, 2.5)
 
 
-def ping_server(test, release):
+def ping_server(test, release, *, run: str = "r-release"):
     """A gRPC server on a free local port whose ControlService answers Ping alone (with `release` as
-    the server's vehicle-sil release) and every other call with UNIMPLEMENTED. Returns (its address,
-    the list of the Ping requests' texts)."""
+    the server's vehicle-sil release and `run` as PingReply.run) and every other call with UNIMPLEMENTED.
+    Returns (its address, the list of the Ping requests' texts)."""
     from concurrent import futures
     import grpc
     from vehicle_sil_control._stubs import pb, rpc
@@ -1239,7 +1256,12 @@ def ping_server(test, release):
     class Service(rpc.ControlServiceServicer):
         def Ping(self, request, context):
             pings.append(request.text)
-            return pb.PingReply(text=request.text, server_version="vehicle-sil control v1", vehicle_sil=release)
+            return pb.PingReply(
+                text=request.text,
+                server_version="vehicle-sil control v1",
+                vehicle_sil=release,
+                run=run,
+            )
 
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
     rpc.add_ControlServiceServicer_to_server(Service(), server)
@@ -1359,35 +1381,47 @@ class RunBindingTest(unittest.TestCase):
             self.assertEqual(metadata.get("vehicle-sil-run"), "4f2a-1")
             self.assertEqual(metadata.get("authorization"), "Bearer " + "t" * 16)
 
-    def test_without_a_run_no_run_is_sent(self):
-        address, calls = run_server(self, "4f2a-1")
+    def test_without_explicit_run_pins_from_first_ping_on_same_channel(self):
+        # Owner Decision ④ (A5): Control(address) without explicit run= pins PingReply.run on its
+        # single initial Ping and attaches vehicle-sil-run on all subsequent RPCs (pre-A5 sent no run).
+        address, calls = run_server(self, "4f2a-1", required=True)
         with Control(address) as c:
             self.assertIsNone(c.run)
-            self.assertTrue(c.sim.time().paused)  # served: the run is not required
-        self.assertTrue(all("vehicle-sil-run" not in metadata for _, metadata in calls))
+            self.assertTrue(c.sim.time().paused)
+            self.assertEqual(c.run, "4f2a-1")
+        self.assertEqual([name for name, _ in calls], ["Ping", "GetTime"])
+        self.assertNotIn("vehicle-sil-run", calls[0][1])
+        self.assertEqual(calls[1][1].get("vehicle-sil-run"), "4f2a-1")
 
     def test_a_refusal_for_the_run_has_its_reason(self):
         import grpc
-        address, _ = run_server(self, "4f2a-2", required=True)
-        for run, reason in (("4f2a-1", "run-changed"), (None, "run-required")):
-            with Control(address, run=run) as c:
-                with self.assertRaises(ControlError) as refused:
-                    c.sim.time()
-                self.assertEqual(refused.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-                self.assertEqual(refused.exception.reason, reason)
-                if reason == "run-required":
-                    self.assertIn("Control.for_current_run", str(refused.exception))
-                    self.assertIn("run=", str(refused.exception))
-                else:
-                    self.assertNotIn("Control.for_current_run", str(refused.exception))
-                self.assertEqual(c.current_run(), "4f2a-2")  # Ping is not refused: it tells the run now
+        address, calls = run_server(self, "4f2a-2", required=True)
+        with Control(address, run="4f2a-1") as c:
+            with self.assertRaises(ControlError) as refused:
+                c.sim.time()
+            self.assertEqual(refused.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(refused.exception.reason, "run-changed")
+            self.assertNotIn("Control.for_current_run", str(refused.exception))
+            self.assertEqual(c.current_run(), "4f2a-2")  # Ping is not refused: it tells the run now
+        self.assertEqual([name for name, _ in calls], ["Ping", "Ping", "Ping"])
+
+        # Empty PingReply.run is refused before any subsequent RPC (never sends unpinned calls).
+        empty_addr, empty_calls = run_server(self, "", required=False)
+        with Control(empty_addr) as c_empty:
+            with self.assertRaises(ControlError) as empty_refused:
+                c_empty.sim.time()
+            self.assertEqual(empty_refused.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("belongs to no run", str(empty_refused.exception))
+            self.assertIsNone(c_empty.run)
+        self.assertEqual([name for name, _ in empty_calls], ["Ping"])
 
     def test_for_current_run_binds_to_the_run_ping_reports(self):
+        # Owner Decision ④: for_current_run performs ONE Ping on the same channel (no second Ping/reconnect).
         address, calls = run_server(self, "4f2a-3", required=True)
         with Control.for_current_run(address, timeout=5.0) as c:
             self.assertEqual(c.run, "4f2a-3")
             self.assertTrue(c.sim.time().paused)
-        self.assertEqual(calls[-1], ("GetTime", calls[-1][1]))
+        self.assertEqual([name for name, _ in calls], ["Ping", "GetTime"])
         self.assertEqual(calls[-1][1].get("vehicle-sil-run"), "4f2a-3")
         with self.assertRaises(TypeError):
             Control.for_current_run(address, run="4f2a-3")
@@ -1458,11 +1492,13 @@ class RunBindingTest(unittest.TestCase):
         self.assertIn("4f2a-9", str(fresh_err.exception))
         self.assertIn("new Control", str(fresh_err.exception))
 
-        # Unbound Control gets UNAVAILABLE without the run-bound hint.
+        # After auto-pinning on initial Ping (Owner Decision ④), Control(address) is also pinned to '4f2a-9'
+        # and emits the run-gone hint; only a fresh Control that has not pinned a run yet omits the hint.
         with self.assertRaises(ControlError) as unbound_err:
             unbound.sim.time()
         self.assertEqual(unbound_err.exception.code, grpc.StatusCode.UNAVAILABLE)
-        self.assertNotIn("new Control", str(unbound_err.exception))
+        self.assertIn("4f2a-9", str(unbound_err.exception))
+        self.assertIn("new Control", str(unbound_err.exception))
 
         with Control(address, timeout=2.0) as fresh_unbound:
             with self.assertRaises(ControlError) as fresh_unbound_err:
@@ -1784,19 +1820,33 @@ class ClientSdkUnitTest(unittest.TestCase):
                 lambda: c.sim.step(100),  # type: ignore[arg-type]
                 lambda: c.sim.step(10.5),  # type: ignore[arg-type]
                 lambda: c.sim.step(True),  # type: ignore[arg-type]
-                lambda: c.sim.step_and_wait(100),  # type: ignore[arg-type]
                 lambda: c.sim.run_until(500),  # type: ignore[arg-type]
-                lambda: c.sim.run_until_and_wait(500),  # type: ignore[arg-type]
-                lambda: c.sim.pause(100),  # type: ignore[arg-type]
-                lambda: c.write({"Engine": {"engine.throttle": 1.0}}, at=100),  # type: ignore[arg-type]
-                lambda: c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, at=100),  # type: ignore[arg-type]
-                lambda: c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, step=100),  # type: ignore[arg-type]
+                lambda: c.low.pause(at=100),  # type: ignore[arg-type]
+                lambda: c.low.submit_write({"Engine": {"engine.throttle": 1.0}}, at=100),  # type: ignore[arg-type]
+                lambda: c.write(updates={"Engine": {"engine.throttle": 1.0}}, step=100),  # type: ignore[arg-type]
+                lambda: c.write(updates={"Engine": {"engine.throttle": 1.0}}, until=100),  # type: ignore[arg-type]
                 lambda: c.step_until(lambda snap: True, step=10, max_duration=ms(100)),  # type: ignore[arg-type]
                 lambda: c.step_until(lambda snap: True, step=ms(10), max_duration=100),  # type: ignore[arg-type]
             ):
                 with self.assertRaises(TypeError) as ctx:
                     call()
                 self.assertIn("ms(500)", str(ctx.exception))
+
+            # Removed legacy APIs & signatures are absent / rejected with TypeError (never translated).
+            for removed_attr in ("write_and_apply", "wait", "operation"):
+                self.assertFalse(hasattr(c, removed_attr), f"Control.{removed_attr} must be removed")
+            for removed_sim_attr in ("step_and_wait", "run_until_and_wait", "wait_paused"):
+                self.assertFalse(hasattr(c.sim, removed_sim_attr), f"sim.{removed_sim_attr} must be removed")
+            for bad_legacy_call in (
+                lambda: c.write({"Engine": {"engine.throttle": 1.0}}),  # type: ignore[misc]
+                lambda: c.write(writes={"Engine": {"engine.throttle": 1.0}}),  # type: ignore[call-arg]
+                lambda: c.write(updates={"Engine": {"engine.throttle": 1.0}}, at=ms(10)),  # type: ignore[call-arg]
+                lambda: c.write(updates={"Engine": {"engine.throttle": 1.0}}, late="reject"),  # type: ignore[call-arg]
+                lambda: c.sim.pause(ms(100)),  # type: ignore[misc]
+                lambda: c.sim.pause(at=ms(100)),  # type: ignore[call-arg]
+            ):
+                with self.assertRaises(TypeError):
+                    bad_legacy_call()
 
             with self.assertRaises(ValueError):
                 c.step_until(lambda snap: True, step=ms(0), max_duration=ms(10))
@@ -1807,14 +1857,29 @@ class ClientSdkUnitTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 c.step_until(lambda snap: True, step=ms(10), max_duration=ms(10), peers="Engine")
 
-            # step_until with immediate match does 0 steps and never calls step_and_wait.
+            # step_until with immediate match does 0 steps.
             immediate = c.step_until(lambda snap: snap.consistent, step=ms(10), max_duration=ms(0), collect=True)
             self.assertTrue(immediate.matched)
             self.assertEqual(immediate.steps, 0)
             self.assertEqual(immediate.time, ms(100))
             self.assertEqual(len(immediate.samples), 1)
 
-        # Operation.target KeyError, Operation.ok, failed_targets, raise_for_status, WriteError.
+        # Operation.target KeyError, Operation.ok (never True for empty targets), failed_targets, raise_for_status, WriteError.
+        op_empty = Operation(seq=0, done=True, targets=[])
+        self.assertFalse(op_empty.ok)
+        with self.assertRaises(WriteError) as empty_ctx:
+            op_empty.raise_for_status()
+        self.assertEqual((empty_ctx.exception.stage, empty_ctx.exception.outcome, empty_ctx.exception.reason), ("done", "unknown", "empty-targets"))
+        with self.assertRaises(WriteError) as empty_q_ctx:
+            op_empty.raise_for_status(allow_queued=True)
+        self.assertEqual((empty_q_ctx.exception.stage, empty_q_ctx.exception.outcome), ("queued", "unknown"))
+
+        op_not_done = Operation(seq=9, done=False, targets=[Target("Engine", "applied", applied_at=ms(10), applied_writes=1)])
+        self.assertFalse(op_not_done.ok)
+        with self.assertRaises(WriteError) as nd_ctx:
+            op_not_done.raise_for_status()
+        self.assertEqual((nd_ctx.exception.stage, nd_ctx.exception.outcome, nd_ctx.exception.reason), ("done", "unknown", "not-done"))
+
         op_ok = Operation(seq=1, done=True, targets=[Target("Engine", "applied", applied_at=ms(10))])
         self.assertTrue(op_ok.ok)
         self.assertEqual(op_ok.failed_targets(), [])
@@ -1830,7 +1895,8 @@ class ClientSdkUnitTest(unittest.TestCase):
         with self.assertRaises(WriteError) as q_ctx:
             op_queued.raise_for_status()
         self.assertEqual(q_ctx.exception.reason, "queued")
-        self.assertIn("step_and_wait", str(q_ctx.exception))
+        self.assertIn("c.sim.step(", str(q_ctx.exception))
+        self.assertNotIn("step_and_wait", str(q_ctx.exception))
 
         op_late = Operation(seq=3, done=True, targets=[Target("Engine", "late", late=True, reason="past")])
         self.assertFalse(op_late.ok)
@@ -1967,17 +2033,24 @@ class ClientSdkUnitTest(unittest.TestCase):
 
             def WaitOperation(self, request, context):
                 wait_requests.append(request)
+                req_pb = write_requests[request.seq - 1]
+                if request.until == pb.WAIT_FOR_QUEUED:
+                    return pb.Operation(
+                        seq=request.seq,
+                        request=req_pb,
+                        done=False,
+                        targets=[pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_QUEUED)],
+                    )
                 return pb.Operation(
                     seq=request.seq,
-                    done=(request.until != pb.WAIT_FOR_QUEUED),
+                    request=req_pb,
+                    done=True,
                     targets=[
                         pb.TargetResult(
                             peer="Engine",
-                            status=(
-                                pb.TARGET_STATUS_QUEUED
-                                if request.until == pb.WAIT_FOR_QUEUED
-                                else pb.TARGET_STATUS_APPLIED
-                            ),
+                            status=pb.TARGET_STATUS_APPLIED,
+                            applied_at_ns=ms(110).ns,
+                            applied_writes=len(req_pb.writes),
                         )
                     ],
                 )
@@ -1989,31 +2062,25 @@ class ClientSdkUnitTest(unittest.TestCase):
         self.addCleanup(server.stop, None)
 
         with Control(f"127.0.0.1:{port}") as c:
-            c.write({"Engine": {"engine.throttle": 1.0}}, late="reject")
-            c.write({"Engine": {"engine.throttle": 2.0}}, late="apply_next")
+            c.low.submit_write({"Engine": {"engine.throttle": 1.0}}, late="reject")
+            c.low.submit_write({"Engine": {"engine.throttle": 2.0}}, late="apply_next")
             self.assertEqual(
                 [r.late for r in write_requests],
                 [pb.LATE_POLICY_REJECT, pb.LATE_POLICY_APPLY_NEXT],
             )
 
             with self.assertRaises(ValueError) as apply_ctx:
-                c.write({"Engine": {"engine.throttle": 3.0}}, late="apply")
+                c.low.submit_write({"Engine": {"engine.throttle": 3.0}}, late="apply")
             self.assertIn("apply_next", str(apply_ctx.exception))
-
-            with self.assertRaises(ValueError) as wa_apply_ctx:
-                c.write_and_apply({"Engine": {"engine.throttle": 3.0}}, step=ms(10), late="apply")
-            self.assertIn("apply_next", str(wa_apply_ctx.exception))
             self.assertEqual(time_requests, [])
 
             for bad_late in ("", "REJECT", "drop", None, 123):
                 with self.assertRaises(ValueError):
-                    c.write({"Engine": {"engine.throttle": 3.0}}, late=bad_late)  # type: ignore[arg-type]
-                with self.assertRaises(ValueError):
-                    c.write_and_apply({"Engine": {"engine.throttle": 3.0}}, late=bad_late)  # type: ignore[arg-type]
+                    c.low.submit_write({"Engine": {"engine.throttle": 3.0}}, late=bad_late)  # type: ignore[arg-type]
             self.assertEqual(len(write_requests), 2)
 
-            c.wait(1, until="done")
-            c.wait(1, until="queued")
+            c.low.wait(1, until="done")
+            c.low.wait(1, until="queued")
             self.assertEqual(
                 [r.until for r in wait_requests],
                 [pb.WAIT_FOR_DONE, pb.WAIT_FOR_QUEUED],
@@ -2021,7 +2088,7 @@ class ClientSdkUnitTest(unittest.TestCase):
 
             for bad_until in ("applied", "", "DONE", "none", None, 42):
                 with self.assertRaises(ValueError):
-                    c.wait(1, until=bad_until)  # type: ignore[arg-type]
+                    c.low.wait(1, until=bad_until)  # type: ignore[arg-type]
             self.assertEqual(len(wait_requests), 2)
 
     def test_write_and_apply_pre_validates_step_bounds_and_b7(self):
@@ -2038,9 +2105,12 @@ class ClientSdkUnitTest(unittest.TestCase):
             "pause_target_ns": None,
             "running": True,
             "ended": False,
+            "holding": False,
             "time_step_ns": ms(10).ns,
+            "time_epoch": 1,
         }
         calls = []
+        sent_requests = {}
 
         class Service(rpc.ControlServiceServicer):
             def Ping(self, request, context):
@@ -2051,6 +2121,30 @@ class ClientSdkUnitTest(unittest.TestCase):
                     run="r-wa",
                 )
 
+            def ListPeers(self, request, context):
+                calls.append(("ListPeers", None))
+                return pb.ListPeersReply(
+                    peers=[
+                        pb.PeerInfo(
+                            participant="Engine",
+                            incarnation="e1",
+                            connected=True,
+                            has_agent=True,
+                            virtual_time=True,
+                            step_ns=ms(10).ns,
+                            sample_period_ns=ms(10).ns,
+                            connection_id=1,
+                            schema=[
+                                pb.VariableInfo(
+                                    name="engine.throttle",
+                                    type=pb.VALUE_TYPE_REAL,
+                                    causality=pb.CAUSALITY_INPUT,
+                                )
+                            ],
+                        )
+                    ]
+                )
+
             def _time_reply(self):
                 kwargs = {
                     "available": state_box["available"],
@@ -2058,7 +2152,9 @@ class ClientSdkUnitTest(unittest.TestCase):
                     "paused": state_box["paused"],
                     "running": state_box["running"],
                     "ended": state_box["ended"],
+                    "holding": state_box["holding"],
                     "time_step_ns": state_box["time_step_ns"],
+                    "time_epoch": state_box["time_epoch"],
                 }
                 if state_box["pause_target_ns"] is not None:
                     kwargs["pause_target_ns"] = state_box["pause_target_ns"]
@@ -2069,8 +2165,12 @@ class ClientSdkUnitTest(unittest.TestCase):
                 return self._time_reply()
 
             def Write(self, request, context):
+                seq = len(sent_requests) + 1
+                copied = pb.WriteRequest()
+                copied.CopyFrom(request)
+                sent_requests[seq] = copied
                 calls.append(("Write", (request.at_ns if request.HasField("at_ns") else None, request.late)))
-                return pb.WriteReply(seq=sum(1 for name, _ in calls if name == "Write"))
+                return pb.WriteReply(seq=seq)
 
             def RunUntil(self, request, context):
                 calls.append(("RunUntil", request.at_ns))
@@ -2078,22 +2178,25 @@ class ClientSdkUnitTest(unittest.TestCase):
                 unit_ms = (state_box["time_step_ns"] or ms(1).ns) // 1_000_000
                 rounded_ms = ((at_ms_val + unit_ms - 1) // unit_ms) * unit_ms
                 state_box["now_ns"] = rounded_ms * 1_000_000
+                state_box["holding"] = False
                 state_box["running"] = True
                 state_box["paused"] = True
                 state_box["pause_target_ns"] = None
+                state_box["time_epoch"] += 1
                 return self._time_reply()
 
             def Step(self, request, context):
                 calls.append(("Step", request.duration_ns))
-                base = (
-                    state_box["pause_target_ns"]
-                    if state_box["pause_target_ns"] is not None and state_box["pause_target_ns"] > state_box["now_ns"]
-                    else state_box["now_ns"]
-                )
+                from_ns = 0 if state_box["holding"] else state_box["now_ns"]
                 unit = state_box["time_step_ns"] or ms(1).ns
-                rounded = ((request.duration_ns + unit - 1) // unit) * unit
-                state_box["now_ns"] = base + rounded
+                dur_ms = (request.duration_ns + 999_999) // 1_000_000
+                rounded = ((dur_ms * 1_000_000 + unit - 1) // unit) * unit
+                state_box["now_ns"] = from_ns + rounded
+                state_box["holding"] = False
+                state_box["running"] = True
+                state_box["paused"] = True
                 state_box["pause_target_ns"] = None
+                state_box["time_epoch"] += 1
                 return self._time_reply()
 
             def WaitPaused(self, request, context):
@@ -2102,21 +2205,25 @@ class ClientSdkUnitTest(unittest.TestCase):
 
             def WaitOperation(self, request, context):
                 calls.append(("WaitOperation", request.until))
+                req_pb = sent_requests[request.seq]
                 if request.until == pb.WAIT_FOR_QUEUED:
                     return pb.Operation(
                         seq=request.seq,
+                        request=req_pb,
                         done=False,
                         targets=[pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_QUEUED)],
                     )
+                applied_ns = 0 if (not req_pb.HasField("at_ns") and state_box["now_ns"] == 0) else state_box["now_ns"]
                 return pb.Operation(
                     seq=request.seq,
+                    request=req_pb,
                     done=True,
                     targets=[
                         pb.TargetResult(
                             peer="Engine",
                             status=pb.TARGET_STATUS_APPLIED,
-                            applied_at_ns=state_box["now_ns"],
-                            applied_writes=1,
+                            applied_at_ns=applied_ns,
+                            applied_writes=len(req_pb.writes),
                         )
                     ],
                 )
@@ -2132,156 +2239,111 @@ class ClientSdkUnitTest(unittest.TestCase):
             for huge_step in (ms(STEP_MS_MAX) + ns(1), ms(STEP_MS_MAX + 1)):
                 calls.clear()
                 with self.assertRaises(ValueError):
-                    c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, step=huge_step)
+                    c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=huge_step)
                 self.assertEqual(calls, [])
 
-            # Controller time_step rounding: step=ms(1) rounds up to 10 ms on the server, so
-            # at=ms(5) and at=ms(10) at now=ms(0) are valid and must NOT be rejected.
-            state_box["now_ns"] = ms(0).ns
+            # Invalid step+until / until bounds fail before any RPC.
+            with self.assertRaises(ValueError):
+                c.write(updates={"Engine": {"engine.throttle": 1.0}}, step=ms(10), until=ms(200))
+            for bad_until in (ms(-1), ms(STEP_MS_MAX) + ns(1), ms(STEP_MS_MAX + 1)):
+                with self.assertRaises(ValueError):
+                    c.write(updates={"Engine": {"engine.throttle": 1.0}}, until=bad_until)
+            for bad_until_type in (100, True, "100"):
+                with self.assertRaises(TypeError):
+                    c.write(updates={"Engine": {"engine.throttle": 1.0}}, until=bad_until_type)  # type: ignore[arg-type]
+            self.assertEqual(calls, [])
+
+            # Controller time_step rounding: step=ms(1) rounds up to 10 ms -> Engine (10 ms period) applies at 10 ms.
+            state_box["now_ns"] = 0
             state_box["time_step_ns"] = ms(10).ns
             calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(5), step=ms(1))
+            op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(1))
             self.assertTrue(op.ok)
             self.assertEqual(state_box["now_ns"], ms(10).ns)
+            self.assertIn(("Write", (1, pb.LATE_POLICY_REJECT)), calls)
 
+            # Second steady-state write makes 0 ListPeers and exactly 6 RPCs.
             calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 55.0}}, at=ms(20), step=ms(1))
-            self.assertTrue(op.ok)
-            self.assertEqual(state_box["now_ns"], ms(20).ns)
+            op2 = c.write(updates={"Engine": {"engine.throttle": 55.0}}, step=ms(10))
+            self.assertTrue(op2.ok)
+            self.assertEqual([n for n, _ in calls], ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"])
+            self.assertEqual(calls[1], ("Write", (ms(10).ns + 1, pb.LATE_POLICY_REJECT)))
 
-            # B-7: at > now + rounded_step (even by 1 ns) raises ValueError BEFORE Write!
-            calls.clear()
-            with self.assertRaises(ValueError) as b7_ctx:
-                c.write_and_apply({"Engine": {"engine.throttle": 60.0}}, at=ms(30) + ns(1), step=ms(1))
-            self.assertIn("beyond the stepped pause time", str(b7_ctx.exception))
-            self.assertEqual([name for name, _ in calls], ["GetTime"])
-
-            # When server does not report time_step (time_step_ns == 0), B-7 check is skipped safely.
+            # Missing controller time_step fails preflight with no-time-step (0 Write).
             state_box["time_step_ns"] = 0
             calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 65.0}}, at=ms(500), step=ms(1))
-            self.assertTrue(op.ok)
-            self.assertIn("Write", [name for name, _ in calls])
-            state_box["time_step_ns"] = ms(1).ns
+            with self.assertRaises(WriteError) as no_grid_ctx:
+                c.write(updates={"Engine": {"engine.throttle": 65.0}}, step=ms(1))
+            self.assertEqual((no_grid_ctx.exception.stage, no_grid_ctx.exception.outcome, no_grid_ctx.exception.reason), ("preflight", "not-sent", "no-time-step"))
+            self.assertEqual([n for n, _ in calls], ["GetTime"])
+            state_box["time_step_ns"] = ms(10).ns
 
-            # Exact upper bound step == ms(STEP_MS_MAX) passes pre-validation.
-            state_box["now_ns"] = ms(0).ns
+            # Owner Decision ①: omitted step/until calls GetTime; refused while paused (Write 0), allowed while running (3 RPCs).
             calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 10.0}}, step=ms(STEP_MS_MAX))
-            self.assertTrue(op.ok)
+            with self.assertRaises(WriteError) as paused_omit:
+                c.write(updates={"Engine": {"engine.throttle": 25.0}})
+            self.assertEqual((paused_omit.exception.stage, paused_omit.exception.outcome), ("preflight", "not-sent"))
+            self.assertEqual([n for n, _ in calls], ["GetTime"])
 
-            # Past at is allowed through pre-validation so ECU decides late policy.
-            state_box["now_ns"] = ms(300).ns
+            state_box["paused"] = False
             calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 20.0}}, at=ms(50), step=ms(10))
-            self.assertTrue(op.ok)
+            op_run = c.write(updates={"Engine": {"engine.throttle": 25.0}})
+            self.assertTrue(op_run.ok)
+            self.assertEqual([n for n, _ in calls], ["GetTime", "Write", "WaitOperation"])
+            self.assertEqual(calls[1], ("Write", (None, pb.LATE_POLICY_APPLY_NEXT)))
+            state_box["paused"] = True
 
-            # step=None skips GetTime pre-validation even with future at.
-            calls.clear()
-            op = c.write_and_apply({"Engine": {"engine.throttle": 25.0}}, at=ms(9999))
-            self.assertTrue(op.ok)
-            self.assertEqual([name for name, _ in calls], ["Write", "WaitOperation"])
-
-            # Unavailable time control still fails with FAILED_PRECONDITION before Write.
+            # Unavailable time control / ended simulation fail preflight before Write.
             state_box["available"] = False
             calls.clear()
-            with self.assertRaises(ControlError) as unavail_ctx:
-                c.write_and_apply({"Engine": {"engine.throttle": 30.0}}, at=ms(500), step=ms(10))
-            self.assertEqual(unavail_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-            self.assertEqual(unavail_ctx.exception.reason, "not-available")
-            self.assertEqual([name for name, _ in calls], ["GetTime"])
+            with self.assertRaises(WriteError) as unavail_ctx:
+                c.write(updates={"Engine": {"engine.throttle": 30.0}}, step=ms(10))
+            self.assertEqual((unavail_ctx.exception.stage, unavail_ctx.exception.outcome, unavail_ctx.exception.reason), ("preflight", "not-sent", "not-available"))
+            self.assertEqual([n for n, _ in calls], ["GetTime"])
 
-            with self.assertRaises(ControlError) as unavail_until_ctx:
-                c.write_and_apply({"Engine": {"engine.throttle": 30.0}}, until=ms(500))
-            self.assertEqual(unavail_until_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-            self.assertEqual(unavail_until_ctx.exception.reason, "not-available")
-
-            # Ended simulation fails with FAILED_PRECONDITION (not-running) before Write for until=.
             state_box["available"] = True
             state_box["ended"] = True
             calls.clear()
-            with self.assertRaises(ControlError) as ended_ctx:
-                c.write_and_apply({"Engine": {"engine.throttle": 30.0}}, until=ms(500))
-            self.assertEqual(ended_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-            self.assertEqual(ended_ctx.exception.reason, "not-running")
-            self.assertEqual([name for name, _ in calls], ["GetTime"])
+            with self.assertRaises(WriteError) as ended_ctx:
+                c.write(updates={"Engine": {"engine.throttle": 30.0}}, until=ms(500))
+            self.assertEqual((ended_ctx.exception.stage, ended_ctx.exception.outcome, ended_ctx.exception.reason), ("preflight", "not-sent", "not-running"))
+            self.assertEqual([n for n, _ in calls], ["GetTime"])
             state_box["ended"] = False
 
-            # Default at="next" and at=None send at_ns=None + late=APPLY_NEXT; explicit SimTime defaults late=REJECT.
-            state_box["now_ns"] = ms(100).ns
-            state_box["running"] = True
-            state_box["paused"] = True
-            state_box["time_step_ns"] = ms(10).ns
-            calls.clear()
-            c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, step=ms(10))
-            self.assertIn(("Write", (None, pb.LATE_POLICY_APPLY_NEXT)), calls)
-
-            calls.clear()
-            c.write_and_apply({"Engine": {"engine.throttle": 2.0}}, at=None, step=ms(10))
-            self.assertIn(("Write", (None, pb.LATE_POLICY_APPLY_NEXT)), calls)
-
-            calls.clear()
-            c.write_and_apply({"Engine": {"engine.throttle": 3.0}}, at=ms(130), step=ms(10))
-            self.assertIn(("Write", (ms(130).ns, pb.LATE_POLICY_REJECT)), calls)
-
-            calls.clear()
-            c.write_and_apply({"Engine": {"engine.throttle": 4.0}}, at=ms(140), late="apply_next", step=ms(10))
-            self.assertIn(("Write", (ms(140).ns, pb.LATE_POLICY_APPLY_NEXT)), calls)
-
-            # Invalid at / step+until / until bounds fail before any RPC.
-            calls.clear()
-            for bad_at in ("now", "", "NEXT"):
-                with self.assertRaises(ValueError):
-                    c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, at=bad_at)  # type: ignore[arg-type]
-            for bad_at_type in (100, 1.5, True):
-                with self.assertRaises(TypeError):
-                    c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, at=bad_at_type)  # type: ignore[arg-type]
-            with self.assertRaises(ValueError):
-                c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, step=ms(10), until=ms(200))
-            for bad_until in (ms(-1), ms(STEP_MS_MAX) + ns(1), ms(STEP_MS_MAX + 1)):
-                with self.assertRaises(ValueError):
-                    c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, until=bad_until)
-            for bad_until_type in (100, True, "100"):
-                with self.assertRaises(TypeError):
-                    c.write_and_apply({"Engine": {"engine.throttle": 1.0}}, until=bad_until_type)  # type: ignore[arg-type]
-            self.assertEqual(calls, [])
-
-            # until=ms(0) succeeds at t=0 pre-Step-0 (running=False), fails before Write at t=0 post-Step-0 (running=True).
+            # Owner Decision ③: initial hold until=ms(0) omits at + apply_next, applies at 0 ms;
+            # post-start paused at 0 ms rejects until=ms(0) before Write.
             state_box["now_ns"] = 0
             state_box["running"] = False
             state_box["paused"] = True
+            state_box["holding"] = True
             state_box["time_step_ns"] = ms(10).ns
             calls.clear()
-            op0 = c.write_and_apply({"Engine": {"engine.throttle": 12.0}}, until=ms(0))
+            op0 = c.write(updates={"Engine": {"engine.throttle": 12.0}}, until=ms(0))
             self.assertTrue(op0.ok)
-            self.assertEqual([name for name, _ in calls], ["GetTime", "Write", "WaitOperation", "RunUntil", "WaitPaused", "WaitOperation"])
-            self.assertTrue(state_box["running"])
+            self.assertEqual([n for n, _ in calls], ["GetTime", "Write", "WaitOperation", "RunUntil", "WaitPaused", "WaitOperation"])
+            self.assertEqual(calls[1], ("Write", (None, pb.LATE_POLICY_APPLY_NEXT)))
+            self.assertTrue(state_box["running"] and not state_box["holding"])
 
             calls.clear()
-            with self.assertRaises(ValueError):
-                c.write_and_apply({"Engine": {"engine.throttle": 13.0}}, until=ms(0))
-            self.assertEqual([name for name, _ in calls], ["GetTime"])
+            with self.assertRaises(WriteError) as post0_ctx:
+                c.write(updates={"Engine": {"engine.throttle": 13.0}}, until=ms(0))
+            self.assertEqual((post0_ctx.exception.stage, post0_ctx.exception.outcome), ("preflight", "not-sent"))
+            self.assertEqual([n for n, _ in calls], ["GetTime"])
 
-            # until <= now fails before Write at paused t=P; until > now and B-7 at <= rounded_until succeed.
+            # until <= now fails preflight at paused t=100; until=ms(101) rounds to 110 and succeeds.
             state_box["now_ns"] = ms(100).ns
-            state_box["running"] = True
-            state_box["paused"] = True
             for stale_until in (ms(50), ms(100)):
                 calls.clear()
-                with self.assertRaises(ValueError):
-                    c.write_and_apply({"Engine": {"engine.throttle": 14.0}}, until=stale_until)
-                self.assertEqual([name for name, _ in calls], ["GetTime"])
+                with self.assertRaises(WriteError) as stale_ctx:
+                    c.write(updates={"Engine": {"engine.throttle": 14.0}}, until=stale_until)
+                self.assertEqual((stale_ctx.exception.stage, stale_ctx.exception.outcome), ("preflight", "not-sent"))
+                self.assertEqual([n for n, _ in calls], ["GetTime"])
 
             calls.clear()
-            with self.assertRaises(ValueError) as until_b7_ctx:
-                c.write_and_apply({"Engine": {"engine.throttle": 15.0}}, at=ms(110) + ns(1), until=ms(101))
-            self.assertIn("beyond the target pause time", str(until_b7_ctx.exception))
-            self.assertEqual([name for name, _ in calls], ["GetTime"])
-
-            calls.clear()
-            op_u = c.write_and_apply({"Engine": {"engine.throttle": 16.0}}, at=ms(110), until=ms(101))
+            op_u = c.write(updates={"Engine": {"engine.throttle": 16.0}}, until=ms(101))
             self.assertTrue(op_u.ok)
             self.assertEqual(state_box["now_ns"], ms(110).ns)
+            self.assertEqual(calls[1], ("Write", (ms(100).ns + 1, pb.LATE_POLICY_REJECT)))
 
     def test_snapshot_and_step_until_server_settle_contract(self):
         from concurrent import futures
@@ -2296,6 +2358,7 @@ class ClientSdkUnitTest(unittest.TestCase):
         class FakeWorld:
             def __init__(self):
                 self.now_ns = ms(0).ns
+                self.time_epoch = 0
                 self.peers = {
                     "Engine": {"connected": True, "has_agent": True, "connection_id": 1, "virtual_time": True, "incarnation": "e1", "step_ns": ms(10).ns, "sample_period_ns": ms(10).ns, "sample_time_ns": 0, "val": 1},
                     "Dash": {"connected": True, "has_agent": True, "connection_id": 2, "virtual_time": True, "incarnation": "d1", "step_ns": ms(5).ns, "sample_period_ns": ms(10).ns, "sample_time_ns": 0, "val": 2},
@@ -2336,9 +2399,20 @@ class ClientSdkUnitTest(unittest.TestCase):
                 ]
                 return pb.ListPeersReply(peers=infos)
 
+            def GetTime(self, request, context):
+                return pb.TimeState(
+                    available=True,
+                    now_ns=world.now_ns,
+                    paused=True,
+                    running=True,
+                    time_step_ns=ms(5).ns,
+                    time_epoch=world.time_epoch,
+                )
+
             def Step(self, request, context):
                 step_ms = (request.duration_ns + 1_000_000 - 1) // 1_000_000
                 world.now_ns += step_ms * 1_000_000
+                world.time_epoch += 1
                 # Simulate reconnect of Offline at 20 ms
                 if world.now_ns == ms(20).ns:
                     world.peers["Offline"]["connected"] = True
@@ -2347,10 +2421,24 @@ class ClientSdkUnitTest(unittest.TestCase):
                     if p["connected"] and p["has_agent"] and p["virtual_time"] and p["step_ns"] > 0:
                         if world.now_ns % ms(10).ns == 0:
                             p["sample_time_ns"] = world.now_ns
-                return pb.TimeState(available=True, now_ns=world.now_ns, paused=True, running=True, time_step_ns=ms(5).ns)
+                return pb.TimeState(
+                    available=True,
+                    now_ns=world.now_ns,
+                    paused=True,
+                    running=True,
+                    time_step_ns=ms(5).ns,
+                    time_epoch=world.time_epoch,
+                )
 
             def WaitPaused(self, request, context):
-                return pb.TimeState(available=True, now_ns=world.now_ns, paused=True, running=True, time_step_ns=ms(5).ns)
+                return pb.TimeState(
+                    available=True,
+                    now_ns=world.now_ns,
+                    paused=True,
+                    running=True,
+                    time_step_ns=ms(5).ns,
+                    time_epoch=world.time_epoch,
+                )
 
             def GetSnapshot(self, request, context):
                 world.snapshot_requests.append((list(request.peers), request.settle_timeout_ms))
@@ -2492,6 +2580,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                         running=world["running"],
                         ended=world["ended"],
                         time_step_ns=world["time_step_ns"],
+                        time_epoch=world["time_epoch"],
                     )
                     if world.get("pause_target_ns") is not None:
                         t.pause_target_ns = world["pause_target_ns"]
@@ -2506,13 +2595,9 @@ class ClientSdkUnitTest(unittest.TestCase):
                         step_ms = (request.duration_ns + 1_000_000 - 1) // 1_000_000
                         grid_ms = max(1, grid_ns // 1_000_000)
                         rounded_ms = ((step_ms + grid_ms - 1) // grid_ms) * grid_ms
-                        base_ns = (
-                            world["pause_target_ns"]
-                            if world.get("pause_target_ns") is not None and world["pause_target_ns"] > world["now_ns"]
-                            else world["now_ns"]
-                        )
-                        world["now_ns"] = base_ns + rounded_ms * 1_000_000
+                        world["now_ns"] = world["now_ns"] + rounded_ms * 1_000_000
                         world["pause_target_ns"] = None
+                    world["time_epoch"] += 1
                     world["step_index"] += 1
                     return self._time_pb()
 
@@ -2570,6 +2655,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                 "ended": False,
                 "time_step_ns": ms(10).ns,
                 "actual_grid_ns": ms(10).ns,
+                "time_epoch": 0,
                 "consistent": True,
                 "settled": True,
                 "pause_target_ns": None,
@@ -2636,17 +2722,30 @@ class ClientSdkUnitTest(unittest.TestCase):
             self.assertEqual(res.time, ms(0))
             self.assertEqual(w_zero["step_requests"], [])
 
-        # 5. Pending pause_target > now respected: now=0, pause_target=10 ms, max_duration=15 ms, grid=10 ms -> 0 steps.
+        # 5. Pending future pause_target > now is NOT a Step base (A5): fails closed with future-pause and 0 Step RPCs.
         w_pt = _base_world(pause_target_ns=ms(10).ns)
         with Control(_start_server(w_pt)) as c:
-            res = c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(15), collect=True)
-            self.assertFalse(res.matched)
-            self.assertEqual(res.steps, 0)
+            with self.assertRaises(ControlError) as pt_ctx:
+                c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(15), collect=True)
+            self.assertEqual(pt_ctx.exception.reason, "future-pause")
             self.assertEqual(w_pt["step_requests"], [])
 
-        # 6. Defensive post-step budget check: even if concurrent actor jumps server past max_duration, never matches or collects.
-        w_jump = _base_world(jump_to_ns=ms(20).ns)
-        with Control(_start_server(w_jump)) as c:
+        # 6. Defensive post-step budget check:
+        # (a) Concurrent actor jumping server during Step is caught by real-stop verification (stop-unverified).
+        w_jump_step = _base_world(jump_to_ns=ms(20).ns)
+        with Control(_start_server(w_jump_step)) as c:
+            with self.assertRaises(ControlError) as jump_ctx:
+                c.step_until(
+                    lambda s_obj: s_obj.time.now >= ms(20),
+                    step=ms(10),
+                    max_duration=ms(15),
+                    collect=True,
+                )
+            self.assertEqual(jump_ctx.exception.reason, "stop-unverified")
+
+        # (b) Concurrent actor jumping GetSnapshot past max_duration after a valid Step stop is never matched or collected.
+        w_jump_snap = _base_world(snap_overrides={1: {"now_ns": ms(20).ns, "val": 20}})
+        with Control(_start_server(w_jump_snap)) as c:
             seen_times = []
             res = c.step_until(
                 lambda s_obj: (seen_times.append(s_obj.time.now), s_obj.time.now >= ms(20))[1],

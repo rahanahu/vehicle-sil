@@ -2,7 +2,7 @@
 """Thin 1-run helper over `vehicle_sil_launch serve --once` with its control server (standard library only).
 
     with Launch("build/.../vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
-        with Control(launch.address) as c:
+        with launch.control() as c:
             ...
     print(launch.result["result"])
 
