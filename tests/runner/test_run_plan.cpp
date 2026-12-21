@@ -7,6 +7,7 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/config/check.hpp"
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
 #include "vehicle_sil/runner/run_plan.hpp"
 
@@ -490,17 +491,25 @@ TEST_CASE(plan_run_allow_scenarios_enables_sample_every_step_without_altering_ti
 
 TEST_CASE(plan_run_samples_selection_union_and_validation)
 {
-    // Ecu0: enabled, required, supports sample-every-step (step 1ms)
+    // Ecu0: enabled, required, supports sample-every-step + silkit control (step 1ms)
     // Ecu1: enabled, required, lacks sample-every-step (step 10ms)
-    // Ecu2: enabled, OPTIONAL (required=false), supports sample-every-step (step 10ms)
+    // Ecu2: enabled, OPTIONAL (required=false), supports sample-every-step + silkit control (step 10ms)
     // Ecu3: disabled, supports sample-every-step
     // Ecu4: enabled, describe=false
     // Ecu5: enabled, real-time (no step), supports sample-every-step
-    Given check = checked({1000, 10000, 10000, 10000, 10000, 10000});
+    // Ecu6: enabled, supports sample-every-step, NO control offer (--no-control)
+    // Ecu7: enabled, supports sample-every-step, old control wire version (1)
+    // Ecu8: enabled, supports sample-every-step, non-silkit control transport ("other")
+    Given check = checked({1000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000});
+    const vehicle_sil::ControlOffer good_control{"silkit", static_cast<int>(vehicle_sil::control::wire::kVersion),
+                                                 static_cast<int>(vehicle_sil::control::wire::kRevision)};
     check.report.participants[0].ecu->description.features = {"sample-every-step"};
+    check.report.participants[0].ecu->description.control = good_control;
     // Ecu1 intentionally lacks "sample-every-step".
+    check.report.participants[1].ecu->description.control = good_control;
     check.report.config->participants[2].required = false;
     check.report.participants[2].ecu->description.features = {"sample-every-step"};
+    check.report.participants[2].ecu->description.control = good_control;
     check.report.config->participants[3].enabled = false;
     check.report.participants[3].status = ParticipantStatus::Disabled;
     check.report.participants[3].ecu.reset();
@@ -509,6 +518,15 @@ TEST_CASE(plan_run_samples_selection_union_and_validation)
     check.report.participants[4].ecu.reset();
     check.report.participants[5].ecu->description.step.reset();
     check.report.participants[5].ecu->description.features = {"sample-every-step"};
+    check.report.participants[5].ecu->description.control = good_control;
+    check.report.participants[6].ecu->description.features = {"sample-every-step"};
+    // Ecu6 intentionally leaves control unset (--no-control).
+    check.report.participants[7].ecu->description.features = {"sample-every-step"};
+    check.report.participants[7].ecu->description.control = vehicle_sil::ControlOffer{"silkit", 1, 0};
+    check.report.participants[8].ecu->description.features = {"sample-every-step"};
+    check.report.participants[8].ecu->description.control =
+        vehicle_sil::ControlOffer{"other", static_cast<int>(vehicle_sil::control::wire::kVersion),
+                                  static_cast<int>(vehicle_sil::control::wire::kRevision)};
 
     const RunPlan baseline = plan_run(check.report, nullptr, "dir", RunChoices{});
     for (const RunMember& m : baseline.members)
@@ -600,7 +618,7 @@ TEST_CASE(plan_run_samples_selection_union_and_validation)
         CHECK(refused(withSc, listOne));
     }
     for (const std::vector<std::string>& bad : std::vector<std::vector<std::string>>{
-             {}, {""}, {"NoSuchEcu"}, {"Ecu1"}, {"Ecu3"}, {"Ecu4"}, {"Ecu5"}})
+             {}, {""}, {"NoSuchEcu"}, {"Ecu1"}, {"Ecu3"}, {"Ecu4"}, {"Ecu5"}, {"Ecu6"}, {"Ecu7"}, {"Ecu8"}})
     {
         RunChoices c;
         c.samples.mode = SamplesSelection::Mode::Participants;

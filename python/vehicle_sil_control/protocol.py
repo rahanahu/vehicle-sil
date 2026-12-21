@@ -74,31 +74,32 @@ def validate_command_id(command_id: Any) -> int:
 
 
 def validate_name_sequence(seq: Sequence[str], name: str, *, kind: str = "participant names") -> list[str]:
-    if isinstance(seq, (str, bytes)):
+    if isinstance(seq, (str, bytes, bytearray, memoryview)):
         raise TypeError(f"{name} must be a sequence of {kind}, not {type(seq).__name__}")
     out: list[str] = []
     for item in seq:
         if not isinstance(item, str) or not item:
             raise ValueError(f"{name} elements must be non-empty strings")
-        out.append(item)
+        out.append(item if type(item) is str else str.__str__(item))
     return out
 
 
 def validate_samples(value: Any, name: str = "samples") -> Union[Literal["every_step"], list[str]]:
     """Validate `samples` (`'every_step'` or a non-empty sequence of non-empty participant names).
 
-    Deduplicates sequence elements preserving first-seen order.
+    Deduplicates sequence elements preserving first-seen order and normalizes string subclasses.
     """
     if isinstance(value, str):
-        if value == "every_step":
+        exact = value if type(value) is str else str.__str__(value)
+        if exact == "every_step":
             return "every_step"
-        if value:
+        if exact:
             raise ValueError(
                 f"{name} must be 'every_step' or a non-empty sequence of participant names, "
-                f"got {value!r} (hint: pass [{value!r}] for a single participant)"
+                f"got {exact!r} (hint: pass [{exact!r}] for a single participant)"
             )
         raise ValueError(f"{name} must be 'every_step' or a non-empty sequence of participant names, got ''")
-    if isinstance(value, (bytes, bytearray)) or not isinstance(value, Sequence):
+    if isinstance(value, (bytes, bytearray, memoryview)) or not isinstance(value, Sequence):
         raise TypeError(
             f"{name} must be 'every_step' or a sequence of participant names, got {type(value).__name__}"
         )

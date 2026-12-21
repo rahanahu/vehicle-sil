@@ -6,6 +6,7 @@
 #include "vehicle_sil/can_log/can_log.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/registry_uri.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/runner/detail/run_detail.hpp"
@@ -139,6 +140,23 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
                 {
                     throw std::invalid_argument("plan_run: samples names real-time participant '" + name +
                                                 "' without a virtual-time step");
+                }
+                if (!seen.control())
+                {
+                    throw std::invalid_argument("plan_run: samples names participant '" + name +
+                                                "' which does not offer a control link");
+                }
+                if (seen.control()->transport != "silkit")
+                {
+                    throw std::invalid_argument("plan_run: samples names participant '" + name +
+                                                "' with unsupported control transport '" + seen.control()->transport +
+                                                "'");
+                }
+                if (seen.control()->wire_version != static_cast<int>(control::wire::kVersion))
+                {
+                    throw std::invalid_argument("plan_run: samples names participant '" + name +
+                                                "' with incompatible control wire version " +
+                                                std::to_string(seen.control()->wire_version));
                 }
                 if (!seen.takes(ecu_executable::kFeatureSampleEveryStep))
                 {

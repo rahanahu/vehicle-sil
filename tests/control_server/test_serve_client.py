@@ -1507,6 +1507,23 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(rel_err.exception.reason, "initial-hold-released")
                 run_ext.stop(timeout=scaled(60.0))
 
+            # 2b. UTF-8 BOM request file with start_paused: true enforces initial-hold verification on real launcher.
+            bom_req = SCRATCH / "a3_start_paused_bom.json"
+            bom_req.write_bytes(
+                b"\xef\xbb\xbf"
+                + json.dumps({"vehicle_sil_run_request": 1, "start_paused": True, "speed": "max"}).encode("utf-8")
+            )
+            with runner.start(request=bom_req, timeout=scaled(60.0)) as run_bom:
+                addr = run_bom.address
+                with Control(addr, run=run_bom.id, timeout=scaled(10.0)) as external:
+                    external.sim.wait_paused(timeout=scaled(20.0))
+                    external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                with self.assertRaises(ControlError) as bom_err:
+                    run_bom.control(timeout=scaled(10.0))
+                self.assertEqual(bom_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(bom_err.exception.reason, "initial-hold-released")
+                run_bom.stop(timeout=scaled(60.0))
+
         # 3. Repeated timeouts while a 2nd ECU is gated before connecting release Watch subscriptions cleanly,
         #    and once the 2nd ECU connects, the next run.control() still verifies holding at t=0 and succeeds!
         gate_file = SCRATCH / "a3_delay_dash.go"
@@ -1547,7 +1564,7 @@ class ServeClientTest(unittest.TestCase):
                 _ = run_wait.address
                 for _ in range(4):
                     with self.assertRaises(ControlError) as to_err:
-                        run_wait.control(timeout=0.2)
+                        run_wait.control(timeout=scaled(0.25))
                     self.assertEqual(to_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
                 self.assertFalse(run_wait._initial_prep_done)
                 # Release Dashboard -> next run.control() succeeds and verifies initial hold at t=0!

@@ -500,6 +500,18 @@ def _validate_peer_definition(raw_peer: Any, peer: Peer) -> Optional[str]:
             return f"peer {peer.participant!r} variable {var.name!r} has invalid type {var.type!r}"
         if raw_v.causality not in _VALID_CAUSALITIES:
             return f"peer {peer.participant!r} variable {var.name!r} has invalid causality {var.causality!r}"
+        seen_items: set[str] = set()
+        for raw_item in raw_v.items:
+            if not raw_item.name:
+                return f"peer {peer.participant!r} variable {var.name!r} has an enum item with an empty name"
+            if raw_item.name in seen_items:
+                return (
+                    f"peer {peer.participant!r} variable {var.name!r} has duplicate enum item "
+                    f"{raw_item.name!r}"
+                )
+            seen_items.add(raw_item.name)
+        if raw_v.type == pb.VALUE_TYPE_ENUM and not seen_items:
+            return f"peer {peer.participant!r} enum variable {var.name!r} declares no enum items"
     return None
 
 
@@ -931,8 +943,8 @@ class Control:
         highest_conn: Dict[str, int] = {}
         disconnected_conn: Dict[str, int] = {}
         removed_at_conn: Dict[str, int] = {}
-        currently_removed: set[str] = set()
         latest_time: Optional[TimeState] = None
+        seen_holding = False
 
         def _validate_catalog_peers() -> Optional[Dict[str, Peer]]:
             if catalog is None:
@@ -954,7 +966,7 @@ class Control:
                         f"(connection {disconnected_conn[name]}, expected {expected_conn})",
                         reason="peer-disconnected",
                     )
-                if removed_at_conn.get(name, -1) >= expected_conn or name in currently_removed:
+                if removed_at_conn.get(name, -1) >= expected_conn:
                     raise ControlError(
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"startup preparation failed: expected peer {name!r} was removed",
@@ -972,7 +984,17 @@ class Control:
                     )
                 if not p.has_agent and p.connection_id == 0:
                     continue
-                if p.connection_id == 0 or p.connection_id < expected_conn:
+                if p.connection_id <= 0:
+                    zero_err = (
+                        latest_peer_errors.get(name)
+                        or f"peer {name!r} has non-positive connection_id={p.connection_id}"
+                    )
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"startup preparation failed: invalid peer definition: {zero_err}",
+                        reason="invalid-peer",
+                    )
+                if p.connection_id < expected_conn:
                     continue
                 err = latest_peer_errors.get(name)
                 if err is not None:
@@ -987,6 +1009,7 @@ class Control:
             return None
 
         def _check_time_state(t: TimeState) -> None:
+            nonlocal seen_holding
             if t.ended:
                 raise ControlError(
                     grpc.StatusCode.FAILED_PRECONDITION,
@@ -1012,6 +1035,14 @@ class Control:
                         f"startup preparation failed: initial hold was already released (time_epoch={t.time_epoch})",
                         reason="initial-hold-released",
                     )
+                if seen_holding and not t.holding:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "startup preparation failed: initial hold ended before startup synchronization completed",
+                        reason="initial-hold-released",
+                    )
+                if t.available and t.holding and t.paused and not t.running and not t.ended and t.now == SimTime(0):
+                    seen_holding = True
 
         def _holding_ready() -> bool:
             if not require_initial_hold:
@@ -1051,7 +1082,6 @@ class Control:
                             "startup preparation failed: PeerInfo has empty participant name",
                             reason="invalid-peer",
                         )
-                    currently_removed.discard(peer.participant)
                     latest_peers[peer.participant] = peer
                     if peer.has_agent or peer.connection_id > 0:
                         latest_peer_errors[peer.participant] = _validate_peer_definition(raw_p, peer)
@@ -1068,14 +1098,7 @@ class Control:
                     name = u.removed_peer
                     latest_peers.pop(name, None)
                     latest_peer_errors.pop(name, None)
-                    currently_removed.add(name)
                     removed_at_conn[name] = max(removed_at_conn.get(name, -1), highest_conn.get(name, 0))
-                    if catalog is not None and name in catalog:
-                        raise ControlError(
-                            grpc.StatusCode.FAILED_PRECONDITION,
-                            f"startup preparation failed: expected peer {name!r} was removed",
-                            reason="peer-removed",
-                        )
                 elif kind == "time":
                     latest_time = _time(u.time)
                     _check_time_state(latest_time)

@@ -9197,9 +9197,20 @@ os.replace(tmp, summary_path)
         for bad_val in ("", [], (), [""], ["Engine", ""], [123], [None], [True]):
             with self.assertRaises(ValueError, msg=repr(bad_val)):
                 validate_samples(bad_val)
-        for bad_type in (None, 123, True, False, b"every_step", bytearray(b"x"), {"Engine"}, {"a": 1}):
+        for bad_type in (None, 123, True, False, b"every_step", bytearray(b"x"), memoryview(b"abc"), {"Engine"}, {"a": 1}):
             with self.assertRaises(TypeError, msg=repr(bad_type)):
                 validate_samples(bad_type)
+
+        class _StrSub(str):
+            pass
+
+        norm_mode = validate_samples(_StrSub("every_step"))
+        self.assertEqual(norm_mode, "every_step")
+        self.assertIs(type(norm_mode), str)
+        norm_list = validate_samples([_StrSub("Engine"), _StrSub("Dashboard")])
+        self.assertEqual(norm_list, ["Engine", "Dashboard"])
+        self.assertTrue(all(type(x) is str for x in norm_list))
+        self.assertEqual(validate_samples(["every_step"]), ["every_step"])
 
         # _build_run_intent omits samples when None, normalizes kwarg and raw intent dict
         self.assertIsNone(_build_run_intent())
@@ -9309,6 +9320,10 @@ os.replace(tmp, summary_path)
         with tempfile.TemporaryDirectory() as td:
             req_paused = pathlib.Path(td) / "req_paused.json"
             req_paused.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}), encoding="utf-8")
+            req_paused_bom = pathlib.Path(td) / "req_paused_bom.json"
+            req_paused_bom.write_bytes(
+                b"\xef\xbb\xbf" + json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}).encode("utf-8")
+            )
             req_running = pathlib.Path(td) / "req_running.json"
             req_running.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": False}), encoding="utf-8")
 
@@ -9345,6 +9360,12 @@ os.replace(tmp, summary_path)
                     with runner.start(request=req_paused) as r3:
                         req_paused.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": False}), encoding="utf-8")
                         c = r3.control(timeout=5.0)
+                        self.assertTrue(prep_log[-1]["require_initial_hold"])
+                        c.close()
+
+                    # 3b. request=<file> with UTF-8 BOM and start_paused: true
+                    with runner.start(request=req_paused_bom) as r3b:
+                        c = r3b.control(timeout=5.0)
                         self.assertTrue(prep_log[-1]["require_initial_hold"])
                         c.close()
 

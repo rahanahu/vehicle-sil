@@ -2917,7 +2917,7 @@ class Serve:
                 raw_req = os.fspath(request)
                 if isinstance(raw_req, str) and raw_req and "\x00" not in raw_req:
                     req_path = self._resolve_child_path(raw_req)
-                    with open(req_path, "r", encoding="utf-8") as fh:
+                    with open(req_path, "r", encoding="utf-8-sig") as fh:
                         data = json.load(fh)
                     if isinstance(data, Mapping):
                         return data.get("start_paused") is True

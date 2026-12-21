@@ -599,26 +599,34 @@ class StartupPreparationTest(unittest.TestCase):
                             self.assertEqual(err.exception.reason, "initial-hold-released")
                             self.assertFalse(run._initial_prep_done)
 
-        # Also test non-sticky holding: holding=True arrives, then released BEFORE initial_done -> fails!
-        def watch_non_sticky(req: Any, ctx: Any, idx: int) -> Iterator[Any]:
-            yield pb.Update(initial=_make_catalog([("Engine", 1, "")]))
-            yield pb.Update(peer=_make_peer_info("Engine", connection_id=1))
-            yield pb.Update(time=_make_time(available=True, now_ns=0, paused=True, running=False, holding=True, time_epoch=0))
-            yield pb.Update(time=_make_time(available=True, now_ns=0, paused=False, running=True, holding=False, time_epoch=1))
-            yield pb.Update(initial_done=True)
-            _wait_cancelled(ctx)
-
-        srv_ns = self._start_server(run_id="r-nonsticky", watch_handler=watch_non_sticky)
-        with mock.patch(
-            "vehicle_sil_control.serve.subprocess.Popen",
-            side_effect=lambda cmd, **kw: _FakeProcess(cmd, _make_serve_handler(srv_ns.address, run_id="r-nonsticky")),
+        # Also test non-sticky holding: holding=True arrives, then released BEFORE initial_done (both running=True
+        # and mid-sync holding=False at time_epoch=0) -> fails immediately!
+        for ns_label, drop_time in (
+            ("running_epoch1", _make_time(available=True, now_ns=0, paused=False, running=True, holding=False, time_epoch=1)),
+            ("dropped_epoch0", _make_time(available=True, now_ns=0, paused=True, running=False, holding=False, time_epoch=0)),
         ):
-            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
-                with runner.start(start_paused=True) as run:
-                    with self.assertRaises(ControlError) as err:
-                        run.control(timeout=scaled(5.0))
-                    self.assertEqual(err.exception.reason, "initial-hold-released")
-                    self.assertFalse(run._initial_prep_done)
+            with self.subTest(label=ns_label):
+                def watch_non_sticky(req: Any, ctx: Any, idx: int, dt: Any = drop_time) -> Iterator[Any]:
+                    yield pb.Update(initial=_make_catalog([("Engine", 1, "")]))
+                    yield pb.Update(peer=_make_peer_info("Engine", connection_id=1))
+                    yield pb.Update(time=_make_time(available=True, now_ns=0, paused=True, running=False, holding=True, time_epoch=0))
+                    yield pb.Update(time=dt)
+                    yield pb.Update(initial_done=True)
+                    _wait_cancelled(ctx)
+
+                srv_ns = self._start_server(run_id=f"r-ns-{ns_label}", watch_handler=watch_non_sticky)
+                with mock.patch(
+                    "vehicle_sil_control.serve.subprocess.Popen",
+                    side_effect=lambda cmd, **kw: _FakeProcess(
+                        cmd, _make_serve_handler(srv_ns.address, run_id=f"r-ns-{ns_label}")
+                    ),
+                ):
+                    with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                        with runner.start(start_paused=True) as run:
+                            with self.assertRaises(ControlError) as err:
+                                run.control(timeout=scaled(5.0))
+                            self.assertEqual(err.exception.reason, "initial-hold-released")
+                            self.assertFalse(run._initial_prep_done)
 
     def test_start_paused_detected_from_request_file_and_intent_dict(self) -> None:
         # Both request JSON and intent dict with start_paused=True must enforce initial hold.
@@ -632,6 +640,10 @@ class StartupPreparationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             req_file = pathlib.Path(td) / "req.json"
             req_file.write_text(json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}), encoding="utf-8")
+            req_bom_file = pathlib.Path(td) / "req_bom.json"
+            req_bom_file.write_bytes(
+                b"\xef\xbb\xbf" + json.dumps({"vehicle_sil_run_request": 1, "start_paused": True}).encode("utf-8")
+            )
             with mock.patch(
                 "vehicle_sil_control.serve.subprocess.Popen",
                 side_effect=lambda cmd, **kw: _FakeProcess(cmd, _make_serve_handler(srv.address, run_id="r-req-sp")),
@@ -641,6 +653,10 @@ class StartupPreparationTest(unittest.TestCase):
                         with self.assertRaises(ControlError) as e1:
                             r1.control(timeout=scaled(5.0))
                         self.assertEqual(e1.exception.reason, "initial-hold-released")
+                    with runner.start(request=req_bom_file) as r1b:
+                        with self.assertRaises(ControlError) as e1b:
+                            r1b.control(timeout=scaled(5.0))
+                        self.assertEqual(e1b.exception.reason, "initial-hold-released")
                     with runner.start(intent={"start_paused": True}) as r2:
                         with self.assertRaises(ControlError) as e2:
                             r2.control(timeout=scaled(5.0))
@@ -689,6 +705,59 @@ class StartupPreparationTest(unittest.TestCase):
                     with run.control(timeout=scaled(5.0)) as c:
                         self.assertEqual(c.prepared_peers["Engine"].connection_id, 3)
                         self.assertEqual(c.prepared_peers["Engine"].incarnation, "cur3")
+
+        # Older connection removed_peer is arrival-order independent across all 3 orderings with StartCatalog(conn=2).
+        removed_orders = [
+            (
+                "peer1_rem_peer2_cat2",
+                [
+                    pb.Update(peer=_make_peer_info("Engine", connection_id=1, connected=False)),
+                    pb.Update(removed_peer="Engine"),
+                    pb.Update(peer=_make_peer_info("Engine", connection_id=2, incarnation="new2")),
+                    pb.Update(initial=_make_catalog([("Engine", 2, "")])),
+                    pb.Update(initial_done=True),
+                ],
+            ),
+            (
+                "peer1_rem_cat2_peer2",
+                [
+                    pb.Update(peer=_make_peer_info("Engine", connection_id=1, connected=False)),
+                    pb.Update(removed_peer="Engine"),
+                    pb.Update(initial=_make_catalog([("Engine", 2, "")])),
+                    pb.Update(peer=_make_peer_info("Engine", connection_id=2, incarnation="new2")),
+                    pb.Update(initial_done=True),
+                ],
+            ),
+            (
+                "cat2_peer1_rem_peer2",
+                [
+                    pb.Update(initial=_make_catalog([("Engine", 2, "")])),
+                    pb.Update(peer=_make_peer_info("Engine", connection_id=1, connected=False)),
+                    pb.Update(removed_peer="Engine"),
+                    pb.Update(peer=_make_peer_info("Engine", connection_id=2, incarnation="new2")),
+                    pb.Update(initial_done=True),
+                ],
+            ),
+        ]
+        for label, seq in removed_orders:
+            with self.subTest(removed_order=label):
+                def _wh_rem(req: Any, ctx: Any, idx: int, updates: Sequence[Any] = seq) -> Iterator[Any]:
+                    for u in updates:
+                        yield u
+                    _wait_cancelled(ctx)
+
+                srv_rem = self._start_server(run_id=f"r-{label}", watch_handler=_wh_rem)
+                with mock.patch(
+                    "vehicle_sil_control.serve.subprocess.Popen",
+                    side_effect=lambda cmd, **kw: _FakeProcess(
+                        cmd, _make_serve_handler(srv_rem.address, run_id=f"r-{label}")
+                    ),
+                ):
+                    with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                        with runner.start() as run:
+                            with run.control(timeout=scaled(5.0)) as c:
+                                self.assertEqual(c.prepared_peers["Engine"].connection_id, 2)
+                                self.assertEqual(c.prepared_peers["Engine"].incarnation, "new2")
 
     def test_invalid_catalog_peer_definitions_and_lifecycle_conflicts_fail(self) -> None:
         scenarios: List[Tuple[str, Sequence[Any], str]] = [
@@ -765,6 +834,72 @@ class StartupPreparationTest(unittest.TestCase):
                 [
                     pb.Update(initial=_make_catalog([("Engine", 1, "")])),
                     pb.Update(peer=_make_peer_info("Engine", has_agent=False, connected=True, connection_id=1)),
+                    pb.Update(initial_done=True),
+                ],
+                "invalid-peer",
+            ),
+            (
+                "agent_with_zero_connection_id",
+                [
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(peer=_make_peer_info("Engine", has_agent=True, connected=True, connection_id=0)),
+                    pb.Update(initial_done=True),
+                ],
+                "invalid-peer",
+            ),
+            (
+                "duplicate_enum_item_name",
+                [
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(
+                        peer=_make_peer_info(
+                            "Engine",
+                            connection_id=1,
+                            schema=[
+                                _make_var(
+                                    "engine.mode",
+                                    vtype=pb.VALUE_TYPE_ENUM,
+                                    items=[("off", 0), ("off", 1)],
+                                )
+                            ],
+                        )
+                    ),
+                    pb.Update(initial_done=True),
+                ],
+                "invalid-peer",
+            ),
+            (
+                "empty_enum_item_name",
+                [
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(
+                        peer=_make_peer_info(
+                            "Engine",
+                            connection_id=1,
+                            schema=[
+                                _make_var(
+                                    "engine.mode",
+                                    vtype=pb.VALUE_TYPE_ENUM,
+                                    items=[("", 0)],
+                                )
+                            ],
+                        )
+                    ),
+                    pb.Update(initial_done=True),
+                ],
+                "invalid-peer",
+            ),
+            (
+                "empty_enum_items_list",
+                [
+                    pb.Update(initial=_make_catalog([("Engine", 1, "")])),
+                    pb.Update(
+                        peer=_make_peer_info(
+                            "Engine",
+                            connection_id=1,
+                            schema=[_make_var("engine.mode", vtype=pb.VALUE_TYPE_ENUM, items=[])],
+                        )
+                    ),
                     pb.Update(initial_done=True),
                 ],
                 "invalid-peer",

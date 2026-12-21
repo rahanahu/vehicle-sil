@@ -20,6 +20,7 @@
 #include "vehicle_sil/config/detail/check_words.hpp"
 #include "vehicle_sil/config/detail/seen_ecu.hpp"
 
+#include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/core/registry_uri.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/process/paths.hpp"
@@ -162,6 +163,37 @@ void check_samples_selection(Checked& report, const RunIntent& intent, const con
                 samples_ref + ": participant '" + name +
                     "' runs in real time (no virtual-time step), so it does not support every-step sampling "
                     "(--sample-every-step)",
+                p.line, p.name, ""});
+            continue;
+        }
+        if (!seen.control())
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name +
+                    "' does not offer a control link (--no-control, or an executable of an earlier vehicle-sil), "
+                    "so it cannot send every-step samples",
+                p.line, p.name, ""});
+            continue;
+        }
+        if (seen.control()->transport != "silkit")
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name + "' offers its control link over transport '" +
+                    seen.control()->transport +
+                    "', and vehicle_sil_launch only reads samples over silkit",
+                p.line, p.name, ""});
+            continue;
+        }
+        if (seen.control()->wire_version != static_cast<int>(control::wire::kVersion))
+        {
+            report.findings.push_back(config::Finding{
+                config::Severity::Error, "samples-unsupported-participant",
+                samples_ref + ": participant '" + name + "' offers control messages of version " +
+                    std::to_string(seen.control()->wire_version) + ", and this vehicle_sil_launch speaks version " +
+                    std::to_string(control::wire::kVersion) + ": " +
+                    config::detail::control_version_fix(seen.control()->wire_version),
                 p.line, p.name, ""});
             continue;
         }
@@ -1023,7 +1055,6 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             report.findings.push_back(std::move(f));
         }
-        check_samples_selection(report, intent, request.origin, /*file_only=*/true);
     };
     bool network_codecs_checked = false;
     if (intent.scenario && !intent.scenario->empty())

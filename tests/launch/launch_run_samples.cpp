@@ -137,7 +137,9 @@ void free_run_samples(const Options& o)
     const std::string simYaml =
         "vehicle_sil_simulation: 3\n"
         "# run-option --stop-at-ms 50\n"
-        "networks: []\n"
+        "networks:\n"
+        "  - name: OLD_CAN\n"
+        "    kind: can\n"
         "participants:\n"
         "  - name: Fast\n"
         "    command: [" + ecu(o) + "]\n"
@@ -228,22 +230,42 @@ void free_run_samples(const Options& o)
     expect_code(launch(o, {"check", "--request", "req_fast.json", "--scenario", "s.yaml", "sim.yaml", "--json"}, dir),
                 4, "samples + static scenario");
 
-    const auto expect_check_error = [&](const std::string& filename, const std::string& json_body,
-                                        const std::string& expected_code, const std::string& what) {
-        write_file(dir / filename, json_body);
-        const Captured res = launch(o, {"check", "--request", filename, "sim.yaml", "--json"}, dir);
-        expect_code(res, 1, what);
-        require(contains(lf(res.standard_output), "\"code\": \"" + expected_code + "\""),
-                what + " expected " + expected_code + ":\n" + lf(res.standard_output));
+    const auto count_substr = [](const std::string& haystack, const std::string& needle) -> std::size_t {
+        std::size_t count = 0;
+        std::size_t pos = 0;
+        while ((pos = haystack.find(needle, pos)) != std::string::npos)
+        {
+            ++count;
+            pos += needle.size();
+        }
+        return count;
     };
-    expect_check_error("req_unknown.json", R"({"vehicle_sil_run_request": 1, "samples": ["NoSuchEcu"]})",
+    const auto expect_check_error = [&](const std::string& sim_file, const std::string& filename,
+                                        const std::string& json_body, const std::string& expected_code,
+                                        const std::string& what) {
+        write_file(dir / filename, json_body);
+        const Captured res = launch(o, {"check", "--request", filename, sim_file, "--json"}, dir);
+        expect_code(res, 1, what);
+        const std::string out = lf(res.standard_output);
+        const std::string code_needle = "\"code\": \"" + expected_code + "\"";
+        require(count_substr(out, code_needle) == 1 && contains(out, "\"errors\": 1,"),
+                what + " expected exactly 1 " + expected_code + " error (errors: 1):\n" + out);
+    };
+    expect_check_error("sim.yaml", "req_unknown.json", R"({"vehicle_sil_run_request": 1, "samples": ["NoSuchEcu"]})",
                        "samples-unknown-participant", "unknown ECU in samples");
-    expect_check_error("req_disabled.json", R"({"vehicle_sil_run_request": 1, "samples": ["Off"]})",
+    expect_check_error("sim.yaml", "req_disabled.json", R"({"vehicle_sil_run_request": 1, "samples": ["Off"]})",
                        "samples-disabled-participant", "disabled ECU in samples");
-    expect_check_error("req_nodescribe.json", R"({"vehicle_sil_run_request": 1, "samples": ["Raw"]})",
+    expect_check_error("sim.yaml", "req_nodescribe.json", R"({"vehicle_sil_run_request": 1, "samples": ["Raw"]})",
                        "samples-unsupported-participant", "describe:false ECU in samples");
-    expect_check_error("req_legacy.json", R"({"vehicle_sil_run_request": 1, "samples": ["Legacy"]})",
+    expect_check_error("sim.yaml", "req_legacy.json", R"({"vehicle_sil_run_request": 1, "samples": ["Legacy"]})",
                        "samples-unsupported-participant", "unsupported ECU lacking sample-every-step");
+
+    write_file(dir / "sim_noctrl.yaml",
+               "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n  - name: NoCtrl\n    command: [" + ecu(o) +
+                   ", \"--no-control\"]\n");
+    expect_check_error("sim_noctrl.yaml", "req_noctrl.json",
+                       R"({"vehicle_sil_run_request": 1, "samples": ["NoCtrl"]})",
+                       "samples-unsupported-participant", "--no-control ECU in samples");
 
     // 5. Effective PeerInfo mismatch warning when ECU ignores --sample-every-step in a free-run.
     write_file(dir / "test-ecu-own-sample-period", "\n");
