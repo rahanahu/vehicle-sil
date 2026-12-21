@@ -712,3 +712,225 @@ TEST_CASE(dbc_ns_symbol_block_variants_and_line_numbers)
     CHECK_EQ(rej.diagnostics.size(), std::size_t{1});
     CHECK_EQ(rej.diagnostics[0].line, std::size_t{8});
 }
+
+TEST_CASE(dbc_sig_valtype_multiline_sameline_malformed_and_benign_contexts)
+{
+    // Exact N03 reproduction DBC must be rejected with filename, line 3, message 'M', signal 'V'.
+    {
+        const std::string n03_dbc =
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+            "SIG_VALTYPE_ 256 V :\n"
+            " 1;\n";
+        const auto r = parse_dbc_to_document(n03_dbc, "repro_n03.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("repro_n03.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("message 'M'") != std::string::npos);
+        CHECK(r.error.find("signal 'V'") != std::string::npos);
+        CHECK(r.error.find("SIG_VALTYPE_ 1") != std::string::npos);
+        CHECK_EQ(r.diagnostics.size(), std::size_t{1});
+        CHECK_EQ(r.diagnostics[0].line, std::size_t{3});
+    }
+
+    // Multiline splits at every token boundary with LF, CRLF, CR, and blank lines.
+    {
+        const std::string cr_dbc =
+            "BO_ 256 M: 8 ECU\r"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"\" ECU\r"
+            "SIG_VALTYPE_\r\r 256\r V\r :\r 2\r ;\r";
+        const auto r = parse_dbc_to_document(cr_dbc, "cr_double.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("cr_double.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("SIG_VALTYPE_ 2") != std::string::npos);
+        CHECK_EQ(r.diagnostics[0].line, std::size_t{3});
+    }
+
+    // Same-line non-semicolon preceding declarations (VERSION, BS_:, BU_:, SG_, CM_ missing ';', VAL_ missing ';').
+    const std::vector<std::pair<std::string, std::size_t>> sameline_rejects = {
+        {"VERSION \"\" SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"\" ECU\n", 1},
+        {"BS_: SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"\" ECU\n", 1},
+        {"BU_: ECU SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"\" ECU\n", 1},
+        {"BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU SIG_VALTYPE_ 256 V : 1;\n", 2},
+        {"BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"\" ECU\nCM_ BO_ 256 \"hi\" SIG_VALTYPE_ 256 V : 1;\n", 3},
+        {"BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"\" ECU\nVAL_ 256 V 0 \"z\" SIG_VALTYPE_ 256 V : 1;\n", 3},
+        {"BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] \"\" ECU\nBA_ \"ProtocolType\" \"CAN\" SIG_VALTYPE_ 256 V : 1;\n", 3},
+    };
+    for (const auto& [dbc, expected_line] : sameline_rejects)
+    {
+        const auto r = parse_dbc_to_document(dbc, "sameline.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("sameline.dbc:" + std::to_string(expected_line) + ":") != std::string::npos);
+        CHECK(r.error.find("SIG_VALTYPE_ 1") != std::string::npos);
+        CHECK_EQ(r.diagnostics.size(), std::size_t{1});
+        CHECK_EQ(r.diagnostics[0].line, expected_line);
+    }
+
+    // Malformed / truncated / missing-colon / missing-semicolon forms are explicitly rejected with line numbers.
+    const std::vector<std::string> malformed_decls = {
+        "SIG_VALTYPE_",
+        "SIG_VALTYPE_;",
+        "SIG_VALTYPE_: 1;",
+        "SIG_VALTYPE_ 256",
+        "SIG_VALTYPE_ 256 V",
+        "SIG_VALTYPE_ 256 V :",
+        "SIG_VALTYPE_ 256 V : ;",
+        "SIG_VALTYPE_ 256 V 0;",
+        "SIG_VALTYPE_ 256 V : 0",
+        "SIG_VALTYPE_ 256 V : 1",
+        "SIG_VALTYPE_ 256 V : -1;",
+        "SIG_VALTYPE_ 256 V : float;",
+        "SIG_VALTYPE_ 256 V : 0.0;",
+        "SIG_VALTYPE_ 256 V : 0 extra;",
+        "SIG_VALTYPE_ 256V : 0;",
+        "SIG_VALTYPE_ 256 V : 99999999999999999999999999;",
+    };
+    for (const auto& decl : malformed_decls)
+    {
+        const std::string dbc =
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"\" ECU\n" +
+            decl + "\n";
+        const auto r = parse_dbc_to_document(dbc, "bad_vt.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("bad_vt.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("SIG_VALTYPE_") != std::string::npos);
+        CHECK_EQ(r.diagnostics.size(), std::size_t{1});
+        CHECK_EQ(r.diagnostics[0].line, std::size_t{3});
+    }
+
+    // Same-line valid type 0 after SG_ and valid type 0 multiline before another message.
+    {
+        const std::string ok_dbc =
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU SIG_VALTYPE_ 256 V :\n"
+            " 0; BO_ 257 M2: 8 ECU\n"
+            " SG_ W : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
+        const auto r = parse_dbc_to_document(ok_dbc, "ok_sameline.dbc");
+        CHECK(r.ok());
+        CHECK_EQ(r.document->messages.size(), std::size_t{2});
+    }
+
+    // Tight delimiters, independent-msg SG_, multiline CM_ exact line offset, >64-bit BA_,
+    // double UTF-8 BOM, CP1252 non-ASCII chars, and unterminated quotes at EOF.
+    {
+        const std::string cm_ml_missing_semi =
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+            "CM_ BO_ 256 \"line1\n"
+            "line2\" SIG_VALTYPE_ 256 V : 1;\n";
+        const auto r = parse_dbc_to_document(cm_ml_missing_semi, "cm_ml.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("cm_ml.dbc:4:") != std::string::npos);
+        CHECK(r.error.find("SIG_VALTYPE_ 1") != std::string::npos);
+        CHECK_EQ(r.diagnostics[0].line, std::size_t{4});
+    }
+    {
+        const std::string double_bom =
+            "\xEF\xBB\xBF\xEF\xBB\xBFSIG_VALTYPE_ 256 V : 1;\n"
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n";
+        const auto r = parse_dbc_to_document(double_bom, "double_bom.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("double_bom.dbc:1:") != std::string::npos);
+        CHECK(r.error.find("SIG_VALTYPE_ 1") != std::string::npos);
+    }
+    {
+        const std::string cp1252_bs =
+            "BS_: \xB2 SIG_VALTYPE_ 256 V : 1;\n"
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n";
+        const auto r = parse_dbc_to_document(cp1252_bs, "cp1252_bs.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("SIG_VALTYPE_ 1") != std::string::npos);
+    }
+    {
+        const std::string unclosed =
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+            "CM_ \"unclosed quote\n"
+            "SIG_VALTYPE_ 256 V : 1;\n";
+        const auto r = parse_dbc_to_document(unclosed, "unclosed.dbc");
+        CHECK(!r.ok());
+        CHECK(r.error.find("unclosed.dbc:3:") != std::string::npos);
+        CHECK(r.error.find("unterminated quoted string") != std::string::npos);
+        CHECK_EQ(r.diagnostics[0].line, std::size_t{3});
+    }
+    {
+        const std::string indep_named_svt =
+            "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n"
+            " SG_ SIG_VALTYPE_ : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n"
+            "BO_ 256 M: 8 ECU\n"
+            " SG_ V : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
+        CHECK(parse_dbc_to_document(indep_named_svt, "indep_svt_name.dbc").ok());
+    }
+}
+
+TEST_CASE(dbc_failed_parse_and_registration_preserve_registry_revision_and_allow_reload)
+{
+    const std::string valid_initial =
+        "BO_ 512 InitialMsg: 8 ECU\n"
+        " SG_ Count : 0|16@1+ (1,0) [0|0] \"\" ECU\n";
+    const std::string n03_bad_dbc =
+        "BO_ 256 M: 8 ECU\n"
+        " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+        "SIG_VALTYPE_ 256 V :\n"
+        " 1;\n";
+    const std::string valid_reloaded =
+        "BO_ 256 M: 8 ECU\n"
+        " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+        "SIG_VALTYPE_ 256 V :\n"
+        " 0;\n";
+
+    CodecRegistry reg;
+    CHECK_EQ(reg.revision(), std::uint64_t{0});
+
+    auto p1 = parse_dbc_to_document(valid_initial, "initial.dbc");
+    CHECK(p1.ok());
+    const auto r1 = reg.register_document("CAN1", "src-init", "initial.dbc", std::move(*p1.document));
+    CHECK(r1.ok);
+    CHECK_EQ(r1.codec_revision, std::uint64_t{1});
+    CHECK_EQ(reg.revision(), std::uint64_t{1});
+
+    // Failing DBC parse (N03 multiline float) cannot register, and a failing register_document
+    // preserves revision == 1 and existing registrations.
+    const auto p_bad = parse_dbc_to_document(n03_bad_dbc, "repro_n03.dbc");
+    CHECK(!p_bad.ok());
+
+    DefinitionDocument invalid_doc{};
+    invalid_doc.source_name = "broken.dbc";
+    invalid_doc.messages.push_back(MessageDef{
+        .name = "BadStd",
+        .kind = MatchKind::Raw,
+        .can_id = 0x800u,
+        .extended = false,
+        .length = 8,
+    });
+    const auto r_fail = reg.register_document("CAN1", "src-bad", "broken.dbc", std::move(invalid_doc));
+    CHECK(!r_fail.ok);
+    CHECK_EQ(r_fail.codec_revision, std::uint64_t{1});
+    CHECK_EQ(reg.revision(), std::uint64_t{1});
+    CHECK_EQ(reg.list_sources("CAN1").size(), std::size_t{1});
+    CHECK(reg.list_sources("CAN1")[0].id == "src-init");
+
+    // Existing registration still decodes cleanly after failed registration.
+    const std::array<std::uint8_t, 8> init_bytes{0x2A, 0x00, 0, 0, 0, 0, 0, 0};
+    const auto dec1 = reg.decode_raw(RawFrameInput{.network = "CAN1", .can_id = 512, .extended = false, .data = init_bytes});
+    CHECK(dec1.status == DecodeStatus::Decoded);
+    CHECK_EQ(dec1.codec_revision, std::uint64_t{1});
+    CHECK_EQ(*dec1.signals[0].physical, 42.0);
+
+    // Subsequent re-load / re-registration with valid DBC succeeds and increments revision to 2.
+    auto p2 = parse_dbc_to_document(valid_reloaded, "fixed_n03.dbc");
+    CHECK(p2.ok());
+    const auto r2 = reg.register_document("CAN1", "src-fixed", "fixed_n03.dbc", std::move(*p2.document));
+    CHECK(r2.ok);
+    CHECK_EQ(r2.codec_revision, std::uint64_t{2});
+    CHECK_EQ(reg.revision(), std::uint64_t{2});
+    CHECK_EQ(reg.list_sources("CAN1").size(), std::size_t{2});
+
+    const std::array<std::uint8_t, 8> m_bytes{0x64, 0x00, 0, 0, 0, 0, 0, 0};
+    const auto dec2 = reg.decode_raw(RawFrameInput{.network = "CAN1", .can_id = 256, .extended = false, .data = m_bytes});
+    CHECK(dec2.status == DecodeStatus::Decoded);
+    CHECK_EQ(dec2.codec_revision, std::uint64_t{2});
+    CHECK_EQ(*dec2.signals[0].physical, 100.0);
+}

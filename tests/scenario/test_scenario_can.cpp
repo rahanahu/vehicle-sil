@@ -1619,3 +1619,83 @@ TEST_CASE(codec_error_preserves_source_file_line_and_collects_multiple_errors)
     CHECK_EQ(codecFindings[1].line, std::size_t{15});
     CHECK_EQ(codecFindings[2].line, std::size_t{18});
 }
+
+TEST_CASE(scenario_can_n03_multiline_sig_valtype_rejected_in_static_and_dynamic_scenarios)
+{
+    const std::string n03FloatDbc =
+        "BO_ 256 M: 8 ECU\n"
+        " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+        "SIG_VALTYPE_ 256 V :\n"
+        " 1;\n";
+    const std::string n03Scenario = R"(
+vehicle_sil_scenario: 2
+codecs:
+  - network: CAN1
+    file: repro_n03.dbc
+steps:
+  - at_ms: 0
+    within_ms: 40
+    expect_can:
+      network: CAN1
+      raw: { message: M }
+      match: first
+      expect:
+        V: { ge: 100 }
+)";
+
+    // Both static (`dynamic == false`) and dynamic (`dynamic == true`) scenarios must reject
+    // the multiline float `SIG_VALTYPE_` DBC before execution, preventing the IEEE-754 1.0
+    // payload (`00 00 80 3f 00 00 00 00` == uint32 1065353216) from falsely passing `V >= 100`.
+    for (const bool isDynamic : {false, true})
+    {
+        auto ctx = can_context({{"repro_n03.dbc", n03FloatDbc}});
+        ctx.dynamic = isDynamic;
+        const ScenarioRead r = read_scenario(n03Scenario, {}, ctx);
+        CHECK(!r.scenario.has_value());
+        bool foundCodecErr = false;
+        for (const auto& f : r.findings)
+        {
+            if (f.code == "scenario-codec")
+            {
+                foundCodecErr = true;
+                CHECK(f.file == "repro_n03.dbc");
+                CHECK_EQ(f.line, std::size_t{3});
+                CHECK(f.message.find("message 'M'") != std::string::npos);
+                CHECK(f.message.find("signal 'V'") != std::string::npos);
+                CHECK(f.message.find("SIG_VALTYPE_ 1") != std::string::npos);
+            }
+        }
+        CHECK(foundCodecErr);
+    }
+
+    // Control: when `SIG_VALTYPE_` explicitly declares integer type 0 across lines, the same
+    // scenario loads cleanly in both static and dynamic modes and evaluates the exact payload.
+    const std::string validIntDbc =
+        "BO_ 256 M: 8 ECU\n"
+        " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+        "SIG_VALTYPE_ 256 V :\n"
+        " 0;\n";
+    for (const bool isDynamic : {false, true})
+    {
+        auto ctx = can_context({{"repro_n03.dbc", validIntDbc}});
+        ctx.dynamic = isDynamic;
+        const ScenarioRead r = read_scenario(n03Scenario, {}, ctx);
+        CHECK(r.findings.empty());
+        CHECK(r.scenario.has_value());
+
+        NullPort port;
+        ScenarioEngine engine(*r.scenario, 10ms, port);
+        engine.begin({});
+        CanObservation obs;
+        obs.network = "CAN1";
+        obs.kind = can_codec::MatchKind::Raw;
+        obs.at = obs.started_at = obs.observable_at = SimTime{} + 10ms;
+        obs.can_id = 256;
+        obs.extended = false;
+        obs.payload = {0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00};
+        engine.can_observation(obs);
+        engine.tick(SimTime{} + 10ms);
+        engine.tick(SimTime{} + 20ms);
+        CHECK(engine.run().status == ScenarioStatus::Passed);
+    }
+}

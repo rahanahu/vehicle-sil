@@ -554,7 +554,7 @@ Vector `.dbc` files are parsed directly in C++ (`vehicle_sil::can_codec`) when l
 - **Encoding**: `.dbc` files accept UTF-8 (with optional BOM) and fall back to Windows-1252 (`cp1252`).
 - **Bit layout and scaling**: `@1` maps to `"little"` (Intel) and `@0` maps to `"big"` (Motorola, 1:1 with `codec.hpp`); `[0|0]` is treated as unconstrained; negative `scale` is supported; `VAL_`, `CM_`, and `BA_ "SPN"` are preserved.
 - **Raw vs J1939 (`mode`)**: `"auto"` (default) emits Raw `can_id` definitions unless `BA_ "ProtocolType" "J1939"` or per-message `BA_ "VFrameFormat" BO_ <id> 3` marks a 29-bit message as J1939 (in which case SA `0xFE`/`0xFF` and PDU1 DA `0xFE`/`0xFF` act as wildcards). Pass `"raw"` or `"j1939"` to override.
-- **Multiplexing unsupported**: DBC multiplexing (`M`, `m0`, `m1`, `m0M`, and top-level `SG_MUL_VAL_` records) and IEEE-754 float/double signals (`SIG_VALTYPE_` 1 or 2) are rejected explicitly with the filename, line, message name, and signal name. Symbol declaration blocks (`NS_ : ...` before `BS_:` emitted by Vector CANdb++ / `cantools`) are skipped even when they list `SG_MUL_VAL_`. For selector-based messages, split them into separate message definitions using YAML `selector`.
+- **Multiplexing and float signals unsupported**: DBC multiplexing (`M`, `m0`, `m1`, `m0M`, and top-level `SG_MUL_VAL_` records) and IEEE-754 float/double or unsupported value types (`SIG_VALTYPE_` with any non-`0` type, including `1` float and `2` double) are rejected explicitly with the filename, line, message name, and signal name. `SIG_VALTYPE_` declarations are parsed strictly across line breaks and same-line neighbors: valid integer type `0` is accepted, while malformed, truncated, missing-`:`, or missing-`;` `SIG_VALTYPE_` declarations are rejected with filename and line number rather than silently ignored. Symbol declaration blocks (`NS_ : ...` before `BS_:` emitted by Vector CANdb++ / `cantools`), comments (`CM_`), quoted strings, unknown keywords (such as `EV_`, `CAT_`, `SIG_GROUP_`), and identifier substrings (such as `MY_SIG_VALTYPE_` or `SIG_VALTYPE_2`) are not falsely rejected. For selector-based messages, split them into separate message definitions using YAML `selector`.
 
 ### Canonical JSON contract (`schema_version: 1`)
 
@@ -612,7 +612,16 @@ with CanCodecRegistry() as codecs:
     )
 ```
 
-Convenience helpers `decode_frame(item)` and `decode_j1939_message(item)` accept row dicts directly from `CanLogReader`, `Control`, or `Timeline`.
+Convenience helpers `decode_frame(item)`, `decode_j1939_message(item)`, and `decode_summary_batch(items, *, max_signals=6, stringified=False)` accept row dicts directly from `CanLogReader`, `Control`, or `Timeline`.
+
+When constructing Python raw CAN frame dicts manually for `decode_frame()` or `decode_summary_batch()` (with `"kind": "raw"`), use the canonical format:
+
+- `network`: non-empty `str` CAN network name.
+- `id` **or** `can_id`: `int` CAN identifier (`0..0x7FF` when `extended` is `False`, `0..0x1FFFFFFF` when `extended` is `True`). Specify **only one** of `id` or `can_id` (not both).
+- `extended`: Python `bool` (`True` for 29-bit extended, `False` for 11-bit standard; default `False`). Always pass a `bool`, not an integer or truthy value.
+- `rtr`: Python `bool` (`True` for Remote Transmission Request, `False` otherwise; default `False`). Always pass a `bool`.
+- `data`: `bytes`, `bytearray`, `memoryview`, or hex `str` (up to 64 bytes; default `b""`).
+- `kind` (`decode_summary_batch()` only): `"raw"` for raw CAN frames or `"j1939"` for reconstructed J1939 messages.
 
 ### CLI (live `can` / `j1939` and offline `timeline can` / `timeline j1939`)
 

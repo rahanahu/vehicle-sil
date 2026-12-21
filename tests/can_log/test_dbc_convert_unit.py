@@ -273,6 +273,141 @@ class TestDbcConvertStdlib(unittest.TestCase):
         self.assertEqual((ctx.exception.reason, ctx.exception.filename, ctx.exception.line, ctx.exception.message_name, ctx.exception.signal_name),
                          ("multiplexing-unsupported", "ns_real_mux.dbc", 8, "ExtMuxMsg", "SigA"))
 
+    def test_sig_valtype_multiline_sameline_malformed_and_benign_contexts(self) -> None:
+        # Exact N03 reproduction DBC must be rejected with filename, line 3, message 'M', signal 'V'.
+        n03_dbc = (
+            'BO_ 256 M: 8 ECU\n'
+            ' SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            'SIG_VALTYPE_ 256 V :\n'
+            ' 1;\n'
+        )
+        with self.assertRaises(CanCodecDbcError) as ctx:
+            dbc_to_codec_json(n03_dbc, filename="repro_n03.dbc")
+        err = ctx.exception
+        self.assertEqual(
+            (err.reason, err.filename, err.line, err.message_name, err.signal_name),
+            ("float-signal-unsupported", "repro_n03.dbc", 3, "M", "V"),
+        )
+        self.assertIn("SIG_VALTYPE_ 1", str(err))
+
+        # CR-only multiline split for type 2 (double) and unsupported numeric type 3.
+        cr_dbc = (
+            'BO_ 256 M: 8 ECU\r'
+            ' SG_ D : 0|64@1+ (1,0) [0|0] "" ECU\r'
+            'SIG_VALTYPE_\r\r 256\r D\r :\r 2\r ;\r'
+        )
+        with self.assertRaises(CanCodecDbcError) as ctx_cr:
+            dbc_to_codec_json(cr_dbc, filename="cr_double.dbc")
+        self.assertEqual(
+            (ctx_cr.exception.reason, ctx_cr.exception.line, ctx_cr.exception.message_name, ctx_cr.exception.signal_name),
+            ("float-signal-unsupported", 3, "M", "D"),
+        )
+
+        valtype_3 = 'BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "" ECU\nSIG_VALTYPE_ 256 V : 3;\n'
+        with self.assertRaises(CanCodecDbcError) as ctx_3:
+            dbc_to_codec_json(valtype_3, filename="vt3.dbc")
+        self.assertEqual(ctx_3.exception.reason, "float-signal-unsupported")
+        self.assertIn("SIG_VALTYPE_ 3", str(ctx_3.exception))
+
+        # Same-line non-semicolon preceding declarations (VERSION, BS_:, BU_:, SG_, CM_/VAL_/BA_ missing ';').
+        sameline_cases = [
+            ('VERSION "" SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "" ECU\n', 1),
+            ('BS_: SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "" ECU\n', 1),
+            ('BU_: ECU SIG_VALTYPE_ 256 V : 1;\nBO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "" ECU\n', 1),
+            ('BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU SIG_VALTYPE_ 256 V : 1;\n', 2),
+            ('BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "" ECU\nCM_ BO_ 256 "hi" SIG_VALTYPE_ 256 V : 1;\n', 3),
+            ('BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "" ECU\nVAL_ 256 V 0 "z" SIG_VALTYPE_ 256 V : 1;\n', 3),
+            ('BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "" ECU\nBA_ "ProtocolType" "CAN" SIG_VALTYPE_ 256 V : 1;\n', 3),
+        ]
+        for dbc_text, expected_line in sameline_cases:
+            with self.subTest(expected_line=expected_line, dbc=dbc_text):
+                with self.assertRaises(CanCodecDbcError) as ctx_s:
+                    dbc_to_codec_json(dbc_text, filename="sameline.dbc")
+                self.assertEqual(ctx_s.exception.reason, "float-signal-unsupported")
+                self.assertEqual(ctx_s.exception.line, expected_line)
+
+        # Malformed / truncated / missing-colon / missing-semicolon declarations rejected with syntax-error + line.
+        malformed_decls = [
+            "SIG_VALTYPE_",
+            "SIG_VALTYPE_;",
+            "SIG_VALTYPE_: 1;",
+            "SIG_VALTYPE_ 256",
+            "SIG_VALTYPE_ 256 V",
+            "SIG_VALTYPE_ 256 V :",
+            "SIG_VALTYPE_ 256 V : ;",
+            "SIG_VALTYPE_ 256 V 0;",
+            "SIG_VALTYPE_ 256 V : 0",
+            "SIG_VALTYPE_ 256 V : 1",
+            "SIG_VALTYPE_ 256 V : -1;",
+            "SIG_VALTYPE_ 256 V : float;",
+            "SIG_VALTYPE_ 256 V : 0.0;",
+            "SIG_VALTYPE_ 256 V : 0 extra;",
+            "SIG_VALTYPE_ 256V : 0;",
+            "SIG_VALTYPE_ 256 V : 99999999999999999999999999;",
+        ]
+        for decl in malformed_decls:
+            with self.subTest(decl=decl):
+                dbc_text = f'BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "" ECU\n{decl}\n'
+                with self.assertRaises(CanCodecDbcError) as ctx_m:
+                    dbc_to_codec_json(dbc_text, filename="bad_vt.dbc")
+                self.assertEqual(ctx_m.exception.reason, "syntax-error")
+                self.assertEqual(ctx_m.exception.filename, "bad_vt.dbc")
+                self.assertEqual(ctx_m.exception.line, 3)
+                self.assertIn("SIG_VALTYPE_", str(ctx_m.exception))
+
+        # Exact line reporting after multiline CM_ missing ';'.
+        cm_ml = (
+            'BO_ 256 M: 8 ECU\n'
+            ' SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            'CM_ BO_ 256 "line1\n'
+            'line2" SIG_VALTYPE_ 256 V : 1;\n'
+        )
+        with self.assertRaises(CanCodecDbcError) as ctx_ml:
+            dbc_to_codec_json(cm_ml, filename="cm_ml.dbc")
+        self.assertEqual((ctx_ml.exception.reason, ctx_ml.exception.line), ("float-signal-unsupported", 4))
+
+        # Unterminated quoted string at EOF rejected citing opening quote line.
+        unclosed = (
+            'BO_ 256 M: 8 ECU\n'
+            ' SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            'CM_ "unclosed quote\n'
+            'SIG_VALTYPE_ 256 V : 1;\n'
+        )
+        with self.assertRaises(CanCodecDbcError) as ctx_u:
+            dbc_to_codec_json(unclosed, filename="unclosed.dbc")
+        self.assertEqual((ctx_u.exception.reason, ctx_u.exception.line), ("syntax-error", 3))
+        self.assertIn("unterminated quoted string", str(ctx_u.exception))
+
+        # Double UTF-8 BOM, CP1252 non-ASCII digit, and NBSP parity with C++.
+        with tempfile.TemporaryDirectory() as tmp:
+            p_bom2 = pathlib.Path(tmp) / "double_bom.dbc"
+            p_bom2.write_bytes(
+                b"\xef\xbb\xbf\xef\xbb\xbfSIG_VALTYPE_ 256 V : 1;\n"
+                b'BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            )
+            with self.assertRaises(CanCodecDbcError) as ctx_b2:
+                dbc_file_to_codec_json(p_bom2)
+            self.assertEqual((ctx_b2.exception.reason, ctx_b2.exception.line), ("float-signal-unsupported", 1))
+
+            p_cp1252_bs = pathlib.Path(tmp) / "cp1252_bs.dbc"
+            p_cp1252_bs.write_bytes(
+                b"BS_: \xb2 SIG_VALTYPE_ 256 V : 1;\n"
+                b'BO_ 256 M: 8 ECU\n SG_ V : 0|32@1+ (1,0) [0|0] "kPa" ECU\n'
+            )
+            with self.assertRaises(CanCodecDbcError) as ctx_b1252:
+                dbc_file_to_codec_json(p_cp1252_bs)
+            self.assertEqual(ctx_b1252.exception.reason, "float-signal-unsupported")
+
+            # ASCII-only NS_ matching: NBSP (\xa0) is NOT treated as ASCII whitespace (matches C++).
+            p_nbsp = pathlib.Path(tmp) / "ns_nbsp.dbc"
+            p_nbsp.write_bytes(
+                b"NS_\xa0:\n\tSIG_VALTYPE_\nBS_:\n"
+                b'BO_ 256 M: 8 ECU\n SG_ V : 0|8@1+ (1,0) [0|0] "" ECU\n'
+            )
+            with self.assertRaises(CanCodecDbcError) as ctx_nbsp:
+                dbc_file_to_codec_json(p_nbsp)
+            self.assertEqual((ctx_nbsp.exception.reason, ctx_nbsp.exception.line), ("syntax-error", 2))
+
     def test_shared_dbc_corpus(self) -> None:
         import time
 

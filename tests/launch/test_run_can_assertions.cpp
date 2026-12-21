@@ -263,6 +263,37 @@ steps:
         require(launch::check_exit_code(bad) == 1, "check_file should fail on unknown CAN signal");
         require(contains(launch::format_text(bad), "scenario-can-signal"),
                 "expected scenario-can-signal finding:\n" + launch::format_text(bad));
+
+        // N03 static scenario false-pass prevention: multiline float SIG_VALTYPE_ DBC rejected before run.
+        write_text(dir / "scenarios" / "repro_n03.dbc",
+                   "BO_ 256 M: 8 ECU\n"
+                   " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+                   "SIG_VALTYPE_ 256 V :\n"
+                   " 1;\n");
+        const fs::path scen_n03 = dir / "scenarios" / "n03_float_dbc.yaml";
+        write_text(scen_n03, R"(
+vehicle_sil_scenario: 2
+name: N03 static float DBC rejection
+codecs:
+  - network: CAN_AUX
+    file: repro_n03.dbc
+steps:
+  - at_ms: 0
+    within_ms: 50
+    expect_can:
+      network: CAN_AUX
+      match: first
+      raw: { message: M }
+      expect:
+        V: { ge: 100 }
+)");
+        req.intent.scenario = process::utf8_from_path(scen_n03);
+        const launch::Checked bad_n03 = launch::check_file(req);
+        require(launch::check_exit_code(bad_n03) == 1, "check_file must reject multiline float SIG_VALTYPE_ DBC");
+        const std::string n03_text = launch::format_text(bad_n03);
+        require(contains(n03_text, "scenario-codec") && contains(n03_text, "repro_n03.dbc") &&
+                    contains(n03_text, "SIG_VALTYPE_ 1"),
+                "expected scenario-codec finding citing repro_n03.dbc and SIG_VALTYPE_ 1:\n" + n03_text);
     }
 
     // 1b. test_file runs Acceptance A and Acceptance B together (same send schedule, independent runs):
@@ -938,6 +969,27 @@ void part_determinism_dynamic_tp_and_live_cutoff(const fs::path& ecu, const fs::
         fs::remove_all(dir, ec);
         fs::create_directories(dir);
         write_text(dir / "codecs" / "bus.yaml", kCodecYaml);
+        write_text(dir / "scenarios" / "repro_n03.dbc",
+                   "BO_ 256 M: 8 ECU\n"
+                   " SG_ V : 0|32@1+ (1,0) [0|0] \"kPa\" ECU\n"
+                   "SIG_VALTYPE_ 256 V :\n"
+                   " 1;\n");
+        write_text(dir / "scenarios" / "z_n03_float_dbc.yaml", R"(
+vehicle_sil_scenario: 2
+name: N03 dynamic float DBC rejection
+codecs:
+  - network: CAN_AUX
+    file: repro_n03.dbc
+steps:
+  - at_ms: 0
+    within_ms: 50
+    expect_can:
+      network: CAN_AUX
+      match: first
+      raw: { message: M }
+      expect:
+        V: { ge: 100 }
+)");
 
         std::string sim = "vehicle_sil_simulation: 3\nnetworks:\n";
         sim += "  - name: CAN_MAIN\n    kind: can\n    codecs:\n      - file: codecs/bus.yaml\n";
@@ -1052,6 +1104,23 @@ steps:
                                  (latest_state.paused_at_ms ? std::to_string(*latest_state.paused_at_ms) : "null");
                     stops.request(runner::stop_source::kStopCommand);
                     return;
+                }
+
+                // N03 dynamic scenario false-pass prevention: multiline float SIG_VALTYPE_ DBC
+                // must be refused before execution without disrupting subsequent valid submissions.
+                {
+                    runner::DynamicScenarioRequest n03_req;
+                    n03_req.command_id = 100;
+                    n03_req.scenario = "scenarios/z_n03_float_dbc.yaml";
+                    const runner::Command n03_sub = controls.submit_dynamic_scenario(n03_req, "stdin");
+                    if (n03_sub.accepted || !contains(n03_sub.message, "SIG_VALTYPE_ 1"))
+                    {
+                        driver_err = "expected dynamic N03 float DBC refusal citing SIG_VALTYPE_ 1, got accepted=" +
+                                     std::string(n03_sub.accepted ? "true" : "false") + " reason=" + n03_sub.reason +
+                                     " message=" + n03_sub.message;
+                        stops.request(runner::stop_source::kStopCommand);
+                        return;
+                    }
                 }
 
                 // Submit dynamic scenario at p = 50 ms -> origin = 60 ms.
