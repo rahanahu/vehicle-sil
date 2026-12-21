@@ -1524,6 +1524,7 @@ def mock_values_server(
                         incarnation="inc-1",
                         connected=True,
                         virtual_time=True,
+                        settled=True,
                         snapshot=snap_pb,
                     )
                 ],
@@ -2321,16 +2322,18 @@ class ClientSdkUnitTest(unittest.TestCase):
                 world.snapshot_requests.append((list(request.peers), request.settle_timeout_ms))
                 names = list(request.peers) if request.peers else [n for n, p in world.peers.items() if p["has_agent"]]
                 values = []
+                settled = request.settle_timeout_ms > 0
                 for name in names:
                     p = world.peers.get(name)
                     if p is None or not p["has_agent"]:
-                        values.append(pb.PeerValues(peer=name, connected=False, virtual_time=False))
+                        values.append(pb.PeerValues(peer=name, connected=False, virtual_time=False, settled=settled))
                         continue
                     pv = pb.PeerValues(
                         peer=name,
                         incarnation=p["incarnation"],
                         connected=p["connected"],
                         virtual_time=p["virtual_time"],
+                        settled=settled,
                     )
                     if p["connected"] and p["sample_time_ns"] is not None:
                         pv.snapshot.CopyFrom(
@@ -2345,7 +2348,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                     time=pb.TimeState(available=True, now_ns=world.now_ns, paused=True, running=True, time_step_ns=ms(5).ns),
                     values=values,
                     consistent=True,
-                    settled=(request.settle_timeout_ms > 0),
+                    settled=settled,
                 )
 
         server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
@@ -2509,6 +2512,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                                 incarnation="e1",
                                 connected=True,
                                 virtual_time=True,
+                                settled=settled,
                                 snapshot=pb.Snapshot(time_ns=now_ns, sequence=idx + 1, values=[pb.Value(i=val)]),
                             )
                         ],

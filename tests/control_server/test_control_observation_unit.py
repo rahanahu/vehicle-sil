@@ -551,8 +551,10 @@ class ControlObservationUnitTest(unittest.TestCase):
             self.assertEqual(s2.peers["Optional"].connection_id, 50)
             self.assertTrue(all(lock_free_in_rpc) and len(lock_free_in_rpc) >= 4)
 
-        # 4b. Conflicting generation on concurrent first reads: first wins, second raises connection-changed
-        #     without mixing definitions!
+        # 4b. Conflicting generation on concurrent first reads:
+        #     When thread 1 completes with conn=50 and thread 2 later returns conn=51 (> 50),
+        #     thread 2 detects forward replacement (connection-changed) and persistently invalidates
+        #     "Optional" without mixing definitions.
         conflict_barrier = threading.Barrier(2, timeout=scaled(5.0))
         second_gate = threading.Event()
         call_no = [0]
@@ -574,7 +576,7 @@ class ControlObservationUnitTest(unittest.TestCase):
                         )
                     ]
                 )
-            # Let thread 1 publish connection_id=50 first, then return conflicting connection_id=51!
+            # Let thread 1 finish publishing & reading connection_id=50 first, then return forward connection_id=51!
             second_gate.wait(scaled(5.0))
             return pb.ListPeersReply(
                 peers=[
@@ -588,7 +590,6 @@ class ControlObservationUnitTest(unittest.TestCase):
             )
 
         def snap_conflict(req: Any, ctx: Any) -> Any:
-            second_gate.set()
             return pb.GetSnapshotReply(
                 time=_make_time(running=True, paused=True, now_ns=10_000_000),
                 consistent=True,
@@ -608,8 +609,14 @@ class ControlObservationUnitTest(unittest.TestCase):
         srv_conf = self._start(run_id="R-c2", list_peers_handler=list_conflict, snapshot_handler=snap_conflict)
         with Control(srv_conf.address, run="R-c2") as c:
             c.ping()
+
+            def _run_first() -> Snapshot:
+                snap_res = c.snapshot(["Optional"])
+                second_gate.set()
+                return snap_res
+
             with futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f1 = pool.submit(c.snapshot, ["Optional"])
+                f1 = pool.submit(_run_first)
                 f2 = pool.submit(c.snapshot, ["Optional"])
                 outcomes: List[Any] = []
                 for f in (f1, f2):
@@ -626,9 +633,13 @@ class ControlObservationUnitTest(unittest.TestCase):
             self.assertIsInstance(errs[0], ControlError)
             self.assertEqual(errs[0].code, grpc.StatusCode.FAILED_PRECONDITION)
             self.assertEqual(errs[0].reason, "connection-changed")
-            # Bound definition was NOT corrupted or mixed.
-            self.assertEqual(c._bound_peers["Optional"].connection_id, 50)
-            self.assertEqual([v.name for v in c._bound_peers["Optional"].schema], ["v1"])
+            # Forward replacement 50 -> 51 persistently invalidated "Optional" (never mixed v2 into v1).
+            self.assertIsInstance(c._bound_peers["Optional"], client_mod._InvalidatedPeer)
+            srv_conf.clear_log()
+            with self.assertRaises(ControlError) as after_err:
+                c.snapshot(["Optional"])
+            self.assertEqual(after_err.exception.reason, "connection-changed")
+            self.assertEqual(srv_conf.rpc_log, [])
 
     # ------------------------------------------------------------------
     # Case 5: close() race during concurrent reads and subsequent calls
@@ -856,12 +867,11 @@ class ControlObservationUnitTest(unittest.TestCase):
             snapshot_handler=snapshot,
             values_handler=get_values,
         )
+        # 7a. Incarnation mismatch in GetSnapshot -> raises incarnation-changed (0 ListPeers) and persists invalidation.
         with Control(srv.address, run="R-gen") as c:
-            # Initial binding of Engine (inc="e-1", conn=10).
             snap = c.snapshot(["Engine"])
             self.assertEqual(snap.peers["Engine"].connection_id, 10)
 
-            # 7a. Incarnation mismatch in GetSnapshot -> raises incarnation-changed, 0 ListPeers!
             srv.clear_log()
             snap_inc[0] = "e-2"
             with self.assertRaises(ControlError) as inc_err:
@@ -869,9 +879,20 @@ class ControlObservationUnitTest(unittest.TestCase):
             self.assertEqual(inc_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
             self.assertEqual(inc_err.exception.reason, "incarnation-changed")
             self.assertEqual(srv.rpc_log, ["GetSnapshot"])
-            self.assertEqual(c._bound_peers["Engine"].incarnation, "e-1")
+            self.assertIsInstance(c._bound_peers["Engine"], client_mod._InvalidatedPeer)
 
-            # 7b. Incarnation mismatch in GetValues -> raises incarnation-changed, no 3-retry silent rebind!
+            # Subsequent read fails immediately with 0 RPCs (no silent rebind).
+            srv.clear_log()
+            snap_inc[0] = "e-1"
+            with self.assertRaises(ControlError) as after_7a:
+                c.snapshot(["Engine"])
+            self.assertEqual(after_7a.exception.reason, "incarnation-changed")
+            self.assertEqual(srv.rpc_log, [])
+
+        # 7b. Incarnation mismatch in GetValues -> raises incarnation-changed (no 3-retry silent rebind) and persists invalidation.
+        snap_inc[0] = "e-1"
+        with Control(srv.address, run="R-gen") as c:
+            c.snapshot(["Engine"])
             srv.clear_log()
             val_inc[0] = "e-2"
             with self.assertRaises(ControlError) as vinc_err:
@@ -879,16 +900,39 @@ class ControlObservationUnitTest(unittest.TestCase):
             self.assertEqual(vinc_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
             self.assertEqual(vinc_err.exception.reason, "incarnation-changed")
             self.assertEqual(srv.rpc_log, ["GetValues"])
+            self.assertIsInstance(c._bound_peers["Engine"], client_mod._InvalidatedPeer)
 
-            # 7c. Same-incarnation connection_id change detected on ListPeers -> raises connection-changed,
-            #     never silently rebinds Engine!
+            srv.clear_log()
+            val_inc[0] = "e-1"
+            with self.assertRaises(ControlError) as after_7b:
+                c.values("Engine")
+            self.assertEqual(after_7b.exception.reason, "incarnation-changed")
+            self.assertEqual(srv.rpc_log, [])
+
+        # 7c. Same-incarnation connection_id change detected on ListPeers -> raises connection-changed,
+        #     persistently invalidates Engine, and never silently rebinds!
+        snap_inc[0] = "e-1"
+        val_inc[0] = "e-1"
+        engine_conn[0] = 10
+        with Control(srv.address, run="R-gen") as c:
+            c.snapshot(["Engine"])
             engine_conn[0] = 11
             with self.assertRaises(ControlError) as conn_err:
                 c.snapshot(["Optional"])
             self.assertEqual(conn_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
             self.assertEqual(conn_err.exception.reason, "connection-changed")
-            self.assertEqual(c._bound_peers["Engine"].connection_id, 10)
+            self.assertIsInstance(c._bound_peers["Engine"], client_mod._InvalidatedPeer)
             self.assertNotIn("Optional", c._bound_peers)
+
+            # Follow-up reads on Engine fail closed with 0 RPCs (never returning stale conn=10).
+            srv.clear_log()
+            with self.assertRaises(ControlError) as after_7c_snap:
+                c.snapshot(["Engine"])
+            self.assertEqual(after_7c_snap.exception.reason, "connection-changed")
+            with self.assertRaises(ControlError) as after_7c_val:
+                c.values("Engine")
+            self.assertEqual(after_7c_val.exception.reason, "connection-changed")
+            self.assertEqual(srv.rpc_log, [])
 
     # ------------------------------------------------------------------
     # Cases 8 & 9: Wrong value type/unset/non-finite/length mismatch/target mismatch,
@@ -1728,7 +1772,7 @@ class ControlObservationUnitTest(unittest.TestCase):
                     snapshot=pb.Snapshot(time_ns=10_000_000, sequence=seq_a[0], values=[pb.Value(i=42)]),
                 )
             else:
-                row = pb.PeerValues(peer="Opt", connected=False)
+                row = pb.PeerValues(peer="Opt", connected=False, settled=True)
             return pb.GetSnapshotReply(
                 time=_make_time(running=True, paused=True, now_ns=10_000_000),
                 consistent=True,
@@ -1892,7 +1936,7 @@ class ControlObservationUnitTest(unittest.TestCase):
                         )
                     )
                 else:
-                    rows.append(pb.PeerValues(peer=name, connected=False))
+                    rows.append(pb.PeerValues(peer=name, connected=False, settled=True))
             return pb.GetSnapshotReply(
                 time=_make_time(running=True, paused=True, now_ns=10_000_000),
                 consistent=True,
@@ -2033,7 +2077,46 @@ class ControlObservationUnitTest(unittest.TestCase):
                         time=_make_time(running=True, paused=False, now_ns=20_000_000),
                         consistent=False,
                         settled=True,
-                        values=[pb.PeerValues(peer="VT", incarnation="vt-1", connected=True, virtual_time=True)],
+                        values=[pb.PeerValues(peer="VT", incarnation="vt-1", connected=True, virtual_time=True, settled=True)],
+                    ),
+                ),
+                (
+                    "settled=True while connected peer row has settled=False",
+                    pb.GetSnapshotReply(
+                        time=_make_time(running=True, paused=True, now_ns=20_000_000),
+                        consistent=True,
+                        settled=True,
+                        values=[
+                            pb.PeerValues(
+                                peer="VT",
+                                incarnation="vt-1",
+                                connected=True,
+                                virtual_time=True,
+                                settled=False,
+                                snapshot=pb.Snapshot(
+                                    time_ns=20_000_000,
+                                    sequence=1,
+                                    values=[pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=0)],
+                                ),
+                            )
+                        ],
+                    ),
+                ),
+                (
+                    "settled=True while disconnected peer row has settled=False",
+                    pb.GetSnapshotReply(
+                        time=_make_time(running=True, paused=True, now_ns=20_000_000),
+                        consistent=True,
+                        settled=True,
+                        values=[
+                            pb.PeerValues(
+                                peer="VT",
+                                incarnation="vt-1",
+                                connected=False,
+                                virtual_time=True,
+                                settled=False,
+                            )
+                        ],
                     ),
                 ),
             ]
@@ -2105,19 +2188,685 @@ class ControlObservationUnitTest(unittest.TestCase):
             val_reply[:] = [pb.GetValuesReply(has_values=False, incarnation="e-1")]
             self.assertIsNone(c_v.values("Engine"))
 
-            # Mismatched non-empty incarnation on has_values=False -> incarnation-changed!
-            val_reply[:] = [pb.GetValuesReply(has_values=False, incarnation="e-2")]
-            with self.assertRaises(ControlError) as inc_err:
-                c_v.values("Engine")
-            self.assertEqual(inc_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-            self.assertEqual(inc_err.exception.reason, "incarnation-changed")
-
             # has_values=True without snapshot field -> invalid-snapshot!
             val_reply[:] = [pb.GetValuesReply(has_values=True, incarnation="e-1")]
             with self.assertRaises(ControlError) as nosnap_err:
                 c_v.values("Engine")
             self.assertEqual(nosnap_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
             self.assertEqual(nosnap_err.exception.reason, "invalid-snapshot")
+
+            # Mismatched non-empty incarnation on has_values=False -> incarnation-changed and persists invalidation!
+            val_reply[:] = [pb.GetValuesReply(has_values=False, incarnation="e-2")]
+            with self.assertRaises(ControlError) as inc_err:
+                c_v.values("Engine")
+            self.assertEqual(inc_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(inc_err.exception.reason, "incarnation-changed")
+
+            srv_v.clear_log()
+            val_reply[:] = [pb.GetValuesReply(has_values=False, incarnation="e-1")]
+            with self.assertRaises(ControlError) as after_inc_err:
+                c_v.values("Engine")
+            self.assertEqual(after_inc_err.exception.reason, "incarnation-changed")
+            self.assertEqual(srv_v.rpc_log, [])
+
+    # ------------------------------------------------------------------
+    # Case 19 (A4-01): Final commit-gate deadline & close() enforcement
+    #                  (exact boundaries, has_values=False, 10 ECU x 300 vars)
+    # ------------------------------------------------------------------
+
+    def test_19_a401_final_commit_gate_deadline_close_and_10x300_scale(self) -> None:
+        eng = _peer_info("Engine", incarnation="e-1", connection_id=10)
+        val_reply: List[Any] = [
+            pb.GetValuesReply(
+                has_values=True,
+                incarnation="e-1",
+                snapshot=pb.Snapshot(
+                    time_ns=10_000_000,
+                    sequence=1,
+                    values=[pb.Value(b=True), pb.Value(d=12.5), pb.Value(i=1)],
+                ),
+            )
+        ]
+
+        srv = self._start(
+            run_id="R-a401",
+            list_peers_handler=lambda req, ctx: pb.ListPeersReply(peers=[eng]),
+            snapshot_handler=lambda req, ctx: pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="Engine",
+                        incarnation="e-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(
+                            time_ns=10_000_000,
+                            sequence=1,
+                            values=[pb.Value(b=True), pb.Value(d=12.5), pb.Value(i=1)],
+                        ),
+                    )
+                ],
+            ),
+            values_handler=lambda req, ctx: val_reply[0],
+        )
+
+        # 19a. Controlled fake monotonic clock at timeout=50ms:
+        #      49ms (strictly inside) succeeds; 50ms (exact) & 51ms (past) raise DEADLINE_EXCEEDED.
+        with Control(srv.address, run="R-a401", timeout=0.050) as c:
+            c.snapshot(["Engine"])  # warm up binding
+            orig_decode = client_mod._decode_bound_values
+            for delta_s, expect_ok in ((0.049, True), (0.050, False), (0.051, False)):
+                with self.subTest(mode="decode_boundary", delta_ms=int(delta_s * 1000)):
+                    now_t = [100.0]
+                    fake_time = mock.Mock()
+                    fake_time.monotonic = lambda: now_t[0]
+
+                    def _advance_in_decode(*args: Any, **kwargs: Any) -> Any:
+                        res = orig_decode(*args, **kwargs)
+                        now_t[0] += delta_s
+                        return res
+
+                    with (
+                        mock.patch.object(client_mod, "_time_mod", fake_time),
+                        mock.patch.object(client_mod, "_decode_bound_values", side_effect=_advance_in_decode),
+                    ):
+                        if expect_ok:
+                            snap = c.snapshot(["Engine"], timeout=0.050)
+                            self.assertEqual(snap.values["Engine"].values["engine.throttle"], 12.5)
+                            now_t[0] = 200.0
+                            vals = c.values("Engine")
+                            assert vals is not None
+                            self.assertEqual(vals.values["engine.throttle"], 12.5)
+                        else:
+                            with self.assertRaises(ControlError) as s_err:
+                                c.snapshot(["Engine"], timeout=0.050)
+                            self.assertEqual(s_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                            now_t[0] = 200.0
+                            with self.assertRaises(ControlError) as v_err:
+                                c.values("Engine")
+                            self.assertEqual(v_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+            # 19b. values() early return (has_values=False) also enforces exact deadline boundary!
+            for delta_s, expect_ok in ((0.049, True), (0.050, False), (0.051, False)):
+                with self.subTest(mode="values_none_boundary", delta_ms=int(delta_s * 1000)):
+                    now_t = [300.0]
+                    fake_time = mock.Mock()
+                    fake_time.monotonic = lambda: now_t[0]
+
+                    def _none_values_handler(req: Any, ctx: Any) -> Any:
+                        now_t[0] += delta_s
+                        return pb.GetValuesReply(has_values=False, incarnation="e-1")
+
+                    srv.values_handler = _none_values_handler
+                    with mock.patch.object(client_mod, "_time_mod", fake_time):
+                        if expect_ok:
+                            self.assertIsNone(c.values("Engine"))
+                        else:
+                            with self.assertRaises(ControlError) as vn_err:
+                                c.values("Engine")
+                            self.assertEqual(vn_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+            srv.values_handler = lambda req, ctx: val_reply[0]
+
+        # 19c. Concurrent close() synchronized inside _decode_bound_values (snapshot & values)
+        #      and during GetValues on has_values=False path -> CANCELLED (reason="closed").
+        for mode in ("snapshot", "values", "values_none"):
+            with self.subTest(close_mode=mode):
+                c_cls = Control(srv.address, run="R-a401")
+                self.addCleanup(c_cls.close)
+                c_cls.snapshot(["Engine"])
+                entered = threading.Event()
+                closed_ev = threading.Event()
+                orig_decode = client_mod._decode_bound_values
+                outcome: List[Any] = []
+
+                if mode == "values_none":
+                    def _sync_none_values(req: Any, ctx: Any) -> Any:
+                        entered.set()
+                        closed_ev.wait(timeout=scaled(3.0))
+                        return pb.GetValuesReply(has_values=False, incarnation="e-1")
+
+                    srv.values_handler = _sync_none_values
+
+                    def _reader_none() -> None:
+                        try:
+                            outcome.append(("ok", c_cls.values("Engine")))
+                        except BaseException as exc:
+                            outcome.append(("err", exc))
+
+                    t = threading.Thread(target=_reader_none)
+                else:
+                    def _sync_decode(*args: Any, **kwargs: Any) -> Any:
+                        entered.set()
+                        closed_ev.wait(timeout=scaled(3.0))
+                        return orig_decode(*args, **kwargs)
+
+                    def _reader_decode() -> None:
+                        try:
+                            with mock.patch.object(client_mod, "_decode_bound_values", side_effect=_sync_decode):
+                                res = c_cls.snapshot(["Engine"]) if mode == "snapshot" else c_cls.values("Engine")
+                                outcome.append(("ok", res))
+                        except BaseException as exc:
+                            outcome.append(("err", exc))
+
+                    t = threading.Thread(target=_reader_decode)
+
+                t.start()
+                self.assertTrue(entered.wait(timeout=scaled(3.0)))
+                c_cls.close()
+                closed_ev.set()
+                t.join(timeout=scaled(3.0))
+                self.assertFalse(t.is_alive())
+                self.assertEqual(len(outcome), 1)
+                self.assertEqual(outcome[0][0], "err")
+                self.assertIsInstance(outcome[0][1], ControlError)
+                self.assertEqual(outcome[0][1].code, grpc.StatusCode.CANCELLED)
+                self.assertEqual(outcome[0][1].reason, "closed")
+                srv.values_handler = lambda req, ctx: val_reply[0]
+
+        # 19d. _check_release() enforces lock_deadline AFTER recording verified release evidence.
+        now_rel = [400.0]
+        fake_time_rel = mock.Mock()
+        fake_time_rel.monotonic = lambda: now_rel[0]
+
+        def _slow_ping(req: Any, ctx: Any) -> Any:
+            now_rel[0] += 0.050  # exact deadline reached during Ping
+            return pb.PingReply(
+                text=req.text,
+                server_version="vehicle-sil control v1",
+                vehicle_sil=vehicle_sil_control.__version__,
+                run="R-a401",
+            )
+
+        srv_rel = self._start(run_id="R-a401", ping_handler=_slow_ping)
+        with Control(srv_rel.address, run="R-a401", timeout=0.050) as c_rel:
+            with mock.patch.object(client_mod, "_time_mod", fake_time_rel):
+                with self.assertRaises(ControlError) as rel_err:
+                    c_rel._check_release(timeout=0.050)
+                self.assertEqual(rel_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                # Verified release evidence was recorded before failing on expired deadline.
+                self.assertTrue(c_rel._checked)
+
+        # 19e. 10 ECU x 300 variables (3,000 values) over real in-process gRPC:
+        #      succeeds within budget (0 steady-state ListPeers, _defs_lock NOT held during decode),
+        #      and fails with DEADLINE_EXCEEDED when monotonic clock crosses 50ms during final ECU decode.
+        num_ecus = 10
+        vars_per_ecu = 300
+        big_peers = [
+            _peer_info(
+                f"ECU_{i:02d}",
+                incarnation=f"inc-{i}",
+                connection_id=100 + i,
+                schema=[
+                    _var(f"v_{j:03d}", vtype=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_OUTPUT)
+                    for j in range(vars_per_ecu)
+                ],
+            )
+            for i in range(num_ecus)
+        ]
+        big_rows = [
+            pb.PeerValues(
+                peer=f"ECU_{i:02d}",
+                incarnation=f"inc-{i}",
+                connected=True,
+                virtual_time=True,
+                settled=True,
+                snapshot=pb.Snapshot(
+                    time_ns=20_000_000,
+                    sequence=7,
+                    values=[pb.Value(d=float(i * 1000 + j)) for j in range(vars_per_ecu)],
+                ),
+            )
+            for i in range(num_ecus)
+        ]
+        srv_big = self._start(
+            run_id="R-10x300",
+            list_peers_handler=lambda req, ctx: pb.ListPeersReply(peers=big_peers),
+            snapshot_handler=lambda req, ctx: pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=20_000_000),
+                consistent=True,
+                settled=True,
+                values=big_rows,
+            ),
+        )
+        with Control(srv_big.address, run="R-10x300", timeout=scaled(5.0)) as c_big:
+            s_init = c_big.snapshot()
+            self.assertEqual(len(s_init.values), num_ecus)
+            self.assertEqual(sum(len(v.values) for v in s_init.values.values()), num_ecus * vars_per_ecu)
+
+            # Steady-state read: 0 ListPeers and _defs_lock NOT held during decode!
+            srv_big.clear_log()
+            lock_free_flags: List[bool] = []
+            orig_decode = client_mod._decode_bound_values
+
+            def _check_lock_decode(*args: Any, **kwargs: Any) -> Any:
+                acquired = c_big._defs_lock.acquire(blocking=False)
+                if acquired:
+                    c_big._defs_lock.release()
+                lock_free_flags.append(acquired)
+                return orig_decode(*args, **kwargs)
+
+            with mock.patch.object(client_mod, "_decode_bound_values", side_effect=_check_lock_decode):
+                s_steady = c_big.snapshot()
+            self.assertEqual(srv_big.rpc_log, ["GetSnapshot"])
+            self.assertEqual(len(lock_free_flags), num_ecus)
+            self.assertTrue(all(lock_free_flags))
+            self.assertEqual(s_steady.values["ECU_09"].values["v_299"], 9299.0)
+
+            # Crossing 50ms budget while decoding the 10th ECU raises DEADLINE_EXCEEDED!
+            now_big = [500.0]
+            fake_time_big = mock.Mock()
+            fake_time_big.monotonic = lambda: now_big[0]
+            decode_idx = [0]
+
+            def _cross_budget_on_last(*args: Any, **kwargs: Any) -> Any:
+                decode_idx[0] += 1
+                res = orig_decode(*args, **kwargs)
+                if decode_idx[0] == num_ecus:
+                    now_big[0] += 0.051
+                return res
+
+            with (
+                mock.patch.object(client_mod, "_time_mod", fake_time_big),
+                mock.patch.object(client_mod, "_decode_bound_values", side_effect=_cross_budget_on_last),
+            ):
+                with self.assertRaises(ControlError) as big_err:
+                    c_big.snapshot(timeout=0.050)
+                self.assertEqual(big_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+    # ------------------------------------------------------------------
+    # Case 20 (A4-02): Concurrent snapshot() uses pre-send bound baseline
+    #                  and reuses peer's concurrent binding with 0 extra ListPeers
+    # ------------------------------------------------------------------
+
+    def test_20_a402_pre_send_bound_baseline_discards_pre_bind_reply(self) -> None:
+        peer_a = _peer_info(
+            "A",
+            incarnation="a-1",
+            connection_id=20,
+            schema=[_var("a.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+
+        # 20a. Exact 4-step scenario in peers=() mode:
+        #      Empty snapshot() -> A joins -> Thread 1 holds GetSnapshot() seq=1 while A unbound ->
+        #      Thread 2 completes snapshot(["A"]) seq=2 -> Thread 1 resumes, discards seq=1,
+        #      reuses Thread 2's binding with 0 extra ListPeers, and returns fresh seq=3!
+        a_joined = [False]
+        t1_hold = threading.Event()
+        t1_release = threading.Event()
+        snap_seq = [0]
+        seq_lock = threading.Lock()
+
+        def lp_a(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[peer_a] if a_joined[0] else [])
+
+        def sn_a(req: Any, ctx: Any) -> Any:
+            if not a_joined[0]:
+                return pb.GetSnapshotReply(
+                    time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                    consistent=True,
+                    settled=True,
+                    values=[],
+                )
+            with seq_lock:
+                snap_seq[0] += 1
+                my_seq = snap_seq[0]
+            reply = pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="A",
+                        incarnation="a-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=10_000_000, sequence=my_seq, values=[pb.Value(i=my_seq * 10)]),
+                    )
+                ],
+            )
+            if not req.peers and my_seq == 1:
+                t1_hold.set()
+                t1_release.wait(timeout=scaled(5.0))
+            return reply
+
+        srv_a = self._start(run_id="R-a402a", list_peers_handler=lp_a, snapshot_handler=sn_a)
+        with Control(srv_a.address, run="R-a402a") as c_a:
+            s0 = c_a.snapshot()
+            self.assertEqual(s0.values, {})
+
+            srv_a.clear_log()
+            a_joined[0] = True
+            t1_box: List[Any] = []
+            t1 = threading.Thread(target=lambda: t1_box.append(c_a.snapshot()))
+            t1.start()
+            self.assertTrue(t1_hold.wait(timeout=scaled(3.0)))
+
+            s2 = c_a.snapshot(["A"])
+            self.assertEqual(s2.values["A"].sequence, 2)
+            self.assertEqual(s2.values["A"].values["a.v"], 20)
+
+            t1_release.set()
+            t1.join(timeout=scaled(3.0))
+            self.assertFalse(t1.is_alive())
+            self.assertEqual(len(t1_box), 1)
+            s1 = t1_box[0]
+            self.assertEqual(s1.values["A"].sequence, 3)
+            self.assertEqual(s1.values["A"].values["a.v"], 30)
+            # Only Thread 2 issued ListPeers (1 total; Thread 1 reused it with 0 extra ListPeers!).
+            self.assertEqual(srv_a.count("ListPeers"), 1)
+            self.assertEqual(srv_a.count("GetSnapshot"), 3)
+
+        # 20b. Same concurrent interleaving for explicit snapshot(["A"]) after _checked_no_agent.
+        a_joined_b = [False]
+        t1_hold_b = threading.Event()
+        t1_release_b = threading.Event()
+        snap_seq_b = [0]
+        seq_lock_b = threading.Lock()
+
+        def lp_b(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[peer_a] if a_joined_b[0] else [])
+
+        def sn_b(req: Any, ctx: Any) -> Any:
+            if not a_joined_b[0]:
+                return pb.GetSnapshotReply(
+                    time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                    consistent=True,
+                    settled=True,
+                    values=[pb.PeerValues(peer="A", connected=False, settled=True)],
+                )
+            with seq_lock_b:
+                snap_seq_b[0] += 1
+                my_seq = snap_seq_b[0]
+            reply = pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="A",
+                        incarnation="a-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=10_000_000, sequence=my_seq, values=[pb.Value(i=my_seq * 100)]),
+                    )
+                ],
+            )
+            if my_seq == 1:
+                t1_hold_b.set()
+                t1_release_b.wait(timeout=scaled(5.0))
+            return reply
+
+        srv_b = self._start(run_id="R-a402b", list_peers_handler=lp_b, snapshot_handler=sn_b)
+        with Control(srv_b.address, run="R-a402b") as c_b:
+            # Caches "A" in _checked_no_agent.
+            s0_b = c_b.snapshot(["A"])
+            self.assertEqual(s0_b.values, {})
+
+            srv_b.clear_log()
+            a_joined_b[0] = True
+            t1_box_b: List[Any] = []
+            t1_b = threading.Thread(target=lambda: t1_box_b.append(c_b.snapshot(["A"])))
+            t1_b.start()
+            self.assertTrue(t1_hold_b.wait(timeout=scaled(3.0)))
+
+            # Thread 2 resolves A via snapshot() (or snapshot(["A"])) and binds A.
+            s2_b = c_b.snapshot(["A"])
+            self.assertEqual(s2_b.values["A"].sequence, 3)  # attempt 0 seq=2 discarded, ListPeers, attempt 1 seq=3!
+
+            t1_release_b.set()
+            t1_b.join(timeout=scaled(3.0))
+            self.assertFalse(t1_b.is_alive())
+            s1_b = t1_box_b[0]
+            self.assertEqual(s1_b.values["A"].sequence, 4)
+            self.assertEqual(s1_b.values["A"].values["a.v"], 400)
+            self.assertEqual(srv_b.count("ListPeers"), 1)
+
+    # ------------------------------------------------------------------
+    # Case 21 (A4-03): Persistent per-peer invalidation, unrelated healthy peers,
+    #                  in-flight racing read, and stale late ListPeers contrast
+    # ------------------------------------------------------------------
+
+    def test_21_a403_persistent_invalidation_and_stale_late_list_peers_contrast(self) -> None:
+        engine_conn = [10]
+        dash_peer = _peer_info(
+            "Dashboard",
+            incarnation="d-1",
+            connection_id=30,
+            schema=[_var("dash.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        opt_peer = _peer_info(
+            "Optional",
+            incarnation="o-1",
+            connection_id=20,
+            schema=[_var("opt.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+
+        def lp_main(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(
+                peers=[
+                    _peer_info("Engine", incarnation="e-1", connection_id=engine_conn[0]),
+                    dash_peer,
+                    opt_peer,
+                ]
+            )
+
+        def sn_main(req: Any, ctx: Any) -> Any:
+            all_rows = {
+                "Engine": pb.PeerValues(
+                    peer="Engine",
+                    incarnation="e-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(
+                        time_ns=10_000_000,
+                        sequence=2,
+                        values=[pb.Value(b=True), pb.Value(d=99.0), pb.Value(i=1)],
+                    ),
+                ),
+                "Dashboard": pb.PeerValues(
+                    peer="Dashboard",
+                    incarnation="d-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(time_ns=10_000_000, sequence=2, values=[pb.Value(i=77)]),
+                ),
+            }
+            names = list(req.peers) if req.peers else ["Engine", "Dashboard"]
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[all_rows[n] for n in names],
+            )
+
+        def gv_main(req: Any, ctx: Any) -> Any:
+            if req.peer == "Dashboard":
+                return pb.GetValuesReply(
+                    has_values=True,
+                    incarnation="d-1",
+                    snapshot=pb.Snapshot(time_ns=10_000_000, sequence=2, values=[pb.Value(i=77)]),
+                )
+            return pb.GetValuesReply(
+                has_values=True,
+                incarnation="e-1",
+                snapshot=pb.Snapshot(
+                    time_ns=10_000_000,
+                    sequence=2,
+                    values=[pb.Value(b=True), pb.Value(d=99.0), pb.Value(i=1)],
+                ),
+            )
+
+        srv = self._start(
+            run_id="R-a403",
+            list_peers_handler=lp_main,
+            snapshot_handler=sn_main,
+            values_handler=gv_main,
+        )
+
+        # 21a. Exact 7c follow-up: Engine 10 -> 11 detected via snapshot(["Optional"]),
+        #      then snapshot(["Engine"]), values("Engine"), and snapshot() ALL fail with 0 RPCs,
+        #      while already-bound healthy Dashboard continues to succeed!
+        with Control(srv.address, run="R-a403") as c:
+            s_init = c.snapshot(["Engine", "Dashboard"])
+            self.assertEqual(s_init.peers["Engine"].connection_id, 10)
+            self.assertEqual(s_init.peers["Dashboard"].connection_id, 30)
+
+            engine_conn[0] = 11
+            with self.assertRaises(ControlError) as err_7c:
+                c.snapshot(["Optional"])
+            self.assertEqual(err_7c.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(err_7c.exception.reason, "connection-changed")
+
+            srv.clear_log()
+            for call in (
+                lambda: c.snapshot(["Engine"]),
+                lambda: c.values("Engine"),
+                lambda: c.snapshot(),
+            ):
+                with self.assertRaises(ControlError) as follow_err:
+                    call()
+                self.assertEqual(follow_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(follow_err.exception.reason, "connection-changed")
+            self.assertEqual(srv.rpc_log, [])
+
+            # Unrelated already-bound healthy Dashboard succeeds with 0 ListPeers!
+            s_dash = c.snapshot(["Dashboard"])
+            self.assertEqual(s_dash.values["Dashboard"].values["dash.v"], 77)
+            self.assertEqual(s_dash.peers["Dashboard"].connection_id, 30)
+            self.assertEqual(srv.rpc_log, ["GetSnapshot"])
+
+            srv.clear_log()
+            v_dash = c.values("Dashboard")
+            assert v_dash is not None
+            self.assertEqual(v_dash.values["dash.v"], 77)
+            self.assertEqual(srv.rpc_log, ["GetValues"])
+
+        # 21b. In-flight snapshot(["Engine"]) and values("Engine") racing with ListPeers detecting 10 -> 11
+        #      both fail closed at final commit gate (never returning stale conn=10).
+        for mode in ("snapshot", "values"):
+            with self.subTest(inflight_mode=mode):
+                engine_conn[0] = 10
+                with Control(srv.address, run="R-a403") as c_race:
+                    c_race.snapshot(["Engine"])
+                    in_decode = threading.Event()
+                    invalidated_ev = threading.Event()
+                    orig_decode = client_mod._decode_bound_values
+
+                    def _hold_in_decode(*args: Any, **kwargs: Any) -> Any:
+                        in_decode.set()
+                        invalidated_ev.wait(timeout=scaled(3.0))
+                        return orig_decode(*args, **kwargs)
+
+                    res_box: List[Any] = []
+
+                    def _inflight() -> None:
+                        try:
+                            with mock.patch.object(client_mod, "_decode_bound_values", side_effect=_hold_in_decode):
+                                r = c_race.snapshot(["Engine"]) if mode == "snapshot" else c_race.values("Engine")
+                                res_box.append(("ok", r))
+                        except BaseException as exc:
+                            res_box.append(("err", exc))
+
+                    t = threading.Thread(target=_inflight)
+                    t.start()
+                    self.assertTrue(in_decode.wait(timeout=scaled(3.0)))
+
+                    engine_conn[0] = 11
+                    with self.assertRaises(ControlError) as det_err:
+                        c_race.snapshot(["Optional"])
+                    self.assertEqual(det_err.exception.reason, "connection-changed")
+                    invalidated_ev.set()
+                    t.join(timeout=scaled(3.0))
+                    self.assertFalse(t.is_alive())
+                    self.assertEqual(res_box[0][0], "err")
+                    self.assertIsInstance(res_box[0][1], ControlError)
+                    self.assertEqual(res_box[0][1].reason, "connection-changed")
+
+        # 21c. Contrast: stale late-arriving ListPeers on concurrent first reads
+        #      (conn=10 < 11 AND has_agent=False/conn=0) fails ONLY the stale caller
+        #      and leaves newer conn=11 healthy for subsequent reads (0 ListPeers)!
+        for stale_kind in ("older_conn", "no_agent_zero"):
+            with self.subTest(stale_kind=stale_kind):
+                t1_in_list = threading.Event()
+                t2_done = threading.Event()
+                list_idx = [0]
+                list_lock = threading.Lock()
+
+                def lp_stale(req: Any, ctx: Any) -> Any:
+                    with list_lock:
+                        list_idx[0] += 1
+                        idx = list_idx[0]
+                    if idx == 1:
+                        t1_in_list.set()
+                        t2_done.wait(timeout=scaled(3.0))
+                        if stale_kind == "older_conn":
+                            return pb.ListPeersReply(
+                                peers=[_peer_info("Engine", incarnation="e-1", connection_id=10)]
+                            )
+                        return pb.ListPeersReply(
+                            peers=[
+                                _peer_info(
+                                    "Engine",
+                                    incarnation="",
+                                    connected=False,
+                                    has_agent=False,
+                                    connection_id=0,
+                                    schema=[],
+                                )
+                            ]
+                        )
+                    return pb.ListPeersReply(
+                        peers=[_peer_info("Engine", incarnation="e-1", connection_id=11)]
+                    )
+
+                srv_stale = self._start(
+                    run_id="R-stale",
+                    list_peers_handler=lp_stale,
+                    snapshot_handler=sn_main,
+                    values_handler=gv_main,
+                )
+                with Control(srv_stale.address, run="R-stale") as c_stale:
+                    c_stale.ping()
+                    t1_err: List[Any] = []
+
+                    def _stale_reader() -> None:
+                        try:
+                            c_stale.snapshot(["Engine"])
+                        except BaseException as exc:
+                            t1_err.append(exc)
+
+                    t1 = threading.Thread(target=_stale_reader)
+                    t1.start()
+                    self.assertTrue(t1_in_list.wait(timeout=scaled(3.0)))
+
+                    # Thread 2 binds newer conn=11 first and succeeds!
+                    s_new = c_stale.snapshot(["Engine"])
+                    self.assertEqual(s_new.peers["Engine"].connection_id, 11)
+                    t2_done.set()
+                    t1.join(timeout=scaled(3.0))
+                    self.assertFalse(t1.is_alive())
+
+                    # Thread 1 failed with connection-changed, WITHOUT poisoning conn=11!
+                    self.assertEqual(len(t1_err), 1)
+                    self.assertIsInstance(t1_err[0], ControlError)
+                    self.assertEqual(t1_err[0].code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(t1_err[0].reason, "connection-changed")
+
+                    # Subsequent reads stay completely healthy on conn=11 with 0 ListPeers!
+                    srv_stale.clear_log()
+                    s_after = c_stale.snapshot(["Engine"])
+                    self.assertEqual(s_after.peers["Engine"].connection_id, 11)
+                    v_after = c_stale.values("Engine")
+                    assert v_after is not None
+                    self.assertEqual(v_after.values["engine.throttle"], 99.0)
+                    self.assertEqual(srv_stale.rpc_log, ["GetSnapshot", "GetValues"])
 
 
 if __name__ == "__main__":
