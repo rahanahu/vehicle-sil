@@ -4,6 +4,7 @@
 #include "audit.hpp"
 #include "auth.hpp"
 #include "control_service.hpp"
+#include "run_id.hpp"
 #include "vehicle_sil/control_grpc/simulation_monitor.hpp"
 
 #include <grpcpp/grpcpp.h>
@@ -12,7 +13,10 @@
 #include <atomic>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,6 +27,78 @@
 #endif
 
 namespace vehicle_sil::control_grpc {
+namespace detail {
+
+bool is_valid_run_id(std::string_view run) noexcept
+{
+    if (run.empty() || run.size() > 128)
+    {
+        return false;
+    }
+    return std::all_of(run.begin(), run.end(), [](char c) {
+        const auto u = static_cast<unsigned char>(c);
+        return u > 0x20 && u <= 0x7e;
+    });
+}
+
+std::string generate_run_id()
+{
+    static std::atomic<std::uint64_t> counter{0};
+    std::random_device rd;
+    std::uniform_int_distribution<std::uint64_t> dist;
+    const std::uint64_t hi = dist(rd);
+    const std::uint64_t lo = dist(rd);
+    const std::uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    char text[64];
+    const int n = std::snprintf(text, sizeof(text), "srv-%016llx%016llx-%llu",
+                                static_cast<unsigned long long>(hi),
+                                static_cast<unsigned long long>(lo),
+                                static_cast<unsigned long long>(seq));
+    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(text))
+    {
+        throw std::runtime_error("failed to format generated run ID");
+    }
+    return std::string(text, static_cast<std::size_t>(n));
+}
+
+std::string resolve_run_id(std::string explicit_run, const std::function<std::string()>& generator)
+{
+    if (!explicit_run.empty())
+    {
+        if (!is_valid_run_id(explicit_run))
+        {
+            // It is compared with the value of a metadata entry, and written in the audit log.
+            throw std::invalid_argument("vehicle_sil control server: run must be at most 128 characters of printable ASCII "
+                                        "without spaces (it is sent as metadata), not '" + explicit_run + "'");
+        }
+        return explicit_run;
+    }
+    if (!generator)
+    {
+        throw std::runtime_error("vehicle_sil control server: failed to generate run ID: no generator");
+    }
+    std::string generated;
+    try
+    {
+        generated = generator();
+    }
+    catch (const std::exception& e)
+    {
+        throw std::runtime_error(std::string("vehicle_sil control server: failed to generate run ID: ") + e.what());
+    }
+    catch (...)
+    {
+        throw std::runtime_error("vehicle_sil control server: failed to generate run ID");
+    }
+    if (!is_valid_run_id(generated))
+    {
+        throw std::runtime_error("vehicle_sil control server: generated run ID is empty or invalid");
+    }
+    return generated;
+}
+
+} // namespace detail
+
 namespace {
 
 using namespace detail;
@@ -159,16 +235,7 @@ ServerOptions check(ServerOptions o)
                                         "and '-' (it is sent as metadata), not '" + reason + "'");
         }
     }
-    if (o.run.size() > 128 || std::any_of(o.run.begin(), o.run.end(), [](char c) { return c <= ' ' || c > '~'; }))
-    {
-        // It is compared with the value of a metadata entry, and written in the audit log.
-        throw std::invalid_argument("vehicle_sil control server: run must be at most 128 characters of printable ASCII "
-                                    "without spaces (it is sent as metadata), not '" + o.run + "'");
-    }
-    if (o.run_required && o.run.empty())
-    {
-        throw std::invalid_argument("vehicle_sil control server: run_required needs the run's ID (run)");
-    }
+    o.run = resolve_run_id(std::move(o.run));
     return o;
 }
 
@@ -176,7 +243,7 @@ ServerOptions check(ServerOptions o)
 
 struct ControlServer::Impl
 {
-    ServerOptions options;
+    const ServerOptions options;
     AuditLog audit;
     std::unique_ptr<control::Hub> own_hub; ///< without ServerOptions::external_hub
     control::Hub& hub;
@@ -191,7 +258,7 @@ struct ControlServer::Impl
 
     explicit Impl(ServerOptions o) :
       options(check(std::move(o))),
-      audit(options.audit, options.run.empty() ? std::string() : "[run " + options.run + "] "),
+      audit(options.audit, "[run " + options.run + "] "),
       own_hub(options.external_hub == nullptr ? std::make_unique<control::Hub>(options.hub) : nullptr),
       hub(options.external_hub != nullptr ? *options.external_hub : *own_hub),
       auth(options.security),

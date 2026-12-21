@@ -72,4 +72,5 @@ TEST_CASE(control_server_ping_names_the_release)
     CHECK(reply.server_version() == "vehicle-sil control v1");
     CHECK(!reply.vehicle_sil().empty());
     CHECK(reply.vehicle_sil() == vehicle_sil::version());
+    CHECK(!reply.run().empty());
 }

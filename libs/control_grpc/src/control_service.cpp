@@ -140,8 +140,8 @@ public:
     };
 
     /// Why a call is not for this server's run (ServerOptions::run): kRunRequired, kRunChanged, or
-    /// nullptr if it is. Every value of the metadata must name the run (any value is refused when
-    /// `options_.run` is empty).
+    /// nullptr if it is. Every value of the metadata must name the run (`options_.run` is always
+    /// non-empty after ControlServer construction; defensively refuse any value if empty).
     [[nodiscard]] const char* other_run(const grpc::ServerContext& context) const
     {
         const auto [first, last] = context.client_metadata().equal_range(grpc::string_ref(kRunKey));
