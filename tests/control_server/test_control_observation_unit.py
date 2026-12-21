@@ -1,0 +1,1582 @@
+# SPDX-License-Identifier: MIT
+"""Unit and fake-gRPC tests for v0.14.0 A4: Control connection/definition binding,
+strict Snapshot/Values observation & validation, concurrency/close safety, and CLI snapshot parity.
+
+Runs completely offline (no C++ launcher binary required) over a real in-process `grpc.server`.
+"""
+from __future__ import annotations
+
+from concurrent import futures
+import contextlib
+import io
+import json
+import math
+import pathlib
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+import unittest
+from unittest import mock
+
+import grpc
+
+import vehicle_sil_control
+from vehicle_sil_control import (
+    Control,
+    ControlError,
+    PeerSnapshot,
+    Serve,
+    SimTime,
+    Snapshot,
+    Variable,
+    ms,
+)
+from vehicle_sil_control.__main__ import main as cli_main
+from vehicle_sil_control._stubs import pb, rpc
+
+_COMMON_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "common")
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from timeout_scale import scaled  # noqa: E402
+
+from test_startup_preparation_unit import (  # noqa: E402
+    _FakeProcess,
+    _make_catalog,
+    _make_serve_handler,
+    _make_time,
+    _wait_cancelled,
+)
+
+
+def _var(
+    name: str,
+    *,
+    vtype: int = pb.VALUE_TYPE_REAL,
+    causality: int = pb.CAUSALITY_INPUT,
+    unit: str = "",
+    items: Sequence[Tuple[str, int]] = (),
+    builtin: bool = False,
+    availability: int = pb.AVAILABILITY_UNSPECIFIED,
+) -> Any:
+    return pb.VariableInfo(
+        name=name,
+        type=vtype,
+        causality=causality,
+        unit=unit,
+        items=[pb.EnumItem(name=k, value=v) for k, v in items],
+        builtin=builtin,
+        availability=availability,
+    )
+
+
+def _peer_info(
+    participant: str,
+    *,
+    incarnation: str = "inc-1",
+    connected: bool = True,
+    has_agent: bool = True,
+    connection_id: int = 1,
+    virtual_time: bool = True,
+    step_ns: int = 10_000_000,
+    sample_period_ns: int = 10_000_000,
+    simulation_state: str = "Running",
+    schema: Optional[Sequence[Any]] = None,
+) -> Any:
+    if schema is None:
+        schema = [
+            _var("ecu.connected", vtype=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_OUTPUT, builtin=True),
+            _var("engine.throttle", vtype=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_INPUT, unit="%"),
+            _var(
+                "engine.mode",
+                vtype=pb.VALUE_TYPE_ENUM,
+                causality=pb.CAUSALITY_INPUT,
+                items=[("off", 0), ("drive", 1)],
+            ),
+        ]
+    return pb.PeerInfo(
+        participant=participant,
+        incarnation=incarnation,
+        connected=connected,
+        schema=list(schema),
+        has_agent=has_agent,
+        simulation_state=simulation_state,
+        virtual_time=virtual_time,
+        step_ns=step_ns,
+        sample_period_ns=sample_period_ns,
+        connection_id=connection_id,
+    )
+
+
+class _ProgrammableControlServer:
+    """In-process gRPC ControlService recording exact RPC order, counts, deadlines, and requests."""
+
+    def __init__(
+        self,
+        *,
+        run_id: str = "R1",
+        require_run_match: bool = True,
+        list_peers_handler: Optional[Callable[[Any, Any], Any]] = None,
+        snapshot_handler: Optional[Callable[[Any, Any], Any]] = None,
+        values_handler: Optional[Callable[[Any, Any], Any]] = None,
+        watch_handler: Optional[Callable[[Any, Any, int], Iterator[Any]]] = None,
+        write_handler: Optional[Callable[[Any, Any], Any]] = None,
+        ping_handler: Optional[Callable[[Any, Any], Any]] = None,
+    ) -> None:
+        self.run_id = run_id
+        self.require_run_match = require_run_match
+        self.list_peers_handler = list_peers_handler
+        self.snapshot_handler = snapshot_handler
+        self.values_handler = values_handler
+        self.watch_handler = watch_handler
+        self.write_handler = write_handler
+        self.ping_handler = ping_handler
+
+        self._lock = threading.Lock()
+        self.rpc_log: List[str] = []
+        self.ping_deadlines: List[float] = []
+        self.list_peers_deadlines: List[float] = []
+        self.snapshot_requests: List[Tuple[List[str], int, float]] = []
+        self.write_requests: List[Any] = []
+        self._watch_idx = 0
+
+        outer = self
+
+        def _check_run_metadata(context: Any) -> None:
+            if not outer.require_run_match:
+                return
+            md = dict(context.invocation_metadata())
+            asked = md.get("vehicle-sil-run")
+            if asked is not None and asked != outer.run_id:
+                context.set_trailing_metadata((("vehicle-sil-reason", "run-changed"),))
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"call is for run {asked!r}, server belongs to {outer.run_id!r}",
+                )
+
+        class _Service(rpc.ControlServiceServicer):
+            def Ping(self, request: Any, context: Any) -> Any:
+                with outer._lock:
+                    outer.rpc_log.append("Ping")
+                    outer.ping_deadlines.append(context.time_remaining())
+                if outer.ping_handler is not None:
+                    return outer.ping_handler(request, context)
+                return pb.PingReply(
+                    text=request.text,
+                    server_version="vehicle-sil control v1",
+                    vehicle_sil=vehicle_sil_control.__version__,
+                    run=outer.run_id,
+                )
+
+            def ListPeers(self, request: Any, context: Any) -> Any:
+                _check_run_metadata(context)
+                with outer._lock:
+                    outer.rpc_log.append("ListPeers")
+                    outer.list_peers_deadlines.append(context.time_remaining())
+                if outer.list_peers_handler is not None:
+                    return outer.list_peers_handler(request, context)
+                return pb.ListPeersReply()
+
+            def GetSnapshot(self, request: Any, context: Any) -> Any:
+                _check_run_metadata(context)
+                with outer._lock:
+                    outer.rpc_log.append("GetSnapshot")
+                    outer.snapshot_requests.append(
+                        (list(request.peers), int(request.settle_timeout_ms), context.time_remaining())
+                    )
+                if outer.snapshot_handler is not None:
+                    return outer.snapshot_handler(request, context)
+                return pb.GetSnapshotReply(time=_make_time(), consistent=True, settled=True)
+
+            def GetValues(self, request: Any, context: Any) -> Any:
+                _check_run_metadata(context)
+                with outer._lock:
+                    outer.rpc_log.append("GetValues")
+                if outer.values_handler is not None:
+                    return outer.values_handler(request, context)
+                return pb.GetValuesReply(has_values=False)
+
+            def Write(self, request: Any, context: Any) -> Any:
+                _check_run_metadata(context)
+                with outer._lock:
+                    outer.rpc_log.append("Write")
+                    outer.write_requests.append(request)
+                if outer.write_handler is not None:
+                    return outer.write_handler(request, context)
+                return pb.WriteReply(seq=len(outer.write_requests))
+
+            def Watch(self, request: Any, context: Any) -> Iterator[Any]:
+                _check_run_metadata(context)
+                with outer._lock:
+                    idx = outer._watch_idx
+                    outer._watch_idx += 1
+                    outer.rpc_log.append("Watch")
+                assert outer.watch_handler is not None
+                yield from outer.watch_handler(request, context, idx)
+
+        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+        rpc.add_ControlServiceServicer_to_server(_Service(), self._server)
+        port = self._server.add_insecure_port("127.0.0.1:0")
+        self._server.start()
+        self.address = f"127.0.0.1:{port}"
+
+    def count(self, name: str) -> int:
+        with self._lock:
+            return sum(1 for entry in self.rpc_log if entry == name)
+
+    def clear_log(self) -> None:
+        with self._lock:
+            self.rpc_log.clear()
+            self.snapshot_requests.clear()
+            self.ping_deadlines.clear()
+            self.list_peers_deadlines.clear()
+
+    def stop(self) -> None:
+        self._server.stop(0).wait()
+
+
+class ControlObservationUnitTest(unittest.TestCase):
+    """Comprehensive offline verification of all 14 mandatory A4 observation cases."""
+
+    def _start(self, **kwargs: Any) -> _ProgrammableControlServer:
+        srv = _ProgrammableControlServer(**kwargs)
+        self.addCleanup(srv.stop)
+        return srv
+
+    # ------------------------------------------------------------------
+    # Cases 1 & 2: A3 prepared definitions inheritance + steady-state RPC counts
+    # ------------------------------------------------------------------
+
+    def test_01_02_prepared_definitions_and_steady_state_zero_list_peers(self) -> None:
+        eng_peer = _peer_info("Engine", incarnation="e-1", connection_id=10)
+        dash_peer = _peer_info(
+            "Dashboard",
+            incarnation="d-1",
+            connection_id=11,
+            schema=[_var("dash.rpm", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+
+        def watch_handler(req: Any, ctx: Any, idx: int) -> Iterator[Any]:
+            yield pb.Update(initial=_make_catalog([("Engine", 10, ""), ("Dashboard", 11, "")]))
+            yield pb.Update(peer=eng_peer)
+            yield pb.Update(peer=dash_peer)
+            yield pb.Update(simulation=pb.SimulationState(available=True))
+            yield pb.Update(time=_make_time(running=True, paused=True, now_ns=10_000_000, time_epoch=1))
+            yield pb.Update(initial_done=True)
+            _wait_cancelled(ctx)
+
+        seq_counter = [0]
+
+        def snapshot_handler(req: Any, ctx: Any) -> Any:
+            seq_counter[0] += 1
+            n = seq_counter[0]
+            all_rows = {
+                "Engine": pb.PeerValues(
+                    peer="Engine",
+                    incarnation="e-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(
+                        time_ns=10_000_000,
+                        sequence=n,
+                        values=[pb.Value(b=True), pb.Value(d=25.0 + n), pb.Value(i=1)],
+                    ),
+                ),
+                "Dashboard": pb.PeerValues(
+                    peer="Dashboard",
+                    incarnation="d-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(time_ns=10_000_000, sequence=n, values=[pb.Value(i=1000 + n)]),
+                ),
+            }
+            names = list(req.peers) if req.peers else ["Engine", "Dashboard"]
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000, time_epoch=1),
+                consistent=True,
+                settled=True,
+                values=[all_rows[p] for p in names],
+            )
+
+        def values_handler(req: Any, ctx: Any) -> Any:
+            return pb.GetValuesReply(
+                has_values=True,
+                incarnation="e-1",
+                snapshot=pb.Snapshot(
+                    time_ns=10_000_000,
+                    sequence=99,
+                    values=[pb.Value(b=True), pb.Value(d=77.5), pb.Value(i=1)],
+                ),
+            )
+
+        srv = self._start(
+            run_id="R-prep",
+            watch_handler=watch_handler,
+            snapshot_handler=snapshot_handler,
+            values_handler=values_handler,
+        )
+        with mock.patch(
+            "vehicle_sil_control.serve.subprocess.Popen",
+            side_effect=lambda cmd, **kw: _FakeProcess(cmd, _make_serve_handler(srv.address, run_id="R-prep")),
+        ):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                with runner.start() as run:
+                    with run.control(timeout=scaled(5.0)) as c:
+                        # Consolidated store: legacy split caches are gone.
+                        self.assertFalse(hasattr(c, "_schemas"))
+                        self.assertFalse(hasattr(c, "_enum_maps"))
+                        self.assertEqual(srv.rpc_log, ["Ping", "Watch"])
+                        srv.clear_log()
+
+                        # Case 1: First read inherits prepared definitions with 0 ListPeers, 1 GetSnapshot.
+                        snap1 = c.snapshot(["Engine"])
+                        self.assertEqual(srv.rpc_log, ["GetSnapshot"])
+                        self.assertEqual(snap1.run, "R-prep")
+                        self.assertEqual(snap1.values["Engine"].values["engine.throttle"], 26.0)
+                        self.assertEqual(snap1.values["Engine"].text("engine.mode"), "drive")
+                        self.assertEqual(snap1.peers["Engine"].connection_id, 10)
+                        self.assertEqual(
+                            snap1.peers["Engine"].availability,
+                            {"ecu.connected": "active", "engine.throttle": "active", "engine.mode": "active"},
+                        )
+
+                        # Case 2: Steady-state consecutive reads (explicit and peers=()) issue 0 ListPeers.
+                        srv.clear_log()
+                        for i in range(5):
+                            s_all = c.snapshot()
+                            self.assertEqual(set(s_all.values), {"Engine", "Dashboard"})
+                            self.assertEqual(s_all.peers["Dashboard"].connection_id, 11)
+                        self.assertEqual(srv.rpc_log, ["GetSnapshot"] * 5)
+                        self.assertEqual(srv.count("ListPeers"), 0)
+
+                        # values() also reuses the consolidated bound store with 0 ListPeers.
+                        srv.clear_log()
+                        vals = c.values("Engine", builtin=False)
+                        self.assertEqual(srv.rpc_log, ["GetValues"])
+                        self.assertIsNotNone(vals)
+                        assert vals is not None
+                        self.assertEqual(vals.values, {"engine.throttle": 77.5, "engine.mode": 1})
+                        self.assertEqual(vals.text("engine.mode"), "drive")
+
+    # ------------------------------------------------------------------
+    # Case 3: Unresolved optional ECU first read (ListPeers before GetSnapshot), 2nd+ 0 ListPeers,
+    #         and unexpected unbound peer on peers=() discard-and-reread (never post-hoc decode).
+    # ------------------------------------------------------------------
+
+    def test_03_optional_ecu_first_read_and_unexpected_peer_discard_reread(self) -> None:
+        eng_peer = _peer_info("Engine", incarnation="e-1", connection_id=10)
+        opt_peer = _peer_info(
+            "Optional",
+            incarnation="o-1",
+            connection_id=22,
+            schema=[_var("opt.temp", vtype=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        late_opt_peer = _peer_info(
+            "LateOpt",
+            incarnation="lo-1",
+            connection_id=33,
+            schema=[_var("late.flag", vtype=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        include_late = [False]
+        snap_seq = [0]
+
+        def watch_handler(req: Any, ctx: Any, idx: int) -> Iterator[Any]:
+            yield pb.Update(initial=_make_catalog([("Engine", 10, "")]))
+            yield pb.Update(peer=eng_peer)
+            yield pb.Update(simulation=pb.SimulationState(available=True))
+            yield pb.Update(time=_make_time(running=True, paused=True, now_ns=20_000_000, time_epoch=2))
+            yield pb.Update(initial_done=True)
+            _wait_cancelled(ctx)
+
+        def list_peers_handler(req: Any, ctx: Any) -> Any:
+            peers = [eng_peer, opt_peer]
+            if include_late[0]:
+                peers.append(late_opt_peer)
+            return pb.ListPeersReply(peers=peers)
+
+        def snapshot_handler(req: Any, ctx: Any) -> Any:
+            snap_seq[0] += 1
+            n = snap_seq[0]
+            rows = {
+                "Engine": pb.PeerValues(
+                    peer="Engine",
+                    incarnation="e-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(
+                        time_ns=20_000_000,
+                        sequence=n,
+                        values=[pb.Value(b=True), pb.Value(d=10.0), pb.Value(i=0)],
+                    ),
+                ),
+                "Optional": pb.PeerValues(
+                    peer="Optional",
+                    incarnation="o-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    snapshot=pb.Snapshot(time_ns=20_000_000, sequence=n, values=[pb.Value(d=55.5)]),
+                ),
+                "LateOpt": pb.PeerValues(
+                    peer="LateOpt",
+                    incarnation="lo-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    # First GetSnapshot returns False (seq n); fresh GetSnapshot after binding returns True (seq n+1).
+                    snapshot=pb.Snapshot(time_ns=20_000_000, sequence=n, values=[pb.Value(b=(n % 2 == 0))]),
+                ),
+            }
+            if req.peers:
+                names = list(req.peers)
+            else:
+                names = ["Engine", "Optional"] + (["LateOpt"] if include_late[0] else [])
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=20_000_000, time_epoch=2),
+                consistent=True,
+                settled=True,
+                values=[rows[p] for p in names],
+            )
+
+        srv = self._start(
+            run_id="R-opt",
+            watch_handler=watch_handler,
+            list_peers_handler=list_peers_handler,
+            snapshot_handler=snapshot_handler,
+        )
+        with mock.patch(
+            "vehicle_sil_control.serve.subprocess.Popen",
+            side_effect=lambda cmd, **kw: _FakeProcess(cmd, _make_serve_handler(srv.address, run_id="R-opt")),
+        ):
+            with Serve("/fake/launch", "sim.yaml", control=True) as runner:
+                with runner.start() as run:
+                    with run.control(timeout=scaled(5.0)) as c:
+                        srv.clear_log()
+                        # First observation of unresolved Optional ECU: ListPeers strictly BEFORE GetSnapshot.
+                        snap_opt1 = c.snapshot(["Optional"])
+                        self.assertEqual(srv.rpc_log, ["ListPeers", "GetSnapshot"])
+                        self.assertEqual(snap_opt1.values["Optional"].values["opt.temp"], 55.5)
+                        self.assertEqual(snap_opt1.peers["Optional"].connection_id, 22)
+
+                        # 2nd and 3rd reads of Optional issue 0 ListPeers.
+                        srv.clear_log()
+                        c.snapshot(["Optional"])
+                        c.snapshot(["Optional"])
+                        self.assertEqual(srv.rpc_log, ["GetSnapshot", "GetSnapshot"])
+
+                        # Unexpected LateOpt appears when calling peers=(): must discard pre-fetched GetSnapshot,
+                        # bind via ListPeers, and issue a FRESH GetSnapshot (returning the fresh sequence!).
+                        include_late[0] = True
+                        snap_seq[0] = 0  # 1st GetSnapshot -> seq=1 (False), 2nd fresh GetSnapshot -> seq=2 (True)
+                        srv.clear_log()
+                        snap_late = c.snapshot()
+                        self.assertEqual(srv.rpc_log, ["GetSnapshot", "ListPeers", "GetSnapshot"])
+                        self.assertEqual(snap_late.values["LateOpt"].sequence, 2)
+                        self.assertIs(snap_late.values["LateOpt"].values["late.flag"], True)
+                        self.assertEqual(snap_late.peers["LateOpt"].connection_id, 33)
+
+                        # Subsequent peers=() call issues 0 ListPeers.
+                        srv.clear_log()
+                        c.snapshot()
+                        self.assertEqual(srv.rpc_log, ["GetSnapshot"])
+
+    # ------------------------------------------------------------------
+    # Case 4: Concurrent first reads (same gen succeeds, conflicting gen rejected, no RPC under lock)
+    # ------------------------------------------------------------------
+
+    def test_04_concurrent_first_reads_same_vs_conflicting_generation_and_no_lock_during_rpc(self) -> None:
+        # 4a. Same generation concurrent first reads succeed without holding _defs_lock during RPCs.
+        both_in_list = threading.Barrier(2, timeout=scaled(5.0))
+        lock_free_in_rpc: List[bool] = []
+        ctrl_ref: List[Optional[Control]] = [None]
+
+        def list_same(req: Any, ctx: Any) -> Any:
+            c_obj = ctrl_ref[0]
+            if c_obj is not None:
+                acquired = c_obj._defs_lock.acquire(blocking=False)
+                if acquired:
+                    c_obj._defs_lock.release()
+                lock_free_in_rpc.append(acquired)
+            both_in_list.wait()
+            return pb.ListPeersReply(
+                peers=[
+                    _peer_info(
+                        "Optional",
+                        incarnation="o-1",
+                        connection_id=50,
+                        schema=[_var("v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+                    )
+                ]
+            )
+
+        def snap_same(req: Any, ctx: Any) -> Any:
+            c_obj = ctrl_ref[0]
+            if c_obj is not None:
+                acquired = c_obj._defs_lock.acquire(blocking=False)
+                if acquired:
+                    c_obj._defs_lock.release()
+                lock_free_in_rpc.append(acquired)
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="Optional",
+                        incarnation="o-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(i=42)]),
+                    )
+                ],
+            )
+
+        srv_same = self._start(run_id="R-c1", list_peers_handler=list_same, snapshot_handler=snap_same)
+        # Fresh Control (not yet Pinged!) with concurrent first reads exercises both _check_lock and _defs_lock.
+        with Control(srv_same.address, run="R-c1") as c:
+            ctrl_ref[0] = c
+            with futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(c.snapshot, ["Optional"])
+                f2 = pool.submit(c.snapshot, ["Optional"])
+                s1, s2 = f1.result(timeout=scaled(5.0)), f2.result(timeout=scaled(5.0))
+            self.assertEqual(srv_same.count("Ping"), 1)
+            self.assertEqual(s1.values["Optional"].values["v"], 42)
+            self.assertEqual(s2.values["Optional"].values["v"], 42)
+            self.assertEqual(s1.peers["Optional"].connection_id, 50)
+            self.assertEqual(s2.peers["Optional"].connection_id, 50)
+            self.assertTrue(all(lock_free_in_rpc) and len(lock_free_in_rpc) >= 4)
+
+        # 4b. Conflicting generation on concurrent first reads: first wins, second raises connection-changed
+        #     without mixing definitions!
+        conflict_barrier = threading.Barrier(2, timeout=scaled(5.0))
+        second_gate = threading.Event()
+        call_no = [0]
+        call_lock = threading.Lock()
+
+        def list_conflict(req: Any, ctx: Any) -> Any:
+            with call_lock:
+                call_no[0] += 1
+                idx = call_no[0]
+            conflict_barrier.wait()
+            if idx == 1:
+                return pb.ListPeersReply(
+                    peers=[
+                        _peer_info(
+                            "Optional",
+                            incarnation="o-1",
+                            connection_id=50,
+                            schema=[_var("v1", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+                        )
+                    ]
+                )
+            # Let thread 1 publish connection_id=50 first, then return conflicting connection_id=51!
+            second_gate.wait(scaled(5.0))
+            return pb.ListPeersReply(
+                peers=[
+                    _peer_info(
+                        "Optional",
+                        incarnation="o-1",
+                        connection_id=51,
+                        schema=[_var("v2", vtype=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_OUTPUT)],
+                    )
+                ]
+            )
+
+        def snap_conflict(req: Any, ctx: Any) -> Any:
+            second_gate.set()
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="Optional",
+                        incarnation="o-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(i=7)]),
+                    )
+                ],
+            )
+
+        srv_conf = self._start(run_id="R-c2", list_peers_handler=list_conflict, snapshot_handler=snap_conflict)
+        with Control(srv_conf.address, run="R-c2") as c:
+            c.ping()
+            with futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(c.snapshot, ["Optional"])
+                f2 = pool.submit(c.snapshot, ["Optional"])
+                outcomes: List[Any] = []
+                for f in (f1, f2):
+                    try:
+                        outcomes.append(("ok", f.result(timeout=scaled(5.0))))
+                    except Exception as exc:
+                        outcomes.append(("err", exc))
+            oks = [val for kind, val in outcomes if kind == "ok"]
+            errs = [val for kind, val in outcomes if kind == "err"]
+            self.assertEqual(len(oks), 1)
+            self.assertEqual(len(errs), 1)
+            self.assertEqual(oks[0].peers["Optional"].connection_id, 50)
+            self.assertEqual(oks[0].values["Optional"].values, {"v1": 7})
+            self.assertIsInstance(errs[0], ControlError)
+            self.assertEqual(errs[0].code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(errs[0].reason, "connection-changed")
+            # Bound definition was NOT corrupted or mixed.
+            self.assertEqual(c._bound_peers["Optional"].connection_id, 50)
+            self.assertEqual([v.name for v in c._bound_peers["Optional"].schema], ["v1"])
+
+    # ------------------------------------------------------------------
+    # Case 5: close() race during concurrent reads and subsequent calls
+    # ------------------------------------------------------------------
+
+    def test_05_close_race_during_concurrent_reads_and_subsequent_calls(self) -> None:
+        in_snapshot = threading.Event()
+        release_server = threading.Event()
+        self.addCleanup(release_server.set)
+
+        def list_peers(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[_peer_info("Engine", incarnation="e-1", connection_id=1)])
+
+        def slow_snapshot(req: Any, ctx: Any) -> Any:
+            in_snapshot.set()
+            done = threading.Event()
+            ctx.add_callback(done.set)
+            while not done.is_set() and not release_server.is_set():
+                done.wait(0.05)
+            return pb.GetSnapshotReply(time=_make_time(), consistent=True, settled=True)
+
+        srv = self._start(run_id="R-close", list_peers_handler=list_peers, snapshot_handler=slow_snapshot)
+        c = Control(srv.address, run="R-close", timeout=scaled(5.0))
+        self.addCleanup(c.close)
+
+        # Complete release check + binding first, then block inside GetSnapshot and race close().
+        c.ping()
+        c._resolve_and_bind_peers(["Engine"], deadline=None, label="setup")
+        reader_exc: List[BaseException] = []
+
+        def _reader() -> None:
+            try:
+                c.snapshot(["Engine"], timeout=scaled(5.0))
+            except BaseException as exc:
+                reader_exc.append(exc)
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        self.assertTrue(in_snapshot.wait(scaled(5.0)), "reader did not enter GetSnapshot")
+
+        # Concurrent idempotent close() calls must not deadlock or raise.
+        with futures.ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(c.close) for _ in range(3)]
+            for f in futs:
+                f.result(timeout=scaled(5.0))
+
+        t.join(scaled(5.0))
+        self.assertFalse(t.is_alive(), "reader deadlocked after close()")
+        self.assertEqual(len(reader_exc), 1)
+        self.assertIsInstance(reader_exc[0], ControlError)
+        self.assertNotIsInstance(reader_exc[0], ValueError)
+        assert isinstance(reader_exc[0], ControlError)
+        self.assertEqual(reader_exc[0].code, grpc.StatusCode.CANCELLED)
+        self.assertEqual(reader_exc[0].reason, "closed")
+
+        # Also verify close() while another thread is blocked inside _check_release Ping never deadlocks.
+        in_ping = threading.Event()
+        release_ping = threading.Event()
+        self.addCleanup(release_ping.set)
+
+        def slow_ping(req: Any, ctx: Any) -> Any:
+            in_ping.set()
+            done = threading.Event()
+            ctx.add_callback(done.set)
+            while not done.is_set() and not release_ping.is_set():
+                done.wait(0.05)
+            return pb.PingReply(
+                text=req.text,
+                server_version="vehicle-sil control v1",
+                vehicle_sil=vehicle_sil_control.__version__,
+                run="R-close-ping",
+            )
+
+        srv_ping = self._start(run_id="R-close-ping", ping_handler=slow_ping)
+        c_ping = Control(srv_ping.address, run="R-close-ping", timeout=scaled(5.0))
+        self.addCleanup(c_ping.close)
+        ping_exc: List[BaseException] = []
+
+        def _ping_reader() -> None:
+            try:
+                c_ping.snapshot(["Engine"], timeout=scaled(5.0))
+            except BaseException as exc:
+                ping_exc.append(exc)
+
+        tp = threading.Thread(target=_ping_reader, daemon=True)
+        tp.start()
+        self.assertTrue(in_ping.wait(scaled(5.0)), "reader did not enter Ping")
+        c_ping.close()
+        tp.join(scaled(5.0))
+        self.assertFalse(tp.is_alive(), "reader deadlocked in Ping after close()")
+        self.assertEqual(len(ping_exc), 1)
+        self.assertIsInstance(ping_exc[0], ControlError)
+        assert isinstance(ping_exc[0], ControlError)
+        self.assertEqual(ping_exc[0].code, grpc.StatusCode.CANCELLED)
+        self.assertEqual(ping_exc[0].reason, "closed")
+
+        # Subsequent calls fail cleanly with ControlError (never raw ValueError) and issue 0 RPCs.
+        srv.clear_log()
+        for call in (
+            lambda: c.snapshot(["Engine"]),
+            lambda: c.values("Engine"),
+            lambda: c.peers(),
+            lambda: c.ping(),
+            lambda: c.sim.time(),
+            lambda: list(c.watch(timeout=1.0)),
+        ):
+            with self.assertRaises(ControlError) as ctx_err:
+                call()
+            self.assertEqual(ctx_err.exception.code, grpc.StatusCode.CANCELLED)
+            self.assertEqual(ctx_err.exception.reason, "closed")
+        self.assertEqual(srv.rpc_log, [])
+
+    # ------------------------------------------------------------------
+    # Case 6: Same-address successor Run rejection (run-changed)
+    # ------------------------------------------------------------------
+
+    def test_06_same_address_successor_run_rejected(self) -> None:
+        def list_peers(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[_peer_info("Engine", incarnation="e-1", connection_id=1)])
+
+        def snapshot(req: Any, ctx: Any) -> Any:
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="Engine",
+                        incarnation="e-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(
+                            time_ns=10_000_000,
+                            sequence=1,
+                            values=[pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=0)],
+                        ),
+                    )
+                ],
+            )
+
+        srv = self._start(run_id="R-1", list_peers_handler=list_peers, snapshot_handler=snapshot)
+        with Control(srv.address, run="R-1") as c:
+            snap = c.snapshot(["Engine"])
+            self.assertEqual(snap.run, "R-1")
+
+            # Same address now serves successor Run "R-2".
+            srv.run_id = "R-2"
+            with self.assertRaises(ControlError) as snap_err:
+                c.snapshot(["Engine"])
+            self.assertEqual(snap_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(snap_err.exception.reason, "run-changed")
+
+            with self.assertRaises(ControlError) as vals_err:
+                c.values("Engine")
+            self.assertEqual(vals_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(vals_err.exception.reason, "run-changed")
+
+        # Fresh Control bound to old run R-1 is rejected at Ping before ListPeers/GetSnapshot.
+        srv.clear_log()
+        with Control(srv.address, run="R-1") as stale:
+            with self.assertRaises(ControlError) as ping_err:
+                stale.snapshot(["Engine"])
+            self.assertEqual(ping_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(ping_err.exception.reason, "run-changed")
+        self.assertEqual(srv.rpc_log, ["Ping"])
+
+    # ------------------------------------------------------------------
+    # Case 7: incarnation mismatch & connection_id mismatch rejection (no silent rebind)
+    # ------------------------------------------------------------------
+
+    def test_07_incarnation_and_connection_id_mismatch_no_silent_rebind(self) -> None:
+        engine_conn = [10]
+        snap_inc = ["e-1"]
+        val_inc = ["e-1"]
+
+        def list_peers(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(
+                peers=[
+                    _peer_info("Engine", incarnation="e-1", connection_id=engine_conn[0]),
+                    _peer_info(
+                        "Optional",
+                        incarnation="o-1",
+                        connection_id=20,
+                        schema=[_var("opt.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+                    ),
+                ]
+            )
+
+        def snapshot(req: Any, ctx: Any) -> Any:
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="Engine",
+                        incarnation=snap_inc[0],
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(
+                            time_ns=10_000_000,
+                            sequence=1,
+                            values=[pb.Value(b=True), pb.Value(d=10.0), pb.Value(i=0)],
+                        ),
+                    )
+                ],
+            )
+
+        def get_values(req: Any, ctx: Any) -> Any:
+            return pb.GetValuesReply(
+                has_values=True,
+                incarnation=val_inc[0],
+                snapshot=pb.Snapshot(
+                    time_ns=10_000_000,
+                    sequence=1,
+                    values=[pb.Value(b=True), pb.Value(d=10.0), pb.Value(i=0)],
+                ),
+            )
+
+        srv = self._start(
+            run_id="R-gen",
+            list_peers_handler=list_peers,
+            snapshot_handler=snapshot,
+            values_handler=get_values,
+        )
+        with Control(srv.address, run="R-gen") as c:
+            # Initial binding of Engine (inc="e-1", conn=10).
+            snap = c.snapshot(["Engine"])
+            self.assertEqual(snap.peers["Engine"].connection_id, 10)
+
+            # 7a. Incarnation mismatch in GetSnapshot -> raises incarnation-changed, 0 ListPeers!
+            srv.clear_log()
+            snap_inc[0] = "e-2"
+            with self.assertRaises(ControlError) as inc_err:
+                c.snapshot(["Engine"])
+            self.assertEqual(inc_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(inc_err.exception.reason, "incarnation-changed")
+            self.assertEqual(srv.rpc_log, ["GetSnapshot"])
+            self.assertEqual(c._bound_peers["Engine"].incarnation, "e-1")
+
+            # 7b. Incarnation mismatch in GetValues -> raises incarnation-changed, no 3-retry silent rebind!
+            srv.clear_log()
+            val_inc[0] = "e-2"
+            with self.assertRaises(ControlError) as vinc_err:
+                c.values("Engine")
+            self.assertEqual(vinc_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(vinc_err.exception.reason, "incarnation-changed")
+            self.assertEqual(srv.rpc_log, ["GetValues"])
+
+            # 7c. Same-incarnation connection_id change detected on ListPeers -> raises connection-changed,
+            #     never silently rebinds Engine!
+            engine_conn[0] = 11
+            with self.assertRaises(ControlError) as conn_err:
+                c.snapshot(["Optional"])
+            self.assertEqual(conn_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(conn_err.exception.reason, "connection-changed")
+            self.assertEqual(c._bound_peers["Engine"].connection_id, 10)
+            self.assertNotIn("Optional", c._bound_peers)
+
+    # ------------------------------------------------------------------
+    # Cases 8 & 9: Wrong value type/unset/non-finite/length mismatch/target mismatch,
+    #              including corrupt values hidden by builtin=False or CLI --var!
+    # ------------------------------------------------------------------
+
+    def test_08_09_strict_value_validation_including_hidden_builtin_and_cli_var(self) -> None:
+        schema = [
+            _var("ecu.connected", vtype=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_OUTPUT, builtin=True),
+            _var("peer.speed", vtype=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_OUTPUT, builtin=True),
+            _var("engine.rpm", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT, builtin=False),
+            _var("engine.throttle", vtype=pb.VALUE_TYPE_REAL, causality=pb.CAUSALITY_INPUT, builtin=False),
+            _var(
+                "engine.mode",
+                vtype=pb.VALUE_TYPE_ENUM,
+                causality=pb.CAUSALITY_INPUT,
+                items=[("off", 0), ("drive", 1)],
+                builtin=False,
+            ),
+        ]
+        good_vals = [pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=1200), pb.Value(d=50.0), pb.Value(i=1)]
+        current_vals: List[Any] = [list(good_vals)]
+        current_reply_override: List[Optional[Callable[[Any], Any]]] = [None]
+
+        def list_peers(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(
+                peers=[_peer_info("Engine", incarnation="e-1", connection_id=5, schema=schema)]
+            )
+
+        def snapshot(req: Any, ctx: Any) -> Any:
+            if current_reply_override[0] is not None:
+                return current_reply_override[0](req)
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[
+                    pb.PeerValues(
+                        peer="Engine",
+                        incarnation="e-1",
+                        connected=True,
+                        virtual_time=True,
+                        settled=True,
+                        snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=current_vals[0]),
+                    )
+                ],
+            )
+
+        def get_values(req: Any, ctx: Any) -> Any:
+            return pb.GetValuesReply(
+                has_values=True,
+                incarnation="e-1",
+                snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=current_vals[0]),
+            )
+
+        srv = self._start(
+            run_id="R-val",
+            list_peers_handler=list_peers,
+            snapshot_handler=snapshot,
+            values_handler=get_values,
+        )
+
+        bad_cases = [
+            ("length_too_short", good_vals[:-1]),
+            ("length_too_long", good_vals + [pb.Value(i=0)]),
+            ("unset_bool_builtin", [pb.Value(), pb.Value(d=1.0), pb.Value(i=1200), pb.Value(d=50.0), pb.Value(i=1)]),
+            ("wrong_oneof_bool_builtin", [pb.Value(i=1), pb.Value(d=1.0), pb.Value(i=1200), pb.Value(d=50.0), pb.Value(i=1)]),
+            ("wrong_oneof_real_builtin", [pb.Value(b=True), pb.Value(i=1), pb.Value(i=1200), pb.Value(d=50.0), pb.Value(i=1)]),
+            ("nan_real_builtin", [pb.Value(b=True), pb.Value(d=math.nan), pb.Value(i=1200), pb.Value(d=50.0), pb.Value(i=1)]),
+            ("inf_real_app", [pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=1200), pb.Value(d=math.inf), pb.Value(i=1)]),
+            ("wrong_oneof_int_app", [pb.Value(b=True), pb.Value(d=1.0), pb.Value(d=1200.0), pb.Value(d=50.0), pb.Value(i=1)]),
+            ("wrong_oneof_enum_app", [pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=1200), pb.Value(d=50.0), pb.Value(b=True)]),
+            ("unset_enum_app", [pb.Value(b=True), pb.Value(d=1.0), pb.Value(i=1200), pb.Value(d=50.0), pb.Value()]),
+        ]
+
+        with Control(srv.address, run="R-val") as c:
+            # Good baseline succeeds.
+            self.assertEqual(c.snapshot(["Engine"], builtin=False).values["Engine"].values["engine.rpm"], 1200)
+
+            for label, bad_seq in bad_cases:
+                with self.subTest(case=label):
+                    current_vals[0] = bad_seq
+                    # Rejected even with builtin=False!
+                    with self.assertRaises(ControlError) as s_err:
+                        c.snapshot(["Engine"], builtin=False)
+                    self.assertEqual(s_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(s_err.exception.reason, "invalid-snapshot")
+
+                    with self.assertRaises(ControlError) as v_err:
+                        c.values("Engine", builtin=False)
+                    self.assertEqual(v_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(v_err.exception.reason, "invalid-snapshot")
+
+            # Case 9: Corrupt hidden builtin value AND corrupt unselected app value still fail CLI `--var`!
+            for label, bad_seq in (
+                ("hidden_builtin", [pb.Value(i=999), pb.Value(d=1.0), pb.Value(i=1200), pb.Value(d=50.0), pb.Value(i=1)]),
+                ("unselected_app", [pb.Value(b=True), pb.Value(d=1.0), pb.Value(b=False), pb.Value(d=50.0), pb.Value(i=1)]),
+            ):
+                with self.subTest(cli_hidden=label):
+                    current_vals[0] = bad_seq
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        rc = cli_main([
+                            "--server", srv.address, "--run", "R-val",
+                            "snapshot", "Engine", "--no-builtin", "--var", "engine.throttle", "--json",
+                        ])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out_buf.getvalue(), "")
+                    self.assertIn("FAILED_PRECONDITION", err_buf.getvalue())
+
+            # Target peer anomalies: empty name, duplicate peer, missing peer, unexpected extra peer.
+            current_vals[0] = list(good_vals)
+            for label, rows in (
+                ("empty_peer_name", [pb.PeerValues(peer="", connected=False)]),
+                (
+                    "duplicate_peer",
+                    [
+                        pb.PeerValues(peer="Engine", incarnation="e-1", connected=True, virtual_time=True),
+                        pb.PeerValues(peer="Engine", incarnation="e-1", connected=True, virtual_time=True),
+                    ],
+                ),
+                ("missing_requested_peer", []),
+                (
+                    "unexpected_extra_peer",
+                    [
+                        pb.PeerValues(peer="Engine", incarnation="e-1", connected=True, virtual_time=True),
+                        pb.PeerValues(peer="Extra", incarnation="", connected=False, virtual_time=False),
+                    ],
+                ),
+            ):
+                with self.subTest(target_case=label):
+                    current_reply_override[0] = lambda req, r=rows: pb.GetSnapshotReply(
+                        time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                        consistent=True,
+                        settled=True,
+                        values=r,
+                    )
+                    with self.assertRaises(ControlError) as t_err:
+                        c.snapshot(["Engine"])
+                    self.assertEqual(t_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(t_err.exception.reason, "invalid-snapshot")
+
+    # ------------------------------------------------------------------
+    # Case 10: Availability contract (undeclared -> active, explicit inactive doesn't block writes,
+    #          missing/wrong-length/invalid enum error, disconnected -> {})
+    # ------------------------------------------------------------------
+
+    def test_10_availability_contract_and_writes_allowed_when_inactive(self) -> None:
+        undeclared_peer = _peer_info(
+            "Plain",
+            incarnation="p-1",
+            connection_id=1,
+            schema=[
+                _var("ecu.connected", vtype=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_OUTPUT, builtin=True),
+                _var("plain.x", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_INPUT),
+            ],
+        )
+        declared_peer = _peer_info(
+            "Aux",
+            incarnation="a-1",
+            connection_id=2,
+            schema=[
+                _var("ecu.connected", vtype=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_OUTPUT, builtin=True),
+                _var(
+                    "aux.valve",
+                    vtype=pb.VALUE_TYPE_REAL,
+                    causality=pb.CAUSALITY_INPUT,
+                    availability=pb.AVAILABILITY_UNKNOWN,
+                ),
+                _var(
+                    "aux.temp",
+                    vtype=pb.VALUE_TYPE_REAL,
+                    causality=pb.CAUSALITY_OUTPUT,
+                    availability=pb.AVAILABILITY_INACTIVE,
+                ),
+            ],
+        )
+        disc_peer = _peer_info(
+            "Disc",
+            incarnation="d-1",
+            connection_id=3,
+            connected=False,
+            schema=[_var("disc.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+
+        aux_avail = [pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_INACTIVE, pb.AVAILABILITY_UNKNOWN]
+        plain_avail: List[int] = []
+        disc_connected = [False]
+        disc_include_snap = [False]
+        disc_avail: List[int] = []
+
+        def list_peers(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[undeclared_peer, declared_peer, disc_peer])
+
+        def snapshot(req: Any, ctx: Any) -> Any:
+            rows = {
+                "Plain": pb.PeerValues(
+                    peer="Plain",
+                    incarnation="p-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    availability=list(plain_avail),
+                    snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(b=True), pb.Value(i=5)]),
+                ),
+                "Aux": pb.PeerValues(
+                    peer="Aux",
+                    incarnation="a-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    availability=list(aux_avail),
+                    snapshot=pb.Snapshot(
+                        time_ns=10_000_000,
+                        sequence=1,
+                        values=[pb.Value(b=True), pb.Value(d=12.5), pb.Value(d=80.0)],
+                    ),
+                ),
+                "Disc": pb.PeerValues(
+                    peer="Disc",
+                    incarnation="d-1",
+                    connected=disc_connected[0],
+                    virtual_time=True,
+                    settled=True,
+                    availability=list(disc_avail),
+                    **(
+                        {"snapshot": pb.Snapshot(time_ns=10_000_000, sequence=1, values=[pb.Value(i=1)])}
+                        if disc_include_snap[0]
+                        else {}
+                    ),
+                ),
+            }
+            names = list(req.peers) if req.peers else ["Plain", "Aux", "Disc"]
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[rows[n] for n in names],
+            )
+
+        srv = self._start(run_id="R-av", list_peers_handler=list_peers, snapshot_handler=snapshot)
+        with Control(srv.address, run="R-av") as c:
+            # Variable.availability parsed on peers().
+            peers_by_name = {p.participant: p for p in c.peers()}
+            self.assertEqual([v.availability for v in peers_by_name["Plain"].schema], [None, None])
+            self.assertEqual([v.availability for v in peers_by_name["Aux"].schema], [None, "unknown", "inactive"])
+
+            # Undeclared -> all active; explicit inactive/unknown preserved; disconnected -> {}.
+            snap = c.snapshot(["Plain", "Aux", "Disc"])
+            self.assertEqual(snap.peers["Plain"].availability, {"ecu.connected": "active", "plain.x": "active"})
+            self.assertEqual(
+                snap.peers["Aux"].availability,
+                {"ecu.connected": "active", "aux.valve": "inactive", "aux.temp": "unknown"},
+            )
+            self.assertEqual(snap.peers["Disc"].availability, {})
+            self.assertIsNone(snap.peers["Disc"].values)
+            self.assertNotIn("Disc", snap.values)
+
+            # builtin=False filters availability consistently after full validation.
+            snap_nb = c.snapshot(["Plain", "Aux"], builtin=False)
+            self.assertEqual(snap_nb.peers["Plain"].availability, {"plain.x": "active"})
+            self.assertEqual(snap_nb.peers["Aux"].availability, {"aux.valve": "inactive", "aux.temp": "unknown"})
+
+            # Inactive variable NEVER blocks writes!
+            seq = c.write({"Aux": {"aux.valve": 99.0}})
+            self.assertEqual(seq, 1)
+            self.assertEqual(len(srv.write_requests), 1)
+
+            # Declared availability with missing (empty) wire array -> diagnostic ControlError!
+            aux_avail[:] = []
+            with self.assertRaises(ControlError) as miss_err:
+                c.snapshot(["Aux"])
+            self.assertEqual(miss_err.exception.reason, "invalid-snapshot")
+
+            # Declared availability with wrong length -> diagnostic ControlError!
+            aux_avail[:] = [pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_INACTIVE]
+            with self.assertRaises(ControlError) as len_err:
+                c.snapshot(["Aux"])
+            self.assertEqual(len_err.exception.reason, "invalid-snapshot")
+
+            # Invalid availability enum inside hidden builtin=True slot -> STILL rejected with builtin=False!
+            aux_avail[:] = [pb.AVAILABILITY_UNSPECIFIED, pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_ACTIVE]
+            with self.assertRaises(ControlError) as enum_err:
+                c.snapshot(["Aux"], builtin=False)
+            self.assertEqual(enum_err.exception.reason, "invalid-snapshot")
+            aux_avail[:] = [pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_INACTIVE, pb.AVAILABILITY_UNKNOWN]
+
+            # Undeclared peer with non-empty wrong-length wire availability -> diagnostic ControlError!
+            plain_avail[:] = [pb.AVAILABILITY_ACTIVE]
+            with self.assertRaises(ControlError) as plen_err:
+                c.snapshot(["Plain"])
+            self.assertEqual(plen_err.exception.reason, "invalid-snapshot")
+            plain_avail[:] = []
+
+            # Disconnected peer carrying snapshot or availability -> rejected!
+            disc_include_snap[0] = True
+            with self.assertRaises(ControlError) as ds_err:
+                c.snapshot(["Disc"])
+            self.assertEqual(ds_err.exception.reason, "invalid-snapshot")
+            disc_include_snap[0] = False
+
+            disc_avail[:] = [pb.AVAILABILITY_ACTIVE]
+            with self.assertRaises(ControlError) as da_err:
+                c.snapshot(["Disc"])
+            self.assertEqual(da_err.exception.reason, "invalid-snapshot")
+            disc_avail[:] = []
+
+        # Invalid VariableInfo.availability enum in ListPeers is rejected during binding.
+        bad_schema_peer = _peer_info(
+            "BadAvail",
+            incarnation="ba-1",
+            connection_id=9,
+            schema=[_var("bad.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT, availability=99)],
+        )
+        srv_bad_av = self._start(
+            run_id="R-bad-av",
+            list_peers_handler=lambda req, ctx: pb.ListPeersReply(peers=[bad_schema_peer]),
+        )
+        with Control(srv_bad_av.address, run="R-bad-av") as c_bad:
+            with self.assertRaises(ControlError) as bad_av_err:
+                c_bad.snapshot(["BadAvail"])
+            self.assertEqual(bad_av_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(bad_av_err.exception.reason, "invalid-peer")
+
+    # ------------------------------------------------------------------
+    # Case 11: Zero samples vs zero declared variables (schema == ()) vs unbound definition
+    # ------------------------------------------------------------------
+
+    def test_11_zero_samples_vs_zero_declared_variables_vs_unbound(self) -> None:
+        unsampled_peer = _peer_info(
+            "Unsampled",
+            incarnation="u-1",
+            connection_id=1,
+            schema=[_var("u.sig", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        zero_vars_peer = _peer_info("ZeroVars", incarnation="z-1", connection_id=2, schema=[])
+        zero_vars_sampled = [False]
+        zero_vars_corrupt = [False]
+        ghost_mode = [False]
+
+        def list_peers(req: Any, ctx: Any) -> Any:
+            return pb.ListPeersReply(peers=[unsampled_peer, zero_vars_peer])
+
+        def snapshot(req: Any, ctx: Any) -> Any:
+            if ghost_mode[0]:
+                return pb.GetSnapshotReply(
+                    time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                    consistent=True,
+                    settled=True,
+                    values=[
+                        pb.PeerValues(
+                            peer="Ghost",
+                            incarnation="g-1",
+                            connected=True,
+                            virtual_time=True,
+                            settled=True,
+                            snapshot=pb.Snapshot(time_ns=10_000_000, sequence=1, values=[]),
+                        )
+                    ],
+                )
+            rows = {
+                "Unsampled": pb.PeerValues(
+                    peer="Unsampled",
+                    incarnation="u-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                ),
+                "ZeroVars": pb.PeerValues(
+                    peer="ZeroVars",
+                    incarnation="z-1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    **(
+                        {
+                            "snapshot": pb.Snapshot(
+                                time_ns=10_000_000,
+                                sequence=1,
+                                values=[pb.Value(i=0)] if zero_vars_corrupt[0] else [],
+                            )
+                        }
+                        if zero_vars_sampled[0]
+                        else {}
+                    ),
+                ),
+            }
+            names = list(req.peers) if req.peers else ["Unsampled", "ZeroVars"]
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=10_000_000),
+                consistent=True,
+                settled=True,
+                values=[rows[n] for n in names],
+            )
+
+        srv = self._start(run_id="R-zero", list_peers_handler=list_peers, snapshot_handler=snapshot)
+        with Control(srv.address, run="R-zero") as c:
+            # 11a. Zero samples: never fabricates 0; omitted from values, present in peers with availability.
+            snap = c.snapshot(["Unsampled", "ZeroVars"])
+            self.assertNotIn("Unsampled", snap.values)
+            self.assertIsNone(snap.peers["Unsampled"].values)
+            self.assertTrue(snap.peers["Unsampled"].connected)
+            self.assertEqual(snap.peers["Unsampled"].connection_id, 1)
+            self.assertEqual(snap.peers["Unsampled"].availability, {"u.sig": "active"})
+
+            # 11b. Zero declared variables (schema == ()): unsampled vs sampled empty dict vs corrupt non-empty.
+            self.assertNotIn("ZeroVars", snap.values)
+            self.assertEqual(snap.peers["ZeroVars"].availability, {})
+            self.assertEqual(snap.peers["ZeroVars"].connection_id, 2)
+
+            zero_vars_sampled[0] = True
+            snap_z = c.snapshot(["ZeroVars"])
+            self.assertIn("ZeroVars", snap_z.values)
+            self.assertEqual(snap_z.values["ZeroVars"].values, {})
+            self.assertEqual(snap_z.values["ZeroVars"].sequence, 1)
+            self.assertEqual(snap_z.peers["ZeroVars"].availability, {})
+
+            zero_vars_corrupt[0] = True
+            with self.assertRaises(ControlError) as z_err:
+                c.snapshot(["ZeroVars"])
+            self.assertEqual(z_err.exception.reason, "invalid-snapshot")
+            zero_vars_corrupt[0] = False
+
+            # 11c. Unbound definition (agent evidence in GetSnapshot, missing from ListPeers) -> unbound-peer!
+            ghost_mode[0] = True
+            with self.assertRaises(ControlError) as g_err:
+                c.snapshot(["Ghost"])
+            self.assertEqual(g_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(g_err.exception.reason, "unbound-peer")
+
+    # ------------------------------------------------------------------
+    # Cases 12, 13, 14: 30ms paused / 20ms ECU sample / settled=True,
+    #                   immediate vs settle=True + single monotonic deadline,
+    #                   and SDK <-> CLI --json snapshot parity (0 extra ListPeers!)
+    # ------------------------------------------------------------------
+
+    def test_12_13_14_time_contract_deadline_and_sdk_cli_parity(self) -> None:
+        hyd_peer = _peer_info(
+            "Hyd",
+            incarnation="s1",
+            connection_id=18,
+            step_ns=20_000_000,
+            sample_period_ns=20_000_000,
+            schema=[
+                _var("ecu.connected", vtype=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_OUTPUT, builtin=True),
+                _var("pressure", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT),
+                _var(
+                    "valve",
+                    vtype=pb.VALUE_TYPE_ENUM,
+                    causality=pb.CAUSALITY_INPUT,
+                    items=[("closed", 0), ("open", 1)],
+                    availability=pb.AVAILABILITY_ACTIVE,
+                ),
+            ],
+        )
+        idle_peer = _peer_info(
+            "Idle",
+            incarnation="i1",
+            connection_id=19,
+            schema=[_var("idle.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+        disc_peer = _peer_info(
+            "Offline",
+            incarnation="off1",
+            connection_id=20,
+            connected=False,
+            schema=[_var("off.v", vtype=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)],
+        )
+
+        ping_delay = [0.0]
+        list_delay = [0.0]
+
+        def ping_h(req: Any, ctx: Any) -> Any:
+            if ping_delay[0] > 0:
+                time.sleep(ping_delay[0])
+            return pb.PingReply(
+                text=req.text,
+                server_version="vehicle-sil control v1",
+                vehicle_sil=vehicle_sil_control.__version__,
+                run="R17",
+            )
+
+        def list_peers(req: Any, ctx: Any) -> Any:
+            if list_delay[0] > 0:
+                time.sleep(list_delay[0])
+            return pb.ListPeersReply(peers=[hyd_peer, idle_peer, disc_peer])
+
+        def snapshot(req: Any, ctx: Any) -> Any:
+            rows = {
+                "Hyd": pb.PeerValues(
+                    peer="Hyd",
+                    incarnation="s1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                    availability=[pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_ACTIVE, pb.AVAILABILITY_INACTIVE],
+                    snapshot=pb.Snapshot(
+                        time_ns=20_000_000,
+                        sequence=3,
+                        values=[pb.Value(b=True), pb.Value(i=100), pb.Value(i=1)],
+                    ),
+                ),
+                "Idle": pb.PeerValues(
+                    peer="Idle",
+                    incarnation="i1",
+                    connected=True,
+                    virtual_time=True,
+                    settled=True,
+                ),
+                "Offline": pb.PeerValues(
+                    peer="Offline",
+                    incarnation="off1",
+                    connected=False,
+                    virtual_time=True,
+                    settled=True,
+                ),
+            }
+            names = list(req.peers) if req.peers else ["Hyd", "Idle", "Offline"]
+            return pb.GetSnapshotReply(
+                time=_make_time(running=True, paused=True, now_ns=30_000_000, time_epoch=8),
+                consistent=True,
+                settled=True,
+                values=[rows[n] for n in names],
+            )
+
+        srv = self._start(
+            run_id="R17",
+            ping_handler=ping_h,
+            list_peers_handler=list_peers,
+            snapshot_handler=snapshot,
+        )
+
+        # Case 12 & 13: SDK immediate vs settle=True + 30ms paused / 20ms sample fidelity.
+        with Control(srv.address, run="R17") as c:
+            snap_imm = c.snapshot(["Hyd", "Idle", "Offline"])
+            self.assertEqual(srv.snapshot_requests[-1][1], 0)
+            self.assertEqual(snap_imm.run, "R17")
+            self.assertEqual(snap_imm.time.now, ms(30))
+            self.assertEqual(snap_imm.time.time_epoch, 8)
+            self.assertTrue(snap_imm.consistent and snap_imm.settled)
+            # Sample timestamp stays 20 ms — NEVER conflated with paused time 30 ms!
+            self.assertEqual(snap_imm.values["Hyd"].time, ms(20))
+            self.assertEqual(snap_imm.values["Hyd"].sequence, 3)
+            self.assertEqual(snap_imm.values["Hyd"].values["pressure"], 100)
+            self.assertEqual(snap_imm.values["Hyd"].text("valve"), "open")
+            self.assertEqual(snap_imm.peers["Hyd"].connection_id, 18)
+            self.assertEqual(
+                snap_imm.peers["Hyd"].availability,
+                {"ecu.connected": "active", "pressure": "active", "valve": "inactive"},
+            )
+            self.assertNotIn("Idle", snap_imm.values)
+            self.assertIsNone(snap_imm.peers["Idle"].values)
+            self.assertEqual(snap_imm.peers["Idle"].availability, {"idle.v": "active"})
+            self.assertNotIn("Offline", snap_imm.values)
+            self.assertEqual(snap_imm.peers["Offline"].availability, {})
+
+            # settle=True sends positive settle_timeout_ms and NO +5.0 gRPC timeout inflation!
+            srv.clear_log()
+            c.snapshot(["Hyd"], settle=True, timeout=1.2)
+            _, settle_ms, grpc_rem = srv.snapshot_requests[-1]
+            self.assertGreater(settle_ms, 0)
+            self.assertLessEqual(settle_ms, 1200)
+            self.assertLessEqual(grpc_rem, 1.25)
+
+        # Case 13 (deadline propagation): slow Ping + slow ListPeers reduce remaining budget for GetSnapshot.
+        ping_delay[0] = 0.15
+        list_delay[0] = 0.15
+        srv.clear_log()
+        with Control(srv.address, run="R17") as c_budget:
+            c_budget.snapshot(["Hyd"], settle=True, timeout=0.9)
+            _, settle_ms, grpc_rem = srv.snapshot_requests[-1]
+            # 0.30 s was spent in Ping + ListPeers, so GetSnapshot gets <= ~0.65 s (not fresh 0.9 s or 5.9 s).
+            self.assertLess(settle_ms, 700)
+            self.assertLess(grpc_rem, 0.70)
+
+        # Exhausted deadline in Ping/ListPeers raises DEADLINE_EXCEEDED without calling GetSnapshot.
+        srv.clear_log()
+        with Control(srv.address, run="R17") as c_expired:
+            with self.assertRaises(ControlError) as exp_err:
+                c_expired.snapshot(["Hyd"], settle=True, timeout=0.2)
+            self.assertEqual(exp_err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+        self.assertEqual(srv.count("GetSnapshot"), 0)
+
+        ping_delay[0] = 0.0
+        list_delay[0] = 0.0
+
+        # Case 14: CLI --json snapshot parity with SDK + --var validation with 0 extra ListPeers!
+        srv.clear_log()
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = cli_main([
+                "--server", srv.address, "--run", "R17", "--json",
+                "snapshot", "Hyd", "Idle", "Offline", "--var", "pressure", "--var", "valve",
+            ])
+        self.assertEqual(rc, 0, err_buf.getvalue())
+        # Exactly 1 Ping + 1 ListPeers (pre-binding) + 1 GetSnapshot — ZERO post-snapshot c.peers() RPC!
+        self.assertEqual(srv.rpc_log, ["Ping", "ListPeers", "GetSnapshot"])
+        self.assertEqual(srv.snapshot_requests[-1][1], 0)  # immediate by default
+
+        doc = json.loads(out_buf.getvalue())
+        self.assertEqual(doc["run"], "R17")
+        self.assertEqual(doc["time"]["now_ns"], 30_000_000)
+        self.assertEqual(doc["time"]["time_epoch"], 8)
+        self.assertTrue(doc["time"]["paused"])
+        self.assertTrue(doc["consistent"])
+        self.assertTrue(doc["settled"])
+        self.assertEqual(
+            doc["values"]["Hyd"],
+            {
+                "peer": "Hyd",
+                "incarnation": "s1",
+                "time_ns": 20_000_000,
+                "time_ms": 20.0,
+                "sequence": 3,
+                "values": {"pressure": 100, "valve": 1},
+                "text": {"valve": "open"},
+            },
+        )
+        self.assertNotIn("Idle", doc["values"])
+        self.assertNotIn("Offline", doc["values"])
+        self.assertEqual(
+            doc["peers"]["Hyd"],
+            {
+                "connected": True,
+                "incarnation": "s1",
+                "connection_id": 18,
+                "virtual_time": True,
+                "settled": True,
+                "sample_ns": 20_000_000,
+                "sequence": 3,
+                "availability": {"pressure": "active", "valve": "inactive"},
+            },
+        )
+        self.assertEqual(
+            doc["peers"]["Idle"],
+            {
+                "connected": True,
+                "incarnation": "i1",
+                "connection_id": 19,
+                "virtual_time": True,
+                "settled": True,
+                "sample_ns": None,
+                "sequence": None,
+                "availability": {},
+            },
+        )
+        self.assertEqual(
+            doc["peers"]["Offline"],
+            {
+                "connected": False,
+                "incarnation": "off1",
+                "connection_id": 20,
+                "virtual_time": True,
+                "settled": True,
+                "sample_ns": None,
+                "sequence": None,
+                "availability": {},
+            },
+        )
+
+        # CLI --settle sends settle_timeout_ms > 0.
+        srv.clear_log()
+        out_s, err_s = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_s), contextlib.redirect_stderr(err_s):
+            rc_s = cli_main(["--server", srv.address, "--run", "R17", "snapshot", "Hyd", "--settle", "--json"])
+        self.assertEqual(rc_s, 0, err_s.getvalue())
+        self.assertEqual(srv.rpc_log, ["Ping", "ListPeers", "GetSnapshot"])
+        self.assertGreater(srv.snapshot_requests[-1][1], 0)
+
+        # CLI --var validation for disconnected/unsampled/builtin vars uses zero extra ListPeers and rejects unknown vars.
+        srv.clear_log()
+        out_u, err_u = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_u), contextlib.redirect_stderr(err_u):
+            rc_u = cli_main([
+                "--server", srv.address, "--run", "R17",
+                "snapshot", "Hyd", "--no-builtin", "--var", "ecu.connected", "--json",
+            ])
+        self.assertEqual(rc_u, 0, err_u.getvalue())
+        self.assertEqual(srv.rpc_log, ["Ping", "ListPeers", "GetSnapshot"])
+        self.assertEqual(json.loads(out_u.getvalue())["values"]["Hyd"]["values"], {})
+
+        srv.clear_log()
+        out_bad, err_bad = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_bad), contextlib.redirect_stderr(err_bad):
+            rc_bad = cli_main(["--server", srv.address, "--run", "R17", "snapshot", "Hyd", "--var", "no.such"])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("unknown variable", err_bad.getvalue())
+        self.assertEqual(srv.rpc_log, ["Ping", "ListPeers", "GetSnapshot"])
+
+
+if __name__ == "__main__":
+    unittest.main()

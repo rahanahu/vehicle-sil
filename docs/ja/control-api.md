@@ -798,6 +798,7 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 |---|---|
 | `builtin` | vehicle-sil が付けた変数か（真）、アプリケーションが宣言した変数か（偽）です。 |
 | `source` | 設定ファイルの対応表（`participants[].variables`）が適用されている変数の、実行ファイルでの名前です（適用されていなければ空）。 |
+| `availability` | 変数が利用状態を申告する場合の初期宣言状態（`"unknown"`・`"active"`・`"inactive"`）。未申告（接続中は常に `"active"`）のときは `None` です。 |
 
 - `builtin` は、Server が名前で決めます（名前が `ecu.`、`peer.`、`j1939.`、`can.`、`lin.`、`eth.` で始まれば真）。アプリケーションが `j1939.` で始まる名前の変数を宣言すると、それも真になります。
 
@@ -857,7 +858,14 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
     print(snap.time.now, snap.values["Engine"].values["engine.speed"])
 ```
 
-`snapshot(peers=(), builtin=True, *, settle=False, timeout=None)`（gRPC の `GetSnapshot`）は、時間の状態（`sim.time()` と同じ `TimeState`、`time_step` を含む）、Peer ごとの最新のライブ値（`Snapshot.values`、`values()` と同じ `Values`。列挙名逆引きの `Values.text()` も利用可能）、Peer ごとの生存メタデータ（`Snapshot.peers`、要求した各 Peer の `PeerSnapshot(peer, incarnation, connected, virtual_time, values)`）、および `consistent` / `settled` を、Server が 1 回で読んで返します。`builtin=False` を渡すとアプリケーション宣言変数のみ（`not v.builtin`）に絞れます。実行間の決定性を比較する場合は `builtin=True` のまま、壁時計の 2 変数（`peer.speed` と `peer.app_time_max_us`）だけ除外してください。Server は、時間の状態を先に読み、その後で全 Peer の値を同じ瞬間に読みます。
+`snapshot(peers=(), builtin=True, *, settle=False, timeout=None)`（gRPC の `GetSnapshot`）は `Snapshot(time, values, consistent, settled, peers, run)` を返します。対象 Run ID（`Snapshot.run`）、時間の状態（`sim.time()` と同じ `TimeState`、`time_step`・`holding`・`time_epoch` を含む）、採取済み Peer ごとの最新のライブ値（`Snapshot.values`、`values()` と同じ `Values`。列挙名逆引きの `Values.text()` も利用可能）、Peer ごとの生存・利用状態メタデータ（`Snapshot.peers`、各 Peer の `PeerSnapshot(peer, incarnation, connected, virtual_time, values, settled, availability, connection_id)`）、および `consistent` / `settled` を、Server が 1 回で読んで返します。`builtin=False` を渡すと `Values.values` と `PeerSnapshot.availability` をアプリケーション宣言変数のみ（`not v.builtin`）に絞れます。実行間の決定性を比較する場合は `builtin=True` のまま、壁時計の 2 変数（`peer.speed` と `peer.app_time_max_us`）だけ除外してください。Server は、時間の状態を先に読み、その後で全 Peer の値を同じ瞬間に読みます。
+
+定義束縛・検証・期限の契約:
+
+- **定義束縛（定常読取りでは `ListPeers` 0 回）:** `Control` は Run 内で各 Peer の不変定義 `(peer, incarnation, connection_id, schema)` を一度だけ束縛し、`run.control()` で準備済みの `prepared_peers` を引き継いで初回・定常とも `ListPeers` 0 回で読み取ります。未解決の任意（optional）ECU の初回観測時は `GetSnapshot` より先に `ListPeers` で完全な `PeerInfo` を検証・束縛し、2 回目以降は `ListPeers` 0 回です。準備済み `Control` で `peers=()` が未束縛の Agent 付き Peer を検出した場合は、先読み結果を破棄して `ListPeers` で束縛した後に同一期限内で `GetSnapshot` を取り直します。世代変化（`incarnation` 不一致、`connection_id` 変化、`run-changed`）を検出した場合は `ControlError` を上げ、自動再束縛や自動再接続は行いません（同一 Run 内での同名 ECU 差し替えは非対応です。新規 Run を起動してください）。
+- **絞り込み前の全件検証:** 値を返す前、かつ `builtin=False` や CLI `--var` で絞り込む前に、対象 Peer 集合、`incarnation`、配列長（`len(values) == len(schema)`）、Protobuf `Value` の oneof 種別（`bool`/`integer`/`enum`/`real`、有限な `real`）、および `availability` をスキーマ全体と照合します。`builtin=False` や `--var` で隠れる変数の破損も必ず `ControlError` として拒否します。
+- **利用状態と未採取・切断 Peer:** 接続中 Peer で全変数が利用状態未申告かつ配列が空のとき、`PeerSnapshot.availability` は全変数を `"active"` とします。明示の `"inactive"` / `"unknown"` は観測情報としてそのまま保持し、書き込みを禁止しません。スキーマが利用状態を申告しているのに配列が空・長さ違い・不正値のときは `ControlError` を上げます。切断中 Peer は `values=None`・`availability={}`（`Snapshot.values` から除外）、接続中の未採取 Peer は架空の `0` を作らず `values=None`（`Snapshot.values` から除外、接続中 `availability` 辞書は保持）とし、変数宣言ゼロ（`schema == ()`）と定義未束縛を区別します。
+- **単一期限とスレッド安全な `close()`:** `snapshot()` 入口で単調時計の期限を 1 回だけ計算し、初回リリース確認・`ListPeers`・`GetSnapshot`（サーバー `settle_timeout_ms` と gRPC 期限の双方）へ残時間を引き継ぎます。RPC や待機中に定義ロックは保持せず、並行 `close()` は進行中の読取りを `ControlError`（`reason="closed"`）で中断します。
 
 保証は、シミュレーションの時刻で動く Peer について、Server が時間を操作できる（`time.available`）ときのものです。
 
@@ -871,7 +879,7 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 - `consistent` が真のとき、値は、止まっている時刻のものです（`time.now` より前のステップは全部、後のステップは 1 つもない）。
 - 止まるのを待って（`sim.wait_paused()`）から呼び、その間にだれもシミュレーションを進めなければ、`consistent` は真です。
 - 既定の `settle=False`（`settle_timeout_ms = 0`）では、ちょうど `time.now` に始まるステップの値が入っているかどうか決まりません（止まっている間に受信します）。どちらかは `Values.time` と `Snapshot.settled` でわかります。
-- `settle=True`（`settle_timeout_ms > 0`、`timeout` で上限指定、既定 30 秒）を渡すと、Server は要求された接続済みの仮想時間 Peer のうち `step` と `sample_period` から `time.now` でサンプルを発行する予定の Peer すべてが届くまでイベント駆動で待機し、`settled == True` で返します。非整列な停止時刻、サンプルを打たないステップ（`sample_period > step`）、`--start-paused` の開始前停止（`running == False`）、切断済み Peer、Agent のない Peer、実時間の Peer では待機せず即座に返します。待機中に予定 Peer が未着のまま期限が切れた場合は `DEADLINE_EXCEEDED` を返します。
+- `settle=True`（`settle_timeout_ms > 0`、`timeout` で上限指定、既定 30 秒）を渡すと、Server は要求された接続済みの仮想時間 Peer のうち `step` と `sample_period` から `time.now` でサンプルを発行する予定の Peer すべてが届くまでイベント駆動で待機し、`settled == True` で返します。非整列な停止時刻、サンプルを打たないステップ（`sample_period > step`）、`--start-paused` の開始前停止（`running == False`）、切断済み Peer、Agent のない Peer、実時間の Peer では待機せず即座に返します。`Values.time` は常に各 ECU 自身の標本時刻を保持します（たとえば 30 ms で停止し 20 ms 周期の ECU が 20 ms の標本を持つ場合、`settled == True` でも `time.now == ms(30)`・`values[peer].time == ms(20)` となります）。待機中に予定 Peer が未着のまま期限が切れた場合は `DEADLINE_EXCEEDED` を返します。
 
 前提と限界は、次のとおりです。
 
@@ -1021,7 +1029,7 @@ print(report.execution.written_frames, report.source_gaps.may_have_gaps, report.
 
 - `--json` はサブコマンドの前後どちらでも指定でき、厳密な JSON（`watch` は 1 行 1 オブジェクトの NDJSON）を出力します。
 - `show <peer>` は `--no-builtin` と繰り返し指定可能な `--var <name>` を取り、サンプル時刻も表示します。
-- `snapshot [peers...]` はシミュレーション時刻と複数 Peer の値をまとめて読み（`--no-builtin` で組み込み変数を除外、繰り返し指定可能な `--var <name>` または `--var <peer>.<name>` で表示する変数を絞り込み、未知の変数名は終了コード 2）、`operation <seq>` は書き込み操作の現在の状態を返します。
+- `snapshot [peers...]` は `Control.snapshot()` でシミュレーション時刻と複数 Peer の値をまとめて読み（`--settle` 指定時のみ一時停止時刻の採取完了をサーバーで待機、既定は即時。`--no-builtin` は全件検証後に組み込み変数を除外、繰り返し指定可能な `--var <name>` または `--var <peer>.<name>` は同一観測から追加の `ListPeers` なしで検証・絞り込みし未知の変数名は終了コード 2。`--json` は `run`・`time`・`consistent`・`settled`・`values` と、`connection_id`・`settled`・`sample_ns`・`sequence`・`availability` を含む `peers` を出力）、`operation <seq>` は書き込み操作の現在の状態を返します。
 - `set` は `--apply-late` と `--wait none|queued|done` を取ります。`--wait` が `queued` または `done` で、いずれかの宛先が失敗ステータス（`invalid`、`late`、`rejected`、`cancelled`、`busy`、`unknown`、`disconnected`）で終わった場合、結果を通常どおり表示したうえで終了コード 1 で終わります。
 - `pause` は `--at-ms` と `--wait`、`watch` は `--no-values` と `--count`、`stop` は `--reason` を取ります。
 - `can` は `--record-can` 付きで起動した実行のライブ CAN リングバッファを照会します（Viewer ロール。gRPC は遅延インポートされ、`--help` と純粋な引数検証は `python -S`・gRPC なしで動作します）。既定モードは生ワイヤーフレームを絞り込み（`--network`、`--id`、`--extended`/`--standard`、`--rtr`/`--no-rtr`、`--fd`/`--no-fd`、`--pgn`、`--sa`、`--da`、`--da-kind`、`--from-ms`、`--to-ms`、`--after-seq`、`--before-seq`、`--direction forward|backward`、`--scan-limit-chunks`、`--limit` 最大 `2000`）、排他モードとして `--summary`（リング保持・ネットワーク別破棄統計）、`--buckets <N>`（`1..500`、`--exact` 併用可）、`--latest`（`(network, extended, id)` ごとの最新フレーム、`--max-keys <N>` `1..65536` とクライアント側 `--network` 絞り込み可）を備えます。生クエリと `--latest` では繰り返し可能な `--codec <NETWORK>=<FILE>`（`.dbc`/`.yaml`/`.yml`/`.json`。`--network` が 1 つだけのときはファイル名単独も可）と `--dbc-mode {auto,raw,j1939}` が使えます。なお `can --pgn` は **生 29 ビットフレームのヘッダー PGN**（TP.CM `0xEC00` / TP.DT `0xEB00` など）に一致し、再構成後ペイロード PGN の絞り込みには `j1939 --pgn` を使います。

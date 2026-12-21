@@ -1670,6 +1670,165 @@ class ServeClientTest(unittest.TestCase):
             with launch_false.control(timeout=scaled(20.0)) as c:
                 self.assertEqual(set(c.prepared_peers.keys()), {"Engine", "Dashboard"})
 
+    def test_a4_control_observation_real_launcher_rpc_counts_time_and_cli_parity(self) -> None:
+        """Real-Launcher A4 integration test:
+        - A3 prepared definitions inherited with 0 ListPeers on first & steady-state reads
+        - First observation of unresolved ECU binds via 1 ListPeers before GetSnapshot, then 0 ListPeers
+        - Off-grid pause (25 ms paused / 10 ms Engine step -> 20 ms sample / settled=True) preserves 20 ms sample timestamp
+        - SDK and CLI --json snapshot parity (immediate vs --settle, --var, 0 extra ListPeers)
+        - Run-bound mismatch rejected with run-changed on successor Run.
+        """
+        import contextlib
+        import io
+        from vehicle_sil_control.__main__ import main as cli_main
+
+        cfg = _config("a4_observation_real")
+
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run1:
+                with run1.control(timeout=scaled(20.0)) as c:
+                    self.assertEqual(set(c.prepared_peers.keys()), {"Engine", "Dashboard"})
+                    self.assertGreater(c.prepared_peers["Engine"].connection_id, 0)
+                    self.assertGreater(c.prepared_peers["Dashboard"].connection_id, 0)
+                    self.assertFalse(hasattr(c, "_schemas"))
+                    self.assertFalse(hasattr(c, "_enum_maps"))
+
+                    rpc_log: list[str] = []
+                    orig_list = c._stub.ListPeers
+                    orig_snap = c._stub.GetSnapshot
+                    orig_ping = c._stub.Ping
+
+                    def _spy_list(req, **kw):
+                        rpc_log.append("ListPeers")
+                        return orig_list(req, **kw)
+
+                    def _spy_snap(req, **kw):
+                        rpc_log.append("GetSnapshot")
+                        return orig_snap(req, **kw)
+
+                    def _spy_ping(req, **kw):
+                        rpc_log.append("Ping")
+                        return orig_ping(req, **kw)
+
+                    c._stub.ListPeers = _spy_list
+                    c._stub.GetSnapshot = _spy_snap
+                    c._stub.Ping = _spy_ping
+                    try:
+                        # 1. Pre-start hold (0 ms, unsampled): 0 ListPeers, 1 GetSnapshot; never fabricates 0 values.
+                        snap0 = c.snapshot(["Engine", "Dashboard"])
+                        self.assertEqual(rpc_log, ["GetSnapshot"])
+                        self.assertEqual(snap0.run, run1.id)
+                        self.assertTrue(snap0.time.holding and snap0.time.paused and snap0.time.now == ms(0))
+                        self.assertNotIn("Engine", snap0.values)
+                        self.assertIsNone(snap0.peers["Engine"].values)
+                        self.assertTrue(snap0.peers["Engine"].connected)
+                        self.assertEqual(
+                            snap0.peers["Engine"].connection_id,
+                            c.prepared_peers["Engine"].connection_id,
+                        )
+                        self.assertEqual(snap0.peers["Engine"].availability.get("engine.throttle"), "active")
+
+                        # Advance to 25 ms: Engine (step_ms=10) last sampled at 20 ms; Dashboard (step_ms=5) at 25 ms.
+                        t25 = c.sim.run_until_and_wait(ms(25), timeout=scaled(20.0))
+                        self.assertEqual(t25.now, ms(25))
+                        self.assertTrue(t25.paused and t25.running)
+
+                        # 2. Steady-state consecutive reads on prepared Control (5x): 0 ListPeers, 1 GetSnapshot each!
+                        rpc_log.clear()
+                        last_snap = None
+                        for _ in range(5):
+                            last_snap = c.snapshot(["Engine", "Dashboard"], settle=True, timeout=scaled(10.0))
+                        self.assertEqual(rpc_log, ["GetSnapshot"] * 5)
+                        assert last_snap is not None
+                        self.assertEqual(last_snap.run, run1.id)
+                        self.assertEqual(last_snap.time.now, ms(25))
+                        self.assertTrue(last_snap.consistent and last_snap.settled)
+                        # Crucial time contract: 25 ms paused, 10 ms Engine step -> sample stays 20 ms (NOT 25 ms)!
+                        self.assertEqual(last_snap.values["Engine"].time, ms(20))
+                        self.assertEqual(last_snap.values["Dashboard"].time, ms(25))
+                        self.assertTrue(last_snap.peers["Engine"].settled)
+                        self.assertTrue(last_snap.peers["Dashboard"].settled)
+
+                        # 3. Direct (unprepared) Control first-observation binding:
+                        #    1st read of unresolved Dashboard issues ListPeers strictly BEFORE GetSnapshot;
+                        #    2nd+ reads issue 0 ListPeers; unresolved Engine binds once then 0 ListPeers.
+                        with Control(run1.address, run=run1.id, timeout=scaled(10.0)) as c_direct:
+                            direct_log: list[str] = []
+                            d_list = c_direct._stub.ListPeers
+                            d_snap = c_direct._stub.GetSnapshot
+                            d_ping = c_direct._stub.Ping
+                            c_direct._stub.ListPeers = lambda r, **kw: (direct_log.append("ListPeers"), d_list(r, **kw))[1]
+                            c_direct._stub.GetSnapshot = lambda r, **kw: (direct_log.append("GetSnapshot"), d_snap(r, **kw))[1]
+                            c_direct._stub.Ping = lambda r, **kw: (direct_log.append("Ping"), d_ping(r, **kw))[1]
+                            try:
+                                s_d1 = c_direct.snapshot(["Dashboard"], settle=True, timeout=scaled(10.0))
+                                self.assertEqual(direct_log, ["Ping", "ListPeers", "GetSnapshot"])
+                                self.assertEqual(s_d1.peers["Dashboard"].connection_id, c.prepared_peers["Dashboard"].connection_id)
+
+                                direct_log.clear()
+                                c_direct.snapshot(["Dashboard"], settle=True, timeout=scaled(10.0))
+                                c_direct.snapshot(["Dashboard"], settle=False, timeout=scaled(10.0))
+                                self.assertEqual(direct_log, ["GetSnapshot", "GetSnapshot"])
+
+                                direct_log.clear()
+                                s_e1 = c_direct.snapshot(["Engine"], settle=True, timeout=scaled(10.0))
+                                self.assertEqual(direct_log, ["ListPeers", "GetSnapshot"])
+                                self.assertEqual(s_e1.values["Engine"].time, ms(20))
+
+                                direct_log.clear()
+                                c_direct.snapshot(["Engine", "Dashboard"], settle=True, timeout=scaled(10.0))
+                                self.assertEqual(direct_log, ["GetSnapshot"])
+                            finally:
+                                c_direct._stub.ListPeers = d_list
+                                c_direct._stub.GetSnapshot = d_snap
+                                c_direct._stub.Ping = d_ping
+
+                        # 4. CLI --json snapshot parity (both immediate and --settle + --var).
+                        for extra_flags in ([], ["--settle"]):
+                            out_buf, err_buf = io.StringIO(), io.StringIO()
+                            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                                rc = cli_main([
+                                    "--server", run1.address, "--run", run1.id, "--json",
+                                    "snapshot", "Engine", "Dashboard",
+                                    "--var", "engine.speed", "--var", "dashboard.engine_speed",
+                                    *extra_flags,
+                                ])
+                            self.assertEqual(rc, 0, err_buf.getvalue())
+                            doc = json.loads(out_buf.getvalue())
+                            self.assertEqual(doc["run"], run1.id)
+                            self.assertEqual(doc["time"]["now_ns"], 25_000_000)
+                            self.assertEqual(doc["time"]["time_epoch"], last_snap.time.time_epoch)
+                            self.assertTrue(doc["consistent"])
+                            self.assertTrue(doc["settled"])
+                            self.assertEqual(doc["values"]["Engine"]["time_ns"], 20_000_000)
+                            self.assertEqual(doc["values"]["Engine"]["time_ms"], 20.0)
+                            self.assertEqual(doc["peers"]["Engine"]["sample_ns"], 20_000_000)
+                            self.assertEqual(
+                                doc["peers"]["Engine"]["connection_id"],
+                                last_snap.peers["Engine"].connection_id,
+                            )
+                            self.assertEqual(doc["peers"]["Engine"]["availability"], {"engine.speed": "active"})
+                            self.assertEqual(doc["peers"]["Dashboard"]["sample_ns"], 25_000_000)
+                            self.assertEqual(
+                                doc["peers"]["Dashboard"]["availability"],
+                                {"dashboard.engine_speed": "active"},
+                            )
+                    finally:
+                        c._stub.ListPeers = orig_list
+                        c._stub.GetSnapshot = orig_snap
+                        c._stub.Ping = orig_ping
+                run1.stop(timeout=scaled(60.0))
+
+            # 5. Successor Run rejects stale run1 ID with run-changed.
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run2:
+                self.assertNotEqual(run2.id, run1.id)
+                with Control(run2.address, run=run1.id, timeout=scaled(10.0)) as wrong_run:
+                    with self.assertRaises(ControlError) as err:
+                        wrong_run.snapshot(["Engine"])
+                    self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(err.exception.reason, "run-changed")
+                run2.stop(timeout=scaled(60.0))
+
 
 if __name__ == "__main__":
     unittest.main()
