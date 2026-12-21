@@ -1373,7 +1373,6 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     const int timeKeyCount = (hasAt ? 1 : 0) + (hasAfter ? 1 : 0) + (hasAfterSteps ? 1 : 0);
     bool validCallTime = true;
     bool unverifiedAfterSteps = false;
-    std::int64_t unverifiedAfterStepsCount = 0;
     if (timeKeyCount > 1)
     {
         if (hasAt && hasAfter && !hasAfterSteps)
@@ -1481,7 +1480,6 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     else
     {
         std::int64_t ownAfter = 0;
-        bool afterStepsFailed = false;
         if (hasAfter)
         {
             ownAfter = millis(*nodes.at("after_ms"), "after_ms", 0,
@@ -1495,29 +1493,31 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
             {
                 const AfterStepsResolution res =
                     resolve_after_steps_delay(afterStepsNode, *count, *nodes.at(action), ownAfter);
-                if (res == AfterStepsResolution::Unverified)
+                if (res == AfterStepsResolution::Unverified && *count > 0)
                 {
                     unverifiedAfterSteps = true;
-                    unverifiedAfterStepsCount = *count;
-                    timeline_.end_known = false;
-                    timeline_.unverified_after_steps = true;
+                    if (timeline_.end_known)
+                    {
+                        timeline_.end_known = false;
+                        timeline_.unverified_after_steps = true;
+                    }
                 }
                 else if (res == AfterStepsResolution::Error)
                 {
-                    afterStepsFailed = true;
                     timeline_.end_known = false;
+                    timeline_.unverified_after_steps = false;
                 }
             }
             else
             {
-                afterStepsFailed = true;
                 timeline_.end_known = false;
+                timeline_.unverified_after_steps = false;
             }
         }
         if (inherited && inherited->at_ms)
         {
             step.at_ms = saturating_add_i64(*inherited->at_ms, ownAfter);
-            if (!unverifiedAfterSteps && !afterStepsFailed && timeline_.end_known)
+            if (timeline_.end_known)
             {
                 time = *step.at_ms;
             }
@@ -1525,7 +1525,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         else
         {
             step.after_ms = saturating_add_i64(inherited ? inherited->after_ms : 0, ownAfter);
-            if (!unverifiedAfterSteps && !afterStepsFailed && timeline_.end_known)
+            if (timeline_.end_known)
             {
                 time = saturating_add_i64(timeline_.end_ms, step.after_ms);
             }
@@ -1674,7 +1674,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     {
         note_lines(step, state, time);
     }
-    if (unverifiedAfterSteps && unverifiedAfterStepsCount > 0)
+    if (unverifiedAfterSteps)
     {
         timeline_.same_time_reads.clear();
         timeline_.same_time_warned.clear();

@@ -1843,6 +1843,57 @@ void scenario_after_steps(const Options& o)
     require(contains(standalone_ok.standard_output, "[scenario-after-steps-unverified]"),
             "standalone reports unverified note:\n" + standalone_ok.standard_output);
 
+    // Standalone check --strict parity for after_steps: 0 vs after_ms: 0 same-time-order warnings
+    // (direct step, template step, and integer ${param}), while after_steps: 1 stays clean.
+    write_file(mixed_dir / "same_time_after_ms_0.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_ms: 0\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+    write_file(mixed_dir / "same_time_after_steps_0.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_steps: 0\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+    write_file(mixed_dir / "same_time_tpl.yaml",
+               "vehicle_sil_scenario_template: 2\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_steps: 0\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+    write_file(mixed_dir / "same_time_call_tpl.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - template: same_time_tpl.yaml\n");
+    write_file(mixed_dir / "same_time_param_0.yaml",
+               "vehicle_sil_scenario: 2\nparams: { n: 0 }\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_steps: \"${n}\"\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+    write_file(mixed_dir / "same_time_after_steps_1.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - expect: { Engine.engine.throttle: 50 }\n"
+               "  - after_steps: 1\n"
+               "    set: { Engine.engine.throttle: 50 }\n");
+
+    const Captured strict_ms0 = launch(o, {"check", "--scenario-only", "--strict", "same_time_after_ms_0.yaml"}, mixed_dir);
+    expect_code(strict_ms0, 1, "standalone --strict after_ms: 0 fails on same-time-order warning");
+    require(contains(strict_ms0.standard_output, "[scenario-same-time-order]"),
+            "standalone --strict after_ms: 0 warning:\n" + strict_ms0.standard_output);
+
+    for (const char* name : {"same_time_after_steps_0.yaml", "same_time_call_tpl.yaml", "same_time_param_0.yaml"})
+    {
+        const Captured strict_s0 = launch(o, {"check", "--scenario-only", "--strict", name}, mixed_dir);
+        expect_code(strict_s0, 1, std::string("standalone --strict ") + name + " fails on same-time-order warning");
+        require(contains(strict_s0.standard_output, "[scenario-same-time-order]") &&
+                    contains(strict_s0.standard_output, "[scenario-after-steps-unverified]"),
+                std::string("standalone --strict ") + name + " findings:\n" + strict_s0.standard_output);
+    }
+
+    const Captured strict_s1 = launch(o, {"check", "--scenario-only", "--strict", "same_time_after_steps_1.yaml"}, mixed_dir);
+    expect_code(strict_s1, 0, "standalone --strict after_steps: 1 passes without false same-time warning");
+    require(contains(strict_s1.standard_output, "[scenario-after-steps-unverified]") &&
+                !contains(strict_s1.standard_output, "[scenario-same-time-order]"),
+            "standalone --strict after_steps: 1 findings:\n" + strict_s1.standard_output);
+
     // Bound check rejects mixed periods and multiplication overflow; accepts valid_engine.yaml.
     const Captured bound_mixed = launch(o, {"check", "simulation.yaml", "--scenario", "mixed.yaml"}, mixed_dir);
     expect_code(bound_mixed, 1, "bound check rejects mixed periods");

@@ -354,6 +354,11 @@ TEST_CASE(scenario_after_steps_absent_variables_and_b1_known_length_skip)
     CHECK(!rMixedNotInVariant.scenario.has_value());
     CHECK(has_finding(rMixedNotInVariant.findings, Severity::Error, "scenario-time", "Aux.level"));
 
+    const ScenarioRead rZeroNotInVariant = read_scenario(
+        kHead + "  - after_steps: 0\n    set: { Aux.level: 5 }\n", leftOutCat, ctx);
+    CHECK(!rZeroNotInVariant.scenario.has_value());
+    CHECK(has_finding(rZeroNotInVariant.findings, Severity::Error, "scenario-time", "not in variant small"));
+
     // 4. Usable participant whose step <= 0 (unknown period) -> REJECTED even for after_steps: 0!
     const ScenarioRead rUnknownStep = read_scenario(
         kHead + "  - after_steps: 0\n    set: { Body.level: 1 }\n", catalog(SimDuration::zero(), 10ms));
@@ -556,4 +561,227 @@ TEST_CASE(scenario_after_steps_standalone_unverified_vs_bound_rejection)
     const ScenarioRead sMixedBound = read_scenario(mixed, catalog(10ms, 20ms));
     CHECK(!sMixedBound.scenario.has_value());
     CHECK(has_finding(sMixedBound.findings, Severity::Error, "scenario-time", "different periods"));
+}
+
+TEST_CASE(scenario_after_steps_zero_standalone_same_time_order_and_timing_parity)
+{
+    const auto same_time_warnings = [](const std::vector<Finding>& findings) {
+        std::vector<Finding> out;
+        for (const Finding& f : findings)
+        {
+            if (f.severity == Severity::Warning && f.code == "scenario-same-time-order")
+            {
+                out.push_back(f);
+            }
+        }
+        return out;
+    };
+
+    // 1. Direct step `after_steps: 0` matches `after_ms: 0` `scenario-same-time-order` warning in standalone & bound,
+    //    while preserving `scenario-after-steps-unverified` Note in standalone.
+    const std::string directMs0 =
+        kHead + "  - expect: { Body.level: 1 }\n"
+                "  - after_ms: 0\n"
+                "    set: { Body.level: 1 }\n";
+    const std::string directSteps0 =
+        kHead + "  - expect: { Body.level: 1 }\n"
+                "  - after_steps: 0\n"
+                "    set: { Body.level: 1 }\n";
+    const ScenarioRead refDirect = check_scenario_standalone(directMs0);
+    const ScenarioRead gotDirect = check_scenario_standalone(directSteps0);
+    const ScenarioRead boundDirect = read_scenario(directSteps0, catalog());
+    CHECK(gotDirect.scenario.has_value());
+    CHECK(errors_only(gotDirect.findings).empty());
+    CHECK(has_finding(gotDirect.findings, Severity::Note, "scenario-after-steps-unverified"));
+    check_text(lines(same_time_warnings(gotDirect.findings)), lines(same_time_warnings(refDirect.findings)));
+    check_text(lines(same_time_warnings(gotDirect.findings)), lines(same_time_warnings(boundDirect.findings)));
+    CHECK(has_finding(gotDirect.findings, Severity::Warning, "scenario-same-time-order", "(0 ms)"));
+
+    // 2. Template step `after_steps: 0` (including inherited caller `at_ms`) matches `after_ms: 0`.
+    const std::string tplMs0 =
+        "vehicle_sil_scenario_template: 2\n"
+        "steps:\n"
+        "  - expect: { Body.level: 1 }\n"
+        "  - after_ms: 0\n"
+        "    set: { Body.level: 1 }\n";
+    const std::string tplSteps0 =
+        "vehicle_sil_scenario_template: 2\n"
+        "steps:\n"
+        "  - expect: { Body.level: 1 }\n"
+        "  - after_steps: 0\n"
+        "    set: { Body.level: 1 }\n";
+    const std::string tplInheritSteps0 =
+        "vehicle_sil_scenario_template: 2\n"
+        "steps:\n"
+        "  - after_steps: 0\n"
+        "    set: { Body.level: 1 }\n";
+    const ScenarioContext tplRefCtx = with_files({{"templates/same_time.yaml", tplMs0}});
+    const ScenarioContext tplStepsCtx = with_files({
+        {"templates/same_time.yaml", tplSteps0},
+        {"templates/inherit0.yaml", tplInheritSteps0},
+    });
+    const ScenarioRead refTpl =
+        check_scenario_standalone(kHead + "  - at_ms: 100\n    template: templates/same_time.yaml\n", tplRefCtx);
+    const ScenarioRead gotTpl =
+        check_scenario_standalone(kHead + "  - at_ms: 100\n    template: templates/same_time.yaml\n", tplStepsCtx);
+    CHECK(gotTpl.scenario.has_value());
+    CHECK(errors_only(gotTpl.findings).empty());
+    CHECK(has_finding(gotTpl.findings, Severity::Note, "scenario-after-steps-unverified"));
+    check_text(lines(same_time_warnings(gotTpl.findings)), lines(same_time_warnings(refTpl.findings)));
+    CHECK(has_finding(gotTpl.findings, Severity::Warning, "scenario-same-time-order", "(100 ms)"));
+
+    const ScenarioRead gotTplInherit = check_scenario_standalone(
+        kHead + "  - at_ms: 100\n"
+                "    expect: { Body.level: 1 }\n"
+                "  - at_ms: 100\n"
+                "    template: templates/inherit0.yaml\n",
+        tplStepsCtx);
+    CHECK(gotTplInherit.scenario.has_value());
+    CHECK(errors_only(gotTplInherit.findings).empty());
+    CHECK(has_finding(gotTplInherit.findings, Severity::Note, "scenario-after-steps-unverified"));
+    CHECK(has_finding(gotTplInherit.findings, Severity::Warning, "scenario-same-time-order", "(100 ms)"));
+
+    // 3. Integer `${param}` resolving to 0 matches `after_ms: 0`; resolving to 1 emits NO false warning.
+    const std::string paramSteps0 =
+        "vehicle_sil_scenario: 2\n"
+        "params: { n: 0 }\n"
+        "steps:\n"
+        "  - expect: { Body.level: 1 }\n"
+        "  - after_steps: \"${n}\"\n"
+        "    set: { Body.level: 1 }\n";
+    const std::string paramMs0 =
+        "vehicle_sil_scenario: 2\n"
+        "params: { n: 0 }\n"
+        "steps:\n"
+        "  - expect: { Body.level: 1 }\n"
+        "  - after_ms: \"${n}\"\n"
+        "    set: { Body.level: 1 }\n";
+    const ScenarioRead refParam = check_scenario_standalone(paramMs0);
+    const ScenarioRead gotParam = check_scenario_standalone(paramSteps0);
+    CHECK(gotParam.scenario.has_value());
+    CHECK(errors_only(gotParam.findings).empty());
+    CHECK(has_finding(gotParam.findings, Severity::Note, "scenario-after-steps-unverified"));
+    check_text(lines(same_time_warnings(gotParam.findings)), lines(same_time_warnings(refParam.findings)));
+
+    // 4. Direct and parameterized `after_steps: 1` must NOT emit false `scenario-same-time-order` warning.
+    const ScenarioRead directSteps1 = check_scenario_standalone(
+        kHead + "  - expect: { Body.level: 1 }\n"
+                "  - after_steps: 1\n"
+                "    set: { Body.level: 1 }\n");
+    CHECK(directSteps1.scenario.has_value());
+    CHECK(errors_only(directSteps1.findings).empty());
+    CHECK(has_finding(directSteps1.findings, Severity::Note, "scenario-after-steps-unverified"));
+    CHECK(same_time_warnings(directSteps1.findings).empty());
+
+    const ScenarioRead paramSteps1 = check_scenario_standalone(
+        "vehicle_sil_scenario: 2\n"
+        "params: { n: 1 }\n"
+        "steps:\n"
+        "  - expect: { Body.level: 1 }\n"
+        "  - after_steps: \"${n}\"\n"
+        "    set: { Body.level: 1 }\n");
+    CHECK(paramSteps1.scenario.has_value());
+    CHECK(errors_only(paramSteps1.findings).empty());
+    CHECK(has_finding(paramSteps1.findings, Severity::Note, "scenario-after-steps-unverified"));
+    CHECK(same_time_warnings(paramSteps1.findings).empty());
+
+    // 5. Timing after `wait_until` is preserved identically to `after_ms: 0`:
+    //    (a) `wait_until` -> `expect` -> `after_steps: 0` `set` emits `scenario-same-time-order` (without known ms).
+    const std::string waitExpectMs0 =
+        kHead + "  - wait_until: { Body.pulse: true }\n"
+                "    timeout_ms: 100\n"
+                "  - expect: { Body.level: 0 }\n"
+                "  - after_ms: 0\n"
+                "    set: { Body.level: 1 }\n";
+    const std::string waitExpectSteps0 =
+        kHead + "  - wait_until: { Body.pulse: true }\n"
+                "    timeout_ms: 100\n"
+                "  - expect: { Body.level: 0 }\n"
+                "  - after_steps: 0\n"
+                "    set: { Body.level: 1 }\n";
+    const ScenarioRead refWaitExpect = check_scenario_standalone(waitExpectMs0);
+    const ScenarioRead gotWaitExpect = check_scenario_standalone(waitExpectSteps0);
+    CHECK(gotWaitExpect.scenario.has_value());
+    CHECK(errors_only(gotWaitExpect.findings).empty());
+    CHECK(has_finding(gotWaitExpect.findings, Severity::Note, "scenario-after-steps-unverified"));
+    check_text(lines(same_time_warnings(gotWaitExpect.findings)), lines(same_time_warnings(refWaitExpect.findings)));
+    CHECK(!has_finding(gotWaitExpect.findings, Severity::Warning, "scenario-same-time-order", "(0 ms)"));
+
+    //    (b) `wait_until` -> `after_steps: 0` (and `after_steps: 1`) -> `at_ms` MUST still reject `at_ms after a step that waits`.
+    const ScenarioRead refWaitAt = check_scenario_standalone(
+        kHead + "  - wait_until: { Body.pulse: true }\n"
+                "    timeout_ms: 100\n"
+                "  - after_ms: 0\n"
+                "    set: { Body.level: 1 }\n"
+                "  - at_ms: 500\n"
+                "    set: { Body.level: 2 }\n");
+    const ScenarioRead gotWaitSteps0At = check_scenario_standalone(
+        kHead + "  - wait_until: { Body.pulse: true }\n"
+                "    timeout_ms: 100\n"
+                "  - after_steps: 0\n"
+                "    set: { Body.level: 1 }\n"
+                "  - at_ms: 500\n"
+                "    set: { Body.level: 2 }\n");
+    const ScenarioRead gotWaitSteps1At = check_scenario_standalone(
+        kHead + "  - wait_until: { Body.pulse: true }\n"
+                "    timeout_ms: 100\n"
+                "  - after_steps: 1\n"
+                "    set: { Body.level: 1 }\n"
+                "  - at_ms: 500\n"
+                "    set: { Body.level: 2 }\n");
+    CHECK(!gotWaitSteps0At.scenario.has_value());
+    CHECK(!gotWaitSteps1At.scenario.has_value());
+    check_text(errors_only(gotWaitSteps0At.findings), errors_only(refWaitAt.findings));
+    check_text(errors_only(gotWaitSteps1At.findings), errors_only(refWaitAt.findings));
+    CHECK(has_finding(gotWaitSteps0At.findings, Severity::Error, "scenario-time", "at_ms after a step that waits"));
+
+    // 6. Adjacent paths sharing timeline state:
+    //    (a) `after_steps: 1` -> `expect` -> `after_steps: 0` `set` emits `scenario-same-time-order` matching `after_ms: 0`.
+    const ScenarioRead refAfterStep1Then0 = check_scenario_standalone(
+        kHead + "  - after_steps: 1\n"
+                "    set: { Body.level: 0 }\n"
+                "  - expect: { Body.level: 1 }\n"
+                "  - after_ms: 0\n"
+                "    set: { Body.level: 1 }\n");
+    const ScenarioRead gotAfterStep1Then0 = check_scenario_standalone(
+        kHead + "  - after_steps: 1\n"
+                "    set: { Body.level: 0 }\n"
+                "  - expect: { Body.level: 1 }\n"
+                "  - after_steps: 0\n"
+                "    set: { Body.level: 1 }\n");
+    CHECK(gotAfterStep1Then0.scenario.has_value());
+    check_text(lines(same_time_warnings(gotAfterStep1Then0.findings)),
+               lines(same_time_warnings(refAfterStep1Then0.findings)));
+    CHECK_EQ(same_time_warnings(gotAfterStep1Then0.findings).size(), std::size_t{1});
+
+    //    (b) `at_ms: 10` -> `after_steps: 0` preserves known `end_ms` for `end_ms` and subsequent `at_ms`.
+    const ScenarioRead refEndMs = check_scenario_standalone(
+        "vehicle_sil_scenario: 2\n"
+        "end_ms: 5\n"
+        "steps:\n"
+        "  - at_ms: 10\n"
+        "    set: { Body.level: 1 }\n"
+        "  - after_ms: 0\n"
+        "    set: { Body.level: 2 }\n");
+    const ScenarioRead gotEndMs = check_scenario_standalone(
+        "vehicle_sil_scenario: 2\n"
+        "end_ms: 5\n"
+        "steps:\n"
+        "  - at_ms: 10\n"
+        "    set: { Body.level: 1 }\n"
+        "  - after_steps: 0\n"
+        "    set: { Body.level: 2 }\n");
+    CHECK(!gotEndMs.scenario.has_value());
+    check_text(errors_only(gotEndMs.findings), errors_only(refEndMs.findings));
+    CHECK(has_finding(gotEndMs.findings, Severity::Error, "scenario-time", "the end of the last step (10 ms)"));
+
+    const ScenarioRead gotBackAt = check_scenario_standalone(
+        kHead + "  - at_ms: 10\n"
+                "    set: { Body.level: 1 }\n"
+                "  - after_steps: 0\n"
+                "    set: { Body.level: 2 }\n"
+                "  - at_ms: 5\n"
+                "    set: { Body.level: 3 }\n");
+    CHECK(!gotBackAt.scenario.has_value());
+    CHECK(has_finding(gotBackAt.findings, Severity::Error, "scenario-time", "before the end of the step before it (10 ms)"));
 }

@@ -329,7 +329,7 @@ struct StepTimelineState
     /// The latest the step before can end, in milliseconds (a wait counted with its whole time).
     std::int64_t latest_ms = 0;
     bool too_long = false; ///< said once
-    bool unverified_after_steps = false; ///< standalone mode saw an unverified after_steps without a wait step
+    bool unverified_after_steps = false; ///< standalone mode saw an unverified positive after_steps without a wait step
     std::map<std::size_t, SameTimeRead> same_time_reads{};
     std::set<std::size_t> same_time_warned{};
     std::optional<std::int64_t> same_time_at{};
