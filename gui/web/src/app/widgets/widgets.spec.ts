@@ -2,6 +2,7 @@ import { Type } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { BusConnection } from './bus-connection';
 import { BusGates } from './bus-gates';
+import { writeText } from './labels';
 import { GraphWidget } from './graph-widget';
 import { LampWidget } from './lamp-widget';
 import { NumberWidget } from './number-widget';
@@ -1268,5 +1269,92 @@ describe('variable widgets', () => {
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     fixture.detectChanges();
     expect(text(fixture, 'bus-gate-write')).toBe('');
+  });
+
+  it('writeText treats failed WriteStatus without explicit not-applied phase as unknown', () => {
+    expect(
+      writeText({ kind: 'failed', message: 'cancelled', code: 'cancelled', phase: 'unknown' }),
+    ).toEqual({
+      mark: '?',
+      text: '反映されたかわかりません:',
+      english: 'cancelled',
+    });
+    expect(writeText({ kind: 'failed', message: 'cancelled', code: 'cancelled' })).toEqual({
+      mark: '?',
+      text: '反映されたかわかりません:',
+      english: 'cancelled',
+    });
+    expect(
+      writeText({
+        kind: 'failed',
+        message: 'not applied',
+        code: 'cancelled',
+        phase: 'not-applied',
+      }),
+    ).toEqual({
+      mark: '✗',
+      text: '反映されませんでした:',
+      english: 'not applied',
+    });
+  });
+
+  it('BusGates distinguishes cancelled applied_writes (0 vs null vs positive) and recovers on subsequent write', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [busGate()]);
+    fixture.detectChanges();
+    rig.fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
+    await deliver(
+      fixture,
+      values(100, false, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    // 1. cancelled(applied_writes: 0) -> confirmed not-applied
+    element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-rx-cut"]').click();
+    fixture.detectChanges();
+    writes()[0].flush({ run_id: '1', operation: 40 });
+    await deliver(
+      fixture,
+      operation(40, 'cancelled', true, { reason: 'the simulation ended', applied_writes: 0 }),
+    );
+    expect(text(fixture, 'bus-gate-write')).toBe(
+      '✗ 反映されませんでした: the write (operation 40) was not applied: Engine: cancelled (the simulation ended)',
+    );
+
+    // 2. cancelled(applied_writes: null) -> unknown
+    element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-tx-cut"]').click();
+    fixture.detectChanges();
+    writes()[0].flush({ run_id: '1', operation: 41 });
+    await deliver(
+      fixture,
+      operation(41, 'cancelled', true, { reason: 'the simulation ended', applied_writes: null }),
+    );
+    expect(text(fixture, 'bus-gate-write')).toBe(
+      '? 反映されたかわかりません: the write (operation 41) was cancelled (applied count unknown): Engine: cancelled (applied count unknown; the simulation ended)',
+    );
+
+    // 3. cancelled(applied_writes: 1) -> unknown (partially applied)
+    element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-disconnected"]').click();
+    fixture.detectChanges();
+    writes()[0].flush({ run_id: '1', operation: 42 });
+    await deliver(
+      fixture,
+      operation(42, 'cancelled', true, { reason: 'the simulation ended', applied_writes: 1 }),
+    );
+    expect(text(fixture, 'bus-gate-write')).toBe(
+      '? 反映されたかわかりません: the write (operation 42) was cancelled (partially applied): Engine: cancelled (1 applied; the simulation ended)',
+    );
+
+    // 4. Subsequent legitimate write succeeds cleanly
+    element<HTMLButtonElement>(fixture, '[data-testid="bus-gate-mode-rx-cut"]').click();
+    fixture.detectChanges();
+    writes()[0].flush({ run_id: '1', operation: 43 });
+    await deliver(fixture, operation(43, 'applied', true, { applied_at_ms: 150 }));
+    expect(text(fixture, 'bus-gate-write')).toContain('✓');
   });
 });

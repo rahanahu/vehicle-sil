@@ -3026,6 +3026,154 @@ describe('the front door: a variable', () => {
       expect(writeFailure(failedWriteError(emptyCancelled)).outcome).toBe('unknown');
       expect(failedWriteError(emptyCancelled).message).toContain('applied count unknown');
 
+      // 4b. B1: Mixed multi-ECU and partial/unknown rejected operations NEVER emit "was not applied".
+      {
+        const mixedAppliedCancelledZero = {
+          run_id: 'x-1',
+          seq: 1841,
+          state: 'mixed',
+          done: true,
+          peers: {
+            ECU1: {
+              state: 'applied',
+              applied_at_ms: 20,
+              late: false,
+              reason: null,
+              applied_writes: 2,
+              failed_write: null,
+            },
+            ECU2: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        };
+        const err1 = writeFailure(failedWriteError(mixedAppliedCancelledZero));
+        expect(err1.outcome).toBe('unknown');
+        expect(err1.message).toContain('partially applied');
+        expect(err1.message).toContain('ECU2: cancelled (the simulation ended)');
+        expect(err1.message).not.toContain('was not applied');
+
+        const mixedRejectedPartialCancelledZero = {
+          run_id: 'x-1',
+          seq: 1842,
+          state: 'mixed',
+          done: true,
+          peers: {
+            ECU1: {
+              state: 'rejected',
+              applied_at_ms: null,
+              late: false,
+              reason: 'setter failed',
+              applied_writes: 1,
+              failed_write: 1,
+            },
+            ECU2: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        };
+        const err2 = writeFailure(failedWriteError(mixedRejectedPartialCancelledZero));
+        expect(err2.outcome).toBe('unknown');
+        expect(err2.message).toContain('partially applied');
+        expect(err2.message).toContain('ECU1: rejected (1 applied; setter failed)');
+        expect(err2.message).toContain('ECU2: cancelled (the simulation ended)');
+        expect(err2.message).not.toContain('was not applied');
+
+        const mixedUnknownCancelledZero = {
+          run_id: 'x-1',
+          seq: 1843,
+          state: 'mixed',
+          done: true,
+          peers: {
+            ECU1: {
+              state: 'unknown',
+              applied_at_ms: null,
+              late: false,
+              reason: null,
+              applied_writes: null,
+              failed_write: null,
+            },
+            ECU2: {
+              state: 'cancelled',
+              applied_at_ms: null,
+              late: false,
+              reason: 'the simulation ended',
+              applied_writes: 0,
+              failed_write: null,
+            },
+          },
+        };
+        const err3 = writeFailure(failedWriteError(mixedUnknownCancelledZero));
+        expect(err3.outcome).toBe('unknown');
+        expect(err3.message).toContain('applied count unknown');
+        expect(err3.message).not.toContain('was not applied');
+
+        const singleRejectedOne = {
+          run_id: 'x-1',
+          seq: 1844,
+          state: 'rejected',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'rejected',
+              applied_at_ms: null,
+              late: false,
+              reason: 'setter failed',
+              applied_writes: 1,
+              failed_write: 1,
+            },
+          },
+        };
+        const err4 = writeFailure(failedWriteError(singleRejectedOne));
+        expect(err4.outcome).toBe('unknown');
+        expect(err4.message).toContain('partially applied');
+        expect(err4.message).toContain('1 applied');
+        expect(err4.message).not.toContain('was not applied');
+
+        const singleRejectedNull = {
+          run_id: 'x-1',
+          seq: 1845,
+          state: 'rejected',
+          done: true,
+          peers: {
+            Engine: {
+              state: 'rejected',
+              applied_at_ms: null,
+              late: false,
+              reason: 'setter failed',
+              applied_writes: null,
+              failed_write: null,
+            },
+          },
+        };
+        const err5 = writeFailure(failedWriteError(singleRejectedNull));
+        expect(err5.outcome).toBe('unknown');
+        expect(err5.message).toContain('applied count unknown');
+        expect(err5.message).not.toContain('was not applied');
+
+        const emptyRejected = {
+          run_id: 'x-1',
+          seq: 1846,
+          state: 'rejected',
+          done: true,
+          peers: {},
+        };
+        const err6 = writeFailure(failedWriteError(emptyRejected));
+        expect(err6.outcome).toBe('unknown');
+        expect(err6.message).toContain('applied count unknown');
+        expect(err6.message).not.toContain('was not applied');
+      }
+
       // 5. Adjacent statuses (late, invalid, busy) stay definitively refused/not-applied even with empty peers.
       for (const st of ['late', 'invalid', 'busy'] as const) {
         const op = {

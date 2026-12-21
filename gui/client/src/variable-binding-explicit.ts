@@ -603,10 +603,13 @@ export class ExplicitAdmissionCoordinator {
       let message: string;
       if (peerResult?.state === 'cancelled' && itemPhase === 'unknown') {
         const k = peerResult.applied_writes;
-        const detail =
-          typeof k === 'number' && Number.isInteger(k) && k > 0
-            ? `${k} applied`
-            : 'applied count unknown';
+        const peerKeyCount = admission.wirePeerKeys.get(entry.ref.peer)?.length;
+        const validPartialCount =
+          typeof k === 'number' &&
+          Number.isInteger(k) &&
+          k > 0 &&
+          (peerKeyCount === undefined || k < peerKeyCount);
+        const detail = validPartialCount ? `${k} applied` : 'applied count unknown';
         message = peerResult.reason
           ? `cancelled (${detail}; ${peerResult.reason})`
           : `cancelled (${detail})`;
@@ -701,25 +704,33 @@ export class ExplicitAdmissionCoordinator {
                 operation: outcome.operation,
                 error: actionErr,
               });
+              const settledStatus: WriteStatus =
+                outcome.kind === 'failed'
+                  ? {
+                      kind: outcome.kind,
+                      message: outcome.message,
+                      code: outcome.code,
+                      seq: outcome.operation?.seq ?? null,
+                      value: val,
+                      phase,
+                    }
+                  : {
+                      kind: outcome.kind,
+                      message: outcome.message,
+                      code: outcome.code,
+                      seq: outcome.operation?.seq ?? null,
+                      value: val,
+                    };
               this.host.applySettledView(
                 entry,
                 owner.ownerId,
-                attachWriteStatusMeta(
-                  {
-                    kind: outcome.kind,
-                    message: outcome.message,
-                    code: outcome.code,
-                    seq: outcome.operation?.seq ?? null,
-                    value: val,
-                  },
-                  {
-                    transitionSeq: tSeq,
-                    run_id: runId,
-                    late: false,
-                    operation: outcome.operation,
-                    initiator: admission.initiator,
-                  },
-                ),
+                attachWriteStatusMeta(settledStatus, {
+                  transitionSeq: tSeq,
+                  run_id: runId,
+                  late: false,
+                  operation: outcome.operation,
+                  initiator: admission.initiator,
+                }),
                 phase,
                 false,
                 problem,
@@ -886,22 +897,30 @@ export class ExplicitAdmissionCoordinator {
                   entry.problem = { code: errCode, message: errMsg };
                 }
                 if (entry.shownOwnerId === owner.ownerId) {
-                  entry.status = attachWriteStatusMeta(
-                    {
-                      kind: error.kind,
-                      message: error.message,
-                      code: error.code,
-                      seq: error.operation?.seq ?? null,
-                      value: val,
-                    },
-                    {
-                      transitionSeq: tSeq,
-                      run_id: runId,
-                      late: false,
-                      operation: error.operation,
-                      initiator: admission.initiator,
-                    },
-                  );
+                  const errStatus: WriteStatus =
+                    error.kind === 'failed'
+                      ? {
+                          kind: error.kind,
+                          message: error.message,
+                          code: error.code,
+                          seq: error.operation?.seq ?? null,
+                          value: val,
+                          phase,
+                        }
+                      : {
+                          kind: error.kind,
+                          message: error.message,
+                          code: error.code,
+                          seq: error.operation?.seq ?? null,
+                          value: val,
+                        };
+                  entry.status = attachWriteStatusMeta(errStatus, {
+                    transitionSeq: tSeq,
+                    run_id: runId,
+                    late: false,
+                    operation: error.operation,
+                    initiator: admission.initiator,
+                  });
                   entry.phase = phase;
                 }
               } else if (failure) {

@@ -338,6 +338,7 @@ function phaseFromStatus(status: WriteStatus): WriteOutcomePhase {
     case 'refused':
       return 'not-applied';
     case 'failed':
+      return status.phase ?? 'unknown';
     case 'no-answer':
     case 'closed':
       return 'unknown';

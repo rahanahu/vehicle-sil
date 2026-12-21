@@ -216,27 +216,39 @@ export function failedOutcome(operation: OperationView | null): 'refused' | 'unk
  * and unknown (`null`) applied count.
  */
 export function formatFailedOperationMessage(operation: OperationView): string {
+  if (failedOutcome(operation) === 'refused') {
+    return `the write (operation ${operation.seq}) did not apply: ${operation.state}`;
+  }
   const peers = Object.values(operation.peers);
-  const cancelledNonZero = peers.filter((p) => p.state === 'cancelled' && p.applied_writes !== 0);
-  if (cancelledNonZero.length > 0) {
-    const positive = cancelledNonZero.filter(
-      (p) =>
-        typeof p.applied_writes === 'number' &&
-        Number.isInteger(p.applied_writes) &&
-        p.applied_writes > 0,
-    );
-    if (positive.length === 1 && cancelledNonZero.length === 1) {
-      return `the write (operation ${operation.seq}) was cancelled (${positive[0]!.applied_writes} applied)`;
+  const isPositiveCount = (k: number | null): k is number =>
+    typeof k === 'number' && Number.isInteger(k) && k > 0;
+  const isDefinitivelyZeroPeer = (peer: OperationPeer): boolean =>
+    DEFINITIVELY_ZERO_APPLIED_PEER_STATES.has(peer.state) ||
+    (PARTIAL_APPLY_CAPABLE_PEER_STATES.has(peer.state) && peer.applied_writes === 0);
+  const hasAppliedPeer = peers.some((p) => p.state === 'applied');
+  const positivePartialPeers = peers.filter(
+    (p) => PARTIAL_APPLY_CAPABLE_PEER_STATES.has(p.state) && isPositiveCount(p.applied_writes),
+  );
+  const singleExactPositive =
+    !hasAppliedPeer &&
+    positivePartialPeers.length === 1 &&
+    peers.every((p) => p === positivePartialPeers[0] || isDefinitivelyZeroPeer(p));
+  if (operation.state === 'cancelled') {
+    if (singleExactPositive) {
+      return `the write (operation ${operation.seq}) was cancelled (${positivePartialPeers[0]!.applied_writes} applied)`;
     }
-    if (positive.length > 0) {
+    if (hasAppliedPeer || positivePartialPeers.length > 0) {
       return `the write (operation ${operation.seq}) was cancelled (partially applied)`;
     }
     return `the write (operation ${operation.seq}) was cancelled (applied count unknown)`;
   }
-  if (peers.length === 0 && operation.state === 'cancelled') {
-    return `the write (operation ${operation.seq}) was cancelled (applied count unknown)`;
+  if (hasAppliedPeer || positivePartialPeers.length > 0) {
+    if (singleExactPositive) {
+      return `the write (operation ${operation.seq}) was partially applied (${positivePartialPeers[0]!.applied_writes} applied): ${operation.state}`;
+    }
+    return `the write (operation ${operation.seq}) was partially applied: ${operation.state}`;
   }
-  return `the write (operation ${operation.seq}) did not apply: ${operation.state}`;
+  return `the write (operation ${operation.seq}) outcome is unknown (applied count unknown): ${operation.state}`;
 }
 
 /** Preserves concrete `ActionError` instances and wraps `WriteError` or plain-object rejections cleanly. */

@@ -2520,7 +2520,7 @@ describe('<vsil-meter>', () => {
         expect(rNull.error.message).toContain('applied count unknown');
       }
 
-      // 3. cancelled with applied_writes: 1 (positive on 1-write op) -> unknown (never not-applied)
+      // 3. cancelled with applied_writes: 1 (out-of-range k >= n on 1-write op) -> unknown (never not-applied, never echoing invalid count)
       button.click();
       http.expectOne('api/write').flush({ run_id: '1', operation: 72 });
       await settle();
@@ -2536,7 +2536,9 @@ describe('<vsil-meter>', () => {
       if (!rPos.ok) {
         expect(rPos.phase).toBe('unknown');
         expect(rPos.error.outcome).toBe('unknown');
-        expect(rPos.error.message).toContain('1 applied');
+        expect(rPos.error.message).toContain('applied count unknown');
+        expect(rPos.error.message).not.toContain('1 applied');
+        expect(rPos.error.operation?.peers['E']?.applied_writes).toBe(1);
       }
 
       // 4. Subsequent legitimate write succeeds cleanly.

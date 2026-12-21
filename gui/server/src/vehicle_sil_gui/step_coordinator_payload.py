@@ -454,8 +454,13 @@ def project_one_write(
             "late": False,
         }
     if pstate in ("rejected", "cancelled"):
-        if type(applied_writes) is int and peer_total is not None and 0 <= applied_writes < peer_total:
-            if idx < applied_writes:
+        if (
+            type(applied_writes) is int
+            and peer_total is not None
+            and 0 <= applied_writes < peer_total
+            and 0 <= idx < peer_total
+        ):
+            if 0 <= idx < applied_writes:
                 return {
                     "status": "applied",
                     "peer": peer_name,

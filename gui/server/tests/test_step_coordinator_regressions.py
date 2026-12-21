@@ -3805,6 +3805,13 @@ def test_project_one_write_cancelled_tri_state_and_adjacent_statuses() -> None:
             peer_res={"state": "cancelled", "applied_writes": k, "reason": "the simulation ended"},
         )
         assert r_bad["status"] == "unknown", (peer_total, k, r_bad)
+    # Out-of-range idx (< 0 or >= peer_total) -> unknown (never falsely applied or not-applied).
+    for bad_idx in (-1, 2):
+        r_bad_idx = project_one_write(
+            seq=4, peer_name="Engine", var_name="v", value=1, idx=bad_idx, peer_total=2,
+            peer_res={"state": "cancelled", "applied_writes": 1, "reason": "the simulation ended"},
+        )
+        assert r_bad_idx["status"] == "unknown", (bad_idx, r_bad_idx)
 
     # 5. build_step_and_read_response with only unknown cancelled write emits code='write-failed' (not 'write-not-applied').
     writes_unknown = build_write_outcomes(

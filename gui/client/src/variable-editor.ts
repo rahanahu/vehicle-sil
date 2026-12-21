@@ -120,6 +120,7 @@ export function createVariableEditor(
       binder?.hasActiveWrite(named) ?? frontView.writing,
       binder?.problem(named) ?? frontView.problem,
       { ok: true, reason: null, caution: null },
+      binder ? { writePhase: binder.phase(named) } : undefined,
     );
     const view: VariableView = {
       ...boundView,

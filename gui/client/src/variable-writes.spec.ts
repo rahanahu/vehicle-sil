@@ -686,6 +686,8 @@ describe('mergeOperationView & WriteTracker monotonic operation reconciliation',
         expect(err.kind).toBe('failed');
         expect(err.code).toBe('mixed');
         expect(err.phase).toBe('unknown');
+        expect(err.message).toContain('partially applied');
+        expect(err.message).not.toContain('was not applied');
         expect(err.operation?.peers['Engine']).toMatchObject({
           state: 'cancelled',
           applied_writes: appliedWrites,
@@ -734,6 +736,8 @@ describe('mergeOperationView & WriteTracker monotonic operation reconciliation',
         });
         const errB = (await enqB.catch((e: unknown) => e)) as WriteError;
         expect(errB).toBeInstanceOf(WriteError);
+        expect(errB.message).toContain('partially applied');
+        expect(errB.message).not.toContain('was not applied');
         expect(errB.operation?.done).toBe(true);
         expect(errB.operation?.peers['Engine']).toMatchObject({
           state: 'cancelled',
