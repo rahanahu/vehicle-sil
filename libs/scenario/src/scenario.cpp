@@ -1648,7 +1648,8 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
         if (good)
         {
             longest = std::max(longest, ramp.length_ms);
-            ramp.shape = detail::ramp_shape(to, std::chrono::milliseconds(ramp.length_ms));
+            const bool isInt = !is_standalone() && var.type == control::ValueType::Integer;
+            ramp.shape = detail::ramp_shape(to, std::chrono::milliseconds(ramp.length_ms), isInt);
             ramp.hint = "give the ramp from: <value>";
             ramp.described.type = "ramp";
             ramp.described.values = {{"to", to}, {"over_ms", ramp.length_ms}};

@@ -274,10 +274,10 @@ TEST_CASE(scenario_line_preserves_exact_enum_points_and_int32_ramp_precision)
         const auto check_ramp_sym = [](std::int64_t a, std::int64_t b, SimDuration dt, SimDuration span,
                                        std::int64_t expected) {
             Line fwd(control::ValueType::Integer);
-            fwd.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(b), span), span,
+            fwd.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(b), span, true), span,
                      static_cast<double>(a), std::nullopt);
             Line rev(control::ValueType::Integer);
-            rev.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(a), span), span,
+            rev.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(a), span, true), span,
                      static_cast<double>(b), std::nullopt);
             CHECK_EQ(std::get<std::int64_t>(*fwd.written_value(at(dt))), expected);
             CHECK_EQ(std::get<std::int64_t>(*rev.written_value(at(span - dt))), expected);

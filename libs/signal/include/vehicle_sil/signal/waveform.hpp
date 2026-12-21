@@ -122,8 +122,12 @@ struct QuotRem
 /// Linear interpolation from `a` at 0 to `b` at `span`, evaluated at `dt`.
 /// When `a` and `b` are finite whole numbers in `[INT32_MIN, INT32_MAX]`, computes the exact
 /// rational `a + (b - a) * dt / span` so forward/reverse ramps and segments agree on every
-/// exact half-integer and rounding side regardless of `span` length (including 2^-30 grid snaps).
-[[nodiscard]] inline double linear_interpolate(double a, double b, Nanos dt, Nanos span) noexcept
+/// exact half-integer and rounding side regardless of `span` length.
+/// When `int_grid_margin` is true (for `ValueType::Integer` motions whose consumer snaps values
+/// with `|v| < 2^22` to a `2^-30` grid before rounding), non-exact results near a half-integer
+/// are kept at least `2^-30` away from `mid`; otherwise (default) only `std::nextafter` is used
+/// so `double` callers preserve full 53-bit precision without plateaus or discontinuities.
+[[nodiscard]] inline double linear_interpolate(double a, double b, Nanos dt, Nanos span, bool int_grid_margin = false) noexcept
 {
     if (span.count() <= 0)
     {
@@ -170,7 +174,7 @@ struct QuotRem
         const bool above_mid = (rem > comp) == up;
         if (above_mid)
         {
-            const double limit = std::fabs(mid) < 0x1p22 ? (mid + 0x1p-30) : std::nextafter(mid, mid + 1.0);
+            const double limit = (int_grid_margin && std::fabs(mid) < 0x1p22) ? (mid + 0x1p-30) : std::nextafter(mid, mid + 1.0);
             if (res < limit)
             {
                 res = limit;
@@ -178,7 +182,7 @@ struct QuotRem
         }
         else
         {
-            const double limit = std::fabs(mid) < 0x1p22 ? (mid - 0x1p-30) : std::nextafter(mid, mid - 1.0);
+            const double limit = (int_grid_margin && std::fabs(mid) < 0x1p22) ? (mid - 0x1p-30) : std::nextafter(mid, mid - 1.0);
             if (res > limit)
             {
                 res = limit;
@@ -379,11 +383,9 @@ struct Point
     double value = 0.0;
 };
 
-/// The table's value at `t`, on straight lines between the points. `points` in the order of
-/// their times, which all differ. Before the first point: on the line from `before` at 0 to it.
-/// From the last point on: its value. Without points: `before`. (Where two points have one time,
-/// or the first is at 0 or before and `t` before it: the later point's value.)
-[[nodiscard]] inline double points_linear(std::span<const Point> points, Nanos t, double before = 0.0) noexcept
+namespace detail {
+
+[[nodiscard]] inline double points_linear_impl(std::span<const Point> points, Nanos t, double before, bool int_grid_margin) noexcept
 {
     if (points.empty())
     {
@@ -401,7 +403,18 @@ struct Point
     {
         return b.value;
     }
-    return detail::linear_interpolate(a.value, b.value, t - a.time, b.time - a.time);
+    return linear_interpolate(a.value, b.value, t - a.time, b.time - a.time, int_grid_margin);
+}
+
+} // namespace detail
+
+/// The table's value at `t`, on straight lines between the points. `points` in the order of
+/// their times, which all differ. Before the first point: on the line from `before` at 0 to it.
+/// From the last point on: its value. Without points: `before`. (Where two points have one time,
+/// or the first is at 0 or before and `t` before it: the later point's value.)
+[[nodiscard]] inline double points_linear(std::span<const Point> points, Nanos t, double before = 0.0) noexcept
+{
+    return detail::points_linear_impl(points, t, before, false);
 }
 
 /// The table's value at `t`, each value kept until the next point. Before the first point:

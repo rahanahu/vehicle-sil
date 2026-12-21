@@ -1535,8 +1535,9 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
     }
     else
     {
-        make = [points = std::move(points), hold](SimDuration) {
-            return detail::points_shape(points, hold);
+        const bool isInt = !is_standalone() && var.type == control::ValueType::Integer;
+        make = [points = std::move(points), hold, isInt](SimDuration) {
+            return detail::points_shape(points, hold, isInt);
         };
     }
     return true;

@@ -345,8 +345,13 @@ TEST_CASE(signal_points_linear_exact_int32_and_overflow_safe)
         const std::int64_t expected = exact_round_half_away(a, b, dt.count(), span.count());
         CHECK_EQ(static_cast<std::int64_t>(std::round(fwd)), expected);
         CHECK_EQ(static_cast<std::int64_t>(std::round(rev)), expected);
-        CHECK_EQ(snap_and_round(fwd), expected);
-        CHECK_EQ(snap_and_round(rev), expected);
+        // The 2^-30 grid-snap clearance applies only when int_grid_margin == true.
+        const double gridFwd = detail::points_linear_impl(fwdSeg, dt, 0.0, true);
+        const double gridRev = detail::points_linear_impl(revSeg, span - dt, 0.0, true);
+        CHECK_EQ(gridFwd, detail::linear_interpolate(static_cast<double>(a), static_cast<double>(b), dt, span, true));
+        CHECK_EQ(gridRev, detail::linear_interpolate(static_cast<double>(b), static_cast<double>(a), span - dt, span, true));
+        CHECK_EQ(snap_and_round(gridFwd), expected);
+        CHECK_EQ(snap_and_round(gridRev), expected);
     };
 
     // Previous int32_t half-integer regression cases.
@@ -414,6 +419,21 @@ TEST_CASE(signal_points_linear_exact_int32_and_overflow_safe)
     CHECK(std::signbit(detail::linear_interpolate(-0.0, -0.0, 5ms, 10ms)));
     CHECK(std::signbit(detail::linear_interpolate(-0.0, 1.0, 0ms, 10ms)));
     CHECK(std::signbit(detail::linear_interpolate(1.0, -0.0, 10ms, 10ms)));
+
+    // Public points_linear / default linear_interpolate preserves full 53-bit double precision
+    // without the 2^-30 integer grid-snap flat plateau or discontinuity around k + 0.5.
+    const std::array<Point, 2> unitTen{Point{0ms, 0.0}, Point{10s, 1.0}};
+    const double p4995 = points_linear(unitTen, 4999999995ns);
+    const double p4999 = points_linear(unitTen, 4999999999ns);
+    const double p5001 = points_linear(unitTen, 5000000001ns);
+    CHECK(near(p4999, 0.4999999999, 1e-15));
+    CHECK(p4999 < 0.5);
+    CHECK(p4995 < p4999);
+    CHECK(near(p5001, 0.5000000001, 1e-15));
+    CHECK(p5001 > 0.5);
+    // int_grid_margin == true keeps near-half integer values on the exact side of 10.5 under 2^-30 snap.
+    CHECK_EQ(snap_and_round(detail::linear_interpolate(10.0, 11.0, kFiveBillion, kTenBillionPlus1, true)), 10LL);
+    CHECK_EQ(snap_and_round(detail::linear_interpolate(10.0, 11.0, kFiveBillionPlus1, kTenBillionPlus1, true)), 11LL);
 
     // Huge Real spans remain finite and accurate via the double formula.
     const std::array<Point, 2> hugeReal{Point{0ms, -1e307}, Point{1000ms, 1e307}};

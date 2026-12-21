@@ -2725,12 +2725,68 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
         CHECK_EQ(std::get<std::int64_t>(oDitherOk.log[1].value), kMinI32);
         CHECK_EQ(oDitherOk.unbounded, kMaxI64);
 
-        // Real waveforms remain unaffected by the integer waveform bound.
+        // Real waveforms remain unaffected by the integer waveform bound and 2^-30 integer grid margin.
         const auto oReal = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n"
             "  - ramp: { E.real_val: { from: 0, to: 1e20, over_ms: 20 } }\n");
         CHECK(oReal.accepted && oReal.status == ScenarioStatus::Passed);
         CHECK_EQ(oReal.real_val, 1e20);
+
+        const auto run_real_at = [&](const std::string& yaml, std::int64_t sample_ms) -> double {
+            Fixture fx(g_items, z_items, n_items, gear_items);
+            fx.catalog[0].step = std::chrono::milliseconds(sample_ms);
+            const ScenarioRead sr = read_scenario(yaml, fx.catalog);
+            CHECK(sr.scenario.has_value());
+            MultiAgentPort port;
+            port.agents["E"] = &fx.ecuE;
+            port.agents["Other"] = &fx.ecuOther;
+            ScenarioEngine engine(*sr.scenario, std::chrono::milliseconds(sample_ms), port);
+            std::vector<EnginePeer> peers;
+            for (const auto& sp : sr.scenario->participants)
+            {
+                peers.push_back(EnginePeer{true, sp.name == "E" ? fx.ecuE.schema() : fx.ecuOther.schema()});
+            }
+            engine.begin(std::move(peers));
+            for (const std::int64_t t_ms : {std::int64_t{0}, sample_ms})
+            {
+                const SimTime now = SimTime{} + std::chrono::milliseconds(t_ms);
+                fx.ecuE.on_step_begin(now);
+                fx.ecuE.on_step_end(now);
+                engine.tick(now);
+            }
+            const auto it = std::find_if(port.log.begin(), port.log.end(),
+                                         [sample_ms](const RecordedWrite& rw) { return rw.at_ms == sample_ms; });
+            CHECK(it != port.log.end());
+            return std::get<double>(it->value);
+        };
+        const double realRamp500 = run_real_at(
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - ramp: { E.real_val: { from: 0, to: 1000000, over_ms: 1000000001 } }\n",
+            500);
+        CHECK(std::fabs(realRamp500 - 0.4999999995) < 1e-14);
+        const double realPts500 = run_real_at(
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - wave: { E.real_val: { points: [[0, 0], [1000000001, 1000000]] } }\n",
+            500);
+        CHECK(std::fabs(realPts500 - 0.4999999995) < 1e-14);
+
+        // Integer near-half 10 -> 11 over 10000001ms still snaps cleanly via integer_grid == true.
+        CHECK_EQ(run_long_at("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - ramp: { E.unbounded: { from: 10, to: 11, over_ms: 10000001 } }\n",
+                             5000000),
+                 std::int64_t{10});
+        CHECK_EQ(run_long_at("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - ramp: { E.unbounded: { from: 10, to: 11, over_ms: 10000001 } }\n",
+                             5000001),
+                 std::int64_t{11});
+        CHECK_EQ(run_long_at("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - wave: { E.unbounded: { points: [[0, 10], [10000001, 11]] } }\n",
+                             5000000),
+                 std::int64_t{10});
+        CHECK_EQ(run_long_at("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - wave: { E.unbounded: { points: [[0, 10], [10000001, 11]] } }\n",
+                             5000001),
+                 std::int64_t{11});
 
         const auto oRealGauss = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n"

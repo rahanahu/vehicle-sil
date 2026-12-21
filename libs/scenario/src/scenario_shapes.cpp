@@ -12,17 +12,18 @@ namespace {
 class Ramp final : public Waveform
 {
 public:
-    Ramp(double to, SimDuration length) : to_(to), length_(length) {}
+    Ramp(double to, SimDuration length, bool integer_grid) : to_(to), length_(length), integer_grid_(integer_grid) {}
 
     double value(SimDuration t, double base) const override
     {
-        return signal::detail::linear_interpolate(base, to_, t, length_);
+        return signal::detail::linear_interpolate(base, to_, t, length_, integer_grid_);
     }
     double end(double) const override { return to_; }
 
 private:
     double to_;
     SimDuration length_;
+    bool integer_grid_;
 };
 
 /// base + amplitude * factor(t), and the base at the end.
@@ -112,11 +113,13 @@ private:
 class Points final : public Waveform
 {
 public:
-    Points(std::vector<signal::Point> points, bool hold) : points_(std::move(points)), hold_(hold) {}
+    Points(std::vector<signal::Point> points, bool hold, bool integer_grid)
+      : points_(std::move(points)), hold_(hold), integer_grid_(integer_grid) {}
 
     double value(SimDuration t, double base) const override
     {
-        return hold_ ? signal::points_hold(points_, t, base) : signal::points_linear(points_, t, base);
+        return hold_ ? signal::points_hold(points_, t, base)
+                     : signal::detail::points_linear_impl(points_, t, base, integer_grid_);
     }
     double end(double base) const override { return points_.empty() ? base : points_.back().value; }
     bool uses_base() const override { return points_.empty() || points_.front().time > SimDuration::zero(); }
@@ -124,6 +127,7 @@ public:
 private:
     std::vector<signal::Point> points_;
     bool hold_;
+    bool integer_grid_;
 };
 
 class EnumPoints final : public Waveform
@@ -183,9 +187,9 @@ std::uint64_t seed_of_variable(std::uint64_t seed, std::string_view variable) no
     return hash;
 }
 
-std::shared_ptr<const Waveform> ramp_shape(double to, SimDuration length)
+std::shared_ptr<const Waveform> ramp_shape(double to, SimDuration length, bool integer_grid)
 {
-    return std::make_shared<Ramp>(to, length);
+    return std::make_shared<Ramp>(to, length, integer_grid);
 }
 
 std::shared_ptr<const Waveform> sine_shape(double amplitude, Periodic p)
@@ -240,9 +244,9 @@ std::shared_ptr<const Waveform> chatter_shape(double to, SimDuration interval, s
     return std::make_shared<Chatter>(to, interval, seed);
 }
 
-std::shared_ptr<const Waveform> points_shape(std::vector<signal::Point> points, bool hold)
+std::shared_ptr<const Waveform> points_shape(std::vector<signal::Point> points, bool hold, bool integer_grid)
 {
-    return std::make_shared<Points>(std::move(points), hold);
+    return std::make_shared<Points>(std::move(points), hold, integer_grid);
 }
 
 std::shared_ptr<const Waveform> enum_points_shape(std::vector<std::pair<SimDuration, std::int64_t>> points)
