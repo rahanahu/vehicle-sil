@@ -325,7 +325,12 @@ void scenario_wave(const Options& o)
     expect_code(failed, 1, "a wave that leaves the range");
     const std::string why = scenario_json(lf(failed.standard_output));
     // 85 at 0, then 2.5 more per step: 100 at 60 ms, 102.5 (written as 103) at 70 ms.
-    require(contains(why, "\"code\": \"scenario-write\"") && contains(why, "the write for 70 ms was not taken by participant 'Body'"),
+    // Integer waveform writes outside the declared range stop before sending.
+    require(contains(why, "\"line\": 3,\n        \"kind\": \"set\",\n        \"text\": \"set Body.level = 95\",\n        \"status\": \"passed\",") &&
+                contains(why, "\"line\": 4,\n        \"kind\": \"wave\",") && contains(why, "\"status\": \"failed\",") &&
+                contains(why, "\"at_ms\": 70,") && contains(why, "\"code\": \"scenario-write\"") &&
+                contains(why, "Body.level at 70 ms: waveform value 103 is above its range 0 to 100; command not sent") &&
+                contains(why, "\"value\": 103,\n              \"applied\": false,"),
             "the failure of the wave:\n" + why);
 
     // The example with waves (examples/ecu_main/scenarios/throttle_wave.yaml) passes, without a finding.
@@ -389,9 +394,9 @@ void scenario_dither(const Options& o)
     const std::string paced = run(dir, {"--speed", "4"}, "at four times the speed of a clock");
     require(contains(paced, "\"status\": \"passed\""), "at a speed:\n" + paced);
 
-    // A dither that takes the value out of the variable's range: the ECU's agent refuses the
-    // write when it gets it. It is no step's write, so the step that fails is the first that is
-    // not decided, and the message says which dither wrote what.
+    // A dither that takes an integer value out of the variable's range stops before sending the
+    // write. It is no step's write, so the step that fails is the first that is not decided, and
+    // the message says which dither produced what value and that the command was not sent.
     const fs::path outside = scenario_ecus(o, "",
                                            "vehicle_sil_scenario: 2\n"
                                            "inputs:\n"
@@ -404,8 +409,8 @@ void scenario_dither(const Options& o)
     expect_code(failed, 1, "a dither that leaves the range");
     const std::string why = scenario_json(lf(failed.standard_output));
     require(contains(why, "\"code\": \"scenario-write\"") &&
-                contains(why, "the dither of Body.level (line 3) wrote 102 at 20 ms, above its range 0 to 100 (level: 102 is out of range (allowed: 0 to 100)): lower "
-                              "its amplitude, or keep the value further from the end of the range") &&
+                contains(why, "the dither of Body.level (line 3) at 20 ms: combined value 102 is above its range 0 to 100; command not sent") &&
+                contains(why, "\"value\": 102,\n              \"applied\": false,") &&
                 contains(why, "        \"line\": 5,\n        \"kind\": \"set\",\n        \"text\": \"set Body.level = 97\",\n        \"status\": \"passed\","),
             "the failure of the dither:\n" + why);
 
@@ -978,14 +983,16 @@ void scenario_failures(const Options& o)
         require(contains(sc_json, "\"status\": \"failed\"") && !contains(sc_json, "\"status\": \"failed\",\n        \"start_ms\""),
                 "run --json keeps all steps passed:\n" + sc_json);
         require(contains(run.standard_output, "\"code\": \"scenario-write\"") &&
-                    contains(run.standard_output, "wrote 102 at 40 ms"),
+                    contains(run.standard_output,
+                             "the dither of Body.level (line 4) at 40 ms: combined value 102 is above its range 0 to 100; command not sent"),
                 "run --json emits scenario-write finding:\n" + run.standard_output);
         const std::string tl = lf(read_text(dir / "tl.json"));
         require(contains(tl, "\"status\": \"failed\"") && contains(tl, "\"failed_at_ms\": 40,") &&
-                    contains(tl, "\"recorded_to_ms\": 40,") && contains(tl, "\"not_applied_from\": 4,") &&
+                    contains(tl, "\"recorded_to_ms\": 40,") && contains(tl, "\"not_applied_from\": null,") &&
+                    contains(tl, "[30, 92, 97]\n      ]") && !contains(tl, "[40, 102") &&
                     contains(tl, "\"code\": \"scenario-write\"") && contains(tl, "\"failed_line\": 4") &&
                     !contains(tl, "\"status\": \"failed\",\n      \"start_ms\""),
-                "timeline.json keeps steps passed and records authoritative scenario.failed_at_ms and refused write at 40 ms:\n" +
+                "timeline.json keeps steps passed and records authoritative scenario.failed_at_ms and unsent write at 40 ms:\n" +
                     tl);
         log("CHECK dither grid failure after all steps passed -> ok");
     }
@@ -1648,7 +1655,7 @@ void dynamic_scenarios(const Options& o)
                        "  - at_ms: 20\n    dither: { E.u: none }\n"
                        "  - at_ms: 20\n    ramp: { E.u: { to: 0, over_ms: 20 } }\n");
             const Captured runCe1 = launch(o, {"run", "sim.yaml", "--scenario", "ce1.yaml", "--speed", "max", "--json"}, ce1Dir);
-            expect_code(runCe1, 2, "static Plan D counterexample 1 fails with scenario-write");
+            expect_code(runCe1, 1, "static Plan D counterexample 1 fails with scenario-write");
             require(contains(runCe1.standard_output, "\"code\": \"scenario-write\"") &&
                         contains(runCe1.standard_output, "9007199254740993") &&
                         contains(runCe1.standard_output, "command not sent"),
@@ -1668,7 +1675,7 @@ void dynamic_scenarios(const Options& o)
                        "  - at_ms: 20\n    dither: { E.u: none }\n"
                        "  - at_ms: 20\n    wave: { E.u: { square: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n");
             const Captured runCe2 = launch(o, {"run", "sim.yaml", "--scenario", "ce2.yaml", "--speed", "max", "--json"}, ce2Dir);
-            expect_code(runCe2, 2, "static Plan D counterexample 2 fails with scenario-write");
+            expect_code(runCe2, 1, "static Plan D counterexample 2 fails with scenario-write");
             require(contains(runCe2.standard_output, "\"code\": \"scenario-write\"") &&
                         contains(runCe2.standard_output, "2147483648") &&
                         contains(runCe2.standard_output, "command not sent"),
@@ -1692,8 +1699,8 @@ void dynamic_scenarios(const Options& o)
             // Seed E.u = 9007199254740993 via scenario 1 (E.u_writes becomes 1).
             once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                        "  - expect: { Other.level: 0, E.u_writes: 0 }\\n"
-                       "  - set: { E.u: 9007199254740993 }\\n"
-                       "  - expect: { E.u: 9007199254740993, E.u_writes: 1 }\\n\"}\n");
+                       "  - at_ms: 10\\n    set: { E.u: 9007199254740993 }\\n"
+                       "  - at_ms: 20\\n    expect: { E.u: 9007199254740993, E.u_writes: 1 }\\n\"}\n");
             require(contains(once.wait_for({"\"event\":\"command\"", "\"id\":2"}), "\"accepted\":true"), "seed wide E.u accepted");
             require(contains(once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"}), "\"status\":\"passed\""),
                     "seed wide E.u passed");
@@ -1711,8 +1718,8 @@ void dynamic_scenarios(const Options& o)
             // Verify 0 writes were applied by ce1 (E.u == 9007199254740993, E.u_writes == 1), then seed 2147483647.
             once.write("{\"command\":\"run_scenario\",\"id\":4,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                        "  - expect: { E.u: 9007199254740993, E.u_writes: 1 }\\n"
-                       "  - set: { E.u: 2147483647 }\\n"
-                       "  - expect: { E.u: 2147483647, E.u_writes: 2 }\\n\"}\n");
+                       "  - at_ms: 10\\n    set: { E.u: 2147483647 }\\n"
+                       "  - at_ms: 20\\n    expect: { E.u: 2147483647, E.u_writes: 2 }\\n\"}\n");
             require(contains(once.wait_for({"\"event\":\"command\"", "\"id\":4"}), "\"accepted\":true"), "verify ce1 + seed MAX accepted");
             require(contains(once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":3"}), "\"status\":\"passed\""),
                     "ce1 applied 0 writes and E.u seeded to INT32_MAX");
@@ -1730,10 +1737,10 @@ void dynamic_scenarios(const Options& o)
             // Verify 0 writes were applied by ce2 (E.u == 2147483647, E.u_writes == 2), then run phase 270° pass!
             once.write("{\"command\":\"run_scenario\",\"id\":6,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
                        "  - expect: { E.u: 2147483647, E.u_writes: 2 }\\n"
-                       "  - set: { Other.level: 42, E.u: 2147483646 }\\n"
-                       "  - at_ms: 10\\n    dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\\n"
-                       "  - at_ms: 20\\n    wave: { E.u: { square: { amplitude: 1, period_ms: 80, phase_deg: 270 }, for_ms: 80 } }\\n"
-                       "  - at_ms: 100\\n    expect: { Other.level: 42, E.u: 2147483647 }\\n\"}\n");
+                       "  - at_ms: 10\\n    set: { Other.level: 42, E.u: 2147483646 }\\n"
+                       "  - at_ms: 20\\n    dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\\n"
+                       "  - at_ms: 30\\n    wave: { E.u: { square: { amplitude: 1, period_ms: 80, phase_deg: 270 }, for_ms: 80 } }\\n"
+                       "  - at_ms: 110\\n    expect: { Other.level: 42, E.u: 2147483647 }\\n\"}\n");
             require(contains(once.wait_for({"\"event\":\"command\"", "\"id\":6"}), "\"accepted\":true"), "dynamic verify ce2 + phase270 accepted");
             const std::string resOk270 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":5"});
             require(contains(resOk270, "\"status\":\"passed\""),
@@ -1741,8 +1748,8 @@ void dynamic_scenarios(const Options& o)
 
             once.write("{\"command\":\"stop\",\"id\":7}\n");
             const auto [status, lines] = once.finish();
-            require(status && status->code == 0,
-                    "dynamic Plan D run exits 0, got " + code_text(status) + ":\n" + out_of(lines));
+            require(status && status->code == 1,
+                    "dynamic Plan D run rolls up failed (ce1 and ce2 failed), got " + code_text(status) + ":\n" + out_of(lines));
         }
         log("CHECK Plan D static & dynamic Launcher integration tests -> ok");
     }
