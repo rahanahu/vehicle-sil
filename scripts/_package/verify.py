@@ -478,6 +478,8 @@ def verify_command(args: argparse.Namespace) -> int:
                      *(f"python/vehicle_sil_gui/timeline/{name}" for name in common.TIMELINE_PAGE),
                      *(f"python/vehicle_sil_gui/client/{name}" for name in (*common.CLIENT_BUNDLES, common.CLIENT_MANIFEST)),
                      "python/vehicle_sil_control/py.typed",
+                     "python/vehicle_sil_control/_time_plan.py",
+                     "python/vehicle_sil_control/_write_verify.py",
                      "python/vehicle_sil_control/yaml_migrate_check.py",
                      f"python/vehicle_sil_control/_native/{common.can_log_c_lib()}",
                      "python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2.py",

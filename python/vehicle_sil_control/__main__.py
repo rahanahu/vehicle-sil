@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any, Mapping, Sequence
 
 from ._cli_can import (
@@ -36,21 +37,35 @@ from ._cli_can import (
     run_timeline_j1939 as _run_timeline_j1939,
     validate_da_and_da_kind as _validate_da_and_da_kind,
 )
-from .sim_time import SimTime
+from .sim_time import NS_PER_MS, SimTime
 
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
+_UINT64_MAX = (1 << 64) - 1
+_DECIMAL_INT_RE = re.compile(r"^[+-]?[0-9](?:_?[0-9])*$")
+_RADIX_INT_RE = re.compile(
+    r"^[+-]?0(?:[xX](?:_?[0-9a-fA-F])+|[oO](?:_?[0-7])+|[bB](?:_?[01])+)$"
+)
 
 
 def _parse_value(text: str) -> Any:
     lowered = text.lower()
     if lowered in ("true", "false"):
         return lowered == "true"
-    try:
-        value = int(text, 0)
-    except ValueError:
-        pass
-    else:
+    stripped = text.strip()
+    if _DECIMAL_INT_RE.fullmatch(stripped):
+        try:
+            value = int(stripped, 10)
+        except ValueError:
+            raise ValueError(f"integer value exceeds conversion limit: {text!r}") from None
+        if not (_INT64_MIN <= value <= _INT64_MAX):
+            raise ValueError(f"integer value out of 64-bit range: {text!r}")
+        return value
+    if _RADIX_INT_RE.fullmatch(stripped):
+        try:
+            value = int(stripped, 0)
+        except ValueError:
+            raise ValueError(f"invalid integer literal: {text!r}") from None
         if not (_INT64_MIN <= value <= _INT64_MAX):
             raise ValueError(f"integer value out of 64-bit range: {text!r}")
         return value
@@ -196,12 +211,20 @@ def _target_to_dict(t: Any, names: Sequence[str] = ()) -> dict[str, Any]:
     return entry
 
 
-def _operation_to_dict(op: Any, names: Sequence[str] = ()) -> dict[str, Any]:
-    return {
+def _operation_to_dict(
+    op: Any,
+    names: Sequence[str] = (),
+    *,
+    run: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "seq": op.seq,
         "done": bool(op.done),
         "targets": [_target_to_dict(t, names) for t in op.targets],
     }
+    if run is not None:
+        payload["run"] = run
+    return payload
 
 
 def _print_operation(op: Any, names: Sequence[str] = ()) -> None:
@@ -216,16 +239,24 @@ def _print_operation(op: Any, names: Sequence[str] = ()) -> None:
         if t.status == "cancelled":
             if t.applied_writes is None:
                 writes = ", applied writes unknown"
-            elif len(names) > 1 or t.applied_writes > 0:
-                if len(names) > 0:
-                    writes = f", {t.applied_writes} of {len(names)} writes took effect"
-                else:
-                    noun = "write" if t.applied_writes == 1 else "writes"
-                    writes = f", {t.applied_writes} {noun} took effect"
+            elif len(names) > 0:
+                writes = f", {t.applied_writes} of {len(names)} writes took effect"
+            else:
+                noun = "write" if t.applied_writes == 1 else "writes"
+                writes = f", {t.applied_writes} {noun} took effect"
         elif len(names) > 1 and t.applied_writes is not None and t.status in ("rejected", "invalid"):
             writes = f", {t.applied_writes} of {len(names)} writes took effect"
             if t.failed_write is not None and 0 <= t.failed_write < len(names):
                 writes += f", refused: {names[t.failed_write]}"
+        elif len(names) == 0 and t.status == "rejected":
+            parts: list[str] = []
+            if t.applied_writes is not None:
+                noun = "write" if t.applied_writes == 1 else "writes"
+                parts.append(f"{t.applied_writes} {noun} took effect")
+            if t.failed_write is not None:
+                parts.append(f"failed write #{t.failed_write}")
+            if parts:
+                writes = ", " + ", ".join(parts)
         print(f"seq {op.seq} {t.peer}: {t.status}{extra}{reason}{writes}")
 
 
@@ -239,8 +270,49 @@ def _print_time(t: Any) -> None:
 
 
 def _operation_failed(op: Any, wait_mode: str) -> bool:
+    if not op.targets:
+        return True
+    if wait_mode == "done" and not op.done:
+        return True
     ok_statuses = {"queued", "applied"} if wait_mode == "queued" else {"applied"}
     return any(t.status not in ok_statuses for t in op.targets)
+
+
+def _format_write_error_diagnostic(err: Any, *, run_id: str | None) -> str:
+    meta = [f"stage={err.stage}", f"outcome={err.outcome}"]
+    if run_id:
+        meta.append(f"run={run_id}")
+    if err.seq is not None:
+        meta.append(f"seq={err.seq}")
+    return f"error: write failed ({', '.join(meta)}): {err}"
+
+
+def _write_error_to_dict(
+    err: Any,
+    names: Sequence[str],
+    *,
+    run_id: str | None,
+) -> dict[str, Any]:
+    if err.operation is not None:
+        payload = _operation_to_dict(err.operation, names, run=run_id)
+    else:
+        payload = {
+            "seq": err.seq,
+            "done": None,
+            "targets": [],
+        }
+        if run_id is not None:
+            payload["run"] = run_id
+    code = getattr(err, "code", None)
+    code_name = code.name if hasattr(code, "name") else (str(code) if code is not None else "")
+    payload["error"] = {
+        "stage": getattr(err, "stage", ""),
+        "outcome": getattr(err, "outcome", ""),
+        "code": code_name,
+        "reason": getattr(err, "reason", ""),
+        "message": str(err),
+    }
+    return payload
 
 
 def _print_timeline_summary(data: dict[str, Any]) -> None:
@@ -1222,7 +1294,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--run",
         default=os.environ.get("VEHICLE_SIL_CONTROL_RUN") or None,
         help="the ID of the run the command is for; refused once the server belongs to another run "
-        "(default: $VEHICLE_SIL_CONTROL_RUN; none: any run, where the server allows it)",
+        "(default: $VEHICLE_SIL_CONTROL_RUN; when omitted, pinned to the server's run from the initial Ping)",
     )
     _add_json_flag(parser)
 
@@ -1241,12 +1313,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("peer")
     p.add_argument("assignments", nargs="+")
     p.add_argument("--at-ms", type=float, help="simulation time to take effect (default: the next step)")
-    p.add_argument("--apply-late", action="store_true", help="apply in the next step if the time has passed")
+    p.add_argument(
+        "--apply-late",
+        action="store_true",
+        help="apply at the next step if --at-ms has passed (default: reject late writes)",
+    )
     p.add_argument(
         "--wait",
         choices=["none", "queued", "done"],
         default="queued",
-        help="wait until every peer queued it (default) or until it took effect (done)",
+        help="wait until every peer queued it (default), until it took effect (done), or do not wait (none); "
+        "never advances simulation time",
     )
     _add_json_flag(p)
 
@@ -1589,9 +1666,158 @@ def _run_timeline(args: argparse.Namespace, use_json: bool) -> int:
     return 0
 
 
+def _run_pause_at_wait(c: Any, parsed_at: SimTime, *, deadline: float, client_mod: Any) -> Any:
+    """Execute `pause --at-ms T --wait` under one absolute deadline without auto-resuming.
+
+    - Already paused at P: confirms reservation T at current P (matching `epoch + 1`, `now == P`,
+      `pause_target == rounded(T)`), never claiming arrival at T and never auto-resuming.
+    - Initial hold with rounded(T) == 0: confirms initial hold with `epoch + 1`.
+    - Initial hold with rounded(T) > 0: verifies release and real stop at `rounded(T)`.
+    - Running: verifies stop at `rounded(T)` (or late-accept window) with `epoch + 1`.
+    """
+    from ._time_plan import (
+        TimePlan,
+        ceil_to_grid as _ceil_to_grid,
+        is_free_running as _is_free_running,
+        is_initial_hold as _is_initial_hold,
+        is_settled_paused as _is_settled_paused,
+        validate_until_target as _validate_until_target,
+        verify_stop as _verify_stop,
+    )
+
+    ControlError = client_mod.ControlError
+    pb = client_mod.pb
+    grpc_status = client_mod.grpc.StatusCode
+    label = "pause"
+
+    c._ensure_open()
+    c._check_release(timeout=client_mod._remaining_from_deadline(deadline, label=label), check_run=True)
+    rem = c._prepare_rpc(deadline=deadline, label=label)
+    start = client_mod._time(c._invoke(c._stub.GetTime, pb.GetTimeRequest(), timeout=rem))
+
+    if not start.available:
+        raise ControlError(
+            grpc_status.FAILED_PRECONDITION,
+            "pause requires time control, which this server does not provide",
+            reason="not-available",
+        )
+    if start.ended:
+        raise ControlError(
+            grpc_status.FAILED_PRECONDITION,
+            "pause cannot proceed because the simulation has ended",
+            reason="not-running",
+        )
+    holding = _is_initial_hold(start)
+    if start.holding and not holding:
+        raise ControlError(
+            grpc_status.FAILED_PRECONDITION,
+            f"pause observed contradictory initial-hold TimeState "
+            f"(holding={start.holding}, paused={start.paused}, running={start.running}, now={start.now})",
+            reason="invalid-time-state",
+        )
+    if not holding and not start.running:
+        raise ControlError(
+            grpc_status.FAILED_PRECONDITION,
+            "pause requires a started simulation or initial hold",
+            reason="not-running",
+        )
+    if start.time_step is None or start.time_step.ns <= 0:
+        raise ControlError(
+            grpc_status.FAILED_PRECONDITION,
+            "pause --at-ms --wait requires a positive controller TimeState.time_step from the server",
+            reason="no-time-step",
+        )
+    grid_ns = start.time_step.ns
+    at_ms = _validate_until_target(parsed_at)
+    if holding or start.paused:
+        standing_ms = start.now.ns // NS_PER_MS
+        if at_ms < standing_ms or at_ms * NS_PER_MS < start.now.ns:
+            raise ControlError(
+                grpc_status.FAILED_PRECONDITION,
+                f"pause target {parsed_at} ({at_ms} ms) is before current paused time {start.now}",
+                reason="out-of-range",
+            )
+    target_ns = _ceil_to_grid(at_ms * NS_PER_MS, grid_ns)
+    if target_ns > _INT64_MAX:
+        raise ControlError(
+            grpc_status.FAILED_PRECONDITION,
+            "pause rounded target overflows signed 64-bit nanoseconds",
+            reason="out-of-range",
+        )
+
+    rem = c._prepare_rpc(deadline=deadline, label=label)
+    accepted = client_mod._time(c._invoke(c._stub.Pause, pb.PauseRequest(at_ns=parsed_at.ns), timeout=rem))
+
+    rem = c._prepare_rpc(deadline=deadline, label=label)
+    assert rem is not None
+    wait_ms = client_mod._deadline_wait_ms(rem, label=label)
+    stopped = client_mod._time(
+        c._invoke(c._stub.WaitPaused, pb.WaitPausedRequest(timeout_ms=wait_ms), timeout=rem)
+    )
+
+    expected_epoch = start.time_epoch + 1
+    if _is_settled_paused(start):
+        if not stopped.available:
+            err = "WaitPaused returned unavailable TimeState"
+        elif stopped.ended:
+            err = "simulation ended while confirming pause reservation"
+        elif not stopped.paused or not stopped.running or stopped.holding:
+            err = "pause reservation did not remain in settled paused state"
+        elif stopped.time_epoch != expected_epoch:
+            err = (
+                f"unexpected time_epoch after pause reservation: expected {expected_epoch} "
+                f"(from start epoch {start.time_epoch}), got {stopped.time_epoch}"
+            )
+        elif stopped.time_step is None or stopped.time_step.ns != grid_ns:
+            err = f"controller time_step changed during pause reservation: expected {SimTime(grid_ns)}, got {stopped.time_step}"
+        elif stopped.now.ns != start.now.ns:
+            err = (
+                f"pause --at-ms while paused moved from {start.now} to {stopped.now} "
+                f"(expected paused at {start.now} with reservation {SimTime(target_ns)})"
+            )
+        elif target_ns > start.now.ns and (stopped.pause_target is None or stopped.pause_target.ns != target_ns):
+            err = f"pause reservation mismatch: expected pause_target {SimTime(target_ns)}, got {stopped.pause_target}"
+        elif target_ns == start.now.ns and stopped.pause_target is not None and stopped.pause_target.ns != target_ns:
+            err = f"pause reservation mismatch: expected pause_target {SimTime(target_ns)} or None, got {stopped.pause_target}"
+        else:
+            err = None
+    elif holding:
+        if target_ns == 0:
+            if not _is_initial_hold(stopped):
+                err = (
+                    f"pause --at-ms 0 from initial hold produced unexpected state "
+                    f"(holding={stopped.holding}, running={stopped.running}, now={stopped.now})"
+                )
+            elif stopped.time_epoch != expected_epoch:
+                err = (
+                    f"unexpected time_epoch after initial-hold pause: expected {expected_epoch}, "
+                    f"got {stopped.time_epoch}"
+                )
+            elif stopped.time_step is None or stopped.time_step.ns != grid_ns:
+                err = f"controller time_step changed: expected {SimTime(grid_ns)}, got {stopped.time_step}"
+            elif stopped.pause_target is not None and stopped.pause_target.ns != 0:
+                err = f"unexpected pause_target {stopped.pause_target} after initial-hold pause at 0"
+            else:
+                err = None
+        else:
+            plan = TimePlan(mode="advance", command="pause", start=start, target_ns=target_ns, grid_ns=grid_ns)
+            err = _verify_stop(plan, accepted, stopped)
+    elif _is_free_running(start):
+        plan = TimePlan(mode="running_run_until", command="pause", start=start, target_ns=target_ns, grid_ns=grid_ns)
+        err = _verify_stop(plan, accepted, stopped)
+    else:
+        err = "pause observed unexpected simulation state"
+
+    if err is not None:
+        raise ControlError(grpc_status.FAILED_PRECONDITION, err, reason="stop-unverified")
+    c._ensure_open()
+    client_mod._remaining_from_deadline(deadline, label=label)
+    return stopped
+
+
 def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_json: bool) -> int:
     # Validate pure CLI arguments before importing gRPC or making RPC calls.
-    parsed_vars: dict[str, Any] = {}
+    parsed_entries: list[tuple[str, str, Any]] = []
     parsed_at: SimTime | None = None
     parsed_step: SimTime | None = None
     parsed_run_until: SimTime | None = None
@@ -1600,25 +1826,39 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
     parsed_j1939: dict[str, Any] | None = None
 
     try:
+        if args.run == "":
+            raise ValueError("--run must not be empty")
         if args.command == "set":
+            if not args.peer:
+                raise ValueError("peer name must not be empty")
             for assignment in args.assignments:
                 name, sep, text = assignment.partition("=")
                 if not sep or not name or not text:
                     parser.error(f"expected NAME=VALUE, got {assignment}")
                 try:
-                    parsed_vars[name] = _parse_value(text)
+                    val = _parse_value(text)
                 except ValueError as exc:
                     print(f"error: invalid value {text!r} for {name}: {exc}", file=sys.stderr)
                     return 2
+                parsed_entries.append((args.peer, name, val))
             if args.at_ms is not None:
                 parsed_at = _parse_ms(args.at_ms, "--at-ms")
         elif args.command == "pause":
             if args.at_ms is not None:
+                from ._time_plan import validate_until_target as _validate_until_target
+
                 parsed_at = _parse_ms(args.at_ms, "--at-ms")
+                _validate_until_target(parsed_at)
         elif args.command == "step":
+            from ._time_plan import validate_step_duration as _validate_step_duration
+
             parsed_step = _parse_ms(args.ms, "ms")
+            _validate_step_duration(parsed_step)
         elif args.command == "run-until":
+            from ._time_plan import validate_until_target as _validate_until_target
+
             parsed_run_until = _parse_ms(args.ms, "ms")
+            _validate_until_target(parsed_run_until)
         elif args.command == "speed":
             if args.factor == "max":
                 parsed_speed = None
@@ -1632,8 +1872,8 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                     print(f"error: invalid speed {args.factor!r}: expected a finite number or 'max'", file=sys.stderr)
                     return 2
         elif args.command == "operation":
-            if args.seq < 0:
-                raise ValueError(f"seq must be non-negative, got {args.seq}")
+            if args.seq < 1 or args.seq > _UINT64_MAX:
+                raise ValueError(f"seq must be a positive 64-bit integer, got {args.seq}")
         elif args.command == "watch":
             if args.count < 0:
                 raise ValueError(f"--count must be non-negative, got {args.count}")
@@ -1647,17 +1887,19 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
 
     from .can_codec import CanCodecError
     try:
+        from . import client as client_mod
         from .client import Control, ControlError, EventInfo, Operation, Peer, Values
     except ImportError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    WriteError = getattr(client_mod, "WriteError", ControlError)
 
     try:
         roots = None
         if args.root_cert:
             with open(args.root_cert, "rb") as f:
                 roots = f.read()
-        with Control(args.server, token=args.token, root_certificates=roots, run=args.run or None) as c:
+        with Control(args.server, token=args.token, root_certificates=roots, run=args.run) as c:
             if args.command == "peers":
                 peers = c.peers()
                 if use_json:
@@ -1729,18 +1971,66 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                         print(f"{v.name}\t{value}\t{v.unit}\t{v.causality} {v.type}{limits}{items}")
                     print(f"# sample at {_fmt_ms(values.time if values is not None else None)}")
             elif args.command == "set":
-                seq = c.write(
-                    {args.peer: parsed_vars},
-                    at=parsed_at,
-                    late="apply_next" if args.apply_late else "reject",
+                names = [name for _, name, _ in parsed_entries]
+                late = "apply_next" if args.apply_late else "reject"
+                clock = getattr(client_mod, "_time_mod", time)
+                budget = float(getattr(client_mod, "_DEFAULT_WAIT_TIMEOUT_S", 30.0))
+                deadline = clock.monotonic() + budget
+                from ._write_verify import peer_write_counts_from_request
+                from .grpc_helpers import build_write_request
+
+                pb = getattr(client_mod, "pb", None)
+                if pb is None:
+                    from ._stubs import pb as stubs_pb
+
+                    pb = stubs_pb
+                sent_request = build_write_request(
+                    parsed_entries,
+                    pb,
+                    at_ns=parsed_at.ns if parsed_at is not None else None,
+                    late=late,
+                    allow_gui_late=False,
                 )
-                names = list(parsed_vars)
-                op = None if args.wait == "none" else c.wait(seq, until=args.wait)
+                peer_counts = peer_write_counts_from_request(sent_request)
+                target_peers = list(peer_counts)
+                try:
+                    seq = c._submit_write_request(sent_request, deadline=deadline, check_peers=target_peers)
+                    op = (
+                        None
+                        if args.wait == "none"
+                        else c._wait_write_operation(
+                            seq,
+                            sent_request,
+                            peer_write_counts=peer_counts,
+                            stage=args.wait,
+                            deadline=deadline,
+                            check_peers=target_peers,
+                            last_op=None,
+                        )
+                    )
+                except WriteError as err:
+                    run_id = getattr(c, "run", None) or args.run
+                    if use_json:
+                        _dump_json(_write_error_to_dict(err, names, run_id=run_id))
+                        if getattr(err, "outcome", "") != "reported":
+                            print(_format_write_error_diagnostic(err, run_id=run_id), file=sys.stderr)
+                    else:
+                        if getattr(err, "seq", None) is not None:
+                            print(f"seq {err.seq}")
+                        if getattr(err, "operation", None) is not None:
+                            _print_operation(err.operation, names)
+                        if getattr(err, "outcome", "") != "reported" or getattr(err, "operation", None) is None:
+                            print(_format_write_error_diagnostic(err, run_id=run_id), file=sys.stderr)
+                    return 1
+                run_id = getattr(c, "run", None) or args.run
                 if use_json:
                     if op is None:
-                        _dump_json({"seq": seq, "done": None, "targets": []})
+                        payload: dict[str, Any] = {"seq": seq, "done": None, "targets": []}
+                        if run_id is not None:
+                            payload["run"] = run_id
+                        _dump_json(payload)
                     else:
-                        _dump_json(_operation_to_dict(op, names))
+                        _dump_json(_operation_to_dict(op, names, run=run_id))
                 else:
                     print(f"seq {seq}")
                     if op is not None:
@@ -1847,9 +2137,10 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                         )
                         print(f"{peer_name}\t{_fmt_ms(vals.time)}\t{pairs}")
             elif args.command == "operation":
-                op = c.operation(args.seq)
+                op = c.low.operation(args.seq)
+                run_id = getattr(c, "run", None) or args.run
                 if use_json:
-                    _dump_json(_operation_to_dict(op))
+                    _dump_json(_operation_to_dict(op, run=run_id))
                 else:
                     _print_operation(op)
             elif args.command == "time":
@@ -1859,8 +2150,14 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                 else:
                     _print_time(t)
             elif args.command == "pause":
-                c.sim.pause(parsed_at)
-                t = c.sim.wait_paused() if args.wait else c.sim.time()
+                if not args.wait:
+                    t = c.low.pause(at=parsed_at)
+                elif parsed_at is None:
+                    t = c.sim.pause()
+                else:
+                    clock = getattr(client_mod, "_time_mod", time)
+                    budget = float(getattr(client_mod, "_DEFAULT_WAIT_TIMEOUT_S", 30.0))
+                    t = _run_pause_at_wait(c, parsed_at, deadline=clock.monotonic() + budget, client_mod=client_mod)
                 if use_json:
                     _dump_json(_time_to_dict(t))
                 else:
@@ -1873,14 +2170,14 @@ def _run_control(args: argparse.Namespace, parser: argparse.ArgumentParser, use_
                     _print_time(t)
             elif args.command == "step":
                 assert parsed_step is not None
-                t = c.sim.step_and_wait(parsed_step)
+                t = c.sim.step(parsed_step)
                 if use_json:
                     _dump_json(_time_to_dict(t))
                 else:
                     _print_time(t)
             elif args.command == "run-until":
                 assert parsed_run_until is not None
-                t = c.sim.run_until_and_wait(parsed_run_until)
+                t = c.sim.run_until(parsed_run_until)
                 if use_json:
                     _dump_json(_time_to_dict(t))
                 else:

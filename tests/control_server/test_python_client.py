@@ -436,11 +436,13 @@ class LaunchedTest(unittest.TestCase):
             bound.sim.step(ms(20))
             self.assertEqual(bound.snapshot(["Engine"]).values["Engine"].values["engine.throttle"], 60.0)
 
-            # Low-level write on a past timestamp raises WriteError with `late` hint via raise_for_status.
+            # Low-level write on a past timestamp raises WriteError with `late` hint once the next step evaluates it.
             late_seq = bound.low.submit_write({"Engine": {"engine.throttle": 10.0}}, at=ms(0))
-            late_op = bound.low.wait(late_seq, until="queued")
+            bound.low.wait(late_seq, until="queued").raise_for_status(allow_queued=True)
+            bound.sim.step(ms(10))
+            late_op = bound.low.wait(late_seq, until="done")
             with self.assertRaises(WriteError) as late_ctx:
-                late_op.raise_for_status(allow_queued=True)
+                late_op.raise_for_status()
             self.assertEqual(late_ctx.exception.reason, "late")
             self.assertIn("now + ms(", str(late_ctx.exception))
 

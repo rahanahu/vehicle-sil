@@ -423,19 +423,16 @@ passed: 0 errors, 0 warnings, 0 notes
 
 <!-- examples/first_ecu/read_cooler.py -->
 ```python
-from vehicle_sil_control import Control, Launch, ms
+from vehicle_sil_control import Launch, ms
 
 # Starts "vehicle_sil_launch serve --once simulation.yaml" with its control server, paused before the first step.
 with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
-    with Control(launch.address) as c:
-        c.sim.wait_paused()                                   # every ECU stands still at 0 ms
-        seq = c.write({"Cooler": {"cooler.target": 22.0}})    # participant name, then variable name
-        c.wait(seq, until="queued")                           # the ECU has received the write
-
-        c.sim.step(ms(500))                                   # run 500 ms, then pause again
-        now = c.sim.wait_paused().now
-        values = c.values("Cooler").values                    # the values of the last step
-        print(f"at {now.ms:g} ms: cooler.target = {values['cooler.target']}, "
+    with launch.control() as c:
+        op = c.write(updates={"Cooler": {"cooler.target": 22.0}}, step=ms(500))  # apply and run 500 ms
+        assert op.target("Cooler").applied_at == ms(0)        # applied in the step at 0 ms
+        snap = c.snapshot(["Cooler"])                         # time and values at the pause
+        values = snap.values["Cooler"].values
+        print(f"at {snap.time.now.ms:g} ms: cooler.target = {values['cooler.target']}, "
               f"cooler.temperature = {values['cooler.temperature']}")
 ```
 
@@ -470,12 +467,10 @@ at 500 ms: cooler.target = 22.0, cooler.temperature = 22.0
 | 行 | すること |
 |---|---|
 | `Launch(..., start_paused=True)` | `vehicle_sil_launch serve --once` を子プロセスとして起動し、どの ECU も最初のステップの前で止めます。 |
-| `Control(launch.address)` | 起動した `vehicle_sil_launch` の Control Server に、gRPC で接続します。 |
-| `c.sim.wait_paused()` | シミュレーションが止まるまで待ちます。 |
-| `c.write({"Cooler": {"cooler.target": 22.0}})` | 設定ファイルの participant 名と、`--describe` の変数の名前を指定して書き込みます。 |
-| `c.wait(seq, until="queued")` | ECU が書き込みを受信するまで待ち、値は時刻 0 のステップで反映されます。 |
-| `c.sim.step(ms(500))` | 仮想時間を 500 ms 進めて、また止めます。 |
-| `c.values("Cooler").values` | ECU が最後に送信した値を、変数の名前をキーとする dict で返します。 |
+| `launch.control()` | 起動した Run の Control Server に gRPC で接続し、Run ID を固定して時刻 0 の初期保持を確認します。 |
+| `c.write(updates=..., step=ms(500))` | `Cooler` の `cooler.target` を書き込み、受付を確認したうえで仮想時間を 500 ms 進めて実停止と適用完了を検証します（失敗時は `WriteError` を送出）。 |
+| `op.target("Cooler").applied_at` | `Cooler` に値が反映された仮想時刻（最初のステップの `0 ms`。停止時刻の 500 ms とは別）。 |
+| `c.snapshot(["Cooler"])` | 停止中の現在時刻（`snap.time.now`）と `Cooler` の最新値をまとめて読み出します。 |
 
 `with` を抜けると、シミュレーションを止めて終わります。
 
@@ -485,8 +480,8 @@ at 500 ms: cooler.target = 22.0, cooler.temperature = 22.0
 |---|---|---|
 | `ModuleNotFoundError: No module named 'vehicle_sil_control'` | `PYTHONPATH` を指定していません。 | コマンドの先頭に `PYTHONPATH=$T/python` を付けます。 |
 | `FileNotFoundError: ... 'vehicle_sil_launch'` | `vehicle_sil_launch` が `PATH` にありません。 | 手順 1 の `export` の行を実行します。 |
-| `AttributeError: 'NoneType' object has no attribute 'values'` | ステップを 1 回も進めていない間は値がなく、`c.values()` が `None` を返します。 | `c.sim.step()` で進めてから読み出します。 |
-| 書き込んだ値が反映されない | 範囲の外の値（`cooler.target` は 0〜120）や、`output()` の変数への書き込みは、例外にならず、結果が `invalid` になります。 | `c.wait(seq).target("Cooler").status` で結果を確認します。 |
+| `KeyError: 'Cooler'` または `AttributeError: 'NoneType' object has no attribute 'values'` | ステップを 1 回も進めていない間は値がなく、`snap.values` に `Cooler` が入らない（`c.values()` は `None` を返す）ためです。 | `c.write(..., step=...)` や `c.sim.step()` で進めてから読み出します。 |
+| 書き込みで `WriteError` が発生する | 範囲の外の値（`cooler.target` は 0〜120）や `output()` の変数への書き込みは、`c.write()` が `WriteError` を送出します。 | `err.stage`、`err.outcome`、`err.failed` を確認します（低水準 API では `c.low.wait(seq).target("Cooler").status` を確認します）。 |
 | dict に `peer.steps` などの知らない名前がある | vehicle-sil が自動で追加する監視用の変数です。 | 自分の変数は、`--describe` で `builtin` が `false` のものです。 |
 
 動いている途中で止めて書き込む方法と、複数の ECU の値を同じ時刻で読み出す方法は、[信号を外から操作する](operate-signals.md) にあります。

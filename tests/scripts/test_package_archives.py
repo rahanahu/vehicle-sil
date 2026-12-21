@@ -713,6 +713,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
     def test_py_typed_wheel_and_staged_migrate_check(self) -> None:
         staged_py = self.linux_stage / "python"
         self.assertTrue((staged_py / "vehicle_sil_control" / "py.typed").is_file())
+        self.assertTrue((staged_py / "vehicle_sil_control" / "_time_plan.py").is_file())
+        self.assertTrue((staged_py / "vehicle_sil_control" / "_write_verify.py").is_file())
         self.assertTrue((staged_py / "vehicle_sil_control" / "yaml_migrate_check.py").is_file())
 
         env = dict(os.environ, PYTHONPATH=str(staged_py))
@@ -744,6 +746,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
             self.assertEqual(len(wheels), 1)
             with zipfile.ZipFile(wheels[0]) as zf:
                 self.assertIn("vehicle_sil_control/py.typed", zf.namelist())
+                self.assertIn("vehicle_sil_control/_time_plan.py", zf.namelist())
+                self.assertIn("vehicle_sil_control/_write_verify.py", zf.namelist())
                 self.assertIn("vehicle_sil_control/yaml_migrate_check.py", zf.namelist())
 
 

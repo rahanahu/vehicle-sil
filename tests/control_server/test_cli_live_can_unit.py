@@ -614,6 +614,7 @@ class TestCliLiveCanRealGrpcParity(unittest.TestCase):
         *,
         required_token: str | None = None,
         required_run: str | None = None,
+        ping_run: str | None = None,
         simulate_open_ring: bool = False,
     ) -> str:
         import grpc
@@ -760,7 +761,7 @@ class TestCliLiveCanRealGrpcParity(unittest.TestCase):
                     text=request.text,
                     server_version="vehicle-sil control v1",
                     vehicle_sil=vehicle_sil_control.__version__,
-                    run=required_run or "live-test-run",
+                    run=ping_run if ping_run is not None else (required_run or "live-test-run"),
                 )
 
             def GetCanSummary(self, request: Any, context: Any) -> Any:
@@ -971,10 +972,10 @@ class TestCliLiveCanRealGrpcParity(unittest.TestCase):
             self.assertEqual(r_no_tok.returncode, 1)
             self.assertIn("UNAUTHENTICATED", r_no_tok.stderr)
 
-            # Valid token, missing --run -> FAILED_PRECONDITION (run-required, exit 1).
-            r_no_run = self._run_cli("--server", addr, "--token", "tok-live-1234567890", "can", "--summary")
-            self.assertEqual(r_no_run.returncode, 1)
-            self.assertIn("FAILED_PRECONDITION", r_no_run.stderr)
+            # Valid token, omitted --run -> Owner Decision 4 pins PingReply.run ("run-live-7") on the single initial Ping.
+            r_auto_run = self._run_cli("--server", addr, "--token", "tok-live-1234567890", "can", "--summary")
+            self.assertEqual(r_auto_run.returncode, 0, r_auto_run.stderr)
+            self.assertIn("can_summary:", r_auto_run.stdout)
 
             # Valid token, wrong --run -> FAILED_PRECONDITION (run-changed, exit 1).
             r_bad_run = self._run_cli(
@@ -982,6 +983,19 @@ class TestCliLiveCanRealGrpcParity(unittest.TestCase):
             )
             self.assertEqual(r_bad_run.returncode, 1)
             self.assertIn("FAILED_PRECONDITION", r_bad_run.stderr)
+
+            # Non-conforming server returning empty PingReply.run -> FAILED_PRECONDITION (exit 1), never unbound.
+            addr_empty_run = self._start_can_grpc_server(
+                fx["canlog"],
+                required_token="tok-live-1234567890",
+                ping_run="",
+                simulate_open_ring=True,
+            )
+            r_empty_ping_run = self._run_cli(
+                "--server", addr_empty_run, "--token", "tok-live-1234567890", "can", "--summary"
+            )
+            self.assertEqual(r_empty_ping_run.returncode, 1)
+            self.assertIn("FAILED_PRECONDITION", r_empty_ping_run.stderr)
 
             # Valid token + valid --run via real subprocess -> exit 0, and open live ring emits no unclean-close warning.
             r_ok = self._run_cli_subprocess(

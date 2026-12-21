@@ -32,7 +32,16 @@ In a packaged-tools project, run `python3 get_tools.py --setup-venv` once to cre
 
 ## 3. Code Mode probe template
 
-Discover writable variables first with `check_config`, then drive virtual time deterministically using `SimTime`, `write_and_apply`, `step_and_wait` / `run_until_and_wait`, and `step_until`:
+Discover writable variables first with `check_config`, then choose the right API surface by intent:
+
+| Intent | API | Behavior / guarantee |
+|---|---|---|
+| Normal write while paused or in initial hold | `op = c.write(updates=data, step=ms(10))` or `until=ms(100)` | Verifies every target applied and the real stop (`time_epoch + 1`, exact target). Initial hold applies at `0 ms` (`until=ms(0)` allowed); post-start paused `P` sends `at = P + ns(1)`, `late="reject"`. Raises `WriteError` (`stage`, `outcome`, `seq`, `operation`, `failed`). |
+| Normal write while free-running | `op = c.write(updates=data)` | Checks `GetTime` is actively running, then writes (`apply_next`) and waits `done` without changing time (refuses with `preflight/not-sent` and 0 Writes if paused/holding). |
+| Own advance or immediate pause | `c.sim.step(dur)`, `c.sim.run_until(at)`, `c.sim.pause()` | Advances/pauses and waits for its own verified real stop (`TimeState`). **Never** stack `c.low.wait_paused()` after these. |
+| Passive wait for external pause (stdin/GUI/handover) | `c.low.wait_paused(timeout=...)` | Sends 1 `WaitPaused` and **0 mutating RPCs**. Returns immediately if already paused or in initial hold (confirm external command acceptance first so you do not pick up initial hold 0). Never replace with `c.sim.pause()`. |
+| Pause reservation without arrival/resume | `c.low.pause(at=t)` | Schedules `pause_target` and returns acceptance `TimeState`; does not wait for arrival or auto-resume. |
+| Low-level explicit `at`/`late`, receipt check, or recovery lookup | `c.low.submit_write(data, at=..., late="reject")`, `c.low.wait(seq, until="queued"\|"done")`, `c.low.operation(seq)` | Default `late` is `"reject"`. Inspect target peers/status (or call `op.raise_for_status(allow_queued=...)`) before advancing; `low.operation(seq)` inspects an in-progress or completed `seq` on the same pinned Run. |
 
 ```python
 from vehicle_sil_control import (
@@ -64,13 +73,10 @@ with Launch(
     record=("Engine.engine.speed", "Dashboard.dashboard.engine_speed"),
     record_events=True,
 ) as launch:
-    with launch.control() as c:
-        c.sim.wait_paused()  # held before step 0
-
-        # Apply input at t=0 and advance 10 ms; raises WriteError automatically on target failure
-        op = c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(0), step=ms(10))
-        eng_res = op.target("Engine")  # raises KeyError if peer not in operation
-        # For manual c.write() + c.wait(), inspect op.ok / op.failed_targets() or call op.raise_for_status()
+    with launch.control() as c:  # already prepared in initial hold at 0 ms and pinned to launch.id
+        # Apply input at t=0 and advance 10 ms; raises WriteError on target failure or unverified stop
+        op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(10))
+        assert op.target("Engine").applied_at == ms(0)  # per-target apply time (distinct from stop time)
 
         # Step deterministically until a predicate holds (collect=True stores each snapshot in res.samples)
         res = c.step_until(
@@ -83,19 +89,15 @@ with Launch(
         assert res.matched, f"not reached after {res.steps} steps (t={res.time.ms} ms, {len(res.samples)} samples)"
 
         # Advance to an absolute virtual time (1000 ms) and read a settled snapshot at t.now
-        t = c.sim.run_until_and_wait(s(1))
+        t = c.sim.run_until(s(1))
         snap = c.snapshot(["Engine", "Dashboard"], builtin=False, settle=True, timeout=5.0)
         assert snap.consistent and snap.settled
         print(snap.time.ms, snap.values["Dashboard"].values["dashboard.engine_speed"])  # TimeState exposes .ns/.ms/.s -> .now
 
-        # Schedule a follow-up write strictly after paused time (never at == paused now)
-        op2 = c.write_and_apply(
-            {"Engine": {"engine.throttle": 0.0}},
-            at=t.now + ns(1),
-            step=ms(10),
-        )
-        assert op2.ok
-        c.sim.step_and_wait(ms(200))
+        # Post-start paused write automatically schedules at P + ns(1) with late="reject"
+        op2 = c.write(updates={"Engine": {"engine.throttle": 0.0}}, step=ms(10))
+        assert op2.target("Engine").applied_at == t.now + ms(10)
+        c.sim.step(ms(200))
 
     launch.stop()
     run_result = launch.wait()
@@ -105,11 +107,11 @@ with Launch(
 
 ### `snapshot()` vs `snapshot(..., settle=True)` at a stop time
 
-- **Default `c.snapshot(..., settle=False)`**: Immediate read (`settle_timeout_ms=0`). After `wait_paused()`, `snap.consistent` guarantees every value from steps `< snap.time.now` is included and nothing from steps `> snap.time.now` leaked in, **but** whether a sample produced at `== snap.time.now` has arrived yet is undefined. Use `settle=False` for fast polling or while running.
+- **Default `c.snapshot(..., settle=False)`**: Immediate read (`settle_timeout_ms=0`). After a verified stop (`c.sim.step()`, `c.sim.run_until()`, `c.sim.pause()`, or `c.low.wait_paused()`), `snap.consistent` guarantees every value from steps `< snap.time.now` is included and nothing from steps `> snap.time.now` leaked in, **but** whether a sample produced at `== snap.time.now` has arrived yet is undefined. Use `settle=False` for fast polling or while running.
 - **`c.snapshot(..., settle=True, timeout=...)`**: Waits deterministically on the server (default `30.0` s, raises `ControlError` `DEADLINE_EXCEEDED` on expiry) until every requested, connected virtual-time peer **that schedules a sample at `snap.time.now`** (per its `step` and `sample_period`) has published it, then returns with `snap.settled == True`.
 
 ```python
-t = c.sim.run_until_and_wait(ms(100))
+t = c.sim.run_until(ms(100))
 snap = c.snapshot(["Engine", "Dashboard"], builtin=False, settle=True, timeout=5.0)
 eng = snap.values.get("Engine")
 # Only peers with a sample scheduled at t.now are guaranteed to have eng.time == snap.time.now
@@ -130,9 +132,8 @@ with Serve(LAUNCHER, CONFIG, control=True) as runner:
             record=("Engine.engine.speed",),
         ) as run:
             with run.control() as c:
-                c.sim.wait_paused()
-                c.write_and_apply({"Engine": {"engine.throttle": throttle}}, at=ms(0), step=ms(10))
-                c.sim.run_until_and_wait(ms(500))
+                c.write(updates={"Engine": {"engine.throttle": throttle}}, step=ms(10))
+                c.sim.run_until(ms(500))
                 print(throttle, c.snapshot(["Engine"], settle=True).values["Engine"].values["engine.speed"])
             run.stop()
             run.wait()
@@ -169,7 +170,7 @@ Key rules for dynamic scenarios:
 - **CAN assertions in dynamic scenarios**: `allow_scenarios=True` automatically taps CAN networks so `expect_can` steps work even when `record_can=False` (with TP history seeded up to scenario start). Enable `record_can=True` if you also want `.canlog` `first_seq`/`seq` links in `can_evidence` or live `can`/`j1939` queries.
 - **Not recorded in `--timeline`**: Dynamic scenario verdicts, `steps[]`, and scenario input lines are **not** written into `--timeline` (`tl.summary()["scenario"]` stays `None`). A timeline on an `allow_scenarios=True` run records only explicitly requested `record`, `record_events`, or `record_can` data.
 - **When accepted and what is forbidden**: `run_scenario()` requires `phase == "running"` (refused with `not-set-up` during the pre-start `--start-paused` hold). If the simulation is paused mid-run, pass `wait=False`, advance or resume virtual time, then call `wait_scenario()`. `allow_scenarios=True` cannot be combined with static `scenario=`, `case=`, `after_scenario="pause"`, or `record_after_fail_ms=`. Dynamic scenarios also reject `faults:` (`scenario-faults-dynamic`) and `parameter` writes.
-- **Control write lock**: While a dynamic scenario runs, `Control.write()` fails with `scenario-running`. Writes unlock automatically once `scenario_result` arrives; before sending an immediate manual `c.write()`, wait for `launch.wait_for_event("state", after=res, scenario=False)` (or `run.wait_for_event(...)`).
+- **Control write lock**: While a dynamic scenario runs, `c.write()` / `c.low.submit_write()` fails with `scenario-running`. Writes unlock automatically once `scenario_result` arrives; before sending an immediate manual write, wait for `launch.wait_for_event("state", after=res, scenario=False)` (or `run.wait_for_event(...)`).
 
 ## 4. Live Control CLI (`--json`)
 
@@ -185,11 +186,11 @@ tools/current/bin/vehicle-sil-control show Engine --no-builtin --var engine.thro
 tools/current/bin/vehicle-sil-control snapshot Engine Dashboard --no-builtin --json
 tools/current/bin/vehicle-sil-control snapshot Engine Dashboard --no-builtin --var engine.speed --json
 
-# Paused flow: queue the write first, advance time, then inspect the operation seq returned by `set --json`
-tools/current/bin/vehicle-sil-control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
-tools/current/bin/vehicle-sil-control run-until 500 --json
-tools/current/bin/vehicle-sil-control operation <seq> --json
-tools/current/bin/vehicle-sil-control step 10 --json
+# Paused flow: queue the write first (`set` never advances time), advance time, then inspect the operation seq on the same Run
+tools/current/bin/vehicle-sil-control --run <run_id> set Engine engine.throttle=50 --at-ms 100 --wait queued --json
+tools/current/bin/vehicle-sil-control --run <run_id> run-until 500 --json
+tools/current/bin/vehicle-sil-control --run <run_id> operation <seq> --json
+tools/current/bin/vehicle-sil-control --run <run_id> step 10 --json
 
 # Running flow (simulation is advancing): --wait done waits until applied
 # tools/current/bin/vehicle-sil-control set Engine engine.throttle=50 --at-ms 600 --wait done --json
@@ -197,7 +198,7 @@ tools/current/bin/vehicle-sil-control pause --wait --json
 tools/current/bin/vehicle-sil-control stop --json
 ```
 
-`set` exits with code 1 when `--wait` is `queued` or `done` and any target fails (`invalid`, `late`, `rejected`, `cancelled`, `busy`, `unknown`, `disconnected`).
+`set` never advances simulation time (default `--wait queued`, default late policy `reject`, `--apply-late` for `apply_next`). It exits with code `2` on invalid input before connecting (decimal leading-zero integers like `010` parse as decimal `10`, explicit `0o10` as octal `8`, out-of-`int64` integers are rejected without falling back to float/enum) and code `1` on target failure, refusal, timeout, or verification mismatch while preserving known `seq`, `run`, and per-target results. Separate CLI invocations do not inherit a previous command's Run ID—pass `--run <id>` (or `VEHICLE_SIL_CONTROL_RUN`) when following up with `operation <seq>`.
 
 ### Live CAN / reconstructed J1939 observation and `--codec` decode
 
@@ -236,10 +237,16 @@ Live `can` / `j1939` is ideal for interactive checks while stepping, whereas pos
 
 ## 6. Boundary rules and pitfalls
 
-- **`SimTime` on `Control` / `c.sim` vs `*_ms: int` on `Launch` / `Serve`**: Every virtual-time or duration argument on `Control` / `c.sim` (`at`, `step`, `duration`, `max_duration`) requires a `SimTime` (`ms(x)`, `s(x)`, `ns(x)`, `SimTime.from_ms/from_s/from_ns`; read `.ns`, `.ms`, `.s`) and rejects bare `int` with `TypeError`. `TimeState` (`c.sim.time()`, `snap.time`) also exposes read-only `.ns`, `.ms`, and `.s` properties delegating to `.now`, so `snap.time.ms` and `snap.time.now.ms` return the same value. Conversely, all `*_ms` arguments on `Launch`, `Serve`, and `Serve.start` (`stop_at_ms`, `late_tolerance_ms`, `record_after_fail_ms`, `timeout_ms`, `describe_timeout_ms`, `participant_start_timeout_ms`, `participant_stop_timeout_ms`, `events_stall_ms`) take integer milliseconds (`int`, matching the JSON wire format) and reject `SimTime` with `TypeError` (pass `stop_at_ms=2000`, not `stop_at_ms=ms(2000)`).
-- **Avoid `at == paused_now` after simulation start**: Once paused at virtual time `P` after step 0, some ECUs have already executed their step at `P`. A write with `at=P` (or without `at`) can return `late` (default `late="reject"`) or vary across runs—and `write_and_apply()` forwards `at` unchanged (`step=...` advances time so `done` does not deadlock, it does not shift `at`). Schedule `at=P + ns(1)` (or pass `late="apply_next"`) together with `write_and_apply(..., at=P + ns(1), step=...)`. Only the pre-start `--start-paused` hold accepts `at=ms(0)` before step 0.
-- **Do not `wait(seq, until="done")` while paused**: Queued writes are decided inside an ECU step. Calling `wait(seq, until="done")` on a paused simulation blocks until timeout. Use `write_and_apply(..., step=...)`, or `wait(seq, until="queued")` → advance time → `wait(seq, until="done")`.
-- **Bind `Control` to one run**: Against `Serve`, always obtain `Control` via `run.control()` (or `Control.for_current_run()` / `--run`). Unbound calls fail with `run-required`; stale handles fail with `run-changed`.
+- **`SimTime` on `Control` / `c.sim` / `c.low` vs `*_ms: int` on `Launch` / `Serve`**: Every virtual-time or duration argument on `Control` / `c.sim` / `c.low` (`at`, `step`, `until`, `duration`, `max_duration`) requires a `SimTime` (`ms(x)`, `s(x)`, `ns(x)`, `SimTime.from_ms/from_s/from_ns`; read `.ns`, `.ms`, `.s`) and rejects bare `int` with `TypeError`. `TimeState` (`c.sim.time()`, `snap.time`) also exposes read-only `.ns`, `.ms`, and `.s` properties delegating to `.now`, so `snap.time.ms` and `snap.time.now.ms` return the same value. Conversely, all `*_ms` arguments on `Launch`, `Serve`, and `Serve.start` (`stop_at_ms`, `late_tolerance_ms`, `record_after_fail_ms`, `timeout_ms`, `describe_timeout_ms`, `participant_start_timeout_ms`, `participant_stop_timeout_ms`, `events_stall_ms`) take integer milliseconds (`int`, matching the JSON wire format) and reject `SimTime` with `TypeError` (pass `stop_at_ms=2000`, not `stop_at_ms=ms(2000)`).
+- **Normal `c.write()` vs `c.low.submit_write()` time boundaries**:
+  - While paused after step 0 at `P`, `c.write(updates=..., step=...)` / `until=...` automatically schedules `at = P + ns(1)` with `late="reject"` and verifies that every target applied in `(P, T]` (and at its exact first reachable cycle when period is known). Only initial hold (`holding=True, now=0`) omits `at` (`apply_next`, applies at `0 ms`, allows `until=ms(0)`).
+  - Calling `c.write(updates=...)` without `step`/`until` checks `GetTime` for an actively running simulation and refuses with `WriteError(stage="preflight", outcome="not-sent")` (0 Writes, no time change) if paused or in initial hold.
+  - With `c.low.submit_write(data, at=..., late="reject")`, never pass `at=P` after step 0 (pass `at=P + ns(1)` or `late="apply_next"`), and never call `c.low.wait(seq, until="done")` while paused without advancing time first—verify `c.low.wait(seq, until="queued")` (targets and status), advance with `c.sim.step()` / `c.sim.run_until()`, then call `c.low.wait(seq, until="done")`.
+- **Own stop vs passive wait vs pause reservation**:
+  - `c.sim.step(dur)`, `c.sim.run_until(at)`, and `c.sim.pause()` already wait for and verify their own real stop (`time_epoch + 1`). Never call `c.low.wait_paused()` after them.
+  - `c.low.wait_paused(timeout=...)` is passive observation only (1 `WaitPaused` RPC, 0 mutating RPCs). It returns immediately if already paused or in initial hold—when waiting for an external stdin/GUI command, confirm that command was accepted first so you do not pick up the initial hold at 0. Never replace a passive wait with `c.sim.pause()`.
+  - `c.low.pause(at=T)` schedules a reservation without waiting or auto-resuming (`c.sim.step()` refuses while a future `pause_target` reservation is active—clear with `c.sim.pause()` or advance explicitly with `c.sim.run_until()`).
+- **Run pinning**: Every `Control` (whether `launch.control()`, `run.control()`, `Control.for_current_run(addr)`, `Control(addr, run=...)`, or `Control(addr)`) pins a non-empty `PingReply.run` in a single initial `Ping` on the same channel and never silently re-selects a replacement Run (`run-changed`). Against `Serve` or across separate CLI commands, use `run.control()` or `--run <id>`. On `WriteError`, inspect `err.stage`, `err.outcome`, `err.seq`, and `err.operation` rather than blindly retrying; use `c.low.operation(err.seq)` on the same Run if `err.seq` is known.
 - **Writes during `--scenario` or `run_scenario`**: Live writes fail with `scenario-running` while a static or dynamic scenario is active, until static `--after-scenario pause` handover (`handed_over: true`) or dynamic `scenario_result` completion (`state.scenario == false`).
 - **Determinism comparisons**: `builtin=False` / `--no-builtin` drops all built-in variables (including deterministic `ecu.connected`, `peer.steps`, `j1939.*`). To compare runs for determinism, keep `builtin=True` and exclude only the two wall-clock metrics `peer.speed` and `peer.app_time_max_us`.
 - **Manual-run timelines require a recording selector**: Passing `timeline=...` without `scenario=...` fails with a usage error unless at least one of `record`, `record_events=True`, or `record_can=True` is set.
