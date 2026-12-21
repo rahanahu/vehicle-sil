@@ -2112,8 +2112,8 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
         const auto [run, writes] = run_against_agent(
             "vehicle_sil_scenario: 2\n"
             "steps:\n"
-            "  - ramp: { E.unbounded: { from: 0, to: 1099511627776, over_ms: 20 },"
-            "            E.i64_cap_nonneg: { from: 0, to: 1099511627776, over_ms: 20 } }\n");
+            "  - ramp: { E.unbounded: { from: 0, to: 2147483647, over_ms: 20 },"
+            "            E.i64_cap_nonneg: { from: 0, to: 2147483647, over_ms: 20 } }\n");
         CHECK(run.status == ScenarioStatus::Passed);
         CHECK_EQ(unbounded, kMaxWave);
         CHECK_EQ(i64_cap_nonneg, kMaxWave);
@@ -2126,7 +2126,7 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
         constexpr std::int64_t kMaxWave = scenario::detail::kMaxWaveformInt;
         ScenarioContext csvCtx;
         csvCtx.read_file = [](const std::string&, std::string&) -> std::optional<std::string> {
-            return std::string("ms,val\n0,0\n20,1099511627776\n");
+            return std::string("ms,val\n0,0\n20,2147483647\n");
         };
         const auto [run, writes] = run_against_agent(
             "vehicle_sil_scenario: 2\n"
@@ -2137,13 +2137,13 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
         CHECK_EQ(i64_cap_nonneg, kMaxWave);
     }
     {
-        constexpr std::int64_t kMaxWave = scenario::detail::kMaxWaveformInt;
+        constexpr std::int64_t kMinWave = scenario::detail::kMinWaveformInt;
         const auto [run, writes] = run_against_agent(
             "vehicle_sil_scenario: 2\n"
             "steps:\n"
-            "  - ramp: { E.unbounded: { from: 0, to: -1099511627776, over_ms: 20 } }\n");
+            "  - ramp: { E.unbounded: { from: 0, to: -2147483648, over_ms: 20 } }\n");
         CHECK(run.status == ScenarioStatus::Passed);
-        CHECK_EQ(unbounded, -kMaxWave);
+        CHECK_EQ(unbounded, kMinWave);
     }
     {
         // set remains exact across full int64_t (INT64_MIN and INT64_MAX).
@@ -2229,10 +2229,10 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
             CHECK(has_overflow_error(rSet));
         }
 
-        // Valid ±2^40 bounds through the same template parameter are accepted cleanly across
+        // Valid int32_t bounds through the same template parameter are accepted cleanly across
         // ramp (to/from), pulse, and sine around with amplitude 0; INT64_MIN/INT64_MAX are
         // accepted for set and rejected for integer waveforms.
-        for (const std::string& lit : {std::string("-1099511627776"), std::string("1099511627776")})
+        for (const std::string& lit : {std::string("-2147483648"), std::string("2147483647")})
         {
             for (const std::string& tmpl : int_templates)
             {
@@ -2255,7 +2255,7 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
                 CHECK(!r.scenario.has_value());
                 CHECK(std::any_of(r.findings.begin(), r.findings.end(), [](const Finding& f) {
                     return f.severity == Severity::Error && f.code == "scenario-value" &&
-                           f.message.find("-1099511627776 to 1099511627776") != std::string::npos;
+                           f.message.find("-2147483648 to 2147483647") != std::string::npos;
                 }));
             }
         }
@@ -2283,7 +2283,8 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
 
 TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
 {
-    constexpr std::int64_t k2p40 = scenario::detail::kMaxWaveformInt; // 1099511627776
+    constexpr std::int64_t kMinI32 = scenario::detail::kMinWaveformInt; // -2147483648
+    constexpr std::int64_t kMaxI32 = scenario::detail::kMaxWaveformInt; // 2147483647
     constexpr std::int64_t k2p53 = 9007199254740992LL;
     constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
     constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
@@ -2581,9 +2582,10 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
                           [](const Finding& f) { return f.code == "scenario-value"; }));
     }
 
-    // 2. int32_t waveform interpolation accuracy (zero regression) and ±2^40 boundary acceptance.
+    // 2. int32_t waveform interpolation accuracy (forward == reverse == exact rational, including
+    //    long int32_t ramps/points) and asymmetric [INT32_MIN, INT32_MAX] boundary acceptance.
     {
-        // (-424493989 -> -1863205759) at 7/20 = -928043108.5 -> -928043109
+        // (-424493989 <-> -1863205759) at 7/20 = -928043108.5 -> -928043109 (fwd & rev)
         const auto oRampA = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n"
             "  - ramp: { E.unbounded: { from: -424493989, to: -1863205759, over_ms: 200 } }\n",
@@ -2594,7 +2596,17 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
         CHECK(at70A != oRampA.log.end());
         CHECK_EQ(std::get<std::int64_t>(at70A->value), std::int64_t{-928043109});
 
-        // (155598469 -> -521690861) at 7/20 = -81452796.5 -> -81452797
+        const auto oRampARev = run_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - ramp: { E.unbounded: { from: -1863205759, to: -424493989, over_ms: 200 } }\n",
+            {}, 220);
+        CHECK(oRampARev.accepted && oRampARev.status == ScenarioStatus::Passed);
+        const auto at130ARev = std::find_if(oRampARev.log.begin(), oRampARev.log.end(),
+                                            [](const RecordedWrite& rw) { return rw.at_ms == 130; });
+        CHECK(at130ARev != oRampARev.log.end());
+        CHECK_EQ(std::get<std::int64_t>(at130ARev->value), std::int64_t{-928043109});
+
+        // (155598469 <-> -521690861) at 7/20 = -81452796.5 -> -81452797 (fwd & rev)
         const auto oRampB = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n"
             "  - ramp: { E.unbounded: { from: 155598469, to: -521690861, over_ms: 200 } }\n",
@@ -2605,14 +2617,80 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
         CHECK(at70B != oRampB.log.end());
         CHECK_EQ(std::get<std::int64_t>(at70B->value), std::int64_t{-81452797});
 
+        // X4-03 long int32_t ramp and linear points through ScenarioEngine:
+        // -2000000000 <-> 2002006003 over 4000006ms: fwd @ 4000003ms == rev @ 3ms == 2002003002.
+        const auto run_long_at = [&](const std::string& yaml, std::int64_t sample_ms) -> std::int64_t {
+            Fixture fx(g_items, z_items, n_items, gear_items);
+            fx.catalog[0].step = std::chrono::milliseconds(sample_ms);
+            const ScenarioRead sr = read_scenario(yaml, fx.catalog);
+            CHECK(sr.scenario.has_value());
+            MultiAgentPort port;
+            port.agents["E"] = &fx.ecuE;
+            port.agents["Other"] = &fx.ecuOther;
+            ScenarioEngine engine(*sr.scenario, std::chrono::milliseconds(sample_ms), port);
+            std::vector<EnginePeer> peers;
+            for (const auto& sp : sr.scenario->participants)
+            {
+                peers.push_back(EnginePeer{true, sp.name == "E" ? fx.ecuE.schema() : fx.ecuOther.schema()});
+            }
+            engine.begin(std::move(peers));
+            for (const std::int64_t t_ms : {std::int64_t{0}, sample_ms})
+            {
+                const SimTime now = SimTime{} + std::chrono::milliseconds(t_ms);
+                fx.ecuE.on_step_begin(now);
+                fx.ecuE.on_step_end(now);
+                engine.tick(now);
+            }
+            const auto it = std::find_if(port.log.begin(), port.log.end(),
+                                         [sample_ms](const RecordedWrite& rw) { return rw.at_ms == sample_ms; });
+            CHECK(it != port.log.end());
+            return std::get<std::int64_t>(it->value);
+        };
+        CHECK_EQ(run_long_at("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - ramp: { E.unbounded: { from: -2000000000, to: 2002006003, over_ms: 4000006 } }\n",
+                             4000003),
+                 std::int64_t{2002003002});
+        CHECK_EQ(run_long_at("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - ramp: { E.unbounded: { from: 2002006003, to: -2000000000, over_ms: 4000006 } }\n",
+                             3),
+                 std::int64_t{2002003002});
+        CHECK_EQ(run_long_at("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - wave: { E.unbounded: { points: [[0, -2000000000], [4000006, 2002006003]] } }\n",
+                             4000003),
+                 std::int64_t{2002003002});
+        CHECK_EQ(run_long_at("vehicle_sil_scenario: 2\nsteps:\n"
+                             "  - wave: { E.unbounded: { points: [[0, 2002006003], [4000006, -2000000000]] } }\n",
+                             3),
+                 std::int64_t{2002003002});
+
         // INT32_MIN -> INT32_MAX ramp and linear points
         const auto oI32 = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n"
             "  - ramp: { E.unbounded: { from: -2147483648, to: 2147483647, over_ms: 20 } }\n");
         CHECK(oI32.accepted && oI32.status == ScenarioStatus::Passed);
-        CHECK_EQ(std::get<std::int64_t>(oI32.log[0].value), std::int64_t{-2147483648LL});
+        CHECK_EQ(std::get<std::int64_t>(oI32.log[0].value), kMinI32);
         CHECK_EQ(std::get<std::int64_t>(oI32.log[1].value), std::int64_t{-1}); // -0.5 rounds away from zero
-        CHECK_EQ(std::get<std::int64_t>(oI32.log[2].value), std::int64_t{2147483647LL});
+        CHECK_EQ(std::get<std::int64_t>(oI32.log[2].value), kMaxI32);
+
+        // Asymmetric INT32_MIN / INT32_MAX boundary acceptance across around ± amplitude and square levels
+        const auto oAsymSine = run_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - wave: { E.unbounded: { sine: { amplitude: 2147483647, period_ms: 40 }, around: -1, for_ms: 40 } }\n");
+        CHECK(oAsymSine.accepted && oAsymSine.status == ScenarioStatus::Passed);
+
+        const auto oSymSquare = run_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - wave: { E.unbounded: { square: { amplitude: 2147483647, period_ms: 40 }, around: 0, for_ms: 40 } }\n");
+        CHECK(oSymSquare.accepted && oSymSquare.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(oSymSquare.log[0].value), kMaxI32);
+        CHECK_EQ(std::get<std::int64_t>(oSymSquare.log[2].value), -kMaxI32);
+
+        const auto oLevelsI32 = run_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n"
+            "  - wave: { E.unbounded: { square: { low: -2147483648, high: 2147483647, period_ms: 20 }, for_ms: 40 } }\n");
+        CHECK(oLevelsI32.accepted && oLevelsI32.status == ScenarioStatus::Passed);
+        CHECK_EQ(std::get<std::int64_t>(oLevelsI32.log[0].value), kMaxI32);
+        CHECK_EQ(std::get<std::int64_t>(oLevelsI32.log[1].value), kMinI32);
 
         // sine(30°) around int32_t base (1000000000 + 0.5 -> 1000000001)
         const auto oSin = run_scenario(
@@ -2632,27 +2710,22 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
         CHECK(at70P != oPts.log.end());
         CHECK_EQ(std::get<std::int64_t>(at70P->value), std::int64_t{-928043109});
 
-        // ±2^40 boundary accepted & exact across ramp, pulse, square, lag, chatter, dither, and Real unaffected.
-        const auto oBound = run_scenario(
-            "vehicle_sil_scenario: 2\nsteps:\n"
-            "  - ramp: { E.unbounded: { from: -1099511627776, to: 1099511627776, over_ms: 20 } }\n");
-        CHECK(oBound.accepted && oBound.status == ScenarioStatus::Passed);
-        CHECK_EQ(std::get<std::int64_t>(oBound.log[0].value), -k2p40);
-        CHECK_EQ(std::get<std::int64_t>(oBound.log[1].value), std::int64_t{0});
-        CHECK_EQ(std::get<std::int64_t>(oBound.log[2].value), k2p40);
-
+        // Dither at INT32_MAX - 1 (reaches INT32_MAX) and INT32_MIN + 1 (reaches INT32_MIN), then dither off -> INT64_MAX.
         const auto oDitherOk = run_scenario(
             "vehicle_sil_scenario: 2\n"
             "inputs:\n"
             "  E.unbounded: { dither: { square: { amplitude: 1, period_ms: 20 } } }\n"
             "steps:\n"
-            "  - set: { E.unbounded: 1099511627775 }\n"
+            "  - set: { E.unbounded: 2147483646 }\n"
+            "  - at_ms: 10\n    set: { E.unbounded: -2147483647 }\n"
             "  - at_ms: 20\n    dither: { E.unbounded: none }\n"
             "  - at_ms: 30\n    set: { E.unbounded: 9223372036854775807 }\n");
         CHECK(oDitherOk.accepted && oDitherOk.status == ScenarioStatus::Passed);
-        CHECK_EQ(std::get<std::int64_t>(oDitherOk.log[0].value), k2p40);
+        CHECK_EQ(std::get<std::int64_t>(oDitherOk.log[0].value), kMaxI32);
+        CHECK_EQ(std::get<std::int64_t>(oDitherOk.log[1].value), kMinI32);
         CHECK_EQ(oDitherOk.unbounded, kMaxI64);
 
+        // Real waveforms remain unaffected by the integer waveform bound.
         const auto oReal = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n"
             "  - ramp: { E.real_val: { from: 0, to: 1e20, over_ms: 20 } }\n");
@@ -2664,56 +2737,68 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
             "  - wave: { E.real_val: { noise: { distribution: gaussian, amplitude: 1, hold_ms: 10, seed: 1 }, "
             "around: 1099511627776, for_ms: 20 } }\n");
         CHECK(oRealGauss.accepted && oRealGauss.status == ScenarioStatus::Passed);
-        CHECK_EQ(oRealGauss.real_val, static_cast<double>(k2p40));
+        CHECK_EQ(oRealGauss.real_val, 1099511627776.0);
     }
 
-    // 3. Explicit pre-check rejection of Integer waveforms/dithers outside ±2^40 (0 writes including sibling ECU,
-    //    both static and dynamic).
+    // 3. Explicit pre-check rejection of Integer waveforms/dithers outside [-2147483648, 2147483647]
+    //    (0 writes including sibling ECU, both static and dynamic), including X4-03 counterexamples.
     {
         const std::vector<std::string> rejected_yamls = {
-            // ramp to / from outside ±2^40
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: 0, to: 1099511627777, over_ms: 20 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: -1099511627777, to: 0, over_ms: 20 } }\n",
+            // X4-03 counterexamples: ramp and linear points (fwd & rev)
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: -1000000000000, to: 999999992625, over_ms: 50020 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: 999999992625, to: -1000000000000, over_ms: 50020 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { points: [[0, -1000000000000], [50020, 999999992625]] } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { points: [[0, 999999992625], [50020, -1000000000000]] } }\n",
+            // ramp to / from outside [INT32_MIN, INT32_MAX] (exact boundary -2147483649 / 2147483648 and int64 extremes)
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: 0, to: 2147483648, over_ms: 20 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: -2147483649, to: 0, over_ms: 20 } }\n",
             "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: 9007199254740992, to: 9007199254740993, over_ms: 20 } }\n",
             "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: 0, to: 9223372036854775807, over_ms: 20 } }\n",
             "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - ramp: { E.unbounded: { from: 0, to: -9223372036854775808, over_ms: 20 } }\n",
             // wave shapes: points, pulse, square (low/high & amplitude), lag, chatter, around, around ± swing
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { points: [[0, 0], [20, 1099511627777]] } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { pulse: { value: -1099511627777, width_ms: 20 } } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { low: 0, high: 1099511627777, period_ms: 20 }, for_ms: 40 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { amplitude: 1099511627777, period_ms: 20 }, for_ms: 40 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { lag: { from: 0, to: 1099511627777, tau_ms: 10 }, for_ms: 20 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { chatter: { from: 0, to: 1099511627777, bounces: 1, interval_ms: 10 } } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { sine: { amplitude: 0, period_ms: 80 }, around: 1099511627777, for_ms: 80 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { amplitude: 1, period_ms: 40 }, around: 1099511627776, for_ms: 40 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { amplitude: 0.4, period_ms: 40 }, around: 1099511627776, for_ms: 40 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { amplitude: 1, period_ms: 40 }, around: -1099511627776, for_ms: 40 } }\n",
-            // dither active on set outside ±2^40 or base ± reach outside ±2^40
-            "vehicle_sil_scenario: 2\ninputs:\n  E.unbounded: { dither: { square: { amplitude: 1, period_ms: 40 } } }\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627777 }\n",
-            "vehicle_sil_scenario: 2\ninputs:\n  E.unbounded: { dither: { square: { amplitude: 1, period_ms: 40 } } }\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627776 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { points: [[0, 0], [20, 2147483648]] } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { points: [[0, 0], [20, -2147483649]] } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { pulse: { value: -2147483649, width_ms: 20 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { pulse: { value: 2147483648, width_ms: 20 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { low: 0, high: 2147483648, period_ms: 20 }, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { low: -2147483649, high: 0, period_ms: 20 }, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { amplitude: 2147483648, period_ms: 20 }, around: 0, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { sine: { amplitude: 2147483647, period_ms: 40 }, around: -2, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { lag: { from: 0, to: 2147483648, tau_ms: 10 }, for_ms: 20 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { chatter: { from: 0, to: 2147483648, bounces: 1, interval_ms: 10 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { sine: { amplitude: 0, period_ms: 80 }, around: 2147483648, for_ms: 80 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { amplitude: 1, period_ms: 40 }, around: 2147483647, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { amplitude: 0.4, period_ms: 40 }, around: 2147483647, for_ms: 40 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { amplitude: 1, period_ms: 40 }, around: -2147483648, for_ms: 40 } }\n",
+            // dither active on set outside int32_t or base ± reach outside int32_t
+            "vehicle_sil_scenario: 2\ninputs:\n  E.unbounded: { dither: { square: { amplitude: 1, period_ms: 40 } } }\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483648 }\n",
+            "vehicle_sil_scenario: 2\ninputs:\n  E.unbounded: { dither: { square: { amplitude: 1, period_ms: 40 } } }\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483647 }\n",
+            "vehicle_sil_scenario: 2\ninputs:\n  E.unbounded: { dither: { square: { amplitude: 1, period_ms: 40 } } }\nsteps:\n  - set: { Other.x: 42, E.unbounded: -2147483648 }\n",
             "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 9007199254740993 }\n  - dither: { E.unbounded: { square: { amplitude: 1, period_ms: 40 } } }\n",
             "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: -9223372036854775808 }\n  - dither: { E.unbounded: { square: { amplitude: 0.4, period_ms: 40 } } }\n",
-            // inherited prior set outside ±2^40 for ramp / wave (uses_base() == true)
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627777 }\n  - ramp: { E.unbounded: { to: 0, over_ms: 20 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627777 }\n  - wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627777 }\n  - wave: { E.unbounded: { points: [[20, 0]] } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627777 }\n  - wave: { E.unbounded: { lag: { to: 0, tau_ms: 10 }, for_ms: 20 } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627777 }\n  - wave: { E.unbounded: { chatter: { to: 0, bounces: 1, interval_ms: 10 } } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627776 }\n  - wave: { E.unbounded: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
-            // points ending at 2^40 -> follow-up dither / inherited sine (with sibling ECU)
-            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { points: [[0, 10], [50, 1099511627776]] } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n  - set: { Other.x: 5 }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { points: [[0, 10], [50, 1099511627776]] } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
-            // square(low: 2^40, high: 0) rests at low -> follow-up dither / inherited sine
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { low: 1099511627776, high: 0, period_ms: 20 }, for_ms: 40 } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { square: { low: 1099511627776, high: 0, period_ms: 20 }, for_ms: 40 } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
-            // set: 2^40 -> pulse(value: 0) restores base -> follow-up dither / inherited sine
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 1099511627776 }\n  - wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.unbounded: 1099511627776 }\n  - wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
+            // inherited prior set outside int32_t for ramp / wave (uses_base() == true)
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483648 }\n  - ramp: { E.unbounded: { to: 0, over_ms: 20 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: -2147483649 }\n  - ramp: { E.unbounded: { to: 0, over_ms: 20 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483648 }\n  - wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483648 }\n  - wave: { E.unbounded: { points: [[20, 0]] } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483648 }\n  - wave: { E.unbounded: { lag: { to: 0, tau_ms: 10 }, for_ms: 20 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483648 }\n  - wave: { E.unbounded: { chatter: { to: 0, bounces: 1, interval_ms: 10 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483647 }\n  - wave: { E.unbounded: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: -2147483648 }\n  - wave: { E.unbounded: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n",
+            // points ending at INT32_MAX -> follow-up dither / inherited sine (with sibling ECU)
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { points: [[0, 10], [50, 2147483647]] } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n  - set: { Other.x: 5 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { points: [[0, 10], [50, 2147483647]] } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
+            // square(low: INT32_MAX, high: 0) rests at low -> follow-up dither / inherited sine
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { square: { low: 2147483647, high: 0, period_ms: 20 }, for_ms: 40 } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { square: { low: 2147483647, high: 0, period_ms: 20 }, for_ms: 40 } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
+            // set: INT32_MAX -> pulse(value: 0) restores base -> follow-up dither / inherited sine
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42, E.unbounded: 2147483647 }\n  - wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.unbounded: 2147483647 }\n  - wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { sine: { amplitude: 10, period_ms: 100 }, for_ms: 100 }\n",
             // gaussian noise wave: around ± 3*sigma, inherited without around, and around stays=true
-            "vehicle_sil_scenario: 2\nsteps:\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 1099511627776, hold_ms: 10, seed: 1 }, around: 1099511627776, for_ms: 100 }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 1 }, around: 1099511627776, for_ms: 100 }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.unbounded: 1099511627776 }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 1 }, for_ms: 100 }\n",
-            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { noise: { distribution: gaussian, amplitude: 0, hold_ms: 10, seed: 1 }, around: 1099511627776, for_ms: 40 } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n  - set: { Other.x: 5 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 2147483647, hold_ms: 10, seed: 1 }, around: 2147483647, for_ms: 100 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 1 }, around: 2147483647, for_ms: 100 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - set: { E.unbounded: 2147483647 }\n  - wave:\n      Other.x: { points: [[0, 1], [100, 2]] }\n      E.unbounded: { noise: { distribution: gaussian, amplitude: 10, hold_ms: 10, seed: 1 }, for_ms: 100 }\n",
+            "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.unbounded: { noise: { distribution: gaussian, amplitude: 0, hold_ms: 10, seed: 1 }, around: 2147483647, for_ms: 40 } }\n  - dither: { E.unbounded: { sine: { amplitude: 10, period_ms: 100 } } }\n  - set: { Other.x: 5 }\n",
         };
         for (const bool is_dynamic : {false, true})
         {
@@ -2727,30 +2812,33 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
                 CHECK_EQ(rej.other_x, std::int64_t{0});
                 CHECK(std::any_of(rej.findings.begin(), rej.findings.end(), [](const Finding& f) {
                     return f.severity == Severity::Error && f.code == "scenario-value" &&
-                           f.message.find("-1099511627776 to 1099511627776") != std::string::npos;
+                           f.message.find("-2147483648 to 2147483647") != std::string::npos;
                 }));
             }
         }
-        // CSV points outside ±2^40 on Integer rejected at pre-check (0 writes including sibling ECU)
-        ScenarioContext csvCtx;
-        csvCtx.read_file = [](const std::string&, std::string&) -> std::optional<std::string> {
-            return std::string("ms,u\n0,0\n20,1099511627777\n");
-        };
-        const auto rejCsv = run_scenario(
-            "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { points: { file: p.csv, value: u } } }\n",
-            csvCtx);
-        CHECK(!rejCsv.accepted);
-        CHECK(rejCsv.log.empty());
-        CHECK_EQ(rejCsv.other_x, std::int64_t{0});
-        CHECK(std::any_of(rejCsv.findings.begin(), rejCsv.findings.end(), [](const Finding& f) {
-            return f.severity == Severity::Error && f.code == "scenario-value" &&
-                   f.message.find("-1099511627776 to 1099511627776") != std::string::npos;
-        }));
+        // CSV points outside int32_t on Integer rejected at pre-check (0 writes including sibling ECU)
+        for (const std::string& badVal : {std::string("2147483648"), std::string("-2147483649")})
+        {
+            ScenarioContext csvCtx;
+            csvCtx.read_file = [badVal](const std::string&, std::string&) -> std::optional<std::string> {
+                return "ms,u\n0,0\n20," + badVal + "\n";
+            };
+            const auto rejCsv = run_scenario(
+                "vehicle_sil_scenario: 2\nsteps:\n  - set: { Other.x: 42 }\n  - wave: { E.unbounded: { points: { file: p.csv, value: u } } }\n",
+                csvCtx);
+            CHECK(!rejCsv.accepted);
+            CHECK(rejCsv.log.empty());
+            CHECK_EQ(rejCsv.other_x, std::int64_t{0});
+            CHECK(std::any_of(rejCsv.findings.begin(), rejCsv.findings.end(), [](const Finding& f) {
+                return f.severity == Severity::Error && f.code == "scenario-value" &&
+                       f.message.find("-2147483648 to 2147483647") != std::string::npos;
+            }));
+        }
 
-        // CSV points ending at 2^40 -> follow-up dither and inherited sine rejected at pre-check (0 writes including sibling ECU)
+        // CSV points ending at INT32_MAX -> follow-up dither and inherited sine rejected at pre-check (0 writes including sibling ECU)
         ScenarioContext csvEdgeCtx;
         csvEdgeCtx.read_file = [](const std::string&, std::string&) -> std::optional<std::string> {
-            return std::string("ms,u\n0,10\n50,1099511627776\n");
+            return std::string("ms,u\n0,10\n50,2147483647\n");
         };
         for (const std::string& yaml : {
                  std::string("vehicle_sil_scenario: 2\nsteps:\n"
@@ -2769,12 +2857,12 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
             CHECK_EQ(rejCsvFollow.other_x, std::int64_t{0});
             CHECK(std::any_of(rejCsvFollow.findings.begin(), rejCsvFollow.findings.end(), [](const Finding& f) {
                 return f.severity == Severity::Error && f.code == "scenario-value" &&
-                       f.message.find("-1099511627776 to 1099511627776") != std::string::npos;
+                       f.message.find("-2147483648 to 2147483647") != std::string::npos;
             }));
         }
     }
 
-    // 4. Runtime guard: inherited ECU sample outside ±2^40 or dither pushing integer outside ±2^40
+    // 4. Runtime guard: inherited ECU sample outside int32_t or dither pushing integer outside int32_t
     //    fails cleanly with scenario-write BEFORE sending any write.
     {
         const auto rtRamp = run_scenario(
@@ -2788,52 +2876,60 @@ TEST_CASE(scenario_integer_waveform_bound_and_exact_enum_points)
 
         const auto rtPulse = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    wave: { E.unbounded: { pulse: { value: 0, width_ms: 20 } } }\n",
-            {}, 80, std::pair<std::string, control::Value>{"unbounded", control::Value{k2p40 + 1}});
+            {}, 80, std::pair<std::string, control::Value>{"unbounded", control::Value{kMaxI32 + 1}});
         CHECK(rtPulse.accepted);
         CHECK(rtPulse.status == ScenarioStatus::Failed);
         CHECK(rtPulse.run_code == "scenario-write");
         CHECK(rtPulse.log.empty());
 
+        const auto rtMinMinus1 = run_scenario(
+            "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    ramp: { E.unbounded: { to: 0, over_ms: 20 } }\n",
+            {}, 80, std::pair<std::string, control::Value>{"unbounded", control::Value{kMinI32 - 1}});
+        CHECK(rtMinMinus1.accepted);
+        CHECK(rtMinMinus1.status == ScenarioStatus::Failed);
+        CHECK(rtMinMinus1.run_code == "scenario-write");
+        CHECK(rtMinMinus1.log.empty());
+
         const auto rtSwing = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    wave: { E.unbounded: { square: { amplitude: 1, period_ms: 20 }, for_ms: 20 } }\n",
-            {}, 80, std::pair<std::string, control::Value>{"unbounded", control::Value{k2p40}});
+            {}, 80, std::pair<std::string, control::Value>{"unbounded", control::Value{kMaxI32}});
         CHECK(rtSwing.accepted);
         CHECK(rtSwing.status == ScenarioStatus::Failed);
         CHECK(rtSwing.run_code == "scenario-write");
         CHECK(rtSwing.log.empty());
 
-        // Dither turned on after an inherited ECU sample at +2^40 fails cleanly at the dither step with no bad write sent.
+        // Dither turned on after an inherited ECU sample at INT32_MAX fails cleanly at the dither step with no bad write sent.
         const auto rtDither = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n"
             "  - at_ms: 10\n    wave: { E.unbounded: { sine: { amplitude: 0, period_ms: 20 }, for_ms: 10 } }\n"
             "  - at_ms: 20\n    dither: { E.unbounded: { square: { amplitude: 1, period_ms: 20 } } }\n",
-            {}, 60, std::pair<std::string, control::Value>{"unbounded", control::Value{k2p40}});
+            {}, 60, std::pair<std::string, control::Value>{"unbounded", control::Value{kMaxI32}});
         CHECK(rtDither.accepted);
         CHECK(rtDither.status == ScenarioStatus::Failed);
         CHECK(rtDither.run_code == "scenario-write");
         for (const auto& rw : rtDither.log)
         {
             CHECK(rw.status == control::TargetStatus::Applied);
-            CHECK_EQ(std::get<std::int64_t>(rw.value), k2p40);
+            CHECK_EQ(std::get<std::int64_t>(rw.value), kMaxI32);
         }
 
-        // Same with phase_deg: 180: t=20ms writes 2^40 - 1 cleanly, then t=30ms grid tick catches 2^40 + 1 before sending.
+        // Same with phase_deg: 180: t=20ms writes INT32_MAX - 1 cleanly, then t=30ms grid tick catches INT32_MAX + 1 before sending.
         const auto rtGrid = run_scenario(
             "vehicle_sil_scenario: 2\nend_ms: 50\nsteps:\n"
             "  - at_ms: 10\n    wave: { E.unbounded: { sine: { amplitude: 0, period_ms: 20 }, for_ms: 10 } }\n"
             "  - at_ms: 20\n    dither: { E.unbounded: { square: { amplitude: 1, period_ms: 20, phase_deg: 180 } } }\n",
-            {}, 60, std::pair<std::string, control::Value>{"unbounded", control::Value{k2p40}});
+            {}, 60, std::pair<std::string, control::Value>{"unbounded", control::Value{kMaxI32}});
         CHECK(rtGrid.accepted);
         CHECK(rtGrid.status == ScenarioStatus::Failed);
         CHECK(rtGrid.run_code == "scenario-write");
         for (const auto& rw : rtGrid.log)
         {
             CHECK(rw.status == control::TargetStatus::Applied);
-            CHECK(std::get<std::int64_t>(rw.value) <= k2p40);
+            CHECK(std::get<std::int64_t>(rw.value) <= kMaxI32);
         }
     }
 
-    // 5. Fractional bounds & exact bounds inside ±2^40 remain uniform.
+    // 5. Fractional bounds & exact bounds inside int32_t remain uniform.
     {
         const auto rejExact = run_scenario(
             "vehicle_sil_scenario: 2\nsteps:\n  - wave: { E.cap100: { square: { amplitude: 0.4, period_ms: 40 }, around: 100, for_ms: 40 } }\n");

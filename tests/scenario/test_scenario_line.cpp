@@ -232,6 +232,7 @@ TEST_CASE(scenario_line_overlay_is_a_function_of_the_virtual_time_itself)
 TEST_CASE(scenario_line_preserves_exact_enum_points_and_int32_ramp_precision)
 {
     using vehicle_sil::scenario::detail::kMaxWaveformInt;
+    using vehicle_sil::scenario::detail::kMinWaveformInt;
     using vehicle_sil::scenario::detail::Periodic;
     constexpr std::int64_t k2p53 = 9007199254740992LL;
     constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
@@ -267,26 +268,44 @@ TEST_CASE(scenario_line_preserves_exact_enum_points_and_int32_ramp_precision)
         CHECK_EQ(std::get<std::int64_t>(*enumSample.written_value(at(20ms))), kMinI64);
     }
 
-    // 2. Ramp gcd interpolation has zero int32_t rounding regression and exact ±2^40 endpoints/rounding.
+    // 2. Exact int32_t linear interpolation (forward == reverse == exact rational) across Ramp & Points,
+    //    including long ramps, near-half 2^-30 grid boundary, asymmetric INT32_MIN/INT32_MAX, and dither overlay.
     {
-        Line r1(control::ValueType::Integer);
-        r1.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(-1863205759.0, 200ms), 200ms, -424493989.0,
-                std::nullopt);
-        CHECK_EQ(std::get<std::int64_t>(*r1.written_value(at(70ms))), std::int64_t{-928043109});
+        const auto check_ramp_sym = [](std::int64_t a, std::int64_t b, SimDuration dt, SimDuration span,
+                                       std::int64_t expected) {
+            Line fwd(control::ValueType::Integer);
+            fwd.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(b), span), span,
+                     static_cast<double>(a), std::nullopt);
+            Line rev(control::ValueType::Integer);
+            rev.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(a), span), span,
+                     static_cast<double>(b), std::nullopt);
+            CHECK_EQ(std::get<std::int64_t>(*fwd.written_value(at(dt))), expected);
+            CHECK_EQ(std::get<std::int64_t>(*rev.written_value(at(span - dt))), expected);
+        };
 
-        Line r2(control::ValueType::Integer);
-        r2.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(-521690861.0, 200ms), 200ms, 155598469.0,
-                std::nullopt);
-        CHECK_EQ(std::get<std::int64_t>(*r2.written_value(at(70ms))), std::int64_t{-81452797});
+        check_ramp_sym(-424493989, -1863205759, 70ms, 200ms, -928043109);
+        check_ramp_sym(155598469, -521690861, 70ms, 200ms, -81452797);
+        // X4-03 long int32_t ramp counterexample: -2000000000 <-> 2002006003 over 4000006ms.
+        check_ramp_sym(-2000000000, 2002006003, 4000003ms, 4000006ms, 2002003002);
+        // Near-half below/above across large, small, and 2^22 grid-threshold endpoints.
+        check_ramp_sym(2000000000, 2000000001, 5000000ms, 10000001ms, 2000000000);
+        check_ramp_sym(2000000000, 2000000001, 5000001ms, 10000001ms, 2000000001);
+        check_ramp_sym(10, 11, 5000000ms, 10000001ms, 10);
+        check_ramp_sym(10, 11, 5000001ms, 10000001ms, 11);
+        check_ramp_sym(4194303, 4194304, SimDuration{5'000'000'000LL}, SimDuration{10'000'000'001LL}, 4194303);
+        check_ramp_sym(4194303, 4194304, SimDuration{5'000'000'001LL}, SimDuration{10'000'000'001LL}, 4194304);
+        check_ramp_sym(-4194304, -4194303, SimDuration{5'000'000'000LL}, SimDuration{10'000'000'001LL}, -4194304);
+        check_ramp_sym(-4194304, -4194303, SimDuration{5'000'000'001LL}, SimDuration{10'000'000'001LL}, -4194303);
 
-        // Full-scale [-2^40, +2^40] ramp endpoints and midpoint are exact; 2^40 - 1 + 0.4 / 0.5 / sin(30°).
+        // Full-scale [INT32_MIN, INT32_MAX] ramp endpoints and midpoint (-0.5 -> -1).
         Line bound(control::ValueType::Integer);
         bound.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(kMaxWaveformInt), 20ms), 20ms,
-                   static_cast<double>(-kMaxWaveformInt), std::nullopt);
-        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(0ms))), -kMaxWaveformInt);
-        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(10ms))), std::int64_t{0});
+                   static_cast<double>(kMinWaveformInt), std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(0ms))), kMinWaveformInt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(10ms))), std::int64_t{-1});
         CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(20ms))), kMaxWaveformInt);
 
+        // Dither overlay final rounding on int32_t base (near INT32_MAX and INT32_MIN) and on int32_t ramp.
         bound.set(at(30ms), control::Value{kMaxWaveformInt - 1});
         // Square with period 20ms, duty 50%: high (+amplitude) at 40ms, low (-amplitude) at 30ms.
         bound.overlay(vehicle_sil::scenario::detail::square_shape(0.4, Periodic{20ms, 0.0}, 50.0));
@@ -295,6 +314,20 @@ TEST_CASE(scenario_line_preserves_exact_enum_points_and_int32_ramp_precision)
         bound.overlay(vehicle_sil::scenario::detail::square_shape(0.5, Periodic{20ms, 0.0}, 50.0));
         CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(40ms))), kMaxWaveformInt);
         CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(30ms))), kMaxWaveformInt - 1);
+
+        bound.set(at(30ms), control::Value{kMinWaveformInt + 1});
+        bound.overlay(vehicle_sil::scenario::detail::square_shape(0.5, Periodic{20ms, 0.0}, 50.0));
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(30ms))), kMinWaveformInt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(40ms))), kMinWaveformInt + 1);
+
+        // Dither overlay combined with an int32_t ramp before final rounding:
+        // ramp 0 -> 10 over 100ms is 5.4 at 54ms; +0.2 dither -> 5.6 -> 6 (without overlay: 5).
+        Line rampDither(control::ValueType::Integer);
+        rampDither.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(10.0, 100ms), 100ms, 0.0, std::nullopt);
+        rampDither.overlay(vehicle_sil::scenario::detail::square_shape(0.2, Periodic{20ms, 0.0}, 50.0));
+        CHECK_EQ(std::get<std::int64_t>(*rampDither.written_value(at(44ms))), std::int64_t{5}); // 4.4 + 0.2 = 4.6 -> 5
+        CHECK_EQ(std::get<std::int64_t>(*rampDither.written_value(at(54ms))), std::int64_t{5}); // 5.4 - 0.2 = 5.2 -> 5
+
         bound.overlay(nullptr);
         bound.move(at(40ms), vehicle_sil::scenario::detail::sine_shape(1.0, Periodic{120ms, 0.0}), 120ms,
                    static_cast<double>(kMaxWaveformInt - 1), std::nullopt);

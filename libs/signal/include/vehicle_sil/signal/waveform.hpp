@@ -73,6 +73,122 @@ namespace detail {
     return x ^ (x >> 31);
 }
 
+struct QuotRem
+{
+    std::uint64_t quot;
+    std::uint64_t rem;
+};
+
+/// Exact `(diff * num) / den` and `(diff * num) % den` in pure ISO C++20 `uint64_t` arithmetic.
+/// Preconditions: `diff <= 0xFFFFFFFFULL` and `0 < num < den <= INT64_MAX`.
+[[nodiscard]] constexpr QuotRem mul_div_rem_u64(std::uint64_t diff, std::uint64_t num, std::uint64_t den) noexcept
+{
+    std::uint64_t q = 0;
+    std::uint64_t r = 0;
+    for (int bit = 31; bit >= 0; --bit)
+    {
+        q <<= 1;
+        r <<= 1;
+        if (r >= den)
+        {
+            r -= den;
+            ++q;
+        }
+        if (((diff >> bit) & 1ULL) != 0ULL)
+        {
+            r += num;
+            if (r >= den)
+            {
+                r -= den;
+                ++q;
+            }
+        }
+    }
+    return QuotRem{q, r};
+}
+
+/// Exact `(diff * num) / den` and `(diff * num) % den` for `diff <= 0xFFFFFFFFULL`, `0 < num < den <= INT64_MAX`.
+[[nodiscard]] constexpr QuotRem mul_div_rem(std::uint64_t diff, std::uint64_t num, std::uint64_t den) noexcept
+{
+#ifdef __SIZEOF_INT128__
+    __extension__ using Uint128 = unsigned __int128;
+    const Uint128 prod = static_cast<Uint128>(diff) * static_cast<Uint128>(num);
+    return QuotRem{static_cast<std::uint64_t>(prod / den), static_cast<std::uint64_t>(prod % den)};
+#else
+    return mul_div_rem_u64(diff, num, den);
+#endif
+}
+
+/// Linear interpolation from `a` at 0 to `b` at `span`, evaluated at `dt`.
+/// When `a` and `b` are finite whole numbers in `[INT32_MIN, INT32_MAX]`, computes the exact
+/// rational `a + (b - a) * dt / span` so forward/reverse ramps and segments agree on every
+/// exact half-integer and rounding side regardless of `span` length (including 2^-30 grid snaps).
+[[nodiscard]] inline double linear_interpolate(double a, double b, Nanos dt, Nanos span) noexcept
+{
+    if (span.count() <= 0)
+    {
+        return b;
+    }
+    if (dt.count() <= 0)
+    {
+        return a;
+    }
+    if (dt.count() >= span.count())
+    {
+        return b;
+    }
+    if (a == b)
+    {
+        return a;
+    }
+    constexpr double kMinInt32 = -2147483648.0;
+    constexpr double kMaxInt32 = 2147483647.0;
+    if (std::isfinite(a) && std::isfinite(b) && a == std::trunc(a) && b == std::trunc(b) &&
+        a >= kMinInt32 && a <= kMaxInt32 && b >= kMinInt32 && b <= kMaxInt32)
+    {
+        const auto ai = static_cast<std::int64_t>(a);
+        const auto bi = static_cast<std::int64_t>(b);
+        const bool up = bi > ai;
+        const std::uint64_t diff = up ? static_cast<std::uint64_t>(bi - ai) : static_cast<std::uint64_t>(ai - bi);
+        const std::int64_t g = std::gcd(dt.count(), span.count());
+        const auto num = static_cast<std::uint64_t>(dt.count() / g);
+        const auto den = static_cast<std::uint64_t>(span.count() / g);
+        const auto [q, rem] = mul_div_rem(diff, num, den);
+        const std::int64_t whole = up ? (ai + static_cast<std::int64_t>(q)) : (ai - static_cast<std::int64_t>(q));
+        if (rem == 0)
+        {
+            return static_cast<double>(whole);
+        }
+        const double mid = static_cast<double>(whole) + (up ? 0.5 : -0.5);
+        const std::uint64_t comp = den - rem;
+        if (rem == comp)
+        {
+            return mid;
+        }
+        const double frac = static_cast<double>(rem) / static_cast<double>(den);
+        double res = static_cast<double>(whole) + (up ? frac : -frac);
+        const bool above_mid = (rem > comp) == up;
+        if (above_mid)
+        {
+            const double limit = std::fabs(mid) < 0x1p22 ? (mid + 0x1p-30) : std::nextafter(mid, mid + 1.0);
+            if (res < limit)
+            {
+                res = limit;
+            }
+        }
+        else
+        {
+            const double limit = std::fabs(mid) < 0x1p22 ? (mid - 0x1p-30) : std::nextafter(mid, mid - 1.0);
+            if (res > limit)
+            {
+                res = limit;
+            }
+        }
+        return res;
+    }
+    return a + (b - a) * (static_cast<double>(dt.count()) / static_cast<double>(span.count()));
+}
+
 } // namespace detail
 
 /// The `index`-th number of the sequence of `seed` (and of `stream`: sequences of one seed that
@@ -285,14 +401,7 @@ struct Point
     {
         return b.value;
     }
-    const std::int64_t dt = (t - a.time).count();
-    const std::int64_t span = (b.time - a.time).count();
-    const std::int64_t g = (dt == std::numeric_limits<std::int64_t>::min()) ? 1 : std::gcd(dt, span);
-    const double diff = b.value - a.value;
-    const double num = static_cast<double>(dt / g);
-    const double den = static_cast<double>(span / g);
-    const double scaled = diff * num;
-    return std::isfinite(scaled) ? a.value + scaled / den : a.value + diff * (num / den);
+    return detail::linear_interpolate(a.value, b.value, t - a.time, b.time - a.time);
 }
 
 /// The table's value at `t`, each value kept until the next point. Before the first point:

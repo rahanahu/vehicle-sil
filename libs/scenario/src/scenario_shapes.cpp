@@ -2,10 +2,7 @@
 #include "vehicle_sil/scenario/detail/scenario_shapes.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <limits>
-#include <numeric>
 #include <utility>
 
 namespace vehicle_sil::scenario::detail {
@@ -19,18 +16,7 @@ public:
 
     double value(SimDuration t, double base) const override
     {
-        const std::int64_t dt = t.count();
-        const std::int64_t span = length_.count();
-        if (span <= 0)
-        {
-            return to_;
-        }
-        const std::int64_t g = (dt == std::numeric_limits<std::int64_t>::min()) ? 1 : std::gcd(dt, span);
-        const double diff = to_ - base;
-        const double num = static_cast<double>(dt / g);
-        const double den = static_cast<double>(span / g);
-        const double scaled = diff * num;
-        return std::isfinite(scaled) ? base + scaled / den : base + diff * (num / den);
+        return signal::detail::linear_interpolate(base, to_, t, length_);
     }
     double end(double) const override { return to_; }
 

@@ -60,7 +60,7 @@ std::string range_text(const ScenarioVariable& v)
 }
 
 /// Checks whether applying `line.overlay()` on an Integer variable at `at` stays within
-/// `[-kMaxWaveformInt, +kMaxWaveformInt]`. Returns an actionable error message if out of bounds.
+/// `[kMinWaveformInt, kMaxWaveformInt]`. Returns an actionable error message if out of bounds.
 std::optional<std::string> dither_int_range_error(const ScenarioVariable& v, const detail::Line& line, SimTime at,
                                                   const std::optional<control::Value>& explicit_val = std::nullopt)
 {
@@ -98,7 +98,7 @@ std::optional<std::string> dither_int_range_error(const ScenarioVariable& v, con
     {
         const std::string shown = base_i ? std::to_string(*base_i) : value_text(control::Value{*num});
         return "the dither of " + v.text + " cannot be applied to " + shown + " at " + ms_text(at) +
-               " ms: outside the supported integer waveform range (-1099511627776 to 1099511627776); "
+               " ms: outside the supported integer waveform range (-2147483648 to 2147483647); "
                "take the dither off before writing larger 64-bit integers";
     }
     return std::nullopt;
@@ -226,7 +226,7 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
                 unchecked, write.step, write.at, motion.motion.variable,
                 "base value " + std::to_string(bad->second) + " is outside the supported integer waveform range",
                 "the " + kind + " of " + v.text + " cannot start from " + std::to_string(bad->second) +
-                    ": outside the supported integer waveform range (-1099511627776 to 1099511627776); "
+                    ": outside the supported integer waveform range (-2147483648 to 2147483647); "
                     "use set for larger 64-bit integers, or " +
                     motion.motion.hint);
         }
@@ -243,7 +243,7 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
                     "waveform value is outside the supported integer waveform range",
                     "the " + kind + " of " + v.text + " reached " + value_text(control::Value{combined}) + " at " +
                         ms_text(write.at) +
-                        " ms: outside the supported integer waveform range (-1099511627776 to 1099511627776); "
+                        " ms: outside the supported integer waveform range (-2147483648 to 2147483647); "
                         "use set for larger 64-bit integers");
             }
         }

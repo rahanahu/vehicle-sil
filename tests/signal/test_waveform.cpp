@@ -277,21 +277,145 @@ TEST_CASE(signal_arguments_a_function_is_not_for_give_a_value_and_do_not_trap)
 
 TEST_CASE(signal_points_linear_exact_int32_and_overflow_safe)
 {
-    // gcd-reduced interpolation hits exact half-integers across int32_t without double-rounding bias.
+    // Independent exact rational oracle for round-half-away-from-zero of a + (b - a) * dt / span.
+    const auto exact_round_half_away = [](std::int64_t a, std::int64_t b, std::int64_t dt, std::int64_t span) -> std::int64_t {
+        if (span <= 0 || dt >= span)
+        {
+            return b;
+        }
+        if (dt <= 0 || a == b)
+        {
+            return a;
+        }
+        const bool up = b > a;
+        const std::uint64_t diff = up ? static_cast<std::uint64_t>(b - a) : static_cast<std::uint64_t>(a - b);
+        const std::int64_t g = std::gcd(dt, span);
+        const auto num = static_cast<std::uint64_t>(dt / g);
+        const auto den = static_cast<std::uint64_t>(span / g);
+        // Verify portable uint64_t fallback matches mul_div_rem identically.
+        const auto qr_u64 = detail::mul_div_rem_u64(diff, num, den);
+        const auto qr = detail::mul_div_rem(diff, num, den);
+        CHECK_EQ(qr_u64.quot, qr.quot);
+        CHECK_EQ(qr_u64.rem, qr.rem);
+#ifdef __SIZEOF_INT128__
+        __extension__ using Uint128 = unsigned __int128;
+        const Uint128 prod = static_cast<Uint128>(diff) * static_cast<Uint128>(num);
+        CHECK_EQ(qr_u64.quot, static_cast<std::uint64_t>(prod / den));
+        CHECK_EQ(qr_u64.rem, static_cast<std::uint64_t>(prod % den));
+#endif
+        const std::int64_t whole = up ? (a + static_cast<std::int64_t>(qr.quot)) : (a - static_cast<std::int64_t>(qr.quot));
+        if (qr.rem == 0)
+        {
+            return whole;
+        }
+        const std::uint64_t comp = den - qr.rem;
+        if (qr.rem < comp)
+        {
+            return whole;
+        }
+        if (qr.rem > comp)
+        {
+            return up ? (whole + 1) : (whole - 1);
+        }
+        // Exact .5 midpoint: round half away from zero.
+        const std::int64_t lo = up ? whole : (whole - 1);
+        const std::int64_t hi = up ? (whole + 1) : whole;
+        // Midpoint is lo + 0.5: negative if lo < 0 (rounds to lo), positive if lo >= 0 (rounds to hi).
+        return lo < 0 ? lo : hi;
+    };
+
+    // Apply the same 2^-30 grid snap used by scenario::detail::value_of_type for |v| < 2^22.
+    const auto snap_and_round = [](double v) -> std::int64_t {
+        if (std::fabs(v) < 0x1p22)
+        {
+            v = std::round(v * 0x1p30) * 0x1p-30;
+        }
+        return static_cast<std::int64_t>(std::round(v));
+    };
+
+    const auto check_sym = [&](std::int64_t a, std::int64_t b, Nanos dt, Nanos span) {
+        const std::array<Point, 2> fwdSeg{Point{0ns, static_cast<double>(a)}, Point{span, static_cast<double>(b)}};
+        const std::array<Point, 2> revSeg{Point{0ns, static_cast<double>(b)}, Point{span, static_cast<double>(a)}};
+        const double fwd = points_linear(fwdSeg, dt);
+        const double rev = points_linear(revSeg, span - dt);
+        const double directFwd = detail::linear_interpolate(static_cast<double>(a), static_cast<double>(b), dt, span);
+        const double directRev = detail::linear_interpolate(static_cast<double>(b), static_cast<double>(a), span - dt, span);
+        CHECK_EQ(fwd, directFwd);
+        CHECK_EQ(rev, directRev);
+        const std::int64_t expected = exact_round_half_away(a, b, dt.count(), span.count());
+        CHECK_EQ(static_cast<std::int64_t>(std::round(fwd)), expected);
+        CHECK_EQ(static_cast<std::int64_t>(std::round(rev)), expected);
+        CHECK_EQ(snap_and_round(fwd), expected);
+        CHECK_EQ(snap_and_round(rev), expected);
+    };
+
+    // Previous int32_t half-integer regression cases.
     const std::array<Point, 2> segA{Point{0ms, -424493989.0}, Point{200ms, -1863205759.0}};
     CHECK_EQ(points_linear(segA, 70ms), -928043108.5);
     CHECK_EQ(std::llround(points_linear(segA, 70ms)), -928043109LL);
+    check_sym(-424493989, -1863205759, 70ms, 200ms);
 
     const std::array<Point, 2> segB{Point{0ms, 155598469.0}, Point{200ms, -521690861.0}};
     CHECK_EQ(points_linear(segB, 70ms), -81452796.5);
     CHECK_EQ(std::llround(points_linear(segB, 70ms)), -81452797LL);
+    check_sym(155598469, -521690861, 70ms, 200ms);
 
-    const std::array<Point, 2> fullI32{Point{0ms, -2147483648.0}, Point{20ms, 2147483647.0}};
-    CHECK_EQ(points_linear(fullI32, 0ms), -2147483648.0);
+    // X4-03 long int32_t ramp counterexample: -2000000000 <-> 2002006003 over 4000006ms at 4000003ms / 3ms.
+    check_sym(-2000000000, 2002006003, 4000003ms, 4000006ms);
+    CHECK_EQ(std::llround(detail::linear_interpolate(-2000000000.0, 2002006003.0, 4000003ms, 4000006ms)), 2002003002LL);
+    CHECK_EQ(std::llround(detail::linear_interpolate(2002006003.0, -2000000000.0, 3ms, 4000006ms)), 2002003002LL);
+
+    // Near-half below/exact/above across large, small, zero-crossing, and 2^22 grid-threshold endpoints.
+    check_sym(2000000000, 2000000001, 5000000ms, 10000001ms);
+    check_sym(2000000000, 2000000001, 5000001ms, 10000001ms);
+    check_sym(10, 11, 5000000ms, 10000001ms);
+    check_sym(10, 11, 5000001ms, 10000001ms);
+    check_sym(-11, -10, 5000000ms, 10000001ms);
+    check_sym(-11, -10, 5000001ms, 10000001ms);
+    check_sym(-1, 0, 5000000ms, 10000001ms);
+    check_sym(-1, 0, 5000001ms, 10000001ms);
+    check_sym(-1, 0, 5ms, 10ms);
+    check_sym(0, 1, 5ms, 10ms);
+
+    // 2^22 grid boundary (4194304): |mid| = 4194303.5 (< 2^22) vs |mid| = 4194304.5 (>= 2^22), both signs.
+    const Nanos kTenBillionPlus1{10'000'000'001LL};
+    const Nanos kFiveBillion{5'000'000'000LL};
+    const Nanos kFiveBillionPlus1{5'000'000'001LL};
+    for (const std::int64_t lo : {4194303LL, 4194304LL, -4194304LL, -4194305LL})
+    {
+        check_sym(lo, lo + 1, kFiveBillion, kTenBillionPlus1);
+        check_sym(lo, lo + 1, kFiveBillionPlus1, kTenBillionPlus1);
+        check_sym(lo, lo + 1, kFiveBillion, Nanos{10'000'000'000LL});
+    }
+
+    // Full int32_t endpoints and 31-year (~1e18 ns) spans.
+    constexpr std::int64_t kMinI32 = -2147483648LL;
+    constexpr std::int64_t kMaxI32 = 2147483647LL;
+    const std::array<Point, 2> fullI32{Point{0ms, static_cast<double>(kMinI32)}, Point{20ms, static_cast<double>(kMaxI32)}};
+    CHECK_EQ(points_linear(fullI32, 0ms), static_cast<double>(kMinI32));
     CHECK_EQ(points_linear(fullI32, 10ms), -0.5);
-    CHECK_EQ(points_linear(fullI32, 20ms), 2147483647.0);
+    CHECK_EQ(points_linear(fullI32, 20ms), static_cast<double>(kMaxI32));
+    check_sym(kMinI32, kMaxI32, 10ms, 20ms);
+    check_sym(kMinI32, 0, 7ns, 19ns);
+    check_sym(0, kMaxI32, 13ns, 29ns);
 
-    // Huge Real spans fall back cleanly when (b - a) * (dt / g) overflows double.
+    const Nanos k31YearsOdd{1'000'000'000'000'000'001LL}; // ~31.7 years in ns
+    const Nanos k31YearsHalfLo{500'000'000'000'000'000LL};
+    const Nanos k31YearsHalfHi{500'000'000'000'000'001LL};
+    const Nanos k31YearsEven{1'000'000'000'000'000'000LL};
+    check_sym(kMinI32, kMaxI32, k31YearsHalfLo, k31YearsOdd);
+    check_sym(kMinI32, kMaxI32, k31YearsHalfHi, k31YearsOdd);
+    check_sym(kMinI32, kMaxI32, k31YearsHalfLo, k31YearsEven);
+    check_sym(kMinI32, kMaxI32, Nanos{333'333'333'333'333'333LL}, k31YearsOdd);
+    check_sym(10, 11, k31YearsHalfLo, k31YearsOdd);
+    check_sym(10, 11, k31YearsHalfHi, k31YearsOdd);
+
+    // -0.0 preservation when a == b or dt <= 0 or dt >= span.
+    CHECK(std::signbit(detail::linear_interpolate(-0.0, -0.0, 5ms, 10ms)));
+    CHECK(std::signbit(detail::linear_interpolate(-0.0, 1.0, 0ms, 10ms)));
+    CHECK(std::signbit(detail::linear_interpolate(1.0, -0.0, 10ms, 10ms)));
+
+    // Huge Real spans remain finite and accurate via the double formula.
     const std::array<Point, 2> hugeReal{Point{0ms, -1e307}, Point{1000ms, 1e307}};
     const double midHuge = points_linear(hugeReal, 333ms);
     CHECK(std::isfinite(midHuge));

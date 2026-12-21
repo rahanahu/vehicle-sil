@@ -75,8 +75,8 @@ inline constexpr const char* kPointsFileExample = "points: { file: traces/drive.
 inline constexpr const char* kAsItIs = "; to run it as it is without this message, add undersampled: ok to the step";
 // The same for a dither that "inputs" declares.
 inline constexpr const char* kAsItIsInput = "; to run it as it is without this message, add undersampled: ok to the input's entry in inputs";
-// Supported integer range for ramp, wave, and dither (±2^40).
-inline constexpr const char* kWaveformIntRangeText = "-1099511627776 to 1099511627776";
+// Supported integer range for ramp, wave, and dither (signed 32-bit int32_t).
+inline constexpr const char* kWaveformIntRangeText = "-2147483648 to 2147483647";
 
 using config::detail::join;
 
