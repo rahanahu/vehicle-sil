@@ -46,6 +46,13 @@ REASON_TRACE_ENABLED: str = "trace-enabled"
 REASON_SCENARIOS_NOT_ALLOWED: str = "scenarios-not-allowed"
 REASON_SCENARIO_BUSY: str = "scenario-busy"
 REASON_SCENARIO_CHECK_FAILED: str = "scenario-check-failed"
+REASON_TIMEOUT: str = "timeout"
+REASON_SEND_TIMEOUT_UNSENT: str = "send-timeout-unsent"
+REASON_SEND_TIMEOUT_UNKNOWN: str = "send-timeout-unknown"
+REASON_REPLY_TIMEOUT_UNKNOWN: str = "reply-timeout-unknown"
+REASON_STREAM_POISONED: str = "stream-poisoned"
+REASON_REAP_UNCONFIRMED: str = "reap-unconfirmed"
+REASON_STOP_UNKNOWN: str = "stop-unknown"
 
 
 class InvalidRequest(ValueError):
@@ -54,6 +61,16 @@ class InvalidRequest(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def validate_command_id(command_id: Any) -> int:
+    """Validate an Events v4 command ID (`0 <= id <= MAX_COMMAND_ID`, exact `int`, not `bool`)."""
+    if isinstance(command_id, bool) or not isinstance(command_id, int):
+        raise TypeError("id must be an int")
+    exact = command_id if type(command_id) is int else int.__int__(command_id)
+    if exact < 0 or exact > MAX_COMMAND_ID:
+        raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
+    return exact
 
 
 def validate_name_sequence(seq: Sequence[str], name: str, *, kind: str = "participant names") -> list[str]:
@@ -158,7 +175,7 @@ def stop_command_line(
     if force is not None:
         payload["force"] = force
     if command_id is not None:
-        payload["id"] = command_id
+        payload["id"] = validate_command_id(command_id)
     return encode_ndjson(payload) + b"\n"
 
 
@@ -172,7 +189,7 @@ def serve_run_payload(
     """Builds the dict payload for an Events v4 `run` command."""
     payload: dict[str, Any] = {"command": "run"}
     if command_id is not None:
-        payload["id"] = command_id
+        payload["id"] = validate_command_id(command_id)
     if request is not None:
         payload["request"] = os.fspath(request)
     if intent is not None:
@@ -213,7 +230,7 @@ def serve_prepare_command(
     if manual:
         payload["manual"] = list(manual)
     if command_id is not None:
-        payload["id"] = command_id
+        payload["id"] = validate_command_id(command_id)
     return encode_ndjson(payload) + b"\n"
 
 
@@ -237,11 +254,7 @@ def serve_run_scenario_payload(
             raise ValueError("run_id must be a non-empty string")
         payload["run"] = run_id
     if command_id is not None:
-        if isinstance(command_id, bool) or not isinstance(command_id, int):
-            raise TypeError("id must be an int")
-        if command_id < 0 or command_id > MAX_COMMAND_ID:
-            raise ValueError(f"id must be between 0 and {MAX_COMMAND_ID}")
-        payload["id"] = command_id
+        payload["id"] = validate_command_id(command_id)
     if scenario is not None:
         scenario_path = os.fspath(scenario)
         if not isinstance(scenario_path, str):

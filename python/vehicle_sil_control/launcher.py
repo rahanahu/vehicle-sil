@@ -14,22 +14,27 @@ from __future__ import annotations
 import json
 import os
 import threading
-import time
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     from .client import Control
     from .timeline import Timeline
 
+from .protocol import REASON_REAP_UNCONFIRMED, REASON_TIMEOUT, validate_command_id
 from .serve import (
     LaunchError,
     RunHandle,
     Serve,
     ServeError,
+    _CLEANUP_TIMEOUT_S,
     _MAX_FINDING_DETAIL_CHARS,
     _build_run_intent,
+    _copy_serve_error,
     _format_finding,
+    _make_deadline,
     _participant_pids,
+    _remaining,
+    _wait_arg,
     _why,
 )
 from .sim_time import SimTime
@@ -217,8 +222,11 @@ class Launch:
                 intent=intent_dict,
                 timeline=timeline,
             )
-        except BaseException:
-            self._serve.close()
+        except BaseException as exc:
+            try:
+                self._serve.close()
+            except ServeError as close_exc:
+                exc.add_note(f"vehicle-sil cleanup after Launch start failure unconfirmed: {close_exc}")
             raise
 
     def _record_event(self, event: dict) -> None:
@@ -260,7 +268,7 @@ class Launch:
         """The first event named `event` whose keys have the values in `keys` (waits for it); with
         `after` (an event), the first one written after it (by "seq"). LaunchError if the events
         end first or the time is over."""
-        deadline = time.monotonic() + timeout
+        timeout_val, deadline = _make_deadline(timeout)
         after_seq = -1 if after is None else after["seq"]
         with self._serve._changed:
             while True:
@@ -283,10 +291,10 @@ class Launch:
                         why = f"its events ended{self._serve._exit_context_locked()}"
                     raise LaunchError(f"vehicle_sil_launch wrote no {event} event{keys_suffix}: {why}")
                 self._serve._check_not_reader_thread(f"Launch.wait_for_event({event!r})")
-                left = deadline - time.monotonic()
+                left = _remaining(deadline)
                 if left <= 0:
-                    raise LaunchError(f"no {event} event{keys_suffix} within {timeout} s")
-                self._serve._changed.wait(left)
+                    raise LaunchError(f"no {event} event{keys_suffix} within {timeout_val} s")
+                self._serve._changed.wait(_wait_arg(left))
 
     @property
     def pid(self) -> int:
@@ -317,9 +325,9 @@ class Launch:
         """Load and verify the recorded `Timeline` attributed to this run (delegates to `RunHandle.timeline()`)."""
         return self._run.timeline()
 
-    def send(self, command: Mapping[str, Any]) -> None:
+    def send(self, command: Mapping[str, Any], *, timeout: float = 30.0) -> None:
         """One command on the launcher's standard input ({"command": "stop"}, ...)."""
-        self._run.send(command)
+        self._run.send(command, timeout=timeout)
 
     def run_scenario(
         self,
@@ -351,40 +359,93 @@ class Launch:
         """Wait for a dynamic scenario's `scenario_result` event."""
         return self._run.wait_scenario(scenario_id=scenario_id, timeout=timeout)
 
-    def stop(self) -> None:
-        """Stops the run in order (as Ctrl+C)."""
-        self._run.stop()
+    def request_stop(
+        self,
+        force: Optional[bool] = None,
+        *,
+        id: Optional[int] = None,
+        timeout: float = 30.0,
+    ) -> Optional[dict]:
+        """Request stopping the run without waiting for its final `result` or launcher exit."""
+        return self._run.request_stop(force=force, id=id, timeout=timeout)
 
-    def wait(self, timeout: float = 120.0) -> dict:
-        """Waits for the launcher to end; its result (the result event's "result"). LaunchError if
-        it does not end in time (it is then ended) or wrote no result."""
-        deadline = time.monotonic() + timeout
+    def _close_serve_attaching_note(self, primary: BaseException, *, timeout: float = 10.0) -> None:
         try:
-            result = self._run.wait(timeout=timeout)
-        except ServeError:
-            with self._serve._changed:
-                ended = self._serve._ended
-                result_event = self._run._result_event
-            if result_event is not None:
-                result = result_event["result"]
-            elif not ended:
-                self._serve.process.kill()
-                self._serve.close(timeout=10.0)
-                raise LaunchError(f"vehicle_sil_launch did not end within {timeout} s: it was killed") from None
-            else:
-                try:
-                    self._serve.wait(timeout=max(1.0, deadline - time.monotonic()))
-                except ServeError:
-                    pass
-                with self._serve._changed:
-                    exit_context = self._serve._exit_context_locked()
-                raise LaunchError(f"vehicle_sil_launch ended without writing a result{exit_context}") from None
+            self._serve.close(timeout=timeout)
+        except ServeError as close_exc:
+            primary.add_note(f"single-run launcher close unconfirmed: {close_exc}")
+
+    def _wait_single_run_exit(self, deadline: float, timeout_val: float) -> None:
         self._serve.close_input()
         try:
-            self._serve.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except ServeError:
-            self._serve.close(timeout=10.0)
-            raise LaunchError(f"vehicle_sil_launch did not end within {timeout} s: it was killed") from None
+            rc = self._serve.wait(timeout=max(0.0, _remaining(deadline)))
+        except ServeError as exc:
+            if exc.reason == REASON_REAP_UNCONFIRMED:
+                self._close_serve_attaching_note(exc, timeout=0.0)
+                raise
+            err = LaunchError(f"vehicle_sil_launch did not end within {timeout_val} s: it was killed")
+            self._close_serve_attaching_note(err, timeout=0.0)
+            raise err from None
+        if rc is None or self.returncode is None:
+            raise ServeError(
+                "vehicle_sil_launch exit code remained None after wait()",
+                reason=REASON_REAP_UNCONFIRMED,
+            )
+
+    def stop(
+        self,
+        force: Optional[bool] = None,
+        *,
+        id: Optional[int] = None,
+        timeout: float = 120.0,
+    ) -> dict:
+        """Stop the run, verify owned ECU reaping and single-run launcher exit within one deadline, and return `result`."""
+        self._serve._check_not_reader_thread("Launch.stop()")
+        timeout_val, deadline = _make_deadline(timeout)
+        if force is not None and not isinstance(force, bool):
+            raise TypeError("force must be True, False, or None")
+        explicit_id = validate_command_id(id) if id is not None else None
+        try:
+            result = self._run._stop_until(
+                force,
+                explicit_id=explicit_id,
+                deadline=deadline,
+                timeout_label=timeout_val,
+            )
+        except ServeError as exc:
+            if exc.reason == REASON_REAP_UNCONFIRMED:
+                self._close_serve_attaching_note(exc, timeout=max(0.0, _remaining(deadline)))
+            raise
+        self._wait_single_run_exit(deadline, timeout_val)
+        return result
+
+    def wait(self, timeout: float = 120.0) -> dict:
+        """Wait for the run result, verify owned ECU reaping and single-run launcher exit, and return `result`."""
+        self._serve._check_not_reader_thread("Launch.wait()")
+        timeout_val, deadline = _make_deadline(timeout)
+        try:
+            result = self._run._wait_until_deadline(deadline, timeout_val)
+        except ServeError as exc:
+            if exc.reason == REASON_REAP_UNCONFIRMED:
+                self._close_serve_attaching_note(exc, timeout=max(0.0, _remaining(deadline)))
+                raise
+            if exc.reason == REASON_TIMEOUT:
+                close_exc: Optional[ServeError] = None
+                try:
+                    self._serve.close(timeout=_CLEANUP_TIMEOUT_S)
+                except ServeError as exc_close:
+                    close_exc = exc_close
+                with self._serve._changed:
+                    has_result = self._run._result_event is not None
+                detail = "stopped on timeout"
+                if close_exc is not None and not has_result and self.returncode != 0:
+                    detail = "it was killed"
+                err = LaunchError(f"vehicle_sil_launch did not end within {timeout_val} s: {detail}")
+                if close_exc is not None:
+                    err.add_note(f"single-run launcher close unconfirmed: {close_exc}")
+                raise err from None
+            raise
+        self._wait_single_run_exit(deadline, timeout_val)
         return result
 
     @property
@@ -395,10 +456,70 @@ class Launch:
     def __enter__(self) -> "Launch":
         return self
 
-    def __exit__(self, *exc) -> None:
-        self.close()
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if exc_type is not None:
+            try:
+                self.close()
+            except LaunchError as close_exc:
+                if exc_val is not None:
+                    close_msg = str(close_exc)
+                    existing_notes = getattr(exc_val, "__notes__", ())
+                    if close_msg != str(exc_val) and not any(close_msg in note for note in existing_notes):
+                        exc_val.add_note(f"vehicle-sil launch close/reap unconfirmed: {close_exc}")
+        else:
+            self.close()
 
-    def close(self) -> None:
-        """Stops the launcher if it still runs and closes the pipes."""
-        self._run.stop()
-        self._serve.close()
+    def close(self, timeout: float = 60.0) -> Optional[int]:
+        """Stop the run if active, verify owned ECU reaping and single-run launcher exit, and close pipes."""
+        self._serve._check_not_reader_thread("Launch.close()")
+        timeout_val, deadline = _make_deadline(timeout)
+        with self._serve._changed:
+            already_closed = self._serve._close_done
+            settled = self._run._result_event is not None
+            ended = self._serve._ended
+        if already_closed:
+            return self._serve.close(timeout=timeout_val)
+
+        primary_exc: Optional[BaseException] = None
+        try:
+            if not settled and not ended:
+                self._run._stop_until(
+                    False,
+                    explicit_id=None,
+                    deadline=deadline,
+                    timeout_label=timeout_val,
+                )
+            else:
+                self._run._wait_until_deadline(deadline, timeout_val)
+        except ServeError as exc:
+            primary_exc = exc
+
+        with self._serve._changed:
+            run_still_active = self._run._result_event is None and not self._serve._ended
+        remaining = max(0.0, _remaining(deadline))
+        close_budget = max(remaining, _CLEANUP_TIMEOUT_S) if run_still_active else remaining
+        rc: Optional[int] = None
+        try:
+            rc = self._serve.close(timeout=close_budget)
+        except ServeError as close_exc:
+            if primary_exc is not None:
+                primary_exc.add_note(f"single-run launcher close also failed: {close_exc}")
+            else:
+                primary_exc = close_exc
+
+        if (
+            isinstance(primary_exc, ServeError)
+            and primary_exc.reason == REASON_REAP_UNCONFIRMED
+        ):
+            with self._serve._changed:
+                if self._serve._close_done and self._serve._close_error is None:
+                    self._serve._close_error = _copy_serve_error(primary_exc)
+
+        if primary_exc is not None:
+            raise primary_exc
+        if rc is None or self.returncode is None:
+            raise ServeError(
+                "vehicle_sil_launch exit code remained None after close()",
+                reason=REASON_REAP_UNCONFIRMED,
+            )
+        return rc

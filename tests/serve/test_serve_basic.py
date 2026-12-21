@@ -373,8 +373,8 @@ class ServeBasicAcceptanceTest(unittest.TestCase):
             self.assertFalse(prep_busy["accepted"])
             self.assertEqual(prep_busy["reason"], "busy")
 
-            run2.stop(force=False, id=62)
-            run2.stop(force=False, id=63)
+            run2.send({"command": "stop", "force": False, "id": 62})
+            run2.send({"command": "stop", "force": False, "id": 63})
             res2 = run2.wait()
             self.assertEqual(res2["result"], "stopped")
             self.assertEqual(run2.status["launcher_state"], "ready")

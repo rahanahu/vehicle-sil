@@ -64,6 +64,38 @@ detail::StopRequest detail::record_stop_request(ParticipantRun& run, bool sent, 
     return StopRequest::CannotSend;
 }
 
+bool detail::confirm_tree_reaped(const std::function<bool()>& is_reaped,
+                                 const std::function<void()>& retry_kill,
+                                 std::chrono::milliseconds timeout)
+{
+    if (is_reaped())
+    {
+        return true;
+    }
+    if (retry_kill)
+    {
+        retry_kill();
+    }
+    if (is_reaped())
+    {
+        return true;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds(0));
+    std::chrono::milliseconds poll{1};
+    constexpr std::chrono::milliseconds kMaxPoll{5};
+    while (!is_reaped())
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+        {
+            return false;
+        }
+        std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(poll, deadline - now));
+        poll = std::min(poll * 2, kMaxPoll);
+    }
+    return true;
+}
+
 std::string detail::shell_command_line(const std::string& executable, const std::vector<std::string>& arguments)
 {
     const auto quoted = [](const std::string& word) {
@@ -1077,6 +1109,47 @@ void RunParticipants::end_children(bool ran, int interrupts_at_end, RunFaultSimu
     if (fault_sim != nullptr)
     {
         fault_sim->finish_output(std::chrono::milliseconds(2000));
+    }
+    const auto is_child_reaped = [this](std::size_t i) {
+        return !children_[i] || (children_[i]->poll().has_value() && !children_[i]->others_running());
+    };
+    const auto all_reaped = [&]() {
+        for (std::size_t i = 0; i < children_.size(); ++i)
+        {
+            if (!is_child_reaped(i))
+            {
+                return false;
+            }
+        }
+        return fault_sim == nullptr || fault_sim->finished_tree();
+    };
+    if (!all_reaped())
+    {
+        const auto retry_kill = [&]() {
+            for (std::size_t i = 0; i < children_.size(); ++i)
+            {
+                if (children_[i] && children_[i]->poll().has_value() && children_[i]->others_running())
+                {
+                    children_[i]->kill_tree();
+                }
+            }
+            if (fault_sim != nullptr && fault_sim->poll_exited().has_value() && !fault_sim->finished_tree())
+            {
+                fault_sim->kill_tree();
+            }
+        };
+        static_cast<void>(detail::confirm_tree_reaped(all_reaped, retry_kill, std::chrono::milliseconds(2000)));
+    }
+    for (std::size_t i = 0; i < children_.size(); ++i)
+    {
+        if (!is_child_reaped(i))
+        {
+            outcome_.participants[i].reap_unconfirmed = true;
+        }
+    }
+    if (fault_sim != nullptr && !fault_sim->finished_tree())
+    {
+        outcome_.fault_simulator_reap_unconfirmed = true;
     }
     socket_dir_.cleanup();
 }

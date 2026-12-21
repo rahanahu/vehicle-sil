@@ -709,6 +709,10 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
                 w.null("signal");
             }
             w.boolean("left_processes", p.left_processes);
+            if (p.reap_unconfirmed)
+            {
+                w.boolean("reap_unconfirmed", true);
+            }
             if (p.log.empty())
             {
                 w.null("log");
@@ -962,6 +966,10 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
             w.null("timeout_ms");
         }
         w.end_object();
+    }
+    if (report.run && report.run->fault_simulator_reap_unconfirmed)
+    {
+        w.boolean("reap_unconfirmed", true);
     }
     w.end_object();
 }

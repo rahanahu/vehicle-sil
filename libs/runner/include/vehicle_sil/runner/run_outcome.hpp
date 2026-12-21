@@ -165,6 +165,9 @@ struct ParticipantRun
     bool end_cut_short = false;
     /// Processes it started were still running after it had ended; the launcher ended them.
     bool left_processes = false;
+    /// After end_children() finished stopping/killing this participant, its main process was still
+    /// not confirmed exited or processes in its process group / job object were still running.
+    bool reap_unconfirmed = false;
     /// Its log file (--log-dir) as shown, or "".
     std::string log{};
     ControlLink control = ControlLink::None;
@@ -473,6 +476,9 @@ struct RunOutcome
     bool fault_simulator_stopped = false;
     /// Managed vehicle_sil_can_bus_simulator had to be terminated by force during shutdown.
     bool fault_simulator_killed = false;
+    /// After end_children() finished stopping/killing vehicle_sil_can_bus_simulator, its process
+    /// or descendants were still not confirmed terminated.
+    bool fault_simulator_reap_unconfirmed = false;
     /// Non-empty when the simulator ran but --fault-report was missing, unreadable, or malformed.
     std::string fault_simulator_report_error{};
     /// Last error line emitted by vehicle_sil_can_bus_simulator, if any (for failure diagnostics).

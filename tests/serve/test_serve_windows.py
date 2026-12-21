@@ -19,8 +19,10 @@ from serve_digest import digest, first_time_ms, stream_problems
 from serve_support import (
     EXIT_IDLE_EOF,
     EXIT_INTERRUPTED,
+    REASON_REAP_UNCONFIRMED,
     Scratch,
     Serve,
+    ServeError,
     WINDOWS,
     cold,
     env_path,
@@ -195,18 +197,21 @@ class ServeWindowsAcceptanceTest(unittest.TestCase):
             self.assertEqual(srv.wait(30), EXIT_INTERRUPTED)
             self.assertEqual(stream_problems(srv.snapshot()), [])
 
-        # TerminateProcess kills child ECU via Job Object.
-        with Serve(self.launch, cfg) as srv:
-            srv.ready()
-            run_h = srv.start(request=req_long)
-            ev_p = run_h.wait_for_event("participant", state="started")
-            child_pid = ev_p["pid"]
-            srv.process.kill()
-            srv.process.wait(scaled(10))
-            deadline = time.monotonic() + scaled(5)
-            while win_pid_alive(child_pid) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertFalse(win_pid_alive(child_pid), f"child {child_pid} survived TerminateProcess")
+        # TerminateProcess kills child ECU via Job Object; Serve.close() reports unconfirmed
+        # reaping because the launcher died without writing a result.
+        with self.assertRaises(ServeError) as kill_ctx:
+            with Serve(self.launch, cfg) as srv:
+                srv.ready()
+                run_h = srv.start(request=req_long)
+                ev_p = run_h.wait_for_event("participant", state="started")
+                child_pid = ev_p["pid"]
+                srv.process.kill()
+                srv.process.wait(scaled(10))
+                deadline = time.monotonic() + scaled(5)
+                while win_pid_alive(child_pid) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(win_pid_alive(child_pid), f"child {child_pid} survived TerminateProcess")
+        self.assertEqual(kill_ctx.exception.reason, REASON_REAP_UNCONFIRMED)
 
     def test_11_windows_fixed_port_grpc_relisten(self) -> None:
         if os.environ.get("VEHICLE_SIL_SERVE_CONTROL_SERVER", "").upper() not in ("1", "ON", "TRUE"):

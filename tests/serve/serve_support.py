@@ -41,6 +41,7 @@ from vehicle_sil_control.protocol import (  # noqa: E402
     REASON_BUSY,
     REASON_CONTAMINATED,
     REASON_NOT_PREPARED,
+    REASON_REAP_UNCONFIRMED,
     REASON_RUN_CHANGED,
     REASON_RUN_REQUIRED,
     RUN_KEY,
@@ -225,7 +226,6 @@ class Serve(_SdkServe):
             start_new_session=True,
             wait_ready=False,
         )
-        self._next_id = 1000
 
     def _record_event(self, event: dict) -> None:
         with self._changed:
