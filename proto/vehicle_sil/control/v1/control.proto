@@ -196,6 +196,9 @@ enum TargetStatus {
   // The ECU did not apply it all: a setter threw, or a parameter was written after the first
   // step. The writes before the refused one stay applied: applied_writes says how many.
   TARGET_STATUS_REJECTED = 6;
+  // The ECU ended before finishing the command. applied_writes is 0 if nothing ran before
+  // cancellation, a positive count < n if a known contiguous prefix took effect, or absent when
+  // unknown (e.g. a mixed pre-step/regular command cancelled after pre-step writes already ran).
   TARGET_STATUS_CANCELLED = 7;
   TARGET_STATUS_INVALID = 8;
   TARGET_STATUS_BUSY = 9;
@@ -213,9 +216,12 @@ message TargetResult {
   // 0, and n is their number.
   //
   // How many of them took effect, from the first: writes [0, applied_writes) did, the rest did
-  // not. APPLIED: n. LATE, CANCELLED, BUSY, INVALID: 0. REJECTED: the position of the write
-  // whose setter threw, or 0 for a refused parameter. Absent while SENT, QUEUED or DISCONNECTED,
-  // for UNKNOWN, and for a REJECTED whose ECU gave a number of n or more, or none for two or
+  // not. APPLIED: n. LATE, BUSY, INVALID: 0. REJECTED: the position of the write whose setter
+  // threw, or 0 for a refused parameter. CANCELLED: what the ECU reported when known and < n
+  // (0 when nothing ran before cancellation, or a positive count < n when a contiguous prefix
+  // ran). Absent while SENT, QUEUED or DISCONNECTED, for UNKNOWN, for CANCELLED when the ECU did
+  // not report a valid count (e.g. a mixed command cancelled after pre-step writes ran; never
+  // coerced to 0), and for a REJECTED whose ECU gave a number of n or more, or none for two or
   // more writes. Tell which writes took effect from this, not from reason.
   optional uint32 applied_writes = 6;
   // The position of the write that reason is about. INVALID: the write at which the check
@@ -223,7 +229,7 @@ message TargetResult {
   // for example). REJECTED: the write whose setter threw; absent when applied_writes is absent,
   // and when nothing took effect in a command of two or more writes with a parameter among them
   // (then a refused parameter cannot be told from a first setter that threw). Absent for every
-  // other status.
+  // other status (including CANCELLED).
   optional uint32 failed_write = 7;
 }
 

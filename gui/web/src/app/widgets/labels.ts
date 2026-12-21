@@ -155,6 +155,13 @@ export function writeText(status: WriteStatus): MarkedText & { english: string |
     case 'refused':
       return { mark: '✗', text: $localize`サーバーが断りました:`, english: status.message };
     case 'failed':
+      if (status.phase !== 'not-applied') {
+        return {
+          mark: '?',
+          text: $localize`:@@writeOutcomeUnknown:反映されたかわかりません:`,
+          english: status.message,
+        };
+      }
       return { mark: '✗', text: $localize`反映されませんでした:`, english: status.message };
     case 'no-answer':
       return {

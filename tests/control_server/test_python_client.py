@@ -956,15 +956,49 @@ class ConversionTest(unittest.TestCase):
             self.assertEqual((type(back), back), (type(value), value))
 
     def test_which_writes_took_effect(self):
+        import contextlib
+        import io
+        from vehicle_sil_control import __main__ as cli
         from vehicle_sil_control import client
         from vehicle_sil_control._stubs import pb
         op = client._operation(pb.Operation(seq=4, done=True, targets=[
             pb.TargetResult(peer="Engine", status=pb.TARGET_STATUS_REJECTED, reason="engine.fault: a setter threw: no",
                             applied_writes=1, failed_write=1),
             pb.TargetResult(peer="Body", status=pb.TARGET_STATUS_INVALID, applied_writes=0),
-            pb.TargetResult(peer="Gate", status=pb.TARGET_STATUS_UNKNOWN)]))
-        self.assertEqual([(t.status, t.applied_writes, t.failed_write) for t in op.targets],
-                         [("rejected", 1, 1), ("invalid", 0, None), ("unknown", None, None)])
+            pb.TargetResult(peer="Gate", status=pb.TARGET_STATUS_UNKNOWN),
+            pb.TargetResult(peer="CancelZero", status=pb.TARGET_STATUS_CANCELLED, reason="the simulation ended",
+                            applied_writes=0),
+            pb.TargetResult(peer="CancelPartial", status=pb.TARGET_STATUS_CANCELLED, reason="the simulation ended",
+                            applied_writes=1),
+            pb.TargetResult(peer="CancelUnknown", status=pb.TARGET_STATUS_CANCELLED, reason="the simulation ended")]))
+        self.assertEqual(
+            [(t.status, t.applied_writes, t.failed_write) for t in op.targets],
+            [
+                ("rejected", 1, 1),
+                ("invalid", 0, None),
+                ("unknown", None, None),
+                ("cancelled", 0, None),
+                ("cancelled", 1, None),
+                ("cancelled", None, None),
+            ],
+        )
+        # CLI JSON and human output preserve 0 vs positive vs None for cancelled.
+        as_dict = cli._operation_to_dict(op, ["pre.rx", "app.x"])
+        self.assertEqual(
+            [(t["peer"], t["status"], t["applied_writes"], t["failed_write"]) for t in as_dict["targets"][3:]],
+            [
+                ("CancelZero", "cancelled", 0, None),
+                ("CancelPartial", "cancelled", 1, None),
+                ("CancelUnknown", "cancelled", None, None),
+            ],
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli._print_operation(op, ["pre.rx", "app.x"])
+        out = buf.getvalue()
+        self.assertIn("CancelZero: cancelled (the simulation ended), 0 of 2 writes took effect", out)
+        self.assertIn("CancelPartial: cancelled (the simulation ended), 1 of 2 writes took effect", out)
+        self.assertIn("CancelUnknown: cancelled (the simulation ended), applied writes unknown", out)
 
     def test_values_text_equality_and_repr(self):
         plain = Values("Body", "inc1", ms(10), 1, {"cabin.lamp": 2, "cabin.ok": True, "cabin.speed": 50.0})

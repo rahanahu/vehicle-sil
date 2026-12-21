@@ -103,7 +103,10 @@ _WRITE_STATUS_HINTS: Dict[str, str] = {
     ),
     "disconnected": "hint: the target peer disconnected before applying the write",
     "unknown": "hint: the target peer is no longer tracked by the server",
-    "cancelled": "hint: the write was cancelled before it could be applied (for example, the simulation ended)",
+    "cancelled": (
+        "hint: the write was cancelled before completion (for example, the simulation ended); "
+        "check applied_writes (None means unknown)"
+    ),
     "busy": "hint: the target peer's write queue was full; retry after advancing simulation time",
     "sent": (
         "hint: the peer has not acknowledged the write yet; verify the peer is connected and responsive"

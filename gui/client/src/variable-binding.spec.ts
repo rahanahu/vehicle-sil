@@ -27,7 +27,7 @@ import {
   VariableBinding,
 } from './variable-binding';
 import { Writable } from './values';
-import { VariableRef } from './variables';
+import { ON_SETTLED, VariableRef, WriteError } from './variables';
 
 // client.variables.bind: the value state of one variable, whether it can be written and why not, watching only while
 // visible, and binds of the same variable sharing the write status. The write status transitions themselves are tested
@@ -2986,5 +2986,159 @@ describe('client.variables.bind', () => {
     req2.flush({ run_id: '1', operation: 2 });
     await expect(silentP).resolves.toMatchObject({ seq: 2 });
     unsub();
+  });
+
+  it('B2: preserves write_status.phase="unknown" for WriteError(failed, ..., null) across writeLatest and explicit admission paths', async () => {
+    await deliver(hello(), synced());
+    const ready = new Writable<boolean>(true);
+    const rejected = new Writable<boolean>(false);
+    const incompatible = new Writable<string | null>(null);
+    const connState = new Writable<'open' | 'closed' | 'connecting'>('open');
+    let enqueueImpl: () => Promise<unknown> = () =>
+      Promise.reject(new WriteError('failed', 'failed without op record', 'cancelled', null));
+
+    const customBinder = new VariableBinder({
+      variables: {
+        state: client.variables.state,
+        watch: (vars, opts) => client.variables.watch(vars, opts),
+        enqueue: () => enqueueImpl() as never,
+        isStale: () => false,
+        runEpoch: () => 1,
+      },
+      connectionState: connState.readonly(),
+      ready: ready.readonly(),
+      rejected: rejected.readonly(),
+      incompatible: incompatible.readonly(),
+      connectionEpoch: () => 1,
+      session: client.session.session,
+      currentTarget: () => ({ instance: 'x', run_id: '1' }),
+      onError: (e) => {
+        throw e;
+      },
+    });
+    const binding = customBinder.bind(ref('engine.demand'), { visible: false });
+
+    // 1. writeLatest immediate rejection with WriteError('failed', ..., null)
+    binding.write(10);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(customBinder.phase(ref('engine.demand'))).toBe('unknown');
+    expect(binding.state.get().writeStatus).toMatchObject({
+      kind: 'failed',
+      phase: 'unknown',
+      code: 'cancelled',
+      seq: null,
+    });
+
+    // 2. writeLatest settled rejection via ON_SETTLED with WriteError('failed', ..., null)
+    let latestSettledCb: ((outcome: unknown) => void) | null = null;
+    enqueueImpl = () =>
+      Promise.resolve({
+        run_id: '1',
+        seq: 51,
+        applied: () => new Promise(() => undefined),
+        [ON_SETTLED]: (cb: (outcome: unknown) => void) => {
+          latestSettledCb = cb;
+          return () => undefined;
+        },
+      });
+    binding.write(11);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(latestSettledCb).not.toBeNull();
+    latestSettledCb!(new WriteError('failed', 'settled failed without op', 'cancelled', null));
+    expect(customBinder.phase(ref('engine.demand'))).toBe('unknown');
+    expect(binding.state.get().writeStatus).toMatchObject({
+      kind: 'failed',
+      phase: 'unknown',
+      code: 'cancelled',
+    });
+
+    // 3. Explicit admission immediate rejection with WriteError('failed', ..., null)
+    enqueueImpl = () =>
+      Promise.reject(new WriteError('failed', 'explicit reject without op', 'cancelled', null));
+    const expRejP = customBinder
+      .enqueueExplicit(
+        { Engine: { 'engine.demand': 12 } },
+        {
+          pinnedTarget: { instance: 'x', run_id: '1' },
+          checkGate: () => null,
+          toActionError: (e) => e as ActionError,
+        },
+      )
+      .catch((e: unknown) => e);
+    await expRejP;
+    expect(customBinder.phase(ref('engine.demand'))).toBe('unknown');
+    expect(binding.state.get().writeStatus).toMatchObject({
+      kind: 'failed',
+      phase: 'unknown',
+      code: 'cancelled',
+    });
+
+    // 4. Explicit admission settled rejection via ON_SETTLED with WriteError('failed', ..., null)
+    let expSettledCb: ((outcome: unknown) => void) | null = null;
+    enqueueImpl = () =>
+      Promise.resolve({
+        run_id: '1',
+        seq: 52,
+        applied: () => new Promise(() => undefined),
+        [ON_SETTLED]: (cb: (outcome: unknown) => void) => {
+          expSettledCb = cb;
+          return () => undefined;
+        },
+      });
+    await customBinder.enqueueExplicit(
+      { Engine: { 'engine.demand': 13 } },
+      {
+        pinnedTarget: { instance: 'x', run_id: '1' },
+        checkGate: () => null,
+        toActionError: (e) => e as ActionError,
+      },
+    );
+    expect(expSettledCb).not.toBeNull();
+    expSettledCb!(new WriteError('failed', 'explicit settled without op', 'cancelled', null));
+    expect(customBinder.phase(ref('engine.demand'))).toBe('unknown');
+    expect(binding.state.get().writeStatus).toMatchObject({
+      kind: 'failed',
+      phase: 'unknown',
+      code: 'cancelled',
+    });
+    binding.close();
+    customBinder.dispose();
+
+    // 5. Hardening #4: out-of-range cancelled applied_writes >= n formats "applied count unknown" (matching settleItemPhase)
+    const vDemand = front.variable('Engine.engine.demand');
+    const batchP = front.enqueueVariables({
+      'Engine.engine.demand': 14,
+      'Engine.engine.offset': 15,
+    });
+    http.expectOne('api/write').flush({ run_id: '1', operation: 53 });
+    const batchQ = await batchP;
+    const batchErrP = batchQ.applied().catch((e: unknown) => e);
+    await deliver(
+      makeOperationMsg(53, 'cancelled', true, {
+        reason: 'the simulation ended',
+        applied_writes: 5,
+        failed_write: null,
+      }),
+    );
+    await batchErrP;
+    expect(vDemand.get().write_phase).toBe('unknown');
+    const batchStatus = vDemand.get().write_status;
+    expect(batchStatus).toMatchObject({
+      kind: 'failed',
+      phase: 'unknown',
+    });
+    if (batchStatus.kind === 'failed') {
+      expect(batchStatus.message).toContain('applied count unknown');
+      expect(batchStatus.message).not.toContain('5 applied');
+    }
+
+    // 6. One step beyond: subsequent legitimate write succeeds cleanly.
+    const nextP = vDemand.write(16);
+    http.expectOne('api/write').flush({ run_id: '1', operation: 54 });
+    await deliver(makeOperationMsg(54, 'applied', true, { applied_at_ms: 50 }));
+    await expect(nextP).resolves.toMatchObject({ seq: 54, applied_at_ms: 50 });
+    expect(vDemand.get().write_phase).toBe('applied');
   });
 });

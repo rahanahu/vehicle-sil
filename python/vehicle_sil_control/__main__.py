@@ -209,7 +209,16 @@ def _print_operation(op: Any, names: Sequence[str] = ()) -> None:
         extra = f" at {_fmt_ms(t.applied_at)}" if t.applied_at is not None else ""
         reason = f" ({t.reason})" if t.reason else ""
         writes = ""
-        if len(names) > 1 and t.applied_writes is not None and t.status in ("rejected", "invalid"):
+        if t.status == "cancelled":
+            if t.applied_writes is None:
+                writes = ", applied writes unknown"
+            elif len(names) > 1 or t.applied_writes > 0:
+                if len(names) > 0:
+                    writes = f", {t.applied_writes} of {len(names)} writes took effect"
+                else:
+                    noun = "write" if t.applied_writes == 1 else "writes"
+                    writes = f", {t.applied_writes} {noun} took effect"
+        elif len(names) > 1 and t.applied_writes is not None and t.status in ("rejected", "invalid"):
             writes = f", {t.applied_writes} of {len(names)} writes took effect"
             if t.failed_write is not None and 0 <= t.failed_write < len(names):
                 writes += f", refused: {names[t.failed_write]}"

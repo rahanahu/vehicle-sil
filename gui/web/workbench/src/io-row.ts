@@ -171,9 +171,13 @@ export class IoRow {
   readonly view = computed(() => this.editing()?.view ?? null);
   readonly draft = signal<string | null>(null);
   readonly error = computed(() => this.view()?.problem?.message ?? '');
-  readonly uncertain = computed(() =>
-    ['no-answer', 'closed'].includes(this.view()?.write_status.kind ?? ''),
-  );
+  readonly uncertain = computed(() => {
+    const view = this.view();
+    return (
+      view?.write_phase === 'unknown' ||
+      ['no-answer', 'closed'].includes(view?.write_status.kind ?? '')
+    );
+  });
   private readonly manualRevision = signal(0);
   private readonly ref = computed(() => ({ peer: this.peer(), name: this.info().name }));
   readonly pending = computed(() => {

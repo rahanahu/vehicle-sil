@@ -8,7 +8,7 @@ import { fakeFront } from './fake-front';
 import type { FakeFront } from './fake-front';
 import { setReasonText } from './index';
 import type { WriteOutcome, WriteQueuedInfo } from './index';
-import { QUEUED_ON_SETTLED_SYMBOL } from './write-errors';
+import { QUEUED_ON_SETTLED_SYMBOL, formatFailedOperationMessage } from './write-errors';
 
 function boolVar(name: string, overrides: Partial<VariableInfo> = {}): VariableInfo {
   return {
@@ -1130,5 +1130,202 @@ describe('<vsil-bus-gates>', () => {
     const rowAfter = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
     expect(part.dataset['writeStatus']).toBe('idle');
     expect(rowAfter.dataset['writeStatus']).toBe('idle');
+  });
+
+  it('distinguishes cancelled applied_writes (0 vs null vs positive) in <vsil-bus-gates> status, event phase, and message', async () => {
+    const cases: readonly {
+      seq: number;
+      appliedWrites: number | null;
+      expectedPhase: 'not-applied' | 'unknown';
+      expectedOutcome: 'refused' | 'unknown';
+      expectedSnippet: string;
+    }[] = [
+      {
+        seq: 60,
+        appliedWrites: 0,
+        expectedPhase: 'not-applied',
+        expectedOutcome: 'refused',
+        expectedSnippet: 'did not apply: cancelled',
+      },
+      {
+        seq: 61,
+        appliedWrites: null,
+        expectedPhase: 'unknown',
+        expectedOutcome: 'unknown',
+        expectedSnippet: 'applied count unknown',
+      },
+      {
+        seq: 62,
+        appliedWrites: 1,
+        expectedPhase: 'unknown',
+        expectedOutcome: 'unknown',
+        expectedSnippet: '1 applied',
+      },
+    ];
+
+    for (const tc of cases) {
+      const front = fakeFront();
+      (front as { enqueueVariables?: unknown }).enqueueVariables = undefined;
+      startRunning(front, [busPeer('Engine', ['CAN1'])], {
+        Engine: {
+          'ecu.connected': reading(true),
+          'ecu.bus.CAN1.connected': reading(true),
+          'ecu.bus.CAN1.tx': reading(true),
+          'ecu.bus.CAN1.rx': reading(true),
+        },
+      });
+      const part = await mount(front);
+      const results: WriteOutcome[] = [];
+      part.addEventListener('vsil-write-result', (e) => {
+        results.push((e as CustomEvent<WriteOutcome>).detail);
+      });
+
+      let onSettledCb: ((outcome: OperationView | ActionError | WriteError) => void) | null = null;
+      const queuedOp = {
+        run_id: 'r1',
+        seq: tc.seq,
+        applied: () => new Promise<OperationView>(() => undefined),
+        [QUEUED_ON_SETTLED_SYMBOL]: (
+          cb: (outcome: OperationView | ActionError | WriteError) => void,
+        ) => {
+          onSettledCb = cb;
+          return () => undefined;
+        },
+      } as unknown as QueuedOperation;
+      front.enqueueBatch.mockResolvedValueOnce(queuedOp);
+      part.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!.click();
+      await settle();
+
+      expect(onSettledCb).not.toBeNull();
+      onSettledCb!({
+        run_id: 'r1',
+        seq: tc.seq,
+        state: 'cancelled',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'cancelled',
+            applied_at_ms: null,
+            late: false,
+            reason: 'the simulation ended',
+            applied_writes: tc.appliedWrites,
+            failed_write: null,
+          },
+        },
+      });
+      await settle();
+
+      expect(part.dataset['writeStatus']).toBe(tc.expectedPhase);
+      expect(results).toHaveLength(1);
+      const r = results[0]!;
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.phase).toBe(tc.expectedPhase);
+        expect(r.error.outcome).toBe(tc.expectedOutcome);
+        expect(r.error.message).toContain(tc.expectedSnippet);
+        expect(r.error.operation?.peers['Engine']?.applied_writes).toBe(tc.appliedWrites);
+      }
+      part.remove();
+    }
+  });
+
+  it('never emits "did not apply" in formatFailedOperationMessage for mixed multi-ECU or partial/unknown rejected operations', () => {
+    const basePeer = (
+      state: string,
+      applied_writes: number | null,
+      reason: string | null = null,
+    ) => ({
+      state,
+      applied_at_ms: state === 'applied' ? 20 : null,
+      late: false,
+      reason,
+      applied_writes,
+      failed_write: null,
+    });
+
+    // 1. ECU1: applied + ECU2: cancelled(0) (mixed)
+    const msgMixedApplied = formatFailedOperationMessage({
+      run_id: 'r1',
+      seq: 70,
+      state: 'mixed',
+      done: true,
+      peers: {
+        ECU1: basePeer('applied', 2),
+        ECU2: basePeer('cancelled', 0, 'the simulation ended'),
+      },
+    });
+    expect(msgMixedApplied).toContain('partially applied');
+    expect(msgMixedApplied).not.toContain('did not apply');
+
+    // 2. ECU1: rejected(1) + ECU2: cancelled(0) (mixed)
+    const msgMixedRejected = formatFailedOperationMessage({
+      run_id: 'r1',
+      seq: 71,
+      state: 'mixed',
+      done: true,
+      peers: {
+        ECU1: basePeer('rejected', 1, 'setter failed'),
+        ECU2: basePeer('cancelled', 0, 'the simulation ended'),
+      },
+    });
+    expect(msgMixedRejected).toContain('partially applied');
+    expect(msgMixedRejected).not.toContain('did not apply');
+
+    // 3. ECU1: unknown + ECU2: cancelled(0) (mixed)
+    const msgMixedUnknown = formatFailedOperationMessage({
+      run_id: 'r1',
+      seq: 72,
+      state: 'mixed',
+      done: true,
+      peers: {
+        ECU1: basePeer('unknown', null),
+        ECU2: basePeer('cancelled', 0, 'the simulation ended'),
+      },
+    });
+    expect(msgMixedUnknown).toContain('applied count unknown');
+    expect(msgMixedUnknown).not.toContain('did not apply');
+
+    // 4. Single-ECU rejected(1)
+    const msgRejectedOne = formatFailedOperationMessage({
+      run_id: 'r1',
+      seq: 73,
+      state: 'rejected',
+      done: true,
+      peers: { Engine: basePeer('rejected', 1, 'setter failed') },
+    });
+    expect(msgRejectedOne).toContain('partially applied');
+    expect(msgRejectedOne).toContain('1 applied');
+    expect(msgRejectedOne).not.toContain('did not apply');
+
+    // 5. Single-ECU rejected(null) and empty-peers rejected
+    const msgRejectedNull = formatFailedOperationMessage({
+      run_id: 'r1',
+      seq: 74,
+      state: 'rejected',
+      done: true,
+      peers: { Engine: basePeer('rejected', null, 'setter failed') },
+    });
+    expect(msgRejectedNull).toContain('applied count unknown');
+    expect(msgRejectedNull).not.toContain('did not apply');
+
+    const msgRejectedEmpty = formatFailedOperationMessage({
+      run_id: 'r1',
+      seq: 75,
+      state: 'rejected',
+      done: true,
+      peers: {},
+    });
+    expect(msgRejectedEmpty).toContain('applied count unknown');
+    expect(msgRejectedEmpty).not.toContain('did not apply');
+
+    // 6. Confirmed 0-applied rejected(0) still says "did not apply"
+    const msgRejectedZero = formatFailedOperationMessage({
+      run_id: 'r1',
+      seq: 76,
+      state: 'rejected',
+      done: true,
+      peers: { Engine: basePeer('rejected', 0, 'setter failed') },
+    });
+    expect(msgRejectedZero).toBe('the write (operation 76) did not apply: rejected');
   });
 });

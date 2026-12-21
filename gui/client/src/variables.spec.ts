@@ -670,7 +670,9 @@ describe('variables', () => {
     const failed = client.variables.write({ Engine: { 'engine.demand': 1 } });
     http.expectOne('api/write').flush({ run_id: '1', operation: 3 });
     const caught = failed.catch((e: unknown) => e);
-    await deliver(operation(3, 'rejected', true, { reason: 'the setter failed' }));
+    await deliver(
+      operation(3, 'rejected', true, { reason: 'the setter failed', applied_writes: 0 }),
+    );
     const error = (await caught) as WriteError;
     expect(error).toBeInstanceOf(WriteError);
     expect(error).toMatchObject({ kind: 'failed', operation: { seq: 3, state: 'rejected' } });

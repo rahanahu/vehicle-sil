@@ -1355,6 +1355,7 @@ export class VariableBinder {
                 code: outcome.code,
                 seq: outcome.operation.seq,
                 value,
+                phase: itemPhase,
               },
               {
                 transitionSeq: tSeq,
@@ -1401,23 +1402,31 @@ export class VariableBinder {
               error: actionErr,
             })
           : entry.transitionSeq;
+        const failedStatus: WriteStatus =
+          outcome.kind === 'failed'
+            ? {
+                kind: outcome.kind,
+                message: outcome.message,
+                code: outcome.code,
+                seq: outcome.operation?.seq ?? null,
+                value,
+                phase,
+              }
+            : {
+                kind: outcome.kind,
+                message: outcome.message,
+                code: outcome.code,
+                seq: outcome.operation?.seq ?? null,
+                value,
+              };
         finishSettled(
-          attachWriteStatusMeta(
-            {
-              kind: outcome.kind,
-              message: outcome.message,
-              code: outcome.code,
-              seq: outcome.operation?.seq ?? null,
-              value,
-            },
-            {
-              transitionSeq: tSeq,
-              run_id: runId,
-              late: false,
-              operation: outcome.operation,
-              initiator,
-            },
-          ),
+          attachWriteStatusMeta(failedStatus, {
+            transitionSeq: tSeq,
+            run_id: runId,
+            late: false,
+            operation: outcome.operation,
+            initiator,
+          }),
           phase,
           false,
           { code, message: outcome.message },
@@ -1504,6 +1513,7 @@ export class VariableBinder {
                 code: failed.code,
                 seq: outcome.seq,
                 value,
+                phase: itemPhase,
               },
               {
                 transitionSeq: tSeq,

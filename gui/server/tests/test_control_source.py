@@ -282,14 +282,22 @@ def test_what_the_control_server_says_is_turned_into_the_servers_words(control_e
     targets[4].late, targets[5].reason = True, "a setter threw"
     targets[3].applied_writes = 2
     targets[5].applied_writes, targets[5].failed_write = 0, 0  # 0 is told apart from not set
+    targets[6].reason = "the simulation ended"  # cancelled with applied_writes unset (None)
+    targets.append(pb.TargetResult(peer="cancelled_zero", status=pb.TARGET_STATUS_CANCELLED,
+                                   reason="the simulation ended", applied_writes=0))
+    targets.append(pb.TargetResult(peer="cancelled_partial", status=pb.TARGET_STATUS_CANCELLED,
+                                   reason="the simulation ended", applied_writes=1))
     targets.append(pb.TargetResult(peer="none"))  # unspecified
     targets.append(pb.TargetResult(peer="later", status=99))  # a status of a newer server
     op = source._operation(pb.Operation(seq=7, targets=targets, done=True))
     assert (op.seq, op.done) == (7, True)
-    assert [t.status for t in op.targets] == statuses + ["unknown", "unknown"]
+    assert [t.status for t in op.targets] == statuses + ["cancelled", "cancelled", "unknown", "unknown"]
     assert [t.applied_at_ns for t in op.targets[:5]] == [None, None, None, 5 * MS, None]
     assert op.targets[4].late and op.targets[5].reason == "a setter threw"
     assert [(t.applied_writes, t.failed_write) for t in op.targets[2:6]] == [(None, None), (2, None), (None, None), (0, 0)]
+    assert (op.targets[6].status, op.targets[6].applied_writes, op.targets[6].failed_write) == ("cancelled", None, None)
+    assert (op.targets[10].status, op.targets[10].applied_writes, op.targets[10].failed_write) == ("cancelled", 0, None)
+    assert (op.targets[11].status, op.targets[11].applied_writes, op.targets[11].failed_write) == ("cancelled", 1, None)
     peer = source._peer(pb.PeerInfo(participant="P", incarnation="i", connected=False, simulation_state="Running", schema=[
         pb.VariableInfo(name="a", type=pb.VALUE_TYPE_BOOL, causality=pb.CAUSALITY_INPUT, builtin=True),
         pb.VariableInfo(name="b", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT, min=-1, max=2, step=0.5,

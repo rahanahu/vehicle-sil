@@ -13,6 +13,7 @@ import { WATCH_PERIODS_MS, launcherAnswer } from '../low';
 import { onUiTextChange, uiText } from './ui-text';
 import {
   failedOutcome,
+  formatFailedOperationMessage,
   failurePhaseOf,
   readFrontElementWriteBridge,
   readQueuedOnSettled,
@@ -608,7 +609,7 @@ export class VsilBusGatesElement extends Part {
               handleFailed(
                 new ActionError(
                   outcome.state,
-                  `the write (operation ${outcome.seq}) did not apply: ${outcome.state}`,
+                  formatFailedOperationMessage(outcome),
                   failedOutcome(outcome),
                   [],
                   undefined,

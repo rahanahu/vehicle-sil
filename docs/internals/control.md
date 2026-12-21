@@ -343,14 +343,15 @@ With the state, each peer's result says which of its writes took effect and whic
 | State | `applied_writes` | `failed_write` |
 |---|---|---|
 | Applied | `n` | empty |
-| Late, Cancelled, Busy | 0 | empty |
+| Late, Busy | 0 | empty |
 | Invalid | 0 | The write at which the Hub's check stopped, or the one the Agent names. Empty when the command as a whole was refused (the peer is not connected, the link refused it). |
 | Rejected | The position of the write whose setter threw (the writes before it took effect) | The same position |
+| Cancelled | What the Agent reported when `< n` (0 if nothing ran, a known prefix count `< n`, or empty when unknown) | empty |
 | Sent, Queued, Disconnected, Unknown | empty | empty |
 
 - A command that the Agent received before its first step and that writes a Parameter at a later step is Rejected with nothing applied and no setter called, and the Agent says 0 for it, as it does when the first setter throws. So for a command that writes a Parameter and has two or more writes, a 0 from the Agent gives `applied_writes` 0 and an empty `failed_write`: the Hub cannot tell the two apart. (A command that writes a Parameter and arrives after the first step is Invalid at once.)
-- A number from the Agent that is `n` or larger is not believed (a Rejected command has a write that did not take effect): both are empty.
-- An Agent that does not say the numbers (a transport of its own that leaves them out): both are 0 for a command of one write, and empty otherwise. The Hub never reads a `reason` to find a write.
+- A number from the Agent that is `n` or larger is not believed (neither a Rejected nor a Cancelled command applied all writes): `applied_writes` (and `failed_write` for Rejected) are empty.
+- For Rejected, an Agent that does not say the numbers (a transport of its own that leaves them out) gives 0 for a command of one write and empty otherwise. For Cancelled, an omitted `applied_writes` (such as a mixed command cancelled in `Agent::finish()` after `on_pre_step()` already applied its pre-step writes, or a transport that left it out) always stays empty—never coerced to 0, even for a command of one write—and is preserved across later `Hub::target_changed()` calls when other peers complete. The Hub never reads a `reason` to find a write.
 - Callers tell which writes took effect from these numbers, not from `reason` (the launcher's scenario does: `ScenarioEngine::failed_write()`).
 
 ### Waiting for queued and done (`wait_queued()`, `wait_done()`)

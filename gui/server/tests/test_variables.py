@@ -2957,3 +2957,72 @@ def test_write_variables_operation_record_diagnostics_and_eviction(tmp_path: Pat
     asyncio.run(main())
 
 
+def test_cancelled_applied_writes_tri_state_and_multipeer_monotonic_merge() -> None:
+    """Cancelled targets preserve applied_writes as None, 0, or positive int across merge_operation and multi-ECU completion."""
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.source import OperationInfo, TargetInfo
+    from vehicle_sil_gui.variables_ops import merge_operation
+
+    # 1. Single-peer tri-state preservation (None vs 0 vs positive k; failed_write remains None).
+    for seq, applied in ((10, None), (11, 0), (12, 2)):
+        rec = merge_operation(
+            None,
+            OperationInfo(
+                seq,
+                True,
+                [TargetInfo("Engine", "cancelled", reason="the simulation ended", applied_writes=applied)],
+            ),
+            lambda s: s,
+        )
+        C.OperationRecord.model_validate(rec)
+        assert rec["state"] == "cancelled"
+        assert rec["done"] is True
+        peer = rec["peers"]["Engine"]
+        assert peer["state"] == "cancelled"
+        assert peer["applied_writes"] is applied if applied is None else peer["applied_writes"] == applied
+        assert peer["failed_write"] is None
+
+    # 2. Multi-ECU monotonic merge: Engine settles cancelled (None / 0 / 1) while Brake is still queued;
+    #    later update settles Brake as applied -> Engine's cancelled applied_writes must never be overwritten.
+    for seq, applied in ((20, None), (21, 0), (22, 1)):
+        first = merge_operation(
+            None,
+            OperationInfo(
+                seq,
+                False,
+                [
+                    TargetInfo("Engine", "cancelled", reason="the simulation ended", applied_writes=applied),
+                    TargetInfo("Brake", "queued"),
+                ],
+            ),
+            lambda s: s,
+        )
+        assert first["done"] is False
+        assert first["peers"]["Engine"]["applied_writes"] == applied
+
+        # Simulate a later update where Brake completes and Engine even carries a conflicting/stale value:
+        # Engine is already FINAL so merge_operation must keep its settled record verbatim.
+        second = merge_operation(
+            first,
+            OperationInfo(
+                seq,
+                True,
+                [
+                    TargetInfo("Engine", "cancelled", reason="stale", applied_writes=0 if applied != 0 else 99),
+                    TargetInfo("Brake", "applied", applied_at_ns=10 * 1_000_000, applied_writes=1),
+                ],
+            ),
+            lambda s: s,
+        )
+        C.OperationRecord.model_validate(second)
+        assert second["done"] is True
+        assert second["state"] == "mixed"
+        assert second["peers"]["Engine"]["state"] == "cancelled"
+        assert second["peers"]["Engine"]["reason"] == "the simulation ended"
+        assert second["peers"]["Engine"]["applied_writes"] == applied
+        assert second["peers"]["Engine"]["failed_write"] is None
+        assert second["peers"]["Brake"]["state"] == "applied"
+        assert second["peers"]["Brake"]["applied_writes"] == 1
+
+
+

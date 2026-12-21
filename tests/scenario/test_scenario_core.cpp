@@ -1559,3 +1559,81 @@ TEST_CASE(scenario_engine_populates_step_failure_without_timeline_and_clears_on_
         CHECK(!sup.steps[0].failure.has_value());
     }
 }
+
+// Simulated TargetResult::Cancelled in ScenarioEngine::failed_write() / applied_text():
+// explicit 0, known positive count, unknown (nullopt), and impossible (>= n) counts.
+TEST_CASE(scenario_cancelled_write_preserves_known_and_unknown_applied_writes)
+{
+    const Scenario s = read(kHead + "  - set: { Body.gain: 4, Body.level: 10 }\n");
+
+    // Explicit 0 -> neither write applied.
+    {
+        World world;
+        world.refuse = [](const std::string& peer, SimTime) -> std::optional<control::TargetResult> {
+            return control::TargetResult{peer, control::TargetStatus::Cancelled, std::nullopt, false, "the simulation ended", 0U};
+        };
+        const ScenarioRun r = world.run(s);
+        CHECK(r.status == ScenarioStatus::Failed);
+        CHECK(r.steps[0].message.find("none of the 2 writes of that command was applied") != std::string::npos);
+        CHECK(r.steps[0].failure.has_value());
+        if (r.steps[0].failure && r.steps[0].failure->writes.size() == 2)
+        {
+            CHECK(r.steps[0].failure->writes[0].applied == std::optional<bool>(false));
+            CHECK(r.steps[0].failure->writes[1].applied == std::optional<bool>(false));
+        }
+    }
+
+    // Known positive count (1 of 2) -> write 0 applied, write 1 not applied.
+    {
+        World world;
+        world.refuse = [](const std::string& peer, SimTime) -> std::optional<control::TargetResult> {
+            return control::TargetResult{peer, control::TargetStatus::Cancelled, std::nullopt, false, "the simulation ended", 1U};
+        };
+        const ScenarioRun r = world.run(s);
+        CHECK(r.status == ScenarioStatus::Failed);
+        CHECK(r.steps[0].message.find("the ECU had already applied the write before it in that command") != std::string::npos);
+        CHECK(r.steps[0].failure.has_value());
+        if (r.steps[0].failure && r.steps[0].failure->writes.size() == 2)
+        {
+            CHECK(r.steps[0].failure->writes[0].applied == std::optional<bool>(true));
+            CHECK(r.steps[0].failure->writes[0].reason.empty());
+            CHECK(r.steps[0].failure->writes[1].applied == std::optional<bool>(false));
+            CHECK(r.steps[0].failure->writes[1].reason == "the simulation ended");
+        }
+    }
+
+    // Missing / unknown (nullopt) -> applied stays unknown (nullopt), never coerced to false.
+    {
+        World world;
+        world.refuse = [](const std::string& peer, SimTime) -> std::optional<control::TargetResult> {
+            return control::TargetResult{peer, control::TargetStatus::Cancelled, std::nullopt, false, "the simulation ended",
+                                         std::nullopt};
+        };
+        const ScenarioRun r = world.run(s);
+        CHECK(r.status == ScenarioStatus::Failed);
+        CHECK(r.steps[0].message.find("which of the 2 writes of that command the ECU applied is not known") != std::string::npos);
+        CHECK(r.steps[0].failure.has_value());
+        if (r.steps[0].failure && r.steps[0].failure->writes.size() == 2)
+        {
+            CHECK(!r.steps[0].failure->writes[0].applied.has_value());
+            CHECK(!r.steps[0].failure->writes[1].applied.has_value());
+        }
+    }
+
+    // Impossible count (>= n) -> treated as unknown (nullopt), never trusted.
+    {
+        World world;
+        world.refuse = [](const std::string& peer, SimTime) -> std::optional<control::TargetResult> {
+            return control::TargetResult{peer, control::TargetStatus::Cancelled, std::nullopt, false, "the simulation ended", 2U};
+        };
+        const ScenarioRun r = world.run(s);
+        CHECK(r.status == ScenarioStatus::Failed);
+        CHECK(r.steps[0].message.find("which of the 2 writes of that command the ECU applied is not known") != std::string::npos);
+        CHECK(r.steps[0].failure.has_value());
+        if (r.steps[0].failure && r.steps[0].failure->writes.size() == 2)
+        {
+            CHECK(!r.steps[0].failure->writes[0].applied.has_value());
+            CHECK(!r.steps[0].failure->writes[1].applied.has_value());
+        }
+    }
+}
