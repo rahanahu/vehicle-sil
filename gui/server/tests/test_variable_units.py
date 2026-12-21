@@ -2177,3 +2177,135 @@ def test_a5_absolute_deadline_recovery_close_cancel_and_late_notifications(
             assert (exc_next.value.status, exc_next.value.code) == (409, "variables-not-ready")
 
     asyncio.run(main())
+
+
+def test_close_during_wait_queued_with_timeout_error_before_local_deadline_never_returns_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#19 B1 regression: close() racing with wait_queued SourceError('timeout') before local deadline
+    MUST raise 504 write-timeout carrying seq & state, never falsely treat _finalize_close()'s
+    synthetic done=True/state='unknown' as a confirmed write."""
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        fake_now = [600.0]
+        monkeypatch.setattr(loop, "time", lambda: fake_now[0])
+
+        # 1. Exact #19 3.4a: close() completes during wait_queued (marking op 1 done=True, state='unknown')
+        #    and wait_queued raises SourceError('timeout') BEFORE local effective_deadline (605.0).
+        v, source, _ = make(Limits(write_timeout_s=5.0))
+        v.on_synced()
+
+        async def on_wq_close_then_timeout(seq: int, timeout_s: float) -> OperationInfo | None:
+            await v.close()
+            fake_now[0] = 600.5  # strictly < effective_deadline (605.0)
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: server wait_queued timed out")
+
+        source.wait_queued = on_wq_close_then_timeout  # type: ignore[method-assign]
+        with pytest.raises(Rejected) as exc_b1:
+            await v.write([("Engine", "throttle", 1.0)], None, "reject", timeout_s=5.0)
+        assert (exc_b1.value.status, exc_b1.value.code, exc_b1.value.detail) == (
+            504,
+            "write-timeout",
+            {"operation": 1, "state": "unknown"},
+        )
+        assert v.operations[1]["state"] == "unknown" and v.operations[1]["done"] is True
+        assert not v._writing.locked() and not v._write_slots.locked()
+        with pytest.raises(Rejected) as exc_after:
+            await v.write([("Engine", "throttle", 2.0)], None, "reject")
+        assert (exc_after.value.status, exc_after.value.code) == (409, "variables-not-ready")
+
+        # 2. Adjacent: close() completes during wait_queued and wait_queued raises non-timeout SourceError
+        #    AFTER local deadline elapsed -> 504 write-timeout (local deadline takes precedence).
+        fake_now[0] = 700.0
+        v2, source2, _ = make(Limits(write_timeout_s=5.0))
+        v2.on_synced()
+
+        async def on_wq_close_after_deadline(seq: int, timeout_s: float) -> OperationInfo | None:
+            await v2.close()
+            fake_now[0] = 706.0  # > effective_deadline (705.0)
+            raise SourceError("unavailable", "CANCELLED: channel closed")
+
+        source2.wait_queued = on_wq_close_after_deadline  # type: ignore[method-assign]
+        with pytest.raises(Rejected) as exc_b1_late:
+            await v2.write([("Engine", "throttle", 3.0)], None, "reject", timeout_s=5.0)
+        assert (exc_b1_late.value.status, exc_b1_late.value.code, exc_b1_late.value.detail) == (
+            504,
+            "write-timeout",
+            {"operation": 1, "state": "unknown"},
+        )
+
+        # 3. Positive legitimacy check: when NOT closing/closed, Watch confirming queued before
+        #    wait_queued raises SourceError('timeout') before local deadline STILL returns seq.
+        fake_now[0] = 800.0
+        v3, source3, _ = make(Limits(write_timeout_s=5.0))
+        v3.on_synced()
+
+        async def on_wq_watch_confirmed_then_timeout(seq: int, timeout_s: float) -> OperationInfo | None:
+            v3.on_operations([op(seq, False, ("Engine", "queued"))])
+            fake_now[0] = 800.5  # < effective_deadline (805.0)
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: server wait_queued timed out")
+
+        source3.wait_queued = on_wq_watch_confirmed_then_timeout  # type: ignore[method-assign]
+        assert await v3.write([("Engine", "throttle", 4.0)], None, "reject", timeout_s=5.0) == 1
+        assert not v3._writing.locked() and not v3._write_slots.locked()
+
+    asyncio.run(main())
+
+
+def test_read_snapshot_for_api_rejects_snapshot_returning_past_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#19 B2 (3.3d) regression: read_snapshot_for_api MUST raise SourceError('timeout') when the
+    monotonic clock reaches or passes deadline while source.read_snapshot() is completing (both
+    named-peer and 0-peer paths), and subsequent within-deadline reads succeed."""
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        fake_now = [400.0]
+        monkeypatch.setattr(loop, "time", lambda: fake_now[0])
+
+        # 1. Exact #19 3.3d: named peer read_snapshot completes at now=403.0 > deadline=402.0 -> timeout.
+        v, source, _ = ready()
+        orig_read_snapshot = source.read_snapshot
+
+        async def slow_read_snapshot(peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            ans = await orig_read_snapshot(peers, timeout_s)
+            fake_now[0] = 403.0
+            return ans
+
+        source.read_snapshot = slow_read_snapshot  # type: ignore[method-assign]
+        with pytest.raises(SourceError) as exc_snap:
+            await v.read_snapshot_for_api(["Engine"], settle=True, deadline=402.0)
+        assert exc_snap.value.kind == "timeout"
+
+        # 2. Adjacent: 0-peer active run (peer_names=None, no peers) returning at/past deadline -> timeout.
+        fake_now[0] = 500.0
+        v0, source0, _ = make()
+        v0.on_peers([], ["Engine"])
+        v0.on_synced()
+        orig_read_snapshot0 = source0.read_snapshot
+
+        async def slow_empty_snapshot(peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            ans = await orig_read_snapshot0(peers, timeout_s)
+            fake_now[0] = 502.0  # exact deadline equality (<= 0.0)
+            return ans
+
+        source0.read_snapshot = slow_empty_snapshot  # type: ignore[method-assign]
+        with pytest.raises(SourceError) as exc_snap0:
+            await v0.read_snapshot_for_api(None, settle=True, deadline=502.0)
+        assert exc_snap0.value.kind == "timeout"
+
+        # 3. Adjacent: wait_operation_done with expired deadline even after close -> timeout.
+        await v0.close()
+        with pytest.raises(SourceError) as exc_op:
+            await v0.wait_operation_done(1, deadline=501.0)
+        assert exc_op.value.kind == "timeout"
+
+        # 4. Positive legitimacy check: subsequent within-deadline read_snapshot_for_api succeeds.
+        source.read_snapshot = orig_read_snapshot  # type: ignore[method-assign]
+        fake_now[0] = 410.0
+        merged = await v.read_snapshot_for_api(["Engine"], settle=True, deadline=415.0)
+        assert merged is not None and "Engine" in merged.samples
+
+    asyncio.run(main())

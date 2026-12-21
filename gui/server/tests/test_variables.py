@@ -2756,8 +2756,8 @@ def test_read_chunks_too_large_bisection_uses_single_monotonic_deadline(monkeypa
 
         schema = [{"name": "rpm", "type": "integer", "role": "output"}]
 
-        # 1. Successful bisection shrinks timeout on retry round to remaining deadline.
-        src = _BisectSource(advance_s=0.4)
+        # 1. Successful bisection shrinks timeout on retry round to remaining deadline (total 0.9s < 1.0s).
+        src = _BisectSource(advance_s=0.3)
         v = Variables("run-bisect-shrink", lambda _m: None)
         v.connect(src)
         v.on_peers([
@@ -2768,7 +2768,7 @@ def test_read_chunks_too_large_bisection_uses_single_monotonic_deadline(monkeypa
         merged = await v.read_snapshot_for_api(timeout_s=1.0)
         assert merged is not None
         assert src.timeouts[0] == (["A", "B"], pytest.approx(1.0))
-        assert [t for _, t in src.timeouts[1:]] == [pytest.approx(0.6), pytest.approx(0.6)]
+        assert [t for _, t in src.timeouts[1:]] == [pytest.approx(0.7), pytest.approx(0.7)]
 
         # 2. Exhausted deadline before bisection retry raises SourceError("timeout") without issuing another RPC.
         src2 = _BisectSource(advance_s=1.2)
@@ -2783,6 +2783,20 @@ def test_read_chunks_too_large_bisection_uses_single_monotonic_deadline(monkeypa
             await v2.read_snapshot_for_api(timeout_s=1.0)
         assert exc_info.value.kind == "timeout"
         assert len(src2.timeouts) == 1
+
+        # 3. Retry round whose completion crosses the deadline (0.4 + 0.4 + 0.4 = 1.2s > 1.0s) raises timeout.
+        src3 = _BisectSource(advance_s=0.4)
+        v3 = Variables("run-bisect-post-deadline", lambda _m: None)
+        v3.connect(src3)
+        v3.on_peers([
+            PeerInfo("A", "A-1", True, schema, virtual_time=True),
+            PeerInfo("B", "B-1", True, schema, virtual_time=True),
+        ], [])
+        v3.on_synced()
+        with pytest.raises(SourceError) as exc_post:
+            await v3.read_snapshot_for_api(timeout_s=1.0)
+        assert exc_post.value.kind == "timeout"
+        assert len(src3.timeouts) == 3
 
     asyncio.run(scenario())
 

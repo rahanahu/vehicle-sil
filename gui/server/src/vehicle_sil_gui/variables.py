@@ -902,11 +902,12 @@ class Variables:
         else:
             effective_deadline = loop.time() + self.limits.read_timeout_s
 
+        remaining = effective_deadline - loop.time()
+        if not math.isfinite(remaining) or remaining <= 0:
+            raise SourceError("timeout", "DEADLINE_EXCEEDED: operation reconciliation timed out")
+
         existing = self.operations.get(seq)
         if existing is not None and existing["done"]:
-            remaining = effective_deadline - loop.time()
-            if not math.isfinite(remaining) or remaining <= 0:
-                raise SourceError("timeout", "DEADLINE_EXCEEDED: operation reconciliation timed out")
             return dict(existing)
         source = self.source
         if source is not None and not self._closed:
@@ -1062,6 +1063,8 @@ class Variables:
                 if strict:
                     raise
                 return None, exc
+            if strict and effective_deadline - loop.time() <= 0.0:
+                raise SourceError("timeout", f"the snapshot read timed out after {timeout:.3g}s")
             return merge_snapshot_reads_detailed([answer]), None
         size = self._per_call or len(names)
         if settle:
@@ -1122,6 +1125,8 @@ class Variables:
                     log.warning("the values of %s do not fit one answer of the control server: they are not read",
                                 group[0])
             pending = again
+        if strict and effective_deadline - loop.time() <= 0.0:
+            raise SourceError("timeout", f"the snapshot read timed out after {timeout:.3g}s")
         if not good:
             if strict and error is not None:
                 raise error
@@ -2189,25 +2194,40 @@ class Variables:
                     "still take effect (it is not sent again)",
                     _post_write_detail(),
                 )
+            if self._closed or self._closing:
+                raise Rejected(
+                    502,
+                    "write-failed",
+                    f"the run closed while waiting for the ECUs to queue the write (operation {seq})",
+                    _post_write_detail(),
+                )
             if self._operation_confirmed(seq):
                 return seq
             try:
                 op = await source.wait_queued(seq, remaining)
             except SourceError as e:
-                if (self._closed or self._closing) and e.kind != "timeout":
-                    raise Rejected(
-                        502,
-                        "write-failed",
-                        f"waiting for the ECUs to queue the write (operation {seq}) failed: "
-                        f"{self._clean(str(e))}",
-                        _post_write_detail(),
-                    ) from None
                 if effective_deadline - loop.time() <= 0:
                     raise Rejected(
                         504,
                         "write-timeout",
                         f"the ECUs did not queue the write (operation {seq}) in {budget:g} s: it may "
                         "still take effect (it is not sent again)",
+                        _post_write_detail(),
+                    ) from None
+                if self._closed or self._closing:
+                    if e.kind == "timeout":
+                        raise Rejected(
+                            504,
+                            "write-timeout",
+                            f"the ECUs did not queue the write (operation {seq}) in {budget:g} s: it may "
+                            "still take effect (it is not sent again)",
+                            _post_write_detail(),
+                        ) from None
+                    raise Rejected(
+                        502,
+                        "write-failed",
+                        f"waiting for the ECUs to queue the write (operation {seq}) failed: "
+                        f"{self._clean(str(e))}",
                         _post_write_detail(),
                     ) from None
                 if self._operation_confirmed(seq):
@@ -2229,19 +2249,19 @@ class Variables:
                 ) from None
             if op is not None and not self._closed:
                 self.on_operations([op])
-            if self._closed or self._closing:
-                raise Rejected(
-                    502,
-                    "write-failed",
-                    f"the run closed while waiting for the ECUs to queue the write (operation {seq})",
-                    _post_write_detail(),
-                )
             if effective_deadline - loop.time() <= 0:
                 raise Rejected(
                     504,
                     "write-timeout",
                     f"the ECUs did not queue the write (operation {seq}) in {budget:g} s: it may "
                     "still take effect (it is not sent again)",
+                    _post_write_detail(),
+                )
+            if self._closed or self._closing:
+                raise Rejected(
+                    502,
+                    "write-failed",
+                    f"the run closed while waiting for the ECUs to queue the write (operation {seq})",
                     _post_write_detail(),
                 )
             if op is not None or self._operation_confirmed(seq):
