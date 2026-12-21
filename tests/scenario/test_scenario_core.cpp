@@ -83,8 +83,8 @@ TEST_CASE(scenario_file_errors_say_the_line_what_is_wrong_and_how_to_fix_it)
                "E 0 missing-key: the file has no vehicle_sil_scenario (the format version): add vehicle_sil_scenario: 2\n");
     check_text(errors(kHead + "  - sets: { Body.level: 1 }\n"),
                "E 3 unknown-key: unknown key 'sets': did you mean 'set'? (the keys here: name, at_ms, after_ms, after_steps, set, ramp, wave, dither, "
-               "wait_until, timeout_ms, expect, expect_can, within_ms, hold_for_ms, undersampled, template, params)\n"
-               "E 3 value: the step does nothing: give it one of set, ramp, wave, dither, wait_until, expect, expect_can, template\n");
+               "wait_until, timeout_ms, expect, expect_can, within_ms, hold_for_ms, undersampled, template, params, parallel)\n"
+               "E 3 value: the step does nothing: give it one of set, ramp, wave, dither, wait_until, expect, expect_can, template, parallel\n");
     check_text(errors(kHead + "  - set: { Body.level: 1 }\n    expect: { Body.level: 1 }\n"),
                "E 3 value: the step has set, expect: a step does one thing; make a step of each\n");
     // The variables.

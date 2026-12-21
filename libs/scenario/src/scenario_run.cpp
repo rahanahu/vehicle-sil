@@ -459,66 +459,7 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
     }
     run_ = scenario_not_run(scenario);
     variables_.resize(scenario.variables.size());
-    if (scenario.parallel_groups.empty())
-    {
-        participants_read_ = participants_read(scenario);
-    }
-    else
-    {
-        participants_read_.assign(scenario.participants.size(), false);
-        std::vector<bool> put(scenario.variables.size(), false);
-        const auto reads = [&](std::size_t variable) {
-            if (variable < scenario.variables.size())
-            {
-                const std::size_t p = scenario.variables[variable].participant;
-                if (p < participants_read_.size())
-                {
-                    participants_read_[p] = true;
-                }
-            }
-        };
-        for (const std::size_t idx : scenario.execution_step_order())
-        {
-            const ScenarioStep& step = scenario.steps[idx];
-            if (!step.skipped.empty())
-            {
-                continue;
-            }
-            for (const ScenarioCondition& condition : step.conditions)
-            {
-                reads(condition.variable);
-                for (const ScenarioComparison& comparison : condition.all)
-                {
-                    if (comparison.rhs_variable)
-                    {
-                        reads(*comparison.rhs_variable);
-                    }
-                }
-            }
-            for (const ScenarioMotion& motion : step.motions)
-            {
-                if (!motion.base && motion.shape && motion.shape->uses_base() && motion.variable < put.size() &&
-                    !put[motion.variable])
-                {
-                    reads(motion.variable);
-                }
-            }
-            for (const ScenarioWrite& write : step.writes)
-            {
-                if (write.variable < put.size())
-                {
-                    put[write.variable] = true;
-                }
-            }
-            for (const ScenarioMotion& motion : step.motions)
-            {
-                if (motion.variable < put.size())
-                {
-                    put[motion.variable] = true;
-                }
-            }
-        }
-    }
+    participants_read_ = participants_read(scenario);
     any_read_ = std::any_of(participants_read_.begin(), participants_read_.end(), [](bool r) { return r; });
     uses_availability_ = scenario.uses_availability();
     samples_.resize(scenario.participants.size());

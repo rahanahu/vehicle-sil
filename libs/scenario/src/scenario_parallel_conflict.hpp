@@ -65,7 +65,7 @@ struct ConflictHit
     /// For fixed origin (`q == 0`) with `Certain`, common reflected apply time in ns (when representable).
     std::optional<std::int64_t> common_apply_ns{};
     /// For fixed origin (`q == 0`) with `Certain`, earliest safe relative start offset (ns) for `second_item`
-    /// (first whole-millisecond boundary strictly after `common_apply_ns - origin_offset_ns`, when representable).
+    /// (first whole-millisecond boundary strictly after `A(origin + first.end_ns) - origin`, when representable).
     std::optional<std::int64_t> suggested_next_start_ns{};
 };
 
