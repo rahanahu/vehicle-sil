@@ -16,16 +16,29 @@
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 
+#include <cmath>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
 namespace vehicle_sil::scenario::detail {
 
-/// Threshold below which linear interpolation of exact integers + overlays stays strictly inside
-/// `value_of_type()`'s `0x1p22` grid-cleanup bound (`|a|, |b|, |delta| < 2^21`, ULP <= 2^-31).
-inline constexpr std::int64_t kExactDoubleFastPath = std::int64_t{1} << 21;
-/// 2^64 as an exact IEEE-754 double (upper sentinel for `uint64_t` range checks).
-inline constexpr double kTwoPow64 = 18446744073709551616.0;
+/// Maximum magnitude supported for `Integer` waveforms (`ramp`, `wave`, `dither`): ±2^40
+/// (±1,099,511,627,776). Within this bound IEEE-754 double has ULP <= 2^-12 (12 fractional bits),
+/// guaranteeing exact endpoints, exact int32_t and ±2^40 rounding, and zero overshoot. Larger
+/// 64-bit integers remain exact in `set` and `Enum` `wave: points`.
+inline constexpr std::int64_t kMaxWaveformInt = std::int64_t{1} << 40;
+
+[[nodiscard]] inline constexpr bool in_waveform_int_range(std::int64_t value) noexcept
+{
+    return value >= -kMaxWaveformInt && value <= kMaxWaveformInt;
+}
+
+[[nodiscard]] inline bool in_waveform_int_range(double value) noexcept
+{
+    return std::isfinite(value) && value >= -static_cast<double>(kMaxWaveformInt) &&
+           value <= static_cast<double>(kMaxWaveformInt);
+}
 
 /// A value as a number: a bool is 0 or 1.
 [[nodiscard]] double number_of(const control::Value& value);
@@ -43,15 +56,6 @@ inline constexpr double kTwoPow64 = 18446744073709551616.0;
 /// `double` without saturating or invoking out-of-range casts, so `Agent::check()` rejects them
 /// deterministically.
 [[nodiscard]] control::Value value_of_type(double value, control::ValueType type);
-
-/// Adds `delta` to an exact `int64_t` base using the same 2^-30 grid cleanup and halves-away-from-zero
-/// rounding as `value_of_type()`. Returns std::nullopt if `delta` is non-finite or the rounded sum
-/// overflows `[INT64_MIN, INT64_MAX]`.
-[[nodiscard]] std::optional<std::int64_t> add_exact_int64(std::int64_t base, double delta) noexcept;
-
-/// Like `add_exact_int64()`, returning `control::Value{int64_t}` on success or a non-finite /
-/// out-of-range `double` (never saturating into `int64_t`) on overflow so `Agent::check()` rejects it.
-[[nodiscard]] control::Value add_exact_int64_or_overflow(std::int64_t base, double delta) noexcept;
 
 /// Where the base of a motion comes from.
 enum class BaseSource
@@ -73,7 +77,7 @@ struct LineMotion
     control::ValueType type = control::ValueType::Real;
     /// What the shape starts from or swings around (Waveform's base); empty: see `source`.
     std::optional<double> base{};
-    /// Exact integer base when known (from `exact_named`, a prior exact line value, or an int64 sample).
+    /// Exact `int64_t` base for `ValueType::Enum` motions (inherited from prior line value or sample).
     std::optional<std::int64_t> exact_base{};
     BaseSource source = BaseSource::None;
 
@@ -105,8 +109,7 @@ public:
     /// is one). A shape that uses no base has none.
     /// @returns the motion as it was put (LineMotion::has_value() says whether it found its base).
     const LineMotion& move(SimTime t, std::shared_ptr<const Waveform> shape, SimDuration length, std::optional<double> named,
-                           const std::optional<control::Value>& sample,
-                           std::optional<std::int64_t> exact_named = std::nullopt);
+                           const std::optional<control::Value>& sample);
 
     /// The overlay from here on: a shape around 0 without an end, whose value at a virtual time t
     /// is shape->value(t, 0) (t itself, not the time since it was put: putting the same shape
@@ -131,8 +134,6 @@ public:
     [[nodiscard]] control::Value written(double number, SimTime t) const;
     /// The same for a value of the variable's type (a set's): without an overlay the value itself.
     [[nodiscard]] control::Value written(const control::Value& value, SimTime t) const;
-    /// The same for a placed motion at `t`, preserving exact `int64_t` values when available.
-    [[nodiscard]] control::Value written(const LineMotion& motion, SimTime t) const;
     /// written(number(t), t): what a write at `t` of the line as it stands carries. Empty where
     /// number() is.
     [[nodiscard]] std::optional<control::Value> written_value(SimTime t) const;

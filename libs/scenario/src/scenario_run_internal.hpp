@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -30,6 +31,8 @@ struct ScenarioEngine::Lines
     std::vector<const ScenarioOverlay*> dither;
     /// The variables that the scenario ever puts a dither on, in the order of Scenario::variables.
     std::vector<std::size_t> dithered;
+    /// Exact inherited int64_t base for Integer motions whose base exceeded ±kMaxWaveformInt.
+    std::map<std::size_t, std::int64_t> motion_base_overflow;
 };
 
 namespace detail {

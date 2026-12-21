@@ -75,6 +75,8 @@ inline constexpr const char* kPointsFileExample = "points: { file: traces/drive.
 inline constexpr const char* kAsItIs = "; to run it as it is without this message, add undersampled: ok to the step";
 // The same for a dither that "inputs" declares.
 inline constexpr const char* kAsItIsInput = "; to run it as it is without this message, add undersampled: ok to the input's entry in inputs";
+// Supported integer range for ramp, wave, and dither (±2^40).
+inline constexpr const char* kWaveformIntRangeText = "-1099511627776 to 1099511627776";
 
 using config::detail::join;
 
@@ -110,12 +112,6 @@ inline bool is_decimal_integer_text(std::string_view text) noexcept
 
 /// With one decimal at most: "33.3".
 inline std::string rounded_text(double value) { return number_text(std::round(value * 10.0) / 10.0); }
-
-/// Formats a level value preserving all digits of an exact `int64_t` when available.
-inline std::string level_text(double number, const std::optional<std::int64_t>& exact)
-{
-    return exact ? std::to_string(*exact) : number_text(number);
-}
 
 /// For a key in whole milliseconds: the first that is not shorter than `d`.
 inline std::string whole_ms(SimDuration d) { return std::to_string((d.count() + 999'999) / 1'000'000); }
@@ -309,13 +305,25 @@ struct DitherRecord
     std::vector<SourceFrame> call_stack{};
 };
 
-/// In the order of the file, of the steps that run: a value put on an input, or a dither
-/// step's dither (an index in InputFlowState::dithers).
+/// An Integer motion without an explicit from/around that inherits its base from the line.
+struct InheritedMotionRef
+{
+    std::size_t variable;
+    std::string file{};
+    std::size_t line = 0;
+    std::string what{};
+    std::optional<double> swing{};
+    std::vector<SourceFrame> call_stack{};
+};
+
+/// In the order of the file, of the steps that run: a value put on an input, a dither
+/// step's dither (an index in InputFlowState::dithers), or an inherited-base Integer motion.
 struct InputFlowEntry
 {
     std::size_t step; ///< which step (a count)
     std::optional<InputBase> value{};
     std::optional<std::size_t> dither{};
+    std::optional<InheritedMotionRef> inherited{};
 };
 
 /// Input lines and dither-flow tracking across `inputs:` and executed steps.
@@ -344,6 +352,7 @@ struct StepReadState
     std::size_t motion_absent = 0;
     std::vector<InputBase> bases{};
     std::vector<DitherRecord> dithers{};
+    std::vector<InheritedMotionRef> inherited_motions{};
 };
 
 /// Visitor driving the single authoritative step-sequence YAML/AST traversal (`Reader::walk_steps_ast`).
@@ -622,14 +631,9 @@ private:
         NumericOrBool,
         AnyScalar,
     };
-    struct LevelValue
-    {
-        double number = 0.0;
-        std::optional<std::int64_t> exact{};
-    };
-    std::optional<LevelValue> level(const YamlNode& node, std::size_t variable, const std::string& key,
-                                    const std::string& what, StepReadState* state = nullptr,
-                                    LevelKind kind = LevelKind::Numeric);
+    std::optional<double> level(const YamlNode& node, std::size_t variable, const std::string& key,
+                                const std::string& what, StepReadState* state = nullptr,
+                                LevelKind kind = LevelKind::Numeric, std::int64_t* exact_enum = nullptr);
     std::optional<detail::Periodic> periodic_of(const Parts& parts, const std::string& what, std::size_t line,
                                                 std::string& text);
     std::optional<SimDuration> sampling(std::optional<std::size_t> variable, const std::string& what, std::size_t line,
@@ -667,8 +671,8 @@ private:
                      std::optional<std::int64_t>& length,
                      std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, StepReadState& state);
     const CsvFile& csv(const std::string& path);
-    std::optional<LevelValue> cell_value(const std::string& cell, std::size_t variable, const std::string& where,
-                                         std::size_t line, StepReadState& state);
+    std::optional<double> cell_value(const std::string& cell, std::size_t variable, const std::string& where,
+                                     std::size_t line, StepReadState& state, std::int64_t* exact_enum = nullptr);
     template <class Add>
     bool file_points(const YamlNode& body, std::size_t v, const std::string& what, const Add& add, std::string& source,
                      ScenarioShapeText& described, StepReadState& state);

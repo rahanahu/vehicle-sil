@@ -229,118 +229,75 @@ TEST_CASE(scenario_line_overlay_is_a_function_of_the_virtual_time_itself)
     CHECK(std::fabs(late) <= 0.07 && late == noise->value(hour + 9ms, 0.0) && late != noise->value(hour + 11ms, 0.0));
 }
 
-TEST_CASE(scenario_line_preserves_exact_int64_bases_and_overlays)
+TEST_CASE(scenario_line_preserves_exact_enum_points_and_int32_ramp_precision)
 {
+    using vehicle_sil::scenario::detail::kMaxWaveformInt;
     using vehicle_sil::scenario::detail::Periodic;
     constexpr std::int64_t k2p53 = 9007199254740992LL;
+    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
     constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
 
-    // Inherited set base > 2^53 is preserved across pulse end() and written_value().
-    Line line(control::ValueType::Integer);
-    line.set(at(0ms), control::Value{k2p53 + 1});
-    const LineMotion m =
-        line.move(at(10ms), vehicle_sil::scenario::detail::pulse_shape(static_cast<double>(k2p53), k2p53), 20ms,
-                  std::nullopt, std::nullopt);
-    CHECK(m.source == BaseSource::Line && m.exact_base == std::optional<std::int64_t>{k2p53 + 1});
-    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(10ms))), k2p53);
-    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(30ms))), k2p53 + 1);
-
-    // Inherited sample base > 2^53 is preserved too.
-    Line fromSample(control::ValueType::Integer);
-    const LineMotion ms =
-        fromSample.move(at(0ms), vehicle_sil::scenario::detail::pulse_shape(static_cast<double>(k2p53), k2p53), 20ms,
-                        std::nullopt, control::Value{k2p53 + 1});
-    CHECK(ms.source == BaseSource::Sample && ms.exact_base == std::optional<std::int64_t>{k2p53 + 1});
-    CHECK_EQ(std::get<std::int64_t>(*fromSample.written_value(at(20ms))), k2p53 + 1);
-
-    // Overlay on exact int64 > 2^53 adds without precision loss; INT64_MIN - 1 returns out-of-range double.
-    line.overlay(vehicle_sil::scenario::detail::square_shape(1.0, Periodic{20ms, 0.0}, 50.0));
-    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(40ms))), k2p53 + 2);
-    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(50ms))), k2p53);
-
-    line.set(at(60ms), control::Value{kMinI64});
-    CHECK_EQ(std::get<std::int64_t>(*line.written_value(at(60ms))), kMinI64 + 1);
-    const control::Value underflow = *line.written_value(at(70ms));
-    CHECK(std::holds_alternative<double>(underflow));
-    CHECK(std::get<double>(underflow) < -9223372036854775808.0);
-
-    // Overflow sentinel passed to Line::written(Value, t) must never be pulled back in range by an overlay.
-    line.overlay(vehicle_sil::scenario::detail::square_shape(2048.0, Periodic{80ms, 180.0}, 50.0));
-    const control::Value sentinel = line.written(control::Value{9223372036854775808.0}, at(0ms));
-    CHECK(std::holds_alternative<double>(sentinel));
-    CHECK(std::get<double>(sentinel) >= 9223372036854775808.0);
-
-    // Around + overlay combines deltas once: no sentinel cancellation, no false rejection, no double rounding.
-    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    // 1. EnumPoints preserves full 64-bit enum values (2^53+1, INT64_MAX, INT64_MIN) directly and
+    //    when inheriting a prior set or ECU sample base before the first point.
     {
-        Line ov(control::ValueType::Integer);
-        ov.set(at(0ms), control::Value{kMaxI64});
-        ov.overlay(vehicle_sil::scenario::detail::square_shape(2048.0, Periodic{80ms, 180.0}, 50.0));
-        ov.move(at(10ms), vehicle_sil::scenario::detail::square_shape(1e20, Periodic{40ms, 0.0}, 50.0), 10ms,
-                std::nullopt, std::nullopt);
-        const control::Value v = *ov.written_value(at(10ms));
-        CHECK(std::holds_alternative<double>(v));
-        CHECK(std::get<double>(v) >= 9223372036854775808.0);
+        Line enumLine(control::ValueType::Enum);
+        const auto shape = vehicle_sil::scenario::detail::enum_points_shape({{0ms, k2p53}, {20ms, k2p53 + 1}});
+        const LineMotion m = enumLine.move(at(0ms), shape, 20ms, std::nullopt, std::nullopt);
+        CHECK(m.has_value() && !m.exact_base.has_value());
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(0ms))), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(10ms))), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(20ms))), k2p53 + 1);
 
-        // In-range cancellation: INT64_MAX + 1 + (-1) == INT64_MAX; INT64_MIN + (-1) + (+2) == INT64_MIN + 1.
-        ov.set(at(10ms), control::Value{kMaxI64});
-        ov.overlay(vehicle_sil::scenario::detail::square_shape(1.0, Periodic{80ms, 180.0}, 50.0));
-        ov.move(at(10ms), vehicle_sil::scenario::detail::square_shape(1.0, Periodic{40ms, 0.0}, 50.0), 10ms,
-                std::nullopt, std::nullopt);
-        CHECK_EQ(std::get<std::int64_t>(*ov.written_value(at(10ms))), kMaxI64);
+        // Inherited set base at INT64_MAX - 1 before first point at 20ms.
+        enumLine.set(at(30ms), control::Value{kMaxI64 - 1});
+        const auto delayed = vehicle_sil::scenario::detail::enum_points_shape({{20ms, kMaxI64}});
+        const LineMotion mSet = enumLine.move(at(40ms), delayed, 20ms, std::nullopt, std::nullopt);
+        CHECK(mSet.source == BaseSource::Line && mSet.exact_base == std::optional<std::int64_t>{kMaxI64 - 1});
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(40ms))), kMaxI64 - 1);
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(50ms))), kMaxI64 - 1);
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(60ms))), kMaxI64);
 
-        ov.set(at(20ms), control::Value{kMinI64});
-        ov.overlay(vehicle_sil::scenario::detail::square_shape(2.0, Periodic{80ms, 0.0}, 50.0));
-        ov.move(at(20ms), vehicle_sil::scenario::detail::square_shape(1.0, Periodic{40ms, 180.0}, 50.0), 10ms,
-                std::nullopt, std::nullopt);
-        CHECK_EQ(std::get<std::int64_t>(*ov.written_value(at(20ms))), kMinI64 + 1);
+        // Inherited sample base at INT64_MIN + 1 before first point at 20ms.
+        Line enumSample(control::ValueType::Enum);
+        const LineMotion mSample =
+            enumSample.move(at(0ms), vehicle_sil::scenario::detail::enum_points_shape({{20ms, kMinI64}}), 20ms,
+                            std::nullopt, control::Value{kMinI64 + 1});
+        CHECK(mSample.source == BaseSource::Sample && mSample.exact_base == std::optional<std::int64_t>{kMinI64 + 1});
+        CHECK_EQ(std::get<std::int64_t>(*enumSample.written_value(at(10ms))), kMinI64 + 1);
+        CHECK_EQ(std::get<std::int64_t>(*enumSample.written_value(at(20ms))), kMinI64);
     }
 
-    // Single rounding when combining motion fractional part + overlay at >= 2^53.
+    // 2. Ramp gcd interpolation has zero int32_t rounding regression and exact ±2^40 endpoints/rounding.
     {
-        Line single(control::ValueType::Integer);
-        single.overlay(vehicle_sil::scenario::detail::square_shape(0.4, Periodic{200ms, 0.0}, 50.0));
-        single.set(at(0ms), control::Value{k2p53});
-        single.move(at(0ms), vehicle_sil::scenario::detail::square_shape(0.4, Periodic{200ms, 0.0}, 50.0), 100ms,
-                    std::nullopt, std::nullopt);
-        CHECK_EQ(std::get<std::int64_t>(*single.written_value(at(10ms))), k2p53 + 1);
+        Line r1(control::ValueType::Integer);
+        r1.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(-1863205759.0, 200ms), 200ms, -424493989.0,
+                std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*r1.written_value(at(70ms))), std::int64_t{-928043109});
 
-        single.set(at(0ms), control::Value{k2p53});
-        single.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(k2p53 + 1), 100ms, k2p53 + 1),
-                    100ms, std::nullopt, std::nullopt);
-        CHECK_EQ(std::get<std::int64_t>(*single.written_value(at(40ms))), k2p53 + 1);
-    }
+        Line r2(control::ValueType::Integer);
+        r2.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(-521690861.0, 200ms), 200ms, 155598469.0,
+                std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*r2.written_value(at(70ms))), std::int64_t{-81452797});
 
-    // No ULP drift in [2^48, 2^51): 2^50 + 0.4 and (2^51 - 1) + 0.4 round back to base.
-    {
-        constexpr std::int64_t k2p50 = std::int64_t{1} << 50;
-        constexpr std::int64_t k2p51m1 = (std::int64_t{1} << 51) - 1;
-        Line drift(control::ValueType::Integer);
-        drift.overlay(vehicle_sil::scenario::detail::square_shape(0.4, Periodic{40ms, 0.0}, 50.0));
-        drift.set(at(0ms), control::Value{k2p50});
-        CHECK_EQ(std::get<std::int64_t>(*drift.written_value(at(0ms))), k2p50);
-        drift.set(at(10ms), control::Value{k2p51m1});
-        CHECK_EQ(std::get<std::int64_t>(*drift.written_value(at(10ms))), k2p51m1);
+        // Full-scale [-2^40, +2^40] ramp endpoints and midpoint are exact; 2^40 - 1 + 0.4 / 0.5 / sin(30°).
+        Line bound(control::ValueType::Integer);
+        bound.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(kMaxWaveformInt), 20ms), 20ms,
+                   static_cast<double>(-kMaxWaveformInt), std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(0ms))), -kMaxWaveformInt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(10ms))), std::int64_t{0});
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(20ms))), kMaxWaveformInt);
 
-        drift.overlay(nullptr);
-        drift.set(at(20ms), control::Value{k2p50});
-        drift.move(at(20ms), vehicle_sil::scenario::detail::square_shape(0.4, Periodic{40ms, 0.0}, 50.0), 20ms,
-                   std::nullopt, std::nullopt);
-        CHECK_EQ(std::get<std::int64_t>(*drift.written_value(at(20ms))), k2p50);
-    }
-
-    // add_exact_int64 agrees with value_of_type on small integers, 2^-30 grid cleanup, and halves away from zero.
-    {
-        for (const std::int64_t base : {-10LL, -1LL, 0LL, 1LL, 10LL})
-        {
-            for (const double delta : {-1.5, -0.5, -0.49999999999999994, -0.4, 0.0, 0.4, 0.49999999999999994, 0.5, 1.5})
-            {
-                const auto exact = vehicle_sil::scenario::detail::add_exact_int64(base, delta);
-                const auto viaDouble =
-                    vehicle_sil::scenario::detail::value_of_type(static_cast<double>(base) + delta, control::ValueType::Integer);
-                CHECK(exact.has_value());
-                CHECK_EQ(*exact, std::get<std::int64_t>(viaDouble));
-            }
-        }
+        bound.set(at(30ms), control::Value{kMaxWaveformInt - 1});
+        // Square with period 20ms, duty 50%: high (+amplitude) at 40ms, low (-amplitude) at 30ms.
+        bound.overlay(vehicle_sil::scenario::detail::square_shape(0.4, Periodic{20ms, 0.0}, 50.0));
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(40ms))), kMaxWaveformInt - 1);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(30ms))), kMaxWaveformInt - 1);
+        bound.overlay(vehicle_sil::scenario::detail::square_shape(0.5, Periodic{20ms, 0.0}, 50.0));
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(40ms))), kMaxWaveformInt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(30ms))), kMaxWaveformInt - 1);
+        bound.overlay(nullptr);
+        bound.move(at(40ms), vehicle_sil::scenario::detail::sine_shape(1.0, Periodic{120ms, 0.0}), 120ms,
+                   static_cast<double>(kMaxWaveformInt - 1), std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(50ms))), kMaxWaveformInt); // sin(30°) = 0.5 -> +1
     }
 }

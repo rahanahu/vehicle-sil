@@ -15,13 +15,17 @@ void Reader::note_base(StepReadState& state, std::size_t variable, double value,
 void Reader::note_lines(const ScenarioStep& step, const StepReadState& state, const std::optional<std::int64_t>& time)
 {
     const std::size_t index = scenario_.steps.size(); // (it is pushed after this)
+    for (const InheritedMotionRef& inherited : state.inherited_motions)
+    {
+        input_flow_.flow.push_back(InputFlowEntry{index, std::nullopt, std::nullopt, inherited});
+    }
     for (const InputBase& base : state.bases)
     {
-        input_flow_.flow.push_back(InputFlowEntry{index, base, std::nullopt});
+        input_flow_.flow.push_back(InputFlowEntry{index, base, std::nullopt, std::nullopt});
     }
     for (const DitherRecord& dither : state.dithers)
     {
-        input_flow_.flow.push_back(InputFlowEntry{index, std::nullopt, input_flow_.dithers.size()});
+        input_flow_.flow.push_back(InputFlowEntry{index, std::nullopt, input_flow_.dithers.size(), std::nullopt});
         input_flow_.dithers.push_back(dither);
     }
     const auto put = [&](std::size_t variable, const std::optional<std::int64_t>& length, const std::string& text,
@@ -72,12 +76,6 @@ double Reader::as_written(double value, std::size_t variable) const
 
 bool Reader::reaches_outside(const InputBase& base, double reach, std::size_t variable) const
 {
-    if (scenario_.variables[variable].type == control::ValueType::Integer && base.exact)
-    {
-        const auto lo = detail::add_exact_int64(*base.exact, -reach);
-        const auto hi = detail::add_exact_int64(*base.exact, reach);
-        return !lo || !hi || !in_range(*lo, variable) || !in_range(*hi, variable);
-    }
     return !in_range(as_written(base.value - reach, variable), variable) ||
            !in_range(as_written(base.value + reach, variable), variable);
 }
@@ -93,8 +91,46 @@ void Reader::check_dithers()
     {
         on[input_flow_.dithers[i].variable] = i;
     }
+    const auto base_outside_waveform_int = [](const InputBase& base, double reach) {
+        const bool base_out = base.exact ? !detail::in_waveform_int_range(*base.exact)
+                                         : !detail::in_waveform_int_range(base.value);
+        if (base_out)
+        {
+            return true;
+        }
+        return !detail::in_waveform_int_range(base.value - reach) ||
+               !detail::in_waveform_int_range(base.value + reach);
+    };
+    const auto base_text = [](const InputBase& b) {
+        return b.exact ? std::to_string(*b.exact) : number_text(b.value);
+    };
     for (const InputFlowEntry& flow : input_flow_.flow)
     {
+        if (flow.inherited)
+        {
+            const InheritedMotionRef& inherited = *flow.inherited;
+            if (!is_standalone() && info_of(inherited.variable) != nullptr &&
+                scenario_.variables[inherited.variable].type == control::ValueType::Integer)
+            {
+                if (const auto baseIt = left.find(inherited.variable); baseIt != left.end())
+                {
+                    const InputBase& base = baseIt->second;
+                    const double swing = inherited.swing.value_or(0.0);
+                    if (base_outside_waveform_int(base, swing))
+                    {
+                        add_at(config::Severity::Error, "scenario-value", inherited.file, inherited.line,
+                               inherited.what + " starts from " + base_text(base) + " (from " +
+                                   loc_text(base.file, base.line) +
+                                   (inherited.swing ? ", amplitude " + number_text(*inherited.swing) : "") +
+                                   "), outside the supported integer waveform range (" + kWaveformIntRangeText +
+                                   "): use set for larger 64-bit integers",
+                               owner_of(inherited.variable), {}, format_call_stack_text(inherited.call_stack),
+                               inherited.call_stack);
+                    }
+                }
+            }
+            continue;
+        }
         if (flow.value)
         {
             const InputBase& base = *flow.value;
@@ -112,7 +148,7 @@ void Reader::check_dithers()
                 left.insert_or_assign(base.variable, base);
             }
         }
-        else
+        else if (flow.dither)
         {
             const DitherRecord& dither = input_flow_.dithers[*flow.dither];
             if (dither.off)
@@ -137,8 +173,20 @@ void Reader::check_dithers()
         const ScenarioVariable& var = scenario_.variables[dither.variable];
         const std::string range = range_text(*info_of(dither.variable));
         std::vector<const InputBase*> outside;
+        std::vector<const InputBase*> waveform_outside;
         for (const InputBase& base : under[i])
         {
+            if (var.type == control::ValueType::Integer && base_outside_waveform_int(base, dither.reach))
+            {
+                const bool said = std::any_of(waveform_outside.begin(), waveform_outside.end(), [&base](const InputBase* b) {
+                    return b->exact == base.exact && b->value == base.value && b->file == base.file && b->line == base.line;
+                });
+                if (!said)
+                {
+                    waveform_outside.push_back(&base);
+                }
+                continue;
+            }
             const bool said = std::any_of(outside.begin(), outside.end(), [&base](const InputBase* b) {
                 return b->exact == base.exact && b->value == base.value && b->file == base.file && b->line == base.line;
             });
@@ -146,6 +194,16 @@ void Reader::check_dithers()
             {
                 outside.push_back(&base);
             }
+        }
+        if (!waveform_outside.empty())
+        {
+            const InputBase& first = *waveform_outside.front();
+            add_at(config::Severity::Error, "scenario-value", dither.file, dither.line,
+                   "the dither of " + var.text + " on the " + base_text(first) + " of " +
+                       loc_text(first.file, first.line) + " is outside the supported integer waveform range (" +
+                       kWaveformIntRangeText + "): take the dither off before writing larger 64-bit integers (dither: { " +
+                       var.text + ": none }), or lower its amplitude",
+                   owner_of(dither.variable), {}, format_call_stack_text(dither.call_stack), dither.call_stack);
         }
         if (!outside.empty())
         {
@@ -183,21 +241,11 @@ void Reader::check_dithers()
                                       : std::string(" (line") + (where.size() > 1 ? "s " : " ") + config::detail::join(where) + ")";
                 }
             }
-            const auto baseText = [](const InputBase& b) {
-                return b.exact ? std::to_string(*b.exact) : number_text(b.value);
-            };
             const auto boundText = [&](double delta) {
-                if (var.type == control::ValueType::Integer && first.exact)
-                {
-                    if (const auto sum = detail::add_exact_int64(*first.exact, delta))
-                    {
-                        return std::to_string(*sum);
-                    }
-                }
                 return number_text(as_written(first.value + delta, dither.variable));
             };
             add_at(config::Severity::Warning, "scenario-dither-range", dither.file, dither.line,
-                   "the dither of " + var.text + " may take it out of its range (" + range + "): on the " + baseText(first) +
+                   "the dither of " + var.text + " may take it out of its range (" + range + "): on the " + base_text(first) +
                        " of " + loc_text(first.file, first.line) + ", the values written go " + (dither.about ? "about " : "") + "from " +
                        boundText(-dither.reach) + " to " + boundText(dither.reach) +
                        (dither.about ? " (three times the amplitude of a gaussian noise, which is its standard deviation)" : "") + others +

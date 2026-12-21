@@ -274,3 +274,26 @@ TEST_CASE(signal_arguments_a_function_is_not_for_give_a_value_and_do_not_trap)
     CHECK_EQ(points_linear(twice, 5ms), 1.5);
     CHECK_EQ(points_linear(twice, -5ms, 77.0), 1.0);
 }
+
+TEST_CASE(signal_points_linear_exact_int32_and_overflow_safe)
+{
+    // gcd-reduced interpolation hits exact half-integers across int32_t without double-rounding bias.
+    const std::array<Point, 2> segA{Point{0ms, -424493989.0}, Point{200ms, -1863205759.0}};
+    CHECK_EQ(points_linear(segA, 70ms), -928043108.5);
+    CHECK_EQ(std::llround(points_linear(segA, 70ms)), -928043109LL);
+
+    const std::array<Point, 2> segB{Point{0ms, 155598469.0}, Point{200ms, -521690861.0}};
+    CHECK_EQ(points_linear(segB, 70ms), -81452796.5);
+    CHECK_EQ(std::llround(points_linear(segB, 70ms)), -81452797LL);
+
+    const std::array<Point, 2> fullI32{Point{0ms, -2147483648.0}, Point{20ms, 2147483647.0}};
+    CHECK_EQ(points_linear(fullI32, 0ms), -2147483648.0);
+    CHECK_EQ(points_linear(fullI32, 10ms), -0.5);
+    CHECK_EQ(points_linear(fullI32, 20ms), 2147483647.0);
+
+    // Huge Real spans fall back cleanly when (b - a) * (dt / g) overflows double.
+    const std::array<Point, 2> hugeReal{Point{0ms, -1e307}, Point{1000ms, 1e307}};
+    const double midHuge = points_linear(hugeReal, 333ms);
+    CHECK(std::isfinite(midHuge));
+    CHECK(near(midHuge / 1e307, -1.0 + 2.0 * 0.333, 1e-12));
+}

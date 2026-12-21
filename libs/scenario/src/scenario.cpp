@@ -1579,7 +1579,7 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
         ScenarioMotion ramp;
         ramp.variable = *v;
         ramp.line = line;
-        LevelValue to{};
+        double to = 0.0;
         bool hasTo = false;
         bool hasOver = false;
         std::set<std::string> keys;
@@ -1610,16 +1610,15 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
                     hasTo = hasTo || key == "to";
                     continue;
                 }
-                if (const auto lv = level(part, *v, key, "the ramp", &state))
+                if (const auto d = level(part, *v, key, "the ramp", &state))
                 {
                     if (key == "to")
                     {
-                        to = *lv;
+                        to = *d;
                     }
                     else
                     {
-                        ramp.base = lv->number;
-                        ramp.exact_base = lv->exact;
+                        ramp.base = *d;
                     }
                 }
                 else
@@ -1649,14 +1648,17 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
         if (good)
         {
             longest = std::max(longest, ramp.length_ms);
-            ramp.shape = detail::ramp_shape(to.number, std::chrono::milliseconds(ramp.length_ms), to.exact);
+            ramp.shape = detail::ramp_shape(to, std::chrono::milliseconds(ramp.length_ms));
             ramp.hint = "give the ramp from: <value>";
             ramp.described.type = "ramp";
-            ramp.described.values = {
-                {"to", to.exact ? ScenarioShapeText::Value{*to.exact} : ScenarioShapeText::Value{to.number}},
-                {"over_ms", ramp.length_ms}};
-            ramp.text = var.text + (ramp.base ? " from " + level_text(*ramp.base, ramp.exact_base) : "") + " to " +
-                        level_text(to.number, to.exact) + " over " + std::to_string(ramp.length_ms) + " ms";
+            ramp.described.values = {{"to", to}, {"over_ms", ramp.length_ms}};
+            ramp.text = var.text + (ramp.base ? " from " + number_text(*ramp.base) : "") + " to " +
+                        number_text(to) + " over " + std::to_string(ramp.length_ms) + " ms";
+            if (!ramp.base && !is_standalone() && var.type == control::ValueType::Integer)
+            {
+                state.inherited_motions.push_back(
+                    InheritedMotionRef{*v, current_file(), line, "the ramp of " + var.text, std::nullopt, step.call_stack});
+            }
             step.motions.push_back(std::move(ramp));
         }
     }

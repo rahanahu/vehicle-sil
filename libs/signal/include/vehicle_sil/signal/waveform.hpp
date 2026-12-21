@@ -30,7 +30,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <span>
 
@@ -283,7 +285,14 @@ struct Point
     {
         return b.value;
     }
-    return a.value + (b.value - a.value) * (static_cast<double>((t - a.time).count()) / static_cast<double>((b.time - a.time).count()));
+    const std::int64_t dt = (t - a.time).count();
+    const std::int64_t span = (b.time - a.time).count();
+    const std::int64_t g = (dt == std::numeric_limits<std::int64_t>::min()) ? 1 : std::gcd(dt, span);
+    const double diff = b.value - a.value;
+    const double num = static_cast<double>(dt / g);
+    const double den = static_cast<double>(span / g);
+    const double scaled = diff * num;
+    return std::isfinite(scaled) ? a.value + scaled / den : a.value + diff * (num / den);
 }
 
 /// The table's value at `t`, each value kept until the next point. Before the first point:

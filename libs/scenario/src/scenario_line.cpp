@@ -5,7 +5,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <utility>
 
 namespace vehicle_sil::scenario::detail {
@@ -22,31 +21,6 @@ double number_of(const control::Value& value)
     }
     return std::get<double>(value);
 }
-
-namespace {
-
-[[nodiscard]] control::Value eval_motion(const LineMotion& motion, SimTime t,
-                                         const std::shared_ptr<const Waveform>& overlay, SimTime origin)
-{
-    const bool has_overlay = overlay != nullptr;
-    const double overlay_delta =
-        has_overlay ? overlay->value(t > origin ? (t - origin) : SimDuration::zero(), 0.0) : 0.0;
-    if (motion.type == control::ValueType::Integer || motion.type == control::ValueType::Enum)
-    {
-        const SimDuration since = t - motion.from;
-        const auto exact = since >= motion.length
-                               ? motion.shape->exact_end(motion.exact_base, overlay_delta, motion.base)
-                               : motion.shape->exact_value(since, motion.exact_base, overlay_delta, motion.base);
-        if (exact)
-        {
-            return *exact;
-        }
-    }
-    const double number = motion_number(motion, t);
-    return value_of_type(has_overlay ? number + overlay_delta : number, motion.type);
-}
-
-} // namespace
 
 control::Value value_of_type(double value, control::ValueType type)
 {
@@ -76,81 +50,6 @@ control::Value value_of_type(double value, control::ValueType type)
     return control::Value{value};
 }
 
-std::optional<std::int64_t> add_exact_int64(std::int64_t base, double delta) noexcept
-{
-    if (!std::isfinite(delta))
-    {
-        return std::nullopt;
-    }
-    if (delta == 0.0)
-    {
-        return base;
-    }
-    double d = delta;
-    if (std::fabs(d) < 0x1p22)
-    {
-        d = std::round(d * 0x1p30) * 0x1p-30;
-    }
-    double rounded = std::round(d);
-    if (std::fabs(d) < 0x1p52)
-    {
-        const double fl = std::floor(d);
-        if (d - fl == 0.5)
-        {
-            const auto fl_i = static_cast<std::int64_t>(fl);
-            const bool non_negative = base >= -fl_i;
-            rounded = non_negative ? fl + 1.0 : fl;
-        }
-    }
-    if (rounded >= 0.0)
-    {
-        if (rounded >= kTwoPow64)
-        {
-            return std::nullopt;
-        }
-        const auto add = static_cast<std::uint64_t>(rounded);
-        const std::uint64_t max_add =
-            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) -
-            static_cast<std::uint64_t>(base);
-        if (add > max_add)
-        {
-            return std::nullopt;
-        }
-        return static_cast<std::int64_t>(static_cast<std::uint64_t>(base) + add);
-    }
-    const double mag = -rounded;
-    if (mag >= kTwoPow64)
-    {
-        return std::nullopt;
-    }
-    const auto sub = static_cast<std::uint64_t>(mag);
-    const std::uint64_t max_sub =
-        static_cast<std::uint64_t>(base) -
-        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::lowest());
-    if (sub > max_sub)
-    {
-        return std::nullopt;
-    }
-    return static_cast<std::int64_t>(static_cast<std::uint64_t>(base) - sub);
-}
-
-control::Value add_exact_int64_or_overflow(std::int64_t base, double delta) noexcept
-{
-    if (const auto exact = add_exact_int64(base, delta))
-    {
-        return control::Value{*exact};
-    }
-    if (!std::isfinite(delta))
-    {
-        return control::Value{delta};
-    }
-    if (delta > 0.0)
-    {
-        return control::Value{control::kTwoPow63};
-    }
-    return control::Value{std::nextafter(-control::kTwoPow63, -std::numeric_limits<double>::infinity())};
-}
-
 const char* base_source_name(BaseSource source)
 {
     switch (source)
@@ -172,7 +71,20 @@ double motion_number(const LineMotion& motion, SimTime t)
 
 control::Value motion_value(const LineMotion& motion, SimTime t)
 {
-    return eval_motion(motion, t, nullptr, SimTime{});
+    if (motion.type == control::ValueType::Enum)
+    {
+        const SimDuration since = t - motion.from;
+        const auto exact = since >= motion.length ? motion.shape->exact_end() : motion.shape->exact_at(since);
+        if (exact)
+        {
+            return control::Value{*exact};
+        }
+        if (motion.exact_base)
+        {
+            return control::Value{*motion.exact_base};
+        }
+    }
+    return value_of_type(motion_number(motion, t), motion.type);
 }
 
 void Line::set(SimTime t, control::Value value)
@@ -183,7 +95,7 @@ void Line::set(SimTime t, control::Value value)
 }
 
 const LineMotion& Line::move(SimTime t, std::shared_ptr<const Waveform> shape, SimDuration length, std::optional<double> named,
-                             const std::optional<control::Value>& sample, std::optional<std::int64_t> exact_named)
+                             const std::optional<control::Value>& sample)
 {
     // Where the line stands at `t`, before this motion: what the next one reads if it comes at
     // the same time.
@@ -196,7 +108,6 @@ const LineMotion& Line::move(SimTime t, std::shared_ptr<const Waveform> shape, S
     if (named)
     {
         motion.base = named;
-        motion.exact_base = exact_named;
         motion.source = BaseSource::Written;
     }
     else if (!motion.shape->uses_base())
@@ -208,18 +119,24 @@ const LineMotion& Line::move(SimTime t, std::shared_ptr<const Waveform> shape, S
         // Where the scenario left the variable, whatever the samples since say (another writer
         // does not move the start).
         motion.base = number_of(*before);
-        if (const auto* iv = std::get_if<std::int64_t>(&*before))
+        if (type_ == control::ValueType::Enum)
         {
-            motion.exact_base = *iv;
+            if (const auto* iv = std::get_if<std::int64_t>(&*before))
+            {
+                motion.exact_base = *iv;
+            }
         }
         motion.source = BaseSource::Line;
     }
     else if (sample)
     {
         motion.base = number_of(*sample);
-        if (const auto* iv = std::get_if<std::int64_t>(&*sample))
+        if (type_ == control::ValueType::Enum)
         {
-            motion.exact_base = *iv;
+            if (const auto* iv = std::get_if<std::int64_t>(&*sample))
+            {
+                motion.exact_base = *iv;
+            }
         }
         motion.source = BaseSource::Sample;
     }
@@ -264,31 +181,7 @@ control::Value Line::written(double number, SimTime t) const
 
 control::Value Line::written(const control::Value& value, SimTime t) const
 {
-    if (!overlay_)
-    {
-        return value;
-    }
-    if (type_ == control::ValueType::Integer || type_ == control::ValueType::Enum)
-    {
-        if (const auto* iv = std::get_if<std::int64_t>(&value))
-        {
-            const SimDuration rel = t > origin_ ? (t - origin_) : SimDuration::zero();
-            return add_exact_int64_or_overflow(*iv, overlay_->value(rel, 0.0));
-        }
-        if (const auto* dv = std::get_if<double>(&value))
-        {
-            if (!std::isfinite(*dv) || *dv < -control::kTwoPow63 || *dv >= control::kTwoPow63)
-            {
-                return value;
-            }
-        }
-    }
-    return written(number_of(value), t);
-}
-
-control::Value Line::written(const LineMotion& motion, SimTime t) const
-{
-    return eval_motion(motion, t, overlay_, origin_);
+    return overlay_ ? written(number_of(value), t) : value;
 }
 
 std::optional<control::Value> Line::written_value(SimTime t) const
@@ -301,7 +194,7 @@ std::optional<control::Value> Line::written_value(SimTime t) const
     {
         return std::nullopt;
     }
-    return written(*motion_, t);
+    return overlay_ ? written(motion_number(*motion_, t), t) : motion_value(*motion_, t);
 }
 
 } // namespace vehicle_sil::scenario::detail
