@@ -51,6 +51,7 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 | Name | Location |
 |---|---|
 | `Agent` | `control/agent.hpp` |
+| Exact integer/enum range helpers (`integer_at_least()`, `integer_at_most()`, `integer_in_range()`, `integer_range_is_empty()`, `integer_limits_fit_type()`) | `control/range.hpp` |
 | `Hub` | `control/hub.hpp` |
 | The variable map `MappedSchema` | `control/variable_map.hpp` |
 | Encoding and decoding of the messages between Agent and Hub | `control/wire.hpp` |
@@ -186,7 +187,7 @@ Documentation to update:
 Rules:
 
 - Conversion happens only inside the Hub (do not add it to the read API or the communication layer).
-- Whether a value can be written is decided in one place, `MappedSchema::to_actual()`. The scenario check uses the same decision through `in_range()` (`libs/scenario/src/scenario_values.cpp`).
+- Whether a value can be written is decided in one place: `MappedSchema::to_actual()` for linear conversions (which the scenario check queries through `in_range()` in `libs/scenario/src/scenario_values.cpp`), and `control/range.hpp` (`integer_in_range()` for exact `int64_t` vs binary64 bounds, `integer_limits_fit_type()` for per-bound physical type compatibility distinct from `integer_range_is_empty()`) across `Agent::check()`, `MappedSchema::make()`, and scenario validation.
 - A mapping name that did not match cannot be written (`not_writable()`).
 - Values are converted before the Hub stores them (so that the read and write paths cannot disagree).
 - Writes are converted in the same place as the checks of `write()`.

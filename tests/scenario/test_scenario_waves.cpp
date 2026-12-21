@@ -428,20 +428,46 @@ TEST_CASE(scenario_wave_errors_say_what_is_wrong_and_what_to_write)
                "written; write one of the ECU's inputs instead\n"
                "E 10 scenario-not-writable: Body.gain is a parameter: it can be written only before the first step, that is with set in a "
                "step at 0 (at_ms: 0, or the first steps without a time), not with wave\n");
-    // Outside the range, as far as the text says where the wave goes.
-    check_text(wave_findings("  - wave: { Body.level: { sine: { amplitude: 5, period_ms: 100 }, around: 98, for_ms: 100 } }\n"
+    // Outside the range: Real preserves around ± amplitude pre-check; Integer rejects explicit
+    // out-of-range literals at read time and checks derived around ± amplitude values before send.
+    check_text(wave_findings("  - wave: { Body.ratio: { sine: { amplitude: 0.2, period_ms: 100 }, around: 0.9, for_ms: 100 } }\n"
                              "  - wave: { Body.level: { square: { low: -1, high: 101, period_ms: 100 }, for_ms: 100 } }\n"
                              "  - wave: { Body.level: { sine: { amplitude: 5, period_ms: 100 }, around: 120, for_ms: 100 } }\n"
                              "  - wave: { Body.level: { points: [[0, 0], [100, 500]] } }\n"
                              "  - wave: { Body.level: { lag: { to: 101, tau_ms: 100 }, for_ms: 100 } }\n"
                              "  - wave: { Body.level: { noise: { amplitude: 50, hold_ms: 10, seed: 1, distribution: gaussian }, around: 50, for_ms: 100 } }\n"),
-               "E 3 scenario-value: the sine of Body.level goes from 93 to 103 (around 98, amplitude 5), outside its range (from 0 to "
-               "100): lower the amplitude, or move around\n"
+               "E 3 scenario-value: the sine of Body.ratio goes from 0.7 to 1.1 (around 0.9, amplitude 0.2), outside its range (from 0 "
+               "to 1): lower the amplitude, or move around\n"
                "E 4 scenario-value: low of the square of Body.level is -1, outside its range (from 0 to 100)\n"
                "E 4 scenario-value: high of the square of Body.level is 101, outside its range (from 0 to 100)\n"
                "E 5 scenario-value: around of the sine of Body.level is 120, outside its range (from 0 to 100)\n"
                "E 6 scenario-value: the value of point 2 of the points of Body.level is 500, outside its range (from 0 to 100)\n"
                "E 7 scenario-value: to of the lag of Body.level is 101, outside its range (from 0 to 100)\n");
+    // Derived integer around ± amplitude: valid phase control (around=100, phase=270 -> 99..100)
+    // passes cleanly; exceeding declared range (around=98, amp=5 -> 101 at 10 ms) fails before send.
+    {
+        const ScenarioRead okRead = read_scenario(
+            kHead + "  - wave: { Body.level: { square: { amplitude: 1, period_ms: 80, phase_deg: 270 }, around: 100, for_ms: 10 } }\n",
+            catalog());
+        CHECK(okRead.scenario.has_value() && okRead.findings.empty());
+        World okWorld;
+        const ScenarioRun okRun = okWorld.run(*okRead.scenario);
+        CHECK(okRun.status == ScenarioStatus::Passed);
+        check_text(written_to(okWorld, "Body.level", 20ms), "99@0>0 100@10>10 ");
+
+        const ScenarioRead badRead = read_scenario(
+            kHead + "  - wave: { Body.level: { sine: { amplitude: 5, period_ms: 100 }, around: 98, for_ms: 100 } }\n",
+            catalog());
+        CHECK(badRead.scenario.has_value() && badRead.findings.empty());
+        World badWorld;
+        const ScenarioRun badRun = badWorld.run(*badRead.scenario);
+        CHECK(badRun.status == ScenarioStatus::Failed);
+        CHECK(badRun.steps[0].code == "scenario-write");
+        CHECK(badRun.steps[0].at == std::optional<SimTime>(SimTime{} + 10ms));
+        CHECK(badRun.steps[0].message.find("101") != std::string::npos);
+        CHECK(badRun.steps[0].message.find("command not sent") != std::string::npos);
+        check_text(written_to(badWorld, "Body.level", 100ms), "98@0>0 ");
+    }
     // A chirp may begin or end at 0 Hz on a linear sweep, not on a log one, and it has to move.
     check_text(wave_findings("  - wave: { Body.ratio: { chirp: { amplitude: 0.1, from_hz: 0, to_hz: 5 }, around: 0.5, for_ms: 1000 } }\n"
                              "  - wave: { Body.ratio: { chirp: { amplitude: 0.1, from_hz: 0, to_hz: 5, sweep: log }, around: 0.5, for_ms: 1000 } }\n"

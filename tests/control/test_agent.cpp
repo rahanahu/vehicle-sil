@@ -5,6 +5,7 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/control/agent.hpp"
+#include "vehicle_sil/control/range.hpp"
 #include "vehicle_sil/control/spsc_ring.hpp"
 #include "vehicle_sil/simulation/simulation.hpp"
 
@@ -1784,4 +1785,137 @@ TEST_CASE(control_agent_mixed_command_applied_writes_keeps_contiguous_prefix_con
         CHECK(results[0].status == CommandStatus::Cancelled);
         CHECK(!results[0].applied_writes.has_value());
     }
+}
+
+TEST_CASE(control_integer_and_enum_range_helpers_and_agent_boundaries)
+{
+    constexpr std::int64_t kTwo53 = 9007199254740992LL;
+    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
+    const double kBelowTwo63 = std::nextafter(kTwoPow63, 0.0);  // 2^63 - 1024 = 9223372036854774784
+    const double kBelowNegTwo63 = std::nextafter(-kTwoPow63, -std::numeric_limits<double>::infinity());
+    const double kInf = std::numeric_limits<double>::infinity();
+    const double kNan = std::numeric_limits<double>::quiet_NaN();
+
+    // Direct helper boundary checks: ±2^53, ±2^63, ±inf, NaN, fractional, unbounded.
+    CHECK(integer_at_least(static_cast<double>(kTwo53)) == std::optional<std::int64_t>{kTwo53});
+    CHECK(integer_at_most(static_cast<double>(kTwo53)) == std::optional<std::int64_t>{kTwo53});
+    CHECK(integer_at_least(-kTwoPow63) == std::optional<std::int64_t>{kMinI64});
+    CHECK(integer_at_most(-kTwoPow63) == std::optional<std::int64_t>{kMinI64});
+    CHECK(!integer_at_least(kTwoPow63).has_value());
+    CHECK(integer_at_most(kTwoPow63) == std::optional<std::int64_t>{kMaxI64});
+    CHECK(!integer_at_most(kBelowNegTwo63).has_value());
+    CHECK(integer_at_least(-kInf) == std::optional<std::int64_t>{kMinI64});
+    CHECK(!integer_at_least(kInf).has_value());
+    CHECK(integer_at_most(kInf) == std::optional<std::int64_t>{kMaxI64});
+    CHECK(!integer_at_most(-kInf).has_value());
+    CHECK(!integer_at_least(kNan).has_value());
+    CHECK(!integer_at_most(kNan).has_value());
+
+    CHECK(integer_at_least(0.2) == std::optional<std::int64_t>{1});
+    CHECK(integer_at_most(0.8) == std::optional<std::int64_t>{0});
+    CHECK(integer_range_is_empty(0.2, 0.8));
+    CHECK(!integer_range_is_empty(0.2, 1.8));
+    CHECK(integer_range_is_empty(-0.8, -0.2));
+    CHECK(!integer_range_is_empty(-1.8, -0.2));
+
+    CHECK(!integer_in_range(kMaxI64, kTwoPow63, std::nullopt));
+    CHECK(integer_in_range(kMaxI64, std::nullopt, kTwoPow63));
+    CHECK(!integer_in_range(kMinI64, std::nullopt, kBelowNegTwo63));
+    CHECK(integer_in_range(kMinI64, std::nullopt, -kTwoPow63));
+    CHECK(!integer_in_range(kMinI64 + 1, std::nullopt, -kTwoPow63));
+    CHECK(!integer_in_range(0, 0.2, 0.8));
+    CHECK(!integer_in_range(1, 0.2, 0.8));
+    CHECK(integer_in_range(1, 0.2, 1.8));
+    CHECK(!integer_in_range(0, 0.2, 1.8));
+    CHECK(!integer_in_range(2, 0.2, 1.8));
+    CHECK(integer_in_range(-1, -1.8, -0.2));
+    CHECK(!integer_in_range(0, -1.8, -0.2));
+    CHECK(!integer_in_range(-2, -1.8, -0.2));
+    CHECK(integer_in_range(kMaxI64, -kInf, kInf));
+    CHECK(integer_in_range(kMinI64, -kInf, kInf));
+    CHECK(!integer_in_range(0, kInf, std::nullopt));
+    CHECK(!integer_in_range(0, std::nullopt, -kInf));
+    CHECK(!integer_in_range(0, kNan, std::nullopt));
+    CHECK(!integer_in_range(0, std::nullopt, kNan));
+
+    // Agent::add rejects bounds outside int64_t representable range (including min = 2^63).
+    {
+        std::int64_t x = 0;
+        Agent bad;
+        CHECK(throws<std::invalid_argument>([&] { bad.input("hi", &x, {.min = kTwoPow63}); }));
+        CHECK(throws<std::invalid_argument>([&] { bad.input("lo", &x, {.max = kBelowNegTwo63}); }));
+        CHECK(throws<std::invalid_argument>([&] { bad.input("pinf", &x, {.min = kInf}); }));
+        CHECK(throws<std::invalid_argument>([&] { bad.input("ninf", &x, {.max = -kInf}); }));
+    }
+
+    // Agent::submit exact checks on ±2^53, ±2^63, fractional, unbounded, and enum max/min.
+    std::int64_t max53 = 0;
+    std::int64_t min53 = 0;
+    std::int64_t i64_hi = 0;
+    std::int64_t i64_lo = 0;
+    std::int64_t i64_cap = 0;
+    std::int64_t unbounded = 0;
+    std::int64_t frac_empty = 0;
+    std::int64_t frac_one = 0;
+    std::int64_t inf_ok = 0;
+    std::int64_t gear = 1;
+
+    Agent agent;
+    agent.input("max53", &max53, {.max = static_cast<double>(kTwo53)});
+    agent.input("min53", &min53, {.min = static_cast<double>(-kTwo53)});
+    agent.input("i64_hi", &i64_hi, {.min = kBelowTwo63});
+    agent.input("i64_lo", &i64_lo, {.max = -kTwoPow63});
+    agent.input("i64_cap", &i64_cap, {.max = kTwoPow63});
+    agent.input("unbounded", &unbounded);
+    agent.input("frac_empty", &frac_empty, {.min = 0.2, .max = 0.8});
+    agent.input("frac_one", &frac_one, {.min = 0.2, .max = 1.8});
+    agent.input("inf_ok", &inf_ok, {.min = -kInf, .max = kInf});
+    agent.input_enum("gear", &gear, {{"D", 1}, {"R", 2}}, {.max = 1.0});
+
+    std::uint64_t seq = 0;
+    const auto put = [&](const char* name, std::int64_t v) {
+        return agent.submit(Command{++seq, {{name, Value{v}}}, std::nullopt});
+    };
+
+    CHECK(put("max53", kTwo53 - 1).status == SubmitStatus::Queued);
+    CHECK(put("max53", kTwo53).status == SubmitStatus::Queued);
+    CHECK(put("max53", kTwo53 + 1).status == SubmitStatus::Invalid);
+    CHECK(put("max53", kTwo53 + 2).status == SubmitStatus::Invalid);
+
+    CHECK(put("min53", -kTwo53 + 1).status == SubmitStatus::Queued);
+    CHECK(put("min53", -kTwo53).status == SubmitStatus::Queued);
+    CHECK(put("min53", -kTwo53 - 1).status == SubmitStatus::Invalid);
+    CHECK(put("min53", -kTwo53 - 2).status == SubmitStatus::Invalid);
+
+    const auto below_i64_hi = static_cast<std::int64_t>(kBelowTwo63);
+    CHECK(put("i64_hi", below_i64_hi - 1).status == SubmitStatus::Invalid);
+    CHECK(put("i64_hi", below_i64_hi).status == SubmitStatus::Queued);
+    CHECK(put("i64_hi", kMaxI64).status == SubmitStatus::Queued);
+
+    CHECK(put("i64_lo", kMinI64).status == SubmitStatus::Queued);
+    CHECK(put("i64_lo", kMinI64 + 1).status == SubmitStatus::Invalid);
+
+    CHECK(put("i64_cap", kMaxI64).status == SubmitStatus::Queued);
+    CHECK(put("i64_cap", kMinI64).status == SubmitStatus::Queued);
+
+    CHECK(put("unbounded", kMinI64).status == SubmitStatus::Queued);
+    CHECK(put("unbounded", kMaxI64).status == SubmitStatus::Queued);
+
+    const SubmitResult empty_res = put("frac_empty", 0);
+    CHECK(empty_res.status == SubmitStatus::Invalid);
+    CHECK(empty_res.reason == "frac_empty: 0 is out of range (allowed: 0.2 to 0.8)");
+    CHECK(put("frac_empty", 1).status == SubmitStatus::Invalid);
+
+    CHECK(put("frac_one", 0).status == SubmitStatus::Invalid);
+    CHECK(put("frac_one", 1).status == SubmitStatus::Queued);
+    CHECK(put("frac_one", 2).status == SubmitStatus::Invalid);
+
+    CHECK(put("inf_ok", kMinI64).status == SubmitStatus::Queued);
+    CHECK(put("inf_ok", kMaxI64).status == SubmitStatus::Queued);
+
+    CHECK(put("gear", 1).status == SubmitStatus::Queued);
+    const SubmitResult gear_bad = put("gear", 2);
+    CHECK(gear_bad.status == SubmitStatus::Invalid);
+    CHECK(gear_bad.reason == "gear: 2 is out of range (allowed: <= 1)");
 }

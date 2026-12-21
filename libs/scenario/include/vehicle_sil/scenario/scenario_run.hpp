@@ -592,6 +592,13 @@ private:
     /// command the ECU applied all the same (applied_text()).
     void fail_grid(const Write& write, const control::OperationResult* result, const control::TargetResult& target,
                    const std::string& did_not, const std::string& hint = {});
+    /// Fails a step write that could not be sent (missing/invalid base, range/enum violation)
+    /// after checking earlier in-flight writes (`taken_at_once(unchecked)`). Always returns false.
+    bool fail_step_write(std::size_t unchecked, std::size_t step, SimTime at, std::size_t variable, std::string reason,
+                         std::string message, std::optional<control::Value> failed_value = std::nullopt);
+    /// Fails a grid-dither write against the first undecided step, or at the scenario level once
+    /// all steps have already Passed/Skipped.
+    void fail_grid_write(SimTime at, std::string message, TimelineFailure failure, const ScenarioOverlay* dither);
     /// The step of the variable's ECU (the controller's, if that is not known).
     [[nodiscard]] SimDuration step_of(std::size_t variable) const;
     /// The ECU step that applies a write targeting `variable` at virtual time `at` (`at` itself

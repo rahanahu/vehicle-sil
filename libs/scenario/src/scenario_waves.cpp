@@ -5,6 +5,7 @@
 #include "scenario_reader.hpp"
 
 #include "vehicle_sil/config/detail/yaml_reader.hpp"
+#include "vehicle_sil/control/range.hpp"
 
 #include <set>
 
@@ -143,7 +144,8 @@ std::optional<std::uint64_t> Reader::seed_of(const YamlNode& node, const std::st
 }
 
 std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, const std::string& key,
-                                    const std::string& what, StepReadState* state, LevelKind kind)
+                                    const std::string& what, StepReadState* state, LevelKind kind,
+                                    std::optional<std::int64_t>* exact_int)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
     if (is_standalone())
@@ -210,13 +212,63 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
     }
     if (!is_standalone() && (var.type == control::ValueType::Bool || var.type == control::ValueType::Enum))
     {
-        const auto value = value_of(node, variable, key + " of " + what, true, state);
-        return value ? std::optional<double>{as_number(*value)} : std::nullopt;
+        const auto value = value_of(node, variable, key + " of " + what, true);
+        if (!value)
+        {
+            return std::nullopt;
+        }
+        if (exact_int != nullptr)
+        {
+            if (const auto* iv = std::get_if<std::int64_t>(&*value))
+            {
+                *exact_int = *iv;
+            }
+        }
+        return as_number(*value);
     }
     record_direct_param_usage(node, ParamType::Number);
     if (has_contract_error_at(node))
     {
         return std::nullopt;
+    }
+    if (!is_standalone() && var.type == control::ValueType::Integer)
+    {
+        std::int64_t i = 0;
+        if (whole_number(node, i))
+        {
+            if (!in_range(i, variable))
+            {
+                error_at("scenario-value", node,
+                         key + " of " + what + " of " + var.text + " is " + written(node, i) + ", outside its range (" +
+                             range_text(*info_of(variable)) + ")");
+                return std::nullopt;
+            }
+            if (!detail::in_waveform_int_range(i))
+            {
+                error_at("scenario-value", node,
+                         key + " of " + what + " of " + var.text + " is " + written(node, i) +
+                             ", outside the supported integer waveform range (" + kWaveformIntRangeText +
+                             "): use set for larger 64-bit integers");
+                return std::nullopt;
+            }
+            if (exact_int != nullptr)
+            {
+                *exact_int = i;
+            }
+            const double d = static_cast<double>(i);
+            if (state != nullptr)
+            {
+                note_base(*state, variable, d, node.location.line, key == "to", i);
+            }
+            return d;
+        }
+        if (is_int64_overflow(node))
+        {
+            error_at("scenario-value", node,
+                     key + " of " + what + " of " + var.text + " must be a number, not " + shown_value(node) +
+                         (quoted(node) ? ": write the number without quotes" : overflow_hint(node)));
+            return std::nullopt;
+        }
     }
     double d = 0;
     if (!number_of(node, variable, d))
@@ -231,6 +283,14 @@ std::optional<double> Reader::level(const YamlNode& node, std::size_t variable, 
         error_at("scenario-value", node,
                  key + " of " + what + " of " + var.text + " is " + written(node, d) + ", outside its range (" +
                      range_text(*info_of(variable)) + ")");
+        return std::nullopt;
+    }
+    if (!is_standalone() && var.type == control::ValueType::Integer && !detail::in_waveform_int_range(d))
+    {
+        error_at("scenario-value", node,
+                 key + " of " + what + " of " + var.text + " is " + written(node, d) +
+                     ", outside the supported integer waveform range (" + kWaveformIntRangeText +
+                     "): use set for larger 64-bit integers");
         return std::nullopt;
     }
     if (state != nullptr)
@@ -664,6 +724,16 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         if (need("amplitude", meaning))
         {
             amplitude = measure(*parts->at("amplitude"), "amplitude of " + what, 0.0, false, HUGE_VAL, meaning);
+            if (amplitude && v && !is_standalone() &&
+                scenario_.variables[*v].type == control::ValueType::Integer &&
+                *amplitude > static_cast<double>(detail::kMaxWaveformInt))
+            {
+                error_at("scenario-value", *parts->at("amplitude"),
+                         "amplitude of " + what + " is " + number_text(*amplitude) +
+                             ", outside the supported integer waveform range (" + kWaveformIntRangeText +
+                             "): lower the amplitude, or use set for larger 64-bit integers");
+                amplitude.reset();
+            }
             good = good && amplitude.has_value();
             text += amplitude ? " amplitude " + number_text(*amplitude) : "";
         }
@@ -919,9 +989,13 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         if (has("from"))
         {
-            out.base = level(*parts->at("from"), *v, "from", "the lag", state);
-            good = good && out.base.has_value();
-            text += out.base ? " from " + number_text(*out.base) : "";
+            const auto from = level(*parts->at("from"), *v, "from", "the lag", state);
+            good = good && from.has_value();
+            if (from)
+            {
+                out.base = *from;
+                text += " from " + number_text(*from);
+            }
         }
         text += to ? " to " + number_text(*to) : "";
         std::optional<std::int64_t> tau;
@@ -943,7 +1017,9 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         out.hint = "give the lag from: <value>";
         if (to && tau)
         {
-            make = [=](SimDuration all) { return detail::lag_shape(*to, std::chrono::milliseconds(*tau), all, settle); };
+            make = [=](SimDuration all) {
+                return detail::lag_shape(*to, std::chrono::milliseconds(*tau), all, settle);
+            };
         }
     }
     else // chatter
@@ -952,9 +1028,10 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         bool toIsBool = false;
         if (need("to", "the value it comes to rest at"))
         {
+            const YamlNode& toNode = *parts->at("to");
             bool b = false;
-            toIsBool = is_standalone() && plain_bool(*parts->at("to"), b);
-            to = level(*parts->at("to"), *v, "to", "the chatter", state, LevelKind::NumericOrBool);
+            toIsBool = is_standalone() && plain_bool(toNode, b);
+            to = level(toNode, *v, "to", "the chatter", state, LevelKind::NumericOrBool);
             good = good && to.has_value();
         }
         if (has("from") && (isBool || toIsBool))
@@ -965,9 +1042,13 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         }
         else if (has("from"))
         {
-            out.base = level(*parts->at("from"), *v, "from", "the chatter", state, LevelKind::NumericOrBool);
-            good = good && out.base.has_value();
-            text += out.base ? " from " + number_text(*out.base) : "";
+            const auto from = level(*parts->at("from"), *v, "from", "the chatter", state, LevelKind::NumericOrBool);
+            good = good && from.has_value();
+            if (from)
+            {
+                out.base = *from;
+                text += " from " + number_text(*from);
+            }
         }
         else if (isBool && to)
         {
@@ -1048,7 +1129,9 @@ bool Reader::read_shape(const std::string& shape, const YamlNode& body, const Pa
         if (to && interval)
         {
             const std::optional<std::uint64_t> mixed = seed ? std::optional{detail::seed_of_variable(*seed, name)} : std::nullopt;
-            make = [=](SimDuration) { return detail::chatter_shape(*to, std::chrono::milliseconds(*interval), mixed); };
+            make = [=](SimDuration) {
+                return detail::chatter_shape(*to, std::chrono::milliseconds(*interval), mixed);
+            };
         }
     }
     if (v)
@@ -1162,6 +1245,7 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         good = false;
     }
     std::optional<double> around;
+    std::optional<std::int64_t> around_exact;
     if (top->count("around") > 0)
     {
         if (!noAround.empty())
@@ -1171,28 +1255,39 @@ std::optional<ScenarioMotion> Reader::read_wave_of(const YamlNode& node, std::si
         }
         else
         {
-            around = level(*top->at("around"), v, "around", "the " + shape, &state);
+            around = level(*top->at("around"), v, "around", "the " + shape, nullptr, LevelKind::Numeric, &around_exact);
             good = good && around.has_value();
-            out.base = around;
+            if (around)
+            {
+                out.base = *around;
+            }
         }
     }
-    if (good && around && swing && (!in_range(*around - *swing, v) || !in_range(*around + *swing, v)))
+    if (good && around && swing && var.type != control::ValueType::Integer)
     {
-        error("scenario-value", line,
-              what + " goes from " + number_text(*around - *swing) + " to " + number_text(*around + *swing) +
-                  " (around " + number_text(*around) + ", amplitude " + number_text(*swing) + "), outside its range (" +
-                  range_text(*info_of(v)) + "): lower the amplitude, or move around");
-        good = false;
+        const double lo = *around - *swing;
+        const double hi = *around + *swing;
+        if (!in_range(lo, v) || !in_range(hi, v))
+        {
+            error("scenario-value", line,
+                  what + " goes from " + number_text(lo) + " to " + number_text(hi) + " (around " +
+                      number_text(*around) + ", amplitude " + number_text(*swing) + "), outside its range (" +
+                      range_text(*info_of(v)) + "): lower the amplitude, or move around");
+            good = false;
+        }
     }
     if (!good || !length || !make)
     {
         return std::nullopt;
     }
-    if (around && swing)
+    if (around)
     {
-        note_base(state, v, *around - *swing, line, false);
-        note_base(state, v, *around + *swing, line, false);
-        note_base(state, v, *around, line, true);
+        if (swing)
+        {
+            note_base(state, v, *around - *swing, line, false);
+            note_base(state, v, *around + *swing, line, false);
+        }
+        note_base(state, v, *around, line, true, around_exact);
     }
     out.length_ms = *length;
     if (wantsFor)
@@ -1267,11 +1362,14 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
             hold = *said == "hold";
         }
     }
+    const bool isEnum = !is_standalone() && var.type == control::ValueType::Enum;
     std::vector<signal::Point> points;
+    std::vector<std::pair<SimDuration, std::int64_t>> enum_points;
     std::vector<std::string> names;
     std::optional<std::int64_t> before;
     std::optional<std::pair<std::int64_t, std::int64_t>> closest;
-    const auto add = [&](std::int64_t at, double value, std::string name, const std::string& after, std::size_t line) {
+    const auto add = [&](std::int64_t at, double value, std::optional<std::int64_t> exact_enum, std::string name,
+                         const std::string& after, std::size_t line) {
         if (before && at <= *before)
         {
             error("value", line,
@@ -1288,6 +1386,10 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
         }
         before = at;
         points.push_back(signal::Point{std::chrono::milliseconds(at), value});
+        if (isEnum && exact_enum)
+        {
+            enum_points.emplace_back(std::chrono::milliseconds(at), *exact_enum);
+        }
         names.push_back(std::move(name));
         return true;
     };
@@ -1330,8 +1432,11 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
             const YamlNode& timeNode = *item.sequence_items[0];
             const YamlNode& valueNode = *item.sequence_items[1];
             const auto at = millis(timeNode, "the time of " + label, 0, "milliseconds of virtual time since the step began");
-            const auto value = level(valueNode, v, "the value of " + label, "the points", &state, LevelKind::AnyScalar);
-            if (!at || !value || !add(*at, *value, label, "point " + std::to_string(index - 1), item.location.line))
+            std::optional<std::int64_t> exact;
+            const auto value = level(valueNode, v, "the value of " + label, "the points", &state, LevelKind::AnyScalar, &exact);
+            if (!at || !value ||
+                !add(*at, *value, isEnum ? exact : std::nullopt, label,
+                     "point " + std::to_string(index - 1), item.location.line))
             {
                 good = false;
             }
@@ -1367,7 +1472,19 @@ bool Reader::read_points(const YamlNode& body, const YamlNode* interpolate, std:
     out.described.values.insert(
         out.described.values.begin(),
         {{"points", static_cast<std::int64_t>(points.size())}, {"interpolate", std::string(hold ? "hold" : "linear")}});
-    make = [points = std::move(points), hold](SimDuration) { return detail::points_shape(points, hold); };
+    if (isEnum)
+    {
+        make = [enum_points = std::move(enum_points)](SimDuration) {
+            return detail::enum_points_shape(enum_points);
+        };
+    }
+    else
+    {
+        const bool isInt = !is_standalone() && var.type == control::ValueType::Integer;
+        make = [points = std::move(points), hold, isInt](SimDuration) {
+            return detail::points_shape(points, hold, isInt);
+        };
+    }
     return true;
 }
 
@@ -1419,7 +1536,7 @@ std::optional<std::int64_t> cell_ms(const std::string& cell, bool seconds, doubl
 }
 
 std::optional<double> Reader::cell_value(const std::string& cell, std::size_t variable, const std::string& where,
-                                         std::size_t line, StepReadState& state)
+                                         std::size_t line, StepReadState& state, std::optional<std::int64_t>* exact_int)
 {
     const ScenarioVariable& var = scenario_.variables[variable];
     if (is_standalone() || info_of(variable) == nullptr)
@@ -1478,6 +1595,17 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
                                        [&](const control::EnumItem& e) { return number ? e.value == i : e.name == cell; });
         if (item != info.items.end())
         {
+            if (!in_range(item->value, variable))
+            {
+                error("scenario-value", line,
+                      pre + " is " + value_text(control::Value{item->value}, &var) + ", outside its range (" +
+                          range_text(info) + ")");
+                return std::nullopt;
+            }
+            if (exact_int != nullptr)
+            {
+                *exact_int = item->value;
+            }
             return static_cast<double>(item->value);
         }
         error("scenario-value", line,
@@ -1486,22 +1614,63 @@ std::optional<double> Reader::cell_value(const std::string& cell, std::size_t va
         return std::nullopt;
     }
     case control::ValueType::Integer:
+    {
+        std::int64_t i = 0;
+        if (CsvCellParsers::read_integer(cell, i) || hex.kind == CsvCellParsers::Hex::Kind::Read)
+        {
+            if (hex.kind == CsvCellParsers::Hex::Kind::Read)
+            {
+                i = static_cast<std::int64_t>(hex.magnitude);
+            }
+            if (!in_range(i, variable))
+            {
+                error("scenario-value", line,
+                      pre + " is " + std::to_string(i) + ", outside its range (" + range_text(info) + ")");
+                return std::nullopt;
+            }
+            if (!detail::in_waveform_int_range(i))
+            {
+                error("scenario-value", line,
+                      pre + " is " + std::to_string(i) + ", outside the supported integer waveform range (" +
+                          kWaveformIntRangeText + "): use set for larger 64-bit integers");
+                return std::nullopt;
+            }
+            if (exact_int != nullptr)
+            {
+                *exact_int = i;
+            }
+            const double d = static_cast<double>(i);
+            note_base(state, variable, d, line, false, i);
+            return d;
+        }
+        if (hex.kind == CsvCellParsers::Hex::Kind::TooLarge || is_decimal_integer_text(cell))
+        {
+            error("scenario-value", line,
+                  pre + " is " + detail::shown_cell(cell) +
+                      ", outside what a 64-bit integer holds (-9223372036854775808 to 9223372036854775807)");
+            return std::nullopt;
+        }
+        break;
+    }
     case control::ValueType::Real:
         break;
     }
     double d = 0;
     if (!CsvCellParsers::read_number(cell, d))
     {
-        if (var.type != control::ValueType::Integer || hex.kind != CsvCellParsers::Hex::Kind::Read)
-        {
-            error("scenario-value", line, pre + " must be a number, not " + detail::shown_cell(cell));
-            return std::nullopt;
-        }
-        d = static_cast<double>(hex.magnitude);
+        error("scenario-value", line, pre + " must be a number, not " + detail::shown_cell(cell));
+        return std::nullopt;
     }
     if (!in_range(d, variable))
     {
         error("scenario-value", line, pre + " is " + number_text(d) + ", outside its range (" + range_text(info) + ")");
+        return std::nullopt;
+    }
+    if (var.type == control::ValueType::Integer && !detail::in_waveform_int_range(d))
+    {
+        error("scenario-value", line,
+              pre + " is " + number_text(d) + ", outside the supported integer waveform range (" +
+                  kWaveformIntRangeText + "): use set for larger 64-bit integers");
         return std::nullopt;
     }
     note_base(state, variable, d, line, false);
@@ -1630,6 +1799,7 @@ bool Reader::file_points(const YamlNode& body, std::size_t v, const std::string&
                      (timeName ? "" : ", or the column of the times with time"));
         return false;
     }
+    const bool isEnum = !is_standalone() && scenario_.variables[v].type == control::ValueType::Enum;
     std::string after;
     for (const detail::CsvRow& row : table.rows)
     {
@@ -1653,9 +1823,10 @@ bool Reader::file_points(const YamlNode& body, std::size_t v, const std::string&
                             std::to_string(config::kMaxMillis) + " (milliseconds of virtual time since the step began)");
             return false;
         }
-        const auto value =
-            cell_value(row.cells[*valueColumn], v, at + " (column " + detail::shown_cell(*valueName) + ")", line, state);
-        if (!value || !add(*time, *value, at, after, line))
+        std::optional<std::int64_t> exact;
+        const auto value = cell_value(row.cells[*valueColumn], v,
+                                      at + " (column " + detail::shown_cell(*valueName) + ")", line, state, &exact);
+        if (!value || !add(*time, *value, isEnum ? exact : std::nullopt, at, after, line))
         {
             return false;
         }

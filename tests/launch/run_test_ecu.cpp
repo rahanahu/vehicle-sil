@@ -236,6 +236,25 @@ public:
                 ecu.agent().output_enum("mode_now", [this] { return mode_; }, modes);
                 ecu.output("pulse", &pulse_);
             }
+            else if (word == "range-variables")
+            {
+                const std::vector<vehicle_sil::control::EnumItem> gears{{"D", 1}, {"R", 2}};
+                ecu.input("big", &big_, {.max = 9007199254740992.0});
+                ecu.input("neg", &neg_, {.min = -9007199254740992.0});
+                ecu.agent().input_enum("gear", &gear_, gears, {.max = 1.0});
+                ecu.agent().input(
+                    "u", [this] { return u_; },
+                    [this](std::int64_t v) {
+                        u_ = v;
+                        ++u_writes_;
+                    });
+                ecu.input("cap", &cap_, {.min = 0.0, .max = 100.0});
+                ecu.output("u_writes", &u_writes_);
+            }
+            else if (word == "u-init")
+            {
+                in >> u_;
+            }
             else if (word == "sample-ms")
             {
                 long long period = 0;
@@ -527,6 +546,12 @@ private:
     std::int64_t last_level_ = 0;
     std::int64_t level_changed_at_ = -1;
     std::int64_t mode_ = 0;
+    std::int64_t big_ = 0;
+    std::int64_t neg_ = 0;
+    std::int64_t gear_ = 1;
+    std::int64_t u_ = 0;
+    std::int64_t cap_ = 0;
+    std::int64_t u_writes_ = 0;
     bool pulse_ = false;
     long long glitch_at_ = -1;
     bool healthy_ = true;

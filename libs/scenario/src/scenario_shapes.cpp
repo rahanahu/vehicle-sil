@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/scenario/detail/scenario_shapes.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace vehicle_sil::scenario::detail {
@@ -10,18 +12,18 @@ namespace {
 class Ramp final : public Waveform
 {
 public:
-    Ramp(double to, SimDuration length) : to_(to), length_(length) {}
+    Ramp(double to, SimDuration length, bool integer_grid) : to_(to), length_(length), integer_grid_(integer_grid) {}
 
     double value(SimDuration t, double base) const override
     {
-        const double share = static_cast<double>(t.count()) / static_cast<double>(length_.count());
-        return base + (to_ - base) * share;
+        return signal::detail::linear_interpolate(base, to_, t, length_, integer_grid_);
     }
     double end(double) const override { return to_; }
 
 private:
     double to_;
     SimDuration length_;
+    bool integer_grid_;
 };
 
 /// base + amplitude * factor(t), and the base at the end.
@@ -60,7 +62,8 @@ private:
 class SquareLevels final : public Waveform
 {
 public:
-    SquareLevels(double low, double high, Periodic periodic, double duty) : low_(low), high_(high), periodic_(periodic), duty_(duty) {}
+    SquareLevels(double low, double high, Periodic periodic, double duty)
+      : low_(low), high_(high), periodic_(periodic), duty_(duty) {}
 
     double value(SimDuration t, double) const override
     {
@@ -79,7 +82,8 @@ private:
 class Lag final : public Waveform
 {
 public:
-    Lag(double to, SimDuration tau, SimDuration length, bool settle) : to_(to), tau_(tau), length_(length), settle_(settle) {}
+    Lag(double to, SimDuration tau, SimDuration length, bool settle)
+      : to_(to), tau_(tau), length_(length), settle_(settle) {}
 
     double value(SimDuration t, double base) const override { return base + (to_ - base) * signal::lag(t, tau_); }
     double end(double base) const override { return settle_ ? to_ : value(length_, base); }
@@ -94,7 +98,8 @@ private:
 class Chatter final : public Waveform
 {
 public:
-    Chatter(double to, SimDuration interval, std::optional<std::uint64_t> seed) : to_(to), interval_(interval), seed_(seed) {}
+    Chatter(double to, SimDuration interval, std::optional<std::uint64_t> seed)
+      : to_(to), interval_(interval), seed_(seed) {}
 
     double value(SimDuration t, double base) const override { return signal::chatter(t, interval_, seed_) ? to_ : base; }
     double end(double) const override { return to_; }
@@ -108,11 +113,13 @@ private:
 class Points final : public Waveform
 {
 public:
-    Points(std::vector<signal::Point> points, bool hold) : points_(std::move(points)), hold_(hold) {}
+    Points(std::vector<signal::Point> points, bool hold, bool integer_grid)
+      : points_(std::move(points)), hold_(hold), integer_grid_(integer_grid) {}
 
     double value(SimDuration t, double base) const override
     {
-        return hold_ ? signal::points_hold(points_, t, base) : signal::points_linear(points_, t, base);
+        return hold_ ? signal::points_hold(points_, t, base)
+                     : signal::detail::points_linear_impl(points_, t, base, integer_grid_);
     }
     double end(double base) const override { return points_.empty() ? base : points_.back().value; }
     bool uses_base() const override { return points_.empty() || points_.front().time > SimDuration::zero(); }
@@ -120,6 +127,42 @@ public:
 private:
     std::vector<signal::Point> points_;
     bool hold_;
+    bool integer_grid_;
+};
+
+class EnumPoints final : public Waveform
+{
+public:
+    explicit EnumPoints(std::vector<std::pair<SimDuration, std::int64_t>> points) : points_(std::move(points)) {}
+
+    double value(SimDuration t, double base) const override
+    {
+        const auto v = exact_at(t);
+        return v ? static_cast<double>(*v) : base;
+    }
+    double end(double base) const override
+    {
+        return points_.empty() ? base : static_cast<double>(points_.back().second);
+    }
+    bool uses_base() const override { return points_.empty() || points_.front().first > SimDuration::zero(); }
+    std::optional<std::int64_t> exact_at(SimDuration t) const override
+    {
+        const auto next = std::upper_bound(
+            points_.begin(), points_.end(), t,
+            [](SimDuration time, const std::pair<SimDuration, std::int64_t>& p) { return time < p.first; });
+        if (next == points_.begin())
+        {
+            return std::nullopt;
+        }
+        return (next - 1)->second;
+    }
+    std::optional<std::int64_t> exact_end() const override
+    {
+        return points_.empty() ? std::nullopt : std::optional<std::int64_t>{points_.back().second};
+    }
+
+private:
+    std::vector<std::pair<SimDuration, std::int64_t>> points_;
 };
 
 } // namespace
@@ -144,9 +187,9 @@ std::uint64_t seed_of_variable(std::uint64_t seed, std::string_view variable) no
     return hash;
 }
 
-std::shared_ptr<const Waveform> ramp_shape(double to, SimDuration length)
+std::shared_ptr<const Waveform> ramp_shape(double to, SimDuration length, bool integer_grid)
 {
-    return std::make_shared<Ramp>(to, length);
+    return std::make_shared<Ramp>(to, length, integer_grid);
 }
 
 std::shared_ptr<const Waveform> sine_shape(double amplitude, Periodic p)
@@ -201,9 +244,14 @@ std::shared_ptr<const Waveform> chatter_shape(double to, SimDuration interval, s
     return std::make_shared<Chatter>(to, interval, seed);
 }
 
-std::shared_ptr<const Waveform> points_shape(std::vector<signal::Point> points, bool hold)
+std::shared_ptr<const Waveform> points_shape(std::vector<signal::Point> points, bool hold, bool integer_grid)
 {
-    return std::make_shared<Points>(std::move(points), hold);
+    return std::make_shared<Points>(std::move(points), hold, integer_grid);
+}
+
+std::shared_ptr<const Waveform> enum_points_shape(std::vector<std::pair<SimDuration, std::int64_t>> points)
+{
+    return std::make_shared<EnumPoints>(std::move(points));
 }
 
 } // namespace vehicle_sil::scenario::detail

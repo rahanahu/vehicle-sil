@@ -29,6 +29,8 @@ namespace {
 struct UnresolvedCliParsers : private config::detail::YamlReader
 {
 public:
+    using YamlReader::Hex;
+    using YamlReader::read_hex;
     using YamlReader::read_integer;
     using YamlReader::read_number;
 };
@@ -204,6 +206,7 @@ void Reader::read()
                                               : "the earliest possible end of the steps (") +
                          std::to_string(timeline_.min_end_ms) + " ms): raise end_ms or shorten the steps");
         }
+        check_wide_set_inheritance();
         check_dithers();
         if (scopes_.caller_template_params_incomplete || rootParamsIncomplete || decl.cases_incomplete)
         {
@@ -800,6 +803,25 @@ bool Reader::is_uint64_overflow_i64(const YamlNode& node) const
         return param->kind == config::ParamValueKind::Int && param->int_is_unsigned;
     }
     return node.is_int() && !node.int_value.fits_int64() && node.int_value.fits_uint64();
+}
+
+bool Reader::is_int64_overflow(const YamlNode& node) const
+{
+    if (const config::ParamValue* param = param_at(node))
+    {
+        if (param->kind == config::ParamValueKind::Int && param->int_is_unsigned)
+        {
+            return true;
+        }
+        if ((param->kind == config::ParamValueKind::Unresolved || param->kind == config::ParamValueKind::Real) &&
+            !param->quoted && !config::detail::parse_int64(param->text))
+        {
+            return is_decimal_integer_text(param->text) ||
+                   UnresolvedCliParsers::read_hex(param->text).kind == UnresolvedCliParsers::Hex::Kind::TooLarge;
+        }
+        return false;
+    }
+    return node.is_int() && !node.int_value.fits_int64();
 }
 
 std::string Reader::shown_value(const YamlNode& node) const
@@ -1486,9 +1508,18 @@ void Reader::read_set(const YamlNode& node, ScenarioStep& step, StepReadState& s
             continue;
         }
         const YamlNode& valNode = *entry.value;
-        if (const auto value = value_of(valNode, *v, "the value", true, &state))
+        if (const auto value = value_of(valNode, *v, "the value", true))
         {
             const ScenarioVariable& var = scenario_.variables[*v];
+            if (var.type == control::ValueType::Integer || var.type == control::ValueType::Real)
+            {
+                const auto* iv = std::get_if<std::int64_t>(&*value);
+                if (!is_standalone() || iv != nullptr || std::holds_alternative<double>(*value))
+                {
+                    note_base(state, *v, as_number(*value), valNode.location.line, true,
+                              iv != nullptr ? std::optional<std::int64_t>{*iv} : std::nullopt);
+                }
+            }
             step.writes.push_back(
                 ScenarioWrite{*v, *value, var.text + " = " + value_text(*value, &var), entry.key_location.line});
         }
@@ -1559,6 +1590,9 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
         ramp.variable = *v;
         ramp.line = line;
         double to = 0.0;
+        std::size_t toLine = line;
+        std::optional<std::int64_t> toExact;
+        std::optional<std::tuple<double, std::size_t, std::optional<std::int64_t>>> fromVal;
         bool hasTo = false;
         bool hasOver = false;
         std::set<std::string> keys;
@@ -1589,37 +1623,24 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
                     hasTo = hasTo || key == "to";
                     continue;
                 }
-                record_direct_param_usage(part, ParamType::Number);
-                if (has_contract_error_at(part))
+                std::optional<std::int64_t> exact;
+                if (const auto d = level(part, *v, key, "the ramp", nullptr, LevelKind::Numeric, &exact))
                 {
-                    good = false;
-                    hasTo = hasTo || key == "to";
-                    continue;
-                }
-                double d = 0;
-                if (!number_of(part, *v, d))
-                {
-                    error_at("scenario-value", part,
-                             key + " of the ramp of " + var.text + " must be a number, not " + shown_value(part) +
-                                 overflow_hint(part));
-                    good = false;
-                }
-                else if (!in_range(d, *v))
-                {
-                    error_at("scenario-value", part,
-                             key + " of the ramp of " + var.text + " is " + written(part, d) + ", outside its range (" +
-                                 range_text(*info_of(*v)) + ")");
-                    good = false;
-                }
-                else if (key == "to")
-                {
-                    to = d;
-                    note_base(state, *v, d, part.location.line, true);
+                    if (key == "to")
+                    {
+                        to = *d;
+                        toLine = part.location.line;
+                        toExact = exact;
+                    }
+                    else
+                    {
+                        ramp.base = *d;
+                        fromVal = std::tuple{*d, part.location.line, exact};
+                    }
                 }
                 else
                 {
-                    ramp.base = d;
-                    note_base(state, *v, d, part.location.line, false);
+                    good = false;
                 }
                 hasTo = hasTo || key == "to";
             }
@@ -1644,12 +1665,18 @@ std::int64_t Reader::read_ramp(const YamlNode& node, ScenarioStep& step, StepRea
         if (good)
         {
             longest = std::max(longest, ramp.length_ms);
-            ramp.shape = detail::ramp_shape(to, std::chrono::milliseconds(ramp.length_ms));
+            const bool isInt = !is_standalone() && var.type == control::ValueType::Integer;
+            ramp.shape = detail::ramp_shape(to, std::chrono::milliseconds(ramp.length_ms), isInt);
             ramp.hint = "give the ramp from: <value>";
             ramp.described.type = "ramp";
             ramp.described.values = {{"to", to}, {"over_ms", ramp.length_ms}};
-            ramp.text = var.text + (ramp.base ? " from " + number_text(*ramp.base) : "") + " to " + number_text(to) +
-                        " over " + std::to_string(ramp.length_ms) + " ms";
+            ramp.text = var.text + (ramp.base ? " from " + number_text(*ramp.base) : "") + " to " +
+                        number_text(to) + " over " + std::to_string(ramp.length_ms) + " ms";
+            if (fromVal)
+            {
+                note_base(state, *v, std::get<0>(*fromVal), std::get<1>(*fromVal), false, std::get<2>(*fromVal));
+            }
+            note_base(state, *v, to, toLine, true, toExact);
             step.motions.push_back(std::move(ramp));
         }
     }

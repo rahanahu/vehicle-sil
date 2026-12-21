@@ -220,6 +220,14 @@ public:
                 target->failed_write = position;
                 continue;
             }
+            if (w.name == "ratio" && w.value && (std::get<double>(*w.value) < 0.0 || std::get<double>(*w.value) > 1.0))
+            {
+                target->status = control::TargetStatus::Invalid;
+                target->reason = "ratio: out of range";
+                target->applied_writes = 0;
+                target->failed_write = position;
+                continue;
+            }
             auto command = std::find_if(ecu->queue.begin(), ecu->queue.end(), [ticket](const auto& c) { return c.ticket == ticket; });
             if (command == ecu->queue.end())
             {

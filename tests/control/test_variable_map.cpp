@@ -816,3 +816,90 @@ TEST_CASE(control_hub_resolves_enum_item_names_before_variable_map_conversion)
         same(t.reason, std::string("engine.speed: enum item name 'fast' is only valid for an enum variable (variable is real)"));
     }
 }
+
+TEST_CASE(a_variable_map_validates_item_values_with_exact_integer_and_enum_bounds)
+{
+    constexpr std::int64_t kTwo53 = 9007199254740992LL;
+    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
+    const double kTwo63 = 9223372036854775808.0;
+    const double kBelowTwo63 = std::nextafter(kTwo63, 0.0);
+
+    VariableInfo max53 = info("max53", ValueType::Integer);
+    max53.max = static_cast<double>(kTwo53);
+
+    VariableInfo min53 = info("min53", ValueType::Integer);
+    min53.min = static_cast<double>(-kTwo53);
+
+    VariableInfo hi64 = info("hi64", ValueType::Integer);
+    hi64.min = kBelowTwo63;
+
+    VariableInfo lo64 = info("lo64", ValueType::Integer);
+    lo64.max = -kTwo63;
+
+    VariableInfo frac_empty = info("frac_empty", ValueType::Integer);
+    frac_empty.min = 0.2;
+    frac_empty.max = 0.8;
+
+    VariableInfo frac_one = info("frac_one", ValueType::Integer);
+    frac_one.min = 0.2;
+    frac_one.max = 1.8;
+
+    VariableInfo gear = info("gear", ValueType::Enum);
+    gear.items = {{"D", 1}, {"R", 2}};
+    gear.max = 1.0;
+
+    const std::vector<VariableInfo> actual{max53, min53, hi64, lo64, frac_empty, frac_one, gear};
+
+    // Exact boundary values accepted.
+    {
+        const MappedSchema ok = MappedSchema::make(
+            actual,
+            {
+                named("m_max53", "max53", {{"below", kTwo53 - 1}, {"at", kTwo53}}),
+                named("m_min53", "min53", {{"at", -kTwo53}, {"above", -kTwo53 + 1}}),
+                named("m_hi64", "hi64", {{"at", static_cast<std::int64_t>(kBelowTwo63)}, {"max", kMaxI64}}),
+                named("m_lo64", "lo64", {{"min", kMinI64}}),
+                named("m_frac_one", "frac_one", {{"one", 1}}),
+                named("m_gear", "gear", {{"drive", 1}}),
+            });
+        same(problems(ok), "");
+    }
+
+    // Precision-loss values (±2^53 ± 1), int64 limits, empty integer range, and enum item outside [min, max] rejected.
+    {
+        const MappedSchema bad = MappedSchema::make(
+            actual,
+            {
+                named("m_max53_p1", "max53", {{"over", kTwo53 + 1}}),
+                named("m_max53_p2", "max53", {{"over2", kTwo53 + 2}}),
+                named("m_min53_m1", "min53", {{"under", -kTwo53 - 1}}),
+                named("m_min53_m2", "min53", {{"under2", -kTwo53 - 2}}),
+                named("m_hi64_under", "hi64", {{"under", static_cast<std::int64_t>(kBelowTwo63) - 1}}),
+                named("m_lo64_over", "lo64", {{"over", kMinI64 + 1}}),
+                named("m_frac_empty", "frac_empty", {{"zero", 0}}),
+                named("m_gear_oor", "gear", {{"rev", 2}}),
+                named("m_gear_unknown", "gear", {{"bad", 9}}),
+            });
+        CHECK_EQ(bad.problems().size(), std::size_t{9});
+        for (const MapProblem& p : bad.problems())
+        {
+            CHECK(p.kind == MapProblemKind::BadValue);
+        }
+        CHECK(bad.problems()[0].message ==
+              "m_max53_p1: map gives over the value 9007199254740993, which the executable's 'max53' cannot take "
+              "(its range is any to 9007199254740992): correct the value");
+        CHECK(bad.problems()[2].message ==
+              "m_min53_m1: map gives under the value -9007199254740993, which the executable's 'min53' cannot take "
+              "(its range is -9007199254740992 to any): correct the value");
+        CHECK(bad.problems()[6].message ==
+              "m_frac_empty: map gives zero the value 0, which the executable's 'frac_empty' cannot take "
+              "(its range is 0.2 to 0.8): correct the value");
+        CHECK(bad.problems()[7].message ==
+              "m_gear_oor: map gives rev the value 2, which the executable's 'gear' cannot take "
+              "(its range is any to 1): correct the value");
+        CHECK(bad.problems()[8].message ==
+              "m_gear_unknown: map gives bad the value 9, which the executable's 'gear' cannot take "
+              "(its values are D (1), R (2)): correct the value");
+    }
+}

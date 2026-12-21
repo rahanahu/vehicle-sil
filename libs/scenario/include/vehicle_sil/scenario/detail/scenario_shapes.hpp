@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vehicle_sil::scenario::detail {
@@ -27,7 +28,7 @@ struct Periodic
 };
 
 /// The line from the base to `to`, reached at `length`; `to` at the end.
-[[nodiscard]] std::shared_ptr<const Waveform> ramp_shape(double to, SimDuration length);
+[[nodiscard]] std::shared_ptr<const Waveform> ramp_shape(double to, SimDuration length, bool integer_grid = false);
 
 // Around the base, and the base at the end.
 [[nodiscard]] std::shared_ptr<const Waveform> sine_shape(double amplitude, Periodic periodic);
@@ -60,6 +61,10 @@ struct Periodic
 /// them, or each kept until the next (`hold`). Before the first point: on the line from the base
 /// at 0, or the base. The last point's value at the end. Uses the base only if the first point is
 /// after 0.
-[[nodiscard]] std::shared_ptr<const Waveform> points_shape(std::vector<signal::Point> points, bool hold);
+[[nodiscard]] std::shared_ptr<const Waveform> points_shape(std::vector<signal::Point> points, bool hold, bool integer_grid = false);
+
+/// A hold-interpolated table of exact `int64_t` values for `Enum` variables across full `int64_t`.
+/// Before the first point `exact_at()` returns std::nullopt so `LineMotion::exact_base` is used.
+[[nodiscard]] std::shared_ptr<const Waveform> enum_points_shape(std::vector<std::pair<SimDuration, std::int64_t>> points);
 
 } // namespace vehicle_sil::scenario::detail

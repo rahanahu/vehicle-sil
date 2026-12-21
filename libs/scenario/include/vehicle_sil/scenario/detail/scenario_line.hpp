@@ -16,10 +16,32 @@
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 
 namespace vehicle_sil::scenario::detail {
+
+/// Supported range for `Integer` waveforms (`ramp`, `wave`, `dither`): signed 32-bit integer
+/// (`int32_t`, `-2147483648` to `2147483647`). Combined with exact `int32_t` rational linear
+/// interpolation in `signal::detail::linear_interpolate`, this guarantees exact endpoints, exact
+/// half-integer symmetry, and zero rounding drift on any ramp or linear segment length. Larger
+/// 64-bit integers remain exact in `set` and `Enum` `wave: points`.
+inline constexpr std::int64_t kMinWaveformInt = std::numeric_limits<std::int32_t>::min();
+inline constexpr std::int64_t kMaxWaveformInt = std::numeric_limits<std::int32_t>::max();
+
+[[nodiscard]] inline constexpr bool in_waveform_int_range(std::int64_t value) noexcept
+{
+    return value >= kMinWaveformInt && value <= kMaxWaveformInt;
+}
+
+[[nodiscard]] inline bool in_waveform_int_range(double value) noexcept
+{
+    return std::isfinite(value) && value >= static_cast<double>(kMinWaveformInt) &&
+           value <= static_cast<double>(kMaxWaveformInt);
+}
 
 /// A value as a number: a bool is 0 or 1.
 [[nodiscard]] double number_of(const control::Value& value);
@@ -32,6 +54,10 @@ namespace vehicle_sil::scenario::detail {
 /// library and 0.5 with another) then rounds the same way everywhere. What can still differ by
 /// one between platforms is a value that close to the middle between two points of the grid,
 /// which a scenario does not meet by writing round numbers.
+///
+/// For Integer/Enum, non-finite values and rounded values outside [-2^63, 2^63) are returned as
+/// `double` without saturating or invoking out-of-range casts, so `Agent::check()` rejects them
+/// deterministically.
 [[nodiscard]] control::Value value_of_type(double value, control::ValueType type);
 
 /// Where the base of a motion comes from.
@@ -54,6 +80,9 @@ struct LineMotion
     control::ValueType type = control::ValueType::Real;
     /// What the shape starts from or swings around (Waveform's base); empty: see `source`.
     std::optional<double> base{};
+    /// Exact `int64_t` base for `ValueType::Integer` and `ValueType::Enum` motions inherited from
+    /// the prior line value or ECU sample.
+    std::optional<std::int64_t> exact_base{};
     BaseSource source = BaseSource::None;
 
     /// Whether it can give values: it has a base, or its shape uses none.
@@ -92,6 +121,8 @@ public:
     /// move()) leaves it where it is.
     void overlay(std::shared_ptr<const Waveform> shape) { overlay_ = std::move(shape); }
     [[nodiscard]] const std::shared_ptr<const Waveform>& overlay() const noexcept { return overlay_; }
+    /// Overlay offset at virtual time `t` (0.0 when no overlay is active).
+    [[nodiscard]] double overlay_delta(SimTime t) const;
 
     /// The value at `t`, at or after the time of what was put last: of the motion (its end value
     /// once it is over), else where the line stands. Empty if nothing was put yet, or the motion

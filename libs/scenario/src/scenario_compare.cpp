@@ -4,6 +4,8 @@
 // and value/range formatting helpers. No YAML or Reader state.
 #include "scenario_compare.hpp"
 
+#include "vehicle_sil/control/range.hpp"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -58,8 +60,25 @@ std::string items_text(const std::vector<control::EnumItem>& items)
 
 std::string range_text(const control::VariableInfo& info)
 {
-    return (info.min ? "from " + number_text(*info.min) : std::string("up")) +
-           (info.max ? " to " + number_text(*info.max) : "") + (info.unit.empty() ? "" : " " + info.unit);
+    const bool as_integer = info.type == control::ValueType::Integer || info.type == control::ValueType::Enum;
+    if (!info.min && !info.max && as_integer)
+    {
+        return "from " + std::to_string(std::numeric_limits<std::int64_t>::lowest()) + " to " +
+               std::to_string(std::numeric_limits<std::int64_t>::max()) + (info.unit.empty() ? "" : " " + info.unit);
+    }
+    const bool empty_integer = as_integer && control::integer_range_is_empty(info.min, info.max);
+    const auto bound = [&](double value, bool is_min) {
+        if (as_integer && !empty_integer)
+        {
+            if (const auto exact = is_min ? control::integer_at_least(value) : control::integer_at_most(value))
+            {
+                return std::to_string(*exact);
+            }
+        }
+        return number_text(value);
+    };
+    return (info.min ? "from " + bound(*info.min, true) : std::string("up")) +
+           (info.max ? " to " + bound(*info.max, false) : "") + (info.unit.empty() ? "" : " " + info.unit);
 }
 
 std::optional<Compare> compare_of(std::string_view key)

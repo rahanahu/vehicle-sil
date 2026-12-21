@@ -142,6 +142,16 @@ public:
     [[nodiscard]] virtual double end(double base) const = 0;
     /// Whether value() or end() looks at `base`: if so, the step fails when no value is known.
     [[nodiscard]] virtual bool uses_base() const { return true; }
+    /// Optional exact integer value at `t` (used by `EnumPoints` for full 64-bit enum items).
+    /// Returns std::nullopt to fall back to `value(t, base)` (or `LineMotion::exact_base` for
+    /// `Enum` before the first point).
+    [[nodiscard]] virtual std::optional<std::int64_t> exact_at(SimDuration t) const
+    {
+        (void)t;
+        return std::nullopt;
+    }
+    /// Optional exact integer end value (used by `EnumPoints` for full 64-bit enum items).
+    [[nodiscard]] virtual std::optional<std::int64_t> exact_end() const { return std::nullopt; }
 };
 
 /// The shape of a ramp or a wave as the step's text gives it, for what shows a motion without

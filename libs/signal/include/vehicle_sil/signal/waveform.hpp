@@ -30,7 +30,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <span>
 
@@ -69,6 +71,134 @@ namespace detail {
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31);
+}
+
+struct QuotRem
+{
+    std::uint64_t quot;
+    std::uint64_t rem;
+};
+
+/// Exact `(diff * num) / den` and `(diff * num) % den` in pure ISO C++20 `uint64_t` arithmetic.
+/// Preconditions: `diff <= 0xFFFFFFFFULL` and `0 < num < den <= INT64_MAX`.
+[[nodiscard]] constexpr QuotRem mul_div_rem_u64(std::uint64_t diff, std::uint64_t num, std::uint64_t den) noexcept
+{
+    std::uint64_t q = 0;
+    std::uint64_t r = 0;
+    for (int bit = 31; bit >= 0; --bit)
+    {
+        q <<= 1;
+        r <<= 1;
+        if (r >= den)
+        {
+            r -= den;
+            ++q;
+        }
+        if (((diff >> bit) & 1ULL) != 0ULL)
+        {
+            r += num;
+            if (r >= den)
+            {
+                r -= den;
+                ++q;
+            }
+        }
+    }
+    return QuotRem{q, r};
+}
+
+/// Exact `(diff * num) / den` and `(diff * num) % den` for `diff <= 0xFFFFFFFFULL`, `0 < num < den <= INT64_MAX`.
+[[nodiscard]] constexpr QuotRem mul_div_rem(std::uint64_t diff, std::uint64_t num, std::uint64_t den) noexcept
+{
+#ifdef __SIZEOF_INT128__
+    __extension__ using Uint128 = unsigned __int128;
+    const Uint128 prod = static_cast<Uint128>(diff) * static_cast<Uint128>(num);
+    return QuotRem{static_cast<std::uint64_t>(prod / den), static_cast<std::uint64_t>(prod % den)};
+#else
+    return mul_div_rem_u64(diff, num, den);
+#endif
+}
+
+/// Linear interpolation from `a` at 0 to `b` at `span`, evaluated at `dt`.
+/// When `a` and `b` are finite whole numbers in `[INT32_MIN, INT32_MAX]`, computes the exact
+/// rational `a + (b - a) * dt / span` so forward/reverse ramps and segments agree on every
+/// exact half-integer and rounding side regardless of `span` length.
+/// When `int_grid_margin` is true (for `ValueType::Integer` motions whose consumer snaps values
+/// with `|v| < 2^22` to a `2^-30` grid before rounding), non-exact results near a half-integer
+/// are kept at least `2^-30` away from `mid`; otherwise (default) only `std::nextafter` is used
+/// so `double` callers preserve full 53-bit precision without plateaus or discontinuities.
+[[nodiscard]] inline double linear_interpolate(double a, double b, Nanos dt, Nanos span, bool int_grid_margin = false) noexcept
+{
+    if (span.count() <= 0)
+    {
+        return b;
+    }
+    if (dt.count() <= 0)
+    {
+        return a;
+    }
+    if (dt.count() >= span.count())
+    {
+        return b;
+    }
+    if (a == b)
+    {
+        return a;
+    }
+    constexpr double kMinInt32 = -2147483648.0;
+    constexpr double kMaxInt32 = 2147483647.0;
+    if (std::isfinite(a) && std::isfinite(b) && a == std::trunc(a) && b == std::trunc(b) &&
+        a >= kMinInt32 && a <= kMaxInt32 && b >= kMinInt32 && b <= kMaxInt32)
+    {
+        const auto ai = static_cast<std::int64_t>(a);
+        const auto bi = static_cast<std::int64_t>(b);
+        const bool up = bi > ai;
+        const std::uint64_t diff = up ? static_cast<std::uint64_t>(bi - ai) : static_cast<std::uint64_t>(ai - bi);
+        const std::int64_t g = std::gcd(dt.count(), span.count());
+        const auto num = static_cast<std::uint64_t>(dt.count() / g);
+        const auto den = static_cast<std::uint64_t>(span.count() / g);
+        const auto [q, rem] = mul_div_rem(diff, num, den);
+        const std::int64_t whole = up ? (ai + static_cast<std::int64_t>(q)) : (ai - static_cast<std::int64_t>(q));
+        if (rem == 0)
+        {
+            return static_cast<double>(whole);
+        }
+        const double mid = static_cast<double>(whole) + (up ? 0.5 : -0.5);
+        const std::uint64_t comp = den - rem;
+        if (rem == comp)
+        {
+            return mid;
+        }
+        const double frac = static_cast<double>(rem) / static_cast<double>(den);
+        double res = static_cast<double>(whole) + (up ? frac : -frac);
+        const bool above_mid = (rem > comp) == up;
+        if (above_mid)
+        {
+            const double limit = (int_grid_margin && std::fabs(mid) < 0x1p22) ? (mid + 0x1p-30) : std::nextafter(mid, mid + 1.0);
+            if (res < limit)
+            {
+                res = limit;
+            }
+        }
+        else
+        {
+            const double limit = (int_grid_margin && std::fabs(mid) < 0x1p22) ? (mid - 0x1p-30) : std::nextafter(mid, mid - 1.0);
+            if (res > limit)
+            {
+                res = limit;
+            }
+        }
+        return res;
+    }
+    // Canonicalize direction for fractional endpoints of integer signals so forward and reverse
+    // ramps/segments evaluate the same fused multiply-add at symmetric times.
+    if (int_grid_margin && a > b)
+    {
+        std::swap(a, b);
+        dt = span - dt;
+    }
+    const double fraction = static_cast<double>(dt.count()) / static_cast<double>(span.count());
+    return int_grid_margin ? std::fma(b - a, fraction, a) : a + (b - a) * fraction;
 }
 
 } // namespace detail
@@ -261,11 +391,9 @@ struct Point
     double value = 0.0;
 };
 
-/// The table's value at `t`, on straight lines between the points. `points` in the order of
-/// their times, which all differ. Before the first point: on the line from `before` at 0 to it.
-/// From the last point on: its value. Without points: `before`. (Where two points have one time,
-/// or the first is at 0 or before and `t` before it: the later point's value.)
-[[nodiscard]] inline double points_linear(std::span<const Point> points, Nanos t, double before = 0.0) noexcept
+namespace detail {
+
+[[nodiscard]] inline double points_linear_impl(std::span<const Point> points, Nanos t, double before, bool int_grid_margin) noexcept
 {
     if (points.empty())
     {
@@ -283,7 +411,18 @@ struct Point
     {
         return b.value;
     }
-    return a.value + (b.value - a.value) * (static_cast<double>((t - a.time).count()) / static_cast<double>((b.time - a.time).count()));
+    return linear_interpolate(a.value, b.value, t - a.time, b.time - a.time, int_grid_margin);
+}
+
+} // namespace detail
+
+/// The table's value at `t`, on straight lines between the points. `points` in the order of
+/// their times, which all differ. Before the first point: on the line from `before` at 0 to it.
+/// From the last point on: its value. Without points: `before`. (Where two points have one time,
+/// or the first is at 0 or before and `t` before it: the later point's value.)
+[[nodiscard]] inline double points_linear(std::span<const Point> points, Nanos t, double before = 0.0) noexcept
+{
+    return detail::points_linear_impl(points, t, before, false);
 }
 
 /// The table's value at `t`, each value kept until the next point. Before the first point:

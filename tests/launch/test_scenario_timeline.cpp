@@ -1259,8 +1259,8 @@ TEST_CASE(scenario_dither_write_that_is_refused_fails_the_first_step_that_is_not
                                            "  - at_ms: 30\n"
                                            "    expect: { Body.level: 97 }\n";
     const Scenario two = read(head + "  - at_ms: 60\n    expect: { Body.level: 97 }\n");
-    const std::string message = "scenario-write: the dither of Body.level (line 3) wrote 101 at 50 ms, above its range 0 to 100 (level: "
-                                "out of range): lower its amplitude, or keep the value further from the end of the range\n";
+    const std::string message = "scenario-write: the dither of Body.level (line 3) at 50 ms: combined value 101 is above its range 0 to "
+                                "100; command not sent\n";
     {
         World world;
         world.tick = 10ms;
@@ -1461,19 +1461,32 @@ TEST_CASE(timeline_has_the_dithers_as_lines_and_the_base_of_every_point_they_wer
     // A file without a dither is as it was: two columns and no "columns".
     const std::string plain = timeline_of(kHead + "  - set: { Body.level: 50 }\n", 10ms);
     CHECK(plain.find("      \"columns\": [\"at_ms\", \"value\"],\n") != std::string::npos && plain.find("        [0, 50]\n") != std::string::npos);
-    // A dither whose first write is refused was sent: it is a line, and the point is marked.
-    const std::string refused = timeline_of(kDitherHead + "inputs:\n  Body.level: { dither: { square: { amplitude: 2, period_ms: 40 } } }\n"
+    // A dither whose integer write exceeds declared range (101 > 100) is stopped before sending:
+    // the unsent write is NOT recorded in points (not_applied_from: null, point: null), while
+    // failure details still record the variable, time, value, applied: false, and reason.
+    const std::string stopped = timeline_of(kDitherHead + "inputs:\n  Body.level: { dither: { square: { amplitude: 2, period_ms: 40 } } }\n"
                                                           "steps:\n  - at_ms: 20\n    set: { Body.level: 99 }\n"
                                                           "  - at_ms: 60\n    expect: { Body.level: 99 }\n",
                                             10ms);
-    check_text(lines_of(refused), "Body.level set line 5 step 1 20-20 Body.level = 99\n"
+    check_text(lines_of(stopped), "Body.level set line 5 step 1 20-20 Body.level = 99\n"
                                   "Body.level dither line 3 step null 20-null Body.level square amplitude 2 period 40 ms\n");
+    CHECK(stopped.find("      \"not_applied_from\": null,\n") != std::string::npos);
+    check_text(part(stopped, "      \"points\": [\n", "      ]\n"), "      \"points\": [\n        [20, 97, 99],\n        [30, 97, 99]\n");
+    CHECK(stopped.find("        \"writes\": [\n          {\n            \"variable\": \"Body.level\",\n            \"at_ms\": 40,\n"
+                       "            \"value\": 101,\n            \"point\": null,\n            \"applied\": false,\n"
+                       "            \"reason\": \"combined value 101 is above its range 0 to 100\"\n          }\n        ],\n"
+                       "        \"write\": 0\n") != std::string::npos);
+    // A Real dither write that reaches the agent and is refused IS recorded as sent and marked
+    // with not_applied_from and point index.
+    const std::string refused = timeline_of(kDitherHead + "inputs:\n  Body.ratio: { dither: { square: { amplitude: 0.02, period_ms: 40 } } }\n"
+                                                          "steps:\n  - at_ms: 20\n    set: { Body.ratio: 0.99 }\n"
+                                                          "  - at_ms: 60\n    expect: { Body.ratio: 0.99 }\n",
+                                            10ms);
     CHECK(refused.find("      \"not_applied_from\": 2,\n") != std::string::npos);
-    check_text(part(refused, "      \"points\": [\n", "      ]\n"), "      \"points\": [\n        [20, 97, 99],\n        [30, 97, 99],\n        [40, 101, 99]\n");
-    // The step that failed is the first that was not decided, with the dither's write as what failed.
-    CHECK(refused.find("        \"writes\": [\n          {\n            \"variable\": \"Body.level\",\n            \"at_ms\": 40,\n"
-                       "            \"value\": 101,\n            \"point\": 2,\n            \"applied\": false,\n"
-                       "            \"reason\": \"level: out of range\"\n          }\n        ],\n"
+    check_text(part(refused, "      \"points\": [\n", "      ]\n"), "      \"points\": [\n        [20, 0.97, 0.99],\n        [30, 0.97, 0.99],\n        [40, 1.01, 0.99]\n");
+    CHECK(refused.find("        \"writes\": [\n          {\n            \"variable\": \"Body.ratio\",\n            \"at_ms\": 40,\n"
+                       "            \"value\": 1.01,\n            \"point\": 2,\n            \"applied\": false,\n"
+                       "            \"reason\": \"ratio: out of range\"\n          }\n        ],\n"
                        "        \"write\": 0\n") != std::string::npos);
 }
 
@@ -3967,7 +3980,9 @@ TEST_CASE(timeline_emits_authoritative_scenario_failed_at_ms)
         CHECK(scBlock.find("\"end_ms\": 80,") != std::string::npos);
         CHECK(scBlock.find("\"failed_at_ms\": 40,") != std::string::npos);
         CHECK(scBlock.find("\"code\": \"scenario-write\",") != std::string::npos);
-        CHECK(scBlock.find("wrote 102 at 40 ms") != std::string::npos);
+        CHECK(scBlock.find("Body.level (line 4) at 40 ms") != std::string::npos);
+        CHECK(scBlock.find("102") != std::string::npos);
+        CHECK(scBlock.find("command not sent") != std::string::npos);
         CHECK(scBlock.find("\"failed_line\": 4") != std::string::npos);
     }
 

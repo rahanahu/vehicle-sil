@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -226,4 +227,110 @@ TEST_CASE(scenario_line_overlay_is_a_function_of_the_virtual_time_itself)
     CHECK(vehicle_sil::scenario::detail::sine_shape(1.0, Periodic{40ms, 0.0})->value(hour + 10ms, 0.0) > 0.999);
     const double late = noise->value(hour + 1ms, 0.0);
     CHECK(std::fabs(late) <= 0.07 && late == noise->value(hour + 9ms, 0.0) && late != noise->value(hour + 11ms, 0.0));
+}
+
+TEST_CASE(scenario_line_preserves_exact_enum_points_and_int32_ramp_precision)
+{
+    using vehicle_sil::scenario::detail::kMaxWaveformInt;
+    using vehicle_sil::scenario::detail::kMinWaveformInt;
+    using vehicle_sil::scenario::detail::Periodic;
+    constexpr std::int64_t k2p53 = 9007199254740992LL;
+    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t kMinI64 = std::numeric_limits<std::int64_t>::min();
+
+    // 1. EnumPoints preserves full 64-bit enum values (2^53+1, INT64_MAX, INT64_MIN) directly and
+    //    when inheriting a prior set or ECU sample base before the first point.
+    {
+        Line enumLine(control::ValueType::Enum);
+        const auto shape = vehicle_sil::scenario::detail::enum_points_shape({{0ms, k2p53}, {20ms, k2p53 + 1}});
+        const LineMotion m = enumLine.move(at(0ms), shape, 20ms, std::nullopt, std::nullopt);
+        CHECK(m.has_value() && !m.exact_base.has_value());
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(0ms))), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(10ms))), k2p53);
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(20ms))), k2p53 + 1);
+
+        // Inherited set base at INT64_MAX - 1 before first point at 20ms.
+        enumLine.set(at(30ms), control::Value{kMaxI64 - 1});
+        const auto delayed = vehicle_sil::scenario::detail::enum_points_shape({{20ms, kMaxI64}});
+        const LineMotion mSet = enumLine.move(at(40ms), delayed, 20ms, std::nullopt, std::nullopt);
+        CHECK(mSet.source == BaseSource::Line && mSet.exact_base == std::optional<std::int64_t>{kMaxI64 - 1});
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(40ms))), kMaxI64 - 1);
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(50ms))), kMaxI64 - 1);
+        CHECK_EQ(std::get<std::int64_t>(*enumLine.written_value(at(60ms))), kMaxI64);
+
+        // Inherited sample base at INT64_MIN + 1 before first point at 20ms.
+        Line enumSample(control::ValueType::Enum);
+        const LineMotion mSample =
+            enumSample.move(at(0ms), vehicle_sil::scenario::detail::enum_points_shape({{20ms, kMinI64}}), 20ms,
+                            std::nullopt, control::Value{kMinI64 + 1});
+        CHECK(mSample.source == BaseSource::Sample && mSample.exact_base == std::optional<std::int64_t>{kMinI64 + 1});
+        CHECK_EQ(std::get<std::int64_t>(*enumSample.written_value(at(10ms))), kMinI64 + 1);
+        CHECK_EQ(std::get<std::int64_t>(*enumSample.written_value(at(20ms))), kMinI64);
+    }
+
+    // 2. Exact int32_t linear interpolation (forward == reverse == exact rational) across Ramp & Points,
+    //    including long ramps, near-half 2^-30 grid boundary, asymmetric INT32_MIN/INT32_MAX, and dither overlay.
+    {
+        const auto check_ramp_sym = [](std::int64_t a, std::int64_t b, SimDuration dt, SimDuration span,
+                                       std::int64_t expected) {
+            Line fwd(control::ValueType::Integer);
+            fwd.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(b), span, true), span,
+                     static_cast<double>(a), std::nullopt);
+            Line rev(control::ValueType::Integer);
+            rev.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(a), span, true), span,
+                     static_cast<double>(b), std::nullopt);
+            CHECK_EQ(std::get<std::int64_t>(*fwd.written_value(at(dt))), expected);
+            CHECK_EQ(std::get<std::int64_t>(*rev.written_value(at(span - dt))), expected);
+        };
+
+        check_ramp_sym(-424493989, -1863205759, 70ms, 200ms, -928043109);
+        check_ramp_sym(155598469, -521690861, 70ms, 200ms, -81452797);
+        // X4-03 long int32_t ramp counterexample: -2000000000 <-> 2002006003 over 4000006ms.
+        check_ramp_sym(-2000000000, 2002006003, 4000003ms, 4000006ms, 2002003002);
+        // Near-half below/above across large, small, and 2^22 grid-threshold endpoints.
+        check_ramp_sym(2000000000, 2000000001, 5000000ms, 10000001ms, 2000000000);
+        check_ramp_sym(2000000000, 2000000001, 5000001ms, 10000001ms, 2000000001);
+        check_ramp_sym(10, 11, 5000000ms, 10000001ms, 10);
+        check_ramp_sym(10, 11, 5000001ms, 10000001ms, 11);
+        check_ramp_sym(4194303, 4194304, SimDuration{5'000'000'000LL}, SimDuration{10'000'000'001LL}, 4194303);
+        check_ramp_sym(4194303, 4194304, SimDuration{5'000'000'001LL}, SimDuration{10'000'000'001LL}, 4194304);
+        check_ramp_sym(-4194304, -4194303, SimDuration{5'000'000'000LL}, SimDuration{10'000'000'001LL}, -4194304);
+        check_ramp_sym(-4194304, -4194303, SimDuration{5'000'000'001LL}, SimDuration{10'000'000'001LL}, -4194303);
+
+        // Full-scale [INT32_MIN, INT32_MAX] ramp endpoints and midpoint (-0.5 -> -1).
+        Line bound(control::ValueType::Integer);
+        bound.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(static_cast<double>(kMaxWaveformInt), 20ms), 20ms,
+                   static_cast<double>(kMinWaveformInt), std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(0ms))), kMinWaveformInt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(10ms))), std::int64_t{-1});
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(20ms))), kMaxWaveformInt);
+
+        // Dither overlay final rounding on int32_t base (near INT32_MAX and INT32_MIN) and on int32_t ramp.
+        bound.set(at(30ms), control::Value{kMaxWaveformInt - 1});
+        // Square with period 20ms, duty 50%: high (+amplitude) at 40ms, low (-amplitude) at 30ms.
+        bound.overlay(vehicle_sil::scenario::detail::square_shape(0.4, Periodic{20ms, 0.0}, 50.0));
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(40ms))), kMaxWaveformInt - 1);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(30ms))), kMaxWaveformInt - 1);
+        bound.overlay(vehicle_sil::scenario::detail::square_shape(0.5, Periodic{20ms, 0.0}, 50.0));
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(40ms))), kMaxWaveformInt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(30ms))), kMaxWaveformInt - 1);
+
+        bound.set(at(30ms), control::Value{kMinWaveformInt + 1});
+        bound.overlay(vehicle_sil::scenario::detail::square_shape(0.5, Periodic{20ms, 0.0}, 50.0));
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(30ms))), kMinWaveformInt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(40ms))), kMinWaveformInt + 1);
+
+        // Dither overlay combined with an int32_t ramp before final rounding:
+        // ramp 0 -> 10 over 100ms is 5.4 at 54ms; +0.2 dither -> 5.6 -> 6 (without overlay: 5).
+        Line rampDither(control::ValueType::Integer);
+        rampDither.move(at(0ms), vehicle_sil::scenario::detail::ramp_shape(10.0, 100ms), 100ms, 0.0, std::nullopt);
+        rampDither.overlay(vehicle_sil::scenario::detail::square_shape(0.2, Periodic{20ms, 0.0}, 50.0));
+        CHECK_EQ(std::get<std::int64_t>(*rampDither.written_value(at(44ms))), std::int64_t{5}); // 4.4 + 0.2 = 4.6 -> 5
+        CHECK_EQ(std::get<std::int64_t>(*rampDither.written_value(at(54ms))), std::int64_t{5}); // 5.4 - 0.2 = 5.2 -> 5
+
+        bound.overlay(nullptr);
+        bound.move(at(40ms), vehicle_sil::scenario::detail::sine_shape(1.0, Periodic{120ms, 0.0}), 120ms,
+                   static_cast<double>(kMaxWaveformInt - 1), std::nullopt);
+        CHECK_EQ(std::get<std::int64_t>(*bound.written_value(at(50ms))), kMaxWaveformInt); // sin(30°) = 0.5 -> +1
+    }
 }

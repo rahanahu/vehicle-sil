@@ -3,6 +3,7 @@
 // The scenario's reader (scenario_reader.hpp): variables and their values, hexadecimal included.
 #include "scenario_reader.hpp"
 #include "scenario_variable_hint.hpp"
+#include "vehicle_sil/control/range.hpp"
 #include "vehicle_sil/ecu/describe.hpp"
 
 namespace vehicle_sil::scenario::reader {
@@ -66,7 +67,21 @@ std::string Reader::overflow_hint(const YamlNode& node) const
     {
         return ": it is more than an integer holds (at most 0x7FFFFFFFFFFFFFFF)";
     }
+    if (is_int64_overflow(node))
+    {
+        return ": it is outside what a 64-bit integer holds (-9223372036854775808 to 9223372036854775807)";
+    }
     return {};
+}
+
+std::string Reader::written(const YamlNode& node, std::int64_t value) const
+{
+    if (is_hex_node(node))
+    {
+        const std::string raw = param_at(node) != nullptr ? param_at(node)->text : node.raw;
+        return raw + " (" + std::to_string(value) + ")";
+    }
+    return std::to_string(value);
 }
 
 std::string Reader::written(const YamlNode& node, double value) const
@@ -290,10 +305,8 @@ std::string Reader::example_variable() const
 }
 
 std::optional<control::Value> Reader::untyped_value_of(const YamlNode& node, const std::string& lhs_text,
-                                                       const std::string& what, std::optional<std::size_t> variable,
-                                                       bool write, StepReadState* state)
+                                                       const std::string& what)
 {
-    const std::size_t line = node.location.line;
     const std::string pre = what + " of " + lhs_text;
     if (has_contract_error_at(node))
     {
@@ -312,19 +325,11 @@ std::optional<control::Value> Reader::untyped_value_of(const YamlNode& node, con
     std::int64_t i = 0;
     if (whole_number(node, i))
     {
-        if (write && state != nullptr && variable.has_value())
-        {
-            note_base(*state, *variable, static_cast<double>(i), line, true);
-        }
         return control::Value{i};
     }
     double d = 0.0;
     if (plain_number(node, d))
     {
-        if (write && state != nullptr && variable.has_value())
-        {
-            note_base(*state, *variable, d, line, true);
-        }
         return control::Value{d};
     }
     std::string s;
@@ -343,13 +348,12 @@ std::optional<control::Value> Reader::untyped_value_of(const YamlNode& node, con
 }
 
 std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t variable, const std::string& what,
-                                               bool write, StepReadState* state)
+                                               bool write)
 {
     const ScenarioVariable& v = scenario_.variables[variable];
-    const std::size_t line = node.location.line;
     if (is_standalone() || info_of(variable) == nullptr)
     {
-        return untyped_value_of(node, v.text, what, variable, write, state);
+        return untyped_value_of(node, v.text, what);
     }
     const control::VariableInfo& info = *info_of(variable);
     const std::string pre = what + " of " + v.text + " (" + type_name(v.type) + ")";
@@ -465,19 +469,39 @@ std::optional<control::Value> Reader::value_of(const YamlNode& node, std::size_t
         break;
     }
     }
-    if (out && write && v.type != control::ValueType::Bool && v.type != control::ValueType::Enum &&
-        !in_range(as_number(*out), variable))
+    if (out && write)
     {
-        error_at("scenario-value", node,
-                 pre + " is " + (is_hex_node(node) ? written(node, as_number(*out)) : text) +
-                     ", outside its range (" + range_text(info) + ")");
-        return std::nullopt;
-    }
-    if (out && write && state != nullptr && (v.type == control::ValueType::Integer || v.type == control::ValueType::Real))
-    {
-        note_base(*state, variable, as_number(*out), line, true);
+        if (v.type == control::ValueType::Integer || v.type == control::ValueType::Enum)
+        {
+            const auto i = std::get<std::int64_t>(*out);
+            if (!in_range(i, variable))
+            {
+                const std::string shown =
+                    is_hex_node(node) ? written(node, i)
+                                      : (v.type == control::ValueType::Enum ? value_text(*out, &v) : std::to_string(i));
+                error_at("scenario-value", node,
+                         pre + " is " + shown + ", outside its range (" + range_text(info) + ")");
+                return std::nullopt;
+            }
+        }
+        else if (v.type == control::ValueType::Real && !in_range(std::get<double>(*out), variable))
+        {
+            error_at("scenario-value", node,
+                     pre + " is " + (is_hex_node(node) ? written(node, as_number(*out)) : text) +
+                         ", outside its range (" + range_text(info) + ")");
+            return std::nullopt;
+        }
     }
     return out;
+}
+
+bool Reader::in_range(std::int64_t value, std::size_t variable) const
+{
+    if (is_standalone() || info_of(variable) == nullptr)
+    {
+        return true;
+    }
+    return control::integer_in_range(value, *info_of(variable));
 }
 
 bool Reader::in_range(double value, std::size_t variable) const
@@ -494,7 +518,17 @@ bool Reader::in_range(double value, std::size_t variable) const
             return *decided;
         }
     }
-    return !(info.min && value < *info.min) && !(info.max && value > *info.max);
+    if (!std::isfinite(value) || (info.min && value < *info.min) || (info.max && value > *info.max))
+    {
+        return false;
+    }
+    if (info.type == control::ValueType::Integer)
+    {
+        const control::Value typed = detail::value_of_type(value, info.type);
+        const auto* i = std::get_if<std::int64_t>(&typed);
+        return i != nullptr && control::integer_in_range(*i, info);
+    }
+    return true;
 }
 
 bool Reader::writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time,

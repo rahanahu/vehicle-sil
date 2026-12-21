@@ -75,6 +75,8 @@ inline constexpr const char* kPointsFileExample = "points: { file: traces/drive.
 inline constexpr const char* kAsItIs = "; to run it as it is without this message, add undersampled: ok to the step";
 // The same for a dither that "inputs" declares.
 inline constexpr const char* kAsItIsInput = "; to run it as it is without this message, add undersampled: ok to the input's entry in inputs";
+// Supported integer range for ramp, wave, and dither (signed 32-bit int32_t).
+inline constexpr const char* kWaveformIntRangeText = "-2147483648 to 2147483647";
 
 using config::detail::join;
 
@@ -94,6 +96,19 @@ std::optional<std::string> resolve_scoped_path(const std::string& dir_rel, const
                                                std::string& normalized_out, bool is_template = false);
 
 std::string span_text(SimDuration d);
+
+/// True when `text` is an optional '-' followed by one or more ASCII digits.
+inline bool is_decimal_integer_text(std::string_view text) noexcept
+{
+    if (text.empty())
+    {
+        return false;
+    }
+    const std::size_t start = text.front() == '-' ? 1 : 0;
+    return start < text.size() &&
+           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(start), text.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+}
 
 /// With one decimal at most: "33.3".
 inline std::string rounded_text(double value) { return number_text(std::round(value * 10.0) / 10.0); }
@@ -264,7 +279,7 @@ struct StepTimelineState
     bool same_time_active = false;
 };
 
-/// What the steps that run put on the inputs, as the text says it (note_lines()).
+/// A numeric value a step puts on an input, for check_dithers()'s warning estimate.
 struct InputBase
 {
     std::size_t variable;
@@ -272,6 +287,7 @@ struct InputBase
     std::string file{};
     std::size_t line;
     bool stays; ///< the input is left there when the step is over (a set's value, a ramp's to, a wave's middle)
+    std::optional<std::int64_t> exact{};
 };
 
 struct DitherRecord
@@ -506,6 +522,7 @@ private:
     bool plain_string(const YamlNode& node, std::string& value) const;
     bool is_hex_node(const YamlNode& node) const;
     bool is_uint64_overflow_i64(const YamlNode& node) const;
+    bool is_int64_overflow(const YamlNode& node) const;
     std::string shown_value(const YamlNode& node) const;
 
     // --- scalar values ---
@@ -514,6 +531,7 @@ private:
     bool whole_number(const YamlNode& node, std::int64_t& value) const;
     bool number_of(const YamlNode& node, std::size_t variable, double& value) const;
     std::string overflow_hint(const YamlNode& node) const;
+    std::string written(const YamlNode& node, std::int64_t value) const;
     std::string written(const YamlNode& node, double value) const;
 
     /// A whole number of milliseconds from `least` to kMaxMillis, or empty (and an error).
@@ -534,11 +552,10 @@ private:
     std::string example_variable() const;
 
     std::optional<control::Value> untyped_value_of(const YamlNode& node, const std::string& lhs_text,
-                                                   const std::string& what,
-                                                   std::optional<std::size_t> variable = std::nullopt,
-                                                   bool write = false, StepReadState* state = nullptr);
+                                                   const std::string& what);
     std::optional<control::Value> value_of(const YamlNode& node, std::size_t variable, const std::string& what,
-                                           bool write, StepReadState* state = nullptr);
+                                           bool write);
+    bool in_range(std::int64_t value, std::size_t variable) const;
     bool in_range(double value, std::size_t variable) const;
     bool writable(std::size_t variable, std::size_t line, const std::optional<std::int64_t>& time,
                   const char* over_time = nullptr);
@@ -566,10 +583,12 @@ private:
 
     // --- inputs, dithers & step actions ---
 
-    void note_base(StepReadState& state, std::size_t variable, double value, std::size_t line, bool stays);
+    void note_base(StepReadState& state, std::size_t variable, double value, std::size_t line, bool stays,
+                   std::optional<std::int64_t> exact = std::nullopt);
     void note_lines(const ScenarioStep& step, const StepReadState& state, const std::optional<std::int64_t>& time);
+    void check_wide_set_inheritance();
     double as_written(double value, std::size_t variable) const;
-    bool reaches_outside(double value, double reach, std::size_t variable) const;
+    bool reaches_outside(const InputBase& base, double reach, std::size_t variable) const;
     void check_dithers();
     void skip(ScenarioStep& step, const StepReadState& state);
     std::string skip_reason(const std::vector<std::string>& absent) const;
@@ -600,7 +619,8 @@ private:
     };
     std::optional<double> level(const YamlNode& node, std::size_t variable, const std::string& key,
                                 const std::string& what, StepReadState* state = nullptr,
-                                LevelKind kind = LevelKind::Numeric);
+                                LevelKind kind = LevelKind::Numeric,
+                                std::optional<std::int64_t>* exact_int = nullptr);
     std::optional<detail::Periodic> periodic_of(const Parts& parts, const std::string& what, std::size_t line,
                                                 std::string& text);
     std::optional<SimDuration> sampling(std::optional<std::size_t> variable, const std::string& what, std::size_t line,
@@ -639,7 +659,8 @@ private:
                      std::function<std::shared_ptr<const Waveform>(SimDuration)>& make, StepReadState& state);
     const CsvFile& csv(const std::string& path);
     std::optional<double> cell_value(const std::string& cell, std::size_t variable, const std::string& where,
-                                     std::size_t line, StepReadState& state);
+                                     std::size_t line, StepReadState& state,
+                                     std::optional<std::int64_t>* exact_int = nullptr);
     template <class Add>
     bool file_points(const YamlNode& body, std::size_t v, const std::string& what, const Add& add, std::string& source,
                      ScenarioShapeText& described, StepReadState& state);

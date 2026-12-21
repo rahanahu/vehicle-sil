@@ -325,7 +325,12 @@ void scenario_wave(const Options& o)
     expect_code(failed, 1, "a wave that leaves the range");
     const std::string why = scenario_json(lf(failed.standard_output));
     // 85 at 0, then 2.5 more per step: 100 at 60 ms, 102.5 (written as 103) at 70 ms.
-    require(contains(why, "\"code\": \"scenario-write\"") && contains(why, "the write for 70 ms was not taken by participant 'Body'"),
+    // Integer waveform writes outside the declared range stop before sending.
+    require(contains(why, "\"line\": 3,\n        \"kind\": \"set\",\n        \"text\": \"set Body.level = 95\",\n        \"status\": \"passed\",") &&
+                contains(why, "\"line\": 4,\n        \"kind\": \"wave\",") && contains(why, "\"status\": \"failed\",") &&
+                contains(why, "\"at_ms\": 70,") && contains(why, "\"code\": \"scenario-write\"") &&
+                contains(why, "Body.level at 70 ms: waveform value 103 is above its range 0 to 100; command not sent") &&
+                contains(why, "\"value\": 103,\n              \"applied\": false,"),
             "the failure of the wave:\n" + why);
 
     // The example with waves (examples/ecu_main/scenarios/throttle_wave.yaml) passes, without a finding.
@@ -389,9 +394,9 @@ void scenario_dither(const Options& o)
     const std::string paced = run(dir, {"--speed", "4"}, "at four times the speed of a clock");
     require(contains(paced, "\"status\": \"passed\""), "at a speed:\n" + paced);
 
-    // A dither that takes the value out of the variable's range: the ECU's agent refuses the
-    // write when it gets it. It is no step's write, so the step that fails is the first that is
-    // not decided, and the message says which dither wrote what.
+    // A dither that takes an integer value out of the variable's range stops before sending the
+    // write. It is no step's write, so the step that fails is the first that is not decided, and
+    // the message says which dither produced what value and that the command was not sent.
     const fs::path outside = scenario_ecus(o, "",
                                            "vehicle_sil_scenario: 2\n"
                                            "inputs:\n"
@@ -404,8 +409,8 @@ void scenario_dither(const Options& o)
     expect_code(failed, 1, "a dither that leaves the range");
     const std::string why = scenario_json(lf(failed.standard_output));
     require(contains(why, "\"code\": \"scenario-write\"") &&
-                contains(why, "the dither of Body.level (line 3) wrote 102 at 20 ms, above its range 0 to 100 (level: 102 is out of range (allowed: 0 to 100)): lower "
-                              "its amplitude, or keep the value further from the end of the range") &&
+                contains(why, "the dither of Body.level (line 3) at 20 ms: combined value 102 is above its range 0 to 100; command not sent") &&
+                contains(why, "\"value\": 102,\n              \"applied\": false,") &&
                 contains(why, "        \"line\": 5,\n        \"kind\": \"set\",\n        \"text\": \"set Body.level = 97\",\n        \"status\": \"passed\","),
             "the failure of the dither:\n" + why);
 
@@ -978,14 +983,16 @@ void scenario_failures(const Options& o)
         require(contains(sc_json, "\"status\": \"failed\"") && !contains(sc_json, "\"status\": \"failed\",\n        \"start_ms\""),
                 "run --json keeps all steps passed:\n" + sc_json);
         require(contains(run.standard_output, "\"code\": \"scenario-write\"") &&
-                    contains(run.standard_output, "wrote 102 at 40 ms"),
+                    contains(run.standard_output,
+                             "the dither of Body.level (line 4) at 40 ms: combined value 102 is above its range 0 to 100; command not sent"),
                 "run --json emits scenario-write finding:\n" + run.standard_output);
         const std::string tl = lf(read_text(dir / "tl.json"));
         require(contains(tl, "\"status\": \"failed\"") && contains(tl, "\"failed_at_ms\": 40,") &&
-                    contains(tl, "\"recorded_to_ms\": 40,") && contains(tl, "\"not_applied_from\": 4,") &&
+                    contains(tl, "\"recorded_to_ms\": 40,") && contains(tl, "\"not_applied_from\": null,") &&
+                    contains(tl, "[30, 92, 97]\n      ]") && !contains(tl, "[40, 102") &&
                     contains(tl, "\"code\": \"scenario-write\"") && contains(tl, "\"failed_line\": 4") &&
                     !contains(tl, "\"status\": \"failed\",\n      \"start_ms\""),
-                "timeline.json keeps steps passed and records authoritative scenario.failed_at_ms and refused write at 40 ms:\n" +
+                "timeline.json keeps steps passed and records authoritative scenario.failed_at_ms and unsent write at 40 ms:\n" +
                     tl);
         log("CHECK dither grid failure after all steps passed -> ok");
     }
@@ -1521,5 +1528,229 @@ void dynamic_scenarios(const Options& o)
             }
         }
         log("CHECK mixed absent parity across check/run/test/dynamic (strict + non-strict) -> ok");
+    }
+
+    // 7. Dynamic run_scenario rejects out-of-range integer (> 2^53) and enum (R / 2 > max 1) writes
+    //    before submission so writes to another ECU in the same step are never applied.
+    {
+        const fs::path rangeDir = hand_dir(
+            o, "dynamic_range_validation",
+            "vehicle_sil_simulation: 3\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: E\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: Other\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"E", "range-variables"}, {"Other", "scenario-variables"}});
+
+        Live once(o, rangeDir, {"serve", "--once", "--allow-scenarios", "--speed", "max", "sim.yaml"});
+        once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+
+        // 7a. Invalid integer (2^53 + 1) alongside valid write to Other -> refused at pre-check.
+        once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                   "  - set: { Other.level: 42, E.big: 9007199254740993 }\\n\"}\n");
+        const std::string refBig = once.wait_for({"\"event\":\"command\"", "\"id\":1"});
+        require(contains(refBig, "\"accepted\":false") && contains(refBig, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(refBig, "\"code\":\"scenario-value\"") && contains(refBig, "9007199254740993"),
+                "dynamic run_scenario rejects E.big=2^53+1 at pre-check:\n" + refBig);
+
+        // 7b. Invalid enum by name (R) alongside valid write to Other -> refused at pre-check.
+        once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                   "  - set: { Other.level: 42, E.gear: R }\\n\"}\n");
+        const std::string refGearName = once.wait_for({"\"event\":\"command\"", "\"id\":2"});
+        require(contains(refGearName, "\"accepted\":false") && contains(refGearName, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(refGearName, "\"code\":\"scenario-value\"") && contains(refGearName, "R (2)"),
+                "dynamic run_scenario rejects E.gear=R at pre-check:\n" + refGearName);
+
+        // 7c. Invalid enum by number (2) alongside valid write to Other -> refused at pre-check.
+        once.write("{\"command\":\"run_scenario\",\"id\":3,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                   "  - set: { Other.level: 42, E.gear: 2 }\\n\"}\n");
+        const std::string refGearNum = once.wait_for({"\"event\":\"command\"", "\"id\":3"});
+        require(contains(refGearNum, "\"accepted\":false") && contains(refGearNum, "\"reason\":\"scenario-check-failed\"") &&
+                    contains(refGearNum, "\"code\":\"scenario-value\"") && contains(refGearNum, "R (2)"),
+                "dynamic run_scenario rejects E.gear=2 at pre-check:\n" + refGearNum);
+
+        // 7d. Verify Other.level remained untouched (0), then valid boundary writes succeed.
+        once.write("{\"command\":\"run_scenario\",\"id\":4,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                   "  - expect: { Other.level: 0 }\\n"
+                   "  - after_ms: 10\\n"
+                   "    set: { Other.level: 42, E.big: 9007199254740992, E.neg: -9007199254740992, E.gear: D }\\n"
+                   "  - expect: { Other.level: 42, E.big: 9007199254740992, E.neg: -9007199254740992, E.gear: 1 }\\n\"}\n");
+        const std::string accOk = once.wait_for({"\"event\":\"command\"", "\"id\":4"});
+        require(contains(accOk, "\"accepted\":true"), "valid boundary dynamic scenario accepted:\n" + accOk);
+        const std::string resOk = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"});
+        require(contains(resOk, "\"status\":\"passed\"") && !contains(resOk, "\"status\":\"failed\""),
+                "Other.level remained 0 and valid boundary writes succeeded:\n" + resOk);
+
+        once.write("{\"command\":\"stop\",\"id\":5}\n");
+        const auto [status, lines] = once.finish();
+        require(status && status->code == 0,
+                "dynamic range validation run exits 0, got " + code_text(status) + ":\n" + out_of(lines));
+        log("CHECK dynamic run_scenario integer/enum range pre-check prevents cross-ECU partial writes -> ok");
+    }
+
+    // 8. Plan D static & dynamic integration across real vehicle_sil_launch + SIL Kit + real ECUs:
+    //    - Static: lag(settle=false) + sine passes; wide-set inheritance rejected at check;
+    //      both same-time dither:none counterexamples fail before sending with 0 ECU writes.
+    //    - Dynamic: wide-set inheritance refused pre-check; live-sample counterexamples fail
+    //      before sending and leave E.u & E.u_writes completely unchanged; phase 270 passes
+    //      while phase 0 fails before sending 2147483648.
+    {
+        // 8a. Static launcher tests (normal E.u=0 ECU).
+        const fs::path staticDir = hand_dir(
+            o, "plan_d_static",
+            "vehicle_sil_simulation: 3\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: E\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: Other\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"E", "range-variables"}, {"Other", "scenario-variables"}});
+
+        write_file(staticDir / "lag_ok.yaml",
+                   "vehicle_sil_scenario: 2\nsteps:\n"
+                   "  - wave: { E.u: { lag: { from: 0, to: 2147483647, tau_ms: 1000 }, for_ms: 20 } }\n"
+                   "  - wave: { E.u: { sine: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n"
+                   "  - expect: { E.u: 42523025 }\n");
+        const Captured runLagOk = launch(o, {"run", "sim.yaml", "--scenario", "lag_ok.yaml", "--speed", "max", "--json"}, staticDir);
+        expect_code(runLagOk, 0, "static Plan D lag(settle=false)+sine passes");
+        require(contains(runLagOk.standard_output, "\"status\": \"passed\""),
+                "static lag_ok passed:\n" + runLagOk.standard_output);
+
+        write_file(staticDir / "phase270_ok.yaml",
+                   "vehicle_sil_scenario: 2\nsteps:\n"
+                   "  - set: { Other.level: 42, E.u: 2147483646 }\n"
+                   "  - at_ms: 10\n    dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\n"
+                   "  - at_ms: 20\n    wave: { E.u: { square: { amplitude: 1, period_ms: 80, phase_deg: 270 }, for_ms: 80 } }\n"
+                   "  - at_ms: 100\n    expect: { Other.level: 42, E.u: 2147483647 }\n");
+        const Captured runPhase270 = launch(o, {"run", "sim.yaml", "--scenario", "phase270_ok.yaml", "--speed", "max", "--json"}, staticDir);
+        expect_code(runPhase270, 0, "static Plan D square phase 270 passes");
+        require(contains(runPhase270.standard_output, "\"status\": \"passed\""),
+                "static phase270_ok passed:\n" + runPhase270.standard_output);
+
+        write_file(staticDir / "wide_set_rej.yaml",
+                   "vehicle_sil_scenario: 2\nsteps:\n"
+                   "  - set: { Other.level: 42, E.u: 9007199254740993 }\n"
+                   "  - ramp: { E.u: { to: 0, over_ms: 20 } }\n");
+        const Captured chkWide = launch(o, {"check", "sim.yaml", "--scenario", "wide_set_rej.yaml", "--json"}, staticDir);
+        expect_code(chkWide, 1, "static Plan D wide-set inheritance rejected at check");
+        require(contains(chkWide.standard_output, "\"code\": \"scenario-value\"") &&
+                    contains(chkWide.standard_output, "inherits a set outside"),
+                "static wide_set_rej finding:\n" + chkWide.standard_output);
+
+        // 8b. Static counterexamples with live ECU initialized to 9007199254740993 and 2147483647.
+        {
+            const fs::path ce1Dir = hand_dir(
+                o, "plan_d_static_ce1",
+                "vehicle_sil_simulation: 3\n"
+                "networks: []\n"
+                "participants:\n"
+                "  - name: E\n"
+                "    command: [" + ecu(o) + "]\n",
+                {{"E", "range-variables u-init 9007199254740993"}});
+            write_file(ce1Dir / "ce1.yaml",
+                       "vehicle_sil_scenario: 2\nsteps:\n"
+                       "  - at_ms: 20\n    dither: { E.u: none }\n"
+                       "  - at_ms: 20\n    ramp: { E.u: { to: 0, over_ms: 20 } }\n");
+            const Captured runCe1 = launch(o, {"run", "sim.yaml", "--scenario", "ce1.yaml", "--speed", "max", "--json"}, ce1Dir);
+            expect_code(runCe1, 1, "static Plan D counterexample 1 fails with scenario-write");
+            require(contains(runCe1.standard_output, "\"code\": \"scenario-write\"") &&
+                        contains(runCe1.standard_output, "9007199254740993") &&
+                        contains(runCe1.standard_output, "command not sent"),
+                    "static ce1 diagnostics:\n" + runCe1.standard_output);
+        }
+        {
+            const fs::path ce2Dir = hand_dir(
+                o, "plan_d_static_ce2",
+                "vehicle_sil_simulation: 3\n"
+                "networks: []\n"
+                "participants:\n"
+                "  - name: E\n"
+                "    command: [" + ecu(o) + "]\n",
+                {{"E", "range-variables u-init 2147483647"}});
+            write_file(ce2Dir / "ce2.yaml",
+                       "vehicle_sil_scenario: 2\nsteps:\n"
+                       "  - at_ms: 20\n    dither: { E.u: none }\n"
+                       "  - at_ms: 20\n    wave: { E.u: { square: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\n");
+            const Captured runCe2 = launch(o, {"run", "sim.yaml", "--scenario", "ce2.yaml", "--speed", "max", "--json"}, ce2Dir);
+            expect_code(runCe2, 1, "static Plan D counterexample 2 fails with scenario-write");
+            require(contains(runCe2.standard_output, "\"code\": \"scenario-write\"") &&
+                        contains(runCe2.standard_output, "2147483648") &&
+                        contains(runCe2.standard_output, "command not sent"),
+                    "static ce2 diagnostics:\n" + runCe2.standard_output);
+        }
+
+        // 8c. Dynamic serve --once --allow-scenarios Plan D integration tests.
+        {
+            Live once(o, staticDir, {"serve", "--once", "--allow-scenarios", "--speed", "max", "sim.yaml"});
+            once.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
+
+            // Wide-set inheritance refused pre-check before touching Other.level.
+            once.write("{\"command\":\"run_scenario\",\"id\":1,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                       "  - set: { Other.level: 42, E.u: 9007199254740993 }\\n"
+                       "  - ramp: { E.u: { to: 0, over_ms: 20 } }\\n\"}\n");
+            const std::string refWide = once.wait_for({"\"event\":\"command\"", "\"id\":1"});
+            require(contains(refWide, "\"accepted\":false") && contains(refWide, "\"reason\":\"scenario-check-failed\"") &&
+                        contains(refWide, "\"code\":\"scenario-value\""),
+                    "dynamic wide-set inheritance refused pre-check:\n" + refWide);
+
+            // Seed E.u = 9007199254740993 via scenario 1 (E.u_writes becomes 1).
+            once.write("{\"command\":\"run_scenario\",\"id\":2,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                       "  - expect: { Other.level: 0, E.u_writes: 0 }\\n"
+                       "  - at_ms: 10\\n    set: { E.u: 9007199254740993 }\\n"
+                       "  - at_ms: 20\\n    expect: { E.u: 9007199254740993, E.u_writes: 1 }\\n\"}\n");
+            require(contains(once.wait_for({"\"event\":\"command\"", "\"id\":2"}), "\"accepted\":true"), "seed wide E.u accepted");
+            require(contains(once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":1"}), "\"status\":\"passed\""),
+                    "seed wide E.u passed");
+
+            // Counterexample 1 against live sample 9007199254740993: fails before sending; E.u_writes stays 1!
+            once.write("{\"command\":\"run_scenario\",\"id\":3,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                       "  - at_ms: 20\\n    dither: { E.u: none }\\n"
+                       "  - at_ms: 20\\n    ramp: { E.u: { to: 0, over_ms: 20 } }\\n\"}\n");
+            require(contains(once.wait_for({"\"event\":\"command\"", "\"id\":3"}), "\"accepted\":true"), "dynamic ce1 accepted");
+            const std::string resCe1 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":2"});
+            require(contains(resCe1, "\"status\":\"failed\"") && contains(resCe1, "9007199254740993") &&
+                        contains(resCe1, "command not sent"),
+                    "dynamic ce1 failed cleanly:\n" + resCe1);
+
+            // Verify 0 writes were applied by ce1 (E.u == 9007199254740993, E.u_writes == 1), then seed 2147483647.
+            once.write("{\"command\":\"run_scenario\",\"id\":4,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                       "  - expect: { E.u: 9007199254740993, E.u_writes: 1 }\\n"
+                       "  - at_ms: 10\\n    set: { E.u: 2147483647 }\\n"
+                       "  - at_ms: 20\\n    expect: { E.u: 2147483647, E.u_writes: 2 }\\n\"}\n");
+            require(contains(once.wait_for({"\"event\":\"command\"", "\"id\":4"}), "\"accepted\":true"), "verify ce1 + seed MAX accepted");
+            require(contains(once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":3"}), "\"status\":\"passed\""),
+                    "ce1 applied 0 writes and E.u seeded to INT32_MAX");
+
+            // Counterexample 2 against live sample 2147483647: fails before sending; E.u_writes stays 2!
+            once.write("{\"command\":\"run_scenario\",\"id\":5,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                       "  - at_ms: 20\\n    dither: { E.u: none }\\n"
+                       "  - at_ms: 20\\n    wave: { E.u: { square: { amplitude: 1, period_ms: 80 }, for_ms: 80 } }\\n\"}\n");
+            require(contains(once.wait_for({"\"event\":\"command\"", "\"id\":5"}), "\"accepted\":true"), "dynamic ce2 accepted");
+            const std::string resCe2 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":4"});
+            require(contains(resCe2, "\"status\":\"failed\"") && contains(resCe2, "2147483648") &&
+                        contains(resCe2, "command not sent"),
+                    "dynamic ce2 failed cleanly:\n" + resCe2);
+
+            // Verify 0 writes were applied by ce2 (E.u == 2147483647, E.u_writes == 2), then run phase 270° pass!
+            once.write("{\"command\":\"run_scenario\",\"id\":6,\"yaml\":\"vehicle_sil_scenario: 2\\nsteps:\\n"
+                       "  - expect: { E.u: 2147483647, E.u_writes: 2 }\\n"
+                       "  - at_ms: 10\\n    set: { Other.level: 42, E.u: 2147483646 }\\n"
+                       "  - at_ms: 20\\n    dither: { E.u: { square: { amplitude: 1, period_ms: 80 } } }\\n"
+                       "  - at_ms: 30\\n    wave: { E.u: { square: { amplitude: 1, period_ms: 80, phase_deg: 270 }, for_ms: 80 } }\\n"
+                       "  - at_ms: 110\\n    expect: { Other.level: 42, E.u: 2147483647 }\\n\"}\n");
+            require(contains(once.wait_for({"\"event\":\"command\"", "\"id\":6"}), "\"accepted\":true"), "dynamic verify ce2 + phase270 accepted");
+            const std::string resOk270 = once.wait_for({"\"event\":\"scenario_result\"", "\"scenario_id\":5"});
+            require(contains(resOk270, "\"status\":\"passed\""),
+                    "ce2 applied 0 writes and dynamic phase 270 passed:\n" + resOk270);
+
+            once.write("{\"command\":\"stop\",\"id\":7}\n");
+            const auto [status, lines] = once.finish();
+            require(status && status->code == 1,
+                    "dynamic Plan D run rolls up failed (ce1 and ce2 failed), got " + code_text(status) + ":\n" + out_of(lines));
+        }
+        log("CHECK Plan D static & dynamic Launcher integration tests -> ok");
     }
 }
