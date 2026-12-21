@@ -2111,4 +2111,113 @@ TEST_CASE(scenario_integer_motion_fractional_and_overflow_validation)
         CHECK(run.status == ScenarioStatus::Passed);
         CHECK_EQ(unbounded, kMinI64);
     }
+
+    // 4. Scenario template (parameters: { p: { type: number } }) with CLI --param
+    //    (ParamValueKind::Unresolved, from_cli=true): validate_param_value promotes overflowing
+    //    negative integers (-2^63 - 1 .. -2^63 - 1024) to ParamValueKind::Real while preserving text.
+    //    Integer variables must still reject them across ramp (to/from) and wave (pulse/sine),
+    //    valid INT64_MIN/INT64_MAX must pass, and Real variables must accept them unmodified.
+    {
+        double real_var = 0.0;
+        control::Agent tmplEcu;
+        tmplEcu.input("unbounded", &unbounded);
+        tmplEcu.input("real_var", &real_var);
+        CatalogParticipant catT;
+        catT.name = "E";
+        catT.step = 10ms;
+        catT.variables = tmplEcu.schema();
+        const ScenarioCatalog tmplCatalog{catT};
+
+        const auto make_cli_ctx = [](const std::string& val, std::string tmpl_yaml) {
+            ScenarioContext ctx;
+            config::ParamValue pv = param("v", val, ParamSource::CommandLine);
+            pv.kind = config::ParamValueKind::Unresolved;
+            pv.from_cli = true;
+            ctx.params.push_back(std::move(pv));
+            ctx.read_template = [t = std::move(tmpl_yaml)](const std::string&, std::string&) -> std::optional<std::string> {
+                return t;
+            };
+            return ctx;
+        };
+        const std::string call_yaml =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - template: t.yaml\n"
+            "    params: { p: \"${v}\" }\n";
+        const std::vector<std::string> int_templates = {
+            "vehicle_sil_scenario_template: 2\nparameters:\n  p: { type: number }\n"
+            "steps:\n  - ramp: { E.unbounded: { from: 0, to: \"${p}\", over_ms: 20 } }\n",
+            "vehicle_sil_scenario_template: 2\nparameters:\n  p: { type: number }\n"
+            "steps:\n  - ramp: { E.unbounded: { from: \"${p}\", to: 0, over_ms: 20 } }\n",
+            "vehicle_sil_scenario_template: 2\nparameters:\n  p: { type: number }\n"
+            "steps:\n  - wave: { E.unbounded: { pulse: { value: \"${p}\", width_ms: 20 } } }\n",
+            "vehicle_sil_scenario_template: 2\nparameters:\n  p: { type: number }\n"
+            "steps:\n  - wave: { E.unbounded: { sine: { amplitude: 0, period_ms: 80 }, around: \"${p}\", for_ms: 80 } }\n",
+        };
+        const std::string expected_hint =
+            "outside what a 64-bit integer holds (-9223372036854775808 to 9223372036854775807)";
+        const auto has_overflow_error = [&expected_hint](const ScenarioRead& r) {
+            return std::any_of(r.findings.begin(), r.findings.end(), [&expected_hint](const Finding& f) {
+                return f.severity == Severity::Error && f.code == "scenario-value" &&
+                       f.message.find(expected_hint) != std::string::npos;
+            });
+        };
+
+        for (const std::string& lit :
+             {std::string("-9223372036854775809"), std::string("-9223372036854776832"),
+              std::string("9223372036854775808")})
+        {
+            for (const std::string& tmpl : int_templates)
+            {
+                const ScenarioRead r = read_scenario(call_yaml, tmplCatalog, make_cli_ctx(lit, tmpl));
+                CHECK(!r.scenario.has_value());
+                CHECK(has_overflow_error(r));
+            }
+
+            // set also reports the overflow hint rather than a generic type error.
+            const std::string set_tmpl =
+                "vehicle_sil_scenario_template: 2\nparameters:\n  p: { type: number }\n"
+                "steps:\n  - set: { E.unbounded: \"${p}\" }\n";
+            const ScenarioRead rSet = read_scenario(call_yaml, tmplCatalog, make_cli_ctx(lit, set_tmpl));
+            CHECK(!rSet.scenario.has_value());
+            CHECK(has_overflow_error(rSet));
+        }
+
+        // Valid INT64_MIN and INT64_MAX through the same template parameter are accepted cleanly.
+        for (const std::string& lit : {std::string("-9223372036854775808"), std::string("9223372036854775807")})
+        {
+            for (const std::string& tmpl : {int_templates[0], int_templates[1], int_templates[2]})
+            {
+                const ScenarioRead r = read_scenario(call_yaml, tmplCatalog, make_cli_ctx(lit, tmpl));
+                CHECK(r.scenario.has_value());
+                CHECK(r.findings.empty());
+            }
+        }
+        // INT64_MIN also works in sine around (INT64_MAX + 0 rounds to 2^63 in double, so only INT64_MIN is tested here).
+        {
+            const ScenarioRead r =
+                read_scenario(call_yaml, tmplCatalog, make_cli_ctx("-9223372036854775808", int_templates[3]));
+            CHECK(r.scenario.has_value());
+            CHECK(r.findings.empty());
+        }
+
+        // Real variables continue to accept -9223372036854775809, 1.5, and 1e20 via type: number.
+        const std::vector<std::string> real_templates = {
+            "vehicle_sil_scenario_template: 2\nparameters:\n  p: { type: number }\n"
+            "steps:\n  - set: { E.real_var: \"${p}\" }\n",
+            "vehicle_sil_scenario_template: 2\nparameters:\n  p: { type: number }\n"
+            "steps:\n  - ramp: { E.real_var: { from: 0, to: \"${p}\", over_ms: 20 } }\n",
+            "vehicle_sil_scenario_template: 2\nparameters:\n  p: { type: number }\n"
+            "steps:\n  - wave: { E.real_var: { pulse: { value: \"${p}\", width_ms: 20 } } }\n",
+        };
+        for (const std::string& lit : {std::string("-9223372036854775809"), std::string("1.5"), std::string("1e20")})
+        {
+            for (const std::string& tmpl : real_templates)
+            {
+                const ScenarioRead r = read_scenario(call_yaml, tmplCatalog, make_cli_ctx(lit, tmpl));
+                CHECK(r.scenario.has_value());
+                CHECK(r.findings.empty());
+            }
+        }
+    }
 }

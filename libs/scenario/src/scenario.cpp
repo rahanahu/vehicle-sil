@@ -812,7 +812,8 @@ bool Reader::is_int64_overflow(const YamlNode& node) const
         {
             return true;
         }
-        if (param->kind == config::ParamValueKind::Unresolved && !param->quoted && !exact_int64_value(*param))
+        if ((param->kind == config::ParamValueKind::Unresolved || param->kind == config::ParamValueKind::Real) &&
+            !param->quoted && !config::detail::parse_int64(param->text))
         {
             return is_decimal_integer_text(param->text) ||
                    UnresolvedCliParsers::read_hex(param->text).kind == UnresolvedCliParsers::Hex::Kind::TooLarge;
