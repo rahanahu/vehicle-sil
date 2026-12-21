@@ -81,6 +81,445 @@ std::string overlay_location_text(const ScenarioOverlay* overlay)
            ")";
 }
 
+struct ParallelWriteCheck
+{
+    bool ok = true;
+    bool independent_failure = true;
+    SimTime max_applied_at{};
+    std::string message{};
+    TimelineFailure failure{};
+};
+
+template <class ExpectedDueFn, class AppliedTextFn>
+ParallelWriteCheck verify_parallel_write(const Scenario& scenario, const std::vector<ScenarioWrite>& writes,
+                                         const std::vector<std::optional<std::uint64_t>>& sent_serials,
+                                         SimTime write_at, std::uint64_t ticket, ExpectedDueFn&& expected_due_fn,
+                                         const std::optional<control::OperationResult>& result, SimTime p,
+                                         bool immediate, AppliedTextFn&& applied_text_fn)
+{
+    ParallelWriteCheck out;
+    out.max_applied_at = write_at;
+
+    struct ExpectedPeer
+    {
+        std::string name;
+        SimTime expected_due{};
+        std::vector<std::size_t> write_indices{};
+    };
+    std::vector<ExpectedPeer> expected_peers;
+    out.failure.writes.reserve(writes.size());
+    for (std::size_t i = 0; i < writes.size(); ++i)
+    {
+        const ScenarioWrite& w = writes[i];
+        const std::string& peer = scenario.participants[scenario.variables[w.variable].participant].name;
+        const SimTime due = expected_due_fn(write_at, w.variable);
+        TimelineFailedWrite fw;
+        fw.variable = w.variable;
+        fw.at = write_at;
+        fw.value = w.value;
+        fw.sent = i < sent_serials.size() ? sent_serials[i] : std::nullopt;
+        fw.applied = std::nullopt;
+        fw.expected_apply_at = due;
+        out.failure.writes.push_back(std::move(fw));
+
+        auto it = std::find_if(expected_peers.begin(), expected_peers.end(),
+                               [&peer](const ExpectedPeer& ep) { return ep.name == peer; });
+        if (it == expected_peers.end())
+        {
+            expected_peers.push_back(ExpectedPeer{peer, due, {i}});
+        }
+        else
+        {
+            it->write_indices.push_back(i);
+        }
+    }
+
+    if (!result)
+    {
+        out.ok = false;
+        out.independent_failure = true;
+        for (TimelineFailedWrite& fw : out.failure.writes)
+        {
+            fw.reason = "the result is not known any more";
+        }
+        out.message = "the result of the write for " + ms_text(write_at) +
+                      " ms is not known any more: this is an error of vehicle_sil_launch";
+        return out;
+    }
+
+    // Response identity: sequence number and saved request payload (when populated by Hub/port).
+    if (result->seq != 0 && result->seq != ticket)
+    {
+        out.ok = false;
+        out.independent_failure = true;
+        const std::string reason =
+            "response sequence " + std::to_string(result->seq) + " does not match ticket " + std::to_string(ticket);
+        for (TimelineFailedWrite& fw : out.failure.writes)
+        {
+            fw.reason = reason;
+        }
+        out.message = "the write result for " + ms_text(write_at) + " ms has " + reason;
+        return out;
+    }
+    if (!result->request.writes.empty())
+    {
+        if (!result->request.at || *result->request.at != write_at)
+        {
+            out.ok = false;
+            out.independent_failure = true;
+            const std::string actual_at =
+                result->request.at ? (ms_text(*result->request.at) + " ms") : std::string("missing");
+            const std::string reason =
+                "response request timestamp " + actual_at + " does not match sent " + ms_text(write_at) + " ms";
+            for (TimelineFailedWrite& fw : out.failure.writes)
+            {
+                fw.reason = reason;
+            }
+            out.message = "the write result for " + ms_text(write_at) + " ms has " + reason;
+            return out;
+        }
+        if (result->request.writes.size() != writes.size())
+        {
+            out.ok = false;
+            out.independent_failure = true;
+            const std::string reason = "response request write count " + std::to_string(result->request.writes.size()) +
+                                       " does not match sent " + std::to_string(writes.size());
+            for (TimelineFailedWrite& fw : out.failure.writes)
+            {
+                fw.reason = reason;
+            }
+            out.message = "the write result for " + ms_text(write_at) + " ms has " + reason;
+            return out;
+        }
+        for (std::size_t k = 0; k < writes.size(); ++k)
+        {
+            const ScenarioVariable& v = scenario.variables[writes[k].variable];
+            const std::string& exp_peer = scenario.participants[v.participant].name;
+            const control::PeerWrite& req_w = result->request.writes[k];
+            if (req_w.peer != exp_peer || req_w.name != v.name || !req_w.value.has_value() ||
+                *req_w.value != writes[k].value)
+            {
+                out.ok = false;
+                out.independent_failure = true;
+                const std::string actual_val = req_w.value ? value_text(*req_w.value, &v) : std::string("<missing>");
+                const std::string reason = "response request write #" + std::to_string(k) + " (" + req_w.peer + "." +
+                                           req_w.name + " = " + actual_val + ") does not match sent " + v.text +
+                                           " = " + value_text(writes[k].value, &v);
+                out.failure.writes[k].reason = reason;
+                out.failure.write = k;
+                out.message = "the write result for " + ms_text(write_at) + " ms has " + reason;
+                return out;
+            }
+        }
+    }
+
+    if (result->targets.empty())
+    {
+        out.ok = false;
+        out.independent_failure = true;
+        for (TimelineFailedWrite& fw : out.failure.writes)
+        {
+            fw.reason = "write result has no target entries";
+        }
+        out.message = "the write for " + ms_text(write_at) + " ms returned no target results";
+        return out;
+    }
+
+    std::vector<std::size_t> peer_counts(expected_peers.size(), 0);
+    std::vector<const control::TargetResult*> unique_target(expected_peers.size(), nullptr);
+    std::optional<std::string> first_unexpected_peer;
+    std::optional<std::size_t> first_duplicate_peer;
+    for (const control::TargetResult& t : result->targets)
+    {
+        const auto it = std::find_if(expected_peers.begin(), expected_peers.end(),
+                                     [&t](const ExpectedPeer& ep) { return ep.name == t.peer; });
+        if (it == expected_peers.end())
+        {
+            if (!first_unexpected_peer)
+            {
+                first_unexpected_peer = t.peer;
+            }
+            continue;
+        }
+        const std::size_t idx = static_cast<std::size_t>(it - expected_peers.begin());
+        ++peer_counts[idx];
+        if (peer_counts[idx] == 1)
+        {
+            unique_target[idx] = &t;
+        }
+        else
+        {
+            unique_target[idx] = nullptr;
+            if (!first_duplicate_peer)
+            {
+                first_duplicate_peer = idx;
+            }
+        }
+    }
+
+    // Populate reliable per-peer facts for every expected peer that appeared uniquely.
+    for (std::size_t ep_idx = 0; ep_idx < expected_peers.size(); ++ep_idx)
+    {
+        const ExpectedPeer& ep = expected_peers[ep_idx];
+        const control::TargetResult* t = unique_target[ep_idx];
+        if (t == nullptr)
+        {
+            const std::string why = peer_counts[ep_idx] == 0
+                                        ? "missing target result for participant '" + ep.name + "'"
+                                        : "duplicate target result for participant '" + ep.name + "'";
+            for (const std::size_t wi : ep.write_indices)
+            {
+                out.failure.writes[wi].applied = std::nullopt;
+                out.failure.writes[wi].reason = why;
+            }
+            continue;
+        }
+        const std::size_t n = ep.write_indices.size();
+        switch (t->status)
+        {
+        case control::TargetStatus::Applied:
+        {
+            const bool count_ok = t->applied_writes.has_value() && *t->applied_writes == n;
+            for (const std::size_t wi : ep.write_indices)
+            {
+                out.failure.writes[wi].actual_apply_at = t->applied_at;
+                if (count_ok)
+                {
+                    out.failure.writes[wi].applied = true;
+                }
+                else
+                {
+                    out.failure.writes[wi].applied = std::nullopt;
+                    const std::string rep =
+                        t->applied_writes ? std::to_string(*t->applied_writes) : std::string("missing");
+                    out.failure.writes[wi].reason =
+                        "applied_writes count " + rep + " does not match expected " + std::to_string(n);
+                }
+            }
+            if (count_ok)
+            {
+                if (!t->applied_at)
+                {
+                    const std::string why =
+                        "missing applied_at timestamp (expected " + ms_text(ep.expected_due) + " ms)";
+                    for (const std::size_t wi : ep.write_indices)
+                    {
+                        out.failure.writes[wi].reason = why;
+                    }
+                }
+                else if (*t->applied_at != ep.expected_due)
+                {
+                    const std::string why =
+                        "applied at " + ms_text(*t->applied_at) + " ms, expected " + ms_text(ep.expected_due) + " ms";
+                    for (const std::size_t wi : ep.write_indices)
+                    {
+                        out.failure.writes[wi].reason = why;
+                    }
+                }
+                else if (t->late)
+                {
+                    const std::string why = "contradictory late flag on Applied result";
+                    for (const std::size_t wi : ep.write_indices)
+                    {
+                        out.failure.writes[wi].reason = why;
+                    }
+                }
+            }
+            break;
+        }
+        case control::TargetStatus::Late:
+        case control::TargetStatus::Invalid:
+        case control::TargetStatus::Busy:
+            for (const std::size_t wi : ep.write_indices)
+            {
+                out.failure.writes[wi].applied = false;
+            }
+            break;
+        case control::TargetStatus::Rejected:
+        case control::TargetStatus::Cancelled:
+            if (t->applied_writes && *t->applied_writes < n)
+            {
+                for (std::size_t k = 0; k < n; ++k)
+                {
+                    out.failure.writes[ep.write_indices[k]].applied = k < *t->applied_writes;
+                }
+            }
+            break;
+        case control::TargetStatus::Sent:
+        case control::TargetStatus::Queued:
+        case control::TargetStatus::Disconnected:
+        case control::TargetStatus::Unknown:
+            break;
+        }
+        if (t->status != control::TargetStatus::Applied && !ep.write_indices.empty())
+        {
+            const std::string why = !t->reason.empty() ? t->reason : std::string(target_status_text(t->status));
+            if (t->failed_write && *t->failed_write < n)
+            {
+                out.failure.writes[ep.write_indices[*t->failed_write]].reason = why;
+            }
+            else if (n == 1)
+            {
+                out.failure.writes[ep.write_indices.front()].reason = why;
+            }
+            else
+            {
+                for (const std::size_t wi : ep.write_indices)
+                {
+                    if (out.failure.writes[wi].applied != std::optional<bool>(true))
+                    {
+                        out.failure.writes[wi].reason = why;
+                    }
+                }
+            }
+        }
+    }
+
+    // Check targets in result order for definite failures / strict Applied anomalies.
+    for (const control::TargetResult& target : result->targets)
+    {
+        const auto ep_it = std::find_if(expected_peers.begin(), expected_peers.end(),
+                                        [&target](const ExpectedPeer& ep) { return ep.name == target.peer; });
+        if (ep_it == expected_peers.end())
+        {
+            continue;
+        }
+        const std::size_t ep_idx = static_cast<std::size_t>(ep_it - expected_peers.begin());
+        if (unique_target[ep_idx] == nullptr)
+        {
+            continue;
+        }
+        const ExpectedPeer& ep = *ep_it;
+        const std::size_t n = ep.write_indices.size();
+
+        if (target.status != control::TargetStatus::Applied)
+        {
+            if (immediate && !control::is_final(target.status))
+            {
+                continue;
+            }
+            out.ok = false;
+            out.independent_failure = detail::is_independent_target_status(target.status);
+            out.failure.write = target.failed_write && *target.failed_write < n
+                                    ? std::optional<std::size_t>(ep.write_indices[*target.failed_write])
+                                    : (n == 1 ? std::optional<std::size_t>(ep.write_indices.front()) : std::nullopt);
+            const std::string which = applied_text_fn(out.failure, target.peer);
+            if (immediate)
+            {
+                out.message = "the write for " + ms_text(write_at) + " ms was not taken by participant '" +
+                              target.peer + "': " + target_status_text(target.status) +
+                              (target.reason.empty() ? "" : " (" + target.reason + ")") + which;
+            }
+            else
+            {
+                out.message = "the write for " + ms_text(write_at) + " ms was not applied by participant '" +
+                              target.peer + "': " + target_status_text(target.status) +
+                              (target.reason.empty() ? "" : " (" + target.reason + ")") +
+                              (control::is_final(target.status)
+                                   ? ""
+                                   : "; at " + ms_text(p) + " ms the result of the ECU's step at or after " +
+                                         ms_text(write_at) + " ms should be there (does the ECU step as --describe says?)") +
+                              which;
+            }
+            return out;
+        }
+
+        // Strict verification of Applied target (in both immediate and final modes).
+        if (!target.applied_writes || *target.applied_writes != n)
+        {
+            out.ok = false;
+            out.independent_failure = true;
+            if (!ep.write_indices.empty())
+            {
+                out.failure.write = ep.write_indices.front();
+            }
+            const std::string rep =
+                target.applied_writes ? std::to_string(*target.applied_writes) : std::string("missing");
+            out.message = "the write for " + ms_text(write_at) + " ms reported Applied by participant '" +
+                          target.peer + "' with applied_writes = " + rep + " (expected " + std::to_string(n) + ")";
+            return out;
+        }
+        if (!target.applied_at)
+        {
+            out.ok = false;
+            out.independent_failure = true;
+            if (!ep.write_indices.empty())
+            {
+                out.failure.write = ep.write_indices.front();
+            }
+            out.message = "the write for " + ms_text(write_at) + " ms was applied by participant '" + target.peer +
+                          "' without an applied_at timestamp (expected " + ms_text(ep.expected_due) + " ms)";
+            return out;
+        }
+        if (*target.applied_at != ep.expected_due)
+        {
+            out.ok = false;
+            out.independent_failure = true;
+            if (!ep.write_indices.empty())
+            {
+                out.failure.write = ep.write_indices.front();
+            }
+            out.message = "the write for " + ms_text(write_at) + " ms was applied by participant '" + target.peer +
+                          "' at " + ms_text(*target.applied_at) + " ms, expected " + ms_text(ep.expected_due) + " ms";
+            return out;
+        }
+        if (target.late)
+        {
+            out.ok = false;
+            out.independent_failure = true;
+            if (!ep.write_indices.empty())
+            {
+                out.failure.write = ep.write_indices.front();
+            }
+            out.message = "the write for " + ms_text(write_at) + " ms was reported both Applied and late by participant '" +
+                          target.peer + "'";
+            return out;
+        }
+        out.max_applied_at = std::max(out.max_applied_at, *target.applied_at);
+    }
+
+    // Structural anomalies: duplicate peer, unexpected peer, or missing expected peer.
+    if (first_duplicate_peer)
+    {
+        out.ok = false;
+        out.independent_failure = true;
+        const ExpectedPeer& ep = expected_peers[*first_duplicate_peer];
+        if (!ep.write_indices.empty())
+        {
+            out.failure.write = ep.write_indices.front();
+        }
+        out.message = "the write for " + ms_text(write_at) + " ms returned duplicate target results for participant '" +
+                      ep.name + "'";
+        return out;
+    }
+    if (first_unexpected_peer)
+    {
+        out.ok = false;
+        out.independent_failure = true;
+        out.message = "the write for " + ms_text(write_at) + " ms returned unexpected target participant '" +
+                      *first_unexpected_peer + "'";
+        return out;
+    }
+    for (std::size_t ep_idx = 0; ep_idx < expected_peers.size(); ++ep_idx)
+    {
+        if (peer_counts[ep_idx] == 0)
+        {
+            out.ok = false;
+            out.independent_failure = true;
+            const ExpectedPeer& ep = expected_peers[ep_idx];
+            if (!ep.write_indices.empty())
+            {
+                out.failure.write = ep.write_indices.front();
+            }
+            out.message = "the write for " + ms_text(write_at) + " ms is missing target result for participant '" +
+                          ep.name + "'";
+            return out;
+        }
+    }
+
+    return out;
+}
+
 } // namespace
 
 SimTime ScenarioEngine::judge_time(const std::vector<ScenarioWrite>& writes, SimTime at) const
@@ -92,9 +531,9 @@ SimTime ScenarioEngine::judge_time(const std::vector<ScenarioWrite>& writes, Sim
         if (step > SimDuration::zero())
         {
             // The ECU's first step at or after `at` applies it; its result is there at the
-            // controller's first step after that one.
-            const std::int64_t applied = (to_ns(at) + step.count() - 1) / step.count() * step.count();
-            latest = std::max(latest, next_tick_after(SimTime{} + SimDuration(applied)));
+            // controller's first step after that one (overflow-safe).
+            const SimTime applied = variable_applied_step(at, w.variable);
+            latest = std::max(latest, next_tick_after(applied));
         }
     }
     return latest;
@@ -191,8 +630,13 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
                 const std::string base_str = std::to_string(*placed->exact_base);
                 const std::string reason =
                     "base " + base_str + " is outside the supported integer waveform range (-2147483648 to 2147483647)";
+                if (!taken_at_once(unchecked))
+                {
+                    return false;
+                }
+                independent_failure_established_ = true;
                 return fail_step_write(
-                    unchecked, write.step, write.at, motion.motion.variable, reason,
+                    sent_.size(), write.step, write.at, motion.motion.variable, reason,
                     "the " + kind + " of " + v.text + " at " + ms_text(write.at) + " ms cannot start from base " +
                         base_str +
                         ": outside the supported integer waveform range (-2147483648 to 2147483647); command not sent "
@@ -205,15 +649,28 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
                 const std::string from_where = placed->source == detail::BaseSource::Sample ? "ECU sample" : "line";
                 const std::string expected_type = v.type == control::ValueType::Enum ? "enum" : "integer";
                 const std::string reason = "inherited base from " + from_where + " has the wrong type for " + expected_type;
+                if (!taken_at_once(unchecked))
+                {
+                    return false;
+                }
+                independent_failure_established_ = true;
                 return fail_step_write(
-                    unchecked, write.step, write.at, motion.motion.variable, reason,
+                    sent_.size(), write.step, write.at, motion.motion.variable, reason,
                     "the " + kind + " of " + v.text + " at " + ms_text(write.at) + " ms cannot start: " + reason +
                         "; command not sent (" + motion.motion.hint + ")");
             }
             const Variable& var = variables_[motion.motion.variable];
             const std::string& peer = scenario_.participants[v.participant].name;
+            if (!taken_at_once(unchecked))
+            {
+                return false;
+            }
+            if (!var.disconnected_at)
+            {
+                independent_failure_established_ = true;
+            }
             return fail_step_write(
-                unchecked, write.step, write.at, motion.motion.variable,
+                sent_.size(), write.step, write.at, motion.motion.variable,
                 var.disconnected_at
                     ? "participant '" + peer + "' disconnected at " + ms_text(*var.disconnected_at) + " ms"
                     : std::string("no value to start from"),
@@ -399,11 +856,17 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
         }
         if (!write.grid)
         {
-            return fail_step_write(unchecked, write.step, write.at, w.variable, std::move(reason), std::move(message),
-                                   std::move(failed_value));
+            if (!taken_at_once(unchecked))
+            {
+                return false;
+            }
+            independent_failure_established_ = true;
+            return fail_step_write(sent_.size(), write.step, write.at, w.variable, std::move(reason),
+                                   std::move(message), std::move(failed_value));
         }
         if (taken_at_once(unchecked))
         {
+            independent_failure_established_ = true;
             TimelineFailure failure;
             failure.writes.push_back(TimelineFailedWrite{w.variable, write.at, std::move(failed_value), std::nullopt,
                                                          false, std::move(reason)});
@@ -424,13 +887,34 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
                                  : std::nullopt);
     }
     write.ticket = port_.write(std::move(out), write.at);
+    if (!write.grid && write.step < run_.steps.size())
+    {
+        run_.steps[write.step].issued = true;
+    }
     write.judge = judge_time(write.writes, write.at);
     // Refused by the hub (no link, an unknown variable, no room): known now, without waiting.
     // Nothing more goes out; the writes before it come first (taken_at_once()).
     const auto result = port_.result(write.ticket);
-    const bool refused = result && std::any_of(result->targets.begin(), result->targets.end(), [](const control::TargetResult& t) {
-                             return control::is_final(t.status) && t.status != control::TargetStatus::Applied;
-                         });
+    const bool is_parallel = !write.grid && write.step < run_.steps.size() && run_.steps[write.step].parallel.active();
+    bool refused = false;
+    if (result)
+    {
+        if (is_parallel)
+        {
+            const ParallelWriteCheck check = verify_parallel_write(
+                scenario_, write.writes, write.sent, write.at, write.ticket,
+                [this](SimTime at, std::size_t var) { return variable_applied_step(at, var); }, result, now_,
+                /*immediate=*/true,
+                [this](const TimelineFailure& f, const std::string& peer) { return applied_text(f, peer); });
+            refused = !check.ok;
+        }
+        else
+        {
+            refused = std::any_of(result->targets.begin(), result->targets.end(), [](const control::TargetResult& t) {
+                return control::is_final(t.status) && t.status != control::TargetStatus::Applied;
+            });
+        }
+    }
     sent_.push_back(std::move(write));
     return !refused || taken_at_once(unchecked);
 }
@@ -445,9 +929,11 @@ bool ScenarioEngine::taken_at_once(std::size_t from)
     for (std::size_t i = from; i < sent_.size(); ++i)
     {
         const Write& write = sent_[i];
+        const std::size_t step_idx = write.step;
+        const SimTime write_at = write.at;
         if (!write.grid)
         {
-            started(write.step);
+            started(step_idx);
         }
         if (write.writes.empty())
         {
@@ -455,9 +941,29 @@ bool ScenarioEngine::taken_at_once(std::size_t from)
         }
         // Refused at once (the agent's check, no room, no link): no need to wait for the step.
         const auto result = port_.result(write.ticket);
+        const bool is_parallel = !write.grid && step_idx < run_.steps.size() && run_.steps[step_idx].parallel.active();
+        if (is_parallel)
+        {
+            ParallelWriteCheck check = verify_parallel_write(
+                scenario_, write.writes, write.sent, write_at, write.ticket,
+                [this](SimTime at, std::size_t var) { return variable_applied_step(at, var); }, result, now_,
+                /*immediate=*/true,
+                [this](const TimelineFailure& f, const std::string& peer) { return applied_text(f, peer); });
+            if (!check.ok)
+            {
+                if (check.independent_failure)
+                {
+                    independent_failure_established_ = true;
+                }
+                fail(step_idx, write_at, "scenario-write", std::move(check.message), std::move(check.failure));
+                return false;
+            }
+            continue;
+        }
         if (!result)
         {
             // (Cannot happen: as judge().)
+            independent_failure_established_ = true;
             if (write.grid)
             {
                 control::TargetResult lost;
@@ -468,18 +974,21 @@ bool ScenarioEngine::taken_at_once(std::size_t from)
             }
             else
             {
-                fail(write.step, write.at, "scenario-write",
-                     "the result of the write for " + ms_text(write.at) + " ms is not known any more: this is an error of "
+                fail(step_idx, write_at, "scenario-write",
+                     "the result of the write for " + ms_text(write_at) + " ms is not known any more: this is an error of "
                                                                           "vehicle_sil_launch",
                      failed_write(write, nullptr, {}));
             }
-            sent_.erase(sent_.begin() + static_cast<std::ptrdiff_t>(i), sent_.end());
             return false;
         }
         for (const control::TargetResult& target : result->targets)
         {
             if (control::is_final(target.status) && target.status != control::TargetStatus::Applied)
             {
+                if (detail::is_independent_target_status(target.status))
+                {
+                    independent_failure_established_ = true;
+                }
                 if (write.grid)
                 {
                     fail_grid(write, &*result, target, "did not take");
@@ -488,14 +997,12 @@ bool ScenarioEngine::taken_at_once(std::size_t from)
                 {
                     TimelineFailure failure = failed_write(write, &*result, target);
                     const std::string which = applied_text(failure, target.peer); // before `failure` is moved from
-                    fail(write.step, write.at, "scenario-write",
-                         "the write for " + ms_text(write.at) + " ms was not taken by participant '" + target.peer +
+                    fail(step_idx, write_at, "scenario-write",
+                         "the write for " + ms_text(write_at) + " ms was not taken by participant '" + target.peer +
                              "': " + target_status_text(target.status) +
                              (target.reason.empty() ? "" : " (" + target.reason + ")") + which,
                          std::move(failure));
                 }
-                // This write and the ones after it are not judged: as if they had not been made.
-                sent_.erase(sent_.begin() + static_cast<std::ptrdiff_t>(i), sent_.end());
                 return false;
             }
         }
@@ -509,6 +1016,7 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
     // Cannot happen: a write's time is always after the step of the controller that issues it,
     // and tick() is called at every step.
     const auto missed = [&](std::size_t step, SimTime at) {
+        independent_failure_established_ = true;
         fail(step, at, "scenario-write",
              "the write for " + ms_text(at) + " ms was not sent in time (the launcher stood at " + ms_text(now_) +
                  " ms already): this is an error of vehicle_sil_launch");
@@ -924,8 +1432,8 @@ SimTime ScenarioEngine::applied_step(const Write& write) const
     for (const ScenarioWrite& w : write.writes)
     {
         const SimDuration step = step_of(w.variable);
-        const std::int64_t applied = (to_ns(write.at) + step.count() - 1) / step.count() * step.count();
-        latest = std::max(latest, SimTime{} + SimDuration(applied));
+        const std::int64_t rem = to_ns(write.at) % step.count();
+        latest = std::max(latest, write.at + SimDuration(rem == 0 ? 0 : step.count() - rem));
     }
     return latest;
 }
@@ -936,8 +1444,12 @@ bool ScenarioEngine::can_settle_at(SimTime p) const
     {
         return false;
     }
+    if (max_parallel_join_ && p < *max_parallel_join_)
+    {
+        return false;
+    }
     if (!to_send_.empty() || !watches_.empty() || !can_watches_.empty() || !base_.has_value() ||
-        next_ != scenario_.steps.size() || sent_.empty())
+        active_group_.has_value() || next_ != scenario_.steps.size() || sent_.empty())
     {
         return false;
     }
@@ -997,8 +1509,36 @@ void ScenarioEngine::judge_write(const Write& write, const std::optional<control
         }
         return;
     }
+    const bool is_parallel = !write.grid && write.step < run_.steps.size() && run_.steps[write.step].parallel.active();
+    if (is_parallel)
+    {
+        ParallelWriteCheck check = verify_parallel_write(
+            scenario_, write.writes, write.sent, write.at, write.ticket,
+            [this](SimTime at, std::size_t var) { return variable_applied_step(at, var); }, result, p,
+            /*immediate=*/false,
+            [this](const TimelineFailure& f, const std::string& peer) { return applied_text(f, peer); });
+        if (!check.ok)
+        {
+            if (check.independent_failure)
+            {
+                independent_failure_established_ = true;
+            }
+            fail(write.step, write.at, "scenario-write", std::move(check.message), std::move(check.failure));
+            return;
+        }
+        step_applied_[write.step] =
+            step_applied_[write.step] ? std::max(*step_applied_[write.step], check.max_applied_at) : check.max_applied_at;
+        if (--open_writes_[write.step] == 0)
+        {
+            const ScenarioStepRun& step = run_.steps[write.step];
+            pass(write.step, step.kind == StepKind::Ramp || step.kind == StepKind::Wave ? *step.end : *step_applied_[write.step],
+                 *step.end);
+        }
+        return;
+    }
     if (!result)
     {
+        independent_failure_established_ = true;
         if (write.grid)
         {
             // (Cannot happen. Said of the participant of its first write.)
@@ -1020,6 +1560,10 @@ void ScenarioEngine::judge_write(const Write& write, const std::optional<control
     {
         if (target.status != control::TargetStatus::Applied && write.grid)
         {
+            if (detail::is_independent_target_status(target.status))
+            {
+                independent_failure_established_ = true;
+            }
             fail_grid(write, &*result, target, "did not apply",
                       control::is_final(target.status)
                           ? std::string{}
@@ -1028,6 +1572,10 @@ void ScenarioEngine::judge_write(const Write& write, const std::optional<control
         }
         if (target.status != control::TargetStatus::Applied)
         {
+            if (detail::is_independent_target_status(target.status))
+            {
+                independent_failure_established_ = true;
+            }
             TimelineFailure failure = failed_write(write, &*result, target);
             const std::string which = applied_text(failure, target.peer); // before `failure` is moved from
             fail(write.step, write.at, "scenario-write",

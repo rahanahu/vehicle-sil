@@ -554,7 +554,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                     {
                         close(watches_[i], t);
                     }
-                    issue();
+                    issue(now_ + tick_);
                 }
             }
         }
@@ -571,12 +571,12 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                     watches_[i].opened = true;
                     started(watches_[i].step);
                     evaluate(watches_[i], t);
-                    issue();
+                    issue(now_ + tick_);
                 }
                 else if (watches_[i].opened && watches_[i].until == t)
                 {
                     close(watches_[i], t);
-                    issue();
+                    issue(now_ + tick_);
                 }
             }
         }
@@ -605,7 +605,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                     evaluate_can_observation(can_watches_[i], obs);
                     if (phase_ == Phase::Running)
                     {
-                        issue();
+                        issue(now_ + tick_);
                     }
                 }
             }
@@ -619,7 +619,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary)
                 close_can_watch(can_watches_[i], t);
                 if (phase_ == Phase::Running)
                 {
-                    issue();
+                    issue(now_ + tick_);
                 }
             }
         }

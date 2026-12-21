@@ -63,10 +63,119 @@ std::size_t failed_line_for(const ScenarioStep& def, const TimelineFailure& fail
 
 } // namespace
 
-void ScenarioEngine::issue(std::optional<SimTime> /*window_end*/)
+void ScenarioEngine::issue(std::optional<SimTime> window_end)
 {
     while (phase_ == Phase::Running && base_ && next_ < scenario_.steps.size())
     {
+        if (!active_group_ && !scenario_.parallel_groups.empty())
+        {
+            if (const auto gi = scenario_.parallel_group_index(next_);
+                gi && next_ == scenario_.parallel_groups[*gi].first_step)
+            {
+                const ScenarioParallelGroup& grp = scenario_.parallel_groups[*gi];
+                std::optional<std::int64_t> group_start_ns;
+                if (grp.at_ms)
+                {
+                    const auto rel_ns = parallel_conflict::checked_mul(*grp.at_ms, kNanosPerMilli);
+                    group_start_ns = rel_ns ? parallel_conflict::checked_add(to_ns(origin_), *rel_ns) : std::nullopt;
+                }
+                else
+                {
+                    const auto rel_ns = parallel_conflict::checked_mul(grp.after_ms, kNanosPerMilli);
+                    group_start_ns = rel_ns ? parallel_conflict::checked_add(to_ns(*base_), *rel_ns) : std::nullopt;
+                }
+                const auto fail_group_overflow = [&]() {
+                    run_.code = "scenario-time-overflow";
+                    run_.message = "parallel group at line " + std::to_string(grp.line) +
+                                   " exceeds maximum virtual time (" + std::to_string(config::kMaxMillis) + " ms)";
+                    run_.failed_file = grp.file;
+                    run_.failed_line = grp.line;
+                    run_.failed_name = grp.name;
+                    run_.failed_call_stack = grp.call_stack;
+                    run_.failed_at = now_;
+                    if (*gi < run_.parallel_groups.size())
+                    {
+                        run_.parallel_groups[*gi].status = StepStatus::Failed;
+                    }
+                    independent_failure_established_ = true;
+                    finish(ScenarioStatus::Failed);
+                };
+                if (!group_start_ns)
+                {
+                    fail_group_overflow();
+                    return;
+                }
+                const SimTime G = SimTime{} + SimDuration(*group_start_ns);
+                if (window_end && G > *window_end)
+                {
+                    break;
+                }
+                if (stop_at_ && G >= *stop_at_)
+                {
+                    break;
+                }
+                if (!detail::parallel_group_fits_within_max_time(scenario_, grp, *group_start_ns, tick_))
+                {
+                    fail_group_overflow();
+                    return;
+                }
+                const SimTime join = SimTime{} + SimDuration(*group_start_ns + grp.length_ms * kNanosPerMilli);
+                active_group_ = *gi;
+                active_group_origin_ = G;
+                active_group_join_ = join;
+                if (*gi < run_.parallel_groups.size())
+                {
+                    run_.parallel_groups[*gi].origin = G;
+                    run_.parallel_groups[*gi].join = join;
+                }
+                max_parallel_join_ = max_parallel_join_ ? std::max(*max_parallel_join_, join) : join;
+            }
+        }
+        if (active_group_)
+        {
+            const ScenarioParallelGroup& grp = scenario_.parallel_groups[*active_group_];
+            const std::size_t group_end = grp.first_step + grp.step_count;
+            while (phase_ == Phase::Running && next_ < group_end)
+            {
+                const std::size_t row = next_ - grp.first_step;
+                if (row >= grp.start_order.size())
+                {
+                    next_ = group_end;
+                    break;
+                }
+                const ParallelStartEntry& entry = grp.start_order[row];
+                const SimTime leaf_time = active_group_origin_ + std::chrono::milliseconds(entry.offset_ms);
+                if (window_end && leaf_time > *window_end)
+                {
+                    return;
+                }
+                if (stop_at_ && leaf_time >= *stop_at_)
+                {
+                    return;
+                }
+                ++next_;
+                issue_step(entry.leaf_index, leaf_time, /*update_base=*/false);
+            }
+            if (phase_ != Phase::Running)
+            {
+                return;
+            }
+            if (next_ == group_end)
+            {
+                base_ = active_group_join_;
+                max_parallel_join_ =
+                    max_parallel_join_ ? std::max(*max_parallel_join_, active_group_join_) : active_group_join_;
+                active_group_.reset();
+                if (done_ == run_.steps.size() && next_ == scenario_.steps.size() &&
+                    (!max_parallel_join_ || std::max(now_, origin_) >= *max_parallel_join_) &&
+                    (!end_ms_ || (std::max(now_, origin_) >= *end_ms_ && sent_.empty())))
+                {
+                    finish(ScenarioStatus::Passed);
+                    return;
+                }
+            }
+            continue;
+        }
         const std::size_t index = next_;
         const ScenarioStep& step = scenario_.steps[index];
         const SimTime time =
@@ -76,8 +185,13 @@ void ScenarioEngine::issue(std::optional<SimTime> /*window_end*/)
             // Later relative steps depend on this step; they must not use the previous base.
             // A suffix of steps already known to be skipped has no work and does not extend a
             // scenario past its last actual step, even if its nominal time is beyond the stop.
+            // Parallel groups retain their planned join G + L and are not fast-forwarded past stop.
+            const bool has_later_parallel = std::any_of(
+                scenario_.parallel_groups.begin(), scenario_.parallel_groups.end(),
+                [this](const ScenarioParallelGroup& grp) { return grp.first_step >= next_; });
             const auto first = scenario_.steps.begin() + static_cast<std::ptrdiff_t>(next_);
-            if (std::all_of(first, scenario_.steps.end(), [](const ScenarioStep& s) { return !s.skipped.empty(); }))
+            if (!has_later_parallel &&
+                std::all_of(first, scenario_.steps.end(), [](const ScenarioStep& s) { return !s.skipped.empty(); }))
             {
                 // Use the normal skipped path: it records nominal start/end and notifies the
                 // observer, without waiting for these steps to occur in the simulation.
@@ -212,6 +326,10 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
                     }
                 }
             }
+            if (!variables_[v].peer_disconnected_at_bind)
+            {
+                independent_failure_established_ = true;
+            }
             fail(index, time, writes ? "scenario-write" : "scenario-failed",
                  scenario_.variables[v].text + " cannot be " + (writes ? "written" : "read") + ": " + variables_[v].problem,
                  std::move(failure));
@@ -221,7 +339,7 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
     return false;
 }
 
-void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_base*/)
+void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_base)
 {
     const ScenarioStep& step = scenario_.steps[index];
     run_.steps[index].start = time;
@@ -231,13 +349,18 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_b
         // next step counts from there, as in a configuration where the step runs. No `at`: it
         // was decided before the run, not at a time of the simulation.
         run_.steps[index].end = time + std::chrono::milliseconds(step.skipped_ms);
-        base_ = run_.steps[index].end;
+        if (update_base)
+        {
+            base_ = run_.steps[index].end;
+        }
         ++done_;
         if (on_step_)
         {
             on_step_(run_.steps[index]);
         }
-        if (done_ == run_.steps.size() && (!end_ms_ || (std::max(now_, origin_) >= *end_ms_ && sent_.empty())))
+        if (done_ == run_.steps.size() && !active_group_ &&
+            (!max_parallel_join_ || std::max(now_, origin_) >= *max_parallel_join_) &&
+            (!end_ms_ || (std::max(now_, origin_) >= *end_ms_ && sent_.empty())))
         {
             finish(ScenarioStatus::Passed);
         }
@@ -278,7 +401,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_b
             to_send_.push_back(std::move(g));
         }
         run_.steps[index].end = time;
-        base_ = time;
+        if (update_base)
+        {
+            base_ = time;
+        }
         break;
     }
     case StepKind::Dither:
@@ -308,7 +434,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_b
             to_send_.push_back(std::move(g));
         }
         run_.steps[index].end = time;
-        base_ = time;
+        if (update_base)
+        {
+            base_ = time;
+        }
         break;
     }
     case StepKind::Ramp:
@@ -328,13 +457,16 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_b
             {
                 motion.period = tick_;
             }
-            // One write per period before the end, and the last one at the end.
+            // One write per period before the end, and the last one at the end (overflow-safe).
             const std::int64_t over = r.length_ms * kNanosPerMilli;
-            open_writes_[index] += static_cast<std::size_t>((over + motion.period.count() - 1) / motion.period.count()) + 1;
-            // The ECU's first step at or after the end applies the end value.
+            const std::int64_t period_ns = motion.period.count();
+            const std::int64_t over_steps = over / period_ns + (over % period_ns == 0 ? 0 : 1);
+            open_writes_[index] += static_cast<std::size_t>(over_steps) + 1;
+            // The ECU's first step at or after the end applies the end value (overflow-safe).
             const std::int64_t end = to_ns(time) + over;
-            lastApplied = std::max(lastApplied, SimTime{} + SimDuration((end + motion.period.count() - 1) / motion.period.count() *
-                                                                        motion.period.count()));
+            const std::int64_t end_rem = end % period_ns;
+            const std::int64_t reflected = end + (end_rem == 0 ? 0 : period_ns - end_rem);
+            lastApplied = std::max(lastApplied, SimTime{} + SimDuration(reflected));
             const std::size_t motion_index = motions_.size();
             motions_.push_back(std::move(motion));
             lines_->placed.emplace_back();
@@ -342,7 +474,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_b
             longest = std::max(longest, r.length_ms);
         }
         run_.steps[index].end = time + std::chrono::milliseconds(longest);
-        base_ = run_.steps[index].end;
+        if (update_base)
+        {
+            base_ = run_.steps[index].end;
+        }
         if (!step.conditions.empty())
         {
             // The expect beside it: true at every sample from T up to the step that applies the
@@ -372,19 +507,28 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_b
         if (step.within_ms)
         {
             watch.until = time + std::chrono::milliseconds(*step.within_ms);
-            base_.reset(); // known when it becomes true
+            if (update_base)
+            {
+                base_.reset(); // known when it becomes true
+            }
         }
         else if (step.hold_for_ms)
         {
             watch.until = time + std::chrono::milliseconds(*step.hold_for_ms);
             watch.hold = true;
             run_.steps[index].end = *watch.until;
-            base_ = *watch.until;
+            if (update_base)
+            {
+                base_ = *watch.until;
+            }
         }
         else
         {
             run_.steps[index].end = time;
-            base_ = time;
+            if (update_base)
+            {
+                base_ = time;
+            }
         }
         watches_.push_back(watch);
         if (record_ != nullptr)
@@ -400,7 +544,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool /*update_b
         watch.step = index;
         watch.from = time;
         watch.until = time + std::chrono::milliseconds(step.within_ms.value_or(0));
-        base_.reset(); // known when a matching message satisfies the expectation
+        if (update_base)
+        {
+            base_.reset(); // known when a matching message satisfies the expectation
+        }
         can_watches_.push_back(std::move(watch));
         if (record_ != nullptr)
         {
@@ -436,7 +583,9 @@ void ScenarioEngine::pass(std::size_t index, SimTime at, SimTime end)
     {
         on_step_(step);
     }
-    if (done_ == run_.steps.size() && (!end_ms_ || (now_ >= *end_ms_ && sent_.empty())))
+    if (done_ == run_.steps.size() && !active_group_ &&
+        (!max_parallel_join_ || now_ >= *max_parallel_join_) &&
+        (!end_ms_ || (now_ >= *end_ms_ && sent_.empty())))
     {
         finish(ScenarioStatus::Passed);
     }
@@ -468,6 +617,10 @@ void ScenarioEngine::fail(std::size_t index, SimTime at, std::string code, std::
     {
         on_step_(step);
     }
+    if (allow_tail)
+    {
+        independent_failure_established_ = true;
+    }
     if (allow_tail && record_ != nullptr && record_after_fail_.has_value())
     {
         begin_failing_tail(at);
@@ -481,6 +634,7 @@ void ScenarioEngine::finish(ScenarioStatus status)
     phase_ = Phase::Over;
     run_.status = status;
     detail::finalize_open_steps(run_);
+    detail::finalize_parallel_groups(run_, scenario_, std::max(now_, origin_));
     if (record_ != nullptr && !record_closed_)
     {
         // Not looked at, and nothing is decided by them any more: for the record (close_record()).
@@ -516,6 +670,16 @@ void ScenarioEngine::finish(ScenarioStatus status)
             }
         }
     }
+    to_send_.clear();
+    motions_.clear();
+    lines_->placed.clear();
+    lines_->active_motions.clear();
+    sent_.clear();
+    watches_.clear();
+    can_watches_.clear();
+    can_observations_.clear();
+    base_.reset();
+    active_group_.reset();
     samples_.clear();
     samples_.resize(scenario_.participants.size());
     availabilities_.clear();
@@ -524,8 +688,6 @@ void ScenarioEngine::finish(ScenarioStatus status)
     disconnects_.resize(scenario_.participants.size());
     extra_samples_.clear();
     extra_samples_.resize(extra_participants_.size());
-    can_observations_.clear();
-    can_watches_.clear();
 }
 
 } // namespace vehicle_sil::scenario

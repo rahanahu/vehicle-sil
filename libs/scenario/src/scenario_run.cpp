@@ -133,6 +133,23 @@ ScenarioRun scenario_not_run(const Scenario& scenario)
         run.inputs = scenario_inputs_text(scenario);
         run.lines = scenario.lines;
     }
+    if (!scenario.parallel_groups.empty())
+    {
+        run.parallel_groups.reserve(scenario.parallel_groups.size());
+        for (std::size_t g = 0; g < scenario.parallel_groups.size(); ++g)
+        {
+            const ScenarioParallelGroup& grp = scenario.parallel_groups[g];
+            ScenarioParallelGroupRun gr;
+            gr.group = g + 1;
+            gr.name = grp.name;
+            gr.file = grp.file;
+            gr.line = grp.line;
+            gr.call_stack = grp.call_stack;
+            gr.status = StepStatus::NotRun;
+            run.parallel_groups.push_back(std::move(gr));
+        }
+    }
+    run.steps.reserve(scenario.steps.size());
     for (std::size_t i = 0; i < scenario.steps.size(); ++i)
     {
         ScenarioStepRun step;
@@ -140,6 +157,7 @@ ScenarioRun scenario_not_run(const Scenario& scenario)
         step.file = scenario.steps[i].file;
         step.line = scenario.steps[i].line;
         step.kind = scenario.steps[i].kind;
+        step.parallel = scenario.parallel_leaf_ref(i);
         step.text = scenario.steps[i].text;
         step.expect_skipped = scenario.steps[i].expect_skipped;
         step.name = scenario.steps[i].name;
@@ -167,34 +185,67 @@ std::int64_t scenario_max_nominal_ms(const Scenario& scenario) noexcept
         }
         return a > kCap - b ? kCap : a + b;
     };
-    std::int64_t max_ms = scenario.end_ms ? std::min(*scenario.end_ms, kCap) : 0;
-    std::int64_t cur_ms = 0;
-    for (const ScenarioStep& step : scenario.steps)
-    {
-        const std::int64_t start_ms = step.at_ms ? std::min(*step.at_ms, kCap) : sat_add(cur_ms, step.after_ms);
-        std::int64_t len_ms = 0;
+    const auto step_length_ms = [](const ScenarioStep& step) noexcept -> std::int64_t {
         if (!step.skipped.empty())
         {
-            len_ms = step.skipped_ms;
+            return step.skipped_ms;
         }
-        else if (step.kind == StepKind::Ramp || step.kind == StepKind::Wave)
+        if (step.kind == StepKind::Ramp || step.kind == StepKind::Wave)
         {
+            std::int64_t len_ms = 0;
             for (const ScenarioMotion& m : step.motions)
             {
                 len_ms = std::max(len_ms, m.length_ms);
             }
+            return len_ms;
         }
-        else if (step.within_ms)
+        if (step.within_ms)
         {
-            len_ms = *step.within_ms;
+            return *step.within_ms;
         }
-        else if (step.hold_for_ms)
+        if (step.hold_for_ms)
         {
-            len_ms = *step.hold_for_ms;
+            return *step.hold_for_ms;
         }
-        const std::int64_t end_ms = sat_add(start_ms, len_ms);
+        return 0;
+    };
+    std::int64_t max_ms = scenario.end_ms ? std::min(*scenario.end_ms, kCap) : 0;
+    std::int64_t cur_ms = 0;
+    std::size_t g = 0;
+    for (std::size_t i = 0; i < scenario.steps.size();)
+    {
+        while (g < scenario.parallel_groups.size() &&
+               scenario.parallel_groups[g].first_step + scenario.parallel_groups[g].step_count <= i)
+        {
+            ++g;
+        }
+        if (g < scenario.parallel_groups.size() && i == scenario.parallel_groups[g].first_step)
+        {
+            const ScenarioParallelGroup& grp = scenario.parallel_groups[g];
+            const std::int64_t group_start =
+                grp.at_ms ? std::min(*grp.at_ms, kCap) : sat_add(cur_ms, grp.after_ms);
+            const std::int64_t group_end = sat_add(group_start, grp.length_ms);
+            max_ms = std::max({max_ms, group_start, group_end});
+            for (const ParallelStartEntry& entry : grp.start_order)
+            {
+                if (entry.leaf_index < scenario.steps.size())
+                {
+                    const std::int64_t leaf_start = sat_add(group_start, entry.offset_ms);
+                    const std::int64_t leaf_end = sat_add(leaf_start, step_length_ms(scenario.steps[entry.leaf_index]));
+                    max_ms = std::max({max_ms, leaf_start, leaf_end});
+                }
+            }
+            cur_ms = group_end;
+            i = grp.first_step + grp.step_count;
+            ++g;
+            continue;
+        }
+        const ScenarioStep& step = scenario.steps[i];
+        const std::int64_t start_ms = step.at_ms ? std::min(*step.at_ms, kCap) : sat_add(cur_ms, step.after_ms);
+        const std::int64_t end_ms = sat_add(start_ms, step_length_ms(step));
         max_ms = std::max({max_ms, start_ms, end_ms});
         cur_ms = end_ms;
+        ++i;
     }
     return max_ms;
 }
@@ -295,17 +346,100 @@ std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int
 bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept
 {
     const std::int64_t origin_ns = to_ns(origin);
-    if (origin_ns < 0)
+    if (origin_ns < 0 || origin_ns > parallel_conflict::kMaxNanos)
     {
         return false;
     }
-    const std::int64_t origin_ms = origin_ns / detail::kNanosPerMilli;
-    if (origin_ms > config::kMaxMillis)
+    if (scenario.end_ms)
     {
-        return false;
+        const auto end_rel_ns = parallel_conflict::checked_mul(*scenario.end_ms, detail::kNanosPerMilli);
+        if (!end_rel_ns || !parallel_conflict::checked_add(origin_ns, *end_rel_ns))
+        {
+            return false;
+        }
     }
-    const std::int64_t max_nominal = scenario_max_nominal_ms(scenario);
-    return max_nominal <= config::kMaxMillis - origin_ms;
+    const auto step_length_ms = [](const ScenarioStep& step) noexcept -> std::int64_t {
+        if (!step.skipped.empty())
+        {
+            return step.skipped_ms;
+        }
+        if (step.kind == StepKind::Ramp || step.kind == StepKind::Wave)
+        {
+            std::int64_t len_ms = 0;
+            for (const ScenarioMotion& m : step.motions)
+            {
+                len_ms = std::max(len_ms, m.length_ms);
+            }
+            return len_ms;
+        }
+        if (step.within_ms)
+        {
+            return *step.within_ms;
+        }
+        if (step.hold_for_ms)
+        {
+            return *step.hold_for_ms;
+        }
+        return 0;
+    };
+    std::int64_t cur_ns = origin_ns;
+    std::size_t g = 0;
+    for (std::size_t i = 0; i < scenario.steps.size();)
+    {
+        while (g < scenario.parallel_groups.size() &&
+               scenario.parallel_groups[g].first_step + scenario.parallel_groups[g].step_count <= i)
+        {
+            ++g;
+        }
+        if (g < scenario.parallel_groups.size() && i == scenario.parallel_groups[g].first_step)
+        {
+            const ScenarioParallelGroup& grp = scenario.parallel_groups[g];
+            std::optional<std::int64_t> group_start_ns;
+            if (grp.at_ms)
+            {
+                const auto rel_ns = parallel_conflict::checked_mul(*grp.at_ms, detail::kNanosPerMilli);
+                group_start_ns = rel_ns ? parallel_conflict::checked_add(origin_ns, *rel_ns) : std::nullopt;
+            }
+            else
+            {
+                const auto rel_ns = parallel_conflict::checked_mul(grp.after_ms, detail::kNanosPerMilli);
+                group_start_ns = rel_ns ? parallel_conflict::checked_add(cur_ns, *rel_ns) : std::nullopt;
+            }
+            if (!group_start_ns || !detail::parallel_group_fits_within_max_time(scenario, grp, *group_start_ns))
+            {
+                return false;
+            }
+            cur_ns = *group_start_ns + grp.length_ms * detail::kNanosPerMilli;
+            i = grp.first_step + grp.step_count;
+            ++g;
+            continue;
+        }
+        const ScenarioStep& step = scenario.steps[i];
+        std::optional<std::int64_t> step_start_ns;
+        if (step.at_ms)
+        {
+            const auto rel_ns = parallel_conflict::checked_mul(*step.at_ms, detail::kNanosPerMilli);
+            step_start_ns = rel_ns ? parallel_conflict::checked_add(origin_ns, *rel_ns) : std::nullopt;
+        }
+        else
+        {
+            const auto rel_ns = parallel_conflict::checked_mul(step.after_ms, detail::kNanosPerMilli);
+            step_start_ns = rel_ns ? parallel_conflict::checked_add(cur_ns, *rel_ns) : std::nullopt;
+        }
+        if (!step_start_ns || !detail::step_fits_within_max_time(scenario, step, *step_start_ns))
+        {
+            return false;
+        }
+        const auto len_ns = parallel_conflict::checked_mul(step_length_ms(step), detail::kNanosPerMilli);
+        const auto step_end_ns = len_ns ? parallel_conflict::checked_add(*step_start_ns, *len_ns) : std::nullopt;
+        if (!step_end_ns)
+        {
+            return false;
+        }
+        cur_ns = *step_end_ns;
+        ++i;
+    }
+    return true;
 }
 
 ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, ScenarioPort& port, OnStep on_step,
@@ -325,7 +459,66 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
     }
     run_ = scenario_not_run(scenario);
     variables_.resize(scenario.variables.size());
-    participants_read_ = participants_read(scenario);
+    if (scenario.parallel_groups.empty())
+    {
+        participants_read_ = participants_read(scenario);
+    }
+    else
+    {
+        participants_read_.assign(scenario.participants.size(), false);
+        std::vector<bool> put(scenario.variables.size(), false);
+        const auto reads = [&](std::size_t variable) {
+            if (variable < scenario.variables.size())
+            {
+                const std::size_t p = scenario.variables[variable].participant;
+                if (p < participants_read_.size())
+                {
+                    participants_read_[p] = true;
+                }
+            }
+        };
+        for (const std::size_t idx : scenario.execution_step_order())
+        {
+            const ScenarioStep& step = scenario.steps[idx];
+            if (!step.skipped.empty())
+            {
+                continue;
+            }
+            for (const ScenarioCondition& condition : step.conditions)
+            {
+                reads(condition.variable);
+                for (const ScenarioComparison& comparison : condition.all)
+                {
+                    if (comparison.rhs_variable)
+                    {
+                        reads(*comparison.rhs_variable);
+                    }
+                }
+            }
+            for (const ScenarioMotion& motion : step.motions)
+            {
+                if (!motion.base && motion.shape && motion.shape->uses_base() && motion.variable < put.size() &&
+                    !put[motion.variable])
+                {
+                    reads(motion.variable);
+                }
+            }
+            for (const ScenarioWrite& write : step.writes)
+            {
+                if (write.variable < put.size())
+                {
+                    put[write.variable] = true;
+                }
+            }
+            for (const ScenarioMotion& motion : step.motions)
+            {
+                if (motion.variable < put.size())
+                {
+                    put[motion.variable] = true;
+                }
+            }
+        }
+    }
     any_read_ = std::any_of(participants_read_.begin(), participants_read_.end(), [](bool r) { return r; });
     uses_availability_ = scenario.uses_availability();
     samples_.resize(scenario.participants.size());
@@ -474,7 +667,7 @@ void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
         }
         return;
     }
-    issue();
+    issue(origin_);
     if (phase_ == Phase::Running)
     {
         submit(SimTime{} - SimDuration(1), SimTime{}, true);
@@ -539,7 +732,7 @@ void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
         }
         return;
     }
-    issue();
+    issue(p + tick_);
     if (phase_ == Phase::Running)
     {
         submit(p, p + tick_, false);
@@ -635,13 +828,20 @@ bool ScenarioEngine::tick(SimTime p)
     {
         observe_extra(p);
     }
+    if (phase_ == Phase::Running)
+    {
+        issue(p + tick_);
+    }
     if (phase_ == Phase::Running && can_settle_at(p))
     {
         settle_at(p);
     }
-    if (phase_ == Phase::Running && end_ms_ && p >= *end_ms_ && done_ == run_.steps.size() && sent_.empty() && to_send_.empty() &&
-        watches_.empty() && can_watches_.empty() && base_.has_value() && next_ == scenario_.steps.size() &&
-        lines_->active_motions.empty())
+    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_) &&
+        (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
+        (!max_parallel_join_ || p >= *max_parallel_join_) &&
+        done_ == run_.steps.size() && to_send_.empty() &&
+        watches_.empty() && can_watches_.empty() && base_.has_value() && !active_group_.has_value() &&
+        next_ == scenario_.steps.size() && lines_->active_motions.empty())
     {
         finish(ScenarioStatus::Passed);
     }
@@ -702,9 +902,10 @@ void ScenarioEngine::stopped_at(SimTime p)
     }
     if (phase_ == Phase::Running)
     {
-        if (done_ == run_.steps.size() && (!end_ms_ || p >= *end_ms_) && sent_.empty() && to_send_.empty() &&
-            watches_.empty() && can_watches_.empty() && base_.has_value() && next_ == scenario_.steps.size() &&
-            lines_->active_motions.empty())
+        if (done_ == run_.steps.size() && (!end_ms_ || p >= *end_ms_) &&
+            (!max_parallel_join_ || p >= *max_parallel_join_) && sent_.empty() && to_send_.empty() &&
+            watches_.empty() && can_watches_.empty() && base_.has_value() && !active_group_.has_value() &&
+            next_ == scenario_.steps.size() && lines_->active_motions.empty())
         {
             finish(ScenarioStatus::Passed);
         }
@@ -736,7 +937,8 @@ void ScenarioEngine::cut_short()
 
 void ScenarioEngine::superseded()
 {
-    if (!begun_ || run_.status == ScenarioStatus::Passed || tail_entered_)
+    if (!begun_ || run_.status == ScenarioStatus::Passed || tail_entered_ ||
+        (!scenario_.parallel_groups.empty() && independent_failure_established_))
     {
         return;
     }
@@ -751,6 +953,13 @@ void ScenarioEngine::superseded()
             step.message.clear();
             step.failure.reset();
             step.can_evidence.reset();
+        }
+    }
+    for (ScenarioParallelGroupRun& gr : run_.parallel_groups)
+    {
+        if (gr.status == StepStatus::Failed)
+        {
+            gr.status = StepStatus::NotRun;
         }
     }
     run_.over_at.reset();

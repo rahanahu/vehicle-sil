@@ -87,8 +87,8 @@ StepFailure describe_failure(const Scenario& scenario, const ScenarioStep& step,
     out.writes.reserve(failure.writes.size());
     for (const TimelineFailedWrite& fw : failure.writes)
     {
-        out.writes.push_back(
-            StepFailedWrite{scenario.variables[fw.variable].text, fw.at, fw.value, fw.applied, fw.reason});
+        out.writes.push_back(StepFailedWrite{scenario.variables[fw.variable].text, fw.at, fw.value, fw.applied,
+                                             fw.reason, fw.expected_apply_at, fw.actual_apply_at});
     }
     return out;
 }

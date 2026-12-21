@@ -36,6 +36,7 @@ void ScenarioEngine::begin_failing_tail(SimTime at)
     tail_last_seen_ = at;
 
     detail::finalize_open_steps(run_);
+    detail::finalize_parallel_groups(run_, scenario_, std::max(now_, origin_));
     // Suppress all further scenario writes, motions, dithers, and condition evaluations.
     to_send_.clear();
     motions_.clear();
@@ -46,6 +47,7 @@ void ScenarioEngine::begin_failing_tail(SimTime at)
     can_watches_.clear();
     can_observations_.clear();
     base_.reset();
+    active_group_.reset();
 }
 
 void ScenarioEngine::finish_failing_tail(SimTime to)
