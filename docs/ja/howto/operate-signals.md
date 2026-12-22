@@ -106,21 +106,18 @@ build/linux-gcc-control/tools/launch/vehicle_sil_launch version --json | grep co
 ```python
 import sys
 
-from vehicle_sil_control import Control, Launch, ms
+from vehicle_sil_control import Launch, ms
 
 launcher, config = sys.argv[1], sys.argv[2]                   # vehicle_sil_launch and simulation.yaml
 
 # Starts "vehicle_sil_launch serve --once" with its control server, paused before the first step.
 with Launch(launcher, config, start_paused=True) as launch:
-    with Control(launch.address) as c:
-        c.sim.wait_paused()                                   # every ECU stands still at 0 ms
-        seq = c.write({"Engine": {"engine.throttle": 50.0}})  # participant name, then variable name
-        c.wait(seq, until="queued")                           # the ECU has received the write
-
-        c.sim.step(ms(500))                                   # run 500 ms, then pause again
-        now = c.sim.wait_paused().now
-        values = c.values("Engine").values                    # the values the ECU sent last
-        print(f"at {now.ms:g} ms: engine.throttle = {values['engine.throttle']}, "
+    with launch.control() as c:
+        op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(500))  # apply and run 500 ms
+        assert op.target("Engine").applied_at == ms(0)        # applied in the step at 0 ms
+        snap = c.snapshot(["Engine"])                         # time and values at the pause
+        values = snap.values["Engine"].values
+        print(f"at {snap.time.now.ms:g} ms: engine.throttle = {values['engine.throttle']}, "
               f"engine.speed = {values['engine.speed']}")
 ```
 
@@ -137,20 +134,17 @@ uv run python examples/launch_control/write_and_read.py \
 at 500 ms: engine.throttle = 50.0, engine.speed = 1800
 ```
 
-回転数は 0 から 10 ms ごとに 50 rpm ずつ上がり、スロットル 50 % のときの 1800 rpm で一定になっています。`50.0` を `0.0` に変えると `engine.speed = 800` になり、`c.write()` と `c.wait()` の 2 行を消すと `engine.throttle = 20.0, engine.speed = 1200` になります。
+回転数は 0 から 10 ms ごとに 50 rpm ずつ上がり、スロットル 50 % のときの 1800 rpm で一定になっています。`50.0` を `0.0` に変えると `engine.speed = 800` になり、`c.write(...)` を `c.sim.step(ms(500))` に変えて `assert` を消すと `engine.throttle = 20.0, engine.speed = 1200` になります。
 
 スクリプトの各行がすることは、次のとおりです。
 
 | 行 | すること |
 |---|---|
 | `Launch(..., start_paused=True)` | `vehicle_sil_launch serve --once --control 0` を子プロセスとして起動し、`{"command":"run","intent":{"start_paused":true}}` を送ります（`--control 0` は空いているポートを選びます）。 |
-| `launch.address` | `vehicle_sil_launch` が通知した Control Server のアドレスです。 |
-| `Control(launch.address)` | Control Server に gRPC で接続し、`with` を抜けると接続を閉じます。 |
-| `c.sim.wait_paused()` | シミュレーションが一時停止するまで待ち、時間の状態を返します。 |
-| `c.write({"Engine": {"engine.throttle": 50.0}})` | participant 名と変数の名前を指定して書き込み、操作の番号を返します。 |
-| `c.wait(seq, until="queued")` | ECU が書き込みを受信するまで待ちます。 |
-| `c.sim.step(ms(500))` | 仮想時間を 500 ms 進めて、また一時停止します。 |
-| `c.values("Engine").values` | ECU が最後に送信した値を、変数の名前をキーとする dict で返します。 |
+| `launch.control()` | 起動した Run の Control Server に gRPC で接続して Run ID を固定し、時刻 0 の初期保持を確認します（`with` を抜けると接続を閉じます）。 |
+| `c.write(updates=..., step=ms(500))` | `Engine` の `engine.throttle` を書き込み、受付を確認したうえで仮想時間を 500 ms 進めて実停止と適用完了を検証します（失敗時は `WriteError` を送出）。 |
+| `op.target("Engine").applied_at` | `Engine` に値が反映された仮想時刻（最初のステップの `0 ms`。停止時刻の 500 ms とは別）。 |
+| `c.snapshot(["Engine"])` | 停止中の現在時刻（`snap.time.now`）と `Engine` の最新値をまとめて読み出します。 |
 
 外側の `with` を抜けると、シミュレーションを停止して終わります。
 
@@ -162,7 +156,7 @@ at 500 ms: engine.throttle = 50.0, engine.speed = 1800
 | `ImportError: the Control API stubs are missing in ...` | スタブを生成していません。 | 「準備」の `generate` の行を実行します。 |
 | `LaunchError: ... --control needs a vehicle_sil_launch built with the control server` | Control Server なしでビルドした `vehicle_sil_launch` を指定しています。 | `build/linux-gcc-control/` の下のものを指定します。 |
 | `LaunchError: ... the executable engine/vehicle_sil_engine_ecu does not exist` | `examples/ecu_main/simulation.yaml`（ソースの側）を指定しています。 | `build/linux-gcc-control/examples/ecu_main/simulation.yaml` を指定します。 |
-| `AttributeError: 'NoneType' object has no attribute 'values'` | ステップを 1 回も進めていない間は値がなく、`c.values()` が `None` を返します。 | `c.sim.step()` で進めてから読みます。 |
+| `KeyError: 'Engine'` または `AttributeError: 'NoneType' object has no attribute 'values'` | ステップを 1 回も進めていない間は値がなく、`snap.values` に `Engine` が入らない（`c.values()` は `None` を返す）ためです。 | `c.write(..., step=...)` や `c.sim.step()` で進めてから読みます。 |
 
 ## コマンドで 1 つずつ操作する
 
@@ -234,7 +228,7 @@ engine.throttle  50.0  %      input real [0..100]
 engine.speed     1800  rpm    output integer
 ```
 
-範囲の外の値を書き込むと、RPC エラーにはならず結果が `invalid` になり、`set` はその結果を表示して終了コード 1 で終わります。
+範囲の外の値を書き込むと、RPC エラーにはならず受付時の検査で即座に `invalid`（終端状態）になるため、一時停止中でも `--wait done` がすぐ返り、`set` はその結果を表示して終了コード 1 で終わります（一方で正常な書き込みは一時停止中 `queued` のまま留まるため、停止中は既定の `--wait queued` を使い、`step` や `run-until` で時間を進めます）。
 
 <!-- vehicle_sil_control set Engine engine.throttle=150 --wait done: exits 1 -->
 ```text
@@ -264,8 +258,8 @@ CLI のほかのコマンドは、次のとおりです。
 | すること | コマンド（`uv run python -m vehicle_sil_control` の後） |
 |---|---|
 | 時刻を指定して書き込む | `set Engine engine.throttle=50 --at-ms 600` |
-| 列挙変数を項目名で書き込む | `set Body body.gear=drive`（Python: `c.write({"Body": {"body.gear": "drive"}})`） |
-| 一時停止する | `pause`（`--wait` を付けると、一時停止するまで待つ） |
+| 列挙変数を項目名で書き込む | `set Body body.gear=drive`（Python: `c.write(updates={"Body": {"body.gear": "drive"}}, step=ms(10))` または `c.low.submit_write({"Body": {"body.gear": "drive"}})`） |
+| 一時停止する | `pause`（受付のみ。`pause --wait` で実停止まで待機。既停止中の `pause --at-ms T --wait` は自動再開せず現在時刻のまま予約 `T` の成立を確認） |
 | 指定した時刻まで進めて一時停止する | `run-until 700` |
 | 速度を変える | `speed 1`（実時間と同じ速度）、`speed max`（最速） |
 | 値が変わるたびに表示する | `watch --peer Engine --count 10` |
@@ -372,35 +366,39 @@ expect(snap.consistent and snap.time.now == stands.now,
 
 ## 値を書き込む
 
-`c.write()` には、participant ごとに、変数の名前と値を渡します。1 回の呼び出しで、複数の participant に書き込めます。戻り値は操作の番号で、結果を待つときに使います（「書き込みの結果を待つ」）。
+通常の試験では、停止中は `c.write(updates=..., step=...)`（または `until=...`）、走行中は `c.write(updates=...)` を使います。一括で書き込み、全宛先への適用完了（進行指定時は実停止も含む）を検証して `Operation` を返します（不成立時は `stage`・`outcome`・`seq`・`operation`・`failed` を持つ `WriteError` を送出）。
 
-値が反映されるステップは、いつ書き込むかで決まります。
+適用時刻（`at=...`）や `late` 方針（既定 `"reject"`、または `"apply_next"`）を明示したい場合や、進行前に受付結果だけを検査したい場合は、低水準 API の `c.low.submit_write()`、`c.low.wait()`、`c.low.operation()` を使います。
 
-| 書き込むとき | 書き方 | 反映されるステップ |
-|---|---|---|
-| 最初のステップの前（`start_paused=True` で起動して、一時停止している間） | `c.write({...})` | 時刻 0 のステップです。 |
-| 動いている途中 | 先に一時停止し、`at` に一時停止している時刻より後の時刻を指定して `c.write({...}, at=...)` | その ECU の、`at` 以後に始まる最初のステップです。 |
+| 書き込むとき | 通常操作（`c.write`） | 低水準（`c.low`） | 反映されるステップ |
+|---|---|---|---|
+| 最初のステップの前（`start_paused=True` の初期保持） | `c.write(updates={...}, step=ms(500))`（または `until=ms(0)`） | `seq = c.low.submit_write({...})` | 時刻 0 のステップです。 |
+| ステップ 0 実行後に時刻 `P` で一時停止中 | `c.write(updates={...}, step=ms(100))`（自動で `at=P + ns(1)`、`late="reject"` を送信） | `seq = c.low.submit_write({...}, at=P + ms(1))` | 各 ECU の `P` より後（または明示 `at` 以降）の最初のステップです。 |
+| 走行中（自由実行） | `c.write(updates={...})`（`GetTime` で走行を確認。停止中なら Write 0 回） | `seq = c.low.submit_write({...}, late="apply_next")` | ECU の次のステップです。 |
 
-最初のステップの前に書き込むコードは、「最初のスクリプトを実行する」のとおりです。動いている途中で書き込むコードは、`pause_and_step.py` の次の部分です。`paused_at` は、一時停止している時刻です。
+通常の `c.write()` の手順は「最初のスクリプトを実行する」のとおりです。明示的な時刻指定と進行前の受付確認を行う低水準の例は、`pause_and_step.py` の次の部分です（`paused_at` は `c.sim.pause()` が返した停止時刻です）。
 
 <!-- examples/launch_control/pause_and_step.py: an excerpt -->
 ```python
 at = paused_at + ms(1)
-seq = c.write({"Engine": {"engine.throttle": THROTTLE}}, at=at)
-c.wait(seq, until="queued")
-c.sim.step(ms(100))
-stands = c.sim.wait_paused()
+seq = c.low.submit_write({"Engine": {"engine.throttle": THROTTLE}}, at=at)
+queued = c.low.wait(seq, until="queued")
+if sorted(t.peer for t in queued.targets) != ["Engine"]:
+    print(f"FAIL unexpected targets for seq {seq}: {[t.peer for t in queued.targets]}")
+    return 1
+queued.raise_for_status(allow_queued=True)
+stands = c.sim.step(ms(100))
 ```
 
 190 ms で一時停止したので、`at` は 191 ms です。エンジンのステップは 10 ms ごとなので、値は 200 ms のステップで反映されます。出力の `ok   the throttle took effect in the engine's step at 200 ms` が、その確認の結果です。
 
 書き込むときのルールは、次の 5 つです。
 
-- どちらの場合も、`c.wait(seq, until="queued")` で ECU が受信したのを待ってから、時間を進めます。
-- 動いている途中で、`at` を指定しないか、一時停止している時刻を指定すると、結果が `late` になるか、反映されるステップが実行ごとに変わることがあります。`at` を指定した書き込みは、ECU の次のステップで決まります。ECU が `at` 以降のステップをすでに実行していれば、その書き込みは `late` です。
-- 範囲の外の値と、出力の変数への書き込みは、例外にならず、結果が `invalid` になります。
+- `c.low.submit_write()` を使うときは、時間を進める前に `c.low.wait(seq, until="queued")` で宛先集合と受付状態（`raise_for_status(allow_queued=True)`）を確認し、拒否された書き込みの後に進行しないようにします。
+- ステップ 0 実行後に `c.low.submit_write()` へ停止時刻 `P` と同じ `at=P` を渡すと、`P` のステップを実行済みの ECU では `late`（既定 `late="reject"`）になります。通常の `c.write(updates=..., step=...)` を使うか、`P` より後の `at` を指定してください。
+- 範囲の外の値や出力変数への書き込みは、`c.write()` では `WriteError` を送出します。`c.low.submit_write()` + `c.low.wait()` では `Operation` の対象結果が `invalid` として返るため、対象を確認するか `op.raise_for_status()` を呼びます。
 - Parameter（`show` が `input` ではなく `parameter` と表示する変数）に書き込めるのは、最初のステップの前だけです。
-- 同じ変数に、複数のクライアントが同じ時刻を指定して書き込むと、残る値は Server が受信した順で決まります。
+- 同じ変数に同じステップで複数の書き込みが適用される場合、`(at, seq)` 順で適用され、より後の `at`（同時刻なら大きい `seq`）の値が最後に残ります。
 
 ECU をバスから切断するのも、変数への書き込みです。どの ECU にもある `ecu.connected` に `False` を書き込みます。J1939 でどう見えるかは、[j1939-guide.md](../j1939-guide.md) の「ECU をバスから切断する（`ecu.connected`）」にあります。
 
@@ -408,18 +406,22 @@ ECU をバスから切断するのも、変数への書き込みです。どの 
 
 ## 書き込みの結果を待つ
 
-`c.wait(seq, until="done", timeout=30.0)` は、最大 `timeout` 秒（実時間）待ちます。
+低水準 API では、`c.low.wait(seq, until="done", timeout=30.0)` が最大 `timeout` 秒（実時間）待ち、`c.low.operation(seq)` が待たずに現在の状態を照会します。
 
 | 呼び出し | 待つもの |
 |---|---|
-| `c.wait(seq, until="queued")` | 宛先のすべての ECU が、書き込みを受信するまで。 |
-| `c.wait(seq)` | 宛先のすべての ECU で、結果が決まるまで。 |
+| `c.low.wait(seq, until="queued")` | 宛先のいずれにも `"sent"` が残らなくなるまで（各 ECU が受付または即時拒否を返すまで）。 |
+| `c.low.wait(seq, until="done")` | 宛先のすべての ECU で終端状態（`applied`、`rejected`、`invalid`、`late`、`cancelled`、`busy`、`unknown`）が決まるまで。 |
+| `c.low.operation(seq)` | 待たずに、同じ固定 Run 上の `seq` の現在の `Operation` を返す。 |
 
-どちらも操作の結果を返し、`.target("Engine")` で宛先ごとの結果を読みます。`write_before_start.py` は、500 ms 進めた後で、結果を確認します。
+宛先ごとの結果は `.target("Engine")` で読みます。`write_before_start.py` は、500 ms 進めた後で、結果を確認します。
 
 <!-- examples/launch_control/write_before_start.py: an excerpt -->
 ```python
-done = c.wait(seq)
+done = c.low.wait(seq, until="done")
+if sorted(t.peer for t in done.targets) != ["Engine"]:
+    print(f"FAIL unexpected targets for seq {seq}: {[t.peer for t in done.targets]}")
+    return 1
 expect(done.target("Engine").status == "applied" and done.target("Engine").applied_at == ms(0),
        f"the throttle took effect in the step at 0 ({done.target('Engine').status} at "
        f"{done.target('Engine').applied_at})")
@@ -440,9 +442,9 @@ expect(done.target("Engine").status == "applied" and done.target("Engine").appli
 
 待つときのルールは、次の 3 つです。
 
-- 拒否された書き込みは例外になりません。`status` を確認します。例外（`ControlError`）になるのは、呼び出しそのものが失敗したときです。
-- ECU が受信した書き込みでは、`c.wait(seq)` は、値が反映される時刻まで時間が進まないと戻りません（ECU は結果をステップの中で決めます）。一時停止している間に呼ぶと、`timeout` が過ぎたところで `ControlError`（`code` は `DEADLINE_EXCEEDED`）になります。一時停止中は、`until="queued"` で待ってから時間を進め、その後で `c.wait(seq)` を呼びます。
-- `write()` は、自動では送信し直しません。レスポンスを受信する前に接続が切れた書き込みは、受け付けられているかもしれません。
+- `c.low.wait()` は対象が失敗（`rejected`、`invalid`、`late` など）しても `Operation` を返すため、対象を確認するか `op.raise_for_status()` を呼びます。通信異常・タイムアウト・応答不整合では `seq` を含む `ControlError` が送出されます。
+- キュー済みの書き込みでは、`c.low.wait(seq, until="done")` は値が反映される時刻まで時間が進まないと戻りません（ECU は結果をステップの中で決めます）。一時停止中に呼ぶと `timeout` 後に `ControlError`（`DEADLINE_EXCEEDED`）になります。一時停止中は `c.write(updates=..., step=...)` を使うか、`c.low.wait(seq, until="queued")` で受付を確認してから時刻を進め、その後で `c.low.wait(seq, until="done")` を呼びます。
+- `c.write()` も `c.low.submit_write()` も自動再送しません。送信後に接続断やタイムアウトになった場合は、`WriteError` の `err.seq`・`err.operation` を確認し、安易に再送せず同じ Run 上で `c.low.operation(err.seq)` を照会してください。
 
 `status` の値ごとの定義は、[internals/control.md](../../internals/control.md) の「Control Agent (`vehicle_sil::control`)」と「Control Server core (`vehicle_sil::control::Hub`)」にあります。
 
@@ -459,8 +461,7 @@ for update in c.watch(peers=["Engine"], events=False, operations=False):
 else:
     print("FAIL the simulation ended before the engine passed 1000 rpm")
     return 1
-c.sim.pause()
-stands = c.sim.wait_paused()
+stands = c.sim.pause()
 paused_at = stands.now
 ```
 
@@ -477,20 +478,21 @@ paused_at = stands.now
 
 ## 時間を止めて進める
 
-時間の操作は `c.sim` にあります。
+自分の実停止まで確認する高水準の時間操作は `c.sim` に、将来時刻の予約と外部停止の受動待機は `c.low` にあります。
 
 | すること | Python | CLI |
 |---|---|---|
 | 今の時間の状態を読む | `c.sim.time()` | `time` |
-| 一時停止する | `c.sim.pause()` | `pause` |
+| 即時一時停止し、実停止を確認する | `c.sim.pause()` | `pause --wait` |
+| 将来時刻の一時停止を予約する（到着待ち・自動再開なし） | `c.low.pause(at=ms(700))` | `pause --at-ms 700` |
+| 外部操作（stdin/GUI）の停止を受動待機する（変更 RPC 0 回） | `c.low.wait_paused()` | — |
 | 再開する | `c.sim.resume()` | `resume` |
-| 指定した長さだけ進めて、一時停止する | `c.sim.step(ms(100))` | `step 100` |
-| 指定した時刻まで進めて、一時停止する | `c.sim.run_until(ms(700))` | `run-until 700` |
-| 一時停止するまで待つ | `c.sim.wait_paused()` | `pause --wait` |
+| 指定した長さだけ進めて、実停止を確認する | `c.sim.step(ms(100))` | `step 100` |
+| 指定した時刻まで進めて、実停止を確認する | `c.sim.run_until(ms(700))` | `run-until 700` |
 | 速度を変える | `c.sim.set_speed(1.0)`、最速は `c.sim.set_speed(None)` | `speed 1`、`speed max` |
 | シミュレーションを停止する | `c.sim.stop()` | `stop` |
 
-どの呼び出しも、時間の状態（`now` が時刻、`paused` が一時停止しているか、`speed` が速度）を返します。`pause_and_step.py` は、確認が終わった後、速度を最速に変えて再開し、最後まで実行します。
+どの呼び出しも `TimeState`（`now` が時刻、`paused` が一時停止中か、`pause_target` が予約時刻、`speed` が速度）を返します。`pause_and_step.py` は、確認が終わった後、速度を最速に変えて再開し、最後まで実行します。
 
 <!-- examples/launch_control/pause_and_step.py: an excerpt -->
 ```python
@@ -501,12 +503,12 @@ c.sim.resume()
 
 時間を操作するときのルールは、次の 7 つです。
 
-- `step()` と `run_until()` の後は、`c.sim.wait_paused()` で一時停止するのを待ってから、値を読みます。
-- `step()` が使えるのは、一時停止している間だけです。
-- 一時停止している時刻以前の時刻への `run_until()` はエラーになりません。シミュレーションはそこで一時停止したままで、呼び出しは今の時間の状態を返します。
-- `pause()` で一時停止する時刻と、`step()` で進む長さは、`vehicle_sil_launch` が決めたタイムステップの倍数に切り上げられます。そのため、一時停止した時刻は、`wait_paused()` が返す `now` で読みます。
+- `c.sim.step()`、`c.sim.run_until()`、`c.sim.pause()` は自分の実停止（`time_epoch + 1`、目標一致）まで確認して返るため、直後に `c.low.wait_paused()` を重ねません。
+- `c.low.wait_paused()` は外部操作（stdin・GUI・handover）の停止を観測する受動待機専用です。既に停止中または初期保持でも即座に返るため、外部命令の受付を確認してから呼んでください。
+- `c.sim.step()` が使えるのは、将来の `pause_target` 予約がない一時停止中または初期保持だけです（予約がある場合は `c.sim.pause()` で明示解除するか `c.sim.run_until()` を使います）。
+- 一時停止中の `c.sim.run_until()` は整数 ms 切上げ後に過去となる時刻を拒否し、現在時刻ならそのまま留まり、未来時刻は制御周期 `time_step` の倍数に切り上げて実停止します。実際の停止時刻は戻り値の `TimeState.now` で読みます。
 - 一時停止している間に速度を変えても、一時停止したままです。
-- 今はできない操作は `ControlError`（`code` が `FAILED_PRECONDITION`）に、引数のエラーは `INVALID_ARGUMENT` になります。
+- 今はできない操作は `ControlError`（`code` が `FAILED_PRECONDITION`）に、引数のエラーは `ValueError`/`TypeError`（または `INVALID_ARGUMENT`）になります。
 - 一時停止するのは、仮想時間で動く ECU だけです。
 
 `--speed` を指定したときの速度と遅れの見方は、[複数の ECU をつないで動かす](integrate-ecus.md) の「等速で動かす（`--speed`）と遅れの見方」にあります。
@@ -523,7 +525,7 @@ expect(result["result"] == "passed" and result["simulation"] == "reached_stop_at
 
 - 途中で停止するときは、`launch.stop()` を呼びます。
 - `with Launch(...)` を抜けるときも、動いていれば停止します。
-- 実行が終わると、`vehicle_sil_launch` は Control Server を閉じ、待っている呼び出し（`watch()`、`wait()`、`wait_paused()`）は、そこで終わります。
+- 実行が終わると、`vehicle_sil_launch` は Control Server を閉じ、待っている呼び出し（`watch()`、`c.low.wait()`、`c.low.wait_paused()`）は、そこで終わります。
 - 実行が中断したとき（たとえば ECU が失敗したとき）は、Control Server がそのすぐ後に閉じるので、`watch()` は失敗を示す前に終わることがあります。実行が終わった理由は、`launch.wait()` の結果（`result` と `findings`）で読みます。
 - 実行ごとのほかの指定（`speed`、`disable`、`stop_at_ms` など）は `Launch(...)` のキーワード引数で渡します（`arguments=[...]` は `serve --once` のホスト側 CLI 引数専用です）。
 
@@ -600,7 +602,7 @@ ecu.output("dashboard.engine_speed", &rpm_, {.unit = "rpm", .description = "the 
 - シナリオの実行（`--scenario`）にも `--control` で接続できますが、その間にできるのは、読む、待つ、停止するだけです。外から値を書き込むと、シナリオが同じ結果にならなくなるためです。詳細は [scenario.md](../scenario.md) の「実行中に変数を見る（`--control`）」にあります。
 - GUI も、内部で `vehicle_sil_launch` の Control Server を使うので、反映される時刻と書き込みの結果のルールは Python と同じです。
 - `--timeout-ms` は、一時停止している時間も数えます。
-- 時間の状態を `c.watch(time=True)` で受信すると、間引かれるので、短い一時停止は現れないことがあります。一時停止を待つには、`c.sim.wait_paused()` を使います。
+- 時間の状態を `c.watch(time=True)` で受信すると、間引かれるので、短い一時停止は現れないことがあります。外部操作の停止を受動的に待つには `c.low.wait_paused()` を使います（自分の `c.sim.step()`、`c.sim.run_until()`、`c.sim.pause()` は実停止まで確認して返ります）。
 - 自分で起動した `vehicle_sil_launch` のアドレスをプログラムで読むときは、`serve --once` または `serve`（Events v4）のイベント `control_server` の `address` を使います。
 
 ## 次に読むもの

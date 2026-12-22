@@ -19,7 +19,7 @@ from 0 rpm; its throttle starts at 20 % (1200 rpm). The simulation runs at a qua
 import argparse
 import sys
 
-from vehicle_sil_control import Control, Launch, LaunchError, Values, ms
+from vehicle_sil_control import ControlError, Launch, LaunchError, Values, ms
 
 THROTTLE = 50.0
 ENGINE_STEP = ms(10)
@@ -39,8 +39,7 @@ def main() -> int:
             problems.append(what)
 
     with Launch(args.launch, args.config, start_paused=True, speed=0.25, stop_at_ms=1000) as launch:
-        with Control(launch.address) as c:
-            c.sim.wait_paused()
+        with launch.control() as c:
             c.sim.resume()
 
             # Watch the engine's values while the simulation runs; pause once it passes 1000 rpm.
@@ -51,21 +50,27 @@ def main() -> int:
             else:
                 print("FAIL the simulation ended before the engine passed 1000 rpm")
                 return 1
-            c.sim.pause()
-            stands = c.sim.wait_paused()
+            stands = c.sim.pause()
             paused_at = stands.now
             expect(stands.paused and update.time <= paused_at <= ms(800), f"it stands still at {paused_at.ms:g} ms")
 
             # Write for a time after the one it stands still at (here 1 ms after); it takes effect in
-            # the engine's first step from then on. Wait until the engine has queued it before stepping on.
+            # the engine's first step from then on. Verify target receipt before stepping on.
             at = paused_at + ms(1)
-            seq = c.write({"Engine": {"engine.throttle": THROTTLE}}, at=at)
-            c.wait(seq, until="queued")
-            c.sim.step(ms(100))
-            stands = c.sim.wait_paused()
+            seq = c.low.submit_write({"Engine": {"engine.throttle": THROTTLE}}, at=at)
+            queued = c.low.wait(seq, until="queued")
+            if sorted(t.peer for t in queued.targets) != ["Engine"]:
+                print(f"FAIL unexpected targets for seq {seq}: {[t.peer for t in queued.targets]}")
+                return 1
+            queued.raise_for_status(allow_queued=True)
+            stands = c.sim.step(ms(100))
             expect(stands.now == paused_at + ms(100), f"it stands still at {stands.now.ms:g} ms after the step")
 
-            done = c.wait(seq).target("Engine")
+            done_op = c.low.wait(seq, until="done")
+            if sorted(t.peer for t in done_op.targets) != ["Engine"]:
+                print(f"FAIL unexpected targets for seq {seq}: {[t.peer for t in done_op.targets]}")
+                return 1
+            done = done_op.target("Engine")
             first_step = -(-at // ENGINE_STEP) * ENGINE_STEP
             expect(done.status == "applied" and done.applied_at == first_step,
                    f"the throttle took effect in the engine's step at {first_step.ms:g} ms "
@@ -99,6 +104,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except LaunchError as e:
+    except (LaunchError, ControlError) as e:
         print(f"FAIL {e}")
         sys.exit(1)

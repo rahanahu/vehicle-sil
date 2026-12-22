@@ -6,6 +6,49 @@ gRPC stubs exist, and SimTime, ms, ns, s, check_config, CheckResult, Launch, Lau
 control_address, Serve, RunHandle, ServeReply, ServeError, execution_status, Timeline,
 TimelineError, decode_j1939_id and diff_timelines (standard library only) work without gRPC.
 """
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .can_codec import (
+        CanCodecConflictError,
+        CanCodecDbcError,
+        CanCodecError,
+        CanCodecNotFoundError,
+        CanCodecRegistry,
+        CanCodecYamlError,
+        dbc_file_to_codec_json,
+        dbc_to_codec_json,
+        yaml_file_to_codec_json,
+        yaml_to_codec_json,
+    )
+    from .check import CheckResult, check_config
+    from .client import (
+        Control,
+        ControlError,
+        ControlWarning,
+        EventInfo,
+        Operation,
+        Peer,
+        PeerSnapshot,
+        SimulationState,
+        Snapshot,
+        StepUntilResult,
+        Target,
+        TimeState,
+        Values,
+        Variable,
+        WriteError,
+        WriteOutcome,
+        WriteStage,
+        WriteValue,
+    )
+    from .launcher import Launch, LaunchError, control_address
+    from .serve import RunHandle, Serve, ServeError, ServeReply, execution_status
+    from .sim_time import SimTime, ms, ns, s
+    from .timeline import Timeline, TimelineError, decode_j1939_id, diff_timelines
+
 # The vehicle-sil release of this client. A literal, not the package metadata (the tools archive puts the
 # client in place without installing it); scripts/package.py version keeps it equal to CMakeLists.txt.
 __version__ = "0.13.0"
@@ -43,6 +86,9 @@ _CLIENT = [
     "Values",
     "Variable",
     "WriteError",
+    "WriteOutcome",
+    "WriteStage",
+    "WriteValue",
 ]
 __all__ = _CLIENT + _SIM_TIME + _CHECK + _LAUNCHER + _SERVE + _TIMELINE + _CAN_CODEC
 

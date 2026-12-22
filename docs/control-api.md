@@ -106,18 +106,21 @@ When the run ends, whether normally, by a stop request, by `--timeout-ms` or by 
 
 ### The run a call is for
 
-Each run has an ID that the launcher gives it: an opaque string. Compare it for equality only; do not take it apart. Each run has its own Control Server, which knows the ID of its run. gRPC connects a channel again by itself to whatever server listens at the address, so at a fixed address a client of an earlier run would reach the next run's server. A client names the run it means, and the server refuses calls for another run.
+Each `ControlServer` instance has a non-empty run ID: an opaque printable ASCII string without spaces (at most 128 bytes). Compare it for equality only; do not take it apart. When `ServerOptions::run` is explicitly set (as `vehicle_sil_launch run` and `serve` do), the server validates and preserves it verbatim; when `ServerOptions::run` is omitted, `ControlServer` auto-generates a unique non-empty ID once at construction. The ID is immutable for that server instance's lifetime and distinct when a new `ControlServer` is created even at the same address. Note that an in-process simulation reset without recreating `ControlServer` does not rotate an auto-generated ID (custom C++ applications must recreate `ControlServer` per run).
+
+gRPC connects a channel again by itself to whatever server listens at the address, so at a fixed address a client of an earlier run would reach the next run's server. A client names the run it means, and the server refuses calls for another run.
 
 | Topic | Details |
 |---|---|
-| How a client learns the ID | `run` of `PingReply` (`Ping`). With `serve`, the launcher's events tell it too (see [simulation-events.md](simulation-events.md)). |
-| How a call names the run | The metadata `vehicle-sil-run: <ID>`. In Python, `Control(address, run=<ID>)`, `Control.for_current_run(address)`, or `run.control()` from `Serve` (see [Python](#python)). |
-| A call that names another run | Rejected with `FAILED_PRECONDITION`; `vehicle-sil-reason` in the trailing metadata is `run-changed`. Nothing of the call reaches the ECUs or the time. |
-| A call that names no run, with `vehicle_sil_launch run` | Served, as before runs had IDs. |
-| A call that names no run, with `vehicle_sil_launch serve` (one launcher, one run after another; see [simulation-run.md](simulation-run.md)) | Rejected with `FAILED_PRECONDITION`; `vehicle-sil-reason` is `run-required`. In Python, `ControlError` appends a hint pointing to `Control.for_current_run()` or `Control(..., run=...)`. |
+| How a client learns the ID | `run` of `PingReply` (`Ping`), which is always non-empty on a current `ControlServer`. With `serve`, the launcher's events tell it too (see [simulation-events.md](simulation-events.md)). |
+| How a call names the run | The metadata `vehicle-sil-run: <ID>`. In Python, `Control(address, run=<ID>)`, `Control(address)` (which pins `PingReply.run` on its single initial `Ping`), `Control.for_current_run(address)`, or `run.control()` / `launch.control()` (see [Python](#python)). The CLI pins `--run <ID>` or `PingReply.run` on its single initial `Ping`. |
+| A call that names another run | Rejected with `FAILED_PRECONDITION`; `vehicle-sil-reason` in the trailing metadata is `run-changed`. Nothing of the call reaches the ECUs or the time. Clients never silently re-select another run after a server swap. |
+| Empty `PingReply.run` from older/non-conforming servers | Rejected by the Python SDK and CLI before sending any mutation rather than proceeding unbound. |
+| `ServerOptions::run_required` | Applies to both explicit and auto-generated IDs: when true, every call other than `Ping` must carry `vehicle-sil-run`; omitting it is rejected with `FAILED_PRECONDITION` (`vehicle-sil-reason`: `run-required`). |
+| Launcher `run` / `serve --once` vs resident `serve` | `vehicle_sil_launch run` and `serve --once` set an explicit run ID with `run_required=false` (raw gRPC calls without `vehicle-sil-run` are still served); resident `vehicle_sil_launch serve` sets an explicit run ID with `run_required=true` (see [simulation-run.md](simulation-run.md)). |
 | `Ping` | Never rejected for the run, so that a client can always learn the current one. |
-| Order of the checks | The token (`UNAUTHENTICATED`), then the role (`PERMISSION_DENIED`), then the run. A client without a valid token learns nothing about the run, and a client with one learns no more than `Ping` tells it. |
-| The audit log | Each line begins with `[run <ID>] `, so one file (`--control-audit-log`) can hold the lines of several runs. A rejected call is logged with the run it named. |
+| Order of the checks | The token (`UNAUTHENTICATED`), then the role (`PERMISSION_DENIED`), then the run (`run-required` / `run-changed`). A client without a valid token learns nothing about the run, and a client with one learns no more than `Ping` tells it. |
+| The audit log | Each line always begins with `[run <ID>] ` (for both explicit and auto-generated IDs), so one file (`--control-audit-log`) can hold the lines of several runs. A rejected call is logged with the run it named. |
 
 The run ID is not a credential: anyone who may call `Ping` can read it. It only keeps a client to its run. What a client may do is decided by its token and role (see [Authentication](#authentication)). To keep the clients of one run out of the next one completely, give each run its own credentials file.
 
@@ -157,17 +160,15 @@ With `--time-policy free` every call works as usual, and the run ends with the n
 With both `--control` and `--start-paused`, once all participants have joined, every participant stops before its step at time 0 and waits for `resume`, `step` or `run_until`, from stdin or from a client. Values written during this wait are applied in each ECU's step at time 0. Parameters can be written too.
 
 ```python
-from vehicle_sil_control import Control, Launch, ms
+from vehicle_sil_control import Launch, ms
 
-with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch, Control(launch.address) as c:
-    c.sim.wait_paused()                               # stopped at 0 (time().running is false: not started yet)
-    seq = c.write({"Engine": {"engine.throttle": 50.0}})
-    c.wait(seq, until="queued")                       # advance only once every participant has it
-    c.sim.step(ms(500)); c.sim.wait_paused()
-    print(c.wait(seq).target("Engine").applied_at)    # 0
+with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
+    with launch.control() as c:   # bound to launch.id and already holding at 0 ms
+        op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(500))
+        print(op.target("Engine").applied_at)    # 0 ms
 ```
 
-After writing, call `wait(seq, until="queued")` to confirm that every participant has received the write, then advance. If you advance before that, the write may miss time 0.
+In this pre-start hold, `c.write(updates=..., step=...)` (or `until=ms(0)` to run step 0 only) omits `at` with `late="apply_next"`, waits until every target has queued the write, advances and verifies the real stop, and confirms every target is `applied` at `0 ms`. If you compose the low-level calls yourself (`c.low.submit_write(...)`, `c.low.wait(seq, until="queued")`, `c.sim.step(...)`, `c.low.wait(seq, until="done")`), confirm that every participant has queued the write before advancing; otherwise the write may miss time 0.
 
 The state while stopped:
 
@@ -189,7 +190,7 @@ What the commands accepted while stopped do:
 | `pause` (without a time), `speed` | The simulation does not advance. `speed` sets the speed for when it does. |
 | A stop request (Ctrl+C, the `stop` command, the end of stdin, `Stop` from a client) | The launcher stops waiting, runs one step at time 0, then stops. |
 
-Note that `pause` with a time advances only from this pre-start hold before step 0; once the simulation has started and is paused, `pause(at=T)` sets `pause_target` without resuming (use `run_until(T)` to advance to `T` and pause from either state).
+Note that `Pause` with a time advances only from this pre-start hold before step 0; once the simulation has started and is paused, `c.low.pause(at=T)` sets `pause_target` without resuming (use `c.sim.run_until(T)` to advance to `T` and pause from either state).
 
 Commands accepted before the stop (during the check, or while waiting for the participants to join) also take effect. The simulation stops only if, at the moment it would stop, it is still due to stop at 0.
 
@@ -353,7 +354,7 @@ private:
 | Enum rule | Details |
 |---|---|
 | Items | At least one. Names and values are unique, and each value fits the C++ type. Otherwise the declaration throws `std::invalid_argument`. |
-| Writing | Clients write either the integer value (`PeerWrite.value`) or the item name (`PeerWrite.item`; in Python pass a `str` to `write()`, in the CLI pass the name to `set`). The server resolves item names against the target incarnation's schema. An unknown item name, a value not among the items, or `item` on a non-enum variable is `invalid`; setting both `value` and `item`, or neither, fails with `INVALID_ARGUMENT`. |
+| Writing | Clients write either the integer value (`PeerWrite.value`) or the item name (`PeerWrite.item`; in Python pass a `str` in `write(updates=...)` or `low.submit_write()`, in the CLI pass the name to `set`). The server resolves item names against the target incarnation's schema. An unknown item name, a value not among the items, or `item` on a non-enum variable is `invalid`; setting both `value` and `item`, or neither, fails with `INVALID_ARGUMENT`. |
 | Reading | Clients read the integer value. In Python, `Variable.items` (from `peers()`) maps each name to its value, and `Values.text(name)` gives the name of the value read. |
 
 | C++ type | Variable type (`ValueType`) | `input()` / `output()` | `input_enum()` / `output_enum()` | Notes |
@@ -519,31 +520,31 @@ From the same process, write with `ecu.agent().submit()` and read with `latest()
 
 ## List of calls
 
-The gRPC calls, the matching methods of the Python client (methods of `Control`; `sim.` marks methods of `Control.sim`) and CLI commands, and the role each call requires:
+The gRPC calls, the matching methods of the Python client (`Control`; `sim.` marks synchronous time methods on `Control.sim`, `low.` marks low-level acceptance/query/passive-wait methods on `Control.low`), CLI commands, and the role each call requires:
 
 | gRPC | What it does | Python | CLI | Role |
 |---|---|---|---|---|
-| `Ping` | Returns the server version (`server_version`), the vehicle-sil release the server was built from (`vehicle_sil`) and the ID of its run (`run`). | `ping()` (returns `server_version`), `current_run()` (returns `run`) | None | `viewer` |
+| `Ping` | Returns the server version (`server_version`), the vehicle-sil release the server was built from (`vehicle_sil`) and the non-empty ID of its run (`run`). | `ping()` (returns `server_version`), `current_run()` (returns `run`) | None | `viewer` |
 | `ListPeers` | Reads the list of peers and their variables. | `peers()`, `peer()` | `peers`, `show` | `viewer` |
 | `GetValues` | Reads the latest values of one peer. | `values()` | `show` | `viewer` |
 | `GetSnapshot` | Reads the time and values together. | `snapshot()` | `snapshot` | `viewer` |
 | `Watch` | Subscribes to values, events, operations and more. | `watch()` | `watch` | `viewer` |
 | `GetTime` | Reads the time state. | `sim.time()` | `time` | `viewer` |
-| `WaitPaused` | Waits until the simulation stops. | `sim.wait_paused()` | `pause --wait`, `step`, `run-until` | `viewer` |
-| `GetOperation` | Reads the result of a write. | `operation()` | `operation` | `viewer` |
-| `WaitOperation` | Waits for the result of a write. | `wait()` | `set` (`--wait`) | `viewer` |
+| `WaitPaused` | Waits until the simulation is paused (passive wait; used internally by `sim.step()`, `sim.run_until()`, `sim.pause()`). | `low.wait_paused()` | `pause --wait`, `step`, `run-until` | `viewer` |
+| `GetOperation` | Reads the current state of a write. | `low.operation()` | `operation` | `viewer` |
+| `WaitOperation` | Waits for queued/final result of a write. | `low.wait()` (and `write()`) | `set` (`--wait`) | `viewer` |
 | `GetCanSummary` | Reads live CAN ring-buffer retention and per-network drop statistics (`retention.available=false` when `--record-can` is off). | `can_summary()` | `can --summary` (`timeline can --summary` offline) | `viewer` |
 | `QueryCanFrames` | Queries filtered, `frame_seq`-cursor-paged raw CAN wire frames from the live ring buffer (items always ascending `seq`; `limit` max 2000, `scan_limit_chunks` max 256). | `query_can_frames()` | `can` (`timeline can` offline) | `viewer` |
 | `GetCanBuckets` | Aggregates matching live CAN frames into equal-width time buckets (`bucket_count` max 500, `scan_limit_chunks` max 256). | `can_buckets()` | `can --buckets` (`timeline can --buckets` offline) | `viewer` |
 | `GetCanLatest` | Aggregates per-`(network, extended, id)` latest CAN frames across the live ring buffer (first-seen order; `max_keys` `1..65536`, default `4096`). | `can_latest()` | `can --latest` (`vehicle_sil_launch can-log latest` offline) | `viewer` |
 | `QueryCanJ1939Messages` | Queries reconstructed 1-message = 1-row J1939 messages (single-frame, BAM, RTS/CTS) by original payload PGN with composite `(at_ns, first_seq)` cursor paging (`limit` max 2000, `scan_limit_chunks` max 256). | `query_can_j1939_messages()` | `j1939` (`timeline j1939` offline) | `viewer` |
 | `GetCanJ1939MessageDetail` | Reads the full reconstructed J1939 payload (1–1785 bytes when `complete`) and chronological constituent raw frames for canonical 1-based `first_seq` (with `evicted` / `partial_frames_evicted` reporting). | `get_can_j1939_message_detail()` | `j1939 --detail` (`timeline j1939 --detail` offline) | `viewer` |
-| `Write` | Writes variables. | `write()` | `set` | `operator` |
+| `Write` | Writes variables. | `write()` (normal verified write), `low.submit_write()` (submit only) | `set` | `operator` |
 | `ForgetPeer` | Removes a disconnected peer. | `forget_peer()` | `forget` | `operator` |
-| `Pause` | Pauses (or schedules a pause at `at`; does not resume if already paused after start). | `sim.pause()` | `pause` | `operator` |
+| `Pause` | Pauses immediately or schedules a pause at `at` (does not resume if already paused after start). | `sim.pause()` (immediate + real stop), `low.pause(at=...)` (acceptance / reservation) | `pause` (`--at-ms`, `--wait`) | `operator` |
 | `Resume` | Resumes (and clears any planned `pause_target`). | `sim.resume()` | `resume` | `operator` |
-| `Step` | Advances by the given time and stops (only while actually paused or in the initial hold, with no future `pause_target > now`). | `sim.step()` | `step` | `operator` |
-| `RunUntil` | Advances to the given time and stops (whether currently paused or running). | `sim.run_until()` | `run-until` | `operator` |
+| `Step` | Advances by the given time and stops (only while actually paused or in the initial hold, with no future `pause_target > now`). | `sim.step()` (advances + verifies real stop) | `step` | `operator` |
+| `RunUntil` | Advances to the given time and stops (whether currently paused or running). | `sim.run_until()` (advances + verifies real stop) | `run-until` | `operator` |
 | `SetSpeed` | Changes the speed. | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | Stops the simulation. | `sim.stop()` | `stop` | `admin` |
 
@@ -586,10 +587,10 @@ Choose between `Launch` and `Serve`:
 `Launch` starts the launcher as a 1-run child process. Internally it delegates to `Serve(..., once=True, control=True)` and `RunHandle`, running `vehicle_sil_launch serve --once --control <address>`, sending the initial `{"command":"run", ...}` on standard input, and reading the Events v4 (`vehicle_sil_events: 4`) stream on a separate thread. It uses only the standard library and needs no gRPC.
 
 ```python
-from vehicle_sil_control import Control, Launch, ms
+from vehicle_sil_control import Launch, ms
 
 with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
-    with Control(launch.address) as c:   # address waits for the control_server event, then returns
+    with launch.control() as c:          # prepared, bound to launch.id, and already holding at 0 ms
         ...
     launch.stop()                        # stops the run and verifies reaping (leaving with also stops it if running)
     print(launch.wait()["result"])       # the same result as run --json
@@ -632,8 +633,7 @@ from vehicle_sil_control import Serve
 with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulation.yaml", control=True) as runner:
     prep = runner.prepare()
     with runner.start(start_paused=True, stop_at_ms=500) as run:
-        with run.control() as c:   # bound to run.id: use it for this run only
-            c.sim.wait_paused()
+        with run.control() as c:   # bound to run.id and already holding at 0 ms
             c.sim.resume()
         print(run.wait()["result"])
     with runner.start(scenario="scenarios/smoke.yaml") as run2:
@@ -682,18 +682,16 @@ from vehicle_sil_control import Control, ms
 
 with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "rb").read()) as c:
     print([p.participant for p in c.peers()])
-    c.sim.wait_paused()
-    seq = c.write({"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, at=ms(100))
-    c.wait(seq, until="queued")         # advance only once every participant has it (at is after the paused time, so no write is too late)
-    c.sim.run_until(ms(500)); c.sim.wait_paused()
-    print(c.wait(seq).target("Engine").applied_at)   # SimTime(100 ms)
+    c.low.wait_paused()                               # passive wait if another owner paused the run
+    op = c.write(updates={"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, until=ms(500))
+    print(op.target("Engine").applied_at)             # first applicable step after the paused time
     print(c.values("Engine").values["engine.speed"])
-    for update in c.watch(peers=["Body"]):           # Peer, Values, EventInfo, Operation
+    for update in c.watch(peers=["Body"]):            # Peer, Values, EventInfo, Operation
         print(update)
         break
 ```
 
-Virtual simulation times and durations are represented by the immutable type `SimTime` (not a subclass of `int`, storing integer nanoseconds `.ns` with `.ms` and `.s` properties). Construct them with `ms()`, `s()`, `ns()`, or `SimTime.from_ms()` / `from_s()` / `from_ns()`. Every simulation-time argument in `Control` / `Control.sim` (`step`, `step_and_wait`, `run_until`, `run_until_and_wait`, `pause`, `write`, `write_and_apply`, `step_until`) requires a `SimTime` (except `write_and_apply(..., at="next")`) and rejects bare `int`/`float` with `TypeError` (and arithmetic/comparisons between `SimTime` and bare numbers likewise raise `TypeError`). On `Launch` and `Serve.start`, the per-run timing options `stop_at`, `stop_at_ms`, `late_tolerance_ms`, and `record_after_fail_ms` accept either integer milliseconds (`int`) or whole-millisecond `SimTime` values (sub-millisecond remainders raise `ValueError`; `stop_at` and `stop_at_ms` are mutually exclusive), whereas host wall-clock timeout arguments (`timeout_ms`, `describe_timeout_ms`, `participant_start_timeout_ms`, `participant_stop_timeout_ms`, `events_stall_ms`) take integer milliseconds (`int`) and reject `SimTime` (as well as `bool`/`float`) with `TypeError`. Returned time fields (`TimeState.now`, `TimeState.pause_target`, `Values.time`, `Target.applied_at`, `EventInfo.time`) are `SimTime` (or `None` when unset). `TimeState` also exposes read-only `.ns`, `.ms`, and `.s` properties delegating to `self.now` (so `snap.time.ms` and `snap.time.now.ms` are equivalent). Pass `late="apply_next"` to `c.write(..., at=..., late="apply_next")` to apply in the next step if `at` has already passed (default `"reject"`). Pass `timeout=<seconds>` to `c.watch(..., timeout=5.0)` to bound a watch stream in wall-clock seconds (`None` waits indefinitely; expiry raises `ControlError` with code `DEADLINE_EXCEEDED`).
+Virtual simulation times and durations are represented by the immutable type `SimTime` (not a subclass of `int`, storing integer nanoseconds `.ns` with `.ms` and `.s` properties). Construct them with `ms()`, `s()`, `ns()`, or `SimTime.from_ms()` / `from_s()` / `from_ns()`. Every simulation-time argument in `Control`, `Control.sim`, and `Control.low` (`c.write(updates=..., step=..., until=...)`, `c.sim.step`, `c.sim.run_until`, `c.low.submit_write(..., at=...)`, `c.low.pause(at=...)`, `c.step_until`) requires a `SimTime` and rejects bare `int`/`float` with `TypeError` (and arithmetic/comparisons between `SimTime` and bare numbers likewise raise `TypeError`). On `Launch` and `Serve.start`, the per-run timing options `stop_at`, `stop_at_ms`, `late_tolerance_ms`, and `record_after_fail_ms` accept either integer milliseconds (`int`) or whole-millisecond `SimTime` values (sub-millisecond remainders raise `ValueError`; `stop_at` and `stop_at_ms` are mutually exclusive), whereas host wall-clock timeout arguments (`timeout_ms`, `describe_timeout_ms`, `participant_start_timeout_ms`, `participant_stop_timeout_ms`, `events_stall_ms`) take integer milliseconds (`int`) and reject `SimTime` (as well as `bool`/`float`) with `TypeError`. Returned time fields (`TimeState.now`, `TimeState.pause_target`, `Values.time`, `Target.applied_at`, `EventInfo.time`) are `SimTime` (or `None` when unset). `TimeState` also exposes read-only `.ns`, `.ms`, and `.s` properties delegating to `self.now` (so `snap.time.ms` and `snap.time.now.ms` are equivalent). Pass `late="apply_next"` to `c.low.submit_write(data, at=..., late="apply_next")` to apply in the next step if `at` has already passed (default `"reject"`). Pass `timeout=<seconds>` to `c.watch(..., timeout=5.0)` to bound a watch stream in wall-clock seconds (`None` waits indefinitely; expiry raises `ControlError` with code `DEADLINE_EXCEEDED`).
 
 When a run is started with `record_can=True` (`--record-can`), `Control` exposes six Viewer-role read-only methods against the live C++ `CanRingLog` returning the same dictionary shapes as offline `CanLogReader` / `Timeline`:
 - `c.can_summary(*, timeout=None)`: returns `retention` (`available`, `recording`, `closed`, `clean_close`, `max_bytes`, `retained_bytes`, `chunk_count`, `total_frames`, `retained_frames`, `dropped_frames`, `untimed_dropped`, `oldest_seq`, `latest_seq`, `oldest_at_ns`, `latest_at_ns`, `oldest_ms`, `latest_ms`) and per-network `networks` drop statistics (`retention.available` is `False` when `record_can` is off).
@@ -703,45 +701,76 @@ When a run is started with `record_can=True` (`--record-can`), `Control` exposes
 - `c.query_can_j1939_messages(*, network=None, networks=None, pgn=None, pgns=None, pgn_prefix=None, sa=None, sas=None, da=None, das=None, da_kind=None, transport=None, transports=None, status=None, statuses=None, from_ns=None, to_ns=None, from_ms=None, to_ms=None, direction="forward", after_at_ns=None, after_seq=None, before_at_ns=None, before_seq=None, limit=500, scan_limit_chunks=None, timeout=None)`: queries reconstructed 1-message = 1-row J1939 messages (single-frame, BAM, RTS/CTS) filtered by original payload PGN in ascending `(at_ns, first_seq)` order (`from_ns`/`to_ns` and `from_ms`/`to_ms` match when either `at_ns` or RTS/CTS `ack_at_ns` falls within the window). Server caps: `limit` `<= 2000`, `scan_limit_chunks` `<= 256`.
 - `c.get_can_j1939_message_detail(first_seq, *, timeout=None)`: returns full reconstructed payload (1–1785 bytes when `status == "complete"`, `""` otherwise), transfer status / `abort_reason`, chronological constituent raw `frames[]`, and ring eviction flags (`found`, `evicted`, `partial_frames_evicted`) for canonical 1-based `first_seq`.
 
-High-level stepping and write helpers eliminate common two-round-trip boilerplate and fail fast on rejected writes:
+Normal writes, synchronous time control (`c.sim`), and low-level control (`c.low`) separate verified end-to-end operations from raw RPC submission, scheduling, and passive waiting:
 
-- `c.sim.step_and_wait(duration, *, timeout=None)` and `c.sim.run_until_and_wait(at, *, timeout=None)` combine `step()`/`run_until()` with `wait_paused()` and return the settled `TimeState`.
-- `c.write_and_apply(writes, *, at="next", step=None, until=None, late=..., timeout=None)` sends a write and raises `WriteError` (a subclass of `ControlError` carrying `operation` and `failed` targets with actionable hints) if any target fails. Omitting `at` (default `"next"`, or `at=None`) targets each peer's next applicable step boundary with `late="apply_next"`, working cleanly at `t=0` pre-Step-0, `t=0` post-Step-0, and paused `t=P` without `at=now + ns(1)` arithmetic. Passing an explicit `SimTime` for `at` defaults `late` to `"reject"` and preserves strict timestamp validation. When `late` is passed explicitly, it must be `"reject"` or `"apply_next"` (unknown strings or `None` raise `ValueError` before any RPC). Pass at most one of `step` (`ms(0) < step <= ms(STEP_MS_MAX)`) or `until` (`ms(0) <= until <= ms(STEP_MS_MAX)`): before sending any write, it checks `sim.time()` (paused for `step`; available, not ended, and advancing past `now` once Step 0 has run for `until`), and verifies explicit `at` (when `TimeState.time_step` is reported) does not exceed the rounded target pause time; it then waits for `until="queued"`, checks `raise_for_status(allow_queued=True)` immediately so `invalid`/`late`/`rejected` writes fail without waiting for timeout, calls `sim.step_and_wait(step)` or `sim.run_until_and_wait(until)`, waits for `until="done"`, and calls `raise_for_status()`.
-- `Operation.target(peer)` raises `KeyError(peer)` if absent; `Operation.ok`, `Operation.failed_targets(allow_queued=False)`, and `Operation.raise_for_status(allow_queued=False)` inspect and enforce write outcomes.
+| Method | Return | Contract |
+|---|---|---|
+| `c.write(*, updates, step=None, until=None, timeout=None)` | `Operation` | Normal verified write. Verifies that every target is `applied` (and, when advancing from pause/hold, that the simulation actually stopped at the requested target). Raises `WriteError` on failure. |
+| `c.sim.step(duration, *, timeout=None)` | `TimeState` | Advances by positive `duration` from paused/initial hold (refused if a future `pause_target > now` is scheduled) and verifies the real stop (`time_epoch == start_epoch + 1`, exact target, no residual reservation). |
+| `c.sim.run_until(at, *, timeout=None)` | `TimeState` | Advances to absolute `at` (or stays paused at `at`) and verifies the real stop. |
+| `c.sim.pause(*, timeout=None)` | `TimeState` | Requests an immediate pause and waits until actually paused (without guessing a target time; leaves initial hold at `0 ms` if not started yet). |
+| `c.low.submit_write(data, *, at=None, late="reject", timeout=None)` | `int` | Submits a single `Write` and returns `seq` without waiting for ECU receipt or advancing time (`late` defaults to `"reject"`). Raises `WriteError` if submission fails. |
+| `c.low.wait(seq, *, until="done", timeout=None)` | `Operation` | Waits for `WaitOperation`: `until="queued"` returns once no target is still `sent` (including rejections); `until="done"` waits for every target to reach a terminal status (not necessarily `applied`). |
+| `c.low.operation(seq, *, timeout=None)` | `Operation` | Queries the current state of `seq` on the bound run (in-progress states are normal). |
+| `c.low.pause(*, at=None, timeout=None)` | `TimeState` | Submits `Pause` (optionally reserving `pause_target = at`) and returns the acceptance `TimeState` without waiting for arrival (does not resume when already paused after start). |
+| `c.low.wait_paused(*, timeout=None)` | `TimeState` | Passive wait (`WaitPaused` once, zero mutating RPCs) for observing a stop initiated externally (such as GUI or stdin). Returns immediately if already paused or in initial hold; does not correlate with a specific command. |
 
-`c.wait(seq, until="done", timeout=30.0)` waits up to `timeout` wall-clock seconds for the operation `seq` (gRPC `WaitOperation`) and returns it:
+How `c.write(*, updates, step=None, until=None, timeout=None)` handles each start state (under one monotonic `timeout` budget, default `30.0` s):
+
+- **Initial pre-start hold (`--start-paused`, `holding=True`, `now=0`) with `step=` or `until=`**: omits `at` with `late="apply_next"` (verifies application at `0 ms`; `until=ms(0)` runs step 0 and pauses at `0 ms`).
+- **Paused after start at `P` (including post-step-0 `0 ms`) with `step=` or `until=`**: sends `at = P + ns(1)` with `late="reject"`, so every target applies in its first cycle strictly after `P` (`P < applied_at <= target`; post-start `until=ms(0)` is rejected before sending). Steady-state path uses 6 RPCs (`GetTime` -> `Write` -> `WaitOperation(queued)` -> `Step`/`RunUntil` -> `WaitPaused` -> `WaitOperation(done)`) with zero `ListPeers` on a prepared `Control`. If any target fails `queued` verification, no advance is sent.
+- **Free-running with both `step` and `until` omitted**: calls `GetTime` first to confirm active free-running (if paused, in initial hold, ended, or time is unavailable, fails with `WriteError(stage="preflight", outcome="not-sent")`, 0 `Write` RPCs, and no time change), then sends `Write(at=None, late="apply_next")` and waits `WaitOperation(done)` (steady-state 3 RPCs).
+- **Mismatched mode**: omitting both `step` and `until` while paused/holding, or passing `step`/`until` while free-running, fails in `preflight` (`outcome="not-sent"`) without sending `Write` or changing time.
+
+When you need an explicit target timestamp or want to inspect receipt separately, compose `c.low.*` and `c.sim.*`:
+
+```python
+# Low-level: submit with an explicit timestamp, verify every target queued before advancing, then wait done.
+seq = c.low.submit_write({"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, at=ms(100))
+receipt = c.low.wait(seq, until="queued")
+receipt.raise_for_status(allow_queued=True)
+c.sim.run_until(ms(500))
+result = c.low.wait(seq, until="done")
+result.raise_for_status()
+```
+
+- `Operation.target(peer)` raises `KeyError(peer)` if absent; `Operation.ok`, `Operation.failed_targets(allow_queued=False)`, and `Operation.raise_for_status(allow_queued=False)` inspect and enforce outcomes and never treat empty `targets` (or `done=False` when `allow_queued=False`) as success.
+- Do **not** call `c.low.wait_paused()` after `c.sim.step()`, `c.sim.run_until()`, or `c.sim.pause()` — those methods already verify their own real stop. Reserve `c.low.wait_paused()` strictly for passively waiting on an externally initiated stop, and `c.low.pause(at=T)` for setting a reservation without waiting for arrival.
+
+`c.low.wait(seq, until="done", timeout=30.0)` waits up to `timeout` wall-clock seconds for the operation `seq` (gRPC `WaitOperation`) and returns it:
 
 | `until` | Returns when | While the simulation is paused |
 |---|---|---|
 | `"done"` (the default) | Every target has a final status (`applied`, `late`, `rejected`, `cancelled`, `invalid`, `busy`, `unknown`). | Blocks for a write that a target has queued: the target decides it in a step, so only advancing time ends the wait. |
 | `"queued"` | No target is still `sent`: each has received the write (`queued`) or has another status. | Returns: receiving a write needs no step. |
 
-If `timeout` passes first, `wait()` raises `ControlError` with `code` `DEADLINE_EXCEEDED`. So while paused, wait with `until="queued"`, advance time, then wait for `done`.
+If `timeout` passes first, `c.low.wait()` raises `ControlError` with `code` `DEADLINE_EXCEEDED`. So while paused in low-level code, wait with `until="queued"`, verify all targets accepted it, advance time, then wait for `"done"`.
 
 Reading values (`c.values()`, `c.snapshot()`, `c.watch()`) returns `Values` objects whose `.values` dict maps variable names to their Python values (`bool`, `int`, `float`). Call `vals.text(name)` to resolve an enum variable's integer value to its declared item name (returns `None` if `name` is absent, not an enum, or its integer has no matching item). Pass `builtin=False` to `c.values(peer, builtin=False)` or `c.snapshot(peers=(), builtin=False)` to filter to application-declared variables only (`not v.builtin`). Note that `builtin=False` is an application-declared variables filter (it also drops deterministic built-in variables such as `ecu.connected`, `peer.steps`, and `j1939.*`); when comparing runs for determinism, keep `builtin=True` and exclude only the two wall-clock monitoring variables (`peer.speed` and `peer.app_time_max_us`).
 
 | What happened | How it shows in Python |
 |---|---|
-| A call fails | The exception `ControlError` (see [Errors](#errors)). |
-| The Agent rejects a write | Not an exception: the result of the operation (`invalid` and others). |
+| A normal `c.write(...)` fails (preflight, refusal, ECU rejection, partial apply, stop mismatch, timeout) | Raises `WriteError` (subclass of `ControlError`) with structured `stage`, `outcome`, `seq`, `operation`, `failed`, `code`, `reason` (see [Errors](#errors)). |
+| Any other RPC fails | Raises `ControlError` (see [Errors](#errors)). |
+| Low-level `c.low.wait()` / `c.low.operation()` observes an ECU rejection | Returns `Operation` with per-target failure status (`invalid`, `late`, `rejected`, etc.); call `op.raise_for_status()` to raise `WriteError`. |
 
-To keep a `Control` to one run (see [The run a call is for](#the-run-a-call-is-for)), bind it to the run. It then names the run in every call, and once the server at the address belongs to another run, every call but `ping()` and `current_run()` raises `ControlError` with the `reason` `run-changed`. Make a new `Control` for the new run. Against a multi-run `vehicle_sil_launch serve` launcher, an unbound `Control(address)` is refused with `reason` `run-required`, and the `ControlError` message includes a hint pointing to `Control.for_current_run()` / `Control(..., run=...)` (or use `run.control()` with `Serve`).
+Every `Control` pins itself to one run on its single initial `Ping` on the same channel (see [The run a call is for](#the-run-a-call-is-for)): if `run=<ID>` is passed, `Ping` verifies `PingReply.run == <ID>` (failing with `reason="run-changed"` on mismatch); if `run=None`, `Control` pins the non-empty `PingReply.run` returned by the server (rejecting empty `PingReply.run` from older/non-conforming servers before any mutation). Once pinned, every subsequent RPC (including `low` mutations) sends `vehicle-sil-run: <ID>`, and if the address later belongs to another run, every call except `ping()` and `current_run()` fails with `ControlError` (`reason="run-changed"`) without re-selecting the new run. Make a new `Control` for the new run.
 
 ```python
 from vehicle_sil_control import Control
 
-with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run the server belongs to now
-    print(c.run)                                                     # its ID
+with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # pins the current run via one Ping on the same channel
+    print(c.run)                                                     # its non-empty ID
     c.sim.stop()                                                     # stops that run, never a later one
 ```
 
 | Member | Details |
 |---|---|
-| `Control(address, ..., run=<ID>)` | Names the run `<ID>` in every call (the metadata `vehicle-sil-run`). `run=None` (the default) names none. |
-| `Control.for_current_run(address, ...)` | A `Control` bound to the run the server belongs to now (one `Ping`). It takes the arguments of `Control()` except `run`. A server that belongs to no run raises `ControlError` (`FAILED_PRECONDITION`). |
-| `run` | The ID the `Control` is bound to, or `None`. |
+| `Control(address, ..., run=<ID>)` | Connects lazily on first call with one `Ping` on the same channel. When `run=<ID>` is set, verifies `PingReply.run == <ID>`; when `run=None` (default), pins the server's non-empty `PingReply.run`. All subsequent calls attach `vehicle-sil-run`. |
+| `Control.for_current_run(address, ...)` | Eagerly connects and pins `PingReply.run` via one `Ping` on the same channel so `c.run` is available immediately. Takes the arguments of `Control()` except `run`. Rejects an empty `PingReply.run` with `ControlError` (`FAILED_PRECONDITION`). |
+| `run` | The pinned run ID (`str`), or `None` only on a lazy `Control(address)` before its first RPC. |
 | `prepared_peers` | Immutable `Mapping[str, Peer]` captured during `run.control()` startup preparation (empty mapping for direct `Control(...)`). |
-| `current_run()` | The ID of the run the server belongs to now (`PingReply.run`; empty if none). Never rejected for the run: compare it with `run` to see whether the `Control` still reaches its run. |
+| `current_run()` | The ID of the run the server currently belongs to (`PingReply.run`, always non-empty on a current `ControlServer`). Never rejected for the run: compare it with `run` to see whether the `Control` still reaches its run. |
 
 `run.control(*, timeout=None, **options)` (and `launch.control(...)`) returns a prepared `Control` bound to `run.id` using one shared monotonic `timeout` budget (default `60.0` s) across waiting for the `control_server` event, `Ping`, a single short-lived `Watch`, definition freezing, and final readiness commit:
 
@@ -751,35 +780,40 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 - The shared monotonic deadline is re-checked after definition freezing and immediately before committing readiness, so post-`Watch` expiration raises `ControlError` (`DEADLINE_EXCEEDED`) without marking initial preparation complete (while preserving an earlier successful preparation). The short-lived `Watch` is cancelled on all paths, and the newly created channel is closed before raising on failure or timeout.
 - Validated expected peers captured during preparation are exposed as immutable `Control.prepared_peers`.
 
-Use the `vehicle_sil_control` of the same vehicle-sil release as the launcher. Direct `Control(address, ...)` remains low-level and does not connect until its first call or watch, where it performs one `Ping` checking protocol version `"vehicle-sil control v1"`, the server's release, and (when bound) the run ID. Another release is refused with `ControlError` (`code` `FAILED_PRECONDITION`): `the control server is vehicle-sil <X>; this vehicle_sil_control is <Y>: use the vehicle_sil_control of the same release as the launcher`. A `Ping` that fails (the server is not there yet) is tried again at the next call.
+Use the `vehicle_sil_control` of the same vehicle-sil release as the launcher. Direct `Control(address, ...)` connects lazily on its first call or watch, performing one `Ping` on the same channel to check protocol version `"vehicle-sil control v1"`, the server's release, and the non-empty run ID (verifying equality if `run=` was given, or pinning `PingReply.run` if omitted). Another release is refused with `ControlError` (`code` `FAILED_PRECONDITION`): `the control server is vehicle-sil <X>; this vehicle_sil_control is <Y>: use the vehicle_sil_control of the same release as the launcher`. A `Ping` that fails (the server is not there yet) is tried again at the next call.
 
 ### Rules for writes
 
 | Topic | Rule |
 |---|---|
-| Writing after a pause | Set `at` later than the time at which the simulation is stopped (`c.sim.time().now`), for example 1 ns later. |
-| Resending | `write()` does not resend automatically. |
-| Several clients write the same variable for the same time | The order in which the server receives the writes decides which value remains. |
+| Writing after a pause (normal API) | Use `c.write(updates=..., step=...)` or `until=...`: after start it automatically submits `at = P + ns(1)` with `late="reject"` so every target applies in its first step strictly after `P`. |
+| Writing after a pause (low-level API) | With `c.low.submit_write(data, at=...)`, set `at` later than the paused time (`c.sim.time().now`), for example `paused + ns(1)`. |
+| Resending | Neither `c.write()` nor `c.low.submit_write()` resends automatically. |
+| Multiple writes in the same ECU step | Applied in `(at, seq)` order. For equal `at`, server receipt order (`seq`) decides which value remains. |
 
-- At the time at which the simulation is stopped, some peers have already run their step. A write for that time, or without `at`, can therefore be `late`, or the step that applies it can vary from run to run.
+- At the time at which the simulation is stopped, some peers have already run their step. A low-level write for that time, or without `at`, can therefore be `late`, or the step that applies it can vary from run to run.
 - A peer decides whether a write is late in its next step, when it takes the write: if it has already run a step at or after `at`, the write is `late` with the default `late="reject"`, or applied in that next step with `late="apply_next"`. A write with an `at` at or before the paused time can be such a write, and its result comes only after time advances.
-- The exception is when the launcher's `--start-paused` holds the simulation before the first step (see [Write before the start](#write-before-the-start---start-paused) above).
-- If the connection drops before the response arrives, the write may still have been accepted. Sending the same write again makes a separate operation.
+- The exception is when the launcher's `--start-paused` holds the simulation before the first step (see [Write before the start](#write-before-the-start---start-paused) above), where `c.write(...)` omits `at` with `late="apply_next"` and verifies application at `0 ms`.
+- Because writes within the same step execute in `(at, seq)` order, a pre-existing reservation at a later timestamp in the same step runs *after* a normal `c.write()` at `P + ns(1)` (for example, at `P = 100 ms` with a 10 ms ECU, a pre-queued `c.low.submit_write(..., at=ms(109))` writing `20` and a normal `c.write(..., step=ms(10))` writing `80` at `100_000_001 ns` both apply at `110 ms` in setter order `80 -> 20`, leaving `20`). Returning normally from `c.write()` confirms that its input was applied, not that no later-timestamp reservation overwrote it in the same step.
+- If the connection drops before the response arrives, the write may still have been accepted. Sending the same write again makes a separate operation; inspect the known `seq` with `c.low.operation(seq)` instead of retrying blindly.
 
 ### Read the time state
 
 | Goal | Use |
 |---|---|
-| Wait until the simulation stops | `c.sim.wait_paused()`. Its response gives the state in which the simulation stopped. |
+| Advance or pause yourself and wait for the real stop | `c.sim.step(duration)`, `c.sim.run_until(at)`, `c.sim.pause()`. Each returns the settled paused `TimeState` (do not follow with `c.low.wait_paused()`). |
+| Passively observe a stop initiated externally (GUI / stdin) | `c.low.wait_paused()`. Issues one `WaitPaused` (zero mutating RPCs) and returns immediately if already paused or in initial hold. |
+| Schedule a pause target without waiting for arrival | `c.low.pause(at=T)`. Returns the acceptance `TimeState`; does not resume when already paused after start. |
 | Read the time and the values of several peers as of the same instant | `c.snapshot(peers=())` (see [Read time and values together](#read-time-and-values-together-snapshot) below). |
 | Subscribe to the time state | `watch(time=True)`. It gives the latest state about every 100 ms, so a short pause may not appear. |
 
 - If you call `c.sim.time()` and `c.values()` separately, the simulation may advance between them. Nothing is guaranteed about how the two relate.
-- The response (`TimeState`) of `step()`, `run_until()` and `pause()` with a time, and `time()` right after it, give the state at that moment, after the command was accepted.
-- While the simulation is advancing, `paused` is false and `now` is the time before or during the advance. If the simulation is fast, it may already have reached the time and stopped.
-- Where a `step()` ends is in its response: `pause_target` while the simulation is advancing, and `now` once it has stopped there (`paused` is true). If stdin or another client sends a time command at the same moment, the response may already show that command's effect; the launcher's `command` event of each step has the time of that step (`at_ms`).
-- Calling `sim.pause(at=T)` while already paused after start updates `pause_target` without resuming; while a future `pause_target > now` is scheduled, relative `sim.step()` is refused with `future-pause` without side effects (clear it with `sim.pause()` or advance explicitly with `sim.run_until(T)`). Calling `sim.resume()` clears any planned `pause_target` ("last call wins"). Use `sim.run_until(T)` to advance to `T` and pause whether currently paused or running.
-- `sim.run_until(T)` with a `T` before the time at which the simulation stands still is refused with `INVALID_ARGUMENT` (`out-of-range`); the message names the current time. A `T` equal to that time is not an error: the simulation stays paused there, and the call returns the current `TimeState`. While the simulation is running, a `T` at or before the current time is not an error either (the time may pass `T` before the request arrives): it pauses at its next controller step. (In the hold before the first step, `run_until(ms(0))` runs the step at time 0; see [Write before the start](#write-before-the-start---start-paused).)
+- `c.sim.step()`, `c.sim.run_until()`, and `c.sim.pause()` return the settled paused `TimeState` after verifying the real stop (including `time_epoch` increment and no residual `pause_target` on advances). In contrast, `c.low.pause(at=T)` returns the immediate acceptance `TimeState`, where `paused` may still be false while running or `pause_target` records the scheduled stop.
+- Calling `c.low.pause(at=T)` while already paused after start updates `pause_target` without resuming; while a future `pause_target > now` is scheduled, relative `c.sim.step()` (and paused `c.write(..., step=...)`) is refused with `future-pause` without side effects (clear it with `c.sim.pause()` or advance explicitly with `c.sim.run_until(T)`). Calling `c.sim.resume()` clears any planned `pause_target` ("last call wins"). Use `c.sim.run_until(T)` to advance to `T` and pause whether currently paused or running.
+- **Time rounding and past-target rules:** Both relative (`Step`) and absolute (`RunUntil`, `Pause(at)`) targets first round up to integer milliseconds (`ceil_ms`), then round up to the controller's `time_step` grid. For `RunUntil(T)`, the past-target check runs *after* integer-ms ceil and *before* controller-grid rounding:
+  - While paused at `P`: a `T` before `P` after integer-ms ceil is rejected with `INVALID_ARGUMENT` (`out-of-range`, naming the current time; for example, at `P = 100 ms`, `99 ms` is rejected as past, whereas `99 ms + 1 ns` rounds up to `100 ms` and is accepted as current). `T == P` is not an error: the simulation stays paused at `P` and `c.sim.run_until(P)` returns that `TimeState`. A future `T > P` rounds up to the controller grid and stops at the rounded target.
+  - In the initial pre-start hold before step 0: `RunUntil(0)` (`c.sim.run_until(ms(0))` or `c.write(..., until=ms(0))`) releases the hold, runs step 0, and pauses at `0 ms` (whereas a post-start `c.write(..., until=ms(0))` is rejected).
+  - While running: `T <= now` is not an error (time may pass `T` before the request arrives); the simulation pauses at the next controller step (`>= max(P, T, accepted_now)`, up to one controller step ahead of `accepted_now` if not already paused on receipt).
 - When `TimeState.running` is false, `ended` is true if the simulation has ended, and false if it has not started yet.
 
 ### Peers and variable information (`peers()`, `watch()`)
@@ -853,13 +887,13 @@ A subscription to the simulation state returns `SimulationState`.
 The time of a peer's values (`Snapshot.time_ns`, `Values.time` of the Python client) is the start of the ECU step at whose end they were read, as in [the scenario's "Values that conditions see"](scenario.md#values-that-conditions-see).
 
 ```python
-c.sim.step(ms(100)); c.sim.wait_paused()
+c.sim.step(ms(100))
 snap = c.snapshot()                       # all peers; c.snapshot(["Engine", "Body"]) to narrow it down
 if snap.consistent:                       # the values are those of the paused time snap.time.now
     print(snap.time.now, snap.values["Engine"].values["engine.speed"])
 ```
 
-`snapshot(peers=(), builtin=True, *, settle=False, timeout=None)` (gRPC `GetSnapshot`) returns `Snapshot(time, values, consistent, settled, peers, run)`: the bound run ID (`Snapshot.run`, or `None` on an unbound `Control`), the time state (the same `TimeState` as `sim.time()`, including `time_step`, `holding`, and `time_epoch`), the latest live values of each sampled peer (`Snapshot.values`, the same `Values` as `values()`, including `Values.text()` for enum names), per-peer liveness and availability metadata (`Snapshot.peers`, mapping each peer to `PeerSnapshot(peer, incarnation, connected, virtual_time, values, settled, availability, connection_id)`), and `consistent` / `settled`, which the server reads in one go. Pass `builtin=False` to include only application-declared variables (`not v.builtin`) in `Values.values` and `PeerSnapshot.availability`; for determinism comparisons across runs, keep `builtin=True` and exclude only the two wall-clock variables (`peer.speed` and `peer.app_time_max_us`). The server reads the time state first, then the values of all peers at the same instant.
+`snapshot(peers=(), builtin=True, *, settle=False, timeout=None)` (gRPC `GetSnapshot`) returns `Snapshot(time, values, consistent, settled, peers, run)`: the pinned run ID (`Snapshot.run`), the time state (the same `TimeState` as `sim.time()`, including `time_step`, `holding`, and `time_epoch`), the latest live values of each sampled peer (`Snapshot.values`, the same `Values` as `values()`, including `Values.text()` for enum names), per-peer liveness and availability metadata (`Snapshot.peers`, mapping each peer to `PeerSnapshot(peer, incarnation, connected, virtual_time, values, settled, availability, connection_id)`), and `consistent` / `settled`, which the server reads in one go. Pass `builtin=False` to include only application-declared variables (`not v.builtin`) in `Values.values` and `PeerSnapshot.availability`; for determinism comparisons across runs, keep `builtin=True` and exclude only the two wall-clock variables (`peer.speed` and `peer.app_time_max_us`). The server reads the time state first, then the values of all peers at the same instant.
 
 Definition binding, validation, and deadlines:
 
@@ -878,7 +912,7 @@ The guarantees apply to peers that run on the simulation's time, while the serve
 
 - The values can be newer than the time, by as much as the simulation advanced during the read.
 - When `consistent` is true, the values are those of the time at which the simulation is stopped: from every step before `time.now`, and from none after it.
-- If you call `snapshot()` after waiting for the stop (`sim.wait_paused()`), and nobody advances the simulation in between, `consistent` is true.
+- If you call `snapshot()` after `c.sim.step()` / `c.sim.run_until()` / `c.sim.pause()` (or `c.low.wait_paused()`), and nobody advances the simulation in between, `consistent` is true.
 - With the default `settle=False` (`settle_timeout_ms = 0`), whether the values of a step that starts exactly at `time.now` are included is not defined, because they are received while the simulation is stopped. `Values.time` and `Snapshot.settled` tell you which.
 - With `settle=True` (`settle_timeout_ms > 0`, bounded by `timeout`, default 30 s), the server waits event-driven until every requested connected virtual-time peer that schedules a sample at `time.now` (according to its `step` and `sample_period`) has published it, then returns with `settled == True`. Off-grid pauses, unsampled steps (`sample_period > step`), the `--start-paused` pre-start hold (`running == False`), disconnected peers, peers without an Agent, and real-time peers return immediately with zero wait. `Values.time` always preserves each ECU's own sample timestamp (for example, paused at 30 ms with a 20 ms ECU sample period reports `time.now == ms(30)` and `values[peer].time == ms(20)` with `settled == True`). If the wait expires while still paused with a scheduled peer unsettled, the call fails with `DEADLINE_EXCEEDED`.
 
@@ -916,7 +950,7 @@ To stop when a value meets a condition, and at the same virtual time in every ru
 ```python
 from vehicle_sil_control import ms, s
 
-c.sim.wait_paused()  # started with start_paused=True: stands at 0 ms
+# c from launch.control() / run.control() with start_paused=True (already holding at 0 ms)
 res = c.step_until(
     lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 1000,
     step=ms(10),
@@ -930,8 +964,8 @@ if res.matched:
 
 | Rule | Details |
 |---|---|
-| Return value | `StepUntilResult(matched, time, steps, snapshot, samples)`. Evaluates `predicate` only on verified snapshots (`time.available`, `consistent`, `settled`, and within `[start_time, start_time + max_duration]`), starting with the initial snapshot (`steps == 0`) and after each `step_and_wait()`, until `predicate` is truthy or no further controller-grid step fits in `max_duration`. When `collect=True`, `samples` stores those same verified snapshots; inconsistent, unsettled, or out-of-budget snapshots are never passed to `predicate`, never added to `samples`, and never return `matched=True` (`res.snapshot` still holds the final snapshot for inspection). |
-| Grid alignment and `max_duration` | Uses the server's `TimeState.time_step` to align each step to the controller grid (rounding `step` up to whole `time_step` multiples and clamping to the largest multiple that fits in the remaining budget, also accounting for any pending `pause_target > now`). When less than one `time_step` remains in the budget, `step_until` stops without sending another `Step` so upward rounding never advances the simulation past `max_duration`. If advancing is needed and `TimeState.time_step` is unavailable, `step_until` fails closed with `ControlError` (`FAILED_PRECONDITION`, reason `"no-time-step"`, `"not-available"`, `"not-paused"`, or `"not-running"`) before calling `Step`. |
+| Return value | `StepUntilResult(matched, time, steps, snapshot, samples)`. Evaluates `predicate` only on verified snapshots (`time.available`, `consistent`, `settled`, and within `[start_time, start_time + max_duration]`), starting with the initial snapshot (`steps == 0`) and after each verified `sim.step()`, until `predicate` is truthy or no further controller-grid step fits in `max_duration`. When `collect=True`, `samples` stores those same verified snapshots; inconsistent, unsettled, or out-of-budget snapshots are never passed to `predicate`, never added to `samples`, and never return `matched=True` (`res.snapshot` still holds the final snapshot for inspection). |
+| Grid alignment and `max_duration` | Uses the server's `TimeState.time_step` to align each step to the controller grid (rounding `step` up to whole `time_step` multiples and clamping to the largest multiple that fits in the remaining budget). When less than one `time_step` remains in the budget, `step_until` stops without sending another `Step` so upward rounding never advances the simulation past `max_duration`. If a future `pause_target > now` is active or `TimeState.time_step` is unavailable when advancing is needed, `step_until` fails closed with `ControlError` (`FAILED_PRECONDITION`, reason `"future-pause"`, `"no-time-step"`, `"not-available"`, `"not-paused"`, or `"not-running"`) before calling `Step`. |
 | Sample freshness | Calls `snapshot(..., settle=True)` so every step strictly before `now` is present (`consistent == True`) and every connected virtual-time peer that schedules a sample at `now` (given its `step` and `sample_period`) is deterministically settled by the server with zero client-side polling. Off-grid steps, unsampled steps (`sample_period > step`), disconnected peers, peers without an Agent, and real-time peers return immediately without stalling. |
 | The end of the run | Once the simulation has ended, `step()` raises `ControlError`. Give the run a `stop_at_ms` later than `max_duration` can reach. |
 
@@ -1026,13 +1060,13 @@ print(report.execution.written_frames, report.source_gaps.may_have_gaps, report.
 
 ## CLI
 
-Pass `address` of the launcher's `control_server` event (in the human-readable output, the `control server at` line) to `--server` (default: `VEHICLE_SIL_CONTROL_SERVER`, fallback `127.0.0.1:8510`). `--token` (default: `VEHICLE_SIL_CONTROL_TOKEN`), `--root-cert` (default: `VEHICLE_SIL_CONTROL_ROOT_CERT`), and `--run <ID>` (default: `VEHICLE_SIL_CONTROL_RUN`) configure authentication, TLS, and the target run (see [The run a call is for](#the-run-a-call-is-for)); a launcher with `serve` requires `--run`. [List of calls](#list-of-calls) maps the live control commands to gRPC calls:
+Pass `address` of the launcher's `control_server` event (in the human-readable output, the `control server at` line) to `--server` (default: `VEHICLE_SIL_CONTROL_SERVER`, fallback `127.0.0.1:8510`). `--token` (default: `VEHICLE_SIL_CONTROL_TOKEN`), `--root-cert` (default: `VEHICLE_SIL_CONTROL_ROOT_CERT`), and `--run <ID>` (default: `VEHICLE_SIL_CONTROL_RUN`) configure authentication, TLS, and the target run (see [The run a call is for](#the-run-a-call-is-for)). When `--run` is given, the CLI verifies `PingReply.run == <ID>`; when omitted, it pins the non-empty `PingReply.run` from the single initial `Ping` on the same channel so mutations never run unbound or silently switch runs (separate CLI invocations do not remember earlier runs—pass `--run <ID>` when calling `operation <seq>` for recovery). [List of calls](#list-of-calls) maps the live control commands to gRPC calls:
 
 - `--json` is accepted before or after any subcommand and outputs strict JSON (NDJSON lines for `watch`).
 - `show <peer>` accepts `--no-builtin` and repeatable `--var <name>`, and displays the sample timestamp.
-- `snapshot [peers...]` reads simulation time and peer values atomically via `Control.snapshot()` (`--settle` waits on the server for scheduled samples at the paused time instead of returning immediately; `--no-builtin` filters built-in variables after full validation; repeatable `--var <name>` or `--var <peer>.<name>` validates against the same observation with zero extra `ListPeers` RPCs and exits with code 2 on unknown names; `--json` emits `run`, `time`, `consistent`, `settled`, `values`, and `peers` including `connection_id`, `settled`, `sample_ns`, `sequence`, and `availability`); `operation <seq>` reads the current status of a write operation.
-- `set` accepts `--apply-late` and `--wait none|queued|done`. When `--wait` is `queued` or `done` and any target ends in a failure status (`invalid`, `late`, `rejected`, `cancelled`, `busy`, `unknown`, `disconnected`), `set` prints the result as usual and exits with code 1.
-- `pause` accepts `--at-ms` and `--wait`; `watch` accepts `--no-values` and `--count`; `stop` accepts `--reason`.
+- `snapshot [peers...]` reads simulation time and peer values atomically via `Control.snapshot()` (`--settle` waits on the server for scheduled samples at the paused time instead of returning immediately; `--no-builtin` filters built-in variables after full validation; repeatable `--var <name>` or `--var <peer>.<name>` validates against the same observation with zero extra `ListPeers` RPCs and exits with code 2 on unknown names; `--json` emits `run`, `time`, `consistent`, `settled`, `values`, and `peers` including `connection_id`, `settled`, `sample_ns`, `sequence`, and `availability`); `operation <seq>` reads the current status of a write operation via `c.low.operation(seq)` (use `--run <ID> operation <seq>` to query the exact original run).
+- `set` uses the shared low-level write/verify path under one deadline, defaults `late` to `reject` (`--apply-late` for `apply_next`), defaults `--wait` to `queued` (`none|queued|done`), and never advances simulation time. Decimal integer literals (including leading zeros such as `010` -> `10`) are parsed in base 10; explicit `0x`/`0o`/`0b` radices follow standard rules; out-of-int64-range integers and non-finite floats are rejected before connecting with exit code 2. On failure, `set` preserves `run`, `seq`, and per-target results (distinguishing `applied_writes: null` vs `0` vs `N`) in both text and `--json` and exits with code 1.
+- `step` and `run-until` verify the real stop using the same rules as `c.sim.step()` / `c.sim.run_until()`. `pause` without `--wait` submits `Pause` and prints acceptance state (`c.low.pause(at=...)`); `pause --wait` without `--at-ms` matches `c.sim.pause()` (waits for the real stop); `pause --at-ms T --wait` while already paused confirms the scheduled `pause_target` at the current paused time without auto-resuming. `watch` accepts `--no-values` and `--count`; `stop` accepts `--reason`.
 - `can` queries the live CAN ring buffer of a run started with `--record-can` (Viewer role; lazy gRPC import; `--help` and pure argument validation stay `python -S` / zero-gRPC safe). Default mode queries raw wire frames (`--network`, `--id`, `--extended`/`--standard`, `--rtr`/`--no-rtr`, `--fd`/`--no-fd`, `--pgn`, `--sa`, `--da`, `--da-kind`, `--from-ms`, `--to-ms`, `--after-seq`, `--before-seq`, `--direction forward|backward`, `--scan-limit-chunks`, `--limit` up to `2000`). Alternate mutually exclusive modes: `--summary` (ring retention & per-network drops), `--buckets <N>` (`1..500`, optional `--exact`), and `--latest` (per-`(network, extended, id)` latest frames, optional `--max-keys <N>` `1..65536` and client-side `--network` filter). Raw query and `--latest` accept repeatable `--codec <NETWORK>=<FILE>` (`.dbc`, `.yaml`, `.yml`, `.json`; bare `<FILE>` when a single `--network` is passed) and `--dbc-mode {auto,raw,j1939}`. Note that `can --pgn` filters **raw 29-bit frame header PGNs** (such as TP.CM `0xEC00` / TP.DT `0xEB00`), not reconstructed payload PGNs—use `j1939 --pgn` for reconstructed J1939 messages.
 - `j1939` queries live reconstructed J1939 messages (1 message = 1 row across single-frame, BAM, and RTS/CTS) from the live CAN ring buffer (Viewer role; lazy gRPC import; exact JSON and decode parity with offline `timeline j1939`). List mode filters by repeatable `--network`, reconstructed original `--pgn`, `--pgn-prefix`, `--sa`, `--da`, `--da-kind`, `--transport {single,bam,rts_cts}`, `--status <11 statuses>`, `--from-ms`/`--to-ms` (matching when either `at_ms` or RTS/CTS `ack_at_ms` falls within the window), composite `(at_ns, first_seq)` cursors (`--after-at-ns`/`--after-seq`, `--before-at-ns`/`--before-seq`, `--direction`, `--scan-limit-chunks`, `--limit` up to `2000`), and compacts payloads longer than 16 bytes to `data_preview` + `data_truncated: true` (omitting `frames[]` and >16-byte `data` unless `--full-data` is passed; `--codec` decodes against the full payload in memory before compacting). `--detail <FIRST_SEQ>` (mutually exclusive with list filter/paging flags) returns the full reconstructed payload, chronological constituent raw `frames[]`, `--codec` signal decode (`status: "transfer_incomplete"` with `signals: []` on incomplete/aborted transfers), and `evicted` / `partial_frames_evicted` reporting (exits `1` when neither found nor evicted; exits `0` with explicit eviction details when evicted).
 - `timeline <summary|window|stats|events|can|j1939|export|diff>` analyzes `*.timeline.json` (and `*.canlog` for `timeline can` / `timeline j1939` / `timeline export`) files offline with zero gRPC dependencies (`python -S` safe). JSON-only / legacy inline timelines need only Python stdlib, while binary `.canlog` files (and timelines declaring `can_log`) lazily load `vehicle_sil_can_log_c` (bundled in `tools`; standalone source build `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c`). Keep `*.timeline.json` and `*.canlog` paired when moving or sharing: `timeline can <file>` accepts either `*.timeline.json` (verifying and attaching the sibling `.canlog` only when `can_log` is declared in the JSON, and failing loudly if it is missing/corrupted/mismatched) or `*.canlog` directly; it supports the same raw filters (including `--rtr`/`--no-rtr`, `--fd`/`--no-fd`, `--codec`, `--dbc-mode`), `--summary`, and `--buckets <N>` (`--exact`) as live `can` (for multiple raw PGNs, use Python `Timeline.can_frames(pgns=[...])` or `vehicle_sil_launch can-log query`; `--da 0xFF` matches only PDU1 Global frames and excludes PDU2; conflicting `--da` and `--da-kind` combinations exit with code 2). `timeline j1939 <file>` provides the exact same reconstructed J1939 list/detail and `--codec` contract as live `j1939` against `.canlog` or verified `.timeline.json` sidecars (inline-only `.timeline.json` files without `can_log` exit with code 1). Note that `timeline window --limit` caps points **per signal** (`limit_per_series`, and availability transitions per series), `timeline summary` and `timeline window` report availability failure details and in-window availability transitions respectively, `timeline diff` prints `availability_diffs` and `condition_diffs` availability changes, and an empty `timeline can` or live `can` page with `scan_limited: true` and `cursor_seq` means scanning stopped at the chunk budget—keep paging with `--after-seq <cursor_seq>` (`--before-seq` for `backward`).
@@ -1046,7 +1080,7 @@ python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --var engine.speed --json
 python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100   # by default waits until every participant has queued it (--wait done: until applied; exits 1 on write failure)
 python -m vehicle_sil_control set Body body.gear=drive                    # enum variables accept item names (non-numeric, non-boolean values) or integers
-python -m vehicle_sil_control operation 1 --json
+python -m vehicle_sil_control --run <ID> operation 1 --json                  # query the exact run for recovery
 python -m vehicle_sil_control run-until 500
 python -m vehicle_sil_control step 10
 python -m vehicle_sil_control speed 1        # real time; max for as fast as possible
@@ -1115,12 +1149,42 @@ Writes during a scenario (before an `after_scenario: "pause"` handover) have the
 | Python exception or warning | Raised when |
 |---|---|
 | `ControlError` | A call failed (`code` and `reason` describe the failure). |
-| `WriteError` | Subclass of `ControlError`; raised by `Operation.raise_for_status()` and `Control.write_and_apply()` when one or more target peers fail (`operation` and `failed` hold the structured targets, with actionable hints in the message). |
+| `WriteError` | Subclass of `ControlError`; raised by `c.write()`, `c.low.submit_write()`, and `Operation.raise_for_status()` when a write fails or cannot be verified as applied (see `WriteError` below). |
 | `LaunchError` | The launcher ended without printing a result, or the run ended before the awaited event arrived. |
 | `ServeError` | Subclass of `LaunchError`; a resident `serve` command (`prepare`, `start`, `status`, `run_scenario`, `wait_scenario`) was refused or timed out, or the resident launcher failed at startup or ended unexpectedly (`reason` holds the refusal/failure code when available, such as `"trace-enabled"`, `"busy"`, `"scenarios-not-allowed"`, `"scenario-busy"`, or `"scenario-check-failed"`). |
 | `TimelineError` | Subclass of `ValueError`; a timeline file could not be read, is not format 2 or 3, has malformed structure, or received an invalid query argument. |
 | `CanLogError`, `CanExportError`, `CanExportFormatError` | `CanLogError` (`ValueError` subclass) is raised on invalid/corrupt `.canlog` files, sidecar verification mismatches, or invalid CAN query arguments. `CanExportError` (`CanLogError` subclass) covers export validation, input/output alias rejection, and writer accounting mismatches; `CanExportFormatError` (`CanExportError` subclass) is raised when a frame cannot be represented in the target format under `on_unsupported="error"`. |
 | `ControlWarning` | `peers()` was called while the server cannot read the simulation state. |
+
+### Structured `WriteError` and recovery
+
+`WriteError` (subclass of `ControlError`) preserves what happened and what is already known without hiding partial effects or triggering blind retries:
+
+| `WriteError` attribute | Type / values | Meaning |
+|---|---|---|
+| `stage` | `"preflight"` \| `"submit"` \| `"queued"` \| `"advance"` \| `"stop"` \| `"done"` | Phase where the failure occurred. |
+| `outcome` | `"not-sent"` \| `"refused"` \| `"reported"` \| `"unknown"` | Disposition at that stage (`"not-sent"` only before `Write` was sent; `"refused"` on explicit pre-acceptance refusal; `"reported"` on confirmed target failure; `"unknown"` when delivery, stop, or completion could not be verified). |
+| `seq` | `int \| None` | Server-assigned operation sequence number once known, else `None`. |
+| `operation` | `Operation \| None` | Last verified `Operation` matching `seq` (never overwritten by a mismatched `seq` or request), else `None`. |
+| `failed` | `list[Target]` | Failing target entries for the failed stage (may be empty for `"not-sent"`, `"refused"`, or `"unknown"` — empty `failed` does not mean success). |
+| `code`, `reason` | `grpc.StatusCode`, `str` | Inherited from `ControlError`; underlying transport/gRPC error is chained via `__cause__`. |
+
+```python
+from vehicle_sil_control import WriteError, ms
+
+try:
+    op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(10), timeout=2.0)
+except WriteError as err:
+    print(c.run, err.stage, err.outcome, err.seq, err.operation)
+    if err.seq is not None:
+        # Inspect the same run explicitly rather than blindly retrying:
+        latest = c.low.operation(err.seq)
+        print(latest)
+    raise
+```
+
+- Never auto-retry a failed write blindly: once `stage` passes `"preflight"` (or `outcome == "unknown"`), some or all targets may already be queued or applied (and a later `Step`/`Resume` can still apply already-queued writes).
+- If the run is still open and `err.seq is not None`, inspect its state on the **same run** via `c.low.operation(err.seq)` (or from CLI: `python -m vehicle_sil_control --run <ID> operation <SEQ>`). Never guess an unknown `seq` or switch runs. To re-run a failed test cleanly, start a new run.
 
 ## Limitations
 

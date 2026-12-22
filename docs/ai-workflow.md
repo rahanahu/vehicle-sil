@@ -12,7 +12,7 @@ This guide explains how to use AI coding agents with `vehicle-sil` to author con
 |---|---|---|
 | `vehicle-sil-scenarios` | [SKILL.md](../skills/vehicle-sil-scenarios/SKILL.md) | Discover ECU and built-in variables with `check --json` / `check_config()`, author `simulation.yaml` and YAML scenarios (including `expect_can`, `codecs`, `faults:`, and `ecu.bus.<net>.*`), and run `run --json` / `test --json`. |
 | `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `can_evidence`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline` (`summary`, `window`, `can`, `j1939`, `--codec`, `export`). |
-| `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `write_and_apply`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`, `CanCodecRegistry`) or the `--json` Control CLI (including live `can` and `j1939`). |
+| `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `c.low.*`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`, `CanCodecRegistry`) or the `--json` Control CLI (including live `can` and `j1939`). |
 | `vehicle-sil-ecu` | [SKILL.md](../skills/vehicle-sil-ecu/SKILL.md) | Author C++20 ECUs against `vehicle_sil::Ecu` / `ecu_main()` across J1939, raw CAN, LIN, and raw Ethernet, using typed YAML Codec v1 messages, J1939 protocol parts, and `vehicle_sil_add_ecu()` / `vehicle_sil::j1939_parts`. |
 | `vehicle-sil-gui` | [SKILL.md](../skills/vehicle-sil-gui/SKILL.md) | Build custom browser operator panels, screens, dashboard panels, and Node.js GUI client tools with `vehicle-sil-gui --web`, `<vsil-*>` elements, `@vehicle-sil/gui-client` (`Front`, `ManualInputs`, `stepAndRead`), and CSP-safe delivery. |
 
@@ -67,7 +67,7 @@ Any `.claude/skills/<name>` symlinks pointing to `../../.agents/skills/<name>` f
 |---|---|---|
 | Regression tests, CI suites, variant/case matrices | YAML scenarios (`vehicle_sil_launch run --scenario`, `test`) | Checked statically against ECU `--describe`, deterministic, records `--timeline`. |
 | Quick live inspection or manual writes | Control CLI (`python -m vehicle_sil_control ... --json`) | Fast one-shot `peers`, `show`, `snapshot`, `set`, `operation`, `step`, `run-until`, plus live `can` / `j1939` (`--detail`, `--codec`). |
-| Adaptive loops, sweeps, or multi-step experiments | Python SDK (`Launch` / `Serve` + `Control`) | Programmatic control with `SimTime`, `write_and_apply`, `step_until`, `run_scenario`, and `Timeline`. |
+| Adaptive loops, sweeps, or multi-step experiments | Python SDK (`Launch` / `Serve` + `Control`) | Programmatic control with `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `c.low.*`, `step_until`, `run_scenario`, and `Timeline`. |
 
 ## Discovering schemas and validating scenarios
 
@@ -189,7 +189,7 @@ The same operations are available from Python via `with Timeline.load(path) as t
 ### Python SDK (Code Mode)
 
 ```python
-from vehicle_sil_control import Launch, ms, ns, s
+from vehicle_sil_control import Launch, ms, s
 
 with Launch(
     "vehicle_sil_launch",
@@ -200,8 +200,8 @@ with Launch(
     record=("Engine.engine.speed", "Dashboard.dashboard.engine_speed"),
 ) as launch:
     with launch.control() as c:
-        c.sim.wait_paused()
-        c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(0), step=ms(10))
+        op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(10))
+        assert op.target("Engine").applied_at == ms(0)
         res = c.step_until(
             lambda snap: snap.values["Engine"].values["engine.speed"] >= 1700,
             step=ms(10),
@@ -210,18 +210,19 @@ with Launch(
             collect=True,
         )
         assert res.matched and res.samples
-        t = c.sim.run_until_and_wait(s(1))
+        t = c.sim.run_until(s(1))
         snap = c.snapshot(["Engine", "Dashboard"], builtin=False, settle=True, timeout=5.0)
         assert snap.consistent and snap.settled
-        c.write_and_apply({"Engine": {"engine.throttle": 0.0}}, at=t.now + ns(1), step=ms(10))
-        c.sim.step_and_wait(ms(200))
+        op2 = c.write(updates={"Engine": {"engine.throttle": 0.0}}, step=ms(10))
+        assert op2.target("Engine").applied_at == t.now + ms(10)
+        c.sim.step(ms(200))
     launch.stop()
     launch.wait()
     with launch.timeline() as tl:
         print(tl.summary()["variables"])
 ```
 
-For multi-run sweeps on one configuration, use `Serve(..., control=True)` with `with runner.start(...) as run:`, `run.control()`, and `with run.timeline() as tl:`. Use `c.snapshot(..., settle=True)` when judging a stop-time sample at `t.now`, remembering that `settle=True` waits only for connected virtual-time peers with a sample scheduled at `t.now` and returns immediately with an earlier sample timestamp if none is scheduled. To run scenarios on an existing Run without restarting ECUs, start with `allow_scenarios=True` and call `run_scenario(..., wait=True)` (stdlib-only); verdicts arrive in the returned `scenario_result` dict and `run_result["scenarios"]`, and are **not** written into `--timeline`.
+For multi-run sweeps on one configuration, use `Serve(..., control=True)` with `with runner.start(...) as run:`, `run.control()`, and `with run.timeline() as tl:`. When you need explicit write timestamps (`at=...`) or separate receipt inspection before advancing, use `c.low.submit_write(...)` and `c.low.wait(seq, until="queued"|"done")`. Use `c.snapshot(..., settle=True)` when judging a stop-time sample at `t.now`, remembering that `settle=True` waits only for connected virtual-time peers with a sample scheduled at `t.now` and returns immediately with an earlier sample timestamp if none is scheduled. To run scenarios on an existing Run without restarting ECUs, start with `allow_scenarios=True` and call `run_scenario(..., wait=True)` (stdlib-only); verdicts arrive in the returned `scenario_result` dict and `run_result["scenarios"]`, and are **not** written into `--timeline`.
 
 ### Live Control CLI
 
@@ -229,11 +230,12 @@ Every live subcommand accepts `--json` before or after the subcommand name:
 
 ```sh
 export VEHICLE_SIL_CONTROL_SERVER=127.0.0.1:8510
+export VEHICLE_SIL_CONTROL_RUN=<run_id>  # pass the same Run ID across follow-up `operation <seq>` calls
 python -m vehicle_sil_control peers --json
 python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --var engine.speed --json
-# While paused: queue first, advance time, then check the seq returned by `set --json`
+# While paused: queue first (`set` never advances time), advance time, then check the seq returned by `set --json`
 python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
 python -m vehicle_sil_control run-until 500 --json
 python -m vehicle_sil_control operation <seq> --json
@@ -246,14 +248,14 @@ python -m vehicle_sil_control j1939 --network J1939_CAN --pgn 0x1FF20 --codec ve
 python -m vehicle_sil_control j1939 --detail 3 --codec J1939_CAN=vehicle.dbc --json
 ```
 
-`set` exits with code 1 when `--wait` is `queued` or `done` and any target fails.
+`set` never advances simulation time; it exits with code `2` on invalid input before connecting and code `1` when `--wait` is `queued` or `done` and any target fails, times out, or fails verification (preserving known `seq`, `run`, and per-target results).
 
 ### Key virtual-time boundaries
 
-- **`SimTime` vs `*_ms: int`**: Time and duration arguments on `Control` and `c.sim` require `SimTime` (`ms(x)`, `s(x)`, `ns(x)`, `SimTime.from_ms/from_s/from_ns`; properties `.ns`, `.ms`, `.s`), whereas `*_ms` parameters on `Launch` / `Serve` / `Serve.start` (`stop_at_ms`, `timeout_ms`, etc.) take integer milliseconds (`int`).
-- **Schedule writes strictly after paused time**: Once paused at virtual time `P` after step 0, some peers have already executed their step at `P`. `write_and_apply()` forwards `at` unchanged (`step=...` advances time so waiting for `done` does not deadlock, it does not shift `at`), so pass `at=P + ns(1)` (or `late="apply_next"`) together with `write_and_apply(..., at=P + ns(1), step=...)` rather than `at=P`. Only the pre-start `--start-paused` hold accepts `at=ms(0)` before step 0.
-- **Do not wait for `done` while paused**: A queued write is applied inside an ECU step. While paused, use `write_and_apply(..., step=...)`, or wait `until="queued"`, advance time, and then wait `until="done"`.
-- **Bind `Control` to a single run**: Against `Serve`, obtain `Control` from `run.control()` (or pass `--run <id>` in the CLI) to avoid `run-required` / `run-changed` errors.
+- **`SimTime` vs `*_ms: int`**: Time and duration arguments on `Control`, `c.sim`, and `c.low` require `SimTime` (`ms(x)`, `s(x)`, `ns(x)`, `SimTime.from_ms/from_s/from_ns`; properties `.ns`, `.ms`, `.s`), whereas `*_ms` parameters on `Launch` / `Serve` / `Serve.start` (`stop_at_ms`, `timeout_ms`, etc.) take integer milliseconds (`int`).
+- **Normal `c.write()` vs low-level `c.low.submit_write()`**: While paused after step 0 at `P`, `c.write(updates=..., step=...)` / `until=...` automatically schedules `at=P + ns(1)` with `late="reject"` and verifies application and real stop (only initial hold applies at `0 ms` and allows `until=ms(0)`). Omitting `step`/`until` requires a free-running simulation (0 Writes if paused/holding). For explicit `at`/`late` via `c.low.submit_write()`, pass `at=P + ns(1)` (or `late="apply_next"`) after step 0 and never call `c.low.wait(seq, until="done")` while paused without advancing time first.
+- **Own stops vs passive wait vs reservations**: `c.sim.step()`, `c.sim.run_until()`, and `c.sim.pause()` wait for their own verified real stop (do not stack `c.low.wait_paused()` after them). Use `c.low.wait_paused()` only to passively observe an external pause (confirm external command acceptance first), and `c.low.pause(at=...)` to schedule a reservation without auto-resuming.
+- **Run pinning**: Every `Control` pins a non-empty `PingReply.run` in its single initial `Ping` on the same channel and refuses a Run swap (`run-changed`). Against `Serve` or across separate CLI invocations, use `run.control()` or `--run <id>`.
 - **Manual-run timelines**: Passing `timeline=...` without `scenario=...` requires at least one of `record`, `record_events=True`, or `record_can=True`.
 
 ## See also

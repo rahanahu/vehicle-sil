@@ -126,6 +126,18 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
     set_tests_properties(control_server.control_observation_unit PROPERTIES
       LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
       ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;VEHICLE_SIL_CONTROL_STUBS=${_stubs};VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
+    add_test(NAME control_server.control_a5_unit
+             COMMAND "${_control_python}" -m unittest -v test_control_a5_unit
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(control_server.control_a5_unit PROPERTIES
+      LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
+      ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;VEHICLE_SIL_CONTROL_STUBS=${_stubs};VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
+    add_test(NAME control_server.cli_a5_unit
+             COMMAND "${_control_python}" -m unittest -v test_cli_a5_unit
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(control_server.cli_a5_unit PROPERTIES
+      LABELS "unit;control;control_server;python" TIMEOUT ${_control_unit_timeout}
+      ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python;VEHICLE_SIL_CONTROL_STUBS=${_stubs};VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
     set(_cli_live_can_env
         "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
         "VEHICLE_SIL_CONTROL_STUBS=${_stubs}")

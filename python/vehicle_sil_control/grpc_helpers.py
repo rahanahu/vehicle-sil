@@ -17,9 +17,12 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .can_log import _NS_PER_MS, _decode_j1939_id, _format_can_id_hex
+
+INT64_MIN: int = -(1 << 63)
+INT64_MAX: int = (1 << 63) - 1
 
 STUBS_VARIABLE: str = "VEHICLE_SIL_CONTROL_STUBS"
 RUN_KEY: str = "vehicle-sil-run"
@@ -212,6 +215,140 @@ def add_proto_peer_write(request: Any, peer: str, name: str, value: bool | int |
     return request.writes.add(peer=peer, name=name, value=to_proto_value(value, pb))
 
 
+def resolve_late_policy(
+    late: object,
+    pb: Any,
+    *,
+    allow_gui_alias: bool = False,
+) -> int:
+    """Resolve a late-write policy string to its protobuf `LatePolicy` enum value.
+
+    Accepts `"reject"` and `"apply_next"`. When `allow_gui_alias=True`, also accepts the GUI
+    API's `"apply"` as `LATE_POLICY_APPLY_NEXT`; when `False`, rejects `"apply"` with a hint.
+    """
+    if late == "reject":
+        return int(pb.LATE_POLICY_REJECT)
+    if late == "apply_next":
+        return int(pb.LATE_POLICY_APPLY_NEXT)
+    if late == "apply":
+        if allow_gui_alias:
+            return int(pb.LATE_POLICY_APPLY_NEXT)
+        raise ValueError(
+            "late must be 'reject' or 'apply_next', got 'apply' "
+            "(hint: the Python SDK uses 'apply_next', not the GUI API's 'apply')"
+        )
+    allowed = "'reject', 'apply_next', or 'apply'" if allow_gui_alias else "'reject' or 'apply_next'"
+    raise ValueError(f"late must be {allowed}, got {late!r}")
+
+
+def validate_write_value(value: object) -> bool | int | float | str:
+    """Validate and normalize one write value (`bool`, signed 64-bit `int`, finite `float`, or non-empty `str`)."""
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        exact_int = value if type(value) is int else int.__int__(value)
+        if exact_int < INT64_MIN or exact_int > INT64_MAX:
+            raise ValueError(f"integer write value out of signed 64-bit range: {exact_int}")
+        return exact_int
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"float write value must be finite, got {value!r}")
+        return float(value)
+    if isinstance(value, str):
+        exact_str = value if type(value) is str else str.__str__(value)
+        if not exact_str:
+            raise ValueError("enum item write value must not be empty")
+        return exact_str
+    raise TypeError(
+        f"write value must be bool, int, finite float, or str (enum item), got {type(value).__name__}"
+    )
+
+
+def flatten_write_updates(
+    updates: Mapping[str, Mapping[str, Any]],
+) -> tuple[tuple[str, str, bool | int | float | str], ...]:
+    """Snapshot and validate `{peer: {name: value}}` once into an ordered tuple of `(peer, name, value)` entries."""
+    if not isinstance(updates, Mapping):
+        raise TypeError(f"updates must be a mapping of {{peer: {{variable: value}}}}, got {type(updates).__name__}")
+    if not updates:
+        raise ValueError("updates must not be empty")
+    entries: list[tuple[str, str, bool | int | float | str]] = []
+    for peer, variables in updates.items():
+        if not isinstance(peer, str):
+            raise TypeError(f"peer name must be str, got {type(peer).__name__}")
+        exact_peer = peer if type(peer) is str else str.__str__(peer)
+        if not exact_peer:
+            raise ValueError("peer name must not be empty")
+        if not isinstance(variables, Mapping):
+            raise TypeError(
+                f"writes for peer {exact_peer!r} must be a mapping of {{variable: value}}, "
+                f"got {type(variables).__name__}"
+            )
+        if not variables:
+            raise ValueError(f"writes for peer {exact_peer!r} must not be empty")
+        for name, value in variables.items():
+            if not isinstance(name, str):
+                raise TypeError(f"variable name for peer {exact_peer!r} must be str, got {type(name).__name__}")
+            exact_name = name if type(name) is str else str.__str__(name)
+            if not exact_name:
+                raise ValueError(f"variable name for peer {exact_peer!r} must not be empty")
+            entries.append((exact_peer, exact_name, validate_write_value(value)))
+    return tuple(entries)
+
+
+def build_write_request(
+    entries: Sequence[tuple[str, str, Any]],
+    pb: Any,
+    *,
+    at_ns: int | None = None,
+    late: str = "reject",
+    allow_gui_late: bool = True,
+) -> Any:
+    """Build a `pb.WriteRequest` from an ordered sequence of `(peer, name, value)` tuples.
+
+    Preserves exact entry order and duplicate `(peer, name)` entries without collapsing through a
+    dict. Sets `request.at_ns` only when `at_ns is not None` (distinguishing `0` from `None`).
+    """
+    if isinstance(entries, (str, bytes, bytearray, memoryview)) or not isinstance(entries, Sequence):
+        raise TypeError(
+            f"entries must be a sequence of (peer, name, value) tuples, got {type(entries).__name__}"
+        )
+    if not entries:
+        raise ValueError("write entries must not be empty")
+    pb_late = resolve_late_policy(late, pb, allow_gui_alias=allow_gui_late)
+    exact_at_ns: int | None = None
+    if at_ns is not None:
+        if isinstance(at_ns, bool) or not isinstance(at_ns, int):
+            raise TypeError(f"at_ns must be an int or None, got {type(at_ns).__name__}")
+        exact_at_ns = at_ns if type(at_ns) is int else int.__int__(at_ns)
+        if exact_at_ns < INT64_MIN or exact_at_ns > INT64_MAX:
+            raise ValueError(f"at_ns is out of signed 64-bit nanosecond range: {exact_at_ns}")
+
+    validated: list[tuple[str, str, bool | int | float | str]] = []
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, (str, bytes, bytearray, memoryview)) or not isinstance(entry, Sequence) or len(entry) != 3:
+            raise TypeError(f"write entry at index {idx} must be a (peer, name, value) 3-tuple")
+        peer, name, value = entry
+        if not isinstance(peer, str):
+            raise TypeError(f"write entry {idx} peer must be str, got {type(peer).__name__}")
+        exact_peer = peer if type(peer) is str else str.__str__(peer)
+        if not exact_peer:
+            raise ValueError(f"write entry {idx} peer must not be empty")
+        if not isinstance(name, str):
+            raise TypeError(f"write entry {idx} variable name must be str, got {type(name).__name__}")
+        exact_name = name if type(name) is str else str.__str__(name)
+        if not exact_name:
+            raise ValueError(f"write entry {idx} variable name must not be empty")
+        validated.append((exact_peer, exact_name, validate_write_value(value)))
+
+    request = pb.WriteRequest(late=pb_late)
+    if exact_at_ns is not None:
+        request.at_ns = exact_at_ns
+    for peer, name, value in validated:
+        add_proto_peer_write(request, peer, name, value, pb)
+    return request
+
+
 def from_proto_value(v: Any, *, non_finite_none: bool = False) -> bool | int | float | None:
     """Extract a Python bool/int/float from a `pb.Value`."""
     kind = v.WhichOneof("kind")
@@ -246,7 +383,12 @@ def proto_target_fields(
     unspecified_as_unknown: bool = False,
 ) -> tuple[str, str, int | None, bool, str, int | None, int | None]:
     """Extract `(peer, status, applied_at_ns, late, reason, applied_writes, failed_write)` from a `TargetResult`."""
-    status = enum_name(pb.TargetStatus, t.status, "TARGET_STATUS_")
+    status = enum_name(
+        pb.TargetStatus,
+        t.status,
+        "TARGET_STATUS_",
+        default="unknown" if unspecified_as_unknown else f"invalid({t.status})",
+    )
     if unspecified_as_unknown and status == "unspecified":
         status = "unknown"
     applied_at = t.applied_at_ns if t.HasField("applied_at_ns") else None

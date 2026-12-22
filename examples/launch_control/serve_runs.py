@@ -47,13 +47,14 @@ def main() -> int:
         with runner.start(start_paused=True, stop_at_ms=1000) as run1:
             with run1.control() as c1:
                 expect(c1.run == run1.id, f"run 1 control bound to {run1.id}")
-                c1.sim.wait_paused()
-                seq = c1.write({"Engine": {"engine.throttle": THROTTLE_RUN1}})
-                c1.wait(seq, until="queued")
-                c1.sim.step(ms(500))
-                stands1 = c1.sim.wait_paused()
-                expect(stands1.now == ms(500), f"run 1 stepped to 500 ms ({stands1.now.ms:g} ms)")
-                values1 = c1.values("Engine").values
+                op1 = c1.write(updates={"Engine": {"engine.throttle": THROTTLE_RUN1}}, step=ms(500))
+                expect(
+                    op1.target("Engine").applied_at == ms(0),
+                    f"run 1 applied throttle at {op1.target('Engine').applied_at}",
+                )
+                snap1 = c1.snapshot(["Engine"])
+                expect(snap1.time.now == ms(500), f"run 1 stepped to 500 ms ({snap1.time.now.ms:g} ms)")
+                values1 = snap1.values["Engine"].values
                 expect(
                     values1["engine.throttle"] == THROTTLE_RUN1
                     and values1["engine.speed"] == EXPECTED_RUN1_RPM,
@@ -78,9 +79,7 @@ def main() -> int:
             expect(run2.id != run1.id, f"run 2 got a distinct run ID ({run2.id})")
             with run2.control() as c2:
                 expect(c2.run == run2.id, f"run 2 control bound to {run2.id}")
-                c2.sim.wait_paused()
-                c2.sim.step(ms(500))
-                stands2 = c2.sim.wait_paused()
+                stands2 = c2.sim.step(ms(500))
                 expect(stands2.now == ms(500), f"run 2 stepped to 500 ms ({stands2.now.ms:g} ms)")
                 values2 = c2.values("Engine").values
                 expect(

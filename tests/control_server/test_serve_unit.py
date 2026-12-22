@@ -2667,26 +2667,66 @@ class ServeUnitTest(unittest.TestCase):
 
         rpc_calls: list[tuple[str, Any]] = []
 
+        class _FakePbValue:
+            def __init__(self, **kwargs: Any) -> None:
+                self._kwargs = kwargs
+
+        class _FakePbPeerWrite:
+            def __init__(self, peer: str, name: str, item: str | None = None, value: Any = None) -> None:
+                self.peer = peer
+                self.name = name
+                self.item = item
+                self.value = value
+
+        class _FakePbWriteList(list):
+            def add(self, peer: str, name: str, item: str | None = None, value: Any = None) -> _FakePbPeerWrite:
+                row = _FakePbPeerWrite(peer=peer, name=name, item=item, value=value)
+                self.append(row)
+                return row
+
+        class _FakePbWriteRequest:
+            def __init__(self, late: int = 1) -> None:
+                self.late = late
+                self.writes = _FakePbWriteList()
+                self.at_ns = 0
+
+        class _FakePb:
+            LATE_POLICY_REJECT = 1
+            LATE_POLICY_APPLY_NEXT = 2
+            Value = _FakePbValue
+            WriteRequest = _FakePbWriteRequest
+
         class _FakeSim:
+            def time(self) -> Any:
+                rpc_calls.append(("time", None))
+                return types.SimpleNamespace(available=False)
+
             def set_speed(self, factor: Any) -> Any:
                 rpc_calls.append(("set_speed", factor))
                 return types.SimpleNamespace(available=False)
 
-            def pause(self, at: Any) -> Any:
-                rpc_calls.append(("pause", at))
+            def pause(self, *, timeout: Any = None) -> Any:
+                rpc_calls.append(("sim.pause", timeout))
                 return types.SimpleNamespace(available=False)
 
-            def step(self, duration: Any) -> Any:
+            def step(self, duration: Any, *, timeout: Any = None) -> Any:
                 rpc_calls.append(("step", duration))
                 return types.SimpleNamespace(available=False)
 
-            def run_until(self, at: Any) -> Any:
+            def run_until(self, at: Any, *, timeout: Any = None) -> Any:
                 rpc_calls.append(("run_until", at))
+                return types.SimpleNamespace(available=False)
+
+        class _FakeLow:
+            def pause(self, *, at: Any = None, timeout: Any = None) -> Any:
+                rpc_calls.append(("low.pause", at))
                 return types.SimpleNamespace(available=False)
 
         class _FakeControl:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self.run = kwargs.get("run") or "R1"
                 self.sim = _FakeSim()
+                self.low = _FakeLow()
 
             def __enter__(self) -> "_FakeControl":
                 return self
@@ -2694,17 +2734,22 @@ class ServeUnitTest(unittest.TestCase):
             def __exit__(self, *exc: Any) -> None:
                 pass
 
-            def write(self, *args: Any, **kwargs: Any) -> int:
-                rpc_calls.append(("write", args))
+            def _submit_write_request(self, request: Any, *, deadline: Any, check_peers: Any = None) -> int:
+                rpc_calls.append((
+                    "submit_write_request",
+                    [(w.peer, w.name, w.item, w.value) for w in request.writes],
+                ))
                 return 1
 
         fake_client = types.ModuleType("vehicle_sil_control.client")
         fake_client.Control = _FakeControl  # type: ignore[attr-defined]
         fake_client.ControlError = RuntimeError  # type: ignore[attr-defined]
+        fake_client.WriteError = RuntimeError  # type: ignore[attr-defined]
         fake_client.EventInfo = object  # type: ignore[attr-defined]
         fake_client.Operation = object  # type: ignore[attr-defined]
         fake_client.Peer = object  # type: ignore[attr-defined]
         fake_client.Values = object  # type: ignore[attr-defined]
+        fake_client.pb = _FakePb  # type: ignore[attr-defined]
         fake_client.ms = lambda x: int(round(x * 1_000_000))  # type: ignore[attr-defined]
 
         with mock.patch.dict(sys.modules, {"vehicle_sil_control.client": fake_client}):
@@ -2766,7 +2811,10 @@ class ServeUnitTest(unittest.TestCase):
                 with mock.patch("sys.stdout", out_buf):
                     rc = cli_mod.main(["set", "Engine", "engine.mode=drive", "--wait", "none"])
                 self.assertEqual(rc, 0)
-                self.assertEqual(rpc_calls, [("write", ({"Engine": {"engine.mode": "drive"}},))])
+                self.assertEqual(
+                    rpc_calls,
+                    [("submit_write_request", [("Engine", "engine.mode", "drive", None)])],
+                )
             finally:
                 sys.modules.pop("vehicle_sil_control.__main__", None)
 

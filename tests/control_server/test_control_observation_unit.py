@@ -1185,7 +1185,7 @@ class ControlObservationUnitTest(unittest.TestCase):
             self.assertEqual(snap_nb.peers["Aux"].availability, {"aux.valve": "inactive", "aux.temp": "unknown"})
 
             # Inactive variable NEVER blocks writes!
-            seq = c.write({"Aux": {"aux.valve": 99.0}})
+            seq = c.low.submit_write({"Aux": {"aux.valve": 99.0}})
             self.assertEqual(seq, 1)
             self.assertEqual(len(srv.write_requests), 1)
 
@@ -1646,20 +1646,24 @@ class ControlObservationUnitTest(unittest.TestCase):
         self.assertIn("unknown variable", err_bad.getvalue())
         self.assertEqual(srv.rpc_log, ["Ping", "ListPeers", "GetSnapshot"])
 
-        # CLI --json snapshot without --run outputs "run": null (never unverified PingReply.run).
+        # Owner Decision ④ (A5): Control(address) without --run pins PingReply.run on the single
+        # initial Ping and attaches vehicle-sil-run on ListPeers/GetSnapshot, so snap.run == "R17"
+        # (pre-A5 behavior returned "run": null without pinning).
         srv.clear_log()
         out_ub, err_ub = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out_ub), contextlib.redirect_stderr(err_ub):
             rc_ub = cli_main(["--server", srv.address, "--json", "snapshot", "Hyd"])
         self.assertEqual(rc_ub, 0, err_ub.getvalue())
-        self.assertIsNone(json.loads(out_ub.getvalue())["run"])
+        self.assertEqual(json.loads(out_ub.getvalue())["run"], "R17")
 
     # ------------------------------------------------------------------
-    # Case 15: Unbound Control(address) reports Snapshot.run == None
-    #          even when PingReply.run is non-empty and across same-address run switches
+    # Case 15 (Owner Decision ④): Control(address) without explicit run
+    #          pins PingReply.run on its single initial Ping, reports Snapshot.run == pinned run,
+    #          and rejects subsequent same-address run switches with run-changed (no re-selection).
+    #          (Pre-A5 behavior left Control unbound with Snapshot.run is None across run switches.)
     # ------------------------------------------------------------------
 
-    def test_15_unbound_control_snapshot_run_is_none_across_run_switches(self) -> None:
+    def test_15_auto_pinned_control_pins_run_and_rejects_run_switch(self) -> None:
         eng_r1 = _peer_info("Engine", incarnation="e-r1", connection_id=1)
         eng_r2 = _peer_info("Engine", incarnation="e-r2", connection_id=1)
         active_peer = [eng_r1]
@@ -1696,24 +1700,30 @@ class ControlObservationUnitTest(unittest.TestCase):
             snapshot_handler=snapshot,
         )
 
-        # Unbound Control pings while server is on R-1, then server switches to R-2 before first snapshot.
+        # Control(address) pins R-1 on first call; after server switches to R-2, it keeps sending R-1
+        # and is refused with run-changed instead of re-selecting R-2.
         with Control(srv.address) as c:
             self.assertIsNone(c.run)
-            self.assertEqual(c.current_run(), "R-1")
+            snap1 = c.snapshot(["Engine"])
+            self.assertEqual(c.run, "R-1")
+            self.assertEqual(snap1.run, "R-1")
+            self.assertEqual(snap1.values["Engine"].incarnation, "e-r1")
 
             srv.run_id = "R-2"
             active_peer[0] = eng_r2
-            snap = c.snapshot(["Engine"])
-            self.assertIsNone(snap.run)
-            self.assertEqual(snap.values["Engine"].incarnation, "e-r2")
+            with self.assertRaises(ControlError) as switched:
+                c.snapshot(["Engine"])
+            self.assertEqual(switched.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(switched.exception.reason, "run-changed")
+            self.assertEqual(c.run, "R-1")
             self.assertEqual(c.current_run(), "R-2")
 
-        # Unbound Control reading R-1 directly still returns snap.run is None.
-        srv.run_id = "R-1"
-        active_peer[0] = eng_r1
-        with Control(srv.address) as c1:
-            snap1 = c1.snapshot(["Engine"])
-            self.assertIsNone(snap1.run)
+        # A fresh Control(address) pins R-2 cleanly.
+        with Control(srv.address) as c2:
+            snap2 = c2.snapshot(["Engine"])
+            self.assertEqual(c2.run, "R-2")
+            self.assertEqual(snap2.run, "R-2")
+            self.assertEqual(snap2.values["Engine"].incarnation, "e-r2")
 
     # ------------------------------------------------------------------
     # Case 16: Staggered late-joining optional ECUs (explicit & peers=() modes),

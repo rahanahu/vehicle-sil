@@ -4,8 +4,7 @@
     with Serve("build/.../vehicle_sil_launch", "simulation.yaml", control=True) as runner:
         prep = runner.prepare()
         with runner.start(start_paused=True) as run:
-            with run.control() as c:   # bound to run.id
-                c.sim.wait_paused()
+            with run.control() as c:   # bound to run.id, prepared at initial hold
                 c.sim.resume()
             print(run.wait()["result"])
         with runner.start(scenario="scenarios/smoke.yaml") as run2:
@@ -185,7 +184,7 @@ def _validate_params_require_scenario(
             "params overrides scenario `${name}` template variables and requires `scenario=...` "
             "(or `allow_scenarios=True` for dynamic scenarios); to set ECU `role: parameter` variables "
             "at Step 0, pass `start_paused=True` and write via `run.control()` "
-            "(`write_and_apply(..., at=ms(0), ...)`)"
+            "(`c.write(updates=..., until=ms(0))`)"
         )
 
 
@@ -2966,7 +2965,7 @@ class Serve:
         `params` overrides scenario `${name}` template variables and requires `scenario=...`
         (or `allow_scenarios=True` as fallback parameters for dynamic scenarios). To set ECU
         `role: parameter` variables at Step 0, pass `start_paused=True` and apply values via
-        `run.control()` (for example `c.write_and_apply(..., at=ms(0), ...)`).
+        `run.control()` (for example `c.write(updates=..., until=ms(0))`).
         """
         self._check_not_reader_thread("start()")
         timeout_val, deadline = _make_deadline(timeout)

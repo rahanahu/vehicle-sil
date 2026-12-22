@@ -512,19 +512,23 @@ struct ServerOptions
     /// the hub. Evaluated under the caller's own synchronization; empty permits the write.
     std::function<std::optional<WriteRefusal>()> write_refusal{};
     /// The ID of the run the server belongs to: an opaque string of printable ASCII without spaces,
-    /// at most 128 bytes (std::invalid_argument otherwise); empty: none. Ping reports it
-    /// (PingReply.run). Every other call that carries the metadata kRunKey with another value (or
-    /// with any value when `run` is empty) is refused with FAILED_PRECONDITION and the reason
-    /// kRunChanged, after the authentication and the role and before anything else: so a client of
-    /// an earlier run, whose channel reconnected by itself to this server at the same address,
-    /// cannot act on this one. Not a credential: whoever may call Ping can read it.
+    /// at most 128 bytes (std::invalid_argument otherwise). When empty, ControlServer generates
+    /// one unique valid non-empty ID at construction for the lifetime of this server instance
+    /// (std::runtime_error if ID generation fails); an explicit non-empty value is validated and
+    /// preserved untouched (never auto-replaced). Ping always reports the effective non-empty ID
+    /// (PingReply.run). Every other call that carries the metadata kRunKey with another value is
+    /// refused with FAILED_PRECONDITION and the reason kRunChanged, after the authentication and
+    /// the role and before anything else: so a client of an earlier run, whose channel reconnected
+    /// by itself to a later server at the same address, cannot act on this one. Not a credential:
+    /// whoever may call Ping can read it.
     std::string run{};
     /// Every call but Ping must carry kRunKey (refused with the reason kRunRequired without it).
-    /// Needs `run` (std::invalid_argument otherwise). false: a call without it is served.
+    /// Applies to both explicit and auto-generated `run` IDs. false: a call without it is served.
     bool run_required = false;
     /// Called with one line for every call that changes something (write, time operations) and
-    /// for refused calls: who, from where, what, and the outcome; "[run <run>] " before it when
-    /// `run` is set (one audit file can hold the lines of several runs). Control
+    /// for refused calls: who, from where, what, and the outcome; always prefixed with
+    /// "[run <run>] " using the server's effective run ID (explicit or auto-generated; one audit
+    /// file can hold the lines of several runs). Control
     /// characters become '?' and a line is cut at about 1000 bytes. Refused calls are thinned
     /// out (anyone who reaches the port can make them): at most 20 lines per second, and a line
     /// with the number left out. Must be thread safe.

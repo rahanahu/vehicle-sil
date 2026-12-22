@@ -3881,3 +3881,161 @@ def test_project_one_write_cancelled_tri_state_and_adjacent_statuses() -> None:
     )["status"] == "unknown"
 
 
+def test_step_and_read_post_deadline_snapshot_and_stage8_never_return_200() -> None:
+    """#19 B2 (4.9) regression: read-only step_and_read whose monotonic clock passes step.deadline
+    during Stage 7 read_snapshot, Stage 2 preread, or before Stage 8 MUST return 504 timeout
+    (never HTTP 200), preserve slot cleanup, and allow a subsequent valid step to succeed."""
+
+    async def scenario() -> None:
+        sources: list[_RegressionSource] = []
+        async with _tcp_gui(sources=sources) as env:
+            run_id, inst, fake_run, src = await _setup_run(
+                env, sources, paused_at_ms=0, holding=False, time_epoch=1
+            )
+            loop = asyncio.get_running_loop()
+            orig_time = loop.time
+            clock_offset = [0.0]
+            loop.time = lambda: orig_time() + clock_offset[0]  # type: ignore[method-assign]
+            try:
+                # 1. Exact #19 4.9: read-only step-and-read (writes omitted, read present) where
+                #    Stage 7 read_snapshot advances clock past step.deadline -> 504 timeout, NEVER 200.
+                def advance_on_stage7(_src: _RegressionSource, _peers: list[str], settle: bool) -> None:
+                    if settle:
+                        clock_offset[0] += 10.0
+
+                src.on_snapshot = advance_on_stage7
+                t1 = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {
+                            "instance": inst,
+                            "step_ms": 10,
+                            "read": {"rpm": "Engine.engine.speed"},
+                            "timeout_ms": 5000,
+                        },
+                    )
+                )
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                src.time = TimeInfo(10 * MS, True, True, False, holding=False, time_epoch=2)
+                src.samples["Engine"] = ListSample("e1", 10 * MS, 2, [0.0, 900.0])
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=fake_run.time_commands[0]["id"],
+                    accepted=True,
+                    ms=10,
+                    at_ms=10,
+                    time_epoch=2,
+                )
+                _emit_state(fake_run, rev=2, paused=True, paused_at_ms=10, holding=False, time_epoch=2)
+                c1, b1 = await t1
+                src.on_snapshot = None
+                assert c1 == 504 and b1["error"]["code"] in ("snapshot-timeout", "step-timeout"), (c1, b1)
+                StepAndReadErrorDetail.model_validate(b1["error"]["detail"])
+                assert b1["error"]["detail"]["mutated"] is True
+                assert b1["error"]["detail"]["phase"] == "snapshot"
+                assert b1["error"]["detail"]["time"]["to_ns"] == 10 * MS
+                assert env.server.runs.step_coord.active_step is None
+
+                # 2. Adjacent: Stage 2 baseline preread (settle=False) advances clock past step.deadline ->
+                #    504 timeout with mutated=False and 0 step commands sent.
+                fake_run.time_commands.clear()
+
+                def advance_on_stage2(_src: _RegressionSource, _peers: list[str], settle: bool) -> None:
+                    if not settle:
+                        clock_offset[0] += 10.0
+
+                src.on_snapshot = advance_on_stage2
+                c2, b2 = await env.client.post(
+                    f"api/runs/{run_id}/step-and-read",
+                    {
+                        "instance": inst,
+                        "step_ms": 10,
+                        "read": {"rpm": "Engine.engine.speed"},
+                        "timeout_ms": 5000,
+                    },
+                )
+                src.on_snapshot = None
+                assert c2 == 504 and b2["error"]["code"] in ("snapshot-timeout", "step-timeout"), (c2, b2)
+                StepAndReadErrorDetail.model_validate(b2["error"]["detail"])
+                assert b2["error"]["detail"]["mutated"] is False
+                assert b2["error"]["detail"]["phase"] == "validate"
+                assert fake_run.time_commands == []
+                assert env.server.runs.step_coord.active_step is None
+
+                # 3. Adjacent: read-only & write-less step-and-read where deadline expires right as
+                #    Stage 6 pause completes -> Stage 8 rejects with 504 step-timeout (never 200).
+                fake_run.time_commands.clear()
+                t3 = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {
+                            "instance": inst,
+                            "step_ms": 10,
+                            "timeout_ms": 5000,
+                        },
+                    )
+                )
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=fake_run.time_commands[0]["id"],
+                    accepted=True,
+                    ms=10,
+                    at_ms=20,
+                    time_epoch=3,
+                )
+                active = env.server.runs.step_coord.active_step
+                assert active is not None
+                active.deadline = loop.time() - 0.01
+                _emit_state(fake_run, rev=3, paused=True, paused_at_ms=20, holding=False, time_epoch=3)
+                c3, b3 = await t3
+                assert c3 == 504 and b3["error"]["code"] == "step-timeout", (c3, b3)
+                StepAndReadErrorDetail.model_validate(b3["error"]["detail"])
+                assert b3["error"]["detail"]["mutated"] is True
+                assert env.server.runs.step_coord.active_step is None
+
+                # 4. Positive legitimacy check: subsequent within-deadline read-only step-and-read succeeds (200).
+                fake_run.time_commands.clear()
+                src.time = TimeInfo(20 * MS, True, True, False, holding=False, time_epoch=3)
+                src.samples["Engine"] = ListSample("e1", 20 * MS, 3, [0.0, 950.0])
+                t4 = asyncio.create_task(
+                    env.client.post(
+                        f"api/runs/{run_id}/step-and-read",
+                        {
+                            "instance": inst,
+                            "step_ms": 10,
+                            "read": {"rpm": "Engine.engine.speed"},
+                            "timeout_ms": 5000,
+                        },
+                    )
+                )
+                await _wait_for(lambda: len(fake_run.time_commands) == 1)
+                src.time = TimeInfo(30 * MS, True, True, False, holding=False, time_epoch=4)
+                src.samples["Engine"] = ListSample("e1", 30 * MS, 4, [0.0, 1100.0])
+                _emit_command(
+                    fake_run,
+                    command="step",
+                    cmd_id=fake_run.time_commands[0]["id"],
+                    accepted=True,
+                    ms=10,
+                    at_ms=30,
+                    time_epoch=4,
+                )
+                _emit_state(fake_run, rev=4, paused=True, paused_at_ms=30, holding=False, time_epoch=4)
+                c4, b4 = await t4
+                assert c4 == 200, (c4, b4)
+                StepAndReadResponse.model_validate(b4)
+                assert b4["status"] == "ok"
+                assert b4["readings"]["rpm"]["value"] == 1100.0
+                assert b4["time"]["to_ns"] == 30 * MS
+            finally:
+                loop.time = orig_time  # type: ignore[method-assign]
+
+            await fake_run.finish()
+
+    asyncio.run(scenario())
+
+
+

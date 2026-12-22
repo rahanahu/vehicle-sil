@@ -6,6 +6,7 @@
 // and reports the run; the check comes after the authentication and the role; the audit lines
 // carry the run. Last, what the check is for: a client of an earlier run whose channel reconnects
 // by itself to the next server at the same address is refused there.
+#include "run_id.hpp"
 #include "test_harness.hpp"
 
 #include "vehicle_sil/control/hub.hpp"
@@ -21,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -365,17 +367,98 @@ TEST_CASE(control_server_run_optional_serves_calls_without_the_run)
     CHECK_EQ(s.time.stops.load(), 1);
 }
 
-TEST_CASE(control_server_without_a_run_refuses_a_call_that_names_one)
+TEST_CASE(control_server_empty_run_generates_an_immutable_id_and_enforces_matching)
 {
-    // A client bound to a run never reaches a server that belongs to none.
-    Server s({});
-    const auto table = calls();
-    const Answer ping = table.at("Ping")(s.channel, Caller{.run = "4f2a-1"});
-    CHECK(ping.status.ok());
-    CHECK(ping.run == std::string());
-    CHECK(refused_for_run(table.at("Stop")(s.channel, Caller{.run = "4f2a-1"}), control_grpc::kRunChanged));
-    CHECK(not_refused_for_run(table.at("Stop")(s.channel, Caller{})));
-    CHECK_EQ(s.time.stops.load(), 1);
+    for (const bool required : {false, true})
+    {
+        Server s({.run = "", .required = required});
+        const auto table = calls();
+        const Answer ping1 = table.at("Ping")(s.channel, Caller{});
+        const Answer ping2 = table.at("Ping")(s.channel, Caller{.run = "4f2a-1"});
+        CHECK(ping1.status.ok());
+        CHECK(ping2.status.ok());
+        CHECK(!ping1.run.empty());
+        CHECK(control_grpc::detail::is_valid_run_id(ping1.run));
+        CHECK(ping1.run == ping2.run);
+
+        const std::string auto_run = ping1.run;
+        // Wrong or empty run metadata is refused on every non-Ping RPC with zero side effects.
+        for (const char* wrong : {"4f2a-1", ""})
+        {
+            for (const auto& [method, call] : table)
+            {
+                const Answer a = call(s.channel, Caller{.run = wrong});
+                if (method == "Ping")
+                {
+                    CHECK(a.status.ok());
+                    CHECK(a.run == auto_run);
+                    continue;
+                }
+                if (!refused_for_run(a, control_grpc::kRunChanged))
+                {
+                    throw unit::Failure(method + " with wrong run '" + wrong + "': " +
+                                        std::to_string(a.status.error_code()) + " '" + a.reason + "'");
+                }
+            }
+        }
+        CHECK(!s.touched());
+
+        // Without kRunKey: refused with kRunRequired when run_required == true; served when false.
+        for (const auto& [method, call] : table)
+        {
+            const Answer a = call(s.channel, Caller{});
+            if (method == "Ping")
+            {
+                CHECK(a.status.ok());
+                CHECK(a.run == auto_run);
+                continue;
+            }
+            if (required)
+            {
+                if (!refused_for_run(a, control_grpc::kRunRequired))
+                {
+                    throw unit::Failure(method + " without run when required: " +
+                                        std::to_string(a.status.error_code()) + " '" + a.reason + "'");
+                }
+            }
+            else if (!not_refused_for_run(a))
+            {
+                throw unit::Failure(method + " without run when optional: refused (" + a.reason + ")");
+            }
+        }
+        if (required)
+        {
+            CHECK(!s.touched());
+        }
+
+        // Every RPC carrying the auto-generated run ID is served and reaches hub/time.
+        const int changes_before = s.time.changes.load();
+        const int stops_before = s.time.stops.load();
+        const int sent_before = s.link->sent.load();
+        for (const auto& [method, call] : table)
+        {
+            const Answer a = call(s.channel, Caller{.run = auto_run.c_str()});
+            if (!not_refused_for_run(a))
+            {
+                throw unit::Failure(method + " with auto run: refused (" + a.reason + ")");
+            }
+            if (method == "Ping")
+            {
+                CHECK(a.run == auto_run);
+            }
+        }
+        CHECK_EQ(s.time.changes.load() - changes_before, 5);
+        CHECK_EQ(s.time.stops.load() - stops_before, 1);
+        CHECK(s.link->sent.load() - sent_before >= 1);
+
+        // Audit lines all carry the exact same auto-generated run ID.
+        const auto lines = s.lines();
+        CHECK(!lines.empty());
+        for (const auto& line : lines)
+        {
+            CHECK(line.rfind("[run " + auto_run + "] anonymous@", 0) == 0);
+        }
+    }
 }
 
 TEST_CASE(control_server_run_every_value_of_the_metadata_must_name_the_run)
@@ -442,10 +525,14 @@ TEST_CASE(control_server_run_audit_lines_carry_the_run)
     CHECK(s.audited(" resume: refused (run-changed, the call names run 4f2a-1)"));
     CHECK(s.audited(" resume: refused (run-required)"));
 
-    // Without a run, the lines are as they were.
+    // With an omitted run, the server auto-generates an ID and prefixes audit lines with it.
     Server plain({});
+    const Answer ping = table.at("Ping")(plain.channel, Caller{});
+    CHECK(ping.status.ok());
+    CHECK(!ping.run.empty());
+    CHECK(control_grpc::detail::is_valid_run_id(ping.run));
     CHECK(table.at("Pause")(plain.channel, Caller{}).status.ok());
-    CHECK(plain.lines().size() == 1 && plain.lines()[0].rfind("anonymous@", 0) == 0);
+    CHECK(plain.lines().size() == 1 && plain.lines()[0].rfind("[run " + ping.run + "] anonymous@", 0) == 0);
 }
 
 TEST_CASE(control_server_run_options_are_checked)
@@ -456,10 +543,21 @@ TEST_CASE(control_server_run_options_are_checked)
         o.run_required = required;
         return control_grpc::ControlServer(std::move(o));
     };
-    CHECK(unit::throws_with<std::invalid_argument>([&] { make("", true); }, "run_required needs the run's ID"));
-    CHECK(unit::throws_with<std::invalid_argument>([&] { make("a run", false); }, "printable ASCII without spaces"));
-    CHECK(unit::throws_with<std::invalid_argument>([&] { make("line\nbreak", false); }, "printable ASCII without spaces"));
-    CHECK(unit::throws_with<std::invalid_argument>([&] { make(std::string(129, 'a'), false); }, "at most 128 characters"));
+    // Invalid explicit IDs are always rejected (never silently replaced), for both run_required values.
+    for (const bool required : {false, true})
+    {
+        CHECK(unit::throws_with<std::invalid_argument>([&] { make("a run", required); }, "printable ASCII without spaces"));
+        CHECK(unit::throws_with<std::invalid_argument>([&] { make(" ", required); }, "printable ASCII without spaces"));
+        CHECK(unit::throws_with<std::invalid_argument>([&] { make("line\nbreak", required); }, "printable ASCII without spaces"));
+        CHECK(unit::throws_with<std::invalid_argument>([&] { make(std::string("a\0b", 3), required); }, "printable ASCII without spaces"));
+        CHECK(unit::throws_with<std::invalid_argument>([&] { make("\x7f", required); }, "printable ASCII without spaces"));
+        CHECK(unit::throws_with<std::invalid_argument>([&] { make(std::string(1, static_cast<char>(0x80)), required); },
+                                                       "printable ASCII without spaces"));
+        CHECK(unit::throws_with<std::invalid_argument>([&] { make(std::string(129, 'a'), required); }, "at most 128 characters"));
+    }
+    // Empty run succeeds for both run_required values (ID is auto-generated before run_required applies).
+    make("", false);
+    make("", true);
     make(std::string(128, 'a'), true);
     make("0123456789abcdef-12", true);
 }
@@ -497,4 +595,147 @@ TEST_CASE(control_server_run_an_earlier_runs_client_at_the_same_address_is_refus
     CHECK(!b.touched());
     CHECK(b.audited("[run 4f2a-2] anonymous@"));
     CHECK(b.audited("stop: refused (run-changed, the call names run 4f2a-1)"));
+}
+
+TEST_CASE(control_server_auto_run_id_recreation_at_same_address_refuses_earlier_client)
+{
+    for (const bool required : {false, true})
+    {
+        auto a = std::make_unique<Server>(Options{.run = "", .required = required});
+        const std::string address = "127.0.0.1:" + std::to_string(a->server->port());
+        const auto channel = grpc::CreateChannel(address, grpc::InsecureChannelCredentials());
+        const auto table = calls();
+
+        const Answer ping_a = table.at("Ping")(channel, Caller{});
+        CHECK(ping_a.status.ok());
+        CHECK(control_grpc::detail::is_valid_run_id(ping_a.run));
+        const std::string run_a = ping_a.run;
+        CHECK(table.at("GetTime")(channel, Caller{.run = run_a.c_str()}).status.ok());
+        a.reset(); // first server stops listening
+
+        // New server at the exact same address with omitted run gets a distinct auto-ID.
+        Server b({.run = "", .required = required, .listen = address});
+        Answer stop;
+        CHECK(unit::eventually(
+            [&] {
+                stop = table.at("Stop")(channel, Caller{.run = run_a.c_str()});
+                return stop.status.error_code() != grpc::StatusCode::UNAVAILABLE;
+            },
+            10s, 50ms));
+        CHECK(refused_for_run(stop, control_grpc::kRunChanged));
+        for (const char* method : {"Write", "Pause", "Step", "GetOperation", "Watch"})
+        {
+            CHECK(refused_for_run(table.at(method)(channel, Caller{.run = run_a.c_str()}), control_grpc::kRunChanged));
+        }
+        if (required)
+        {
+            CHECK(refused_for_run(table.at("Stop")(channel, Caller{}), control_grpc::kRunRequired));
+        }
+        CHECK(!b.touched());
+
+        const Answer ping_b1 = table.at("Ping")(channel, Caller{.run = run_a.c_str()});
+        const Answer ping_b2 = table.at("Ping")(channel, Caller{});
+        CHECK(ping_b1.status.ok());
+        CHECK(ping_b2.status.ok());
+        CHECK(control_grpc::detail::is_valid_run_id(ping_b1.run));
+        CHECK(ping_b1.run == ping_b2.run);
+        CHECK(ping_b1.run != run_a);
+        CHECK(b.audited("[run " + ping_b1.run + "] anonymous@"));
+        CHECK(b.audited("stop: refused (run-changed, the call names run " + run_a + ")"));
+
+        // Follow one step beyond the transition: a client bound to the new run succeeds.
+        CHECK(table.at("Stop")(channel, Caller{.run = ping_b1.run.c_str()}).status.ok());
+        CHECK_EQ(b.time.stops.load(), 1);
+    }
+}
+
+TEST_CASE(control_server_auto_run_id_preserves_auth_and_role_precedence)
+{
+    Server s({.run = "", .required = true, .credentials = true});
+    const auto table = calls();
+    for (const char* token : {static_cast<const char*>(nullptr), "wrong-token-0123456789"})
+    {
+        for (const char* method : {"Ping", "GetTime", "Stop"})
+        {
+            const Answer a = table.at(method)(s.channel, Caller{token, "wrong-run"});
+            CHECK(a.status.error_code() == grpc::StatusCode::UNAUTHENTICATED);
+            CHECK(a.reason.empty());
+            CHECK(a.run.empty());
+        }
+    }
+    const Answer ping = table.at("Ping")(s.channel, Caller{kViewer, nullptr});
+    CHECK(ping.status.ok());
+    CHECK(control_grpc::detail::is_valid_run_id(ping.run));
+    const std::string auto_run = ping.run;
+
+    // Role check precedes run check.
+    CHECK(table.at("Stop")(s.channel, Caller{kViewer, "wrong-run"}).status.error_code() == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(table.at("Stop")(s.channel, Caller{kViewer, nullptr}).status.error_code() == grpc::StatusCode::PERMISSION_DENIED);
+    CHECK(table.at("Stop")(s.channel, Caller{kViewer, auto_run.c_str()}).status.error_code() == grpc::StatusCode::PERMISSION_DENIED);
+
+    // Authorized role hits run check, then succeeds with matching auto-ID.
+    CHECK(refused_for_run(table.at("Stop")(s.channel, Caller{kAdmin, "wrong-run"}), control_grpc::kRunChanged));
+    CHECK(refused_for_run(table.at("Stop")(s.channel, Caller{kAdmin, nullptr}), control_grpc::kRunRequired));
+    CHECK(!s.touched());
+    CHECK(table.at("Stop")(s.channel, Caller{kAdmin, auto_run.c_str()}).status.ok());
+    CHECK_EQ(s.time.stops.load(), 1);
+}
+
+TEST_CASE(control_server_auto_run_id_is_unique_across_instances)
+{
+    const auto table = calls();
+    std::set<std::string> ids;
+    for (int i = 0; i < 8; ++i)
+    {
+        Server s({});
+        const Answer ping = table.at("Ping")(s.channel, Caller{});
+        CHECK(ping.status.ok());
+        CHECK(control_grpc::detail::is_valid_run_id(ping.run));
+        CHECK(ids.insert(ping.run).second);
+    }
+}
+
+TEST_CASE(control_server_run_id_resolution_fails_when_generator_fails_or_returns_invalid)
+{
+    using control_grpc::detail::generate_run_id;
+    using control_grpc::detail::is_valid_run_id;
+    using control_grpc::detail::resolve_run_id;
+
+    // Explicit valid ID is preserved without invoking generator.
+    int calls_count = 0;
+    const auto counting_gen = [&]() -> std::string {
+        ++calls_count;
+        return "should-not-be-used";
+    };
+    CHECK(resolve_run_id("explicit-1", counting_gen) == "explicit-1");
+    CHECK_EQ(calls_count, 0);
+
+    // Explicit invalid ID throws std::invalid_argument without invoking generator.
+    CHECK(unit::throws_with<std::invalid_argument>([&] { static_cast<void>(resolve_run_id("bad id", counting_gen)); },
+                                                   "printable ASCII without spaces"));
+    CHECK_EQ(calls_count, 0);
+
+    // Generator failure fails construction (never returns empty ID).
+    CHECK(unit::throws_with<std::runtime_error>([&] { static_cast<void>(resolve_run_id("", {})); },
+                                                "failed to generate run ID"));
+    CHECK(unit::throws_with<std::runtime_error>(
+        [&] {
+            static_cast<void>(resolve_run_id("", []() -> std::string { throw std::runtime_error("entropy unavailable"); }));
+        },
+        "entropy unavailable"));
+
+    // Invalid or empty generator output fails construction.
+    for (const std::string& bad : {std::string(), std::string("has space"), std::string("line\nbreak"), std::string(129, 'x')})
+    {
+        CHECK(unit::throws_with<std::runtime_error>(
+            [&] { static_cast<void>(resolve_run_id("", [&] { return bad; })); },
+            "empty or invalid"));
+    }
+
+    // Default generator produces valid, non-empty, distinct IDs.
+    const std::string id1 = resolve_run_id("", generate_run_id);
+    const std::string id2 = resolve_run_id("", generate_run_id);
+    CHECK(is_valid_run_id(id1));
+    CHECK(is_valid_run_id(id2));
+    CHECK(id1 != id2);
 }

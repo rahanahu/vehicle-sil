@@ -1680,29 +1680,68 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         snapshot_calls: list[tuple[tuple[str, ...], bool, bool]] = []
         time_state = _MockTimeState()
 
+        class _FakePbValue:
+            def __init__(self, **kwargs: Any) -> None:
+                self._kwargs = kwargs
+
+        class _FakePbPeerWrite:
+            def __init__(self, peer: str, name: str, item: str | None = None, value: Any = None) -> None:
+                self.peer = peer
+                self.name = name
+                self.item = item
+                self.value = value
+
+        class _FakePbWriteList(list):
+            def add(self, peer: str, name: str, item: str | None = None, value: Any = None) -> _FakePbPeerWrite:
+                row = _FakePbPeerWrite(peer=peer, name=name, item=item, value=value)
+                self.append(row)
+                return row
+
+        class _FakePbWriteRequest:
+            def __init__(self, late: int = 1) -> None:
+                self.late = late
+                self.writes = _FakePbWriteList()
+                self.at_ns = 0
+
+        class _FakePb:
+            LATE_POLICY_REJECT = 1
+            LATE_POLICY_APPLY_NEXT = 2
+            Value = _FakePbValue
+            WriteRequest = _FakePbWriteRequest
+
+        class _FakeWriteError(RuntimeError):
+            def __init__(
+                self,
+                message: str = "write failed",
+                *,
+                stage: str = "done",
+                outcome: str = "reported",
+                seq: int | None = None,
+                operation: Any = None,
+                reason: str = "",
+            ) -> None:
+                super().__init__(message)
+                self.stage = stage
+                self.outcome = outcome
+                self.seq = seq
+                self.operation = operation
+                self.reason = reason
+                self.code = types.SimpleNamespace(name="FAILED_PRECONDITION")
+
         class _FakeSim:
             def time(self) -> _MockTimeState:
                 return time_state
 
-            def pause(self, at: int | None = None) -> _MockTimeState:
-                return time_state
-
-            def wait_paused(self) -> _MockTimeState:
+            def pause(self, *, timeout: float | None = None) -> _MockTimeState:
                 return time_state
 
             def resume(self) -> _MockTimeState:
                 return _MockTimeState(paused=False)
 
-            def step(self, duration: Any) -> _MockTimeState:
+            def step(self, duration: Any, *, timeout: float | None = None) -> _MockTimeState:
                 return time_state
 
-            def step_and_wait(self, duration: Any, *, timeout: float | None = None) -> _MockTimeState:
-                return time_state
-
-            def run_until(self, at: Any) -> _MockTimeState:
-                return time_state
-
-            def run_until_and_wait(self, at: Any, *, timeout: float | None = None) -> _MockTimeState:
+            def run_until(self, at: Any, *, timeout: float | None = None) -> _MockTimeState:
                 return time_state
 
             def set_speed(self, factor: float | None) -> _MockTimeState:
@@ -1711,9 +1750,25 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             def stop(self, reason: str = "") -> _MockTimeState:
                 return _MockTimeState(paused=False, running=False, ended=True)
 
+        class _FakeLow:
+            def operation(self, seq: int, *, timeout: float | None = None) -> _MockOperation:
+                return _MockOperation(
+                    seq=seq,
+                    done=True,
+                    targets=[_MockTarget(peer="Engine", status="applied", applied_at=500_000_000)],
+                )
+
+            def pause(self, *, at: Any = None, timeout: float | None = None) -> _MockTimeState:
+                return time_state
+
+            def wait_paused(self, *, timeout: float | None = None) -> _MockTimeState:
+                return time_state
+
         class _FakeControl:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self.run = kwargs.get("run") or "R1"
                 self.sim = _FakeSim()
+                self.low = _FakeLow()
 
             def __enter__(self) -> "_FakeControl":
                 return self
@@ -1734,11 +1789,23 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
             def values(self, name: str) -> _MockValues:
                 return all_vals[name]
 
-            def write(self, writes: Any, **kwargs: Any) -> int:
+            def _submit_write_request(self, request: Any, *, deadline: Any, check_peers: Any = None) -> int:
                 return 7
 
-            def wait(self, seq: int, until: str = "done") -> _MockOperation:
-                return _MockOperation(
+            def _wait_write_operation(
+                self,
+                seq: int,
+                sent_request: Any,
+                *,
+                peer_write_counts: Any,
+                stage: str,
+                deadline: Any,
+                check_peers: Any,
+                last_op: Any,
+                prev_applied: Any = None,
+                applied_window: Any = None,
+            ) -> _MockOperation:
+                op = _MockOperation(
                     seq=seq,
                     done=(set_status not in ("sent", "queued", "disconnected")),
                     targets=[
@@ -1753,6 +1820,16 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                         )
                     ],
                 )
+                ok_statuses = ("queued", "applied") if stage == "queued" else ("applied",)
+                if set_status not in ok_statuses:
+                    raise _FakeWriteError(
+                        stage=stage,
+                        outcome="reported",
+                        seq=seq,
+                        operation=op,
+                        reason=set_status,
+                    )
+                return op
 
             def snapshot(self, peers: Any = (), builtin: bool = True, *, settle: bool = False) -> _MockSnapshot:
                 snapshot_calls.append((tuple(peers), builtin, settle))
@@ -1808,13 +1885,6 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
                     )
                 return _MockSnapshot(time=time_state, values=out_vals, consistent=True, settled=True, peers=out_peers)
 
-            def operation(self, seq: int) -> _MockOperation:
-                return _MockOperation(
-                    seq=seq,
-                    done=True,
-                    targets=[_MockTarget(peer="Engine", status="applied", applied_at=500_000_000)],
-                )
-
             def forget_peer(self, peer: str) -> None:
                 pass
 
@@ -1831,10 +1901,12 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
         fake_client = types.ModuleType("vehicle_sil_control.client")
         fake_client.Control = _FakeControl  # type: ignore[attr-defined]
         fake_client.ControlError = RuntimeError  # type: ignore[attr-defined]
+        fake_client.WriteError = _FakeWriteError  # type: ignore[attr-defined]
         fake_client.EventInfo = _MockEventInfo  # type: ignore[attr-defined]
         fake_client.Operation = _MockOperation  # type: ignore[attr-defined]
         fake_client.Peer = _MockPeer  # type: ignore[attr-defined]
         fake_client.Values = _MockValues  # type: ignore[attr-defined]
+        fake_client.pb = _FakePb  # type: ignore[attr-defined]
 
         out_buf = io.StringIO()
         err_buf = io.StringIO()
@@ -1944,7 +2016,10 @@ class ControlCliEnhancementsUnitTest(unittest.TestCase):
 
         rc, _, err = self._run_with_mock(["operation", "-1"])
         self.assertEqual(rc, 2)
-        self.assertIn("non-negative", err)
+        self.assertIn("positive", err)
+        rc0, _, err0 = self._run_with_mock(["operation", "0"])
+        self.assertEqual(rc0, 2)
+        self.assertIn("positive", err0)
 
         # JSON output for all remaining control commands (both --json before and after).
         for argv in (

@@ -106,21 +106,18 @@ This script starts the simulation paused at time 0, writes 50 % to the throttle,
 ```python
 import sys
 
-from vehicle_sil_control import Control, Launch, ms
+from vehicle_sil_control import Launch, ms
 
 launcher, config = sys.argv[1], sys.argv[2]                   # vehicle_sil_launch and simulation.yaml
 
 # Starts "vehicle_sil_launch serve --once" with its control server, paused before the first step.
 with Launch(launcher, config, start_paused=True) as launch:
-    with Control(launch.address) as c:
-        c.sim.wait_paused()                                   # every ECU stands still at 0 ms
-        seq = c.write({"Engine": {"engine.throttle": 50.0}})  # participant name, then variable name
-        c.wait(seq, until="queued")                           # the ECU has received the write
-
-        c.sim.step(ms(500))                                   # run 500 ms, then pause again
-        now = c.sim.wait_paused().now
-        values = c.values("Engine").values                    # the values the ECU sent last
-        print(f"at {now.ms:g} ms: engine.throttle = {values['engine.throttle']}, "
+    with launch.control() as c:
+        op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(500))  # apply and run 500 ms
+        assert op.target("Engine").applied_at == ms(0)        # applied in the step at 0 ms
+        snap = c.snapshot(["Engine"])                         # time and values at the pause
+        values = snap.values["Engine"].values
+        print(f"at {snap.time.now.ms:g} ms: engine.throttle = {values['engine.throttle']}, "
               f"engine.speed = {values['engine.speed']}")
 ```
 
@@ -137,20 +134,17 @@ uv run python examples/launch_control/write_and_read.py \
 at 500 ms: engine.throttle = 50.0, engine.speed = 1800
 ```
 
-The engine speed rises from 0 by 50 rpm every 10 ms and settles at 1800 rpm, the value for 50 % throttle. If you change `50.0` to `0.0`, the script prints `engine.speed = 800`. If you delete the 2 lines with `c.write()` and `c.wait()`, it prints `engine.throttle = 20.0, engine.speed = 1200`.
+The engine speed rises from 0 by 50 rpm every 10 ms and settles at 1800 rpm, the value for 50 % throttle. If you change `50.0` to `0.0`, the script prints `engine.speed = 800`. If you replace `c.write(...)` with `c.sim.step(ms(500))` (and remove the `assert`), it prints `engine.throttle = 20.0, engine.speed = 1200`.
 
 What each line of the script does:
 
 | Line | What it does |
 |---|---|
 | `Launch(..., start_paused=True)` | Starts `vehicle_sil_launch serve --once --control 0` as a child process and sends `{"command":"run","intent":{"start_paused":true}}` (`--control 0` picks a free port). |
-| `launch.address` | The address of the Control Server, as `vehicle_sil_launch` reported it. |
-| `Control(launch.address)` | Connects to the Control Server over gRPC, and closes the connection when the `with` block ends. |
-| `c.sim.wait_paused()` | Waits until the simulation is paused, and returns the time state. |
-| `c.write({"Engine": {"engine.throttle": 50.0}})` | Writes a value, naming the participant and the variable, and returns the operation's sequence number. |
-| `c.wait(seq, until="queued")` | Waits until the ECU has received the write. |
-| `c.sim.step(ms(500))` | Advances virtual time by 500 ms, then pauses again. |
-| `c.values("Engine").values` | Returns the values that the ECU sent last, as a dict keyed by variable name. |
+| `launch.control()` | Connects to the Control Server of that run over gRPC, pins its Run ID, confirms the initial hold at 0 ms, and closes the connection when the `with` block ends. |
+| `c.write(updates=..., step=ms(500))` | Writes `engine.throttle` on `Engine`, confirms it is queued, advances virtual time by 500 ms until verified paused, and verifies that the write was applied (returning an `Operation` or raising `WriteError`). |
+| `op.target("Engine").applied_at` | The virtual time at which `Engine` applied the write (`0 ms`, in step 0; separate from the 500 ms stop time). |
+| `c.snapshot(["Engine"])` | Reads the current paused simulation time (`snap.time.now`) and the latest values of `Engine` together. |
 
 When the script leaves the outer `with` block, it stops the simulation and ends.
 
@@ -162,7 +156,7 @@ When the script leaves the outer `with` block, it stops the simulation and ends.
 | `ImportError: the Control API stubs are missing in ...` | The stubs have not been generated. | Run the `generate` line in "Setup". |
 | `LaunchError: ... --control needs a vehicle_sil_launch built with the control server` | You passed a `vehicle_sil_launch` that was built without the Control Server. | Pass the one under `build/linux-gcc-control/`. |
 | `LaunchError: ... the executable engine/vehicle_sil_engine_ecu does not exist` | You passed `examples/ecu_main/simulation.yaml` (the one in the source tree). | Pass `build/linux-gcc-control/examples/ecu_main/simulation.yaml`. |
-| `AttributeError: 'NoneType' object has no attribute 'values'` | There are no values until the simulation has advanced at least one step, so `c.values()` returns `None`. | Advance with `c.sim.step()` before you read. |
+| `KeyError: 'Engine'` or `AttributeError: 'NoneType' object has no attribute 'values'` | There are no values until the simulation has advanced at least one step, so `Engine` is absent from `snap.values` (and `c.values()` returns `None`). | Advance with `c.write(..., step=...)` or `c.sim.step()` before you read. |
 
 ## Run commands one at a time
 
@@ -234,7 +228,7 @@ engine.throttle  50.0  %      input real [0..100]
 engine.speed     1800  rpm    output integer
 ```
 
-A value out of range does not raise an RPC error: the result is `invalid`, and `set` prints it and exits with code 1.
+A value out of range does not raise an RPC error: validation rejects it immediately as `invalid`, so `--wait done` returns right away even while paused, and `set` prints the result and exits with code 1. (By contrast, a valid write submitted while paused stays `queued` until time advances, so use the default `--wait queued` while paused and advance with `step` or `run-until`.)
 
 <!-- vehicle_sil_control set Engine engine.throttle=150 --wait done: exits 1 -->
 ```text
@@ -264,8 +258,8 @@ Other CLI commands:
 | What you do | Command (after `uv run python -m vehicle_sil_control`) |
 |---|---|
 | Write at a given time | `set Engine engine.throttle=50 --at-ms 600` |
-| Write an enum variable by item name | `set Body body.gear=drive` (Python: `c.write({"Body": {"body.gear": "drive"}})`) |
-| Pause | `pause` (with `--wait`, waits until the simulation is paused) |
+| Write an enum variable by item name | `set Body body.gear=drive` (Python: `c.write(updates={"Body": {"body.gear": "drive"}}, step=ms(10))` or `c.low.submit_write({"Body": {"body.gear": "drive"}})`) |
+| Pause | `pause` (acceptance only; `pause --wait` waits for the verified stop; `pause --at-ms T --wait` while already paused confirms the reservation at current time without auto-resuming) |
 | Advance to a given time and pause | `run-until 700` |
 | Change the speed | `speed 1` (real-time speed), `speed max` (as fast as possible) |
 | Print values each time they change | `watch --peer Engine --count 10` |
@@ -372,35 +366,39 @@ For what `snapshot()` guarantees and its limits, see "Read time and values toget
 
 ## Write values
 
-Pass `c.write()` the variable names and values for each participant. One call can write to several participants. It returns the operation's sequence number, which you use to wait for the result (see "[Wait for the result of a write](#wait-for-the-result-of-a-write)").
+For standard tests, call `c.write(updates=..., step=...)` (or `until=...`) while paused, or `c.write(updates=...)` while free-running. It writes all variables in one batch, confirms application on every target (and the verified real stop when advancing), and returns the completed `Operation` (raising `WriteError` with `stage`, `outcome`, `seq`, `operation`, and `failed` if anything fails).
 
-The time at which you write decides the ECU step in which the value is applied:
+When you need explicit write timestamps (`at=...`), custom `late` policy (`"reject"` default or `"apply_next"`), or separate receipt inspection before advancing, use the low-level surface `c.low.submit_write()`, `c.low.wait()`, and `c.low.operation()`:
 
-| When you write | How | Step in which the value is applied |
-|---|---|---|
-| Before the first step (started with `start_paused=True`, while paused) | `c.write({...})` | The step at time 0. |
-| While the simulation runs | Pause first, then call `c.write({...}, at=...)` with an `at` later than the time at which the simulation is paused | The first step of that ECU that starts at or after `at`. |
+| When you write | Standard (`c.write`) | Low-level (`c.low`) | Step in which the value is applied |
+|---|---|---|---|
+| Before the first step (`start_paused=True` initial hold) | `c.write(updates={...}, step=ms(500))` (or `until=ms(0)`) | `seq = c.low.submit_write({...})` | The step at time 0. |
+| Paused at `P` after step 0 | `c.write(updates={...}, step=ms(100))` (automatically sends `at=P + ns(1)`, `late="reject"`) | `seq = c.low.submit_write({...}, at=P + ms(1))` | The first step of each ECU strictly after `P` (or at/after explicit `at`). |
+| Free-running | `c.write(updates={...})` (checks `GetTime` is running; 0 Writes if paused) | `seq = c.low.submit_write({...}, late="apply_next")` | The ECU's next step. |
 
-The code that writes before the first step is in "Run the first script". The code that writes while the simulation runs is this part of `pause_and_step.py`. `paused_at` is the time at which the simulation is paused.
+The standard `c.write()` flow is in "Run the first script". The low-level flow with an explicit timestamp and receipt verification before stepping is this part of `pause_and_step.py` (`paused_at` is the paused time returned by `c.sim.pause()`):
 
 <!-- examples/launch_control/pause_and_step.py: an excerpt -->
 ```python
 at = paused_at + ms(1)
-seq = c.write({"Engine": {"engine.throttle": THROTTLE}}, at=at)
-c.wait(seq, until="queued")
-c.sim.step(ms(100))
-stands = c.sim.wait_paused()
+seq = c.low.submit_write({"Engine": {"engine.throttle": THROTTLE}}, at=at)
+queued = c.low.wait(seq, until="queued")
+if sorted(t.peer for t in queued.targets) != ["Engine"]:
+    print(f"FAIL unexpected targets for seq {seq}: {[t.peer for t in queued.targets]}")
+    return 1
+queued.raise_for_status(allow_queued=True)
+stands = c.sim.step(ms(100))
 ```
 
 The simulation paused at 190 ms, so `at` is 191 ms. The engine ECU steps every 10 ms, so the value is applied in the step at 200 ms. The output line `ok   the throttle took effect in the engine's step at 200 ms` is the result of that check.
 
 5 rules apply when you write:
 
-- In both cases, wait with `c.wait(seq, until="queued")` until the ECU has received the write, then advance time.
-- While the simulation runs, if you give no `at`, or give the time at which the simulation is paused, the result can be `late`, or the step in which the value is applied can differ from run to run. A write with an `at` is decided in the ECU's next step: if the ECU has already run a step at or after `at`, the write is `late`.
-- A value out of range and a write to an output variable do not raise an exception. The result is `invalid`.
+- With `c.low.submit_write()`, verify target peers and receipt status (`c.low.wait(seq, until="queued")` + `raise_for_status(allow_queued=True)`) before advancing time so you never advance after a rejected write.
+- With `c.low.submit_write()` after step 0, if you pass `at=P` (equal to paused time `P`), an ECU that already ran its step at `P` returns `late` (default `late="reject"`). Use `c.write(updates=..., step=...)` (which schedules `P + ns(1)` automatically) or pass an explicit `at > P`.
+- `c.write()` raises `WriteError` if a value is out of range or targets an output variable. With `c.low.submit_write()` + `c.low.wait()`, target failures are returned in the `Operation` (`status == "invalid"`) until you inspect them or call `op.raise_for_status()`.
 - A parameter (a variable that `show` lists as `parameter` instead of `input`) can be written only before the first simulation step.
-- If several clients write the same variable with the same time, the value that remains depends on the order in which the Control Server received the writes.
+- If several writes target the same variable for the same step, they apply in `(at, seq)` order; a later `at` (or higher `seq` at the same `at`) leaves the final value.
 
 Disconnecting an ECU from the bus is also a write to a variable: write `False` to `ecu.connected`, which every ECU has. For how this looks on J1939, see "Disconnect an ECU from the bus (`ecu.connected`)" in [j1939-guide.md](../j1939-guide.md#disconnect-an-ecu-from-the-bus-ecuconnected).
 
@@ -408,18 +406,22 @@ For all the rules on when a write is applied, see "Write before the start (`--st
 
 ## Wait for the result of a write
 
-`c.wait(seq, until="done", timeout=30.0)` waits up to `timeout` seconds of wall-clock time:
+When using the low-level API, `c.low.wait(seq, until="done", timeout=30.0)` waits up to `timeout` seconds of wall-clock time, and `c.low.operation(seq)` reads the current status without waiting:
 
 | Call | Waits until |
 |---|---|
-| `c.wait(seq, until="queued")` | Every destination ECU has received the write. |
-| `c.wait(seq)` | The result is decided in every destination ECU. |
+| `c.low.wait(seq, until="queued")` | No target is still `"sent"` (every destination ECU has either queued it or reported an immediate failure). |
+| `c.low.wait(seq, until="done")` | Every destination ECU has reached a final status (`applied`, `rejected`, `invalid`, `late`, `cancelled`, `busy`, `unknown`). |
+| `c.low.operation(seq)` | Does not wait; returns the current `Operation` snapshot for `seq` on the same pinned Run. |
 
-Both return the result of the operation. Read the result for each destination with `.target("Engine")`. `write_before_start.py` checks the result after it has advanced 500 ms.
+Read the result for each destination with `.target("Engine")`. `write_before_start.py` checks the result after it has advanced 500 ms.
 
 <!-- examples/launch_control/write_before_start.py: an excerpt -->
 ```python
-done = c.wait(seq)
+done = c.low.wait(seq, until="done")
+if sorted(t.peer for t in done.targets) != ["Engine"]:
+    print(f"FAIL unexpected targets for seq {seq}: {[t.peer for t in done.targets]}")
+    return 1
 expect(done.target("Engine").status == "applied" and done.target("Engine").applied_at == ms(0),
        f"the throttle took effect in the step at 0 ({done.target('Engine').status} at "
        f"{done.target('Engine').applied_at})")
@@ -440,9 +442,9 @@ The 6 main values of `status`:
 
 3 rules apply when you wait:
 
-- A rejected write does not raise an exception, so check `status`. An exception (`ControlError`) is raised only when the call itself fails.
-- For a write that the ECU has received, `c.wait(seq)` does not return until time advances to when the value is applied: the ECU decides the result in a step. If you call it while the simulation is paused, it raises `ControlError` (`code` `DEADLINE_EXCEEDED`) when `timeout` passes. While paused, wait with `until="queued"`, advance, then call `c.wait(seq)`.
-- `write()` does not retry on its own. A write whose connection broke before the response arrived may still have been accepted.
+- `c.low.wait()` returns the `Operation` even when a target failed (`rejected`, `invalid`, `late`, etc.), so check targets or call `op.raise_for_status()`. Transport errors, timeouts, and inconsistent replies raise `ControlError` (naming `seq`).
+- For a queued write, `c.low.wait(seq, until="done")` does not return until time advances to when the value is applied: the ECU decides the result in a step. If you call it while the simulation is paused, it raises `ControlError` (`code` `DEADLINE_EXCEEDED`) when `timeout` passes. While paused, either use `c.write(updates=..., step=...)`, or verify `c.low.wait(seq, until="queued")`, advance time, and then call `c.low.wait(seq, until="done")`.
+- Neither `c.write()` nor `c.low.submit_write()` retries on its own. If a connection breaks or times out after submission, inspect `err.seq` and `err.operation` on `WriteError` and query `c.low.operation(err.seq)` on the same Run rather than blindly resending.
 
 For the definition of each `status` value, see "Control Agent (`vehicle_sil::control`)" and "Control Server core (`vehicle_sil::control::Hub`)" in [internals/control.md](../internals/control.md).
 
@@ -459,8 +461,7 @@ for update in c.watch(peers=["Engine"], events=False, operations=False):
 else:
     print("FAIL the simulation ended before the engine passed 1000 rpm")
     return 1
-c.sim.pause()
-stands = c.sim.wait_paused()
+stands = c.sim.pause()
 paused_at = stands.now
 ```
 
@@ -477,20 +478,21 @@ For the arguments of `watch()` and a list of what it returns, see "Python" in [c
 
 ## Pause and step time
 
-The time operations are in `c.sim`.
+High-level time operations that verify their own real stop live on `c.sim`; reservations and passive pause observation live on `c.low`.
 
 | What you do | Python | CLI |
 |---|---|---|
 | Read the current time state | `c.sim.time()` | `time` |
-| Pause | `c.sim.pause()` | `pause` |
+| Pause immediately and wait for the verified stop | `c.sim.pause()` | `pause --wait` |
+| Schedule a future pause reservation (does not wait or auto-resume) | `c.low.pause(at=ms(700))` | `pause --at-ms 700` |
+| Passively wait for an external pause (stdin/GUI; 0 mutating RPCs) | `c.low.wait_paused()` | — |
 | Resume | `c.sim.resume()` | `resume` |
-| Advance by a given amount and pause | `c.sim.step(ms(100))` | `step 100` |
-| Advance to a given time and pause | `c.sim.run_until(ms(700))` | `run-until 700` |
-| Wait until the simulation is paused | `c.sim.wait_paused()` | `pause --wait` |
+| Advance by a given amount and wait for the verified stop | `c.sim.step(ms(100))` | `step 100` |
+| Advance to a given time and wait for the verified stop | `c.sim.run_until(ms(700))` | `run-until 700` |
 | Change the speed | `c.sim.set_speed(1.0)`; as fast as possible, `c.sim.set_speed(None)` | `speed 1`, `speed max` |
 | Stop the simulation | `c.sim.stop()` | `stop` |
 
-Every call returns the time state: `now` is the time, `paused` whether the simulation is paused and `speed` the speed. After its checks, `pause_and_step.py` sets the speed to as fast as possible, resumes and runs to the end.
+Every call returns a `TimeState`: `now` is the time, `paused` whether the simulation is paused, `pause_target` any scheduled reservation, and `speed` the speed. After its checks, `pause_and_step.py` sets the speed to as fast as possible, resumes and runs to the end.
 
 <!-- examples/launch_control/pause_and_step.py: an excerpt -->
 ```python
@@ -501,12 +503,12 @@ c.sim.resume()
 
 7 rules apply when you control time:
 
-- After `step()` and `run_until()`, wait with `c.sim.wait_paused()` until the simulation is paused, then read values.
-- `step()` works only while the simulation is paused.
-- `run_until()` to a time at or before the time at which the simulation is paused is not an error: the simulation stays paused there, and the call returns the current time state.
-- The time at which `pause()` pauses and the length that `step()` advances are rounded up to a multiple of the time step chosen by `vehicle_sil_launch`. Because of this, read the time at which the simulation paused from the `now` that `wait_paused()` returns.
+- `c.sim.step()`, `c.sim.run_until()`, and `c.sim.pause()` already wait for and verify their own real stop (`time_epoch + 1`, exact target). Do **not** call `c.low.wait_paused()` after them.
+- Use `c.low.wait_paused()` only when passively waiting for another actor (stdin, GUI, handover) to pause the simulation; it returns immediately if the simulation is already paused or in initial hold, so confirm external command acceptance before waiting.
+- `c.sim.step()` works only while paused (or in initial hold) with no active future `pause_target` reservation (clear a reservation with `c.sim.pause()` or advance explicitly with `c.sim.run_until()`).
+- `c.sim.run_until()` while paused rejects past targets (after whole-ms ceiling), stays paused at the current time when targeting the current time, and rounds future targets up to a multiple of the controller's `time_step`. Read the actual stop time from the returned `TimeState.now`.
 - If you change the speed while the simulation is paused, it stays paused.
-- An operation that is not possible at the moment raises `ControlError` (with `code` `FAILED_PRECONDITION`); an argument error gives `INVALID_ARGUMENT`.
+- An operation that is not possible at the moment raises `ControlError` (with `code` `FAILED_PRECONDITION`); an argument error raises `ValueError`/`TypeError` (or `INVALID_ARGUMENT`).
 - Only ECUs that run in virtual time pause.
 
 For the speed and how to read the lateness when you give `--speed`, see "Run at real-time speed (`--speed`) and read the lateness" in [Integrate and run several ECUs](integrate-ecus.md#run-at-real-time-speed---speed-and-read-the-lateness).
@@ -523,7 +525,7 @@ expect(result["result"] == "passed" and result["simulation"] == "reached_stop_at
 
 - To stop partway, call `launch.stop()`.
 - Leaving `with Launch(...)` also stops the run if it is still running.
-- When the run ends, `vehicle_sil_launch` closes the Control Server, and calls that are waiting (`watch()`, `wait()`, `wait_paused()`) end there.
+- When the run ends, `vehicle_sil_launch` closes the Control Server, and calls that are waiting (`watch()`, `c.low.wait()`, `c.low.wait_paused()`) end there.
 - If a run aborts (an ECU fails, for example), the Control Server closes soon after, and a `watch()` can end before it shows the failure. Read why the run ended from the result of `launch.wait()` (`result` and `findings`).
 - Pass other per-run options (`speed`, `disable`, `stop_at_ms`, and others) as keyword arguments to `Launch(...)`; `arguments=[...]` is for host CLI flags of `serve --once`.
 
@@ -600,7 +602,7 @@ Adding variables is the ECU author's work. If you need a signal, ask the author 
 - You can also connect with `--control` to a scenario run (`--scenario`), but only to read, wait and stop. Writes from outside would stop the scenario from giving the same result every time. For details, see "Watching variables during a run (`--control`)" in [scenario.md](../scenario.md#watching-variables-during-a-run---control).
 - The GUI also uses the Control Server of `vehicle_sil_launch` internally, so the rules for when a write is applied and for the result of a write are the same as in Python.
 - `--timeout-ms` also counts the time during which the simulation is paused.
-- If you receive the time state with `c.watch(time=True)`, the updates are thinned out, so a short pause may not appear. To wait for a pause, use `c.sim.wait_paused()`.
+- If you receive the time state with `c.watch(time=True)`, the updates are thinned out, so a short pause may not appear. To passively wait for an external pause, use `c.low.wait_paused()` (your own `c.sim.step()`, `c.sim.run_until()`, and `c.sim.pause()` already wait for their verified stop).
 - To read from a program the address of a `vehicle_sil_launch` that you started yourself, use the `address` of the `control_server` event of `serve --once` or `serve` (Events v4).
 
 ## What to read next

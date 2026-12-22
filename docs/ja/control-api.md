@@ -106,18 +106,21 @@ vehicle_sil_launch run --stdin-commands --start-paused --control 0 simulation.ya
 
 ### 宛先の実行
 
-実行には、ランチャーが付ける ID があります。中身に意味のない文字列で、等しいかどうかだけを比べます（分解しません）。Control Server は実行ごとにあり、自分の実行の ID を知っています。gRPC のチャネルは、そのアドレスで待ち受けているサーバーに自分でつなぎ直すので、固定のアドレスでは、前の実行のクライアントが次の実行のサーバーに届いてしまいます。そこで、クライアントは宛先の実行を名乗り、サーバーは別の実行宛ての呼び出しを断ります。
+各 `ControlServer` インスタンスは、必ず空でない実行 ID（空白を含まない印字可能 ASCII、最大 128 バイト）を持ちます。中身に意味のない文字列で、等しいかどうかだけを比べます（分解しません）。`ServerOptions::run` が明示されている場合（`vehicle_sil_launch run` や `serve`）は検証のうえそのまま保持し、省略された場合は `ControlServer` 生成時に一意な非空 ID を 1 回だけ自動発行します。この ID はそのサーバーインスタンスの生存期間中は不変であり、同じアドレスでもサーバーを作り直すと別の ID になります。なお、`ControlServer` を作り直さずにプロセス内でシミュレーションだけをリセットしても自動 ID は切り替わらないため、独自 C++ アプリで実行を区別する場合は実行ごとに `ControlServer` を作り直す必要があります。
+
+gRPC のチャネルは、そのアドレスで待ち受けているサーバーに自分でつなぎ直すので、固定のアドレスでは、前の実行のクライアントが次の実行のサーバーに届いてしまいます。そこで、クライアントは宛先の実行を名乗り、サーバーは別の実行宛ての呼び出しを断ります。
 
 | 項目 | 内容 |
 |---|---|
-| クライアントが ID を知る方法 | `PingReply` の `run`（`Ping`）。`serve` では、ランチャーのイベントにもあります（[simulation-events.md](simulation-events.md)）。 |
-| 呼び出しで実行を名乗る方法 | メタデータ `vehicle-sil-run: <ID>`。Python では `Control(address, run=<ID>)`、`Control.for_current_run(address)`、または `Serve` の `run.control()` です（[Python](#python)）。 |
-| 別の実行を名乗る呼び出し | `FAILED_PRECONDITION` で断ります。trailing metadata の `vehicle-sil-reason` は `run-changed` です。呼び出しの中身は ECU にも時刻にも届きません。 |
-| 実行を名乗らない呼び出し（`vehicle_sil_launch run`） | 受けます（実行に ID がなかったころと同じです）。 |
-| 実行を名乗らない呼び出し（`vehicle_sil_launch serve`。1 つのランチャーが実行を 1 つずつ順に行う。[simulation-run.md](simulation-run.md)） | `FAILED_PRECONDITION` で断ります。`vehicle-sil-reason` は `run-required` です。Python では、`ControlError` に `Control.for_current_run()` または `Control(..., run=...)` を案内するヒントが付きます。 |
+| クライアントが ID を知る方法 | `PingReply` の `run`（`Ping`）。現行の `ControlServer` では常に非空です。`serve` では、ランチャーのイベントにもあります（[simulation-events.md](simulation-events.md)）。 |
+| 呼び出しで実行を名乗る方法 | メタデータ `vehicle-sil-run: <ID>`。Python では `Control(address, run=<ID>)`、`Control(address)`（初回 1 回の `Ping` で `PingReply.run` を固定）、`Control.for_current_run(address)`、または `run.control()` / `launch.control()` です（[Python](#python)）。CLI も `--run <ID>` または初回 1 回の `Ping` で得た `PingReply.run` を固定します。 |
+| 別の実行を名乗る呼び出し | `FAILED_PRECONDITION` で断ります。trailing metadata の `vehicle-sil-reason` は `run-changed` です。呼び出しの中身は ECU にも時刻にも届きません。クライアントはサーバー交代後に別の実行を自動で選び直ししません。 |
+| 旧サーバー等からの空の `PingReply.run` | Python SDK と CLI は未束縛のまま変更を送らず、エラーとして拒否します。 |
+| `ServerOptions::run_required` | 明示 ID・自動発行 ID の両方に適用されます。真のとき、`Ping` 以外のすべての呼び出しに `vehicle-sil-run` が必須となり、未指定は `FAILED_PRECONDITION`（`vehicle-sil-reason`: `run-required`）で拒否されます。 |
+| ランチャーの `run` / `serve --once` と常駐 `serve` | `vehicle_sil_launch run` と `serve --once` は明示 ID を付け `run_required=false`（生の gRPC 呼び出しで `vehicle-sil-run` を省いても受理）、常駐 `vehicle_sil_launch serve` は明示 ID を付け `run_required=true` です（[simulation-run.md](simulation-run.md)）。 |
 | `Ping` | 実行を理由に断ることはありません。クライアントがいつでも今の実行を知れるようにするためです。 |
-| 確かめる順序 | トークン（`UNAUTHENTICATED`）、ロール（`PERMISSION_DENIED`）、実行の順です。正しいトークンのないクライアントは実行について何も知れず、トークンのあるクライアントも `Ping` で分かること以上は知れません。 |
-| 監査ログ | 各行の先頭に `[run <ID>] ` が付きます。1 つのファイル（`--control-audit-log`）に複数の実行の行が入っても区別できます。断った呼び出しの行には、名乗った実行も書きます。 |
+| 確かめる順序 | トークン（`UNAUTHENTICATED`）、ロール（`PERMISSION_DENIED`）、実行（`run-required` / `run-changed`）の順です。正しいトークンのないクライアントは実行について何も知れず、トークンのあるクライアントも `Ping` で分かること以上は知れません。 |
+| 監査ログ | 各行の先頭には（明示 ID・自動発行 ID を問わず）常に `[run <ID>] ` が付きます。1 つのファイル（`--control-audit-log`）に複数の実行の行が入っても区別できます。断った呼び出しの行には、名乗った実行も書きます。 |
 
 実行の ID は資格情報ではありません。`Ping` を呼べる人なら誰でも読めます。クライアントを自分の実行にとどめるだけです。クライアントに何ができるかは、トークンとロールが決めます（[認証](#認証)）。ある実行のクライアントを次の実行から完全に締め出すには、実行ごとに別の資格情報ファイルを使います。
 
@@ -157,17 +160,15 @@ vehicle_sil_launch run --stdin-commands --start-paused --control 0 simulation.ya
 `--control` と `--start-paused` を一緒に付けると、全員がそろった後、どの participant も時刻 0 のステップを始める前で止まり、`resume`、`step`、`run_until` のどれかを待ちます（標準入力からでも、クライアントからでもかまいません）。この間に書いた値は、各 ECU の時刻 0 のステップで反映されます（Parameter も書けます）。
 
 ```python
-from vehicle_sil_control import Control, Launch, ms
+from vehicle_sil_control import Launch, ms
 
-with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch, Control(launch.address) as c:
-    c.sim.wait_paused()                               # 0 で止まっている（time().running は偽: まだ始まっていない）
-    seq = c.write({"Engine": {"engine.throttle": 50.0}})
-    c.wait(seq, until="queued")                       # 全員が受け取ってから進める
-    c.sim.step(ms(500)); c.sim.wait_paused()
-    print(c.wait(seq).target("Engine").applied_at)    # 0
+with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
+    with launch.control() as c:   # bound to launch.id and already holding at 0 ms
+        op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(500))
+        print(op.target("Engine").applied_at)    # 0 ms
 ```
 
-書いたら、`wait(seq, until="queued")` で全員が受け取ったことを確認してから進めます。受け取る前に進めると、時刻 0 に間に合わないことがあります。
+この開始前の初期保持中、`c.write(updates=..., step=...)`（またはステップ 0 のみ実行する `until=ms(0)`）は `at` 省略・`late="apply_next"` で送信し、全宛先の受付（`queued`）確認、進行と実停止の検証、`0 ms` での全件適用（`applied`）確認までを一貫して行います。低水準 API（`c.low.submit_write(...)`、`c.low.wait(seq, until="queued")`、`c.sim.step(...)`、`c.low.wait(seq, until="done")`）を自分で組み合わせる場合も、進める前に全参加者の受付を確認してください。確認前に進めると、時刻 0 に間に合わないことがあります。
 
 止まっている間の状態は、次のとおりです。
 
@@ -189,7 +190,7 @@ with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launc
 | `pause`（時刻なし）、`speed` | 進みません（`speed` は、進んだ後の速度になります）。 |
 | 停止の要求（Ctrl+C、`stop` のコマンド、標準入力の終わり、クライアントの `Stop`） | 待つのをやめ、時刻 0 のステップを 1 つ実行してから止まります。 |
 
-時刻を指定した `pause` が進むのは、このステップ 0 より前の待機からだけです。シミュレーションが始まって一時停止した後は、`pause(at=T)` は再開せずに `pause_target` を設定します（どちらの状態からでも `T` まで進めて止めるには `run_until(T)` を使います）。
+時刻を指定した `Pause` が進むのは、このステップ 0 より前の待機からだけです。シミュレーションが始まって一時停止した後は、`c.low.pause(at=T)` は再開せずに `pause_target` を設定します（どちらの状態からでも `T` まで進めて止めるには `c.sim.run_until(T)` を使います）。
 
 止まるより前（照合や、participant がそろうのを待つ間）に受け付けたコマンドも有効です。止まるのは、止まる時点で、0 で止まることになっているときだけです。
 
@@ -353,7 +354,7 @@ private:
 | 列挙のルール | 内容 |
 |---|---|
 | 項目 | 1 つ以上です。名前と値はそれぞれ重複せず、値は C++ の型に収まります。そうでなければ、宣言が `std::invalid_argument` を投げます。 |
-| 書き込み | クライアントは整数の値（`PeerWrite.value`）か項目名（`PeerWrite.item`。Python の `write()` では `str`、CLI の `set` では項目名をそのまま渡す）を書きます。サーバーが宛先の incarnation のスキーマで項目名を解決します。知らない項目名、項目にない値、列挙でない変数への `item` は `invalid` です。`value` と `item` を両方指定、またはどちらも未指定にすると `INVALID_ARGUMENT` になります。 |
+| 書き込み | クライアントは整数の値（`PeerWrite.value`）か項目名（`PeerWrite.item`。Python の `write(updates=...)` や `low.submit_write()` では `str`、CLI の `set` では項目名をそのまま渡す）を書きます。サーバーが宛先の incarnation のスキーマで項目名を解決します。知らない項目名、項目にない値、列挙でない変数への `item` は `invalid` です。`value` と `item` を両方指定、またはどちらも未指定にすると `INVALID_ARGUMENT` になります。 |
 | 読み取り | クライアントは整数の値を読みます。Python では、`Variable.items`（`peers()` から）が名前から値への対応を持ち、`Values.text(name)` が読んだ値の名前を返します。 |
 
 | C++ の型 | 変数の型（`ValueType`） | `input()` / `output()` | `input_enum()` / `output_enum()` | 補足 |
@@ -519,31 +520,31 @@ ecu.every(100ms, [this, &ecu](vehicle_sil::SimTime) {
 
 ## 呼び出しの一覧
 
-gRPC の呼び出しと、Python のクライアント（`Control` のメソッド。`sim.` は `Control.sim` のメソッド）、CLI のコマンド、必要なロールの対応です。
+gRPC の呼び出しと、Python のクライアント（`Control` のメソッド。`sim.` は実停止まで待つ `Control.sim`、`low.` は単発受付・照会・受動待機の `Control.low`）、CLI のコマンド、必要なロールの対応です。
 
 | gRPC | すること | Python | CLI | ロール |
 |---|---|---|---|---|
-| `Ping` | サーバーのバージョン（`server_version`）、サーバーを作った vehicle-sil のリリース（`vehicle_sil`）、サーバーの実行の ID（`run`）を返します。 | `ping()`（`server_version` を返す）、`current_run()`（`run` を返す） | なし | `viewer` |
+| `Ping` | サーバーのバージョン（`server_version`）、サーバーを作った vehicle-sil のリリース（`vehicle_sil`）、サーバーの非空の実行 ID（`run`）を返します。 | `ping()`（`server_version` を返す）、`current_run()`（`run` を返す） | なし | `viewer` |
 | `ListPeers` | Peer と変数の一覧を読みます。 | `peers()`、`peer()` | `peers`、`show` | `viewer` |
 | `GetValues` | 1 つの Peer の最後の値を読みます。 | `values()` | `show` | `viewer` |
 | `GetSnapshot` | 時刻と値をまとめて読みます。 | `snapshot()` | `snapshot` | `viewer` |
 | `Watch` | 値、イベント、操作などを購読します。 | `watch()` | `watch` | `viewer` |
 | `GetTime` | 時間の状態を読みます。 | `sim.time()` | `time` | `viewer` |
-| `WaitPaused` | 止まるのを待ちます。 | `sim.wait_paused()` | `pause --wait`、`step`、`run-until` | `viewer` |
-| `GetOperation` | 書き込みの結果を読みます。 | `operation()` | `operation` | `viewer` |
-| `WaitOperation` | 書き込みの結果を待ちます。 | `wait()` | `set`（`--wait`） | `viewer` |
+| `WaitPaused` | 止まっている状態を待ちます（受動待機。`sim.step()`・`sim.run_until()`・`sim.pause()` は内部で使用）。 | `low.wait_paused()` | `pause --wait`、`step`、`run-until` | `viewer` |
+| `GetOperation` | 書き込みの現在の状態を読みます。 | `low.operation()` | `operation` | `viewer` |
+| `WaitOperation` | 書き込みの受付／確定結果を待ちます。 | `low.wait()`（および `write()`） | `set`（`--wait`） | `viewer` |
 | `GetCanSummary` | ライブ CAN リングバッファの保持状況とネットワーク別の破棄統計を読みます（`--record-can` がオフのときは `retention.available=false`）。 | `can_summary()` | `can --summary`（オフラインは `timeline can --summary`） | `viewer` |
 | `QueryCanFrames` | ライブ CAN リングバッファから条件付き・`frame_seq` カーソルページングで生 CAN ワイヤーフレームを照会します（返却 `items` は常に `seq` 昇順。`limit` 最大 2000、`scan_limit_chunks` 最大 256）。 | `query_can_frames()` | `can`（オフラインは `timeline can`） | `viewer` |
 | `GetCanBuckets` | 条件に一致するライブ CAN フレーム件数を等幅の時間バケットに集計します（`bucket_count` 最大 500、`scan_limit_chunks` 最大 256）。 | `can_buckets()` | `can --buckets`（オフラインは `timeline can --buckets`） | `viewer` |
 | `GetCanLatest` | ライブ CAN リングバッファ全体で `(network, extended, id)` ごとの最新 CAN フレームを初出順に集計します（`max_keys` `1..65536`、既定 `4096`）。 | `can_latest()` | `can --latest`（オフラインは `vehicle_sil_launch can-log latest`） | `viewer` |
 | `QueryCanJ1939Messages` | ライブ CAN リングバッファから再構成済み J1939 メッセージ（シングルフレーム・BAM・RTS/CTS を 1 メッセージ = 1 行）をオリジナルペイロード PGN と複合 `(at_ns, first_seq)` カーソルで照会します（`limit` 最大 2000、`scan_limit_chunks` 最大 256）。 | `query_can_j1939_messages()` | `j1939`（オフラインは `timeline j1939`） | `viewer` |
 | `GetCanJ1939MessageDetail` | 正準の 1 始まり `first_seq` に対する完全な再構成ペイロード（`complete` 時 1〜1785 バイト）と時系列の構成生フレームを取得します（`evicted` / `partial_frames_evicted` 報告付き）。 | `get_can_j1939_message_detail()` | `j1939 --detail`（オフラインは `timeline j1939 --detail`） | `viewer` |
-| `Write` | 変数に書き込みます。 | `write()` | `set` | `operator` |
+| `Write` | 変数に書き込みます。 | `write()`（通常の全件適用検証）、`low.submit_write()`（受付送信のみ） | `set` | `operator` |
 | `ForgetPeer` | 切断された Peer を消します。 | `forget_peer()` | `forget` | `operator` |
-| `Pause` | 一時停止します（`at` で時刻指定の停止を予定。開始後の一時停止中は再開しません）。 | `sim.pause()` | `pause` | `operator` |
+| `Pause` | 即時一時停止、または `at` での停止予約を行います（開始後の一時停止中は再開しません）。 | `sim.pause()`（即時停止＋実停止確認）、`low.pause(at=...)`（受付／予約のみ） | `pause`（`--at-ms`、`--wait`） | `operator` |
 | `Resume` | 再開します（予定されていた `pause_target` も消します）。 | `sim.resume()` | `resume` | `operator` |
-| `Step` | 指定した時間だけ進めて止めます（実際に一時停止中または初期保持中かつ未来の `pause_target > now` がないときのみ）。 | `sim.step()` | `step` | `operator` |
-| `RunUntil` | 指定した時刻まで進めて止めます（一時停止中・実行中のどちらでも可）。 | `sim.run_until()` | `run-until` | `operator` |
+| `Step` | 指定した時間だけ進めて止めます（実際に一時停止中または初期保持中かつ未来の `pause_target > now` がないときのみ）。 | `sim.step()`（進行＋実停止確認） | `step` | `operator` |
+| `RunUntil` | 指定した時刻まで進めて止めます（一時停止中・実行中のどちらでも可）。 | `sim.run_until()`（進行＋実停止確認） | `run-until` | `operator` |
 | `SetSpeed` | 速度を変えます。 | `sim.set_speed()` | `speed` | `operator` |
 | `Stop` | シミュレーションを止めます。 | `sim.stop()` | `stop` | `admin` |
 
@@ -586,12 +587,12 @@ python -m vehicle_sil_control.generate          # スタブを python/vehicle_si
 ランチャーは、`Launch` で 1 回実行の子プロセスとして起動できます。内部では `Serve(..., once=True, control=True)` と `RunHandle` に委譲し、`vehicle_sil_launch serve --once --control <address>` を起動して最初の `{"command":"run", ...}` を標準入力に送り、Events v4（`vehicle_sil_events: 4`）ストリームを別のスレッドで読みます（標準ライブラリだけで、gRPC は不要です）。
 
 ```python
-from vehicle_sil_control import Control, Launch, ms
+from vehicle_sil_control import Launch, ms
 
 with Launch("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
-    with Control(launch.address) as c:   # address はイベント control_server を待って返す
+    with launch.control() as c:          # 起動準備済み・launch.id に固定済み・0 ms で初期停止済み
         ...
-    launch.stop()                        # 実行を停止して回収を確認（with を出るときも動いていれば止める）
+    launch.stop()                        # 実行を止めて終了回収まで検証（with を抜けるときも実行中なら停止）
     print(launch.wait()["result"])       # run --json と同じ結果
 ```
 
@@ -632,8 +633,7 @@ from vehicle_sil_control import Serve
 with Serve("build/linux-gcc-release/tools/launch/vehicle_sil_launch", "simulation.yaml", control=True) as runner:
     prep = runner.prepare()
     with runner.start(start_paused=True, stop_at_ms=500) as run:
-        with run.control() as c:   # bound to run.id: use it for this run only
-            c.sim.wait_paused()
+        with run.control() as c:   # bound to run.id and already holding at 0 ms
             c.sim.resume()
         print(run.wait()["result"])
     with runner.start(scenario="scenarios/smoke.yaml") as run2:
@@ -682,18 +682,16 @@ from vehicle_sil_control import Control, ms
 
 with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "rb").read()) as c:
     print([p.participant for p in c.peers()])
-    c.sim.wait_paused()
-    seq = c.write({"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, at=ms(100))
-    c.wait(seq, until="queued")         # 全員が受け取ってから進める（at が止まっている時刻より後なので、遅すぎる書き込みが起きない）
-    c.sim.run_until(ms(500)); c.sim.wait_paused()
-    print(c.wait(seq).target("Engine").applied_at)   # SimTime(100 ms)
+    c.low.wait_paused()                               # 別の所有者が一時停止している場合は受動待機
+    op = c.write(updates={"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, until=ms(500))
+    print(op.target("Engine").applied_at)             # 一時停止時刻の後で最初に反映可能なステップ
     print(c.values("Engine").values["engine.speed"])
-    for update in c.watch(peers=["Body"]):           # Peer、Values、EventInfo、Operation
+    for update in c.watch(peers=["Body"]):            # Peer, Values, EventInfo, Operation
         print(update)
         break
 ```
 
-仮想シミュレーション時刻と時間は不変な型 `SimTime`（`int` のサブクラスではない、内部整数ナノ秒 `.ns` と `.ms` / `.s` プロパティ）で表します。`ms()`、`s()`、`ns()` または `SimTime.from_ms()` / `from_s()` / `from_ns()` で作ります。`Control` / `Control.sim` の全仮想時刻引数（`step`、`step_and_wait`、`run_until`、`run_until_and_wait`、`pause`、`write`、`write_and_apply`、`step_until`）は `SimTime` のみを受け付け（`write_and_apply(..., at="next")` を除く）、裸の `int`/`float` を渡すと `TypeError` になります（`SimTime` と裸の数値の加減算・比較も `TypeError`）。`Launch` と `Serve.start` の実行ごと時間引数（`stop_at`、`stop_at_ms`、`late_tolerance_ms`、`record_after_fail_ms`）は整数ミリ秒（`int`）または整数ミリ秒の `SimTime` を受け付け（1 ms 未満の端数は `ValueError`、`stop_at` と `stop_at_ms` の同時指定は `ValueError`）、ホスト側の壁時計タイムアウト引数（`timeout_ms`、`describe_timeout_ms`、`participant_start_timeout_ms`、`participant_stop_timeout_ms`、`events_stall_ms`）は整数ミリ秒（`int`）を取り、`SimTime`（および `bool`/`float`）を渡すと `TypeError` になります。返却される時刻フィールド（`TimeState.now`、`TimeState.pause_target`、`Values.time`、`Target.applied_at`、`EventInfo.time`）も `SimTime`（未設定時は `None`）です。`TimeState` は `self.now` へ委譲する読み取り専用プロパティ `.ns`・`.ms`・`.s` も備えるため、`snap.time.ms` と `snap.time.now.ms` は同じ値を返します。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.write(..., at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
+仮想シミュレーション時刻と時間は不変な型 `SimTime`（`int` のサブクラスではない、内部整数ナノ秒 `.ns` と `.ms` / `.s` プロパティ）で表します。`ms()`、`s()`、`ns()` または `SimTime.from_ms()` / `from_s()` / `from_ns()` で作ります。`Control`、`Control.sim`、`Control.low` の全仮想時刻引数（`c.write(updates=..., step=..., until=...)`、`c.sim.step`、`c.sim.run_until`、`c.low.submit_write(..., at=...)`、`c.low.pause(at=...)`、`c.step_until`）は `SimTime` のみを受け付け、裸の `int`/`float` を渡すと `TypeError` になります（`SimTime` と裸の数値の加減算・比較も `TypeError`）。`Launch` と `Serve.start` の実行ごと時間引数（`stop_at`、`stop_at_ms`、`late_tolerance_ms`、`record_after_fail_ms`）は整数ミリ秒（`int`）または整数ミリ秒の `SimTime` を受け付け（1 ms 未満の端数は `ValueError`、`stop_at` と `stop_at_ms` の同時指定は `ValueError`）、ホスト側の壁時計タイムアウト引数（`timeout_ms`、`describe_timeout_ms`、`participant_start_timeout_ms`、`participant_stop_timeout_ms`、`events_stall_ms`）は整数ミリ秒（`int`）を取り、`SimTime`（および `bool`/`float`）を渡すと `TypeError` になります。返却される時刻フィールド（`TimeState.now`、`TimeState.pause_target`、`Values.time`、`Target.applied_at`、`EventInfo.time`）も `SimTime`（未設定時は `None`）です。`TimeState` は `self.now` へ委譲する読み取り専用プロパティ `.ns`・`.ms`・`.s` も備えるため、`snap.time.ms` と `snap.time.now.ms` は同じ値を返します。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.low.submit_write(data, at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
 
 `record_can=True`（`--record-can`）で開始した実行では、`Control` はライブの C++ `CanRingLog` に対してオフラインの `CanLogReader` / `Timeline` と同じ dict 形式を返す 6 つの Viewer ロール読み取り専用メソッドを提供します。
 - `c.can_summary(*, timeout=None)`: `retention`（`available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`）とネットワーク別の `networks` 破棄統計を返します（`record_can` がオフのときは `retention.available` が `False`）。
@@ -703,45 +701,76 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
 - `c.query_can_j1939_messages(*, network=None, networks=None, pgn=None, pgns=None, pgn_prefix=None, sa=None, sas=None, da=None, das=None, da_kind=None, transport=None, transports=None, status=None, statuses=None, from_ns=None, to_ns=None, from_ms=None, to_ms=None, direction="forward", after_at_ns=None, after_seq=None, before_at_ns=None, before_seq=None, limit=500, scan_limit_chunks=None, timeout=None)`: 再構成済み J1939 メッセージ（シングルフレーム・BAM・RTS/CTS を 1 メッセージ = 1 行）をオリジナルペイロード PGN で絞り込み、`(at_ns, first_seq)` 昇順で返します（`from_ns`/`to_ns`・`from_ms`/`to_ms` は `at_ns` または RTS/CTS の `ack_at_ns` のいずれかが窓内に入るメッセージに一致します）。サーバー上限は `limit` `<= 2000`、`scan_limit_chunks` `<= 256` です。
 - `c.get_can_j1939_message_detail(first_seq, *, timeout=None)`: 正準の 1 始まり `first_seq` に対する完全な再構成ペイロード（`status == "complete"` 時のみ 1〜1785 バイト、それ以外は `""`）、転送状態／`abort_reason`、時系列の構成生フレーム `frames[]`、リング追い出しフラグ（`found`、`evicted`、`partial_frames_evicted`）を返します。
 
-高レベルなステップ・書き込みヘルパーを使うと、2 往復の定型記述を省き、失敗した書き込みを即時に検出できます。
+通常の書き込み、実停止まで待つ時刻制御（`c.sim`）、および低水準操作（`c.low`）で、検証済みの完了保証と単発受付・予約・受動待機を明確に分けています。
 
-- `c.sim.step_and_wait(duration, *, timeout=None)` と `c.sim.run_until_and_wait(at, *, timeout=None)` は `step()`/`run_until()` と `wait_paused()` を 1 呼出にまとめ、停止後の `TimeState` を返します。
-- `c.write_and_apply(writes, *, at="next", step=None, until=None, late=..., timeout=None)` は書き込みを送り、失敗した宛先があればヒント付きの `WriteError`（`ControlError` のサブクラス、`operation` と `failed` を保持）を送出します。`at` を省略（既定 `"next"`、または `at=None`）すると、各宛先の次の適用可能ステップ境界に対して `late="apply_next"` で書き込みを送出するため、Step 0 前の `t=0`・Step 0 直後の `t=0`・一時停止中 `t=P` のいずれでも `at=now + ns(1)` の計算なしに安全に適用できます。`at` に明示的な `SimTime` を渡した場合は既定で `late="reject"` となり、従来の厳密な時刻検証を維持します。`late` を明示指定する場合は `"reject"` または `"apply_next"` のみ受け付け、未知の文字列や `None` は RPC 送信前に `ValueError` を送出します。`step`（`ms(0) < step <= ms(STEP_MS_MAX)`）または `until`（`ms(0) <= until <= ms(STEP_MS_MAX)`）は最大 1 つ指定でき、送信前に `sim.time()` の状態（`step` では一時停止中であること、`until` では時刻制御が有効かつ終了前であり Step 0 実行後は `now` より後へ進むこと）および明示 `at`（サーバーが `TimeState.time_step` を返す場合）が切り上げ後の目標停止時刻を超えないことを事前検証します。その後 `until="queued"` の直後に `raise_for_status(allow_queued=True)` で `invalid`/`late`/`rejected` を即時検出してタイムアウト待ちを防いだうえで `sim.step_and_wait(step)` または `sim.run_until_and_wait(until)`、`wait(until="done")`、`raise_for_status()` を実行します。
-- `Operation.target(peer)` は未存在時に `KeyError(peer)` を送出し、`Operation.ok`、`Operation.failed_targets(allow_queued=False)`、`Operation.raise_for_status(allow_queued=False)` で書き込み結果を検証できます。
+| メソッド | 戻り値 | 保証・契約 |
+|---|---|---|
+| `c.write(*, updates, step=None, until=None, timeout=None)` | `Operation` | 通常の検証済み書き込み。全宛先の `applied` を検証し、一時停止／初期保持からの進行時は要求した実停止まで検証します。失敗時は `WriteError` を送出します。 |
+| `c.sim.step(duration, *, timeout=None)` | `TimeState` | 一時停止／初期保持から正の `duration` だけ進め（未来の `pause_target > now` 予約がある場合は拒否）、自分の実停止（`time_epoch == start_epoch + 1`、目標一致、残存予約なし）を検証します。 |
+| `c.sim.run_until(at, *, timeout=None)` | `TimeState` | 絶対時刻 `at` まで進めて（または `at` に留まって）自分の実停止を検証します。 |
+| `c.sim.pause(*, timeout=None)` | `TimeState` | 即時停止を依頼し、実際に一時停止するまで待ちます（停止時刻は推測せず、未開始の初期保持中なら `0 ms` 保持のまま返ります）。 |
+| `c.low.submit_write(data, *, at=None, late="reject", timeout=None)` | `int` | `Write` を 1 回送信して `seq` を返します（ECU 受付待ちや時間進行はしません。`late` の既定は `"reject"`）。送信失敗時は `WriteError` を送出します。 |
+| `c.low.wait(seq, *, until="done", timeout=None)` | `Operation` | `WaitOperation` を待ちます。`until="queued"` は全宛先が `sent` を抜けた時点（拒否も含む）で返り、`until="done"` は全宛先が終端状態になるまで待ちます（全件 `applied` とは限りません）。 |
+| `c.low.operation(seq, *, timeout=None)` | `Operation` | 固定された Run 上で `seq` の現在状態を照会します（未完了も正常に返ります）。 |
+| `c.low.pause(*, at=None, timeout=None)` | `TimeState` | `Pause`（必要に応じて `pause_target = at` の予約）を送信し、到着を待たずに受付時の `TimeState` を返します（開始後の一時停止中は再開しません）。 |
+| `c.low.wait_paused(*, timeout=None)` | `TimeState` | GUI や標準入力など外部操作による停止を観測するための受動待機（`WaitPaused` を 1 回呼び、変更 RPC は 0 回）。すでに停止中または初期保持中でもすぐ返り、特定コマンドとの相関は保証しません。 |
 
-`c.wait(seq, until="done", timeout=30.0)` は、操作 `seq` を最大 `timeout` 秒（実時間）待ち（gRPC の `WaitOperation`）、その操作を返します。
+`c.write(*, updates, step=None, until=None, timeout=None)` の開始状態ごとの動作（全体を通じて単一の単調 `timeout` 予算、既定 `30.0` 秒）:
+
+- **開始前の初期保持（`--start-paused`、`holding=True`、`now=0`）で `step=` または `until=` を指定**: `at` を省略し `late="apply_next"` で送信し、`0 ms` での適用を検証します（`until=ms(0)` はステップ 0 のみを実行して `0 ms` で停止します）。
+- **実行開始後の一時停止 `P`（ステップ 0 実行済みの `0 ms` を含む）で `step=` または `until=` を指定**: `at = P + ns(1)`・`late="reject"` で送信し、各対象が `P` より後の最初の適用可能周期で反映されたこと（`P < applied_at <= target`）を検証します（開始後の `until=ms(0)` は送信前に拒否）。準備済み `Control` の定常経路は 6 RPC（`GetTime` → `Write` → `WaitOperation(queued)` → `Step`/`RunUntil` → `WaitPaused` → `WaitOperation(done)`）で `ListPeers` は 0 回です。1 台でも受付（`queued`）で失敗すれば進行は送りません。
+- **自由実行中に `step`・`until` を両方省略**: 先に `GetTime` で走行中であることを確認し（一時停止・初期保持・終了・時刻確認不能なら `WriteError(stage="preflight", outcome="not-sent")` で `Write` 0 回・時間変更なし）、その後 `Write(at=None, late="apply_next")` と `WaitOperation(done)` を実行します（定常 3 RPC）。
+- **状態と引数の不一致**: 一時停止／初期保持中に進行を省略した場合、または自由実行中に `step`/`until` を指定した場合は、`preflight`（`outcome="not-sent"`）で失敗し `Write` も時刻変更も行いません。
+
+明示的な適用時刻の指定や、受付確認と進行を分けて検査したい場合は `c.low.*` と `c.sim.*` を組み合わせます。
+
+```python
+# Low-level: submit with an explicit timestamp, verify every target queued before advancing, then wait done.
+seq = c.low.submit_write({"Engine": {"engine.throttle": 50.0}, "Body": {"cabin.lamp": 2}}, at=ms(100))
+receipt = c.low.wait(seq, until="queued")
+receipt.raise_for_status(allow_queued=True)
+c.sim.run_until(ms(500))
+result = c.low.wait(seq, until="done")
+result.raise_for_status()
+```
+
+- `Operation.target(peer)` は未存在時に `KeyError(peer)` を送出します。`Operation.ok`、`Operation.failed_targets(allow_queued=False)`、`Operation.raise_for_status(allow_queued=False)` は結果を検査・強制し、空の `targets`（および `allow_queued=False` での `done=False`）を成功扱いにしません。
+- `c.sim.step()`、`c.sim.run_until()`、`c.sim.pause()` はすでに自分の実停止を検証して返すため、直後に `c.low.wait_paused()` を重ねないでください。`c.low.wait_paused()` は外部操作の受動待機専用、`c.low.pause(at=T)` は到着待ちを伴わない予約専用です。
+
+`c.low.wait(seq, until="done", timeout=30.0)` は、操作 `seq` を最大 `timeout` 秒（実時間）待ち（gRPC の `WaitOperation`）、その操作を返します。
 
 | `until` | 返るとき | 一時停止中 |
 |---|---|---|
 | `"done"`（既定） | すべての宛先の状態が確定したとき（`applied`、`late`、`rejected`、`cancelled`、`invalid`、`busy`、`unknown`）。 | 宛先がキューに入れた書き込みでは返りません。宛先はステップの中で結果を決めるので、時間を進めないと待ちは終わりません。 |
 | `"queued"` | `sent` のままの宛先がなくなったとき（どの宛先も書き込みを受け取った（`queued`）か、ほかの状態になった）。 | 返ります。受け取るのにステップは要りません。 |
 
-先に `timeout` が過ぎると、`wait()` は `code` が `DEADLINE_EXCEEDED` の `ControlError` を出します。そのため一時停止中は、`until="queued"` で待ってから時間を進め、そのあとで `done` を待ちます。
+先に `timeout` が過ぎると、`c.low.wait()` は `code` が `DEADLINE_EXCEEDED` の `ControlError` を出します。そのため低水準コードで一時停止中に書くときは、`until="queued"` で待って全宛先の受付を確かめてから時間を進め、そのあとで `"done"` を待ちます。
 
 値の読み取り（`c.values()`、`c.snapshot()`、`c.watch()`）は `Values` を返し、`.values` dict に変数名と Python の値（`bool`、`int`、`float`）が入ります。列挙変数の整数値から宣言済みの項目名を得るには `vals.text(name)` を使います（変数が存在しない・列挙でない・一致する項目がないときは `None`）。`c.values(peer, builtin=False)` や `c.snapshot(peers=(), builtin=False)` は、アプリケーションが宣言した変数だけ（`not v.builtin`）に絞るフィルタです。`builtin=False` はアプリ宣言変数フィルタであり（`ecu.connected`、`peer.steps`、`j1939.*` などの決定的な組み込み変数も除かれます）、実行間の決定性を比較するときは `builtin=True` のまま、壁時計に依存する 2 変数（`peer.speed` と `peer.app_time_max_us`）だけを除外してください。
 
 | 起きたこと | Python での現れ方 |
 |---|---|
-| 呼び出しの失敗 | 例外 `ControlError` です（[エラー](#エラー)）。 |
-| Agent が拒否した書き込み | 例外ではなく、操作の結果（`invalid` など）になります。 |
+| 通常の `c.write(...)` が失敗（事前検査、拒否、ECU 拒否、部分適用、停止不一致、期限切れ） | 構造化された `stage`・`outcome`・`seq`・`operation`・`failed`・`code`・`reason` を持つ `WriteError`（`ControlError` のサブクラス。[エラー](#エラー)）が上がります。 |
+| そのほかの RPC が失敗 | 例外 `ControlError` です（[エラー](#エラー)）。 |
+| 低水準の `c.low.wait()` / `c.low.operation()` で ECU 拒否を観測 | 各宛先に失敗ステータス（`invalid`、`late`、`rejected` 等）を含む `Operation` を返します。例外化するには `op.raise_for_status()` を呼びます。 |
 
-`Control` を 1 つの実行にとどめるには（[宛先の実行](#宛先の実行)）、実行に結びつけます。結びつけた `Control` はすべての呼び出しで実行を名乗り、アドレスのサーバーが別の実行のものになると、`ping()` と `current_run()` 以外の呼び出しは `ControlError`（`reason` は `run-changed`）になります。新しい実行には新しい `Control` を作ります。複数回実行の `vehicle_sil_launch serve` に対して実行未指定の `Control(address)` を使うと `reason` `run-required` で拒否され、`ControlError` のメッセージに `Control.for_current_run()` / `Control(..., run=...)` を案内するヒントが付きます（`Serve` を使う場合は `run.control()` を使ってください）。
+すべての `Control` は、同じチャネル上の初回 1 回の `Ping` で 1 つの実行に固定されます（[宛先の実行](#宛先の実行)）。`run=<ID>` を渡した場合は `PingReply.run == <ID>` を検証し（不一致は `reason="run-changed"`）、`run=None` の場合はサーバーが返す非空の `PingReply.run` を固定します（旧サーバー等からの空の `PingReply.run` は変更送信前に拒否します）。固定後は `low` の変更操作を含むすべての RPC に `vehicle-sil-run: <ID>` を付与し、アドレスのサーバーが別の実行に交代しても `ping()` と `current_run()` 以外の呼び出しは別の実行を選び直さず `ControlError`（`reason="run-changed"`）で失敗します。新しい実行には新しい `Control` を作ります。
 
 ```python
 from vehicle_sil_control import Control
 
-with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run the server belongs to now
-    print(c.run)                                                     # its ID
+with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # pins the current run via one Ping on the same channel
+    print(c.run)                                                     # its non-empty ID
     c.sim.stop()                                                     # stops that run, never a later one
 ```
 
 | メンバー | 内容 |
 |---|---|
-| `Control(address, ..., run=<ID>)` | すべての呼び出しで実行 `<ID>` を名乗ります（メタデータ `vehicle-sil-run`）。`run=None`（既定）では名乗りません。 |
-| `Control.for_current_run(address, ...)` | サーバーの今の実行に結びつけた `Control` です（`Ping` を 1 回送ります）。引数は `run` を除いて `Control()` と同じです。実行を持たないサーバーでは `ControlError`（`FAILED_PRECONDITION`）です。 |
-| `run` | 結びつけた ID か `None` です。 |
+| `Control(address, ..., run=<ID>)` | 最初の呼び出し時に同じチャネルで 1 回 `Ping` します。`run=<ID>` 指定時は一致を確認し、`run=None`（既定）時はサーバーの非空 `PingReply.run` を固定します。以後のすべての呼び出しに `vehicle-sil-run` を付けます。 |
+| `Control.for_current_run(address, ...)` | 生成時に同じチャネルで 1 回 `Ping` して `PingReply.run` を即座に固定します（直後から `c.run` を参照可能）。引数は `run` を除いて `Control()` と同じで、空の `PingReply.run` は `ControlError`（`FAILED_PRECONDITION`）で拒否します。 |
+| `run` | 固定された実行 ID（`str`）。遅延接続の `Control(address)` で最初の RPC 前のみ `None` です。 |
 | `prepared_peers` | `run.control()` の起動準備で捕捉した不変な `Mapping[str, Peer]` です（直接 `Control(...)` を作った場合は空のマッピング）。 |
-| `current_run()` | サーバーの今の実行の ID です（`PingReply.run`。なければ空）。実行を理由に断られることはありません。`run` と比べると、`Control` がまだ自分の実行に届くかが分かります。 |
+| `current_run()` | サーバーの今の実行の ID です（`PingReply.run`。現行の `ControlServer` では常に非空）。実行を理由に断られることはありません。`run` と比べると、`Control` がまだ自分の実行に届くかが分かります。 |
 
 `run.control(*, timeout=None, **options)`（および `launch.control(...)`）は、`control_server` イベント待ち、`Ping`、1 回の短命 `Watch`、定義の凍結、最終的な準備完了確定までを通じて単一の単調 `timeout` 予算（既定 `60.0` 秒）を使い、`run.id` に結びつけた起動準備済み `Control` を返します。
 
@@ -751,35 +780,40 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 - 共通の単調期限は定義の凍結後および初回準備完了を確定する直前にも再確認されるため、`Watch` 完了後に期限を超えた場合も `ControlError`（`DEADLINE_EXCEEDED`）となり、初回準備完了扱いにはしません（過去に正常な初回準備完了がある場合はその事実を維持します）。短命 `Watch` は成功・失敗・期限切れの全経路でキャンセルされ、失敗や期限切れ時は新規チャネルも閉じてから例外を上げます。
 - 起動準備で検証・捕捉した期待 Peer は、不変な `Control.prepared_peers` から参照できます。
 
-`vehicle_sil_control` は、ランチャーと同じ vehicle-sil のリリースのものを使います。直接 `Control(address, ...)` を呼ぶ使い方は低レベル API として残り、作っただけでは接続せず、最初の呼び出しか watch のときに `Ping` を 1 回送ってプロトコル版 `"vehicle-sil control v1"`・リリース版・（結び付け時は）実行 ID を確かめます。別のリリースのサーバーは、`ControlError`（`code` は `FAILED_PRECONDITION`）で断ります。メッセージは `the control server is vehicle-sil <X>; this vehicle_sil_control is <Y>; use the vehicle_sil_control of the same release as the launcher` です。`Ping` が失敗したとき（サーバーがまだない）は、次の呼び出しでもう一度確かめます。
+`vehicle_sil_control` は、ランチャーと同じ vehicle-sil のリリースのものを使います。直接 `Control(address, ...)` を呼んだ場合は作っただけでは接続せず、最初の呼び出しか watch のときに同じチャネルで `Ping` を 1 回送り、プロトコル版 `"vehicle-sil control v1"`・リリース版・非空の実行 ID（`run=` 指定時は一致検証、未指定時は `PingReply.run` を固定）を確かめます。別のリリースのサーバーは、`ControlError`（`code` は `FAILED_PRECONDITION`）で断ります。メッセージは `the control server is vehicle-sil <X>; this vehicle_sil_control is <Y>; use the vehicle_sil_control of the same release as the launcher` です。`Ping` が失敗したとき（サーバーがまだない）は、次の呼び出しでもう一度確かめます。
 
 ### 書き込みのルール
 
 | 項目 | ルール |
 |---|---|
-| 止めてから書くとき | `at` を、止まっている時刻（`c.sim.time().now`）より後にします（たとえば 1 ns 後）。 |
-| 送り直し | `write()` は、自動では送り直しません。 |
-| 複数のクライアントが、同じ変数に同じ時刻で書いた | 残る値は、Server が受け取った順で決まります。 |
+| 止めてから書くとき（通常 API） | `c.write(updates=..., step=...)` または `until=...` を使います。実行開始後は自動で `at = P + ns(1)`・`late="reject"` を送り、`P` より後の最初の適用可能ステップに反映させます。 |
+| 止めてから書くとき（低水準 API） | `c.low.submit_write(data, at=...)` では、`at` を止まっている時刻（`c.sim.time().now`）より後（たとえば `paused + ns(1)`）にします。 |
+| 送り直し | `c.write()` も `c.low.submit_write()` も、自動では送り直しません。 |
+| 同じ ECU ステップに複数の書き込みが入ったとき | `(at, seq)` の順で適用されます。`at` が等しいときは、サーバーが受け取った順（`seq`）で残る値が決まります。 |
 
-- 止まっている時刻のステップは、すでに実行した Peer があります。そのため、その時刻か `at` なしの書き込みは、`late` になるか、反映のステップが実行ごとに変わることがあります。
+- 止まっている時刻のステップは、すでに実行した Peer があります。そのため低水準 API でその時刻か `at` なしで書くと、`late` になるか、反映のステップが実行ごとに変わることがあります。
 - 書き込みが遅いかどうかは、Peer がその書き込みを取り出す次のステップで決まります。`at` 以降のステップをすでに実行していれば、既定の `late="reject"` では `late`、`late="apply_next"` ではその次のステップで反映です。止まっている時刻以前の `at` を持つ書き込みはこれに当たることがあり、その結果は時間を進めるまで出ません。
-- 例外は、ランチャーの `--start-paused` で最初のステップの前に止まっているときです（上の「始まる前に書く」）。
-- レスポンスを受け取る前に接続が切れた書き込みは、受け付けられているかもしれません（同じ書き込みを送り直すと、別の操作になります）。
+- 例外は、ランチャーの `--start-paused` で最初のステップの前に止まっているときです（上の「始まる前に書く」）。このとき `c.write(...)` は `at` 省略・`late="apply_next"` で送り、`0 ms` での適用を検証します。
+- 同一ステップ内の書き込みは `(at, seq)` 順で適用されるため、同じステップ内の遅い時刻に先行予約があると、通常の `c.write()`（`P + ns(1)`）の**後**に先行予約が実行されます（例: 100 ms 停止・10 ms 周期 ECU に対して先に `c.low.submit_write(..., at=ms(109))` で `20` を予約し、続けて `c.write(..., step=ms(10))` で `80` を `100_000_001 ns` に送ると、110 ms で setter は `80 -> 20` の順に呼ばれ最終値は `20` になります）。`c.write()` の正常復帰はその入力の適用完了を保証しますが、同じステップに別の遅い予約がないこと（最後に残る値であること）までは保証しません。
+- レスポンスを受け取る前に接続が切れた書き込みは、受け付けられているかもしれません。同じ書き込みを送り直すと別の操作になるため、自動再送はせず既知の `seq` を `c.low.operation(seq)` で照会してください。
 
 ### 時間の状態を読む
 
 | したいこと | 使うもの |
 |---|---|
-| 止まるのを待つ | `c.sim.wait_paused()`（達して止まった状態は、このレスポンスで読みます） |
+| 自分で進める・止めて実停止まで待つ | `c.sim.step(duration)`、`c.sim.run_until(at)`、`c.sim.pause()`。いずれも実停止を確認した `TimeState` を返します（直後に `c.low.wait_paused()` を重ねないでください）。 |
+| GUI や標準入力など外部操作の停止を受動的に観測する | `c.low.wait_paused()`。`WaitPaused` を 1 回だけ発行し（変更 RPC 0 回）、既停止や初期保持でも即座に返ります。 |
+| 到着を待たずに停止時刻だけを予約する | `c.low.pause(at=T)`。受付時の `TimeState` を返し、開始後の一時停止中なら再開しません。 |
 | 時刻と、複数の Peer の値を、同じ瞬間のものとして読む | `c.snapshot(peers=())`（下の「時刻と値をまとめて読む」） |
 | 時間の状態を購読する | `watch(time=True)`（約 100 ms ごとの最新で、短い一時停止は現れないことがあります） |
 
 - `c.sim.time()` と `c.values()` を別々に呼ぶと、その間にシミュレーションが進むことがあり、2 つの間に保証はありません。
-- `step()`、`run_until()`、時刻つきの `pause()` のレスポンス（`TimeState`）と、その直後の `time()` は、コマンドを受け付けた後のその時点の状態です。
-- 進んでいる途中なら、`paused` は偽で、`now` は進む前か途中の時刻です（速ければ、もう達して止まっていることもあります）。
-- `step()` の止まる時刻は、そのレスポンスにあります: 進んでいる途中なら `pause_target`、そこで止まった後なら `now`（`paused` は真）です。標準入力やほかのクライアントが同時に時間のコマンドを送ると、レスポンスはそのコマンドの後の状態のことがあります。ランチャーの `command` のイベントには、step ごとにその step の時刻（`at_ms`）があります。
-- 開始後の一時停止中に `sim.pause(at=T)` を呼ぶと、再開せずに `pause_target` だけを更新します。未来の `pause_target > now` がある間、相対 `sim.step()` は副作用なしで `future-pause` で拒否されます（`sim.pause()` で予約を解除するか、`sim.run_until(T)` で明示的に進めてください）。`sim.resume()` は予定されていた `pause_target` を消します（「後の呼び出しが勝つ」規則）。一時停止中・実行中のどちらからでも `T` まで進めて止めるには `sim.run_until(T)` を使います。
-- 止まっている時刻より前の `T` を渡した `sim.run_until(T)` は `INVALID_ARGUMENT`（`out-of-range`）で拒まれ、メッセージに今の時刻が入ります。今の時刻と等しい `T` はエラーになりません。シミュレーションはそこで止まったままで、呼び出しは今の `TimeState` を返します。進んでいる途中は、今の時刻以前の `T` でもエラーになりません（要求が届くまでに時刻が `T` を越えることがあるためです）。次のコントローラーのステップで止まります（最初のステップの前の待機では、`run_until(ms(0))` は時刻 0 のステップを実行します。[始まる前に書く](#始まる前に書く--start-paused)）。
+- `c.sim.step()`、`c.sim.run_until()`、`c.sim.pause()` は、実停止（進行時は `time_epoch` の増加と残存 `pause_target` なしを含む）を検証した後の停止済み `TimeState` を返します。これに対し `c.low.pause(at=T)` はコマンド受付直後の `TimeState` を返し、走行中なら `paused` は偽のまま、または予約時刻が `pause_target` に入ります。
+- 開始後の一時停止中に `c.low.pause(at=T)` を呼ぶと、再開せずに `pause_target` だけを更新します。未来の `pause_target > now` がある間、相対 `c.sim.step()`（および一時停止中の `c.write(..., step=...)`）は副作用なしで `future-pause` で拒否されます（`c.sim.pause()` で予約を解除するか、`c.sim.run_until(T)` で明示的に進めてください）。`c.sim.resume()` は予定されていた `pause_target` を消します（「後の呼び出しが勝つ」規則）。一時停止中・実行中のどちらからでも `T` まで進めて止めるには `c.sim.run_until(T)` を使います。
+- **時刻丸めと過去指定の規則:** 相対（`Step`）・絶対（`RunUntil`、`Pause(at)`）とも、まず整数ミリ秒に切り上げ（`ceil_ms`）、その後にコントローラーの `time_step` 格子へ切り上げます。`RunUntil(T)` の過去判定は、整数ミリ秒切り上げの**後**、コントローラー格子丸めの**前**に行われます。
+  - 一時停止中（時刻 `P`）: 整数ミリ秒切り上げ後に `P` より前の `T` は `INVALID_ARGUMENT`（`out-of-range`、メッセージに現在時刻を含む）で拒否されます（例: `P = 100 ms` で `99 ms` は過去として拒否されますが、`99 ms + 1 ns` は `100 ms` に切り上げられ現在時刻として受理されます）。`T == P` はエラーにならず、シミュレーションは `P` で止まったままその `TimeState` を返します。未来の `T > P` はコントローラー格子に切り上げてその時刻で止まります。
+  - ステップ 0 より前の初期保持中: `RunUntil(0)`（`c.sim.run_until(ms(0))` や `c.write(..., until=ms(0))`）は初期保持を解放してステップ 0 を実行し `0 ms` で止まります（一方、実行開始後の `c.write(..., until=ms(0))` は拒否されます）。
+  - 実行中: `T <= now` でもエラーになりません（要求が届くまでに時刻が `T` を越えることがあるためです）。次のコントローラーのステップ（`>= max(P, T, accepted_now)`、受付時に未停止なら受付時刻から最大 1 コントローラーステップ先の格子点）で止まります。
 - `TimeState.running` が偽のとき、`ended` が真なら終わっていて、偽ならまだ始まっていません。
 
 ### Peer と変数の情報（`peers()`、`watch()`）
@@ -853,13 +887,13 @@ with Control.for_current_run("127.0.0.1:8510", token=token) as c:   # the run th
 参加者の値の時刻（`Snapshot.time_ns`、Python の client の `Values.time`）は、その値を終わりに読んだ ECU のステップが始まった時刻です。[シナリオの「値の見え方」](scenario.md#値の見え方)と同じです。
 
 ```python
-c.sim.step(ms(100)); c.sim.wait_paused()
-snap = c.snapshot()                       # 全 Peer。c.snapshot(["Engine", "Body"]) で絞る
-if snap.consistent:                       # 値は、止まっている時刻 snap.time.now のもの
+c.sim.step(ms(100))
+snap = c.snapshot()                       # 全 Peer。絞るときは c.snapshot(["Engine", "Body"])
+if snap.consistent:                       # 値は一時停止時刻 snap.time.now のもの
     print(snap.time.now, snap.values["Engine"].values["engine.speed"])
 ```
 
-`snapshot(peers=(), builtin=True, *, settle=False, timeout=None)`（gRPC の `GetSnapshot`）は `Snapshot(time, values, consistent, settled, peers, run)` を返します。束縛された Run ID（`Snapshot.run`。未束縛の `Control` では `None`）、時間の状態（`sim.time()` と同じ `TimeState`、`time_step`・`holding`・`time_epoch` を含む）、採取済み Peer ごとの最新のライブ値（`Snapshot.values`、`values()` と同じ `Values`。列挙名逆引きの `Values.text()` も利用可能）、Peer ごとの生存・利用状態メタデータ（`Snapshot.peers`、各 Peer の `PeerSnapshot(peer, incarnation, connected, virtual_time, values, settled, availability, connection_id)`）、および `consistent` / `settled` を、Server が 1 回で読んで返します。`builtin=False` を渡すと `Values.values` と `PeerSnapshot.availability` をアプリケーション宣言変数のみ（`not v.builtin`）に絞れます。実行間の決定性を比較する場合は `builtin=True` のまま、壁時計の 2 変数（`peer.speed` と `peer.app_time_max_us`）だけ除外してください。Server は、時間の状態を先に読み、その後で全 Peer の値を同じ瞬間に読みます。
+`snapshot(peers=(), builtin=True, *, settle=False, timeout=None)`（gRPC の `GetSnapshot`）は `Snapshot(time, values, consistent, settled, peers, run)` を返します。固定された Run ID（`Snapshot.run`）、時間の状態（`sim.time()` と同じ `TimeState`、`time_step`・`holding`・`time_epoch` を含む）、採取済み Peer ごとの最新のライブ値（`Snapshot.values`、`values()` と同じ `Values`。列挙名逆引きの `Values.text()` も利用可能）、Peer ごとの生存・利用状態メタデータ（`Snapshot.peers`、各 Peer の `PeerSnapshot(peer, incarnation, connected, virtual_time, values, settled, availability, connection_id)`）、および `consistent` / `settled` を、Server が 1 回で読んで返します。`builtin=False` を渡すと `Values.values` と `PeerSnapshot.availability` をアプリケーション宣言変数のみ（`not v.builtin`）に絞れます。実行間の決定性を比較する場合は `builtin=True` のまま、壁時計の 2 変数（`peer.speed` と `peer.app_time_max_us`）だけ除外してください。Server は、時間の状態を先に読み、その後で全 Peer の値を同じ瞬間に読みます。
 
 定義束縛・検証・期限の契約:
 
@@ -878,7 +912,7 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 
 - 値のほうが時刻より新しいことはあります（読む間にシミュレーションが進んだ分）。
 - `consistent` が真のとき、値は、止まっている時刻のものです（`time.now` より前のステップは全部、後のステップは 1 つもない）。
-- 止まるのを待って（`sim.wait_paused()`）から呼び、その間にだれもシミュレーションを進めなければ、`consistent` は真です。
+- `c.sim.step()`・`c.sim.run_until()`・`c.sim.pause()`（または `c.low.wait_paused()`）の後で呼び、その間にだれもシミュレーションを進めなければ、`consistent` は真です。
 - 既定の `settle=False`（`settle_timeout_ms = 0`）では、ちょうど `time.now` に始まるステップの値が入っているかどうか決まりません（止まっている間に受信します）。どちらかは `Values.time` と `Snapshot.settled` でわかります。
 - `settle=True`（`settle_timeout_ms > 0`、`timeout` で上限指定、既定 30 秒）を渡すと、Server は要求された接続済みの仮想時間 Peer のうち `step` と `sample_period` から `time.now` でサンプルを発行する予定の Peer すべてが届くまでイベント駆動で待機し、`settled == True` で返します。非整列な停止時刻、サンプルを打たないステップ（`sample_period > step`）、`--start-paused` の開始前停止（`running == False`）、切断済み Peer、Agent のない Peer、実時間の Peer では待機せず即座に返します。`Values.time` は常に各 ECU 自身の標本時刻を保持します（たとえば 30 ms で停止し 20 ms 周期の ECU が 20 ms の標本を持つ場合、`settled == True` でも `time.now == ms(30)`・`values[peer].time == ms(20)` となります）。待機中に予定 Peer が未着のまま期限が切れた場合は `DEADLINE_EXCEEDED` を返します。
 
@@ -916,7 +950,7 @@ if snap.consistent:                       # 値は、止まっている時刻 sn
 ```python
 from vehicle_sil_control import ms, s
 
-c.sim.wait_paused()  # start_paused=True で起動: 0 ms で待機
+# start_paused=True の launch.control() / run.control() から取得した c（0 ms で初期停止済み）
 res = c.step_until(
     lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 1000,
     step=ms(10),
@@ -930,8 +964,8 @@ if res.matched:
 
 | ルール | 内容 |
 |---|---|
-| 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回のスナップショット（`steps == 0`）と各 `step_and_wait()` 後のうち、検証済みのスナップショット（`time.available`、`consistent`、`settled` がすべて真で、時刻が `[start_time, start_time + max_duration]` の範囲内）でのみ `predicate` を評価し、真になるか `max_duration` 内に収まるコントローラーグリッドのステップが残らなくなるまで進めます。`collect=True` の `samples` にはその検証済みスナップショットだけを記録します。非一貫・未確定・予算超過のスナップショットは `predicate` に渡さず、`samples` にも含めず、`matched=True` も返しません（原因確認のため最終スナップショット自体は `res.snapshot` に残ります）。 |
-| グリッド整列と `max_duration` | サーバーの `TimeState.time_step` を使って各ステップをコントローラーグリッドに整列します（`step` を `time_step` の整数倍に切り上げ、残り予算に収まる最大の整数倍へ切り詰めます。未到達の `pause_target > now` がある場合もその位置を基準に計算します）。残り予算が 1 `time_step` 未満になったときは追加の `Step` を送らず停止するため、サーバー側の切り上げによってシミュレーション時刻が `max_duration` を超えることはありません。前進が必要な状態で `TimeState.time_step` が得られない場合は、`Step` を送る前に `ControlError`（`FAILED_PRECONDITION`、reason は `"no-time-step"`、`"not-available"`、`"not-paused"`、`"not-running"` のいずれか）で安全側に失敗します。 |
+| 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回のスナップショット（`steps == 0`）と各検証済み `sim.step()` 後のうち、検証済みのスナップショット（`time.available`、`consistent`、`settled` がすべて真で、時刻が `[start_time, start_time + max_duration]` の範囲内）でのみ `predicate` を評価し、真になるか `max_duration` 内に収まるコントローラーグリッドのステップが残らなくなるまで進めます。`collect=True` の `samples` にはその検証済みスナップショットだけを記録します。非一貫・未確定・予算超過のスナップショットは `predicate` に渡さず、`samples` にも含めず、`matched=True` も返しません（原因確認のため最終スナップショット自体は `res.snapshot` に残ります）。 |
+| グリッド整列と `max_duration` | サーバーの `TimeState.time_step` を使って各ステップをコントローラーグリッドに整列します（`step` を `time_step` の整数倍に切り上げ、残り予算に収まる最大の整数倍へ切り詰めます）。残り予算が 1 `time_step` 未満になったときは追加の `Step` を送らず停止するため、サーバー側の切り上げによってシミュレーション時刻が `max_duration` を超えることはありません。前進が必要な状態で未来の `pause_target > now` 予約があるか `TimeState.time_step` が得られない場合は、`Step` を送る前に `ControlError`（`FAILED_PRECONDITION`、reason は `"future-pause"`、`"no-time-step"`、`"not-available"`、`"not-paused"`、`"not-running"` のいずれか）で安全側に失敗します。 |
 | サンプルの鮮度 | `snapshot(..., settle=True)` を呼ぶため、`now` より前に始まったステップの値は必ず含まれ（`consistent == True`）、`step` と `sample_period` から `now` でサンプルを発行する接続済みの仮想時間 Peer はクライアント側のポーリングなしでサーバー側で決定的に待機・確定されます。非整列なステップ、サンプルを打たないステップ（`sample_period > step`）、切断済み Peer、Agent のない Peer、実時間の Peer では待機せず即座に返ります。 |
 | 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。`max_duration` が達しうる時刻より後の `stop_at_ms` を実行に渡してください。 |
 
@@ -1026,13 +1060,13 @@ print(report.execution.written_frames, report.source_gaps.may_have_gaps, report.
 
 ## CLI
 
-`--server`（既定は `VEHICLE_SIL_CONTROL_SERVER`、未設定時は `127.0.0.1:8510`）に、ランチャーのイベント `control_server` の `address`（人向けの出力では `control server at` の行）を渡します。`--token`（既定は `VEHICLE_SIL_CONTROL_TOKEN`）、`--root-cert`（既定は `VEHICLE_SIL_CONTROL_ROOT_CERT`）、`--run <ID>`（既定は `VEHICLE_SIL_CONTROL_RUN`）で、認証、TLS、コマンドの宛先の実行を指定します（[宛先の実行](#宛先の実行)）。`serve` のランチャーでは `--run` が必須です。実行中シミュレーション向けのコマンドと gRPC の呼び出しの対応は、[呼び出しの一覧](#呼び出しの一覧)にあります。
+`--server`（既定は `VEHICLE_SIL_CONTROL_SERVER`、未設定時は `127.0.0.1:8510`）に、ランチャーのイベント `control_server` の `address`（人向けの出力では `control server at` の行）を渡します。`--token`（既定は `VEHICLE_SIL_CONTROL_TOKEN`）、`--root-cert`（既定は `VEHICLE_SIL_CONTROL_ROOT_CERT`）、`--run <ID>`（既定は `VEHICLE_SIL_CONTROL_RUN`）で、認証、TLS、コマンドの宛先の実行を指定します（[宛先の実行](#宛先の実行)）。`--run` 指定時は `PingReply.run == <ID>` を検証し、未指定時は同じチャネル上の初回 1 回の `Ping` で得た非空の `PingReply.run` を固定して送るため、未束縛のまま変更したり途中で別の実行へ切り替わったりしません（別起動の CLI は前回の実行を引き継がないため、復旧時の `operation <seq>` には `--run <ID>` を明示してください）。実行中シミュレーション向けのコマンドと gRPC の呼び出しの対応は、[呼び出しの一覧](#呼び出しの一覧)にあります。
 
 - `--json` はサブコマンドの前後どちらでも指定でき、厳密な JSON（`watch` は 1 行 1 オブジェクトの NDJSON）を出力します。
 - `show <peer>` は `--no-builtin` と繰り返し指定可能な `--var <name>` を取り、サンプル時刻も表示します。
-- `snapshot [peers...]` は `Control.snapshot()` でシミュレーション時刻と複数 Peer の値をまとめて読み（`--settle` 指定時のみ一時停止時刻の採取完了をサーバーで待機、既定は即時。`--no-builtin` は全件検証後に組み込み変数を除外、繰り返し指定可能な `--var <name>` または `--var <peer>.<name>` は同一観測から追加の `ListPeers` なしで検証・絞り込みし未知の変数名は終了コード 2。`--json` は `run`・`time`・`consistent`・`settled`・`values` と、`connection_id`・`settled`・`sample_ns`・`sequence`・`availability` を含む `peers` を出力）、`operation <seq>` は書き込み操作の現在の状態を返します。
-- `set` は `--apply-late` と `--wait none|queued|done` を取ります。`--wait` が `queued` または `done` で、いずれかの宛先が失敗ステータス（`invalid`、`late`、`rejected`、`cancelled`、`busy`、`unknown`、`disconnected`）で終わった場合、結果を通常どおり表示したうえで終了コード 1 で終わります。
-- `pause` は `--at-ms` と `--wait`、`watch` は `--no-values` と `--count`、`stop` は `--reason` を取ります。
+- `snapshot [peers...]` は `Control.snapshot()` でシミュレーション時刻と複数 Peer の値をまとめて読み（`--settle` 指定時のみ一時停止時刻の採取完了をサーバーで待機、既定は即時。`--no-builtin` は全件検証後に組み込み変数を除外、繰り返し指定可能な `--var <name>` または `--var <peer>.<name>` は同一観測から追加の `ListPeers` なしで検証・絞り込みし未知の変数名は終了コード 2。`--json` は `run`・`time`・`consistent`・`settled`・`values` と、`connection_id`・`settled`・`sample_ns`・`sequence`・`availability` を含む `peers` を出力）、`operation <seq>` は `c.low.operation(seq)` で書き込み操作の現在の状態を読みます（復旧時は `--run <ID> operation <seq>` で元の実行を指定します）。
+- `set` は SDK と共通の低水準送信・照会経路を単一期限で使い、`late` の既定は `reject`（`--apply-late` で `apply_next`）、`--wait` の既定は `queued`（`none|queued|done`）で、シミュレーション時刻を自動で進めません。十進整数字句（`010` → `10` のように先頭ゼロを含むものも十進）は 10 進数として解釈し、明示基数（`0x`/`0o`/`0b`）は既存規則に従います。64 ビット整数範囲外や非有限浮動小数は接続前に終了コード 2 で拒否します。失敗時もテキスト・`--json` 双方に `run`・`seq`・対象別結果（`applied_writes: null`・`0`・`N` を区別）を出力し、終了コード 1 で終わります。
+- `step` と `run-until` は `c.sim.step()` / `c.sim.run_until()` と同じ規則で実停止を検証します。`pause` の `--wait` なしは `Pause` の受付結果のみを表示し（`c.low.pause(at=...)`）、`--at-ms` なしの `pause --wait` は `c.sim.pause()` 相当（実停止まで待機）、すでに一時停止中での `pause --at-ms T --wait` は自動再開せず現在時刻で予約 `pause_target` が成立したことを確認して表示します。`watch` は `--no-values` と `--count`、`stop` は `--reason` を取ります。
 - `can` は `--record-can` 付きで起動した実行のライブ CAN リングバッファを照会します（Viewer ロール。gRPC は遅延インポートされ、`--help` と純粋な引数検証は `python -S`・gRPC なしで動作します）。既定モードは生ワイヤーフレームを絞り込み（`--network`、`--id`、`--extended`/`--standard`、`--rtr`/`--no-rtr`、`--fd`/`--no-fd`、`--pgn`、`--sa`、`--da`、`--da-kind`、`--from-ms`、`--to-ms`、`--after-seq`、`--before-seq`、`--direction forward|backward`、`--scan-limit-chunks`、`--limit` 最大 `2000`）、排他モードとして `--summary`（リング保持・ネットワーク別破棄統計）、`--buckets <N>`（`1..500`、`--exact` 併用可）、`--latest`（`(network, extended, id)` ごとの最新フレーム、`--max-keys <N>` `1..65536` とクライアント側 `--network` 絞り込み可）を備えます。生クエリと `--latest` では繰り返し可能な `--codec <NETWORK>=<FILE>`（`.dbc`/`.yaml`/`.yml`/`.json`。`--network` が 1 つだけのときはファイル名単独も可）と `--dbc-mode {auto,raw,j1939}` が使えます。なお `can --pgn` は **生 29 ビットフレームのヘッダー PGN**（TP.CM `0xEC00` / TP.DT `0xEB00` など）に一致し、再構成後ペイロード PGN の絞り込みには `j1939 --pgn` を使います。
 - `j1939` はライブ CAN リングバッファから再構成済み J1939 メッセージ（シングルフレーム・BAM・RTS/CTS を 1 メッセージ = 1 行）を照会します（Viewer ロール、gRPC 遅延インポート、オフライン `timeline j1939` と JSON・デコード仕様が完全一致）。一覧モードでは繰り返し可能な `--network`、再構成後オリジナル PGN の `--pgn`、`--pgn-prefix`、`--sa`、`--da`、`--da-kind`、`--transport {single,bam,rts_cts}`、`--status <11 種>`、`--from-ms`/`--to-ms`（`at_ms` または RTS/CTS の `ack_at_ms` のいずれかが窓内に入るメッセージに一致）、複合 `(at_ns, first_seq)` カーソル（`--after-at-ns`/`--after-seq`、`--before-at-ns`/`--before-seq`、`--direction`、`--scan-limit-chunks`、`--limit` 最大 `2000`）で絞り込め、16 バイト超ペイロードは `data_preview` + `data_truncated: true` でコンパクト化します（`--full-data` なしでは `frames[]` と 16 バイト超 `data` を省略、`--codec` はコンパクト化前の完全ペイロードに対してデコード）。`--detail <FIRST_SEQ>`（一覧用の絞り込み・ページング引数とは排他）は完全な再構成ペイロード、時系列の構成生フレーム `frames[]`、`--codec` デコード（未完了／中断転送では `status: "transfer_incomplete"`・`signals: []`）、および `evicted` / `partial_frames_evicted` を返します（未検出かつ未追い出しは終了コード `1`、追い出し済みは追い出し詳細を出して終了コード `0`）。
 - `timeline <summary|window|stats|events|can|j1939|export|diff>` は **gRPC パッケージ不要**（`python -S` 対応）で `*.timeline.json`（`timeline can` / `timeline j1939` / `timeline export` では `*.canlog` も）をオフライン解析します。JSON のみ／旧インラインのタイムラインは Python 標準ライブラリだけで読め、バイナリ `.canlog`（および `can_log` を宣言したタイムライン）では `vehicle_sil_can_log_c`（`tools` に同梱。ソースからは `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` で単体ビルド）を遅延読込します。移動・共有時は `*.timeline.json` と `*.canlog` を必ずペアで扱ってください。`timeline can <file>` は `*.timeline.json`（JSON が `can_log` を宣言している場合のみ兄弟 `.canlog` を検証して接続し、欠損・破損・不一致ならエラー終了）と `*.canlog` の両方を直接受け付け、ライブ `can` と同じ生フレームフィルター（`--rtr`/`--no-rtr`、`--fd`/`--no-fd`、`--codec`、`--dbc-mode` を含む）、`--summary`、`--buckets <N>`（`--exact` 併用可）を提供します（複数の生 PGN 指定には Python SDK の `pgns=[...]` または生 `.canlog` に対する `vehicle_sil_launch can-log query` を使用。`--da 0xFF` は PDU1 Global フレームのみに一致して PDU2 を除外し、矛盾する `--da` と `--da-kind` の組み合わせは終了コード 2）。`timeline j1939 <file>` は `.canlog` または検証済み `.timeline.json` サイドカーに対しライブ `j1939` と同一の一覧／詳細・`--codec` 契約を提供します（`can_log` なしのインライン専用 `.timeline.json` は終了コード 1 で拒否）。`timeline window --limit` は**信号ごとの上限**（`limit_per_series`、および系列ごとの利用状態遷移件数）であり、`timeline summary` は利用状態失敗の詳細、`timeline window` は窓内の利用状態遷移、`timeline diff` は `availability_diffs` と `condition_diffs` の利用状態変化も出力します。`timeline can` やライブ `can` で空ページが返っても `scan_limited: true` と `cursor_seq` があれば未走査のため `--after-seq <cursor_seq>`（逆順は `--before-seq`）で継続走査してください。
@@ -1046,7 +1080,7 @@ python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --var engine.speed --json
 python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100   # 既定は全員が積むまで待つ（--wait done で反映まで。書き込み失敗時は終了コード 1）
 python -m vehicle_sil_control set Body body.gear=drive                    # 列挙変数は項目名（数値・真偽値でない値）でも整数でも書ける
-python -m vehicle_sil_control operation 1 --json
+python -m vehicle_sil_control --run <ID> operation 1 --json                  # query the exact run for recovery
 python -m vehicle_sil_control run-until 500
 python -m vehicle_sil_control step 10
 python -m vehicle_sil_control speed 1        # 実時間。max でできるだけ速く
@@ -1115,12 +1149,42 @@ python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeli
 | Python の例外と警告 | 出るとき |
 |---|---|
 | `ControlError` | 呼び出しが失敗しました（`code` と `reason` に失敗の内容が入ります）。 |
-| `WriteError` | `ControlError` のサブクラスです。`Operation.raise_for_status()` や `Control.write_and_apply()` で 1 つ以上の宛先が失敗したときに上がります（`operation` と `failed` に構造化された失敗情報を持ち、メッセージにヒントが付きます）。 |
+| `WriteError` | `ControlError` のサブクラスです。`c.write()`、`c.low.submit_write()`、`Operation.raise_for_status()` で書き込みが失敗したか適用を検証できなかったときに上がります（下の `WriteError` を参照）。 |
 | `LaunchError` | ランチャーが結果を出力せずに終わったか、待つイベントが来ないまま実行が終わりました。 |
 | `ServeError` | `LaunchError` のサブクラスです。常駐 `serve` のコマンド（`prepare`、`start`、`status`、`run_scenario`、`wait_scenario`）が拒否・時間切れになったか、常駐ランチャーが起動失敗または予期せず終了しました（`reason` に `"trace-enabled"`、`"busy"`、`"scenarios-not-allowed"`、`"scenario-busy"`、`"scenario-check-failed"` などの拒否・失敗コードが入ることがあります）。 |
 | `TimelineError` | `ValueError` のサブクラスです。タイムラインファイルが読めない、形式 2 または 3 でない、構造が不正、またはクエリ引数が不正なときに上がります。 |
 | `CanLogError`、`CanExportError`、`CanExportFormatError` | `CanLogError`（`ValueError` のサブクラス）は不正／破損 `.canlog`、サイドカー検証の不一致、または不正な CAN クエリ引数で上がります。`CanExportError`（`CanLogError` のサブクラス）は書き出し時の検証失敗、入力と同一実体の出力先拒否、ライター件数不整合で上がり、`CanExportFormatError`（`CanExportError` のサブクラス）は `on_unsupported="error"` 下で出力形式が表現できないフレームに遭遇したときに上がります。 |
 | `ControlWarning` | `peers()` を呼んだとき、Server がシミュレーションの状態を読めていません。 |
+
+### 構造化された `WriteError` と復旧
+
+`WriteError`（`ControlError` のサブクラス）は、部分適用や既に起きた作用を隠さず、盲目的な自動再送も起こさずに既知の事実を保持します。
+
+| `WriteError` の属性 | 型／値 | 意味 |
+|---|---|---|
+| `stage` | `"preflight"` \| `"submit"` \| `"queued"` \| `"advance"` \| `"stop"` \| `"done"` | 失敗が発生した段階です。 |
+| `outcome` | `"not-sent"` \| `"refused"` \| `"reported"` \| `"unknown"` | 当該段階での判定です（`Write` 送出前のみ `"not-sent"`、受理前の明示拒否は `"refused"`、確定した対象失敗は `"reported"`、送達・停止・完了を立証できない場合は `"unknown"`）。 |
+| `seq` | `int \| None` | サーバーが発行した操作番号が判明していればその値、未判明なら `None` です。 |
+| `operation` | `Operation \| None` | `seq` に対応付けられた最後の検証済み `Operation`（別 `seq`・別要求の応答では上書きされません）、未取得なら `None` です。 |
+| `failed` | `list[Target]` | 当該段階で不成立だった宛先の一覧です（`"not-sent"`・`"refused"`・`"unknown"` では空になりえます。`failed` が空でも成功ではありません）。 |
+| `code`、`reason` | `grpc.StatusCode`、`str` | `ControlError` から継承します。元の通信／gRPC 例外は `__cause__` に連鎖されます。 |
+
+```python
+from vehicle_sil_control import WriteError, ms
+
+try:
+    op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(10), timeout=2.0)
+except WriteError as err:
+    print(c.run, err.stage, err.outcome, err.seq, err.operation)
+    if err.seq is not None:
+        # Inspect the same run explicitly rather than blindly retrying:
+        latest = c.low.operation(err.seq)
+        print(latest)
+    raise
+```
+
+- 失敗した書き込みを盲目的に自動再送しないでください。`stage` が `"preflight"` を越えた後（または `outcome == "unknown"`）は、一部または全宛先にすでにキュー済み・適用済みの作用が残っている可能性があります（キュー済みの入力は後の `Step` や `Resume` で発効しえます）。
+- 対象 Run がまだ開いており `err.seq is not None` であれば、**同じ Run** に対して `c.low.operation(err.seq)`（CLI では `python -m vehicle_sil_control --run <ID> operation <SEQ>`）で状態を照会してください。不明な `seq` を推測したり別の Run へ切り替えたりしないでください。不成立の試験をやり直すときは新しい Run を起動します。
 
 ## 制限
 

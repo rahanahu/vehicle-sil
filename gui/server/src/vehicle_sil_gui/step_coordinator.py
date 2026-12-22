@@ -686,7 +686,9 @@ class StepCoordinator:
         assert step.stop_event is not None and step.shutdown_event is not None and step.caller_gone_event is not None
         try:
             outcome, pre_merged = await _race_bounded(
-                run.variables.read_snapshot_for_api(readable_peers, settle=False, timeout_s=rem),
+                run.variables.read_snapshot_for_api(
+                    readable_peers, settle=False, timeout_s=rem, deadline=step.deadline
+                ),
                 timeout_s=rem,
                 events=(step.stop_event, step.shutdown_event, step.caller_gone_event),
             )
@@ -713,6 +715,11 @@ class StepCoordinator:
             self._fail_op(run, step, 409, "interrupted", "step-and-read baseline read interrupted",
                           phase="validate", mutated=False,
                           reason="client-disconnected" if step.is_caller_gone() else "interrupted")
+
+        if step.deadline - asyncio.get_running_loop().time() <= 0:
+            self._fail_op(run, step, 504, "step-timeout",
+                          f"step-and-read timed out after {timeout_ms} ms during baseline snapshot read",
+                          phase="validate", mutated=False)
 
         self._check_pre_step_interrupt(run, step, phase="validate")
         if (
@@ -801,15 +808,16 @@ class StepCoordinator:
                     late,
                     on_wrote=_on_wrote,
                     before_dispatch=_before_dispatch,
-                    timeout_s=rem,
+                    timeout_s=timeout_ms / 1000.0,
+                    deadline=step.deadline,
                 ),
                 timeout_s=rem,
                 events=(step.stop_event, step.shutdown_event),
             )
         except Rejected as exc:
-            if not step.mutated and exc.code in ("write-busy", "variables-not-ready"):
+            if not step.mutated and exc.code in ("write-busy", "write-timeout", "variables-not-ready"):
                 self._check_pre_step_interrupt(run, step, phase="write")
-                if exc.code == "write-busy" and step.deadline - loop.time() <= 0:
+                if exc.code in ("write-busy", "write-timeout") and step.deadline - loop.time() <= 0:
                     self._fail_op(run, step, 504, "step-timeout",
                                   f"step-and-read timed out after {timeout_ms} ms before submitting writes",
                                   phase="write", mutated=False)
@@ -979,7 +987,9 @@ class StepCoordinator:
             assert step.stop_event is not None and step.shutdown_event is not None and step.caller_gone_event is not None
             try:
                 outcome, merged = await _race_bounded(
-                    run.variables.read_snapshot_for_api(readable_peers, settle=True, timeout_s=rem),
+                    run.variables.read_snapshot_for_api(
+                        readable_peers, settle=True, timeout_s=rem, deadline=step.deadline
+                    ),
                     timeout_s=rem,
                     events=(step.stop_event, step.shutdown_event, step.caller_gone_event),
                 )
@@ -1006,6 +1016,9 @@ class StepCoordinator:
                 self._check_post_pause_alive(run, step, phase="snapshot")
                 self._fail_op(run, step, 409, "interrupted", "step-and-read interrupted while reading snapshot",
                               phase="snapshot", reason="client-disconnected" if step.is_caller_gone() else "interrupted")
+            if step.deadline - asyncio.get_running_loop().time() <= 0:
+                self._fail_op(run, step, 504, "step-timeout",
+                              f"step-and-read timed out after {timeout_ms} ms while reading snapshot", phase="snapshot")
             self._check_post_pause_alive(run, step, phase="snapshot")
             if run.variables.closed or run.variables.state == "ended":
                 self._fail_op(run, step, 409, "interrupted", "run ended before snapshot could be read",
@@ -1022,6 +1035,9 @@ class StepCoordinator:
             )
             if mismatch is not None:
                 self._fail_op(run, step, 409, "interrupted", mismatch[1], phase="snapshot", reason=mismatch[0])
+        elif step.deadline - asyncio.get_running_loop().time() <= 0:
+            self._fail_op(run, step, 504, "step-timeout",
+                          f"step-and-read timed out after {timeout_ms} ms while reading snapshot", phase="snapshot")
         try:
             return build_readings(
                 peers=run.variables.peers,
@@ -1046,10 +1062,14 @@ class StepCoordinator:
         to_ns: int,
         initial_hold: bool,
     ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
         step.stage = "operation"
         if self._host.closing:
             self._fail_op(run, step, 503, "shutting-down",
                           "the GUI server is stopping while reconciling write outcomes", phase="operation")
+        if step.deadline - loop.time() <= 0:
+            self._fail_op(run, step, 504, "step-timeout",
+                          f"step-and-read timed out after {req.timeout_ms} ms", phase="operation")
 
         op_record: dict[str, Any] | None = None
         writes_out: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1064,6 +1084,10 @@ class StepCoordinator:
             )
             staged_items = run.variables.operation_writes(req.staged_operation_seq)
             staged_out = build_write_outcomes(req.staged_operation_seq, staged_items, staged_record)
+
+        if step.deadline - loop.time() <= 0:
+            self._fail_op(run, step, 504, "step-timeout",
+                          f"step-and-read timed out after {req.timeout_ms} ms", phase="operation")
 
         final_epoch = step.expected_epoch if step.expected_epoch is not None else step.start_epoch
         return build_step_and_read_response(
@@ -1119,7 +1143,7 @@ class StepCoordinator:
         assert step.shutdown_event is not None and step.caller_gone_event is not None
         try:
             outcome, record = await _race_bounded(
-                run.variables.wait_operation_done(seq, timeout_s=rem),
+                run.variables.wait_operation_done(seq, timeout_s=rem, deadline=step.deadline),
                 timeout_s=rem,
                 events=(step.shutdown_event, step.caller_gone_event),
             )
@@ -1128,7 +1152,7 @@ class StepCoordinator:
                           f"step-and-read timed out after {timeout_ms} ms while reconciling operation {seq}",
                           phase="operation")
         except SourceError as exc:
-            if exc.kind == "timeout" and (step.deadline - loop.time()) <= 0:
+            if (step.deadline - loop.time()) <= 0:
                 self._fail_op(run, step, 504, "step-timeout",
                               f"step-and-read timed out after {timeout_ms} ms while reconciling operation {seq}",
                               phase="operation")
@@ -1145,6 +1169,10 @@ class StepCoordinator:
             self._fail_op(run, step, 409, "interrupted",
                           "client disconnected while reconciling write outcomes",
                           phase="operation", reason="client-disconnected")
+        if (step.deadline - loop.time()) <= 0:
+            self._fail_op(run, step, 504, "step-timeout",
+                          f"step-and-read timed out after {timeout_ms} ms while reconciling operation {seq}",
+                          phase="operation")
         return record
 
     def _check_pre_step_interrupt(self, run: Run, step: _ActiveStep, *, phase: StepCoordinatorPhase) -> None:

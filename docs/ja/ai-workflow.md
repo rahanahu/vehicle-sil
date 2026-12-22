@@ -12,7 +12,7 @@
 |---|---|---|
 | `vehicle-sil-scenarios` | [SKILL.md](../../skills/vehicle-sil-scenarios/SKILL.md) | `check --json` / `check_config()` による ECU・組み込み変数スキーマの発見、`simulation.yaml` と YAML シナリオ（`expect_can`、`codecs`、`faults:`、`ecu.bus.<net>.*` を含む）の作成、`run --json` / `test --json` の実行。 |
 | `vehicle-sil-debug` | [SKILL.md](../../skills/vehicle-sil-debug/SKILL.md) | `failure`・`can_evidence`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline`（`summary`、`window`、`can`、`j1939`、`--codec`、`export`）での段階調査。 |
-| `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`write_and_apply`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`、`CanCodecRegistry`）または `--json` Control CLI（ライブ `can` / `j1939` を含む）による対話プローブ。 |
+| `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`c.write(updates=..., step=...)`、`c.sim.*`、`c.low.*`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`、`CanCodecRegistry`）または `--json` Control CLI（ライブ `can` / `j1939` を含む）による対話プローブ。 |
 | `vehicle-sil-ecu` | [SKILL.md](../../skills/vehicle-sil-ecu/SKILL.md) | `vehicle_sil::Ecu` / `ecu_main()` を使った J1939・生 CAN・LIN・生 Ethernet の C++20 ECU 実装、型付き YAML Codec v1、J1939 プロトコル部品、`vehicle_sil_add_ecu()` / `vehicle_sil::j1939_parts` の利用。 |
 | `vehicle-sil-gui` | [SKILL.md](../../skills/vehicle-sil-gui/SKILL.md) | `vehicle-sil-gui --web`、`<vsil-*>` 要素、`@vehicle-sil/gui-client`（`Front`、`ManualInputs`、`stepAndRead`）、CSP 対応配信を使ったカスタムブラウザ操作画面・パネル・Node.js クライアントツールの構築。 |
 
@@ -67,7 +67,7 @@ foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"
 |---|---|---|
 | 回帰テスト、CI スイート、variant / case の網羅 | YAML シナリオ（`vehicle_sil_launch run --scenario`、`test`） | ECU の `--describe` と静的照合でき、決定論的で `--timeline` 記録に対応。 |
 | 単発のライブ確認や手動書き込み | Control CLI（`python -m vehicle_sil_control ... --json`） | `peers`、`show`、`snapshot`、`set`、`operation`、`step`、`run-until` に加え、ライブ `can` / `j1939`（`--detail`、`--codec`）を即実行可能。 |
-| 条件分岐ループ、スイープ、反復実験 | Python SDK（`Launch` / `Serve` + `Control`） | `SimTime`、`write_and_apply`、`step_until`、`run_scenario`、`Timeline` で柔軟に制御可能。 |
+| 条件分岐ループ、スイープ、反復実験 | Python SDK（`Launch` / `Serve` + `Control`） | `SimTime`、`c.write(updates=..., step=...)`、`c.sim.*`、`c.low.*`、`step_until`、`run_scenario`、`Timeline` で柔軟に制御可能。 |
 
 ## スキーマ発見と検証ループ
 
@@ -189,7 +189,7 @@ with Timeline.load("fail.timeline.json") as tl:
 ### Python SDK（Code Mode）
 
 ```python
-from vehicle_sil_control import Launch, ms, ns, s
+from vehicle_sil_control import Launch, ms, s
 
 with Launch(
     "vehicle_sil_launch",
@@ -200,8 +200,8 @@ with Launch(
     record=("Engine.engine.speed", "Dashboard.dashboard.engine_speed"),
 ) as launch:
     with launch.control() as c:
-        c.sim.wait_paused()
-        c.write_and_apply({"Engine": {"engine.throttle": 50.0}}, at=ms(0), step=ms(10))
+        op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(10))
+        assert op.target("Engine").applied_at == ms(0)
         res = c.step_until(
             lambda snap: snap.values["Engine"].values["engine.speed"] >= 1700,
             step=ms(10),
@@ -210,18 +210,19 @@ with Launch(
             collect=True,
         )
         assert res.matched and res.samples
-        t = c.sim.run_until_and_wait(s(1))
+        t = c.sim.run_until(s(1))
         snap = c.snapshot(["Engine", "Dashboard"], builtin=False, settle=True, timeout=5.0)
         assert snap.consistent and snap.settled
-        c.write_and_apply({"Engine": {"engine.throttle": 0.0}}, at=t.now + ns(1), step=ms(10))
-        c.sim.step_and_wait(ms(200))
+        op2 = c.write(updates={"Engine": {"engine.throttle": 0.0}}, step=ms(10))
+        assert op2.target("Engine").applied_at == t.now + ms(10)
+        c.sim.step(ms(200))
     launch.stop()
     launch.wait()
     with launch.timeline() as tl:
         print(tl.summary()["variables"])
 ```
 
-1 つの構成で複数回連続してプローブする場合は、`Serve(..., control=True)` と `with runner.start(...) as run:`、`run.control()`、`with run.timeline() as tl:` を使います。停止時刻ちょうどのサンプルで判定するときは `c.snapshot(..., settle=True)` を使いますが、`settle=True` が待つのはその時刻にサンプルが予定されている接続済み仮想時間 peer のみであり、予定のない時刻（グリッド外停止や `sample_period > step` など）では待たずに直前サンプルのまま返るため、`snap.values[peer].time` も確認します。既存 Run を維持したままシナリオを流す場合は `allow_scenarios=True` で起動し、`run_scenario(..., wait=True)` を使います（標準ライブラリのみで動作）。判定は戻り値の `scenario_result` 辞書と終了時の `run_result["scenarios"]` から取得し、動的シナリオの結果は `--timeline` には記録されません。
+1 つの構成で複数回連続してプローブする場合は、`Serve(..., control=True)` と `with runner.start(...) as run:`、`run.control()`、`with run.timeline() as tl:` を使います。明示的な適用時刻（`at=...`）の指定や進行前の受付確認を分けたい場合は、`c.low.submit_write(...)` と `c.low.wait(seq, until="queued"|"done")` を併用します。停止時刻ちょうどのサンプルで判定するときは `c.snapshot(..., settle=True)` を使いますが、`settle=True` が待つのはその時刻にサンプルが予定されている接続済み仮想時間 peer のみであり、予定のない時刻（グリッド外停止や `sample_period > step` など）では待たずに直前サンプルのまま返るため、`snap.values[peer].time` も確認します。既存 Run を維持したままシナリオを流す場合は `allow_scenarios=True` で起動し、`run_scenario(..., wait=True)` を使います（標準ライブラリのみで動作）。判定は戻り値の `scenario_result` 辞書と終了時の `run_result["scenarios"]` から取得し、動的シナリオの結果は `--timeline` には記録されません。
 
 ### ライブ Control CLI
 
@@ -229,11 +230,12 @@ with Launch(
 
 ```sh
 export VEHICLE_SIL_CONTROL_SERVER=127.0.0.1:8510
+export VEHICLE_SIL_CONTROL_RUN=<run_id>  # pass the same Run ID across follow-up `operation <seq>` calls
 python -m vehicle_sil_control peers --json
 python -m vehicle_sil_control show Engine --no-builtin --var engine.throttle --var engine.speed --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --json
 python -m vehicle_sil_control snapshot Engine Dashboard --no-builtin --var engine.speed --json
-# While paused: queue first, advance time, then check the seq returned by `set --json`
+# While paused: queue first (`set` never advances time), advance time, then check the seq returned by `set --json`
 python -m vehicle_sil_control set Engine engine.throttle=50 --at-ms 100 --wait queued --json
 python -m vehicle_sil_control run-until 500 --json
 python -m vehicle_sil_control operation <seq> --json
@@ -246,14 +248,14 @@ python -m vehicle_sil_control j1939 --network J1939_CAN --pgn 0x1FF20 --codec ve
 python -m vehicle_sil_control j1939 --detail 3 --codec J1939_CAN=vehicle.dbc --json
 ```
 
-`set` は `--wait` が `queued` または `done` でいずれかの対象が失敗したときに終了コード 1 で終了します。
+`set` は仮想時間を進めません。入力不正時は接続前に終了コード `2`、`--wait` が `queued` または `done` で対象失敗・タイムアウト・検証不一致となったときは既知の `seq`・`run`・対象別結果を残したまま終了コード `1` で終了します。
 
 ### 仮想時間の主な境界ルール
 
-- **`SimTime` と `*_ms: int` の使い分け**: `Control` と `c.sim` の時刻・期間引数には `SimTime`（`ms(x)`、`s(x)`、`ns(x)`、`SimTime.from_ms/from_s/from_ns`。属性 `.ns`、`.ms`、`.s`）が必須で、`Launch` / `Serve` / `Serve.start` の `*_ms` 引数（`stop_at_ms`、`timeout_ms` など）には整数ミリ秒（`int`）を渡します。
-- **一時停止後の書き込み時刻**: ステップ 0 実行後に仮想時刻 `P` で停止している状態では、一部の peer がすでに `P` のステップを実行済みです。`write_and_apply()` は渡された `at` をずらさないため（`step=...` は一時停止中の `done` 待ちデッドロックを解消するための指定）、`at=P` ではなく `at=P + ns(1)`（または `late="apply_next"`）を `write_and_apply(..., at=P + ns(1), step=...)` と組み合わせて使います（`at=ms(0)` がステップ 0 の前に効くのは `--start-paused` の開始前停止だけです）。
-- **停止中に `done` を待たない**: キュー済みの書き込みは ECU ステップ内で確定します。停止中は `write_and_apply(..., step=...)` を使うか、`until="queued"` を待ってから時刻を進め、その後に `until="done"` を待ちます。
-- **1 つの run への束縛**: `Serve` に対しては必ず `run.control()`（CLI では `--run <id>`）を使い、`run-required` / `run-changed` を防ぎます。
+- **`SimTime` と `*_ms: int` の使い分け**: `Control`、`c.sim`、`c.low` の時刻・期間引数には `SimTime`（`ms(x)`、`s(x)`、`ns(x)`、`SimTime.from_ms/from_s/from_ns`。属性 `.ns`、`.ms`、`.s`）が必須で、`Launch` / `Serve` / `Serve.start` の `*_ms` 引数（`stop_at_ms`、`timeout_ms` など）には整数ミリ秒（`int`）を渡します。
+- **通常 `c.write()` と低水準 `c.low.submit_write()`**: ステップ 0 実行後に仮想時刻 `P` で停止している状態では、`c.write(updates=..., step=...)` / `until=...` が自動で `at=P + ns(1)`・`late="reject"` を送り、適用完了と実停止を検証します（初期保持のみ `0 ms` 適用で `until=ms(0)` が可能）。`step`/`until` を省略した場合は走行中のみ送信します（停止・初期保持では Write 0 回で拒否）。明示 `at`/`late` を使う `c.low.submit_write()` ではステップ 0 実行後に `at=P + ns(1)`（または `late="apply_next"`）を指定し、停止中に時刻を進めず `c.low.wait(seq, until="done")` を呼ばないでください。
+- **自分の実停止・受動待機・予約の区別**: `c.sim.step()`、`c.sim.run_until()`、`c.sim.pause()` は自分の実停止まで確認して返るため、直後に `c.low.wait_paused()` を重ねません。外部操作の停止を待つ場合だけ `c.low.wait_paused()` を使い（外部命令の受付を確認してから待つ）、到着待ちや自動再開を伴わない予約には `c.low.pause(at=...)` を使います。
+- **Run ID の固定**: すべての `Control` は同じチャネルの初回 `Ping` で非空の `PingReply.run` を固定し、Run 交代後に別 Run を選び直しません（`run-changed`）。`Serve` や複数回の CLI 実行をまたぐ照会では `run.control()` や `--run <id>` を指定してください。
 - **手動実行でのタイムライン記録**: `scenario=...` なしで `timeline=...` を渡す場合は、`record`、`record_events=True`、`record_can=True` のいずれか 1 つ以上を指定します。
 
 ## 関連するドキュメント

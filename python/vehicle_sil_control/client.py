@@ -15,12 +15,32 @@ import grpc
 
 from . import __version__
 from ._stubs import pb, rpc
+from ._time_plan import (
+    AppliedTimeWindow,
+    TimePlan,
+    TimePlanError,
+    is_initial_hold as _is_initial_hold,
+    plan_pause as _plan_pause,
+    plan_pause_at as _plan_pause_at,
+    plan_run_until as _plan_run_until,
+    plan_running_write as _plan_running_write,
+    plan_step as _plan_step,
+    validate_step_duration as _validate_step_duration,
+    validate_until_target as _validate_until_target,
+    verify_passive_paused as _verify_passive_paused,
+    verify_stop as _verify_stop,
+)
+from ._write_verify import (
+    peer_write_counts_from_request as _peer_write_counts_from_request,
+    verify_low_operation_reply as _verify_low_operation_reply,
+    verify_write_operation as _verify_write_operation,
+)
 from .can_log import normalize_can_filter_args, normalize_can_j1939_query_args
 from .grpc_helpers import (
     REASON_KEY,
     RUN_KEY,
-    add_proto_peer_write,
     build_can_filter_proto,
+    build_write_request as _build_write_request,
     can_buckets_from_proto as _can_buckets_from_proto,
     can_frames_from_proto as _can_frames_from_proto,
     can_j1939_message_detail_from_proto as _can_j1939_message_detail_from_proto,
@@ -28,17 +48,29 @@ from .grpc_helpers import (
     can_latest_from_proto as _can_latest_from_proto,
     can_summary_from_proto as _can_summary_from_proto,
     enum_name as _enum_name,
+    flatten_write_updates as _flatten_write_updates,
     from_proto_value as _value,
     proto_target_fields,
+    resolve_late_policy as _resolve_late_policy_proto,
     to_proto_value,
     trailing_reason,
 )
-from .protocol import REASON_RUN_CHANGED, REASON_RUN_REQUIRED, STEP_MS_MAX
-from .sim_time import NS_PER_MS as _NS_PER_MS, SimTime, require_sim_time
+from .protocol import REASON_RUN_CHANGED, REASON_RUN_REQUIRED
+from .sim_time import SimTime, require_sim_time
 
 Number = Union[bool, int, float]
 WriteValue = Union[bool, int, float, str]
-_DEFAULT_LATE: Any = object()
+WriteStage = Literal["preflight", "submit", "queued", "advance", "stop", "done"]
+WriteOutcome = Literal["not-sent", "refused", "reported", "unknown"]
+_DEFAULT_WAIT_TIMEOUT_S: float = 30.0
+_UINT32_MAX: int = 0xFFFFFFFF
+_UINT64_MAX: int = (1 << 64) - 1
+_REFUSAL_CODES = frozenset((
+    grpc.StatusCode.INVALID_ARGUMENT,
+    grpc.StatusCode.FAILED_PRECONDITION,
+    grpc.StatusCode.PERMISSION_DENIED,
+    grpc.StatusCode.UNAUTHENTICATED,
+))
 _EXPECTED_SERVER_VERSION = "vehicle-sil control v1"
 _VALID_VALUE_TYPES = frozenset((
     pb.VALUE_TYPE_BOOL,
@@ -102,8 +134,8 @@ class ControlError(Exception):
 
 _WRITE_STATUS_HINTS: Dict[str, str] = {
     "late": (
-        "hint: simulation time already passed `at`; while paused, omit `at` (for the next step), "
-        "pass `at=now + ms(...)`, or pass `late='apply_next'`"
+        "hint: simulation time already passed `at`; with `c.low.submit_write()`, pass a future "
+        "`SimTime` (`at=now + ms(...)`) or `late='apply_next'`"
     ),
     "invalid": (
         "hint: check variable name, type, bounds, or writability (output variables cannot be written; "
@@ -111,57 +143,89 @@ _WRITE_STATUS_HINTS: Dict[str, str] = {
     ),
     "rejected": (
         "hint: the ECU rejected the write (e.g., parameter written after step 0 or setter threw); "
-        "write parameters while paused before the first step"
+        "inspect `applied_writes` and `failed_write` before deciding how to proceed"
     ),
     "disconnected": "hint: the target peer disconnected before applying the write",
     "unknown": "hint: the target peer is no longer tracked by the server",
     "cancelled": (
         "hint: the write was cancelled before completion (for example, the simulation ended); "
-        "check applied_writes (None means unknown)"
+        "check `applied_writes` (None means unknown)"
     ),
-    "busy": "hint: the target peer's write queue was full; retry after advancing simulation time",
+    "busy": (
+        "hint: the target peer's write queue was full; inspect the operation and simulation state "
+        "before deciding how to proceed"
+    ),
     "sent": (
         "hint: the peer has not acknowledged the write yet; verify the peer is connected and responsive"
     ),
     "queued": (
         "hint: the write is queued but has not been applied yet; advance simulation time "
-        "(e.g. `c.sim.step_and_wait(...)`) or use `c.write_and_apply(..., step=...)`"
+        "(e.g. `c.sim.step(...)`) or use `c.write(updates=..., step=...)`"
     ),
 }
 
 
 class WriteError(ControlError):
-    """One or more target peers failed to apply (or queue) a write operation.
+    """A write operation failed or could not be verified as applied.
 
     Attributes:
-        operation: The `Operation` returned by the server.
-        failed: Non-empty list of failing `Target` results (`peer`, `status`, `reason`).
+        stage: Execution stage where failure occurred
+            (`"preflight"`, `"submit"`, `"queued"`, `"advance"`, `"stop"`, `"done"`).
+        outcome: Disposition at that stage
+            (`"not-sent"`, `"refused"`, `"reported"`, `"unknown"`).
+        seq: Server-assigned operation sequence number once known, else `None`.
+        operation: Last verified `Operation` matching `seq`, else `None`.
+        failed: List of failing `Target` results (may be empty when `outcome` is
+            `"not-sent"`, `"refused"`, or `"unknown"`).
+        code: gRPC `StatusCode`.
+        reason: Machine-readable failure reason string (`""` if none).
     """
 
     def __init__(
         self,
-        operation: "Operation",
-        failed: Sequence["Target"],
         message: Optional[str] = None,
+        *,
+        stage: WriteStage = "done",
+        outcome: WriteOutcome = "reported",
+        seq: Optional[int] = None,
+        operation: Optional["Operation"] = None,
+        failed: Sequence["Target"] = (),
+        code: grpc.StatusCode = grpc.StatusCode.FAILED_PRECONDITION,
+        reason: str = "",
     ) -> None:
-        self.operation = operation
+        self.stage: WriteStage = stage
+        self.outcome: WriteOutcome = outcome
+        self.operation: Optional[Operation] = operation
+        self.seq: Optional[int] = seq if seq is not None else (operation.seq if operation is not None else None)
         self.failed: List[Target] = list(failed)
-        reason = self.failed[0].status if self.failed else ""
+        eff_reason = reason or (self.failed[0].status if self.failed else "")
         if message is None:
-            parts = [
-                f"{t.peer}: {t.status}" + (f" ({t.reason})" if t.reason else "")
-                for t in self.failed
-            ]
-            summary = f"write operation {operation.seq} failed: " + "; ".join(parts)
-            hints: List[str] = []
-            seen_hints: set[str] = set()
-            for t in self.failed:
-                hint = _WRITE_STATUS_HINTS.get(t.status)
-                if hint and hint not in seen_hints:
-                    seen_hints.add(hint)
-                    hints.append(hint)
-            message = "\n".join([summary, *hints]) if hints else summary
-        super().__init__(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
+            op_label = f" {self.seq}" if self.seq is not None else ""
+            if self.failed:
+                parts = [
+                    f"{t.peer}: {t.status}" + (f" ({t.reason})" if t.reason else "")
+                    for t in self.failed
+                ]
+                summary = f"write operation{op_label} failed ({stage}/{outcome}): " + "; ".join(parts)
+                hints: List[str] = []
+                seen_hints: set[str] = set()
+                for t in self.failed:
+                    hint = _WRITE_STATUS_HINTS.get(t.status)
+                    if hint and hint not in seen_hints:
+                        seen_hints.add(hint)
+                        hints.append(hint)
+                message = "\n".join([summary, *hints]) if hints else summary
+            else:
+                message = f"write operation{op_label} failed ({stage}/{outcome})"
+        super().__init__(code, message, reason=eff_reason)
+
+
+class _PreSendControlError(Exception):
+    """Internal wrapper separating a pre-send `ControlError` from a post-send RPC error."""
+
+    def __init__(self, error: ControlError) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 def _error(e: grpc.RpcError, *, run: Optional[str] = None) -> ControlError:
@@ -259,8 +323,8 @@ class Operation:
 
     @property
     def ok(self) -> bool:
-        """Whether the operation finished and every target reached `"applied"`."""
-        return self.done and all(t.status == "applied" for t in self.targets)
+        """Whether the operation finished with at least one target and every target reached `"applied"`."""
+        return self.done and bool(self.targets) and all(t.status == "applied" for t in self.targets)
 
     def failed_targets(self, *, allow_queued: bool = False) -> List[Target]:
         """Return targets whose status is not acceptable (`"applied"`, or also `"queued"` when `allow_queued=True`)."""
@@ -268,10 +332,37 @@ class Operation:
         return [t for t in self.targets if t.status not in ok_statuses]
 
     def raise_for_status(self, *, allow_queued: bool = False) -> "Operation":
-        """Raise `WriteError` if any target failed (or has not applied yet unless `allow_queued=True`). Returns `self`."""
+        """Raise `WriteError` if targets are empty, any target failed, or `done` is False (unless `allow_queued=True`). Returns `self`."""
+        stage: WriteStage = "queued" if allow_queued else "done"
+        if not self.targets:
+            raise WriteError(
+                f"write operation {self.seq} has no target results",
+                stage=stage,
+                outcome="unknown",
+                seq=self.seq,
+                operation=self,
+                failed=(),
+                reason="empty-targets",
+            )
         failed = self.failed_targets(allow_queued=allow_queued)
         if failed:
-            raise WriteError(self, failed)
+            raise WriteError(
+                stage=stage,
+                outcome="reported",
+                seq=self.seq,
+                operation=self,
+                failed=failed,
+            )
+        if not allow_queued and not self.done:
+            raise WriteError(
+                f"write operation {self.seq} is not done",
+                stage="done",
+                outcome="unknown",
+                seq=self.seq,
+                operation=self,
+                failed=(),
+                reason="not-done",
+            )
         return self
 
 
@@ -776,13 +867,21 @@ def _simulation(m) -> SimulationState:
 
 class _MetadataInterceptor(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor,
                            grpc.StreamUnaryClientInterceptor, grpc.StreamStreamClientInterceptor):
-    """Adds the same metadata to every call ("authorization: Bearer <token>", "vehicle-sil-run: <ID>")."""
+    """Adds auth and pinned Run metadata to every call ("authorization: Bearer <token>", "vehicle-sil-run: <ID>")."""
 
-    def __init__(self, metadata: Sequence[tuple]):
-        self._metadata = list(metadata)
+    def __init__(self, *, token: Optional[str], get_run: Callable[[], Optional[str]]):
+        self._auth: Tuple[Tuple[str, str], ...] = (("authorization", f"Bearer {token}"),) if token else ()
+        self._get_run = get_run
 
     def _details(self, details):
-        metadata = list(details.metadata or []) + self._metadata
+        metadata = list(details.metadata or [])
+        if self._auth:
+            metadata.extend(self._auth)
+        run_id = self._get_run()
+        if run_id:
+            metadata.append((RUN_KEY, run_id))
+        if not metadata and not details.metadata:
+            return details
         return details._replace(metadata=metadata) if hasattr(details, "_replace") else _Details(details, metadata)
 
     def intercept_unary_unary(self, continuation, details, request):
@@ -818,6 +917,30 @@ def _validate_optional_timeout(timeout: Optional[float], *, name: str = "timeout
     return float(timeout)
 
 
+def _validate_wait_timeout(
+    timeout: Optional[float],
+    *,
+    default: float = _DEFAULT_WAIT_TIMEOUT_S,
+    name: str = "timeout",
+) -> float:
+    parsed = _validate_optional_timeout(timeout, name=name)
+    val = default if parsed is None else parsed
+    if math.ceil(val * 1000.0) > _UINT32_MAX:
+        raise ValueError(
+            f"{name} exceeds maximum waitable duration ({_UINT32_MAX / 1000:.3f} s), got {val!r}"
+        )
+    return val
+
+
+def _validate_seq(seq: object) -> int:
+    if isinstance(seq, bool) or not isinstance(seq, int):
+        raise TypeError(f"seq must be a positive int, got {type(seq).__name__}")
+    exact = seq if type(seq) is int else int.__int__(seq)
+    if exact < 1 or exact > _UINT64_MAX:
+        raise ValueError(f"seq must be between 1 and {_UINT64_MAX}, got {exact}")
+    return exact
+
+
 def _remaining_timeout(deadline: Optional[float], *, default: float, label: str) -> float:
     if deadline is None:
         return default
@@ -836,17 +959,13 @@ def _remaining_from_deadline(deadline: Optional[float], *, label: str) -> Option
     return left
 
 
-def _resolve_late_policy(late: str) -> int:
-    if late == "reject":
-        return pb.LATE_POLICY_REJECT
-    if late == "apply_next":
-        return pb.LATE_POLICY_APPLY_NEXT
-    if late == "apply":
-        raise ValueError(
-            "late must be 'reject' or 'apply_next', got 'apply' "
-            "(hint: the Python SDK uses 'apply_next', not the GUI API's 'apply')"
-        )
-    raise ValueError(f"late must be 'reject' or 'apply_next', got {late!r}")
+def _deadline_wait_ms(remaining_s: float, *, label: str) -> int:
+    if remaining_s <= 0:
+        raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, f"{label} timed out")
+    wait_ms = int(math.ceil(remaining_s * 1000.0))
+    if wait_ms > _UINT32_MAX:
+        raise ValueError(f"{label} wait timeout exceeds uint32 millisecond limit: {remaining_s!r} s")
+    return wait_ms
 
 
 def _resolve_wait_until(until: str) -> int:
@@ -857,8 +976,19 @@ def _resolve_wait_until(until: str) -> int:
     raise ValueError(f"until must be 'done' or 'queued', got {until!r}")
 
 
+def _time_plan_error_code(reason: str) -> grpc.StatusCode:
+    if reason == "out-of-range":
+        return grpc.StatusCode.INVALID_ARGUMENT
+    return grpc.StatusCode.FAILED_PRECONDITION
+
+
+def _is_valid_run_id(run: str) -> bool:
+    """Match C++ `ServerOptions.run` validation: 1..128 printable ASCII chars without spaces."""
+    return 1 <= len(run) <= 128 and all(0x21 <= ord(ch) <= 0x7E for ch in run)
+
+
 class _Simulation:
-    """Time control (only when the server coordinates the simulation)."""
+    """High-level simulation time control (`step`, `run_until`, and `pause` wait for their verified real stop)."""
 
     def __init__(self, control: "Control"):
         self._c = control
@@ -867,66 +997,230 @@ class _Simulation:
         """Return the current `TimeState` of the simulation."""
         return _time(self._c._call(self._c._stub.GetTime, pb.GetTimeRequest()))
 
-    def pause(self, at: Optional[SimTime] = None) -> TimeState:
-        """Pause immediately (`at=None`) or schedule a pause at `at` (`SimTime`; replaces any earlier
-        `pause_target`; `at` is rounded up to whole milliseconds and then up to the controller's
-        time step). Does not resume from a normal post-start pause (only `--start-paused` before
-        step 0 advances when `at > ms(0)`); use `run_until(at)` to advance to `at` and pause."""
-        at_t = require_sim_time(at, name="at", allow_none=True)
-        request = pb.PauseRequest() if at_t is None else pb.PauseRequest(at_ns=at_t.ns)
-        return _time(self._c._call(self._c._stub.Pause, request))
+    def pause(self, *, timeout: Optional[float] = None) -> TimeState:
+        """Pause immediately and wait until the simulation is verified paused, returning the stopped `TimeState`.
+
+        To schedule a future pause reservation without waiting for arrival, use `c.low.pause(at=...)`.
+        To passively observe a pause caused by another actor, use `c.low.wait_paused()`.
+        """
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+        return self._c._execute_time_command(kind="pause", amount=None, deadline=deadline, label="sim.pause")
 
     def resume(self) -> TimeState:
         """Resume the simulation and clear any planned `pause_target` (last call wins)."""
         return _time(self._c._call(self._c._stub.Resume, pb.ResumeRequest()))
 
-    def run_until(self, at: SimTime) -> TimeState:
-        """Advance to `at` (`SimTime`; resuming if paused before `at`) and pause there. Returns once
-        accepted (call `wait_paused()` or `run_until_and_wait()` to wait until the simulation stands
-        still); `at` is rounded up to whole milliseconds and then up to the controller's time step."""
+    def run_until(self, at: SimTime, *, timeout: Optional[float] = None) -> TimeState:
+        """Advance to `at` (`SimTime`), wait until verified stopped there, and return the stopped `TimeState`.
+
+        `at` is rounded up to whole milliseconds and then up to the controller's `time_step`.
+        Verifies the stopped `TimeState` (`time_epoch == start.time_epoch + 1`, target/window, and
+        reservation invariants) within a single wall-clock `timeout` (default 30 s).
+        """
         at_t = require_sim_time(at, name="at")
         assert at_t is not None
-        return _time(self._c._call(self._c._stub.RunUntil, pb.RunUntilRequest(at_ns=at_t.ns)))
+        _validate_until_target(at_t)
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+        return self._c._execute_time_command(kind="run_until", amount=at_t, deadline=deadline, label="sim.run_until")
 
-    def run_until_and_wait(self, at: SimTime, *, timeout: Optional[float] = None) -> TimeState:
-        """Advance to `at` (`SimTime`), wait until paused, and return the settled `TimeState`."""
-        at_t = require_sim_time(at, name="at")
-        assert at_t is not None
-        wait_timeout = _validate_optional_timeout(timeout)
-        self.run_until(at_t)
-        return self.wait_paused(timeout=30.0 if wait_timeout is None else wait_timeout)
+    def step(self, duration: SimTime, *, timeout: Optional[float] = None) -> TimeState:
+        """Advance by positive `duration` (`SimTime`) from a paused simulation or initial hold, wait
+        until verified stopped at the rounded target, and return the stopped `TimeState`.
 
-    def step(self, duration: SimTime) -> TimeState:
-        """Advance by `duration` (`SimTime`) from the current paused time and pause again (valid only
-        while paused; raises ControlError FAILED_PRECONDITION otherwise). Returns once accepted (call
-        `wait_paused()` or `step_and_wait()` to wait until paused); the stop time is rounded up to
-        whole milliseconds and then up to the controller's time step."""
+        Refuses when a future `pause_target` reservation is active (leaving it untouched). Verifies
+        `time_epoch == start.time_epoch + 1`, exact target `now`, and absence of residual
+        `pause_target` within a single wall-clock `timeout` (default 30 s).
+        """
         dur = require_sim_time(duration, name="duration")
         assert dur is not None
-        return _time(self._c._call(self._c._stub.Step, pb.StepRequest(duration_ns=dur.ns)))
-
-    def step_and_wait(self, duration: SimTime, *, timeout: Optional[float] = None) -> TimeState:
-        """Advance by `duration` (`SimTime`), wait until paused, and return the settled `TimeState`."""
-        dur = require_sim_time(duration, name="duration")
-        assert dur is not None
-        wait_timeout = _validate_optional_timeout(timeout)
-        self.step(dur)
-        return self.wait_paused(timeout=30.0 if wait_timeout is None else wait_timeout)
+        _validate_step_duration(dur)
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+        return self._c._execute_time_command(kind="step", amount=dur, deadline=deadline, label="sim.step")
 
     def set_speed(self, speed: Optional[float]) -> TimeState:
         """Set simulation speed (simulation seconds per wall-clock second; `None` for max speed)."""
         request = pb.SetSpeedRequest() if speed is None else pb.SetSpeedRequest(speed=speed)
         return _time(self._c._call(self._c._stub.SetSpeed, request))
 
-    def wait_paused(self, timeout: float = 30.0) -> TimeState:
-        """Wait up to `timeout` wall-clock seconds until the simulation pauses, returning its `TimeState`."""
-        timeout_ms = max(1, int(timeout * 1000)) if timeout > 0 else 0
-        return _time(self._c._call(self._c._stub.WaitPaused, pb.WaitPausedRequest(timeout_ms=timeout_ms),
-                                   timeout=timeout + 5))
-
     def stop(self, reason: str = "") -> TimeState:
         """Stop the simulation (`reason` is recorded in the audit log if enabled)."""
         return _time(self._c._call(self._c._stub.Stop, pb.StopRequest(reason=reason)))
+
+
+class _LowLevel:
+    """Low-level single-RPC control primitives: submit writes, inspect/wait operations, schedule
+    pause reservations, and passively wait for external pauses without mutating time."""
+
+    def __init__(self, control: "Control"):
+        self._c = control
+
+    def submit_write(
+        self,
+        data: Mapping[str, Mapping[str, WriteValue]],
+        *,
+        at: Optional[SimTime] = None,
+        late: Literal["reject", "apply_next"] = "reject",
+        timeout: Optional[float] = None,
+    ) -> int:
+        """Submit a batch write `{peer: {variable: value}}` and return its Hub `seq` (does NOT wait for ECU receipt).
+
+        `late` defaults to `"reject"`. `at` is an optional `SimTime` (`None` omits `at_ns`).
+        Raises `TypeError`/`ValueError` on invalid inputs before any RPC, or `WriteError`
+        (`stage="preflight"` or `"submit"`) if submission fails.
+        """
+        parsed_timeout = _validate_optional_timeout(timeout)
+        eff_timeout = self._c._timeout if parsed_timeout is None else parsed_timeout
+        deadline = (_time_mod.monotonic() + eff_timeout) if eff_timeout is not None else None
+        entries = _flatten_write_updates(data)
+        at_t = require_sim_time(at, name="at", allow_none=True)
+        _resolve_late_policy_proto(late, pb, allow_gui_alias=False)
+        request = _build_write_request(
+            entries,
+            pb,
+            at_ns=at_t.ns if at_t is not None else None,
+            late=late,
+            allow_gui_late=False,
+        )
+        target_peers = list(dict.fromkeys(peer for peer, _, _ in entries))
+        return self._c._submit_write_request(request, deadline=deadline, check_peers=target_peers)
+
+    def wait(
+        self,
+        seq: int,
+        *,
+        until: Literal["done", "queued"] = "done",
+        timeout: Optional[float] = None,
+    ) -> Operation:
+        """Wait for operation `seq` until `"done"` (all targets final) or `"queued"` (no target still `"sent"`).
+
+        Returns the `Operation` even when targets report failures (`rejected`, `late`, `invalid`,
+        etc.); inspect targets or call `op.raise_for_status()`. Raises `ControlError` (naming
+        `seq`) on transport error, timeout, or response inconsistency (never returns another `seq`).
+        """
+        valid_seq = _validate_seq(seq)
+        pb_until = _resolve_wait_until(until)
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+        label = f"low.wait(seq={valid_seq})"
+        try:
+            self._c._ensure_open()
+            self._c._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=True)
+            rem = self._c._prepare_rpc(deadline=deadline, label=label)
+            assert rem is not None
+            wait_ms = _deadline_wait_ms(rem, label=label)
+            raw = self._c._invoke(
+                self._c._stub.WaitOperation,
+                pb.WaitOperationRequest(seq=valid_seq, until=pb_until, timeout_ms=wait_ms),
+                timeout=rem,
+            )
+            op = _operation(raw)
+            inconsistency = _verify_low_operation_reply(raw, op, expected_seq=valid_seq, wait_until=until)
+            if inconsistency is not None:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"inconsistent WaitOperation reply for seq {valid_seq}: {inconsistency}",
+                    reason="inconsistent-operation",
+                )
+            self._c._ensure_open()
+            _remaining_from_deadline(deadline, label=label)
+        except ControlError as err:
+            if f"seq {valid_seq}" not in str(err) and f"seq={valid_seq}" not in str(err):
+                raise ControlError(
+                    err.code,
+                    f"wait for operation seq {valid_seq} failed: {err}",
+                    reason=err.reason,
+                ) from err
+            raise
+        return op
+
+    def operation(self, seq: int, *, timeout: Optional[float] = None) -> Operation:
+        """Query the current `Operation` state for `seq` (in-progress operations are returned normally).
+
+        Raises `ControlError` (naming `seq`) on RPC failure or response inconsistency (never returns
+        another `seq`).
+        """
+        valid_seq = _validate_seq(seq)
+        parsed_timeout = _validate_optional_timeout(timeout)
+        eff_timeout = self._c._timeout if parsed_timeout is None else parsed_timeout
+        deadline = (_time_mod.monotonic() + eff_timeout) if eff_timeout is not None else None
+        label = f"low.operation(seq={valid_seq})"
+        try:
+            self._c._ensure_open()
+            self._c._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=True)
+            rem = self._c._prepare_rpc(deadline=deadline, label=label)
+            raw = self._c._invoke(
+                self._c._stub.GetOperation,
+                pb.GetOperationRequest(seq=valid_seq),
+                timeout=rem,
+            )
+            op = _operation(raw)
+            inconsistency = _verify_low_operation_reply(raw, op, expected_seq=valid_seq, wait_until=None)
+            if inconsistency is not None:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"inconsistent GetOperation reply for seq {valid_seq}: {inconsistency}",
+                    reason="inconsistent-operation",
+                )
+            self._c._ensure_open()
+            _remaining_from_deadline(deadline, label=label)
+        except ControlError as err:
+            if f"seq {valid_seq}" not in str(err) and f"seq={valid_seq}" not in str(err):
+                raise ControlError(
+                    err.code,
+                    f"query operation seq {valid_seq} failed: {err}",
+                    reason=err.reason,
+                ) from err
+            raise
+        return op
+
+    def pause(self, *, at: Optional[SimTime] = None, timeout: Optional[float] = None) -> TimeState:
+        """Send one `Pause` RPC (immediately if `at=None`, or scheduling a `pause_target` at `at`)
+        and return the server's acceptance `TimeState` without waiting for arrival or resuming."""
+        at_t = require_sim_time(at, name="at", allow_none=True)
+        parsed_timeout = _validate_optional_timeout(timeout)
+        eff_timeout = self._c._timeout if parsed_timeout is None else parsed_timeout
+        deadline = (_time_mod.monotonic() + eff_timeout) if eff_timeout is not None else None
+        label = "low.pause"
+        self._c._ensure_open()
+        self._c._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=True)
+        rem = self._c._prepare_rpc(deadline=deadline, label=label)
+        request = pb.PauseRequest() if at_t is None else pb.PauseRequest(at_ns=at_t.ns)
+        reply = self._c._invoke(self._c._stub.Pause, request, timeout=rem)
+        self._c._ensure_open()
+        _remaining_from_deadline(deadline, label=label)
+        return _time(reply)
+
+    def wait_paused(self, *, timeout: Optional[float] = None) -> TimeState:
+        """Passively wait (one `WaitPaused` RPC, zero mutating RPCs) until the simulation is paused.
+
+        Returns immediately if the simulation is already paused or in initial hold (does NOT
+        correlate with any specific command or guarantee a future pause event). Never succeeds on
+        simulation end, timeout, unavailable time control, or run change.
+        """
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+        label = "low.wait_paused"
+        self._c._ensure_open()
+        self._c._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=True)
+        rem = self._c._prepare_rpc(deadline=deadline, label=label)
+        assert rem is not None
+        wait_ms = _deadline_wait_ms(rem, label=label)
+        raw = self._c._invoke(
+            self._c._stub.WaitPaused,
+            pb.WaitPausedRequest(timeout_ms=wait_ms),
+            timeout=rem,
+        )
+        state = _time(raw)
+        err_msg = _verify_passive_paused(state)
+        if err_msg is not None:
+            reason = "not-running" if state.ended else ("not-available" if not state.available else "not-paused")
+            raise ControlError(grpc.StatusCode.FAILED_PRECONDITION, err_msg, reason=reason)
+        self._c._ensure_open()
+        _remaining_from_deadline(deadline, label=label)
+        return state
 
 
 def _is_eligible_step_until_snapshot(
@@ -945,23 +1239,18 @@ def _is_eligible_step_until_snapshot(
 
 
 class Control:
-    """A connection to a control server.
+    """A connection to a control server, pinned to a single Run ID.
 
-        with Control("127.0.0.1:8510") as c:
-            c.sim.pause(); c.sim.wait_paused()
-            seq = c.write({"Body": {"cabin.parking_brake": True}}, at=c.sim.time().now + ms(10))
-            c.wait(seq, until="queued")
-            c.sim.step(ms(100)); c.sim.wait_paused()
+        with launch.control() as c:
+            op = c.write(updates={"Body": {"cabin.parking_brake": True}}, step=ms(10))
+            assert op.target("Body").applied_at == ms(10)
 
-    Making one does not connect. The first call (or watch) checks that the server is of this
-    client's vehicle-sil release (__version__) and refuses another with ControlError.
-
-    A Control bound to a run (`run`, or `Control.for_current_run()`) acts on that run only: once
-    the server at the address belongs to another run (a launcher with `serve` runs one after
-    another), every call but `ping()` and `current_run()` is refused with ControlError, `reason`
-    "run-changed". gRPC connects again by itself to whatever server listens at the address, so
-    without a run a Control may reach a later run there (a server that requires the run refuses
-    it with "run-required").
+    Making one does not connect. The first call (or `Control.for_current_run()`) performs a single
+    `Ping` on the same channel to verify protocol version, vehicle-sil release (`__version__`), and
+    a non-empty server `PingReply.run`. When `run` is given explicitly, it must match exactly; when
+    omitted, `PingReply.run` is pinned once and sent as `vehicle-sil-run` metadata on every
+    subsequent RPC so a later run at the same address is refused with `ControlError` (`reason`
+    `"run-changed"`).
     """
 
     def __init__(self, address: str, timeout: float = 10.0, token: Optional[str] = None,
@@ -969,18 +1258,21 @@ class Control:
         """`token`: a bearer token of the server's credentials. `root_certificates`: PEM bytes of
         the roots the server's certificate must chain to (set: TLS). `tls` without
         root_certificates: TLS with the system's root certificates. `run`: the ID of the run the
-        calls are for (sent as the metadata "vehicle-sil-run"; the launcher's events and
-        `current_run()` tell it). It is no credential: the token decides what a client may do."""
+        calls are for (sent as the metadata "vehicle-sil-run"; when None, pinned from the first
+        `Ping` reply). It is no credential: the token decides what a client may do."""
         if root_certificates is not None or tls:
             self._channel = grpc.secure_channel(address, grpc.ssl_channel_credentials(root_certificates))
         else:
             self._channel = grpc.insecure_channel(address)
         if run is not None and not run:
-            raise ValueError("run is the ID of a run (None: calls name no run), not an empty string")
-        self.run = run  # the run the calls are for (None: they name none)
-        metadata = ([("authorization", f"Bearer {token}")] if token else []) + ([(RUN_KEY, run)] if run else [])
-        if metadata:
-            self._channel = grpc.intercept_channel(self._channel, _MetadataInterceptor(metadata))
+            raise ValueError("run is the ID of a run (None: pinned on first Ping), not an empty string")
+        self._address = address
+        self._explicit_run: Optional[str] = run
+        self.run: Optional[str] = run
+        self._channel = grpc.intercept_channel(
+            self._channel,
+            _MetadataInterceptor(token=token, get_run=lambda: self.run),
+        )
         self._stub = rpc.ControlServiceStub(self._channel)
         self._timeout = timeout
         self._closed = False
@@ -990,9 +1282,10 @@ class Control:
         self._all_peers_discovered = False
         self._prepared_peers: Mapping[str, Peer] = MappingProxyType({})
         self._start_catalog: Optional[Mapping[str, int]] = None
-        self._checked = False  # the server's release was compared with this client's (_check_release)
+        self._checked = False  # the server's release and Run were verified (_check_release)
         self._check_lock = threading.Lock()
         self.sim = _Simulation(self)
+        self.low = _LowLevel(self)
 
     @property
     def prepared_peers(self) -> Mapping[str, Peer]:
@@ -1001,20 +1294,22 @@ class Control:
 
     @classmethod
     def for_current_run(cls, address: str, **options) -> "Control":
-        """A Control bound to the run that the server at `address` belongs to now (one Ping), so
-        that its calls never reach a later run at the same address. `options` are those of
-        Control() but `run`. ControlError FAILED_PRECONDITION if the server belongs to no run.
+        """Connect and pin a `Control` to the server's current run in a single `Ping` on one channel.
+
+        `options` are those of `Control()` except `run`. Raises `ControlError` (`FAILED_PRECONDITION`)
+        if the server returns an empty `PingReply.run` or a mismatched release/protocol.
 
             with Control.for_current_run("127.0.0.1:8510") as c:
                 c.sim.stop()   # this run, or ControlError "run-changed" once another has begun"""
         if "run" in options:
             raise TypeError("for_current_run() finds the run itself: give the ID to Control(run=...) instead")
-        with cls(address, **options) as probe:
-            run = probe.current_run()
-        if not run:
-            raise ControlError(grpc.StatusCode.FAILED_PRECONDITION,
-                               f"the control server at {address} belongs to no run, so a client cannot be bound to one")
-        return cls(address, run=run, **options)
+        ctrl = cls(address, **options)
+        try:
+            ctrl._check_release(timeout=ctrl._timeout, check_run=True)
+        except BaseException:
+            ctrl.close()
+            raise
+        return ctrl
 
     def __enter__(self) -> "Control":
         return self
@@ -1059,10 +1354,72 @@ class Control:
                 ) from None
             raise
 
+    def _prepare_rpc(
+        self,
+        *,
+        deadline: Optional[float],
+        label: str,
+        check_peers: Optional[Sequence[str]] = None,
+        check_connected: bool = False,
+    ) -> Optional[float]:
+        self._ensure_open()
+        if check_peers is not None:
+            with self._defs_lock:
+                self._ensure_open()
+                self._check_not_invalidated_locked(check_peers)
+                if check_connected:
+                    self._check_write_targets_connected_locked(check_peers)
+        return _remaining_from_deadline(deadline, label=label)
+
+    def _invoke_for_mutation(
+        self,
+        method: Any,
+        request: Any,
+        *,
+        deadline: Optional[float],
+        label: str,
+        check_peers: Optional[Sequence[str]] = None,
+        check_connected: bool = False,
+    ) -> Any:
+        """Execute one mutating RPC with a sharp pre-send vs post-send error boundary.
+
+        Raises `_PreSendControlError` for any check that fails BEFORE invoking `method`, and
+        `ControlError` for any transport/server failure AFTER invoking `method`.
+        """
+        try:
+            rem = self._prepare_rpc(
+                deadline=deadline,
+                label=label,
+                check_peers=check_peers,
+                check_connected=check_connected,
+            )
+        except ControlError as err:
+            raise _PreSendControlError(err) from err
+        try:
+            return method(request, timeout=rem)
+        except ValueError as e:
+            if self._closed or "closed channel" in str(e).lower():
+                raise _PreSendControlError(
+                    ControlError(
+                        grpc.StatusCode.CANCELLED,
+                        "control client is closed",
+                        reason="closed",
+                    )
+                ) from None
+            raise
+        except grpc.RpcError as e:
+            if self._closed:
+                raise ControlError(
+                    grpc.StatusCode.CANCELLED,
+                    "control client is closed",
+                    reason="closed",
+                ) from None
+            raise _error(e, run=self.run) from None
+
     def _check_release(self, timeout: Optional[float] = None, *, check_run: bool = True) -> None:
         """Before the first call: verify the server's protocol version, vehicle-sil release, and
-        (when `self.run` is set and `check_run` is True) explicit `PingReply.run == self.run` match
-        (one Ping, once per Control; a Ping that fails or mismatches is tried again at the next call)."""
+        non-empty `PingReply.run` in one `Ping` on this channel. If `run` was given explicitly,
+        verify exact match; otherwise pin `self.run = reply.run` once (never re-selected later)."""
         self._ensure_open()
         if self._checked:
             return
@@ -1101,17 +1458,48 @@ class Control:
                 raise ControlError(grpc.StatusCode.FAILED_PRECONDITION,
                                    f"the control server is vehicle-sil {reply.vehicle_sil}; this vehicle_sil_control is "
                                    f"{__version__}: use the vehicle_sil_control of the same release as the launcher")
-            if self.run is not None and reply.run != self.run:
+            server_run = reply.run or ""
+            if server_run and not _is_valid_run_id(server_run):
                 if check_run:
                     raise ControlError(
                         grpc.StatusCode.FAILED_PRECONDITION,
-                        f"the call is for the run '{self.run}', but the control server belongs to run '{reply.run}'",
-                        reason=REASON_RUN_CHANGED,
+                        f"control server returned invalid PingReply.run {server_run!r}: "
+                        "expected 1..128 printable ASCII characters without spaces",
+                        reason="invalid-run",
                     )
-                # Ping/current_run are allowed on another run, but do not mark _checked=True.
+                # Diagnostic ping/current_run never pin an invalid run ID or mark _checked=True.
+                return
+            if self._explicit_run is not None:
+                if server_run != self._explicit_run:
+                    if check_run:
+                        detail = (
+                            f"the call is for the run '{self._explicit_run}', but the control server "
+                            f"belongs to run '{server_run}'"
+                            if server_run
+                            else f"the call is for the run '{self._explicit_run}', but the control server "
+                            "belongs to no run (empty PingReply.run)"
+                        )
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            detail,
+                            reason=REASON_RUN_CHANGED,
+                        )
+                    # Diagnostic ping/current_run are allowed on another run, without marking _checked=True.
+                    return
+            elif not server_run:
+                if check_run:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"the control server at {self._address} belongs to no run (empty PingReply.run), "
+                        "so a client cannot be bound to one",
+                        reason="run-missing",
+                    )
+                # Diagnostic ping/current_run on an empty-run server never mark _checked=True.
                 return
             with self._defs_lock:
                 self._ensure_open()
+                if self.run is None:
+                    self.run = server_run
                 self._checked = True
             if lock_deadline is not None and _time_mod.monotonic() >= lock_deadline:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
@@ -1430,9 +1818,23 @@ class Control:
                 self._checked_no_agent.discard(name)
 
     def _call(self, method, request, timeout: Optional[float] = None, *, check_run: bool = True):
+        parsed_timeout = _validate_optional_timeout(timeout)
+        eff_timeout = self._timeout if parsed_timeout is None else parsed_timeout
+        deadline = (_time_mod.monotonic() + eff_timeout) if eff_timeout is not None else None
+        raw_method = getattr(method, "_method", None)
+        if isinstance(raw_method, bytes):
+            label = raw_method.decode("utf-8", errors="ignore").rsplit("/", 1)[-1] or "rpc"
+        elif isinstance(raw_method, str):
+            label = raw_method.rsplit("/", 1)[-1] or "rpc"
+        else:
+            label = "rpc"
         self._ensure_open()
-        self._check_release(check_run=check_run)
-        return self._invoke(method, request, timeout=self._timeout if timeout is None else timeout)
+        self._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=check_run)
+        rem = self._prepare_rpc(deadline=deadline, label=label)
+        reply = self._invoke(method, request, timeout=rem)
+        self._ensure_open()
+        _remaining_from_deadline(deadline, label=label)
+        return reply
 
     def _check_not_invalidated_locked(self, peers: Optional[Sequence[str]]) -> None:
         """Raise if any requested peer (or any bound/invalidated peer when `peers is None`) is invalidated.
@@ -1447,6 +1849,64 @@ class Control:
                 if isinstance(entry, _InvalidatedPeer):
                     raise entry.to_error()
 
+    def _check_write_targets_connected_locked(self, peers: Sequence[str]) -> None:
+        """Raise if any target peer is already bound as disconnected (`connected=False`).
+        Caller MUST hold `self._defs_lock`."""
+        for name in peers:
+            entry = self._bound_peers.get(name)
+            if isinstance(entry, _BoundPeerDefinition) and not entry.peer.connected:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"target peer {name!r} is disconnected (connection_id={entry.connection_id}, "
+                    f"incarnation={entry.incarnation!r})",
+                    reason="peer-disconnected",
+                )
+
+    def _mark_bound_peer_disconnected_locked(self, name: str, expected: _BoundPeerDefinition) -> None:
+        """Monotonically record `connected=False` for `name` if still bound to `expected`.
+        Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
+        existing = self._bound_peers.get(name)
+        if (
+            isinstance(existing, _BoundPeerDefinition)
+            and existing.connection_id == expected.connection_id
+            and existing.incarnation == expected.incarnation
+            and existing.peer.connected
+        ):
+            self._bound_peers[name] = dataclasses.replace(
+                existing,
+                peer=dataclasses.replace(existing.peer, connected=False),
+            )
+
+    def _mark_bound_peer_disconnected(self, name: str, expected: _BoundPeerDefinition) -> None:
+        """Monotonically record `connected=False` for `name` if still bound to `expected`."""
+        with self._defs_lock:
+            self._ensure_open()
+            self._mark_bound_peer_disconnected_locked(name, expected)
+
+    def _invalidate_peer_if_bound_locked(
+        self,
+        name: str,
+        expected: _BoundPeerDefinition,
+        *,
+        reason: str,
+        message: str,
+    ) -> ControlError:
+        """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`.
+        Caller MUST hold `self._defs_lock` and have checked `self._ensure_open()`."""
+        existing = self._bound_peers.get(name)
+        if isinstance(existing, _InvalidatedPeer):
+            return existing.to_error()
+        if existing is expected or (
+            isinstance(existing, _BoundPeerDefinition)
+            and existing.connection_id == expected.connection_id
+            and existing.incarnation == expected.incarnation
+        ):
+            inv = _InvalidatedPeer(reason=reason, message=message)
+            self._bound_peers[name] = inv
+            self._checked_no_agent.discard(name)
+            return inv.to_error()
+        return ControlError(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
+
     def _invalidate_peer_if_bound(
         self,
         name: str,
@@ -1457,19 +1917,8 @@ class Control:
     ) -> ControlError:
         """Persistently invalidate `name` in `_bound_peers` if still bound to `expected`."""
         with self._defs_lock:
-            existing = self._bound_peers.get(name)
-            if isinstance(existing, _InvalidatedPeer):
-                return existing.to_error()
-            if existing is expected or (
-                isinstance(existing, _BoundPeerDefinition)
-                and existing.connection_id == expected.connection_id
-                and existing.incarnation == expected.incarnation
-            ):
-                inv = _InvalidatedPeer(reason=reason, message=message)
-                self._bound_peers[name] = inv
-                self._checked_no_agent.discard(name)
-                return inv.to_error()
-        return ControlError(grpc.StatusCode.FAILED_PRECONDITION, message, reason=reason)
+            self._ensure_open()
+            return self._invalidate_peer_if_bound_locked(name, expected, reason=reason, message=message)
 
     def _publish_bound_definitions(
         self,
@@ -1541,6 +1990,8 @@ class Control:
                     if first_error is None:
                         first_error = inv.to_error()
                     continue
+                if existing.peer.connected and not cand.peer.connected:
+                    self._bound_peers[name] = cand
             for name in no_agent_rows:
                 existing = self._bound_peers.get(name)
                 if existing is None:
@@ -1762,7 +2213,7 @@ class Control:
     ) -> Snapshot:
         """The time state and the latest values of `peers` (empty: every peer with an agent), read
         by the server in one go: see Snapshot for what holds between the time and the values.
-        After `sim.wait_paused()`, `consistent` says that the values are those of the time the
+        After `sim.step(...)`, `sim.run_until(...)`, or `sim.pause()`, `consistent` says that the values are those of the time the
         simulation stands still at, and `settled` says that every connected virtual-time peer with
         a sample scheduled at `time.now` has already delivered it. Pass `settle=True` to wait
         deterministically on the server (bounded by `timeout`, default 30 s) for scheduled samples
@@ -1924,6 +2375,8 @@ class Control:
 
         values: Dict[str, Values] = {}
         peer_snapshots: Dict[str, PeerSnapshot] = {}
+        newly_disconnected: List[Tuple[str, _BoundPeerDefinition]] = []
+        incarnation_mismatches: List[Tuple[str, _BoundPeerDefinition, str]] = []
 
         for v in reply.values:
             if reply.settled and not v.settled:
@@ -1932,19 +2385,6 @@ class Control:
                     f"GetSnapshot returned settled=True while peer {v.peer!r} has settled=False",
                     reason="invalid-snapshot",
                 )
-            bound = bound_snapshot.get(v.peer)
-            if bound is not None and (v.connected or v.incarnation):
-                if v.incarnation != bound.incarnation:
-                    raise self._invalidate_peer_if_bound(
-                        v.peer,
-                        bound,
-                        reason="incarnation-changed",
-                        message=(
-                            f"peer {v.peer!r} incarnation changed from {bound.incarnation!r} to "
-                            f"{v.incarnation!r} within the same run; start a new run instead of reusing this Control"
-                        ),
-                    )
-
             if not v.connected:
                 if v.HasField("snapshot"):
                     raise ControlError(
@@ -1958,7 +2398,29 @@ class Control:
                         f"peer {v.peer!r} is disconnected but GetSnapshot included availability states",
                         reason="invalid-snapshot",
                     )
-                matched_bound = bound is not None and v.incarnation == bound.incarnation
+            elif (
+                v.HasField("snapshot")
+                and reply.consistent
+                and v.virtual_time
+                and v.snapshot.time_ns > reply.time.now_ns
+            ):
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"GetSnapshot returned consistent=True with future virtual-time sample for peer {v.peer!r} "
+                    f"(sample_ns={v.snapshot.time_ns} > now_ns={reply.time.now_ns})",
+                    reason="invalid-snapshot",
+                )
+
+            bound = bound_snapshot.get(v.peer)
+            if bound is not None and (v.connected or v.incarnation):
+                if v.incarnation != bound.incarnation:
+                    incarnation_mismatches.append((v.peer, bound, v.incarnation))
+                    continue
+
+            if not v.connected:
+                matched_bound = bound is not None and bool(v.incarnation) and v.incarnation == bound.incarnation
+                if matched_bound and bound is not None and bound.peer.connected:
+                    newly_disconnected.append((v.peer, bound))
                 peer_snapshots[v.peer] = PeerSnapshot(
                     peer=v.peer,
                     incarnation=v.incarnation,
@@ -1976,13 +2438,6 @@ class Control:
             peer_avail = _decode_bound_availability(bound, v.availability, builtin=builtin)
             peer_vals: Optional[Values] = None
             if v.HasField("snapshot"):
-                if reply.consistent and v.virtual_time and v.snapshot.time_ns > reply.time.now_ns:
-                    raise ControlError(
-                        grpc.StatusCode.FAILED_PRECONDITION,
-                        f"GetSnapshot returned consistent=True with future virtual-time sample for peer {v.peer!r} "
-                        f"(sample_ns={v.snapshot.time_ns} > now_ns={reply.time.now_ns})",
-                        reason="invalid-snapshot",
-                    )
                 peer_vals = _decode_bound_values(
                     bound,
                     v.snapshot.time_ns,
@@ -2004,9 +2459,30 @@ class Control:
                 _schema_names=bound.schema_names,
             )
 
+        first_gen_error: Optional[ControlError] = None
         with self._defs_lock:
             self._ensure_open()
-            self._check_not_invalidated_locked(tuple(seen_peers) if explicit else None)
+            for peer_name, expected_bound, seen_incarnation in incarnation_mismatches:
+                err = self._invalidate_peer_if_bound_locked(
+                    peer_name,
+                    expected_bound,
+                    reason="incarnation-changed",
+                    message=(
+                        f"peer {peer_name!r} incarnation changed from {expected_bound.incarnation!r} to "
+                        f"{seen_incarnation!r} within the same run; start a new run instead of reusing this Control"
+                    ),
+                )
+                if first_gen_error is None:
+                    first_gen_error = err
+
+            for peer_name, expected_bound in newly_disconnected:
+                self._mark_bound_peer_disconnected_locked(peer_name, expected_bound)
+
+            if first_gen_error is None:
+                self._check_not_invalidated_locked(tuple(seen_peers) if explicit else None)
+
+        if first_gen_error is not None:
+            raise first_gen_error
         _remaining_from_deadline(deadline, label="snapshot")
 
         return Snapshot(
@@ -2018,197 +2494,473 @@ class Control:
             run=self.run,
         )
 
+    def _execute_time_command(
+        self,
+        *,
+        kind: Literal["step", "run_until", "pause", "pause_at"],
+        amount: Optional[SimTime],
+        deadline: float,
+        label: str,
+    ) -> TimeState:
+        """Execute `GetTime -> plan -> (Step|RunUntil|Pause) -> WaitPaused -> verify_stop` under one deadline."""
+        self._ensure_open()
+        self._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=True)
+        rem = self._prepare_rpc(deadline=deadline, label=label)
+        start = _time(self._invoke(self._stub.GetTime, pb.GetTimeRequest(), timeout=rem))
+        try:
+            if kind == "step":
+                assert amount is not None
+                plan = _plan_step(start, amount, composite=False)
+            elif kind == "run_until":
+                assert amount is not None
+                plan = _plan_run_until(start, amount, composite=False)
+            elif kind == "pause_at":
+                assert amount is not None
+                plan = _plan_pause_at(start, amount)
+            else:
+                plan = _plan_pause(start)
+        except TimePlanError as err:
+            raise ControlError(_time_plan_error_code(err.reason), err.message, reason=err.reason) from None
+
+        rem = self._prepare_rpc(deadline=deadline, label=label)
+        if kind == "step":
+            assert amount is not None
+            raw_acc = self._invoke(self._stub.Step, pb.StepRequest(duration_ns=amount.ns), timeout=rem)
+        elif kind == "run_until":
+            assert amount is not None
+            raw_acc = self._invoke(self._stub.RunUntil, pb.RunUntilRequest(at_ns=amount.ns), timeout=rem)
+        elif kind == "pause_at":
+            assert amount is not None
+            raw_acc = self._invoke(self._stub.Pause, pb.PauseRequest(at_ns=amount.ns), timeout=rem)
+        else:
+            raw_acc = self._invoke(self._stub.Pause, pb.PauseRequest(), timeout=rem)
+        accepted = _time(raw_acc)
+
+        rem = self._prepare_rpc(deadline=deadline, label=label)
+        assert rem is not None
+        wait_ms = _deadline_wait_ms(rem, label=label)
+        raw_stop = self._invoke(
+            self._stub.WaitPaused,
+            pb.WaitPausedRequest(timeout_ms=wait_ms),
+            timeout=rem,
+        )
+        stopped = _time(raw_stop)
+        stop_err = _verify_stop(plan, accepted, stopped)
+        if stop_err is not None:
+            raise ControlError(grpc.StatusCode.FAILED_PRECONDITION, stop_err, reason="stop-unverified")
+        self._ensure_open()
+        _remaining_from_deadline(deadline, label=label)
+        return stopped
+
+    def _pause_at_and_wait(self, at: SimTime, *, timeout: Optional[float] = None) -> TimeState:
+        """Execute CLI `pause --at-ms T --wait` under one absolute deadline without auto-resuming."""
+        at_t = require_sim_time(at, name="at")
+        _validate_until_target(at_t)
+        budget = _validate_wait_timeout(timeout)
+        return self._execute_time_command(
+            kind="pause_at",
+            amount=at_t,
+            deadline=_time_mod.monotonic() + budget,
+            label="pause",
+        )
+
+    def _submit_write_request(
+        self,
+        request: Any,
+        *,
+        deadline: Optional[float],
+        check_peers: Optional[Sequence[str]] = None,
+    ) -> int:
+        """Verify connection/run and submit one pre-built `pb.WriteRequest`, returning positive `seq`."""
+        try:
+            self._prepare_rpc(deadline=deadline, label="write", check_peers=check_peers, check_connected=True)
+            self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
+        except ControlError as err:
+            raise WriteError(
+                str(err),
+                stage="preflight",
+                outcome="not-sent",
+                code=err.code,
+                reason=err.reason,
+            ) from err
+
+        try:
+            reply = self._invoke_for_mutation(
+                self._stub.Write,
+                request,
+                deadline=deadline,
+                label="write",
+                check_peers=check_peers,
+                check_connected=True,
+            )
+        except _PreSendControlError as pre:
+            raise WriteError(
+                str(pre.error),
+                stage="preflight",
+                outcome="not-sent",
+                code=pre.error.code,
+                reason=pre.error.reason,
+            ) from pre.error
+        except ControlError as err:
+            outcome: WriteOutcome = "refused" if err.code in _REFUSAL_CODES else "unknown"
+            raise WriteError(
+                str(err),
+                stage="submit",
+                outcome=outcome,
+                code=err.code,
+                reason=err.reason,
+            ) from err
+
+        seq = int(reply.seq)
+        if seq <= 0:
+            raise WriteError(
+                f"server returned invalid operation seq {seq}",
+                stage="submit",
+                outcome="unknown",
+                seq=None,
+                code=grpc.StatusCode.INTERNAL,
+                reason="invalid-seq",
+            )
+        try:
+            self._prepare_rpc(deadline=deadline, label="write", check_peers=check_peers)
+        except ControlError as err:
+            raise WriteError(
+                str(err),
+                stage="submit",
+                outcome="unknown",
+                seq=seq,
+                code=err.code,
+                reason=err.reason,
+            ) from err
+        return seq
+
+    def _wait_write_operation(
+        self,
+        seq: int,
+        sent_request: Any,
+        *,
+        peer_write_counts: Mapping[str, int],
+        stage: Literal["queued", "done"],
+        deadline: float,
+        check_peers: Optional[Sequence[str]],
+        last_op: Optional[Operation],
+        prev_applied: Optional[Mapping[str, Target]] = None,
+        applied_window: Optional[AppliedTimeWindow] = None,
+    ) -> Operation:
+        """Wait for `seq` at `stage` (`"queued"` or `"done"`), verifying exact request & target invariants."""
+        pb_until = pb.WAIT_FOR_QUEUED if stage == "queued" else pb.WAIT_FOR_DONE
+        label = f"write({stage}, seq={seq})"
+        try:
+            rem = self._prepare_rpc(deadline=deadline, label=label, check_peers=check_peers)
+            assert rem is not None
+            wait_ms = _deadline_wait_ms(rem, label=label)
+            raw = self._invoke(
+                self._stub.WaitOperation,
+                pb.WaitOperationRequest(seq=seq, until=pb_until, timeout_ms=wait_ms),
+                timeout=rem,
+            )
+        except ControlError as err:
+            raise WriteError(
+                str(err),
+                stage=stage,
+                outcome="unknown",
+                seq=seq,
+                operation=last_op,
+                code=err.code,
+                reason=err.reason,
+            ) from err
+
+        op = _operation(raw)
+        check = _verify_write_operation(
+            raw,
+            op,
+            expected_seq=seq,
+            sent_request=sent_request,
+            peer_write_counts=peer_write_counts,
+            stage=stage,
+            prev_applied=prev_applied,
+            applied_window=applied_window,
+        )
+        # Only preserve `op` as evidence when seq AND request match our own operation.
+        known_op = op if check.own_operation else last_op
+        if not check.ok:
+            if check.outcome == "reported":
+                raise WriteError(
+                    stage=stage,
+                    outcome="reported",
+                    seq=seq,
+                    operation=known_op,
+                    failed=check.failed_targets,
+                    reason=check.reason,
+                )
+            raise WriteError(
+                check.message or f"write operation {seq} failed verification at {stage}",
+                stage=stage,
+                outcome="unknown",
+                seq=seq,
+                operation=known_op,
+                reason=check.reason,
+            )
+        try:
+            self._prepare_rpc(deadline=deadline, label=label, check_peers=check_peers)
+        except ControlError as err:
+            raise WriteError(
+                str(err),
+                stage=stage,
+                outcome="unknown",
+                seq=seq,
+                operation=known_op,
+                code=err.code,
+                reason=err.reason,
+            ) from err
+        return op
+
+    def _resolve_write_peer_steps(
+        self,
+        target_peers: Sequence[str],
+        *,
+        deadline: float,
+    ) -> Dict[str, Optional[SimTime]]:
+        """Reuse A4 bound peer definitions (0 ListPeers on prepared Control; resolve once if unbound)."""
+        with self._defs_lock:
+            self._ensure_open()
+            self._check_not_invalidated_locked(target_peers)
+            self._check_write_targets_connected_locked(target_peers)
+            missing = [
+                name
+                for name in target_peers
+                if name not in self._bound_peers and name not in self._checked_no_agent
+            ]
+        if missing:
+            self._resolve_and_bind_peers(missing, deadline=deadline, label="write")
+        with self._defs_lock:
+            self._ensure_open()
+            self._check_not_invalidated_locked(target_peers)
+            self._check_write_targets_connected_locked(target_peers)
+            peer_steps: Dict[str, Optional[SimTime]] = {}
+            for name in target_peers:
+                entry = self._bound_peers.get(name)
+                if isinstance(entry, _BoundPeerDefinition) and entry.peer.virtual_time:
+                    peer_steps[name] = entry.peer.step
+                else:
+                    peer_steps[name] = None
+            return peer_steps
+
     def write(
         self,
-        writes: Mapping[str, Mapping[str, WriteValue]],
-        at: Optional[SimTime] = None,
-        late: Literal["reject", "apply_next"] = "reject",
-    ) -> int:
-        """Writes {peer: {variable: value}}; returns the operation's sequence number.
-
-        Enum variables accept either their integer value or item name (`str`); the server resolves
-        item names against the target incarnation's schema.
-        `at` is a `SimTime` (None: the next step; after a pause set `at > sim.time().now`
-        except in the `--start-paused` pre-start hold). `late` decides what happens if `at` has
-        already passed when a peer receives the write: `"reject"` (default) leaves the variable
-        unchanged with `Target.status == "late"`, while `"apply_next"` applies it in the next step
-        with `Target.status == "applied"` and `Target.late == True`."""
-        at_t = require_sim_time(at, name="at", allow_none=True)
-        pb_late = _resolve_late_policy(late)
-        request = pb.WriteRequest(late=pb_late)
-        if at_t is not None:
-            request.at_ns = at_t.ns
-        for peer, variables in writes.items():
-            for name, value in variables.items():
-                add_proto_peer_write(request, peer, name, value, pb)
-        return self._call(self._stub.Write, request).seq
-
-    def write_and_apply(
-        self,
-        writes: Mapping[str, Mapping[str, WriteValue]],
         *,
-        at: Optional[Union[SimTime, Literal["next"]]] = "next",
+        updates: Mapping[str, Mapping[str, WriteValue]],
         step: Optional[SimTime] = None,
         until: Optional[SimTime] = None,
-        late: Literal["reject", "apply_next"] = _DEFAULT_LATE,  # type: ignore[assignment]
         timeout: Optional[float] = None,
     ) -> Operation:
-        """Write variables, optionally advance simulation time via `step` or `until`, wait until applied, and raise `WriteError` on failure.
+        """Write variables and verify that every target applied them (and stopped as requested).
 
-        `at` defaults to `"next"` (equivalent to `at=None`): it targets each peer's next applicable
-        step boundary with `late="apply_next"` (unless `late` is explicitly overridden), working
-        cleanly at `t=0` pre-Step-0, `t=0` post-Step-0, and paused `t=P` without `at=now + ns(1)`
-        arithmetic. When an explicit `SimTime` is passed for `at`, `late` defaults to `"reject"`
-        to preserve strict timestamp validation.
+        - While paused or in initial hold: pass exactly one of `step` (positive `SimTime`) or
+          `until` (non-negative `SimTime`; `ms(0)` is allowed only from initial hold). Steady-state
+          flow on a prepared Control is 6 RPCs: `GetTime`, `Write`, `WaitOperation(queued)`,
+          `Step`/`RunUntil`, `WaitPaused`, `WaitOperation(done)`.
+          In initial hold, omits `at` with `late="apply_next"` (verifies application at 0 ms).
+          After execution starts, at paused time `P`, sends `at=P + ns(1)` with `late="reject"`
+          and verifies `P < applied_at <= target` (and exact first reachable cycle for known peers).
+        - While free-running: omit both `step` and `until`. Confirms actively running via `GetTime`,
+          then sends `Write` and `WaitOperation(done)` (3 RPCs, zero time mutations). If paused, in
+          initial hold, ended, or time unavailable, fails preflight (`WriteError`, `preflight/not-sent`)
+          with zero `Write` RPCs.
 
-        When `step` or `until` is provided (mutually exclusive):
-        1. Pre-validates `at`, `late`, `step` (`ms(0) < step <= ms(STEP_MS_MAX)`) or `until`
-           (`ms(0) <= until <= ms(STEP_MS_MAX)`), checks `sim.time()` (paused for `step`; available
-           and not ended for `until`, and advancing past `now` once Step 0 has run), and verifies
-           explicit `at` (when `TimeState.time_step` is reported) does not lie beyond the target
-           pause time so invalid arguments or an unreachable `at` never leak a queued write into an
-           ECU or hang waiting for `done`.
-        2. Sends the write and waits until `until="queued"`.
-        3. Calls `raise_for_status(allow_queued=True)` so invalid/late/rejected targets fail immediately
-           instead of hanging until timeout.
-        4. Advances via `sim.step_and_wait(step)` or `sim.run_until_and_wait(until)`.
-        5. Waits until `until="done"` and calls `raise_for_status()`.
-
-        When both `step` and `until` are `None`: sends the write, waits until `until="done"`, and
-        calls `raise_for_status()`.
+        Raises `TypeError`/`ValueError` for invalid arguments before any RPC, or `WriteError`
+        preserving `stage`, `outcome`, known `seq`, last matching `operation`, and `failed` targets.
         """
-        if at is None or at == "next":
-            at_is_next = True
-            at_t: Optional[SimTime] = None
-        elif isinstance(at, str):
-            raise ValueError(f"at must be a SimTime, 'next', or None, got {at!r}")
-        else:
-            at_is_next = False
-            at_t = require_sim_time(at, name="at")
-
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+        entries = _flatten_write_updates(updates)
         step_t = require_sim_time(step, name="step", allow_none=True)
         until_t = require_sim_time(until, name="until", allow_none=True)
         if step_t is not None and until_t is not None:
             raise ValueError("pass at most one of step and until")
-
-        if late is _DEFAULT_LATE:
-            effective_late: Literal["reject", "apply_next"] = "apply_next" if at_is_next else "reject"
-        else:
-            _resolve_late_policy(late)
-            effective_late = late
-
         if step_t is not None:
-            if step_t <= SimTime(0):
-                raise ValueError(f"step must be positive, got {step_t}")
-            step_ms = (step_t.ns + _NS_PER_MS - 1) // _NS_PER_MS
-            if step_ms > STEP_MS_MAX:
-                raise ValueError(f"step must be at most {STEP_MS_MAX} ms, got {step_t}")
-        until_ms: Optional[int] = None
-        if until_t is not None:
-            if until_t < SimTime(0):
-                raise ValueError(f"until must be non-negative, got {until_t}")
-            until_ms = (until_t.ns + _NS_PER_MS - 1) // _NS_PER_MS
-            if until_ms > STEP_MS_MAX:
-                raise ValueError(f"until must be at most {STEP_MS_MAX} ms, got {until_t}")
-        budget = _validate_optional_timeout(timeout)
-        deadline = (time.monotonic() + budget) if budget is not None else None
-
-        if step_t is not None:
-            _remaining_timeout(deadline, default=30.0, label="write_and_apply")
-            state = self.sim.time()
-            if not state.available:
-                raise ControlError(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "write_and_apply(..., step=...) requires time control, which this server does not provide",
-                    reason="not-available",
-                )
-            if not state.paused:
-                reason = "not-running" if state.ended else "not-paused"
-                raise ControlError(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "write_and_apply(..., step=...) requires a paused simulation "
-                    "(omit step=... while running, or pause first)",
-                    reason=reason,
-                )
-            if at_t is not None and state.time_step is not None and state.time_step > SimTime(0):
-                base = (
-                    state.pause_target
-                    if state.pause_target is not None and state.pause_target > state.now
-                    else state.now
-                )
-                unit_ns = state.time_step.ns
-                rounded_ns = ((step_t.ns + unit_ns - 1) // unit_ns) * unit_ns
-                step_to = SimTime(base.ns + rounded_ns)
-                if at_t > step_to:
-                    raise ValueError(
-                        f"at ({at_t}) is beyond the stepped pause time ({step_to}; "
-                        f"from {base} + rounded step {SimTime(rounded_ns)}): "
-                        "increase `step` so the simulation reaches `at`, or omit `step`"
-                    )
+            _validate_step_duration(step_t)
         elif until_t is not None:
-            assert until_ms is not None
-            _remaining_timeout(deadline, default=30.0, label="write_and_apply")
-            state = self.sim.time()
-            if not state.available:
-                raise ControlError(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "write_and_apply(..., until=...) requires time control, which this server does not provide",
-                    reason="not-available",
-                )
-            if state.ended:
-                raise ControlError(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "write_and_apply(..., until=...) cannot advance because the simulation has ended",
-                    reason="not-running",
-                )
-            until_ms_ns = until_ms * _NS_PER_MS
-            if state.time_step is not None and state.time_step > SimTime(0):
-                unit_ns = state.time_step.ns
-                rounded_until = SimTime(((until_ms_ns + unit_ns - 1) // unit_ns) * unit_ns)
-            else:
-                rounded_until = SimTime(until_ms_ns)
-            if until_t < state.now:
-                raise ValueError(
-                    f"until ({until_t}) is before current simulation time ({state.now}): "
-                    "pass a time after the current simulation time"
-                )
-            if state.running and rounded_until <= state.now:
-                raise ValueError(
-                    f"until ({until_t}, rounded to {rounded_until}) does not advance past current simulation "
-                    f"time ({state.now}): pass a later `until` or use `step=...`"
-                )
-            if at_t is not None and state.time_step is not None and state.time_step > SimTime(0):
-                if at_t > rounded_until:
-                    raise ValueError(
-                        f"at ({at_t}) is beyond the target pause time ({rounded_until}): "
-                        "increase `until` so the simulation reaches `at`, or omit `until`"
-                    )
+            _validate_until_target(until_t)
 
-        seq = self.write(writes, at=at_t, late=effective_late)
-        if step_t is not None or until_t is not None:
-            queued = self.wait(
-                seq,
-                until="queued",
-                timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
-            )
-            queued.raise_for_status(allow_queued=True)
-            if step_t is not None:
-                self.sim.step_and_wait(
-                    step_t,
-                    timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
-                )
+        target_peers = list(dict.fromkeys(peer for peer, _, _ in entries))
+        peer_write_counts: Dict[str, int] = {}
+        for peer, _, _ in entries:
+            peer_write_counts[peer] = peer_write_counts.get(peer, 0) + 1
+
+        # Stage 0/1: Preflight (single Ping if needed, A4 peer defs if unbound, GetTime, plan).
+        try:
+            self._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers, check_connected=True)
+            self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
+            peer_steps: Mapping[str, Optional[SimTime]]
+            if step_t is not None or until_t is not None:
+                peer_steps = self._resolve_write_peer_steps(target_peers, deadline=deadline)
             else:
-                assert until_t is not None
-                self.sim.run_until_and_wait(
-                    until_t,
-                    timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
-                )
-        done = self.wait(
-            seq,
-            until="done",
-            timeout=_remaining_timeout(deadline, default=30.0, label="write_and_apply"),
+                peer_steps = {}
+            rem = self._prepare_rpc(deadline=deadline, label="write", check_peers=target_peers, check_connected=True)
+            start_time = _time(self._invoke(self._stub.GetTime, pb.GetTimeRequest(), timeout=rem))
+            if step_t is not None:
+                plan = _plan_step(start_time, step_t, composite=True, peer_steps=peer_steps)
+            elif until_t is not None:
+                plan = _plan_run_until(start_time, until_t, composite=True, peer_steps=peer_steps)
+            else:
+                plan = _plan_running_write(start_time)
+        except TimePlanError as err:
+            raise WriteError(
+                err.message,
+                stage="preflight",
+                outcome="not-sent",
+                code=_time_plan_error_code(err.reason),
+                reason=err.reason,
+            ) from None
+        except ControlError as err:
+            raise WriteError(
+                str(err),
+                stage="preflight",
+                outcome="not-sent",
+                code=err.code,
+                reason=err.reason,
+            ) from err
+
+        write_req = _build_write_request(
+            entries,
+            pb,
+            at_ns=plan.write_at_ns,
+            late=plan.write_late,
+            allow_gui_late=False,
         )
-        return done.raise_for_status()
+
+        # Stage 2: Submit batch Write once.
+        seq = self._submit_write_request(write_req, deadline=deadline, check_peers=target_peers)
+        last_op: Optional[Operation] = None
+        prev_applied: Dict[str, Target] = {}
+
+        if plan.needs_advance:
+            # Stage 3: Confirm all targets queued/applied before touching simulation time.
+            q_op = self._wait_write_operation(
+                seq,
+                write_req,
+                peer_write_counts=peer_write_counts,
+                stage="queued",
+                deadline=deadline,
+                check_peers=target_peers,
+                last_op=last_op,
+                applied_window=plan.applied_window,
+            )
+            last_op = q_op
+            prev_applied = {t.peer: t for t in q_op.targets if t.status == "applied"}
+
+            # Stage 4: Advance via Step or RunUntil once.
+            try:
+                if plan.command == "step":
+                    assert step_t is not None
+                    raw_adv = self._invoke_for_mutation(
+                        self._stub.Step,
+                        pb.StepRequest(duration_ns=step_t.ns),
+                        deadline=deadline,
+                        label="write(advance)",
+                        check_peers=target_peers,
+                    )
+                else:
+                    assert until_t is not None
+                    raw_adv = self._invoke_for_mutation(
+                        self._stub.RunUntil,
+                        pb.RunUntilRequest(at_ns=until_t.ns),
+                        deadline=deadline,
+                        label="write(advance)",
+                        check_peers=target_peers,
+                    )
+            except _PreSendControlError as pre:
+                raise WriteError(
+                    str(pre.error),
+                    stage="advance",
+                    outcome="not-sent",
+                    seq=seq,
+                    operation=last_op,
+                    code=pre.error.code,
+                    reason=pre.error.reason,
+                ) from pre.error
+            except ControlError as err:
+                adv_outcome: WriteOutcome = "refused" if err.code in _REFUSAL_CODES else "unknown"
+                raise WriteError(
+                    str(err),
+                    stage="advance",
+                    outcome=adv_outcome,
+                    seq=seq,
+                    operation=last_op,
+                    code=err.code,
+                    reason=err.reason,
+                ) from err
+            accepted_time = _time(raw_adv)
+            try:
+                self._prepare_rpc(deadline=deadline, label="write(advance)", check_peers=target_peers)
+            except ControlError as err:
+                raise WriteError(
+                    str(err),
+                    stage="advance",
+                    outcome="unknown",
+                    seq=seq,
+                    operation=last_op,
+                    code=err.code,
+                    reason=err.reason,
+                ) from err
+
+            # Stage 5: WaitPaused and verify the exact real stop before waiting for done.
+            try:
+                rem = self._prepare_rpc(deadline=deadline, label="write(stop)", check_peers=target_peers)
+                assert rem is not None
+                wait_ms = _deadline_wait_ms(rem, label="write(stop)")
+                raw_stop = self._invoke(
+                    self._stub.WaitPaused,
+                    pb.WaitPausedRequest(timeout_ms=wait_ms),
+                    timeout=rem,
+                )
+            except ControlError as err:
+                raise WriteError(
+                    str(err),
+                    stage="stop",
+                    outcome="unknown",
+                    seq=seq,
+                    operation=last_op,
+                    code=err.code,
+                    reason=err.reason,
+                ) from err
+            stopped_time = _time(raw_stop)
+            stop_err = _verify_stop(plan, accepted_time, stopped_time)
+            if stop_err is not None:
+                raise WriteError(
+                    stop_err,
+                    stage="stop",
+                    outcome="unknown",
+                    seq=seq,
+                    operation=last_op,
+                    reason="stop-unverified",
+                )
+            try:
+                self._prepare_rpc(deadline=deadline, label="write(stop)", check_peers=target_peers)
+            except ControlError as err:
+                raise WriteError(
+                    str(err),
+                    stage="stop",
+                    outcome="unknown",
+                    seq=seq,
+                    operation=last_op,
+                    code=err.code,
+                    reason=err.reason,
+                ) from err
+
+        # Stage 6 (or 3 when free-running): WaitOperation(done) and verify full application.
+        return self._wait_write_operation(
+            seq,
+            write_req,
+            peer_write_counts=peer_write_counts,
+            stage="done",
+            deadline=deadline,
+            check_peers=target_peers,
+            last_op=last_op,
+            prev_applied=prev_applied if prev_applied else None,
+            applied_window=plan.applied_window,
+        )
 
     def step_until(
         self,
@@ -2226,23 +2978,17 @@ class Control:
         Evaluates `predicate(snap)` only on verified snapshots (`snap.time.available`, `snap.consistent`,
         `snap.settled`, and `start_time <= snap.time.now <= start_time + max_duration`), starting with
         an initial `snapshot(peers=peers, builtin=builtin, settle=True)` (`steps == 0`), then repeating
-        `sim.step_and_wait(delta)` followed by `snapshot(..., settle=True)`. When `collect=True`,
-        `samples` records those same verified snapshots in order; inconsistent, unsettled, or
-        out-of-budget snapshots are never passed to `predicate`, never appended to `samples`, and never
-        produce `matched=True`.
+        verified real-stop stepping (`sim.step(delta)`) followed by `snapshot(..., settle=True)`. When
+        `collect=True`, `samples` records those same verified snapshots in order; inconsistent,
+        unsettled, or out-of-budget snapshots are never passed to `predicate`, never appended to
+        `samples`, and never produce `matched=True`.
 
         Each step `delta` is aligned to the server's controller grid (`TimeState.time_step`) so the
         server's upward grid rounding never advances the simulation past `start_time + max_duration`:
-        if the remaining budget is smaller than one `time_step` (or an existing `pause_target > now`
-        leaves less than one `time_step` before the deadline), `step_until` stops without issuing
-        another `Step` RPC and returns `matched=False`. If advancing is needed and `TimeState.time_step`
-        is unavailable, `step_until` fails closed with `ControlError` (`FAILED_PRECONDITION`) before
-        sending `Step` (reason `"not-available"`, `"not-running"`, `"not-paused"`, or `"no-time-step"`).
-
-        With `settle=True`, the server deterministically waits (event-driven, no client-side polling)
-        for every connected virtual-time peer that schedules a sample at `snap.time.now` (according to
-        its step size and `sample_period`), while returning immediately for off-grid steps, unsampled
-        steps, disconnected peers, peers without an agent, and non-virtual-time peers.
+        if the remaining budget is smaller than one `time_step`, `step_until` stops without issuing
+        another `Step` RPC and returns `matched=False`. If a future `pause_target` is active or
+        `TimeState.time_step` is unavailable when stepping is needed, `step_until` fails closed with
+        `ControlError` (`FAILED_PRECONDITION`) before sending `Step`.
         """
         if not callable(predicate):
             raise TypeError(f"predicate must be callable, got {type(predicate).__name__}")
@@ -2259,13 +3005,15 @@ class Control:
         if not isinstance(collect, bool):
             raise TypeError(f"collect must be a bool, got {type(collect).__name__}")
         budget = _validate_optional_timeout(timeout)
-        deadline = (time.monotonic() + budget) if budget is not None else None
+        if budget is not None:
+            _validate_wait_timeout(budget)
+        deadline = (_time_mod.monotonic() + budget) if budget is not None else None
 
         snap = self.snapshot(
             peers=peers,
             builtin=builtin,
             settle=True,
-            timeout=_remaining_timeout(deadline, default=30.0, label="step_until"),
+            timeout=_remaining_timeout(deadline, default=_DEFAULT_WAIT_TIMEOUT_S, label="step_until"),
         )
         start_time = snap.time.now
         deadline_sim = start_time + max_t
@@ -2311,10 +3059,6 @@ class Control:
                     reason="no-time-step",
                 )
             remaining = max_t - elapsed
-            if snap.time.pause_target is not None and snap.time.pause_target > snap.time.now:
-                remaining_from_target = deadline_sim - snap.time.pause_target
-                if remaining_from_target < remaining:
-                    remaining = remaining_from_target
             if remaining <= SimTime(0):
                 break
             unit_ns = grid.ns
@@ -2323,15 +3067,17 @@ class Control:
                 break
             rounded_step_ns = ((step_t.ns + unit_ns - 1) // unit_ns) * unit_ns
             delta = SimTime(min(rounded_step_ns, max_in_budget_ns))
-            wait_t = _remaining_timeout(deadline, default=30.0, label="step_until")
-            self.sim.step_and_wait(delta, timeout=wait_t)
+            step_deadline = (
+                deadline if deadline is not None else (_time_mod.monotonic() + _DEFAULT_WAIT_TIMEOUT_S)
+            )
+            self._execute_time_command(kind="step", amount=delta, deadline=step_deadline, label="step_until")
             steps += 1
             stepped_budget = stepped_budget + delta
             snap = self.snapshot(
                 peers=peers,
                 builtin=builtin,
                 settle=True,
-                timeout=_remaining_timeout(deadline, default=30.0, label="step_until"),
+                timeout=_remaining_timeout(deadline, default=_DEFAULT_WAIT_TIMEOUT_S, label="step_until"),
             )
             if _is_eligible_step_until_snapshot(snap, start_time=start_time, deadline_sim=deadline_sim):
                 if collect:
@@ -2341,24 +3087,9 @@ class Control:
 
         return StepUntilResult(matched=False, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
 
-    def operation(self, seq: int) -> Operation:
-        """Return the current `Operation` state for write sequence number `seq`."""
-        return _operation(self._call(self._stub.GetOperation, pb.GetOperationRequest(seq=seq)))
-
     def forget_peer(self, peer: str) -> None:
         """Removes a disconnected peer from the server (its open operations become "unknown")."""
         self._call(self._stub.ForgetPeer, pb.ForgetPeerRequest(peer=peer))
-
-    def wait(self, seq: int, until: Literal["done", "queued"] = "done", timeout: float = 30.0) -> Operation:
-        """Waits up to `timeout` wall-clock seconds for operation `seq`.
-
-        `until="done"` (default) waits until every target reaches a final `Target.status`
-        ("applied", "late", "rejected", "cancelled", "invalid", "busy", "unknown");
-        `until="queued"` waits until no target is still "sent"."""
-        pb_until = _resolve_wait_until(until)
-        timeout_ms = max(1, int(timeout * 1000)) if timeout > 0 else 0
-        request = pb.WaitOperationRequest(seq=seq, timeout_ms=timeout_ms, until=pb_until)
-        return _operation(self._call(self._stub.WaitOperation, request, timeout=timeout + 5))
 
     def watch(self, peers: Sequence[str] = (), values: bool = True, events: bool = True, operations: bool = True,
               capacity: int = 0, time: bool = False, simulation: bool = False,
@@ -2384,6 +3115,7 @@ class Control:
             watch_timeout = deadline - _time_mod.monotonic()
             if watch_timeout <= 0:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "watch timeout expired")
+        self._ensure_open()
         schemas: Dict[tuple, List[Variable]] = {}
         enum_maps: Dict[tuple, Dict[str, Dict[int, str]]] = {}
         request = pb.WatchRequest(peers=list(peers), values=values, events=events, operations=operations,

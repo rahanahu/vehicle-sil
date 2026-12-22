@@ -25,6 +25,8 @@ from serve_support import (
     free_port,
 )
 from vehicle_sil_control import Control, ControlError, ms
+from vehicle_sil_control._stubs import pb, rpc
+from vehicle_sil_control.grpc_helpers import trailing_reason
 
 
 class ServeGrpcAcceptanceTest(unittest.TestCase):
@@ -51,13 +53,15 @@ class ServeGrpcAcceptanceTest(unittest.TestCase):
 
             old_explicit = Control(address, run=run1)
             old_bound = Control.for_current_run(address)
-            unbound = Control(address)
+            auto_pinned = Control(address)
             try:
                 self.assertEqual(old_bound.run, run1)
-                self.assertEqual(unbound.current_run(), run1)
-                # Write in Run 1 succeeds and records an operation sequence number.
-                op1 = old_explicit.write({"T1": {"level": 5}})
+                self.assertEqual(auto_pinned.current_run(), run1)
+                # Write in Run 1 succeeds (and pins auto_pinned on first non-Ping RPC).
+                op1 = old_explicit.low.submit_write({"T1": {"level": 5}})
                 self.assertGreater(op1, 0)
+                self.assertTrue(auto_pinned.peers())
+                self.assertEqual(auto_pinned.run, run1)
                 # #7(b): gRPC Stop ends Run 1 only; launcher stays alive.
                 old_bound.sim.stop("test stop run 1")
                 res1 = run1_h.wait()
@@ -72,30 +76,35 @@ class ServeGrpcAcceptanceTest(unittest.TestCase):
                 self.assertEqual(cs2["address"], address)
                 run2_h.wait_for_event("state", holding=True)
 
-                # Unbound client: Ping / current_run works and reports run2; every other call -> run-required.
-                self.assertEqual(unbound.current_run(), run2)
-                for call in (
-                    lambda: unbound.peers(),
-                    lambda: unbound.write({"T1": {"level": 9}}),
-                    lambda: unbound.sim.stop(),
-                    lambda: unbound.sim.pause(),
-                    lambda: unbound.sim.step(ms(10)),
-                    lambda: next(unbound.watch(time=True)),
-                ):
-                    with self.assertRaises(ControlError) as ctx:
-                        call()
-                    self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-                    self.assertEqual(ctx.exception.reason, REASON_RUN_REQUIRED)
+                # Raw unbound gRPC client (no vehicle-sil-run metadata): Ping reports run2; every other RPC -> run-required.
+                with grpc.insecure_channel(address) as raw_ch:
+                    raw_stub = rpc.ControlServiceStub(raw_ch)
+                    self.assertEqual(raw_stub.Ping(pb.PingRequest(), timeout=10.0).run, run2)
+                    for raw_call in (
+                        lambda: raw_stub.ListPeers(pb.ListPeersRequest(), timeout=10.0),
+                        lambda: raw_stub.Write(
+                            pb.WriteRequest(writes=[pb.PeerWrite(peer="T1", name="level", value=pb.Value(i=9))]),
+                            timeout=10.0,
+                        ),
+                        lambda: raw_stub.Stop(pb.StopRequest(), timeout=10.0),
+                        lambda: raw_stub.Pause(pb.PauseRequest(), timeout=10.0),
+                        lambda: raw_stub.Step(pb.StepRequest(duration_ns=ms(10).ns), timeout=10.0),
+                        lambda: next(raw_stub.Watch(pb.WatchRequest(time=True), timeout=10.0)),
+                    ):
+                        with self.assertRaises(grpc.RpcError) as raw_ctx:
+                            raw_call()
+                        self.assertEqual(raw_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                        self.assertEqual(trailing_reason(raw_ctx.exception), REASON_RUN_REQUIRED)
 
-                # Stale clients (reconnecting to same fixed address): every call -> run-changed.
-                for stale in (old_explicit, old_bound):
+                # Stale clients (reconnecting to same fixed address): never re-select run2; every call -> run-changed.
+                for stale in (old_explicit, old_bound, auto_pinned):
                     self.assertEqual(stale.current_run(), run2)
                     for call in (
-                        lambda s=stale: s.write({"T1": {"level": 9}}),
+                        lambda s=stale: s.low.submit_write({"T1": {"level": 9}}),
                         lambda s=stale: s.sim.stop(),
                         lambda s=stale: s.sim.pause(),
                         lambda s=stale: s.sim.step(ms(10)),
-                        lambda s=stale: s.operation(op1),
+                        lambda s=stale: s.low.operation(op1),
                         lambda s=stale: next(s.watch(time=True)),
                     ):
                         with self.assertRaises(ControlError) as ctx:
@@ -113,7 +122,7 @@ class ServeGrpcAcceptanceTest(unittest.TestCase):
             finally:
                 old_explicit.close()
                 old_bound.close()
-                unbound.close()
+                auto_pinned.close()
 
             srv.close_input()
             self.assertEqual(srv.wait(), EXIT_IDLE_EOF)

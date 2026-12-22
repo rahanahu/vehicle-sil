@@ -423,19 +423,16 @@ Write the following into `read_cooler.py` in the project directory (next to `sim
 
 <!-- examples/first_ecu/read_cooler.py -->
 ```python
-from vehicle_sil_control import Control, Launch, ms
+from vehicle_sil_control import Launch, ms
 
 # Starts "vehicle_sil_launch serve --once simulation.yaml" with its control server, paused before the first step.
 with Launch("vehicle_sil_launch", "simulation.yaml", start_paused=True) as launch:
-    with Control(launch.address) as c:
-        c.sim.wait_paused()                                   # every ECU stands still at 0 ms
-        seq = c.write({"Cooler": {"cooler.target": 22.0}})    # participant name, then variable name
-        c.wait(seq, until="queued")                           # the ECU has received the write
-
-        c.sim.step(ms(500))                                   # run 500 ms, then pause again
-        now = c.sim.wait_paused().now
-        values = c.values("Cooler").values                    # the values of the last step
-        print(f"at {now.ms:g} ms: cooler.target = {values['cooler.target']}, "
+    with launch.control() as c:
+        op = c.write(updates={"Cooler": {"cooler.target": 22.0}}, step=ms(500))  # apply and run 500 ms
+        assert op.target("Cooler").applied_at == ms(0)        # applied in the step at 0 ms
+        snap = c.snapshot(["Cooler"])                         # time and values at the pause
+        values = snap.values["Cooler"].values
+        print(f"at {snap.time.now.ms:g} ms: cooler.target = {values['cooler.target']}, "
               f"cooler.temperature = {values['cooler.temperature']}")
 ```
 
@@ -472,12 +469,10 @@ What each line of the script does:
 | Line | What it does |
 |---|---|
 | `Launch(..., start_paused=True)` | Starts `vehicle_sil_launch serve --once` as a child process and holds every ECU before its first simulation step. |
-| `Control(launch.address)` | Connects over gRPC to the Control Server of the `vehicle_sil_launch` it started. |
-| `c.sim.wait_paused()` | Waits until the simulation is paused. |
-| `c.write({"Cooler": {"cooler.target": 22.0}})` | Writes a value. It names the participant as in the configuration file and the variable as in the `--describe` output. |
-| `c.wait(seq, until="queued")` | Waits until the ECU has received the write. The write is applied in the simulation step at 0 ms. |
-| `c.sim.step(ms(500))` | Advances virtual time by 500 ms, then pauses again. |
-| `c.values("Cooler").values` | Returns the values that the ECU sent last, as a dict keyed by variable name. |
+| `launch.control()` | Connects over gRPC to the Control Server of that run, pins its Run ID, and confirms the initial hold at 0 ms. |
+| `c.write(updates=..., step=ms(500))` | Writes `cooler.target` on `Cooler`, confirms it is queued, advances virtual time by 500 ms until verified paused, and verifies that the write was applied (returning an `Operation` or raising `WriteError`). |
+| `op.target("Cooler").applied_at` | The virtual time at which `Cooler` applied the write (`0 ms`, in the first step; separate from the 500 ms stop time). |
+| `c.snapshot(["Cooler"])` | Reads the current paused simulation time (`snap.time.now`) and the latest values of `Cooler` together. |
 
 Leaving the `with` block stops the simulation, and the script ends.
 
@@ -487,8 +482,8 @@ Leaving the `with` block stops the simulation, and the script ends.
 |---|---|---|
 | `ModuleNotFoundError: No module named 'vehicle_sil_control'` | `PYTHONPATH` is not set. | Put `PYTHONPATH=$T/python` at the start of the command. |
 | `FileNotFoundError: ... 'vehicle_sil_launch'` | `vehicle_sil_launch` is not in `PATH`. | Run the `export` line from step 1. |
-| `AttributeError: 'NoneType' object has no attribute 'values'` | Until the simulation has advanced at least one simulation step, there are no values, and `c.values()` returns `None`. | Advance with `c.sim.step()` before you read. |
-| A written value is not applied | Writing a value out of range (`cooler.target` takes 0–120) or writing to an `output()` variable raises no exception; the result of the write is `invalid`. | Look at the result with `c.wait(seq).target("Cooler").status`. |
+| `KeyError: 'Cooler'` or `AttributeError: 'NoneType' object has no attribute 'values'` | Until the simulation has advanced at least one simulation step, there are no values, so `Cooler` is absent from `snap.values` (and `c.values()` returns `None`). | Advance with `c.write(..., step=...)` or `c.sim.step()` before you read. |
+| `WriteError` when writing a value | Writing a value out of range (`cooler.target` takes 0–120) or writing to an `output()` variable fails `c.write()` with `WriteError`. | Inspect `err.stage`, `err.outcome`, and `err.failed` (for low-level writes, inspect `c.low.wait(seq).target("Cooler").status`). |
 | The dict has names you did not declare, such as `peer.steps` | These are monitoring variables that vehicle-sil adds automatically. | Your own variables are the ones with `builtin` set to `false` in the `--describe` output. |
 
 To pause a running simulation and write, or to read the values of several ECUs at the same virtual time, see [Read and write signals from outside](operate-signals.md).

@@ -116,7 +116,7 @@ class ServeClientTest(unittest.TestCase):
             # Exiting `with runner.start(...)` early stops only that Run and keeps Serve alive.
             with runner.start(start_paused=True, timeout=scaled(60.0)) as run3:
                 with run3.control(timeout=scaled(10.0)) as c3:
-                    c3.sim.wait_paused(timeout=scaled(30.0))
+                    self.assertTrue(c3.sim.time().paused)
             self.assertIsNotNone(run3.result)
             self.assertEqual(run3.result["result"], "stopped")
             self.assertFalse(run3.launcher_ends)
@@ -327,7 +327,7 @@ class ServeClientTest(unittest.TestCase):
                 timeout=scaled(60.0),
             ) as run:
                 with run.control(timeout=scaled(10.0)) as c:
-                    c.sim.wait_paused(timeout=scaled(30.0))
+                    self.assertTrue(c.sim.time().holding)
 
                     # Refused during pre-start hold (before step 0).
                     with self.assertRaises(ServeError) as hold_ctx:
@@ -337,8 +337,7 @@ class ServeClientTest(unittest.TestCase):
                     # Enter Free-run (Phase::Running) and verify manual write works.
                     c.sim.resume()
                     run.wait_for_event("phase", phase="running", timeout=scaled(30.0))
-                    seq = c.write({"Engine": {"engine.throttle": 30.0}})
-                    c.wait(seq, timeout=scaled(30.0))
+                    c.write(updates={"Engine": {"engine.throttle": 30.0}}, timeout=scaled(30.0))
 
                     # Invalid scenario YAML is rejected cleanly without locking Free-run.
                     with self.assertRaises(ServeError) as bad_ctx:
@@ -365,25 +364,22 @@ class ServeClientTest(unittest.TestCase):
                     # Back in Free-run: state unlocks writes and Control.write() succeeds.
                     state1 = run.wait_for_event("state", after=res1, scenario=False, timeout=scaled(30.0))
                     self.assertTrue(state1["allowed"]["write"]["ok"], state1)
-                    seq = c.write({"Engine": {"engine.throttle": 10.0}})
-                    c.wait(seq, timeout=scaled(30.0))
-                    c.sim.pause()
-                    c.sim.wait_paused(timeout=scaled(30.0))
-                    c.sim.step(ms(20))
-                    c.sim.wait_paused(timeout=scaled(30.0))
+                    c.write(updates={"Engine": {"engine.throttle": 10.0}}, timeout=scaled(30.0))
+                    c.sim.pause(timeout=scaled(30.0))
+                    c.sim.step(ms(20), timeout=scaled(30.0))
                     vals = c.values("Engine")
                     self.assertIsNotNone(vals)
                     assert vals is not None
                     self.assertAlmostEqual(vals.values["engine.throttle"], 10.0, places=3)
 
                     # Scenario #2: start inline ramp (without from:) while paused so we can deterministically
-                    # test Control.write() lock (scenario-running) and duplicate run_scenario (scenario-busy).
+                    # test Control.low.submit_write() lock (scenario-running) and duplicate run_scenario (scenario-busy).
                     start2 = run.run_scenario(yaml=ramp_yaml, wait=False, timeout=scaled(30.0))
                     self.assertEqual(start2["event"], "scenario_start")
                     self.assertEqual(start2["scenario_id"], 2)
 
                     with self.assertRaises(ControlError) as write_lock_ctx:
-                        c.write({"Engine": {"engine.throttle": 90.0}})
+                        c.low.submit_write({"Engine": {"engine.throttle": 90.0}})
                     self.assertEqual(write_lock_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
                     self.assertEqual(write_lock_ctx.exception.reason, "scenario-running")
 
@@ -403,8 +399,7 @@ class ServeClientTest(unittest.TestCase):
 
                     state3 = run.wait_for_event("state", after=res3, scenario=False, timeout=scaled(30.0))
                     self.assertTrue(state3["allowed"]["write"]["ok"], state3)
-                    seq = c.write({"Engine": {"engine.throttle": 35.0}})
-                    c.wait(seq, timeout=scaled(30.0))
+                    c.write(updates={"Engine": {"engine.throttle": 35.0}}, timeout=scaled(30.0))
 
                     # Scenario #4: subsequent scenario passes cleanly after a failure.
                     res4 = run.run_scenario(yaml=passing_yaml, wait=True, timeout=scaled(60.0))
@@ -427,9 +422,7 @@ class ServeClientTest(unittest.TestCase):
             # A subsequent run without allow_scenarios refuses run_scenario with scenarios-not-allowed.
             with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run_disallowed:
                 with run_disallowed.control(timeout=scaled(10.0)) as c2:
-                    c2.sim.wait_paused(timeout=scaled(30.0))
-                    c2.sim.step(ms(20))
-                    c2.sim.wait_paused(timeout=scaled(30.0))
+                    c2.sim.step(ms(20), timeout=scaled(30.0))
                     with self.assertRaises(ServeError) as na_ctx:
                         run_disallowed.run_scenario(yaml=passing_yaml, timeout=scaled(30.0))
                     self.assertEqual(na_ctx.exception.reason, REASON_SCENARIOS_NOT_ALLOWED)
@@ -464,7 +457,6 @@ class ServeClientTest(unittest.TestCase):
         with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
             with runner.start(allow_scenarios=True, start_paused=True, speed="max", timeout=scaled(60.0)) as run:
                 with run.control(timeout=scaled(10.0)) as c:
-                    c.sim.wait_paused(timeout=scaled(30.0))
                     c.sim.resume()
                     run.wait_for_event("phase", phase="running", timeout=scaled(30.0))
                     with self.assertRaises(ValueError):
@@ -523,7 +515,6 @@ class ServeClientTest(unittest.TestCase):
                 timeout=scaled(60.0),
             ) as run_reuse:
                 with run_reuse.control(timeout=scaled(10.0)) as c_reuse:
-                    c_reuse.sim.wait_paused(timeout=scaled(30.0))
                     with self.assertRaises(ServeError):
                         run_reuse.timeline()
                     c_reuse.sim.resume()
@@ -544,11 +535,10 @@ class ServeClientTest(unittest.TestCase):
             self.assertTrue(launch.id)
             with launch.control(timeout=scaled(10.0)) as c:
                 self.assertEqual(c.run, launch.id)
-                c.sim.wait_paused(timeout=scaled(30.0))
                 self.assertFalse(tl_launch.exists())  # staged open_timeline() does not create a premature 0-byte file
                 with self.assertRaises(LaunchError):
                     launch.timeline()  # must raise LaunchError while run is still active
-                c.write_and_apply({"Engine": {"engine.throttle": 45.0}}, step=ms(40))
+                c.write(updates={"Engine": {"engine.throttle": 45.0}}, step=ms(40))
                 c.sim.resume()
             res_l = launch.wait(timeout=scaled(120.0))
             self.assertEqual(res_l["result"], "passed", res_l)
@@ -600,7 +590,7 @@ class ServeClientTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.start(stop_at=ms(200), stop_at_ms=200)
 
-            # 3. Live gRPC write_and_apply across t=0 pre-Step-0, t=0 post-Step-0, and paused t=P
+            # 3. Live gRPC write() across t=0 pre-Step-0, t=0 post-Step-0, and paused t=P
             #    using SimTime stop_at / late_tolerance_ms.
             with runner.start(
                 start_paused=True,
@@ -614,11 +604,11 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(st_running.active_run_id, run.id)
 
                 with run.control(timeout=scaled(10.0)) as c:
-                    t_hold = c.sim.wait_paused(timeout=scaled(30.0))
+                    t_hold = c.sim.time()
                     self.assertEqual((t_hold.now, t_hold.paused, t_hold.running), (ms(0), True, False))
 
-                    # Boundary A: t=0 pre-Step-0 with default at="next" and until=ms(0) -> applies at Step 0.
-                    op_pre0 = c.write_and_apply({"Engine": {"engine.throttle": 25.0}}, until=ms(0))
+                    # Boundary A: t=0 pre-Step-0 with until=ms(0) -> applies at Step 0.
+                    op_pre0 = c.write(updates={"Engine": {"engine.throttle": 25.0}}, until=ms(0))
                     self.assertTrue(op_pre0.ok)
                     self.assertEqual(op_pre0.target("Engine").applied_at, ms(0))
                     self.assertFalse(op_pre0.target("Engine").late)
@@ -627,39 +617,47 @@ class ServeClientTest(unittest.TestCase):
                     self.assertEqual((t_post0.now, t_post0.paused, t_post0.running), (ms(0), True, True))
 
                     # Boundary B: t=0 post-Step-0:
-                    # - until=ms(0) rejects before Write (would not advance past Step 0; time stays at 0 ms).
-                    with self.assertRaises(ValueError):
-                        c.write_and_apply({"Engine": {"engine.throttle": 30.0}}, until=ms(0))
+                    # - until=ms(0) rejects before Write (preflight/not-sent; time stays at 0 ms).
+                    with self.assertRaises(WriteError) as post0_err:
+                        c.write(updates={"Engine": {"engine.throttle": 30.0}}, until=ms(0))
+                    self.assertEqual((post0_err.exception.stage, post0_err.exception.outcome), ("preflight", "not-sent"))
                     self.assertEqual(c.sim.time().now, ms(0))
-                    # - Omitting at (default "next") with step=ms(10) succeeds without ns(1) offset.
-                    op_post0 = c.write_and_apply({"Engine": {"engine.throttle": 40.0}}, step=ms(10))
+                    # - step=ms(10) uses P+1 ns / reject (Owner Decision 3) and applies at 10 ms.
+                    op_post0 = c.write(updates={"Engine": {"engine.throttle": 40.0}}, step=ms(10))
                     self.assertTrue(op_post0.ok)
                     self.assertEqual(op_post0.target("Engine").applied_at, ms(10))
                     self.assertFalse(op_post0.target("Engine").late)
                     self.assertEqual(c.sim.time().now, ms(10))
 
                     # Boundary C: paused t=P (P = 10 ms):
-                    # - at=None with until=ms(30) applies at next step (20 ms) and pauses at 30 ms.
-                    op_p = c.write_and_apply({"Engine": {"engine.throttle": 55.0}}, at=None, until=ms(30))
+                    # - until=ms(30) applies at next step (20 ms) and pauses at 30 ms.
+                    op_p = c.write(updates={"Engine": {"engine.throttle": 55.0}}, until=ms(30))
                     self.assertTrue(op_p.ok)
                     self.assertEqual(op_p.target("Engine").applied_at, ms(20))
                     self.assertFalse(op_p.target("Engine").late)
                     self.assertEqual(c.sim.time().now, ms(30))
 
-                    # - Explicit SimTime at=ms(40) with until=ms(40) applies at exact 40 ms.
-                    op_exact = c.write_and_apply({"Engine": {"engine.throttle": 65.0}}, at=ms(40), until=ms(40))
+                    # - Explicit SimTime at=ms(40) via low-level submit/wait + sim.run_until applies at exact 40 ms.
+                    seq_exact = c.low.submit_write({"Engine": {"engine.throttle": 65.0}}, at=ms(40))
+                    c.low.wait(seq_exact, until="queued").raise_for_status(allow_queued=True)
+                    c.sim.run_until(ms(40))
+                    op_exact = c.low.wait(seq_exact, until="done")
                     self.assertTrue(op_exact.ok)
                     self.assertEqual(op_exact.target("Engine").applied_at, ms(40))
                     self.assertEqual(c.sim.time().now, ms(40))
 
                     # - until=ms(40) at paused t=40 ms rejects before Write (time stays at 40 ms).
-                    with self.assertRaises(ValueError):
-                        c.write_and_apply({"Engine": {"engine.throttle": 70.0}}, until=ms(40))
+                    with self.assertRaises(WriteError) as same_t_err:
+                        c.write(updates={"Engine": {"engine.throttle": 70.0}}, until=ms(40))
+                    self.assertEqual((same_t_err.exception.stage, same_t_err.exception.outcome), ("preflight", "not-sent"))
                     self.assertEqual(c.sim.time().now, ms(40))
 
-                    # - Strict timestamp at=ms(40) at paused t=40 ms still raises WriteError("late").
+                    # - Strict timestamp at=ms(40) at paused t=40 ms fails with WriteError("late") on the next step.
+                    seq_late = c.low.submit_write({"Engine": {"engine.throttle": 70.0}}, at=ms(40))
+                    c.low.wait(seq_late, until="queued").raise_for_status(allow_queued=True)
+                    c.sim.step(ms(10))
                     with self.assertRaises(WriteError) as late_p:
-                        c.write_and_apply({"Engine": {"engine.throttle": 70.0}}, at=ms(40), step=ms(10))
+                        c.low.wait(seq_late, until="done").raise_for_status()
                     self.assertEqual(late_p.exception.reason, "late")
 
                     c.sim.resume()
@@ -673,20 +671,21 @@ class ServeClientTest(unittest.TestCase):
             # Verify strict timestamp at=ms(0) still fails with WriteError("late") right at t=0 post-Step-0.
             with runner.start(start_paused=True, stop_at=ms(100), timeout=scaled(60.0)) as run_late0:
                 with run_late0.control(timeout=scaled(10.0)) as c2:
-                    c2.sim.wait_paused(timeout=scaled(30.0))
-                    c2.sim.run_until_and_wait(ms(0), timeout=scaled(30.0))
+                    c2.sim.run_until(ms(0), timeout=scaled(30.0))
                     self.assertEqual((c2.sim.time().now, c2.sim.time().running), (ms(0), True))
+                    seq_late0 = c2.low.submit_write({"Engine": {"engine.throttle": 30.0}}, at=ms(0))
+                    c2.low.wait(seq_late0, until="queued").raise_for_status(allow_queued=True)
+                    c2.sim.step(ms(10))
                     with self.assertRaises(WriteError) as late_post0:
-                        c2.write_and_apply({"Engine": {"engine.throttle": 30.0}}, at=ms(0), step=ms(10))
+                        c2.low.wait(seq_late0, until="done").raise_for_status()
                     self.assertEqual(late_post0.exception.reason, "late")
                     c2.sim.resume()
                 self.assertEqual(run_late0.wait(timeout=scaled(120.0))["result"], "passed")
 
-        # 4. Launch accepts SimTime stop_at=s(0.1) and write_and_apply at t=0 pre-Step-0 with step=ms(10).
+        # 4. Launch accepts SimTime stop_at=s(0.1) and write at t=0 pre-Step-0 with step=ms(10).
         with Launch(LAUNCH, cfg, start_paused=True, stop_at=s(0.1)) as launch:
             with launch.control(timeout=scaled(10.0)) as c:
-                c.sim.wait_paused(timeout=scaled(30.0))
-                op = c.write_and_apply({"Engine": {"engine.throttle": 35.0}}, step=ms(10))
+                op = c.write(updates={"Engine": {"engine.throttle": 35.0}}, step=ms(10))
                 self.assertTrue(op.ok)
                 self.assertEqual(op.target("Engine").applied_at, ms(0))
                 c.sim.resume()
@@ -1485,7 +1484,7 @@ class ServeClientTest(unittest.TestCase):
                         self.assertEqual(prep.sample_period, live[name].sample_period)
                         self.assertEqual(list(prep.schema), list(live[name].schema))
 
-                    t1 = c1.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                    t1 = c1.sim.step(ms(10), timeout=scaled(20.0))
                     self.assertFalse(t1.holding)
                     self.assertTrue(t1.running)
                     self.assertEqual(t1.now, ms(10))
@@ -1499,8 +1498,8 @@ class ServeClientTest(unittest.TestCase):
             with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run_ext:
                 addr = run_ext.address
                 with Control(addr, run=run_ext.id, timeout=scaled(10.0)) as external:
-                    external.sim.wait_paused(timeout=scaled(20.0))
-                    external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                    external.low.wait_paused(timeout=scaled(20.0))
+                    external.sim.step(ms(10), timeout=scaled(20.0))
                 with self.assertRaises(ControlError) as rel_err:
                     run_ext.control(timeout=scaled(10.0))
                 self.assertEqual(rel_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
@@ -1516,8 +1515,8 @@ class ServeClientTest(unittest.TestCase):
             with runner.start(request=bom_req, timeout=scaled(60.0)) as run_bom:
                 addr = run_bom.address
                 with Control(addr, run=run_bom.id, timeout=scaled(10.0)) as external:
-                    external.sim.wait_paused(timeout=scaled(20.0))
-                    external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                    external.low.wait_paused(timeout=scaled(20.0))
+                    external.sim.step(ms(10), timeout=scaled(20.0))
                 with self.assertRaises(ControlError) as bom_err:
                     run_bom.control(timeout=scaled(10.0))
                 self.assertEqual(bom_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
@@ -1617,8 +1616,8 @@ class ServeClientTest(unittest.TestCase):
                         self.assertIs(run.start_event.get("start_paused"), True)
                         addr = run.address
                         with Control(addr, run=run.id, timeout=scaled(10.0)) as external:
-                            external.sim.wait_paused(timeout=scaled(20.0))
-                            external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                            external.low.wait_paused(timeout=scaled(20.0))
+                            external.sim.step(ms(10), timeout=scaled(20.0))
                         with self.assertRaises(ControlError) as err:
                             run.control(timeout=scaled(10.0))
                         self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
@@ -1646,7 +1645,7 @@ class ServeClientTest(unittest.TestCase):
             with launch_tc.control(timeout=scaled(20.0)) as c1:
                 t0 = c1.sim.time()
                 self.assertTrue(t0.holding and t0.paused and not t0.running and t0.now == SimTime(0))
-                t1 = c1.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                t1 = c1.sim.step(ms(10), timeout=scaled(20.0))
                 self.assertFalse(t1.holding)
                 self.assertEqual(t1.now, ms(10))
             with launch_tc.control(timeout=scaled(20.0)) as c2:
@@ -1657,8 +1656,8 @@ class ServeClientTest(unittest.TestCase):
             self.assertIs(launch_rel._run.start_event.get("start_paused"), True)
             addr = launch_rel.address
             with Control(addr, run=launch_rel.id, timeout=scaled(10.0)) as external:
-                external.sim.wait_paused(timeout=scaled(20.0))
-                external.sim.step_and_wait(ms(10), timeout=scaled(20.0))
+                external.low.wait_paused(timeout=scaled(20.0))
+                external.sim.step(ms(10), timeout=scaled(20.0))
             with self.assertRaises(ControlError) as err:
                 launch_rel.control(timeout=scaled(10.0))
             self.assertEqual(err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
@@ -1729,7 +1728,7 @@ class ServeClientTest(unittest.TestCase):
                         self.assertEqual(snap0.peers["Engine"].availability.get("engine.throttle"), "active")
 
                         # Advance to 25 ms: Engine (step_ms=10) last sampled at 20 ms; Dashboard (step_ms=5) at 25 ms.
-                        t25 = c.sim.run_until_and_wait(ms(25), timeout=scaled(20.0))
+                        t25 = c.sim.run_until(ms(25), timeout=scaled(20.0))
                         self.assertEqual(t25.now, ms(25))
                         self.assertTrue(t25.paused and t25.running)
 
