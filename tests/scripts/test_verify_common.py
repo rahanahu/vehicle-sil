@@ -376,6 +376,155 @@ class VerifyCommonTest(unittest.TestCase):
                 self.assertTrue(hasattr(mod, attr), f"{filename} missing {attr}")
 
 
+class SanitizedPythonEnvTest(unittest.TestCase):
+    def test_windows_mixed_case_and_parent_immutability(self) -> None:
+        raw = {
+            "Path": r"C:\Windows\System32",
+            "PythonHome": r"C:\uv\cpython-3.13",
+            "__PyVenv_Launcher__": r"C:\uv\python3.13.exe",
+            "Virtual_Env": r"C:\other\.venv",
+            "Uv_Python": "3.12",
+            "uv_python_preference": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+            "PYTHONPATH": r"C:\repo\python",
+            "PYTHONUTF8": "1",
+            "UV_CACHE_DIR": r"C:\cache\uv",
+            "VEHICLE_SIL_PYTHON": r"C:\custom\python.exe",
+        }
+        snapshot = dict(raw)
+
+        basic = verify_common.sanitized_python_env(raw, windows=True)
+        self.assertEqual(raw, snapshot)
+        self.assertNotIn("PythonHome", basic)
+        self.assertNotIn("__PyVenv_Launcher__", basic)
+        # Non-uv boundaries keep VIRTUAL_ENV and UV_* intact.
+        for kept in ("Path", "Virtual_Env", "Uv_Python", "uv_python_preference", "UV_NO_MANAGED_PYTHON",
+                     "PYTHONPATH", "PYTHONUTF8", "UV_CACHE_DIR", "VEHICLE_SIL_PYTHON"):
+            self.assertEqual(basic.get(kept), raw[kept], kept)
+
+        isolated = verify_common.sanitized_python_env(raw, isolate_uv=True, windows=True)
+        self.assertEqual(raw, snapshot)
+        for stripped in ("PythonHome", "__PyVenv_Launcher__", "Virtual_Env", "Uv_Python",
+                         "uv_python_preference", "UV_NO_MANAGED_PYTHON"):
+            self.assertNotIn(stripped, isolated)
+        for kept in ("Path", "PYTHONPATH", "PYTHONUTF8", "UV_CACHE_DIR", "VEHICLE_SIL_PYTHON"):
+            self.assertEqual(isolated.get(kept), raw[kept], kept)
+
+    def test_default_uses_os_environ_without_mutating_it(self) -> None:
+        injected = {
+            "PYTHONHOME": "/fake/py313",
+            "__PYVENV_LAUNCHER__": "/fake/launcher",
+            "VIRTUAL_ENV": "/fake/venv",
+            "UV_PYTHON": "3.12",
+            "PYTHONPATH": "/fake/python",
+            "PYTHONUTF8": "1",
+        }
+        with mock.patch.dict(os.environ, injected, clear=False):
+            before = dict(os.environ)
+            child = verify_common.sanitized_python_env(isolate_uv=True)
+            self.assertEqual(dict(os.environ), before)
+        for key in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON"):
+            self.assertNotIn(key, child)
+        self.assertEqual(child.get("PYTHONPATH"), "/fake/python")
+        self.assertEqual(child.get("PYTHONUTF8"), "1")
+
+    def test_respect_explicit_vehicle_sil_python_preserves_pythonhome(self) -> None:
+        raw_win = {
+            "Vehicle_Sil_Python": r"C:\custom\python.exe",
+            "PythonHome": r"C:\custom\home",
+            "__PyVenv_Launcher__": r"C:\uv\shim.exe",
+            "PYTHONPATH": r"C:\repo\python",
+        }
+        res_win = verify_common.sanitized_python_env(raw_win, respect_explicit_python=True, windows=True)
+        self.assertEqual(res_win.get("PythonHome"), r"C:\custom\home")
+        self.assertEqual(res_win.get("Vehicle_Sil_Python"), r"C:\custom\python.exe")
+        self.assertNotIn("__PyVenv_Launcher__", res_win)
+        self.assertEqual(res_win.get("PYTHONPATH"), r"C:\repo\python")
+
+        # Empty / whitespace-only VEHICLE_SIL_PYTHON does NOT preserve PYTHONHOME.
+        blank = {"VEHICLE_SIL_PYTHON": "   ", "PYTHONHOME": "/stale/home"}
+        res_blank = verify_common.sanitized_python_env(blank, respect_explicit_python=True, windows=False)
+        self.assertNotIn("PYTHONHOME", res_blank)
+
+    def test_posix_does_not_leak_windows_case_folding(self) -> None:
+        raw = {
+            "PYTHONHOME": "/upper/home",
+            "pythonhome": "/lower/custom",
+            "__PYVENV_LAUNCHER__": "/upper/launcher",
+            "VIRTUAL_ENV": "/upper/venv",
+            "virtual_env": "/lower/venv",
+            "UV_PYTHON": "3.12",
+            "uv_python": "custom-lower",
+            "PYTHONPATH": "/repo/python",
+        }
+        with mock.patch.object(verify_common.os, "name", "posix"):
+            child = verify_common.sanitized_python_env(raw, isolate_uv=True)
+        for upper in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON"):
+            self.assertNotIn(upper, child)
+        for lower in ("pythonhome", "virtual_env", "uv_python", "PYTHONPATH"):
+            self.assertEqual(child.get(lower), raw[lower], lower)
+
+    def test_package_version_sync_sanitizes_uv_lock_check_env(self) -> None:
+        from _package import common as pkg_common
+        from _package import version as pkg_version
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            for rel in (
+                "CMakeLists.txt",
+                "CHANGELOG.md",
+                "gui/server/pyproject.toml",
+                "python/pyproject.toml",
+                "python/vehicle_sil_control/__init__.py",
+                "gui/server/src/vehicle_sil_gui/__init__.py",
+                "template/get_tools.py",
+                "template/CMakeLists.txt",
+                "examples/fetchcontent_consumer/CMakeLists.txt",
+                "template/README.md",
+                "template/README.ja.md",
+                "uv.lock",
+            ):
+                src = ROOT / rel
+                dst = tmp / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(src.read_bytes())
+            # Bump gui/server/pyproject.toml so sync_versions triggers `uv lock --check --offline`.
+            pyproj = tmp / "gui" / "server" / "pyproject.toml"
+            pyproj.write_text(pyproj.read_text(encoding="utf-8").replace('version = "', 'version = "0.0.', 1), encoding="utf-8")
+
+            seen_env: dict[str, str] = {}
+
+            def fake_run(cmd, cwd=None, env=None, capture_output=False, text=False):
+                seen_env.clear()
+                if env is not None:
+                    seen_env.update(env)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            polluted = {
+                "PYTHONHOME": "/polluted/3.13",
+                "__PYVENV_LAUNCHER__": "/polluted/shim",
+                "VIRTUAL_ENV": "/polluted/venv",
+                "UV_PYTHON": "3.12",
+                "UV_PYTHON_PREFERENCE": "only-system",
+                "UV_NO_MANAGED_PYTHON": "1",
+                "PYTHONUTF8": "1",
+            }
+            with (
+                mock.patch.object(pkg_common, "ROOT", tmp),
+                mock.patch.object(pkg_version.shutil, "which", return_value="/fake/uv"),
+                mock.patch.object(pkg_version.subprocess, "run", side_effect=fake_run),
+                mock.patch.dict(os.environ, polluted, clear=False),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = pkg_version.sync_versions(pkg_version.project_version(), dry_run=False)
+            self.assertEqual(rc, 0)
+            for key in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON",
+                        "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+                self.assertNotIn(key, seen_env)
+            self.assertEqual(seen_env.get("PYTHONUTF8"), "1")
+
+
 class BusyMachineTest(unittest.TestCase):
     def test_linux_matches_ninja_build_and_formats_details(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -572,6 +721,49 @@ class VerifyPythonFilteringTest(unittest.TestCase):
             self.assertEqual(self.mod.env_python(env), env / "Scripts" / "python.exe")
         with mock.patch.object(self.mod.os, "name", "posix"):
             self.assertEqual(self.mod.env_python(env), env / "bin" / "python")
+
+    def test_check_version_sanitizes_child_env_without_mutating_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            log_dir = tmp / "logs"
+            log_dir.mkdir()
+            env_dir = tmp / "envs"
+            captured_envs: list[dict[str, str]] = []
+
+            def fake_run(self_step, cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> bool:
+                captured_envs.append(dict(self_step.env if env is None else env))
+                return True
+
+            polluted = {
+                "PYTHONHOME": "/polluted/3.13",
+                "__PYVENV_LAUNCHER__": "/polluted/shim",
+                "VIRTUAL_ENV": "/polluted/venv",
+                "UV_PYTHON": "3.12",
+                "UV_PYTHON_PREFERENCE": "only-system",
+                "UV_NO_MANAGED_PYTHON": "1",
+                "PYTHONUTF8": "1",
+                "VEHICLE_SIL_PYTHON": "/custom/python",
+            }
+            with (
+                mock.patch.dict(os.environ, polluted, clear=False),
+                mock.patch.object(self.mod, "LOG_DIR", log_dir),
+                mock.patch.object(self.mod, "ENV_DIR", env_dir),
+                mock.patch.object(self.mod.Step, "run", fake_run),
+            ):
+                before = dict(os.environ)
+                ok, text, _lines, _log = self.mod.check_version(
+                    "/fake/uv", "3.14", "t", ["scripts/verify.py"], lowest=False, selected=["syntax"]
+                )
+                self.assertEqual(dict(os.environ), before)
+            self.assertTrue(ok, text)
+            self.assertGreaterEqual(len(captured_envs), 2)
+            for child_env in captured_envs:
+                for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON",
+                                 "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+                    self.assertNotIn(stripped, child_env)
+                self.assertEqual(child_env.get("PYTHONUTF8"), "1")
+                self.assertEqual(child_env.get("VEHICLE_SIL_PYTHON"), "/custom/python")
+                self.assertEqual(child_env.get("PYTHONPATH"), str(ROOT / "python"))
 
 
 if __name__ == "__main__":

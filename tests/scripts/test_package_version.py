@@ -135,7 +135,7 @@ class PackageVersionSyncTest(unittest.TestCase):
             if p["name"] not in ("vehicle-sil-dev", "vehicle-sil-gui", "vehicle-sil-control")
         )
 
-        def fake_uv_run(cmd, cwd=None, capture_output=False, text=False):
+        def fake_uv_run(cmd, cwd=None, env=None, capture_output=False, text=False):
             self.assertEqual(Path(cmd[0]).name, "uv")
             self.assertEqual(cmd[1:], ["lock", "--check", "--offline"])
             self.assertEqual(Path(cwd), tree)
@@ -235,7 +235,7 @@ class PackageVersionSyncTest(unittest.TestCase):
         tracked = (*self.VERSION_FILES, "uv.lock")
         before = {rel: (tree / rel).read_bytes() for rel in tracked}
 
-        def failing_uv(cmd, cwd=None, capture_output=False, text=False):
+        def failing_uv(cmd, cwd=None, env=None, capture_output=False, text=False):
             self.assertEqual(cmd[1:], ["lock", "--check", "--offline"])
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated offline failure")
 
@@ -262,7 +262,7 @@ class PackageVersionSyncTest(unittest.TestCase):
         tracked = (*self.VERSION_FILES, "uv.lock")
         before = {rel: (tree / rel).read_bytes() for rel in tracked}
 
-        def corrupting_uv(cmd, cwd=None, capture_output=False, text=False):
+        def corrupting_uv(cmd, cwd=None, env=None, capture_output=False, text=False):
             lock_file = Path(cwd) / "uv.lock"
             tampered, count = re.subn(
                 r'(?m)^(name = "vehicle-sil-gui"\r?\nversion = ")[^"]*(")',
@@ -298,7 +298,7 @@ class PackageVersionSyncTest(unittest.TestCase):
         fail_path = tree / fail_rel
         orig_write_bytes = Path.write_bytes
 
-        def failing_uv(cmd, cwd=None, capture_output=False, text=False):
+        def failing_uv(cmd, cwd=None, env=None, capture_output=False, text=False):
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated offline failure")
 
         def guarded_write_bytes(self_path: Path, data: bytes) -> int:

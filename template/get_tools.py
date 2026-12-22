@@ -224,6 +224,28 @@ def fetch(args: argparse.Namespace) -> int:
     return 0
 
 
+_SHIM_MARKER = ".vehicle-sil-shim"
+_PYTHON_ENV_STRIP = frozenset({"PYTHONHOME", "__PYVENV_LAUNCHER__"})
+_UV_ENV_STRIP = frozenset({"VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"})
+_MKLINK_INVOCATION_ERRORS = (
+    "invalid switch",
+    "syntax of the command is incorrect",
+    "cannot find the path specified",
+    "cannot create a file when that file already exists",
+)
+
+
+def _child_env(*, isolate_uv: bool = False) -> dict[str, str]:
+    """Return a copy of os.environ safe for spawning uv or a dedicated venv Python."""
+    strip = set(_PYTHON_ENV_STRIP)
+    if isolate_uv:
+        strip.update(_UV_ENV_STRIP)
+    if os.name == "nt":
+        strip_upper = {name.upper() for name in strip}
+        return {k: v for k, v in os.environ.items() if k.upper() not in strip_upper}
+    return {k: v for k, v in os.environ.items() if k not in strip}
+
+
 def _is_windows_reparse(path: Path) -> bool:
     try:
         st = path.lstat()
@@ -233,22 +255,102 @@ def _is_windows_reparse(path: Path) -> bool:
     return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    return path.is_symlink() or _is_windows_reparse(path)
+
+
+def _is_managed_shim_dir(path: Path) -> bool:
+    """Return True only when `path` is a regular directory created by _write_windows_shim()."""
+    if _is_link_or_reparse(path) or not path.is_dir():
+        return False
+    marker = path / _SHIM_MARKER
+    if not _is_link_or_reparse(marker) and marker.is_file():
+        return True
+    # Recognize legacy shims created before _SHIM_MARKER existed without risking user directories.
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    names = {entry.name for entry in entries}
+    if not names or not names.issubset({"VERSION", "bin"}) or "bin" not in names:
+        return False
+    version_entry = path / "VERSION"
+    if version_entry.exists() and (_is_link_or_reparse(version_entry) or not version_entry.is_file()):
+        return False
+    bin_dir = path / "bin"
+    if _is_link_or_reparse(bin_dir) or not bin_dir.is_dir():
+        return False
+    try:
+        bin_entries = list(bin_dir.iterdir())
+    except OSError:
+        return False
+    if not bin_entries:
+        return False
+    for entry in bin_entries:
+        if _is_link_or_reparse(entry) or not entry.is_file():
+            return False
+        try:
+            text = entry.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        if "..\\..\\vehicle-sil-tools-" not in text and "../../vehicle-sil-tools-" not in text:
+            return False
+    return True
+
+
+def _win_abs_path(path: Path) -> str:
+    """Convert `path` to a Windows absolute path using backslashes even under MSYS2 (os.sep == '/')."""
+    raw = os.path.abspath(os.fspath(path)).replace("/", "\\")
+    if raw.startswith("\\\\?\\") and not raw.startswith("\\\\?\\UNC\\"):
+        raw = raw[4:]
+    return raw
+
+
+def _link_points_to_target(current: Path, target: Path) -> bool:
+    if not _is_link_or_reparse(current) or not target.exists():
+        return False
+    try:
+        return os.path.samefile(current, target)
+    except OSError:
+        pass
+    try:
+        cur_resolved = os.path.normcase(_win_abs_path(current.resolve()))
+        tgt_resolved = os.path.normcase(_win_abs_path(target.resolve()))
+        return cur_resolved == tgt_resolved
+    except OSError:
+        return False
+
+
+def _is_mklink_invocation_error(detail: str) -> bool:
+    low = detail.lower()
+    return any(marker in low for marker in _MKLINK_INVOCATION_ERRORS)
+
+
 def _non_empty_path(raw: str) -> Path:
     if not raw.strip():
         raise argparse.ArgumentTypeError("path must not be empty")
     return Path(raw)
 
 
+def _remove_link_only(path: Path) -> None:
+    try:
+        os.rmdir(path)
+    except OSError as exc:
+        if sys.platform == "win32" and isinstance(exc, PermissionError):
+            raise
+        path.unlink()
+
+
 def _remove_existing_current(current: Path) -> None:
-    if current.is_symlink() or _is_windows_reparse(current):
-        try:
-            os.rmdir(current)
-        except OSError as exc:
-            if sys.platform == "win32" and isinstance(exc, PermissionError):
-                raise
-            current.unlink()
+    if _is_link_or_reparse(current):
+        _remove_link_only(current)
     elif current.exists():
         if current.is_dir():
+            if not _is_managed_shim_dir(current):
+                raise Failure(
+                    f"{current} is a regular directory not managed by get_tools.py: "
+                    "inspect and move or remove it before running get_tools.py again"
+                )
             shutil.rmtree(current)
         else:
             current.unlink()
@@ -257,38 +359,55 @@ def _remove_existing_current(current: Path) -> None:
 def _write_windows_shim(target: Path, current: Path) -> None:
     bin_dir = current / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
+    (current / _SHIM_MARKER).write_text(f"{target.name}\n", encoding="utf-8", newline="\n")
     version_file = target / "VERSION"
     version_text = version_file.read_text(encoding="utf-8") if version_file.is_file() else f"{VERSION}\n"
     (current / "VERSION").write_text(version_text, encoding="utf-8", newline="\n")
     src_bin = target / "bin"
     if not src_bin.is_dir():
         return
+    existing_names = {p.name for p in src_bin.iterdir() if p.is_file()}
     for item in sorted(src_bin.iterdir()):
         if not item.is_file():
             continue
         suffix = item.suffix.lower()
         if suffix == ".exe":
             (bin_dir / f"{item.stem}.cmd").write_text(
-                f'@echo off\r\n"%~dp0..\\..\\{target.name}\\bin\\{item.name}" %*\r\n',
+                f'@echo off\r\n"%~dp0..\\..\\{target.name}\\bin\\{item.name}" %*\r\nexit /b %ERRORLEVEL%\r\n',
                 encoding="ascii",
                 newline="",
             )
+            if item.stem not in existing_names:
+                posix_wrapper = bin_dir / item.stem
+                posix_wrapper.write_text(
+                    f'#!/bin/sh\nexec "$(dirname -- "$0")/../../{target.name}/bin/{item.name}" "$@"\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                posix_wrapper.chmod(0o755)
         elif suffix == ".cmd":
             (bin_dir / item.name).write_text(
-                f'@echo off\r\ncall "%~dp0..\\..\\{target.name}\\bin\\{item.name}" %*\r\n',
+                f'@echo off\r\ncall "%~dp0..\\..\\{target.name}\\bin\\{item.name}" %*\r\nexit /b %ERRORLEVEL%\r\n',
                 encoding="ascii",
                 newline="",
             )
         elif not suffix:
-            (bin_dir / item.name).write_text(
+            posix_wrapper = bin_dir / item.name
+            posix_wrapper.write_text(
                 f'#!/bin/sh\nexec "$(dirname -- "$0")/../../{target.name}/bin/{item.name}" "$@"\n',
                 encoding="utf-8",
                 newline="\n",
             )
+            posix_wrapper.chmod(0o755)
 
 
 def _update_posix_current(tools_dir: Path, target: Path, current: Path) -> bool:
     if current.is_dir() and not current.is_symlink():
+        if not _is_managed_shim_dir(current):
+            raise Failure(
+                f"{current} is a regular directory not managed by get_tools.py: "
+                "inspect and move or remove it before running get_tools.py again"
+            )
         shutil.rmtree(current)
     work = Path(tempfile.mkdtemp(prefix=".get-tools-current-", dir=tools_dir))
     try:
@@ -300,27 +419,123 @@ def _update_posix_current(tools_dir: Path, target: Path, current: Path) -> bool:
     return True
 
 
-def _update_windows_current(target: Path, current: Path) -> bool:
-    _remove_existing_current(current)
+def _create_windows_link(target: Path, dst: Path) -> tuple[bool, str]:
+    """Create a directory symlink or NTFS junction at `dst` pointing to `target`."""
     try:
-        os.symlink(target.name, current, target_is_directory=True)
-        return True
+        os.symlink(target.name, dst, target_is_directory=True)
+        return True, ""
     except OSError:
         pass
+    link_win = _win_abs_path(dst)
+    target_win = _win_abs_path(target.resolve())
+    mklink_env = dict(os.environ)
+    mklink_env["MSYS2_ARG_CONV_EXCL"] = "*"
     try:
         subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(current), str(target.resolve())],
+            ["cmd", "/c", "mklink", "/J", link_win, target_win],
             check=True,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=mklink_env,
         )
+        return True, ""
+    except subprocess.CalledProcessError as exc:
+        detail = "\n".join(part.strip() for part in (exc.stderr or "", exc.stdout or "") if part and part.strip())
+        return False, detail or f"exit code {exc.returncode}"
+    except OSError as exc:
+        return False, str(exc)
+
+
+def _unique_sibling_path(parent: Path, prefix: str) -> Path:
+    parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    for idx in range(1000):
+        candidate = parent / f"{prefix}{pid}-{idx}"
+        if not candidate.exists() and not _is_link_or_reparse(candidate):
+            return candidate
+    raise Failure(f"cannot allocate temporary path under {parent}")
+
+
+def _swap_in_windows_current(staged: Path, current: Path) -> None:
+    """Replace `current` with `staged`, rolling back to the old `current` if swap fails."""
+    backup: Path | None = None
+    if _is_link_or_reparse(current) or current.exists():
+        backup = _unique_sibling_path(current.parent, ".get-tools-current-old-")
+        try:
+            os.rename(current, backup)
+        except OSError as exc:
+            _remove_existing_current(staged)
+            raise Failure(f"cannot replace {current}: {exc.strerror or exc}") from None
+    try:
+        os.rename(staged, current)
+    except OSError as exc:
+        if backup is not None and (_is_link_or_reparse(backup) or backup.exists()):
+            try:
+                os.rename(backup, current)
+            except OSError:
+                pass
+        if _is_link_or_reparse(staged) or staged.exists():
+            try:
+                _remove_existing_current(staged)
+            except OSError:
+                pass
+        raise Failure(f"cannot activate {current}: {exc.strerror or exc}") from None
+    if backup is not None and (_is_link_or_reparse(backup) or backup.exists()):
+        _remove_existing_current(backup)
+
+
+def _update_windows_current(target: Path, current: Path) -> bool:
+    if not target.is_dir():
+        raise Failure(f"cannot update {current}: target directory {target} does not exist")
+    if _link_points_to_target(current, target):
         return True
-    except (OSError, subprocess.CalledProcessError):
-        _remove_existing_current(current)
-        _write_windows_shim(target, current)
+    had_existing_link = _is_link_or_reparse(current)
+    had_existing_entry = had_existing_link or current.exists()
+    if had_existing_entry and not had_existing_link and current.is_dir() and not _is_managed_shim_dir(current):
+        raise Failure(
+            f"{current} is a regular directory not managed by get_tools.py: "
+            "inspect and move or remove it before running get_tools.py again"
+        )
+    if not had_existing_entry:
+        ok, detail = _create_windows_link(target, current)
+        if ok:
+            return True
+        if _is_link_or_reparse(current) or current.exists():
+            _remove_existing_current(current)
+        if _is_mklink_invocation_error(detail):
+            raise Failure(f"cannot create link {current} -> {target.name}: mklink /J failed ({detail})")
+        staged_shim = _unique_sibling_path(current.parent, ".get-tools-shim-new-")
+        try:
+            _write_windows_shim(target, staged_shim)
+            _swap_in_windows_current(staged_shim, current)
+        except Exception:
+            if staged_shim.exists():
+                shutil.rmtree(staged_shim, ignore_errors=True)
+            raise
         return False
+
+    staged_link = _unique_sibling_path(current.parent, ".get-tools-current-new-")
+    ok, detail = _create_windows_link(target, staged_link)
+    if ok:
+        _swap_in_windows_current(staged_link, current)
+        return True
+    if _is_link_or_reparse(staged_link) or staged_link.exists():
+        _remove_existing_current(staged_link)
+    if had_existing_link or _is_mklink_invocation_error(detail):
+        raise Failure(
+            f"cannot switch {current} to {target.name}: mklink /J failed ({detail}); existing {current} was left intact"
+        )
+    staged_shim = _unique_sibling_path(current.parent, ".get-tools-shim-new-")
+    try:
+        _write_windows_shim(target, staged_shim)
+        _swap_in_windows_current(staged_shim, current)
+    except Exception:
+        if staged_shim.exists():
+            shutil.rmtree(staged_shim, ignore_errors=True)
+        raise
+    return False
 
 
 def update_current_pointer(tools_dir: Path, target: Path) -> tuple[Path, bool]:
@@ -331,9 +546,9 @@ def update_current_pointer(tools_dir: Path, target: Path) -> tuple[Path, bool]:
     return current, _update_posix_current(tools_dir, target, current)
 
 
-def _run_checked(cmd: list[str], what: str) -> subprocess.CompletedProcess[str]:
+def _run_checked(cmd: list[str], what: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as e:
         raise Failure(f"{what} failed ({e})") from None
     if p.returncode != 0:
@@ -364,10 +579,12 @@ def setup_venv(venv_dir: Path, python_dir: Path) -> None:
                       "(the tools archive does not contain python/requirements-control.txt)")
     uv = shutil.which("uv")
     if uv:
+        uv_env = _child_env(isolate_uv=True)
         uv_managed = ["--managed-python"] if sys.platform == "win32" else []
         _run_checked(
             [uv, "venv", "--no-project", "--allow-existing", *uv_managed, "--python", ">=3.11,<3.15", str(venv_dir)],
             "uv venv",
+            env=uv_env,
         )
         venv_python = _find_venv_python(venv_dir)
         if venv_python is None:
@@ -375,6 +592,7 @@ def setup_venv(venv_dir: Path, python_dir: Path) -> None:
         _run_checked(
             [uv, "pip", "install", "--python", str(venv_python), "--no-build", "--require-hashes", "-r", str(req_file)],
             "uv pip install",
+            env=uv_env,
         )
     else:
         if sys.version_info < (3, 11):
@@ -387,10 +605,12 @@ def setup_venv(venv_dir: Path, python_dir: Path) -> None:
         _run_checked(
             [str(venv_python), "-m", "pip", "install", "--require-hashes", "-r", str(req_file)],
             "pip install",
+            env=_child_env(),
         )
     p = _run_checked(
         [str(venv_python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
         "query venv site-packages",
+        env=_child_env(),
     )
     site_packages = Path(p.stdout.strip())
     if not site_packages.is_dir():
@@ -446,7 +666,7 @@ def report(target: Path, plat: str, what: str, *, current: Path | None = None, c
         print("get_tools: put their bin directory on PATH, in each new shell:")
         print(f"  export PATH=\"{bin_dir}:$PATH\"")
         print("get_tools: for the Python client and offline timeline CLI, also add python/ to PYTHONPATH:")
-        print(f'  export PYTHONPATH="{python_dir}${{PYTHONPATH:+:$PYTHONPATH}}"')
+        print(f'  export PYTHONPATH="{python_dir.as_posix()}${{PYTHONPATH:+:$PYTHONPATH}}"')
     elif os.environ.get("MSYSTEM"):  # run from an MSYS2 shell (MSYS2 sets MSYSTEM, e.g. UCRT64)
         print("get_tools: put their bin directory on PATH, in each new MSYS2 shell:")
         print(f"  export PATH=\"$(cygpath -u '{bin_dir}'):$PATH\"")

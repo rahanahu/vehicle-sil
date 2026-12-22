@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NoReturn
 
@@ -19,6 +20,44 @@ LOG_DIR = ROOT / "build" / "logs"
 LINE_CHARS = 300
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 TAG_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
+_PYTHON_ENV_STRIP = frozenset({"PYTHONHOME", "__PYVENV_LAUNCHER__"})
+_UV_ENV_STRIP = frozenset({"VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"})
+_EXPLICIT_PYTHON_ENV = "VEHICLE_SIL_PYTHON"
+
+
+def _has_env_value(env: Mapping[str, str], name: str, *, windows: bool) -> bool:
+    if windows:
+        target = name.upper()
+        return any(k.upper() == target and bool(v.strip()) for k, v in env.items())
+    return bool(env.get(name, "").strip())
+
+
+def sanitized_python_env(
+    base: Mapping[str, str] | None = None,
+    *,
+    isolate_uv: bool = False,
+    respect_explicit_python: bool = False,
+    windows: bool | None = None,
+) -> dict[str, str]:
+    """Return a child environment copy safe for spawning another Python or uv process.
+
+    Never mutates `os.environ` or `base`. Removes inherited `PYTHONHOME` and `__PYVENV_LAUNCHER__`
+    (case-insensitively on Windows, exact-case on POSIX), plus `VIRTUAL_ENV`, `UV_PYTHON`,
+    `UV_PYTHON_PREFERENCE`, and `UV_NO_MANAGED_PYTHON` when `isolate_uv=True`. When
+    `respect_explicit_python=True` and `VEHICLE_SIL_PYTHON` is non-empty, `PYTHONHOME` is preserved
+    for that explicit interpreter. Preserves `PYTHONPATH`, `PYTHONUTF8`, and `VEHICLE_SIL_PYTHON`.
+    """
+    source = os.environ if base is None else base
+    is_windows = (os.name == "nt") if windows is None else windows
+    strip = set(_PYTHON_ENV_STRIP)
+    if respect_explicit_python and _has_env_value(source, _EXPLICIT_PYTHON_ENV, windows=is_windows):
+        strip.discard("PYTHONHOME")
+    if isolate_uv:
+        strip.update(_UV_ENV_STRIP)
+    if is_windows:
+        strip_upper = {name.upper() for name in strip}
+        return {k: v for k, v in source.items() if k.upper() not in strip_upper}
+    return {k: v for k, v in source.items() if k not in strip}
 
 
 def reconfigure_stdio(*, encoding: str | None = None, stderr: bool = False) -> None:

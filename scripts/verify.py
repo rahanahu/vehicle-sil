@@ -397,7 +397,8 @@ def run_step(cmd: list[str], log: Path) -> tuple[int, float]:
     with open(log, "w", encoding="utf-8", errors="replace") as f:
         f.write("$ " + " ".join(cmd) + "\n")
         f.flush()
-        code = subprocess.run(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+        code = subprocess.run(cmd, cwd=ROOT, env=verify_common.sanitized_python_env(), stdout=f,
+                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
     return code, time.monotonic() - start
 
 

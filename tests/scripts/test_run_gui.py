@@ -527,13 +527,72 @@ def test_features_of(root: Path) -> None:
     check(rc_nt == 0 and popen_called == [True], f"os.name=='nt' spawns via Popen ({rc_nt}, {popen_called})")
 
 
+def test_child_env_sanitized_without_mutating_parent(root: Path) -> None:
+    """run-gui.py strips conflicting Python/uv vars in child env only, preserving PYTHONPATH/PYTHONUTF8."""
+    web(root)
+    build(root, "windows-mingw-control")
+    seen_env: dict[str, str] = {}
+
+    class Server:
+        def __init__(self, command, env):
+            seen_env.clear()
+            seen_env.update(env)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def wait(self):
+            return 0
+
+    def execve(path, argv, env):
+        seen_env.clear()
+        seen_env.update(env)
+
+    polluted = {
+        "PYTHONHOME": "/polluted/py313",
+        "__PYVENV_LAUNCHER__": "/polluted/shim",
+        "VIRTUAL_ENV": "/polluted/other-venv",
+        "UV_PYTHON": "3.12",
+        "UV_PYTHON_PREFERENCE": "only-system",
+        "UV_NO_MANAGED_PYTHON": "1",
+        "PYTHONPATH": "/keep/pythonpath",
+        "PYTHONUTF8": "1",
+        "UV_CACHE_DIR": "/keep/uv-cache",
+    }
+    saved = {k: os.environ.get(k) for k in polluted}
+    os.environ.update(polluted)
+    before = dict(os.environ)
+    popen, run_gui.subprocess.Popen = run_gui.subprocess.Popen, Server
+    real_execve, run_gui.os.execve = run_gui.os.execve, execve
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            run_gui.main([], root, probe=lambda launcher: GOOD_VERSION, uv=lambda: "/bin/uv")
+        check(dict(os.environ) == before, "run-gui.py must not mutate parent os.environ")
+    finally:
+        run_gui.subprocess.Popen, run_gui.os.execve = popen, real_execve
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON",
+                     "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+        check(stripped not in seen_env, f"run-gui.py child env strips {stripped}")
+    for kept in ("PYTHONPATH", "PYTHONUTF8", "UV_CACHE_DIR"):
+        check(seen_env.get(kept) == polluted[kept], f"run-gui.py child env keeps {kept} ({seen_env.get(kept)!r})")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         for test in (test_takes_the_newest_launcher_with_the_control_server,
                      test_skips_newer_incompatible_version_and_missing_features_and_dangling_symlinks,
                      test_nothing_built, test_no_control_server,
                      test_example_not_built, test_everything_missing_is_said_at_once, test_windows_launcher_without_exe,
-                     test_command_line, test_bridges_of_the_build_go_on_path, test_features_of):
+                     test_command_line, test_bridges_of_the_build_go_on_path, test_features_of,
+                     test_child_env_sanitized_without_mutating_parent):
             d = Path(tmp).resolve() / test.__name__
             d.mkdir()
             test(d)
