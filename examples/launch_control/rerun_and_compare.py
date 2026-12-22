@@ -483,13 +483,13 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--signature-var", action="append", default=[], help="diagnostic variable for failure signature")
     parser.add_argument("--original-result", choices=("passed", "failed", "error"), default=None)
     parser.add_argument("--rerun-result", choices=("passed", "failed", "error"), default=None)
-    parser.add_argument("--original-sample-proof", default=None)
-    parser.add_argument("--original-run-id", default=None)
-    parser.add_argument("--original-peer", default=None)
-    parser.add_argument("--rerun-sample-proof", default=None)
-    parser.add_argument("--rerun-run-id", default=None)
-    parser.add_argument("--rerun-peer", default=None)
-    parser.add_argument("--expected-sample-time-ns", type=int, default=None)
+    parser.add_argument("--original-sample-proof", default=None, help="original sample proof JSON (saved-timeline comparison only; not allowed with --report)")
+    parser.add_argument("--original-run-id", default=None, help="expected original run ID (saved-timeline comparison only; not allowed with --report)")
+    parser.add_argument("--original-peer", default=None, help="expected original peer name (saved-timeline comparison only; not allowed with --report)")
+    parser.add_argument("--rerun-sample-proof", default=None, help="rerun sample proof JSON (saved-timeline comparison only; not allowed with --report)")
+    parser.add_argument("--rerun-run-id", default=None, help="expected rerun run ID (saved-timeline comparison only; not allowed with --report)")
+    parser.add_argument("--rerun-peer", default=None, help="expected rerun peer name (saved-timeline comparison only; not allowed with --report)")
+    parser.add_argument("--expected-sample-time-ns", type=int, default=None, help="expected sample timestamp in ns (saved-timeline comparison only; not allowed with --report)")
     parser.add_argument("--no-exclude-wall-clock", action="store_true", default=False)
     parser.add_argument("--json", action="store_true", default=False)
     return parser.parse_args(argv)
@@ -500,15 +500,32 @@ def _validate_cli_mode(args: argparse.Namespace) -> str | None:
         return "specify --report (with --launch and --out) and/or both --compare-original and --compare-rerun"
     if args.report is not None and args.compare_rerun is not None:
         return "--compare-rerun cannot be combined with --report (the rerun timeline is written under --out)"
+    if args.report is not None:
+        proof_flags = [
+            flag
+            for flag, present in (
+                ("--original-sample-proof", args.original_sample_proof is not None),
+                ("--original-run-id", args.original_run_id is not None),
+                ("--original-peer", args.original_peer is not None),
+                ("--rerun-sample-proof", args.rerun_sample_proof is not None),
+                ("--rerun-run-id", args.rerun_run_id is not None),
+                ("--rerun-peer", args.rerun_peer is not None),
+                ("--expected-sample-time-ns", args.expected_sample_time_ns is not None),
+            )
+            if present
+        ]
+        if proof_flags:
+            return (
+                f"{', '.join(proof_flags)} cannot be combined with --report "
+                "(pre-generated sample proofs cannot validate a new rerun; capture proof during the run via A6 "
+                "and compare saved timelines with --compare-original and --compare-rerun)"
+            )
     if args.compare_original is None:
         unsupported = [
             flag
             for flag, present in (
                 ("--original-result", args.original_result is not None),
                 ("--rerun-result", args.rerun_result is not None),
-                ("--original-sample-proof", args.original_sample_proof is not None),
-                ("--original-run-id", args.original_run_id is not None),
-                ("--original-peer", args.original_peer is not None),
                 ("--signature-var", bool(args.signature_var)),
             )
             if present
@@ -532,24 +549,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     effective_required = obs_cfg["required"]
-    has_rerun_proof = any(
-        x is not None
-        for x in (args.rerun_sample_proof, args.rerun_run_id, args.rerun_peer, args.expected_sample_time_ns)
-    )
-    if args.compare_original is None and not effective_required:
-        if obs_cfg["has_time_flags"]:
-            msg = "--check-at-ms / --from-ms / --to-ms require at least one observation variable (--require-var, --require-active-var, --min-samples, or --expect)"
-            return _emit_output({"ok": False, "verdict": "INCONCLUSIVE", "note": msg}, as_json=args.json, text=f"error: {msg}", err=True)
-        if has_rerun_proof:
-            msg = "--rerun-sample-proof / --rerun-run-id / --rerun-peer / --expected-sample-time-ns require at least one observation variable (--require-var, --require-active-var, --min-samples, or --expect)"
-            return _emit_output({"ok": False, "verdict": "INCONCLUSIVE", "note": msg}, as_json=args.json, text=f"error: {msg}", err=True)
+    if args.compare_original is None and not effective_required and obs_cfg["has_time_flags"]:
+        msg = "--check-at-ms / --from-ms / --to-ms require at least one observation variable (--require-var, --require-active-var, --min-samples, or --expect)"
+        return _emit_output({"ok": False, "verdict": "INCONCLUSIVE", "note": msg}, as_json=args.json, text=f"error: {msg}", err=True)
 
-    try:
-        orig_proof = _load_optional_json(args.original_sample_proof)
-        rerun_proof = _load_optional_json(args.rerun_sample_proof)
-    except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+    orig_proof = None
+    rerun_proof = None
+    if args.report is None:
+        try:
+            orig_proof = _load_optional_json(args.original_sample_proof)
+            rerun_proof = _load_optional_json(args.rerun_sample_proof)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     output_payload: dict[str, Any] = {}
     rerun_timeline_path = pathlib.Path(args.compare_rerun) if args.compare_rerun is not None else None
@@ -618,36 +630,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_payload.update(comparison=comp, ok=comp["ok"], verdict=comp["verdict"])
         return _emit_output(output_payload, as_json=args.json, text=f"{comp['verdict']}: {comp['note']}")
 
-    # Rerun-only mode: verify observations and/or strict rerun proof, prioritizing ERROR > INCONCLUSIVE.
+    # Rerun-only mode: verify observations, prioritizing ERROR > INCONCLUSIVE.
     obs: dict[str, Any] | None = None
-    proof_ok = True
-    if effective_required or has_rerun_proof:
+    if effective_required:
         try:
             with Timeline.load(rerun_timeline_path) as tl:
-                if effective_required:
-                    obs = verify_timeline_observations(
-                        tl, effective_required, check_at_ms=obs_cfg["check_at_ms"] or None,
-                        from_ms=obs_cfg["from_ms"], to_ms=obs_cfg["to_ms"],
-                        require_active=obs_cfg["require_active"], min_samples=obs_cfg["min_samples"] or None,
-                        expectations=obs_cfg["expectations"],
-                    )
-                    output_payload["observations"] = obs
-                if has_rerun_proof:
-                    proof_chk = _verify_single_sample_proof(
-                        rerun_proof, timeline=tl, required_proof_vars=effective_required,
-                        expected_run=args.rerun_run_id, expected_peer=args.rerun_peer,
-                        expected_time_ns=args.expected_sample_time_ns, expectations=obs_cfg["expectations"],
-                        expects_pass=rerun_ok and (obs is None or obs["expectations_met"]), atol=1e-9,
-                    )
-                    output_payload["sample_proofs"] = {"rerun": proof_chk}
-                    proof_ok = proof_chk["ok"]
+                obs = verify_timeline_observations(
+                    tl, effective_required, check_at_ms=obs_cfg["check_at_ms"] or None,
+                    from_ms=obs_cfg["from_ms"], to_ms=obs_cfg["to_ms"],
+                    require_active=obs_cfg["require_active"], min_samples=obs_cfg["min_samples"] or None,
+                    expectations=obs_cfg["expectations"],
+                )
+                output_payload["observations"] = obs
         except (TimelineError, OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
 
     if derived_rerun_result == "error":
         ok, verdict = False, "ERROR"
-    elif (obs is not None and not obs["observable"]) or not proof_ok:
+    elif obs is not None and not obs["observable"]:
         ok, verdict = False, "INCONCLUSIVE"
     elif rerun_ok and (obs is None or obs["expectations_met"]):
         ok, verdict = True, "PASS"

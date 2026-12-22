@@ -2539,7 +2539,7 @@ class PR853ReviewFixesRegressionTest(unittest.TestCase):
             self.assertEqual(p_plain.returncode, 0, p_plain.stdout + p_plain.stderr)
             self.assertEqual(json.loads(p_plain.stdout)["verdict"], "PASS")
 
-    def test_bugs_d1_d2_rerun_only_proof_and_unsupported_flag_rejection(self) -> None:
+    def test_bugs_d1_d2_report_rejects_sample_proofs_and_unsupported_flags(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vsil_c2_d12_") as tmp:
             tmp_dir = pathlib.Path(tmp)
             launcher = _make_mock_launcher(tmp_dir, "mock_run_launcher", _MOCK_RUN_LAUNCHER_BODY)
@@ -2556,6 +2556,12 @@ class PR853ReviewFixesRegressionTest(unittest.TestCase):
             env["MOCK_RUN_LOG"] = str(run_log)
             env["MOCK_RUN_STATUS"] = "passed"
 
+            orig_tl = _make_hydraulic_timeline(tmp_dir / "orig.timeline.json", pressure=160.0, scenario_status="passed")
+            orig_proof = tmp_dir / "orig_proof.json"
+            orig_proof.write_text(json.dumps({
+                "run": "run-1", "peer": "Hydraulic", "incarnation": "i1",
+                "connection_id": 1, "sequence": 10, "time_ns": 100_000_000, "values": {"pressure": 160.0},
+            }), encoding="utf-8")
             good_proof = tmp_dir / "good_proof.json"
             good_proof.write_text(json.dumps({
                 "run": "run-2", "peer": "Hydraulic", "incarnation": "i2",
@@ -2566,63 +2572,117 @@ class PR853ReviewFixesRegressionTest(unittest.TestCase):
                 "run": "wrong-run", "peer": "Engine", "incarnation": "i2",
                 "connection_id": 0, "sequence": 0, "time_ns": 50_000_000, "values": {},
             }), encoding="utf-8")
+            dummy_tl = tmp_dir / "other.timeline.json"
+            dummy_tl.write_text("{}", encoding="utf-8")
 
-            # (D1) Rerun-only with bad proof -> INCONCLUSIVE (exit 1).
-            p_bad = subprocess.run(
+            report_bytes_before = report_path.read_bytes()
+            proof_bytes_before = {p: p.read_bytes() for p in (orig_proof, good_proof, bad_proof)}
+            obs_flags = ["--require-var", "Hydraulic.pressure", "--check-at-ms", "100"]
+            all_rerun_proof_flags = [
+                "--rerun-sample-proof", str(good_proof), "--rerun-run-id", "run-2",
+                "--rerun-peer", "Hydraulic", "--expected-sample-time-ns", "100000000",
+            ]
+            all_orig_proof_flags = [
+                "--original-sample-proof", str(orig_proof), "--original-run-id", "run-1",
+                "--original-peer", "Hydraulic",
+            ]
+
+            rejected_cases = [
+                # Each of the 7 strict sample-proof options individually with --report.
+                ("indiv_orig_proof", ["--original-sample-proof", str(orig_proof)]),
+                ("indiv_orig_run_id", ["--original-run-id", "run-1"]),
+                ("indiv_orig_peer", ["--original-peer", "Hydraulic"]),
+                ("indiv_rerun_proof", ["--rerun-sample-proof", str(good_proof)]),
+                ("indiv_rerun_run_id", ["--rerun-run-id", "run-2"]),
+                ("indiv_rerun_peer", ["--rerun-peer", "Hydraulic"]),
+                ("indiv_exp_time_ns", ["--expected-sample-time-ns", "100000000"]),
+                # New rerun (--report) + pre-generated sample proof (even with --require-var / --expect / bad path).
+                ("report_plus_rerun_proof", [*obs_flags, *all_rerun_proof_flags, "--json"]),
+                ("report_plus_expect_and_proof", ["--expect", "Hydraulic.pressure>=150", *all_rerun_proof_flags, "--json"]),
+                ("report_plus_missing_proof_file", [*obs_flags, "--rerun-sample-proof", str(tmp_dir / "missing.json")]),
+                # New rerun + compare (--report + --compare-original) + sample proofs.
+                ("report_compare_plus_proofs", ["--compare-original", str(orig_tl), *obs_flags, *all_orig_proof_flags, *all_rerun_proof_flags, "--json"]),
+                ("report_compare_plus_orig_proof", ["--compare-original", str(orig_tl), *obs_flags, "--original-sample-proof", str(orig_proof)]),
+                ("report_compare_plus_rerun_proof", ["--compare-original", str(orig_tl), *obs_flags, "--rerun-sample-proof", str(good_proof)]),
+                # Other comparison-only flags rejected with --report.
+                ("compare_rerun", ["--compare-rerun", str(dummy_tl)]),
+                ("orig_result", ["--original-result", "failed"]),
+                ("rerun_result", ["--rerun-result", "failed"]),
+                ("signature_var", ["--signature-var", "Hydraulic.pressure"]),
+            ]
+            for opt in (False, True):
+                for label, extra in rejected_cases:
+                    with self.subTest(opt=opt, case=label):
+                        out_dir = tmp_dir / f"out-rej-{label}-{'O' if opt else 'S'}"
+                        cmd = [sys.executable, "-S"]
+                        if opt:
+                            cmd.append("-O")
+                        cmd.extend([
+                            str(_RERUN_SCRIPT),
+                            "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
+                            "--out", str(out_dir), *extra,
+                        ])
+                        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                        self.assertIn("error:", proc.stderr)
+                        self.assertFalse(out_dir.exists(), f"{label} must fail before mkdir")
+                        self.assertFalse(run_log.exists(), f"{label} must perform zero launcher invocations")
+            self.assertEqual(report_path.read_bytes(), report_bytes_before)
+            for p, raw in proof_bytes_before.items():
+                self.assertEqual(p.read_bytes(), raw)
+
+            # Valid mode 1: normal --report rerun (no proof flags) -> PASS (exit 0).
+            p_rerun = subprocess.run(
                 [
                     sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
                     "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                    "--out", str(tmp_dir / "out-d1-bad"),
-                    "--require-var", "Hydraulic.pressure", "--check-at-ms", "100",
+                    "--out", str(tmp_dir / "out-valid-rerun"), *obs_flags, "--json",
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_rerun.returncode, 0, p_rerun.stdout + p_rerun.stderr)
+            self.assertEqual(json.loads(p_rerun.stdout)["verdict"], "PASS")
+
+            # Valid mode 2: normal --report + --compare-original (no proof flags) -> PASS (exit 0).
+            p_rep_cmp = subprocess.run(
+                [
+                    sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
+                    "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
+                    "--compare-original", str(orig_tl),
+                    "--out", str(tmp_dir / "out-valid-report-cmp"), *obs_flags, "--json",
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_rep_cmp.returncode, 0, p_rep_cmp.stdout + p_rep_cmp.stderr)
+            self.assertEqual(json.loads(p_rep_cmp.stdout)["verdict"], "PASS")
+
+            # Valid mode 3: saved-timeline comparison with valid sample proofs -> PASS (exit 0).
+            p_cmp_ok = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(orig_tl), "--compare-rerun", str(orig_tl),
+                    *obs_flags, *all_orig_proof_flags, *all_rerun_proof_flags, "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(p_cmp_ok.returncode, 0, p_cmp_ok.stdout + p_cmp_ok.stderr)
+            self.assertEqual(json.loads(p_cmp_ok.stdout)["verdict"], "PASS")
+
+            # Valid mode 4 (negative): saved-timeline comparison with invalid sample proof -> rejected (exit 1).
+            p_cmp_bad = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(orig_tl), "--compare-rerun", str(orig_tl),
+                    *obs_flags, *all_orig_proof_flags,
                     "--rerun-sample-proof", str(bad_proof), "--rerun-run-id", "run-2",
                     "--rerun-peer", "Hydraulic", "--expected-sample-time-ns", "100000000", "--json",
                 ],
-                env=env, capture_output=True, text=True, check=False,
+                optimize=True,
             )
-            self.assertEqual(p_bad.returncode, 1)
-            j_bad = json.loads(p_bad.stdout)
-            self.assertEqual(j_bad["verdict"], "INCONCLUSIVE")
-            self.assertFalse(j_bad["sample_proofs"]["rerun"]["ok"])
-
-            # (D1 positive control) Rerun-only with valid matching proof -> PASS (exit 0).
-            p_ok = subprocess.run(
-                [
-                    sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
-                    "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                    "--out", str(tmp_dir / "out-d1-ok"),
-                    "--require-var", "Hydraulic.pressure", "--check-at-ms", "100",
-                    "--rerun-sample-proof", str(good_proof), "--rerun-run-id", "run-2",
-                    "--rerun-peer", "Hydraulic", "--expected-sample-time-ns", "100000000", "--json",
-                ],
-                env=env, capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
-            self.assertEqual(json.loads(p_ok.stdout)["verdict"], "PASS")
-
-            # (D2) Rerun-only rejects --compare-rerun, --original-*, --signature-var before launching.
-            run_log.unlink(missing_ok=True)
-            dummy_tl = tmp_dir / "other.timeline.json"
-            dummy_tl.write_text("{}", encoding="utf-8")
-            for idx, bad_flags in enumerate((
-                ["--compare-rerun", str(dummy_tl)],
-                ["--original-sample-proof", str(good_proof)],
-                ["--original-run-id", "run-1"],
-                ["--original-peer", "Hydraulic"],
-                ["--original-result", "failed"],
-                ["--signature-var", "Hydraulic.pressure"],
-            )):
-                out_d2 = tmp_dir / f"out-d2-{idx}"
-                p_d2 = subprocess.run(
-                    [
-                        sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
-                        "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                        "--out", str(out_d2), *bad_flags,
-                    ],
-                    env=env, capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(p_d2.returncode, 1, f"flags={bad_flags}")
-                self.assertFalse(out_d2.exists())
-            self.assertFalse(run_log.exists(), "invalid rerun-only flag combinations must not launch")
+            self.assertEqual(p_cmp_bad.returncode, 1, p_cmp_bad.stdout + p_cmp_bad.stderr)
+            j_cmp_bad = json.loads(p_cmp_bad.stdout)
+            self.assertEqual(j_cmp_bad["verdict"], "INCONCLUSIVE")
+            self.assertFalse(j_cmp_bad["comparison"]["sample_proofs"]["rerun"]["ok"])
 
     def test_finding2_zero_effective_comparison_targets_and_positive_controls(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vsil_c2_f2_") as tmp:
@@ -3194,44 +3254,7 @@ if mode == "h2_part":
                 self.assertEqual(j_huge["verdict"], "INCONCLUSIVE")
                 self.assertTrue(any("invalid_time_ns" in i for i in j_huge["comparison"]["sample_proofs"]["original"]["issues"]))
 
-            # 1c. Rerun-only mode: unobservable proof time (500 ms) and huge time_ns -> INCONCLUSIVE, zero traceback.
-            launcher = _make_mock_launcher(tmp_dir, "mock_run_launcher", _MOCK_RUN_LAUNCHER_BODY)
-            report_path = tmp_dir / "report.json"
-            report_path.write_text(json.dumps({
-                "result": "failed",
-                "runs": [{
-                    "case": "case-020", "variant": None, "scenario": "cases.yaml", "result": "failed",
-                    "rerun_args": ["run", "sim.yaml", "--scenario=cases.yaml", "--case=case-020"],
-                }],
-            }), encoding="utf-8")
-            env = _subproc_env()
-            env["MOCK_RUN_LOG"] = str(tmp_dir / "run_log.json")
-            env["MOCK_RUN_STATUS"] = "passed"
-            p_500 = _write_proof("rerun_500", "r2", 500_000_000, 9999.0)
-            for opt in (False, True):
-                for tag, pf, exp_issue in (
-                    ("past", p_500, "unobservable_proof_time"),
-                    ("huge", pb_huge, "invalid_time_ns"),
-                ):
-                    cmd = [sys.executable, "-S"]
-                    if opt:
-                        cmd.append("-O")
-                    cmd.extend([
-                        str(_RERUN_SCRIPT),
-                        "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                        "--out", str(tmp_dir / f"out-{tag}-{'O' if opt else 'S'}"),
-                        "--require-var", "Hydraulic.pressure", "--check-at-ms", "100",
-                        "--rerun-sample-proof", str(pf), "--rerun-run-id", "r2", "--rerun-peer", "Hydraulic",
-                        "--json",
-                    ])
-                    pr = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-                    self.assertEqual(pr.returncode, 1, f"{tag} opt={opt}: {pr.stdout}\n{pr.stderr}")
-                    self.assertNotIn("Traceback", pr.stderr)
-                    jr = json.loads(pr.stdout)
-                    self.assertEqual(jr["verdict"], "INCONCLUSIVE")
-                    self.assertTrue(any(exp_issue in i for i in jr["sample_proofs"]["rerun"]["issues"]), jr)
-
-            # 1d. Positive controls: observable time_ns=0 and time_ns=100_000_000 outside dropped_gaps=[40, 50) -> PASS.
+            # 1c. Positive controls: observable time_ns=0 and time_ns=100_000_000 outside dropped_gaps=[40, 50) -> PASS.
             for label, tl_ok, t_ns in (("t0", tl_200, 0), ("after_gap", tl_gap, 100_000_000)):
                 pa_ok = _write_proof(f"ok_{label}_a", "r1", t_ns, 160.0)
                 pb_ok = _write_proof(f"ok_{label}_b", "r2", t_ns, 160.0)
@@ -3250,7 +3273,7 @@ if mode == "h2_part":
                 self.assertEqual(p_ok.returncode, 0, f"{label}: {p_ok.stdout}\n{p_ok.stderr}")
                 self.assertEqual(json.loads(p_ok.stdout)["verdict"], "PASS")
 
-    def test_g2_rerun_only_rejects_orphan_proof_flags_and_rerun_result(self) -> None:
+    def test_g2_rerun_only_rejects_rerun_result(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vsil_c2_g2_cli_") as tmp:
             tmp_dir = pathlib.Path(tmp)
             launcher = _make_mock_launcher(tmp_dir, "mock_run_launcher", _MOCK_RUN_LAUNCHER_BODY)
@@ -3262,79 +3285,40 @@ if mode == "h2_part":
                     "rerun_args": ["run", "sim.yaml", "--scenario=cases.yaml", "--case=case-020"],
                 }],
             }), encoding="utf-8")
-            fab_proof = tmp_dir / "fab.json"
-            fab_proof.write_text(json.dumps({
-                "run": "r2", "peer": "Hydraulic", "incarnation": "i2",
-                "connection_id": 2, "sequence": 11, "time_ns": 100_000_000, "values": {"pressure": 9999.0},
-            }), encoding="utf-8")
-            good_proof = tmp_dir / "good.json"
-            good_proof.write_text(json.dumps({
-                "run": "r2", "peer": "Hydraulic", "incarnation": "i2",
-                "connection_id": 2, "sequence": 11, "time_ns": 100_000_000, "values": {"pressure": 160.0},
-            }), encoding="utf-8")
-
             run_log = tmp_dir / "run_log.json"
             env = _subproc_env()
             env["MOCK_RUN_LOG"] = str(run_log)
             env["MOCK_RUN_STATUS"] = "passed"
 
-            # 2 & 3. Rerun-only mode rejects strict proof flags without observation vars AND rejects --rerun-result.
-            rejected_flag_sets = [
-                (["--rerun-sample-proof", str(fab_proof), "--rerun-run-id", "r2", "--rerun-peer", "Hydraulic", "--expected-sample-time-ns", "100000000"], True),
-                (["--rerun-sample-proof", str(fab_proof)], True),
-                (["--rerun-run-id", "r2"], True),
-                (["--rerun-peer", "Hydraulic"], True),
-                (["--expected-sample-time-ns", "100000000"], True),
-                (["--rerun-result", "failed"], False),
-                (["--rerun-result", "error"], False),
-                (["--rerun-result", "passed"], False),
-            ]
             for opt in (False, True):
-                for idx, (extra, expect_json) in enumerate(rejected_flag_sets):
-                    out_dir = tmp_dir / f"out-rej-{idx}-{'O' if opt else 'S'}"
-                    cmd = [sys.executable, "-S"]
-                    if opt:
-                        cmd.append("-O")
-                    cmd.extend([
-                        str(_RERUN_SCRIPT),
-                        "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                        "--out", str(out_dir), *extra, "--json",
-                    ])
-                    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-                    self.assertEqual(proc.returncode, 1, f"flags={extra}, opt={opt}: {proc.stdout}\n{proc.stderr}")
-                    self.assertFalse(out_dir.exists(), f"flags={extra} must fail before mkdir")
-                    if expect_json:
-                        self.assertEqual(json.loads(proc.stdout)["verdict"], "INCONCLUSIVE")
+                for val in ("failed", "error", "passed"):
+                    with self.subTest(opt=opt, rerun_result=val):
+                        out_dir = tmp_dir / f"out-rej-{val}-{'O' if opt else 'S'}"
+                        cmd = [sys.executable, "-S"]
+                        if opt:
+                            cmd.append("-O")
+                        cmd.extend([
+                            str(_RERUN_SCRIPT),
+                            "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
+                            "--out", str(out_dir), "--rerun-result", val, "--json",
+                        ])
+                        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                        self.assertFalse(out_dir.exists(), f"--rerun-result {val} must fail before mkdir")
             self.assertFalse(run_log.exists(), "rejected rerun-only invocations must perform zero launches")
 
-            # Positive control: rerun-only with --expect (derives required var) + valid proof -> PASS; fabricated -> INCONCLUSIVE.
+            # Positive control: rerun-only with --expect (derives required var, no proof flags) -> PASS.
             p_ok = subprocess.run(
                 [
                     sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
                     "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                    "--out", str(tmp_dir / "out-exp-proof-ok"),
-                    "--expect", "Hydraulic.pressure>=150",
-                    "--rerun-sample-proof", str(good_proof), "--rerun-run-id", "r2", "--rerun-peer", "Hydraulic",
-                    "--expected-sample-time-ns", "100000000", "--json",
+                    "--out", str(tmp_dir / "out-exp-ok"),
+                    "--expect", "Hydraulic.pressure>=150", "--json",
                 ],
                 env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
             self.assertEqual(json.loads(p_ok.stdout)["verdict"], "PASS")
-
-            p_fab = subprocess.run(
-                [
-                    sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
-                    "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                    "--out", str(tmp_dir / "out-exp-proof-fab"),
-                    "--expect", "Hydraulic.pressure>=150",
-                    "--rerun-sample-proof", str(fab_proof), "--rerun-run-id", "r2", "--rerun-peer", "Hydraulic",
-                    "--expected-sample-time-ns", "100000000", "--json",
-                ],
-                env=env, capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(p_fab.returncode, 1)
-            self.assertEqual(json.loads(p_fab.stdout)["verdict"], "INCONCLUSIVE")
 
     def test_g2_wall_clock_excluded_from_default_failed_signature_comparison(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vsil_c2_g2_sig_") as tmp:
