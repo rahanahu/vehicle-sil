@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import subprocess
 import sys
@@ -30,8 +31,10 @@ if str(_HERE) not in sys.path:
 from _observation_checks import (  # noqa: E402
     add_observation_args,
     derive_required_variables,
+    format_time_key,
     has_reap_unconfirmed,
     parse_observation_args,
+    time_ns_to_ms,
     values_equal,
     verify_sample_evidence,
     verify_timeline_observations,
@@ -131,13 +134,39 @@ def _verify_single_sample_proof(
     uncovered = [v for v in required_proof_vars if v not in covered]
 
     tl_expected: dict[str, Any] = {}
+    extra_issues: list[str] = []
     t_ns = _proof_time_ns(proof, expected_time_ns)
-    if t_ns is not None and covered:
-        t_ms = t_ns / 1_000_000.0
-        for var in covered:
-            tl_val = timeline.value_at(var, t_ms, kind="sampled")
-            if tl_val is not None:
-                tl_expected[var] = tl_val
+    if isinstance(proof, Mapping) and t_ns is not None and covered:
+        t_ms = time_ns_to_ms(t_ns)
+        if t_ms is None:
+            extra_issues.append(f"invalid_time_ns: {t_ns!r}")
+        else:
+            rec_end = timeline.summary().get("recorded_to_ms")
+            past_recorded = (
+                isinstance(rec_end, bool)
+                or not isinstance(rec_end, (int, float))
+                or not math.isfinite(float(rec_end))
+                or t_ms > float(rec_end)
+            )
+            win = timeline.window(
+                from_ms=t_ms,
+                to_ms=t_ms,
+                variables=covered,
+                include_events=False,
+                include_can=False,
+                limit=1,
+            )
+            sampled_by_var = {
+                e["variable"]: e for e in win.get("series", ()) if e.get("source") == "sampled"
+            }
+            for var in covered:
+                entry = sampled_by_var.get(var)
+                has_dropped = bool(entry and entry.get("dropped_gaps"))
+                tl_val = timeline.value_at(var, t_ms, kind="sampled")
+                if past_recorded or entry is None or tl_val is None or has_dropped:
+                    extra_issues.append(f"unobservable_proof_time: {var} at {format_time_key(t_ms)} ms")
+                else:
+                    tl_expected[var] = tl_val
 
     chk = verify_sample_evidence(
         proof,
@@ -150,6 +179,9 @@ def _verify_single_sample_proof(
         atol=atol,
     )
     issues = list(chk["issues"])
+    for msg in extra_issues:
+        if msg not in issues:
+            issues.append(msg)
     if required_proof_vars:
         if not covered:
             issues.append(f"empty_proof_coverage: peer {eff_peer!r} covers none of required variables {list(required_proof_vars)!r}")
@@ -226,10 +258,20 @@ def _decide_verdict(
     diff_identical: bool,
     sig_matched: bool,
 ) -> tuple[bool, str, str]:
+    if orig_outcome == "error" and rerun_outcome == "error":
+        return False, "ERROR", "both original and rerun outcomes are 'error'"
+    if rerun_outcome == "error":
+        return False, "ERROR", "rerun outcome is 'error'"
+    if orig_outcome == "error":
+        return False, "ERROR", "original outcome is 'error'"
     if rerun_outcome not in ("passed", "failed"):
-        return False, "INCONCLUSIVE", f"rerun outcome is {rerun_outcome!r}; provide --expect or --rerun-result to judge pass/fail"
+        if rerun_outcome == "unknown":
+            return False, "INCONCLUSIVE", "rerun outcome is 'unknown'; provide --expect or --rerun-result to judge pass/fail"
+        return False, "INCONCLUSIVE", f"rerun outcome is {rerun_outcome!r}; cannot judge pass/fail"
     if orig_outcome not in ("passed", "failed"):
-        return False, "INCONCLUSIVE", f"original outcome is {orig_outcome!r}; provide --expect or --original-result to judge pass/fail"
+        if orig_outcome == "unknown":
+            return False, "INCONCLUSIVE", "original outcome is 'unknown'; provide --expect or --original-result to judge pass/fail"
+        return False, "INCONCLUSIVE", f"original outcome is {orig_outcome!r}; cannot judge pass/fail"
     if rerun_outcome == "passed":
         if orig_outcome == "failed":
             if obs_rerun["expectations_met"]:
@@ -322,7 +364,7 @@ def compare_timelines_with_checks(
     orig_outcome = _effective_outcome(original_result, obs_orig, orig_scn, bool(expectations))
     rerun_outcome = _effective_outcome(rerun_result, obs_rerun, rerun_scn, bool(expectations))
 
-    compare_vars = sig_vars or list(all_required)
+    compare_vars = sig_vars or list(effective_compared_vars)
     sig_diffs = [
         {"at_ms": at_key, "variable": var, "original": ov, "rerun": rv}
         for at_key in dict.fromkeys([*obs_orig["values"].keys(), *obs_rerun["values"].keys()])
@@ -463,6 +505,7 @@ def _validate_cli_mode(args: argparse.Namespace) -> str | None:
             flag
             for flag, present in (
                 ("--original-result", args.original_result is not None),
+                ("--rerun-result", args.rerun_result is not None),
                 ("--original-sample-proof", args.original_sample_proof is not None),
                 ("--original-run-id", args.original_run_id is not None),
                 ("--original-peer", args.original_peer is not None),
@@ -484,16 +527,29 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         obs_cfg = parse_observation_args(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    effective_required = obs_cfg["required"]
+    has_rerun_proof = any(
+        x is not None
+        for x in (args.rerun_sample_proof, args.rerun_run_id, args.rerun_peer, args.expected_sample_time_ns)
+    )
+    if args.compare_original is None and not effective_required:
+        if obs_cfg["has_time_flags"]:
+            msg = "--check-at-ms / --from-ms / --to-ms require at least one observation variable (--require-var, --require-active-var, --min-samples, or --expect)"
+            return _emit_output({"ok": False, "verdict": "INCONCLUSIVE", "note": msg}, as_json=args.json, text=f"error: {msg}", err=True)
+        if has_rerun_proof:
+            msg = "--rerun-sample-proof / --rerun-run-id / --rerun-peer / --expected-sample-time-ns require at least one observation variable (--require-var, --require-active-var, --min-samples, or --expect)"
+            return _emit_output({"ok": False, "verdict": "INCONCLUSIVE", "note": msg}, as_json=args.json, text=f"error: {msg}", err=True)
+
+    try:
         orig_proof = _load_optional_json(args.original_sample_proof)
         rerun_proof = _load_optional_json(args.rerun_sample_proof)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-
-    effective_required = obs_cfg["required"]
-    if args.compare_original is None and obs_cfg["has_time_flags"] and not effective_required:
-        msg = "--check-at-ms / --from-ms / --to-ms require at least one observation variable (--require-var, --require-active-var, --min-samples, or --expect)"
-        return _emit_output({"ok": False, "verdict": "INCONCLUSIVE", "note": msg}, as_json=args.json, text=f"error: {msg}", err=True)
 
     output_payload: dict[str, Any] = {}
     rerun_timeline_path = pathlib.Path(args.compare_rerun) if args.compare_rerun is not None else None
@@ -535,9 +591,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_payload["rerun"] = rerun_summary
         if inferred_rerun_result is None or derived_rerun_result != "passed":
             inferred_rerun_result = derived_rerun_result
-        if fatal_reason is not None:
-            output_payload.update(ok=False, verdict="ERROR", note=f"rerun failed ({fatal_reason})")
-            return _emit_output(output_payload, as_json=args.json, text=f"ERROR rerun failed ({fatal_reason})")
+        if fatal_reason is not None or (args.compare_original is not None and derived_rerun_result == "error"):
+            reason = fatal_reason or f"run_result={rerun_summary['run_result']!r}, returncode={rerun_summary['returncode']}"
+            output_payload.update(ok=False, verdict="ERROR", note=f"rerun failed ({reason})")
+            return _emit_output(output_payload, as_json=args.json, text=f"ERROR rerun failed ({reason})")
 
     if args.compare_original is not None:
         if rerun_timeline_path is None or not rerun_timeline_path.is_file():
@@ -562,7 +619,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _emit_output(output_payload, as_json=args.json, text=f"{comp['verdict']}: {comp['note']}")
 
     # Rerun-only mode: verify observations and/or strict rerun proof, prioritizing ERROR > INCONCLUSIVE.
-    has_rerun_proof = any(x is not None for x in (args.rerun_sample_proof, args.rerun_run_id, args.rerun_peer, args.expected_sample_time_ns))
     obs: dict[str, Any] | None = None
     proof_ok = True
     if effective_required or has_rerun_proof:

@@ -81,6 +81,19 @@ def _valid_time_ms(value: Any) -> float | None:
     return 0.0 if fval == 0.0 else fval
 
 
+def time_ns_to_ms(time_ns: Any) -> float | None:
+    """Convert a non-negative integer nanosecond timestamp to finite float ms, or None."""
+    if isinstance(time_ns, bool) or not isinstance(time_ns, int) or time_ns < 0:
+        return None
+    try:
+        t_ms = time_ns / 1_000_000.0
+    except OverflowError:
+        return None
+    if not math.isfinite(t_ms) or t_ms < 0.0:
+        return None
+    return 0.0 if t_ms == 0.0 else t_ms
+
+
 def format_time_key(when: float) -> str:
     """Format a finite non-negative timestamp losslessly without `%g` rounding collisions."""
     normalized = 0.0 if when == 0.0 else float(when)
@@ -366,7 +379,8 @@ def _check_interval_coverage(
         for pt in entry.get("points", ()):
             if pt.get("value") is None:
                 pt_t = _valid_time_ms(pt.get("at_ms"))
-                _append_unique(missing_issues, f"null_value_in_interval: {var} at {format_time_key(pt_t) if pt_t is not None else pt.get('at_ms')!r} ms")
+                pt_label = format_time_key(pt_t) if pt_t is not None else repr(pt.get("at_ms"))
+                _append_unique(missing_issues, f"null_value_in_interval: {var} at {pt_label} ms")
                 break
         if var in active_set:
             if entry.get("availability_dropped_gaps"):
@@ -380,7 +394,8 @@ def _check_interval_coverage(
             for av in entry.get("availability", ()):
                 if av.get("state") != "active":
                     av_t = _valid_time_ms(av.get("at_ms"))
-                    _append_unique(missing_issues, f"availability_not_active_in_interval: {var} at {format_time_key(av_t) if av_t is not None else av.get('at_ms')!r} ms (availability={av.get('state')!r})")
+                    av_label = format_time_key(av_t) if av_t is not None else repr(av.get("at_ms"))
+                    _append_unique(missing_issues, f"availability_not_active_in_interval: {var} at {av_label} ms (availability={av.get('state')!r})")
                     break
     return set(sampled.keys())
 
@@ -581,6 +596,8 @@ def verify_sample_evidence(
         issues.append("invalid_expected_run: expected_run must be a non-empty string")
     if not isinstance(expected_peer, str) or not expected_peer:
         issues.append("invalid_expected_peer: expected_peer must be a non-empty string")
+    if expected_time_ns is not None and time_ns_to_ms(expected_time_ns) is None:
+        issues.append(f"invalid_expected_time_ns: {expected_time_ns!r}")
     if not isinstance(evidence, Mapping):
         issues.append("missing_sample_evidence: no sample evidence provided")
         return {"ok": False, "issues": issues}
@@ -608,7 +625,7 @@ def verify_sample_evidence(
         issues.append(f"invalid_sequence: {ev_seq!r} (expected int >= {min_sequence})")
 
     raw_time_ns = evidence.get("time_ns") if evidence.get("time_ns") is not None else evidence.get("at_ns")
-    valid_time_ns = raw_time_ns if (not isinstance(raw_time_ns, bool) and isinstance(raw_time_ns, int) and raw_time_ns >= 0) else None
+    valid_time_ns = raw_time_ns if time_ns_to_ms(raw_time_ns) is not None else None
     if valid_time_ns is None:
         issues.append(f"invalid_time_ns: {raw_time_ns!r}")
     elif expected_time_ns is not None and valid_time_ns != expected_time_ns:
