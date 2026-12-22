@@ -993,18 +993,171 @@ void test_command(const Options& o)
                 contains(lf(dd_rerun.standard_output), "\"late_tolerance_ms\": 25"),
             "double-dash run_alone() JSON:\n" + lf(dd_rerun.standard_output));
 
-    // Leading-dash config filename (`-dash 'sim'.yaml`) is placed after `--` so `run_alone()` parses cleanly.
+    // Leading-dash relative config filename (`-dash 'sim'.yaml`) is prefixed with './' in the normal
+    // positional slot right after `run` (no trailing `--`), so appending flags works cleanly.
     const Captured dash_test = launch(
         o, {"test", "--", "-dash 'sim'.yaml", "scn/c_fails.yaml"}, dir);
     expect_code(dash_test, 1, "test with leading-dash config filename");
     const std::string dash_cmd = extract_run_alone_command(lf(dash_test.standard_output));
-    require(contains(dash_cmd, " -- '-dash '\\''sim'\\''.yaml'"),
-            "leading-dash config placed after -- in run_alone():\n" + dash_cmd);
+    require(contains(dash_cmd, "run './-dash '\\''sim'\\''.yaml' ") && !contains(dash_cmd, " -- "),
+            "leading-dash config prefixed with './' right after run (no trailing --) in run_alone():\n" + dash_cmd);
     const Captured dash_rerun = run_generated_alone_command(o, dash_cmd, dir, /*add_json=*/true);
     expect_code(dash_rerun, 1, "executing leading-dash run_alone() reproduces failure (not exit 4 usage)");
-    require(contains(lf(dash_rerun.standard_output), "\"file\": \"-dash 'sim'.yaml\"") &&
+    require(contains(lf(dash_rerun.standard_output), "\"file\": \"./-dash 'sim'.yaml\"") &&
                 contains(lf(dash_rerun.standard_output), "\"result\": \"failed\""),
             "leading-dash run_alone() JSON:\n" + dash_rerun.standard_output);
+
+    // End-to-end JSON `rerun_args` replay with appended `--timeline` / `--record` on a leading-dash
+    // relative config with spaces, Japanese/Unicode, apostrophe, and `"` in option value (--case):
+    // preserves original cwd dependency resolution (`Body.behaviour`) and does not clobber existing output.
+    const auto parse_rerun_args = [](const std::string& json_text) -> std::vector<std::string> {
+        const std::string key = "\"rerun_args\": [";
+        const std::size_t kpos = json_text.find(key);
+        require(kpos != std::string::npos, "missing rerun_args in test JSON:\n" + json_text);
+        std::size_t i = kpos + key.size();
+        std::vector<std::string> parsed_args;
+        auto skip_ws = [&] {
+            while (i < json_text.size() && (json_text[i] == ' ' || json_text[i] == '\t' || json_text[i] == '\r' || json_text[i] == '\n'))
+            {
+                ++i;
+            }
+        };
+        auto append_utf8 = [](std::string& dst, std::uint32_t cp) {
+            if (cp <= 0x7Fu)
+            {
+                dst.push_back(static_cast<char>(cp));
+            }
+            else if (cp <= 0x7FFu)
+            {
+                dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+            else if (cp <= 0xFFFFu)
+            {
+                dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+            else
+            {
+                dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+        };
+        skip_ws();
+        while (i < json_text.size() && json_text[i] != ']')
+        {
+            require(json_text[i] == '"', "expected string in rerun_args at offset " + std::to_string(i));
+            ++i;
+            std::string s;
+            while (i < json_text.size() && json_text[i] != '"')
+            {
+                const char ch = json_text[i++];
+                if (ch != '\\')
+                {
+                    s.push_back(ch);
+                    continue;
+                }
+                require(i < json_text.size(), "truncated escape in rerun_args");
+                const char esc = json_text[i++];
+                switch (esc)
+                {
+                case '"': s.push_back('"'); break;
+                case '\\': s.push_back('\\'); break;
+                case '/': s.push_back('/'); break;
+                case 'b': s.push_back('\b'); break;
+                case 'f': s.push_back('\f'); break;
+                case 'n': s.push_back('\n'); break;
+                case 'r': s.push_back('\r'); break;
+                case 't': s.push_back('\t'); break;
+                case 'u': {
+                    require(i + 4 <= json_text.size(), "truncated \\u escape in rerun_args");
+                    const auto hex4 = std::stoul(json_text.substr(i, 4), nullptr, 16);
+                    i += 4;
+                    append_utf8(s, static_cast<std::uint32_t>(hex4));
+                    break;
+                }
+                default:
+                    require(false, std::string("unexpected escape in rerun_args: \\") + esc);
+                }
+            }
+            require(i < json_text.size() && json_text[i] == '"', "unterminated string in rerun_args");
+            ++i;
+            parsed_args.push_back(std::move(s));
+            skip_ws();
+            if (i < json_text.size() && json_text[i] == ',')
+            {
+                ++i;
+                skip_ws();
+            }
+        }
+        require(i < json_text.size() && json_text[i] == ']', "unterminated rerun_args array");
+        return parsed_args;
+    };
+
+    const std::string uni_dash_cfg = "-試験 'sim'.yaml";
+    const std::string uni_case = "油圧 \"A\"";
+    write_file(dir / vehicle_sil::process::path_from_utf8(uni_dash_cfg), participants);
+    write_file(dir / "orig_timeline.json", "ORIGINAL_SENTINEL\n");
+    write_file(dir / "scn" / "uni_fail.yaml",
+               "vehicle_sil_scenario: 2\n"
+               "cases:\n"
+               "  \"油圧 \\\"A\\\"\": {}\n"
+               "steps:\n"
+               "  - set: { Body.body.fill: 4 }\n"
+               "  - after_ms: 20\n"
+               "    expect: { Body.body.fill: 5 }\n");
+    const Captured uni_test = launch(
+        o, {"test", "--json", "--", uni_dash_cfg, "scn/uni_fail.yaml"}, dir);
+    expect_code(uni_test, 1, "test --json with Unicode leading-dash config and quoted case");
+    const std::vector<std::string> uni_rerun_args = parse_rerun_args(lf(uni_test.standard_output));
+    require(uni_rerun_args.size() >= 2 && uni_rerun_args[0] == "run" &&
+                uni_rerun_args[1] == "./" + uni_dash_cfg &&
+                std::find(uni_rerun_args.begin(), uni_rerun_args.end(), "--") == uni_rerun_args.end() &&
+                std::find(uni_rerun_args.begin(), uni_rerun_args.end(), uni_case) != uni_rerun_args.end(),
+            "unexpected rerun_args for Unicode leading-dash config:\n" + lf(uni_test.standard_output));
+
+    const fs::path replay_out = dir / vehicle_sil::process::path_from_utf8("replay 結果.json");
+    std::vector<std::string> uni_appended = uni_rerun_args;
+    uni_appended.emplace_back("--timeline");
+    uni_appended.emplace_back("replay 結果.json");
+    uni_appended.emplace_back("--record");
+    uni_appended.emplace_back("Body.body.fill");
+    uni_appended.emplace_back("--json");
+    vehicle_sil::process::CaptureOptions rerun_opts;
+    rerun_opts.timeout = scaled_timeout(120s);
+    rerun_opts.working_directory = dir;
+    const Captured uni_rerun = vehicle_sil::process::run_captured(o.launch, uni_appended, rerun_opts);
+    expect_code(uni_rerun, 1, "executing rerun_args + appended --timeline/--record/--json reproduces failure");
+    const std::string uni_rerun_json = lf(uni_rerun.standard_output);
+    require(contains(uni_rerun_json, "\"file\": \"./" + uni_dash_cfg + "\"") &&
+                contains(uni_rerun_json, "\"result\": \"failed\"") &&
+                contains(uni_rerun_json, "\"case\": \"油圧 \\\"A\\\"\""),
+            "Unicode leading-dash rerun_args JSON:\n" + uni_rerun_json);
+    require(fs::is_regular_file(replay_out) &&
+                contains(read_text(replay_out), "Body.body.fill"),
+            "appended --timeline output missing recorded variable Body.body.fill");
+    require(read_text(dir / "orig_timeline.json") == "ORIGINAL_SENTINEL\n",
+            "rerun overwrote original output file orig_timeline.json");
+
+#ifndef _WIN32
+    // Verify POSIX display rerun_command round-trips through /bin/sh with appended flags.
+    const Captured uni_text_test = launch(
+        o, {"test", "--", uni_dash_cfg, "scn/uni_fail.yaml"}, dir);
+    expect_code(uni_text_test, 1, "text test with Unicode leading-dash config");
+    const std::string uni_cmd = extract_run_alone_command(lf(uni_text_test.standard_output));
+    const Captured uni_sh_rerun = run_generated_alone_command(
+        o, uni_cmd + " --timeline 'sh 結果.json' --record Body.body.fill", dir, /*add_json=*/true);
+    expect_code(uni_sh_rerun, 1, "executing POSIX rerun_command + appended --timeline/--record");
+    const fs::path sh_out = dir / vehicle_sil::process::path_from_utf8("sh 結果.json");
+    require(fs::is_regular_file(sh_out) &&
+                contains(read_text(sh_out), "Body.body.fill"),
+            "POSIX rerun_command --timeline output missing recorded variable Body.body.fill");
+    require(read_text(dir / "orig_timeline.json") == "ORIGINAL_SENTINEL\n",
+            "POSIX rerun_command overwrote orig_timeline.json");
+#endif
 
     // Regression: a scenario case named `-h` must reproduce exit 1 via `run_alone()` (not print help and exit 0).
     fs::create_directories(dir / "scn_dash_h");

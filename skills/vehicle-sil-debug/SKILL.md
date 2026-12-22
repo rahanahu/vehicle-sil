@@ -46,7 +46,7 @@ Inspect these structured fields from `run --json` (or `runs[].run` for failed en
   - Target & timing: `network`, `kind` (`"j1939"` or `"raw"`), optional `message` (codec message name), `pgn`/`sa`/`da` (for `j1939`) or `can_id`/`extended` (for `raw`), plus `at_ms`, `observable_at_ms`, optional `started_at_ms` (multi-frame TP), and optional `ack_at_ms` (RTS/CTS) when `matched_count > 0` (timing fields are omitted when `matched_count == 0`).
   - Decision: `matched_count` (`0` = no complete target message arrived in `[start_ms, at_ms]`; `>= 1` = target message(s) arrived and signal check failed — first target for `match: first`, last mismatch for `match: any`), `signals[]` (`{name, expected, actual, state, matched}`).
   - Direct `.canlog` links (present when `--record-can` is enabled and `matched_count > 0`): `first_seq` and `last_seq` for `j1939`, or `seq` for `raw` (`last_seq` is emitted for `j1939` only).
-- **Batch test failures (`test --json`)**: Filter `runs[]` where `result == "failed"`. Each failed entry provides `rerun_args` (argument list without the executable) and `rerun_command` (shell string).
+- **Batch test failures (`test --json`)**: Filter `runs[]` where `result == "failed"`. Each failed entry provides `rerun_args` (argument list without the executable, suitable for `shell=False` invocation — especially on Windows) and `rerun_command` (POSIX shell display only, **not** Windows cmd/PowerShell copy-paste).
 
 If `failure`, `can_evidence`, or `end_detail` already identifies the bug (for example, a rejected write, wrong enum value, decoded signal mismatch in `can_evidence.signals[]`, crashed ECU, or `check_failed` finding), fix it directly without recording a timeline.
 
@@ -63,18 +63,21 @@ When an `expect_can` step fails and you need the underlying payload, TP transfer
 
 When you need time-series history, ECU logs, or CAN traffic, re-run **only** the single failing case with `--timeline`.
 
-**Flag-placement rule for `rerun_args`**: When a configuration filename starts with `-`, `rerun_args` ends with `["--", "<config>"]`. Always insert extra flags (`--timeline`, `--record`, `--record-events`, `--record-can`, `--can-max-bytes`, `--record-after-fail-ms`) **immediately after `"run"`** (or before `"--"`), never blindly at the end.
+**Flag-placement and isolation rule for `rerun_args`**: Save the original scenario/config, variant, effective arguments, and external dependencies, then rerun the selected failure in a **new Run** with a **new output directory** from the original working directory (never overwrite originals). `rerun_args` prefixes `./` only to relative config paths starting with `-` and places the config right after `"run"` (no trailing `["--", "<config>"]`), keeping `--key=value` for `--`-prefixed option values. New reports allow appending extra flags at the end, and inserting them **immediately after `"run"`** stays compatible with legacy `["--", "<config>"]` reports as well:
 
 ```python
 import subprocess
 
 # rerun_args comes from test --json: failed_entry["rerun_args"]
 # e.g. ["run", "simulation.yaml", "--speed", "max", "--scenario", "scenarios/a.yaml"]
-# or   ["run", "--speed", "max", "--scenario", "scenarios/a.yaml", "--", "-sim.yaml"]
-extra = ["--timeline", "fail.timeline.json", "--record-events", "--record-can"]
+# or   ["run", "./-sim.yaml", "--speed", "max", "--scenario", "scenarios/a.yaml"]
+# (legacy reports may end with ["--", "-sim.yaml"]; inserting after "run" handles both)
+extra = ["--timeline", "replay-001/fail.timeline.json", "--record-events", "--record-can"]
 cmd = ["vehicle_sil_launch", rerun_args[0], *extra, *rerun_args[1:]]
-subprocess.run(cmd, check=False)
+subprocess.run(cmd, shell=False, cwd=original_cwd, check=False)
 ```
+
+See `examples/launch_control/rerun_and_compare.py` (stdlib-only, `python -S` safe) for a complete rerun + R05 comparison template, `examples/launch_control/continuous_cases.py` (`python -S` safe) for cleanup-gated batch runs, and `examples/launch_control/parallel_and_control.py` for combined B4 `parallel` + A5/A6 `Control` sessions. (Offline JSON timelines and `Serve`/`Launch` wrappers need only stdlib; gRPC loads only on `control()`, and `vehicle_sil_can_log_c` loads lazily for `.canlog`.)
 
 Direct single-run example:
 
@@ -229,6 +232,12 @@ print(delta["identical"], delta["variables"], delta["can"])
 ```
 
 Inspect `identical`, `variables.items[]` (`first_divergence_ms`, `max_abs_diff`, `final_before`/`final_after` at `common_end_ms`, and `last_before`/`last_before_ms`/`last_after`/`last_after_ms` within `[0, common_end_ms]`), `step_diffs[]` (`before_text`/`after_text`, `before_at_ms`/`after_at_ms`), `events`, `can`, and `faults` to confirm the fix resolved the failure without unintended regressions.
+
+**Reading comparison verdicts accurately:**
+- CLI `timeline diff` exit code `0` means the comparison **completed** — not that either run passed (exit code is intentionally unchanged).
+- `diff.identical == true` means compared targets matched — not that either run passed, not that physical samples exist at every timestamp, and not proof of a common root cause.
+- Verify **both** run outcomes, pre-declared required variables, recording interval, missing/dropped data, expected total sample counts (when required), `active` availability only for series requiring it, and independently expected observations before accepting `PASS`. Missing required diagnostic observations mean `INCONCLUSIVE`, not `PASS`.
+- Timeline `sampled` series use change-point compression even with `samples="every_step"` — valid zero-change intervals are expected; do **not** infer interval sample counts from `points`/`window.total` or whole-run `samples`. Use validated `Sample`, scenario decision evidence (`sample_ms`), or independent ECU logs for exact timestamps/counts.
 
 **Do not misinterpret uncomparable ranges in `timeline diff` as behavior changes:**
 - Check `can.requested_evicted_before`, `can.requested_evicted_after`, and `can.scan_limited`: if any is `true`, `identical` is forced `false` because CAN comparison was incomplete across evicted or un-scanned chunks.

@@ -4,9 +4,14 @@
 // what ends a test before its first run, the runs that start nothing, and the report for people
 // and as JSON. The runs themselves: launch_run.test_command (launch_run_launcher.cpp).
 
+#include "cli_request.hpp"
+#include "cli_spec.hpp"
 #include "launch_test_util.hpp"
 
+#include "vehicle_sil/cli/args.hpp"
+#include "vehicle_sil/json/json_reader.hpp"
 #include "vehicle_sil/launch/test.hpp"
+#include "vehicle_sil/process/child_process.hpp"
 #include "vehicle_sil/process/paths.hpp"
 #include "vehicle_sil/scenario/detail/read_counters.hpp"
 
@@ -664,16 +669,17 @@ TEST_CASE(test_file_and_run_alone_preserve_external_registry_and_all_options)
     CHECK(ipv6.result() == TestResult::Failed);
     CHECK(extract_run_alone(ipv6).find("--external-registry 'silkit://[::1]:8500'") != std::string::npos);
 
-    // 3. A config filename starting with '-' is placed after '--' so `run` does not parse it as an option.
+    // 3. A relative config filename starting with '-' is prefixed with './' in the normal positional slot
+    //    right after 'run' (no trailing '--'), so appending flags like --timeline / --record works directly.
     const TestReport dash = test_in(dir, "-dash 'sim'.yaml", opts);
     CHECK(dash.result() == TestResult::Failed);
     check_text(
         extract_run_alone(dash),
-        "vehicle_sil_launch run --speed max --time-policy free --variant medium --scenario 'scn/p 1.yaml' "
+        "vehicle_sil_launch run './-dash '\\''sim'\\''.yaml' --speed max --time-policy free --variant medium --scenario 'scn/p 1.yaml' "
         "--case 'c '\\''1'\\''' --param 'fill=a '\\''b'\\'' $HOME' --disable Dash --enable Aux --strict "
         "--request 'req '\\''1'\\''.json' --stop-at-ms 250 --participant-start-timeout-ms 12000 "
         "--participant-stop-timeout-ms 4000 --timeout-ms 45000 --describe-timeout-ms 1500 "
-        "--external-registry 'silkit://[::1]:8500' -- '-dash '\\''sim'\\''.yaml'");
+        "--external-registry 'silkit://[::1]:8500'");
 
     // 4. Time-locked (role: bridge + default realtime) omits --speed while still preserving --external-registry.
     TestOptions bridged;
@@ -1694,7 +1700,8 @@ TEST_CASE(test_json_emits_rerun_command_and_rerun_args_only_for_failed_runs)
               "        \"60000\"\n"
               "      ]") != std::string::npos);
 
-    // Leading-dash config and '--'-prefixed option values serialize cleanly in rerun_args and rerun_command.
+    // Leading-dash relative config is prefixed with './' in the normal slot right after 'run' (no trailing '--');
+    // '--'-prefixed option values keep inline '--key=value' and are never prefixed with './'.
     TestReport dash;
     dash.file = "--dash 'cfg'=1.yaml";
     dash.variants = {"--var"};
@@ -1702,18 +1709,200 @@ TEST_CASE(test_json_emits_rerun_command_and_rerun_args_only_for_failed_runs)
     dash.runs = {dashFail};
     const std::string dashJson = format_test_json(dash);
     CHECK(dashJson.find(
-              "\"rerun_command\": \"vehicle_sil_launch run --speed max --variant=--var --scenario=--scn.yaml -- "
-              "'--dash '\\\\''cfg'\\\\''=1.yaml'\",") != std::string::npos);
+              "\"rerun_command\": \"vehicle_sil_launch run './--dash '\\\\''cfg'\\\\''=1.yaml' "
+              "--speed max --variant=--var --scenario=--scn.yaml\",") != std::string::npos);
     CHECK(dashJson.find(
               "\"rerun_args\": [\n"
               "        \"run\",\n"
+              "        \"./--dash 'cfg'=1.yaml\",\n"
               "        \"--speed\",\n"
               "        \"max\",\n"
               "        \"--variant=--var\",\n"
-              "        \"--scenario=--scn.yaml\",\n"
-              "        \"--\",\n"
-              "        \"--dash 'cfg'=1.yaml\"\n"
+              "        \"--scenario=--scn.yaml\"\n"
               "      ]") != std::string::npos);
+}
+
+TEST_CASE(rerun_args_prefixes_only_relative_leading_dash_config_and_round_trips)
+{
+    const auto parse_rerun_json = [](const std::string& json_text) -> std::pair<std::string, std::vector<std::string>> {
+        const auto parsed = json::parse_json(json_text);
+        CHECK(parsed.ok());
+        if (!parsed.ok())
+        {
+            return {};
+        }
+        const auto* root = parsed.value->as_object();
+        CHECK(root != nullptr);
+        const auto* runs_val = root ? root->find("runs") : nullptr;
+        const auto* runs = runs_val ? runs_val->as_array() : nullptr;
+        CHECK(runs != nullptr && runs->size() == 1);
+        if (!runs || runs->empty())
+        {
+            return {};
+        }
+        const auto* run0 = (*runs)[0].as_object();
+        CHECK(run0 != nullptr);
+        const auto* cmd_val = run0 ? run0->find("rerun_command") : nullptr;
+        const auto* args_val = run0 ? run0->find("rerun_args") : nullptr;
+        const auto* args_arr = args_val ? args_val->as_array() : nullptr;
+        CHECK(cmd_val != nullptr && cmd_val->is_string());
+        CHECK(args_arr != nullptr);
+        std::vector<std::string> args;
+        if (args_arr)
+        {
+            for (const json::JsonValue& item : *args_arr)
+            {
+                CHECK(item.is_string());
+                if (item.is_string())
+                {
+                    args.push_back(*item.as_string());
+                }
+            }
+        }
+        return {cmd_val && cmd_val->is_string() ? *cmd_val->as_string() : std::string{}, std::move(args)};
+    };
+
+    const auto split_lines = [](const std::string& text) -> std::vector<std::string> {
+        std::vector<std::string> lines;
+        std::size_t start = 0;
+        while (start < text.size())
+        {
+            const std::size_t end = text.find('\n', start);
+            if (end == std::string::npos)
+            {
+                lines.push_back(text.substr(start));
+                break;
+            }
+            lines.push_back(text.substr(start, end - start));
+            start = end + 1;
+        }
+        return lines;
+    };
+
+    struct ConfigCase
+    {
+        const char* label;
+        std::string file;
+        std::string expected_arg;
+    };
+    const std::vector<ConfigCase> cases = {
+        {"normal", "sim.yaml", "sim.yaml"},
+        {"leading_single_dash", "-foo.yaml", "./-foo.yaml"},
+        {"leading_double_dash", "--dash 'cfg'=1.yaml", "./--dash 'cfg'=1.yaml"},
+        {"leading_dash_dir", "-dir/sim.yaml", "./-dir/sim.yaml"},
+        {"already_dot_slash", "./-foo.yaml", "./-foo.yaml"},
+        {"nested_dash_name", "sub/-foo.yaml", "sub/-foo.yaml"},
+        {"spaces_unicode_apostrophe_dash", "-試験 '設定' file.yaml", "./-試験 '設定' file.yaml"},
+        {"spaces_unicode_dir_normal", "模擬 領域/試験 '設定'.yaml", "模擬 領域/試験 '設定'.yaml"},
+#ifdef _WIN32
+        {"absolute_windows", "C:/abs/-foo.yaml", "C:/abs/-foo.yaml"},
+#else
+        {"absolute_posix", "/abs/path/-foo.yaml", "/abs/path/-foo.yaml"},
+#endif
+    };
+
+    const launch_cli::CommandSpec run_spec = launch_cli::command_spec(launch_cli::Subcommand::Run);
+    launch_cli::RequestEnv env;
+    env.read_request_text = [](const std::string&, std::string& text) {
+        text = "{\"vehicle_sil_run_request\": 1}";
+        return std::string{};
+    };
+
+    for (const ConfigCase& c : cases)
+    {
+        RunReport failed_run;
+        failed_run.check.scenario.emplace();
+        failed_run.check.scenario->params = {
+            ParamValue{"note", "x", false, ParamSource::Scenario},
+            ParamValue{"neg", "0", false, ParamSource::Scenario},
+            ParamValue{"dd", "0", false, ParamSource::Scenario},
+        };
+
+        TestReport report;
+        report.file = c.file;
+        report.given.params = {
+            ParamValue{"note", "油圧 \"A\" 'q' $HOME", false, ParamSource::CommandLine},
+            ParamValue{"neg", "-10C", false, ParamSource::CommandLine},
+            ParamValue{"dd", "--val=1", false, ParamSource::CommandLine},
+        };
+        report.given.disable = {"-Dash", "--Other"};
+        report.given.request_file = "--req '1'.json";
+        TestRun tr{"--var", "scn/試験 '1'.yaml", TestRunResult::Failed, "boom", failed_run, "油圧 \"A\""};
+        report.runs = {std::move(tr)};
+
+        const auto [rerun_cmd, rerun_args] = parse_rerun_json(format_test_json(report));
+        CHECK(rerun_args.size() >= 2);
+        if (rerun_args.size() < 2)
+        {
+            continue;
+        }
+        check_text(rerun_args[0], "run");
+        check_text(rerun_args[1], c.expected_arg);
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "--") == rerun_args.end());
+
+        // General option values starting with '-' or '--' are never prefixed with './'.
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "--variant=--var") != rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "--disable=-Dash") == rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "-Dash") != rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "--disable=--Other") != rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "--request=--req '1'.json") != rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "./-10C") == rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "./--val=1") == rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "note=油圧 \"A\" 'q' $HOME") != rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "neg=-10C") != rerun_args.end());
+        CHECK(std::find(rerun_args.begin(), rerun_args.end(), "dd=--val=1") != rerun_args.end());
+
+        // Appending --timeline and --record at the end of rerun_args parses cleanly with vehicle_sil_launch's real Args + Request builder.
+        std::vector<std::string> appended = rerun_args;
+        appended.emplace_back("--timeline");
+        appended.emplace_back("replay 結果.json");
+        appended.emplace_back("--record");
+        appended.emplace_back("Engine ECU.pressure");
+        std::vector<std::string> run_rest(appended.begin() + 1, appended.end());
+        const cli::Args parsed(run_rest, run_spec.value_options, run_spec.flags, run_spec.repeatable);
+        CHECK_EQ(parsed.positionals().size(), std::size_t{1});
+        if (parsed.positionals().size() == 1)
+        {
+            check_text(parsed.positionals()[0], c.expected_arg);
+        }
+        const launch_cli::ParsedRun built = launch_cli::build_run_request(parsed, env);
+        check_text(built.request.host.config, c.expected_arg);
+        check_text(built.request.host.timeline, "replay 結果.json");
+        CHECK(built.request.intent.record == std::vector<std::string>{"Engine ECU.pressure"});
+        CHECK(built.request.intent.variant.has_value() && *built.request.intent.variant == "--var");
+        CHECK(built.request.intent.scenario.has_value() && *built.request.intent.scenario == "scn/試験 '1'.yaml");
+        CHECK(built.request.intent.scenario_case.has_value() && *built.request.intent.scenario_case == "油圧 \"A\"");
+        CHECK((built.request.intent.disable == std::vector<std::string>{"-Dash", "--Other"}));
+        check_text(built.request.origin.file, "--req '1'.json");
+
+        // Verify real child process receives the exact argv vector (no shell).
+        std::vector<std::string> echo_args;
+        echo_args.emplace_back("--echo-args");
+        echo_args.insert(echo_args.end(), appended.begin(), appended.end());
+        const process::Captured echoed = process::run_captured(VEHICLE_SIL_PROCESS_HELPER, echo_args);
+        CHECK(echoed.exit_code.has_value() && *echoed.exit_code == 0);
+        std::vector<std::string> expected_echo = echo_args;
+        CHECK(split_lines(echoed.standard_output) == expected_echo);
+
+#ifndef _WIN32
+        // On POSIX, verify rerun_command round-trips through /bin/sh to the exact rerun_args vector.
+        const std::string kPrefix = "vehicle_sil_launch ";
+        CHECK(rerun_cmd.rfind(kPrefix, 0) == 0);
+        std::string quoted_helper = "'";
+        for (const char ch : std::string(VEHICLE_SIL_PROCESS_HELPER))
+        {
+            quoted_helper += ch == '\'' ? std::string("'\\''") : std::string(1, ch);
+        }
+        quoted_helper += "'";
+        const std::string shell_cmd = quoted_helper + " --echo-args " + rerun_cmd.substr(kPrefix.size());
+        const process::Captured sh_out = process::run_captured("/bin/sh", {"-c", shell_cmd});
+        CHECK(sh_out.exit_code.has_value() && *sh_out.exit_code == 0);
+        std::vector<std::string> expected_sh;
+        expected_sh.emplace_back("--echo-args");
+        expected_sh.insert(expected_sh.end(), rerun_args.begin(), rerun_args.end());
+        CHECK(split_lines(sh_out.standard_output) == expected_sh);
+#endif
+    }
 }
 
 TEST_CASE(can_scenarios_support_case_filtering_and_unused_param_detection)

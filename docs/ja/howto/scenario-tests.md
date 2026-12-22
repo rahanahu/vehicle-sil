@@ -828,6 +828,16 @@ vehicle_sil_launch run simulation.yaml --request replay.request.json --control 0
 | `scenario-end-ms` | 最上位の `end_ms` |
 | `scenario-handover` | `"after_scenario": "pause"` による手動引き継ぎ |
 
+### 失敗の再実行・連続試験・比較結果の読み方
+
+- **失敗した 1 件を安全に再実行する**: 元のシナリオ・設定、機種、実効引数、外部依存を保存し、元の結果や記録を上書きしないよう **新しい Run** と **新しい出力先** で再実行します。プログラムからの呼び出し（特に Windows）では元の作業ディレクトリを維持して `rerun_args` を直接渡し（`subprocess.run([launcher, *args], shell=False)`）、`rerun_command` は POSIX シェル表示専用として扱います。`rerun_args` は `-` で始まる相対パス設定ファイルだけに `./` を付けて `"run"` の直後に配置します（末尾の `["--", "<config>"]` なし）。追加オプションを `"run"` の直後に挿入すれば旧形式 `["--", "<config>"]` のレポートとも互換です。
+- **連続バッチ試験**: 通常の `FAIL` 後に次件へ進むのは、終了処理の確認（`reap_unconfirmed` がないこと）とランチャーの準備完了（`launcher_ends is False`、`active_run_id is None`、`launcher_allowed["run"]["ok"] is True`、かつ `launcher_state in ("ready", "unprepared")` — ホット対象設定で `prepare()` 済みなら `"ready"`、未実行なら `"unprepared"`。`"cold_only"`・`"contaminated"`・`"running"`・`"ending"`・`"preparing"`・`"ended"` は不可）を確認できた場合だけです。結果不明や終了未確認を成功とみなしたり、未確認の資源を次件に持ち越したりせず、失敗・エラー・判定不能・未実行があれば非ゼロで終了してください。同じ生存 Run で継続する場合（シナリオ終了・排他制御解除後）は、独立した新 Run の開始とは区別します。すでに発行された書き込みが遅着する可能性があり、後続シナリオが合格しても先の `FAIL` は Run に残ります。
+- **比較結果の読み方（`timeline diff` / `diff_timelines()`）**: CLI `timeline diff` の終了コード `0` は比較完了を意味し、どちらの実行が合格したかは示しません（不変）。`diff.identical == true` は比較対象の一致であり、両 Run の合格・全時刻の物理標本存在・同一根本原因の証明ではありません。両 Run の結果、事前宣言した必須変数（壁時計除外後に比較対象が 1 つ以上残ること）、要求した `[from_ms, to_ms]` 区間全体のカバー、欠落・破棄、期待総標本数（要求時）、必要な系列のみの `active` 可用性、独立期待観測を必ず確認し、必要な診断観測の欠測・壁時計除外後の比較対象ゼロ件・厳密な標本証拠の不足は `PASS` ではなく `INCONCLUSIVE` とします。`sampled` 系列は `samples="every_step"` でも変化点圧縮されるため、`points` / `window.total` や実行全体の `samples` から特定区間の実採取回数を推測せず、検証済み `Sample`、シナリオ判定証拠（`sample_ms`）、または独立した ECU ログを使ってください。
+- **実行可能な例と依存関係**: `Serve`/`Launch` ラッパーと JSON のみのオフライン `Timeline` は `python -S`（標準ライブラリのみ）で動作し、gRPC は `control()` 呼び出し時のみ、ネイティブ CAN ライブラリは `.canlog` 照会時のみ遅延ロードされます。
+  - [examples/launch_control/continuous_cases.py](../../../examples/launch_control/continuous_cases.py) — 終了確認・ready 判定付きの常駐 `Serve` 連続試験と CI 安全な終了コード（`python -S` 対応）。
+  - [examples/launch_control/rerun_and_compare.py](../../../examples/launch_control/rerun_and_compare.py) — `test --json` からの失敗 1 件再実行と R05 比較・観測署名判定（`python -S` 対応）。
+  - [examples/launch_control/parallel_and_control.py](../../../examples/launch_control/parallel_and_control.py) — 固定時刻 `parallel` シナリオ（静的・動的）と `Launch` + `Control`（`sample`、`step_until`）の併用。
+
 ## 次に読むもの
 
 - シナリオの形式、時刻、結果、指摘のコードを調べる → [scenario.md](../scenario.md)

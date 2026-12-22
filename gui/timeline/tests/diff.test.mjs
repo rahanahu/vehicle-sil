@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { WALL_CLOCK_VARIABLES, diffTimelines, isWallClockVariable } from '../src/diff.ts';
+import { valueAt } from '../src/layout.ts';
+import { buildModel } from '../src/model.ts';
+import { readTimeline } from '../src/reader.ts';
 
 function minimalTimeline(overrides = {}) {
   return {
@@ -22,29 +25,199 @@ function minimalTimeline(overrides = {}) {
   };
 }
 
-test('isWallClockVariable matches only participant-prefixed peer.speed and peer.app_time_max_us', () => {
+test('isWallClockVariable matches only valid participant-prefixed peer.speed and peer.app_time_max_us', () => {
   assert.deepEqual([...WALL_CLOCK_VARIABLES], ['peer.speed', 'peer.app_time_max_us']);
-  assert.equal(isWallClockVariable('Engine.peer.speed'), true);
-  assert.equal(isWallClockVariable('Dashboard.peer.app_time_max_us'), true);
+  // Valid participant prefixes (matched identically in tests/control_server/test_timeline_unit.py)
+  for (const validWall of [
+    'Engine.peer.speed',
+    'Dashboard.peer.app_time_max_us',
+    'Engine ECU.peer.speed',
+    'Engine ECU.peer.app_time_max_us',
+    'Engine\u00a0ECU.peer.speed',
+    'エンジン ECU.peer.speed',
+    'エンジン.peer.app_time_max_us',
+    'Engine\u{1f697}.peer.speed',
+    ' Engine .peer.speed',
+    ' SimulationController.peer.speed',
+    '\ufeffEngine.peer.speed',
+    'A\u0085B.peer.speed',
+    'A\u3000B.peer.app_time_max_us',
+  ]) {
+    assert.equal(isWallClockVariable(validWall), true, JSON.stringify(validWall));
+  }
   for (const nonWall of [
+    '',
     'peer.speed',
     'peer.app_time_max_us',
     '.peer.speed',
+    '.peer.app_time_max_us',
     ' .peer.speed',
-    'Engine\0.peer.speed',
+    '   .peer.speed',
+    '\u0085.peer.speed',
+    '\ufeff.peer.speed',
+    '\u3000.peer.speed',
+    '\u2000\u200a.peer.speed',
+    '\u00a0\u1680\u2028\u2029\u202f\u205f.peer.speed',
+    '\x00.peer.speed',
+    'Engine\x00.peer.speed',
+    'Engine\x1b.peer.speed',
+    'Engine\n.peer.speed',
+    'Engine\tECU.peer.speed',
+    'Engine\r.peer.speed',
+    'Engine\x1f.peer.speed',
+    '\x7f.peer.speed',
+    'Engine\x7f.peer.speed',
+    '\ud800.peer.speed',
+    'Engine\ud800.peer.speed',
+    'Engine\udfff.peer.speed',
+    'Engine\udc00\ud800.peer.speed',
+    '-Engine.peer.speed',
+    '-.peer.speed',
+    'SimulationController.peer.speed',
+    'SimulationController.peer.app_time_max_us',
+    'A.B.peer.speed',
+    'Engine ECU.sub.peer.speed',
     'Engine.my_peer.speed',
+    'Engine.peer.speed2',
     'Engine.peer.speed_extra',
     'Engine.peer.steps',
     'Engine.ecu.connected',
+    'Engine.j1939.pgn',
     'Engine.j1939.CAN1.frames_sent',
     'Engine.can.CAN1.frames_sent',
     'Engine.lin.LIN1.frames_sent',
     'Engine.eth.ETH1.frames_sent',
     'Engine.engine.speed',
   ]) {
-    assert.equal(isWallClockVariable(nonWall), false, nonWall);
+    assert.equal(isWallClockVariable(nonWall), false, JSON.stringify(nonWall));
   }
-  assert.throws(() => isWallClockVariable(123), TypeError);
+  for (const badType of [
+    null,
+    undefined,
+    123,
+    ['Engine.peer.speed'],
+    { name: 'Engine.peer.speed' },
+  ]) {
+    assert.throws(() => isWallClockVariable(badType), TypeError);
+  }
+});
+
+test('diffTimelines excludes spaced-participant wall-clock vars by default while keeping deterministic targets', () => {
+  function makeRecord(speed, appTimeMaxUs, steps = 10, pressure = 160) {
+    return minimalTimeline({
+      vehicle_sil_timeline: 3,
+      recorded_to_ms: 100,
+      scenario: null,
+      variables: [
+        {
+          name: 'Engine ECU.pressure',
+          type: 'real',
+          recorded: true,
+          written: false,
+          watched: false,
+        },
+        {
+          name: 'Engine ECU.peer.steps',
+          type: 'integer',
+          recorded: true,
+          written: false,
+          watched: false,
+        },
+        {
+          name: 'Engine ECU.peer.speed',
+          type: 'real',
+          recorded: true,
+          written: false,
+          watched: false,
+        },
+        {
+          name: 'Engine ECU.peer.app_time_max_us',
+          type: 'real',
+          recorded: true,
+          written: false,
+          watched: false,
+        },
+      ],
+      series: [
+        {
+          variable: 'Engine ECU.pressure',
+          source: 'sampled',
+          encoding: 'changes',
+          points: [
+            [0, pressure],
+            [100, pressure],
+          ],
+        },
+        {
+          variable: 'Engine ECU.peer.steps',
+          source: 'sampled',
+          encoding: 'changes',
+          points: [
+            [0, 1],
+            [100, steps],
+          ],
+        },
+        {
+          variable: 'Engine ECU.peer.speed',
+          source: 'sampled',
+          encoding: 'changes',
+          points: [
+            [0, 1.0],
+            [100, speed],
+          ],
+        },
+        {
+          variable: 'Engine ECU.peer.app_time_max_us',
+          source: 'sampled',
+          encoding: 'changes',
+          points: [
+            [0, 10.0],
+            [100, appTimeMaxUs],
+          ],
+        },
+      ],
+    });
+  }
+
+  const docA = makeRecord(1.5, 20.0);
+  const docBWall = makeRecord(8.5, 95.0);
+  const docBSteps = makeRecord(8.5, 95.0, 11);
+
+  // Verify deterministic comparison targets remain present and populated (non-vacuous comparison)
+  // and zero-order hold across an empty interior interval [20, 40] remains intact.
+  for (const doc of [docA, docBWall]) {
+    const parsed = readTimeline(doc);
+    assert.equal(parsed.error, undefined, parsed.error);
+    const model = buildModel(parsed.timeline);
+    assert.ok(model.byName.has('Engine ECU.pressure'));
+    assert.ok(model.byName.has('Engine ECU.peer.steps'));
+    const pressure = model.byName.get('Engine ECU.pressure');
+    assert.ok(pressure?.sampled);
+    assert.deepEqual(valueAt(pressure.sampled, 30, model.recordedTo), { value: 160 });
+    assert.deepEqual(valueAt(pressure.sampled, 50, model.recordedTo), { value: 160 });
+  }
+
+  // 1. Wall-clock-only differences on a participant with internal space are excluded by default.
+  const wallOnly = diffTimelines(docA, docBWall);
+  assert.equal(wallOnly.identical, true);
+  assert.equal(wallOnly.variables.total, 0);
+  assert.deepEqual(wallOnly.addedVariables, []);
+  assert.deepEqual(wallOnly.removedVariables, []);
+
+  // 2. Deterministic peer.steps divergence on the same spaced participant is still reported alone.
+  const stepsDiff = diffTimelines(docA, docBSteps);
+  assert.equal(stepsDiff.identical, false);
+  assert.equal(stepsDiff.variables.total, 1);
+  assert.equal(stepsDiff.variables.items[0].variable, 'Engine ECU.peer.steps');
+
+  // 3. Disabling default exclusion reports both wall-clock metrics.
+  const noExclude = diffTimelines(docA, docBWall, { excludeWallClock: false });
+  assert.equal(noExclude.identical, false);
+  assert.equal(noExclude.variables.total, 2);
+  assert.deepEqual(noExclude.variables.items.map((x) => x.variable).sort(), [
+    'Engine ECU.peer.app_time_max_us',
+    'Engine ECU.peer.speed',
+  ]);
 });
 
 test('diffTimelines compares v2-vs-v3 identically, excludes wall-clock vars by default, and preserves deterministic builtins', () => {

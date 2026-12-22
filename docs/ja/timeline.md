@@ -59,6 +59,11 @@ export PYTHONPATH="$PWD/tools/vehicle-sil-tools-<version>-linux-x86_64/python${P
 python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json --json
 ```
 
+- **比較結果の読み方（`diff` / `timeline diff`）と壁時計変数の既定除外ルール:**
+  - Python の `is_wall_clock_variable()` と TypeScript の `isWallClockVariable()` は同一の participant 接頭辞規約を共有します。名前内部の空白（例: `"Engine ECU"`）を許容し、非空名の前後空白は trim **せず**、空・空白のみ（Unicode `White_Space` + BOM `U+FEFF`）・ASCII C0（`< 0x20`）・DEL（`0x7F`）・孤立サロゲート（`0xD800..0xDFFF`）・先頭 `-`・予約名 `SimulationController` を拒否します（`false`）。一致対象は `peer.speed` と `peer.app_time_max_us` のみで、決定的な組み込み変数（`ecu.connected`、`peer.steps`、`j1939.*`）は比較に残ります。
+  - CLI `timeline diff` の終了コード `0` は比較が**完了した**ことを意味し、どちらの実行が合格したかは示しません（終了コードは意図的に変更していません）。`diff.identical == true` は比較対象が一致したことを示すだけで、両 Run の合格、全時刻での物理標本存在、または同一の根本原因の証明ではありません。
+  - `PASS` を受け入れる前に、**両 Run** の結果、事前宣言した必須変数（壁時計除外後に比較対象が 1 つ以上残ること）、要求した `[from_ms, to_ms]` 区間全体のカバー、欠落・破棄データ、期待する総標本数（要求される場合）、必要な系列に限った `active` 可用性、独立に期待した観測を別途確認してください。必要な診断観測の欠測、壁時計除外後の比較対象ゼロ件、または厳密な標本証拠の不足は `PASS` ではなく `INCONCLUSIVE` とします（[examples/launch_control/rerun_and_compare.py](../../examples/launch_control/rerun_and_compare.py)）。
+
 ## ファイルの形
 
 時刻は全部、仮想時刻のミリ秒です（小数になりえます）。変数は、どこでも `"<participant>.<名前>"` の文字列で指します。
@@ -248,7 +253,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 | `source` | 中身 | `encoding` |
 |---|---|---|
 | `written` | シナリオが送った書き込みの全部。点は `[時刻, 値]` で、時刻は、その書き込みが効く時刻。**送った値で、ECU に入ったとは限りません**（下の `not_applied_from`） | `all` |
-| `sampled` | 実行中に観測されたサンプルの値。条件が読む変数と、`--record` / `"record"` で指定された変数に入る | `changes`: 値が変わったサンプルだけが点になる。`samples`（見たサンプルの数）、`first_ms`、`last_ms`（最初と最後のサンプルの時刻）を別に持つ。`written` の系列では、この 3 つは `null` |
+| `sampled` | 実行中に観測されたサンプルの値。条件が読む変数と、`--record` / `"record"` で指定された変数に入る | `changes`: 値が変わったサンプルだけが点になる（`samples="every_step"` 指定時も同様）。変化のない正当なゼロ次ホールド区間は正常であり、`points` / `window.total` や実行全体の `samples` から特定区間の実採取回数を推測しては**ならない**。厳密な時刻・回数には検証済みの `Sample`、シナリオ判定証拠（`sample_ms`）、または独立した ECU ログを使う。`samples`（見たサンプルの数）、`first_ms`、`last_ms`（最初と最後のサンプルの時刻）を別に持つ。`written` の系列では、この 3 つは `null` |
 
 - `columns` は、点の列の名前で、`["at_ms", "value"]` です。**シナリオが `dither` を置く入力の `written` の系列は 3 列**で、`["at_ms", "value", "base"]` です。3 列目の `base`（基準）は、揺れを足して型に丸める前の値で、`set` の値か、`ramp` や `wave` のその時刻の値です（[scenario.md](scenario.md) の「細かい揺れを重ねる」）。3 列になるのは、シナリオの文面がその入力に揺れを置くとき（`inputs` の宣言か、その機種で実行する、波形を書いた手順 `dither`）で、揺れを置く前の点も、外した後の点も、全部の点が 3 列です。実行がその手順まで進んだかどうかにはよりません（列の数は controller のタイムステップで変わりません）。読む側は、`columns` の名前で列を取ります。
 
@@ -557,7 +562,10 @@ Run に 1 件以上の CAN 選択通信障害ルールが宣言されている�
 |---|---|
 | [simulation-run.md](simulation-run.md) | シミュレーションの実行（`run`、`test`、`serve`）、CLI の出力、`--control-metrics` |
 | [scenario.md](scenario.md) | シナリオの YAML 形式、波形、揺れ、機種、手順の結果 |
-| [タイムラインをオフラインで解析する（`Timeline`）](control-api.md#タイムラインをオフラインで解析するtimeline) | オフラインの `Timeline` と `diff_timelines` API（gRPC 不要、バイナリ `.canlog` には `vehicle_sil_can_log_c` を使用） |
+| [タイムラインをオフラインで解析する（`Timeline`）](control-api.md#タイムラインをオフラインで解析するtimeline) | オフラインの `Timeline` と `diff_timelines` API（JSON のみのタイムラインは `python -S` 標準ライブラリのみ、gRPC 不要。バイナリ `.canlog` には `vehicle_sil_can_log_c` を遅延ロード） |
+| [examples/launch_control/rerun_and_compare.py](../../examples/launch_control/rerun_and_compare.py) | `test --json` からの失敗 1 件再実行と R05 比較・観測署名判定（`python -S` 対応） |
+| [examples/launch_control/continuous_cases.py](../../examples/launch_control/continuous_cases.py) | 終了確認・ready 判定付きの常駐 `Serve` 連続試験と CI 安全な終了コード（`python -S` 対応） |
+| [examples/launch_control/parallel_and_control.py](../../examples/launch_control/parallel_and_control.py) | 固定時刻 `parallel` シナリオ（静的・動的）と `Launch` + `Control`（`sample`、`step_until`）の併用 |
 | [ロジックアナライザー](gui.md#ロジックアナライザー) | ブラウザの GUI でシナリオや手動記録のタイムラインを見る |
 | [simulation-events.md](simulation-events.md) | NDJSON イベント（`serve`）とランチャーの `features` 名 |
 | [external-api.md](external-api.md) | スキーマ（`schema/timeline.schema.json`）と外部連携の入口 |
