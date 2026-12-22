@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: MIT
 #
-# Host-runnable tests for cmake/VehicleSilCopyDlls.cmake and the MinGW runtime DLL resolver in
-# cmake/VehicleSilHelpers.cmake. Invoked by CTest with cmake -P:
+# Host-runnable tests for cmake/VehicleSilCopyDlls.cmake, cmake/VehicleSilResolveRuntimeDeps.cmake,
+# and the Windows runtime DLL / objdump / target-scoping helpers in cmake/VehicleSilHelpers.cmake.
+# Invoked by CTest with cmake -P:
 #   -DROOT=<repo root>
 #   -DWORK=<scratch directory>
 #   [-DPYTHON=<python executable for parallel contention check>]
+#   [-DCXX_COMPILER=<CMAKE_CXX_COMPILER>]
+#   [-DCXX_COMPILER_ID=<CMAKE_CXX_COMPILER_ID>]
+#   [-DOBJ_DUMP=<CMAKE_OBJDUMP>]
+#   [-DSYSROOT=<CMAKE_SYSROOT>]
 cmake_minimum_required(VERSION 3.21)
 
 foreach(_var ROOT WORK)
@@ -16,6 +21,17 @@ endforeach()
 set(_script "${ROOT}/cmake/VehicleSilCopyDlls.cmake")
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
+
+# Collapse whitespace (including CMake FATAL_ERROR line wrapping at ~79 columns)
+# before matching multi-word diagnostic messages.
+function(_normalize_ws out_var text)
+  string(REGEX REPLACE "[ \t\r\n]+" " " _norm "${text}")
+  set(${out_var} "${_norm}" PARENT_SCOPE)
+endfunction()
+_normalize_ws(_wrap_probe "resolved DLL 'D:/a/_temp/msys64/ucrt64/bin/libgcc_s_seh-1.dll' is outside trusted\n    directories:\n")
+if(NOT _wrap_probe MATCHES "is outside trusted directories")
+  message(FATAL_ERROR "_normalize_ws failed to match wrapped diagnostic: ${_wrap_probe}")
+endif()
 
 # --- 1. Empty DLL list after `--` is a clean no-op (VEHICLE_SIL_STATIC=ON behavior) ---
 set(_empty_dest "${WORK}/empty_dest")
@@ -84,21 +100,24 @@ endif()
 execute_process(
   COMMAND "${CMAKE_COMMAND}" "-DDEST_DIR=${_dest}" "-DLOCK_DIR=${_lock}" -P "${_script}" -- "${_src_a}/missing.dll"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "runtime DLL not found")
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "runtime DLL not found")
   message(FATAL_ERROR "expected missing DLL error, got rc=${_rc}: ${_out}\n${_err}")
 endif()
 
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -P "${_script}" -- "${_src_a}/alpha.dll"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "-DDEST_DIR=<dir> is required")
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "-DDEST_DIR=<dir> is required")
   message(FATAL_ERROR "expected missing DEST_DIR error, got rc=${_rc}: ${_out}\n${_err}")
 endif()
 
 execute_process(
   COMMAND "${CMAKE_COMMAND}" "-DDEST_DIR=${_dest}" "-DLOCK_DIR=${_lock}" -P "${_script}" "${_src_a}/alpha.dll"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "unexpected argument")
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "unexpected argument")
   message(FATAL_ERROR "expected missing '--' separator error, got rc=${_rc}: ${_out}\n${_err}")
 endif()
 
@@ -374,6 +393,337 @@ esac")
   if(NOT _got STREQUAL _want)
     message(FATAL_ERROR "case 6k mismatch:\n  got:  ${_got}\n  want: ${_want}")
   endif()
+endif()
+
+# --- 7. Target-toolchain objdump resolution (_vehicle_sil_find_objdump_in_dirs) ---
+include("${ROOT}/cmake/VehicleSilHelpers.cmake")
+set(_od "${WORK}/objdump_cases")
+file(MAKE_DIRECTORY "${_od}/tc1/bin" "${_od}/other/bin" "${_od}/tc2/bin" "${_od}/tc3/bin" "${_od}/sys3/bin")
+file(WRITE "${_od}/tc1/bin/g++.exe" "")
+file(WRITE "${_od}/tc1/bin/objdump.exe" "")
+file(WRITE "${_od}/other/bin/objdump.exe" "")
+# Prefer toolchain bin objdump over an ambient hint from another directory.
+_vehicle_sil_find_objdump_in_dirs("${_od}/tc1/bin/g++.exe" "${_od}/other/bin/objdump.exe" "" _got_od)
+if(NOT _got_od STREQUAL "${_od}/tc1/bin/objdump.exe")
+  message(FATAL_ERROR "case 7a mismatch: expected toolchain objdump, got '${_got_od}'")
+endif()
+# Honor hint directly when it lives inside the toolchain directory.
+_vehicle_sil_find_objdump_in_dirs("${_od}/tc1/bin/g++.exe" "${_od}/tc1/bin/objdump.exe" "" _got_od)
+if(NOT _got_od STREQUAL "${_od}/tc1/bin/objdump.exe")
+  message(FATAL_ERROR "case 7b mismatch: expected hinted toolchain objdump, got '${_got_od}'")
+endif()
+# Target-prefixed objdump (cross-compiler) takes precedence over plain objdump.
+file(WRITE "${_od}/tc2/bin/x86_64-w64-mingw32-g++" "")
+file(WRITE "${_od}/tc2/bin/x86_64-w64-mingw32-objdump" "")
+file(WRITE "${_od}/tc2/bin/objdump" "")
+_vehicle_sil_find_objdump_in_dirs("${_od}/tc2/bin/x86_64-w64-mingw32-g++" "" "" _got_od)
+if(NOT _got_od STREQUAL "${_od}/tc2/bin/x86_64-w64-mingw32-objdump")
+  message(FATAL_ERROR "case 7c mismatch: expected prefixed objdump, got '${_got_od}'")
+endif()
+# Sysroot bin fallback finds llvm-objdump when compiler bin has none.
+file(WRITE "${_od}/tc3/bin/clang++.exe" "")
+file(WRITE "${_od}/sys3/bin/llvm-objdump.exe" "")
+_vehicle_sil_find_objdump_in_dirs("${_od}/tc3/bin/clang++.exe" "" "${_od}/sys3" _got_od)
+if(NOT _got_od STREQUAL "${_od}/sys3/bin/llvm-objdump.exe")
+  message(FATAL_ERROR "case 7d mismatch: expected sysroot llvm-objdump.exe, got '${_got_od}'")
+endif()
+# Missing objdump returns empty (never searches ambient PATH).
+_vehicle_sil_find_objdump_in_dirs("${_od}/tc3/bin/clang++.exe" "" "" _got_od)
+if(NOT _got_od STREQUAL "")
+  message(FATAL_ERROR "case 7e mismatch: expected empty when objdump absent, got '${_got_od}'")
+endif()
+
+# --- 8. Transitive runtime DLL resolver (cmake/VehicleSilResolveRuntimeDeps.cmake) ---
+set(_resolve_script "${ROOT}/cmake/VehicleSilResolveRuntimeDeps.cmake")
+
+# 8a. Argument & missing-objdump validation (cross-platform)
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -P "${_resolve_script}"
+  RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "is required")
+  message(FATAL_ERROR "case 8a expected missing-arg error, got rc=${_rc}: ${_out}\n${_err}")
+endif()
+
+set(_r8 "${WORK}/resolve_deps")
+file(MAKE_DIRECTORY "${_r8}/trusted" "${_r8}/empty_dir")
+file(WRITE "${_r8}/trusted/seed.dll" "seed")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}"
+          -DCMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM=windows+pe
+          -DCMAKE_GET_RUNTIME_DEPENDENCIES_TOOL=objdump
+          "-DCMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND=${_r8}/missing-objdump"
+          "-DLIBRARIES=${_r8}/trusted/seed.dll"
+          "-DDIRECTORIES=${_r8}/trusted"
+          "-DOUT_FILE=${_r8}/out_missing.txt"
+          -P "${_resolve_script}"
+  RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "objdump tool not found")
+  message(FATAL_ERROR "case 8b expected missing objdump error, got rc=${_rc}: ${_out}\n${_err}")
+endif()
+
+# 8c. Host-runnable end-to-end resolver tests on UNIX using a fake objdump script
+if(UNIX)
+  file(MAKE_DIRECTORY "${_r8}/trusted_hi" "${_r8}/trusted_lo" "${_r8}/decoy_path")
+  file(WRITE "${_r8}/trusted_hi/seed.dll" "seed")
+  file(WRITE "${_r8}/trusted_hi/mid.dll" "mid-hi")
+  file(WRITE "${_r8}/trusted_hi/shared.dll" "shared-hi")
+  file(WRITE "${_r8}/trusted_lo/shared.dll" "shared-lo")
+  file(WRITE "${_r8}/trusted_lo/leaf.dll" "leaf-lo")
+  file(WRITE "${_r8}/decoy_path/leaf.dll" "DECOY-LEAF")
+  file(WRITE "${_r8}/decoy_path/mid.dll" "DECOY-MID")
+  set(_fake_od "${_r8}/fake-objdump")
+  file(WRITE "${_fake_od}"
+"#!/bin/sh
+f=\"\$2\"
+base=\$(basename \"\$f\")
+case \"\$base\" in
+  seed.dll)
+    echo '	DLL Name: mid.dll'
+    echo '	DLL Name: shared.dll'
+    echo '	DLL Name: api-ms-win-crt-runtime-l1-1-0.dll'
+    ;;
+  mid.dll)
+    echo '	DLL Name: leaf.dll'
+    ;;
+  shared.dll|leaf.dll)
+    ;;
+  broken.dll)
+    echo '	DLL Name: nonexistent_dep.dll'
+    ;;
+esac
+")
+  file(CHMOD "${_fake_od}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+
+  # Transitive resolution + conflict precedence (trusted_hi > trusted_lo) + poisoned PATH ignored + CMP0207 clean.
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env "PATH=${_r8}/decoy_path:/usr/bin:/bin"
+            "${CMAKE_COMMAND}"
+            -DCMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM=windows+pe
+            -DCMAKE_GET_RUNTIME_DEPENDENCIES_TOOL=objdump
+            "-DCMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND=${_fake_od}"
+            "-DLIBRARIES=${_r8}/trusted_hi/seed.dll"
+            "-DDIRECTORIES=${_r8}/trusted_hi;${_r8}/trusted_lo"
+            "-DOUT_FILE=${_r8}/resolved_unix.txt"
+            -P "${_resolve_script}"
+    RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "case 8c unix resolve failed (${_rc}): ${_out}\n${_err}")
+  endif()
+  if("${_out}\n${_err}" MATCHES "CMP0207")
+    message(FATAL_ERROR "case 8c emitted unexpected CMP0207 warning:\n${_out}\n${_err}")
+  endif()
+  file(STRINGS "${_r8}/resolved_unix.txt" _got_deps ENCODING UTF-8)
+  set(_want_deps "${_r8}/trusted_hi/mid.dll;${_r8}/trusted_hi/shared.dll;${_r8}/trusted_lo/leaf.dll")
+  list(SORT _want_deps)
+  if(NOT _got_deps STREQUAL _want_deps)
+    message(FATAL_ERROR "case 8c resolved deps mismatch:\n  got:  ${_got_deps}\n  want: ${_want_deps}")
+  endif()
+
+  # Unresolved dependency must fail loudly naming the missing DLL.
+  file(WRITE "${_r8}/trusted_hi/broken.dll" "broken")
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env "PATH=${_r8}/decoy_path:/usr/bin:/bin"
+            "${CMAKE_COMMAND}"
+            -DCMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM=windows+pe
+            -DCMAKE_GET_RUNTIME_DEPENDENCIES_TOOL=objdump
+            "-DCMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND=${_fake_od}"
+            "-DLIBRARIES=${_r8}/trusted_hi/broken.dll"
+            "-DDIRECTORIES=${_r8}/trusted_hi"
+            "-DOUT_FILE=${_r8}/resolved_broken.txt"
+            -P "${_resolve_script}"
+    RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+  if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "nonexistent_dep\\.dll")
+    message(FATAL_ERROR "case 8d expected unresolved dep failure naming nonexistent_dep.dll, got rc=${_rc}: ${_out}\n${_err}")
+  endif()
+endif()
+
+# 8e. Real Windows PE transitive dependency test under minimal & poisoned PATH with explicit objdump.
+if(WIN32 AND DEFINED CXX_COMPILER AND NOT "${CXX_COMPILER}" STREQUAL "" AND EXISTS "${CXX_COMPILER}")
+  _vehicle_sil_find_objdump_in_dirs("${CXX_COMPILER}" "${OBJ_DUMP}" "${SYSROOT}" _win_od)
+  file(REAL_PATH "${CXX_COMPILER}" _win_cc_real)
+  cmake_path(GET _win_cc_real PARENT_PATH _win_tc_bin)
+  set(_win_seed "")
+  foreach(_cand_seed IN ITEMS libstdc++-6.dll libc++.dll)
+    if(EXISTS "${_win_tc_bin}/${_cand_seed}")
+      set(_win_seed "${_win_tc_bin}/${_cand_seed}")
+      break()
+    endif()
+  endforeach()
+  if(NOT "${_win_od}" STREQUAL "" AND NOT "${_win_seed}" STREQUAL "")
+    _vehicle_sil_minimal_windows_path(_win_min_path)
+    # 8e-1. Minimal PATH + explicit objdump resolves real PE transitive deps cleanly with no CMP0207 warning.
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -E env "PATH=${_win_min_path}"
+              "${CMAKE_COMMAND}"
+              -DCMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM=windows+pe
+              -DCMAKE_GET_RUNTIME_DEPENDENCIES_TOOL=objdump
+              "-DCMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND=${_win_od}"
+              "-DLIBRARIES=${_win_seed}"
+              "-DDIRECTORIES=${_win_tc_bin}"
+              "-DOUT_FILE=${_r8}/resolved_win_min.txt"
+              -P "${_resolve_script}"
+      RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if(NOT _rc EQUAL 0)
+      message(FATAL_ERROR "case 8e-1 Windows minimal-PATH resolve failed (${_rc}): ${_out}\n${_err}")
+    endif()
+    if("${_out}\n${_err}" MATCHES "CMP0207")
+      message(FATAL_ERROR "case 8e-1 emitted unexpected CMP0207 warning:\n${_out}\n${_err}")
+    endif()
+    file(STRINGS "${_r8}/resolved_win_min.txt" _win_deps ENCODING UTF-8)
+    if(NOT _win_deps)
+      message(FATAL_ERROR "case 8e-1 expected at least one transitive dependency for ${_win_seed}")
+    endif()
+    string(TOLOWER "${_win_tc_bin}" _win_tc_bin_lo)
+    foreach(_d IN LISTS _win_deps)
+      cmake_path(GET _d PARENT_PATH _dp)
+      string(TOLOWER "${_dp}" _dp_lo)
+      if(NOT _dp_lo STREQUAL _win_tc_bin_lo)
+        message(FATAL_ERROR "case 8e-1 resolved DLL outside trusted dir: ${_d} (expected ${_win_tc_bin})")
+      endif()
+    endforeach()
+
+    # 8e-2. Poisoned PATH with bogus decoy DLLs prepended must never pollute resolution.
+    file(MAKE_DIRECTORY "${_r8}/win_decoy")
+    foreach(_d IN LISTS _win_deps)
+      cmake_path(GET _d FILENAME _dn)
+      file(WRITE "${_r8}/win_decoy/${_dn}" "DECOY-DLL")
+    endforeach()
+    file(TO_NATIVE_PATH "${_r8}/win_decoy" _win_decoy_nat)
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -E env "PATH=${_win_decoy_nat};${_win_min_path}"
+              "${CMAKE_COMMAND}"
+              -DCMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM=windows+pe
+              -DCMAKE_GET_RUNTIME_DEPENDENCIES_TOOL=objdump
+              "-DCMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND=${_win_od}"
+              "-DLIBRARIES=${_win_seed}"
+              "-DDIRECTORIES=${_win_tc_bin}"
+              "-DOUT_FILE=${_r8}/resolved_win_poison.txt"
+              -P "${_resolve_script}"
+      RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if(NOT _rc EQUAL 0)
+      message(FATAL_ERROR "case 8e-2 Windows poisoned-PATH resolve failed (${_rc}): ${_out}\n${_err}")
+    endif()
+    file(STRINGS "${_r8}/resolved_win_poison.txt" _win_poison_deps ENCODING UTF-8)
+    if(NOT _win_poison_deps STREQUAL _win_deps)
+      message(FATAL_ERROR
+        "case 8e-2 poisoned PATH changed resolved DLLs:\n  min:    ${_win_deps}\n  poison: ${_win_poison_deps}")
+    endif()
+
+    # 8e-3. Missing dependencies in trusted DIRECTORIES (from an isolated copy of the seed DLL) must fail loudly.
+    file(MAKE_DIRECTORY "${_r8}/isolated_seed")
+    cmake_path(GET _win_seed FILENAME _win_seed_name)
+    file(COPY_FILE "${_win_seed}" "${_r8}/isolated_seed/${_win_seed_name}")
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -E env "PATH=${_win_min_path}"
+              "${CMAKE_COMMAND}"
+              -DCMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM=windows+pe
+              -DCMAKE_GET_RUNTIME_DEPENDENCIES_TOOL=objdump
+              "-DCMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND=${_win_od}"
+              "-DLIBRARIES=${_r8}/isolated_seed/${_win_seed_name}"
+              "-DDIRECTORIES=${_r8}/empty_dir"
+              "-DOUT_FILE=${_r8}/resolved_win_fail.txt"
+              -P "${_resolve_script}"
+      RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    _normalize_ws(_msg "${_out}\n${_err}")
+    if(_rc EQUAL 0 OR NOT _msg MATCHES "unresolved transitive runtime DLL")
+      message(FATAL_ERROR "case 8e-3 expected unresolved DLL failure, got rc=${_rc}: ${_out}\n${_err}")
+    endif()
+
+    # 8e-4. Provenance guard rejects DLLs resolved outside trusted DIRECTORIES (e.g. seed dir omitted from DIRECTORIES).
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -E env "PATH=${_win_min_path}"
+              "${CMAKE_COMMAND}"
+              -DCMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM=windows+pe
+              -DCMAKE_GET_RUNTIME_DEPENDENCIES_TOOL=objdump
+              "-DCMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND=${_win_od}"
+              "-DLIBRARIES=${_win_seed}"
+              "-DDIRECTORIES=${_r8}/empty_dir"
+              "-DOUT_FILE=${_r8}/resolved_win_untrusted.txt"
+              -P "${_resolve_script}"
+      RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    _normalize_ws(_msg "${_out}\n${_err}")
+    if(_rc EQUAL 0 OR NOT _msg MATCHES "is outside trusted directories")
+      message(FATAL_ERROR "case 8e-4 expected untrusted-directory provenance failure, got rc=${_rc}: ${_out}\n${_err}")
+    endif()
+  endif()
+endif()
+
+# --- 9. Target link-scoping helper (_vehicle_sil_target_links_target) and non-cached global property ---
+set(_s9 "${WORK}/target_scope_proj")
+file(MAKE_DIRECTORY "${_s9}/src" "${_s9}/build")
+file(WRITE "${_s9}/src/CMakeLists.txt"
+"cmake_minimum_required(VERSION 3.21)
+project(target_scope_test LANGUAGES NONE)
+include(\"${ROOT}/cmake/VehicleSilHelpers.cmake\")
+set(SDK_TAG \"A\" CACHE STRING \"\")
+
+add_library(vehicle_sil_grpcpp INTERFACE)
+add_library(vehicle_sil::grpcpp ALIAS vehicle_sil_grpcpp)
+set_property(GLOBAL PROPERTY _VEHICLE_SIL_GRPC_TRANSITIVE_DLLS \"/fake/\${SDK_TAG}/transitive.dll\")
+
+add_library(proto_lib INTERFACE)
+target_link_libraries(proto_lib INTERFACE vehicle_sil::grpcpp)
+
+add_library(launch_lib INTERFACE)
+target_link_libraries(launch_lib INTERFACE \$<LINK_ONLY:proto_lib>)
+add_library(launch_lib::alias ALIAS launch_lib)
+
+add_library(launcher_app INTERFACE)
+target_link_libraries(launcher_app INTERFACE launch_lib::alias)
+
+add_library(ecu_app INTERFACE)
+
+_vehicle_sil_target_links_target(launcher_app vehicle_sil_grpcpp _launcher_uses_grpc)
+_vehicle_sil_target_links_target(ecu_app vehicle_sil_grpcpp _ecu_uses_grpc)
+if(NOT _launcher_uses_grpc)
+  message(FATAL_ERROR \"expected launcher_app to transitively link vehicle_sil_grpcpp\")
+endif()
+if(_ecu_uses_grpc)
+  message(FATAL_ERROR \"expected ecu_app NOT to link vehicle_sil_grpcpp\")
+endif()
+
+get_property(_cur_dlls GLOBAL PROPERTY _VEHICLE_SIL_GRPC_TRANSITIVE_DLLS)
+if(NOT _cur_dlls STREQUAL \"/fake/\${SDK_TAG}/transitive.dll\")
+  message(FATAL_ERROR \"unexpected global property value: \${_cur_dlls}\")
+endif()
+
+# Verify vehicle_sil_copy_runtime_dlls appends (never overwrites) LINK_DEPENDS only on gRPC-linking targets.
+if(WIN32)
+  set(VEHICLE_SIL_STATIC OFF)
+  function(add_custom_command)
+  endfunction()
+  set_property(TARGET launcher_app PROPERTY LINK_DEPENDS \"/existing/dep.txt\")
+  set_property(TARGET ecu_app PROPERTY LINK_DEPENDS \"/existing/ecu.txt\")
+  vehicle_sil_copy_runtime_dlls(launcher_app)
+  vehicle_sil_copy_runtime_dlls(ecu_app)
+  get_target_property(_launcher_ld launcher_app LINK_DEPENDS)
+  get_target_property(_ecu_ld ecu_app LINK_DEPENDS)
+  if(NOT \"/existing/dep.txt\" IN_LIST _launcher_ld OR NOT \"/fake/\${SDK_TAG}/transitive.dll\" IN_LIST _launcher_ld)
+    message(FATAL_ERROR \"expected launcher_app LINK_DEPENDS to keep existing entry and append transitive DLL, got: \${_launcher_ld}\")
+  endif()
+  if(NOT \"/existing/ecu.txt\" IN_LIST _ecu_ld OR \"/fake/\${SDK_TAG}/transitive.dll\" IN_LIST _ecu_ld)
+    message(FATAL_ERROR \"expected ecu_app LINK_DEPENDS to keep existing entry without transitive gRPC DLL, got: \${_ecu_ld}\")
+  endif()
+endif()
+")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -S "${_s9}/src" -B "${_s9}/build" -DSDK_TAG=A
+  RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "case 9a configure (SDK A) failed (${_rc}): ${_out}\n${_err}")
+endif()
+# Reconfigure in the same build directory with SDK B to prove no stale cached DLLs persist.
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -S "${_s9}/src" -B "${_s9}/build" -DSDK_TAG=B
+  RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "case 9b reconfigure (SDK B) failed (${_rc}): ${_out}\n${_err}")
+endif()
+file(READ "${_s9}/build/CMakeCache.txt" _cache_txt)
+if(_cache_txt MATCHES "_VEHICLE_SIL_GRPC_TRANSITIVE_DLLS")
+  message(FATAL_ERROR "case 9c _VEHICLE_SIL_GRPC_TRANSITIVE_DLLS must not be persisted in CMakeCache.txt")
 endif()
 
 file(REMOVE_RECURSE "${WORK}")
