@@ -1101,7 +1101,7 @@ jobs:
             -DCMAKE_C_FLAGS_DEBUG=-g1 \
             -DCMAKE_CXX_FLAGS_DEBUG=-g1 \
             2>&1 | tee build/logs/ci-windows-mingw-control-configure.log
-          if ! grep -qE 'vehicle-sil: gRPC .* found \(' build/logs/ci-windows-mingw-control-configure.log; then
+          if ! grep -qE 'vehicle-sil: gRPC .* found \(.*, shared: [^)]+\)' build/logs/ci-windows-mingw-control-configure.log; then
             echo "::error::windows-mingw-control did not select shared MSYS2 gRPC via find_package(gRPC CONFIG)"
             exit 1
           fi

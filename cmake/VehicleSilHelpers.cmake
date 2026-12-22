@@ -414,6 +414,10 @@ endfunction()
 function(vehicle_sil_copy_runtime_dlls target)
   if(WIN32)
     _vehicle_sil_target_extra_runtime_dlls("${target}" _extra_dlls)
+    if(_extra_dlls)
+      set_property(TARGET ${target}
+                   APPEND PROPERTY LINK_DEPENDS ${_extra_dlls})
+    endif()
     add_custom_command(
       TARGET ${target}
       POST_BUILD

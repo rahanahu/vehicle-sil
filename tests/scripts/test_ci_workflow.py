@@ -321,7 +321,7 @@ class WorkflowInvariants(unittest.TestCase):
         wctrl_build = next(s for s in wctrl["steps"] if s.get("name") == "Configure and build launcher (shared gRPC)")
         self.assertIn("cmake --preset windows-mingw-control", wctrl_build["run"])
         self.assertIn("--target vehicle_sil_launch", wctrl_build["run"])
-        self.assertIn("vehicle-sil: gRPC .* found", wctrl_build["run"])
+        self.assertIn(r"vehicle-sil: gRPC .* found \(.*, shared: [^)]+\)", wctrl_build["run"])
         self.assertIn("--no-tests=error", wctrl_build["run"])
         wctrl_verify = next(
             s for s in wctrl["steps"] if s.get("name") == "Verify standalone launcher with minimal Windows PATH"
