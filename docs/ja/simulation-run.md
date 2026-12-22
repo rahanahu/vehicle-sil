@@ -1538,8 +1538,8 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 
 ### `serve` の制限
 
-- **固定の registry アドレス（`registry_uri` または `manual` participant）**: `serve` は、SIL Kit registry のアドレスを固定する構成（明示の `registry_uri`、または既定ポート 8500 で待つ `manual` participant）を、`--describe` やプロセス起動を行う前に拒否します。その実行は理由を記した `usage` の `result` で終わり、ランチャーは `status` で `ready`（または `unprepared`）に戻ります。Run ID は SIL Kit の参加を覆わないため、前の実行から遅れて起動した同名の participant が次の実行に混入するのを防ぐための制限です。これらの構成は `vehicle_sil_launch run` で実行してください。
-- **プロファイリングトレース（`VEHICLE_SIL_TRACE`）**: `VEHICLE_SIL_TRACE` が設定されていると、`serve` は起動時に使い方の誤り（終了コード 4、`result` イベント付き）で終了します。常駐プロセス内に実行ごとのトレースリングが蓄積するためです。1 回の実行をトレースするには `vehicle_sil_launch run` を使ってください。
+- **固定の registry アドレス（`registry_uri` または `manual` participant）**: 複数回実行の `serve`（`--once` なし）は、SIL Kit registry のアドレスを固定する構成（明示の `registry_uri`、または既定ポート 8500 で待つ `manual` participant）を、`--describe` やプロセス起動を行う前に拒否します。その実行は理由を記した `usage` の `result` で終わり、ランチャーは `status` で `ready`（または `unprepared`）に戻ります。Run ID は SIL Kit の参加を覆わないため、前の実行から遅れて起動した同名の participant が次の実行に混入するのを防ぐための制限です。これらの構成は `vehicle_sil_launch run` または `vehicle_sil_launch serve --once` で実行してください。
+- **プロファイリングトレース（`VEHICLE_SIL_TRACE`）**: `VEHICLE_SIL_TRACE` が設定されていると、複数回実行の `serve`（`--once` なし）は起動時に使い方の誤り（終了コード 4、`result` イベント付き）で終了します。常駐プロセス内に実行ごとのトレースリングが蓄積するためです。1 回の実行をトレースするには `vehicle_sil_launch run` または `vehicle_sil_launch serve --once` を使ってください。
 
 ### `serve` の停止と終了コード
 
@@ -1552,7 +1552,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 | 終了コード | 意味 |
 |---|---|
 | 0 | 待機中に標準入力が EOF に達した |
-| 4 | 起動時の使い方の誤り（`VEHICLE_SIL_TRACE` 設定時を含む） |
+| 4 | 起動時の使い方の誤り（`--once` なしでの `VEHICLE_SIL_TRACE` 設定時を含む） |
 | 6 | 実行がランチャーを未確定状態に残した（`connection-not-closed` または内部エラー。`"launcher_ends": true`） |
 | 130 | シグナル・コンソールイベント、実行中の標準入力 EOF、またはイベント出力の閉鎖による中断 |
 

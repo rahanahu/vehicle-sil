@@ -60,10 +60,10 @@ flowchart LR
 | | テンプレートのプロジェクト | リポジトリ（README の「[クイックスタート](../../README.ja.md#クイックスタート)」の後） |
 |---|---|---|
 | 実行するディレクトリ | `simulation.yaml` のある所 | リポジトリのルート |
-| 起動するコマンド | `vehicle-sil-gui simulation.live.yaml` | `scripts/run-gui.py` |
-| 使われる設定ファイル | `simulation.live.yaml` | `build/<preset>/examples/ecu_main/simulation.live.yaml` |
+| 起動するコマンド | `vehicle-sil-gui simulation.yaml` | `scripts/run-gui.py` |
+| 使われる設定ファイル | `simulation.yaml` | `build/<preset>/examples/ecu_main/simulation.live.yaml` |
 
-`simulation.live.yaml` は、`simulation.yaml` と同じ 2 台の ECU を使います。停止時刻は実行時に指定します。
+`examples/ecu_main/simulation.live.yaml` は、`simulation.yaml` と同じ 2 台の ECU を使います。停止時刻は実行時に指定します。
 
 ### 全体の流れ
 
@@ -89,7 +89,7 @@ flowchart LR
 ### 手順 1: GUI サーバーを起動する
 
 ```sh
-vehicle-sil-gui simulation.live.yaml
+vehicle-sil-gui simulation.yaml
 ```
 
 #### 確認
@@ -101,7 +101,7 @@ http://127.0.0.1:34457/#token=<token that changes on every start>
 vehicle-sil-gui: open the URL above (it has the token); Ctrl+C stops the server
 ```
 
-ブラウザには「実行」の画面が開き、「構成ファイル」に `simulation.live.yaml` が選ばれています。GUI は選んだ設定ファイルをすぐに照合するので、「照合」のカードに「✓照合: 通った（誤り 0、警告 0、注記 0）」と、participant の `Engine` と `Dashboard` が表示されます。
+ブラウザには「実行」の画面が開き、「構成ファイル」に `simulation.yaml` が選ばれています。GUI は選んだ設定ファイルをすぐに照合するので、「照合」のカードに「✓照合: 通った（誤り 0、警告 0、注記 0）」と、participant の `Engine` と `Dashboard` が表示されます。
 
 #### うまくいかないとき
 
@@ -378,7 +378,7 @@ scripts/run-gui.py --workbench
 
 ```sh
 sil-kit-registry --listen-uri silkit://127.0.0.1:8500 --dashboard-uri http://localhost:8082
-vehicle-sil-gui --external-registry silkit://127.0.0.1:8500 simulation.live.yaml
+vehicle-sil-gui --external-registry silkit://127.0.0.1:8500 simulation.yaml
 # or, from a repository build:
 scripts/run-gui.py --external-registry silkit://127.0.0.1:8500
 ```

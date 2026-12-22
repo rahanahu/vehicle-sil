@@ -191,7 +191,7 @@ cmake --preset linux             # Windows (MSYS2 UCRT64): cmake --preset window
 cmake --build --preset linux     # Windows: cmake --build --preset windows
 vehicle_sil_launch check simulation.yaml
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
-vehicle-sil-gui simulation.live.yaml
+vehicle-sil-gui simulation.yaml
 ```
 
 The template's [README](template/README.md) lists the required versions and explains each step. [CHANGELOG.md](CHANGELOG.md) lists the changes in each version.

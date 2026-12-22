@@ -13,7 +13,7 @@ There are 4 ways to read and write variables from outside the simulation. This g
 | Set values in a fixed sequence, check them and get the result as an exit code | Scenario (YAML) | `vehicle_sil_launch run simulation.yaml --scenario <scenario>` | [Write tests with scenarios](scenario-tests.md) |
 | Look at values and decide in a program what to write next | Python client (`vehicle_sil_control`) | `Launch(...)` (or `Serve(...)` for sequential runs) in the script starts `vehicle_sil_launch serve` with `--control` | This guide, from "[Run the first script](#run-the-first-script)" on |
 | Read, write and advance one command at a time, without writing Python | CLI (`python -m vehicle_sil_control`) | You start `vehicle_sil_launch run --control 8510 simulation.yaml` yourself | "[Run commands one at a time](#run-commands-one-at-a-time)" in this guide |
-| Watch values in a browser and write them with sliders and switches | GUI (`vehicle-sil-gui`) | `scripts/run-gui.py` (with the prebuilt tools, `vehicle-sil-gui simulation.live.yaml`) | "ECU variables" in [gui.md](../gui.md#ecu-variables) |
+| Watch values in a browser and write them with sliders and switches | GUI (`vehicle-sil-gui`) | `scripts/run-gui.py` (with the prebuilt tools, `vehicle-sil-gui simulation.yaml`) | "ECU variables" in [gui.md](../gui.md#ecu-variables) |
 
 A scenario always gives the same result with the same configuration file and the same scenario. With Python and the CLI, the result can depend on the order in which the writes arrive and on the times you give. To keep what you did as a test, write the same steps in a scenario.
 

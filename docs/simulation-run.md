@@ -1538,8 +1538,8 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 
 ### Restrictions of `serve`
 
-- **Fixed registry address (`registry_uri` or `manual` participants)**: `serve` refuses any run whose configuration fixes the SIL Kit registry address (an explicit `registry_uri`, or a `manual` participant waiting on the default port 8500) before describing or starting any participant. The run ends with a `usage` `result` explaining the reason and the launcher returns to `ready` (or `unprepared`) in `status`. A late participant from an earlier run could otherwise join the next run under the same name, because the run ID does not cover SIL Kit participant joins. Use `vehicle_sil_launch run` for such configurations.
-- **Profiling trace (`VEHICLE_SIL_TRACE`)**: `serve` refuses to start when `VEHICLE_SIL_TRACE` is set (exit code 4, with a usage `result` event), because per-run trace rings stay in the resident process. Use `vehicle_sil_launch run` to trace a single run.
+- **Fixed registry address (`registry_uri` or `manual` participants)**: multi-run `serve` (without `--once`) refuses any run whose configuration fixes the SIL Kit registry address (an explicit `registry_uri`, or a `manual` participant waiting on the default port 8500) before describing or starting any participant. The run ends with a `usage` `result` explaining the reason and the launcher returns to `ready` (or `unprepared`) in `status`. A late participant from an earlier run could otherwise join the next run under the same name, because the run ID does not cover SIL Kit participant joins. Use `vehicle_sil_launch run` or `vehicle_sil_launch serve --once` for such configurations.
+- **Profiling trace (`VEHICLE_SIL_TRACE`)**: multi-run `serve` (without `--once`) refuses to start when `VEHICLE_SIL_TRACE` is set (exit code 4, with a usage `result` event), because per-run trace rings stay in the resident process. Use `vehicle_sil_launch run` or `vehicle_sil_launch serve --once` to trace a single run.
 
 ### Stopping and exit codes of `serve`
 
@@ -1552,7 +1552,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 | Exit code | Meaning |
 |---|---|
 | 0 | Stdin reached EOF while idle |
-| 4 | Startup usage error (including `VEHICLE_SIL_TRACE` set) |
+| 4 | Startup usage error (including `VEHICLE_SIL_TRACE` set without `--once`) |
 | 6 | A run left the launcher in an unknown state (`connection-not-closed` or internal error; `"launcher_ends": true`) |
 | 130 | Interrupted by a signal or console event, stdin EOF during a run, or closed event output |
 

@@ -31,7 +31,7 @@ If you use a repository build, use these replacements:
 |---|---|---|
 | Screen template | `$TOOLS/gui_starter/` | `examples/gui_starter/` |
 | Library and parts | The GUI serves them to the screen (`/vsil/`) | Build them once with `(cd gui/web && npm ci && npm run build:client)`; the GUI server serves them from `build/gui-client/`. |
-| Start command | `vehicle-sil-gui --web my-screen simulation.live.yaml` | `uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch --web my-screen build/<preset>/examples/ecu_main/simulation.live.yaml` |
+| Start command | `vehicle-sil-gui --web my-screen simulation.yaml` | `uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch --web my-screen build/<preset>/examples/ecu_main/simulation.live.yaml` |
 | Launcher and ECUs | `vehicle_sil_launch`, `bin/engine_ecu` | `build/<preset>/tools/launch/vehicle_sil_launch`, the executables in `build/<preset>/examples/ecu_main/` |
 
 ## Overview
@@ -49,7 +49,7 @@ Copy the screen template to `my-screen/`, then start the GUI server and pass tha
 
 ```sh
 cp -r "$TOOLS/gui_starter" my-screen
-vehicle-sil-gui --web my-screen simulation.live.yaml   # opens a browser (add --no-browser to only print the URL); Ctrl+C stops it
+vehicle-sil-gui --web my-screen simulation.yaml   # opens a browser (add --no-browser to only print the URL); Ctrl+C stops it
 ```
 
 `my-screen/` contains these files:
@@ -114,7 +114,7 @@ A variable is identified by a participant name and a variable name. Find the nam
 This guide uses the first method to list the variables that the ECUs declare (those with `builtin` false):
 
 ```sh
-vehicle_sil_launch check --json simulation.live.yaml | python3 -c "
+vehicle_sil_launch check --json simulation.yaml | python3 -c "
 import json, sys
 for p in json.load(sys.stdin)['participants']:
     for v in p['variables']:
@@ -203,7 +203,7 @@ Some details of this page:
 If the server of step 1 is still running, do not start it again: reload the page in the browser (the server reads the files again at each request). To start a server, run:
 
 ```sh
-vehicle-sil-gui --web my-screen simulation.live.yaml   # opens a browser (add --no-browser to only print the URL); Ctrl+C stops it
+vehicle-sil-gui --web my-screen simulation.yaml   # opens a browser (add --no-browser to only print the URL); Ctrl+C stops it
 ```
 
 ### Verify on the screen
@@ -240,7 +240,7 @@ Next, call the API. The API needs the token, and a `POST` also needs the `Origin
 
 # Start a run (save {instance, run_id} to target stop-session later)
 RUN_JSON=$(curl -s -X POST -H @token.header -H "Origin: $BASE" -H 'Content-Type: application/json' \
-  -d '{"file": "simulation.live.yaml", "disable": [], "start_paused": false}' \
+  -d '{"file": "simulation.yaml", "disable": [], "start_paused": false}' \
   "$BASE/api/run")
 echo "$RUN_JSON"
 ```
@@ -419,7 +419,7 @@ watch(client.variable('Engine.engine.speed'), (view) => {
 Serve `web/` alongside your configuration file:
 
 ```sh
-vehicle-sil-gui --web web simulation.live.yaml
+vehicle-sil-gui --web web simulation.yaml
 ```
 
 For momentary controls (`true -> false`) and handling `paused` vs `running` states, see [Recipe 6 in `gui/client/README.md`](../../gui/client/README.md#6-momentary-ui-buttons-true---false-and-paused-vs-running).

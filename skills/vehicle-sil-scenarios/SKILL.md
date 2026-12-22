@@ -109,13 +109,14 @@ steps:
 
 | Step action | Required / common keys | Notes |
 |---|---|---|
-| `set` | `set: { P.v: val }` | Immediate value write at step start time. |
+| `set` | `set: { P.v: val }` | Immediate value write at step start time (`set`, `ramp`, and `wave` also accept `after_steps: n` to convert `n × P` into a fixed delay). |
 | `ramp` | `ramp: { P.v: { to: val, over_ms: ms, from?: val } }` | Linear sweep (integer/real); may include an `expect` checked over the ramp. |
 | `wave` | `wave: { P.v: { <shape>: {...}, around: val, for_ms: ms } }` | Periodic input waveform; may include an `expect`. |
 | `dither` | `dither: { P.v: { <shape>: {...} } \| none }` | Overlays or removes dither (or declare globally under top-level `inputs:`). |
 | `wait_until` | `wait_until: { P.v: cond }`, `timeout_ms: ms` | Advances as soon as all conditions hold; fails on timeout. |
 | `expect` | `expect: { P.v: cond }`, optional `within_ms` or `hold_for_ms` | Bare `expect` checks one instant; `within_ms` passes on first match; `hold_for_ms` requires every sample in `[T, T + hold_for_ms]` to hold. |
 | `expect_can` | `expect_can: { network, j1939\|raw, match: first\|any, expect? }`, required `within_ms` | Watches a CAN bus over `[T, T + within_ms]` for a matching J1939 or raw CAN message and optional decoded signal expectations. |
+| `parallel` | `parallel: { branches: [ { steps: [...] } ] }` | Runs fixed-length branches (`set`/`ramp`/`wave`/matching `template`) from the same start time; parent joins at longest branch end (no `after_steps` on parent, no nested `parallel`/wait/`expect`/`dither`). |
 | `template` | `template: path.yaml`, `params: { ... }` | Expands a `vehicle_sil_scenario_template: 2` file. |
 
 Condition operators: bare value (equality), `eq`, `ne`, `ge`, `le`, `gt`, `lt`, and `near` with `tolerance`. Any operator can compare against another runtime signal via `{ variable: P.other }`.
