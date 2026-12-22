@@ -1548,6 +1548,58 @@ class Group2SampleContractTest(_A6BaseTestCase):
         self.assertEqual(s0.time, ms(0))
         self.assertEqual(s0.time_epoch, 1)
 
+    def test_sample_post_init_type_vs_value_errors(self) -> None:
+        Sample = _get_sample_cls()
+        valid = dict(
+            run="R-1",
+            peer="Engine",
+            incarnation="Engine-inc1",
+            connection_id=10,
+            sequence=1,
+            time=ms(0),
+            values=MappingProxyType({"v0": 1}),
+            time_epoch=0,
+        )
+        # Sanity check valid construction (both int time_epoch and None).
+        self.assertEqual(Sample(**valid).time_epoch, 0)
+        self.assertIsNone(Sample(**{**valid, "time_epoch": None}).time_epoch)
+
+        # Wrong types -> TypeError.
+        type_cases = [
+            {"run": 123},
+            {"peer": 123},
+            {"incarnation": 123},
+            {"connection_id": True},
+            {"connection_id": "10"},
+            {"sequence": False},
+            {"sequence": 1.5},
+            {"time": 100},
+            {"values": [("v0", 1)]},
+            {"time_epoch": True},
+            {"time_epoch": "0"},
+        ]
+        for override in type_cases:
+            with self.subTest(type_error=override):
+                with self.assertRaises(TypeError):
+                    Sample(**{**valid, **override})
+
+        # Invalid values (right type) -> ValueError.
+        value_cases = [
+            {"run": ""},
+            {"peer": ""},
+            {"incarnation": ""},
+            {"connection_id": 0},
+            {"connection_id": -1},
+            {"sequence": 0},
+            {"sequence": -3},
+            {"time": ms(-1)},
+            {"time_epoch": -1},
+        ]
+        for override in value_cases:
+            with self.subTest(value_error=override):
+                with self.assertRaises(ValueError):
+                    Sample(**{**valid, **override})
+
     def test_sample_rejections_state_alignment_and_args(self) -> None:
         srv = self._start(
             peers=[_PeerState("Engine", connection_id=10, sample_time_ns=30 * _NS_PER_MS, sequence=3)],
@@ -2258,7 +2310,7 @@ class Group5GenerationsStopChangesAndConflictsTest(_A6BaseTestCase):
                     else:
                         c.wait_until("A", lambda v: True, timeout=scaled(2.0))
                 self.assertEqual(stale_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-                self.assertIn(stale_err.exception.reason, ("stale-connection", "connection-changed"))
+                self.assertEqual(stale_err.exception.reason, "stale-connection")
 
                 # Restore healthy wire_connection_id=20 -> same Control MUST still work (not poisoned)!
                 peer_a.wire_connection_id = None
@@ -2294,6 +2346,150 @@ class Group5GenerationsStopChangesAndConflictsTest(_A6BaseTestCase):
                     else:
                         c_z.wait_until("A", lambda v: True, timeout=scaled(2.0))
                 self.assertEqual(zero_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(zero_err.exception.reason, "missing-id")
+
+    def test_ended_run_pre_end_disconnected_peer_zero_connection_id_returns_not_running(self) -> None:
+        # Blocker #1 regression: on real C++ Hub, a peer disconnected BEFORE mark_run_ending()
+        # emits (connected=False, incarnation=<prev>, connection_id=0) once time.ended == True.
+        # All 3 A6 APIs must record disconnect and report reason="not-running" (NOT "missing-id").
+        for api in ("sample", "step_until", "wait_until"):
+            with self.subTest(case="ended-pre-end-disconnected", api=api):
+                peer_a = _PeerState("A", incarnation="A-inc1", connection_id=10, sample_time_ns=100 * _NS_PER_MS, sequence=2)
+                srv = self._start(peers=[peer_a])
+                c = self._prepare_control(srv)
+                # Confirm bound while live.
+                self.assertEqual(c.sample("A", at=ms(100)).connection_id, 10)
+                self.assertTrue(c._bound_peers["A"].peer.connected)
+
+                # Simulate pre-end disconnect followed by mark_run_ending() latching connection_id=0.
+                peer_a.connected = False
+                peer_a.has_sample = False
+                peer_a.wire_connection_id = 0
+                srv.time_box.update({"ended": True, "running": False, "paused": False})
+                srv.snapshot_consistent = False
+                srv.snapshot_settled = False
+
+                pred_calls = 0
+
+                def _pred(_arg: Any) -> bool:
+                    nonlocal pred_calls
+                    pred_calls += 1
+                    return True
+
+                with self.assertRaises(ControlError) as ctx:
+                    if api == "sample":
+                        c.sample("A", at=ms(100))
+                    elif api == "step_until":
+                        c.step_until(_pred, peers=["A"], step=ms(10), max_duration=ms(10))
+                    else:
+                        c.wait_until("A", _pred, timeout=scaled(2.0))
+                self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(ctx.exception.reason, "not-running")
+                self.assertEqual(pred_calls, 0)
+                # Disconnect was recorded and subsequent diagnostic snapshot() still works cleanly.
+                self.assertFalse(c._bound_peers["A"].peer.connected)
+                diag = c.snapshot(["A"])
+                self.assertTrue(diag.time.ended)
+                self.assertFalse(diag.peers["A"].connected)
+
+        # Adjacent path 1: live disconnected row (ended=False) with connection_id=0 -> still "missing-id".
+        for api in ("sample", "step_until", "wait_until"):
+            with self.subTest(case="live-disconnected-zero-id", api=api):
+                peer_a = _PeerState("A", incarnation="A-inc1", connection_id=10, sample_time_ns=100 * _NS_PER_MS, sequence=2)
+                srv = self._start(peers=[peer_a])
+                c = self._prepare_control(srv)
+                peer_a.connected = False
+                peer_a.has_sample = False
+                peer_a.wire_connection_id = 0
+                with self.assertRaises(ControlError) as ctx:
+                    if api == "sample":
+                        c.sample("A", at=ms(100))
+                    elif api == "step_until":
+                        c.step_until(lambda snap: True, peers=["A"], step=ms(10), max_duration=ms(10))
+                    else:
+                        c.wait_until("A", lambda v: True, timeout=scaled(2.0))
+                self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(ctx.exception.reason, "missing-id")
+
+        # Adjacent path 2: ended run with contradictory connected=True and connection_id=0 -> still "missing-id".
+        for api in ("sample", "step_until", "wait_until"):
+            with self.subTest(case="ended-connected-zero-id", api=api):
+                peer_a = _PeerState("A", incarnation="A-inc1", connection_id=10, sample_time_ns=100 * _NS_PER_MS, sequence=2)
+                srv = self._start(peers=[peer_a])
+                c = self._prepare_control(srv)
+                peer_a.wire_connection_id = 0
+                srv.time_box.update({"ended": True, "running": False, "paused": False})
+                srv.snapshot_consistent = False
+                srv.snapshot_settled = False
+                with self.assertRaises(ControlError) as ctx:
+                    if api == "sample":
+                        c.sample("A", at=ms(100))
+                    elif api == "step_until":
+                        c.step_until(lambda snap: True, peers=["A"], step=ms(10), max_duration=ms(10))
+                    else:
+                        c.wait_until("A", lambda v: True, timeout=scaled(2.0))
+                self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(ctx.exception.reason, "missing-id")
+
+        # Adjacent path 3: ended run with disconnected peer whose incarnation changed -> incarnation-changed persists.
+        peer_chg = _PeerState("A", incarnation="A-inc1", connection_id=10, sample_time_ns=100 * _NS_PER_MS, sequence=2)
+        srv_chg = self._start(peers=[peer_chg])
+        c_chg = self._prepare_control(srv_chg)
+        peer_chg.connected = False
+        peer_chg.has_sample = False
+        peer_chg.incarnation = "A-inc2"
+        peer_chg.wire_connection_id = 0
+        srv_chg.time_box.update({"ended": True, "running": False, "paused": False})
+        srv_chg.snapshot_consistent = False
+        srv_chg.snapshot_settled = False
+        with self.assertRaises(ControlError) as inc_ctx:
+            c_chg.sample("A", at=ms(100))
+        self.assertEqual(inc_ctx.exception.reason, "incarnation-changed")
+
+    def test_step_until_negative_time_rejected_before_predicate(self) -> None:
+        # Blocker #2 regression: negative simulation/sample time must fail closed with
+        # ControlError(FAILED_PRECONDITION, reason="invalid-time-state") and 0 predicate calls.
+        for label, time_overrides, max_dur in (
+            (
+                "settled-paused-match-budget",
+                {"now_ns": -10 * _NS_PER_MS, "paused": True, "running": True, "holding": False, "ended": False},
+                ms(10),
+            ),
+            (
+                "settled-paused-zero-budget",
+                {"now_ns": -10 * _NS_PER_MS, "paused": True, "running": True, "holding": False, "ended": False},
+                ms(0),
+            ),
+            (
+                "holding-negative-time",
+                {"now_ns": -10 * _NS_PER_MS, "paused": True, "running": False, "holding": True, "ended": False},
+                ms(10),
+            ),
+        ):
+            with self.subTest(case=label):
+                peer_a = _PeerState(
+                    "Engine",
+                    connection_id=10,
+                    has_sample=not time_overrides["holding"],
+                    sample_time_ns=-10 * _NS_PER_MS,
+                    sequence=2,
+                )
+                srv = self._start(peers=[peer_a], initial_time=time_overrides)
+                c = self._prepare_control(srv)
+                srv.clear_calls()
+                pred_calls = 0
+
+                def _pred(_snap: Snapshot) -> bool:
+                    nonlocal pred_calls
+                    pred_calls += 1
+                    return True
+
+                with self.assertRaises(ControlError) as ctx:
+                    c.step_until(_pred, peers=["Engine"], step=ms(10), max_duration=max_dur)
+                self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(ctx.exception.reason, "invalid-time-state")
+                self.assertEqual(pred_calls, 0)
+                self.assertEqual(srv.count("Step"), 0)
 
     def test_run_changed_across_sample_step_until_and_wait_until(self) -> None:
         for api in ("sample", "step_until", "wait_until"):
@@ -3264,9 +3460,23 @@ class Group7RpcCountsExportsAndValidationTest(_A6BaseTestCase):
         srv.clear_calls()
 
         # Invalid peers types -> TypeError, 0 RPCs.
-        for bad_peers in ("Engine", b"Engine", 123, None, [123], ["Engine", None]):
+        for bad_peers in (
+            "Engine",
+            b"Engine",
+            bytearray(b""),
+            bytearray(b"Engine"),
+            memoryview(b""),
+            memoryview(b"Engine"),
+            123,
+            None,
+            [123],
+            ["Engine", None],
+        ):
             with self.assertRaises(TypeError, msg=f"peers={bad_peers!r}"):
                 c.step_until(lambda snap: True, peers=bad_peers, step=ms(10), max_duration=ms(10))  # type: ignore[arg-type]
+        for bad_snap_peers in (bytearray(b""), memoryview(b"")):
+            with self.assertRaises(TypeError, msg=f"snapshot peers={bad_snap_peers!r}"):
+                c.snapshot(peers=bad_snap_peers)  # type: ignore[arg-type]
 
         # Empty peers or empty peer name -> ValueError, 0 RPCs.
         for empty_peers in ((), [], [""], ["Engine", ""]):

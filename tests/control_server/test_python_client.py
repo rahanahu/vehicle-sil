@@ -18,6 +18,7 @@ import io
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import threading
@@ -35,6 +36,7 @@ from vehicle_sil_control import (
     Operation,
     Peer,
     PeerSnapshot,
+    Sample,
     SimTime,
     SimulationState,
     StepUntilResult,
@@ -788,6 +790,306 @@ class LaunchedTest(unittest.TestCase):
                     )
                 self.assertIn(ctx.exception.reason, ("not-paused", "stop-changed"))
                 self.assertEqual(seen_run_step, [])
+
+    def test_h_a6_live_sample_wait_until_and_ended_disconnect(self):
+        """Real C++ vehicle_sil_launch: live sample(), prepared write+sample RPC counts (6+1),
+        free-running wait_until(after=...), and SIGKILL disconnect + stop() -> not-running."""
+        import grpc
+
+        launch_exe = os.environ["VEHICLE_SIL_LAUNCH_EXE"]
+        example = pathlib.Path(os.environ["VEHICLE_SIL_EXAMPLE_DIR"])
+        scratch = pathlib.Path(os.environ["VEHICLE_SIL_LAUNCH_SCRATCH"])
+        engine = (example / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
+        dashboard = (example / "dashboard" / f"vehicle_sil_dashboard_ecu{EXE}").as_posix()
+
+        # 1. Live sample(): initial-hold vs executed-0, off-period settled stop (Engine 10 ms vs Dashboard 5 ms),
+        #    and exact prepared RPC counts for write() (6) + sample() (1).
+        cfg_pair = scratch / "a6_live_pair.yaml"
+        cfg_pair.write_text(
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - name: J1939_CAN\n    kind: can\n"
+            "participants:\n"
+            f"  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
+            f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n"
+        )
+        with Launch(launch_exe, cfg_pair, start_paused=True, stop_at_ms=600000, speed="max") as run:
+            with run.control() as c:
+                t0 = c.low.wait_paused(timeout=scaled(30.0))
+                self.assertTrue(t0.holding)
+
+                # Initial hold: sample() refused with wrong-stop.
+                with self.assertRaises(ControlError) as hold_err:
+                    c.sample("Engine", at=ms(0), timeout=scaled(15.0))
+                self.assertEqual(hold_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(hold_err.exception.reason, "wrong-stop")
+
+                # Executed 0: sample("Engine", at=ms(0)) succeeds with authoritative metadata.
+                c.sim.run_until(ms(0), timeout=scaled(30.0))
+                s0 = c.sample("Engine", at=ms(0), timeout=scaled(15.0))
+                self.assertIsInstance(s0, Sample)
+                self.assertEqual(s0.peer, "Engine")
+                self.assertEqual(s0.time, ms(0))
+                self.assertGreater(s0.connection_id, 0)
+                self.assertGreaterEqual(s0.sequence, 1)
+                self.assertIsInstance(s0.time_epoch, int)
+                self.assertGreaterEqual(s0.time_epoch, 1)
+
+                # 20 ms stop: Engine (10 ms) succeeds at at=ms(20).
+                c.sim.run_until(ms(20), timeout=scaled(30.0))
+                s20 = c.sample("Engine", at=ms(20), timeout=scaled(15.0))
+                self.assertEqual(s20.time, ms(20))
+
+                # 25 ms stop: Engine settled at 20 ms sample -> both at=25ms (wrong-sample-time) and
+                # at=20ms (wrong-stop) rejected, while Dashboard (5 ms) succeeds at at=25ms.
+                c.sim.run_until(ms(25), timeout=scaled(30.0))
+                diag25 = c.snapshot(["Engine"], settle=True, timeout=scaled(15.0))
+                self.assertTrue(diag25.consistent and diag25.settled)
+                self.assertEqual(diag25.time.now, ms(25))
+                self.assertEqual(diag25.values["Engine"].time, ms(20))
+
+                with self.assertRaises(ControlError) as e_at25:
+                    c.sample("Engine", at=ms(25), timeout=scaled(15.0))
+                self.assertEqual(e_at25.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(e_at25.exception.reason, "wrong-sample-time")
+
+                with self.assertRaises(ControlError) as e_at20:
+                    c.sample("Engine", at=ms(20), timeout=scaled(15.0))
+                self.assertEqual(e_at20.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(e_at20.exception.reason, "wrong-stop")
+
+                d25 = c.sample("Dashboard", at=ms(25), timeout=scaled(15.0))
+                self.assertEqual(d25.time, ms(25))
+
+                # Prepared write + sample exact RPC counts: 6 + 1 (0 Ping / 0 ListPeers).
+                c.sim.run_until(ms(30), timeout=scaled(30.0))
+                self.assertEqual(c.sample("Engine", at=ms(30), timeout=scaled(15.0)).time, ms(30))
+
+                traced_rpcs = []
+                rpc_names = [
+                    name
+                    for name in dir(c._stub)
+                    if not name.startswith("_") and callable(getattr(c._stub, name))
+                ]
+                orig_rpcs = {name: getattr(c._stub, name) for name in rpc_names}
+                try:
+                    for name, fn in orig_rpcs.items():
+                        def _make_wrap(rpc_name, orig_fn):
+                            def _wrapped(req, **kw):
+                                traced_rpcs.append(rpc_name)
+                                return orig_fn(req, **kw)
+                            return _wrapped
+                        setattr(c._stub, name, _make_wrap(name, fn))
+
+                    w_res = c.write(
+                        updates={"Engine": {"engine.throttle": 55.0}},
+                        step=ms(10),
+                        timeout=scaled(30.0),
+                    )
+                    self.assertTrue(w_res.ok)
+                    self.assertEqual(w_res.target("Engine").applied_at, ms(40))
+                    write_rpcs = list(traced_rpcs)
+                    traced_rpcs.clear()
+
+                    s40 = c.sample("Engine", at=ms(40), timeout=scaled(15.0))
+                    sample_rpcs = list(traced_rpcs)
+                finally:
+                    for name, fn in orig_rpcs.items():
+                        setattr(c._stub, name, fn)
+
+                self.assertEqual(
+                    write_rpcs,
+                    ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                )
+                self.assertEqual(sample_rpcs, ["GetSnapshot"])
+                self.assertEqual(s40.time, ms(40))
+                self.assertEqual(s40.values["engine.throttle"], 55.0)
+
+        # 1b. Literal 30 ms stop / 20 ms sample (settled=True) using real bench_ecu (step_ms=10, sample_ms=20)
+        #     vs Dashboard (step_ms=5) when vehicle_sil_bench_ecu is built alongside vehicle_sil_launch.
+        bench_ecu = pathlib.Path(launch_exe).resolve().parent.parent / "bench_ecu" / f"vehicle_sil_bench_ecu{EXE}"
+        if bench_ecu.is_file():
+            cfg_30_20 = scratch / "a6_live_30ms_20ms.yaml"
+            cfg_30_20.write_text(
+                "vehicle_sil_simulation: 3\n"
+                "networks:\n"
+                "  - name: BENCH_CAN\n    kind: can\n"
+                "  - name: J1939_CAN\n    kind: can\n"
+                "participants:\n"
+                f"  - name: Engine20\n    command: ['{bench_ecu.as_posix()}', '--bench-step-ms', '10', '--bench-sample-ms', '20', '--bench-vars', '4']\n    step_ms: 10\n"
+                f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n"
+            )
+            with Launch(launch_exe, cfg_30_20, start_paused=True, stop_at_ms=600000, speed="max") as run:
+                with run.control() as c:
+                    c.sim.run_until(ms(20), timeout=scaled(30.0))
+                    self.assertEqual(c.sample("Engine20", at=ms(20), timeout=scaled(15.0)).time, ms(20))
+
+                    c.sim.run_until(ms(30), timeout=scaled(30.0))
+                    snap30 = c.snapshot(["Engine20"], settle=True, timeout=scaled(15.0))
+                    self.assertTrue(snap30.consistent and snap30.settled)
+                    self.assertEqual(snap30.time.now, ms(30))
+                    self.assertEqual(snap30.values["Engine20"].time, ms(20))
+
+                    with self.assertRaises(ControlError) as e30:
+                        c.sample("Engine20", at=ms(30), timeout=scaled(15.0))
+                    self.assertEqual(e30.exception.reason, "wrong-sample-time")
+
+                    with self.assertRaises(ControlError) as e20:
+                        c.sample("Engine20", at=ms(20), timeout=scaled(15.0))
+                    self.assertEqual(e20.exception.reason, "wrong-stop")
+
+                    self.assertEqual(c.sample("Dashboard", at=ms(30), timeout=scaled(15.0)).time, ms(30))
+
+        # 2. Live free-running wait_until(..., after=...): freshness, zero time commands, strict bool rejection.
+        with Launch(launch_exe, cfg_pair, start_paused=False, stop_at_ms=600000, speed=1.0) as run:
+            with run.control() as c:
+                time_cmds = []
+                time_rpc_names = ("Step", "Pause", "Resume", "SetSpeed", "WaitPaused", "Stop")
+                orig_time_rpcs = {name: getattr(c._stub, name) for name in time_rpc_names}
+                try:
+                    for name, fn in orig_time_rpcs.items():
+                        def _make_time_wrap(rpc_name, orig_fn):
+                            def _wrapped(req, **kw):
+                                time_cmds.append(rpc_name)
+                                return orig_fn(req, **kw)
+                            return _wrapped
+                        setattr(c._stub, name, _make_time_wrap(name, fn))
+
+                    first_s = c.wait_until("Engine", lambda v: True, timeout=scaled(15.0))
+                    self.assertIsInstance(first_s, Sample)
+                    self.assertIsNone(first_s.time_epoch)
+                    self.assertGreater(first_s.connection_id, 0)
+                    self.assertGreaterEqual(first_s.sequence, 1)
+
+                    next_s = c.wait_until("Engine", lambda v: True, after=first_s, timeout=scaled(15.0))
+                    self.assertGreater(next_s.sequence, first_s.sequence)
+                    self.assertGreaterEqual(next_s.time, first_s.time)
+                    self.assertEqual(next_s.connection_id, first_s.connection_id)
+                    self.assertEqual(next_s.incarnation, first_s.incarnation)
+                    self.assertIsNone(next_s.time_epoch)
+
+                    with self.assertRaises(TypeError):
+                        c.wait_until("Engine", lambda v: [False], after=next_s, timeout=scaled(15.0))  # type: ignore[arg-type,return-value]
+                finally:
+                    for name, fn in orig_time_rpcs.items():
+                        setattr(c._stub, name, fn)
+                self.assertEqual(time_cmds, [])
+
+        # 3. Live Blocker #1 E2E regression: SIGKILL Dashboard before run end ->
+        #    Hub latches (connected=False, incarnation=<prev>, connection_id=0) on ended run;
+        #    sample(), step_until(), and wait_until() MUST all raise reason="not-running".
+        #    A tiny `describe: false, required: false` child waits on a marker file during
+        #    end_children()'s grace period so the real C++ gRPC Control Server deterministically
+        #    stays open while time.ended == True on both Linux and Windows.
+        hold_marker = scratch / "a6_live_end_hold.release"
+        hold_marker.unlink(missing_ok=True)
+        hold_script = scratch / "a6_live_end_hold.py"
+        hold_script.write_text(
+            "import pathlib, sys, time\n"
+            "marker = pathlib.Path(sys.argv[1])\n"
+            "deadline = time.monotonic() + float(sys.argv[2])\n"
+            "while not marker.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+        )
+        cfg_end_hold = scratch / "a6_live_end_hold.yaml"
+        cfg_end_hold.write_text(
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - name: J1939_CAN\n    kind: can\n"
+            "participants:\n"
+            f"  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
+            f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n"
+            f"  - name: EndHold\n    command: ['{pathlib.Path(sys.executable).as_posix()}', "
+            f"'{hold_script.as_posix()}', '{hold_marker.as_posix()}', '{scaled(30.0):.1f}']\n"
+            "    describe: false\n"
+            "    required: false\n"
+        )
+        try:
+            with Launch(
+                launch_exe,
+                cfg_end_hold,
+                start_paused=True,
+                stop_at_ms=600000,
+                speed="max",
+                participant_stop_timeout_ms=int(scaled(15000)),
+            ) as run:
+                with run.control() as c:
+                    c.sim.run_until(ms(0), timeout=scaled(30.0))
+                    bound_dash = c.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
+                    self.assertGreater(bound_dash.connection_id, 0)
+
+                    dash_pid = run.participant_pids["Dashboard"]
+                    os.kill(dash_pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+
+                    disconnected_before_stop = False
+                    disc_deadline = time.monotonic() + scaled(15.0)
+                    while True:
+                        snap_disc = c.snapshot(["Dashboard"], timeout=scaled(15.0))
+                        if not snap_disc.peers["Dashboard"].connected or snap_disc.time.ended:
+                            if not snap_disc.time.ended:
+                                disconnected_before_stop = True
+                                try:
+                                    c.sim.stop()
+                                except ControlError:
+                                    pass
+                            break
+                        if time.monotonic() >= disc_deadline:
+                            self.fail("Dashboard did not report disconnected after SIGKILL")
+                        time.sleep(0.01)
+
+                    end_deadline = time.monotonic() + scaled(15.0)
+                    while True:
+                        ended_diag = c.snapshot(["Dashboard"], timeout=scaled(15.0))
+                        if ended_diag.time.ended:
+                            break
+                        if time.monotonic() >= end_deadline:
+                            self.fail("Run did not reach time.ended == True after stop")
+                        time.sleep(0.01)
+
+                    self.assertTrue(ended_diag.time.ended)
+                    self.assertFalse(ended_diag.peers["Dashboard"].connected)
+                    if disconnected_before_stop:
+                        from vehicle_sil_control._stubs import pb
+
+                        raw_ended = c._invoke(
+                            c._stub.GetSnapshot,
+                            pb.GetSnapshotRequest(peers=["Dashboard"], settle_timeout_ms=0),
+                            timeout=scaled(15.0),
+                        )
+                        self.assertTrue(raw_ended.time.ended)
+                        self.assertEqual(len(raw_ended.values), 1)
+                        self.assertFalse(raw_ended.values[0].connected)
+                        self.assertEqual(raw_ended.values[0].connection_id, 0)
+
+                    for api in ("sample", "step_until", "wait_until"):
+                        with self.subTest(ended_disconnect_api=api):
+                            with self.assertRaises(ControlError) as end_ctx:
+                                if api == "sample":
+                                    c.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
+                                elif api == "step_until":
+                                    c.step_until(
+                                        lambda snap: True,
+                                        peers=["Dashboard"],
+                                        step=ms(10),
+                                        max_duration=ms(10),
+                                        timeout=scaled(15.0),
+                                    )
+                                else:
+                                    c.wait_until("Dashboard", lambda v: True, timeout=scaled(15.0))
+                            self.assertEqual(end_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                            self.assertEqual(end_ctx.exception.reason, "not-running")
+                # Release EndHold atomically so the run finishes promptly.
+                tmp_marker = hold_marker.with_suffix(".tmp")
+                with open(tmp_marker, "w", encoding="utf-8") as fh:
+                    fh.write("ok\n")
+                    fh.flush()
+                os.replace(tmp_marker, hold_marker)
+                run.wait(timeout=scaled(60.0))
+        finally:
+            if not hold_marker.exists():
+                tmp_marker = hold_marker.with_suffix(".tmp")
+                with open(tmp_marker, "w", encoding="utf-8") as fh:
+                    fh.write("ok\n")
+                    fh.flush()
+                os.replace(tmp_marker, hold_marker)
 
     def test_live_can_query_and_canlog_cross_language_interop(self):
         """Real C++ vehicle_sil_launch live CAN gRPC RPCs + C++ .canlog -> Python CanLogReader/Timeline interop."""

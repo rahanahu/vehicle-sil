@@ -498,15 +498,25 @@ class Sample:
     time_epoch: Optional[int]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.run, str) or not self.run:
-            raise ValueError(f"Sample.run must be a non-empty str, got {self.run!r}")
-        if not isinstance(self.peer, str) or not self.peer:
-            raise ValueError(f"Sample.peer must be a non-empty str, got {self.peer!r}")
-        if not isinstance(self.incarnation, str) or not self.incarnation:
-            raise ValueError(f"Sample.incarnation must be a non-empty str, got {self.incarnation!r}")
-        if isinstance(self.connection_id, bool) or not isinstance(self.connection_id, int) or self.connection_id <= 0:
+        if not isinstance(self.run, str):
+            raise TypeError(f"Sample.run must be a str, got {type(self.run).__name__}")
+        if not self.run:
+            raise ValueError("Sample.run must not be empty")
+        if not isinstance(self.peer, str):
+            raise TypeError(f"Sample.peer must be a str, got {type(self.peer).__name__}")
+        if not self.peer:
+            raise ValueError("Sample.peer must not be empty")
+        if not isinstance(self.incarnation, str):
+            raise TypeError(f"Sample.incarnation must be a str, got {type(self.incarnation).__name__}")
+        if not self.incarnation:
+            raise ValueError("Sample.incarnation must not be empty")
+        if isinstance(self.connection_id, bool) or not isinstance(self.connection_id, int):
+            raise TypeError(f"Sample.connection_id must be an int, got {type(self.connection_id).__name__}")
+        if self.connection_id <= 0:
             raise ValueError(f"Sample.connection_id must be a positive int, got {self.connection_id!r}")
-        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int) or self.sequence <= 0:
+        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int):
+            raise TypeError(f"Sample.sequence must be an int, got {type(self.sequence).__name__}")
+        if self.sequence <= 0:
             raise ValueError(f"Sample.sequence must be a positive int, got {self.sequence!r}")
         if not isinstance(self.time, SimTime):
             raise TypeError(f"Sample.time must be a SimTime, got {type(self.time).__name__}")
@@ -516,10 +526,11 @@ class Sample:
             raise TypeError(f"Sample.values must be a Mapping, got {type(self.values).__name__}")
         if not isinstance(self.values, MappingProxyType):
             object.__setattr__(self, "values", MappingProxyType(dict(self.values)))
-        if self.time_epoch is not None and (
-            isinstance(self.time_epoch, bool) or not isinstance(self.time_epoch, int) or self.time_epoch < 0
-        ):
-            raise ValueError(f"Sample.time_epoch must be a non-negative int or None, got {self.time_epoch!r}")
+        if self.time_epoch is not None:
+            if isinstance(self.time_epoch, bool) or not isinstance(self.time_epoch, int):
+                raise TypeError(f"Sample.time_epoch must be an int or None, got {type(self.time_epoch).__name__}")
+            if self.time_epoch < 0:
+                raise ValueError(f"Sample.time_epoch must be a non-negative int or None, got {self.time_epoch!r}")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1306,6 +1317,13 @@ def _validate_step_until_snapshot(
             f"step_until() cannot proceed because the simulation has ended (run={snap.run!r})",
             reason="not-running",
         )
+    if t.now.ns < 0:
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"step_until() observed negative simulation time {t.now} "
+            f"(run={snap.run!r}, epoch={t.time_epoch})",
+            reason="invalid-time-state",
+        )
     in_hold = _is_initial_hold(t)
     if t.holding and not in_hold:
         raise ControlError(
@@ -1675,6 +1693,7 @@ class Control:
                 if self.run is None:
                     self.run = server_run
                 self._checked = True
+            self._ensure_open()
             if lock_deadline is not None and _time_mod.monotonic() >= lock_deadline:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
         finally:
@@ -2640,7 +2659,7 @@ class Control:
                         ),
                     ))
                     continue
-                if require_connection_id and obs_conn_id <= 0:
+                if require_connection_id and obs_conn_id <= 0 and (v.connected or not obs_time.ended):
                     call_only_errors.append(
                         ControlError(
                             grpc.StatusCode.FAILED_PRECONDITION,
@@ -2716,6 +2735,7 @@ class Control:
             raise first_gen_error
         if call_only_errors:
             raise call_only_errors[0]
+        self._ensure_open()
         _remaining_from_deadline(deadline, label=label)
 
         return Snapshot(
@@ -2744,7 +2764,7 @@ class Control:
         at `time.now` before replying. With `builtin=False`, each peer's `Values` and
         `PeerSnapshot.availability` include only application-declared variables (`not v.builtin`),
         after validating all raw wire values and availability entries against the full bound schema."""
-        if isinstance(peers, (str, bytes)):
+        if isinstance(peers, (str, bytes, bytearray, memoryview)):
             raise TypeError("peers is a sequence of names, not one name: pass [name]")
         if not isinstance(builtin, bool):
             raise TypeError(f"builtin must be a bool, got {type(builtin).__name__}")
@@ -3403,7 +3423,7 @@ class Control:
         """
         if not callable(predicate):
             raise TypeError(f"predicate must be callable, got {type(predicate).__name__}")
-        if isinstance(peers, (str, bytes)):
+        if isinstance(peers, (str, bytes, bytearray, memoryview)):
             raise TypeError("peers is a sequence of names, not one name: pass [name]")
         try:
             raw_peers = list(peers)
