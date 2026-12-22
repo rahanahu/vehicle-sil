@@ -370,6 +370,8 @@ def _run_all(launch_path: str, config_path: str, work_dir: pathlib.Path) -> int:
             f"Launch stopped cleanly ({stop_result.get('result')}, ok={stop_result.get('ok')})",
         )
 
+    expect(launch.returncode == 0, f"one-shot launcher exited cleanly ({launch.returncode})")
+
     print("all as expected" if not problems else f"{len(problems)} not as expected")
     return 0 if not problems else 1
 
@@ -377,11 +379,11 @@ def _run_all(launch_path: str, config_path: str, work_dir: pathlib.Path) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.out is not None:
-        out_dir = pathlib.Path(args.out)
         try:
+            out_dir = pathlib.Path(args.out).resolve()
             out_dir.mkdir(parents=True, exist_ok=False)
-        except OSError as exc:
-            print(f"FAIL could not create fresh output directory {out_dir}: {exc}")
+        except (OSError, ValueError) as exc:
+            print(f"FAIL could not create fresh output directory {args.out}: {exc}")
             return 1
         return _run_all(args.launch, args.config, out_dir)
     with tempfile.TemporaryDirectory(prefix="vsil_parallel_control_") as tmp:

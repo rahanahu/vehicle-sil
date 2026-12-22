@@ -10,8 +10,13 @@
         --require-var Engine.engine.speed --check-at-ms 200 --out batch-001
 
 Exit codes:
-  0  Planned cases non-empty, all executed, cleanup/readiness & required checks confirmed, all PASS.
+  0  Planned cases non-empty, all executed, cleanup/readiness & required checks confirmed, all PASS,
+     and resident launcher exited cleanly (returncode == 0).
   1  Any FAIL/ERROR/INCONCLUSIVE, empty plan, unstarted cases, unconfirmed cleanup, or non-zero launcher exit.
+
+Note: `--check-at-ms` evaluates Timeline zero-order-hold (held) values up to `last_ms`. To prove
+that an ECU produced a physical sample at an exact timestamp (rejecting older held values), use
+`Control.sample(peer, at=...)` (see `parallel_and_control.py` and `docs/control-api.md`).
 """
 from __future__ import annotations
 
@@ -150,7 +155,8 @@ def _build_summary(
         and executed == planned
         and not interrupted
         and fatal_error is None
-        and (launcher_returncode is None or launcher_returncode == 0)
+        and not isinstance(launcher_returncode, bool)
+        and launcher_returncode == 0
         and all(row.get("status") == "PASS" and row.get("reap_confirmed") is True and row.get("reusable") is True for row in rows)
     )
     return {
@@ -199,7 +205,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
-    out_dir = pathlib.Path(args.out)
+    try:
+        out_dir = pathlib.Path(args.out).resolve()
+    except (OSError, ValueError) as exc:
+        print(f"error: invalid output directory {args.out!r}: {exc}", file=sys.stderr)
+        return 1
     try:
         out_dir.mkdir(parents=True, exist_ok=False)
     except OSError as exc:

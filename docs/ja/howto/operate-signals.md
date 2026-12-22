@@ -313,6 +313,7 @@ ok   engine.throttle reads 50.0
 ok   engine.speed reads 1800 rpm (expected 1800)
 ok   the launcher wrote the step and the resume as command events from the control server
 ok   the run passed (passed, reached_stop_at)
+ok   the launcher exited cleanly (0)
 all as expected
 ```
 
@@ -329,6 +330,7 @@ ok   engine.throttle reads 50.0 in the sample of 290 ms; engine.speed 1500 rpm
 ok   the speed is max, and it still stands still
 ok   the launcher wrote the commands of the control server as events (resume, pause, step, speed, resume)
 ok   the run passed (passed, reached_stop_at)
+ok   the launcher exited cleanly (0)
 all as expected
 ```
 

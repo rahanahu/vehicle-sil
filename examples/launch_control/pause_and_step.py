@@ -96,6 +96,7 @@ def main() -> int:
                f"the launcher wrote the commands of the control server as events ({', '.join(commands)})")
     expect(result["result"] == "passed" and result["simulation"] == "reached_stop_at",
            f"the run passed ({result['result']}, {result['simulation']})")
+    expect(launch.returncode == 0, f"the launcher exited cleanly ({launch.returncode})")
 
     print("all as expected" if not problems else f"{len(problems)} not as expected")
     return 0 if not problems else 1

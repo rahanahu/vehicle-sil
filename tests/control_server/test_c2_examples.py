@@ -224,6 +224,12 @@ def main():
     include_allowed = bool(cfg.get("include_launcher_allowed", False))
     state_by_case = dict(cfg.get("state_by_case", {}))
     run_allowed_by_case = dict(cfg.get("run_allowed_by_case", {}))
+    extra_values = dict(cfg.get("extra_values", {}))
+    snapshot_results_from = cfg.get("snapshot_results_from")
+    snapshot_results_to = cfg.get("snapshot_results_to")
+    eof_ready_marker = cfg.get("eof_ready_marker")
+    eof_release_marker = cfg.get("eof_release_marker")
+    eof_done_marker = cfg.get("eof_done_marker")
 
     seq = 0
     _emit({
@@ -320,6 +326,24 @@ def main():
                     "samples": 21,
                     "points": [[0.0, 1200]],
                 })
+                for extra_var, extra_val in extra_values.items():
+                    participant = extra_var.split(".", 1)[0]
+                    variables.append({
+                        "name": extra_var,
+                        "participant": participant,
+                        "type": "int" if isinstance(extra_val, int) and not isinstance(extra_val, bool) else "real",
+                        "causality": "output",
+                        "unit": "",
+                    })
+                    series.append({
+                        "variable": extra_var,
+                        "source": "sampled",
+                        "encoding": "changes",
+                        "first_ms": 0.0,
+                        "last_ms": 200.0,
+                        "samples": 21,
+                        "points": [[0.0, extra_val]],
+                    })
             doc = {
                 "vehicle_sil_timeline": 2,
                 "vehicle_sil": "0.14.0",
@@ -399,6 +423,30 @@ def main():
         })
         if is_launcher_ends:
             break
+    if snapshot_results_from and snapshot_results_to:
+        src = pathlib.Path(snapshot_results_from)
+        dst = pathlib.Path(snapshot_results_to)
+        if src.is_file():
+            tmp_dst = dst.with_name(dst.name + ".tmp")
+            tmp_dst.write_bytes(src.read_bytes())
+            os.replace(tmp_dst, dst)
+    if eof_ready_marker:
+        marker = pathlib.Path(eof_ready_marker)
+        tmp_m = marker.with_name(marker.name + ".tmp")
+        tmp_m.write_text("ready\\n", encoding="utf-8")
+        os.replace(tmp_m, marker)
+    if eof_release_marker:
+        import time
+        rel = pathlib.Path(eof_release_marker)
+        deadline = time.monotonic() + 30.0
+        while not rel.exists() and rel.parent.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    if eof_done_marker:
+        done_m = pathlib.Path(eof_done_marker)
+        if done_m.parent.exists():
+            tmp_d = done_m.with_name(done_m.name + ".tmp")
+            tmp_d.write_text("done\\n", encoding="utf-8")
+            os.replace(tmp_d, done_m)
     if exit_code_on_shutdown:
         sys.exit(exit_code_on_shutdown)
 
@@ -3380,6 +3428,452 @@ if mode == "h2_part":
                     {d["variable"] for d in j_inc["comparison"]["signature_comparison"]["differences"]},
                     {"Engine ECU.peer.speed"},
                 )
+
+
+class ReleaseV014PreReleaseFixesTest(unittest.TestCase):
+    """Permanent regression tests for v0.14.0 pre-release fixes F1, F2, F3, and Q1."""
+
+    def test_f1_leading_zero_decimal_integers_preserve_exact_precision(self) -> None:
+        # Direct parse_scalar coverage: +/-2^53 neighbors, leading zeros, explicit radices, floats,
+        # bools, strings, non-finite rejection, and huge-digit int rejection without float fallback.
+        exact_int_cases = [
+            ("0", 0),
+            ("000", 0),
+            ("010", 10),
+            ("+010", 10),
+            ("-010", -10),
+            ("0_10", 10),
+            ("9007199254740991", 9007199254740991),
+            ("09007199254740991", 9007199254740991),
+            ("9007199254740992", 9007199254740992),
+            ("09007199254740992", 9007199254740992),
+            ("9007199254740993", 9007199254740993),
+            ("09007199254740993", 9007199254740993),
+            ("+09007199254740993", 9007199254740993),
+            ("-09007199254740993", -9007199254740993),
+            ("0009007199254740993", 9007199254740993),
+            ("0_9007199254740993", 9007199254740993),
+            ("0x10", 16),
+            ("0x20000000000001", 9007199254740993),
+            ("-0x20000000000001", -9007199254740993),
+            ("0o10", 8),
+            ("0b101", 5),
+        ]
+        for raw, expected in exact_int_cases:
+            with self.subTest(raw=raw):
+                parsed = obs_checks.parse_scalar(raw)
+                self.assertIs(type(parsed), int, f"{raw!r} must parse as int, got {type(parsed).__name__}")
+                self.assertEqual(parsed, expected)
+
+        # Floats, scientific notation, booleans, and strings remain intact.
+        for raw, expected in (("1.5", 1.5), ("010.5", 10.5), ("1e16", 1e16), ("010e0", 10.0), ("-0.0", -0.0)):
+            parsed = obs_checks.parse_scalar(raw)
+            self.assertIs(type(parsed), float)
+            self.assertEqual(parsed, expected)
+        self.assertIs(obs_checks.parse_scalar("true"), True)
+        self.assertIs(obs_checks.parse_scalar("FALSE"), False)
+        self.assertEqual(obs_checks.parse_scalar("drive"), "drive")
+
+        # Non-finite numbers and over-limit integers raise ValueError (never silently cast to float).
+        for bad in ("nan", "inf", "-inf", "1e999", "0" + "9" * 5000):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    obs_checks.parse_scalar(bad)
+
+        # Tolerance near-checks with leading-zero large integers stay exact.
+        exp_zero_tol = obs_checks.parse_expectation("E.u~=09007199254740993+-00")
+        exp_one_tol = obs_checks.parse_expectation("E.u~=09007199254740993+-01")
+        self.assertFalse(obs_checks.evaluate_expectation(9007199254740992, exp_zero_tol))
+        self.assertTrue(obs_checks.evaluate_expectation(9007199254740993, exp_zero_tol))
+        self.assertTrue(obs_checks.evaluate_expectation(9007199254740992, exp_one_tol))
+
+        # Subprocess verification for BOTH rerun_and_compare.py and continuous_cases.py under -S and -S -O.
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_f1_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            launcher = _make_mock_launcher(tmp_dir, "mock_f1_launcher", _MOCK_SERVE_LAUNCHER_BODY)
+            cases_file = tmp_dir / "cases.json"
+            cases_file.write_text(json.dumps(["A"]), encoding="utf-8")
+
+            matrix = [
+                (9007199254740992, "E.u==09007199254740993", False),
+                (9007199254740992, "E.u==9007199254740993", False),
+                (9007199254740993, "E.u==09007199254740993", True),
+                (9007199254740993, "E.u==9007199254740993", True),
+                (-9007199254740992, "E.u==-09007199254740993", False),
+                (-9007199254740993, "E.u==-09007199254740993", True),
+            ]
+            for idx, (observed, expect_expr, should_pass) in enumerate(matrix):
+                v_u, s_u = _sampled_series("E.u", [[0.0, observed]], last_ms=100.0, samples=11)
+                tl_a = _write_timeline(
+                    tmp_dir / f"tl_{idx}_a.timeline.json",
+                    _make_timeline_dict(recorded_to_ms=100.0, scenario_status="passed", variables=[v_u], series=[s_u]),
+                )
+                tl_b = _write_timeline(
+                    tmp_dir / f"tl_{idx}_b.timeline.json",
+                    _make_timeline_dict(recorded_to_ms=100.0, scenario_status="passed", variables=[v_u], series=[s_u]),
+                )
+                for opt in (False, True):
+                    p_cmp = _run_py_s(
+                        _RERUN_SCRIPT,
+                        [
+                            "--compare-original", str(tl_a),
+                            "--compare-rerun", str(tl_b),
+                            "--check-at-ms", "10",
+                            "--expect", expect_expr,
+                            "--json",
+                        ],
+                        optimize=opt,
+                    )
+                    j_cmp = json.loads(p_cmp.stdout)
+                    self.assertEqual(p_cmp.returncode, 0 if should_pass else 1, (observed, expect_expr, opt, j_cmp))
+                    self.assertEqual(
+                        j_cmp["verdict"],
+                        "PASS" if should_pass else "REPRODUCED_SIGNATURE_FAIL",
+                        (observed, expect_expr, opt, j_cmp),
+                    )
+
+                    cfg_file = tmp_dir / f"cfg_{idx}_{opt}.json"
+                    log_file = tmp_dir / f"log_{idx}_{opt}.jsonl"
+                    cfg_file.write_text(json.dumps({"extra_values": {"E.u": observed}}), encoding="utf-8")
+                    out_dir = tmp_dir / f"out_{idx}_{'O' if opt else 'S'}"
+                    env = _subproc_env()
+                    env["MOCK_SERVE_CONFIG"] = str(cfg_file)
+                    env["MOCK_SERVE_LOG"] = str(log_file)
+                    cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                        str(_CONTINUOUS_SCRIPT),
+                        "--launch", str(launcher),
+                        "simulation.yaml",
+                        "--scenario", "cases.yaml",
+                        "--cases-file", str(cases_file),
+                        "--check-at-ms", "10",
+                        "--expect", expect_expr,
+                        "--out", str(out_dir),
+                    ]
+                    p_cont = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                    self.assertEqual(p_cont.returncode, 0 if should_pass else 1, p_cont.stdout + p_cont.stderr)
+                    summary = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+                    self.assertEqual(summary["overall"], should_pass)
+                    self.assertEqual(summary["cases"][0]["status"], "PASS" if should_pass else "FAIL")
+
+    def test_f2_relative_out_with_different_cwd_preserves_child_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_f2_") as tmp:
+            root = pathlib.Path(tmp)
+            parent_dir = root / "parent"
+            child_dir = parent_dir / "child"
+            child_dir.mkdir(parents=True)
+            launcher = _make_mock_launcher(root, "mock_f2_launcher", _MOCK_SERVE_LAUNCHER_BODY)
+            cfg_file = root / "mock_cfg.json"
+            log_file = root / "mock_log.jsonl"
+            cfg_file.write_text(json.dumps({}), encoding="utf-8")
+
+            sentinel_bytes = b"EXISTING_CHILD_RECORD_DO_NOT_OVERWRITE_12345"
+            sentinel_dir = child_dir / "結果 a"
+            sentinel_dir.mkdir()
+            sentinel_file = sentinel_dir / "A.timeline.json"
+            sentinel_file.write_bytes(sentinel_bytes)
+
+            for opt in (False, True):
+                suffix = "O" if opt else "S"
+                env = _subproc_env()
+                env["MOCK_SERVE_CONFIG"] = str(cfg_file)
+                env["MOCK_SERVE_LOG"] = str(log_file)
+                base_cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                    str(_CONTINUOUS_SCRIPT),
+                    "--launch", str(launcher),
+                    "simulation.yaml",
+                    "--scenario", "cases.yaml",
+                    "--case", "A",
+                    "--require-var", "Engine.engine.speed",
+                    "--check-at-ms", "10",
+                ]
+
+                # 1. Existing sentinel in child/'結果 a'/A.timeline.json with relative --out '結果 a' & --cwd child.
+                run_parent = parent_dir / f"p_existing_{suffix}"
+                run_parent.mkdir()
+                p_exist = subprocess.run(
+                    [*base_cmd, "--out", "結果 a", "--cwd", str(child_dir)],
+                    cwd=str(run_parent), env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_exist.returncode, 0, p_exist.stdout + p_exist.stderr)
+                expected_out = (run_parent / "結果 a").resolve()
+                self.assertTrue((expected_out / "results.json").is_file())
+                self.assertTrue((expected_out / "A.timeline.json").is_file())
+                self.assertEqual(sentinel_file.read_bytes(), sentinel_bytes, "existing child file must stay untouched")
+                res_exist = json.loads((expected_out / "results.json").read_text(encoding="utf-8"))
+                self.assertEqual(pathlib.Path(res_exist["out"]), expected_out)
+                self.assertEqual(pathlib.Path(res_exist["cases"][0]["timeline"]), expected_out / "A.timeline.json")
+
+                # 2. Separate cwd with no matching directory in child -> child directory must NOT be created.
+                rel_name = f"結果 sep {suffix}"
+                p_sep = subprocess.run(
+                    [*base_cmd, "--out", rel_name, "--cwd", str(child_dir)],
+                    cwd=str(run_parent), env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_sep.returncode, 0, p_sep.stdout + p_sep.stderr)
+                self.assertTrue((run_parent / rel_name / "results.json").is_file())
+                self.assertTrue((run_parent / rel_name / "A.timeline.json").is_file())
+                self.assertFalse((child_dir / rel_name).exists())
+
+                # 3. Same cwd (no --cwd) -> both files in parent's relative output dir.
+                same_name = f"結果 same {suffix}"
+                p_same = subprocess.run(
+                    [*base_cmd, "--out", same_name],
+                    cwd=str(run_parent), env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_same.returncode, 0, p_same.stdout + p_same.stderr)
+                self.assertTrue((run_parent / same_name / "results.json").is_file())
+                self.assertTrue((run_parent / same_name / "A.timeline.json").is_file())
+
+    def test_f3_overall_stays_false_until_resident_launcher_exit_zero_confirmed(self) -> None:
+        # Unit invariants on _build_summary.
+        pass_row = {"case": "A", "status": "PASS", "reap_confirmed": True, "reusable": True}
+        for bad_rc in (None, False, 1, 2, 7, 23):
+            with self.subTest(launcher_returncode=bad_rc):
+                s = cont_cases._build_summary(
+                    planned_cases=["A"], rows=[pass_row], fail_fast=False,
+                    out_dir=pathlib.Path("/tmp/out"), variant=None, scenario="s.yaml",
+                    launcher_returncode=bad_rc,
+                )
+                self.assertFalse(s["overall"], f"launcher_returncode={bad_rc!r} must not yield overall=True")
+
+        s_ok = cont_cases._build_summary(
+            planned_cases=["A"], rows=[pass_row], fail_fast=False,
+            out_dir=pathlib.Path("/tmp/out"), variant=None, scenario="s.yaml",
+            launcher_returncode=0,
+        )
+        self.assertTrue(s_ok["overall"])
+        self.assertFalse(
+            cont_cases._build_summary(
+                planned_cases=["A"], rows=[pass_row], fail_fast=False,
+                out_dir=pathlib.Path("/tmp/out"), variant=None, scenario="s.yaml",
+                launcher_returncode=0, fatal_error="close failed",
+            )["overall"]
+        )
+
+        # Deterministic EOF-synchronized subprocess checks (exit 0, exit 7, and mid-exit termination).
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_f3_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            launcher = _make_mock_launcher(tmp_dir, "mock_f3_launcher", _MOCK_SERVE_LAUNCHER_BODY)
+
+            for opt in (False, True):
+                for inj_rc in (0, 7):
+                    tag = f"rc{inj_rc}_{'O' if opt else 'S'}"
+                    out_dir = tmp_dir / f"out_{tag}"
+                    mid_snap = tmp_dir / f"mid_{tag}.json"
+                    cfg_file = tmp_dir / f"cfg_{tag}.json"
+                    log_file = tmp_dir / f"log_{tag}.jsonl"
+                    cfg_file.write_text(json.dumps({
+                        "exit_code_on_shutdown": inj_rc,
+                        "snapshot_results_from": str(out_dir / "results.json"),
+                        "snapshot_results_to": str(mid_snap),
+                    }), encoding="utf-8")
+                    env = _subproc_env()
+                    env["MOCK_SERVE_CONFIG"] = str(cfg_file)
+                    env["MOCK_SERVE_LOG"] = str(log_file)
+                    cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                        str(_CONTINUOUS_SCRIPT),
+                        "--launch", str(launcher),
+                        "simulation.yaml",
+                        "--scenario", "cases.yaml",
+                        "--case", "A",
+                        "--out", str(out_dir),
+                    ]
+                    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                    self.assertTrue(mid_snap.is_file(), "mock launcher must observe results.json on stdin EOF")
+                    mid = json.loads(mid_snap.read_text(encoding="utf-8"))
+                    self.assertFalse(mid["overall"], f"pre-exit overall must be False (inj_rc={inj_rc}): {mid}")
+                    self.assertIsNone(mid["launcher_returncode"])
+                    self.assertEqual(mid["cases"][0]["status"], "PASS")
+                    self.assertEqual(mid["counts"]["PASS"], 1)
+
+                    final = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+                    if inj_rc == 0:
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                        self.assertTrue(final["overall"])
+                        self.assertEqual(final["launcher_returncode"], 0)
+                    else:
+                        self.assertEqual(proc.returncode, 1)
+                        self.assertFalse(final["overall"])
+                        self.assertEqual(final["launcher_returncode"], inj_rc)
+
+            # Terminating continuous_cases.py while resident launcher has not exited leaves overall=False on disk.
+            out_term = tmp_dir / "out_term"
+            ready_marker = tmp_dir / "eof_ready.marker"
+            release_marker = tmp_dir / "eof_release.marker"
+            done_marker = tmp_dir / "eof_done.marker"
+            cfg_term = tmp_dir / "cfg_term.json"
+            log_term = tmp_dir / "log_term.jsonl"
+            cfg_term.write_text(json.dumps({
+                "exit_code_on_shutdown": 23,
+                "eof_ready_marker": str(ready_marker),
+                "eof_release_marker": str(release_marker),
+                "eof_done_marker": str(done_marker),
+            }), encoding="utf-8")
+            env_t = _subproc_env()
+            env_t["MOCK_SERVE_CONFIG"] = str(cfg_term)
+            env_t["MOCK_SERVE_LOG"] = str(log_term)
+            proc_t = subprocess.Popen(
+                [
+                    sys.executable, "-S", "-O", str(_CONTINUOUS_SCRIPT),
+                    "--launch", str(launcher), "simulation.yaml",
+                    "--scenario", "cases.yaml", "--case", "A", "--out", str(out_term),
+                ],
+                env=env_t, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                import time
+                deadline = time.monotonic() + 20.0
+                while not ready_marker.exists() and time.monotonic() < deadline:
+                    if proc_t.poll() is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(ready_marker.exists(), "mock launcher did not reach EOF wait gate")
+                proc_t.kill()
+                proc_t.wait(timeout=10.0)
+            finally:
+                tmp_rel = release_marker.with_name(release_marker.name + ".tmp")
+                tmp_rel.write_text("go\n", encoding="utf-8")
+                os.replace(tmp_rel, release_marker)
+                if proc_t.poll() is None:
+                    proc_t.kill()
+                    proc_t.wait(timeout=10.0)
+                if proc_t.stdout:
+                    proc_t.stdout.close()
+                if proc_t.stderr:
+                    proc_t.stderr.close()
+                if ready_marker.exists():
+                    import time
+                    done_deadline = time.monotonic() + 10.0
+                    while not done_marker.exists() and time.monotonic() < done_deadline:
+                        time.sleep(0.01)
+
+            disk_after_kill = json.loads((out_term / "results.json").read_text(encoding="utf-8"))
+            self.assertFalse(disk_after_kill["overall"], disk_after_kill)
+            self.assertIsNone(disk_after_kill["launcher_returncode"])
+            self.assertEqual(disk_after_kill["cases"][0]["status"], "PASS")
+
+    def test_q1_duplicate_min_samples_rejected_before_execution(self) -> None:
+        # Unit checks on parse_observation_args.
+        class _Args:
+            def __init__(self, ms_list: list[str]) -> None:
+                self.require_var: list[str] = []
+                self.require_active_var: list[str] = []
+                self.check_at_ms: list[float] = []
+                self.from_ms = None
+                self.to_ms = None
+                self.min_samples = ms_list
+                self.expect: list[str] = []
+
+        for dup in (
+            ["E.u=999", "E.u=1"],
+            ["E.u=1", "E.u=999"],
+            ["E.u=2", "E.u=2"],
+        ):
+            with self.subTest(dup=dup):
+                with self.assertRaisesRegex(ValueError, "duplicate --min-samples"):
+                    obs_checks.parse_observation_args(_Args(dup))
+
+        ok_parsed = obs_checks.parse_observation_args(_Args(["E.u=2", "E.v=3"]))
+        self.assertEqual(ok_parsed["min_samples"], {"E.u": 2, "E.v": 3})
+
+        # Subprocess checks on BOTH rerun_and_compare.py and continuous_cases.py under -S and -S -O.
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_q1_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            v_u, s_u = _sampled_series("E.u", [[0.0, 1]], last_ms=100.0, samples=2)
+            v_v, s_v = _sampled_series("E.v", [[0.0, 2]], last_ms=100.0, samples=3)
+            tl_path = _write_timeline(
+                tmp_dir / "q1.timeline.json",
+                _make_timeline_dict(recorded_to_ms=100.0, scenario_status="passed", variables=[v_u, v_v], series=[s_u, s_v]),
+            )
+            launcher = _make_mock_launcher(tmp_dir, "mock_q1_launcher", _MOCK_SERVE_LAUNCHER_BODY)
+            cfg_file = tmp_dir / "cfg.json"
+            log_file = tmp_dir / "log.jsonl"
+            cfg_file.write_text(json.dumps({"extra_values": {"E.u": 1, "E.v": 2}}), encoding="utf-8")
+            env = _subproc_env()
+            env["MOCK_SERVE_CONFIG"] = str(cfg_file)
+            env["MOCK_SERVE_LOG"] = str(log_file)
+
+            dup_variants = (
+                ("diff_999_1", ["--min-samples", "E.u=999", "--min-samples", "E.u=1"]),
+                ("diff_1_999", ["--min-samples", "E.u=1", "--min-samples", "E.u=999"]),
+                ("same_2_2", ["--min-samples", "E.u=2", "--min-samples", "E.u=2"]),
+            )
+            report_path = tmp_dir / "report.json"
+            report_path.write_text(
+                json.dumps({
+                    "runs": [{
+                        "case": "A", "result": "failed",
+                        "rerun_args": ["run", "simulation.yaml", "--scenario", "cases.yaml", "--case", "A"],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            for opt in (False, True):
+                for label, extra in dup_variants:
+                    # rerun_and_compare comparison mode
+                    p_cmp = _run_py_s(
+                        _RERUN_SCRIPT,
+                        ["--compare-original", str(tl_path), "--compare-rerun", str(tl_path), "--check-at-ms", "10", *extra, "--json"],
+                        optimize=opt,
+                    )
+                    self.assertEqual(p_cmp.returncode, 1, (label, opt, p_cmp.stdout, p_cmp.stderr))
+                    self.assertIn("duplicate --min-samples", p_cmp.stderr)
+
+                    # rerun_and_compare --report mode must fail BEFORE creating --out or launching.
+                    out_rnc_rej = tmp_dir / f"rnc_rej_{label}_{'O' if opt else 'S'}"
+                    rnc_log = tmp_dir / f"rnc_log_{label}_{'O' if opt else 'S'}.jsonl"
+                    env_rnc = dict(env)
+                    env_rnc["MOCK_SERVE_LOG"] = str(rnc_log)
+                    cmd_rnc = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                        str(_RERUN_SCRIPT),
+                        "--report", str(report_path), "--launch", str(launcher),
+                        "--case", "A", "--out", str(out_rnc_rej), *extra,
+                    ]
+                    p_rnc_rep = subprocess.run(cmd_rnc, env=env_rnc, capture_output=True, text=True, check=False)
+                    self.assertEqual(p_rnc_rep.returncode, 1, (label, opt, p_rnc_rep.stdout, p_rnc_rep.stderr))
+                    self.assertIn("duplicate --min-samples", p_rnc_rep.stderr)
+                    self.assertFalse(out_rnc_rej.exists(), "duplicate --min-samples must fail before creating --out")
+                    self.assertFalse(rnc_log.exists(), "duplicate --min-samples must fail before launching")
+
+                    # continuous_cases must fail BEFORE creating --out or launching Serve.
+                    out_rej = tmp_dir / f"cont_rej_{label}_{'O' if opt else 'S'}"
+                    rej_log = tmp_dir / f"log_rej_{label}_{'O' if opt else 'S'}.jsonl"
+                    env_rej = dict(env)
+                    env_rej["MOCK_SERVE_LOG"] = str(rej_log)
+                    cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                        str(_CONTINUOUS_SCRIPT),
+                        "--launch", str(launcher), "simulation.yaml",
+                        "--scenario", "cases.yaml", "--case", "A",
+                        "--out", str(out_rej), *extra,
+                    ]
+                    p_cont = subprocess.run(cmd, env=env_rej, capture_output=True, text=True, check=False)
+                    self.assertEqual(p_cont.returncode, 1, (label, opt, p_cont.stdout, p_cont.stderr))
+                    self.assertIn("duplicate --min-samples", p_cont.stderr)
+                    self.assertFalse(out_rej.exists(), "duplicate --min-samples must fail before creating --out")
+                    self.assertFalse(rej_log.exists(), "duplicate --min-samples must fail before starting Serve")
+
+                # Distinct variables are allowed and succeed in both scripts.
+                p_ok_cmp = _run_py_s(
+                    _RERUN_SCRIPT,
+                    [
+                        "--compare-original", str(tl_path), "--compare-rerun", str(tl_path),
+                        "--check-at-ms", "10", "--min-samples", "E.u=2", "--min-samples", "E.v=3", "--json",
+                    ],
+                    optimize=opt,
+                )
+                self.assertEqual(p_ok_cmp.returncode, 0, p_ok_cmp.stdout + p_ok_cmp.stderr)
+                self.assertEqual(json.loads(p_ok_cmp.stdout)["verdict"], "PASS")
+
+                out_ok = tmp_dir / f"cont_ok_{'O' if opt else 'S'}"
+                cmd_ok = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                    str(_CONTINUOUS_SCRIPT),
+                    "--launch", str(launcher), "simulation.yaml",
+                    "--scenario", "cases.yaml", "--case", "A",
+                    "--min-samples", "E.u=2", "--min-samples", "E.v=3",
+                    "--out", str(out_ok),
+                ]
+                p_ok_cont = subprocess.run(cmd_ok, env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(p_ok_cont.returncode, 0, p_ok_cont.stdout + p_ok_cont.stderr)
 
 
 if __name__ == "__main__":
