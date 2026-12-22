@@ -3204,3 +3204,165 @@ TEST_CASE(control_hub_cancelled_applied_writes_contract_and_multi_ecu_stability)
         CHECK(counts(body.target(seq)) == "Rejected applied 1 failed 1");
     }
 }
+
+TEST_CASE(control_hub_latest_of_connection_id_across_lifecycle_and_run_end)
+{
+    Hub hub;
+    FakePeer engine("Engine", "e1", hub);
+    FakePeer body("Body", "b1", hub);
+    FakePeer faulted("Faulted", "f1", hub);
+    FakePeer pre_drop("PreDrop", "p1", hub);
+    FakePeer ephemeral("Ephemeral", "ep1", hub);
+
+    engine.connect();
+    body.connect();
+    faulted.connect();
+    pre_drop.connect();
+    ephemeral.connect();
+    const ConnectionId engine_c1 = engine.connection;
+    const ConnectionId body_c1 = body.connection;
+    const ConnectionId faulted_c1 = faulted.connection;
+    const ConnectionId pre_drop_c1 = pre_drop.connection;
+    const ConnectionId ephemeral_c1 = ephemeral.connection;
+    CHECK(engine_c1 != 0 && body_c1 != 0 && faulted_c1 != 0 && pre_drop_c1 != 0 && ephemeral_c1 != 0);
+    CHECK(engine_c1 != body_c1);
+
+    engine.step(at(10ms));
+    body.step(at(10ms));
+    faulted.step(at(10ms));
+    pre_drop.step(at(10ms));
+
+    // 1. Live connected peers (both all-peers and explicit with duplicate + unknown peer).
+    {
+        const auto all = hub.latest_of({});
+        CHECK_EQ(all.size(), std::size_t{5});
+        // Sorted by participant name: Body, Engine, Ephemeral, Faulted, PreDrop.
+        CHECK(all[0].participant == "Body" && all[0].connected && all[0].connection_id == body_c1);
+        CHECK(all[1].participant == "Engine" && all[1].connected && all[1].connection_id == engine_c1);
+        CHECK(all[2].participant == "Ephemeral" && all[2].connected && all[2].connection_id == ephemeral_c1);
+        CHECK(all[3].participant == "Faulted" && all[3].connected && all[3].connection_id == faulted_c1);
+        CHECK(all[4].participant == "PreDrop" && all[4].connected && all[4].connection_id == pre_drop_c1);
+
+        const auto named = hub.latest_of({"Engine", "Nobody", "Engine", "Body"});
+        CHECK_EQ(named.size(), std::size_t{3});
+        CHECK(named[0].participant == "Engine" && named[0].connected && named[0].connection_id == engine_c1);
+        CHECK(named[1].participant == "Nobody" && !named[1].connected && named[1].connection_id == ConnectionId{0});
+        CHECK(named[2].participant == "Body" && named[2].connected && named[2].connection_id == body_c1);
+    }
+
+    // 2. Disconnected peer retains entry.info.connection_id while connected == false and snapshot == nullptr.
+    //    Forgetting a disconnected peer resets explicit lookup to unknown (connection_id == 0).
+    hub.agent_disconnected(engine_c1);
+    hub.agent_disconnected(ephemeral_c1);
+    {
+        const auto all = hub.latest_of({});
+        CHECK(all[1].participant == "Engine" && !all[1].connected && all[1].snapshot == nullptr
+              && all[1].connection_id == engine_c1);
+        const auto named = hub.latest_of({"Engine", "Ephemeral"});
+        CHECK(!named[0].connected && named[0].snapshot == nullptr && named[0].connection_id == engine_c1);
+        CHECK(!named[1].connected && named[1].snapshot == nullptr && named[1].connection_id == ephemeral_c1);
+    }
+    CHECK(hub.forget_peer("Ephemeral"));
+    {
+        const auto forgotten = hub.latest_of({"Ephemeral"});
+        CHECK_EQ(forgotten.size(), std::size_t{1});
+        CHECK(forgotten[0].incarnation.empty() && !forgotten[0].connected
+              && forgotten[0].connection_id == ConnectionId{0});
+    }
+
+    // 3. Same-incarnation reconnect assigns a new non-zero connection_id (both after disconnect and direct replacement).
+    engine.connect();
+    const ConnectionId engine_c2 = engine.connection;
+    CHECK(engine_c2 != 0 && engine_c2 != engine_c1);
+    {
+        const auto all = hub.latest_of({});
+        CHECK(all[1].participant == "Engine" && all[1].incarnation == "e1" && all[1].connected
+              && all[1].snapshot == nullptr && all[1].connection_id == engine_c2);
+        const auto named = hub.latest_of({"Engine"});
+        CHECK(named[0].incarnation == "e1" && named[0].connected && named[0].snapshot == nullptr
+              && named[0].connection_id == engine_c2);
+    }
+    engine.step(at(20ms));
+    {
+        const auto named = hub.latest_of({"Engine"});
+        CHECK(named[0].snapshot != nullptr && named[0].connection_id == engine_c2);
+    }
+    // Direct replacement without prior disconnect.
+    engine.connect();
+    const ConnectionId engine_c3 = engine.connection;
+    CHECK(engine_c3 != 0 && engine_c3 != engine_c2);
+    CHECK_EQ(hub.latest_of({"Engine"})[0].connection_id, engine_c3);
+
+    // 4. New-incarnation reconnect updates both incarnation and connection_id.
+    FakePeer engine_v2("Engine", "e2", hub);
+    engine_v2.connect();
+    const ConnectionId engine_c4 = engine_v2.connection;
+    CHECK(engine_c4 != 0 && engine_c4 != engine_c3);
+    engine_v2.step(at(30ms));
+    {
+        const auto all = hub.latest_of({});
+        CHECK(all[1].participant == "Engine" && all[1].incarnation == "e2" && all[1].connected
+              && all[1].connection_id == engine_c4);
+        const auto named = hub.latest_of({"Engine"});
+        CHECK(named[0].incarnation == "e2" && named[0].connected && named[0].connection_id == engine_c4);
+    }
+
+    // 5. Run-end saved state:
+    //    - PreDrop disconnected before mark_run_ending() -> end.connection == 0.
+    //    - Body & Engine cleanly end after mark_run_ending() -> end.connection == latched connection.
+    //    - Faulted ends with clean=false after mark_run_ending() -> connected_at_run_end == false, snapshot == nullptr,
+    //      end.connection == faulted_c1.
+    //    - Post-ending reconnects & brand-new LatePeer do not alter include_ended=true connection_id.
+    hub.agent_disconnected(pre_drop_c1);
+    hub.mark_run_ending();
+    hub.agent_ended(body_c1, "normal exit");
+    hub.agent_ended(engine_c4, "normal exit");
+    hub.agent_ended(faulted_c1, "lifecycle state Error", /*clean=*/false);
+
+    // Post-ending reconnects and a late peer joining after mark_run_ending().
+    body.connect();
+    const ConnectionId body_c2 = body.connection;
+    CHECK(body_c2 != body_c1);
+    pre_drop.connect();
+    const ConnectionId pre_drop_c2 = pre_drop.connection;
+    CHECK(pre_drop_c2 != pre_drop_c1);
+    FakePeer late("LatePeer", "l1", hub);
+    late.connect();
+    const ConnectionId late_c1 = late.connection;
+    CHECK(late_c1 != 0);
+
+    // include_ended=true reads latched run-end state (all-peers and explicit).
+    {
+        const auto ended_all = hub.latest_of({}, /*include_ended=*/true);
+        CHECK_EQ(ended_all.size(), std::size_t{4}); // LatePeer omitted
+        // Sorted: Body, Engine, Faulted, PreDrop.
+        CHECK(ended_all[0].participant == "Body" && ended_all[0].connected_at_run_end
+              && ended_all[0].snapshot != nullptr && ended_all[0].connection_id == body_c1);
+        CHECK(ended_all[1].participant == "Engine" && ended_all[1].connected_at_run_end
+              && ended_all[1].snapshot != nullptr && ended_all[1].connection_id == engine_c4);
+        CHECK(ended_all[2].participant == "Faulted" && !ended_all[2].connected_at_run_end
+              && ended_all[2].snapshot == nullptr && ended_all[2].connection_id == faulted_c1);
+        CHECK(ended_all[3].participant == "PreDrop" && !ended_all[3].connected_at_run_end
+              && ended_all[3].snapshot == nullptr && ended_all[3].connection_id == ConnectionId{0});
+
+        const auto ended_named =
+            hub.latest_of({"Body", "Faulted", "PreDrop", "LatePeer", "Nobody"}, /*include_ended=*/true);
+        CHECK_EQ(ended_named.size(), std::size_t{5});
+        CHECK(ended_named[0].connected_at_run_end && ended_named[0].connection_id == body_c1);
+        CHECK(!ended_named[1].connected_at_run_end && ended_named[1].connection_id == faulted_c1);
+        CHECK(!ended_named[2].connected_at_run_end && ended_named[2].connection_id == ConnectionId{0});
+        CHECK(!ended_named[3].connected_at_run_end && ended_named[3].incarnation.empty()
+              && ended_named[3].connection_id == ConnectionId{0});
+        CHECK(!ended_named[4].connected_at_run_end && ended_named[4].connection_id == ConnectionId{0});
+    }
+
+    // Live read (include_ended=false) still sees the live connection_id values.
+    {
+        const auto live = hub.latest_of({"Body", "PreDrop", "LatePeer", "Nobody"}, /*include_ended=*/false);
+        CHECK_EQ(live.size(), std::size_t{4});
+        CHECK(live[0].connected && live[0].connection_id == body_c2);
+        CHECK(live[1].connected && live[1].connection_id == pre_drop_c2);
+        CHECK(live[2].connected && live[2].connection_id == late_c1);
+        CHECK(!live[3].connected && live[3].connection_id == ConnectionId{0});
+    }
+}

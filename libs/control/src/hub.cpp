@@ -1140,7 +1140,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
                                            end.virtual_time, entry.info.connected, end.step, end.sample_period,
                                            end.connected ? end.availability : std::vector<Availability>{},
                                            end.connected ? end.availability_time : std::optional<SimTime>{},
-                                           end.connected, true});
+                                           end.connected, true, end.connection});
                 continue;
             }
             const bool valid = entry.info.connected;
@@ -1154,7 +1154,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
             }
             out.push_back(LatestValues{name, entry.info.incarnation, live, entry.info.virtual_time, entry.info.connected,
                                        entry.info.step, entry.info.sample_period, std::move(availability), availability_time,
-                                       entry.run_end.connected, is_ending});
+                                       entry.run_end.connected, is_ending, entry.info.connection_id});
         }
         return out;
     }
@@ -1181,6 +1181,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
             values.virtual_time = end.virtual_time;
             values.step = end.step;
             values.sample_period = end.sample_period;
+            values.connection_id = end.connection;
             if (end.connected)
             {
                 values.availability = end.availability;
@@ -1196,6 +1197,7 @@ std::vector<LatestValues> Hub::latest_of(const std::vector<std::string>& peers, 
         values.virtual_time = entry.info.virtual_time;
         values.step = entry.info.step;
         values.sample_period = entry.info.sample_period;
+        values.connection_id = entry.info.connection_id;
         if (valid && entry.reports_availability)
         {
             values.availability = entry.availability;

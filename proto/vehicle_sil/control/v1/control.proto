@@ -337,6 +337,13 @@ message PeerValues {
   // current variable availability states in schema order when the peer reports availability;
   // empty when no variable of the peer's schema reports availability (all variables are ACTIVE).
   repeated Availability availability = 7;
+  // Populated by GetSnapshot only (0 on Watch Update.values or unknown peer):
+  // Hub's non-zero ConnectionId of the agent connection whose state this entry reflects.
+  // On an active run: PeerInfo.connection_id (retained across disconnect while connected == false;
+  // changes on every reconnect, including same-incarnation reconnects).
+  // On GetSnapshot after simulation end (time.ended == true): the connection latched at run end
+  // (0 if disconnected before run end or unknown).
+  uint64 connection_id = 8;
 }
 
 // The availability of all variables of a peer now, in the order of the schema of its incarnation
@@ -412,6 +419,13 @@ message GetSnapshotRequest {
   // Bounded by the server's max_wait; returns DEADLINE_EXCEEDED if the wait expires while still
   // paused at the same time with a scheduled peer unsettled.
   uint32 settle_timeout_ms = 2;
+  // Verify that the stop state did not change across the snapshot read (reads time state before
+  // and after reading Hub values). Changes in available, paused, holding, running, ended,
+  // now_ns, time_epoch, time_step_ns, or pause_target_ns fail the call with ABORTED and
+  // trailing metadata "vehicle-sil-reason: stop-changed". Speed-only changes are allowed.
+  // When the server has no time control, both reads see available == false and the call
+  // succeeds with time.available == false.
+  bool stable_stop = 3;
 }
 
 // The time state and the latest values of several peers, read in one go: the time first, then
