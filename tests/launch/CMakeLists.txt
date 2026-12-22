@@ -249,13 +249,19 @@ set_tests_properties(launch.config_files_check_rejects_a_scenario_include PROPER
                      PASS_REGULAR_EXPRESSION "config\\.cpp: vehicle_sil/scenario/scenario_x\\.hpp")
 
 # Host-runnable test of cmake/VehicleSilCopyDlls.cmake (argument handling, deduplication,
-# empty/static no-op, process lock contention) and MinGW runtime DLL fallback resolution.
+# empty/static no-op, process lock contention), MinGW runtime DLL fallback resolution, and
+# transitive shared-gRPC runtime DLL resolution / target scoping.
+_vehicle_sil_scaled_ctest_timeout(_copy_dlls_script_timeout 60)
 add_test(NAME launch.copy_dlls_script
          COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
                  -DWORK=${CMAKE_CURRENT_BINARY_DIR}/copy_dlls_script
                  "-DPYTHON=${VEHICLE_SIL_J1939_CODEGEN_PYTHON}"
+                 "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"
+                 "-DCXX_COMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
+                 "-DOBJ_DUMP=${CMAKE_OBJDUMP}"
+                 "-DSYSROOT=${CMAKE_SYSROOT}"
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/test_copy_dlls.cmake)
-set_tests_properties(launch.copy_dlls_script PROPERTIES LABELS "unit;launch" TIMEOUT 60)
+set_tests_properties(launch.copy_dlls_script PROPERTIES LABELS "unit;launch" TIMEOUT ${_copy_dlls_script_timeout})
 
 # vehicle_sil_launch check as a process: the examples of docs/simulation-*.md with the ECU
 # executables of examples/ecu_main, executables that fail --describe (the helper of
@@ -274,20 +280,24 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
   set(_connect_copies vehicle_sil_launch vehicle_sil_ethernet_bridge_on_fake_pcap vehicle_sil_vector_xl_bridge_on_fake)
   set(_connect_dlls)
   if(WIN32)
-    set(_connect_mingw_dlls "")
-    if(MINGW AND NOT VEHICLE_SIL_STATIC)
-      _vehicle_sil_resolve_mingw_runtime_dlls(_connect_mingw_dlls)
-    endif()
+    set(_connect_extra_dlls "")
     set(_connect_runtime_dlls)
     foreach(_copy IN LISTS _connect_copies)
       list(APPEND _connect_runtime_dlls $<TARGET_RUNTIME_DLLS:${_copy}>)
+      _vehicle_sil_target_extra_runtime_dlls("${_copy}" _copy_extra)
+      if(_copy_extra)
+        list(APPEND _connect_extra_dlls ${_copy_extra})
+      endif()
     endforeach()
+    if(_connect_extra_dlls)
+      list(REMOVE_DUPLICATES _connect_extra_dlls)
+    endif()
     list(APPEND _connect_dlls
          COMMAND ${CMAKE_COMMAND}
                  "-DDEST_DIR=${_connect_tools}"
                  "-DLOCK_DIR=${CMAKE_BINARY_DIR}/CMakeFiles"
                  -P "${PROJECT_SOURCE_DIR}/cmake/VehicleSilCopyDlls.cmake"
-                 -- ${_connect_runtime_dlls} ${_connect_mingw_dlls})
+                 -- ${_connect_runtime_dlls} ${_connect_extra_dlls})
   endif()
   add_custom_target(vehicle_sil_launch_connect_tools
     COMMAND ${CMAKE_COMMAND} -E make_directory ${_connect_tools}
@@ -564,13 +574,15 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     _vehicle_sil_tell_ctest_timeout_factor(launch_run.first_cycle_recovery)
   endif()
   if(WIN32 AND MINGW AND NOT VEHICLE_SIL_STATIC)
-    # Proves that DLLs copied beside a built ECU by vehicle_sil_copy_runtime_dlls() suffice to
-    # start the ECU outside an MSYS2 UCRT64 shell (with MSYS2/compiler bin removed from PATH).
+    # Proves that DLLs copied beside a built ECU and vehicle_sil_launch by
+    # vehicle_sil_copy_runtime_dlls() suffice to start them outside an MSYS2 UCRT64 shell
+    # (minimal Windows PATH and poisoned decoy/Git PATH), including transitive shared gRPC DLLs.
     set(_standalone_uses_libstdcxx OFF)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
        OR (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND "stdc++" IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES))
       set(_standalone_uses_libstdcxx ON)
     endif()
+    get_property(_standalone_grpc_dlls GLOBAL PROPERTY _VEHICLE_SIL_GRPC_TRANSITIVE_DLLS)
     add_test(NAME launch.mingw_runtime_dlls_standalone
              COMMAND ${CMAKE_COMMAND}
                      -DECU=$<TARGET_FILE:vehicle_sil_engine_ecu>
@@ -578,6 +590,8 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
                      -DSILKIT_DLL=$<TARGET_FILE_NAME:SilKit::SilKit>
                      -DCOMPILER_ID=${CMAKE_CXX_COMPILER_ID}
                      -DUSES_LIBSTDCXX=${_standalone_uses_libstdcxx}
+                     -DCONTROL_SERVER=${VEHICLE_SIL_BUILD_CONTROL_SERVER}
+                     "-DGRPC_TRANSITIVE_DLLS=${_standalone_grpc_dlls}"
                      -DWORK=${CMAKE_CURRENT_BINARY_DIR}/mingw_runtime_dlls_standalone
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/mingw_runtime_dlls_standalone.cmake)
     set_tests_properties(launch.mingw_runtime_dlls_standalone PROPERTIES LABELS "integration;launch" TIMEOUT ${_launch_script_timeout})

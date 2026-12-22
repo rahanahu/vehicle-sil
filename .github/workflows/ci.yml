@@ -77,6 +77,7 @@ jobs:
       gui_pack_docs: ${{ steps.look.outputs.gui_pack_docs }}
       tsan: ${{ steps.look.outputs.tsan }}
       windows: ${{ steps.look.outputs.windows }}
+      windows_control: ${{ steps.look.outputs.windows_control }}
       presets: ${{ steps.look.outputs.presets }}
       ctest_filter: ${{ steps.look.outputs.ctest_filter }}
       cpp_hash: ${{ steps.cpp-hash.outputs.hash }}
@@ -98,6 +99,7 @@ jobs:
           gui_pack_docs=false
           tsan=true
           windows=true
+          windows_control=true
           ctest_filter=''
           # Paths outside gui/ that the gui and gui-server jobs' tests read: the launcher's reference timelines
           # (gui/timeline's and gui/web's tests), the shared CAN/J1939 prefix corpus (gui/client's tests), the
@@ -128,6 +130,8 @@ jobs:
               if ! grep -qv '\.md$' <<<"$files" && ! grep -qE '^tools/knowledge/' <<<"$files"; then docs_only=true; fi
               build='(^|/)CMakeLists\.txt$|\.cmake$|^cmake/|(^|/)CMakePresets\.json$|^patches/|^external/|^\.gitmodules$|^\.github/'
               if ! grep -qE "$build" <<<"$files"; then full=false; fi
+              windows_control_paths="${build}"'|^proto/|^libs/(control|control_grpc|control_silkit|launch|runner|config|scenario|process)/|^tools/(launch|common)/|^tests/(launch|control|control_server)/|^scripts/verify\.py$'
+              if [ "$docs_only" = true ] || ! grep -qE "$windows_control_paths" <<<"$files"; then windows_control=false; fi
               not_gui="^(libs|tests|bridges|tools|cmake|patches|external|template|docs|schema|skills|\.agents)/|^examples/([^g]|g[^u]|gu[^i]|gui[^_])|(^|/)CMakeLists\\.txt$|^CMakePresets\\.json$|^\\.gitmodules$|$non_gui_scripts"
               if [ "$docs_only" = false ] && ! grep -qE "$gui_reads|$gui_doc_reads|$pack_reads" <<<"$files" && ! grep -qvE "$not_gui" <<<"$files"; then
                 gui=false
@@ -217,6 +221,7 @@ jobs:
             echo "gui_pack_docs=$gui_pack_docs"
             echo "tsan=$tsan"
             echo "windows=$windows"
+            echo "windows_control=$windows_control"
             echo "presets=$presets"
             echo "ctest_filter=$ctest_filter"
           } | tee -a "$GITHUB_OUTPUT"
@@ -968,6 +973,185 @@ jobs:
           path: build/logs
           retention-days: 14
 
+  # Lightweight Windows shared-gRPC control-launcher check: builds only vehicle_sil_launch against
+  # MSYS2 UCRT64 shared gRPC and proves standalone execution (`version --json` + `control-server`
+  # capability) from a minimal-PATH PowerShell with no MSYS2 or Git bin on PATH.
+  windows-mingw-control:
+    needs: changes
+    if: needs.changes.outputs.windows_control == 'true'
+    name: windows (windows-mingw-control)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_MAXSIZE: 350M
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      VEHICLE_SIL_LOG_ARTIFACT: logs-windows-mingw-control
+      MSYS2_PACKAGES: >-
+        git
+        mingw-w64-ucrt-x86_64-gcc
+        mingw-w64-ucrt-x86_64-cmake
+        mingw-w64-ucrt-x86_64-ninja
+        mingw-w64-ucrt-x86_64-ccache
+        mingw-w64-ucrt-x86_64-grpc
+    steps:
+      - name: Keep LF line ends
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Exclude build and MSYS2 directories from Defender
+        shell: pwsh
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, 'C:\msys64')) {
+            if ($p -and (Test-Path $p)) {
+              try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Defender exclusion skipped for ${p}: $_" }
+            }
+          }
+      - name: Runner image version
+        id: runner-img
+        shell: pwsh
+        run: |
+          $ver = if ($env:ImageVersion) { $env:ImageVersion } else { 'unknown' }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: MSYS2 package key
+        id: msys2-key
+        shell: pwsh
+        run: |
+          $norm = ($env:MSYS2_PACKAGES -split '\s+' | Where-Object { $_ }) -join ' '
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($norm)
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          try { $digest = $sha.ComputeHash($bytes) } finally { $sha.Dispose() }
+          $hash = ([System.BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant().Substring(0, 12)
+          "hash=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Restore MSYS2 environment
+        id: msys2-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\msys64
+          key: msys64-ucrt64-v1-${{ steps.runner-img.outputs.version }}-${{ steps.msys2-key.outputs.hash }}
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        if: steps.msys2-cache.outputs.cache-hit != 'true'
+        with:
+          msystem: UCRT64
+          update: true
+          cache: false
+          install: ${{ env.MSYS2_PACKAGES }}
+      - name: Clean MSYS2 package cache before saving
+        if: steps.msys2-cache.outputs.cache-hit != 'true'
+        run: rm -rf /var/cache/pacman/pkg/*
+      - name: Save MSYS2 environment
+        if: steps.msys2-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\msys64
+          key: msys64-ucrt64-v1-${{ steps.runner-img.outputs.version }}-${{ steps.msys2-key.outputs.hash }}
+      - name: Configure cached MSYS2 shell
+        if: steps.msys2-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $msysRoot = Join-Path $env:RUNNER_TEMP 'msys64'
+          $wrapDir = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+          New-Item -ItemType Directory -Force -Path $wrapDir | Out-Null
+          $cmd = @(
+            '@echo off',
+            'setlocal',
+            'IF NOT DEFINED MSYSTEM set MSYSTEM=UCRT64',
+            'IF NOT DEFINED MSYS2_PATH_TYPE set MSYS2_PATH_TYPE=minimal',
+            'set CHERE_INVOKING=1',
+            "$msysRoot\usr\bin\bash.exe -leo pipefail %*"
+          ) -join "`r`n"
+          Set-Content -Path (Join-Path $wrapDir 'msys2.cmd') -Value ($cmd + "`r`n") -Encoding Ascii -NoNewline
+          $wrapDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          'MSYSTEM=UCRT64' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Where ccache keeps its files
+        run: echo "CCACHE_DIR=$(cygpath -m "$GITHUB_WORKSPACE/.ccache")" >> "$GITHUB_ENV"
+      - name: Compiler version hash
+        id: compiler-ver
+        run: |
+          hash=$(g++ --version | sed -n '1p' | sha256sum | cut -c1-12)
+          test -n "$hash"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: ccache-restore
+        with:
+          path: .ccache
+          key: ccache-windows-mingw-control-${{ steps.msys2-key.outputs.hash }}-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
+          restore-keys: ccache-windows-mingw-control-
+      - name: Zero compiler cache statistics
+        run: ccache -z
+      - name: Tools
+        run: |
+          gcc --version | head -n 1
+          cmake --version | head -n 1
+          objdump --version | head -n 1
+      - name: Configure and build launcher (shared gRPC)
+        run: |
+          mkdir -p build/logs
+          set -o pipefail
+          cmake --preset windows-mingw-control \
+            -DCMAKE_C_FLAGS_DEBUG=-g1 \
+            -DCMAKE_CXX_FLAGS_DEBUG=-g1 \
+            2>&1 | tee build/logs/ci-windows-mingw-control-configure.log
+          if ! grep -qE 'vehicle-sil: gRPC .* found \(' build/logs/ci-windows-mingw-control-configure.log; then
+            echo "::error::windows-mingw-control did not select shared MSYS2 gRPC via find_package(gRPC CONFIG)"
+            exit 1
+          fi
+          cmake --build --preset windows-mingw-control --target vehicle_sil_launch \
+            2>&1 | tee build/logs/ci-windows-mingw-control-build.log
+          ctest --test-dir build/windows-mingw-control -R '^launch\.copy_dlls_script$' --output-on-failure \
+            2>&1 | tee build/logs/ci-windows-mingw-control-ctest.log
+      - name: Verify standalone launcher with minimal Windows PATH
+        shell: pwsh
+        run: |
+          $sysRoot = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+          $minimalPath = "$sysRoot\System32;$sysRoot;$sysRoot\System32\Wbem"
+          $exe = (Resolve-Path 'build\windows-mingw-control\tools\launch\vehicle_sil_launch.exe').Path
+          $env:PATH = $minimalPath
+          $output = & $exe version --json
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $hex = '0x{0:X8}' -f ($code -band 0xFFFFFFFF)
+            Write-Error "vehicle_sil_launch.exe version --json failed with minimal PATH ($minimalPath): exit code $code ($hex)"
+            exit 1
+          }
+          $jsonText = ($output | Out-String).Trim()
+          Write-Host $jsonText
+          $parsed = $jsonText | ConvertFrom-Json
+          if ($parsed.vehicle_sil_launch -lt 1 -or [string]::IsNullOrWhiteSpace($parsed.vehicle_sil)) {
+            Write-Error "Unexpected version --json payload: $jsonText"
+            exit 1
+          }
+          if (-not ($parsed.features -contains 'control-server')) {
+            Write-Error "version --json did not report 'control-server' capability: $jsonText"
+            exit 1
+          }
+      - name: Compiler cache statistics and cleanup
+        if: ${{ !cancelled() }}
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ steps.ccache-restore.outputs.cache-hit }}" != "true" ]; then
+            ccache --evict-older-than 7d
+            ccache -c
+          fi
+          ccache -s
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-windows-mingw-control-${{ steps.msys2-key.outputs.hash }}-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-windows-mingw-control
+          path: build/logs
+          retention-days: 14
+
   gui:
     needs: changes
     if: needs.changes.outputs.gui == 'true'
@@ -1367,7 +1551,7 @@ jobs:
   # required check counts as passed.
   all-checks:
     name: all checks
-    needs: [changes, linux, linux-oldest-cmake, windows, gui, gui-e2e, gui-server, python]
+    needs: [changes, linux, linux-oldest-cmake, windows, windows-mingw-control, gui, gui-e2e, gui-server, python]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1379,6 +1563,7 @@ jobs:
             linux ${{ needs.linux.result }}
             linux-oldest-cmake ${{ needs.linux-oldest-cmake.result }}
             windows ${{ needs.windows.result }}
+            windows-mingw-control ${{ needs.windows-mingw-control.result }}
             gui ${{ needs.gui.result }}
             gui-e2e ${{ needs.gui-e2e.result }}
             gui-server ${{ needs.gui-server.result }}

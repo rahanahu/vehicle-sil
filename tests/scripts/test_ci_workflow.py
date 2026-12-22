@@ -68,6 +68,40 @@ class AllChecks(unittest.TestCase):
         # `!cancelled()` would leave the job skipped in a cancelled run, and a skipped required check passes.
         self.assertEqual(str(JOBS[GATE]["if"]).strip(), "always()")
 
+    @unittest.skipIf(BASH is None or shutil.which("grep") is None, "bash and grep are needed to run the all-checks verdict")
+    def test_all_checks_verdict_handles_windows_control_outcomes(self):
+        script = JOBS[GATE]["steps"][0]["run"]
+        base_results = {
+            "changes": "success",
+            "linux": "skipped",
+            "linux-oldest-cmake": "skipped",
+            "windows": "skipped",
+            "windows-mingw-control": "skipped",
+            "gui": "skipped",
+            "gui-e2e": "skipped",
+            "gui-server": "skipped",
+            "python": "success",
+        }
+        cases = [
+            ("skipped", 0),
+            ("success", 0),
+            ("failure", 1),
+            ("cancelled", 1),
+        ]
+        for outcome, expected_rc in cases:
+            with self.subTest(windows_mingw_control=outcome):
+                results = "\n".join(
+                    f"{k} {outcome if k == 'windows-mingw-control' else v}"
+                    for k, v in base_results.items()
+                ) + "\n"
+                proc = subprocess.run(
+                    [BASH, "-euo", "pipefail", "-c", script],
+                    env={**os.environ, "RESULTS": results},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, expected_rc, f"outcome={outcome}: {proc.stdout}\n{proc.stderr}")
+
     def test_unwaited_job_holds_only_main_and_warns_on_pr(self):
         for name in NOT_WAITED:
             self.assertEqual(
@@ -269,6 +303,26 @@ class WorkflowInvariants(unittest.TestCase):
                 r'if \[ -n "\$CTEST_FILTER" \]; then\s+extra\+=\(--tests "\$CTEST_FILTER"\)\s+else\s+extra\+=\(--cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON\)\s+fi',
                 job_name,
             )
+
+        # Lightweight Windows shared-gRPC control-launcher job wiring.
+        self.assertEqual(JOBS["changes"]["outputs"]["windows_control"], "${{ steps.look.outputs.windows_control }}")
+        wctrl = JOBS["windows-mingw-control"]
+        self.assertEqual(wctrl["name"], "windows (windows-mingw-control)")
+        self.assertEqual(wctrl["needs"], "changes")
+        self.assertEqual(wctrl["if"], "needs.changes.outputs.windows_control == 'true'")
+        self.assertEqual(wctrl["runs-on"], "windows-2025")
+        self.assertIn("mingw-w64-ucrt-x86_64-grpc", wctrl["env"]["MSYS2_PACKAGES"])
+        wctrl_build = next(s for s in wctrl["steps"] if s.get("name") == "Configure and build launcher (shared gRPC)")
+        self.assertIn("cmake --preset windows-mingw-control", wctrl_build["run"])
+        self.assertIn("--target vehicle_sil_launch", wctrl_build["run"])
+        self.assertIn("vehicle-sil: gRPC .* found", wctrl_build["run"])
+        wctrl_verify = next(
+            s for s in wctrl["steps"] if s.get("name") == "Verify standalone launcher with minimal Windows PATH"
+        )
+        self.assertEqual(wctrl_verify.get("shell"), "pwsh")
+        self.assertIn("System32", wctrl_verify["run"])
+        self.assertIn("version --json", wctrl_verify["run"])
+        self.assertIn("control-server", wctrl_verify["run"])
 
         # build-deps-grpc stays workflow_dispatch with minimal permissions (packages:write only on publish).
         on_cfg = BUILD_DEPS_GRPC_WORKFLOW.get("on") or BUILD_DEPS_GRPC_WORKFLOW.get(True)
@@ -511,7 +565,7 @@ class ChangesTruthTable(unittest.TestCase):
             base = {
                 "docs_only": "false", "full": "false", "gui": "false", "gui_server": "false",
                 "gui_docs": "false", "gui_pack_docs": "false", "tsan": "false", "windows": "false",
-                "presets": "[]", "ctest_filter": "",
+                "windows_control": "false", "presets": "[]", "ctest_filter": "",
             }
             return {**base, **overrides}
 
@@ -560,7 +614,7 @@ class ChangesTruthTable(unittest.TestCase):
              exp(windows="true", presets="[]", ctest_filter=scripts_filter)),
             ("scripts/verify.py escalates to linux-gcc-debug and full Windows build", "pull_request",
              ["scripts/verify.py", "tests/scripts/test_verify.py"],
-             exp(windows="true", presets=debug, ctest_filter=scripts_filter)),
+             exp(windows="true", windows_control="true", presets=debug, ctest_filter=scripts_filter)),
             ("scripts/trace-report.py adds launch_run.trace_files", "pull_request",
              ["scripts/trace-report.py", "tests/scripts/test_trace_report.py"],
              exp(windows="true", presets=debug, ctest_filter=trace_scripts_filter)),
@@ -578,10 +632,22 @@ class ChangesTruthTable(unittest.TestCase):
              exp(gui="true", gui_server="true", tsan="true", windows="true", presets=std)),
             ("non-GUI script mixed with C++ skips gui and runs full C++", "pull_request",
              ["scripts/_package/deps.py", "libs/launch/src/run.cpp"],
-             exp(tsan="true", windows="true", presets=std)),
+             exp(tsan="true", windows="true", windows_control="true", presets=std)),
             ("C++ libs / non-GUI schemas skip gui and gui-server", "pull_request",
              ["libs/launch/src/run.cpp", "bridges/ethernet/main.cpp", "schema/scenario.schema.json"],
+             exp(tsan="true", windows="true", windows_control="true", presets=std)),
+            ("non-launcher/control C++ bridge skips windows-mingw-control", "pull_request",
+             ["bridges/ethernet/main.cpp", "bridges/vector-xl/src/bridge.cpp"],
              exp(tsan="true", windows="true", presets=std)),
+            ("control/gRPC/launcher/test changes trigger windows-mingw-control", "pull_request",
+             ["libs/control_grpc/src/server.cpp", "tools/launch/main.cpp", "tests/launch/mingw_runtime_dlls_standalone.cmake"],
+             exp(full="true", tsan="true", windows="true", windows_control="true", presets=full_pr)),
+            ("control_grpc/tools/launch C++ changes without .cmake trigger windows-mingw-control", "pull_request",
+             ["libs/control_grpc/src/server.cpp", "tools/launch/main.cpp"],
+             exp(tsan="true", windows="true", windows_control="true", presets=std)),
+            ("proto changes trigger windows-mingw-control alongside gui and C++", "pull_request",
+             ["proto/vehicle_sil/control/v1/control.proto"],
+             exp(gui="true", gui_server="true", tsan="true", windows="true", windows_control="true", presets=std)),
             ("gui_reads without gui_web_reads runs gui-server without Playwright gui", "pull_request",
              ["examples/ecu_main/simulation.dashboard.yaml", "libs/can_log/src/c_api.cpp", "schema/timeline.schema.json"],
              exp(gui_server="true", tsan="true", windows="true", presets=std)),
@@ -593,19 +659,19 @@ class ChangesTruthTable(unittest.TestCase):
              exp()),
             ("CMake / build files (including in tools/knowledge or can_codec) run full C++ matrix", "pull_request",
              ["CMakeLists.txt", "cmake/VehicleSilHelpers.cmake", ".gitmodules"],
-             exp(full="true", tsan="true", windows="true", presets=full_pr)),
+             exp(full="true", tsan="true", windows="true", windows_control="true", presets=full_pr)),
             ("libs/can_codec/CMakeLists.txt runs full C++ + gui-server without gui", "pull_request",
              ["libs/can_codec/CMakeLists.txt"],
-             exp(full="true", gui_server="true", tsan="true", windows="true", presets=full_pr)),
+             exp(full="true", gui_server="true", tsan="true", windows="true", windows_control="true", presets=full_pr)),
             (".github/workflows/ci.yml or empty diff runs full matrix + gui", "pull_request",
              [".github/workflows/ci.yml"],
-             exp(full="true", gui="true", gui_server="true", tsan="true", windows="true", presets=full_pr)),
+             exp(full="true", gui="true", gui_server="true", tsan="true", windows="true", windows_control="true", presets=full_pr)),
             ("empty pull request diff falls back to full matrix", "pull_request", [],
-             exp(full="true", gui="true", gui_server="true", tsan="true", windows="true", presets=full_pr)),
+             exp(full="true", gui="true", gui_server="true", tsan="true", windows="true", windows_control="true", presets=full_pr)),
             ("push to main runs full matrix including linux-clang-asan", "push", ["CHANGELOG.md"],
-             exp(full="true", gui="true", gui_server="true", tsan="true", windows="true", presets=full_main)),
+             exp(full="true", gui="true", gui_server="true", tsan="true", windows="true", windows_control="true", presets=full_main)),
             ("workflow_dispatch runs full matrix including linux-clang-asan", "workflow_dispatch", [],
-             exp(full="true", gui="true", gui_server="true", tsan="true", windows="true", presets=full_main)),
+             exp(full="true", gui="true", gui_server="true", tsan="true", windows="true", windows_control="true", presets=full_main)),
         ]
         actuals = self.evaluate_many([(event, files) for _, event, files, _ in cases])
         for (description, event, _files, expected), actual in zip(cases, actuals, strict=True):
@@ -710,7 +776,8 @@ class ChangesTruthTable(unittest.TestCase):
             "examples/gui_starter/README.md",           # pack_reads
             "gui/web/src/app/app.ts",                   # pure frontend
             "gui/server/src/vehicle_sil_gui/server.py", # cpp_reads_gui (scoped control)
-            "libs/launch/src/run.cpp",                  # pure C++
+            "libs/launch/src/run.cpp",                  # pure C++ (windows_control=true)
+            "bridges/ethernet/main.cpp",                # pure C++ (windows_control=false)
             "libs/can_codec/src/decoder.cpp",           # gui_reads (non-web)
             "tests/can_log/corpus_prefix_match.json",   # gui_web_reads
             "scripts/package.py",                       # non_gui_scripts (presets=[])
@@ -734,6 +801,7 @@ class ChangesTruthTable(unittest.TestCase):
                 "gui_docs": d["gui_docs"] == "true" or (d["gui"] == "true" and d["docs_only"] != "true"),
                 "gui_pack": d["gui_pack_docs"] == "true" or (d["gui"] == "true" and d["docs_only"] != "true"),
                 "windows": d["windows"] == "true",
+                "windows_control": d["windows_control"] == "true",
                 "tsan": d["tsan"] == "true",
                 "oldest_cmake": d["docs_only"] != "true" and d["full"] == "true",
                 "presets": set(json.loads(d["presets"])),
@@ -742,7 +810,7 @@ class ChangesTruthTable(unittest.TestCase):
 
         for (a, b), dab in zip(pairs, results[len(reps) :], strict=True):
             ea, eb, eab = eff(single[a]), eff(single[b]), eff(dab)
-            for key in ("gui_full", "gui_any", "gui_server_full", "gui_server_any", "gui_docs", "gui_pack", "windows", "tsan", "oldest_cmake"):
+            for key in ("gui_full", "gui_any", "gui_server_full", "gui_server_any", "gui_docs", "gui_pack", "windows", "windows_control", "tsan", "oldest_cmake"):
                 if ea[key] or eb[key]:
                     self.assertTrue(eab[key], f"{a} + {b} dropped {key}: ab={dab}")
             missing_presets = (ea["presets"] | eb["presets"]) - eab["presets"]  # type: ignore[operator]
