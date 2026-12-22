@@ -492,6 +492,21 @@ for (const network of result?.traffic?.networks ?? []) console.log(network.name,
 const strict = result?.raw?.['strict']; // 型のないキー: unknown
 ```
 
+Run 成功と必要な観測の取得を別々に確認する。スイープの各行（`SweepCaseResult`）では、`row.ok` は実行そのものの成否であり、必要な観測値がすべて取得できたことではありません。`0` と `false` は有効な観測値であり、`null`・`undefined`・キー欠落は欠測です。観測値が合否基準を満たすかどうかの確認も別に行ってください。
+
+```ts
+// Run 成功と必要な観測の取得を別々に確認する。
+function readObserved(row: SweepCaseResult, required: readonly string[]) {
+  if (!row.ok) throw row.error ?? new Error('Run 失敗');
+  for (const key of required) {
+    if (!Object.hasOwn(row.values, key) || row.values[key] == null) {
+      throw new Error(`観測なし: ${key}`);
+    }
+  }
+  return row.values;
+}
+```
+
 ### 画面を作るときのルール
 
 次のルールは、ライブラリが代行しません。サンプルの画面はこれを守っているので、自分の画面でも同じにします。
@@ -509,12 +524,30 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 - 選ばないものは、フィールドを書きません（サーバーは `null` を断ります）。 照合では実行の刻みを決め、指定された停止時刻、速度、一時停止開始を検証します。
 - `manual` に `disable` の名前を入れません（ランチャーが拒否します）。
 - シナリオを選んだら `start_paused` は偽にします（シナリオは止めた状態では開始できません）。
+- `start_paused`（および `<vsil-run-controls>` の JS プロパティ `startPaused`）には boolean または `undefined` のみを渡してください。`"false"`・`"true"`・`null`・数値・配列・オブジェクトなどの非 boolean 値は暗黙の真偽値変換をせず `invalid-argument` / `refused` で拒否されます（テキスト `check()` の `unknown-field` 制限と、HTML 属性 `start-paused` の有無・`"false"` 規則は変わりません）。
 - 照合は、前の照合のレスポンスを待ってから送ります（サーバーは 1 つずつ実行します）。正面の口の `check()` はこれを代わりに行い、待っているか送っている途中の、同じ意図と同じファイルの照合を分け合います。下の口の `client.check()` では自分で行います。
 
 **変数に書き込めるか**: コンポーネントを `client.variables.bind` で作れば、`state` の `block` がこのルールを確認します。`write` を直接呼ぶ画面は、自分で確認します。
 
 - `writable` が偽の変数（`output`）には書き込めません。
-- `parameter` は最初のステップの前（ランチャーの `state` の `holding`。ライブラリでは `isHolding(session)`）だけです。`front.run.start(..., { parameters })` や `LaunchDraft.stageParameters(...)` で渡す Step-0 初期パラメーターの対象は必須の制御対象 ECU（`peers[].step0_eligible === true`）に限られ、optional・無効・制御非対応の participant は書き込み前に `not-step0-target` で拒否されます。受付（`all_queued === true` と有効な `seq`）と適用（最初のステップ）は別であり、部分受付（`write-not-queued`）や応答消失時にクライアントは自動再開・自動再送・自動停止をしません。エラーを表示し、状態を確認して実行を停止し新しい実行でやり直すよう案内してください。初期設定中に別タブや外部クライアントから時間を並行操作する使い方は保証外です。
+- `parameter` は最初のステップの前（ランチャーの `state` の `holding`。ライブラリでは `isHolding(session)`）だけです。直接の `front.run.start(..., { parameters })` はキャッシュされた `check()` 結果に依存せず実 Run の Step-0 カタログで検証します。対象は必須の制御対象 ECU（`peers[].step0_eligible === true`）に限られ（optional・無効・制御非対応の participant は書き込み前に `not-step0-target` で拒否）、続いて存在・`role === 'parameter'`・`writable === true`・型・enum 項目・範囲を確認します。enum パラメーターは名前指定・数値指定のどちらも宣言済み項目と範囲に対して検証し（宣言済みで範囲外は `out-of-range`、未定義の名前・値や非安全整数は `invalid-argument`）、有効な名前は文字列のまま送ります。`LaunchDraft.stageParameters(...)` では既知の非 parameter に対する編集時の拒否（失敗時の状態不変）を維持しています。外部で ECU 定義が変わり古い照合結果で編集が拒否された場合は、`await draft.check({ fresh: true })` を待ってから再編集してください（`front.check()` だけでは Draft 自身の照合結果は更新されません）。受付（`all_queued === true` と有効な `seq`）と適用（最初のステップ）は別です。起動後の Step-0 検証失敗ではクライアントは書込みゼロ・自動再開ゼロとし、明示的な確認と停止のために一時停止状態で保持します（この保証は本クライアントの初期書込みゼロ・自動再開ゼロであり、手動停止に伴う ECU サイクル実行回数ゼロは保証しません）。部分受付（`write-not-queued`）や応答消失時もクライアントは自動再開・自動再送・自動停止をしません。エラーを表示し、状態を確認して実行を停止し新しい実行でやり直すよう案内してください。初期設定中に別タブや外部クライアントから時間を並行操作する使い方は保証外です。
+
+  `error.detail?.target` を確認してから保持中の実行を明示的に停止する例（`catch` 内で自動停止せず、別実行には触れない）:
+
+  ```js
+  const target = error.detail?.target;
+  const held = front.run.current();
+  if (
+    held &&
+    target &&
+    held.instance === target.instance &&
+    held.run_id === target.run_id &&
+    held.status.get().state === 'paused'
+  ) {
+    await held.stop();
+    await held.done({ timeoutMs: 10000 });
+  }
+  ```
 - ランチャーがいま受けない書き込みはできません: ランチャーの `state`（セッションのコピーの `launcherState`）の `allowed.write` が `ok` でないとき（たとえば、シナリオの実行中の `scenario-running`）。`allowed.write` のある `state` が届くまでは、ランチャーは受けるとまだ言っていません（`unsupported`）。`launcherAnswer(launcherState, 'write')` で読みます（`block` は `launcher`、code と文は `launcherReason`）。ランチャーの規則が変わっても画面が従うように、セッションのコピーの `scenario` から決めません。これは `parameter` の予測より先です。
 - Control Server と接続していない participant（`client.variables.state` の `peers[].connected` が偽）にも書き込めません。
 
@@ -562,10 +595,10 @@ const strict = result?.raw?.['strict']; // 型のないキー: unknown
 | `already-forced` | GUI サーバー | `force_stop` | すでに強制停止を要求済み。ランチャーの終了を待つ。 |
 | `save-disabled` | GUI サーバー | `save` | GUI サーバーが `--no-save` で起動されている。 |
 | `paused` | クライアント | `pause` | すでに一時停止中（Pause を押しても何も変わらない）。 |
-| `not-paused` | クライアント / ランチャー | `resume`、`step` | `resume`（クライアント）: 一時停止していない。`step`（ランチャー）: ステップ実行には一時停止が必要。 |
+| `not-paused` | クライアント / ランチャー | `resume`、`step`、`run_until` | `resume`（クライアント）: 一時停止していない。`step`（ランチャー）: ステップ実行には一時停止が必要。`run_until`（クライアント / ランチャー）: 走行中、または停止点（`paused_at_ns`）が未確定（高水準の `controls.run_until`。低水準 API は従来の契約を維持）。 |
 | `not-set-up` | ランチャー | `step`、`run_until` | 参加者の立ち上げがまだ終わっていない（セットアップ完了後に解放される）。 |
 | `outside-real-time` | ランチャー | `pause`、`step`、`run_until` | シミュレーションの外につながる実行（`--connect` または有効な `role: bridge`）が既定の `--time-policy realtime` で動いている。`controls.speed` は `ok: true` のまま `min: 1, max: 1, fastest: false` になる（`1` 以外の速度を送るとランチャーから `outside-real-time` で拒否される）。受け付けるのは `resume`、`speed: 1`、`stop` のみ。 |
-| `unsupported` | クライアント | `pause`、`resume`、`step`、`run_until`、`speed`（および変数の `write`） | この実行の `state` イベントがランチャーからまだ届いていない、または `state.allowed` にその操作の項目がない。 |
+| `unsupported` | クライアント | `pause`、`resume`、`step`、`run_until`、`speed`（および変数の `write`） | この実行の `state` イベントがランチャーからまだ届いていない、`state.allowed` にその操作の項目がない、または（高水準の `run_until` で）`time_epoch` が欠落・不正（低水準 API は従来の契約を維持）。 |
 | `refused` | クライアント（フォールバック） | 任意 | サーバーまたはランチャーの `allowed` が `reason` コードなしで `ok: false` を返した場合のフォールバック。 |
 
 変数の書き込み（`front.variable(ref).get().why.code` / `state.allowed.write`）では、ランチャーが `scenario-running`（`after_scenario: 'pause'` で合格引き継ぎされるまでのシナリオ実行中）と `no-control-server`（ランチャーの実行に Control Server がない。GUI サーバーが始める実行は必ず持つので、画面には通常届きません）も返します。不正な引数でコマンドを送った場合はランチャーから `out-of-range`、`missing-argument`、`not-a-time-command` で拒否されることもあります（[simulation-events.md](simulation-events.md#理由のコード) の「理由のコード」）。
