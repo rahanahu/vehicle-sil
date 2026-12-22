@@ -997,6 +997,8 @@ jobs:
         mingw-w64-ucrt-x86_64-cmake
         mingw-w64-ucrt-x86_64-ninja
         mingw-w64-ucrt-x86_64-ccache
+        mingw-w64-ucrt-x86_64-python
+        mingw-w64-ucrt-x86_64-python-yaml
         mingw-w64-ucrt-x86_64-grpc
     steps:
       - name: Keep LF line ends
@@ -1105,7 +1107,7 @@ jobs:
           fi
           cmake --build --preset windows-mingw-control --target vehicle_sil_launch \
             2>&1 | tee build/logs/ci-windows-mingw-control-build.log
-          ctest --test-dir build/windows-mingw-control -R '^launch\.copy_dlls_script$' --output-on-failure \
+          ctest --test-dir build/windows-mingw-control -R '^launch\.copy_dlls_script$' --no-tests=error --output-on-failure \
             2>&1 | tee build/logs/ci-windows-mingw-control-ctest.log
       - name: Verify standalone launcher with minimal Windows PATH
         shell: pwsh

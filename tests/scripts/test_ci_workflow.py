@@ -311,11 +311,18 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertEqual(wctrl["needs"], "changes")
         self.assertEqual(wctrl["if"], "needs.changes.outputs.windows_control == 'true'")
         self.assertEqual(wctrl["runs-on"], "windows-2025")
-        self.assertIn("mingw-w64-ucrt-x86_64-grpc", wctrl["env"]["MSYS2_PACKAGES"])
+        wctrl_pkgs = set(wctrl["env"]["MSYS2_PACKAGES"].split())
+        for pkg in (
+            "mingw-w64-ucrt-x86_64-python",
+            "mingw-w64-ucrt-x86_64-python-yaml",
+            "mingw-w64-ucrt-x86_64-grpc",
+        ):
+            self.assertIn(pkg, wctrl_pkgs)
         wctrl_build = next(s for s in wctrl["steps"] if s.get("name") == "Configure and build launcher (shared gRPC)")
         self.assertIn("cmake --preset windows-mingw-control", wctrl_build["run"])
         self.assertIn("--target vehicle_sil_launch", wctrl_build["run"])
         self.assertIn("vehicle-sil: gRPC .* found", wctrl_build["run"])
+        self.assertIn("--no-tests=error", wctrl_build["run"])
         wctrl_verify = next(
             s for s in wctrl["steps"] if s.get("name") == "Verify standalone launcher with minimal Windows PATH"
         )
