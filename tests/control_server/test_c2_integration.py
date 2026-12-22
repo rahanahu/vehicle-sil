@@ -1480,6 +1480,219 @@ class C2RealProcessIntegrationTest(unittest.TestCase):
                 self.assertEqual(final2["result"], "stopped", final2)
                 self.assertTrue(final2["ok"])
 
+    def test_08_pr853_real_timeline_wall_clock_and_interval_coverage(self) -> None:
+        """Real-process regression tests for PR #853 Findings 2 & 3 on real `vehicle_sil_launch` timelines."""
+        work = _fresh_dir("c2_pr853_real_f2_f3")
+        script_rnc = EXAMPLES_DIR / "rerun_and_compare.py"
+        script_cont = EXAMPLES_DIR / "continuous_cases.py"
+
+        # Part A (Finding 2): Real `vehicle_sil_launch` timelines with deterministic `Unit.level`
+        # plus real `Unit.peer.speed` sampled from live `Launch` runs (peer.speed is emitted by
+        # Peer monitoring at runtime rather than --describe).
+        cfg_wc = _write_test_ecu_sim(
+            work,
+            filename="sim_wc.yaml",
+            participants={"Unit": ("scenario-variables", 10)},
+        )
+        scn_wc = work / "scn_wc.yaml"
+        scn_wc.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: wc_check\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Unit.level: 40 }\n"
+            "  - after_ms: 40\n"
+            "    expect: { Unit.level: 40 }\n",
+            encoding="utf-8",
+        )
+        tl_wc_a = work / "wc_a.timeline.json"
+        tl_wc_b = work / "wc_b.timeline.json"
+        # Sample a real live `peer.speed` value from a real `Launch` control session, and attach
+        # distinct wall-clock `Unit.peer.speed` series onto two real `vehicle_sil_launch` timelines.
+        with Launch(LAUNCH, cfg_wc, start_paused=True, samples="every_step", speed="max", stop_at_ms=60000) as live:
+            with live.control(timeout=scaled(30.0)) as c:
+                c.sim.run_until(ms(40), timeout=scaled(30.0))
+                live_sample = c.sample("Unit", at=ms(40), timeout=scaled(15.0))
+                self.assertIn("peer.speed", live_sample.values)
+                real_peer_speed = float(live_sample.values["peer.speed"])
+
+        for tl_out, wc_val in ((tl_wc_a, real_peer_speed), (tl_wc_b, real_peer_speed + 1.0)):
+            proc = subprocess.run(
+                [
+                    LAUNCH, "run", str(cfg_wc), "--scenario", str(scn_wc), "--speed", "max",
+                    "--record", "Unit.level", "--timeline", str(tl_out), "--json",
+                ],
+                cwd=str(work), capture_output=True, text=True, timeout=scaled(60.0), check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(tl_out.is_file())
+            doc = json.loads(tl_out.read_text(encoding="utf-8"))
+            doc["variables"].append({
+                "name": "Unit.peer.speed", "participant": "Unit",
+                "type": "real", "causality": "output", "unit": "s/s",
+                "recorded": True, "written": False, "watched": False,
+            })
+            doc["series"].append({
+                "variable": "Unit.peer.speed", "source": "sampled", "encoding": "changes",
+                "first_ms": 0.0, "last_ms": float(doc["recorded_to_ms"]), "samples": 5,
+                "points": [[0.0, wc_val]],
+            })
+            tl_out.write_text(json.dumps(doc), encoding="utf-8")
+
+        # Wall-clock-only comparison under default exclusion -> INCONCLUSIVE (exit 1), 0 effective targets.
+        p_wc_only = subprocess.run(
+            [
+                sys.executable, "-S", "-O", str(script_rnc),
+                "--compare-original", str(tl_wc_a), "--compare-rerun", str(tl_wc_b),
+                "--require-var", "Unit.peer.speed", "--check-at-ms", "40", "--json",
+            ],
+            env=_offline_python_env(), capture_output=True, text=True, timeout=scaled(60.0), check=False,
+        )
+        self.assertEqual(p_wc_only.returncode, 1, p_wc_only.stdout + p_wc_only.stderr)
+        j_wc_only = json.loads(p_wc_only.stdout)
+        self.assertEqual(j_wc_only["verdict"], "INCONCLUSIVE")
+        self.assertEqual(j_wc_only["comparison"]["effective_compared_variables"], [])
+
+        # Mixed wall-clock + deterministic -> PASS (exit 0), effective target = ["Unit.level"].
+        p_wc_mix = subprocess.run(
+            [
+                sys.executable, "-S", "-O", str(script_rnc),
+                "--compare-original", str(tl_wc_a), "--compare-rerun", str(tl_wc_b),
+                "--require-var", "Unit.peer.speed", "--require-var", "Unit.level",
+                "--check-at-ms", "40", "--json",
+            ],
+            env=_offline_python_env(), capture_output=True, text=True, timeout=scaled(60.0), check=False,
+        )
+        self.assertEqual(p_wc_mix.returncode, 0, p_wc_mix.stdout + p_wc_mix.stderr)
+        j_wc_mix = json.loads(p_wc_mix.stdout)
+        self.assertEqual(j_wc_mix["verdict"], "PASS")
+        self.assertEqual(j_wc_mix["comparison"]["effective_compared_variables"], ["Unit.level"])
+
+        # --no-exclude-wall-clock with differing wall-clock only -> DIFF_DETECTED (exit 1).
+        p_wc_inc = subprocess.run(
+            [
+                sys.executable, "-S", "-O", str(script_rnc),
+                "--compare-original", str(tl_wc_a), "--compare-rerun", str(tl_wc_b),
+                "--require-var", "Unit.peer.speed", "--no-exclude-wall-clock",
+                "--check-at-ms", "40", "--json",
+            ],
+            env=_offline_python_env(), capture_output=True, text=True, timeout=scaled(60.0), check=False,
+        )
+        self.assertEqual(p_wc_inc.returncode, 1)
+        j_wc_inc = json.loads(p_wc_inc.stdout)
+        self.assertEqual(j_wc_inc["verdict"], "DIFF_DETECTED")
+        self.assertEqual(j_wc_inc["comparison"]["effective_compared_variables"], ["Unit.peer.speed"])
+
+        # Part B (Finding 3 + Bugs A2/B1): Real `vehicle_sil_launch` timelines with:
+        # 1) real `availability` ECU (`Avail.io.out0` starts `unknown` at 0..10 ms and becomes `active` at 20 ms)
+        # 2) real multi-rate ECUs (`Slow` 20 ms vs `Fast` 5 ms, stopped at 55 ms -> Slow.last_ms=40 < to_ms=55).
+        cfg_f3 = _write_test_ecu_sim(
+            work,
+            filename="sim_f3.yaml",
+            participants={
+                "Avail": ("availability", 10),
+                "Slow": ("scenario-variables step-ms 20", 20),
+                "Fast": ("scenario-variables step-ms 5", 5),
+            },
+        )
+        # Use 5 ms simulation grid so --stop-at-ms 55 is on-grid while Slow steps at 0, 20, 40 ms.
+        cfg_f3.write_text(
+            cfg_f3.read_text(encoding="utf-8").replace("time_step_ms: 10", "time_step_ms: 5"),
+            encoding="utf-8",
+        )
+        scn_f3 = work / "scn_f3.yaml"
+        scn_f3.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: f3_real_interval\n"
+            "cases:\n"
+            "  c1: {}\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Slow.level: 30, Fast.level: 30 }\n"
+            "  - at_ms: 55\n"
+            "    expect:\n"
+            "      Fast.level: 30\n"
+            "      Avail.io.out0: { availability: active }\n",
+            encoding="utf-8",
+        )
+        tl_f3 = work / "f3.timeline.json"
+        p_run_f3 = subprocess.run(
+            [
+                LAUNCH, "run", str(cfg_f3), "--scenario", str(scn_f3), "--case", "c1", "--speed", "max",
+                "--record", "Avail.io.out0", "--record", "Slow.level", "--record", "Fast.level",
+                "--timeline", str(tl_f3), "--json",
+            ],
+            cwd=str(work), capture_output=True, text=True, timeout=scaled(60.0), check=False,
+        )
+        self.assertEqual(p_run_f3.returncode, 0, p_run_f3.stdout + p_run_f3.stderr)
+        self.assertTrue(tl_f3.is_file())
+
+        # Range-only --from-ms 0 --to-ms 50 on Avail.io.out0 (unknown at 0 ms, active at 50 ms) -> INCONCLUSIVE!
+        p_avail_bad = subprocess.run(
+            [
+                sys.executable, "-S", "-O", str(script_rnc),
+                "--compare-original", str(tl_f3), "--compare-rerun", str(tl_f3),
+                "--require-active-var", "Avail.io.out0", "--from-ms", "0", "--to-ms", "50", "--json",
+            ],
+            env=_offline_python_env(), capture_output=True, text=True, timeout=scaled(60.0), check=False,
+        )
+        self.assertEqual(p_avail_bad.returncode, 1)
+        self.assertEqual(json.loads(p_avail_bad.stdout)["verdict"], "INCONCLUSIVE")
+
+        # Range [20, 50] where Avail.io.out0 is active throughout -> PASS!
+        p_avail_ok = subprocess.run(
+            [
+                sys.executable, "-S", "-O", str(script_rnc),
+                "--compare-original", str(tl_f3), "--compare-rerun", str(tl_f3),
+                "--require-active-var", "Avail.io.out0", "--from-ms", "20", "--to-ms", "50", "--json",
+            ],
+            env=_offline_python_env(), capture_output=True, text=True, timeout=scaled(60.0), check=False,
+        )
+        self.assertEqual(p_avail_ok.returncode, 0, p_avail_ok.stdout + p_avail_ok.stderr)
+        self.assertEqual(json.loads(p_avail_ok.stdout)["verdict"], "PASS")
+
+        # Multi-rate suffix gap: Slow.level last_ms=40 < to_ms=55 with --check-at-ms 20 inside [0, 40] -> INCONCLUSIVE!
+        p_slow_bad = subprocess.run(
+            [
+                sys.executable, "-S", "-O", str(script_rnc),
+                "--compare-original", str(tl_f3), "--compare-rerun", str(tl_f3),
+                "--require-var", "Slow.level", "--from-ms", "0", "--to-ms", "55", "--check-at-ms", "20", "--json",
+            ],
+            env=_offline_python_env(), capture_output=True, text=True, timeout=scaled(60.0), check=False,
+        )
+        self.assertEqual(p_slow_bad.returncode, 1)
+        self.assertEqual(json.loads(p_slow_bad.stdout)["verdict"], "INCONCLUSIVE")
+
+        # Same check via continuous_cases.py on real Serve: [0, 50] inactive-start -> INCONCLUSIVE (exit 1);
+        # [20, 50] fully active -> PASS (exit 0).
+        out_cont_bad = work / "cont_avail_bad"
+        p_cb = subprocess.run(
+            [
+                sys.executable, "-S", "-O", str(script_cont),
+                "--launch", LAUNCH, str(cfg_f3), "--scenario", str(scn_f3), "--case", "c1",
+                "--speed", "max", "--record", "Avail.io.out0",
+                "--require-active-var", "Avail.io.out0", "--from-ms", "0", "--to-ms", "50",
+                "--cwd", str(work), "--run-timeout", f"{scaled(60.0):.1f}", "--out", str(out_cont_bad),
+            ],
+            env=_offline_python_env(), capture_output=True, text=True, timeout=scaled(120.0), check=False,
+        )
+        self.assertEqual(p_cb.returncode, 1)
+        self.assertEqual(json.loads((out_cont_bad / "results.json").read_text(encoding="utf-8"))["counts"]["INCONCLUSIVE"], 1)
+
+        out_cont_ok = work / "cont_avail_ok"
+        p_co = subprocess.run(
+            [
+                sys.executable, "-S", "-O", str(script_cont),
+                "--launch", LAUNCH, str(cfg_f3), "--scenario", str(scn_f3), "--case", "c1",
+                "--speed", "max", "--record", "Avail.io.out0",
+                "--require-active-var", "Avail.io.out0", "--from-ms", "20", "--to-ms", "50",
+                "--cwd", str(work), "--run-timeout", f"{scaled(60.0):.1f}", "--out", str(out_cont_ok),
+            ],
+            env=_offline_python_env(), capture_output=True, text=True, timeout=scaled(120.0), check=False,
+        )
+        self.assertEqual(p_co.returncode, 0, p_co.stdout + p_co.stderr)
+        self.assertEqual(json.loads((out_cont_ok / "results.json").read_text(encoding="utf-8"))["counts"]["PASS"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

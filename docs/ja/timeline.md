@@ -62,7 +62,7 @@ python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json -
 - **比較結果の読み方（`diff` / `timeline diff`）と壁時計変数の既定除外ルール:**
   - Python の `is_wall_clock_variable()` と TypeScript の `isWallClockVariable()` は同一の participant 接頭辞規約を共有します。名前内部の空白（例: `"Engine ECU"`）を許容し、非空名の前後空白は trim **せず**、空・空白のみ（Unicode `White_Space` + BOM `U+FEFF`）・ASCII C0（`< 0x20`）・DEL（`0x7F`）・孤立サロゲート（`0xD800..0xDFFF`）・先頭 `-`・予約名 `SimulationController` を拒否します（`false`）。一致対象は `peer.speed` と `peer.app_time_max_us` のみで、決定的な組み込み変数（`ecu.connected`、`peer.steps`、`j1939.*`）は比較に残ります。
   - CLI `timeline diff` の終了コード `0` は比較が**完了した**ことを意味し、どちらの実行が合格したかは示しません（終了コードは意図的に変更していません）。`diff.identical == true` は比較対象が一致したことを示すだけで、両 Run の合格、全時刻での物理標本存在、または同一の根本原因の証明ではありません。
-  - `PASS` を受け入れる前に、**両 Run** の結果、事前宣言した必須変数、記録区間、欠落・破棄データ、期待する総標本数（要求される場合）、必要な系列に限った `active` 可用性、独立に期待した観測を別途確認してください。必要な診断観測が欠測している場合は `PASS` ではなく `INCONCLUSIVE` とします（[examples/launch_control/rerun_and_compare.py](../../examples/launch_control/rerun_and_compare.py)）。
+  - `PASS` を受け入れる前に、**両 Run** の結果、事前宣言した必須変数（壁時計除外後に比較対象が 1 つ以上残ること）、要求した `[from_ms, to_ms]` 区間全体のカバー、欠落・破棄データ、期待する総標本数（要求される場合）、必要な系列に限った `active` 可用性、独立に期待した観測を別途確認してください。必要な診断観測の欠測、壁時計除外後の比較対象ゼロ件、または厳密な標本証拠の不足は `PASS` ではなく `INCONCLUSIVE` とします（[examples/launch_control/rerun_and_compare.py](../../examples/launch_control/rerun_and_compare.py)）。
 
 ## ファイルの形
 
