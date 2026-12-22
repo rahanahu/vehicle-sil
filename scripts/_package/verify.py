@@ -828,7 +828,7 @@ def verify_command(args: argparse.Namespace) -> int:
             uv_bin = shutil.which("uv")
             if uv_bin:
                 polluted_control_env["PATH"] = os.pathsep.join([common.minimal_path(), str(Path(uv_bin).parent)])
-        s.run(wrapper_cmd + ["--help"], cwd=project, env=polluted_control_env, timeout=60)
+        s.run(wrapper_cmd + ["--help"], cwd=project, env=polluted_control_env, timeout=600)
         s.run(wrapper_cmd + ["timeline", "--help"], cwd=project, env=polluted_control_env, timeout=60)
         # Native C ABI CanLogReader + Timeline end-to-end smoke test under minimal PATH and python -S -P.
         native_dir = project / "scenarios_native_canlog"

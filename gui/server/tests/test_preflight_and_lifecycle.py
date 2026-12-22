@@ -234,7 +234,11 @@ def test_import_failure_pythonhome_conflict_present_and_absent(
     py314_home = tmp_path / "cpython-3.14.2"
     py313_home = tmp_path / "cpython-3.13.11"
     (py314_home / "bin").mkdir(parents=True)
+    (py314_home / "lib" / "python3.14").mkdir(parents=True)
+    (py314_home / "lib" / "python3.14" / "os.py").write_text("", encoding="utf-8")
     (py313_home / "bin").mkdir(parents=True)
+    (py313_home / "lib" / "python3.13").mkdir(parents=True)
+    (py313_home / "lib" / "python3.13" / "os.py").write_text("", encoding="utf-8")
     py314_exe = py314_home / "bin" / "python3"
     py314_exe.write_text("", encoding="utf-8")
 
@@ -303,6 +307,129 @@ def test_import_failure_pythonhome_conflict_present_and_absent(
     assert err_grpc.code == "module-load"
     assert "wrong-ABI wheel" in rendered_grpc
     assert "PYTHONHOME" in rendered_grpc and str(py313_home) in rendered_grpc
+
+
+def test_import_failure_uv_shim_webencodings_and_windows_mixed_case_pythonhome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers uv Windows trampoline shim home detection, third-party *encodings* modules, and mixed-case PythonHome on nt."""
+    # Realistic Windows CPython homes (Lib/os.py + python*.dll)
+    py313_home = tmp_path / "uv" / "python" / "cpython-3.13.11-windows-x86_64-none"
+    (py313_home / "Lib").mkdir(parents=True)
+    (py313_home / "Lib" / "os.py").write_text("", encoding="utf-8")
+    (py313_home / "python313.dll").write_text("", encoding="utf-8")
+    py313_base_exe = py313_home / "python.exe"
+    py313_base_exe.write_text("", encoding="utf-8")
+
+    py314_home = tmp_path / "uv" / "python" / "cpython-3.14.2-windows-x86_64-none"
+    (py314_home / "Lib").mkdir(parents=True)
+    (py314_home / "Lib" / "os.py").write_text("", encoding="utf-8")
+    (py314_home / "python314.dll").write_text("", encoding="utf-8")
+
+    # uv trampoline shim under .local/bin without pyvenv.cfg (plus a decoy user site-packages without os.py)
+    local_dir = tmp_path / ".local"
+    (local_dir / "bin").mkdir(parents=True)
+    (local_dir / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+    shim_exe = local_dir / "bin" / "python3.13.exe"
+    shim_exe.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(preflight, "environment", lambda: "repository")
+    monkeypatch.setattr(preflight.sys, "executable", str(shim_exe))
+    monkeypatch.setattr(preflight.sys, "_base_executable", str(py313_base_exe), raising=False)
+
+    # 1. uv shim derives actual base CPython home via sys._base_executable (never .local)
+    assert preflight._interpreter_home() == str(py313_home.resolve())
+
+    # 1a. Matching PYTHONHOME (as set by uv trampoline itself) -> zero false positive, wheel/DLL/ABI preserved
+    monkeypatch.setenv("PYTHONHOME", str(py313_home))
+    err_cygrpc_ok = preflight.import_failure(
+        ImportError("DLL load failed while importing cygrpc", name="grpc._cython.cygrpc")
+    )
+    assert err_cygrpc_ok.code == "module-load"
+    assert "PYTHONHOME" not in str(err_cygrpc_ok)
+    assert "wrong-ABI wheel" in str(err_cygrpc_ok)
+
+    err_sock_ok = preflight.import_failure(
+        ImportError("DLL load failed while importing _socket", name="_socket")
+    )
+    assert err_sock_ok.code == "module-load"
+    assert "PYTHONHOME" not in str(err_sock_ok)
+    assert "wrong-ABI wheel" in str(err_sock_ok)
+
+    # 1b. Mismatched PYTHONHOME (3.14 home under 3.13 shim) -> conflict detected
+    monkeypatch.setenv("PYTHONHOME", str(py314_home))
+    err_sock_bad = preflight.import_failure(
+        ImportError("DLL load failed while importing _socket", name="_socket")
+    )
+    assert err_sock_bad.code == "module-load"
+    assert "PYTHONHOME" in str(err_sock_bad)
+    assert str(py314_home) in str(err_sock_bad) and str(py313_home.resolve()) in str(err_sock_bad)
+
+    err_cygrpc_bad = preflight.import_failure(
+        ImportError("DLL load failed while importing cygrpc", name="grpc._cython.cygrpc")
+    )
+    assert err_cygrpc_bad.code == "module-load"
+    assert "wrong-ABI wheel" in str(err_cygrpc_bad)
+    assert "PYTHONHOME" in str(err_cygrpc_bad) and str(py314_home) in str(err_cygrpc_bad)
+
+    # 1c. Unknown non-Python executable with no valid _base_executable -> returns None, zero false positive
+    unknown_bin = tmp_path / "custom" / "bin"
+    unknown_bin.mkdir(parents=True)
+    unknown_exe = unknown_bin / "wrapper.exe"
+    unknown_exe.write_text("", encoding="utf-8")
+    with monkeypatch.context() as m:
+        m.setattr(preflight.sys, "executable", str(unknown_exe))
+        m.setattr(preflight.sys, "_base_executable", None, raising=False)
+        m.setenv("PYTHONHOME", str(py313_home))
+        assert preflight._interpreter_home() is None
+        err_unknown = preflight.import_failure(
+            ImportError("DLL load failed while importing cygrpc", name="grpc._cython.cygrpc")
+        )
+        assert err_unknown.code == "module-load"
+        assert "PYTHONHOME" not in str(err_unknown)
+        assert "wrong-ABI wheel" in str(err_unknown)
+
+    # 2. Third-party ModuleNotFoundError whose name contains 'encodings' stays missing-module under mismatched PYTHONHOME
+    monkeypatch.setenv("PYTHONHOME", str(py314_home))
+    for pkg in ("webencodings", "my_encodings_pkg", "encodings_extra"):
+        err_third_party = preflight.import_failure(
+            ModuleNotFoundError(f"No module named {pkg!r}", name=pkg)
+        )
+        assert err_third_party.code == "missing-module", pkg
+        assert pkg in str(err_third_party)
+        assert "PYTHONHOME" not in str(err_third_party)
+
+    # Real stdlib encodings errors remain detected as PYTHONHOME conflicts
+    for real_exc in (
+        ModuleNotFoundError("No module named 'encodings'", name="encodings"),
+        ModuleNotFoundError("No module named 'encodings'"),
+        ImportError("init_fs_encoding: failed to get the Python codec of the filesystem encoding"),
+    ):
+        err_real_enc = preflight.import_failure(real_exc)
+        assert err_real_enc.code == "module-load", repr(real_exc)
+        assert "PYTHONHOME" in str(err_real_enc)
+
+    # 3. Mixed-case PythonHome on mocked os.name == "nt" (uses plain dict to preserve mixed case on Windows too)
+    base_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONHOME"}
+    with monkeypatch.context() as m:
+        m.setattr(preflight.os, "name", "nt")
+        m.setattr(preflight.os, "environ", {**base_env, "PythonHome": str(py314_home)})
+        assert preflight._read_env_ci("PYTHONHOME") == str(py314_home)
+        err_mixed_bad = preflight.import_failure(
+            ImportError("DLL load failed while importing _socket", name="_socket")
+        )
+        rendered_mixed = str(err_mixed_bad)
+        assert err_mixed_bad.code == "module-load"
+        assert "PYTHONHOME" in rendered_mixed and str(py314_home) in rendered_mixed
+        assert "Remove-Item Env:PYTHONHOME" in rendered_mixed
+
+        m.setattr(preflight.os, "environ", {**base_env, "PythonHome": str(py313_home)})
+        err_mixed_ok = preflight.import_failure(
+            ImportError("DLL load failed while importing cygrpc", name="grpc._cython.cygrpc")
+        )
+        assert err_mixed_ok.code == "module-load"
+        assert "PYTHONHOME" not in str(err_mixed_ok)
+        assert "wrong-ABI wheel" in str(err_mixed_ok)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts & chmod")

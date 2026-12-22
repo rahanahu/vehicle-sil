@@ -257,9 +257,55 @@ def _norm_dir(path: str | Path) -> str:
     return norm.lower() if os.name == "nt" else norm
 
 
+_ENCODINGS_ERROR_RE = re.compile(r"(?:No module named ['\"]encodings(?:['\"]|\.)|\binit_fs_encoding\b)")
+_PYTHON_LIB_DIR_RE = re.compile(r"^python\d+\.\d+", re.IGNORECASE)
+_PYTHON_DLL_RE = re.compile(r"^python\d+.*\.dll$", re.IGNORECASE)
+
+
+def _looks_like_python_home(directory: str) -> bool:
+    """Return True if *directory* looks like a real Python installation root (not a shim bin/ parent)."""
+    if not directory or not os.path.isdir(directory):
+        return False
+    if os.path.isfile(os.path.join(directory, "Lib", "os.py")):
+        return True
+    for lib_name in ("lib", "lib64"):
+        lib_dir = os.path.join(directory, lib_name)
+        if os.path.isdir(lib_dir):
+            try:
+                for entry in os.scandir(lib_dir):
+                    if (
+                        entry.is_dir()
+                        and _PYTHON_LIB_DIR_RE.match(entry.name)
+                        and os.path.isfile(os.path.join(entry.path, "os.py"))
+                    ):
+                        return True
+            except OSError:
+                pass
+    try:
+        for entry in os.scandir(directory):
+            if entry.is_file() and _PYTHON_DLL_RE.match(entry.name):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _home_from_executable(exe_str: str) -> str | None:
+    try:
+        resolved = os.path.realpath(exe_str)
+    except OSError:
+        resolved = os.path.abspath(exe_str)
+    parent = os.path.dirname(resolved)
+    candidates = [os.path.dirname(parent), parent] if os.path.basename(parent).lower() in ("bin", "scripts") else [parent]
+    for candidate in candidates:
+        if _looks_like_python_home(candidate):
+            return candidate
+    return None
+
+
 def _interpreter_home(executable: str | None = None) -> str | None:
-    """Actual base installation directory of this Python, derived from sys.executable and pyvenv.cfg
-    rather than sys.base_prefix (which PYTHONHOME overrides)."""
+    """Actual base installation directory of this Python, derived from pyvenv.cfg, sys.executable,
+    and sys._base_executable rather than sys.base_prefix (which PYTHONHOME overrides)."""
     exe_str = sys.executable if executable is None else executable
     if not exe_str:
         return None
@@ -279,14 +325,14 @@ def _interpreter_home(executable: str | None = None) -> str | None:
                             return home
             except OSError:
                 pass
-    try:
-        resolved = os.path.realpath(exe_str)
-    except OSError:
-        resolved = os.path.abspath(exe_str)
-    parent = os.path.dirname(resolved)
-    if os.path.basename(parent).lower() in ("bin", "scripts"):
-        return os.path.dirname(parent)
-    return parent
+    home = _home_from_executable(exe_str)
+    if home is not None:
+        return home
+    if executable is None:
+        base_exe = getattr(sys, "_base_executable", None)
+        if isinstance(base_exe, str) and base_exe and base_exe != exe_str:
+            return _home_from_executable(base_exe)
+    return None
 
 
 def _pythonhome_mismatch_evidence(exc: BaseException) -> tuple[str, str, bool] | None:
@@ -325,7 +371,11 @@ def _pythonhome_mismatch_evidence(exc: BaseException) -> tuple[str, str, bool] |
                 path_in_pythonhome = True
                 break
     msg = str(exc)
-    direct = is_stdlib_mod or path_in_pythonhome or ("SRE module mismatch" in msg) or ("encodings" in msg)
+    encodings_msg = (
+        not (isinstance(exc, ModuleNotFoundError) and top and not is_stdlib_mod)
+        and bool(_ENCODINGS_ERROR_RE.search(msg))
+    )
+    direct = is_stdlib_mod or path_in_pythonhome or ("SRE module mismatch" in msg) or encodings_msg
     expected_desc = str(expected) if expected is not None else (sys.executable or "unknown")
     return raw, expected_desc, direct
 
