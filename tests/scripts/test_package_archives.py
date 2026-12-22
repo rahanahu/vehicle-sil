@@ -465,11 +465,23 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         )
         unrelated_venv.chmod(0o755)
 
-        base_env = (
-            {"PATH": os.pathsep.join([str(fake_bin), str(Path(sh_exe).parent), os.environ.get("SystemRoot", r"C:\Windows") + r"\System32"]), "FAKE_HAS_YAML": "0", "FAKE_HAS_GRPC": "0"}
-            if os.name == "nt" else
-            {"PATH": f"{fake_bin}:/usr/bin:/bin", "FAKE_HAS_YAML": "0", "FAKE_HAS_GRPC": "0"}
-        )
+        if os.name == "nt":
+            base_env = {
+                "PATH": os.pathsep.join([str(fake_bin), str(Path(sh_exe).parent), os.environ.get("SystemRoot", r"C:\Windows") + r"\System32"]),
+                "FAKE_HAS_YAML": "0",
+                "FAKE_HAS_GRPC": "0",
+            }
+        else:
+            # Isolate POSIX utilities from host /usr/bin/python3 (which may have system PyYAML installed on Linux).
+            posix_bin = self.dir / "posix-bin"
+            posix_bin.mkdir()
+            for util in ("sh", "dirname", "readlink", "tr", "sed", "env", "printf", "pwd"):
+                found = Path("/usr/bin") / util
+                if not found.exists():
+                    found = Path("/bin") / util
+                if found.exists():
+                    (posix_bin / util).symlink_to(found)
+            base_env = {"PATH": f"{fake_bin}:{posix_bin}", "FAKE_HAS_YAML": "0", "FAKE_HAS_GRPC": "0"}
 
         # Stdlib shortcut (-S -P) for offline/help; nonexistent `can-log` does not hit shortcut.
         for args in ([], ["timeline", "summary", "a.timeline.json"], ["--server", "127.0.0.1:8510", "timeline", "--help"], ["migrate-check", "--help"]):
