@@ -674,10 +674,12 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
         }
 
         std::vector<bool> active_participants(sc.participants.size(), false);
+        std::vector<bool> active_vars(sc.variables.size(), false);
         std::vector<bool> written_vars(sc.variables.size(), false);
         const auto mark_active_var = [&](std::size_t var_idx) {
             if (var_idx < sc.variables.size())
             {
+                active_vars[var_idx] = true;
                 const std::size_t p_idx = sc.variables[var_idx].participant;
                 if (p_idx < active_participants.size())
                 {
@@ -727,23 +729,66 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             }
         }
 
+        struct PeerGeneration
+        {
+            control::ConnectionId connection_id = 0;
+            std::string incarnation;
+        };
         std::vector<scenario::EnginePeer> found;
         std::vector<std::string> incarnations;
-        std::vector<const control_silkit::LinkInfo*> ready_links;
+        std::vector<const control::PeerInfo*> connected_peers;
         std::vector<control::PeerInfo> peers;
         std::vector<control_silkit::LinkInfo> links;
+        std::vector<PeerGeneration> expected_generations;
+        bool has_expected_generations = false;
         const std::vector<bool> read_participants =
             sc.samples == scenario::ScenarioSamples::EveryStep ? scenario::participants_read(sc) : std::vector<bool>{};
         // Shared pre-start validation used both before alignment waiting and immediately after
         // alignment waiting (before ScenarioEngine::begin_at), so peer disconnect, period drift,
-        // coarser sample_period, or schema/causality mismatch fails cleanly with 0 writes and
-        // start_at = nullopt.
+        // coarser sample_period, schema/causality mismatch, or active-peer connection generation
+        // change fails cleanly with 0 writes and start_at = nullopt.
         const auto query_and_validate_peers = [&]() -> bool {
-            peers = control_.hub().peers();
-            links = transport_->links();
+            // Read HubTransport::links() before Hub::peers() (HubTransport::on_hello updates Hub
+            // before publishing the LinkInfo), and retry once if any active peer hits a torn
+            // snapshot (peer->connection_id != link->connection_id) so stale link readiness or
+            // metadata is never paired with a newer Hub connection.
+            for (int attempt = 0; attempt < 2; ++attempt)
+            {
+                links = transport_->links();
+                peers = control_.hub().peers();
+                bool saw_torn = false;
+                for (std::size_t i = 0; i < sc.participants.size(); ++i)
+                {
+                    if (!active_participants[i])
+                    {
+                        continue;
+                    }
+                    const std::string& name = sc.participants[i].name;
+                    const auto peer =
+                        std::find_if(peers.begin(), peers.end(), [&name](const control::PeerInfo& info) {
+                            return info.participant == name && info.connected;
+                        });
+                    const auto link =
+                        std::find_if(links.begin(), links.end(), [&name](const control_silkit::LinkInfo& info) {
+                            return info.participant == name && info.state == control_silkit::LinkState::Connected &&
+                                   info.ready;
+                        });
+                    if (peer != peers.end() && link != links.end() && peer->connection_id != 0 &&
+                        link->connection_id != 0 && peer->connection_id != link->connection_id)
+                    {
+                        saw_torn = true;
+                        break;
+                    }
+                }
+                if (!saw_torn)
+                {
+                    break;
+                }
+            }
             found.assign(sc.participants.size(), scenario::EnginePeer{});
             incarnations.assign(places_.size(), std::string{});
-            ready_links.assign(found.size(), nullptr);
+            connected_peers.assign(found.size(), nullptr);
+            std::vector<PeerGeneration> current_generations(found.size());
             for (std::size_t i = 0; i < found.size(); ++i)
             {
                 const std::string& name = sc.participants[i].name;
@@ -754,9 +799,16 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                     std::find_if(links.begin(), links.end(), [&name](const control_silkit::LinkInfo& info) {
                         return info.participant == name && info.state == control_silkit::LinkState::Connected && info.ready;
                     });
-                if (peer != peers.end() && link != links.end())
+                if (peer != peers.end())
                 {
-                    ready_links[i] = &*link;
+                    connected_peers[i] = &*peer;
+                    current_generations[i] = PeerGeneration{peer->connection_id, peer->incarnation};
+                }
+                const bool link_matches_peer =
+                    peer != peers.end() && link != links.end() &&
+                    (peer->connection_id == 0 || link->connection_id == 0 || link->connection_id == peer->connection_id);
+                if (link_matches_peer)
+                {
                     found[i].connected = true;
                     found[i].schema = peer->schema;
                     for (std::size_t place = 0; place < places_.size(); ++place)
@@ -769,9 +821,33 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 }
             }
 
+            const auto generation_changed_for = [&](std::size_t i) -> bool {
+                if (!has_expected_generations || connected_peers[i] == nullptr)
+                {
+                    return false;
+                }
+                const PeerGeneration& expected = expected_generations[i];
+                const PeerGeneration& current = current_generations[i];
+                return (expected.connection_id != 0 && current.connection_id != expected.connection_id) ||
+                       (!expected.incarnation.empty() && current.incarnation != expected.incarnation);
+            };
+
             for (std::size_t i = 0; i < found.size(); ++i)
             {
-                if (active_participants[i] && !found[i].connected)
+                if (!active_participants[i])
+                {
+                    continue;
+                }
+                // On initial validation, require a connected peer with a matching ready transport
+                // link. On re-validation, if the peer is still connected under a *new* generation,
+                // let step/sample_period/schema checks run against the authoritative PeerInfo
+                // before rejecting with scenario-peer-reconnected so specific diagnostics are not
+                // degraded.
+                const bool disconnected =
+                    !has_expected_generations ? !found[i].connected
+                                              : (connected_peers[i] == nullptr ||
+                                                 (!found[i].connected && !generation_changed_for(i)));
+                if (disconnected)
                 {
                     scenario::ScenarioRun run = scenario::scenario_not_run(sc);
                     run.file = file;
@@ -790,10 +866,14 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             // with sample_period = 20ms) reports scenario-peer-step rather than scenario-not-observed.
             for (std::size_t i = 0; i < found.size(); ++i)
             {
+                if (!active_participants[i] || connected_peers[i] == nullptr)
+                {
+                    continue;
+                }
                 const scenario::ScenarioParticipant& participant = sc.participants[i];
-                const control_silkit::LinkInfo* link = ready_links[i];
-                if (link != nullptr && link->step > SimDuration::zero() && participant.step > SimDuration::zero() &&
-                    link->step != participant.step)
+                const SimDuration live_step = connected_peers[i]->step;
+                if (live_step > SimDuration::zero() && participant.step > SimDuration::zero() &&
+                    live_step != participant.step)
                 {
                     scenario::ScenarioRun run = scenario::scenario_not_run(sc);
                     run.file = file;
@@ -802,7 +882,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                     run.over_at = std::nullopt;
                     run.code = "scenario-peer-step";
                     run.message = "participant '" + participant.name + "' reported step " +
-                                  config::detail::millis_text(link->step.count()) + " ms, which differs from the checked step " +
+                                  config::detail::millis_text(live_step.count()) + " ms, which differs from the checked step " +
                                   config::detail::millis_text(participant.step.count()) + " ms";
                     finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
                     return false;
@@ -814,10 +894,14 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                 std::vector<ScenarioNotObserved> not_observed;
                 for (std::size_t i = 0; i < found.size(); ++i)
                 {
+                    if (!active_participants[i] || connected_peers[i] == nullptr)
+                    {
+                        continue;
+                    }
                     const scenario::ScenarioParticipant& participant = sc.participants[i];
-                    const control_silkit::LinkInfo* link = ready_links[i];
-                    if (i < read_participants.size() && read_participants[i] && link != nullptr &&
-                        link->sample_period > participant.step)
+                    const SimDuration live_sample_period = connected_peers[i]->sample_period;
+                    if (i < read_participants.size() && read_participants[i] &&
+                        live_sample_period > participant.step)
                     {
                         bool asked = false;
                         for (std::size_t place = 0; place < places_.size(); ++place)
@@ -826,7 +910,7 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                                               ctx_.plan.members[place].sample_every_step);
                         }
                         not_observed.push_back(
-                            ScenarioNotObserved{participant.name, link->sample_period, participant.step, asked});
+                            ScenarioNotObserved{participant.name, live_sample_period, participant.step, asked});
                     }
                 }
                 if (!not_observed.empty())
@@ -851,12 +935,16 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
 
             for (std::size_t vi = 0; vi < sc.variables.size(); ++vi)
             {
-                const scenario::ScenarioVariable& v = sc.variables[vi];
-                if (v.participant >= found.size() || !found[v.participant].connected)
+                if (!active_vars[vi])
                 {
                     continue;
                 }
-                const auto& schema = found[v.participant].schema;
+                const scenario::ScenarioVariable& v = sc.variables[vi];
+                if (v.participant >= connected_peers.size() || connected_peers[v.participant] == nullptr)
+                {
+                    continue;
+                }
+                const auto& schema = connected_peers[v.participant]->schema;
                 const auto it = std::find_if(schema.begin(), schema.end(),
                                              [&v](const control::VariableInfo& info) { return info.name == v.name; });
                 const bool causality_mismatch =
@@ -881,6 +969,35 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                     finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
                     return false;
                 }
+            }
+
+            if (has_expected_generations)
+            {
+                for (std::size_t i = 0; i < found.size(); ++i)
+                {
+                    if (!active_participants[i])
+                    {
+                        continue;
+                    }
+                    if (generation_changed_for(i))
+                    {
+                        scenario::ScenarioRun run = scenario::scenario_not_run(sc);
+                        run.file = file;
+                        run.status = scenario::ScenarioStatus::Failed;
+                        run.start_at = std::nullopt;
+                        run.over_at = std::nullopt;
+                        run.code = "scenario-peer-reconnected";
+                        run.message = "participant '" + sc.participants[i].name +
+                                      "' reconnected while waiting to align the scenario start";
+                        finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                expected_generations = std::move(current_generations);
+                has_expected_generations = true;
             }
             return true;
         };
@@ -956,38 +1073,53 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
             }
         }
         // Close the window between query_and_validate_peers() and dynamic_scenario_begins(): if an
-        // active peer disconnected or changed incarnation in between, reject before begin_at() with
-        // 0 writes so parallel peers do not receive partial writes.
+        // active peer disconnected or changed connection generation in between, reject before
+        // begin_at() with 0 writes so parallel peers do not receive partial writes.
         {
+            const std::vector<control_silkit::LinkInfo> current_links = transport_->links();
             const std::vector<control::PeerInfo> current_peers = control_.hub().peers();
-            for (std::size_t place = 0; place < places_.size(); ++place)
+            for (std::size_t idx = 0; idx < sc.participants.size(); ++idx)
             {
-                if (!places_[place] || !found[*places_[place]].connected)
+                if (!found[idx].connected)
                 {
                     continue;
                 }
-                const std::size_t idx = *places_[place];
                 const std::string& name = sc.participants[idx].name;
-                const bool still_connected =
-                    std::any_of(current_peers.begin(), current_peers.end(), [&](const control::PeerInfo& info) {
-                        return info.participant == name && info.connected &&
-                               (incarnations[place].empty() || info.incarnation == incarnations[place]);
+                const auto current =
+                    std::find_if(current_peers.begin(), current_peers.end(), [&](const control::PeerInfo& info) {
+                        return info.participant == name && info.connected;
                     });
-                if (!still_connected)
+                const auto current_link = std::find_if(
+                    current_links.begin(), current_links.end(), [&](const control_silkit::LinkInfo& info) {
+                        return info.participant == name && info.state == control_silkit::LinkState::Connected &&
+                               info.ready;
+                    });
+                const PeerGeneration& expected = expected_generations[idx];
+                const bool generation_changed =
+                    current != current_peers.end() &&
+                    ((expected.connection_id != 0 && current->connection_id != expected.connection_id) ||
+                     (!expected.incarnation.empty() && current->incarnation != expected.incarnation));
+                const bool link_changed =
+                    current_link != current_links.end() && expected.connection_id != 0 &&
+                    current_link->connection_id != 0 && current_link->connection_id != expected.connection_id;
+                const bool link_lost = (current_link == current_links.end());
+                if (current == current_peers.end() || generation_changed || link_changed || link_lost)
                 {
                     found[idx].connected = false;
                     seed_samples[idx].reset();
                     seed_availability[idx].reset();
                     if (active_participants[idx])
                     {
+                        const bool reconnected = generation_changed || link_changed;
                         scenario::ScenarioRun run = scenario::scenario_not_run(sc);
                         run.file = file;
                         run.status = scenario::ScenarioStatus::Failed;
                         run.start_at = std::nullopt;
                         run.over_at = std::nullopt;
-                        run.code = "scenario-peer-disconnected";
-                        run.message = "participant '" + name +
-                                      "' disconnected before the scenario began";
+                        run.code = reconnected ? "scenario-peer-reconnected" : "scenario-peer-disconnected";
+                        run.message = reconnected
+                                          ? "participant '" + name + "' reconnected before the scenario began"
+                                          : "participant '" + name + "' disconnected before the scenario began";
                         finish_dynamic_job(controller, DynamicScenarioResult{scenario_id, std::move(run), {}, {}});
                         return;
                     }
