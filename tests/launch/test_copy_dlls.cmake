@@ -22,6 +22,17 @@ set(_script "${ROOT}/cmake/VehicleSilCopyDlls.cmake")
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
 
+# Collapse whitespace (including CMake FATAL_ERROR line wrapping at ~79 columns)
+# before matching multi-word diagnostic messages.
+function(_normalize_ws out_var text)
+  string(REGEX REPLACE "[ \t\r\n]+" " " _norm "${text}")
+  set(${out_var} "${_norm}" PARENT_SCOPE)
+endfunction()
+_normalize_ws(_wrap_probe "resolved DLL 'D:/a/_temp/msys64/ucrt64/bin/libgcc_s_seh-1.dll' is outside trusted\n    directories:\n")
+if(NOT _wrap_probe MATCHES "is outside trusted directories")
+  message(FATAL_ERROR "_normalize_ws failed to match wrapped diagnostic: ${_wrap_probe}")
+endif()
+
 # --- 1. Empty DLL list after `--` is a clean no-op (VEHICLE_SIL_STATIC=ON behavior) ---
 set(_empty_dest "${WORK}/empty_dest")
 set(_empty_lock "${WORK}/empty_lock")
@@ -89,21 +100,24 @@ endif()
 execute_process(
   COMMAND "${CMAKE_COMMAND}" "-DDEST_DIR=${_dest}" "-DLOCK_DIR=${_lock}" -P "${_script}" -- "${_src_a}/missing.dll"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "runtime DLL not found")
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "runtime DLL not found")
   message(FATAL_ERROR "expected missing DLL error, got rc=${_rc}: ${_out}\n${_err}")
 endif()
 
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -P "${_script}" -- "${_src_a}/alpha.dll"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "-DDEST_DIR=<dir> is required")
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "-DDEST_DIR=<dir> is required")
   message(FATAL_ERROR "expected missing DEST_DIR error, got rc=${_rc}: ${_out}\n${_err}")
 endif()
 
 execute_process(
   COMMAND "${CMAKE_COMMAND}" "-DDEST_DIR=${_dest}" "-DLOCK_DIR=${_lock}" -P "${_script}" "${_src_a}/alpha.dll"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "unexpected argument")
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "unexpected argument")
   message(FATAL_ERROR "expected missing '--' separator error, got rc=${_rc}: ${_out}\n${_err}")
 endif()
 
@@ -426,7 +440,8 @@ set(_resolve_script "${ROOT}/cmake/VehicleSilResolveRuntimeDeps.cmake")
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -P "${_resolve_script}"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "is required")
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "is required")
   message(FATAL_ERROR "case 8a expected missing-arg error, got rc=${_rc}: ${_out}\n${_err}")
 endif()
 
@@ -443,7 +458,8 @@ execute_process(
           "-DOUT_FILE=${_r8}/out_missing.txt"
           -P "${_resolve_script}"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "objdump tool not found")
+_normalize_ws(_msg "${_out}\n${_err}")
+if(_rc EQUAL 0 OR NOT _msg MATCHES "objdump tool not found")
   message(FATAL_ERROR "case 8b expected missing objdump error, got rc=${_rc}: ${_out}\n${_err}")
 endif()
 
@@ -610,7 +626,8 @@ if(WIN32 AND DEFINED CXX_COMPILER AND NOT "${CXX_COMPILER}" STREQUAL "" AND EXIS
               "-DOUT_FILE=${_r8}/resolved_win_fail.txt"
               -P "${_resolve_script}"
       RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-    if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "unresolved transitive runtime DLL")
+    _normalize_ws(_msg "${_out}\n${_err}")
+    if(_rc EQUAL 0 OR NOT _msg MATCHES "unresolved transitive runtime DLL")
       message(FATAL_ERROR "case 8e-3 expected unresolved DLL failure, got rc=${_rc}: ${_out}\n${_err}")
     endif()
 
@@ -626,7 +643,8 @@ if(WIN32 AND DEFINED CXX_COMPILER AND NOT "${CXX_COMPILER}" STREQUAL "" AND EXIS
               "-DOUT_FILE=${_r8}/resolved_win_untrusted.txt"
               -P "${_resolve_script}"
       RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-    if(_rc EQUAL 0 OR NOT "${_out}\n${_err}" MATCHES "is outside trusted directories")
+    _normalize_ws(_msg "${_out}\n${_err}")
+    if(_rc EQUAL 0 OR NOT _msg MATCHES "is outside trusted directories")
       message(FATAL_ERROR "case 8e-4 expected untrusted-directory provenance failure, got rc=${_rc}: ${_out}\n${_err}")
     endif()
   endif()
