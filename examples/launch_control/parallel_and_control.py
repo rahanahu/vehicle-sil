@@ -262,7 +262,12 @@ def _run_all(launch_path: str, config_path: str, work_dir: pathlib.Path) -> int:
                     expected_scenario_id=start_follow["scenario_id"],
                     expected_status="passed",
                 )
-                expect(ok_follow, f"follow-up dynamic scenario passed ({detail_follow})")
+                follow_info = ev_follow.get("scenario") if isinstance(ev_follow.get("scenario"), dict) else {}
+                follow_over_ms = follow_info.get("over_at_ms")
+                expect(
+                    ok_follow and follow_over_ms is not None,
+                    f"follow-up dynamic scenario passed ({detail_follow}, over_at_ms={follow_over_ms})",
+                )
 
             final2 = run2.stop()
             reusable2, cleanup2 = confirm_run_reusable(run2, final2)
@@ -272,11 +277,25 @@ def _run_all(launch_path: str, config_path: str, work_dir: pathlib.Path) -> int:
                 f"(result={final2.get('result')}, ok={final2.get('ok')}, issues={cleanup2})",
             )
             with run2.timeline() as tl2:
+                # Stopping a free-running multi-rate run (Dashboard at 5 ms, Engine at 10 ms) can
+                # leave recorded_to_ms on an odd 5 ms tick 5 ms ahead of Engine's last sample.
+                # Verify at an explicit Engine 10 ms tick strictly before follow_over_ms.
+                dynamic_check_ms: float | None = None
+                if isinstance(follow_over_ms, (int, float)) and not isinstance(follow_over_ms, bool):
+                    dynamic_check_ms = max(0.0, float((int(follow_over_ms) - 10) // 10 * 10))
                 obs2 = verify_timeline_observations(
                     tl2,
                     ["Engine.engine.throttle", "Engine.engine.speed"],
+                    check_at_ms=dynamic_check_ms,
+                    expectations=[
+                        {"variable": "Engine.engine.throttle", "op": "~=", "expected": 40.0, "tolerance": 1.0},
+                    ],
                 )
-                expect(obs2["observable"], f"dynamic run timeline verified ({obs2['status']})")
+                expect(
+                    obs2["ok"],
+                    f"dynamic run timeline verified at {dynamic_check_ms} ms ({obs2['status']}, "
+                    f"missing={obs2['missing_issues']}, failures={obs2['value_failures']})",
+                )
 
     expect(runner.returncode == 0, f"resident launcher exited cleanly ({runner.returncode})")
 

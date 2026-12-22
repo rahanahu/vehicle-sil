@@ -575,6 +575,56 @@ class OfflineAndHygieneTest(unittest.TestCase):
             self.assertNotIn("expect:", before_join, f"{name} must not place expect: inside parallel.branches")
             self.assertIn("expect:", after_join, f"{name} should verify expect: after parallel join")
 
+        # Every verify_timeline_observations call in parallel_and_control.py must pass an explicit
+        # check_at_ms so multi-rate stops (Dashboard 5 ms vs Engine 10 ms) never flake on recorded_to_ms.
+        obs_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "verify_timeline_observations"
+        ]
+        self.assertEqual(len(obs_calls), 2)
+        for call in obs_calls:
+            kw_names = {kw.arg for kw in call.keywords if kw.arg is not None}
+            self.assertIn("check_at_ms", kw_names, f"missing explicit check_at_ms at line {call.lineno}")
+
+    def test_multi_rate_timeline_explicit_check_at_ms_avoids_odd_tick_inconclusive(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_multirate_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            v_thr, s_thr = _sampled_series("Engine.engine.throttle", [[0.0, 40.0]], last_ms=1250.0, samples=126)
+            v_spd, s_spd = _sampled_series("Engine.engine.speed", [[0.0, 1500]], last_ms=1250.0, samples=126)
+            v_dash, s_dash = _sampled_series(
+                "Dashboard.dashboard.engine_speed", [[0.0, 1500]], last_ms=1255.0, samples=252
+            )
+            tl_path = _write_timeline(
+                tmp_dir / "multirate.timeline.json",
+                _make_timeline_dict(
+                    recorded_to_ms=1255.0,
+                    scenario_status="failed",
+                    variables=[v_thr, v_spd, v_dash],
+                    series=[s_thr, s_spd, s_dash],
+                ),
+            )
+            with Timeline.load(tl_path) as tl:
+                # Defaulting to recorded_to_ms (1255.0) is past Engine's last_ms (1250.0) -> INCONCLUSIVE.
+                obs_default = obs_checks.verify_timeline_observations(
+                    tl, ["Engine.engine.throttle", "Engine.engine.speed"]
+                )
+                self.assertEqual(obs_default["status"], "INCONCLUSIVE")
+
+                # Explicit check_at_ms on Engine's 10 ms grid (e.g. from follow_over_ms=1255 -> 1240.0) -> PASS.
+                obs_grid = obs_checks.verify_timeline_observations(
+                    tl,
+                    ["Engine.engine.throttle", "Engine.engine.speed"],
+                    check_at_ms=1240.0,
+                    expectations=[
+                        {"variable": "Engine.engine.throttle", "op": "~=", "expected": 40.0, "tolerance": 1.0},
+                    ],
+                )
+                self.assertTrue(obs_grid["ok"], obs_grid)
+                self.assertEqual(obs_grid["status"], "PASS")
+
     def test_confirm_run_reusable_launcher_state_matrix(self) -> None:
         class _FakeRun:
             def __init__(self, *, launcher_ends: Any, status: Any) -> None:
