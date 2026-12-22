@@ -36,6 +36,47 @@ const CHECK_DELAY_MS = 200;
 /** Keys that pass the select by, or close it: they do not open the choice. */
 const PASSING_KEYS = new Set(['Tab', 'Shift', 'Escape', 'Control', 'Alt', 'Meta']);
 
+/** Keys that step through options on a focused closed `<select>` (or open it on macOS). */
+const NAVIGATION_KEYS = new Set([
+  'ArrowDown',
+  'ArrowUp',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageDown',
+  'PageUp',
+]);
+
+const isExplicitOpenKey = (event: KeyboardEvent): boolean =>
+  !event.ctrlKey &&
+  !event.metaKey &&
+  ((event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) ||
+    (!event.altKey && (event.key === ' ' || event.key === 'F4')));
+
+const isNavigationKey = (event: KeyboardEvent): boolean =>
+  !event.ctrlKey &&
+  !event.metaKey &&
+  !event.altKey &&
+  (NAVIGATION_KEYS.has(event.key) || (event.key.length === 1 && event.key !== ' '));
+
+const supportsOpenPseudo = (select: HTMLSelectElement): boolean => {
+  try {
+    select.matches(':open');
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const isPickerOpen = (select: HTMLSelectElement): boolean => {
+  try {
+    return select.matches(':open');
+  } catch {
+    return false;
+  }
+};
+
 const keyOf = (intent: Intent, file: string | null) => JSON.stringify([file, intent]);
 
 /**
@@ -323,6 +364,31 @@ export class VsilConnectElement extends DraftPart {
 
     let observedFile: string | null = activeFile();
 
+    const hasOpenPseudo = supportsOpenPseudo(select);
+    let pointerPending = false;
+    let pointerTimer: ReturnType<typeof setTimeout> | undefined;
+    let keyOpenTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Tracks an active closed-`<select>` keyboard navigation session (Windows/Linux in-place stepping). */
+    let closedKeyListed = false;
+    /** Fallback open-picker tracker for browsers that do not support CSS `:open` on `<select>`. */
+    let fallbackPopupOpen = false;
+
+    const clearPointerOpen = () => {
+      pointerPending = false;
+      clearTimeout(pointerTimer);
+      pointerTimer = undefined;
+    };
+    const clearKeyOpenCheck = () => {
+      clearTimeout(keyOpenTimer);
+      keyOpenTimer = undefined;
+    };
+    const resetOpenSession = () => {
+      clearPointerOpen();
+      clearKeyOpenCheck();
+      closedKeyListed = false;
+      fallbackPopupOpen = false;
+    };
+
     /** Resets local DOM options/notes/findings and aborts in-flight requests when the draft's file changes. */
     const resetUiForFileChange = (nextFile: string | null) => {
       observedFile = nextFile;
@@ -331,6 +397,7 @@ export class VsilConnectElement extends DraftPart {
       select.removeAttribute('aria-busy');
       opened = false;
       relisted = false;
+      resetOpenSession();
       clearTimeout(timer);
       checks++;
       checked = null;
@@ -396,12 +463,108 @@ export class VsilConnectElement extends DraftPart {
       opened = true;
       void list();
     };
-    select.addEventListener('pointerdown', open);
+    const finishPointerOpen = () => {
+      if (!pointerPending) return;
+      if (!alive()) {
+        clearPointerOpen();
+        return;
+      }
+      if (isPickerOpen(select)) {
+        clearPointerOpen();
+        closedKeyListed = false;
+        open();
+      }
+    };
+    const scheduleKeyOpenCheck = () => {
+      if (!hasOpenPseudo) return;
+      clearKeyOpenCheck();
+      keyOpenTimer = setTimeout(() => {
+        keyOpenTimer = undefined;
+        if (alive() && isPickerOpen(select)) closedKeyListed = false;
+      }, 0);
+    };
+
+    select.addEventListener('pointerdown', (event) => {
+      if (!alive()) return;
+      if (event instanceof PointerEvent && event.button !== 0) return;
+      clearKeyOpenCheck();
+      if (!event.isTrusted) {
+        closedKeyListed = false;
+        open();
+        return;
+      }
+      if (hasOpenPseudo) {
+        clearPointerOpen();
+        pointerPending = true;
+        // Wait one macrotask so the browser's native mousedown default action updates `:open`;
+        // clicking an already-open `<select>` closes it (`:open` stays false) and must not re-fetch.
+        pointerTimer = setTimeout(() => {
+          pointerTimer = undefined;
+          finishPointerOpen();
+        }, 0);
+        return;
+      }
+      if (fallbackPopupOpen) {
+        fallbackPopupOpen = false;
+        return;
+      }
+      closedKeyListed = false;
+      fallbackPopupOpen = true;
+      open();
+    });
+    select.addEventListener('click', () => {
+      if (!pointerPending) return;
+      finishPointerOpen();
+      clearPointerOpen();
+    });
+    select.addEventListener('pointercancel', clearPointerOpen);
+    select.addEventListener('blur', resetOpenSession);
     select.addEventListener('keydown', (event) => {
-      if (!PASSING_KEYS.has(event.key)) open();
+      if (!alive()) return;
+      clearPointerOpen();
+      if (event.key === 'Escape') {
+        clearKeyOpenCheck();
+        closedKeyListed = false;
+        fallbackPopupOpen = false;
+        return;
+      }
+      if (PASSING_KEYS.has(event.key) || event.repeat) return;
+      if (isExplicitOpenKey(event)) {
+        clearKeyOpenCheck();
+        closedKeyListed = false;
+        if (!hasOpenPseudo) fallbackPopupOpen = true;
+        open();
+        return;
+      }
+      if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (closedKeyListed) {
+          scheduleKeyOpenCheck();
+          return;
+        }
+        if (!hasOpenPseudo) fallbackPopupOpen = true;
+        open();
+        return;
+      }
+      if (isNavigationKey(event)) {
+        if (closedKeyListed) return;
+        closedKeyListed = true;
+        open();
+        scheduleKeyOpenCheck();
+      }
+    });
+    select.addEventListener('keyup', (event) => {
+      if (
+        event.key === 'Escape' ||
+        event.key === 'Enter' ||
+        (event.altKey && event.key === 'ArrowUp')
+      ) {
+        closedKeyListed = false;
+        fallbackPopupOpen = false;
+      }
     });
     select.addEventListener('change', () => {
       if (!alive()) return;
+      fallbackPopupOpen = false;
       reverted = null;
       setData(this, 'reverted', null);
       relisted = false;
@@ -418,6 +581,7 @@ export class VsilConnectElement extends DraftPart {
     );
     // Disconnect cleans up only local DOM/timers/requests; NEVER clears `connect` from the draft.
     this.own(() => {
+      resetOpenSession();
       clearTimeout(timer);
       abortList();
       stopAsking();
