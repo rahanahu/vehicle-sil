@@ -114,7 +114,7 @@ The vehicle-sil repository does not contain these libraries; uv installs them.
 
 ### Vector XL Driver Library (Vector XL CAN Bridge, Windows only)
 
-vehicle-sil does not include the XL Driver Library, not even as a submodule. Get it from Vector and set its location with `VEHICLE_SIL_VECTOR_XL_DIR`. The files used are `vxlapi.h`, `vxlapi64.lib` (`vxlapi.lib` for 32-bit) and, at run time, `vxlapi64.dll`. If they are not found, the bridge (`vehicle_sil::vector_xl` and `vehicle_sil_vector_xl_bridge`) is not built.
+vehicle-sil does not include the XL Driver Library, not even as a submodule. Get it from Vector; CMake auto-detects `%PUBLIC%\Documents\Vector\XL Driver Library*` (newest first) or uses `VEHICLE_SIL_VECTOR_XL_DIR` (CMake variable or environment variable). The files used are `vxlapi.h`, `vxlapi64.lib` (`vxlapi.lib` for 32-bit) and, at run time, `vxlapi64.dll` (resolved from the same SDK). If auto-discovery finds nothing, the bridge (`vehicle_sil::vector_xl` and `vehicle_sil_vector_xl_bridge`) is not built.
 
 The APIs used are those for classic CAN (`XL_INTERFACE_VERSION`, `XL_BUS_TYPE_CAN`).
 

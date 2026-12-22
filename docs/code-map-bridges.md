@@ -21,6 +21,7 @@ Tests of the Vector XL CAN bridge. On every platform, they run the production co
 | Kind of test | Details |
 |---|---|
 | Unit tests | The arguments and the channel list |
+| CMake discovery tests (`vector_xl.cmake_discovery`) | Synthetic-SDK discovery, natural version order, priority, and reconfigure cache hygiene (`cmake/VehicleSilVectorXL.cmake`) |
 | XL backend tests | The XL backend |
 | In-process tests | Use the real SIL Kit |
 | E2E tests | Use the bridge executable |

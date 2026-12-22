@@ -114,7 +114,7 @@ GUI サーバー（`gui/server`、配布名 `vehicle-sil-gui`、[gui.md](gui.md)
 
 ### Vector XL Driver Library（Vector XL CAN Bridge、Windows のみ）
 
-XL Driver Library は vehicle-sil に含めず、サブモジュールにもしていません。利用者が Vector から入手し、`VEHICLE_SIL_VECTOR_XL_DIR` で場所を指定します。使うファイルは `vxlapi.h`、`vxlapi64.lib`（32 bit なら `vxlapi.lib`）、実行時の `vxlapi64.dll` です。見つからなければ、ブリッジ（`vehicle_sil::vector_xl` と `vehicle_sil_vector_xl_bridge`）はビルドされません。
+XL Driver Library は vehicle-sil に含めず、サブモジュールにもしていません。利用者が Vector から入手します。CMake は `%PUBLIC%\Documents\Vector\XL Driver Library*` を新しい版から自動で探すか、`VEHICLE_SIL_VECTOR_XL_DIR`（CMake 変数または環境変数）を使います。使うファイルは `vxlapi.h`、`vxlapi64.lib`（32 bit なら `vxlapi.lib`）、実行時の `vxlapi64.dll`（同じ SDK から解決）です。自動検出で見つからなければ、ブリッジ（`vehicle_sil::vector_xl` と `vehicle_sil_vector_xl_bridge`）はビルドされません。
 
 使う API はクラシック CAN 用です（`XL_INTERFACE_VERSION`、`XL_BUS_TYPE_CAN`）。
 

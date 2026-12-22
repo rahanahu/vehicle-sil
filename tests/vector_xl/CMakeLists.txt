@@ -34,6 +34,20 @@ vehicle_sil_add_harness_tests(vehicle_sil_vector_xl_tests
   LINK vehicle_sil_vector_xl_on_fake vehicle_sil::core)
 target_include_directories(vehicle_sil_vector_xl_tests PRIVATE ${_can_bridge_tests})
 
+# Synthetic-SDK CMake discovery & cache-reconfigure regression test (runs on every platform,
+# requires zero real Vector XL SDK files).
+_vehicle_sil_scaled_ctest_timeout(_vector_xl_cmake_timeout 120)
+add_test(NAME vector_xl.cmake_discovery
+         COMMAND ${CMAKE_COMMAND}
+                 "-DMODULE=${PROJECT_SOURCE_DIR}/cmake/VehicleSilVectorXL.cmake"
+                 "-DGENERATOR=${CMAKE_GENERATOR}"
+                 "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+                 "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cmake_discovery_test"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/test_vector_xl_cmake.cmake")
+set_tests_properties(vector_xl.cmake_discovery PROPERTIES
+  LABELS "vector_xl;unit"
+  TIMEOUT ${_vector_xl_cmake_timeout})
+
 # Process level tests of the bridge executable.
 add_executable(vehicle_sil_vector_xl_it_peer xl_bridge_it_peer.cpp)
 target_link_libraries(vehicle_sil_vector_xl_it_peer PRIVATE vehicle_sil::core vehicle_sil_cli)
