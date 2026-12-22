@@ -12,7 +12,7 @@
 |---|---|---|
 | `vehicle-sil-scenarios` | [SKILL.md](../../skills/vehicle-sil-scenarios/SKILL.md) | `check --json` / `check_config()` による ECU・組み込み変数スキーマの発見、`simulation.yaml` と YAML シナリオ（`expect_can`、`codecs`、`faults:`、`ecu.bus.<net>.*` を含む）の作成、`run --json` / `test --json` の実行。 |
 | `vehicle-sil-debug` | [SKILL.md](../../skills/vehicle-sil-debug/SKILL.md) | `failure`・`can_evidence`・`end_detail`・`rerun_args` による一次切り分け、失敗ケースだけの `--timeline` + `.canlog` 記録、`python -S -m vehicle_sil_control timeline`（`summary`、`window`、`can`、`j1939`、`--codec`、`export`）での段階調査。 |
-| `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`c.write(updates=..., step=...)`、`c.sim.*`、`c.low.*`、`step_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`、`CanCodecRegistry`）または `--json` Control CLI（ライブ `can` / `j1939` を含む）による対話プローブ。 |
+| `vehicle-sil-probe` | [SKILL.md](../../skills/vehicle-sil-probe/SKILL.md) | Python（`Launch`/`Serve`、`Control`、`SimTime`、`c.write(updates=..., step=...)`、`c.sim.*`、`c.low.*`、`sample`、`step_until`、`wait_until`、`snapshot(..., settle=True)`、`run_scenario`、`Timeline`、`CanCodecRegistry`）または `--json` Control CLI（ライブ `can` / `j1939` を含む）による対話プローブ。 |
 | `vehicle-sil-ecu` | [SKILL.md](../../skills/vehicle-sil-ecu/SKILL.md) | `vehicle_sil::Ecu` / `ecu_main()` を使った J1939・生 CAN・LIN・生 Ethernet の C++20 ECU 実装、型付き YAML Codec v1、J1939 プロトコル部品、`vehicle_sil_add_ecu()` / `vehicle_sil::j1939_parts` の利用。 |
 | `vehicle-sil-gui` | [SKILL.md](../../skills/vehicle-sil-gui/SKILL.md) | `vehicle-sil-gui --web`、`<vsil-*>` 要素、`@vehicle-sil/gui-client`（`Front`、`ManualInputs`、`stepAndRead`）、CSP 対応配信を使ったカスタムブラウザ操作画面・パネル・Node.js クライアントツールの構築。 |
 
@@ -67,7 +67,7 @@ foreach ($s in "vehicle-sil-scenarios", "vehicle-sil-debug", "vehicle-sil-probe"
 |---|---|---|
 | 回帰テスト、CI スイート、variant / case の網羅 | YAML シナリオ（`vehicle_sil_launch run --scenario`、`test`） | ECU の `--describe` と静的照合でき、決定論的で `--timeline` 記録に対応。 |
 | 単発のライブ確認や手動書き込み | Control CLI（`python -m vehicle_sil_control ... --json`） | `peers`、`show`、`snapshot`、`set`、`operation`、`step`、`run-until` に加え、ライブ `can` / `j1939`（`--detail`、`--codec`）を即実行可能。 |
-| 条件分岐ループ、スイープ、反復実験 | Python SDK（`Launch` / `Serve` + `Control`） | `SimTime`、`c.write(updates=..., step=...)`、`c.sim.*`、`c.low.*`、`step_until`、`run_scenario`、`Timeline` で柔軟に制御可能。 |
+| 条件分岐ループ、スイープ、反復実験 | Python SDK（`Launch` / `Serve` + `Control`） | `SimTime`、`c.write(updates=..., step=...)`、`c.sim.*`、`c.low.*`、`sample`、`step_until`、`wait_until`、`run_scenario`、`Timeline` で柔軟に制御可能。 |
 
 ## スキーマ発見と検証ループ
 
@@ -202,17 +202,20 @@ with Launch(
     with launch.control() as c:
         op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(10))
         assert op.target("Engine").applied_at == ms(0)
-        res = c.step_until(
+        r = c.step_until(
             lambda snap: snap.values["Engine"].values["engine.speed"] >= 1700,
+            peers=["Engine", "Dashboard"],
             step=ms(10),
             max_duration=ms(600),
-            peers=("Engine", "Dashboard"),
             collect=True,
+            timeout=5.0,
         )
-        assert res.matched and res.samples
+        assert r.matched and r.samples
+        reached_at = r.time
+        speed = r.snapshot.values["Engine"].values["engine.speed"]
         t = c.sim.run_until(s(1))
-        snap = c.snapshot(["Engine", "Dashboard"], builtin=False, settle=True, timeout=5.0)
-        assert snap.consistent and snap.settled
+        eng = c.sample("Engine", at=t.now, timeout=5.0)
+        assert eng.time == s(1)
         op2 = c.write(updates={"Engine": {"engine.throttle": 0.0}}, step=ms(10))
         assert op2.target("Engine").applied_at == t.now + ms(10)
         c.sim.step(ms(200))
@@ -222,7 +225,7 @@ with Launch(
         print(tl.summary()["variables"])
 ```
 
-1 つの構成で複数回連続してプローブする場合は、`Serve(..., control=True)` と `with runner.start(...) as run:`、`run.control()`、`with run.timeline() as tl:` を使います。明示的な適用時刻（`at=...`）の指定や進行前の受付確認を分けたい場合は、`c.low.submit_write(...)` と `c.low.wait(seq, until="queued"|"done")` を併用します。停止時刻ちょうどのサンプルで判定するときは `c.snapshot(..., settle=True)` を使いますが、`settle=True` が待つのはその時刻にサンプルが予定されている接続済み仮想時間 peer のみであり、予定のない時刻（グリッド外停止や `sample_period > step` など）では待たずに直前サンプルのまま返るため、`snap.values[peer].time` も確認します。既存 Run を維持したままシナリオを流す場合は `allow_scenarios=True` で起動し、`run_scenario(..., wait=True)` を使います（標準ライブラリのみで動作）。判定は戻り値の `scenario_result` 辞書と終了時の `run_result["scenarios"]` から取得し、動的シナリオの結果は `--timeline` には記録されません。
+1 つの構成で複数回連続してプローブする場合は、`Serve(..., control=True)` と `with runner.start(...) as run:`、`run.control()`、`with run.timeline() as tl:` を使います。明示的な適用時刻（`at=...`）の指定や進行前の受付確認を分けたい場合は、`c.low.submit_write(...)` と `c.low.wait(seq, until="queued"|"done")` を併用します。停止時刻ちょうどでの出力断定には `c.sample(peer, at=...)`（`c.snapshot(..., settle=True)` と異なり `settled=True` でも古い標本を拒否します）、試験側が時間を進める条件待ちには単独進行前提の `c.step_until(..., peers=[...])`、外部が時間を動かす系には `c.wait_until(peer, ..., after=...)` を使います（どちらの判定関数も組み込みの `bool` のみ返してください。複数条件には `all(...)` を使います）。既存 Run を維持したままシナリオを流す場合は `allow_scenarios=True` で起動し、`run_scenario(..., wait=True)` を使います（標準ライブラリのみで動作）。判定は戻り値の `scenario_result` 辞書と終了時の `run_result["scenarios"]` から取得し、動的シナリオの結果は `--timeline` には記録されません。
 
 ### ライブ Control CLI
 

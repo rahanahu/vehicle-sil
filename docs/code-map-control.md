@@ -78,7 +78,7 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 | Python SDK package (`dependencies = []`, `python -S` safe) | `python/pyproject.toml` |
 | Type-safe simulation time (`SimTime`, `ms`, `s`, `ns`, stdlib-only) | `python/vehicle_sil_control/sim_time.py` |
 | Config/scenario check wrapper over `vehicle_sil_launch check --json` (`check_config`, `CheckResult`, stdlib-only) | `python/vehicle_sil_control/check.py` |
-| Python client (`Control`, `Control.sim`, `Control.low`, structured `WriteError`, `StepUntilResult`, pure time planning & write verification helpers, CAN queries `can_summary()` / `query_can_frames()` / `can_buckets()` / `can_latest()`) | `python/vehicle_sil_control/client.py`, `python/vehicle_sil_control/_time_plan.py`, `python/vehicle_sil_control/_write_verify.py` |
+| Python client (`Control`, `Control.sim`, `Control.low`, structured `WriteError`, `Sample`, `StepUntilResult`, `sample()`, `step_until()`, `wait_until()`, pure time planning & write verification helpers, CAN queries `can_summary()` / `query_can_frames()` / `can_buckets()` / `can_latest()`) | `python/vehicle_sil_control/client.py`, `python/vehicle_sil_control/_time_plan.py`, `python/vehicle_sil_control/_write_verify.py` |
 | Pure Events v4 protocol constants (`REASON_SCENARIOS_NOT_ALLOWED`, `REASON_SCENARIO_BUSY`, `REASON_SCENARIO_CHECK_FAILED`), request-file serialization, and NDJSON command builders (`serve_run_scenario_payload`, `serve_run_scenario_command`) (shared with `gui/server`) | `python/vehicle_sil_control/protocol.py` |
 | Lazy gRPC stub discovery, metadata, redaction, error and proto conversion helpers (shared with `gui/server`) | `python/vehicle_sil_control/grpc_helpers.py` |
 | 1-run helper over `vehicle_sil_launch serve --once` (`Launch`, including `allow_scenarios`, `run_scenario()`, `wait_scenario()`, `can_max_bytes`) | `python/vehicle_sil_control/launcher.py` |
@@ -94,7 +94,7 @@ If a Python with grpcio and grpcio-tools is available, the following tests are r
 | `test_launcher.py` | The launcher's Control Server (also authentication, TLS, roles and auditing) |
 | `test_python_client.py` | The Python client and CLI |
 | `test_serve_unit.py` | `Serve` and `RunHandle` unit tests with mocked child streams (also run by `scripts/verify-python.py`) |
-| `test_startup_preparation_unit.py`, `test_control_observation_unit.py`, `test_control_a5_unit.py`, `test_cli_a5_unit.py` | Fake-gRPC unit tests for A3 startup preparation (`run.control()`, `StartCatalog`, initial hold), A4 `Control` definition binding / strict `Snapshot`/`Values` validation / concurrency & `close()` races, and A5 `Control.write()` / `sim` / `low` / single-`Ping` run pinning / structured `WriteError` / CLI `set` & time parity (also run by `scripts/verify-python.py`) |
+| `test_startup_preparation_unit.py`, `test_control_observation_unit.py`, `test_control_a5_unit.py`, `test_cli_a5_unit.py`, `test_control_a6_unit.py` | Fake-gRPC unit tests for A3 startup preparation (`run.control()`, `StartCatalog`, initial hold), A4 `Control` definition binding / strict `Snapshot`/`Values` validation / concurrency & `close()` races, A5 `Control.write()` / `sim` / `low` / single-`Ping` run pinning / structured `WriteError` / CLI `set` & time parity, and A6 `Sample` / `sample()` / `step_until()` / `wait_until()` / strict built-in `bool` predicates / stop-conflict & `connection_id` checks (also run by `scripts/verify-python.py`) |
 | `test_serve_client.py` | `Serve` and `RunHandle` against live `vehicle_sil_launch serve` and gRPC (`tests/serve/serve_support.py` wraps `vehicle_sil_control.Serve` with full-stream recording via `on_event`, fault-injection `send_raw`, and `/proc` RSS measurement) |
 | `control_server.example_write_before_start`, `control_server.example_pause_and_step`, `control_server.example_serve_runs` | `examples/launch_control` |
 | `test_guide_operate_signals.py` | Compares the guide `docs/howto/operate-signals.md` with the example, the CLI and the stdin commands (for the markers, see "[Documentation examples and tests](code-map-testing.md#documentation-examples-and-tests)") |
@@ -292,9 +292,9 @@ For response shape changes, see [control.proto](#controlproto); for launcher int
 
 Where to change:
 
-- `libs/control_grpc/src/control_service.cpp`
-- `Hub::latest_of()` and `none_after()`
-- `Control.snapshot()`
+- `libs/control_grpc/src/control_service.cpp` (`GetSnapshot`, `PeerValues.connection_id`, `GetSnapshotRequest.stable_stop`)
+- `Hub::latest_of()` (`LatestValues::connection_id`) and `none_after()`
+- `Control.snapshot()`, `Control.sample()`, `Control.step_until()`, `Control.wait_until()`
 
 Documentation to update:
 

@@ -362,7 +362,7 @@ The output line `ok   the snapshot is of 290 ms (consistent: True)` is the resul
 - If you call `snapshot()` after the simulation has paused and `consistent` is true, the values are those at the time at which the simulation is paused.
 - Besides the variables you declared, the dict contains the variables that vehicle-sil adds automatically (`ecu.connected`, and names that start with `peer.` and `j1939.`).
 
-For what `snapshot()` guarantees and its limits, see "Read time and values together (`snapshot()`)" in [control-api.md](../control-api.md#read-time-and-values-together-snapshot).
+For what `snapshot()` guarantees and its limits, see "Read time and values together (`snapshot()`)" in [control-api.md](../control-api.md#read-time-and-values-together-snapshot). To assert that one peer published a sample at the exact current stop (rejecting older samples even when `settled` is true), use `c.sample(peer, at=...)` (see [Sample at a stop and wait for a condition](../control-api.md#sample-at-a-stop-and-wait-for-a-condition-sample-step_until-wait_until)).
 
 ## Write values
 
@@ -472,7 +472,7 @@ This code prints the first 2 lines of the output (`engine.speed 1000 rpm at 190 
 - You receive the latest values, not a record of every value.
 - When the simulation ends, the `for` loop ends too.
 - At the fastest speed (the default), the simulation can end before you pause it. To pause partway, lower the speed (in the example, `Launch(..., speed=0.25)`), or start paused at time 0 and advance with `c.sim.run_until()`.
-- Where a pause after `watch()` stops depends on how fast the computer is. To stop at the same virtual time in every run, start paused and advance in steps, reading each paused time with `snapshot()`: see "Wait for a condition in virtual time" in [control-api.md](../control-api.md#wait-for-a-condition-in-virtual-time).
+- Where a pause after `watch()` stops depends on how fast the computer is. To stop at the same virtual time in every run, start paused and use `c.step_until(..., peers=[...], step=..., max_duration=...)` under sole time control (returning a built-in `bool` from the predicate, then reading `r.time` and `r.snapshot`), or use `c.wait_until(peer, ..., after=...)` when another system moves time: see "Sample at a stop and wait for a condition (`sample()`, `step_until()`, `wait_until()`)" in [control-api.md](../control-api.md#sample-at-a-stop-and-wait-for-a-condition-sample-step_until-wait_until).
 
 For the arguments of `watch()` and a list of what it returns, see "Python" in [control-api.md](../control-api.md#python).
 

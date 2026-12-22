@@ -12,7 +12,7 @@ This guide explains how to use AI coding agents with `vehicle-sil` to author con
 |---|---|---|
 | `vehicle-sil-scenarios` | [SKILL.md](../skills/vehicle-sil-scenarios/SKILL.md) | Discover ECU and built-in variables with `check --json` / `check_config()`, author `simulation.yaml` and YAML scenarios (including `expect_can`, `codecs`, `faults:`, and `ecu.bus.<net>.*`), and run `run --json` / `test --json`. |
 | `vehicle-sil-debug` | [SKILL.md](../skills/vehicle-sil-debug/SKILL.md) | Triage failures from `failure`, `can_evidence`, `end_detail`, and `rerun_args`, record targeted `--timeline` + `.canlog` traces, and drill down with `python -S -m vehicle_sil_control timeline` (`summary`, `window`, `can`, `j1939`, `--codec`, `export`). |
-| `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `c.low.*`, `step_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`, `CanCodecRegistry`) or the `--json` Control CLI (including live `can` and `j1939`). |
+| `vehicle-sil-probe` | [SKILL.md](../skills/vehicle-sil-probe/SKILL.md) | Drive simulations interactively via Python (`Launch`/`Serve`, `Control`, `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `c.low.*`, `sample`, `step_until`, `wait_until`, `snapshot(..., settle=True)`, `run_scenario`, `Timeline`, `CanCodecRegistry`) or the `--json` Control CLI (including live `can` and `j1939`). |
 | `vehicle-sil-ecu` | [SKILL.md](../skills/vehicle-sil-ecu/SKILL.md) | Author C++20 ECUs against `vehicle_sil::Ecu` / `ecu_main()` across J1939, raw CAN, LIN, and raw Ethernet, using typed YAML Codec v1 messages, J1939 protocol parts, and `vehicle_sil_add_ecu()` / `vehicle_sil::j1939_parts`. |
 | `vehicle-sil-gui` | [SKILL.md](../skills/vehicle-sil-gui/SKILL.md) | Build custom browser operator panels, screens, dashboard panels, and Node.js GUI client tools with `vehicle-sil-gui --web`, `<vsil-*>` elements, `@vehicle-sil/gui-client` (`Front`, `ManualInputs`, `stepAndRead`), and CSP-safe delivery. |
 
@@ -67,7 +67,7 @@ Any `.claude/skills/<name>` symlinks pointing to `../../.agents/skills/<name>` f
 |---|---|---|
 | Regression tests, CI suites, variant/case matrices | YAML scenarios (`vehicle_sil_launch run --scenario`, `test`) | Checked statically against ECU `--describe`, deterministic, records `--timeline`. |
 | Quick live inspection or manual writes | Control CLI (`python -m vehicle_sil_control ... --json`) | Fast one-shot `peers`, `show`, `snapshot`, `set`, `operation`, `step`, `run-until`, plus live `can` / `j1939` (`--detail`, `--codec`). |
-| Adaptive loops, sweeps, or multi-step experiments | Python SDK (`Launch` / `Serve` + `Control`) | Programmatic control with `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `c.low.*`, `step_until`, `run_scenario`, and `Timeline`. |
+| Adaptive loops, sweeps, or multi-step experiments | Python SDK (`Launch` / `Serve` + `Control`) | Programmatic control with `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `c.low.*`, `sample`, `step_until`, `wait_until`, `run_scenario`, and `Timeline`. |
 
 ## Discovering schemas and validating scenarios
 
@@ -202,17 +202,20 @@ with Launch(
     with launch.control() as c:
         op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(10))
         assert op.target("Engine").applied_at == ms(0)
-        res = c.step_until(
+        r = c.step_until(
             lambda snap: snap.values["Engine"].values["engine.speed"] >= 1700,
+            peers=["Engine", "Dashboard"],
             step=ms(10),
             max_duration=ms(600),
-            peers=("Engine", "Dashboard"),
             collect=True,
+            timeout=5.0,
         )
-        assert res.matched and res.samples
+        assert r.matched and r.samples
+        reached_at = r.time
+        speed = r.snapshot.values["Engine"].values["engine.speed"]
         t = c.sim.run_until(s(1))
-        snap = c.snapshot(["Engine", "Dashboard"], builtin=False, settle=True, timeout=5.0)
-        assert snap.consistent and snap.settled
+        eng = c.sample("Engine", at=t.now, timeout=5.0)
+        assert eng.time == s(1)
         op2 = c.write(updates={"Engine": {"engine.throttle": 0.0}}, step=ms(10))
         assert op2.target("Engine").applied_at == t.now + ms(10)
         c.sim.step(ms(200))
@@ -222,7 +225,7 @@ with Launch(
         print(tl.summary()["variables"])
 ```
 
-For multi-run sweeps on one configuration, use `Serve(..., control=True)` with `with runner.start(...) as run:`, `run.control()`, and `with run.timeline() as tl:`. When you need explicit write timestamps (`at=...`) or separate receipt inspection before advancing, use `c.low.submit_write(...)` and `c.low.wait(seq, until="queued"|"done")`. Use `c.snapshot(..., settle=True)` when judging a stop-time sample at `t.now`, remembering that `settle=True` waits only for connected virtual-time peers with a sample scheduled at `t.now` and returns immediately with an earlier sample timestamp if none is scheduled. To run scenarios on an existing Run without restarting ECUs, start with `allow_scenarios=True` and call `run_scenario(..., wait=True)` (stdlib-only); verdicts arrive in the returned `scenario_result` dict and `run_result["scenarios"]`, and are **not** written into `--timeline`.
+For multi-run sweeps on one configuration, use `Serve(..., control=True)` with `with runner.start(...) as run:`, `run.control()`, and `with run.timeline() as tl:`. When you need explicit write timestamps (`at=...`) or separate receipt inspection before advancing, use `c.low.submit_write(...)` and `c.low.wait(seq, until="queued"|"done")`. Use `c.sample(peer, at=...)` to assert an output at a current real pause (unlike `c.snapshot(..., settle=True)`, it rejects older samples even when `settled=True`), `c.step_until(..., peers=[...])` under sole time control when the test advances time, and `c.wait_until(peer, ..., after=...)` when another system moves time; both `step_until()` and `wait_until()` require predicates that return built-in Python `bool` (use `all(...)` for multiple conditions). To run scenarios on an existing Run without restarting ECUs, start with `allow_scenarios=True` and call `run_scenario(..., wait=True)` (stdlib-only); verdicts arrive in the returned `scenario_result` dict and `run_result["scenarios"]`, and are **not** written into `--timeline`.
 
 ### Live Control CLI
 
