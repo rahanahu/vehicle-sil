@@ -32,7 +32,7 @@ The further down the list, the lower the layer an example uses.
 | Rerun one failed case from `test --json` and compare timelines with required-observation checks (`python -S`) | [launch_control](launch_control) | `rerun_and_compare.py` |
 | Combine B4 `parallel` scenarios (static + dynamic + post-failure recovery) with A5/A6 `Control` (`sample`, `step_until`) | [launch_control](launch_control) | `parallel_and_control.py` |
 | Export a selected bus and time range from `.canlog` / `.timeline.json` to a custom TSV format (`CanFrameWriter`, `python -S`) | [can_export](can_export) | `export_tsv.py` |
-| Call the browser GUI server without the screens | [gui_client](gui_client) | `run.mjs`, `time-and-stop.mjs`, `run-with-library.mjs`, `variables.mjs` (plain JavaScript) |
+| Call the browser GUI server without the screens | [gui_client](gui_client) | `run.mjs`, `time-and-stop.mjs`, `front.mjs`, `run-with-library.mjs`, `variables.mjs` (plain JavaScript) |
 | Build your own screen for the browser GUI | [gui_starter](gui_starter) | HTML of parts and a short script (no build) |
 | Assemble the layers yourself (bus, host, driver, network) | [low_level](low_level) | `vehicle_sil_low_level` |
 
@@ -156,6 +156,7 @@ Read this to build your own tool on the same API as the GUI ([gui/protocol](../g
 |---|---|
 | `run.mjs` | Uses only the standard `fetch` and `WebSocket` of Node 22 or later. |
 | `time-and-stop.mjs` | Uses only standard `fetch` and `WebSocket` of Node 22 or later: sends `{instance, run_id}` on `POST api/time` and `POST api/stop-session`, correlates numeric `id` between HTTP 200 and WebSocket `command` events (`accepted: true`/`false`), and reconnects with `after_stream_seq`. |
+| `front.mjs` | Uses the client library's front door ([gui/client](../gui/client/README.md)) through `vehicle-sil-gui-client.mjs` (`connect()`, `status`, `controls`, `run.start()` / `run.done()`, with its sibling `chunks/` directory). |
 | `run-with-library.mjs` | Uses the client library ([gui/client](../gui/client/README.md)) through its low-level entrypoint (`vehicle-sil-gui-low.mjs` with its sibling `chunks/` directory). |
 | `variables.mjs` | Reads and writes ECU variables with the same library: starts paused, writes one variable before the first step, advances, pauses and checks the value. Needs a launcher with a Control Server. |
 

@@ -122,7 +122,7 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
 - `api/write` は下の「ECU の変数」、`api/runs/<run_id>/can/exports` は下の「保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）」、`api/can-monitor` は下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」、`api/can-codecs*` は下の「ランタイム CAN／J1939 信号デコード（`api/can-codecs*`）」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
-- サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`POST api/scenario`、`api/connections`、`api/time`、`api/write`、`POST api/can-monitor` は 503 `shutting-down` です。
+- サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`POST api/scenario`、`api/connections`、`api/time`、`api/write`、`POST api/runs/<run_id>/step-and-read`、`POST api/can-monitor`、`POST api/can-codecs/*` は 503 `shutting-down` です。
 
 ### `disable` と `manual`
 
@@ -1111,6 +1111,7 @@ YAML に入れないものは次のとおりです。必要なものは、書き
 | TypeScript から使う（接続、再接続、要約へのイベントの反映、時間のコマンド、ECU の変数の watch、書き込みと結果） | クライアントのライブラリ [gui/client](../client/README.ja.md) |
 | 画面を使わない最小のクライアントを見る | リポジトリの [examples/gui_client/run.mjs](../../examples/gui_client/run.mjs)（素の JavaScript、依存なし、Node 22 以上） |
 | 対象指定つきの時間コマンド（`id` 対応づけ）、再接続（`after_stream_seq`）、`stop-session` をライブラリなしで見る | リポジトリの [examples/gui_client/time-and-stop.mjs](../../examples/gui_client/time-and-stop.mjs)（素の JavaScript、依存なし、Node 22 以上） |
+| ライブラリの正面の口（`connect()`、`status`、`controls`、`run.start()`）を使う最小のクライアントを見る | リポジトリの [examples/gui_client/front.mjs](../../examples/gui_client/front.mjs)（ライブラリを使う） |
 | ECU の変数を読み書きする例を見る | リポジトリの [examples/gui_client/variables.mjs](../../examples/gui_client/variables.mjs)（ライブラリを使う） |
 
 `run.mjs` と `time-and-stop.mjs` は `scripts/verify-gui.py` が `stub_launcher.py` を相手に動かして確認します。`examples/gui_client/` は、ビルド済みのツールのアーカイブには入っていません。
