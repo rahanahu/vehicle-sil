@@ -41,6 +41,7 @@ if str(_HERE) not in sys.path:
 
 from _observation_checks import (  # noqa: E402
     confirm_run_reusable,
+    derive_required_variables,
     parse_expectation,
     parse_min_samples,
     verify_timeline_observations,
@@ -222,6 +223,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    effective_required = derive_required_variables(
+        args.require_var,
+        require_active=args.require_active_var,
+        min_samples=min_samples,
+        expectations=expectations,
+    )
+    has_time_obs_flags = bool(args.check_at_ms or args.from_ms is not None or args.to_ms is not None)
+    if has_time_obs_flags and not effective_required:
+        print(
+            "error: --check-at-ms / --from-ms / --to-ms require at least one observation variable "
+            "(--require-var, --require-active-var, --min-samples, or --expect)",
+            file=sys.stderr,
+        )
+        return 1
+
     out_dir = pathlib.Path(args.out)
     try:
         out_dir.mkdir(parents=True, exist_ok=False)
@@ -246,9 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("FAIL planned=0 executed=0 unstarted=0 (no cases planned)", file=sys.stderr)
         return 1
 
-    need_obs_check = bool(
-        args.require_var or args.require_active_var or min_samples or expectations
-    )
+    need_obs_check = bool(effective_required)
     record_vars = list(dict.fromkeys(args.record))
     speed_arg: Any = args.speed
     if isinstance(speed_arg, str) and speed_arg != "max":
@@ -315,7 +329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             if need_obs_check:
                                 obs = verify_timeline_observations(
                                     tl,
-                                    args.require_var,
+                                    effective_required,
                                     check_at_ms=args.check_at_ms if args.check_at_ms else None,
                                     from_ms=args.from_ms,
                                     to_ms=args.to_ms,

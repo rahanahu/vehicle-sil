@@ -1645,5 +1645,703 @@ class R05AndSignatureMatrixTest(unittest.TestCase):
             self.assertFalse(j5["ok"])
 
 
+class AdversarialRegressionTest(unittest.TestCase):
+    """Permanent regression tests for review/challenge findings 1-6 (python3 -S and -O safe)."""
+
+    def test_01_sample_proof_rejects_duplicate_run_id_empty_values_and_wrong_values(self) -> None:
+        base_a = {
+            "run": "run-1",
+            "peer": "Hydraulic",
+            "incarnation": "inc-1",
+            "connection_id": 1,
+            "sequence": 11,
+            "time_ns": 100_000_000,
+            "values": {"pressure": 160.0, "command": 100.0},
+        }
+        # Unit checks on verify_sample_evidence.
+        empty_chk = obs_checks.verify_sample_evidence(
+            dict(base_a, values={}),
+            expected_run="run-1",
+            expected_peer="Hydraulic",
+        )
+        self.assertFalse(empty_chk["ok"])
+        self.assertTrue(any("invalid_values" in issue for issue in empty_chk["issues"]))
+
+        null_only_chk = obs_checks.verify_sample_evidence(
+            dict(base_a, values={"pressure": None}),
+            expected_run="run-1",
+            expected_peer="Hydraulic",
+        )
+        self.assertFalse(null_only_chk["ok"])
+
+        wrong_exp_chk = obs_checks.verify_sample_evidence(
+            dict(base_a, values={"pressure": -9999.0}),
+            expected_run="run-1",
+            expected_peer="Hydraulic",
+            required_value_keys=["pressure"],
+            expectations=[obs_checks.parse_expectation("Hydraulic.pressure>=150")],
+        )
+        self.assertFalse(wrong_exp_chk["ok"])
+        self.assertTrue(any("expectation_failed" in issue for issue in wrong_exp_chk["issues"]))
+
+        # Unrelated peer expectation does not falsely reject a valid Hydraulic proof.
+        other_peer_chk = obs_checks.verify_sample_evidence(
+            base_a,
+            expected_run="run-1",
+            expected_peer="Hydraulic",
+            required_value_keys=["pressure"],
+            expectations=[
+                obs_checks.parse_expectation("Hydraulic.pressure>=150"),
+                obs_checks.parse_expectation("Dashboard.speed>=500"),
+            ],
+        )
+        self.assertTrue(other_peer_chk["ok"], other_peer_chk)
+
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_proof_reg_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            tl_pass = _make_hydraulic_timeline(
+                tmp_dir / "pass.timeline.json", pressure=160.0, scenario_status="passed"
+            )
+            tl_fail = _make_hydraulic_timeline(
+                tmp_dir / "fail.timeline.json", pressure=110.0, scenario_status="failed"
+            )
+            p_run1 = tmp_dir / "p_run1.json"
+            p_run1.write_text(json.dumps(base_a), encoding="utf-8")
+            p_run1_empty = tmp_dir / "p_run1_empty.json"
+            p_run1_empty.write_text(json.dumps(dict(base_a, values={})), encoding="utf-8")
+            p_run2_bad = tmp_dir / "p_run2_bad.json"
+            p_run2_bad.write_text(
+                json.dumps(dict(base_a, run="run-2", incarnation="inc-2", values={"pressure": -9999.0})),
+                encoding="utf-8",
+            )
+            p_run2_missing_key = tmp_dir / "p_run2_missing_key.json"
+            p_run2_missing_key.write_text(
+                json.dumps(dict(base_a, run="run-2", incarnation="inc-2", values={"command": 100.0})),
+                encoding="utf-8",
+            )
+            p_run1_fail = tmp_dir / "p_run1_fail.json"
+            p_run1_fail.write_text(
+                json.dumps(dict(base_a, run="run-1", values={"pressure": 110.0, "command": 100.0})),
+                encoding="utf-8",
+            )
+            p_run2_ok = tmp_dir / "p_run2_ok.json"
+            p_run2_ok.write_text(
+                json.dumps(dict(base_a, run="run-2", incarnation="inc-2", values={"pressure": 160.0, "command": 100.0})),
+                encoding="utf-8",
+            )
+
+            # 1a. Equal Run IDs across original and rerun (--original-run-id run-1 --rerun-run-id run-1) -> INCONCLUSIVE.
+            proc_same = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_pass),
+                    "--compare-rerun", str(tl_pass),
+                    "--require-var", "Hydraulic.pressure",
+                    "--check-at-ms", "100",
+                    "--expect", "Hydraulic.pressure>=150",
+                    "--original-sample-proof", str(p_run1),
+                    "--original-run-id", "run-1",
+                    "--original-peer", "Hydraulic",
+                    "--rerun-sample-proof", str(p_run1),
+                    "--rerun-run-id", "run-1",
+                    "--rerun-peer", "Hydraulic",
+                    "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(proc_same.returncode, 1)
+            j_same = json.loads(proc_same.stdout)
+            self.assertEqual(j_same["verdict"], "INCONCLUSIVE")
+            self.assertFalse(j_same["ok"])
+            self.assertIn("cross_run", j_same["comparison"]["sample_proofs"])
+
+            # 1b. Empty values={} on original proof + wrong value (-9999) on rerun proof -> INCONCLUSIVE.
+            proc_bad_vals = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_pass),
+                    "--compare-rerun", str(tl_pass),
+                    "--require-var", "Hydraulic.pressure",
+                    "--check-at-ms", "100",
+                    "--expect", "Hydraulic.pressure>=150",
+                    "--original-sample-proof", str(p_run1_empty),
+                    "--original-run-id", "run-1",
+                    "--original-peer", "Hydraulic",
+                    "--rerun-sample-proof", str(p_run2_bad),
+                    "--rerun-run-id", "run-2",
+                    "--rerun-peer", "Hydraulic",
+                    "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(proc_bad_vals.returncode, 1)
+            j_bad = json.loads(proc_bad_vals.stdout)
+            self.assertEqual(j_bad["verdict"], "INCONCLUSIVE")
+            self.assertFalse(j_bad["comparison"]["sample_proofs"]["original"]["ok"])
+            self.assertFalse(j_bad["comparison"]["sample_proofs"]["rerun"]["ok"])
+
+            # 1c. Missing required key on rerun proof (even without --expect) -> INCONCLUSIVE.
+            proc_missing_key = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_pass),
+                    "--compare-rerun", str(tl_pass),
+                    "--require-var", "Hydraulic.pressure",
+                    "--check-at-ms", "100",
+                    "--original-sample-proof", str(p_run1),
+                    "--original-run-id", "run-1",
+                    "--original-peer", "Hydraulic",
+                    "--rerun-sample-proof", str(p_run2_missing_key),
+                    "--rerun-run-id", "run-2",
+                    "--rerun-peer", "Hydraulic",
+                    "--json",
+                ],
+            )
+            self.assertEqual(proc_missing_key.returncode, 1)
+            self.assertEqual(json.loads(proc_missing_key.stdout)["verdict"], "INCONCLUSIVE")
+
+            # 1d. Positive control: failed original proof (pressure=110) + fixed rerun proof (pressure=160) -> PASS.
+            proc_fixed = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_fail),
+                    "--compare-rerun", str(tl_pass),
+                    "--require-var", "Hydraulic.pressure",
+                    "--check-at-ms", "100",
+                    "--expect", "Hydraulic.pressure>=150",
+                    "--original-sample-proof", str(p_run1_fail),
+                    "--original-run-id", "run-1",
+                    "--original-peer", "Hydraulic",
+                    "--rerun-sample-proof", str(p_run2_ok),
+                    "--rerun-run-id", "run-2",
+                    "--rerun-peer", "Hydraulic",
+                    "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(proc_fixed.returncode, 0, proc_fixed.stderr + proc_fixed.stdout)
+            self.assertEqual(json.loads(proc_fixed.stdout)["verdict"], "PASS")
+
+    def test_02_failed_scenario_status_never_overridden_by_expect(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_scn_override_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            tl_fail_a = _make_hydraulic_timeline(
+                tmp_dir / "fail_a.timeline.json", pressure=110.0, command=100.0, scenario_status="failed"
+            )
+            tl_fail_b = _make_hydraulic_timeline(
+                tmp_dir / "fail_b.timeline.json", pressure=110.0, command=100.0, scenario_status="failed"
+            )
+            tl_stopped = _make_hydraulic_timeline(
+                tmp_dir / "stopped.timeline.json", pressure=160.0, command=100.0, scenario_status="stopped"
+            )
+
+            # Passing --expect Hydraulic.command==100 MUST NOT upgrade scenario.status=="failed" to PASS.
+            proc = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_fail_a),
+                    "--compare-rerun", str(tl_fail_b),
+                    "--require-var", "Hydraulic.command",
+                    "--check-at-ms", "100",
+                    "--expect", "Hydraulic.command==100",
+                    "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["verdict"], "REPRODUCED_SIGNATURE_FAIL")
+            self.assertEqual(payload["comparison"]["original_outcome"], "failed")
+            self.assertEqual(payload["comparison"]["rerun_outcome"], "failed")
+
+            # Explicit --rerun-result passed on a scenario.status=="failed" timeline must also NOT upgrade to PASS.
+            proc_exp = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_fail_a),
+                    "--compare-rerun", str(tl_fail_b),
+                    "--require-var", "Hydraulic.command",
+                    "--check-at-ms", "100",
+                    "--expect", "Hydraulic.command==100",
+                    "--original-result", "failed",
+                    "--rerun-result", "passed",
+                    "--json",
+                ],
+            )
+            self.assertEqual(proc_exp.returncode, 1)
+            self.assertEqual(json.loads(proc_exp.stdout)["verdict"], "REPRODUCED_SIGNATURE_FAIL")
+
+            # Non-passed scenario.status=="stopped" with passing --expect -> INCONCLUSIVE (never PASS).
+            proc_stop = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_fail_a),
+                    "--compare-rerun", str(tl_stopped),
+                    "--require-var", "Hydraulic.command",
+                    "--check-at-ms", "100",
+                    "--expect", "Hydraulic.command==100",
+                    "--json",
+                ],
+            )
+            self.assertEqual(proc_stop.returncode, 1)
+            self.assertEqual(json.loads(proc_stop.stdout)["verdict"], "INCONCLUSIVE")
+
+    def test_03_combined_report_and_compare_gates_all_rerun_launcher_errors(self) -> None:
+        fault_launcher_body = """\
+#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+
+
+def main():
+    argv = sys.argv[1:]
+    tl_path = None
+    for i, tok in enumerate(argv):
+        if tok == "--timeline" and i + 1 < len(argv):
+            tl_path = pathlib.Path(argv[i + 1])
+    mode = os.environ["MOCK_FAULT_MODE"]
+    if tl_path is not None and mode != "missing_timeline":
+        doc = {
+            "vehicle_sil_timeline": 2,
+            "vehicle_sil": "0.14.0",
+            "file": "sim.yaml",
+            "variant": None,
+            "params": [],
+            "time_step_ms": 10,
+            "scenario": {
+                "file": "cases.yaml",
+                "name": "case-020",
+                "status": "passed",
+                "over_at_ms": 200.0,
+                "end_ms": None,
+            },
+            "recorded_to_ms": 200.0,
+            "variables": [
+                {
+                    "name": "Hydraulic.pressure",
+                    "participant": "Hydraulic",
+                    "type": "double",
+                    "causality": "output",
+                    "unit": "bar",
+                }
+            ],
+            "steps": [],
+            "series": [
+                {
+                    "variable": "Hydraulic.pressure",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "first_ms": 0.0,
+                    "last_ms": 200.0,
+                    "samples": 21,
+                    "points": [[0.0, 160.0]],
+                }
+            ],
+            "lines": [],
+            "findings": [],
+            "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+        }
+        tl_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    if mode == "parse_error":
+        sys.stdout.write("NOT JSON AT ALL\\n")
+        sys.exit(2)
+    if mode == "timeline_write_error":
+        sys.stdout.write(json.dumps({
+            "result": "passed",
+            "ok": False,
+            "findings": [{"code": "timeline-write", "message": "disk full"}],
+        }) + "\\n")
+        sys.exit(1)
+    if mode == "missing_timeline":
+        sys.stdout.write(json.dumps({"result": "passed", "ok": True, "findings": []}) + "\\n")
+        sys.exit(0)
+    if mode == "result_error":
+        sys.stdout.write(json.dumps({"result": "error", "ok": False, "findings": []}) + "\\n")
+        sys.exit(1)
+    if mode == "passed_not_ok_rc1":
+        sys.stdout.write(json.dumps({"result": "passed", "ok": False, "findings": []}) + "\\n")
+        sys.exit(1)
+    if mode == "passed_not_ok_rc0":
+        sys.stdout.write(json.dumps({"result": "passed", "ok": False, "findings": []}) + "\\n")
+        sys.exit(0)
+    if mode == "interrupted":
+        sys.stdout.write(json.dumps({"result": "interrupted", "ok": False, "findings": []}) + "\\n")
+        sys.exit(1)
+    if mode == "clean_pass":
+        sys.stdout.write(json.dumps({"result": "passed", "ok": True, "findings": []}) + "\\n")
+        sys.exit(0)
+    sys.exit(99)
+
+
+if __name__ == "__main__":
+    main()
+"""
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_comb_err_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            launcher = _make_mock_launcher(tmp_dir, "mock_fault_launcher", fault_launcher_body)
+            orig_tl = _make_hydraulic_timeline(
+                tmp_dir / "orig_fail.timeline.json", pressure=110.0, scenario_status="failed"
+            )
+            report_path = tmp_dir / "report.json"
+            report_path.write_text(
+                json.dumps({
+                    "result": "failed",
+                    "runs": [{
+                        "case": "case-020",
+                        "variant": None,
+                        "scenario": "cases.yaml",
+                        "result": "failed",
+                        "rerun_args": ["run", "sim.yaml", "--scenario=cases.yaml", "--case=case-020"],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+
+            expected_modes = [
+                ("parse_error", 1, "ERROR"),
+                ("timeline_write_error", 1, "ERROR"),
+                ("missing_timeline", 1, "ERROR"),
+                ("result_error", 1, "INCONCLUSIVE"),
+                ("passed_not_ok_rc1", 1, "INCONCLUSIVE"),
+                ("passed_not_ok_rc0", 1, "INCONCLUSIVE"),
+                ("interrupted", 1, "INCONCLUSIVE"),
+                ("clean_pass", 0, "PASS"),
+            ]
+            for mode, exp_rc, exp_verdict in expected_modes:
+                env = _subproc_env()
+                env["MOCK_FAULT_MODE"] = mode
+                out_dir = tmp_dir / f"out-{mode}"
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
+                        "--launch", str(launcher),
+                        "--report", str(report_path),
+                        "--case", "case-020",
+                        "--out", str(out_dir),
+                        "--compare-original", str(orig_tl),
+                        "--require-var", "Hydraulic.pressure",
+                        "--check-at-ms", "100",
+                        "--expect", "Hydraulic.pressure>=150",
+                        "--json",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, exp_rc, f"mode={mode}: {proc.stdout}\n{proc.stderr}")
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload["verdict"], exp_verdict, f"mode={mode}: {payload}")
+                self.assertEqual(payload["ok"], exp_rc == 0, f"mode={mode}: {payload}")
+                if exp_verdict == "INCONCLUSIVE":
+                    self.assertEqual(payload["comparison"]["rerun_outcome"], "error", f"mode={mode}")
+
+    def test_04_unknown_or_error_original_outcome_never_passes_and_diff_detected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_orig_out_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            tl_pass_160 = _make_hydraulic_timeline(
+                tmp_dir / "pass160.timeline.json", pressure=160.0, scenario_status="passed"
+            )
+            tl_pass_170 = _make_hydraulic_timeline(
+                tmp_dir / "pass170.timeline.json", pressure=170.0, scenario_status="passed"
+            )
+            v_p, s_p = _sampled_series("Hydraulic.pressure", [[0.0, 160.0]], last_ms=200.0, samples=21)
+            free_doc = _make_timeline_dict(recorded_to_ms=200.0, variables=[v_p], series=[s_p])
+            free_doc["scenario"] = None
+            tl_free = _write_timeline(tmp_dir / "free.timeline.json", free_doc)
+
+            # 4a. --original-result error --rerun-result passed -> INCONCLUSIVE (never PASS).
+            p_err = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_pass_160),
+                    "--compare-rerun", str(tl_pass_170),
+                    "--require-var", "Hydraulic.pressure",
+                    "--check-at-ms", "100",
+                    "--original-result", "error",
+                    "--rerun-result", "passed",
+                    "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(p_err.returncode, 1)
+            j_err = json.loads(p_err.stdout)
+            self.assertEqual(j_err["verdict"], "INCONCLUSIVE")
+            self.assertFalse(j_err["ok"])
+
+            # 4b. scenario: null original (unknown outcome) + --rerun-result passed -> INCONCLUSIVE.
+            p_unk = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_free),
+                    "--compare-rerun", str(tl_pass_170),
+                    "--require-var", "Hydraulic.pressure",
+                    "--check-at-ms", "100",
+                    "--rerun-result", "passed",
+                    "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(p_unk.returncode, 1)
+            j_unk = json.loads(p_unk.stdout)
+            self.assertEqual(j_unk["verdict"], "INCONCLUSIVE")
+            self.assertFalse(j_unk["ok"])
+
+            # 4c. Both runs passed expectations, but traces differ -> DIFF_DETECTED (exit 1).
+            p_diff = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_pass_160),
+                    "--compare-rerun", str(tl_pass_170),
+                    "--require-var", "Hydraulic.pressure",
+                    "--check-at-ms", "100",
+                    "--expect", "Hydraulic.pressure>=150",
+                    "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(p_diff.returncode, 1)
+            j_diff = json.loads(p_diff.stdout)
+            self.assertEqual(j_diff["verdict"], "DIFF_DETECTED")
+            self.assertFalse(j_diff["ok"])
+
+    def test_05_cli_observation_flags_without_require_var_and_orphan_time_flags(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_cli_obs_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            serve_launcher = _make_mock_launcher(tmp_dir, "mock_serve_launcher", _MOCK_SERVE_LAUNCHER_BODY)
+            cfg_file = tmp_dir / "cfg.json"
+            log_file = tmp_dir / "launch.jsonl"
+            cfg_file.write_text(json.dumps({}), encoding="utf-8")
+            env = _subproc_env()
+            env["MOCK_SERVE_CONFIG"] = str(cfg_file)
+            env["MOCK_SERVE_LOG"] = str(log_file)
+
+            # 5a. continuous_cases.py with --expect alone (no --require-var) -> PASS (exit 0).
+            out_exp = tmp_dir / "cont-expect-only"
+            p_cont_exp = subprocess.run(
+                [
+                    sys.executable, "-S", "-O", str(_CONTINUOUS_SCRIPT),
+                    "--launch", str(serve_launcher),
+                    "simulation.yaml",
+                    "--scenario", "cases.yaml",
+                    "--case", "c1",
+                    "--expect", "Engine.engine.speed>=100",
+                    "--out", str(out_exp),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cont_exp.returncode, 0, p_cont_exp.stderr + p_cont_exp.stdout)
+            res_exp = json.loads((out_exp / "results.json").read_text(encoding="utf-8"))
+            self.assertTrue(res_exp["overall"])
+            self.assertEqual(res_exp["cases"][0]["observations"]["status"], "PASS")
+
+            # 5b. continuous_cases.py with --min-samples alone -> PASS (exit 0).
+            out_ms = tmp_dir / "cont-min-samples-only"
+            p_cont_ms = subprocess.run(
+                [
+                    sys.executable, "-S", str(_CONTINUOUS_SCRIPT),
+                    "--launch", str(serve_launcher),
+                    "simulation.yaml",
+                    "--scenario", "cases.yaml",
+                    "--case", "c1",
+                    "--min-samples", "Engine.engine.speed=10",
+                    "--out", str(out_ms),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cont_ms.returncode, 0, p_cont_ms.stderr + p_cont_ms.stdout)
+
+            # 5c. continuous_cases.py with --check-at-ms / --from-ms / --to-ms alone -> fail fast exit 1, 0 launches.
+            log_file.unlink(missing_ok=True)
+            for idx, time_flag in enumerate([["--check-at-ms", "999999"], ["--from-ms", "50"], ["--to-ms", "100"]]):
+                out_bad = tmp_dir / f"cont-orphan-{idx}"
+                p_bad = subprocess.run(
+                    [
+                        sys.executable, "-S", "-O", str(_CONTINUOUS_SCRIPT),
+                        "--launch", str(serve_launcher),
+                        "simulation.yaml",
+                        "--scenario", "cases.yaml",
+                        "--case", "c1",
+                        *time_flag,
+                        "--out", str(out_bad),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_bad.returncode, 1, f"time_flag={time_flag}")
+                self.assertFalse(out_bad.exists(), f"time_flag={time_flag} should fail before mkdir")
+            self.assertFalse(log_file.exists(), "orphan time flags must not launch Serve")
+
+            # 5d. rerun_and_compare.py rerun-only with --expect alone -> PASS (exit 0).
+            run_launcher = _make_mock_launcher(tmp_dir, "mock_run_launcher", _MOCK_RUN_LAUNCHER_BODY)
+            report_path = tmp_dir / "report.json"
+            report_path.write_text(
+                json.dumps({
+                    "result": "failed",
+                    "runs": [{
+                        "case": "case-020",
+                        "variant": None,
+                        "scenario": "cases.yaml",
+                        "result": "failed",
+                        "rerun_args": ["run", "sim.yaml", "--scenario=cases.yaml", "--case=case-020"],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            run_log = tmp_dir / "run_log.json"
+            env_run = _subproc_env()
+            env_run["MOCK_RUN_LOG"] = str(run_log)
+            env_run["MOCK_RUN_STATUS"] = "passed"
+            out_rnc = tmp_dir / "rnc-expect-only"
+            p_rnc_exp = subprocess.run(
+                [
+                    sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
+                    "--launch", str(run_launcher),
+                    "--report", str(report_path),
+                    "--case", "case-020",
+                    "--expect", "Hydraulic.pressure>=150",
+                    "--out", str(out_rnc),
+                    "--json",
+                ],
+                env=env_run,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_rnc_exp.returncode, 0, p_rnc_exp.stderr + p_rnc_exp.stdout)
+            j_rnc = json.loads(p_rnc_exp.stdout)
+            self.assertEqual(j_rnc["verdict"], "PASS")
+            self.assertEqual(j_rnc["observations"]["status"], "PASS")
+
+            # 5e. rerun_and_compare.py compare mode with --expect alone (no --require-var) -> PASS (exit 0).
+            tl_ok = _make_hydraulic_timeline(tmp_dir / "ok.timeline.json", pressure=160.0, scenario_status="passed")
+            p_cmp_exp = _run_py_s(
+                _RERUN_SCRIPT,
+                [
+                    "--compare-original", str(tl_ok),
+                    "--compare-rerun", str(tl_ok),
+                    "--expect", "Hydraulic.pressure>=150",
+                    "--check-at-ms", "100",
+                    "--json",
+                ],
+                optimize=True,
+            )
+            self.assertEqual(p_cmp_exp.returncode, 0, p_cmp_exp.stderr + p_cmp_exp.stdout)
+            self.assertEqual(json.loads(p_cmp_exp.stdout)["verdict"], "PASS")
+
+            # 5f. rerun_and_compare.py rerun-only with orphan --check-at-ms / --from-ms / --to-ms -> exit 1, 0 launches.
+            run_log.unlink(missing_ok=True)
+            for idx, time_flag in enumerate([["--check-at-ms", "999999"], ["--from-ms", "50"], ["--to-ms", "100"]]):
+                out_rnc_bad = tmp_dir / f"rnc-orphan-{idx}"
+                p_rnc_bad = subprocess.run(
+                    [
+                        sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
+                        "--launch", str(run_launcher),
+                        "--report", str(report_path),
+                        "--case", "case-020",
+                        *time_flag,
+                        "--out", str(out_rnc_bad),
+                        "--json",
+                    ],
+                    env=env_run,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_rnc_bad.returncode, 1, f"time_flag={time_flag}")
+                self.assertEqual(json.loads(p_rnc_bad.stdout)["verdict"], "INCONCLUSIVE")
+                self.assertFalse(out_rnc_bad.exists())
+            self.assertFalse(run_log.exists(), "orphan time flags must not launch rerun")
+
+    def test_06_spaced_participants_values_equal_and_timestamp_validation(self) -> None:
+        # 6a. R04 spaced participant names in parse_expectation & parse_min_samples.
+        exp_spaced = obs_checks.parse_expectation("Engine ECU.engine.speed>=1200")
+        self.assertEqual(exp_spaced["variable"], "Engine ECU.engine.speed")
+        self.assertEqual(exp_spaced["op"], ">=")
+        self.assertEqual(exp_spaced["expected"], 1200)
+
+        exp_near = obs_checks.parse_expectation("Hydraulic Unit.valve pressure ~= 150 +- 5")
+        self.assertEqual(exp_near["variable"], "Hydraulic Unit.valve pressure")
+        self.assertEqual(exp_near["op"], "~=")
+        self.assertEqual(exp_near["expected"], 150)
+        self.assertEqual(exp_near["tolerance"], 5)
+
+        self.assertEqual(
+            obs_checks.parse_min_samples("Engine ECU.engine.speed=10"),
+            ("Engine ECU.engine.speed", 10),
+        )
+        with self.assertRaises(ValueError):
+            obs_checks.parse_expectation("   >= 1200")
+
+        # 6b. values_equal rejects non-finite values and non-finite / negative / bool atol without raising.
+        self.assertFalse(obs_checks.values_equal(float("inf"), float("inf")))
+        self.assertFalse(obs_checks.values_equal(float("-inf"), float("-inf")))
+        self.assertFalse(obs_checks.values_equal(float("nan"), float("nan")))
+        self.assertFalse(obs_checks.values_equal(1.0, float("inf")))
+        self.assertFalse(obs_checks.values_equal(1.0, 1.0, atol=float("nan")))
+        self.assertFalse(obs_checks.values_equal(1.0, 1.0, atol=float("inf")))
+        self.assertFalse(obs_checks.values_equal(1.0, 1.0, atol=-1e-6))
+        self.assertFalse(obs_checks.values_equal(1.0, 1.0, atol=True))
+        self.assertTrue(obs_checks.values_equal(1.0, 1.0 + 1e-10, atol=1e-9))
+
+        # 6c. verify_timeline_observations handles spaced participant & rejects invalid timestamps as INCONCLUSIVE.
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_val_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            v_sp, s_sp = _sampled_series("Engine ECU.engine.speed", [[0.0, 1500]], last_ms=200.0, samples=21)
+            tl_path = _write_timeline(
+                tmp_dir / "spaced.timeline.json",
+                _make_timeline_dict(recorded_to_ms=200.0, scenario_status="passed", variables=[v_sp], series=[s_sp]),
+            )
+            with Timeline.load(tl_path) as tl:
+                ok_obs = obs_checks.verify_timeline_observations(
+                    tl,
+                    ["Engine ECU.engine.speed"],
+                    check_at_ms=100.0,
+                    expectations=[exp_spaced],
+                )
+                self.assertTrue(ok_obs["ok"], ok_obs)
+                self.assertEqual(ok_obs["status"], "PASS")
+
+                for bad_time in (float("nan"), float("inf"), float("-inf"), -1.0, True, "100"):
+                    res_t = obs_checks.verify_timeline_observations(
+                        tl, ["Engine ECU.engine.speed"], check_at_ms=bad_time
+                    )
+                    self.assertEqual(res_t["status"], "INCONCLUSIVE", f"check_at_ms={bad_time!r}")
+                    self.assertFalse(res_t["ok"])
+
+                    res_from = obs_checks.verify_timeline_observations(
+                        tl, ["Engine ECU.engine.speed"], from_ms=bad_time, to_ms=100.0
+                    )
+                    self.assertEqual(res_from["status"], "INCONCLUSIVE", f"from_ms={bad_time!r}")
+
+                    res_to = obs_checks.verify_timeline_observations(
+                        tl, ["Engine ECU.engine.speed"], from_ms=0.0, to_ms=bad_time
+                    )
+                    self.assertEqual(res_to["status"], "INCONCLUSIVE", f"to_ms={bad_time!r}")
+
+                    bad_exp = dict(exp_spaced, at_ms=bad_time)
+                    res_exp = obs_checks.verify_timeline_observations(
+                        tl, ["Engine ECU.engine.speed"], check_at_ms=100.0, expectations=[bad_exp]
+                    )
+                    self.assertEqual(res_exp["status"], "INCONCLUSIVE", f"exp.at_ms={bad_time!r}")
+
+                res_inv_range = obs_checks.verify_timeline_observations(
+                    tl, ["Engine ECU.engine.speed"], from_ms=150.0, to_ms=50.0
+                )
+                self.assertEqual(res_inv_range["status"], "INCONCLUSIVE")
+
+
 if __name__ == "__main__":
     unittest.main()

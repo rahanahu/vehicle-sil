@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence
 
 from vehicle_sil_control import Timeline
 
-_EXPECT_RE = re.compile(r"^\s*([^\s<>=!~]+)\s*(~=|>=|<=|==|!=|>|<|=)\s*(.+?)\s*$")
+_EXPECT_RE = re.compile(r"^\s*([^<>=!~]+?)\s*(~=|>=|<=|==|!=|>|<|=)\s*(.+?)\s*$")
 _NEAR_RE = re.compile(r"^(.+?)\s*(?:\+-|±)\s*(.+)$")
 
 
@@ -21,6 +21,43 @@ def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     return not isinstance(value, float) or math.isfinite(value)
+
+
+def _valid_time_ms(value: Any) -> float | None:
+    if not _is_finite_number(value):
+        return None
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(fval) or fval < 0.0:
+        return None
+    return fval
+
+
+def derive_required_variables(
+    require_vars: Sequence[str],
+    *,
+    require_active: Sequence[str] = (),
+    min_samples: Mapping[str, int] | None = None,
+    expectations: Sequence[Mapping[str, Any]] = (),
+) -> list[str]:
+    """Derive the order-preserving deduplicated union of declared observation variables."""
+    result: list[str] = []
+    seen: set[str] = set()
+    for var in require_vars:
+        if var not in seen:
+            seen.add(var)
+            result.append(var)
+    for var in (
+        *require_active,
+        *(min_samples.keys() if min_samples else ()),
+        *(e.get("variable") for e in expectations if isinstance(e, Mapping)),
+    ):
+        if isinstance(var, str) and var not in seen:
+            seen.add(var)
+            result.append(var)
+    return result
 
 
 def parse_scalar(raw: str) -> bool | int | float | str:
@@ -71,7 +108,9 @@ def parse_expectation(spec: str) -> dict[str, Any]:
             f"invalid expectation {spec!r}; expected VAR<op>VALUE "
             "(operators: ==, !=, >=, <=, >, <, ~=VAL+-TOL)"
         )
-    var, op, rhs = match.group(1), match.group(2), match.group(3)
+    var, op, rhs = match.group(1).strip(), match.group(2), match.group(3)
+    if not var:
+        raise ValueError(f"variable name must not be empty in expectation {spec!r}")
     if op == "=":
         op = "=="
     tolerance: int | float | None = None
@@ -140,9 +179,13 @@ def evaluate_expectation(actual: Any, expectation: Mapping[str, Any]) -> bool:
 
 def values_equal(left: Any, right: Any, *, atol: float = 0.0) -> bool:
     """Compare two observed scalar values without confusing bool and int."""
+    if not _is_finite_number(atol) or atol < 0:
+        return False
     if isinstance(left, bool) or isinstance(right, bool):
         return type(left) is type(right) and left == right
-    if _is_finite_number(left) and _is_finite_number(right):
+    if isinstance(left, (int, float)) or isinstance(right, (int, float)):
+        if not (_is_finite_number(left) and _is_finite_number(right)):
+            return False
         if atol == 0.0:
             return Fraction(left) == Fraction(right)
         return abs(Fraction(left) - Fraction(right)) <= Fraction(atol)
@@ -210,9 +253,15 @@ def verify_timeline_observations(
             min_sample_map[var] = count
 
     all_vars = list(req_list)
-    for extra_var in (*active_list, *min_sample_map.keys(), *(e["variable"] for e in expectations)):
+    for extra_var in (*active_list, *min_sample_map.keys()):
         if isinstance(extra_var, str) and extra_var and extra_var not in all_vars:
             all_vars.append(extra_var)
+    for exp in expectations:
+        exp_var = exp.get("variable") if isinstance(exp, Mapping) else None
+        if not isinstance(exp_var, str) or not exp_var.strip():
+            missing_issues.append(f"invalid_expectation_variable: {exp_var!r}")
+        elif exp_var not in all_vars:
+            all_vars.append(exp_var)
 
     summary = timeline.summary()
     recorded_to_ms = summary.get("recorded_to_ms")
@@ -231,47 +280,85 @@ def verify_timeline_observations(
         }
     recorded_end = float(recorded_to_ms)
 
-    if from_ms is not None and (not _is_finite_number(from_ms) or float(from_ms) < 0.0):
-        missing_issues.append(f"invalid_from_ms: {from_ms!r}")
-    if to_ms is not None and (not _is_finite_number(to_ms) or float(to_ms) < 0.0):
-        missing_issues.append(f"invalid_to_ms: {to_ms!r}")
-    if from_ms is not None and to_ms is not None and float(from_ms) > float(to_ms):
-        missing_issues.append(f"invalid_range: from_ms ({from_ms}) > to_ms ({to_ms})")
+    time_issues: list[str] = []
+    valid_from_ms: float | None = None
+    if from_ms is not None:
+        valid_from_ms = _valid_time_ms(from_ms)
+        if valid_from_ms is None:
+            time_issues.append(f"invalid_from_ms: {from_ms!r}")
+
+    valid_to_ms: float | None = None
+    if to_ms is not None:
+        valid_to_ms = _valid_time_ms(to_ms)
+        if valid_to_ms is None:
+            time_issues.append(f"invalid_to_ms: {to_ms!r}")
+
+    if valid_from_ms is not None and valid_to_ms is not None and valid_from_ms > valid_to_ms:
+        time_issues.append(f"invalid_range: from_ms ({from_ms}) > to_ms ({to_ms})")
 
     times: list[float] = []
     if check_at_ms is None:
-        times = [float(to_ms)] if to_ms is not None else [recorded_end]
-    elif isinstance(check_at_ms, (int, float)) and not isinstance(check_at_ms, bool):
-        times = [float(check_at_ms)]
-    else:
+        times = [valid_to_ms] if valid_to_ms is not None else [recorded_end]
+    elif isinstance(check_at_ms, bool):
+        time_issues.append(f"invalid_check_at_ms: {check_at_ms!r}")
+    elif isinstance(check_at_ms, (int, float)):
+        tf = _valid_time_ms(check_at_ms)
+        if tf is None:
+            time_issues.append(f"invalid_check_at_ms: {check_at_ms!r}")
+        else:
+            times = [tf]
+    elif isinstance(check_at_ms, Sequence) and not isinstance(check_at_ms, (str, bytes)):
         for t in check_at_ms:
-            if not _is_finite_number(t) or float(t) < 0.0:
-                missing_issues.append(f"invalid_check_at_ms: {t!r}")
-            else:
-                tf = float(t)
-                if tf not in times:
-                    times.append(tf)
-        if not times:
-            times = [float(to_ms)] if to_ms is not None else [recorded_end]
+            tf = _valid_time_ms(t)
+            if tf is None:
+                time_issues.append(f"invalid_check_at_ms: {t!r}")
+            elif tf not in times:
+                times.append(tf)
+        if not times and not time_issues:
+            times = [valid_to_ms] if valid_to_ms is not None else [recorded_end]
+    else:
+        time_issues.append(f"invalid_check_at_ms: {check_at_ms!r}")
 
-    exp_extra_times = [
-        float(e["at_ms"])
-        for e in expectations
-        if e.get("at_ms") is not None and _is_finite_number(e["at_ms"]) and float(e["at_ms"]) >= 0.0
-    ]
+    exp_extra_times: list[float] = []
+    for exp in expectations:
+        if not isinstance(exp, Mapping):
+            time_issues.append(f"invalid_expectation: {exp!r}")
+            continue
+        raw_at = exp.get("at_ms")
+        if raw_at is not None:
+            tf = _valid_time_ms(raw_at)
+            if tf is None:
+                time_issues.append(f"invalid_expectation_at_ms: {exp.get('variable')!r} at_ms={raw_at!r}")
+            else:
+                exp_extra_times.append(tf)
+
+    if time_issues:
+        missing_issues.extend(time_issues)
+        return {
+            "ok": False,
+            "observable": False,
+            "expectations_met": False,
+            "status": "INCONCLUSIVE",
+            "recorded_to_ms": recorded_end,
+            "checked_times_ms": times,
+            "values": {},
+            "missing_issues": missing_issues,
+            "value_failures": value_failures,
+        }
+
     horizon_candidates = [*times, *exp_extra_times]
-    if to_ms is not None and _is_finite_number(to_ms):
-        horizon_candidates.append(float(to_ms))
-    if from_ms is not None and _is_finite_number(from_ms):
-        horizon_candidates.append(float(from_ms))
+    if valid_to_ms is not None:
+        horizon_candidates.append(valid_to_ms)
+    if valid_from_ms is not None:
+        horizon_candidates.append(valid_from_ms)
     required_end = max(horizon_candidates)
     if recorded_end < required_end:
         missing_issues.append(
             f"recording_short: recorded_to_ms={recorded_end:g} < required {required_end:g} ms"
         )
 
-    win_from = float(from_ms) if from_ms is not None and _is_finite_number(from_ms) else min(horizon_candidates)
-    win_to = float(to_ms) if to_ms is not None and _is_finite_number(to_ms) else max(horizon_candidates)
+    win_from = valid_from_ms if valid_from_ms is not None else min(horizon_candidates)
+    win_to = valid_to_ms if valid_to_ms is not None else max(horizon_candidates)
     if win_from > win_to:
         win_from, win_to = 0.0, recorded_end
 
@@ -381,6 +468,20 @@ def verify_timeline_observations(
     }
 
 
+def _lookup_sample_value(ev_values: Mapping[str, Any], key: str, peer: str) -> tuple[bool, Any]:
+    if key in ev_values:
+        return True, ev_values[key]
+    if peer and key.startswith(f"{peer}."):
+        bare = key[len(peer) + 1:]
+        if bare in ev_values:
+            return True, ev_values[bare]
+    if peer and "." not in key:
+        qualified = f"{peer}.{key}"
+        if qualified in ev_values:
+            return True, ev_values[qualified]
+    return False, None
+
+
 def verify_sample_evidence(
     evidence: Mapping[str, Any] | None,
     *,
@@ -389,6 +490,7 @@ def verify_sample_evidence(
     expected_time_ns: int | None = None,
     required_value_keys: Sequence[str] = (),
     expected_values: Mapping[str, Any] | None = None,
+    expectations: Sequence[Mapping[str, Any]] = (),
     expected_incarnation: str | None = None,
     expected_connection_id: int | None = None,
     min_sequence: int = 1,
@@ -396,7 +498,8 @@ def verify_sample_evidence(
     """Validate exact physical sample evidence (A6 `Sample` or scenario decision record).
 
     Rejects missing evidence, cross-Run reuse (`evidence["run"] != expected_run`), peer/generation
-    mismatch, non-positive sequence/connection_id, timestamp mismatch, and missing/wrong values.
+    mismatch, non-positive sequence/connection_id, timestamp mismatch, empty values, and
+    missing/wrong values or failed expectations.
     """
     issues: list[str] = []
     if not isinstance(expected_run, str) or not expected_run:
@@ -447,21 +550,54 @@ def verify_sample_evidence(
     elif expected_time_ns is not None and raw_time_ns != expected_time_ns:
         issues.append(f"time_mismatch: evidence time_ns {raw_time_ns} != expected {expected_time_ns}")
 
+    effective_peer = (
+        expected_peer
+        if isinstance(expected_peer, str) and expected_peer
+        else (ev_peer if isinstance(ev_peer, str) else "")
+    )
     ev_values = evidence.get("values")
-    if not isinstance(ev_values, Mapping):
-        issues.append("invalid_values: evidence values must be a mapping")
+    if not isinstance(ev_values, Mapping) or len(ev_values) == 0:
+        issues.append("invalid_values: evidence values must be a non-empty mapping")
+    elif not any(v is not None for v in ev_values.values()):
+        issues.append("invalid_values: evidence values must contain at least one non-null value")
     else:
         for key in required_value_keys:
-            if key not in ev_values or ev_values[key] is None:
+            found, val = _lookup_sample_value(ev_values, key, effective_peer)
+            if not found or val is None:
                 issues.append(f"missing_value_key: {key}")
+            elif isinstance(val, float) and not math.isfinite(val):
+                issues.append(f"invalid_value: {key} is non-finite ({val!r})")
         if expected_values is not None:
             for key, exp_val in expected_values.items():
-                if key not in ev_values or ev_values[key] is None:
+                found, val = _lookup_sample_value(ev_values, key, effective_peer)
+                if not found or val is None:
                     issues.append(f"missing_expected_value: {key}")
-                elif not values_equal(ev_values[key], exp_val):
+                elif not values_equal(val, exp_val):
                     issues.append(
-                        f"value_mismatch: {key} was {ev_values[key]!r}, expected {exp_val!r}"
+                        f"value_mismatch: {key} was {val!r}, expected {exp_val!r}"
                     )
+        for exp in expectations:
+            if not isinstance(exp, Mapping):
+                continue
+            var = exp.get("variable")
+            if not isinstance(var, str) or not var:
+                continue
+            applies = (
+                var in ev_values
+                or (bool(effective_peer) and var.startswith(f"{effective_peer}."))
+                or "." not in var
+            )
+            if not applies:
+                continue
+            found, val = _lookup_sample_value(ev_values, var, effective_peer)
+            if not found or val is None:
+                issues.append(f"missing_expectation_value: {var}")
+            elif not evaluate_expectation(val, exp):
+                tol_suffix = f"+-{exp['tolerance']}" if exp.get("tolerance") is not None else ""
+                issues.append(
+                    f"expectation_failed: {var} was {val!r}, "
+                    f"expected {exp['op']} {exp['expected']!r}{tol_suffix}"
+                )
 
     return {"ok": len(issues) == 0, "issues": issues}
 

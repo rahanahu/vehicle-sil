@@ -41,6 +41,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from _observation_checks import (  # noqa: E402
+    derive_required_variables,
     parse_expectation,
     parse_min_samples,
     values_equal,
@@ -140,6 +141,34 @@ def select_failed_run(
     return selected_idx, entry
 
 
+def _proof_keys_for_peer(
+    variables: Sequence[str],
+    expected_peer: str | None,
+    proof: Mapping[str, Any] | None,
+) -> list[str]:
+    eff_peer = (
+        expected_peer
+        if isinstance(expected_peer, str) and expected_peer
+        else (
+            proof.get("peer")
+            if isinstance(proof, Mapping) and isinstance(proof.get("peer"), str)
+            else ""
+        )
+    )
+    if not eff_peer:
+        return []
+    prefix = f"{eff_peer}."
+    keys: list[str] = []
+    seen: set[str] = set()
+    for var in variables:
+        if isinstance(var, str) and var.startswith(prefix):
+            bare = var[len(prefix):]
+            if bare and bare not in seen:
+                seen.add(bare)
+                keys.append(bare)
+    return keys
+
+
 def compare_timelines_with_checks(
     original_path: str | pathlib.Path,
     rerun_path: str | pathlib.Path,
@@ -193,24 +222,119 @@ def compare_timelines_with_checks(
             expectations=expectations,
         )
 
+        orig_scenario_status = (orig_tl.to_dict().get("scenario") or {}).get("status")
+        rerun_scenario_status = (rerun_tl.to_dict().get("scenario") or {}).get("status")
+
+        proof_vars = derive_required_variables(
+            all_required,
+            require_active=require_active,
+            min_samples=min_samples,
+            expectations=expectations,
+        )
         proof_checks: dict[str, Any] = {}
         proof_ok = True
-        if original_expected_run is not None or original_sample_proof is not None:
+        has_orig_proof_arg = (
+            original_expected_run is not None
+            or original_sample_proof is not None
+            or original_expected_peer is not None
+        )
+        has_rerun_proof_arg = (
+            rerun_expected_run is not None
+            or rerun_sample_proof is not None
+            or rerun_expected_peer is not None
+        )
+        if has_orig_proof_arg and has_rerun_proof_arg:
+            orig_exp_run = (
+                original_expected_run
+                if isinstance(original_expected_run, str) and original_expected_run
+                else None
+            )
+            rerun_exp_run = (
+                rerun_expected_run
+                if isinstance(rerun_expected_run, str) and rerun_expected_run
+                else None
+            )
+            orig_actual_run = (
+                original_sample_proof.get("run")
+                if isinstance(original_sample_proof, Mapping)
+                and isinstance(original_sample_proof.get("run"), str)
+                and original_sample_proof.get("run")
+                else None
+            )
+            rerun_actual_run = (
+                rerun_sample_proof.get("run")
+                if isinstance(rerun_sample_proof, Mapping)
+                and isinstance(rerun_sample_proof.get("run"), str)
+                and rerun_sample_proof.get("run")
+                else None
+            )
+            cross_run_issues: list[str] = []
+            if orig_exp_run is not None and rerun_exp_run is not None and orig_exp_run == rerun_exp_run:
+                cross_run_issues.append(
+                    f"duplicate_expected_run: original and rerun expected_run are identical ({orig_exp_run!r})"
+                )
+            if (
+                orig_actual_run is not None
+                and rerun_actual_run is not None
+                and orig_actual_run == rerun_actual_run
+            ):
+                cross_run_issues.append(
+                    f"duplicate_proof_run: original and rerun sample proofs share run {orig_actual_run!r}"
+                )
+            if (
+                orig_exp_run is not None
+                and rerun_actual_run is not None
+                and orig_exp_run == rerun_actual_run
+            ):
+                cross_run_issues.append(
+                    f"duplicate_cross_run: rerun sample proof run {rerun_actual_run!r} matches original expected_run"
+                )
+            if (
+                rerun_exp_run is not None
+                and orig_actual_run is not None
+                and rerun_exp_run == orig_actual_run
+            ):
+                cross_run_issues.append(
+                    f"duplicate_cross_run: original sample proof run {orig_actual_run!r} matches rerun expected_run"
+                )
+            if cross_run_issues:
+                proof_checks["cross_run"] = {"ok": False, "issues": cross_run_issues}
+                proof_ok = False
+
+        if has_orig_proof_arg:
+            orig_expects_pass = (
+                original_result != "failed"
+                and orig_scenario_status in (None, "passed")
+                and obs_orig["expectations_met"]
+            )
             chk = verify_sample_evidence(
                 original_sample_proof,
                 expected_run=original_expected_run or "",
                 expected_peer=original_expected_peer or "",
                 expected_time_ns=expected_sample_time_ns,
+                required_value_keys=_proof_keys_for_peer(
+                    proof_vars, original_expected_peer, original_sample_proof
+                ),
+                expectations=expectations if (expectations and orig_expects_pass) else (),
             )
             proof_checks["original"] = chk
             if not chk["ok"]:
                 proof_ok = False
-        if rerun_expected_run is not None or rerun_sample_proof is not None:
+        if has_rerun_proof_arg:
+            rerun_expects_pass = (
+                rerun_result != "failed"
+                and rerun_scenario_status in (None, "passed")
+                and obs_rerun["expectations_met"]
+            )
             chk = verify_sample_evidence(
                 rerun_sample_proof,
                 expected_run=rerun_expected_run or "",
                 expected_peer=rerun_expected_peer or "",
                 expected_time_ns=expected_sample_time_ns,
+                required_value_keys=_proof_keys_for_peer(
+                    proof_vars, rerun_expected_peer, rerun_sample_proof
+                ),
+                expectations=expectations if (expectations and rerun_expects_pass) else (),
             )
             proof_checks["rerun"] = chk
             if not chk["ok"]:
@@ -237,18 +361,17 @@ def compare_timelines_with_checks(
             atol=atol,
         )
 
-        orig_scenario_status = (orig_tl.to_dict().get("scenario") or {}).get("status")
-        rerun_scenario_status = (rerun_tl.to_dict().get("scenario") or {}).get("status")
-
     def _effective_outcome(explicit: str | None, obs: Mapping[str, Any], scn_status: Any) -> str:
-        if explicit is not None:
-            if explicit != "passed":
-                return explicit
-            return "passed" if (obs["expectations_met"] if expectations else True) else "failed"
+        if explicit is not None and explicit != "passed":
+            return str(explicit)
+        if scn_status not in (None, "passed"):
+            return str(scn_status)
         if expectations:
             return "passed" if obs["expectations_met"] else "failed"
-        if scn_status in ("passed", "failed"):
-            return str(scn_status)
+        if explicit == "passed":
+            return "passed"
+        if scn_status == "passed":
+            return "passed"
         return "unknown"
 
     orig_outcome = _effective_outcome(original_result, obs_orig, orig_scenario_status)
@@ -270,27 +393,32 @@ def compare_timelines_with_checks(
         "differences": sig_diffs,
     }
 
-    if rerun_outcome in ("unknown", "error"):
+    if rerun_outcome not in ("passed", "failed"):
         verdict = "INCONCLUSIVE"
         ok = False
         note = f"rerun outcome is {rerun_outcome!r}; provide --expect or --rerun-result to judge pass/fail"
+    elif orig_outcome not in ("passed", "failed"):
+        verdict = "INCONCLUSIVE"
+        ok = False
+        note = f"original outcome is {orig_outcome!r}; provide --expect or --original-result to judge pass/fail"
     elif rerun_outcome == "passed":
         if orig_outcome == "failed":
-            verdict = "PASS"
-            ok = True
-            note = "rerun satisfied all required observations and passing criteria"
-        elif orig_outcome == "passed" and diff["identical"]:
+            if obs_rerun["expectations_met"]:
+                verdict = "PASS"
+                ok = True
+                note = "rerun satisfied all required observations and passing criteria"
+            else:
+                verdict = "INCONCLUSIVE"
+                ok = False
+                note = "rerun expectations were not confirmed"
+        elif diff["identical"]:
             verdict = "PASS"
             ok = True
             note = "both runs passed with all required observations verified and matching traces"
-        elif orig_outcome == "passed":
+        else:
             verdict = "DIFF_DETECTED"
             ok = False
             note = "both runs passed expectations, but compared traces differed"
-        else:
-            verdict = "PASS"
-            ok = True
-            note = "rerun satisfied all required observations and passing criteria"
     else:
         ok = False
         if sig_comparison["matched"]:
@@ -454,11 +582,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    effective_required = derive_required_variables(
+        args.require_var,
+        require_active=args.require_active_var,
+        min_samples=min_samples,
+        expectations=expectations,
+    )
+    has_time_obs_flags = bool(args.check_at_ms or args.from_ms is not None or args.to_ms is not None)
+    if args.compare_original is None and has_time_obs_flags and not effective_required:
+        msg = (
+            "--check-at-ms / --from-ms / --to-ms require at least one observation variable "
+            "(--require-var, --require-active-var, --min-samples, or --expect)"
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": False, "verdict": "INCONCLUSIVE", "note": msg},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+
     output_payload: dict[str, Any] = {}
     rerun_timeline_path: pathlib.Path | None = (
         pathlib.Path(args.compare_rerun) if args.compare_rerun is not None else None
     )
     inferred_rerun_result: str | None = args.rerun_result
+    derived_rerun_result: str | None = None
     rerun_ok: bool | None = None
 
     if args.report is not None:
@@ -511,13 +664,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (UnicodeDecodeError, ValueError) as exc:
             parse_error = f"could not parse rerun result.json: {exc}"
 
-        findings = (parsed_run or {}).get("findings") or []
+        raw_findings = (parsed_run or {}).get("findings")
+        findings = raw_findings if isinstance(raw_findings, list) else []
         timeline_write_error = any(
             isinstance(f, Mapping) and f.get("code") == "timeline-write" for f in findings
         )
         run_status = (parsed_run or {}).get("result")
-        if inferred_rerun_result is None and run_status in ("passed", "failed"):
-            inferred_rerun_result = run_status
+        if run_status == "failed":
+            derived_rerun_result = "failed"
+        elif run_status == "passed" and proc.returncode == 0 and (parsed_run or {}).get("ok") is True:
+            derived_rerun_result = "passed"
+        else:
+            derived_rerun_result = "error"
+        if inferred_rerun_result is None or derived_rerun_result != "passed":
+            inferred_rerun_result = derived_rerun_result
 
         rerun_summary = {
             "selected_index": selected_idx,
@@ -545,14 +705,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             and rerun_timeline_path.is_file()
         )
         if timeline_write_error or parse_error is not None or not rerun_timeline_path.is_file():
-            if args.compare_original is None:
-                output_payload["ok"] = False
-                output_payload["verdict"] = "ERROR"
-                if args.json:
-                    print(json.dumps(output_payload, ensure_ascii=False, indent=2))
-                else:
-                    print(f"ERROR rerun failed to produce a valid timeline ({parse_error or 'timeline missing'})")
-                return 1
+            reason = (
+                parse_error
+                if parse_error is not None
+                else ("timeline-write error reported" if timeline_write_error else "timeline missing")
+            )
+            output_payload["ok"] = False
+            output_payload["verdict"] = "ERROR"
+            output_payload["note"] = f"rerun failed to produce a valid timeline ({reason})"
+            if args.json:
+                print(json.dumps(output_payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR rerun failed to produce a valid timeline ({reason})")
+            return 1
 
     if args.compare_original is not None:
         if rerun_timeline_path is None or not rerun_timeline_path.is_file():
@@ -568,7 +733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             comp = compare_timelines_with_checks(
                 args.compare_original,
                 rerun_timeline_path,
-                required=args.require_var,
+                required=effective_required,
                 check_at_ms=args.check_at_ms if args.check_at_ms else None,
                 from_ms=args.from_ms,
                 to_ms=args.to_ms,
@@ -601,12 +766,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if comp["ok"] else 1
 
     # Rerun-only mode (no --compare-original): verify observations if requested, then return verdict.
-    if args.require_var or args.require_active_var or min_samples or expectations:
+    if effective_required:
         try:
             with Timeline.load(rerun_timeline_path) as tl:
                 obs = verify_timeline_observations(
                     tl,
-                    args.require_var,
+                    effective_required,
                     check_at_ms=args.check_at_ms if args.check_at_ms else None,
                     from_ms=args.from_ms,
                     to_ms=args.to_ms,
@@ -621,6 +786,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not obs["observable"]:
             verdict = "INCONCLUSIVE"
             ok = False
+        elif derived_rerun_result == "error":
+            verdict = "ERROR"
+            ok = False
         elif rerun_ok and obs["expectations_met"]:
             verdict = "PASS"
             ok = True
@@ -628,8 +796,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             verdict = "FAIL"
             ok = False
     else:
-        ok = bool(rerun_ok)
-        verdict = "PASS" if ok else "FAIL"
+        if rerun_ok:
+            ok = True
+            verdict = "PASS"
+        elif derived_rerun_result == "error":
+            ok = False
+            verdict = "ERROR"
+        else:
+            ok = False
+            verdict = "FAIL"
 
     output_payload["ok"] = ok
     output_payload["verdict"] = verdict
