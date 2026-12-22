@@ -768,6 +768,67 @@ class PackageVerifyChecksTest(unittest.TestCase):
                 finally:
                     step.close()
 
+    def test_sanitized_child_env_strips_python_and_uv_vars_without_mutating_caller(self) -> None:
+        import os
+
+        sample_env = {
+            "PATH": "/usr/bin",
+            "PYTHONUTF8": "1",
+            "PythonPath": "/old/path",
+            "PythonHome": "/bogus/pyhome",
+            "__pyvenv_launcher__": "/bogus/launcher",
+            "Virtual_Env": "/bogus/venv",
+            "uv_python": "3.99",
+            "Uv_Python_Preference": "only-system",
+            "uv_no_managed_python": "1",
+        }
+        snapshot = dict(sample_env)
+        os_snapshot = dict(os.environ)
+
+        # Windows (mocked os.name == 'nt'): case-insensitive stripping and override deduplication.
+        with mock.patch.object(pkg_verify.os, "name", "nt"):
+            py_only = pkg_verify.sanitized_child_env(sample_env, isolate_uv=False)
+            self.assertNotIn("PythonHome", py_only)
+            self.assertNotIn("__pyvenv_launcher__", py_only)
+            self.assertEqual(py_only["Virtual_Env"], "/bogus/venv")
+            self.assertEqual(py_only["uv_python"], "3.99")
+            self.assertEqual(py_only["PYTHONUTF8"], "1")
+            self.assertEqual(py_only["PythonPath"], "/old/path")
+
+            uv_env = pkg_verify.sanitized_child_env(
+                sample_env, isolate_uv=True, overrides={"PYTHONPATH": r"C:\tools\python"}
+            )
+            for forbidden in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+                self.assertFalse(any(k.upper() == forbidden for k in uv_env), (forbidden, uv_env))
+            self.assertEqual(uv_env["PYTHONUTF8"], "1")
+            self.assertEqual(uv_env["PYTHONPATH"], r"C:\tools\python")
+            self.assertNotIn("PythonPath", uv_env)
+
+        # POSIX (mocked os.name == 'posix'): exact-case stripping only.
+        posix_env = {
+            "PATH": "/usr/bin",
+            "PYTHONUTF8": "1",
+            "PYTHONPATH": "/keep/me",
+            "PYTHONHOME": "/bogus/pyhome",
+            "__PYVENV_LAUNCHER__": "/bogus/launcher",
+            "VIRTUAL_ENV": "/bogus/venv",
+            "UV_PYTHON": "3.99",
+            "UV_PYTHON_PREFERENCE": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+            "PythonHome": "/preserve-mixed-case-on-posix",
+        }
+        with mock.patch.object(pkg_verify.os, "name", "posix"):
+            uv_posix = pkg_verify.sanitized_child_env(posix_env, isolate_uv=True)
+            for forbidden in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+                self.assertNotIn(forbidden, uv_posix)
+            self.assertEqual(uv_posix["PythonHome"], "/preserve-mixed-case-on-posix")
+            self.assertEqual(uv_posix["PYTHONPATH"], "/keep/me")
+            self.assertEqual(uv_posix["PYTHONUTF8"], "1")
+
+        # Neither input dict nor os.environ is mutated.
+        self.assertEqual(sample_env, snapshot)
+        self.assertEqual(dict(os.environ), os_snapshot)
+
 
 class PackageModularizationTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1260,8 +1321,12 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows .cmd wrapper execution")
     def test_windows_control_and_gui_cmd_wrappers_end_to_end(self) -> None:
         import json
+        import ntpath
         import os
         import shutil
+
+        def win_path(p: Path | str) -> str:
+            return ntpath.normpath(str(p))
 
         tools, tl_file = self._stage_tools()
         ctrl_cmd = tools / "bin" / "vehicle-sil-control.cmd"
@@ -1281,42 +1346,45 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
         uv_env_log = self.dir / "uv_env.json"
         fake_uv_dir = self.dir / "fake_uv"
         fake_uv_dir.mkdir()
-        # Fake uv records env vars and delegates `... python <args>` to sys.executable.
+        # Fake uv records env vars and delegates `... python <args>` to the non-shim base Python
+        # (uv's own Windows trampoline shim injects PYTHONHOME on launch, which would mask what uv.cmd saw).
+        base_exe_raw = getattr(sys, "_base_executable", None) or sys.executable
+        helper_py = win_path(base_exe_raw if Path(base_exe_raw).is_file() else sys.executable)
         uv_helper = fake_uv_dir / "uv_helper.py"
         uv_helper.write_text(
             "import json, os, subprocess, sys\n"
             "args = sys.argv[1:]\n"
             "idx = args.index('python')\n"
-            f"open({str(uv_env_log)!r}, 'w', encoding='utf-8').write(json.dumps({{k: os.environ.get(k) for k in ("
+            f"open({win_path(uv_env_log)!r}, 'w', encoding='utf-8').write(json.dumps({{k: os.environ.get(k) for k in ("
             "'PYTHONHOME', '__PYVENV_LAUNCHER__', 'VIRTUAL_ENV', 'UV_PYTHON', 'UV_PYTHON_PREFERENCE', "
             "'UV_NO_MANAGED_PYTHON', 'PYTHONPATH', 'PYTHONUTF8')}))\n"
-            f"raise SystemExit(subprocess.call([{sys.executable!r}, *args[idx + 1:]]))\n",
+            f"raise SystemExit(subprocess.call([{helper_py!r}, *args[idx + 1:]]))\n",
             encoding="utf-8",
         )
         (fake_uv_dir / "uv.cmd").write_text(
-            f'@echo off\r\n"{sys.executable}" -S -P "{uv_helper}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+            f'@echo off\r\n"{helper_py}" -S -P "{win_path(uv_helper)}" %*\r\nexit /b %ERRORLEVEL%\r\n',
             encoding="ascii",
             newline="",
         )
 
         polluted = {
-            "PYTHONHOME": str(self.dir / "bogus-pyhome"),
-            "__PYVENV_LAUNCHER__": str(self.dir / "bogus-launcher"),
-            "VIRTUAL_ENV": str(self.dir / "bogus-venv"),
+            "PYTHONHOME": win_path(self.dir / "bogus-pyhome"),
+            "__PYVENV_LAUNCHER__": win_path(self.dir / "bogus-launcher"),
+            "VIRTUAL_ENV": win_path(self.dir / "bogus-venv"),
             "UV_PYTHON": "3.99",
             "UV_PYTHON_PREFERENCE": "only-system",
             "UV_NO_MANAGED_PYTHON": "1",
             "PYTHONUTF8": "1",
         }
         env_store_uv = dict(
-            self._base_clean_env(os.pathsep.join([str(fake_store), win_base, str(fake_uv_dir)])),
+            self._base_clean_env(os.pathsep.join([win_path(fake_store), win_base, win_path(fake_uv_dir)])),
             **polluted,
         )
         for args in (["--help"], ["timeline", "--help"]):
-            p = subprocess.run([str(ctrl_cmd), *args], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
+            p = subprocess.run([win_path(ctrl_cmd), *args], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, (args, p.stdout, p.stderr))
         p_sum = subprocess.run(
-            [str(ctrl_cmd), "timeline", "summary", str(tl_file), "--json"],
+            [win_path(ctrl_cmd), "timeline", "summary", win_path(tl_file), "--json"],
             cwd=self.dir, env=env_store_uv, capture_output=True, text=True,
         )
         self.assertEqual(p_sum.returncode, 0, (p_sum.stdout, p_sum.stderr))
@@ -1327,17 +1395,23 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
         for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
             self.assertIsNone(seen_uv_env[stripped], stripped)
         self.assertEqual(seen_uv_env["PYTHONUTF8"], "1")
-        self.assertIn(str(tools / "python"), seen_uv_env["PYTHONPATH"] or "")
+        expected_py_dir = ntpath.normcase(win_path(tools / "python"))
+        actual_py_paths = [
+            ntpath.normcase(win_path(entry))
+            for entry in (seen_uv_env["PYTHONPATH"] or "").split(";")
+            if entry
+        ]
+        self.assertIn(expected_py_dir, actual_py_paths, seen_uv_env["PYTHONPATH"])
 
         # 2. Real uv managed Python check when uv is installed on the host.
         real_uv = shutil.which("uv")
         if real_uv:
             env_real_uv = dict(
-                self._base_clean_env(os.pathsep.join([str(fake_store), win_base, str(Path(real_uv).parent)])),
+                self._base_clean_env(os.pathsep.join([win_path(fake_store), win_base, win_path(Path(real_uv).parent)])),
                 **polluted,
             )
             p_real = subprocess.run(
-                [str(ctrl_cmd), "timeline", "summary", str(tl_file), "--json"],
+                [win_path(ctrl_cmd), "timeline", "summary", win_path(tl_file), "--json"],
                 cwd=self.dir, env=env_real_uv, capture_output=True, text=True,
             )
             self.assertEqual(p_real.returncode, 0, (p_real.stdout, p_real.stderr))
@@ -1345,18 +1419,18 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
 
         # 3. Neither Python nor uv -> exit 2 with clear install guidance (never 9009).
         env_none = self._base_clean_env(win_base)
-        p_none = subprocess.run([str(ctrl_cmd), "--help"], cwd=self.dir, env=env_none, capture_output=True, text=True)
+        p_none = subprocess.run([win_path(ctrl_cmd), "--help"], cwd=self.dir, env=env_none, capture_output=True, text=True)
         self.assertEqual(p_none.returncode, 2, (p_none.stdout, p_none.stderr))
         self.assertIn("install uv", p_none.stderr.lower())
 
         # 4. Explicit VEHICLE_SIL_PYTHON respected (including its PYTHONHOME); broken explicit fails without fallback.
-        env_exp_bad = dict(env_store_uv, VEHICLE_SIL_PYTHON=str(self.dir / "missing-python.exe"))
-        p_exp_bad = subprocess.run([str(ctrl_cmd), "timeline", "--help"], cwd=self.dir, env=env_exp_bad, capture_output=True, text=True)
+        env_exp_bad = dict(env_store_uv, VEHICLE_SIL_PYTHON=win_path(self.dir / "missing-python.exe"))
+        p_exp_bad = subprocess.run([win_path(ctrl_cmd), "timeline", "--help"], cwd=self.dir, env=env_exp_bad, capture_output=True, text=True)
         self.assertEqual(p_exp_bad.returncode, 2)
         self.assertIn("VEHICLE_SIL_PYTHON", p_exp_bad.stderr)
 
-        env_exp_bad_home = dict(env_store_uv, VEHICLE_SIL_PYTHON=sys.executable, PYTHONHOME=str(self.dir / "bogus-pyhome"))
-        p_exp_home = subprocess.run([str(ctrl_cmd), "timeline", "--help"], cwd=self.dir, env=env_exp_bad_home, capture_output=True, text=True)
+        env_exp_bad_home = dict(env_store_uv, VEHICLE_SIL_PYTHON=win_path(sys.executable), PYTHONHOME=win_path(self.dir / "bogus-pyhome"))
+        p_exp_home = subprocess.run([win_path(ctrl_cmd), "timeline", "--help"], cwd=self.dir, env=env_exp_bad_home, capture_output=True, text=True)
         self.assertEqual(p_exp_home.returncode, 2)
         self.assertIn("VEHICLE_SIL_PYTHON", p_exp_home.stderr)
 
@@ -1364,12 +1438,12 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
         spy_log = self.dir / "spy_calls.txt"
         spy_py = self.dir / "spy_python.cmd"
         spy_py.write_text(
-            f'@echo off\r\necho CALL %*>> "{spy_log}"\r\n"{sys.executable}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+            f'@echo off\r\necho CALL %*>> "{win_path(spy_log)}"\r\n"{win_path(sys.executable)}" %*\r\nexit /b %ERRORLEVEL%\r\n',
             encoding="ascii", newline="",
         )
-        env_spy = dict(env_store_uv, VEHICLE_SIL_PYTHON=str(spy_py))
+        env_spy = dict(env_store_uv, VEHICLE_SIL_PYTHON=win_path(spy_py))
         env_spy.pop("PYTHONHOME", None)
-        p_bad_cli = subprocess.run([str(ctrl_cmd), "timeline", "--bogus-flag"], cwd=self.dir, env=env_spy, capture_output=True, text=True)
+        p_bad_cli = subprocess.run([win_path(ctrl_cmd), "timeline", "--bogus-flag"], cwd=self.dir, env=env_spy, capture_output=True, text=True)
         self.assertEqual(p_bad_cli.returncode, 2)
         self.assertIn("error:", p_bad_cli.stderr)
         m_calls = [line for line in spy_log.read_text(encoding="utf-8").splitlines() if "-m vehicle_sil_control" in line]
@@ -1381,9 +1455,9 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
         # Under a Python with no PyYAML (e.g., base CPython without site-packages), migrate-check exits 2 with setup hint.
         base_py = Path(sys.base_prefix) / "python.exe"
         if base_py.is_file():
-            env_base_py = dict(self._base_clean_env(os.pathsep.join([str(base_py.parent), win_base])), **polluted)
+            env_base_py = dict(self._base_clean_env(os.pathsep.join([win_path(base_py.parent), win_base])), **polluted)
             p_no_yaml = subprocess.run(
-                [str(ctrl_cmd), "migrate-check", "--json", str(sample_yaml)],
+                [win_path(ctrl_cmd), "migrate-check", "--json", win_path(sample_yaml)],
                 cwd=self.dir, env=env_base_py, capture_output=True, text=True,
             )
             if p_no_yaml.returncode != 0:
@@ -1392,11 +1466,11 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
         # When PyYAML is installed in the current interpreter (e.g. project .venv), full path imports real PyYAML under polluted PYTHONHOME.
         if importlib.util.find_spec("yaml") is not None:
             env_with_yaml = dict(
-                self._base_clean_env(os.pathsep.join([str(Path(sys.executable).parent), win_base])),
+                self._base_clean_env(os.pathsep.join([win_path(Path(sys.executable).parent), win_base])),
                 **polluted,
             )
             p_with_yaml = subprocess.run(
-                [str(ctrl_cmd), "migrate-check", "--json", str(sample_yaml)],
+                [win_path(ctrl_cmd), "migrate-check", "--json", win_path(sample_yaml)],
                 cwd=self.dir, env=env_with_yaml, capture_output=True, text=True,
             )
             self.assertEqual(p_with_yaml.returncode, 0, (p_with_yaml.stdout, p_with_yaml.stderr))
@@ -1412,7 +1486,7 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
             "'UV_NO_MANAGED_PYTHON', 'PYTHONUTF8', 'PYTHONPATH')}))\n",
             encoding="utf-8",
         )
-        p_gui = subprocess.run([str(gui_cmd)], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
+        p_gui = subprocess.run([win_path(gui_cmd)], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
         self.assertEqual(p_gui.returncode, 0, (p_gui.stdout, p_gui.stderr))
         gui_child_env = json.loads(p_gui.stdout)
         for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
@@ -1422,10 +1496,10 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
         # 8. Caller batch environment is unchanged (setlocal scoping).
         caller = self.dir / "caller.cmd"
         caller.write_text(
-            f'@echo off\r\nset "PYTHONHOME=KEEP_ME"\r\ncall "{gui_cmd}" >nul\r\necho AFTER=%PYTHONHOME%\r\n',
+            f'@echo off\r\nset "PYTHONHOME=KEEP_ME"\r\ncall "{win_path(gui_cmd)}" >nul\r\necho AFTER=%PYTHONHOME%\r\n',
             encoding="ascii", newline="",
         )
-        p_caller = subprocess.run([str(caller)], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
+        p_caller = subprocess.run([win_path(caller)], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
         self.assertEqual(p_caller.returncode, 0, (p_caller.stdout, p_caller.stderr))
         self.assertIn("AFTER=KEEP_ME", p_caller.stdout)
 

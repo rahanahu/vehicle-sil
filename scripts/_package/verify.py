@@ -24,6 +24,40 @@ from pathlib import Path
 from . import common, tools as pkg_tools, version as pkg_version
 from .common import Step, StepFailed, Usage
 
+_PYTHON_CHILD_STRIP_VARS = frozenset({"PYTHONHOME", "__PYVENV_LAUNCHER__"})
+_UV_CHILD_STRIP_VARS = _PYTHON_CHILD_STRIP_VARS | frozenset({
+    "VIRTUAL_ENV",
+    "UV_PYTHON",
+    "UV_PYTHON_PREFERENCE",
+    "UV_NO_MANAGED_PYTHON",
+})
+
+
+def sanitized_child_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    isolate_uv: bool = False,
+    overrides: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a copy of *base_env* (default: os.environ) with conflicting Python/uv vars removed.
+
+    Strips PYTHONHOME and __PYVENV_LAUNCHER__ (plus VIRTUAL_ENV, UV_PYTHON, UV_PYTHON_PREFERENCE,
+    and UV_NO_MANAGED_PYTHON when isolate_uv=True) case-insensitively on Windows and exact-case on
+    POSIX, without mutating os.environ or stripping PYTHONPATH / PYTHONUTF8.
+    """
+    src = os.environ if base_env is None else base_env
+    strip = _UV_CHILD_STRIP_VARS if isolate_uv else _PYTHON_CHILD_STRIP_VARS
+    if os.name == "nt":
+        out = {k: v for k, v in src.items() if k.upper() not in strip}
+    else:
+        out = {k: v for k, v in src.items() if k not in strip}
+    if overrides:
+        if os.name == "nt":
+            override_upper = {k.upper() for k in overrides}
+            out = {k: v for k, v in out.items() if k.upper() not in override_upper}
+        out.update(overrides)
+    return out
+
 
 def check_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     """Runs the Ethernet bridge as a user's computer does, with a PATH of the system's directories only and maybe
@@ -973,10 +1007,11 @@ def verify_command(args: argparse.Namespace) -> int:
         # The launcher's control server through gRPC, with the archive's Python client and control-only requirements:
         # its release check, one write before the start, a step, a read
         # (examples/launch_control/write_before_start.py on the template's ECUs).
+        uv_control_env = sanitized_child_env(isolate_uv=True, overrides={"PYTHONPATH": str(tools / "python")})
         s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *common.UV_MANAGED, "--python", common.python_versions(),
                "--with-requirements", tools / "python" / "requirements-control.txt", "python", "-P",
                common.ROOT / "examples" / "launch_control" / "write_before_start.py", "--launch", launch, "simulation.yaml"],
-              cwd=project, env=env, timeout=600)
+              cwd=project, env=uv_control_env, timeout=600)
         s.notes.append("stdlib-only python -S ok; run --control (requirements-control.txt): written before the start, stepped, read back")
 
     def gui(s: Step) -> None:
