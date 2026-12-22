@@ -107,13 +107,13 @@ bus_vars = [v for v in res.variables(include_builtin=True) if v.get("builtin")]
 - **`scenario.steps[].failure`**: `--timeline` なしでも失敗ステップに付与されます。`at_ms`、`code`、`conditions[]`（`variable`、`expected`、`actual`、`sample_ms`、任意の `compared`）、`writes[]`（`variable`、`at_ms`、`value`、`applied`、`reason`）を含みます。
 - **`scenario.steps[].can_evidence`**: `--timeline` なしでも結果が決まった `expect_can` 手順（`passed` と `failed`）に付与されます（失敗した `expect_can` 手順では `failure.conditions` が空で、CAN の詳細は `can_evidence` と `message` に入ります）。`matched_count`（`0` = 対象未到着、`> 0` = 到着したが信号値不一致）と `signals[]` を確認し、`--record-can` 有効時は `first_seq`（`timeline j1939 <file> --detail <first_seq>`）または `seq`（`timeline can <file> --after-seq <seq-1> --limit 1`）から該当 `.canlog` 行へ直接進めます（[CAN・J1939 のアサーション](scenario.md#canj1939-のアサーションcodecsexpect_can)、[CAN・J1939 アサーションの証拠](timeline.md#canj1939-アサーションの証拠stepscan_evidence)）。
 - **`end_detail`**: 異常終了時のみ付与されます（`failed_participant`、`failure_reason`、`timed_out`、`timeout_ms`。`timeout_ms` は `timed_out` が `true` のときのみ非 null）。
-- **`runs[].rerun_args` と `runs[].rerun_command`**（`test --json`）: 失敗した run にだけ付与され、その 1 件を単独再現できます。
+- **`runs[].rerun_args` と `runs[].rerun_command`**（`test --json`）: 失敗した run にだけ付与され、その 1 件を単独再現できます。プログラムからの呼び出し（特に Windows）では `rerun_args` を直接渡し（`subprocess.run([launcher, *args], shell=False)`）、相対パス解決のため元の作業ディレクトリを維持し、出力先は新しいディレクトリに分けます。`rerun_command` は POSIX シェル表示専用です（Windows の cmd / PowerShell へのコピペは非対応）。
 
 ### 2. 失敗ケースだけのタイムライン記録
 
-`failure` と `end_detail` だけでは足りない場合、失敗したケース**だけ**を対象に `--timeline`（必要に応じて `--record-events`、`--record-can`、必要な追加信号の `--record <P.var>`、`--record-after-fail-ms`）を付けて再実行し、結果 JSON と stderr を別ファイルへ保存します（`> rerun.json 2> rerun.stderr.log`）。
+`failure` と `end_detail` だけでは足りない場合、元の結果や記録を上書きしない新しい出力ディレクトリを指定して、失敗したケース**だけ**を対象に `--timeline`（必要に応じて `--record-events`、`--record-can`、必要な追加信号の `--record <P.var>`、`--record-after-fail-ms`）を付けて再実行し、結果 JSON と stderr を別ファイルへ保存します（`> rerun.json 2> rerun.stderr.log`）。
 
-`rerun_args` からコマンドを組み立てるときは、追加フラグを末尾ではなく **`"run"` の直後**（または `"--"` の前）に挿入します。`-` で始まる設定ファイル名では `rerun_args` の末尾が `["--", "<config>"]` になるためです。
+`rerun_args` は `-` で始まる相対パス設定ファイルだけに `./` を付け、末尾の `["--", "<config>"]` なしで `"run"` の直後に配置します（`--` で始まるオプション値は `--key=value` を維持）。新しいレポートでは追加フラグを末尾にも置けますが、**`"run"` の直後**に挿入すれば旧形式 `["--", "<config>"]` のレポートとも互換です（[examples/launch_control/rerun_and_compare.py](../../examples/launch_control/rerun_and_compare.py)）。
 
 ```sh
 vehicle_sil_launch run --timeline fail.timeline.json --record-events --record-can \

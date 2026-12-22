@@ -271,6 +271,16 @@ Each entry in `findings[]` includes `severity`, `code`, `file`, `line`, and a fi
 
 When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect `failure` / `can_evidence` / `end_detail` / `rerun_args` and jump to the exact `timeline j1939` / `timeline can` rows instead of guessing or dumping raw files.
 
+### Reruns, continuous batches, and comparisons
+
+- **Rerun cleanly**: Save the original scenario/config, variant, effective arguments, and external dependencies. Rerun a selected failure in a **new Run** with a **new output directory** (never overwrite originals). Use `rerun_args` directly (`shell=False`) from the original working directory; `rerun_command` is POSIX display only.
+- **Continuous batch runs**: Continue after a normal `FAIL` only after confirmed cleanup and readiness (`launcher_state == "ready"`). Never carry an unconfirmed resource into the next case, never treat an unknown outcome as success, and exit non-zero on failure/error/inconclusive/unstarted. Reusing one surviving Run after scenario end and exclusive-control release differs from a new Run: prior writes may arrive late and an earlier `FAIL` stays on the Run even if a later scenario passes.
+- **Reading comparisons**: `timeline diff` exit code `0` means comparison completed (not PASS), and `diff.identical == true` means compared targets matched (not PASS, not samples at every timestamp, not proof of a common root cause). Verify both run outcomes, required variables, recording interval, missing/dropped data, expected sample counts (when required), `active` availability only where required, and independently expected observations; missing required observations mean `INCONCLUSIVE`. `sampled` series use change-point compression even with `samples="every_step"` — use validated `Sample`, scenario decision evidence (`sample_ms`), or independent ECU logs for exact counts/timestamps.
+- **Public examples & dependencies**: Offline JSON timelines and `Serve`/`Launch` wrappers run under `python -S` (stdlib-only); gRPC loads only on `control()`, and the native CAN library loads lazily for `.canlog`.
+  - `examples/launch_control/continuous_cases.py` (`python -S` safe)
+  - `examples/launch_control/rerun_and_compare.py` (`python -S` safe)
+  - `examples/launch_control/parallel_and_control.py` (needs `--control` + gRPC stubs)
+
 ## 5. Common pitfalls
 
 - **YAML 1.2 Core scalar & syntax rules**: Owned YAML files require `vehicle_sil_simulation: 3`, `vehicle_sil_scenario: 2`, `vehicle_sil_scenario_template: 2`, and `vehicle_sil_codec: 1`. Quote strings that look like numbers, booleans, or null (`"010"`, `"true"`, `"null"`). `on`/`off`/`yes`/`no` are always strings (`true`/`false` are booleans). Integers accept decimal without leading zeros (`10`, `+5`) and lowercase `0x` hex (`0x1F`) only—quoting `"0x1F"` makes it a string error, and `010`, `0o10`, `0b1010`, `1_000`, `0X1F`, signed hex (`-0x10`), `.nan`/`.inf`, anchors/aliases/`<<` merge, explicit tags, duplicate keys, raw tabs, and multi-document YAML are rejected (`yaml-number-spelling`, `yaml-duplicate-key`, `yaml-syntax`). Real values, times, and tolerances must be decimal (`1.0`/`1e3` are rejected in integer fields).

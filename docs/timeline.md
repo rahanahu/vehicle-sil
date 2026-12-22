@@ -59,6 +59,11 @@ export PYTHONPATH="$PWD/tools/vehicle-sil-tools-<version>-linux-x86_64/python${P
 python3 -S -m vehicle_sil_control timeline summary throttle_step.timeline.json --json
 ```
 
+- **Reading comparison results (`diff` / `timeline diff`) and default wall-clock exclusion:**
+  - `is_wall_clock_variable()` (Python) and `isWallClockVariable()` (TypeScript) share the exact same participant-prefix contract: internal spaces are allowed (for example `"Engine ECU"`), leading/trailing whitespace on non-empty names is **not** trimmed, and empty, whitespace-only (Unicode `White_Space` + BOM `U+FEFF`), ASCII C0 (`< 0x20`), DEL (`0x7F`), lone surrogates (`0xD800..0xDFFF`), leading `-`, and reserved `SimulationController` prefixes are rejected (returning `false`). Only `peer.speed` and `peer.app_time_max_us` match; deterministic built-ins (`ecu.connected`, `peer.steps`, `j1939.*`) are kept.
+  - CLI `timeline diff` exit code `0` means the comparison **completed**, not that either run passed (the exit code is intentionally unchanged). `diff.identical == true` means the compared targets matched — not that either run passed, not that physical samples exist at every timestamp, and not proof of a common root cause.
+  - Before accepting `PASS`, verify **both** run outcomes, pre-declared required variables, recording interval, missing/dropped data, expected total sample counts (when required), `active` availability **only** for series requiring it, and independently expected observations. Missing required diagnostic observations mean `INCONCLUSIVE`, not `PASS`. See [examples/launch_control/rerun_and_compare.py](../examples/launch_control/rerun_and_compare.py).
+
 ## File format
 
 All times are virtual time in ms, and can be fractional. A variable is always referred to by the string `"<participant>.<name>"`.
@@ -248,7 +253,7 @@ On a decided `expect_can` step (both `passed` and `failed`; omitted on all other
 | `source` | Contents | `encoding` |
 |---|---|---|
 | `written` | Every write that the scenario sent. A point is `[time, value]`, where the time is when the write takes effect. **These are the values sent; they did not necessarily reach the ECU** (see `not_applied_from` below) | `all` |
-| `sampled` | The sample values seen during the run, for variables that conditions read or that were requested with `--record` / `"record"` | `changes`: only samples whose value changed become points. `samples` (the number of samples seen), `first_ms` and `last_ms` (the times of the first and the last sample) are kept beside the points. They are `null` in a `written` series |
+| `sampled` | The sample values seen during the run, for variables that conditions read or that were requested with `--record` / `"record"` | `changes`: only samples whose value changed become points (even with `samples="every_step"`). Valid zero-change zero-order-hold intervals are expected; do **not** infer interval sample counts from `points` / `window.total` or whole-run `samples`. Use validated `Sample`, scenario decision evidence (`sample_ms`), or independent ECU logs for exact timestamps/counts. `samples` (the number of samples seen), `first_ms` and `last_ms` (the times of the first and the last sample) are kept beside the points. They are `null` in a `written` series |
 
 - `columns` names the columns of a point: `["at_ms", "value"]`. **The `written` series of an input on which the scenario places a `dither` has 3 columns**: `["at_ms", "value", "base"]`. The third column, `base`, is the value before the dither is added and the type rounding is applied: the value of a `set`, or the value of a `ramp` or `wave` at that time (see "Overlaying a dither" in [scenario.md](scenario.md#overlaying-a-dither-dither)). A series has 3 columns when the text of the scenario places a dither on that input (a declaration in `inputs`, or a `dither` step with a waveform that runs in the variant). Then every point has 3 columns, also before the dither is placed and after it is removed, whether or not the run reached that step (the number of columns does not change with the controller's time step). A reader takes the columns by the names in `columns`.
 
@@ -557,7 +562,10 @@ When a series, the ECU event buffer, or the CAN frame buffer has too many entrie
 |---|---|
 | [simulation-run.md](simulation-run.md) | Running simulations (`run`, `test`, `serve`), CLI output, and `--control-metrics` |
 | [scenario.md](scenario.md) | Scenario YAML format, waveforms, dithers, variants, and step results |
-| [Analyze timelines offline (`Timeline`)](control-api.md#analyze-timelines-offline-timeline) | Offline `Timeline` and `diff_timelines` API (zero gRPC; binary `.canlog` uses `vehicle_sil_can_log_c`) |
+| [Analyze timelines offline (`Timeline`)](control-api.md#analyze-timelines-offline-timeline) | Offline `Timeline` and `diff_timelines` API (`python -S` stdlib-only for JSON-only timelines; zero gRPC; lazy `vehicle_sil_can_log_c` for binary `.canlog`) |
+| [examples/launch_control/rerun_and_compare.py](../examples/launch_control/rerun_and_compare.py) | Single failed-case rerun from `test --json` and R05 comparison / observation-signature checks (`python -S` safe) |
+| [examples/launch_control/continuous_cases.py](../examples/launch_control/continuous_cases.py) | Resident `Serve` batch test runner with confirmed cleanup/readiness gating and CI-safe exit codes (`python -S` safe) |
+| [examples/launch_control/parallel_and_control.py](../examples/launch_control/parallel_and_control.py) | Fixed-time `parallel` scenarios (static + dynamic) combined with `Launch` + `Control` (`sample`, `step_until`) |
 | [Logic analyzer](gui.md#logic-analyzer) | Viewing scenario and recorded timelines in the browser GUI |
 | [simulation-events.md](simulation-events.md) | NDJSON events (`serve`) and launcher `features` names |
 | [external-api.md](external-api.md) | Index of schemas (`schema/timeline.schema.json`) and external integrations |
