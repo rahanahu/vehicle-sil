@@ -2794,6 +2794,86 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       expect(filled[0]?.ok).toBe(true);
       rig.http.verify();
     });
+
+    it('reads sweepOptions.intent.start_paused once across multiple cases and rejects invalid base start_paused even with case override or empty cases (U09)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      // 1a. Self-deleting / invocation-counted getter on sweepOptions.intent.start_paused across 2 cases:
+      //     read exactly once at sweep() entry, and both cases receive start_paused: true.
+      let baseReads = 0;
+      const baseSelfDel: Record<string, unknown> = {};
+      Object.defineProperty(baseSelfDel, 'start_paused', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          baseReads += 1;
+          delete baseSelfDel['start_paused'];
+          return true;
+        },
+      });
+      const multiP = rig.front.sweep([{ name: 'c1' }, { name: 'c2' }], {
+        file: 'sim.yaml',
+        intent: baseSelfDel,
+      });
+      await rig.turn();
+      const req1 = rig.http.expectOne('api/run');
+      expect((req1.request.body as Record<string, unknown>)['start_paused']).toBe(true);
+      req1.flush({ instance: 'x', run_id: '31' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 31) });
+      await rig.deliver(endSession(31, true));
+
+      await rig.turn();
+      const req2 = rig.http.expectOne('api/run');
+      expect((req2.request.body as Record<string, unknown>)['start_paused']).toBe(true);
+      req2.flush({ instance: 'x', run_id: '32' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 32) });
+      await rig.deliver(endSession(32, true));
+
+      const multiRes = await multiP;
+      expect(baseReads).toBe(1);
+      expect(multiRes.map((r) => ({ name: r.name, ok: r.ok }))).toEqual([
+        { name: 'c1', ok: true },
+        { name: 'c2', ok: true },
+      ]);
+
+      // 1b. Invalid sweepOptions.intent.start_paused with valid case override rejects up front (0 POST api/run).
+      await expect(
+        rig.front.sweep([{ name: 'override-ok', intent: { start_paused: true } }], {
+          file: 'sim.yaml',
+          intent: { start_paused: 'false' as unknown as boolean },
+        }),
+      ).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: 'start_paused must be a boolean',
+        outcome: 'refused',
+      });
+      await expect(
+        rig.front.sweep([{ name: 'override-ok', intent: { start_paused: true } }], {
+          file: 'sim.yaml',
+          continueOnError: true,
+          intent: { start_paused: null as unknown as boolean },
+        }),
+      ).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: 'start_paused must be a boolean',
+        outcome: 'refused',
+      });
+
+      // 1c. Invalid sweepOptions.intent.start_paused with empty cases: [] still rejects up front.
+      await expect(
+        rig.front.sweep([], {
+          file: 'sim.yaml',
+          intent: { start_paused: 'false' as unknown as boolean },
+        }),
+      ).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: 'start_paused must be a boolean',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/run');
+      rig.http.verify();
+    });
   });
 
   describe('role: bridge outside surfacing', () => {

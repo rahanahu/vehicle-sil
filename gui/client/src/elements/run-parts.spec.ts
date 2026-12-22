@@ -2146,7 +2146,17 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     front.cells.controls.patch({ start: ok(), stop: ok() });
 
     const run = document.createElement('vsil-run-controls');
+    // Pre-mount: start-paused="false" is present on the element; JS startPaused = true must overwrite it to "".
     run.setAttribute('start-paused', 'false');
+    expect(run.getAttribute('start-paused')).toBe('false');
+    expect(run.startPaused).toBe(false);
+    run.startPaused = true;
+    expect(run.getAttribute('start-paused')).toBe('');
+    expect(run.startPaused).toBe(true);
+
+    // Mount with start-paused="false" so initial draft state starts disabled.
+    run.setAttribute('start-paused', 'false');
+    expect(run.getAttribute('start-paused')).toBe('false');
     run.client = front;
     const draft = scope(front).draft;
     run.draft = draft;
@@ -2161,6 +2171,23 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     expect(run.startPaused).toBe(true);
     expect(run.getAttribute('start-paused')).toBe('');
     expect(draft.get().selection.start_paused).toBe(true);
+
+    // Connected post-mount with start-paused="false" still present on the element (retained while intent locks the option on):
+    // JS startPaused = true must still overwrite "false" -> "" and update draft.selection.start_paused to true.
+    run.intent = { start_paused: true };
+    await settle();
+    run.setAttribute('start-paused', 'false');
+    expect(run.isConnected).toBe(true);
+    expect(run.getAttribute('start-paused')).toBe('false');
+    expect(run.startPaused).toBe(false);
+    expect(draft.get().selection.start_paused).toBe(false);
+    run.startPaused = true;
+    await settle();
+    expect(run.getAttribute('start-paused')).toBe('');
+    expect(run.startPaused).toBe(true);
+    expect(draft.get().selection.start_paused).toBe(true);
+    run.intent = null;
+    await settle();
 
     // JS property rejects non-boolean values without mutating attribute or draft.
     for (const bad of ['false', 'true', null, 0, 1, [], {}]) {

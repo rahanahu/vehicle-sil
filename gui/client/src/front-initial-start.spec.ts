@@ -1,7 +1,11 @@
+import { BATCH_MS } from './connection';
+import { connectWithTransport } from './front';
 import { createLaunchDraft } from './launch-draft';
 import { getLowClient } from './front-low';
 import { ActionError } from './front-types';
 import { HttpError } from './http';
+import { FakeHttp } from './testing/fake-http';
+import { FakeWebSockets } from './testing/fake-web-socket';
 import {
   PROTOCOL_VERSION,
   ProtocolError,
@@ -15,6 +19,7 @@ import {
 } from './protocol';
 import { httpExample } from './testing/protocol-examples';
 import {
+  ANSWER_MS,
   alreadyRunning,
   helloMsg,
   notRunning,
@@ -134,7 +139,7 @@ function timeDecisionAck(runId: string, command: 'resume' | 'step', epoch: numbe
 }
 
 describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and Step-0 boundaries', () => {
-  const { open } = useFrontHarness();
+  const { open, app, track } = useFrontHarness();
   let eventSeq = 0;
   const event = (e: Record<string, unknown>, runId: string) => ({
     type: 'event' as const,
@@ -2940,7 +2945,11 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
       },
     });
 
-    const enumPeers = (min: number | null = 0, max: number | null = 1) => [
+    const enumPeers = (
+      min: number | null = 0,
+      max: number | null = 1,
+      extraItems: readonly { name: string; value: number }[] = [],
+    ) => [
       makePeer('E', [
         makeVar('gain', { type: 'integer', min: 0, max: 100 }),
         makeVar('mode', {
@@ -2951,6 +2960,7 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
             { name: 'Off', value: 0 },
             { name: 'Auto', value: 1 },
             { name: 'Boost', value: 2 },
+            ...extraItems,
           ],
         }),
       ]),
@@ -3260,6 +3270,7 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
         min: number | null;
         max: number | null;
         code: 'out-of-range' | 'invalid-argument';
+        extraItems?: readonly { name: string; value: number }[];
       }[] = [
         { label: 'name above max (Boost)', value: 'Boost', min: 0, max: 1, code: 'out-of-range' },
         { label: 'number above max (2)', value: 2, min: 0, max: 1, code: 'out-of-range' },
@@ -3276,6 +3287,38 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
           min: 0,
           max: 1,
           code: 'invalid-argument',
+        },
+        {
+          label: 'declared fractional enum name',
+          value: 'Frac',
+          min: null,
+          max: null,
+          code: 'invalid-argument',
+          extraItems: [{ name: 'Frac', value: 1.5 }],
+        },
+        {
+          label: 'declared fractional enum number',
+          value: 1.5,
+          min: null,
+          max: null,
+          code: 'invalid-argument',
+          extraItems: [{ name: 'Frac', value: 1.5 }],
+        },
+        {
+          label: 'declared unsafe-int enum name',
+          value: 'UnsafeBig',
+          min: null,
+          max: null,
+          code: 'invalid-argument',
+          extraItems: [{ name: 'UnsafeBig', value: Number.MAX_SAFE_INTEGER + 1 }],
+        },
+        {
+          label: 'declared unsafe-int enum number',
+          value: Number.MAX_SAFE_INTEGER + 1,
+          min: null,
+          max: null,
+          code: 'invalid-argument',
+          extraItems: [{ name: 'UnsafeBig', value: Number.MAX_SAFE_INTEGER + 1 }],
         },
       ];
 
@@ -3298,11 +3341,14 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
           await rig.deliver(
             { type: 'session', session: summary({ phase: 'waiting' }, 'r-enum-bad') },
             event(holdingState(2, 1), 'r-enum-bad'),
-            makeVarsMsg('r-enum-bad', { peers: enumPeers(tc.min, tc.max) }),
+            makeVarsMsg('r-enum-bad', { peers: enumPeers(tc.min, tc.max, tc.extraItems) }),
           );
 
           const err = expectActionError(await startP);
           expect(err.code, `${tc.label} array=${asArray}`).toBe(tc.code);
+          if (tc.code === 'invalid-argument') {
+            expect(err.message, `${tc.label} array=${asArray}`).not.toContain('out of range');
+          }
           expect(err.outcome).toBe('unknown');
           expect(err.detail).toMatchObject({
             run_id: 'r-enum-bad',
@@ -3436,9 +3482,76 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
       const phases: readonly Phase[] = ['resync', 'catalog', 'write'];
       const faults: readonly Fault[] = ['abort', 'instance', 'replace', 'stop'];
 
+      const openReconnectable = async () => {
+        const fake = new FakeWebSockets();
+        const http = new FakeHttp();
+        const promise = connectWithTransport({
+          baseUrl: 'http://127.0.0.1:1/',
+          token: 'secret',
+          waitForSync: false,
+          http: http.transport,
+          socket: fake.factory,
+          answerTimeoutMs: ANSWER_MS,
+          onError: (error) => {
+            throw error;
+          },
+        });
+        http.expectOne('api/app').flush(app());
+        const front = await promise;
+        let streamSeq = 0;
+        const deliver = async (...messages: unknown[]) => {
+          const sock = fake.last();
+          for (const message of messages) {
+            if (typeof message === 'object' && message !== null && !Array.isArray(message)) {
+              const m = message as Record<string, unknown>;
+              const type = m['type'];
+              const needsSeq =
+                type === 'hello' ||
+                type === 'runtime' ||
+                type === 'allowed' ||
+                type === 'event' ||
+                type === 'synced' ||
+                type === 'session' ||
+                type === 'variables' ||
+                type === 'operation' ||
+                type === 'availability';
+              if (needsSeq && m['stream_seq'] === undefined) {
+                sock.send({ ...m, stream_seq: ++streamSeq });
+                continue;
+              }
+            }
+            sock.send(message);
+          }
+          await vi.advanceTimersByTimeAsync(BATCH_MS);
+        };
+        const socket = fake.last();
+        socket.open();
+        const rig = {
+          front,
+          http,
+          socket,
+          deliver,
+          timeBody: () =>
+            http.expectOne('api/time').request.body as { command: string; id: number },
+          turn: async () => {
+            await vi.advanceTimersByTimeAsync(0);
+          },
+          reconnect: async () => {
+            const prev = fake.last();
+            prev.close(1006, 'drop');
+            await vi.advanceTimersByTimeAsync(1000);
+            const next = fake.last();
+            expect(next).not.toBe(prev);
+            next.open();
+          },
+        };
+        track(rig);
+        return rig;
+      };
+
       for (const phase of phases) {
         for (const fault of faults) {
-          const rig = await open();
+          const rig = await openReconnectable();
           const ac = new AbortController();
           let addedAbortListeners = 0;
           let removedAbortListeners = 0;
@@ -3456,8 +3569,8 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
           if (phase === 'resync') {
             if (fault === 'instance') {
               await syncIdle(rig, 'inst-1');
-              rig.socket.fail();
-              await rig.turn();
+              await rig.reconnect();
+              expect(rig.front.status.get().link, `${phase}/${fault}`).toBe('connecting');
             }
           } else {
             await syncIdle(rig, 'inst-1');
@@ -3477,7 +3590,15 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
             if (fault === 'abort') {
               ac.abort();
             } else if (fault === 'instance') {
-              // Disconnected before sync -> refused with 0 POST api/run.
+              // Interrupt actual in-flight connecting resync with a new-instance hello.
+              await rig.deliver(
+                helloMsg({
+                  instance: 'inst-2',
+                  session: null,
+                  allowed: serverAllowed(1, startOk, notRunning),
+                }),
+                { type: 'synced', run_id: null, last_seq: null },
+              );
             } else if (fault === 'replace') {
               await rig.deliver(
                 helloMsg({
@@ -3498,6 +3619,9 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
               });
             }
             const err = expectActionError(await startP);
+            if (fault === 'instance') {
+              expect(err.code, `${phase}/${fault}`).toBe('session-changed');
+            }
             expect(err.outcome, `${phase}/${fault}`).toBe('refused');
             expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
             expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
@@ -3511,8 +3635,14 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
             if (fault === 'abort') {
               ac.abort();
             } else if (fault === 'instance') {
-              rig.socket.fail();
-              await rig.turn();
+              await rig.deliver(
+                helloMsg({
+                  instance: 'inst-2',
+                  session: null,
+                  allowed: serverAllowed(1, startOk, notRunning),
+                }),
+                { type: 'synced', run_id: null, last_seq: null },
+              );
             } else if (fault === 'replace') {
               await rig.deliver({
                 type: 'session',
@@ -3525,6 +3655,9 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
               });
             }
             const err = expectActionError(await startP);
+            if (fault === 'instance') {
+              expect(err.code, `${phase}/${fault}`).toBe('session-changed');
+            }
             expect(err.outcome, `${phase}/${fault}`).toBe('unknown');
             // 1 api/run already matched via expectOne above; 0 additional run/write/time requests.
             rig.http.expectNone('api/run');
@@ -3543,8 +3676,14 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
               ac.abort();
               writeReq.flush({ run_id: 'r-wr', operation: 8, all_queued: true });
             } else if (fault === 'instance') {
-              rig.socket.fail();
-              await rig.turn();
+              await rig.deliver(
+                helloMsg({
+                  instance: 'inst-2',
+                  session: null,
+                  allowed: serverAllowed(1, startOk, notRunning),
+                }),
+                { type: 'synced', run_id: null, last_seq: null },
+              );
               writeReq.flush({ run_id: 'r-wr', operation: 8, all_queued: true });
             } else if (fault === 'replace') {
               await rig.deliver({
@@ -3560,6 +3699,9 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
               writeReq.flush({ run_id: 'r-wr', operation: 8, all_queued: true });
             }
             const err = expectActionError(await startP);
+            if (fault === 'instance') {
+              expect(err.code, `${phase}/${fault}`).toBe('no-answer');
+            }
             expect(err.outcome, `${phase}/${fault}`).toBe('unknown');
             // 1 api/run and 1 already-sent api/write matched via expectOne above; 0 post-invalidation sends.
             rig.http.expectNone('api/run');
@@ -3568,29 +3710,27 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
           }
 
           expect(removedAbortListeners, `${phase}/${fault}`).toBe(addedAbortListeners);
-          if (fault !== 'instance') {
-            // Re-sync idle and verify lifecycle lock is released for next valid start.
-            await syncIdle(rig, 'inst-next');
-            const nextP = rig.front.run.start(
-              { start_paused: true },
-              { file: 'sim.yaml', parameters: { 'E.gain': 7 } },
-            );
-            rig.http.expectOne('api/run').flush({ instance: 'inst-next', run_id: 'r-next' });
-            await rig.deliver(
-              { type: 'session', session: summary({ phase: 'waiting' }, 'r-next') },
-              event(holdingState(10, 1), 'r-next'),
-              makeVarsMsg('r-next', { peers: enumPeers(0, 1) }),
-            );
-            await rig.turn();
-            rig.http
-              .expectOne('api/write')
-              .flush({ run_id: 'r-next', operation: 12, all_queued: true });
-            expect((await nextP).run_id).toBe('r-next');
-            if (phase === 'resync') {
-              expect(vi.getTimerCount(), `${phase}/${fault}`).toBeLessThanOrEqual(baselineTimers);
-            } else {
-              expect(vi.getTimerCount(), `${phase}/${fault}`).toBe(baselineTimers);
-            }
+          // Re-sync idle and verify lifecycle lock is released for next valid start (including all instance cells).
+          await syncIdle(rig, 'inst-next');
+          const nextP = rig.front.run.start(
+            { start_paused: true },
+            { file: 'sim.yaml', parameters: { 'E.gain': 7 } },
+          );
+          rig.http.expectOne('api/run').flush({ instance: 'inst-next', run_id: 'r-next' });
+          await rig.deliver(
+            { type: 'session', session: summary({ phase: 'waiting' }, 'r-next') },
+            event(holdingState(10, 1), 'r-next'),
+            makeVarsMsg('r-next', { peers: enumPeers(0, 1) }),
+          );
+          await rig.turn();
+          rig.http
+            .expectOne('api/write')
+            .flush({ run_id: 'r-next', operation: 12, all_queued: true });
+          expect((await nextP).run_id).toBe('r-next');
+          if (phase === 'resync') {
+            expect(vi.getTimerCount(), `${phase}/${fault}`).toBeLessThanOrEqual(baselineTimers);
+          } else {
+            expect(vi.getTimerCount(), `${phase}/${fault}`).toBe(baselineTimers);
           }
           rig.http.verify();
           rig.front.close();

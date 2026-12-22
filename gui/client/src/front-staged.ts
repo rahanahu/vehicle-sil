@@ -252,13 +252,17 @@ export function validateStagedParameterValue(
       const checkRange = (numeric: number, label: string) => {
         const checked = validateVariableNumber(info, numeric);
         if ('problem' in checked) {
-          return invalid(
+          const isRangeProblem =
             checked.problem === 'below' ||
-              checked.problem === 'above' ||
-              checked.problem === 'invalid-range'
-              ? 'out-of-range'
-              : 'invalid-argument',
-            `staged parameter '${key}' value ${label} is out of range`,
+            checked.problem === 'above' ||
+            checked.problem === 'invalid-range';
+          return invalid(
+            isRangeProblem ? 'out-of-range' : 'invalid-argument',
+            isRangeProblem
+              ? `staged parameter '${key}' value ${label} is out of range`
+              : checked.problem === 'not-integer'
+                ? `staged parameter '${key}' value ${label} expects a safe integer value`
+                : `staged parameter '${key}' value ${label} expects a finite number`,
           );
         }
         return checked;
@@ -269,6 +273,12 @@ export function validateStagedParameterValue(
           return invalid(
             'invalid-argument',
             `staged parameter '${key}' value '${value}' is not a declared enum item`,
+          );
+        }
+        if (!Number.isSafeInteger(item.value)) {
+          return invalid(
+            'invalid-argument',
+            `staged parameter '${key}' value '${value}' expects a safe integer enum value`,
           );
         }
         const checked = checkRange(item.value, `'${value}'`);
