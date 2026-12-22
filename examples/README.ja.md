@@ -28,6 +28,9 @@
 | Python から値を書き込み、時間を進めて、読む（最短） | [launch_control](launch_control) | `write_and_read.py` |
 | 動いているシミュレーションを止めて、時刻を指定して書き込む | [launch_control](launch_control) | `pause_and_step.py` |
 | 1 つの常駐ランチャーで順に複数のシミュレーションを実行する（`Serve`、`RunHandle`） | [launch_control](launch_control) | `serve_runs.py` |
+| 終了確認と必須観測チェック付きで名前付きケースを連続実行する（`Serve`、`python -S` 対応） | [launch_control](launch_control) | `continuous_cases.py` |
+| `test --json` から失敗 1 件を再実行し、必須観測チェック付きで Timeline を比較する（`python -S` 対応） | [launch_control](launch_control) | `rerun_and_compare.py` |
+| B4 の `parallel` シナリオ（静的・動的・失敗後の排他解除）と A5/A6 `Control`（`sample`、`step_until`）を組み合わせる | [launch_control](launch_control) | `parallel_and_control.py` |
 | `.canlog` / `.timeline.json` から指定バス・時刻範囲を独自 TSV 形式へ書き出す（`CanFrameWriter`、`python -S` 対応） | [can_export](can_export) | `export_tsv.py` |
 | ブラウザの GUI のサーバーを、画面を使わずに呼び出す | [gui_client](gui_client) | `run.mjs`、`time-and-stop.mjs`、`run-with-library.mjs`、`variables.mjs`（素の JavaScript） |
 | ブラウザの GUI に、自分の画面を作る | [gui_starter](gui_starter) | 部品を並べた HTML と短いスクリプト（ビルドなし） |
@@ -133,8 +136,11 @@ EtherType の既定（0x88B5）と MAC アドレス（ローカル管理のア�
 | `write_and_read.py` | ガイド [信号を外から操作する](../docs/ja/howto/operate-signals.md) の最初のスクリプトで、`ecu_main` の 2 つの ECU を `--start-paused` で起動し、スロットルに 50 % を書き込み、500 ms 進めて、回転数を表示します（引数は `vehicle_sil_launch` のパスと `simulation.yaml`）。 | `control_server.guide_operate_signals`（ガイドに載せた全文と出力を照合） |
 | `pause_and_step.py` | `ecu_main` の 2 つの ECU を実時間の 4 分の 1 の速度で動かし、`watch()` で回転数を見て 1000 rpm を超えたら一時停止し、止まっている時刻の 1 ms 後を `at` にしてスロットルを書き込み、100 ms 進め、書き込みが反映されたステップと、`snapshot()` で読んだ時刻と値を確認し、最速に変えて最後まで動かします（違えば 1 で終了）。 | `control_server.example_pause_and_step` |
 | `serve_runs.py` | `Serve` で常駐 `vehicle_sil_launch serve --control` を 1 つ起動して `prepare()` を呼び、独立した 2 回のシミュレーションを `RunHandle` と `run.control()` で順に動かして、実行ごとの結びつけと時刻 0 からの初期化を確認します（違えば 1 で終了）。 | `control_server.example_serve_runs` |
+| `continuous_cases.py` | 計画した名前付きケース一覧（または新しい `--out` への単一 `--case` 再実行）を 1 つの常駐 `Serve` で順に実行し、終了・回収確認、必須観測チェック、逐次 `results.json` 保存、`--fail-fast`、CI 向け非ゼロ終了コードを備えます（`python3 -S` 対応、gRPC 不要）。 | — |
+| `rerun_and_compare.py` | `vehicle_sil_launch test --json` レポートから失敗した 1 件を選んで新しい `--out` に再実行し（`run` 直後に追加オプションを挿入）、`Timeline.load`・`diff_timelines`・必須観測検証・厳密標本検証・観測署名比較を行います（`python3 -S` 対応、gRPC 不要）。 | — |
+| `parallel_and_control.py` | B4 の固定時刻 `parallel` シナリオ（静的、明示的な `scenario_id` 相関付きの動的ファイル／インライン、失敗後の排他解除確認→手動 `write`→後続シナリオ実行と Run の `failed` 維持）と、A5/A6 の `Launch` + `Control`（`until=ms(0)`、`run_until`、`sample`、`step_until`、安全な `stop()`）を組み合わせます。 | — |
 
-どれも、`VEHICLE_SIL_BUILD_CONTROL_SERVER=ON` のビルドと、gRPC のある Python が必要です（[docs/control-api.md](../docs/ja/control-api.md) の「Python」）。
+`continuous_cases.py` と `rerun_and_compare.py` は Python 3.11+ 標準ライブラリとオフラインの `vehicle_sil_control` のみで動作します（`python3 -S` 対応、gRPC 不要）。`Control` に接続するスクリプト（`write_before_start.py`、`write_and_read.py`、`pause_and_step.py`、`serve_runs.py`、`parallel_and_control.py`）は、`VEHICLE_SIL_BUILD_CONTROL_SERVER=ON` のビルドと、gRPC のある Python が必要です（[docs/control-api.md](../docs/ja/control-api.md) の「Python」）。
 
 ECU を自分で起動する（デバッガーから動かすなど）ときも、その participant を `manual` にして同じランチャーに接続します（[docs/simulation-config.md](../docs/ja/simulation-config.md) の「participant を自分で起動する」）。
 
