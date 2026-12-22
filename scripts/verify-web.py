@@ -133,11 +133,12 @@ BROWSER_HINT = ("The browser of the unit tests is not installed. Install it with
 # Independent pre-E2E execution lanes (steps within a lane run serially; lanes run concurrently).
 # Output and --json always preserve ALL_STEPS canonical order.
 PRE_E2E_LANES: tuple[tuple[str, ...], ...] = (
-    # Lane A: Angular CLI steps run serially to avoid .angular/cache races;
-    # run lint/i18n/build before test so Angular browser unit tests run with Lanes B & C finished.
-    ("lint", "i18n", "build", "test"),
-    # Lane B: client bundle -> package -> consumers (consumers uses package's .tgz), then client unit tests.
-    ("bundle", "package", "consumers", "client"),
+    # Lane A: Angular CLI and build/gui-client producers run serially to avoid .angular/cache and
+    # build/gui-client races (npm run build invokes build:client); run lint/i18n/build/bundle before
+    # test so Angular browser unit tests run with Lanes B & C finished.
+    ("lint", "i18n", "build", "bundle", "test"),
+    # Lane B: client npm package -> consumers (consumers uses package's .tgz), then client unit tests.
+    ("package", "consumers", "client"),
     # Lane C: Prettier format check + timeline build/tsc/unit tests.
     ("format", "timeline"),
 )

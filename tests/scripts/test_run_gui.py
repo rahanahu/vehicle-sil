@@ -67,6 +67,12 @@ def build(root: Path, preset: str, example: bool = True, age_s: int = 0) -> Path
 def web(root: Path) -> None:
     touch(root / "gui" / "web" / "dist" / "browser" / "index.html")
     touch(root / "build" / "gui-timeline" / "vehicle-sil-timeline.js")
+    client_dir = root / "build" / "gui-client"
+    for name in ("vehicle-sil-gui-client.mjs", "vehicle-sil-gui-elements.mjs", "vehicle-sil-gui-panel.mjs"):
+        touch(client_dir / name)
+    chunk_rel = "chunks/chunk-AbCdEf12.mjs"
+    touch(client_dir / chunk_rel)
+    (client_dir / "vsil-manifest.json").write_text(f'{{"chunks": ["{chunk_rel}"]}}\n', encoding="utf-8")
 
 
 def probe(versions: dict[str, dict | tuple[dict | None, str | None] | None]):
@@ -304,6 +310,60 @@ def test_everything_missing_is_said_at_once(root: Path) -> None:
     web(root)
     said = planned(root, {"linux-gcc-control": GOOD_VERSION}, uv=no_uv, cwd=root / "build", kind=run_gui.Missing)
     check(said == "run-gui: uv is not on the PATH", f"only uv is missing, from another directory ({said})")
+
+    # Missing panel entrypoint, internal manifest, invalid manifest, or missing registered chunk fail Missing (exit 1)
+    # with the standard build recovery command, in both normal plan() and --dry-run, while --workbench is exempt.
+    client_dir = root / "build" / "gui-client"
+    manifest_path = client_dir / "vsil-manifest.json"
+    chunk_path = client_dir / "chunks" / "chunk-AbCdEf12.mjs"
+    saved_manifest = manifest_path.read_text(encoding="utf-8")
+
+    # 1) Missing panel entrypoint
+    (client_dir / "vehicle-sil-gui-panel.mjs").unlink()
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "build/gui-client/vehicle-sil-gui-panel.mjs" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"missing panel entrypoint reports standard build recovery ({said})")
+    err_dry = io.StringIO()
+    with contextlib.redirect_stderr(err_dry):
+        code_dry = run_gui.main(["--dry-run"], root, probe=lambda _l: GOOD_VERSION, uv=lambda: "/bin/uv")
+    check(code_dry == 1 and "vehicle-sil-gui-panel.mjs" in err_dry.getvalue()
+          and "npm --prefix gui/web run build" in err_dry.getvalue(),
+          f"--dry-run exits 1 when panel entrypoint is missing ({code_dry}: {err_dry.getvalue()})")
+    # --workbench remains exempt from build/gui-client checks
+    touch(root / "build" / "gui-workbench" / "browser" / "index.html")
+    wb_plan = planned(root, {"linux-gcc-control": GOOD_VERSION}, "--workbench")
+    check(isinstance(wb_plan, tuple), f"--workbench stays exempt when panel entrypoint is missing ({wb_plan})")
+    touch(client_dir / "vehicle-sil-gui-panel.mjs")
+
+    # 2) Missing internal manifest
+    manifest_path.unlink()
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "build/gui-client/vsil-manifest.json" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"missing manifest reports standard build recovery ({said})")
+
+    # 3) Malformed manifest
+    manifest_path.write_text("{not-json", encoding="utf-8")
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "build/gui-client/vsil-manifest.json" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"malformed manifest reports standard build recovery ({said})")
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 4) Missing registered chunk
+    chunk_path.unlink()
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "build/gui-client/chunks/chunk-AbCdEf12.mjs" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"missing registered chunk reports standard build recovery ({said})")
+    touch(chunk_path)
+    ok_after = planned(root, {"linux-gcc-control": GOOD_VERSION})
+    check(isinstance(ok_after, tuple), f"restoring client/panel artifacts passes plan ({ok_after})")
 
 
 def test_windows_launcher_without_exe(root: Path) -> None:

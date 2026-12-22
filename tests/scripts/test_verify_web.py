@@ -391,6 +391,16 @@ class VerifyWebFilteringTest(unittest.TestCase):
         self.assertEqual(stop_calls, ["stop"])
         self.assertEqual([(s["step"], s["ok"]) for s in json.loads(out2.getvalue())["steps"]], [("format", False)])
 
+        # build and bundle must share one lane (never race on build/gui-client), while --only bundle stays standalone.
+        build_lanes = [idx for idx, lane in enumerate(verify_web_mod.PRE_E2E_LANES) if "build" in lane]
+        bundle_lanes = [idx for idx, lane in enumerate(verify_web_mod.PRE_E2E_LANES) if "bundle" in lane]
+        self.assertEqual(build_lanes, bundle_lanes)
+        self.assertEqual(len(build_lanes), 1)
+        code_bb, _out_bb, err_bb, ran_bb, _ = self._run_main(["--only", "build,bundle", "--no-wait"])
+        self.assertEqual((code_bb, [n for n, _ in ran_bb]), (0, ["build", "bundle"]), err_bb)
+        code_b, _out_b, err_b, ran_b, _ = self._run_main(["--only", "bundle", "--no-wait"])
+        self.assertEqual((code_b, ran_b), (0, [("bundle", ["/fake/npm", "run", "build:client"])]), err_b)
+
     def test_workbench_e2e_spec_forwarding_and_ci_env_propagation(self) -> None:
         code, _out, err, ran, _ = self._run_main(["--skip-install", "--workbench", "--no-wait", "--e2e-grep", "handover"])
         self.assertEqual(code, 0, err)
