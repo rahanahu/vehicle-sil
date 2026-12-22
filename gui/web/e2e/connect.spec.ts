@@ -199,6 +199,19 @@ test('outside network connection: single list per open without duplicate POST on
     if (await ethSelect.evaluate((s) => s.matches(':open'))) {
       await page.keyboard.press('Escape');
       await expect.poll(() => ethSelect.evaluate((s) => s.matches(':open'))).toBe(false);
+    } else {
+      await page.keyboard.press('Escape');
+    }
+
+    const fourthEth = waitListResponse('ETH_EXT');
+    await page.keyboard.press('ArrowDown');
+    await fourthEth;
+    expect(countFor('ETH_EXT')).toBe(4);
+    if (await ethSelect.evaluate((s) => s.matches(':open'))) {
+      await page.keyboard.press('Escape');
+      await expect.poll(() => ethSelect.evaluate((s) => s.matches(':open'))).toBe(false);
+    } else {
+      await page.keyboard.press('Escape');
     }
 
     // Path A (CAN): click to open (1 POST), click <select> to close (still 1 POST), click again to reopen (2 POSTs).

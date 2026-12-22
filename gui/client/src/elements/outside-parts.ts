@@ -124,10 +124,11 @@ function targetText(target: ConnectTarget): string {
 
 /**
  * `<vsil-connect network="N">`: where network N of the next run is connected outside the simulation. The first choice
- * is SIL Kit only (`none`). The list of the GUI server's computer is asked for only when the user opens the select (a
- * press, or a key other than Tab, Escape and the modifiers). Writes through `LaunchDraft.setConnect(network, value)`
- * and NEVER clears `connect` on DOM disconnect (preserving draft state across DOM detach/reattach and moves; file
- * switches invalidate `connect` atomically inside `LaunchDraft`).
+ * is SIL Kit only (`none`). The list of the GUI server's computer is asked for once per open interaction (opening the
+ * picker by pointer or key, or starting closed-select keyboard navigation; closing never re-fetches, and reopening
+ * fetches fresh candidates). Writes through `LaunchDraft.setConnect(network, value)` and NEVER clears `connect` on
+ * DOM disconnect (preserving draft state across DOM detach/reattach and moves; file switches invalidate `connect`
+ * atomically inside `LaunchDraft`).
  */
 export class VsilConnectElement extends DraftPart {
   static override observedAttributes = ['network', 'file'];
@@ -373,10 +374,15 @@ export class VsilConnectElement extends DraftPart {
     /** Fallback open-picker tracker for browsers that do not support CSS `:open` on `<select>`. */
     let fallbackPopupOpen = false;
 
+    const onWindowPointerUp = (event: PointerEvent) => {
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      if (!event.composedPath().includes(select)) clearPointerOpen();
+    };
     const clearPointerOpen = () => {
       pointerPending = false;
       clearTimeout(pointerTimer);
       pointerTimer = undefined;
+      window.removeEventListener('pointerup', onWindowPointerUp);
     };
     const clearKeyOpenCheck = () => {
       clearTimeout(keyOpenTimer);
@@ -495,7 +501,13 @@ export class VsilConnectElement extends DraftPart {
       }
       if (hasOpenPseudo) {
         clearPointerOpen();
+        // On touch input, `pointerdown` fires while `:open` is still true; that tap is closing, not opening.
+        if (isPickerOpen(select)) {
+          closedKeyListed = false;
+          return;
+        }
         pointerPending = true;
+        window.addEventListener('pointerup', onWindowPointerUp);
         // Wait one macrotask so the browser's native mousedown default action updates `:open`;
         // clicking an already-open `<select>` closes it (`:open` stays false) and must not re-fetch.
         pointerTimer = setTimeout(() => {
@@ -505,6 +517,7 @@ export class VsilConnectElement extends DraftPart {
         return;
       }
       if (fallbackPopupOpen) {
+        closedKeyListed = false;
         fallbackPopupOpen = false;
         return;
       }
@@ -528,6 +541,7 @@ export class VsilConnectElement extends DraftPart {
         fallbackPopupOpen = false;
         return;
       }
+      if (hasOpenPseudo && isPickerOpen(select)) return;
       if (PASSING_KEYS.has(event.key) || event.repeat) return;
       if (isExplicitOpenKey(event)) {
         clearKeyOpenCheck();
@@ -538,7 +552,12 @@ export class VsilConnectElement extends DraftPart {
       }
       if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey) {
         if (closedKeyListed) {
-          scheduleKeyOpenCheck();
+          if (hasOpenPseudo) {
+            scheduleKeyOpenCheck();
+          } else {
+            closedKeyListed = false;
+            fallbackPopupOpen = true;
+          }
           return;
         }
         if (!hasOpenPseudo) fallbackPopupOpen = true;
@@ -556,7 +575,7 @@ export class VsilConnectElement extends DraftPart {
       if (
         event.key === 'Escape' ||
         event.key === 'Enter' ||
-        (event.altKey && event.key === 'ArrowUp')
+        (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))
       ) {
         closedKeyListed = false;
         fallbackPopupOpen = false;
