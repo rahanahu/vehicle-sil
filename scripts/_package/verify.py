@@ -59,6 +59,39 @@ def sanitized_child_env(
     return out
 
 
+def isolated_windows_uv_path(
+    uv_path: str | Path,
+    shim_dir: Path,
+    *,
+    base_path: str | None = None,
+) -> str:
+    """Create a directory containing ONLY `uv.cmd` forwarding to *uv_path* and return a minimal Windows PATH.
+
+    Unlike adding `Path(uv_path).parent` to PATH, this prevents co-located `python.exe`/`python3.exe`
+    (e.g. in `~/.local/bin` or MSYS2 `ucrt64\\bin`) from leaking into uv-only checks while still
+    launching `uv` from its real directory so sibling runtime DLLs resolve normally.
+    """
+    import ntpath
+
+    def _win_norm(p: str | Path) -> str:
+        # MSYS2 Python patches ntpath.sep to "/" when MSYSTEM is set; force Windows backslashes for cmd.exe/PATH.
+        return ntpath.normpath(str(p)).replace("/", "\\")
+
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    real_uv = _win_norm(uv_path)
+    escaped_uv = real_uv.replace("%", "%%")
+    encoding = "ascii" if escaped_uv.isascii() else ("mbcs" if os.name == "nt" else "utf-8")
+    (shim_dir / "uv.cmd").write_text(
+        f'@echo off\r\nsetlocal\r\nset "ERRORLEVEL="\r\n"{escaped_uv}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+        encoding=encoding,
+        newline="",
+    )
+    raw_base = common.minimal_path() if base_path is None else base_path
+    entries = [_win_norm(entry) for entry in raw_base.split(";") if entry]
+    entries.append(_win_norm(shim_dir))
+    return ";".join(entries)
+
+
 def check_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     """Runs the Ethernet bridge as a user's computer does, with a PATH of the system's directories only and maybe
     without Npcap or libpcap: what vehicle_sil_launch check --connect and connections ask it (--describe,
@@ -861,7 +894,7 @@ def verify_command(args: argparse.Namespace) -> int:
         if common.WINDOWS:
             uv_bin = shutil.which("uv")
             if uv_bin:
-                polluted_control_env["PATH"] = os.pathsep.join([common.minimal_path(), str(Path(uv_bin).parent)])
+                polluted_control_env["PATH"] = isolated_windows_uv_path(uv_bin, work / "uv-only-bin")
         s.run(wrapper_cmd + ["--help"], cwd=project, env=polluted_control_env, timeout=600)
         s.run(wrapper_cmd + ["timeline", "--help"], cwd=project, env=polluted_control_env, timeout=60)
         # Native C ABI CanLogReader + Timeline end-to-end smoke test under minimal PATH and python -S -P.
@@ -1048,6 +1081,8 @@ __all__ = [
     "check_can_bus_simulator_alone",
     "check_client_package_manifest",
     "check_socketcan_bridge_alone",
+    "isolated_windows_uv_path",
+    "sanitized_child_env",
     "stop",
     "verify_client_archive_layout",
     "verify_command",

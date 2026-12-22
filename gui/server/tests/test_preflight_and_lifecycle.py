@@ -432,6 +432,82 @@ def test_import_failure_uv_shim_webencodings_and_windows_mixed_case_pythonhome(
         assert "wrong-ABI wheel" in str(err_mixed_ok)
 
 
+def test_import_failure_external_native_error_preserves_wheel_dll_guidance_regardless_of_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External native ImportError keeps wheel/ABI/DLL guidance even when exc.path lies inside mismatched PYTHONHOME."""
+    py314_home = tmp_path / "cpython-3.14.2"
+    py313_home = tmp_path / "cpython-3.13.11"
+    for home in (py314_home, py313_home):
+        (home / "Lib" / "site-packages" / "aiohttp").mkdir(parents=True)
+        (home / "Lib" / "os.py").write_text("", encoding="utf-8")
+        (home / "DLLs").mkdir(parents=True)
+    exe314 = py314_home / "python.exe"
+    exe314.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(preflight, "environment", lambda: "repository")
+    monkeypatch.setattr(preflight.sys, "executable", str(exe314))
+    monkeypatch.setattr(preflight.sys, "_base_executable", str(exe314), raising=False)
+    monkeypatch.setenv("PYTHONHOME", str(py313_home))
+
+    inside_path = str(py313_home / "Lib" / "site-packages" / "aiohttp" / "_http_parser.pyd")
+    outside_path = str(tmp_path / "venv" / "Lib" / "site-packages" / "aiohttp" / "_http_parser.pyd")
+
+    # 1. External native ImportError inside vs outside PYTHONHOME -> both keep wheel/ABI/DLL guidance AND co-report PYTHONHOME
+    for label, mod_path in (("inside_pythonhome", inside_path), ("outside_pythonhome", outside_path)):
+        err = preflight.import_failure(
+            ImportError(
+                "DLL load failed while importing _http_parser",
+                name="aiohttp._http_parser",
+                path=mod_path,
+            )
+        )
+        rendered = str(err)
+        assert err.code == "module-load", label
+        assert "wrong-ABI wheel" in rendered, (label, rendered)
+        assert "native library (DLL)" in rendered, (label, rendered)
+        assert "PYTHONHOME" in rendered and str(py313_home) in rendered and str(py314_home) in rendered, (label, rendered)
+
+    # 2. Stdlib native ImportError with path inside mismatched PYTHONHOME keeps direct stdlib mismatch diagnosis
+    err_stdlib = preflight.import_failure(
+        ImportError(
+            "DLL load failed while importing _socket",
+            name="_socket",
+            path=str(py313_home / "DLLs" / "_socket.pyd"),
+        )
+    )
+    rendered_stdlib = str(err_stdlib)
+    assert err_stdlib.code == "module-load"
+    assert "PYTHONHOME" in rendered_stdlib and str(py313_home) in rendered_stdlib and str(py314_home) in rendered_stdlib
+    assert "wrong-ABI wheel" not in rendered_stdlib
+
+    # 3. Missing external module stays missing-module even if path is inside PYTHONHOME
+    err_missing = preflight.import_failure(
+        ModuleNotFoundError(
+            "No module named 'aiohttp'",
+            name="aiohttp",
+            path=str(py313_home / "Lib" / "site-packages" / "aiohttp"),
+        )
+    )
+    assert err_missing.code == "missing-module"
+    assert "PYTHONHOME" not in str(err_missing)
+
+    # 4. Valid matching PYTHONHOME reports zero PYTHONHOME conflict even when exc.path is inside PYTHONHOME
+    monkeypatch.setenv("PYTHONHOME", str(py314_home))
+    err_matching = preflight.import_failure(
+        ImportError(
+            "DLL load failed while importing _http_parser",
+            name="aiohttp._http_parser",
+            path=str(py314_home / "Lib" / "site-packages" / "aiohttp" / "_http_parser.pyd"),
+        )
+    )
+    rendered_matching = str(err_matching)
+    assert err_matching.code == "module-load"
+    assert "wrong-ABI wheel" in rendered_matching
+    assert "native library (DLL)" in rendered_matching
+    assert "PYTHONHOME" not in rendered_matching
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts & chmod")
 def test_launcher_probe_discrimination_path_selection_and_hot_swap_retirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

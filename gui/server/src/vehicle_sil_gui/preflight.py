@@ -361,21 +361,12 @@ def _pythonhome_mismatch_evidence(exc: BaseException) -> tuple[str, str, bool] |
     top = name.split(".")[0] if isinstance(name, str) and name else ""
     stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
     is_stdlib_mod = bool(top and top in stdlib_names)
-    exc_path = getattr(exc, "path", None)
-    path_in_pythonhome = False
-    if isinstance(exc_path, str) and exc_path:
-        exc_norm = _norm_dir(exc_path)
-        for norm in part_norms:
-            prefix = norm if norm.endswith(os.sep) else norm + os.sep
-            if exc_norm == norm or exc_norm.startswith(prefix):
-                path_in_pythonhome = True
-                break
     msg = str(exc)
     encodings_msg = (
         not (isinstance(exc, ModuleNotFoundError) and top and not is_stdlib_mod)
         and bool(_ENCODINGS_ERROR_RE.search(msg))
     )
-    direct = is_stdlib_mod or path_in_pythonhome or ("SRE module mismatch" in msg) or encodings_msg
+    direct = is_stdlib_mod or ("SRE module mismatch" in msg) or encodings_msg
     expected_desc = str(expected) if expected is not None else (sys.executable or "unknown")
     return raw, expected_desc, direct
 

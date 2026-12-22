@@ -829,6 +829,82 @@ class PackageVerifyChecksTest(unittest.TestCase):
         self.assertEqual(sample_env, snapshot)
         self.assertEqual(dict(os.environ), os_snapshot)
 
+    def test_isolated_windows_uv_path_excludes_colocated_python(self) -> None:
+        import ntpath
+        import os
+        import shutil
+
+        coloc = self.dir / "dir with spaces" / "bin"
+        coloc.mkdir(parents=True)
+        (coloc / "python.exe").write_bytes(b"MZ")
+        (coloc / "python3.exe").write_bytes(b"MZ")
+        uv_target = coloc / "uv.exe"
+        uv_target.write_bytes(b"MZ")
+
+        shim_dir = self.dir / "uv-only-shim"
+        base_win_path = r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem"
+        uv_only_path = pkg_verify.isolated_windows_uv_path(uv_target, shim_dir, base_path=base_win_path)
+
+        # Shim dir contains ONLY uv.cmd; co-located parent dir is never added to PATH.
+        def win_norm(p: str | Path) -> str:
+            return ntpath.normpath(str(p)).replace("/", "\\")
+
+        self.assertEqual([p.name for p in shim_dir.iterdir()], ["uv.cmd"])
+        entries = uv_only_path.split(";")
+        self.assertEqual(entries[:3], [r"C:\Windows\System32", r"C:\Windows", r"C:\Windows\System32\Wbem"])
+        self.assertEqual(entries[-1].lower(), win_norm(shim_dir).lower())
+        self.assertNotIn(win_norm(coloc).lower(), [e.lower() for e in entries])
+        cmd_text = (shim_dir / "uv.cmd").read_text(encoding="ascii")
+        self.assertIn(f'"{win_norm(uv_target)}" %*', cmd_text)
+        self.assertIn("exit /b %ERRORLEVEL%", cmd_text)
+
+        if sys.platform == "win32":
+            win_base = pkg_common.minimal_path()
+            coloc_exec = self.dir / "coloc exec dir"
+            coloc_exec.mkdir()
+            spy_log = self.dir / "coloc_spy.txt"
+            py_spy = coloc_exec / "python.cmd"
+            py_spy.write_text(
+                f'@echo off\r\necho PY_LEAKED>>"{win_norm(spy_log)}"\r\nexit /b 0\r\n',
+                encoding="ascii",
+                newline="",
+            )
+            (coloc_exec / "python3.cmd").write_text(
+                f'@echo off\r\necho PY3_LEAKED>>"{win_norm(spy_log)}"\r\nexit /b 0\r\n',
+                encoding="ascii",
+                newline="",
+            )
+            uv_spy = coloc_exec / "uv.cmd"
+            uv_spy.write_text(
+                f'@echo off\r\necho UV_ARGS=%*>>"{win_norm(spy_log)}"\r\n'
+                'if "%~1"=="--fail" exit /b 7\r\nexit /b 0\r\n',
+                encoding="ascii",
+                newline="",
+            )
+            iso_dir = self.dir / "iso-exec-uv"
+            iso_path = pkg_verify.isolated_windows_uv_path(uv_spy, iso_dir, base_path=win_base)
+            self.assertIsNone(shutil.which("python", path=iso_path))
+            self.assertIsNone(shutil.which("python3", path=iso_path))
+            self.assertEqual(
+                win_norm(shutil.which("uv", path=iso_path) or "").lower(),
+                win_norm(iso_dir / "uv.cmd").lower(),
+            )
+            env_iso = dict(os.environ, PATH=iso_path)
+            for py_name in ("python", "python3"):
+                p_where = subprocess.run(["where", py_name], env=env_iso, capture_output=True, text=True)
+                self.assertNotEqual(p_where.returncode, 0, (py_name, p_where.stdout))
+            p_ok = subprocess.run(
+                ["cmd", "/c", "uv", "arg with spaces"], env=env_iso, capture_output=True, text=True
+            )
+            self.assertEqual(p_ok.returncode, 0, (p_ok.stdout, p_ok.stderr))
+            p_fail = subprocess.run(["cmd", "/c", "uv", "--fail"], env=env_iso, capture_output=True, text=True)
+            self.assertEqual(p_fail.returncode, 7, (p_fail.stdout, p_fail.stderr))
+            log_text = spy_log.read_text(encoding="utf-8")
+            self.assertIn('UV_ARGS="arg with spaces"', log_text)
+            self.assertIn("UV_ARGS=--fail", log_text)
+            self.assertNotIn("PY_LEAKED", log_text)
+            self.assertNotIn("PY3_LEAKED", log_text)
+
 
 class PackageModularizationTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1404,18 +1480,68 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
         self.assertIn(expected_py_dir, actual_py_paths, seen_uv_env["PYTHONPATH"])
 
         # 2. Real uv managed Python check when uv is installed on the host.
+        #    Isolate ONLY uv via isolated_windows_uv_path so co-located python/python3 never leaks onto PATH.
         real_uv = shutil.which("uv")
         if real_uv:
-            env_real_uv = dict(
-                self._base_clean_env(os.pathsep.join([win_path(fake_store), win_base, win_path(Path(real_uv).parent)])),
-                **polluted,
+            uv_only_dir = self.dir / "real_uv_only"
+            uv_only_path = pkg_verify.isolated_windows_uv_path(real_uv, uv_only_dir, base_path=win_base)
+            self.assertIsNone(shutil.which("python", path=uv_only_path))
+            self.assertIsNone(shutil.which("python3", path=uv_only_path))
+            self.assertEqual(
+                ntpath.normcase(shutil.which("uv", path=uv_only_path) or ""),
+                ntpath.normcase(win_path(uv_only_dir / "uv.cmd")),
             )
+            env_real_uv = dict(self._base_clean_env(uv_only_path), **polluted)
+            for py_name in ("python", "python3"):
+                p_where = subprocess.run(["where", py_name], cwd=self.dir, env=env_real_uv, capture_output=True, text=True)
+                self.assertNotEqual(p_where.returncode, 0, (py_name, p_where.stdout))
+            for args in (["--help"], ["timeline", "--help"]):
+                p_help = subprocess.run(
+                    [win_path(ctrl_cmd), *args], cwd=self.dir, env=env_real_uv, capture_output=True, text=True
+                )
+                self.assertEqual(p_help.returncode, 0, (args, p_help.stdout, p_help.stderr))
             p_real = subprocess.run(
                 [win_path(ctrl_cmd), "timeline", "summary", win_path(tl_file), "--json"],
                 cwd=self.dir, env=env_real_uv, capture_output=True, text=True,
             )
             self.assertEqual(p_real.returncode, 0, (p_real.stdout, p_real.stderr))
-            self.assertEqual(json.loads(p_real.stdout)["recorded_to_ms"], 100.0)
+            real_summary = json.loads(p_real.stdout)
+            self.assertEqual(real_summary["recorded_to_ms"], 100.0)
+            self.assertEqual(real_summary["variables"]["items"][0]["final"], 1500)
+
+            # Also verify co-located uv + python in the same directory: isolating uv guarantees
+            # vehicle-sil-control.cmd invokes real uv and never touches co-located python.
+            coloc_real = self.dir / "coloc_real_uv"
+            coloc_real.mkdir()
+            coloc_uv_log = self.dir / "coloc_real_uv_called.txt"
+            coloc_py_log = self.dir / "coloc_real_py_called.txt"
+            (coloc_real / "python.cmd").write_text(
+                f'@echo off\r\necho PY>>"{win_path(coloc_py_log)}"\r\n"{helper_py}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+                encoding="ascii", newline="",
+            )
+            (coloc_real / "python3.cmd").write_text(
+                f'@echo off\r\necho PY3>>"{win_path(coloc_py_log)}"\r\n"{helper_py}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+                encoding="ascii", newline="",
+            )
+            coloc_uv_cmd = coloc_real / "uv.cmd"
+            coloc_uv_cmd.write_text(
+                f'@echo off\r\necho UV>>"{win_path(coloc_uv_log)}"\r\n"{win_path(real_uv)}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+                encoding="ascii", newline="",
+            )
+            coloc_iso_path = pkg_verify.isolated_windows_uv_path(
+                coloc_uv_cmd, self.dir / "coloc_real_uv_only", base_path=win_base
+            )
+            self.assertIsNone(shutil.which("python", path=coloc_iso_path))
+            self.assertIsNone(shutil.which("python3", path=coloc_iso_path))
+            env_coloc_iso = dict(self._base_clean_env(coloc_iso_path), **polluted)
+            p_coloc = subprocess.run(
+                [win_path(ctrl_cmd), "timeline", "summary", win_path(tl_file), "--json"],
+                cwd=self.dir, env=env_coloc_iso, capture_output=True, text=True,
+            )
+            self.assertEqual(p_coloc.returncode, 0, (p_coloc.stdout, p_coloc.stderr))
+            self.assertEqual(json.loads(p_coloc.stdout)["recorded_to_ms"], 100.0)
+            self.assertTrue(coloc_uv_log.is_file(), "expected isolated real uv to be invoked")
+            self.assertFalse(coloc_py_log.exists(), "co-located python must never be invoked")
 
         # 3. Neither Python nor uv -> exit 2 with clear install guidance (never 9009).
         env_none = self._base_clean_env(win_base)
