@@ -77,6 +77,14 @@ _KNOWN_TOP_KEYS = frozenset({
 # Built-in per-participant wall-clock metrics excluded during determinism comparisons.
 # All other built-in variables (such as ecu.connected, peer.steps, j1939.*) are deterministic.
 WALL_CLOCK_VARIABLES: frozenset[str] = frozenset({"peer.speed", "peer.app_time_max_us"})
+# Reserved controller participant name that cannot be a user-configured participant (libs/config).
+_RESERVED_PARTICIPANT_NAMES: frozenset[str] = frozenset({"SimulationController"})
+# Shared explicit whitespace set (Unicode White_Space + BOM U+FEFF), kept identical to gui/timeline/src/diff.ts.
+_SHARED_WHITESPACE_CHARS: frozenset[str] = frozenset(
+    "\t\n\v\f\r \u0085\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 
 def is_wall_clock_variable(full_name: str) -> bool:
@@ -84,9 +92,18 @@ def is_wall_clock_variable(full_name: str) -> bool:
     if not isinstance(full_name, str):
         raise TypeError(f"full_name must be a str, got {type(full_name).__name__}")
     participant, sep, var_name = full_name.partition(".")
-    if not sep or not participant or any(ch.isspace() or ch == "\x00" for ch in participant):
+    if not sep or not participant or var_name not in WALL_CLOCK_VARIABLES:
         return False
-    return var_name in WALL_CLOCK_VARIABLES
+    if participant.startswith("-") or participant in _RESERVED_PARTICIPANT_NAMES:
+        return False
+    all_whitespace = True
+    for ch in participant:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0xD800 <= code <= 0xDFFF:
+            return False
+        if ch not in _SHARED_WHITESPACE_CHARS:
+            all_whitespace = False
+    return not all_whitespace
 
 _PathLike = Union[str, os.PathLike[str]]
 

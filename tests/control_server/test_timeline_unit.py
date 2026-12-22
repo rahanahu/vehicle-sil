@@ -2611,24 +2611,198 @@ class TimelineDocstringsAndAnnotationsTest(unittest.TestCase):
     def test_is_wall_clock_variable_requires_participant_prefix(self) -> None:
         from vehicle_sil_control import timeline
 
-        self.assertTrue(timeline.is_wall_clock_variable("Engine.peer.speed"))
-        self.assertTrue(timeline.is_wall_clock_variable("Dashboard.peer.app_time_max_us"))
-        # Bare names without participant prefix and lookalike names must not match.
+        self.assertEqual(timeline.WALL_CLOCK_VARIABLES, frozenset({"peer.speed", "peer.app_time_max_us"}))
+        # Valid participant prefixes (matched identically in gui/timeline/tests/diff.test.mjs):
+        # ASCII, internal ASCII space, internal NBSP, Japanese, astral scalar, non-trimmed spaces,
+        # and non-empty names containing shared whitespace code points.
+        for valid_wall in (
+            "Engine.peer.speed",
+            "Dashboard.peer.app_time_max_us",
+            "Engine ECU.peer.speed",
+            "Engine ECU.peer.app_time_max_us",
+            "Engine\u00a0ECU.peer.speed",
+            "エンジン ECU.peer.speed",
+            "エンジン.peer.app_time_max_us",
+            "Engine\U0001f697.peer.speed",
+            " Engine .peer.speed",
+            " SimulationController.peer.speed",
+            "\ufeffEngine.peer.speed",
+            "A\u0085B.peer.speed",
+            "A\u3000B.peer.app_time_max_us",
+        ):
+            self.assertTrue(timeline.is_wall_clock_variable(valid_wall), repr(valid_wall))
+
+        # Invalid prefixes, reserved names, control/surrogate characters, multi-dot prefixes,
+        # and deterministic/lookalike suffixes must all return False.
         for non_wall in (
+            "",
             "peer.speed",
             "peer.app_time_max_us",
             ".peer.speed",
+            ".peer.app_time_max_us",
             " .peer.speed",
+            "   .peer.speed",
+            "\u0085.peer.speed",
+            "\ufeff.peer.speed",
+            "\u3000.peer.speed",
+            "\u2000\u200a.peer.speed",
+            "\u00a0\u1680\u2028\u2029\u202f\u205f.peer.speed",
+            "\x00.peer.speed",
             "Engine\x00.peer.speed",
+            "Engine\x1b.peer.speed",
+            "Engine\n.peer.speed",
+            "Engine\tECU.peer.speed",
+            "Engine\r.peer.speed",
+            "Engine\x1f.peer.speed",
+            "\x7f.peer.speed",
+            "Engine\x7f.peer.speed",
+            "\ud800.peer.speed",
+            "Engine\ud800.peer.speed",
+            "Engine\udfff.peer.speed",
+            "Engine\udc00\ud800.peer.speed",
+            "-Engine.peer.speed",
+            "-.peer.speed",
+            "SimulationController.peer.speed",
+            "SimulationController.peer.app_time_max_us",
+            "A.B.peer.speed",
+            "Engine ECU.sub.peer.speed",
             "Engine.my_peer.speed",
+            "Engine.peer.speed2",
             "Engine.peer.speed_extra",
             "Engine.peer.steps",
             "Engine.ecu.connected",
+            "Engine.j1939.pgn",
+            "Engine.j1939.CAN1.frames_sent",
+            "Engine.can.CAN1.frames_sent",
+            "Engine.lin.LIN1.frames_sent",
+            "Engine.eth.ETH1.frames_sent",
             "Engine.engine.speed",
         ):
-            self.assertFalse(timeline.is_wall_clock_variable(non_wall), non_wall)
-        with self.assertRaises(TypeError):
-            timeline.is_wall_clock_variable(123)  # type: ignore[arg-type]
+            self.assertFalse(timeline.is_wall_clock_variable(non_wall), repr(non_wall))
+
+        for bad_type in (None, 123, ["Engine.peer.speed"], {"name": "Engine.peer.speed"}):
+            with self.assertRaises(TypeError):
+                timeline.is_wall_clock_variable(bad_type)  # type: ignore[arg-type]
+
+    def test_diff_timelines_r04_spaced_participant_wall_clock_exclusion_and_cli_exit(self) -> None:
+        def _make_record(speed: float, app_time_max_us: float, *, steps: int = 10, pressure: float = 160.0) -> dict[str, Any]:
+            return _minimal_timeline(
+                vehicle_sil_timeline=3,
+                recorded_to_ms=100,
+                scenario=None,
+                variables=[
+                    {"name": "Engine ECU.pressure", "type": "real", "recorded": True, "written": False, "watched": False},
+                    {"name": "Engine ECU.peer.steps", "type": "integer", "recorded": True, "written": False, "watched": False},
+                    {"name": "Engine ECU.peer.speed", "type": "real", "recorded": True, "written": False, "watched": False},
+                    {
+                        "name": "Engine ECU.peer.app_time_max_us",
+                        "type": "real",
+                        "recorded": True,
+                        "written": False,
+                        "watched": False,
+                    },
+                ],
+                series=[
+                    {
+                        "variable": "Engine ECU.pressure",
+                        "source": "sampled",
+                        "encoding": "changes",
+                        "points": [[0, pressure], [100, pressure]],
+                    },
+                    {
+                        "variable": "Engine ECU.peer.steps",
+                        "source": "sampled",
+                        "encoding": "changes",
+                        "points": [[0, 1], [100, steps]],
+                    },
+                    {
+                        "variable": "Engine ECU.peer.speed",
+                        "source": "sampled",
+                        "encoding": "changes",
+                        "points": [[0, 1.0], [100, speed]],
+                    },
+                    {
+                        "variable": "Engine ECU.peer.app_time_max_us",
+                        "source": "sampled",
+                        "encoding": "changes",
+                        "points": [[0, 10.0], [100, app_time_max_us]],
+                    },
+                ],
+            )
+
+        doc_a = _make_record(1.5, 20.0)
+        doc_b_wall = _make_record(8.5, 95.0)
+        doc_b_steps = _make_record(8.5, 95.0, steps=11)
+
+        # Verify deterministic comparison targets remain present and populated (non-vacuous comparison)
+        # and valid empty window intervals retain zero-order hold behavior.
+        tl_a = Timeline.from_dict(doc_a)
+        tl_b_wall = Timeline.from_dict(doc_b_wall)
+        for tl in (tl_a, tl_b_wall):
+            var_names = [item["name"] for item in tl.summary()["variables"]["items"]]
+            self.assertIn("Engine ECU.pressure", var_names)
+            self.assertIn("Engine ECU.peer.steps", var_names)
+            self.assertEqual(tl.value_at("Engine ECU.pressure", 50), 160.0)
+            win = tl.window(from_ms=20, to_ms=40, variables="Engine ECU.pressure")
+            self.assertEqual(win["series"][0]["points"], [])
+            self.assertEqual(win["series"][0]["initial"], {"at_ms": 0.0, "value": 160.0})
+
+        # 1. Wall-clock-only differences on a participant with internal space are excluded by default.
+        d_wall = diff_timelines(tl_a, tl_b_wall)
+        self.assertTrue(d_wall["identical"], d_wall)
+        self.assertEqual(d_wall["variables"]["total"], 0)
+        self.assertEqual(d_wall["added_variables"], [])
+        self.assertEqual(d_wall["removed_variables"], [])
+
+        # 2. Deterministic peer.steps divergence on the same spaced participant is still reported alone.
+        d_steps = diff_timelines(tl_a, doc_b_steps)
+        self.assertFalse(d_steps["identical"])
+        self.assertEqual(d_steps["variables"]["total"], 1)
+        self.assertEqual(d_steps["variables"]["items"][0]["variable"], "Engine ECU.peer.steps")
+
+        # 3. Disabling default exclusion reports both wall-clock metrics.
+        d_no_excl = diff_timelines(tl_a, tl_b_wall, exclude_wall_clock=False)
+        self.assertFalse(d_no_excl["identical"])
+        self.assertEqual(d_no_excl["variables"]["total"], 2)
+        self.assertEqual(
+            sorted(item["variable"] for item in d_no_excl["variables"]["items"]),
+            ["Engine ECU.peer.app_time_max_us", "Engine ECU.peer.speed"],
+        )
+
+        # 4. Product CLI `timeline diff` preserves exit code 0 for both identical and diverged pairs.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(_PYTHON_DIR)
+        with tempfile.TemporaryDirectory() as tmp:
+            p_a = pathlib.Path(tmp) / "a.timeline.json"
+            p_wall = pathlib.Path(tmp) / "wall.timeline.json"
+            p_steps = pathlib.Path(tmp) / "steps.timeline.json"
+            p_a.write_text(json.dumps(doc_a), encoding="utf-8")
+            p_wall.write_text(json.dumps(doc_b_wall), encoding="utf-8")
+            p_steps.write_text(json.dumps(doc_b_steps), encoding="utf-8")
+
+            r_wall = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(p_a), str(p_wall), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_wall.returncode, 0, r_wall.stderr)
+            payload_wall = json.loads(r_wall.stdout)
+            self.assertTrue(payload_wall["identical"])
+            self.assertEqual(payload_wall["variables"]["total"], 0)
+
+            r_steps = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(p_a), str(p_steps), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_steps.returncode, 0, r_steps.stderr)
+            payload_steps = json.loads(r_steps.stdout)
+            self.assertFalse(payload_steps["identical"])
+            self.assertEqual(payload_steps["variables"]["total"], 1)
 
     def test_v2_v3_dual_reader_normalization_network_kind_and_mixed_diff(self) -> None:
         v2_raw: dict[str, Any] = _minimal_timeline(

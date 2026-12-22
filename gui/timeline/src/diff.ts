@@ -30,6 +30,14 @@ import type {
 /** Built-in per-participant wall-clock metrics excluded during determinism comparisons. */
 export const WALL_CLOCK_VARIABLES = ['peer.speed', 'peer.app_time_max_us'] as const;
 const WALL_CLOCK_SET: ReadonlySet<string> = new Set(WALL_CLOCK_VARIABLES);
+/** Reserved controller participant name that cannot be a user-configured participant (libs/config). */
+const RESERVED_PARTICIPANT_NAMES: ReadonlySet<string> = new Set(['SimulationController']);
+/** Shared explicit whitespace set (Unicode White_Space + BOM U+FEFF), kept identical to Python timeline.py. */
+const SHARED_WHITESPACE_CODE_POINTS: ReadonlySet<number> = new Set([
+  0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x0085, 0x00a0, 0x1680, 0x2000, 0x2001, 0x2002,
+  0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f,
+  0x3000, 0xfeff,
+]);
 
 /**
  * Returns `true` if `fullName` is a participant-prefixed wall-clock metric
@@ -44,10 +52,23 @@ export function isWallClockVariable(fullName: string): boolean {
   }
   const dot = fullName.indexOf('.');
   if (dot <= 0) return false;
-  const participant = fullName.slice(0, dot);
-  if (/[\s\0]/.test(participant)) return false;
   const varName = fullName.slice(dot + 1);
-  return WALL_CLOCK_SET.has(varName);
+  if (!WALL_CLOCK_SET.has(varName)) return false;
+  const participant = fullName.slice(0, dot);
+  if (participant.startsWith('-') || RESERVED_PARTICIPANT_NAMES.has(participant)) {
+    return false;
+  }
+  let allWhitespace = true;
+  for (const ch of participant) {
+    const code = ch.codePointAt(0);
+    if (code === undefined || code < 0x20 || code === 0x7f || (code >= 0xd800 && code <= 0xdfff)) {
+      return false;
+    }
+    if (!SHARED_WHITESPACE_CODE_POINTS.has(code)) {
+      allWhitespace = false;
+    }
+  }
+  return !allWhitespace;
 }
 
 export interface TimelineDiffOptions {
