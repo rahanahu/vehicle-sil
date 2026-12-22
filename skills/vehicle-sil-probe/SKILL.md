@@ -183,6 +183,8 @@ with Serve(LAUNCHER, CONFIG, control=True) as runner:
                 eng = c.sample("Engine", at=ms(500), timeout=5.0)
                 print(throttle, eng.values["engine.speed"])
             result = run.stop()  # raises ServeError on reap-unconfirmed; do NOT catch and continue!
+            if result.get("ok") is not True:
+                raise RuntimeError(f"run {run.id} failed: {result.get('result')}")
             status = run.status or {}
             reusable = (
                 run.launcher_ends is False
