@@ -467,13 +467,11 @@ std::vector<std::string> run_alone_args(const TestReport& report, const TestRun&
     // Otherwise reproduce the checked starting speed (default max).
     const bool locked = run.run && run.run->check.time_lock.locked;
     const std::optional<double> speed = run.run && run.run->check.run_timing ? run.run->check.run_timing->speed : std::nullopt;
-    const bool dash_file = !report.file.empty() && report.file.front() == '-';
+    const bool dash_file = !report.file.empty() && report.file.front() == '-' &&
+                           process::path_from_utf8(report.file).is_relative();
     std::vector<std::string> args;
     args.emplace_back("run");
-    if (!dash_file)
-    {
-        args.push_back(report.file);
-    }
+    args.push_back(dash_file ? "./" + report.file : report.file);
     if (!report.given.speed_from_request && !locked)
     {
         args.emplace_back("--speed");
@@ -572,11 +570,6 @@ std::vector<std::string> run_alone_args(const TestReport& report, const TestRun&
     if (!report.given.external_registry_uri.empty())
     {
         push_option_arg(args, "--external-registry", report.given.external_registry_uri);
-    }
-    if (dash_file)
-    {
-        args.emplace_back("--");
-        args.push_back(report.file);
     }
     return args;
 }
