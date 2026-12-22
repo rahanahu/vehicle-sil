@@ -122,7 +122,7 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
 - `api/write` は下の「ECU の変数」、`api/runs/<run_id>/can/exports` は下の「保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）」、`api/can-monitor` は下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」、`api/can-codecs*` は下の「ランタイム CAN／J1939 信号デコード（`api/can-codecs*`）」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
-- サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`POST api/scenario`、`api/connections`、`api/time`、`api/write`、`POST api/runs/<run_id>/step-and-read`、`POST api/can-monitor`、`POST api/can-codecs/*` は 503 `shutting-down` です。
+- サーバーが終了を始めたら、`api/prepare`、`api/run`、`api/check`、`api/describe`、`POST api/config`、`POST api/scenario`、`api/connections`、`api/time`、`api/write`、`POST api/runs/<run_id>/step-and-read`、`POST api/runs/<run_id>/can/exports`、`POST api/can-monitor`、`POST api/can-codecs/*` は 503 `shutting-down` です。
 
 ### `disable` と `manual`
 

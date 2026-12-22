@@ -30,7 +30,7 @@
 | 1 つの常駐ランチャーで順に複数のシミュレーションを実行する（`Serve`、`RunHandle`） | [launch_control](launch_control) | `serve_runs.py` |
 | 終了確認と必須観測チェック付きで名前付きケースを連続実行する（`Serve`、`python -S` 対応） | [launch_control](launch_control) | `continuous_cases.py` |
 | `test --json` から失敗 1 件を再実行し、必須観測チェック付きで Timeline を比較する（`python -S` 対応） | [launch_control](launch_control) | `rerun_and_compare.py` |
-| B4 の `parallel` シナリオ（静的・動的・失敗後の排他解除）と A5/A6 `Control`（`sample`、`step_until`）を組み合わせる | [launch_control](launch_control) | `parallel_and_control.py` |
+| `parallel` シナリオ（静的・動的・失敗後の排他解除）と `Control` API（`sample`、`step_until`）を組み合わせる | [launch_control](launch_control) | `parallel_and_control.py` |
 | `.canlog` / `.timeline.json` から指定バス・時刻範囲を独自 TSV 形式へ書き出す（`CanFrameWriter`、`python -S` 対応） | [can_export](can_export) | `export_tsv.py` |
 | ブラウザの GUI のサーバーを、画面を使わずに呼び出す | [gui_client](gui_client) | `run.mjs`、`time-and-stop.mjs`、`front.mjs`、`run-with-library.mjs`、`variables.mjs`（素の JavaScript） |
 | ブラウザの GUI に、自分の画面を作る | [gui_starter](gui_starter) | 部品を並べた HTML と短いスクリプト（ビルドなし） |

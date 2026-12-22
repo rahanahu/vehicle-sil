@@ -122,7 +122,7 @@ Every `api/` request has these conditions:
 - Each file in `api/configs` has `path` (relative to the root, separated by `/`), `modified`, `size` and `simulation` (whether it starts with `vehicle_sil_simulation`). The list as a whole has `truncated`.
 - `check` in the `api/check` response is the result of `check --json` as is. The response is 200 even if the check fails.
 - For `api/write`, see "ECU variables" below; for `api/runs/<run_id>/can/exports`, "Saved CAN log ASC export (`api/runs/<run_id>/can/exports`)"; for `api/can-monitor`, "Standalone external CAN monitor (`api/can-monitor`)"; for `api/can-codecs*`, "Runtime CAN/J1939 signal codecs (`api/can-codecs*`)"; for `api/scenarios` and `scenario`, "Scenarios"; for `api/recording`, "Recording actions (`api/recording`)"; for `api/timeline`, "Timeline of a scenario run (`api/timeline`)"; for `api/dashboard`, "Dashboard files". The `file` of `api/dashboard` goes through the same checks as for `api/check` (`invalid-path`, `outside-root`, `not-a-configuration`, `file-not-found`).
-- Once the server has begun to shut down, `api/prepare`, `api/run`, `api/check`, `api/describe`, `POST api/config`, `POST api/scenario`, `api/connections`, `api/time`, `api/write`, `POST api/runs/<run_id>/step-and-read`, `POST api/can-monitor`, and `POST api/can-codecs/*` return 503 `shutting-down`.
+- Once the server has begun to shut down, `api/prepare`, `api/run`, `api/check`, `api/describe`, `POST api/config`, `POST api/scenario`, `api/connections`, `api/time`, `api/write`, `POST api/runs/<run_id>/step-and-read`, `POST api/runs/<run_id>/can/exports`, `POST api/can-monitor`, and `POST api/can-codecs/*` return 503 `shutting-down`.
 
 ### `disable` and `manual`
 
