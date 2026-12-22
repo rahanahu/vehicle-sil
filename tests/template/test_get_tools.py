@@ -985,21 +985,115 @@ def _check_windows_current_fallback(tmp: Path) -> None:
     check((v2 / "keep.txt").read_text(encoding="utf-8") == "v2-intact",
           "removing link never deletes link target contents")
 
-    # 4c. Unknown normal directory protection (Windows & POSIX): never recursively delete user directories.
+    # 4c. Markerless normal directory protection (Windows & POSIX): never recursively delete user directories,
+    #     even if their layout resembles a legacy shim or references vehicle-sil-tools-..., or if the marker
+    #     is a directory or symlink/reparse point rather than a regular file.
     user_dir = tools_dir / "user-normal-current"
     user_dir.mkdir()
-    (user_dir / "precious.txt").write_text("do not delete", encoding="utf-8")
-    for label, fn in (
-        ("windows", lambda: module._update_windows_current(target, user_dir)),
-        ("posix", lambda: module._update_posix_current(tools_dir, target, user_dir)),
-    ):
-        try:
-            fn()
-            check(False, f"{label} update must refuse unknown normal directory")
-        except module.Failure as exc:
-            check("regular directory not managed" in str(exc)
-                  and (user_dir / "precious.txt").read_text(encoding="utf-8") == "do not delete",
-                  f"{label} update preserves unknown normal directory ({exc})")
+    user_file = user_dir / "precious.txt"
+    user_file.write_text("do not delete", encoding="utf-8")
+
+    legacy_dir = tools_dir / "legacy-shim-current"
+    (legacy_dir / "bin").mkdir(parents=True)
+    (legacy_dir / "VERSION").write_text("0.12.0\n", encoding="utf-8")
+    legacy_cmd = legacy_dir / "bin" / "vehicle_sil_launch.cmd"
+    legacy_cmd_text = (
+        "@echo off\r\n"
+        '"%~dp0..\\..\\vehicle-sil-tools-0.12.0-windows-x86_64\\bin\\vehicle_sil_launch.exe" %*\r\n'
+    )
+    legacy_cmd.write_bytes(legacy_cmd_text.encode("ascii"))
+
+    bench_dir = tools_dir / "user-bench-current"
+    (bench_dir / "bin").mkdir(parents=True)
+    bench_cmd = bench_dir / "bin" / "my-bench.cmd"
+    bench_cmd_text = (
+        "@echo off\r\n"
+        "set BENCH=left\r\n"
+        '"%~dp0..\\..\\vehicle-sil-tools-0.12.0-windows-x86_64\\bin\\vehicle_sil_launch.exe" check left.yaml\r\n'
+    )
+    bench_cmd.write_bytes(bench_cmd_text.encode("ascii"))
+
+    marker_dir_case = tools_dir / "marker-is-dir-current"
+    (marker_dir_case / module._SHIM_MARKER).mkdir(parents=True)
+    marker_dir_keep = marker_dir_case / "keep.txt"
+    marker_dir_keep.write_text("dir marker kept", encoding="utf-8")
+
+    protected_cases: list[tuple[str, Path, Path, bytes]] = [
+        ("unknown normal dir", user_dir, user_file, b"do not delete"),
+        ("markerless legacy-shim dir", legacy_dir, legacy_cmd, legacy_cmd_text.encode("ascii")),
+        ("markerless user my-bench.cmd dir", bench_dir, bench_cmd, bench_cmd_text.encode("ascii")),
+        ("directory _SHIM_MARKER", marker_dir_case, marker_dir_keep, b"dir marker kept"),
+    ]
+
+    # Marker as symlink (or NTFS junction when unprivileged on Windows) must NOT be treated as a regular file.
+    marker_link_case = tools_dir / "marker-is-link-current"
+    marker_link_case.mkdir()
+    marker_link_keep = marker_link_case / "keep.txt"
+    marker_link_keep.write_text("link marker kept", encoding="utf-8")
+    marker_target_file = tmp / "outside-marker.txt"
+    marker_target_file.write_text("target\n", encoding="utf-8")
+    marker_link_path = marker_link_case / module._SHIM_MARKER
+    try:
+        marker_link_path.symlink_to(marker_target_file)
+        protected_cases.append(("symlink _SHIM_MARKER", marker_link_case, marker_link_keep, b"link marker kept"))
+    except OSError:
+        if sys.platform == "win32":
+            marker_target_dir = tmp / "outside-marker-dir"
+            marker_target_dir.mkdir()
+            ok_ml, _ = module._create_windows_link(marker_target_dir, marker_link_path)
+            check(ok_ml, "created NTFS junction at _SHIM_MARKER for non-regular marker test")
+            protected_cases.append(("junction _SHIM_MARKER", marker_link_case, marker_link_keep, b"link marker kept"))
+
+    for case_name, pdir, keep_file, want_bytes in protected_cases:
+        check(not module._is_managed_shim_dir(pdir), f"_is_managed_shim_dir returns False for {case_name}")
+        for label, fn in (
+            ("windows", lambda d=pdir: module._update_windows_current(target, d)),
+            ("posix", lambda d=pdir: module._update_posix_current(tools_dir, target, d)),
+        ):
+            try:
+                fn()
+                check(False, f"{label} update must refuse {case_name}")
+            except module.Failure as exc:
+                check("regular directory not managed" in str(exc)
+                      and keep_file.is_file() and keep_file.read_bytes() == want_bytes,
+                      f"{label} update refuses {case_name} and preserves files ({exc})")
+
+    # Even when real file symlinks require elevation on Windows, verify symlink-mode lstat on marker is rejected.
+    if _is_current_link(marker_link_path):
+        module._remove_link_only(marker_link_path)
+    sym_stat_dir = tools_dir / "marker-lstat-symlink"
+    sym_stat_dir.mkdir()
+    (sym_stat_dir / module._SHIM_MARKER).write_text("x\n", encoding="utf-8")
+    fake_lstat = argparse.Namespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0)
+    orig_lstat = Path.lstat
+    def _lstat_marker_as_symlink(self_p: Path):
+        if self_p == sym_stat_dir / module._SHIM_MARKER:
+            return fake_lstat
+        return orig_lstat(self_p)
+    with mock.patch.object(Path, "lstat", _lstat_marker_as_symlink):
+        check(not module._is_managed_shim_dir(sym_stat_dir),
+              "_is_managed_shim_dir rejects marker whose lstat mode is S_IFLNK")
+
+    # POSIX consistency: genuine .vehicle-sil-shim marker dir is auto-updated, and broken symlink is auto-repaired.
+    posix_managed = tools_dir / "posix-managed-current"
+    module._write_windows_shim(target, posix_managed)
+    check(module._is_managed_shim_dir(posix_managed), "_is_managed_shim_dir accepts regular-file _SHIM_MARKER")
+    if sys.platform != "win32":
+        check(module._update_posix_current(tools_dir, target, posix_managed) is True
+              and posix_managed.is_symlink() and os.readlink(posix_managed) == target.name,
+              "POSIX update replaces genuine managed shim dir with symlink")
+        posix_broken = tools_dir / "posix-broken-current"
+        posix_broken.symlink_to("nonexistent-tools-dir")
+        check(module._update_posix_current(tools_dir, target, posix_broken) is True
+              and posix_broken.is_symlink() and os.readlink(posix_broken) == target.name,
+              "POSIX update auto-repairs broken symlink")
+    else:
+        with mock.patch.object(
+            module.os, "symlink", lambda src, dst: Path(dst).write_text(str(src), encoding="utf-8")
+        ):
+            check(module._update_posix_current(tools_dir, target, posix_managed) is True
+                  and posix_managed.is_file() and posix_managed.read_text(encoding="utf-8") == target.name,
+                  "POSIX update removes genuine managed shim dir and replaces it")
 
     # 4d. Windows .cmd shim preserves arguments with spaces and non-zero exit code on real Windows.
     if sys.platform == "win32":

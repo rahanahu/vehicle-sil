@@ -276,42 +276,16 @@ def _is_link_or_reparse(path: Path) -> bool:
 
 
 def _is_managed_shim_dir(path: Path) -> bool:
-    """Return True only when `path` is a regular directory created by _write_windows_shim()."""
+    """Return True only when `path` is a regular directory with a regular-file _SHIM_MARKER."""
     if _is_link_or_reparse(path) or not path.is_dir():
         return False
     marker = path / _SHIM_MARKER
-    if not _is_link_or_reparse(marker) and marker.is_file():
-        return True
-    # Recognize legacy shims created before _SHIM_MARKER existed without risking user directories.
-    try:
-        entries = list(path.iterdir())
-    except OSError:
-        return False
-    names = {entry.name for entry in entries}
-    if not names or not names.issubset({"VERSION", "bin"}) or "bin" not in names:
-        return False
-    version_entry = path / "VERSION"
-    if version_entry.exists() and (_is_link_or_reparse(version_entry) or not version_entry.is_file()):
-        return False
-    bin_dir = path / "bin"
-    if _is_link_or_reparse(bin_dir) or not bin_dir.is_dir():
+    if _is_link_or_reparse(marker):
         return False
     try:
-        bin_entries = list(bin_dir.iterdir())
+        return stat.S_ISREG(marker.lstat().st_mode)
     except OSError:
         return False
-    if not bin_entries:
-        return False
-    for entry in bin_entries:
-        if _is_link_or_reparse(entry) or not entry.is_file():
-            return False
-        try:
-            text = entry.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return False
-        if "..\\..\\vehicle-sil-tools-" not in text and "../../vehicle-sil-tools-" not in text:
-            return False
-    return True
 
 
 def _win_abs_path(path: Path) -> str:
