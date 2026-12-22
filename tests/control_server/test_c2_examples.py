@@ -217,6 +217,10 @@ def main():
     omit_series_cases = set(cfg.get("omit_series_cases", []))
     exit_code_on_shutdown = int(cfg.get("exit_code_on_shutdown", 0))
     instance_id = cfg.get("instance", "0123456789abcdef")
+    idle_state = cfg.get("idle_launcher_state", "ready")
+    include_allowed = bool(cfg.get("include_launcher_allowed", False))
+    state_by_case = dict(cfg.get("state_by_case", {}))
+    run_allowed_by_case = dict(cfg.get("run_allowed_by_case", {}))
 
     seq = 0
     _emit({
@@ -238,7 +242,7 @@ def main():
         "id": None,
         "instance": instance_id,
         "status_rev": 0,
-        "launcher_state": "ready",
+        "launcher_state": idle_state,
     })
 
     run_counter = 0
@@ -258,7 +262,7 @@ def main():
                 "t_ms": seq,
                 "id": cmd.get("id"),
                 "instance": instance_id,
-                "launcher_state": "ready",
+                "launcher_state": idle_state,
             })
             continue
         if op != "run":
@@ -364,6 +368,22 @@ def main():
             res_payload["timeline"] = timeline_str
             res_payload["timeline_content"] = tl_meta
 
+        settled_state = "ended" if is_launcher_ends else state_by_case.get(case_name, idle_state)
+        settled_status = {
+            "launcher_state": settled_state,
+            "active_run_id": None,
+            "last_run_id": run_id,
+        }
+        if include_allowed or case_name in run_allowed_by_case:
+            run_ok = run_allowed_by_case.get(case_name, not is_launcher_ends)
+            run_entry = {"ok": bool(run_ok)}
+            if not run_ok:
+                run_entry["reason"] = "blocked"
+            settled_status["launcher_allowed"] = {
+                "prepare": {"ok": not is_launcher_ends},
+                "run": run_entry,
+            }
+
         seq += 1
         _emit({
             "event": "result",
@@ -371,11 +391,7 @@ def main():
             "t_ms": seq,
             "run": run_id,
             "launcher_ends": is_launcher_ends,
-            "status": {
-                "launcher_state": "ended" if is_launcher_ends else "ready",
-                "active_run_id": None,
-                "last_run_id": run_id,
-            },
+            "status": settled_status,
             "result": res_payload,
         })
         if is_launcher_ends:
@@ -535,6 +551,126 @@ class OfflineAndHygieneTest(unittest.TestCase):
             expected_status="passed",
         )
         self.assertFalse(bad_status)
+
+    def test_parallel_and_control_yamls_keep_expect_outside_parallel_branches(self) -> None:
+        src = _PARALLEL_SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(_PARALLEL_SCRIPT))
+        constants: dict[str, str] = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name.endswith("_PARALLEL_YAML") and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    constants[name] = node.value.value
+        self.assertEqual(
+            set(constants.keys()),
+            {"STATIC_PARALLEL_YAML", "DYNAMIC_FILE_PARALLEL_YAML", "DYNAMIC_INLINE_PARALLEL_YAML"},
+        )
+        for name, text in constants.items():
+            self.assertIn("parallel:", text, name)
+            self.assertIn("branches:", text, name)
+            # Split at the top-level post-parallel join step (`  - after_ms:`) and verify
+            # `expect:` appears only after the parallel block, never inside `branches:`.
+            before_join, sep, after_join = text.partition("\n  - after_ms:")
+            self.assertTrue(sep, f"{name} should have a post-parallel join step")
+            self.assertNotIn("expect:", before_join, f"{name} must not place expect: inside parallel.branches")
+            self.assertIn("expect:", after_join, f"{name} should verify expect: after parallel join")
+
+    def test_confirm_run_reusable_launcher_state_matrix(self) -> None:
+        class _FakeRun:
+            def __init__(self, *, launcher_ends: Any, status: Any) -> None:
+                self.launcher_ends = launcher_ends
+                self.status = status
+
+        clean_result = {
+            "result": "passed",
+            "ok": True,
+            "reap_unconfirmed": False,
+            "participants": [{"name": "Engine", "reap_unconfirmed": False}],
+        }
+
+        # Clean idle states emitted by ExecutionRuntime after a cleanly reaped run:
+        # "ready" (after prepare()) and "unprepared" (without prepare()).
+        for idle_state in ("ready", "unprepared"):
+            for status in (
+                {"launcher_state": idle_state, "active_run_id": None},
+                {
+                    "launcher_state": idle_state,
+                    "active_run_id": None,
+                    "launcher_allowed": {"prepare": {"ok": True}, "run": {"ok": True}},
+                },
+            ):
+                ok, issues = obs_checks.confirm_run_reusable(
+                    _FakeRun(launcher_ends=False, status=status),
+                    clean_result,
+                )
+                self.assertTrue(ok, f"expected {idle_state} reusable, got {issues}")
+                self.assertEqual(issues, [])
+
+        # Non-reusable launcher states (including "cold_only", which ExecutionRuntime::start_run
+        # refuses and sets launcher_allowed.run.ok=False on).
+        for bad_state in ("cold_only", "contaminated", "running", "ending", "preparing", "ended", None, ""):
+            for status in (
+                {"launcher_state": bad_state, "active_run_id": None},
+                {
+                    "launcher_state": bad_state,
+                    "active_run_id": None,
+                    "launcher_allowed": {"prepare": {"ok": False}, "run": {"ok": False, "reason": "blocked"}},
+                },
+            ):
+                ok, issues = obs_checks.confirm_run_reusable(
+                    _FakeRun(launcher_ends=False, status=status),
+                    clean_result,
+                )
+                self.assertFalse(ok, f"expected {bad_state!r} rejected")
+                self.assertTrue(issues)
+
+        # Even in "ready"/"unprepared", launcher_allowed.run.ok != True must be rejected.
+        for idle_state in ("ready", "unprepared"):
+            for bad_allowed in (
+                {"prepare": {"ok": True}, "run": {"ok": False, "reason": "trace-enabled"}},
+                {"prepare": {"ok": True}, "run": {}},
+                {"prepare": {"ok": True}},
+                None,
+            ):
+                ok, issues = obs_checks.confirm_run_reusable(
+                    _FakeRun(
+                        launcher_ends=False,
+                        status={
+                            "launcher_state": idle_state,
+                            "active_run_id": None,
+                            "launcher_allowed": bad_allowed,
+                        },
+                    ),
+                    clean_result,
+                )
+                self.assertFalse(ok, f"expected bad launcher_allowed {bad_allowed!r} rejected")
+                self.assertTrue(issues)
+
+        # Lingering active_run_id, missing status, launcher_ends != False, missing result,
+        # top-level and per-participant reap_unconfirmed must all be rejected.
+        rejected_cases = [
+            (_FakeRun(launcher_ends=False, status={"launcher_state": "ready", "active_run_id": "abc-1"}), clean_result),
+            (_FakeRun(launcher_ends=False, status=None), clean_result),
+            (_FakeRun(launcher_ends=True, status={"launcher_state": "ready", "active_run_id": None}), clean_result),
+            (_FakeRun(launcher_ends=None, status={"launcher_state": "ready", "active_run_id": None}), clean_result),
+            (_FakeRun(launcher_ends=False, status={"launcher_state": "ready", "active_run_id": None}), None),
+            (
+                _FakeRun(launcher_ends=False, status={"launcher_state": "ready", "active_run_id": None}),
+                {"result": "passed", "ok": True, "reap_unconfirmed": True},
+            ),
+            (
+                _FakeRun(launcher_ends=False, status={"launcher_state": "unprepared", "active_run_id": None}),
+                {
+                    "result": "passed",
+                    "ok": True,
+                    "participants": [{"name": "Engine", "reap_unconfirmed": True}],
+                },
+            ),
+        ]
+        for fake_run, res_payload in rejected_cases:
+            ok, issues = obs_checks.confirm_run_reusable(fake_run, res_payload)
+            self.assertFalse(ok, f"expected rejected for {fake_run.status!r} / {res_payload!r}")
+            self.assertTrue(issues)
 
 
 class ContinuousCasesSubprocessTest(unittest.TestCase):
@@ -799,6 +935,42 @@ class ContinuousCasesSubprocessTest(unittest.TestCase):
             self.assertEqual(proc_rc.returncode, 1)
             self.assertFalse(res_rc["overall"])
             self.assertEqual(res_rc["launcher_returncode"], 2)
+
+    def test_unprepared_idle_launcher_runs_all_cases_and_blocked_run_allowed_stops_batch(self) -> None:
+        cases = ["case-001", "case-002", "case-003"]
+        with tempfile.TemporaryDirectory(prefix="vsil_c2_unprepared_") as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # Matches real `vehicle_sil_launch serve` without `prepare()`:
+            # launcher_state == "unprepared" with launcher_allowed.run.ok == True.
+            proc_ok, res_ok, launched_ok = self._run_batch(
+                tmp_dir,
+                out_name="unprepared-pass",
+                cases=cases,
+                mock_cfg={"idle_launcher_state": "unprepared", "include_launcher_allowed": True},
+                extra_args=["--require-var", "Engine.engine.speed", "--check-at-ms", "100"],
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr + proc_ok.stdout)
+            self.assertTrue(res_ok["overall"])
+            self.assertEqual(res_ok["counts"], {"PASS": 3, "FAIL": 0, "ERROR": 0, "INCONCLUSIVE": 0})
+            self.assertEqual(len(launched_ok), 3)
+
+            # If launcher_allowed.run.ok becomes False after case-001, stop immediately before case-002.
+            proc_blk, res_blk, launched_blk = self._run_batch(
+                tmp_dir,
+                out_name="blocked-run-allowed",
+                cases=cases,
+                mock_cfg={
+                    "idle_launcher_state": "unprepared",
+                    "include_launcher_allowed": True,
+                    "run_allowed_by_case": {"case-001": False},
+                },
+            )
+            self.assertEqual(proc_blk.returncode, 1)
+            self.assertFalse(res_blk["overall"])
+            self.assertEqual(res_blk["executed"], 1)
+            self.assertEqual(res_blk["unstarted"], 2)
+            self.assertEqual(res_blk["cases"][0]["status"], "ERROR")
+            self.assertEqual(len(launched_blk), 1)
 
 
 class RerunFromReportSubprocessTest(unittest.TestCase):

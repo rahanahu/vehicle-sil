@@ -42,53 +42,57 @@ STATIC_PARALLEL_YAML = """\
 vehicle_sil_scenario: 2
 name: static_parallel_throttle_check
 steps:
-  - name: ramp throttle while verifying engine speed rises
+  - name: parallel throttle ramp and delayed return
     parallel:
       branches:
         - steps:
             - ramp:
                 Engine.engine.throttle: { from: 20, to: 60, over_ms: 400 }
         - steps:
-            - after_ms: 250
-              expect: { Engine.engine.speed: { ge: 1200 } }
+            - after_ms: 500
+              set: { Engine.engine.throttle: 20 }
   - after_ms: 100
-    set: { Engine.engine.throttle: 20 }
-  - after_ms: 100
-    expect: { Dashboard.dashboard.engine_speed: { ge: 1200 } }
+    expect:
+      Engine.engine.speed: { ge: 1200 }
+      Dashboard.dashboard.engine_speed: { ge: 1200 }
 """
 
 DYNAMIC_FILE_PARALLEL_YAML = """\
 vehicle_sil_scenario: 2
 name: dynamic_file_parallel_check
 steps:
-  - name: parallel ramp and speed verification
+  - name: parallel ramp and delayed throttle settle
     parallel:
       branches:
         - steps:
             - ramp:
                 Engine.engine.throttle: { from: 20, to: 50, over_ms: 200 }
         - steps:
-            - after_ms: 100
-              expect: { Engine.engine.speed: { ge: 0 } }
+            - after_ms: 250
+              set: { Engine.engine.throttle: 30 }
   - after_ms: 50
-    set: { Engine.engine.throttle: 30 }
+    expect:
+      Engine.engine.throttle: { near: 30, tolerance: 1 }
+      Engine.engine.speed: { ge: 0 }
 """
 
 DYNAMIC_INLINE_PARALLEL_YAML = """\
 vehicle_sil_scenario: 2
 name: dynamic_inline_parallel_check
 steps:
-  - name: inline parallel throttle step and check
+  - name: inline parallel throttle ramp and delayed settle
     parallel:
       branches:
         - steps:
             - ramp:
                 Engine.engine.throttle: { from: 30, to: 50, over_ms: 200 }
         - steps:
-            - after_ms: 100
-              expect: { Engine.engine.speed: { ge: 800 } }
+            - after_ms: 250
+              set: { Engine.engine.throttle: 30 }
   - after_ms: 50
-    set: { Engine.engine.throttle: 30 }
+    expect:
+      Engine.engine.throttle: { near: 30, tolerance: 1 }
+      Engine.engine.speed: { ge: 800 }
 """
 
 DYNAMIC_FAILING_YAML = """\

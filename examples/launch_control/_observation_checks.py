@@ -466,18 +466,40 @@ def verify_sample_evidence(
     return {"ok": len(issues) == 0, "issues": issues}
 
 
+_REUSABLE_LAUNCHER_STATES = frozenset(("ready", "unprepared"))
+
+
 def confirm_run_reusable(run: Any, result: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
     """Confirm cleanup and launcher readiness before starting a subsequent run in `Serve`.
 
     Distinguishes a reap request from confirmed cleanup: requires a settled result payload without
-    `reap_unconfirmed`, `run.launcher_ends is False`, `launcher_state == "ready"`, and no lingering
-    `active_run_id`.
+    top-level or per-participant `reap_unconfirmed`, `run.launcher_ends is False`, a clean idle
+    `launcher_state` accepted by `ExecutionRuntime::start_run()` (`"ready"` after `prepare()`, or
+    `"unprepared"` without `prepare()` — `"cold_only"`, `"preparing"`, `"running"`, `"ending"`,
+    and `"contaminated"` cannot start a subsequent run), `launcher_allowed.run.ok is True` when
+    `launcher_allowed` is present, and no lingering `active_run_id`.
     """
     issues: list[str] = []
     if not isinstance(result, Mapping):
         issues.append("missing settled result payload")
-    elif result.get("reap_unconfirmed") is True:
-        issues.append("launcher reported reap_unconfirmed=True")
+    else:
+        top_reap = result.get("reap_unconfirmed")
+        if top_reap is True:
+            issues.append("launcher reported reap_unconfirmed=True")
+        elif top_reap is not None and top_reap is not False:
+            issues.append(f"invalid reap_unconfirmed flag {top_reap!r}")
+        participants = result.get("participants")
+        if isinstance(participants, Sequence) and not isinstance(participants, (str, bytes)):
+            for entry in participants:
+                if not isinstance(entry, Mapping):
+                    continue
+                p_reap = entry.get("reap_unconfirmed")
+                if p_reap is True:
+                    issues.append(f"participant {entry.get('name')!r} reported reap_unconfirmed=True")
+                elif p_reap is not None and p_reap is not False:
+                    issues.append(
+                        f"participant {entry.get('name')!r} has invalid reap_unconfirmed flag {p_reap!r}"
+                    )
 
     if getattr(run, "launcher_ends", None) is not False:
         issues.append(f"launcher_ends is {getattr(run, 'launcher_ends', None)!r}, expected False")
@@ -487,8 +509,24 @@ def confirm_run_reusable(run: Any, result: Mapping[str, Any] | None) -> tuple[bo
         issues.append("run status missing after settlement")
     else:
         state = status.get("launcher_state")
-        if state != "ready":
-            issues.append(f"launcher_state is {state!r}, expected 'ready'")
+        if state not in _REUSABLE_LAUNCHER_STATES:
+            issues.append(
+                f"launcher_state is {state!r}, expected one of {sorted(_REUSABLE_LAUNCHER_STATES)}"
+            )
+        if "launcher_allowed" in status:
+            allowed = status.get("launcher_allowed")
+            if not isinstance(allowed, Mapping):
+                issues.append(f"launcher_allowed is {allowed!r}, expected mapping")
+            else:
+                run_allowed = allowed.get("run")
+                if not isinstance(run_allowed, Mapping):
+                    issues.append(f"launcher_allowed.run is {run_allowed!r}, expected mapping")
+                elif run_allowed.get("ok") is not True:
+                    reason = run_allowed.get("reason")
+                    suffix = f" (reason={reason!r})" if reason else ""
+                    issues.append(
+                        f"launcher_allowed.run.ok is {run_allowed.get('ok')!r}, expected True{suffix}"
+                    )
         active_run = status.get("active_run_id")
         if active_run is not None:
             issues.append(f"lingering active_run_id {active_run!r}")
