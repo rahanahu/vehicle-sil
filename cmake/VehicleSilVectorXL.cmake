@@ -301,3 +301,71 @@ function(vehicle_sil_find_vector_xl out_found)
 
   set(${out_found} TRUE PARENT_SCOPE)
 endfunction()
+
+# vehicle_sil_stage_vector_xl_dll(<target> [DEST_DIR <dir>] [DLL <path>])
+#
+# Stages VEHICLE_SIL_VXLAPI_DLL (or explicit DLL) into <target>'s runtime directory (or DEST_DIR)
+# via a file-level custom command so DLL-only content updates run on normal rebuilds without
+# requiring <target> to relink, no-op rebuilds do zero work, and switching to an SDK without a
+# DLL safely removes only a DLL proven (by path + SHA-256 provenance) to have been copied by
+# this build rule.
+function(vehicle_sil_stage_vector_xl_dll target)
+  cmake_parse_arguments(ARG "" "DEST_DIR;DLL" "" ${ARGN})
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR "vehicle_sil_stage_vector_xl_dll(${target}): unexpected arguments: ${ARG_UNPARSED_ARGUMENTS}")
+  endif()
+
+  if(DEFINED ARG_DEST_DIR AND NOT "${ARG_DEST_DIR}" STREQUAL "")
+    set(_dest_dir_expr "${ARG_DEST_DIR}")
+  else()
+    set(_dest_dir_expr "$<TARGET_FILE_DIR:${target}>")
+  endif()
+
+  if(DEFINED ARG_DLL)
+    set(_src_dll "${ARG_DLL}")
+  else()
+    set(_src_dll "${VEHICLE_SIL_VXLAPI_DLL}")
+  endif()
+
+  get_property(_is_multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if(_is_multi)
+    set(_cfg_suffix "_$<CONFIG>")
+  else()
+    set(_cfg_suffix "")
+  endif()
+
+  set(_base "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${target}_vxlapi_dll${_cfg_suffix}")
+  set(_spec "${_base}.spec")
+  set(_state "${_base}.state")
+  set(_stamp "${_base}.stamp")
+
+  # file(GENERATE) preserves mtime when content is unchanged (keeping no-op reconfigures clean),
+  # and rewrites _spec when the selected DLL path or output directory changes (forcing Ninja and
+  # Make to re-run even when switching to an older DLL or to an SDK without a DLL).
+  file(GENERATE OUTPUT "${_spec}" CONTENT "SRC_DLL=${_src_dll}\nDEST_DIR=${_dest_dir_expr}\n")
+
+  set(_deps "${_spec}")
+  if(NOT "${_src_dll}" STREQUAL "")
+    list(APPEND _deps "${_src_dll}")
+    set(_comment "Staging Vector XL runtime DLL for ${target}")
+  else()
+    set(_comment "Checking Vector XL runtime DLL state for ${target}")
+  endif()
+
+  add_custom_command(
+    OUTPUT "${_stamp}"
+    COMMAND ${CMAKE_COMMAND}
+            "-DDEST_DIR=${_dest_dir_expr}"
+            "-DSRC_DLL=${_src_dll}"
+            "-DSTATE_FILE=${_state}"
+            "-DSTAMP_FILE=${_stamp}"
+            "-DLOCK_DIR=${CMAKE_BINARY_DIR}/CMakeFiles"
+            -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/VehicleSilStageVectorXlDll.cmake"
+    DEPENDS ${_deps}
+    COMMENT "${_comment}"
+    VERBATIM)
+
+  set(_stage_target "${target}_stage_vector_xl_dll")
+  add_custom_target(${_stage_target} DEPENDS "${_stamp}")
+  add_dependencies(${target} ${_stage_target})
+endfunction()

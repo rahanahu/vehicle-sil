@@ -65,9 +65,4 @@ add_executable(vehicle_sil_vector_xl_bridge app/main.cpp)
 target_link_libraries(vehicle_sil_vector_xl_bridge PRIVATE vehicle_sil::vector_xl vehicle_sil::bridge_runtime vehicle_sil::core vehicle_sil_cli)
 vehicle_sil_target_defaults(vehicle_sil_vector_xl_bridge)
 vehicle_sil_copy_runtime_dlls(vehicle_sil_vector_xl_bridge)
-if(VEHICLE_SIL_VXLAPI_DLL)
-  add_custom_command(
-    TARGET vehicle_sil_vector_xl_bridge POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VEHICLE_SIL_VXLAPI_DLL}" $<TARGET_FILE_DIR:vehicle_sil_vector_xl_bridge>
-    VERBATIM)
-endif()
+vehicle_sil_stage_vector_xl_dll(vehicle_sil_vector_xl_bridge)

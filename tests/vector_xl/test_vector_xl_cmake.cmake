@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Regression tests for cmake/VehicleSilVectorXL.cmake (Vector XL SDK discovery, priority,
-# natural version ordering, same-SDK resolution, and reconfigure cache hygiene).
+# natural version ordering, same-SDK resolution, reconfigure cache hygiene, and DLL staging).
 # Uses only synthetic directories/files (zero real Vector SDK files) and runs on every platform.
 # Must remain compatible with CMake 3.21.
 
@@ -44,7 +44,7 @@ function(_make_file path content)
 endfunction()
 
 function(_make_sdk root)
-  cmake_parse_arguments(ARG "NO_HEADER;NO_LIB;NO_DLL;SPLIT_LAYOUT;ARCH32" "" "" ${ARGN})
+  cmake_parse_arguments(ARG "NO_HEADER;NO_LIB;NO_DLL;SPLIT_LAYOUT;ARCH32" "DLL_CONTENT" "" ${ARGN})
   file(MAKE_DIRECTORY "${root}")
   if(ARG_ARCH32)
     set(_lib_name vxlapi)
@@ -67,18 +67,29 @@ function(_make_sdk root)
     _make_file("${root}/${_lib_sub}/${_lib_name}.lib" "synthetic lib\n")
   endif()
   if(NOT ARG_NO_DLL)
-    _make_file("${root}/${_dll_sub}/${_lib_name}.dll" "synthetic dll\n")
+    if(DEFINED ARG_DLL_CONTENT)
+      set(_dll_content "${ARG_DLL_CONTENT}")
+    else()
+      set(_dll_content "synthetic dll\n")
+    endif()
+    _make_file("${root}/${_dll_sub}/${_lib_name}.dll" "${_dll_content}")
   endif()
 endfunction()
 
 function(_run_configure build_dir)
   cmake_parse_arguments(
     ARG ""
-    "ENV_DIR;ENV_PUBLIC;ENV_PREFIX;ENV_PATH_EXTRA;PTR_SIZE;OUT_RC;OUT_STDOUT;OUT_STDERR"
+    "SRC_DIR;ENV_DIR;ENV_PUBLIC;ENV_PREFIX;ENV_PATH_EXTRA;PTR_SIZE;OUT_RC;OUT_STDOUT;OUT_STDERR"
     "ARGS"
     ${ARGN})
 
-  set(_cmd "${CMAKE_COMMAND}" -S "${_src_dir}" -B "${build_dir}"
+  if(DEFINED ARG_SRC_DIR AND NOT "${ARG_SRC_DIR}" STREQUAL "")
+    set(_cfg_src "${ARG_SRC_DIR}")
+  else()
+    set(_cfg_src "${_src_dir}")
+  endif()
+
+  set(_cmd "${CMAKE_COMMAND}" -S "${_cfg_src}" -B "${build_dir}"
            "-DTEST_VECTOR_XL_MODULE=${MODULE}")
   if(DEFINED GENERATOR AND NOT "${GENERATOR}" STREQUAL "")
     list(APPEND _cmd -G "${GENERATOR}")
@@ -536,5 +547,229 @@ if(CMAKE_HOST_WIN32)
   _expect_result("win_backslashes" "${_out}" FOUND "TRUE")
   _expect_result("win_backslashes" "${_out}" LIB "${_sdk_a}/bin/vxlapi64.lib")
 endif()
+
+# ---------------------------------------------------------------------------
+# 9. Build-step DLL staging (runs on Linux and Windows with LANGUAGES NONE):
+#    SDK A -> no-op -> DLL-only update -> SDK B -> no-DLL SDK C -> SDK A,
+#    plus user-modified / user-placed DLL protection and unrelated DLL protection.
+# ---------------------------------------------------------------------------
+function(_run_build build_dir target out_rc out_stdout out_stderr)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" --build "${build_dir}" --target "${target}" --config Release
+    RESULT_VARIABLE _rc
+    OUTPUT_VARIABLE _out
+    ERROR_VARIABLE _err)
+  set(${out_rc} "${_rc}" PARENT_SCOPE)
+  set(${out_stdout} "${_out}" PARENT_SCOPE)
+  set(${out_stderr} "${_err}" PARENT_SCOPE)
+endfunction()
+
+function(_expect_file_content case_name path expected)
+  if(NOT EXISTS "${path}")
+    message(FATAL_ERROR "[${case_name}] expected file to exist: ${path}")
+  endif()
+  file(READ "${path}" _actual)
+  if(NOT "${_actual}" STREQUAL "${expected}")
+    message(FATAL_ERROR "[${case_name}] unexpected content in ${path}:\nexpected: '${expected}'\nactual:   '${_actual}'")
+  endif()
+endfunction()
+
+function(_expect_file_absent case_name path)
+  if(EXISTS "${path}")
+    message(FATAL_ERROR "[${case_name}] expected file to be absent: ${path}")
+  endif()
+endfunction()
+
+function(_expect_noop_build case_name out err)
+  string(REGEX REPLACE "[ \t\r\n]+" " " _combined "${out}\n${err}")
+  if(_combined MATCHES "Staging Vector XL runtime DLL|Checking Vector XL runtime DLL")
+    message(FATAL_ERROR "[${case_name}] expected no-op build, but staging rule ran:\n${out}\n${err}")
+  endif()
+  if(DEFINED GENERATOR AND GENERATOR MATCHES "Ninja")
+    _expect_contains("${case_name}" "${_combined}" "ninja: no work to do\\.")
+  endif()
+endfunction()
+
+set(_src_stage "${WORK_DIR}/src_stage")
+file(MAKE_DIRECTORY "${_src_stage}")
+file(WRITE "${_src_stage}/CMakeLists.txt" [=[
+cmake_minimum_required(VERSION 3.21)
+project(vehicle_sil_vector_xl_stage_test LANGUAGES NONE)
+if(DEFINED TEST_PTR_SIZE)
+  set(CMAKE_SIZEOF_VOID_P "${TEST_PTR_SIZE}")
+elseif(NOT DEFINED CMAKE_SIZEOF_VOID_P)
+  set(CMAKE_SIZEOF_VOID_P 8)
+endif()
+include("${TEST_VECTOR_XL_MODULE}")
+vehicle_sil_find_vector_xl(_vxl_found)
+if(NOT _vxl_found)
+  message(FATAL_ERROR "Expected Vector XL SDK to be found")
+endif()
+add_custom_target(dummy_bridge)
+vehicle_sil_stage_vector_xl_dll(dummy_bridge DEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/out")
+]=])
+
+set(_sdk_stage_a "${WORK_DIR}/sdks/Stage SDK A")
+set(_sdk_stage_b "${WORK_DIR}/sdks/Stage SDK B")
+_make_sdk("${_sdk_stage_a}" DLL_CONTENT "synthetic dll A v1\n")
+_make_sdk("${_sdk_stage_b}" DLL_CONTENT "synthetic dll B v1\n")
+
+set(_b_stage "${WORK_DIR}/b_stage")
+set(_out_dir "${_b_stage}/out")
+set(_out_dll "${_out_dir}/vxlapi64.dll")
+set(_other_dll "${_out_dir}/other.dll")
+_make_file("${_other_dll}" "unrelated runtime dll\n")
+
+# 9a. Initial SDK A configure & build -> DLL A staged, unrelated other.dll preserved.
+_run_configure("${_b_stage}" SRC_DIR "${_src_stage}" ENV_PUBLIC "${_empty_public}"
+  ARGS "-DVEHICLE_SIL_VECTOR_XL_DIR=${_sdk_stage_a}"
+  OUT_RC _rc OUT_STDOUT _out OUT_STDERR _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_a_cfg] configure failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_a_build] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_file_content("stage_a_build" "${_out_dll}" "synthetic dll A v1\n")
+_expect_file_content("stage_a_build_other" "${_other_dll}" "unrelated runtime dll\n")
+
+# 9b. No-op rebuild (and no-op reconfigure + rebuild) -> zero staging work.
+file(TIMESTAMP "${_out_dll}" _ts_before UTC)
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_noop_build] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_noop_build("stage_noop_build" "${_out}" "${_err}")
+file(TIMESTAMP "${_out_dll}" _ts_after UTC)
+if(NOT "${_ts_before}" STREQUAL "${_ts_after}")
+  message(FATAL_ERROR "[stage_noop_build] output DLL timestamp changed on no-op rebuild")
+endif()
+
+_run_configure("${_b_stage}" SRC_DIR "${_src_stage}" ENV_PUBLIC "${_empty_public}"
+  ARGS "-DVEHICLE_SIL_VECTOR_XL_DIR=${_sdk_stage_a}"
+  OUT_RC _rc OUT_STDOUT _out OUT_STDERR _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_noop_recfg] configure failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_noop_recfg_build] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_noop_build("stage_noop_recfg_build" "${_out}" "${_err}")
+
+# 9c. Same SDK A, DLL-only content update -> normal rebuild (without reconfigure) updates output DLL.
+set(_stage_stamp "${_b_stage}/CMakeFiles/dummy_bridge_vxlapi_dll.stamp")
+if(NOT EXISTS "${_stage_stamp}")
+  set(_stage_stamp "${_b_stage}/CMakeFiles/dummy_bridge_vxlapi_dll_Release.stamp")
+endif()
+set(_src_a_dll "${_sdk_stage_a}/bin/vxlapi64.dll")
+file(WRITE "${_src_a_dll}" "synthetic dll A v2\n")
+foreach(_attempt RANGE 1 3)
+  if(EXISTS "${_stage_stamp}" AND "${_stage_stamp}" IS_NEWER_THAN "${_src_a_dll}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 1)
+    file(TOUCH "${_src_a_dll}")
+  else()
+    break()
+  endif()
+endforeach()
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_dll_only_update] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_file_content("stage_dll_only_update" "${_out_dll}" "synthetic dll A v2\n")
+_expect_file_content("stage_dll_only_update_other" "${_other_dll}" "unrelated runtime dll\n")
+
+# Post-update rebuild must be a no-op again.
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_dll_only_noop] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_noop_build("stage_dll_only_noop" "${_out}" "${_err}")
+
+# 9d. SDK A -> SDK B switch (even though SDK B's DLL has an older mtime than SDK A v2) -> DLL B staged.
+_run_configure("${_b_stage}" SRC_DIR "${_src_stage}" ENV_PUBLIC "${_empty_public}"
+  ARGS "-DVEHICLE_SIL_VECTOR_XL_DIR=${_sdk_stage_b}"
+  OUT_RC _rc OUT_STDOUT _out OUT_STDERR _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_switch_b_cfg] configure failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_switch_b_build] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_file_content("stage_switch_b_build" "${_out_dll}" "synthetic dll B v1\n")
+_expect_file_content("stage_switch_b_other" "${_other_dll}" "unrelated runtime dll\n")
+
+# 9e. SDK B -> no-DLL SDK C switch -> stale build-copied DLL B is safely removed; other.dll preserved.
+_run_configure("${_b_stage}" SRC_DIR "${_src_stage}" ENV_PUBLIC "${_empty_public}"
+  ARGS "-DVEHICLE_SIL_VECTOR_XL_DIR=${_sdk_no_dll}"
+  OUT_RC _rc OUT_STDOUT _out OUT_STDERR _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_switch_nodll_cfg] configure failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_switch_nodll_build] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_file_absent("stage_switch_nodll_build" "${_out_dll}")
+_expect_file_content("stage_switch_nodll_other" "${_other_dll}" "unrelated runtime dll\n")
+
+# No-op rebuild on no-DLL SDK C stays clean.
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_nodll_noop] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_noop_build("stage_nodll_noop" "${_out}" "${_err}")
+
+# 9f. no-DLL SDK C -> DLL-having SDK A switch -> DLL A appears again.
+_run_configure("${_b_stage}" SRC_DIR "${_src_stage}" ENV_PUBLIC "${_empty_public}"
+  ARGS "-DVEHICLE_SIL_VECTOR_XL_DIR=${_sdk_stage_a}"
+  OUT_RC _rc OUT_STDOUT _out OUT_STDERR _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_nodll_to_a_cfg] configure failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_nodll_to_a_build] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_file_content("stage_nodll_to_a_build" "${_out_dll}" "synthetic dll A v2\n")
+_expect_file_content("stage_nodll_to_a_other" "${_other_dll}" "unrelated runtime dll\n")
+
+# 9g. User-modified DLL protection: if user modifies a previously build-copied DLL and switches to
+#     a no-DLL SDK, the modified DLL MUST be preserved with a warning (never deleted).
+file(WRITE "${_out_dll}" "user modified dll\n")
+_run_configure("${_b_stage}" SRC_DIR "${_src_stage}" ENV_PUBLIC "${_empty_public}"
+  ARGS "-DVEHICLE_SIL_VECTOR_XL_DIR=${_sdk_no_dll}"
+  OUT_RC _rc OUT_STDOUT _out OUT_STDERR _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_user_mod_cfg] configure failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_run_build("${_b_stage}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_user_mod_build] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_file_content("stage_user_mod_preserved" "${_out_dll}" "user modified dll\n")
+_expect_contains("stage_user_mod_warning" "${_out}\n${_err}" "preserving modified Vector XL DLL")
+_expect_file_content("stage_user_mod_other" "${_other_dll}" "unrelated runtime dll\n")
+
+# 9h. Manually user-placed DLL protection on a fresh no-DLL build: preserved untouched.
+set(_b_user_dll "${WORK_DIR}/b_stage_user_placed")
+set(_user_out_dll "${_b_user_dll}/out/vxlapi64.dll")
+set(_user_other_dll "${_b_user_dll}/out/other.dll")
+_make_file("${_user_out_dll}" "manually placed user dll\n")
+_make_file("${_user_other_dll}" "unrelated dll\n")
+_run_configure("${_b_user_dll}" SRC_DIR "${_src_stage}" ENV_PUBLIC "${_empty_public}"
+  ARGS "-DVEHICLE_SIL_VECTOR_XL_DIR=${_sdk_no_dll}"
+  OUT_RC _rc OUT_STDOUT _out OUT_STDERR _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_user_placed_cfg] configure failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_run_build("${_b_user_dll}" dummy_bridge _rc _out _err)
+if(NOT _rc EQUAL 0)
+  message(FATAL_ERROR "[stage_user_placed_build] build failed: rc=${_rc}\nout=${_out}\nerr=${_err}")
+endif()
+_expect_file_content("stage_user_placed_preserved" "${_user_out_dll}" "manually placed user dll\n")
+_expect_file_content("stage_user_placed_other" "${_user_other_dll}" "unrelated dll\n")
 
 file(REMOVE_RECURSE "${WORK_DIR}")
