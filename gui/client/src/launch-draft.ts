@@ -10,6 +10,7 @@ import { actionError } from './front-actions';
 import { until } from './front-wait';
 import {
   ActionError,
+  readStartPaused,
   type AbortSignalLike,
   type Front,
   type Intent,
@@ -244,7 +245,12 @@ const overrideKeys = Object.keys(DEFAULT_LAUNCH_DRAFT_SELECTION).filter(
 function startPatch(intent: Intent): LaunchDraftPatch {
   const patch: Record<string, unknown> = {};
   for (const key of overrideKeys) {
-    if (key in intent) patch[key] = intent[key] ?? DEFAULT_LAUNCH_DRAFT_SELECTION[key];
+    if (!(key in intent)) continue;
+    const value = intent[key];
+    patch[key] =
+      key === 'start_paused' && value === null
+        ? null
+        : (value ?? DEFAULT_LAUNCH_DRAFT_SELECTION[key]);
   }
   return patch as LaunchDraftPatch;
 }
@@ -1668,7 +1674,10 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
       const pin = lifetime.capture();
       const sessionSource = low.session.session;
       const session = sessionSource.get();
-      const startPaused = resetOptions?.start_paused ?? coreState.selection.start_paused;
+      const startPaused = readStartPaused(
+        resetOptions?.start_paused,
+        coreState.selection.start_paused,
+      );
       const signal = resetOptions?.signal;
       const blocked = startBlock(signal);
       if (blocked) throw blocked;

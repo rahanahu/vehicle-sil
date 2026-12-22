@@ -1486,3 +1486,18 @@ export interface Front {
   /** Disconnects and fails what is waiting. A connection that `connect()` shares is made again by the next `connect()`. */
   close(): void;
 }
+
+export function readStartPaused(value: unknown, fallback: boolean): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'boolean') {
+    throw new ActionError('invalid-argument', 'start_paused must be a boolean', 'refused');
+  }
+  return value;
+}
+
+// Keep pause intent even for accessor-backed options. Absence and an explicit undefined merge differently.
+export function copyLaunchIntent(intent: Intent): Intent {
+  const present = 'start_paused' in Object(intent);
+  const { start_paused, ...rest } = intent;
+  return present || start_paused !== undefined ? { ...rest, start_paused } : rest;
+}

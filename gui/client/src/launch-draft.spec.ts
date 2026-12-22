@@ -2740,4 +2740,260 @@ describe('createLaunchDraft', () => {
 
     draft.dispose();
   });
+
+  it('U08 Draft A-plan: separates check-then-edit vs edit-then-check and recovers after fresh check', async () => {
+    // 1. Check then edit: stale input refuses stageParameters atomically; fresh check enables re-edit.
+    {
+      const rig = await harness.open();
+      await rig.deliver(helloMsg(), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
+      const draft = createLaunchDraft(rig.front, {
+        mode: 'fixed',
+        file: 'sim.yaml',
+        checkMode: 'on-demand',
+        loadScenarios: 'on-demand',
+      });
+      const c1 = draft.check();
+      rig.http.expectOne('api/check').flush(
+        makeCheckResponse('sim.yaml', {
+          participants: [
+            {
+              name: 'Engine',
+              required: true,
+              enabled: true,
+              step_ms: 10,
+              status: 'ok',
+              variables: [
+                { name: 'gain', type: 'integer', causality: 'parameter', builtin: false },
+                { name: 'throttle', type: 'real', causality: 'input', builtin: false },
+              ],
+            },
+          ],
+        }),
+      );
+      await c1;
+
+      const before = draft.get();
+      expect(() => draft.stageParameters({ 'Engine.gain': 7, 'Engine.throttle': 42 })).toThrowError(
+        expect.objectContaining({ code: 'not-parameter', outcome: 'refused' }),
+      );
+      expect(draft.get()).toBe(before);
+
+      // External ECU definition changed throttle -> parameter; fresh check unlocks re-edit.
+      const c2 = draft.check({ fresh: true });
+      rig.http.expectOne('api/check').flush(
+        makeCheckResponse('sim.yaml', {
+          participants: [
+            {
+              name: 'Engine',
+              required: true,
+              enabled: true,
+              step_ms: 10,
+              status: 'ok',
+              variables: [
+                { name: 'gain', type: 'integer', causality: 'parameter', builtin: false },
+                { name: 'throttle', type: 'real', causality: 'parameter', builtin: false },
+              ],
+            },
+          ],
+        }),
+      );
+      await c2;
+
+      draft.stageParameters({ 'Engine.gain': 7, 'Engine.throttle': 42 });
+      expect(draft.get().startRequest?.parameters).toEqual([
+        { peer: 'Engine', name: 'gain', value: 7 },
+        { peer: 'Engine', name: 'throttle', value: 42 },
+      ]);
+      draft.dispose();
+    }
+
+    // 2. Edit first, then stale check (input), then live run has parameter -> start succeeds.
+    {
+      const rig = await harness.open();
+      await rig.deliver(helloMsg(), {
+        type: 'synced',
+        run_id: null,
+        last_seq: null,
+      });
+      const draft = createLaunchDraft(rig.front, {
+        mode: 'fixed',
+        file: 'sim.yaml',
+        checkMode: 'on-demand',
+        loadScenarios: 'on-demand',
+      });
+      draft.update({ start_paused: true });
+      draft.stageParameters({ 'Engine.throttle': 42 });
+
+      const c1 = draft.check();
+      rig.http.expectOne('api/check').flush(
+        makeCheckResponse('sim.yaml', {
+          participants: [
+            {
+              name: 'Engine',
+              required: true,
+              enabled: true,
+              step_ms: 10,
+              status: 'ok',
+              variables: [{ name: 'throttle', type: 'real', causality: 'input', builtin: false }],
+            },
+          ],
+        }),
+      );
+      await c1;
+
+      const startP = draft.start({ requirePassingCheck: true });
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: 'r-draft' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 'r-draft') });
+      await rig.deliver(
+        harness.event(
+          stateEvent(1, {
+            phase: 'waiting',
+            paused: true,
+            holding: true,
+            paused_at_ms: 0,
+            paused_at_ns: 0,
+            time_epoch: 1,
+          }),
+          'r-draft',
+        ),
+        {
+          type: 'variables',
+          run_id: 'r-draft',
+          variables: {
+            state: 'ready',
+            reason: null,
+            initial: { state: 'ready' },
+            peers: [
+              {
+                name: 'Engine',
+                connected: true,
+                step0_eligible: true,
+                variables: [
+                  {
+                    name: 'throttle',
+                    type: 'real',
+                    role: 'parameter',
+                    writable: true,
+                    builtin: false,
+                    unit: '',
+                    min: null,
+                    max: null,
+                    step: null,
+                    description: '',
+                    enum: null,
+                    availability: 'active',
+                  },
+                ],
+              },
+            ],
+            peers_omitted: 0,
+            variables_omitted: 0,
+            operations: [],
+            operations_from_seq: 0,
+            operations_open_omitted: 0,
+          },
+        },
+      );
+      await rig.turn();
+      const writeReq = rig.http.expectOne('api/write');
+      expect(writeReq.request.body).toMatchObject({ writes: { Engine: { throttle: 42 } } });
+      writeReq.flush({ run_id: 'r-draft', operation: 1, all_queued: true });
+      expect((await startP).run_id).toBe('r-draft');
+      draft.dispose();
+    }
+  });
+
+  it('U09 Draft: validates start_paused in initial, update, start override, previewStart, and resetRun with 0 premature side effects', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), {
+      type: 'synced',
+      run_id: null,
+      last_seq: null,
+    });
+
+    // Initial options: inherited / non-enumerable / self-deleting getter rejected synchronously.
+    const inheritedBad = Object.create({ start_paused: 'false' }) as Record<string, unknown>;
+    expect(() =>
+      createLaunchDraft(rig.front, { mode: 'fixed', file: 'sim.yaml', initial: inheritedBad }),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }));
+
+    const nonEnumBad: Record<string, unknown> = {};
+    Object.defineProperty(nonEnumBad, 'start_paused', { value: null, enumerable: false });
+    expect(() =>
+      createLaunchDraft(rig.front, { mode: 'fixed', file: 'sim.yaml', initial: nonEnumBad }),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }));
+
+    let initReads = 0;
+    const selfDelInit: Record<string, unknown> = {};
+    Object.defineProperty(selfDelInit, 'start_paused', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        initReads += 1;
+        delete selfDelInit['start_paused'];
+        return 'false';
+      },
+    });
+    expect(() =>
+      createLaunchDraft(rig.front, { mode: 'fixed', file: 'sim.yaml', initial: selfDelInit }),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }));
+    expect(initReads).toBe(1);
+
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'fixed',
+      file: 'sim.yaml',
+      checkMode: 'on-demand',
+      loadScenarios: 'on-demand',
+      initial: { start_paused: true },
+    });
+    expect(draft.get().selection.start_paused).toBe(true);
+
+    // update: undefined inherits current selection; non-boolean throws and leaves state unchanged.
+    draft.update({ start_paused: undefined });
+    expect(draft.get().selection.start_paused).toBe(true);
+    const snapBefore = draft.get();
+    for (const bad of ['false', 'true', null, 0, 1, [], {}]) {
+      expect(() => draft.update({ start_paused: bad as boolean })).toThrowError(
+        expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }),
+      );
+      expect(draft.get()).toBe(snapBefore);
+    }
+
+    // previewStart & start override: absent inherits true; explicit undefined resets to false; null/'false' rejected.
+    expect(draft.previewStart({}).selection.start_paused).toBe(true);
+    expect(draft.previewStart({ start_paused: undefined }).selection.start_paused).toBe(false);
+    for (const bad of [null, 'false', 1, [], {}]) {
+      const prev = draft.previewStart({ start_paused: bad as boolean });
+      expect(prev.canStart).toBe(false);
+      expect(prev.startRefusal?.code).toBe('invalid-argument');
+      await expect(
+        draft.start({ override: { start_paused: bad as boolean } }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    }
+    rig.http.expectNone('api/run');
+    rig.http.expectNone('api/check');
+
+    // Start a real run so resetRun can be tested.
+    const startedP = draft.start();
+    const runReq = rig.http.expectOne('api/run');
+    expect((runReq.request.body as Record<string, unknown>)['start_paused']).toBe(true);
+    runReq.flush({ instance: 'x', run_id: 'r-reset' });
+    await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 'r-reset') });
+    await startedP;
+
+    // resetRun rejects invalid start_paused BEFORE check, stop, or start (0 HTTP).
+    for (const bad of ['false', null, 1, [], {}]) {
+      await expect(
+        draft.resetRun({ instance: 'x', run_id: 'r-reset' }, { start_paused: bad as boolean }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+    }
+    rig.http.expectNone('api/check');
+    rig.http.expectNone('api/stop');
+    rig.http.expectNone('api/run');
+    draft.dispose();
+  });
 });

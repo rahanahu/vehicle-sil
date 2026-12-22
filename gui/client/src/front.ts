@@ -63,7 +63,6 @@ import {
 } from './front-artifacts';
 import { outsideRows } from './front-outside';
 import { RunHandleRegistry } from './front-run-handle';
-import { CheckMetadataCache } from './front-staged';
 import { createLaunchDraft } from './launch-draft';
 import { ownedManualInputs } from './manual-inputs';
 import { createRunInputLifetime } from './run-input-lifetime';
@@ -150,7 +149,6 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
   };
 
   const initialFile = () => low.app.get()?.initial_file ?? null;
-  const checkMetadata = new CheckMetadataCache();
   // Late: the operations are made first, and the values below read them
   // eslint-disable-next-line prefer-const
   let actions: FrontActions;
@@ -215,7 +213,6 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
     answerTimeoutMs,
     onError,
     stamp,
-    onCheck: (result, file) => checkMetadata.record(result, file),
   });
   const clock: Readable<FrontClock> = derived(
     [...sources, valuesSimMs, awaitingStartCell],
@@ -488,10 +485,8 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
     timelineUrl: guardedTimelineUrl,
     snapshot,
     connectionEpoch,
-    initialFile,
     answerTimeoutMs,
     onError,
-    checkMetadata,
     isClosed: () => closed,
     makeCloseHook,
     refuseWriteForLink,
@@ -977,7 +972,6 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
       for (const cancel of [...waitCancelers]) cancel();
       waitCancelers.clear();
       runRegistryInst.dispose();
-      checkMetadata.clear();
       outside.stop();
       actions.dispose();
       if (ownsClient) {

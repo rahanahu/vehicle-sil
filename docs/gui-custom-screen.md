@@ -492,6 +492,21 @@ for (const network of result?.traffic?.networks ?? []) console.log(network.name,
 const strict = result?.raw?.['strict']; // a key without a typed field: unknown
 ```
 
+Check the run result and each required observation separately. For sweep rows (`SweepCaseResult`), `row.ok` indicates whether the run succeeded, not whether every required observation was collected. `0` and `false` are valid observed values; `null`, `undefined`, and missing keys indicate missing observations. Checking whether an observed value meets pass/fail criteria is also separate.
+
+```ts
+// Check the run result and each required observation separately.
+function readObserved(row: SweepCaseResult, required: readonly string[]) {
+  if (!row.ok) throw row.error ?? new Error('Run failed');
+  for (const key of required) {
+    if (!Object.hasOwn(row.values, key) || row.values[key] == null) {
+      throw new Error(`Missing observation: ${key}`);
+    }
+  }
+  return row.values;
+}
+```
+
 ### Rules for building a screen
 
 The library does not enforce these rules for you. The sample screens follow them; do the same on your own screen.
@@ -509,12 +524,30 @@ The library does not enforce these rules for you. The sample screens follow them
 - A choice that is not made is a field that is left out: the server refuses `null`. The fields are the keys of the launcher's request file, with its names and value forms (`variant`, `params`, `scenario`, `disable`, `enable`, `manual`, `strict`, `speed`, `start_paused`, `stop_at_ms`, `late_tolerance_ms`). Check resolves the run’s time step and checks the requested stop time, speed and paused start.
 - Do not put a name from `disable` into `manual` (the launcher refuses it).
 - If a scenario is selected, set `start_paused` to false (a scenario cannot start paused).
+- Pass only a boolean or `undefined` for `start_paused` (and for the `<vsil-run-controls>` `startPaused` JS property). Non-boolean inputs (such as `"false"`, `"true"`, `null`, numbers, arrays, or objects) are rejected with `invalid-argument` / `refused` with no implicit boolean coercion; text `check()` retains `unknown-field`, and HTML attribute rules (`start-paused` presence and `"false"`) remain unchanged.
 - Send a check only after the response to the previous check (the server runs checks one at a time). The front door's `check()` does this for you, and shares a check of the same intent and file that waits or is on its way; do it yourself with the low-level `client.check()`.
 
 **Whether a variable can be written**: if you build your widgets with `client.variables.bind`, `block` of `state` checks these rules. A screen that calls `write` directly checks them itself.
 
 - A variable whose `writable` is false (`output`) cannot be written.
-- A `parameter` can be written only before the first step (`holding` of the launcher's `state`; `isHolding(session)` in the library). For Step-0 initial parameters passed to `front.run.start(..., { parameters })` or `LaunchDraft.stageParameters(...)`, only required controllable ECUs (`peers[].step0_eligible === true`) are eligible targets (optional, disabled, or non-controllable participants are rejected as `not-step0-target` before any write). Receipt (`all_queued === true` + valid `seq`) confirms queueing only; application happens on the first step. If a partial receipt (`write-not-queued`) or lost write/resume response occurs, the client does not auto-resume, auto-resend, or auto-stop—show the error and guide the operator to inspect state, stop the run, and start a fresh run. Concurrent time commands from another tab or external client during Step-0 staging are outside this guarantee.
+- A `parameter` can be written only before the first step (`holding` of the launcher's `state`; `isHolding(session)` in the library). Direct `front.run.start(..., { parameters })` validates against the real Run's Step-0 catalog without relying on a cached `check()` result: only required controllable ECUs (`peers[].step0_eligible === true`) are eligible targets (optional, disabled, or non-controllable participants are rejected as `not-step0-target` before any write), followed by existence, `role === 'parameter'`, `writable === true`, type, enum item, and range. For enum parameters, both names and numeric values are validated against declared items and range (`out-of-range` for declared items outside range, `invalid-argument` for undeclared names/values or non-safe integers), preserving valid enum names as strings on the wire. On `LaunchDraft.stageParameters(...)`, edit-time rejection against known non-parameters is retained (leaving draft state unchanged on failure); if ECU definitions change externally and `stageParameters` rejects an edit due to an older check result, await `draft.check({ fresh: true })` and then re-edit (`front.check()` alone does not refresh the draft's own check result). Receipt (`all_queued === true` + valid `seq`) confirms queueing only; application happens on the first step. On Step-0 validation failure after start, the client sends zero writes and zero automatic resumes, leaving the run held paused for explicit manual inspection and stop (the guarantee covers zero initial writes and zero automatic resumes by this client—not zero ECU cycles during a manual stop). If a partial receipt (`write-not-queued`) or lost write/resume response occurs, the client does not auto-resume, auto-resend, or auto-stop—show the error and guide the operator to inspect state, stop the run, and start a fresh run. Concurrent time commands from another tab or external client during Step-0 staging are outside this guarantee.
+
+  To stop a held run explicitly after checking `error.detail?.target` (without auto-stopping inside `catch` or acting on a different run):
+
+  ```js
+  const target = error.detail?.target;
+  const held = front.run.current();
+  if (
+    held &&
+    target &&
+    held.instance === target.instance &&
+    held.run_id === target.run_id &&
+    held.status.get().state === 'paused'
+  ) {
+    await held.stop();
+    await held.done({ timeoutMs: 10000 });
+  }
+  ```
 - A write that the launcher does not take now cannot be written: `allowed.write` of the launcher's `state` (`launcherState` of the session copy) is not `ok`, for example with `scenario-running` while a scenario plays, and until a `state` with `allowed.write` has arrived the launcher has not said that it takes one (`unsupported`). Read it with `launcherAnswer(launcherState, 'write')` (`block` is `launcher`, with the code and the sentence in `launcherReason`); do not decide it from `scenario` of the session copy, so that the screen follows the launcher when its rule changes. This comes before the `parameter` prediction.
 - A participant not connected to the Control Server (`peers[].connected` of `client.variables.state` is false) cannot be written either.
 
@@ -562,10 +595,10 @@ Each entry in `front.controls` (`start`, `stop`, `force_stop`, `pause`, `resume`
 | `already-forced` | GUI server | `force_stop` | A forced stop was already requested; wait for the launcher to exit. |
 | `save-disabled` | GUI server | `save` | The GUI server was started with `--no-save`. |
 | `paused` | Client | `pause` | The simulation is already paused (pressing Pause would change nothing). |
-| `not-paused` | Client / Launcher | `resume`, `step` | On `resume` (Client): simulation is not paused. On `step` (Launcher): stepping requires a paused simulation. |
+| `not-paused` | Client / Launcher | `resume`, `step`, `run_until` | On `resume` (Client): simulation is not paused. On `step` (Launcher): stepping requires a paused simulation. On `run_until` (Client / Launcher): simulation is running or the paused stop point (`paused_at_ns`) is undetermined (high-level `controls.run_until`; the low-level API keeps its existing contract). |
 | `not-set-up` | Launcher | `step`, `run_until` | Participants have not finished setting up yet (`step` and `run_until` unlock once setup completes). |
 | `outside-real-time` | Launcher | `pause`, `step`, `run_until` | Run is connected outside the simulation (`--connect` or enabled `role: bridge`) under `--time-policy realtime` (default). `controls.speed` remains `ok: true` with `min: 1, max: 1, fastest: false` (sending a speed other than `1` is refused by the launcher with `outside-real-time`). Only `resume`, `speed: 1`, and `stop` are accepted. |
-| `unsupported` | Client | `pause`, `resume`, `step`, `run_until`, `speed` (and variable `write`) | The launcher has not yet sent a `state` event for this run, or its `state.allowed` has no entry for the operation. |
+| `unsupported` | Client | `pause`, `resume`, `step`, `run_until`, `speed` (and variable `write`) | The launcher has not yet sent a `state` event for this run, its `state.allowed` has no entry for the operation, or (for high-level `run_until`) `time_epoch` is missing or invalid (the low-level API keeps its existing contract). |
 | `refused` | Client (fallback) | Any | Fallback code if a server or launcher `allowed` entry returned `ok: false` without a `reason` code. |
 
 On variable writes (`front.variable(ref).get().why.code` / `state.allowed.write`), the launcher also emits `scenario-running` (while a scenario runs prior to a passed `after_scenario: 'pause'` handover) and `no-control-server` (when a launcher run has no Control Server; every run that the GUI server starts has one, so a screen does not normally see it). Commands sent with invalid arguments can also be refused by the launcher with `out-of-range`, `missing-argument`, or `not-a-time-command` (see "[Reason codes](simulation-events.md#reason-codes)" in `simulation-events.md`).

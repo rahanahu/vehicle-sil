@@ -320,6 +320,39 @@ function numberOf(item: LauncherAllowedItem | undefined, key: string): number | 
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+export function stopPoint(state: SessionView['launcherState'], op: 'step' | 'run_until') {
+  if (!state || state.paused !== true) {
+    return {
+      reason: reason(
+        'not-paused',
+        `${op} requires the simulation to be paused at a confirmed stop point`,
+      ),
+    };
+  }
+  if (typeof state.paused_at_ns !== 'bigint') {
+    return {
+      reason: reason(
+        'not-paused',
+        `cannot ${op}: the paused stop point (paused_at_ns) is undetermined`,
+      ),
+    };
+  }
+  if (typeof state.time_epoch !== 'number' || !Number.isSafeInteger(state.time_epoch)) {
+    return {
+      reason: reason(
+        'unsupported',
+        `cannot ${op}: launcher state does not report a valid time_epoch`,
+      ),
+    };
+  }
+  return {
+    reason: null,
+    fromNs: state.paused_at_ns,
+    epoch: state.time_epoch,
+    initial: state.holding === true,
+  };
+}
+
 export function controlsOf(s: Snapshot, run: RunState): FrontControls {
   return composeControls(s, run).controls;
 }
@@ -434,7 +467,9 @@ function composeControls(s: Snapshot, run: RunState): { controls: FrontControls;
   const speedItem = state?.allowed['speed'];
   const speedMin = numberOf(speedItem, 'min') ?? s.limits.speed_min;
   const speedMax = numberOf(speedItem, 'max') ?? s.limits.speed_max;
-  const runUntil = timeControl('run_until', 'run until');
+  const untilBase = timeControl('run_until', 'run until');
+  const why = untilBase.ok ? stopPoint(state, 'run_until').reason : null;
+  const runUntil = why ? control(false, why, untilBase.caution) : untilBase;
 
   // save: the GUI server owns it (`allowed.save`); the client adds the connection. Before the server's first `allowed`:
   // open, as start is (the server refuses what it does not save)

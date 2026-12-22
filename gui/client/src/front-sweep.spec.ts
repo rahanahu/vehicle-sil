@@ -176,7 +176,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       });
     };
 
-    it('validates scoped parameters from Record and VariableWrite[] against loaded metadata before POST api/run', async () => {
+    it('refuses malformed keys but checks roles against the new run', async () => {
       const rig = await open();
       await syncIdle(rig);
       // Global stageParameters / clearStagedParameters / stagedParameters are removed in PR4a.
@@ -190,7 +190,7 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
       rig.http.expectNone('api/run');
 
-      // Non-parameter check via cached check() metadata is refused before POST api/run.
+      // The file changed after check. Only the current catalog knows this role.
       const checkP = rig.front.check({}, { file: 'sim.yaml' });
       rig.http.expectOne('api/check').flush({
         check: {
@@ -220,16 +220,22 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
       });
       await checkP;
 
-      await expect(
-        rig.front.run.start({}, { file: 'sim.yaml', parameters: { 'Engine.throttle': 50 } }),
-      ).rejects.toMatchObject({ code: 'not-parameter', outcome: 'refused' });
-      await expect(
-        rig.front.run.start(
-          {},
-          { file: 'sim.yaml', parameters: [{ peer: 'Engine', name: 'speed', value: 100 }] },
-        ),
-      ).rejects.toMatchObject({ code: 'not-parameter', outcome: 'refused' });
-      rig.http.expectNone('api/run');
+      const p = rig.front.run.start(
+        { start_paused: true },
+        { file: 'sim.yaml', parameters: [{ peer: 'Engine', name: 'throttle', value: 50 }] },
+      );
+      rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 1) });
+      await rig.deliver(
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true })),
+        readyVariablesMsg('1', [{ name: 'throttle', role: 'parameter' }]),
+      );
+      await rig.turn();
+      const w = rig.http.expectOne('api/write');
+      expect(w.request.body).toMatchObject({ writes: { Engine: { throttle: 50 } } });
+      w.flush({ run_id: '1', operation: 1, all_queued: true });
+      expect((await p).status.get().state).toBe('paused');
+      rig.http.verify();
     });
 
     it('starts paused, writes scoped parameters at t=0, auto-resumes, exposes run.staged_operation, and awaits applied()', async () => {
@@ -2576,6 +2582,297 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         code: 'closed',
         outcome: 'unknown',
       });
+    });
+
+    it('propagates synchronous onCaseDone throws unchanged without double notification or starting the next case (U06)', async () => {
+      for (const continueOnError of [false, true]) {
+        const rig = await open();
+        await syncIdle(rig);
+        const sentinel = { tag: `sync-throw-${continueOnError}` };
+        const seen: { index: number; ok: boolean; err: string | null }[] = [];
+        const sweepResult = rig.front
+          .sweep([{ name: 'c0', collect: ['Engine.speed'] }, { name: 'c1' }], {
+            file: 'sim.yaml',
+            continueOnError,
+            onCaseDone: (res) => {
+              seen.push({ index: res.index, ok: res.ok, err: res.error?.code ?? null });
+              if (seen.length === 1) throw sentinel;
+            },
+          })
+          .then(
+            () => ({ threw: false as const, err: null }),
+            (err: unknown) => ({ threw: true as const, err }),
+          );
+        await rig.turn();
+        rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '1' });
+        await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 1) });
+        await rig.deliver(endSession(1, true));
+        const outcome = await sweepResult;
+        expect(outcome.threw).toBe(true);
+        expect(outcome.err).toBe(sentinel);
+        expect(seen).toEqual([{ index: 0, ok: true, err: null }]);
+        rig.http.expectNone('api/run');
+        // Watch subscriptions were released in finally before onCaseDone threw.
+        const watches = rig.socket.sent.filter((m) => (m as { type?: string }).type === 'watch');
+        const unwatches = rig.socket.sent.filter(
+          (m) => (m as { type?: string }).type === 'unwatch',
+        );
+        expect(unwatches.length).toBe(watches.length);
+
+        // Next normal start still succeeds cleanly after callback throw.
+        const nextP = rig.front.run.start({}, { file: 'sim.yaml' });
+        rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '2' });
+        await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 2) });
+        await expect(nextP).resolves.toMatchObject({ run_id: '2' });
+      }
+    });
+
+    it('handles failure-notification throw, operational continuation, and void async Promise rejection in onCaseDone (U06)', async () => {
+      // 1. Operational failure (pre-start refusal) stops on continueOnError=false, continues on true,
+      //    and sync throw from failure notification aborts immediately with exact sentinel.
+      {
+        const rig = await open();
+        await syncIdle(rig);
+        const failSentinel = new Error('fail-callback-boom');
+        const seen: { index: number; ok: boolean; err: string | null }[] = [];
+        await expect(
+          rig.front.sweep(
+            [
+              { name: 'bad', intent: { start_paused: 'false' as unknown as boolean } },
+              { name: 'never' },
+            ],
+            {
+              file: 'sim.yaml',
+              continueOnError: false,
+              onCaseDone: (res) => {
+                seen.push({ index: res.index, ok: res.ok, err: res.error?.code ?? null });
+              },
+            },
+          ),
+        ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+        expect(seen).toEqual([]);
+        rig.http.expectNone('api/run');
+
+        const thrown = await rig.front
+          .sweep(
+            [
+              { name: 'bad', intent: { start_paused: 'false' as unknown as boolean } },
+              { name: 'never' },
+            ],
+            {
+              file: 'sim.yaml',
+              continueOnError: true,
+              onCaseDone: (res) => {
+                seen.push({ index: res.index, ok: res.ok, err: res.error?.code ?? null });
+                throw failSentinel;
+              },
+            },
+          )
+          .catch((e: unknown) => e);
+        expect(thrown).toBe(failSentinel);
+        expect(seen).toEqual([{ index: 0, ok: false, err: 'invalid-argument' }]);
+        rig.http.expectNone('api/run');
+      }
+
+      // 2. Async Promise returned by onCaseDone is not awaited (void contract) and rejection is observed by caller.
+      {
+        const rig = await open();
+        await syncIdle(rig);
+        const observedRejections: string[] = [];
+        const sweepP = rig.front.sweep([{ name: 'c0' }, { name: 'c1' }], {
+          file: 'sim.yaml',
+          onCaseDone: ((res: { name: string }) => {
+            const p = Promise.reject(new Error(`async-${res.name}`));
+            void p.catch((e: Error) => {
+              observedRejections.push(e.message);
+            });
+            return p;
+          }) as (res: { name: string }) => void,
+        });
+        await rig.turn();
+        rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '10' });
+        await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 10) });
+        await rig.deliver(endSession(10, true));
+        await rig.turn();
+        rig.http.expectOne('api/run').flush({ instance: 'x', run_id: '11' });
+        await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 11) });
+        await rig.deliver(endSession(11, true));
+        const res = await sweepP;
+        expect(res.map((r) => r.name)).toEqual(['c0', 'c1']);
+        expect(observedRejections).toEqual(['async-c0', 'async-c1']);
+      }
+    });
+
+    it('merges sweep/case start_paused with case priority, fills true only when merged is undefined for runUntilMs, and rejects invalid/accessor values (U09)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      // Invalid start_paused via inherited, non-enumerable, and self-deleting getter (read once) -> 0 POST api/run.
+      const inheritedBad = Object.create({ start_paused: 'false' }) as Record<string, unknown>;
+      await expect(
+        rig.front.sweep([{ name: 'c0', runUntilMs: 10 }], {
+          file: 'sim.yaml',
+          intent: inheritedBad,
+        }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+
+      const nonEnumBad: Record<string, unknown> = {};
+      Object.defineProperty(nonEnumBad, 'start_paused', { value: null, enumerable: false });
+      await expect(
+        rig.front.sweep([{ name: 'c0', intent: nonEnumBad }], { file: 'sim.yaml' }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+
+      let reads = 0;
+      const selfDel: Record<string, unknown> = {};
+      Object.defineProperty(selfDel, 'start_paused', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          reads += 1;
+          delete selfDel['start_paused'];
+          return 'false';
+        },
+      });
+      await expect(
+        rig.front.sweep([{ name: 'c0', intent: selfDel, runUntilMs: 10 }], { file: 'sim.yaml' }),
+      ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      expect(reads).toBe(1);
+      rig.http.expectNone('api/run');
+
+      // Explicit false on case overrides sweep start_paused: true and is NOT overwritten by runUntilMs.
+      const swExplicitFalse = rig.front
+        .sweep([{ name: 'explicit-false', intent: { start_paused: false }, runUntilMs: 10 }], {
+          file: 'sim.yaml',
+          intent: { start_paused: true },
+        })
+        .catch((e: unknown) => e);
+      await rig.turn();
+      const runFalse = rig.http.expectOne('api/run');
+      expect(Object.hasOwn(runFalse.request.body as object, 'start_paused')).toBe(false);
+      runFalse.flush({ instance: 'x', run_id: '20' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 20) });
+      await rig.deliver(
+        event(stateEvent(1, { phase: 'running', paused: false, time_epoch: 1 }), 20),
+        readyVariablesMsg('20', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+      // Running run refuses runUntil -> sweep stops run and rejects not-paused.
+      rig.http.expectOne('api/stop-session').flush({ instance: 'x', run_id: '20' });
+      await expect(swExplicitFalse).resolves.toMatchObject({
+        code: 'not-paused',
+        outcome: 'refused',
+      });
+      await rig.deliver(endSession(20, true));
+
+      // Explicit undefined on case clears sweep start_paused: false so runUntilMs fills start_paused: true.
+      const swFillTrue = rig.front.sweep(
+        [{ name: 'fill-true', intent: { start_paused: undefined }, runUntilMs: 10 }],
+        { file: 'sim.yaml', intent: { start_paused: false } },
+      );
+      await rig.turn();
+      const runTrue = rig.http.expectOne('api/run');
+      expect((runTrue.request.body as Record<string, unknown>)['start_paused']).toBe(true);
+      runTrue.flush({ instance: 'x', run_id: '21' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'waiting' }, 21) });
+      await rig.deliver(
+        event(pausedAt(1, 0, 1, { phase: 'waiting', holding: true }), 21),
+        readyVariablesMsg('21', [{ name: 'k_p', role: 'parameter' }]),
+      );
+      await rig.turn();
+      const uReq = rig.http.expectOne('api/time');
+      expect(uReq.request.body).toMatchObject({ command: 'run_until', at_ms: 10 });
+      uReq.flush(timeDecisionAck('21', 'run_until', { at_ms: 10, time_epoch: 2 }));
+      await rig.deliver(
+        event(commandEvent(2, 'run_until', 1, { at_ms: 10 }), 21),
+        event(pausedAt(3, 10, 2, { holding: false }), 21),
+      );
+      await rig.turn();
+      rig.http.expectOne('api/stop-session').flush({ instance: 'x', run_id: '21' });
+      await rig.deliver(endSession(21, true));
+      const filled = await swFillTrue;
+      expect(filled).toHaveLength(1);
+      expect(filled[0]?.ok).toBe(true);
+      rig.http.verify();
+    });
+
+    it('reads sweepOptions.intent.start_paused once across multiple cases and rejects invalid base start_paused even with case override or empty cases (U09)', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      // 1a. Self-deleting / invocation-counted getter on sweepOptions.intent.start_paused across 2 cases:
+      //     read exactly once at sweep() entry, and both cases receive start_paused: true.
+      let baseReads = 0;
+      const baseSelfDel: Record<string, unknown> = {};
+      Object.defineProperty(baseSelfDel, 'start_paused', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          baseReads += 1;
+          delete baseSelfDel['start_paused'];
+          return true;
+        },
+      });
+      const multiP = rig.front.sweep([{ name: 'c1' }, { name: 'c2' }], {
+        file: 'sim.yaml',
+        intent: baseSelfDel,
+      });
+      await rig.turn();
+      const req1 = rig.http.expectOne('api/run');
+      expect((req1.request.body as Record<string, unknown>)['start_paused']).toBe(true);
+      req1.flush({ instance: 'x', run_id: '31' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 31) });
+      await rig.deliver(endSession(31, true));
+
+      await rig.turn();
+      const req2 = rig.http.expectOne('api/run');
+      expect((req2.request.body as Record<string, unknown>)['start_paused']).toBe(true);
+      req2.flush({ instance: 'x', run_id: '32' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 32) });
+      await rig.deliver(endSession(32, true));
+
+      const multiRes = await multiP;
+      expect(baseReads).toBe(1);
+      expect(multiRes.map((r) => ({ name: r.name, ok: r.ok }))).toEqual([
+        { name: 'c1', ok: true },
+        { name: 'c2', ok: true },
+      ]);
+
+      // 1b. Invalid sweepOptions.intent.start_paused with valid case override rejects up front (0 POST api/run).
+      await expect(
+        rig.front.sweep([{ name: 'override-ok', intent: { start_paused: true } }], {
+          file: 'sim.yaml',
+          intent: { start_paused: 'false' as unknown as boolean },
+        }),
+      ).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: 'start_paused must be a boolean',
+        outcome: 'refused',
+      });
+      await expect(
+        rig.front.sweep([{ name: 'override-ok', intent: { start_paused: true } }], {
+          file: 'sim.yaml',
+          continueOnError: true,
+          intent: { start_paused: null as unknown as boolean },
+        }),
+      ).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: 'start_paused must be a boolean',
+        outcome: 'refused',
+      });
+
+      // 1c. Invalid sweepOptions.intent.start_paused with empty cases: [] still rejects up front.
+      await expect(
+        rig.front.sweep([], {
+          file: 'sim.yaml',
+          intent: { start_paused: 'false' as unknown as boolean },
+        }),
+      ).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: 'start_paused must be a boolean',
+        outcome: 'refused',
+      });
+      rig.http.expectNone('api/run');
+      rig.http.verify();
     });
   });
 

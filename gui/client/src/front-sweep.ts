@@ -6,10 +6,12 @@ import { mergeStagedParameters } from './front-staged';
 import {
   type AbortSignalLike,
   ActionError,
+  copyLaunchIntent,
   type Front,
   type FrontResult,
   type FrontStatus,
   type Intent,
+  readStartPaused,
   type RunHandle,
   type RunVariable,
   type SweepCase,
@@ -367,6 +369,7 @@ export async function runFrontSweep<T = unknown>(
   if (!Array.isArray(cases)) {
     throw new ActionError('invalid-argument', 'cases must be an array', 'refused');
   }
+  let baseIntent: Intent = {};
   if (sweepOptions !== undefined) {
     if (typeof sweepOptions !== 'object' || sweepOptions === null || Array.isArray(sweepOptions)) {
       throw new ActionError(
@@ -397,6 +400,17 @@ export async function runFrontSweep<T = unknown>(
         'options.timeoutMs must be a finite number of milliseconds greater than 0',
         'refused',
       );
+    }
+    if (sweepOptions.intent !== undefined) {
+      if (
+        typeof sweepOptions.intent !== 'object' ||
+        sweepOptions.intent === null ||
+        Array.isArray(sweepOptions.intent)
+      ) {
+        throw new ActionError('invalid-argument', 'options.intent must be an object', 'refused');
+      }
+      baseIntent = copyLaunchIntent(sweepOptions.intent);
+      readStartPaused(baseIntent.start_paused, false);
     }
   }
   const signal = sweepOptions?.signal;
@@ -439,6 +453,7 @@ export async function runFrontSweep<T = unknown>(
       preWatchUnsubs.length = 0;
     };
 
+    let caseResult: SweepCaseResult<T>;
     try {
       const mergedParams = mergeStagedParameters(sweepOptions?.parameters, item.parameters);
       if (item.collect && item.collect.length > 0) {
@@ -451,8 +466,8 @@ export async function runFrontSweep<T = unknown>(
         }
       }
       const mergedIntent: Intent = {
-        ...(sweepOptions?.intent ?? {}),
-        ...(item.intent ?? {}),
+        ...baseIntent,
+        ...copyLaunchIntent(item.intent ?? {}),
       };
       const waitOpts = {
         ...(signal !== undefined ? { signal } : {}),
@@ -556,7 +571,7 @@ export async function runFrontSweep<T = unknown>(
         }
       }
 
-      const caseResult: SweepCaseResult<T> = {
+      caseResult = {
         index,
         name,
         run_id: run.run_id,
@@ -567,8 +582,6 @@ export async function runFrontSweep<T = unknown>(
         output,
         error: null,
       };
-      results.push(caseResult);
-      sweepOptions?.onCaseDone?.(caseResult);
     } catch (error: unknown) {
       const err = signal?.aborted
         ? new ActionError('aborted', 'the sweep was aborted', 'unknown')
@@ -599,7 +612,7 @@ export async function runFrontSweep<T = unknown>(
       if (signal?.aborted || !sweepOptions?.continueOnError) {
         throw err;
       }
-      const failedResult: SweepCaseResult<T> = {
+      caseResult = {
         index,
         name,
         run_id: run?.run_id ?? detailRunIdOf(err),
@@ -610,14 +623,14 @@ export async function runFrontSweep<T = unknown>(
         output: undefined,
         error: err,
       };
-      results.push(failedResult);
-      sweepOptions.onCaseDone?.(failedResult);
     } finally {
       for (const off of preWatchUnsubs) off();
       preWatchUnsubs.length = 0;
       for (const off of caseUnsubs) off();
       caseUnsubs.length = 0;
     }
+    results.push(caseResult);
+    sweepOptions?.onCaseDone?.(caseResult);
   }
   return results;
 }

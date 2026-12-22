@@ -1,5 +1,5 @@
 // The parts of the run: status, the run buttons and the time controls.
-import { getLowClient } from '../front-low';
+import { getLowClient, readStartPaused } from '../front-low';
 import { ActionError, watch } from '../index';
 import { isSpeedWithinLimits, parseRunUntilMsText } from '../ui';
 import { onUiTextChange, uiText } from './ui-text';
@@ -175,10 +175,9 @@ export class VsilRunControlsElement extends DraftPart {
     return readBoolAttr(this, 'start-paused');
   }
   set startPaused(value: boolean) {
-    const on = Boolean(value);
-    if (on) this.#authoredOptions.add('start-paused');
-    else this.#authoredOptions.delete('start-paused');
-    this.toggleAttribute('start-paused', on);
+    const on = readStartPaused(value, false);
+    if (on) this.setAttribute('start-paused', '');
+    else this.removeAttribute('start-paused');
   }
 
   get recordCan(): boolean {
@@ -421,7 +420,12 @@ export class VsilRunControlsElement extends DraftPart {
           try {
             await draft.resetRun(target, {
               signal: ac.signal,
-              start_paused: overridden('start_paused'),
+              start_paused:
+                this.#intent &&
+                'start_paused' in this.#intent &&
+                this.#intent.start_paused === undefined
+                  ? false
+                  : this.#intent?.start_paused,
             });
           } catch (error) {
             if (alive() && error instanceof Error) {
@@ -977,22 +981,11 @@ export class VsilTimeControlsElement extends Part {
         { key: 'step' as const, item: step, ctrl: controls.step },
         { key: 'run_until' as const, item: runUntil, ctrl: controls.run_until },
       ];
-      const reasonCounts = new Map<string, { reason: Reason; count: number }>();
-      for (const entry of grouped) {
-        const r = entry.ctrl.reason;
-        if (r) {
-          const prev = reasonCounts.get(r.code);
-          if (prev) prev.count += 1;
-          else reasonCounts.set(r.code, { reason: r, count: 1 });
-        }
-      }
-      let sharedReason: Reason | null = null;
-      for (const { reason, count } of reasonCounts.values()) {
-        if (count >= 2) {
-          sharedReason = reason;
-          break;
-        }
-      }
+      const sameReason = (a: Reason | null, b: Reason | null) =>
+        a !== null && b !== null && a.code === b.code && a.message === b.message;
+      const sharedReason = grouped.find(({ ctrl }, i) =>
+        grouped.some((other, j) => j > i && sameReason(ctrl.reason, other.ctrl.reason)),
+      )?.ctrl.reason;
 
       if (sharedReason) {
         const text = reasonText(sharedReason);
@@ -1041,7 +1034,7 @@ export class VsilTimeControlsElement extends Part {
         setData(el, 'caution', ctrl.caution?.code ?? null);
         const describedBy: string[] = [];
         if (ctrl.reason) {
-          if (useSharedWhy && sharedReason && ctrl.reason.code === sharedReason.code) {
+          if (useSharedWhy && sharedReason && sameReason(ctrl.reason, sharedReason)) {
             whyEl.textContent = '';
             whyEl.hidden = true;
             describedBy.push(sharedWhy.id);

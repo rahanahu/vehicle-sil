@@ -2,7 +2,13 @@
 // Owns atomic field invalidation, file/scenario confirmation, free-run exclusion, mutual-exclusion rules,
 // real-time lock derivation, and canonical check/start request synthesis.
 import { assertParameterMeta, parameterMetaFromCheck, parseStagedParameters } from './front-staged';
-import { ActionError, type Intent, type Reason, type StagedParameterInput } from './front-types';
+import {
+  ActionError,
+  readStartPaused,
+  type Intent,
+  type Reason,
+  type StagedParameterInput,
+} from './front-types';
 import type {
   AfterScenario,
   CheckParticipant,
@@ -496,9 +502,9 @@ export function createInitialLaunchDraftState(
     validation: DEFAULT_LAUNCH_DRAFT_VALIDATION,
   };
   if (!initial) return state;
-  const { parameters, ...rest } = initial;
-  const patch: LaunchDraftPatch = rest;
-  if (Object.keys(patch).length > 0) {
+  const { parameters, start_paused, ...rest } = initial;
+  const patch: LaunchDraftPatch = { ...rest, start_paused };
+  if (start_paused !== undefined || Object.keys(rest).length > 0) {
     state = reduceLaunchDraft(state, { type: 'update', patch }).state;
   }
   if (parameters !== undefined) {
@@ -789,10 +795,7 @@ export function reduceLaunchDraft(
           'can_max_bytes' in patch && patch.can_max_bytes !== undefined
             ? normalizeOptionalFiniteNumber(patch.can_max_bytes)
             : prevSelection.can_max_bytes,
-        start_paused:
-          'start_paused' in patch && patch.start_paused !== undefined
-            ? Boolean(patch.start_paused)
-            : prevSelection.start_paused,
+        start_paused: readStartPaused(patch.start_paused, prevSelection.start_paused),
         stop_at_ms:
           'stop_at_ms' in patch && patch.stop_at_ms !== undefined
             ? normalizeOptionalFiniteNumber(patch.stop_at_ms)
