@@ -226,6 +226,85 @@ def test_preflight_environment_recovery_steps_linux_and_windows_mock(
         assert "uv sync" not in joined
 
 
+def test_import_failure_pythonhome_conflict_present_and_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """import_failure() adds PYTHONHOME mismatch guidance only when evidence confirms conflict,
+    never merely because PYTHONHOME is set, and preserves genuine wheel/DLL/ABI diagnostics."""
+    py314_home = tmp_path / "cpython-3.14.2"
+    py313_home = tmp_path / "cpython-3.13.11"
+    (py314_home / "bin").mkdir(parents=True)
+    (py313_home / "bin").mkdir(parents=True)
+    py314_exe = py314_home / "bin" / "python3"
+    py314_exe.write_text("", encoding="utf-8")
+
+    # Venv pointing to py314_home via pyvenv.cfg
+    venv_dir = tmp_path / ".venv"
+    (venv_dir / "Scripts").mkdir(parents=True)
+    venv_exe = venv_dir / "Scripts" / "python.exe"
+    venv_exe.write_text("", encoding="utf-8")
+    (venv_dir / "pyvenv.cfg").write_text(f"home = {py314_home}\n", encoding="utf-8")
+
+    # 1. Conflict ABSENT: PYTHONHOME unset -> standard wheel/DLL/ABI diagnostic, zero PYTHONHOME mention
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    monkeypatch.setattr(preflight.sys, "executable", str(py314_exe))
+    err_unset = preflight.import_failure(ImportError("DLL load failed while importing _socket", name="_socket"))
+    assert err_unset.code == "module-load"
+    assert "PYTHONHOME" not in str(err_unset)
+    assert "wrong-ABI wheel" in str(err_unset)
+
+    # 2. Conflict ABSENT: PYTHONHOME matches running Python's actual home (both direct & venv) -> NO false positive
+    for exe in (py314_exe, venv_exe):
+        monkeypatch.setattr(preflight.sys, "executable", str(exe))
+        monkeypatch.setenv("PYTHONHOME", str(py314_home))
+        err_match = preflight.import_failure(
+            ImportError("DLL load failed while importing cygrpc", name="grpc._cython.cygrpc")
+        )
+        assert err_match.code == "module-load"
+        assert "PYTHONHOME" not in str(err_match)
+        assert "wrong-ABI wheel" in str(err_match)
+
+        err_sock_match = preflight.import_failure(ImportError("DLL load failed while importing _socket", name="_socket"))
+        assert err_sock_match.code == "module-load"
+        assert "PYTHONHOME" not in str(err_sock_match)
+
+    # 3. Conflict PRESENT (direct stdlib mismatch): PYTHONHOME=3.13 while running 3.14 venv -> clear PYTHONHOME conflict
+    monkeypatch.setattr(preflight, "environment", lambda: "repository")
+    monkeypatch.setattr(preflight.sys, "executable", str(venv_exe))
+    monkeypatch.setenv("PYTHONHOME", str(py313_home))
+    for os_name, expected_cmd in (("nt", "Remove-Item Env:PYTHONHOME"), ("posix", "unset PYTHONHOME")):
+        with monkeypatch.context() as m:
+            m.setattr(preflight.os, "name", os_name)
+            err_sock = preflight.import_failure(
+                ImportError("DLL load failed while importing _socket", name="_socket")
+            )
+        rendered = str(err_sock)
+        assert err_sock.code == "module-load"
+        assert "PYTHONHOME" in rendered and str(py313_home) in rendered and str(py314_home) in rendered
+        assert expected_cmd in rendered
+        assert "wrong-ABI wheel" not in rendered
+
+    # 4. Conflict PRESENT on stdlib ModuleNotFoundError (e.g. encodings) -> reports PYTHONHOME conflict
+    err_enc = preflight.import_failure(ModuleNotFoundError("No module named 'encodings'", name="encodings"))
+    assert err_enc.code == "module-load"
+    assert "PYTHONHOME" in str(err_enc)
+
+    # 5. Conflict PRESENT on third-party ModuleNotFoundError (aiohttp) -> stays missing-module (not hijacked)
+    err_aio = preflight.import_failure(ModuleNotFoundError("No module named 'aiohttp'", name="aiohttp"))
+    assert err_aio.code == "missing-module"
+    assert "aiohttp" in str(err_aio)
+    assert "PYTHONHOME" not in str(err_aio)
+
+    # 6. Conflict PRESENT on third-party native load failure -> preserves wheel/DLL/ABI guidance AND notes PYTHONHOME
+    err_grpc = preflight.import_failure(
+        ImportError("DLL load failed while importing cygrpc", name="grpc._cython.cygrpc")
+    )
+    rendered_grpc = str(err_grpc)
+    assert err_grpc.code == "module-load"
+    assert "wrong-ABI wheel" in rendered_grpc
+    assert "PYTHONHOME" in rendered_grpc and str(py313_home) in rendered_grpc
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable scripts & chmod")
 def test_launcher_probe_discrimination_path_selection_and_hot_swap_retirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -118,6 +118,50 @@ export interface GuiServer {
   stop: () => Promise<void>;
 }
 
+const VENV_CONFLICT_ENV_KEYS = new Set(['PYTHONHOME', '__PYVENV_LAUNCHER__']);
+const UV_CONFLICT_ENV_KEYS = new Set([
+  'PYTHONHOME',
+  '__PYVENV_LAUNCHER__',
+  'VIRTUAL_ENV',
+  'UV_PYTHON',
+  'UV_PYTHON_PREFERENCE',
+  'UV_NO_MANAGED_PYTHON',
+]);
+
+function stripEnvKeys(
+  base: NodeJS.ProcessEnv,
+  blocked: ReadonlySet<string>,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const caseInsensitive = platform === 'win32';
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value === undefined) continue;
+    const normalized = caseInsensitive ? key.toUpperCase() : key;
+    if (blocked.has(normalized)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Return a child env for the project venv Python without mutating process.env. */
+export function sanitizedVenvEnv(
+  extra?: Record<string, string>,
+  base: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  return { ...stripEnvKeys(base, VENV_CONFLICT_ENV_KEYS, platform), ...extra };
+}
+
+/** Return a child env for `uv run --project` without mutating process.env. */
+export function sanitizedUvEnv(
+  extra?: Record<string, string>,
+  base: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  return { ...stripEnvKeys(base, UV_CONFLICT_ENV_KEYS, platform), ...extra };
+}
+
 /** Resolve and cache the uv-managed Python executable once so repeated server spawns bypass `uv run`. */
 function resolveGuiPython(): string | undefined {
   const existing = process.env['VEHICLE_SIL_GUI_E2E_PYTHON'];
@@ -134,7 +178,7 @@ function resolveGuiPython(): string | undefined {
         '-c',
         'import sys; print(sys.executable)',
       ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: sanitizedUvEnv() },
     ).trim();
     if (exe && existsSync(exe)) {
       process.env['VEHICLE_SIL_GUI_E2E_PYTHON'] = exe;
@@ -189,7 +233,7 @@ function makeControlStubs(): string | undefined {
         '--out',
         out,
       ],
-      { stdio: 'ignore' },
+      { stdio: 'ignore', env: sanitizedUvEnv() },
     );
     process.env['VEHICLE_SIL_CONTROL_STUBS'] = out;
     return out;
@@ -263,11 +307,12 @@ export async function launchGuiServer(options: GuiServerOptions): Promise<GuiSer
   const commandArgs = useDirectPython
     ? ['-m', 'vehicle_sil_gui', ...guiArgs]
     : ['run', ...uvNoSyncArgs(), '--project', REPOSITORY, 'vehicle-sil-gui', ...guiArgs];
+  const baseEnv = useDirectPython ? sanitizedVenvEnv() : sanitizedUvEnv();
   const server = spawn(command, commandArgs, {
     cwd: REPOSITORY,
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'inherit'],
-    env: { ...process.env, ...defaultEnv, REPLAY_REPORT: report, ...options.env },
+    env: { ...baseEnv, ...defaultEnv, REPLAY_REPORT: report, ...options.env },
   });
   const lines = createInterface({ input: server.stdout! });
   const startTimeout = scaled(120_000);

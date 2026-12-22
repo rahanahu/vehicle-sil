@@ -201,16 +201,22 @@ def stop(p: subprocess.Popen) -> None:
         p.wait()
 
 
-def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: str, web: Path | None = None) -> None:
+def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: str, web: Path | None = None,
+               extra_env: dict[str, str] | None = None) -> None:
     """Starts the archive's vehicle-sil-gui (entry: how to start it) on the project and asks it what a screen would
     ask first. With web: started with --web web (a screen of one's own); asks for its page, its client library and
     api/app."""
     command = entry + ["--json", "--no-browser", *(["--web", str(web)] if web else []), "simulation.yaml"]
     s.write(f"$ {' '.join(command)}   (in {project})")
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    popen_kwargs: dict[str, object] = {}
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
+        popen_kwargs["env"] = env
     p = subprocess.Popen(command, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                         start_new_session=not common.WINDOWS, creationflags=flags)
+                         start_new_session=not common.WINDOWS, creationflags=flags, **popen_kwargs)
     lines: queue.Queue = queue.Queue()
 
     def read() -> None:
@@ -800,12 +806,30 @@ def verify_command(args: argparse.Namespace) -> int:
               cwd=project, env=env, timeout=60)
         wrapper_env = dict(os.environ)
         wrapper_env.pop("PYTHONPATH", None)
+        wrapper_env.pop("VEHICLE_SIL_PYTHON", None)
         wrapper_cmd = (
             [str(project / "tools" / "current" / "bin" / "vehicle-sil-control.cmd")]
             if common.WINDOWS
             else ["/bin/sh", str(project / "tools" / "current" / "bin" / "vehicle-sil-control")]
         )
+        s.run(wrapper_cmd + ["--help"], cwd=project, env=wrapper_env, timeout=60)
         s.run(wrapper_cmd + ["timeline", "--help"], cwd=project, env=wrapper_env, timeout=60)
+        # Polluted env (and on Windows: no global python on PATH, only system dirs + uv) must still work cleanly.
+        polluted_control_env = dict(wrapper_env)
+        polluted_control_env.update({
+            "PYTHONHOME": str(work / "bogus-pythonhome"),
+            "__PYVENV_LAUNCHER__": str(work / "bogus-launcher"),
+            "VIRTUAL_ENV": str(work / "bogus-venv"),
+            "UV_PYTHON": "3.99",
+            "UV_PYTHON_PREFERENCE": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+        })
+        if common.WINDOWS:
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                polluted_control_env["PATH"] = os.pathsep.join([common.minimal_path(), str(Path(uv_bin).parent)])
+        s.run(wrapper_cmd + ["--help"], cwd=project, env=polluted_control_env, timeout=60)
+        s.run(wrapper_cmd + ["timeline", "--help"], cwd=project, env=polluted_control_env, timeout=60)
         # Native C ABI CanLogReader + Timeline end-to-end smoke test under minimal PATH and python -S -P.
         native_dir = project / "scenarios_native_canlog"
         native_dir.mkdir(parents=True, exist_ok=True)
@@ -816,6 +840,20 @@ def verify_command(args: argparse.Namespace) -> int:
                  "--timeline", str(native_tl), "--record-can"],
                 cwd=project, timeout=300,
             )
+            p_wrap_sum = s.run(
+                wrapper_cmd + ["timeline", "summary", str(native_tl), "--json"],
+                cwd=project, env=polluted_control_env, capture=True, timeout=60,
+            )
+            try:
+                wrap_summary = json.loads(p_wrap_sum.stdout)
+            except json.JSONDecodeError:
+                raise StepFailed(
+                    f"vehicle-sil-control timeline summary --json wrote invalid JSON: {p_wrap_sum.stdout[:300]!r}"
+                ) from None
+            if not isinstance(wrap_summary, dict) or (wrap_summary.get("can") or {}).get("total", 0) < 1:
+                raise StepFailed(
+                    f"vehicle-sil-control timeline summary --json missing expected CAN summary: {wrap_summary!r}"
+                )
             minimal_env = dict(os.environ, PATH=common.minimal_path(), PYTHONPATH=str(tools / "python"))
             minimal_env.pop("VEHICLE_SIL_CAN_LOG_LIB", None)
             expected_native = tools / "python" / "vehicle_sil_control" / "_native" / common.can_log_c_lib()
@@ -942,14 +980,23 @@ def verify_command(args: argparse.Namespace) -> int:
         s.notes.append("stdlib-only python -S ok; run --control (requirements-control.txt): written before the start, stepped, read back")
 
     def gui(s: Step) -> None:
+        polluted_gui_env = {
+            "PYTHONHOME": str(work / "bogus-pythonhome"),
+            "__PYVENV_LAUNCHER__": str(work / "bogus-launcher"),
+            "VIRTUAL_ENV": str(work / "bogus-venv"),
+            "UV_PYTHON": "3.99",
+            "UV_PYTHON_PREFERENCE": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+        }
         verify_gui(s, tools, project, [str(tools / "bin" / "vehicle-sil-gui.cmd")] if common.WINDOWS else
                    ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version)
-        # A screen of one's own: the archive's starter, served with --web.
+        # A screen of one's own: the archive's starter, served with --web under polluted Python/uv env vars.
         verify_gui(s, tools, project, [str(tools / "bin" / "vehicle-sil-gui.cmd")] if common.WINDOWS else
-                   ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version, web=tools / "gui_starter")
+                   ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version, web=tools / "gui_starter",
+                   extra_env=polluted_gui_env)
         if common.WINDOWS:  # the sh entry, as the MSYS2 UCRT64 shell starts it
             verify_gui(s, tools, project, [common.need("bash", "the sh entry in MSYS2"), str(tools / "bin" / "vehicle-sil-gui")],
-                       version)
+                       version, extra_env=polluted_gui_env)
 
     ok = common.run_steps(args.tag, [("unpack", unpack), ("alone", alone), ("build", build), ("simulate", simulate),
                                      ("connect", connect), ("control", control), ("gui", gui)])

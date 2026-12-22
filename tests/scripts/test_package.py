@@ -28,6 +28,7 @@ for _path in (str(THIS_DIR), str(PACKAGE.parent)):
 
 from _package import common as pkg_common  # noqa: E402
 from _package import deps as pkg_deps  # noqa: E402
+from _package import templates as pkg_templates  # noqa: E402
 from _package import tools as pkg_tools  # noqa: E402
 from _package import verify as pkg_verify  # noqa: E402
 from _package import version as pkg_version  # noqa: E402
@@ -613,8 +614,8 @@ class PackageVerifyChecksTest(unittest.TestCase):
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
 
         proto_holder = {"ver": 7}
 
@@ -965,8 +966,8 @@ class PackageModularizationTest(unittest.TestCase):
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
 
         class FakeProc:
             def __init__(self):
@@ -1093,6 +1094,437 @@ class PackageModularizationTest(unittest.TestCase):
                 pkg_verify.verify_external_client_copy_node(step, tools / "client")
             finally:
                 step.close()
+
+
+class PackageWrapperTemplatesTest(unittest.TestCase):
+    """Regression tests for generated vehicle-sil-gui[.cmd] and vehicle-sil-control[.cmd] wrappers."""
+
+    SAMPLE_TIMELINE = {
+        "vehicle_sil_timeline": 3,
+        "vehicle_sil": "0.14.0",
+        "file": "simulation.yaml",
+        "variant": None,
+        "params": [],
+        "time_step_ms": 10.0,
+        "scenario": None,
+        "recorded_to_ms": 100.0,
+        "variables": [
+            {"name": "Engine.engine.speed", "type": "int", "unit": "rpm"},
+        ],
+        "steps": [],
+        "series": [
+            {
+                "variable": "Engine.engine.speed",
+                "source": "sampled",
+                "points": [[0.0, 800], [100.0, 1500]],
+            }
+        ],
+        "lines": [],
+        "findings": [],
+        "limits": {},
+    }
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="vsil-wrap-test-")
+        self.dir = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def _stage_tools(self) -> tuple[Path, Path]:
+        import json
+        import shutil
+
+        tools = self.dir / "tools"
+        (tools / "bin").mkdir(parents=True)
+        shutil.copytree(ROOT / "python" / "vehicle_sil_control", tools / "python" / "vehicle_sil_control")
+        (tools / "python" / "requirements.txt").write_text("# test requirements\n", encoding="utf-8")
+        py_ver = pkg_common.python_versions()
+        (tools / "bin" / "vehicle-sil-control.cmd").write_text(
+            pkg_templates.CONTROL_CMD_WRAPPER.replace("\n", "\r\n"), encoding="ascii", newline=""
+        )
+        (tools / "bin" / "vehicle-sil-gui.cmd").write_text(
+            pkg_templates.CMD_WRAPPER.replace("@PYTHON@", py_ver).replace("\n", "\r\n"), encoding="ascii", newline=""
+        )
+        ctrl_sh = tools / "bin" / "vehicle-sil-control"
+        ctrl_sh.write_text(pkg_templates.CONTROL_SH_WRAPPER, encoding="ascii", newline="\n")
+        ctrl_sh.chmod(0o755)
+        gui_sh = tools / "bin" / "vehicle-sil-gui"
+        gui_sh.write_text(pkg_templates.SH_WRAPPER.replace("@PYTHON@", py_ver), encoding="ascii", newline="\n")
+        gui_sh.chmod(0o755)
+
+        space_dir = self.dir / "dir with spaces"
+        space_dir.mkdir()
+        tl_file = space_dir / "sample run.timeline.json"
+        tl_file.write_text(json.dumps(self.SAMPLE_TIMELINE), encoding="utf-8")
+        return tools, tl_file
+
+    def _base_clean_env(self, path_val: str) -> dict[str, str]:
+        import os
+
+        env = dict(os.environ, PATH=path_val)
+        for k in list(env):
+            if k.upper() in (
+                "PYTHONHOME",
+                "PYTHONPATH",
+                "VEHICLE_SIL_PYTHON",
+                "UV_NO_MANAGED_PYTHON",
+                "UV_PYTHON",
+                "UV_PYTHON_PREFERENCE",
+                "VIRTUAL_ENV",
+                "__PYVENV_LAUNCHER__",
+            ):
+                env.pop(k)
+        return env
+
+    def test_verify_gui_passes_extra_env_without_mutating_os_environ(self) -> None:
+        import http.server
+        import json
+        import os
+        import threading
+
+        tools = self.dir / "tools-env"
+        project = self.dir / "project-env"
+        starter = tools / "gui_starter"
+        starter.mkdir(parents=True)
+        project.mkdir()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path == "/":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'<script src="main.js"></script><script src="/vsil/vehicle-sil-gui-elements.mjs"></script>')
+                elif self.path.startswith("/vsil/"):
+                    name = self.path.removeprefix("/vsil/")
+                    self.send_response(200 if name in pkg_common.CLIENT_BUNDLES else 404)
+                    self.end_headers()
+                    if name in pkg_common.CLIENT_BUNDLES:
+                        self.wfile.write(b"// ok\n")
+                elif self.path == "/api/app":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "vehicle_sil_gui": 7,
+                        "version": "0.14.0",
+                        "launcher": {"usable": True, "version": {"features": ["control-server", "initial-control-v1"]}},
+                    }).encode())
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        seen_envs: list[dict[str, str] | None] = []
+
+        class FakeProc:
+            def __init__(self):
+                self.pid = 999999
+                self.stdout = io.StringIO(
+                    json.dumps({"vehicle_sil_gui": 7, "port": port, "url": f"http://127.0.0.1:{port}/#token=t"}) + "\n"
+                )
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(*args, **kwargs):
+            seen_envs.append(kwargs.get("env"))
+            return FakeProc()
+
+        before = os.environ.get("VSIL_TEST_EXTRA_ENV_MARKER")
+        with (
+            mock.patch.object(pkg_common, "LOG_DIR", self.dir / "logs"),
+            mock.patch.object(pkg_verify.subprocess, "Popen", side_effect=fake_popen),
+        ):
+            step = pkg_common.Step("test", "gui-extra-env")
+            try:
+                pkg_verify.verify_gui(
+                    step, tools, project, ["vehicle-sil-gui"], "0.14.0", web=starter,
+                    extra_env={"VSIL_TEST_EXTRA_ENV_MARKER": "polluted"},
+                )
+            finally:
+                step.close()
+        self.assertEqual(os.environ.get("VSIL_TEST_EXTRA_ENV_MARKER"), before)
+        self.assertEqual(len(seen_envs), 1)
+        assert seen_envs[0] is not None
+        self.assertEqual(seen_envs[0].get("VSIL_TEST_EXTRA_ENV_MARKER"), "polluted")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows .cmd wrapper execution")
+    def test_windows_control_and_gui_cmd_wrappers_end_to_end(self) -> None:
+        import json
+        import os
+        import shutil
+
+        tools, tl_file = self._stage_tools()
+        ctrl_cmd = tools / "bin" / "vehicle-sil-control.cmd"
+        gui_cmd = tools / "bin" / "vehicle-sil-gui.cmd"
+        win_base = pkg_common.minimal_path()
+
+        # 1. Fake Windows Store alias on PATH + fake uv shim on PATH (deterministic, zero network):
+        #    verifies Store alias rejection, uv fallback, env sanitization, space-in-args, and timeline JSON.
+        fake_store = self.dir / "WindowsApps"
+        fake_store.mkdir()
+        (fake_store / "python.cmd").write_text(
+            "@echo off\r\necho Python was not found 1>&2\r\nexit /b 9009\r\n", encoding="ascii", newline=""
+        )
+        (fake_store / "python3.cmd").write_text(
+            "@echo off\r\necho Python was not found 1>&2\r\nexit /b 9009\r\n", encoding="ascii", newline=""
+        )
+        uv_env_log = self.dir / "uv_env.json"
+        fake_uv_dir = self.dir / "fake_uv"
+        fake_uv_dir.mkdir()
+        # Fake uv records env vars and delegates `... python <args>` to sys.executable.
+        uv_helper = fake_uv_dir / "uv_helper.py"
+        uv_helper.write_text(
+            "import json, os, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "idx = args.index('python')\n"
+            f"open({str(uv_env_log)!r}, 'w', encoding='utf-8').write(json.dumps({{k: os.environ.get(k) for k in ("
+            "'PYTHONHOME', '__PYVENV_LAUNCHER__', 'VIRTUAL_ENV', 'UV_PYTHON', 'UV_PYTHON_PREFERENCE', "
+            "'UV_NO_MANAGED_PYTHON', 'PYTHONPATH', 'PYTHONUTF8')}))\n"
+            f"raise SystemExit(subprocess.call([{sys.executable!r}, *args[idx + 1:]]))\n",
+            encoding="utf-8",
+        )
+        (fake_uv_dir / "uv.cmd").write_text(
+            f'@echo off\r\n"{sys.executable}" -S -P "{uv_helper}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+            encoding="ascii",
+            newline="",
+        )
+
+        polluted = {
+            "PYTHONHOME": str(self.dir / "bogus-pyhome"),
+            "__PYVENV_LAUNCHER__": str(self.dir / "bogus-launcher"),
+            "VIRTUAL_ENV": str(self.dir / "bogus-venv"),
+            "UV_PYTHON": "3.99",
+            "UV_PYTHON_PREFERENCE": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+            "PYTHONUTF8": "1",
+        }
+        env_store_uv = dict(
+            self._base_clean_env(os.pathsep.join([str(fake_store), win_base, str(fake_uv_dir)])),
+            **polluted,
+        )
+        for args in (["--help"], ["timeline", "--help"]):
+            p = subprocess.run([str(ctrl_cmd), *args], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, (args, p.stdout, p.stderr))
+        p_sum = subprocess.run(
+            [str(ctrl_cmd), "timeline", "summary", str(tl_file), "--json"],
+            cwd=self.dir, env=env_store_uv, capture_output=True, text=True,
+        )
+        self.assertEqual(p_sum.returncode, 0, (p_sum.stdout, p_sum.stderr))
+        summary = json.loads(p_sum.stdout)
+        self.assertEqual(summary["recorded_to_ms"], 100.0)
+        self.assertEqual(summary["variables"]["items"][0]["final"], 1500)
+        seen_uv_env = json.loads(uv_env_log.read_text(encoding="utf-8"))
+        for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+            self.assertIsNone(seen_uv_env[stripped], stripped)
+        self.assertEqual(seen_uv_env["PYTHONUTF8"], "1")
+        self.assertIn(str(tools / "python"), seen_uv_env["PYTHONPATH"] or "")
+
+        # 2. Real uv managed Python check when uv is installed on the host.
+        real_uv = shutil.which("uv")
+        if real_uv:
+            env_real_uv = dict(
+                self._base_clean_env(os.pathsep.join([str(fake_store), win_base, str(Path(real_uv).parent)])),
+                **polluted,
+            )
+            p_real = subprocess.run(
+                [str(ctrl_cmd), "timeline", "summary", str(tl_file), "--json"],
+                cwd=self.dir, env=env_real_uv, capture_output=True, text=True,
+            )
+            self.assertEqual(p_real.returncode, 0, (p_real.stdout, p_real.stderr))
+            self.assertEqual(json.loads(p_real.stdout)["recorded_to_ms"], 100.0)
+
+        # 3. Neither Python nor uv -> exit 2 with clear install guidance (never 9009).
+        env_none = self._base_clean_env(win_base)
+        p_none = subprocess.run([str(ctrl_cmd), "--help"], cwd=self.dir, env=env_none, capture_output=True, text=True)
+        self.assertEqual(p_none.returncode, 2, (p_none.stdout, p_none.stderr))
+        self.assertIn("install uv", p_none.stderr.lower())
+
+        # 4. Explicit VEHICLE_SIL_PYTHON respected (including its PYTHONHOME); broken explicit fails without fallback.
+        env_exp_bad = dict(env_store_uv, VEHICLE_SIL_PYTHON=str(self.dir / "missing-python.exe"))
+        p_exp_bad = subprocess.run([str(ctrl_cmd), "timeline", "--help"], cwd=self.dir, env=env_exp_bad, capture_output=True, text=True)
+        self.assertEqual(p_exp_bad.returncode, 2)
+        self.assertIn("VEHICLE_SIL_PYTHON", p_exp_bad.stderr)
+
+        env_exp_bad_home = dict(env_store_uv, VEHICLE_SIL_PYTHON=sys.executable, PYTHONHOME=str(self.dir / "bogus-pyhome"))
+        p_exp_home = subprocess.run([str(ctrl_cmd), "timeline", "--help"], cwd=self.dir, env=env_exp_bad_home, capture_output=True, text=True)
+        self.assertEqual(p_exp_home.returncode, 2)
+        self.assertIn("VEHICLE_SIL_PYTHON", p_exp_home.stderr)
+
+        # 5. Invalid CLI args preserve stderr/exit code and do NOT retry with another Python.
+        spy_log = self.dir / "spy_calls.txt"
+        spy_py = self.dir / "spy_python.cmd"
+        spy_py.write_text(
+            f'@echo off\r\necho CALL %*>> "{spy_log}"\r\n"{sys.executable}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+            encoding="ascii", newline="",
+        )
+        env_spy = dict(env_store_uv, VEHICLE_SIL_PYTHON=str(spy_py))
+        env_spy.pop("PYTHONHOME", None)
+        p_bad_cli = subprocess.run([str(ctrl_cmd), "timeline", "--bogus-flag"], cwd=self.dir, env=env_spy, capture_output=True, text=True)
+        self.assertEqual(p_bad_cli.returncode, 2)
+        self.assertIn("error:", p_bad_cli.stderr)
+        m_calls = [line for line in spy_log.read_text(encoding="utf-8").splitlines() if "-m vehicle_sil_control" in line]
+        self.assertEqual(len(m_calls), 1, m_calls)
+
+        # 6. Full path (migrate-check) enforces PyYAML dependency and strips PYTHONHOME on auto-selected Python.
+        sample_yaml = self.dir / "dir with spaces" / "sim config.yaml"
+        sample_yaml.write_text("vehicle_sil_simulation: 3\nparticipants: []\n", encoding="utf-8")
+        # Under a Python with no PyYAML (e.g., base CPython without site-packages), migrate-check exits 2 with setup hint.
+        base_py = Path(sys.base_prefix) / "python.exe"
+        if base_py.is_file():
+            env_base_py = dict(self._base_clean_env(os.pathsep.join([str(base_py.parent), win_base])), **polluted)
+            p_no_yaml = subprocess.run(
+                [str(ctrl_cmd), "migrate-check", "--json", str(sample_yaml)],
+                cwd=self.dir, env=env_base_py, capture_output=True, text=True,
+            )
+            if p_no_yaml.returncode != 0:
+                self.assertEqual(p_no_yaml.returncode, 2)
+                self.assertIn("get_tools.py --setup-venv", p_no_yaml.stderr)
+        # When PyYAML is installed in the current interpreter (e.g. project .venv), full path imports real PyYAML under polluted PYTHONHOME.
+        if importlib.util.find_spec("yaml") is not None:
+            env_with_yaml = dict(
+                self._base_clean_env(os.pathsep.join([str(Path(sys.executable).parent), win_base])),
+                **polluted,
+            )
+            p_with_yaml = subprocess.run(
+                [str(ctrl_cmd), "migrate-check", "--json", str(sample_yaml)],
+                cwd=self.dir, env=env_with_yaml, capture_output=True, text=True,
+            )
+            self.assertEqual(p_with_yaml.returncode, 0, (p_with_yaml.stdout, p_with_yaml.stderr))
+            self.assertIn("checked_files", json.loads(p_with_yaml.stdout))
+
+        # 7. vehicle-sil-gui.cmd strips conflicting vars in uv child and preserves parent env (setlocal).
+        gui_pkg = tools / "python" / "vehicle_sil_gui"
+        gui_pkg.mkdir(parents=True, exist_ok=True)
+        (gui_pkg / "__init__.py").write_text("", encoding="utf-8")
+        (gui_pkg / "__main__.py").write_text(
+            "import json, os; print(json.dumps({k: os.environ.get(k) for k in ("
+            "'PYTHONHOME', '__PYVENV_LAUNCHER__', 'VIRTUAL_ENV', 'UV_PYTHON', 'UV_PYTHON_PREFERENCE', "
+            "'UV_NO_MANAGED_PYTHON', 'PYTHONUTF8', 'PYTHONPATH')}))\n",
+            encoding="utf-8",
+        )
+        p_gui = subprocess.run([str(gui_cmd)], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
+        self.assertEqual(p_gui.returncode, 0, (p_gui.stdout, p_gui.stderr))
+        gui_child_env = json.loads(p_gui.stdout)
+        for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+            self.assertIsNone(gui_child_env[stripped], stripped)
+        self.assertEqual(gui_child_env["PYTHONUTF8"], "1")
+
+        # 8. Caller batch environment is unchanged (setlocal scoping).
+        caller = self.dir / "caller.cmd"
+        caller.write_text(
+            f'@echo off\r\nset "PYTHONHOME=KEEP_ME"\r\ncall "{gui_cmd}" >nul\r\necho AFTER=%PYTHONHOME%\r\n',
+            encoding="ascii", newline="",
+        )
+        p_caller = subprocess.run([str(caller)], cwd=self.dir, env=env_store_uv, capture_output=True, text=True)
+        self.assertEqual(p_caller.returncode, 0, (p_caller.stdout, p_caller.stderr))
+        self.assertIn("AFTER=KEEP_ME", p_caller.stdout)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX /bin/sh wrapper execution")
+    def test_posix_control_and_gui_sh_wrappers_end_to_end(self) -> None:
+        import json
+        import os
+
+        tools, tl_file = self._stage_tools()
+        ctrl_sh = tools / "bin" / "vehicle-sil-control"
+        gui_sh = tools / "bin" / "vehicle-sil-gui"
+
+        # 1. Broken python3 shim on PATH + fake uv shim on PATH -> skips broken python3, falls back to uv, strips vars.
+        fake_bad = self.dir / "fake_bad"
+        fake_bad.mkdir()
+        for name in ("python3", "python"):
+            p_bad = fake_bad / name
+            p_bad.write_text("#!/bin/sh\necho 'not python' >&2\nexit 127\n", encoding="utf-8")
+            p_bad.chmod(0o755)
+
+        fake_uv_dir = self.dir / "fake_uv"
+        fake_uv_dir.mkdir()
+        uv_env_log = self.dir / "uv_env_posix.json"
+        uv_helper = fake_uv_dir / "uv_helper.py"
+        uv_helper.write_text(
+            "import json, os, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "idx = args.index('python')\n"
+            f"open({str(uv_env_log)!r}, 'w', encoding='utf-8').write(json.dumps({{k: os.environ.get(k) for k in ("
+            "'PYTHONHOME', '__PYVENV_LAUNCHER__', 'VIRTUAL_ENV', 'UV_PYTHON', 'UV_PYTHON_PREFERENCE', "
+            "'UV_NO_MANAGED_PYTHON', 'PYTHONPATH', 'PYTHONUTF8')}))\n"
+            f"raise SystemExit(subprocess.call([{sys.executable!r}, *args[idx + 1:]]))\n",
+            encoding="utf-8",
+        )
+        uv_shim = fake_uv_dir / "uv"
+        uv_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" -S -P "{uv_helper}" "$@"\n', encoding="utf-8")
+        uv_shim.chmod(0o755)
+
+        polluted = {
+            "PYTHONHOME": str(self.dir / "bogus-pyhome"),
+            "__PYVENV_LAUNCHER__": str(self.dir / "bogus-launcher"),
+            "VIRTUAL_ENV": str(self.dir / "bogus-venv"),
+            "UV_PYTHON": "3.99",
+            "UV_PYTHON_PREFERENCE": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+            "PYTHONUTF8": "1",
+        }
+        # Only fake_bad + fake_uv_dir + /usr/bin:/bin (ensure no real python in /usr/bin overrides fake_bad? No, fake_bad is first,
+        # if /usr/bin has python3, control.sh would find /usr/bin/python3 after skipping fake_bad! To test uv fallback deterministically,
+        # build a tiny posix_bin containing only core POSIX utilities: sh, dirname, readlink, tr, sed, env.)
+        posix_bin = self.dir / "posix_bin"
+        posix_bin.mkdir()
+        for util in ("sh", "dirname", "readlink", "tr", "sed", "env"):
+            found = Path("/usr/bin") / util
+            if not found.exists():
+                found = Path("/bin") / util
+            if found.exists():
+                (posix_bin / util).symlink_to(found)
+
+        env_uv = dict(self._base_clean_env(f"{fake_bad}:{fake_uv_dir}:{posix_bin}"), **polluted)
+        p_sum = subprocess.run(
+            ["/bin/sh", str(ctrl_sh), "timeline", "summary", str(tl_file), "--json"],
+            cwd=self.dir, env=env_uv, capture_output=True, text=True,
+        )
+        self.assertEqual(p_sum.returncode, 0, (p_sum.stdout, p_sum.stderr))
+        self.assertEqual(json.loads(p_sum.stdout)["recorded_to_ms"], 100.0)
+        seen_uv_env = json.loads(uv_env_log.read_text(encoding="utf-8"))
+        for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+            self.assertIsNone(seen_uv_env[stripped], stripped)
+        self.assertEqual(seen_uv_env["PYTHONUTF8"], "1")
+
+        # 2. Neither Python nor uv -> exit 2 with clear install message.
+        env_none = self._base_clean_env(str(posix_bin))
+        p_none = subprocess.run(["/bin/sh", str(ctrl_sh), "--help"], cwd=self.dir, env=env_none, capture_output=True, text=True)
+        self.assertEqual(p_none.returncode, 2, (p_none.stdout, p_none.stderr))
+        self.assertIn("install uv", p_none.stderr.lower())
+
+        # 3. Broken explicit VEHICLE_SIL_PYTHON fails clearly without falling back.
+        env_bad_exp = dict(env_uv, VEHICLE_SIL_PYTHON=str(self.dir / "no-such-python"))
+        p_bad_exp = subprocess.run(["/bin/sh", str(ctrl_sh), "--help"], cwd=self.dir, env=env_bad_exp, capture_output=True, text=True)
+        self.assertEqual(p_bad_exp.returncode, 2)
+        self.assertIn("VEHICLE_SIL_PYTHON", p_bad_exp.stderr)
+
+        # 4. vehicle-sil-gui strips all 6 conflicting vars when invoking uv.
+        gui_pkg = tools / "python" / "vehicle_sil_gui"
+        gui_pkg.mkdir(parents=True, exist_ok=True)
+        (gui_pkg / "__init__.py").write_text("", encoding="utf-8")
+        (gui_pkg / "__main__.py").write_text(
+            "import json, os; print(json.dumps({k: os.environ.get(k) for k in ("
+            "'PYTHONHOME', '__PYVENV_LAUNCHER__', 'VIRTUAL_ENV', 'UV_PYTHON', 'UV_PYTHON_PREFERENCE', "
+            "'UV_NO_MANAGED_PYTHON', 'PYTHONUTF8')}))\n",
+            encoding="utf-8",
+        )
+        p_gui = subprocess.run(["/bin/sh", str(gui_sh)], cwd=self.dir, env=env_uv, capture_output=True, text=True)
+        self.assertEqual(p_gui.returncode, 0, (p_gui.stdout, p_gui.stderr))
+        gui_env = json.loads(p_gui.stdout)
+        for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+            self.assertIsNone(gui_env[stripped], stripped)
+        self.assertEqual(gui_env["PYTHONUTF8"], "1")
 
 
 if __name__ == "__main__":

@@ -237,16 +237,153 @@ def at_least(found: str, required: str) -> bool:
     )
 
 
+def _read_env_ci(name: str) -> str | None:
+    if os.name == "nt":
+        target = name.upper()
+        for key, value in os.environ.items():
+            if key.upper() == target:
+                return value
+        return None
+    return os.environ.get(name)
+
+
+def _norm_dir(path: str | Path) -> str:
+    expanded = os.path.expanduser(str(path))
+    try:
+        resolved = os.path.realpath(expanded)
+    except OSError:
+        resolved = os.path.abspath(expanded)
+    norm = os.path.normpath(resolved)
+    return norm.lower() if os.name == "nt" else norm
+
+
+def _interpreter_home(executable: str | None = None) -> str | None:
+    """Actual base installation directory of this Python, derived from sys.executable and pyvenv.cfg
+    rather than sys.base_prefix (which PYTHONHOME overrides)."""
+    exe_str = sys.executable if executable is None else executable
+    if not exe_str:
+        return None
+    exe_dir = os.path.dirname(exe_str)
+    exe_parent = os.path.dirname(exe_dir)
+    for cfg_dir in (exe_dir, exe_parent):
+        cfg = os.path.join(cfg_dir, "pyvenv.cfg")
+        if os.path.isfile(cfg):
+            try:
+                with open(cfg, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        key, sep, value = line.partition("=")
+                        if sep and key.strip().lower() == "home" and value.strip():
+                            home = os.path.normpath(value.strip())
+                            if os.path.basename(home).lower() in ("bin", "scripts"):
+                                return os.path.dirname(home)
+                            return home
+            except OSError:
+                pass
+    try:
+        resolved = os.path.realpath(exe_str)
+    except OSError:
+        resolved = os.path.abspath(exe_str)
+    parent = os.path.dirname(resolved)
+    if os.path.basename(parent).lower() in ("bin", "scripts"):
+        return os.path.dirname(parent)
+    return parent
+
+
+def _pythonhome_mismatch_evidence(exc: BaseException) -> tuple[str, str, bool] | None:
+    """Detect evidence that PYTHONHOME conflicts with the running interpreter.
+
+    Returns (pythonhome, expected_home_desc, direct_stdlib_evidence) only when PYTHONHOME
+    disagrees with the running interpreter's actual home or points to a missing directory;
+    returns None when PYTHONHOME is unset or matches the running interpreter.
+    """
+    raw = _read_env_ci("PYTHONHOME")
+    if not raw or not raw.strip():
+        return None
+    parts = [p.strip() for p in raw.split(os.pathsep) if p.strip()]
+    if not parts:
+        return None
+    expected = _interpreter_home()
+    expected_norm = _norm_dir(expected) if expected is not None else None
+    part_norms = [_norm_dir(p) for p in parts]
+    path_mismatch = any(
+        (not os.path.isdir(p)) or (expected_norm is not None and norm != expected_norm)
+        for p, norm in zip(parts, part_norms)
+    )
+    if not path_mismatch:
+        return None
+    name = getattr(exc, "name", None)
+    top = name.split(".")[0] if isinstance(name, str) and name else ""
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    is_stdlib_mod = bool(top and top in stdlib_names)
+    exc_path = getattr(exc, "path", None)
+    path_in_pythonhome = False
+    if isinstance(exc_path, str) and exc_path:
+        exc_norm = _norm_dir(exc_path)
+        for norm in part_norms:
+            prefix = norm if norm.endswith(os.sep) else norm + os.sep
+            if exc_norm == norm or exc_norm.startswith(prefix):
+                path_in_pythonhome = True
+                break
+    msg = str(exc)
+    direct = is_stdlib_mod or path_in_pythonhome or ("SRE module mismatch" in msg) or ("encodings" in msg)
+    expected_desc = str(expected) if expected is not None else (sys.executable or "unknown")
+    return raw, expected_desc, direct
+
+
+def _unset_pythonhome_step(pythonhome: str) -> str:
+    if os.name == "nt":
+        cmd = "PowerShell: `Remove-Item Env:PYTHONHOME` or Command Prompt: `set PYTHONHOME=`"
+    else:
+        cmd = "`unset PYTHONHOME`"
+    return f"unset the conflicting PYTHONHOME ({pythonhome}) before starting the GUI ({cmd})"
+
+
 def import_failure(exc: BaseException) -> StartupError:
     """A server dependency that failed to import (the thin entry point, before any server code runs)."""
     name = getattr(exc, "name", None)
+    mismatch = _pythonhome_mismatch_evidence(exc)
     if isinstance(exc, ModuleNotFoundError) and isinstance(name, str) and name:
         top = name.split(".")[0]
+        if mismatch is not None and mismatch[2]:
+            pythonhome, expected_desc, _ = mismatch
+            detail = f"{type(exc).__name__}: {exc}"
+            steps = [_unset_pythonhome_step(pythonhome), *python_steps()]
+            return StartupError(
+                f"PYTHONHOME ({pythonhome!r}) conflicts with this Python ({expected_desc}) while importing "
+                f"standard-library module {name!r} ({detail})",
+                target=name,
+                detected=f"PYTHONHOME={pythonhome}",
+                required=expected_desc,
+                steps=steps,
+                code="module-load",
+            )
         dist = DISTRIBUTIONS.get(name) or DISTRIBUTIONS.get(top) or top
         return StartupError(f"the Python module {name!r} is not installed", target=f"{name} ({dist})",
                             detected="not installed", required=dist, code="missing-module")
     detail = f"{type(exc).__name__}: {exc}"
+    target = name if isinstance(name, str) and name else "a dependency of vehicle-sil-gui"
+    if mismatch is not None:
+        pythonhome, expected_desc, direct = mismatch
+        steps = [_unset_pythonhome_step(pythonhome), *python_steps()]
+        if direct:
+            return StartupError(
+                f"a standard-library or native module failed to load ({detail}); PYTHONHOME ({pythonhome!r}) "
+                f"conflicts with this Python ({expected_desc})",
+                target=target,
+                detected=f"PYTHONHOME={pythonhome}",
+                required=expected_desc,
+                steps=steps,
+                code="module-load",
+            )
+        return StartupError(
+            f"a server dependency is installed but does not load ({detail}); a wrong-ABI wheel or a "
+            f"missing native library (DLL) is typical, and PYTHONHOME ({pythonhome!r}) also conflicts with "
+            f"this Python ({expected_desc})",
+            target=target,
+            steps=steps,
+            code="module-load",
+        )
     return StartupError(f"a server dependency is installed but does not load ({detail}); a wrong-ABI wheel or a "
                         "missing native library (DLL) is typical",
-                        target=name if isinstance(name, str) and name else "a dependency of vehicle-sil-gui",
+                        target=target,
                         code="module-load")
