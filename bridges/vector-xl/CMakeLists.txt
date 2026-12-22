@@ -13,10 +13,11 @@
 #   vehicle_sil_vector_xl_bridge        the bridge executable.
 #
 # The last two are Windows only and need Vector's XL Driver Library (vxlapi.h and
-# vxlapi64.lib/vxlapi.lib), which is not redistributed with vehicle-sil. Point
-# VEHICLE_SIL_VECTOR_XL_DIR (CMake cache or environment variable) at the library's folder.
-# Without it they are skipped; Linux builds never need it. The tests link the logic with a
-# fake implementation (tests/vector_xl/fake_xl).
+# vxlapi64.lib/vxlapi.lib), which is not redistributed with vehicle-sil. By default CMake checks
+# %PUBLIC%/Documents/Vector/XL Driver Library* (newest first); point VEHICLE_SIL_VECTOR_XL_DIR
+# (CMake cache or environment variable) at a specific library folder to override. Without it they
+# are skipped; Linux builds never need it. The tests link the logic with a fake implementation
+# (tests/vector_xl/fake_xl).
 
 add_library(vehicle_sil_vector_xl_bridge_core STATIC
   src/bridge_options.cpp
@@ -42,33 +43,11 @@ if(NOT WIN32)
   return()
 endif()
 
-set(VEHICLE_SIL_VECTOR_XL_DIR "$ENV{VEHICLE_SIL_VECTOR_XL_DIR}"
-    CACHE PATH "Vector XL Driver Library folder (with vxlapi.h and vxlapi64.lib, usually in bin/)")
-option(VEHICLE_SIL_REQUIRE_VECTOR_XL "Fail the configuration if the XL Driver Library is not found" OFF)
-
-if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-  set(_vehicle_sil_vxlapi_name vxlapi64)
-else()
-  set(_vehicle_sil_vxlapi_name vxlapi)
-endif()
-find_path(VEHICLE_SIL_VXLAPI_INCLUDE_DIR vxlapi.h
-  HINTS "${VEHICLE_SIL_VECTOR_XL_DIR}" PATH_SUFFIXES bin include NO_CMAKE_FIND_ROOT_PATH)
-find_library(VEHICLE_SIL_VXLAPI_LIBRARY NAMES ${_vehicle_sil_vxlapi_name}
-  HINTS "${VEHICLE_SIL_VECTOR_XL_DIR}" PATH_SUFFIXES bin lib NO_CMAKE_FIND_ROOT_PATH)
-find_file(VEHICLE_SIL_VXLAPI_DLL NAMES ${_vehicle_sil_vxlapi_name}.dll
-  HINTS "${VEHICLE_SIL_VECTOR_XL_DIR}" PATH_SUFFIXES bin NO_CMAKE_FIND_ROOT_PATH)
-
-if(NOT VEHICLE_SIL_VXLAPI_INCLUDE_DIR OR NOT VEHICLE_SIL_VXLAPI_LIBRARY)
-  set(_vehicle_sil_msg
-      "vehicle-sil: Vector XL Driver Library not found (vxlapi.h / ${_vehicle_sil_vxlapi_name}); "
-      "the Vector XL bridge is not built. Set VEHICLE_SIL_VECTOR_XL_DIR to the library folder.")
-  if(VEHICLE_SIL_REQUIRE_VECTOR_XL)
-    message(FATAL_ERROR ${_vehicle_sil_msg})
-  endif()
-  message(STATUS ${_vehicle_sil_msg})
+include(VehicleSilVectorXL)
+vehicle_sil_find_vector_xl(_vehicle_sil_vector_xl_found)
+if(NOT _vehicle_sil_vector_xl_found)
   return()
 endif()
-message(STATUS "vehicle-sil: Vector XL Driver Library: ${VEHICLE_SIL_VXLAPI_LIBRARY}")
 
 add_library(vehicle_sil_vector_xl STATIC src/xl_backend_vector.cpp)
 add_library(vehicle_sil::vector_xl ALIAS vehicle_sil_vector_xl)
@@ -86,9 +65,4 @@ add_executable(vehicle_sil_vector_xl_bridge app/main.cpp)
 target_link_libraries(vehicle_sil_vector_xl_bridge PRIVATE vehicle_sil::vector_xl vehicle_sil::bridge_runtime vehicle_sil::core vehicle_sil_cli)
 vehicle_sil_target_defaults(vehicle_sil_vector_xl_bridge)
 vehicle_sil_copy_runtime_dlls(vehicle_sil_vector_xl_bridge)
-if(VEHICLE_SIL_VXLAPI_DLL)
-  add_custom_command(
-    TARGET vehicle_sil_vector_xl_bridge POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VEHICLE_SIL_VXLAPI_DLL}" $<TARGET_FILE_DIR:vehicle_sil_vector_xl_bridge>
-    VERBATIM)
-endif()
+vehicle_sil_stage_vector_xl_dll(vehicle_sil_vector_xl_bridge)

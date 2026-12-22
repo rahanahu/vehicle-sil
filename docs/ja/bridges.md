@@ -405,19 +405,19 @@ VN5620 の XL ドライバは、チャネルを有効にしたままでは、バ
 ## ビルド
 
 - XL バックエンド（`vehicle_sil::vector_xl`）と実行ファイルは Windows 専用です。Vector の XL Driver Library（`vxlapi.h`、`vxlapi64.lib`）が必要です。
-- XL Driver Library は vehicle-sil に含めません。`VEHICLE_SIL_VECTOR_XL_DIR` で場所を指定します。
-- 見つからない場合は、ブリッジをビルドせずに続けます。`VEHICLE_SIL_REQUIRE_VECTOR_XL=ON` を指定すると、その場合に configure を失敗させます。
+- XL Driver Library は vehicle-sil に含めません。`VEHICLE_SIL_VECTOR_XL_DIR` を指定しない場合、CMake は `CMAKE_PREFIX_PATH` と `%PUBLIC%\Documents\Vector\XL Driver Library*` を新しい版から順に探し、同じ SDK 内に `vxlapi.h` と `vxlapi64.lib`/`vxlapi.lib` の両方がそろった候補を選びます。特定の場所を使うときは `-DVEHICLE_SIL_VECTOR_XL_DIR` または環境変数 `VEHICLE_SIL_VECTOR_XL_DIR` に SDK のルートか `bin` フォルダーを指定します（明示したパスが無効な場合は、`VEHICLE_SIL_REQUIRE_VECTOR_XL=OFF` でも configure を失敗させます）。
+- 自動検出で見つからない場合は、ブリッジをビルドせずに続けます。`VEHICLE_SIL_REQUIRE_VECTOR_XL=ON` を指定すると、その場合に configure を失敗させます。
 - Linux のビルドに XL Driver Library は不要です。
 - ビルド済みのツールのアーカイブには、このブリッジは入っていません。XL Driver Library がないとビルドできないためです（アーカイブにあるのは Ethernet のブリッジだけです）。ビルドしたブリッジを `vxlapi64.dll` といっしょに、`vehicle_sil_launch` の隣か `PATH` の通ったディレクトリに置きます。`vehicle_sil_launch check --connect` と `run --connect` は、そこを探します（[simulation-config.md](simulation-config.md) の「ネットワークを外につなぐ（`external`、`--connect`）」）。
 
-[XL Driver Library](https://www.vector.com/)（`vxlapi.h` と `vxlapi64.lib`）は Vector Informatik GmbH のソフトウェアで、vehicle-sil には含まれていません。利用者が Vector から入手し、Vector のライセンス条件に従って使います。ビルドでは、その場所を指定します。
+[XL Driver Library](https://www.vector.com/)（`vxlapi.h` と `vxlapi64.lib`）は Vector Informatik GmbH のソフトウェアで、vehicle-sil には含まれていません。利用者が Vector から入手し、Vector のライセンス条件に従って使います。`%PUBLIC%\Documents\Vector\XL Driver Library*` に入っていれば CMake が自動で見つけます。場所を明示するときは `VEHICLE_SIL_VECTOR_XL_DIR` を渡します。
 
 ```sh
 cmake --preset windows-mingw-release -DVEHICLE_SIL_VECTOR_XL_DIR="C:/path/to/XL Driver Library/bin"
 cmake --build --preset windows-mingw-release
 ```
 
-XL Driver Library が見つかれば、`vxlapi64.dll` を実行ファイルの隣にコピーします。
+見つかった XL Driver Library 内に `vxlapi64.dll` があれば、実行ファイルの隣にコピーします。
 
 ## クラスの構成
 
