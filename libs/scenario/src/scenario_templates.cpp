@@ -879,7 +879,7 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
     if (has_contract_error_at(tplNode))
     {
         scopes_.caller_template_params_incomplete = true;
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
     if (!tplNode.is_string())
@@ -887,7 +887,7 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
         error_at("value", tplNode,
                  "template must be a template file path (templates/power_on.yaml), not " + shown_value(tplNode));
         scopes_.caller_template_params_incomplete = true;
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
     const std::string& rawPath = tplNode.string_value;
@@ -896,7 +896,7 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
         error_at("scenario-param", tplNode,
                  "template path '" + rawPath + "' cannot use a parameter (${...}): write the template file path out");
         scopes_.caller_template_params_incomplete = true;
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
     std::string normalizedRel;
@@ -904,7 +904,7 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
     {
         error_at("scenario-template-file", tplNode, "template '" + rawPath + "' " + *wrong);
         scopes_.caller_template_params_incomplete = true;
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
     if (const auto cycleIt = std::find(scopes_.active_rel_paths.begin(), scopes_.active_rel_paths.end(), normalizedRel);
@@ -928,7 +928,7 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
         error_at("scenario-template-cycle", tplNode,
                  "template call forms a cycle: " + chain + ": remove the recursive template call");
         scopes_.caller_template_params_incomplete = true;
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
     if (scopes_.active_templates.size() >= kMaxTemplateDepth)
@@ -937,7 +937,7 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
                  "template nesting exceeds the maximum depth of " + std::to_string(kMaxTemplateDepth) +
                      ": flatten nested template calls");
         scopes_.caller_template_params_incomplete = true;
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
 
@@ -950,7 +950,7 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
     if (tpl == nullptr)
     {
         scopes_.caller_template_params_incomplete = true;
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
 
@@ -960,13 +960,13 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
     if (!read_template_call_params(paramsNode, *tpl, step_line, calleeParams, frameParams))
     {
         scopes_.caller_template_params_incomplete = true;
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
 
     if (!valid_call_time)
     {
-        timeline_.end_known = false;
+        mark_timeline_unknown();
     }
 
     frame.params = std::move(frameParams);
@@ -987,14 +987,14 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
 
     if (!resolve_step_params(*tpl->steps_node))
     {
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
     bool aborted = false;
     read_steps(*tpl->steps_node, inherited, &aborted);
     if (aborted)
     {
-        timeline_.end_known = false;
+        mark_timeline_unknown();
     }
 }
 
@@ -1169,6 +1169,56 @@ void Reader::walk_steps_ast(const YamlNode& steps_node, const StepAstVisitor& vi
                     visitor.on_key_entry(fieldEntry);
                 }
                 walk_expect_can_ast(field, visitor);
+            }
+            else if (fieldKey == "parallel" && field.is_mapping())
+            {
+                if (visitor.on_key_entry)
+                {
+                    visitor.on_key_entry(fieldEntry);
+                }
+                for (const YamlMapEntry& parEntry : field.mapping_entries)
+                {
+                    if (visitor.on_key_entry)
+                    {
+                        visitor.on_key_entry(parEntry);
+                    }
+                    const YamlNode& parVal = *parEntry.value;
+                    if (parEntry.key == "branches" && parVal.is_sequence())
+                    {
+                        for (const auto& branchPtr : parVal.sequence_items)
+                        {
+                            const YamlNode& branch = *branchPtr;
+                            if (!branch.is_mapping())
+                            {
+                                if (visitor.on_value_node)
+                                {
+                                    visitor.on_value_node(branch, /*allow_interpolation=*/false);
+                                }
+                                continue;
+                            }
+                            for (const YamlMapEntry& brEntry : branch.mapping_entries)
+                            {
+                                if (visitor.on_key_entry)
+                                {
+                                    visitor.on_key_entry(brEntry);
+                                }
+                                const YamlNode& brVal = *brEntry.value;
+                                if (brEntry.key == "steps" && brVal.is_sequence())
+                                {
+                                    walk_steps_ast(brVal, visitor);
+                                }
+                                else if (visitor.on_value_node)
+                                {
+                                    visitor.on_value_node(brVal, /*allow_interpolation=*/false);
+                                }
+                            }
+                        }
+                    }
+                    else if (visitor.on_value_node)
+                    {
+                        visitor.on_value_node(parVal, /*allow_interpolation=*/false);
+                    }
+                }
             }
             else
             {

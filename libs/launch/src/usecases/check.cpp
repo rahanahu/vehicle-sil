@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <iterator>
 #include <memory>
@@ -451,6 +452,10 @@ namespace {
         if (origin.has("case"))
         {
             context.case_request_file = origin.file;
+        }
+        if (report.run_timing && report.run_timing->time_step_ms > 0)
+        {
+            context.controller_step = std::chrono::milliseconds(report.run_timing->time_step_ms);
         }
         scenario::ScenarioRead read = scenario::read_scenario(text, scenario::scenario_catalog(report), context);
         network_codecs_checked = read.network_codecs_checked;

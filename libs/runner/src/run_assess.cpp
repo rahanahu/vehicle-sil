@@ -809,18 +809,21 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                                           file.empty() ? scenario.file : std::move(file),
                                           call_stack != nullptr ? *call_stack : std::vector<config::SourceFrame>{}});
         };
+        bool emitted_failure = false;
         for (const scenario::ScenarioStepRun& step : scenario.steps)
         {
             if (step.status == scenario::StepStatus::Failed)
             {
+                emitted_failure = true;
                 const std::string what = step.name.empty() ? step.text : "'" + step.name + "' (" + step.text + ")";
                 const std::size_t line = step.failed_line > 0 ? step.failed_line : step.line;
-                add_scenario(step.code, what + ": " + step.message, line, config::Severity::Error, step.file,
-                             &step.call_stack);
+                add_scenario(step.code.empty() ? std::string("scenario-failed") : step.code, what + ": " + step.message,
+                             line, config::Severity::Error, step.file, &step.call_stack);
             }
         }
         if (scenario.status == scenario::ScenarioStatus::Failed && !scenario.code.empty())
         {
+            emitted_failure = true;
             const std::string msg = scenario.failed_name.empty()
                                         ? scenario.message
                                         : "'" + scenario.failed_name + "': " + scenario.message;
@@ -829,6 +832,7 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
         }
         for (const ScenarioNotObserved& coarse : not_observed)
         {
+            emitted_failure = true;
             // Not a step's failure: nothing was judged. Named so that it is told apart from a
             // condition that was false ("scenario-failed").
             out.push_back(config::Finding{
@@ -845,6 +849,33 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                                     "with this vehicle-sil") +
                     ", or write samples: as_sent at the top of the scenario to judge with the values as the ECU sends them",
                 0, coarse.participant, "", "", scenario.file});
+        }
+        const auto failed_group = std::find_if(
+            scenario.parallel_groups.begin(), scenario.parallel_groups.end(),
+            [](const scenario::ScenarioParallelGroupRun& grp) { return grp.status == scenario::StepStatus::Failed; });
+        if (!emitted_failure &&
+            (scenario.status == scenario::ScenarioStatus::Failed || failed_group != scenario.parallel_groups.end()))
+        {
+            // Defensive guard: a failed scenario or failed parallel group must always emit a formal
+            // Error finding so RunReport::result() can never pass when no leaf step or scenario code was recorded.
+            if (failed_group != scenario.parallel_groups.end())
+            {
+                const std::string group_label =
+                    failed_group->name.empty()
+                        ? "parallel group #" + std::to_string(failed_group->group)
+                        : "parallel group #" + std::to_string(failed_group->group) + " ('" + failed_group->name + "')";
+                const std::string msg =
+                    scenario.message.empty() ? group_label + " failed" : group_label + " failed: " + scenario.message;
+                add_scenario("scenario-failed", msg, failed_group->line, config::Severity::Error, failed_group->file,
+                             &failed_group->call_stack);
+            }
+            else
+            {
+                add_scenario("scenario-failed",
+                             scenario.message.empty() ? std::string("the scenario failed") : scenario.message,
+                             scenario.failed_line, config::Severity::Error, scenario.failed_file,
+                             &scenario.failed_call_stack);
+            }
         }
         if (scenario.status == scenario::ScenarioStatus::Incomplete)
         {

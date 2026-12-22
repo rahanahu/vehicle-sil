@@ -56,6 +56,13 @@
 //   request                 declares the input "request" (a bool that always reads false; its setter
 //                           counts every write, whatever its value) and the output "requests" (the
 //                           writes counted so far)
+//   parallel-variables      declares inputs "X" (real), "Y" (real), "switch" (bool), "complete" (bool)
+//                           and parameter "cal" (real) for parallel-scenario E2E tests
+//   log-writes              with parallel-variables, appends "<ns>,<var>,<value>" rows stamped at
+//                           the ECU step to "<name>.writes.csv" (lazily opened on first write)
+//   reject-y-80             with parallel-variables, throws from the setter when Y == 80
+//   reject-switch-true      with parallel-variables, throws from the setter when switch == true
+//   step-ms <n>             overrides this ECU's step period to <n> ms (takes precedence over test-ecu-step-ms)
 //   glitch <t>              declares the output "healthy": true, but false in the one step of the ECU
 //                           that begins at <t> ms (with a step of 1 ms, shorter than the 10 ms between
 //                           two samples of an ECU that sends them as its code says)
@@ -96,7 +103,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -385,6 +394,36 @@ public:
                 ecu.input("request", [] { return false; }, [this](bool) { ++requests_; });
                 ecu.output("requests", &requests_);
             }
+            else if (word == "parallel-variables")
+            {
+                parallel_vars_ = true;
+                register_parallel_input(ecu, "X", px_);
+                register_parallel_input(ecu, "Y", py_);
+                register_parallel_input(ecu, "switch", pswitch_);
+                register_parallel_input(ecu, "complete", pcomplete_);
+                ecu.agent().input("cal", &pcal_, {.parameter = true});
+            }
+            else if (word == "log-writes")
+            {
+                log_writes_ = true;
+            }
+            else if (word == "reject-y-80")
+            {
+                reject_y_80_ = true;
+            }
+            else if (word == "reject-switch-true")
+            {
+                reject_switch_true_ = true;
+            }
+            else if (word == "step-ms")
+            {
+                long long ignored = 0;
+                in >> ignored;
+            }
+        }
+        if (parallel_vars_ && log_writes_)
+        {
+            ecu.on_step([this](vehicle_sil::SimTime now) { flush_write_log(now); });
         }
         // Not in the constructor: --describe constructs the ECU too, and must start nothing.
         ecu.at(vehicle_sil::SimTime{}, [this](vehicle_sil::SimTime) {
@@ -522,6 +561,62 @@ private:
         }
     }
 
+    template <class T>
+    void register_parallel_input(vehicle_sil::Ecu& ecu, std::string var, T& slot)
+    {
+        ecu.agent().input(
+            var, [&slot] { return slot; },
+            [this, &slot, var](T value) {
+                if constexpr (std::is_same_v<T, double>)
+                {
+                    if (var == "Y" && value == 80.0 && reject_y_80_)
+                    {
+                        throw std::runtime_error("injected Y=80 setter failure");
+                    }
+                }
+                if constexpr (std::is_same_v<T, bool>)
+                {
+                    if (var == "switch" && value && reject_switch_true_)
+                    {
+                        throw std::runtime_error("injected switch setter failure");
+                    }
+                }
+                slot = value;
+                if (log_writes_)
+                {
+                    std::ostringstream oss;
+                    if constexpr (std::is_same_v<T, bool>)
+                    {
+                        oss << var << ',' << (value ? "1" : "0");
+                    }
+                    else
+                    {
+                        oss << var << ',' << std::setprecision(15) << value;
+                    }
+                    pending_writes_.push_back(oss.str());
+                }
+            });
+    }
+
+    void flush_write_log(vehicle_sil::SimTime now)
+    {
+        if (pending_writes_.empty())
+        {
+            return;
+        }
+        if (!write_log_.is_open())
+        {
+            write_log_.open(name_ + ".writes.csv", std::ios::app);
+        }
+        const auto ns = vehicle_sil::to_ns(now);
+        for (const std::string& row : pending_writes_)
+        {
+            write_log_ << ns << ',' << row << '\n';
+        }
+        write_log_.flush();
+        pending_writes_.clear();
+    }
+
     std::string name_;
     bool pid_ = false;
     std::string grandchild_;
@@ -570,6 +665,17 @@ private:
     std::vector<vehicle_sil::can::RawChannel*> talk_{};
     std::vector<vehicle_sil::j1939::Node*> nodes_{};
     bool heard_ = false;
+    bool parallel_vars_ = false;
+    bool log_writes_ = false;
+    bool reject_y_80_ = false;
+    bool reject_switch_true_ = false;
+    double px_ = 0.0;
+    double py_ = 0.0;
+    double pcal_ = 0.0;
+    bool pswitch_ = false;
+    bool pcomplete_ = false;
+    std::ofstream write_log_;
+    std::vector<std::string> pending_writes_;
 };
 
 } // namespace
@@ -603,6 +709,16 @@ int main(int argc, char** argv)
         if (std::string(argv[i]) == "--name" && i + 1 < argc)
         {
             name = argv[i + 1];
+        }
+    }
+    if (std::ifstream behaviour(name + ".behaviour"); behaviour)
+    {
+        for (std::string word; behaviour >> word;)
+        {
+            if (word == "step-ms")
+            {
+                behaviour >> step;
+            }
         }
     }
     if (std::ifstream old("test-ecu-old"); old)

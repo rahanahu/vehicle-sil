@@ -41,6 +41,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_run.cpp
     test_run_controls.cpp
     test_run_sink.cpp
+    test_scenario_parallel_format.cpp
     test_scenario_samples.cpp
     test_scenario_timeline.cpp
     test_serve.cpp
@@ -362,6 +363,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
     launch_run_launcher.cpp
     launch_run_manual.cpp
     launch_run_networks.cpp
+    launch_run_parallel.cpp
     launch_run_processes.cpp
     launch_run_samples.cpp
     launch_run_scenario.cpp
@@ -446,6 +448,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       realtime
       scenario
       scenario_after_steps
+      scenario_parallel
       scenario_disconnect
       scenario_dither
       scenario_each_write

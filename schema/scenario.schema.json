@@ -142,7 +142,7 @@
     "steps": {
       "type": "array",
       "minItems": 1,
-      "description": "What to do, in order. A step does one thing (set, ramp, wave, dither, wait_until, expect, expect_can or template) at its time: at_ms, after_ms, or (for set, ramp and wave) after_steps from the end of the step before it (without any of them: after_ms: 0). A ramp or a wave may have an expect beside it, which must be true all through it.",
+      "description": "What to do, in order. A step does one thing (set, ramp, wave, dither, wait_until, expect, expect_can, template or parallel) at its time: at_ms, after_ms, or (for set, ramp and wave) after_steps from the end of the step before it (without any of them: after_ms: 0). A ramp or a wave may have an expect beside it, which must be true all through it.",
       "items": { "$ref": "#/definitions/step" }
     }
   },
@@ -165,7 +165,8 @@
         { "$ref": "#/definitions/step_wait_until" },
         { "$ref": "#/definitions/step_expect" },
         { "$ref": "#/definitions/step_expect_can" },
-        { "$ref": "#/definitions/step_template" }
+        { "$ref": "#/definitions/step_template" },
+        { "$ref": "#/definitions/step_parallel" }
       ]
     },
     "step_name": {
@@ -865,6 +866,103 @@
           "$ref": "#/definitions/template_params",
           "description": "Arguments passed to the template's parameters (name: value). Each value may be a literal, a caller parameter reference (\"${outer}\"), or an interpolated string for a string parameter."
         }
+      }
+    },
+    "step_parallel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["parallel"],
+      "properties": {
+        "name": { "$ref": "#/definitions/step_name" },
+        "at_ms": { "$ref": "#/definitions/at_ms" },
+        "after_ms": { "$ref": "#/definitions/after_ms" },
+        "parallel": { "$ref": "#/definitions/parallel" }
+      }
+    },
+    "parallel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["branches"],
+      "description": "Runs fixed-time branches concurrently from the same start time. Each branch runs its steps sequentially relative to the parallel step's start, and the parallel step ends after the longest branch.",
+      "properties": {
+        "branches": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Concurrent branches starting at the parallel step's origin (at least one branch).",
+          "items": { "$ref": "#/definitions/parallel_branch" }
+        }
+      }
+    },
+    "parallel_branch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["steps"],
+      "description": "One sequential branch inside a parallel step.",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Fixed-time steps executed in order within this branch (set, ramp, wave, or template). Nested parallel, at_ms, dither, wait_until, expect, beside expect, and expect_can are not allowed.",
+          "items": { "$ref": "#/definitions/parallel_branch_step" }
+        }
+      }
+    },
+    "parallel_branch_step": {
+      "type": "object",
+      "not": {
+        "required": ["after_ms", "after_steps"],
+        "description": "A parallel branch step has at most one relative time key: after_ms or after_steps."
+      },
+      "oneOf": [
+        { "$ref": "#/definitions/parallel_branch_step_set" },
+        { "$ref": "#/definitions/parallel_branch_step_ramp" },
+        { "$ref": "#/definitions/parallel_branch_step_wave" },
+        { "$ref": "#/definitions/parallel_branch_step_template" }
+      ]
+    },
+    "parallel_branch_step_set": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["set"],
+      "properties": {
+        "name": { "$ref": "#/definitions/step_name" },
+        "after_ms": { "$ref": "#/definitions/after_ms" },
+        "after_steps": { "$ref": "#/definitions/after_steps" },
+        "set": { "$ref": "#/definitions/step_set/properties/set" }
+      }
+    },
+    "parallel_branch_step_ramp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ramp"],
+      "properties": {
+        "name": { "$ref": "#/definitions/step_name" },
+        "after_ms": { "$ref": "#/definitions/after_ms" },
+        "after_steps": { "$ref": "#/definitions/after_steps" },
+        "ramp": { "$ref": "#/definitions/step_ramp/properties/ramp" }
+      }
+    },
+    "parallel_branch_step_wave": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wave"],
+      "properties": {
+        "name": { "$ref": "#/definitions/step_name" },
+        "after_ms": { "$ref": "#/definitions/after_ms" },
+        "after_steps": { "$ref": "#/definitions/after_steps" },
+        "wave": { "$ref": "#/definitions/step_wave/properties/wave" },
+        "undersampled": { "$ref": "#/definitions/step_wave/properties/undersampled" }
+      }
+    },
+    "parallel_branch_step_template": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["template"],
+      "properties": {
+        "name": { "$ref": "#/definitions/step_name" },
+        "after_ms": { "$ref": "#/definitions/after_ms" },
+        "template": { "$ref": "#/definitions/template_path" },
+        "params": { "$ref": "#/definitions/template_params" }
       }
     },
     "template_path": {

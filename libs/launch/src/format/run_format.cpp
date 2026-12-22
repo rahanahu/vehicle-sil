@@ -539,6 +539,30 @@ std::string detail::scenario_text(const scenario::ScenarioRun& scenario)
             out += scenario::format_call_stack_text(stack, "    ") + "\n";
         }
     };
+    if (!scenario.parallel_groups.empty())
+    {
+        for (const scenario::ScenarioParallelGroupRun& grp : scenario.parallel_groups)
+        {
+            const std::string where =
+                grp.file.empty() ? "line " + std::to_string(grp.line) : grp.file + ":" + std::to_string(grp.line);
+            out += "parallel group #" + std::to_string(grp.group);
+            if (!grp.name.empty())
+            {
+                out += " (" + grp.name + ")";
+            }
+            out += " at " + where + ": " + scenario::step_result_text(grp.status);
+            if (grp.origin && grp.join)
+            {
+                out += " (" + sim_millis_text(*grp.origin) + ".." + sim_millis_text(*grp.join) + " ms)";
+            }
+            else if (grp.origin)
+            {
+                out += " (origin " + sim_millis_text(*grp.origin) + " ms)";
+            }
+            out += "\n";
+            add_call_stack(grp.call_stack);
+        }
+    }
     for (const scenario::ScenarioStepRun& step : scenario.steps)
     {
         const std::string where = step.file.empty() ? "line " + std::to_string(step.line) : step.file + ":" + std::to_string(step.line);
@@ -1018,6 +1042,14 @@ void detail::write_scenario_step_members(vehicle_sil::json::JsonWriter& w, const
     {
         write_can_evidence_json(w, *step.can_evidence);
     }
+    if (step.parallel.active())
+    {
+        w.begin_object("parallel");
+        w.integer("group", static_cast<std::int64_t>(step.parallel.group));
+        w.integer("branch", static_cast<std::int64_t>(step.parallel.branch));
+        w.integer("leaf", static_cast<std::int64_t>(step.parallel.leaf));
+        w.end_object();
+    }
     detail::write_call_stack_json(w, "call_stack", step.call_stack);
 }
 
@@ -1138,6 +1170,11 @@ void write_step_failure_json(vehicle_sil::json::JsonWriter& w, const scenario::S
         {
             w.string("reason", write.reason);
         }
+        if (write.expected_apply_at)
+        {
+            time("expected_apply_ms", write.expected_apply_at);
+            time("actual_apply_ms", write.actual_apply_at);
+        }
         w.end_object();
     }
     w.end_array();
@@ -1178,6 +1215,17 @@ void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_v
     {
         w.null("end_ms");
     }
+    const bool has_failed_step =
+        std::any_of(scenario.steps.begin(), scenario.steps.end(),
+                    [](const scenario::ScenarioStepRun& step) { return step.status == scenario::StepStatus::Failed; });
+    if (scenario.status == scenario::ScenarioStatus::Failed && !has_failed_step && !scenario.code.empty())
+    {
+        w.string("code", scenario.code);
+        if (!scenario.message.empty())
+        {
+            w.string("message", scenario.message);
+        }
+    }
     if (scenario.skipped() > 0)
     {
         // Only then: a result without skipped steps is as it was before them.
@@ -1188,11 +1236,45 @@ void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_v
         // Only then, as skipped_steps.
         w.integer("unchecked_expects", static_cast<std::int64_t>(scenario.unchecked_expects()));
     }
+    if (!scenario.parallel_groups.empty())
+    {
+        const auto time = [&w](std::string_view field, const std::optional<SimTime>& t) {
+            w.real(field,
+                   t ? std::optional<double>(static_cast<double>(to_ns(*t)) /
+                                             static_cast<double>(config::detail::kNanosPerMilli))
+                     : std::nullopt);
+        };
+        w.begin_array("parallel_groups");
+        for (const scenario::ScenarioParallelGroupRun& grp : scenario.parallel_groups)
+        {
+            w.begin_object();
+            w.integer("group", static_cast<std::int64_t>(grp.group));
+            if (!grp.name.empty())
+            {
+                w.string("name", grp.name);
+            }
+            if (!grp.file.empty())
+            {
+                w.string("file", grp.file);
+            }
+            w.integer("line", static_cast<std::int64_t>(grp.line));
+            time("origin_ms", grp.origin);
+            time("join_ms", grp.join);
+            w.string("status", scenario::step_status_name(grp.status));
+            detail::write_call_stack_json(w, "call_stack", grp.call_stack);
+            w.end_object();
+        }
+        w.end_array();
+    }
     w.begin_array("steps");
     for (const scenario::ScenarioStepRun& step : scenario.steps)
     {
         w.begin_object();
         write_scenario_step_members(w, step);
+        if (!scenario.parallel_groups.empty())
+        {
+            w.boolean("issued", step.issued);
+        }
         if (step.status == scenario::StepStatus::Failed && step.failure)
         {
             write_step_failure_json(w, step);

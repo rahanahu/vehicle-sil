@@ -9,9 +9,11 @@
 #pragma once
 
 #include "scenario_failure.hpp"
+#include "scenario_parallel_conflict.hpp"
 #include "vehicle_sil/scenario/detail/scenario_line.hpp"
 #include "vehicle_sil/scenario/scenario_run.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +32,13 @@ struct ScenarioEngine::Lines
     std::vector<const ScenarioOverlay*> dither;
     /// The variables that the scenario ever puts a dither on, in the order of Scenario::variables.
     std::vector<std::size_t> dithered;
+    /// Skipped parallel leaf indices whose `on_step_` notification is deferred until earlier
+    /// unsubmitted writes in the same window are accepted by `submit()` / `taken_at_once()`.
+    std::vector<std::size_t> deferred_skipped_steps;
+    /// Step indices of writes moved from `to_send_`/`active_motions` into `submit()`'s local `due`
+    /// batch that have not yet been handed to `port_.write()` (slice `[pending_due_cursor, end)`).
+    std::vector<std::size_t> pending_due_steps;
+    std::size_t pending_due_cursor = 0;
 };
 
 namespace detail {
@@ -53,8 +62,12 @@ constexpr std::int64_t kNanosPerMilli = 1'000'000;
 
 /// Marks in-flight steps Unfinished and clears nominal start/end on NotRun steps when the
 /// scenario stops advancing (terminal finish or entry into post-failure tail recording).
+/// In parallel scenarios, a step that already issued a write (`issued == true`) cannot be
+/// reported as NotRun even if a same-window batched refusal stopped `taken_at_once()` before
+/// `started()` ran on it: it finalizes as Unfinished with `start` preserved and `end` cleared.
 inline void finalize_open_steps(ScenarioRun& run) noexcept
 {
+    const bool has_parallel = !run.parallel_groups.empty();
     for (ScenarioStepRun& step : run.steps)
     {
         if (step.status == StepStatus::Running)
@@ -64,8 +77,284 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
         }
         else if (step.status == StepStatus::NotRun)
         {
-            step.start.reset();
-            step.end.reset();
+            if (has_parallel && step.issued)
+            {
+                step.status = StepStatus::Unfinished;
+                step.end.reset();
+            }
+            else
+            {
+                step.start.reset();
+                step.end.reset();
+            }
+        }
+    }
+}
+
+/// True when a target write failure is independent of participant loss/disconnect (e.g. setter
+/// rejection, agent/hub validation error, late arrival, or busy queue) and must not be erased
+/// by a subsequent `superseded()` participant failure.
+[[nodiscard]] inline bool is_independent_target_status(control::TargetStatus status) noexcept
+{
+    switch (status)
+    {
+    case control::TargetStatus::Rejected:
+    case control::TargetStatus::Invalid:
+    case control::TargetStatus::Late:
+    case control::TargetStatus::Busy:
+        return true;
+    case control::TargetStatus::Sent:
+    case control::TargetStatus::Queued:
+    case control::TargetStatus::Disconnected:
+    case control::TargetStatus::Cancelled:
+    case control::TargetStatus::Unknown:
+    case control::TargetStatus::Applied:
+        return false;
+    }
+    return false;
+}
+
+/// Authoritative ECU step period in nanoseconds for `var_index` (falling back to `fallback_tick`
+/// when provided and the participant has no declared step).
+[[nodiscard]] inline std::int64_t participant_effective_step_ns(const Scenario& scenario, std::size_t var_index,
+                                                                std::optional<SimDuration> fallback_tick = std::nullopt) noexcept
+{
+    if (var_index >= scenario.variables.size())
+    {
+        return 0;
+    }
+    const std::size_t participant = scenario.variables[var_index].participant;
+    if (participant < scenario.participants.size() && scenario.participants[participant].step > SimDuration::zero())
+    {
+        return scenario.participants[participant].step.count();
+    }
+    if (fallback_tick && *fallback_tick > SimDuration::zero())
+    {
+        return fallback_tick->count();
+    }
+    return 0;
+}
+
+/// True when `step` anchored at `abs_start_ns` keeps its nominal end and every active
+/// write/overlay/motion's reflected ECU apply time within `parallel_conflict::kMaxNanos`.
+[[nodiscard]] inline bool step_fits_within_max_time(const Scenario& scenario, const ScenarioStep& step,
+                                                    std::int64_t abs_start_ns,
+                                                    std::optional<SimDuration> fallback_tick = std::nullopt) noexcept
+{
+    if (abs_start_ns < 0 || abs_start_ns > parallel_conflict::kMaxNanos)
+    {
+        return false;
+    }
+    if (!step.skipped.empty())
+    {
+        const auto len_ns = parallel_conflict::checked_mul(step.skipped_ms, kNanosPerMilli);
+        return len_ns && parallel_conflict::checked_add(abs_start_ns, *len_ns).has_value();
+    }
+    for (const ScenarioWrite& w : step.writes)
+    {
+        const std::int64_t period = participant_effective_step_ns(scenario, w.variable, fallback_tick);
+        if (period > 0 && !parallel_conflict::checked_reflect(abs_start_ns, period))
+        {
+            return false;
+        }
+    }
+    for (const ScenarioOverlay& ov : step.overlays)
+    {
+        const std::int64_t period = participant_effective_step_ns(scenario, ov.variable, fallback_tick);
+        if (period > 0 && !parallel_conflict::checked_reflect(abs_start_ns, period))
+        {
+            return false;
+        }
+    }
+    for (const ScenarioMotion& m : step.motions)
+    {
+        const auto len_ns = parallel_conflict::checked_mul(m.length_ms, kNanosPerMilli);
+        if (!len_ns)
+        {
+            return false;
+        }
+        const auto end_ns = parallel_conflict::checked_add(abs_start_ns, *len_ns);
+        if (!end_ns)
+        {
+            return false;
+        }
+        const std::int64_t period = participant_effective_step_ns(scenario, m.variable, fallback_tick);
+        if (period > 0 &&
+            (!parallel_conflict::checked_reflect(abs_start_ns, period) ||
+             !parallel_conflict::checked_reflect(*end_ns, period)))
+        {
+            return false;
+        }
+    }
+    if (step.within_ms)
+    {
+        const auto w_ns = parallel_conflict::checked_mul(*step.within_ms, kNanosPerMilli);
+        if (!w_ns || !parallel_conflict::checked_add(abs_start_ns, *w_ns))
+        {
+            return false;
+        }
+    }
+    if (step.hold_for_ms)
+    {
+        const auto h_ns = parallel_conflict::checked_mul(*step.hold_for_ms, kNanosPerMilli);
+        if (!h_ns || !parallel_conflict::checked_add(abs_start_ns, *h_ns))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// True when `grp` anchored at `group_start_ns` keeps `G + L`, every leaf start, and every active
+/// leaf write/motion's reflected ECU apply time within `parallel_conflict::kMaxNanos`.
+[[nodiscard]] inline bool parallel_group_fits_within_max_time(
+    const Scenario& scenario, const ScenarioParallelGroup& grp, std::int64_t group_start_ns,
+    std::optional<SimDuration> fallback_tick = std::nullopt) noexcept
+{
+    if (group_start_ns < 0 || group_start_ns > parallel_conflict::kMaxNanos)
+    {
+        return false;
+    }
+    const auto len_ns = parallel_conflict::checked_mul(grp.length_ms, kNanosPerMilli);
+    if (!len_ns || !parallel_conflict::checked_add(group_start_ns, *len_ns))
+    {
+        return false;
+    }
+    for (const ParallelStartEntry& entry : grp.start_order)
+    {
+        if (entry.leaf_index >= scenario.steps.size())
+        {
+            return false;
+        }
+        const auto off_ns = parallel_conflict::checked_mul(entry.offset_ms, kNanosPerMilli);
+        if (!off_ns)
+        {
+            return false;
+        }
+        const auto leaf_ns = parallel_conflict::checked_add(group_start_ns, *off_ns);
+        if (!leaf_ns || !step_fits_within_max_time(scenario, scenario.steps[entry.leaf_index], *leaf_ns, fallback_tick))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Derives each `ScenarioParallelGroupRun::status` once at finalization from its leaves in
+/// `[first_step, first_step + step_count)` and whether its planned join `G + L` was reached.
+/// `deferred_skipped_steps` lists skipped parallel leaf indices that have not yet been released
+/// past earlier unsubmitted writes (so an all-skip group whose leaf is still deferred finalizes
+/// as `NotRun` rather than `Skipped`).
+inline void finalize_parallel_groups(ScenarioRun& run, const Scenario& scenario, SimTime reached,
+                                     const std::vector<std::size_t>& deferred_skipped_steps = {}) noexcept
+{
+    const std::size_t count = std::min(run.parallel_groups.size(), scenario.parallel_groups.size());
+    for (std::size_t g = 0; g < count; ++g)
+    {
+        ScenarioParallelGroupRun& gr = run.parallel_groups[g];
+        const ScenarioParallelGroup& def = scenario.parallel_groups[g];
+        const std::size_t first = def.first_step;
+        const std::size_t end = std::min(def.first_step + def.step_count, run.steps.size());
+        bool any_failed = (gr.status == StepStatus::Failed);
+        bool any_issued = false;
+        bool all_skipped = (first < end);
+        bool all_passed_or_skipped = true;
+        bool any_passed = false;
+        bool any_running = false;
+        bool any_unfinished = false;
+        for (std::size_t i = first; i < end; ++i)
+        {
+            const ScenarioStepRun& st = run.steps[i];
+            if (st.issued)
+            {
+                any_issued = true;
+            }
+            if (st.status == StepStatus::Failed)
+            {
+                any_failed = true;
+            }
+            if (st.status != StepStatus::Skipped)
+            {
+                all_skipped = false;
+            }
+            if (st.status == StepStatus::Passed)
+            {
+                any_passed = true;
+            }
+            else if (st.status != StepStatus::Skipped)
+            {
+                all_passed_or_skipped = false;
+            }
+            if (st.status == StepStatus::Running)
+            {
+                any_running = true;
+            }
+            if (st.status == StepStatus::Unfinished)
+            {
+                any_unfinished = true;
+            }
+        }
+        bool any_leaf_still_deferred = false;
+        for (const std::size_t idx : deferred_skipped_steps)
+        {
+            if (idx >= first && idx < end)
+            {
+                any_leaf_still_deferred = true;
+                break;
+            }
+        }
+        const bool opened = gr.origin.has_value() && gr.join.has_value();
+        const bool join_reached = opened && reached >= *gr.join;
+        const bool no_leaf_activity = !any_issued && !any_passed && !any_failed && !any_running && !any_unfinished;
+        const auto mark_not_run = [&]() noexcept {
+            gr.status = StepStatus::NotRun;
+            gr.origin.reset();
+            gr.join.reset();
+            for (std::size_t i = first; i < end; ++i)
+            {
+                if (run.steps[i].status == StepStatus::NotRun || run.steps[i].status == StepStatus::Skipped)
+                {
+                    run.steps[i].start.reset();
+                    run.steps[i].end.reset();
+                }
+            }
+        };
+        if (any_failed)
+        {
+            gr.status = StepStatus::Failed;
+        }
+        else if (!opened && no_leaf_activity)
+        {
+            mark_not_run();
+        }
+        else if (!all_skipped && no_leaf_activity)
+        {
+            // Every non-skipped leaf is NotRun and no write was issued (covers all-NotRun and
+            // mixed Skipped + NotRun groups whose valid leaves never issued).
+            mark_not_run();
+        }
+        else if (all_skipped)
+        {
+            if (any_leaf_still_deferred)
+            {
+                mark_not_run();
+            }
+            else if (join_reached)
+            {
+                gr.status = StepStatus::Skipped;
+            }
+            else
+            {
+                gr.status = StepStatus::Unfinished;
+            }
+        }
+        else if (all_passed_or_skipped && any_passed && join_reached)
+        {
+            gr.status = StepStatus::Passed;
+        }
+        else
+        {
+            gr.status = StepStatus::Unfinished;
         }
     }
 }

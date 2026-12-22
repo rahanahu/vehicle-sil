@@ -20,6 +20,9 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
     test_scenario_expect_beside.cpp
     test_scenario_line.cpp
     test_scenario_motion_scan.cpp
+    test_scenario_parallel_conflict.cpp
+    test_scenario_parallel_engine.cpp
+    test_scenario_parallel_reader.cpp
     test_scenario_params_variants.cpp
     test_scenario_templates.cpp
     test_scenario_waves.cpp

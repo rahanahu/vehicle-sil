@@ -1132,6 +1132,21 @@ AfterStepsResolution Reader::resolve_after_steps_delay(const YamlNode& after_ste
     return AfterStepsResolution::Error;
 }
 
+void Reader::mark_timeline_unknown() noexcept
+{
+    if (parallel_.active)
+    {
+        parallel_.branch_error = true;
+        parallel_.branch_time_unknown = true;
+    }
+    else
+    {
+        timeline_.end_known = false;
+        timeline_.phase_time_known = false;
+        timeline_.unverified_after_steps = false;
+    }
+}
+
 void Reader::read_steps(const YamlNode& node, std::optional<InheritedTiming> first_timing, bool* aborted)
 {
     if (!node.is_sequence() || node.sequence_items.empty())
@@ -1157,7 +1172,7 @@ void Reader::read_steps(const YamlNode& node, std::optional<InheritedTiming> fir
                                  " steps: reduce template nesting or step counts");
                 }
                 scopes_.caller_template_params_incomplete = true;
-                timeline_.end_known = false;
+                mark_timeline_unknown();
                 if (aborted != nullptr)
                 {
                     *aborted = true;
@@ -1189,7 +1204,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         error_at("value", node,
                  "a step must be a mapping with one of " + config::detail::join(kActionKeys) + ", not " +
                      shown_value(node));
-        timeline_.end_known = false; // what it would have been is not known
+        mark_timeline_unknown(); // what it would have been is not known
         return;
     }
     ScenarioStep step;
@@ -1252,12 +1267,49 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                  actions.empty() ? "the step does nothing: give it one of " + config::detail::join(kActionKeys)
                                  : "the step has " + config::detail::join(actions) +
                                        ": a step does one thing; make a step of each");
-        timeline_.end_known = false;
+        mark_timeline_unknown();
         return;
     }
     const std::string& action = actions.front();
     const bool isTemplate = action == "template";
-    if (!isTemplate)
+    const bool isParallel = action == "parallel";
+
+    // Inside a parallel branch (including after template expansion), enforce fixed-time branch rules.
+    if (parallel_.active)
+    {
+        if (isParallel)
+        {
+            error_at("value", *nodes.at("parallel"),
+                     "parallel cannot be nested inside a parallel branch: flatten the branches into the enclosing "
+                     "parallel step");
+            parallel_.branch_error = true;
+            parallel_.branch_time_unknown = true;
+            return;
+        }
+        if (!isTemplate && action != "set" && action != "ramp" && action != "wave")
+        {
+            ++out_.steps;
+            error_at("value", *nodes.at(action),
+                     action +
+                         " cannot be used inside a parallel branch: parallel branches support only fixed-time set, "
+                         "ramp, wave, and template steps");
+            parallel_.branch_error = true;
+            parallel_.branch_time_unknown = true;
+            return;
+        }
+        if (beside)
+        {
+            ++out_.steps;
+            error_at("value", *nodes.at("expect"),
+                     "expect cannot be used inside a parallel branch (including beside " + action +
+                         "): move the expect to a step after the parallel block");
+            parallel_.branch_error = true;
+            parallel_.branch_time_unknown = true;
+            return;
+        }
+    }
+
+    if (!isTemplate && !isParallel)
     {
         ++out_.steps;
         step.kind = action == "set"          ? StepKind::Set
@@ -1333,13 +1385,16 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         }
     }
     only_with("after_steps",
-              !isTemplate && (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave),
+              !isTemplate && !isParallel &&
+                  (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave),
               "set, ramp and wave");
-    only_with("timeout_ms", !isTemplate && step.kind == StepKind::WaitUntil, "wait_until");
-    only_with("within_ms", !isTemplate && (step.kind == StepKind::Expect || step.kind == StepKind::ExpectCan),
+    only_with("timeout_ms", !isTemplate && !isParallel && step.kind == StepKind::WaitUntil, "wait_until");
+    only_with("within_ms",
+              !isTemplate && !isParallel && (step.kind == StepKind::Expect || step.kind == StepKind::ExpectCan),
               "expect and expect_can");
-    only_with("hold_for_ms", !isTemplate && step.kind == StepKind::Expect, "expect");
-    only_with("undersampled", !isTemplate && (step.kind == StepKind::Wave || step.kind == StepKind::Dither),
+    only_with("hold_for_ms", !isTemplate && !isParallel && step.kind == StepKind::Expect, "expect");
+    only_with("undersampled",
+              !isTemplate && !isParallel && (step.kind == StepKind::Wave || step.kind == StepKind::Dither),
               "wave and dither");
     if (!isTemplate && nodes.count("params") > 0)
     {
@@ -1367,13 +1422,157 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
 
     // The time.
     std::optional<std::int64_t> time; // as far as it is known before the run
+    std::optional<std::int64_t> branchLeafOffset;
+    bool branchLeafOffsetKnown = true;
     const bool hasAt = nodes.count("at_ms") > 0;
     const bool hasAfter = nodes.count("after_ms") > 0;
     const bool hasAfterSteps = nodes.count("after_steps") > 0;
     const int timeKeyCount = (hasAt ? 1 : 0) + (hasAfter ? 1 : 0) + (hasAfterSteps ? 1 : 0);
     bool validCallTime = true;
     bool unverifiedAfterSteps = false;
-    if (timeKeyCount > 1)
+
+    if (parallel_.active)
+    {
+        if (hasAt)
+        {
+            error_at("scenario-time", *nodes.at("at_ms"),
+                     "at_ms cannot be used inside a parallel branch: branch steps are relative to the parallel "
+                     "block's start; use after_ms or after_steps instead");
+            validCallTime = false;
+            parallel_.branch_error = true;
+            parallel_.branch_time_unknown = true;
+        }
+        else if (timeKeyCount > 1)
+        {
+            error_at("value", *nodes.at("after_steps"),
+                     "the step has after_ms and after_steps: give it one time, after_ms or after_steps (from the end "
+                     "of the step before it)");
+            validCallTime = false;
+            parallel_.branch_error = true;
+            parallel_.branch_time_unknown = true;
+        }
+        else
+        {
+            std::int64_t ownAfter = 0;
+            if (hasAfter)
+            {
+                if (const auto ms = millis(*nodes.at("after_ms"), "after_ms", 0,
+                                           "milliseconds of virtual time from the end of the step before it"))
+                {
+                    ownAfter = *ms;
+                }
+                else
+                {
+                    validCallTime = false;
+                    parallel_.branch_error = true;
+                    parallel_.branch_time_unknown = true;
+                }
+            }
+            else if (hasAfterSteps && !isTemplate && !isParallel &&
+                     (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave))
+            {
+                const YamlNode& afterStepsNode = *nodes.at("after_steps");
+                if (const auto count = after_steps_count(afterStepsNode))
+                {
+                    const AfterStepsResolution res =
+                        resolve_after_steps_delay(afterStepsNode, *count, *nodes.at(action), ownAfter);
+                    if (res == AfterStepsResolution::Unverified && *count > 0)
+                    {
+                        unverifiedAfterSteps = true;
+                        parallel_.branch_time_unknown = true;
+                        parallel_.any_unverified_after_steps = true;
+                    }
+                    else if (res == AfterStepsResolution::Error)
+                    {
+                        validCallTime = false;
+                        if (!is_inspect())
+                        {
+                            parallel_.branch_error = true;
+                            parallel_.branch_time_unknown = true;
+                        }
+                    }
+                }
+                else
+                {
+                    validCallTime = false;
+                    parallel_.branch_error = true;
+                    parallel_.branch_time_unknown = true;
+                }
+            }
+            const std::int64_t inheritedAfter = inherited ? inherited->after_ms : 0;
+            if (const auto totalAfter = parallel_conflict::checked_add(inheritedAfter, ownAfter, config::kMaxMillis))
+            {
+                step.after_ms = *totalAfter;
+            }
+            else
+            {
+                step.after_ms = saturating_add_i64(inheritedAfter, ownAfter);
+                validCallTime = false;
+                parallel_.branch_error = true;
+                parallel_.branch_time_unknown = true;
+                if (!parallel_.overflow_reported)
+                {
+                    parallel_.overflow_reported = true;
+                    error("scenario-time", line,
+                          "branch delay exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                              " ms): shorten after_ms or after_steps inside the parallel branch");
+                }
+            }
+        }
+        if (isTemplate)
+        {
+            std::optional<InheritedTiming> callTiming;
+            if (validCallTime)
+            {
+                callTiming = InheritedTiming{std::nullopt, step.after_ms};
+            }
+            read_template_step(nodes, step.name, callTiming, validCallTime, line);
+            return;
+        }
+        branchLeafOffsetKnown = !parallel_.branch_time_unknown && !unverifiedAfterSteps;
+        if (const auto off =
+                parallel_conflict::checked_add(parallel_.branch_offset_ms, step.after_ms, config::kMaxMillis))
+        {
+            branchLeafOffset = *off;
+            if (parallel_.parent_time_known && branchLeafOffsetKnown)
+            {
+                if (const auto absStart =
+                        parallel_conflict::checked_add(parallel_.parent_time_ms, *off, config::kMaxMillis))
+                {
+                    time = *absStart;
+                }
+                else
+                {
+                    parallel_.branch_error = true;
+                    parallel_.branch_time_unknown = true;
+                    branchLeafOffsetKnown = false;
+                    if (!parallel_.overflow_reported)
+                    {
+                        parallel_.overflow_reported = true;
+                        error("scenario-time", line,
+                              "the scenario can last more than the longest time (" +
+                                  std::to_string(config::kMaxMillis) +
+                                  " ms) at this parallel branch step: shorten the times before or inside the parallel "
+                                  "block");
+                    }
+                }
+            }
+        }
+        else
+        {
+            parallel_.branch_error = true;
+            parallel_.branch_time_unknown = true;
+            branchLeafOffsetKnown = false;
+            if (!parallel_.overflow_reported)
+            {
+                parallel_.overflow_reported = true;
+                error("scenario-time", line,
+                      "branch offset exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                          " ms): shorten the delays or durations inside the parallel branch");
+            }
+        }
+    }
+    else if (timeKeyCount > 1)
     {
         if (hasAt && hasAfter && !hasAfterSteps)
         {
@@ -1450,6 +1649,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                     time = *ownAt;
                     timeline_.end_known = true;
                     timeline_.unverified_after_steps = false;
+                    timeline_.phase_time_known = true;
                 }
             }
             else
@@ -1482,11 +1682,18 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         std::int64_t ownAfter = 0;
         if (hasAfter)
         {
-            ownAfter = millis(*nodes.at("after_ms"), "after_ms", 0,
-                              "milliseconds of virtual time from the end of the step before it")
-                           .value_or(0);
+            if (const auto ms = millis(*nodes.at("after_ms"), "after_ms", 0,
+                                       "milliseconds of virtual time from the end of the step before it"))
+            {
+                ownAfter = *ms;
+            }
+            else
+            {
+                validCallTime = false;
+            }
         }
-        else if (hasAfterSteps)
+        else if (hasAfterSteps && !isTemplate && !isParallel &&
+                 (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave))
         {
             const YamlNode& afterStepsNode = *nodes.at("after_steps");
             if (const auto count = after_steps_count(afterStepsNode))
@@ -1501,16 +1708,19 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                         timeline_.end_known = false;
                         timeline_.unverified_after_steps = true;
                     }
+                    timeline_.phase_time_known = false;
                 }
                 else if (res == AfterStepsResolution::Error)
                 {
                     timeline_.end_known = false;
+                    timeline_.phase_time_known = false;
                     timeline_.unverified_after_steps = false;
                 }
             }
             else
             {
                 timeline_.end_known = false;
+                timeline_.phase_time_known = false;
                 timeline_.unverified_after_steps = false;
             }
         }
@@ -1540,6 +1750,13 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
             callTiming = InheritedTiming{step.at_ms, step.after_ms};
         }
         read_template_step(nodes, step.name, callTiming, validCallTime, line);
+        return;
+    }
+
+    if (isParallel)
+    {
+        read_parallel_step(node, *nodes.at("parallel"), step.name, step.at_ms, step.after_ms, time, inherited,
+                           validCallTime, line);
         return;
     }
 
@@ -1636,6 +1853,112 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
             timeline_.skipped_checks.push_back(CheckRef{step.file, line});
         }
     }
+    if (parallel_.active)
+    {
+        const std::size_t leafIndex = scenario_.steps.size();
+        const std::size_t leafInBranch = parallel_.branch_leaf_count;
+        const std::int64_t leafOffsetMs = branchLeafOffset.value_or(0);
+        // Advance branch cursor by the leaf's planned length (including known-length skipped steps).
+        if (branchLeafOffset)
+        {
+            if (const auto nextOff = parallel_conflict::checked_add(*branchLeafOffset, length, config::kMaxMillis))
+            {
+                parallel_.branch_offset_ms = *nextOff;
+            }
+            else
+            {
+                parallel_.branch_error = true;
+                parallel_.branch_time_unknown = true;
+                if (!parallel_.overflow_reported)
+                {
+                    parallel_.overflow_reported = true;
+                    error("scenario-time", line,
+                          "branch end time exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                              " ms): shorten the durations inside the parallel branch");
+                }
+            }
+        }
+        // Collect conflict spans for all non-skipped write/motion axes in bound mode.
+        if (is_bound() && step.skipped.empty() && branchLeafOffset)
+        {
+            const auto intern_canonical_io = [&](std::size_t varIndex) {
+                const ScenarioVariable& var = scenario_.variables[varIndex];
+                const auto key = std::make_pair(var.participant, var.source);
+                const auto [it, inserted] = parallel_.canonical_io_ids.emplace(key, parallel_.canonical_io_ids.size());
+                return it->second;
+            };
+            const auto add_span = [&](std::size_t varIndex, std::size_t entryLine, std::int64_t axisLengthMs) {
+                const ScenarioVariable& var = scenario_.variables[varIndex];
+                const CatalogParticipant* cp = variables_.catalog_participants[varIndex];
+                const SimDuration period = cp != nullptr ? cp->step : scenario_.participants[var.participant].step;
+                const std::size_t useLine = entryLine > 0 ? entryLine : line;
+                if (period <= SimDuration::zero())
+                {
+                    error("scenario-time", useLine,
+                          "cannot verify parallel reflection timing for " + var.text + ": participant '" +
+                              scenario_.participants[var.participant].name + "' has no known step period",
+                          scenario_.participants[var.participant].name);
+                    parallel_.branch_error = true;
+                    return;
+                }
+                const auto axisEndMs = parallel_conflict::checked_add(*branchLeafOffset, axisLengthMs, config::kMaxMillis);
+                if (!axisEndMs)
+                {
+                    parallel_.branch_error = true;
+                    if (!parallel_.overflow_reported)
+                    {
+                        parallel_.overflow_reported = true;
+                        error("scenario-time", useLine,
+                              "parallel axis end time for " + var.text + " exceeds the maximum virtual time (" +
+                                  std::to_string(config::kMaxMillis) + " ms): shorten the times inside the parallel branch",
+                              scenario_.participants[var.participant].name);
+                    }
+                    return;
+                }
+                const auto startNs =
+                    parallel_conflict::checked_mul(*branchLeafOffset, 1'000'000LL, parallel_conflict::kMaxNanos);
+                const auto endNs =
+                    parallel_conflict::checked_mul(*axisEndMs, 1'000'000LL, parallel_conflict::kMaxNanos);
+                if (!startNs || !endNs)
+                {
+                    parallel_.branch_error = true;
+                    if (!parallel_.overflow_reported)
+                    {
+                        parallel_.overflow_reported = true;
+                        error("scenario-time", useLine,
+                              "parallel axis time for " + var.text + " exceeds the maximum virtual time (" +
+                                  std::to_string(config::kMaxMillis) + " ms)",
+                              scenario_.participants[var.participant].name);
+                    }
+                    return;
+                }
+                const std::size_t itemId = parallel_.span_metas.size();
+                parallel_.span_metas.push_back(ParallelSpanMeta{varIndex, parallel_.branch_index, leafInBranch,
+                                                                leafIndex, step.file, useLine, step.call_stack,
+                                                                *branchLeafOffset, *axisEndMs, period.count()});
+                parallel_.spans.push_back(parallel_conflict::Span{intern_canonical_io(varIndex), parallel_.branch_index,
+                                                                  *startNs, *endNs, period.count(), itemId});
+            };
+            for (const ScenarioWrite& w : step.writes)
+            {
+                add_span(w.variable, w.line, 0);
+            }
+            for (const ScenarioMotion& m : step.motions)
+            {
+                add_span(m.variable, m.line, m.length_ms);
+            }
+        }
+        if (step.skipped.empty())
+        {
+            note_lines(step, state, time);
+        }
+        parallel_.start_entries.push_back(ParallelStartEntry{leafOffsetMs, leafIndex});
+        parallel_.start_offset_known.push_back(branchLeafOffsetKnown);
+        ++parallel_.branch_leaf_count;
+        scenario_.steps.push_back(std::move(step));
+        return;
+    }
+
     // The latest and earliest times this step can end.
     const std::int64_t minBase =
         time ? *time
@@ -1656,7 +1979,9 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                   " ms): shorten the times (after_ms, over_ms, for_ms, hold_for_ms, the timeouts) of the steps up to "
                   "here");
     }
-    if (step.waits() || step.kind == StepKind::WaitUntil || step.kind == StepKind::ExpectCan)
+    const bool isWaitKind = step.waits() || step.kind == StepKind::WaitUntil || step.kind == StepKind::ExpectCan;
+    const bool isRealWait = isWaitKind && step.skipped.empty();
+    if (isWaitKind)
     {
         if (timeline_.end_known || timeline_.wait_line == 0)
         {
@@ -1669,6 +1994,25 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     else if (time)
     {
         timeline_.end_ms = saturating_add_i64(*time, length);
+    }
+    if (isRealWait)
+    {
+        timeline_.has_real_wait = true;
+        timeline_.phase_time_known = false;
+        timeline_.fixed_delay_since_wait_ms = 0;
+    }
+    else if (timeline_.has_real_wait)
+    {
+        const std::int64_t stepLen = !step.skipped.empty() ? step.skipped_ms : length;
+        timeline_.fixed_delay_since_wait_ms =
+            saturating_add_i64(saturating_add_i64(timeline_.fixed_delay_since_wait_ms, step.after_ms), stepLen);
+    }
+    else if (timeline_.phase_time_known)
+    {
+        const std::int64_t stepLen = !step.skipped.empty() ? step.skipped_ms : length;
+        const std::int64_t basePhase =
+            step.at_ms ? *step.at_ms : saturating_add_i64(timeline_.phase_time_ms, step.after_ms);
+        timeline_.phase_time_ms = saturating_add_i64(basePhase, stepLen);
     }
     if (step.skipped.empty())
     {
@@ -1683,6 +2027,573 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     }
     check_same_time_order(step, time, length);
     scenario_.steps.push_back(std::move(step));
+}
+
+void Reader::read_parallel_step(const YamlNode& /*step_node*/, const YamlNode& parallel_node,
+                                const std::string& step_name, std::optional<std::int64_t> parent_at_ms,
+                                std::int64_t parent_after_ms, std::optional<std::int64_t> parent_time,
+                                std::optional<InheritedTiming> inherited, bool valid_call_time, std::size_t step_line)
+{
+    if (!parallel_node.is_mapping())
+    {
+        error_at("value", parallel_node,
+                 "parallel must be a mapping with branches ({ branches: [ { steps: [ ... ] } ] }), not " +
+                     shown_value(parallel_node));
+        mark_timeline_unknown();
+        return;
+    }
+    std::set<std::string> seenParallelKeys;
+    const YamlNode* branchesNode = nullptr;
+    for (const YamlMapEntry& entry : parallel_node.mapping_entries)
+    {
+        if (!seenParallelKeys.insert(entry.key).second)
+        {
+            continue; // yaml-duplicate-key already emitted
+        }
+        if (entry.key == "branches")
+        {
+            branchesNode = entry.value.get();
+        }
+        else
+        {
+            unknown_key(entry, "parallel: ", kParallelKeys);
+        }
+    }
+    if (branchesNode == nullptr)
+    {
+        error("missing-key", parallel_node.location.line,
+              "parallel needs branches: a non-empty list of branches ({ steps: [ ... ] })");
+        mark_timeline_unknown();
+        return;
+    }
+    if (!branchesNode->is_sequence() || branchesNode->sequence_items.empty())
+    {
+        error_at("value", *branchesNode,
+                 "parallel.branches must be a non-empty list of branches ({ steps: [ ... ] }), not " +
+                     (branchesNode->is_sequence() ? std::string("an empty list") : shown_value(*branchesNode)));
+        mark_timeline_unknown();
+        return;
+    }
+
+    // Check parent start time overflow before entering branches.
+    bool parentTimeOverflow = false;
+    if (parent_time && *parent_time > config::kMaxMillis)
+    {
+        parentTimeOverflow = true;
+        if (!timeline_.too_long)
+        {
+            timeline_.too_long = true;
+            error("scenario-time", step_line,
+                  "the scenario can last " + std::to_string(*parent_time) +
+                      " ms up to this parallel block, more than the longest time (" +
+                      std::to_string(config::kMaxMillis) + " ms): shorten the times of the steps up to here");
+        }
+    }
+
+    const std::size_t firstStep = scenario_.steps.size();
+    const bool parentTimeKnown = timeline_.end_known && valid_call_time && parent_time.has_value() && !parentTimeOverflow;
+
+    parallel_ = ActiveParallelContext{};
+    parallel_.active = true;
+    parallel_.parent_line = step_line;
+    parallel_.parent_time_known = parentTimeKnown;
+    parallel_.parent_time_ms = parentTimeKnown ? *parent_time : 0;
+    parallel_.overflow_reported = parentTimeOverflow;
+    ScopeGuard restoreParallel([this]() { parallel_ = ActiveParallelContext{}; });
+
+    std::vector<std::size_t> branchFirstSteps;
+    branchFirstSteps.reserve(branchesNode->sequence_items.size());
+    std::int64_t parentLengthMs = 0;
+
+    for (std::size_t b = 0; b < branchesNode->sequence_items.size(); ++b)
+    {
+        const YamlNode& branchNode = *branchesNode->sequence_items[b];
+        if (!branchNode.is_mapping())
+        {
+            error_at("value", branchNode,
+                     "parallel branch must be a mapping with steps ({ steps: [ ... ] }), not " +
+                         shown_value(branchNode));
+            parallel_.branch_error = true;
+            continue;
+        }
+        std::set<std::string> seenBranchKeys;
+        const YamlNode* branchStepsNode = nullptr;
+        for (const YamlMapEntry& entry : branchNode.mapping_entries)
+        {
+            if (!seenBranchKeys.insert(entry.key).second)
+            {
+                continue; // yaml-duplicate-key already emitted
+            }
+            if (entry.key == "steps")
+            {
+                branchStepsNode = entry.value.get();
+            }
+            else
+            {
+                unknown_key(entry, "parallel branch: ", kParallelBranchKeys);
+                parallel_.branch_error = true;
+            }
+        }
+        if (branchStepsNode == nullptr)
+        {
+            error("missing-key", branchNode.location.line, "parallel branch needs steps: a non-empty list of steps");
+            parallel_.branch_error = true;
+            continue;
+        }
+        if (!branchStepsNode->is_sequence() || branchStepsNode->sequence_items.empty())
+        {
+            error_at("value", *branchStepsNode,
+                     "parallel branch steps must be a non-empty list of steps, not " +
+                         (branchStepsNode->is_sequence() ? std::string("an empty list") : shown_value(*branchStepsNode)));
+            parallel_.branch_error = true;
+            continue;
+        }
+
+        // Reset branch timing cursor to parent origin G (relative offset 0).
+        parallel_.branch_index = b;
+        parallel_.branch_leaf_count = 0;
+        parallel_.branch_offset_ms = 0;
+        parallel_.branch_time_unknown = false;
+        const std::size_t branchStart = scenario_.steps.size();
+
+        bool aborted = false;
+        read_steps(*branchStepsNode, std::nullopt, &aborted);
+        if (aborted || scopes_.too_many_expanded_steps)
+        {
+            parallel_.branch_error = true;
+            break;
+        }
+        if (parallel_.branch_leaf_count > 0)
+        {
+            branchFirstSteps.push_back(branchStart);
+        }
+        parentLengthMs = std::max(parentLengthMs, parallel_.branch_offset_ms);
+    }
+
+    const std::size_t stepCount = scenario_.steps.size() - firstStep;
+    const bool anyUnverifiedAfterSteps = parallel_.any_unverified_after_steps;
+    const bool branchError = parallel_.branch_error;
+
+    // Build ScenarioParallelGroup and stably sort start_order by (offset_ms, leaf_index).
+    ScenarioParallelGroup group;
+    group.name = step_name;
+    group.file = current_file();
+    group.line = step_line;
+    group.call_stack = scopes_.active_templates;
+    group.at_ms = parent_at_ms;
+    group.after_ms = parent_after_ms;
+    group.first_step = firstStep;
+    group.step_count = stepCount;
+    group.length_ms = parentLengthMs;
+    group.branch_first_steps = std::move(branchFirstSteps);
+    group.start_order = std::move(parallel_.start_entries);
+
+    std::map<std::size_t, bool> offsetKnownByLeaf;
+    for (std::size_t i = 0; i < group.start_order.size() && i < parallel_.start_offset_known.size(); ++i)
+    {
+        offsetKnownByLeaf.emplace(group.start_order[i].leaf_index, parallel_.start_offset_known[i]);
+    }
+    std::stable_sort(group.start_order.begin(), group.start_order.end(),
+                     [](const ParallelStartEntry& a, const ParallelStartEntry& b) {
+                         return a.offset_ms != b.offset_ms ? a.offset_ms < b.offset_ms : a.leaf_index < b.leaf_index;
+                     });
+
+    // Check strict same-virtual-time read/write ordering across all offset-0 leaves before clearing.
+    check_parallel_same_time_order(group, parentTimeKnown ? parent_time : std::nullopt, parent_after_ms,
+                                   anyUnverifiedAfterSteps || branchError, offsetKnownByLeaf);
+
+    // Check cross-branch reflection conflicts (bound mode) or emit standalone unverified note.
+    if (is_standalone())
+    {
+        add(config::Severity::Note, "scenario-parallel-unverified", parallel_node.location.line,
+            "parallel cross-branch reflection conflicts, ECU step periods, and real I/O mappings are not verified "
+            "without a configuration file: standalone check validates syntax and known lengths only and does not "
+            "authorize execution; run check with simulation.yaml to verify periods and cross-branch conflicts",
+            {}, {}, parallel_node.location.column, parallel_node.path);
+    }
+    else if (is_bound() && !branchError && !parentTimeOverflow && valid_call_time)
+    {
+        check_parallel_conflicts(parallel_node, step_line, parent_at_ms, parent_after_ms);
+    }
+
+    if (!branchError && stepCount > 0)
+    {
+        scenario_.parallel_groups.push_back(std::move(group));
+    }
+
+    // Update outer timeline state ONCE by the parent's planned length L = max(branch ends).
+    const auto minBaseOpt =
+        parentTimeKnown
+            ? std::optional<std::int64_t>{*parent_time}
+            : (inherited && inherited->at_ms
+                   ? std::optional<std::int64_t>{std::max(timeline_.min_end_ms, *inherited->at_ms)}
+                   : parallel_conflict::checked_add(timeline_.min_end_ms, parent_after_ms, config::kMaxMillis));
+    const auto latestBaseOpt =
+        parentTimeKnown
+            ? std::optional<std::int64_t>{*parent_time}
+            : (inherited && inherited->at_ms
+                   ? std::optional<std::int64_t>{std::max(timeline_.latest_ms, *inherited->at_ms)}
+                   : parallel_conflict::checked_add(timeline_.latest_ms, parent_after_ms, config::kMaxMillis));
+    const auto newMinOpt =
+        minBaseOpt ? parallel_conflict::checked_add(*minBaseOpt, parentLengthMs, config::kMaxMillis) : std::nullopt;
+    const auto newLatestOpt =
+        latestBaseOpt ? parallel_conflict::checked_add(*latestBaseOpt, parentLengthMs, config::kMaxMillis)
+                      : std::nullopt;
+
+    const std::int64_t minBaseSat =
+        parentTimeKnown
+            ? *parent_time
+            : (inherited && inherited->at_ms ? std::max(timeline_.min_end_ms, *inherited->at_ms)
+                                             : saturating_add_i64(timeline_.min_end_ms, parent_after_ms));
+    const std::int64_t latestBaseSat =
+        parentTimeKnown
+            ? *parent_time
+            : (inherited && inherited->at_ms ? std::max(timeline_.latest_ms, *inherited->at_ms)
+                                             : saturating_add_i64(timeline_.latest_ms, parent_after_ms));
+    timeline_.min_end_ms = saturating_add_i64(minBaseSat, parentLengthMs);
+    timeline_.latest_ms = saturating_add_i64(latestBaseSat, parentLengthMs);
+    if ((!newMinOpt || !newLatestOpt || timeline_.latest_ms > config::kMaxMillis) && !timeline_.too_long)
+    {
+        timeline_.too_long = true;
+        error("scenario-time", step_line,
+              "the scenario can last " + std::to_string(timeline_.latest_ms) +
+                  " ms up to the end of this parallel block, more than the longest time (" +
+                  std::to_string(config::kMaxMillis) +
+                  " ms): shorten the times (after_ms, over_ms, for_ms, hold_for_ms, the timeouts) of the steps up to "
+                  "here");
+    }
+
+    if (branchError || !valid_call_time || parentTimeOverflow)
+    {
+        timeline_.end_known = false;
+        timeline_.phase_time_known = false;
+        timeline_.unverified_after_steps = false;
+    }
+    else if (anyUnverifiedAfterSteps)
+    {
+        if (timeline_.end_known)
+        {
+            timeline_.end_known = false;
+            timeline_.unverified_after_steps = true;
+        }
+        timeline_.phase_time_known = false;
+    }
+    else if (parentTimeKnown)
+    {
+        timeline_.end_ms = saturating_add_i64(*parent_time, parentLengthMs);
+    }
+
+    if (timeline_.has_real_wait)
+    {
+        timeline_.fixed_delay_since_wait_ms =
+            saturating_add_i64(saturating_add_i64(timeline_.fixed_delay_since_wait_ms, parent_after_ms), parentLengthMs);
+    }
+    else if (timeline_.phase_time_known)
+    {
+        const std::int64_t basePhase =
+            parent_at_ms ? *parent_at_ms : saturating_add_i64(timeline_.phase_time_ms, parent_after_ms);
+        timeline_.phase_time_ms = saturating_add_i64(basePhase, parentLengthMs);
+    }
+}
+
+void Reader::check_parallel_same_time_order(const ScenarioParallelGroup& group,
+                                            std::optional<std::int64_t> parent_time, std::int64_t parent_after_ms,
+                                            bool any_unverified_or_error,
+                                            const std::map<std::size_t, bool>& offset_known_by_leaf)
+{
+    bool sameGroup = false;
+    if (parent_time)
+    {
+        sameGroup = timeline_.same_time_active && timeline_.same_time_at && *timeline_.same_time_at == *parent_time;
+        if (!sameGroup)
+        {
+            timeline_.same_time_reads.clear();
+            timeline_.same_time_warned.clear();
+            timeline_.same_time_at = *parent_time;
+            timeline_.same_time_active = true;
+        }
+    }
+    else if (!timeline_.end_known && parent_after_ms == 0 && timeline_.same_time_active && !timeline_.same_time_at)
+    {
+        sameGroup = true;
+    }
+    else
+    {
+        timeline_.same_time_reads.clear();
+        timeline_.same_time_warned.clear();
+        timeline_.same_time_at.reset();
+        timeline_.same_time_active = !timeline_.end_known;
+    }
+
+    if (sameGroup && !timeline_.same_time_reads.empty())
+    {
+        for (const ParallelStartEntry& entry : group.start_order)
+        {
+            if (entry.offset_ms != 0)
+            {
+                break; // start_order is sorted ascending by offset_ms
+            }
+            const auto knownIt = offset_known_by_leaf.find(entry.leaf_index);
+            if (knownIt != offset_known_by_leaf.end() && !knownIt->second)
+            {
+                continue; // standalone unverified positive after_steps: offset is not guaranteed to be 0
+            }
+            const ScenarioStep& leaf = scenario_.steps[entry.leaf_index];
+            if (!leaf.skipped.empty())
+            {
+                continue;
+            }
+            const auto check_write = [&](std::size_t var, std::size_t writeLine) {
+                const auto it = timeline_.same_time_reads.find(var);
+                if (it == timeline_.same_time_reads.end() || !timeline_.same_time_warned.insert(var).second)
+                {
+                    return;
+                }
+                const std::string& varText = scenario_.variables[var].text;
+                const std::string atText = parent_time ? " (" + std::to_string(*parent_time) + " ms)" : std::string{};
+                const std::string readLoc = loc_text(it->second.file, it->second.line);
+                add_at(config::Severity::Warning, "scenario-same-time-order", leaf.file,
+                       writeLine > 0 ? writeLine : leaf.line,
+                       "'" + varText + "' is written here at the same virtual time" + atText +
+                           " as an earlier expect (" + readLoc +
+                           "): writes at time T are applied before conditions at time T are evaluated, so the expect "
+                           "sees the written value; put the write first or add after_ms/at_ms to separate them",
+                       scenario_.participants[scenario_.variables[var].participant].name, {},
+                       format_call_stack_text(leaf.call_stack), leaf.call_stack);
+            };
+            for (const ScenarioWrite& w : leaf.writes)
+            {
+                check_write(w.variable, w.line);
+            }
+            for (const ScenarioMotion& m : leaf.motions)
+            {
+                const bool preservesValueAtStart =
+                    m.shape && m.shape->uses_base() && !m.base.has_value() &&
+                    m.shape->value(SimDuration{}, 0.0) == 0.0 && m.shape->value(SimDuration{}, 1.0) == 1.0;
+                if (!preservesValueAtStart)
+                {
+                    check_write(m.variable, m.line);
+                }
+            }
+        }
+    }
+
+    if (group.length_ms > 0 || any_unverified_or_error)
+    {
+        timeline_.same_time_reads.clear();
+        timeline_.same_time_warned.clear();
+        timeline_.same_time_at.reset();
+        timeline_.same_time_active = false;
+    }
+}
+
+void Reader::check_parallel_conflicts(const YamlNode& /*parallel_node*/, std::size_t step_line,
+                                      std::optional<std::int64_t> parent_at_ms, std::int64_t parent_after_ms)
+{
+    if (parallel_.spans.empty())
+    {
+        return;
+    }
+    std::int64_t originOffsetNs = 0;
+    std::int64_t phaseStepNs = 0;
+    if (!timeline_.has_real_wait && timeline_.phase_time_known)
+    {
+        const auto originMs =
+            parent_at_ms ? parent_at_ms
+                         : parallel_conflict::checked_add(timeline_.phase_time_ms, parent_after_ms, config::kMaxMillis);
+        if (!originMs)
+        {
+            error("scenario-time", step_line,
+                  "parallel origin time exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                      " ms): shorten the times before the parallel block");
+            return;
+        }
+        const auto originNs = parallel_conflict::checked_mul(*originMs, 1'000'000LL, parallel_conflict::kMaxNanos);
+        if (!originNs)
+        {
+            error("scenario-time", step_line,
+                  "parallel origin time exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                      " ms)");
+            return;
+        }
+        originOffsetNs = *originNs;
+        phaseStepNs = 0;
+    }
+    else if (timeline_.has_real_wait)
+    {
+        const auto originMs =
+            parallel_conflict::checked_add(timeline_.fixed_delay_since_wait_ms, parent_after_ms, config::kMaxMillis);
+        if (!originMs)
+        {
+            error("scenario-time", step_line,
+                  "parallel offset after wait exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                      " ms): shorten the times after the wait step");
+            return;
+        }
+        const auto originNs = parallel_conflict::checked_mul(*originMs, 1'000'000LL, parallel_conflict::kMaxNanos);
+        if (!originNs)
+        {
+            error("scenario-time", step_line,
+                  "parallel offset after wait exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                      " ms)");
+            return;
+        }
+        originOffsetNs = *originNs;
+        phaseStepNs = (context_.controller_step && *context_.controller_step > SimDuration::zero())
+                          ? context_.controller_step->count()
+                          : 1;
+    }
+    else
+    {
+        return; // Earlier step already failed and invalidated timeline state.
+    }
+
+    // Check reflection upper-bound overflow before/alongside scan_parent_conflicts (catches e.g. M=10^12 with P=3 ms).
+    if (phaseStepNs == 0)
+    {
+        for (const parallel_conflict::Span& sp : parallel_.spans)
+        {
+            const auto absEndNs = parallel_conflict::checked_add(originOffsetNs, sp.end_ns, parallel_conflict::kMaxNanos);
+            const auto reflectedNs =
+                absEndNs ? parallel_conflict::checked_reflect(*absEndNs, sp.period_ns, parallel_conflict::kMaxNanos)
+                         : std::nullopt;
+            if (!reflectedNs)
+            {
+                const ParallelSpanMeta& meta = parallel_.span_metas[sp.item_id];
+                const ScenarioVariable& var = scenario_.variables[meta.variable];
+                add_at(config::Severity::Error, "scenario-time", meta.file, meta.line,
+                       "parallel write on " + var.text + " exceeds the maximum virtual time (" +
+                           std::to_string(config::kMaxMillis) + " ms) including ECU step reflection (" +
+                           span_text(SimDuration{meta.period_ns}) +
+                           "): shorten the times before or inside the parallel block",
+                       scenario_.participants[var.participant].name, {}, format_call_stack_text(meta.call_stack),
+                       meta.call_stack);
+                return;
+            }
+        }
+    }
+
+    const parallel_conflict::ScanResult result = parallel_conflict::scan_parent_conflicts(
+        parallel_.spans, originOffsetNs, phaseStepNs, parallel_conflict::kMaxNanos);
+
+    if (result.error == parallel_conflict::ScanResult::Error::Overflow)
+    {
+        if (result.error_item < parallel_.span_metas.size())
+        {
+            const ParallelSpanMeta& meta = parallel_.span_metas[result.error_item];
+            const ScenarioVariable& var = scenario_.variables[meta.variable];
+            add_at(config::Severity::Error, "scenario-time", meta.file, meta.line,
+                   "parallel write on " + var.text + " exceeds the maximum virtual time (" +
+                       std::to_string(config::kMaxMillis) + " ms) including ECU step reflection (" +
+                       span_text(SimDuration{meta.period_ns}) +
+                       "): shorten the times before or inside the parallel block",
+                   scenario_.participants[var.participant].name, {}, format_call_stack_text(meta.call_stack),
+                   meta.call_stack);
+        }
+        else
+        {
+            error("scenario-time", step_line,
+                  "parallel write exceeds the maximum virtual time (" + std::to_string(config::kMaxMillis) +
+                      " ms) including ECU step reflection");
+        }
+        return;
+    }
+    if (result.error == parallel_conflict::ScanResult::Error::InvalidInput)
+    {
+        if (result.error_item < parallel_.span_metas.size())
+        {
+            const ParallelSpanMeta& meta = parallel_.span_metas[result.error_item];
+            const ScenarioVariable& var = scenario_.variables[meta.variable];
+            add_at(config::Severity::Error, "scenario-time", meta.file, meta.line,
+                   "cannot verify parallel reflection timing for " + var.text + ": invalid ECU step period or timing",
+                   scenario_.participants[var.participant].name, {}, format_call_stack_text(meta.call_stack),
+                   meta.call_stack);
+        }
+        else
+        {
+            error("scenario-time", step_line, "cannot verify parallel reflection timing: invalid ECU step period or timing");
+        }
+        return;
+    }
+
+    const auto format_span_loc = [](const ParallelSpanMeta& m) {
+        std::string out = "branch " + std::to_string(m.branch + 1) + "/leaf " + std::to_string(m.leaf_in_branch + 1) +
+                          " (" + loc_text(m.file, m.line);
+        if (!m.call_stack.empty())
+        {
+            out += ", " + format_call_site_inline(m.call_stack);
+        }
+        out += ", requested ";
+        if (m.start_ms == m.end_ms)
+        {
+            out += std::to_string(m.start_ms) + " ms";
+        }
+        else
+        {
+            out += std::to_string(m.start_ms) + ".." + std::to_string(m.end_ms) + " ms";
+        }
+        out += ")";
+        return out;
+    };
+
+    for (const parallel_conflict::ConflictHit& hit : result.hits)
+    {
+        if (hit.verdict == parallel_conflict::Verdict::Safe || hit.first_item >= parallel_.span_metas.size() ||
+            hit.second_item >= parallel_.span_metas.size())
+        {
+            continue;
+        }
+        const ParallelSpanMeta& firstMeta = parallel_.span_metas[hit.first_item];
+        const ParallelSpanMeta& secondMeta = parallel_.span_metas[hit.second_item];
+        const ScenarioVariable& firstVar = scenario_.variables[firstMeta.variable];
+        const ScenarioVariable& secondVar = scenario_.variables[secondMeta.variable];
+        const std::string& participantName = scenario_.participants[firstVar.participant].name;
+        const std::string varDesc = firstVar.text == secondVar.text
+                                        ? firstVar.text
+                                        : firstVar.text + " and " + secondVar.text + " (same real I/O " +
+                                              participantName + "." + firstVar.source + ")";
+        const std::string periodText = span_text(SimDuration{firstMeta.period_ns});
+        const std::string loc1 = format_span_loc(firstMeta);
+        const std::string loc2 = format_span_loc(secondMeta);
+
+        std::string message;
+        if (hit.verdict == parallel_conflict::Verdict::Certain)
+        {
+            message = "parallel conflict on " + varDesc + ": " + loc1 + " and " + loc2 + " collide on ECU period P=" +
+                      periodText;
+            if (phaseStepNs == 0)
+            {
+                message += ", origin G=" + span_text(SimDuration{originOffsetNs});
+                if (hit.common_apply_ns)
+                {
+                    message += ", common reflected apply time " + span_text(SimDuration{*hit.common_apply_ns});
+                }
+                if (hit.suggested_next_start_ns)
+                {
+                    message += "; move the later write to start at >= " +
+                               span_text(SimDuration{*hit.suggested_next_start_ns}) + " (relative to the parallel block)";
+                }
+            }
+            else
+            {
+                message += " at every post-wait phase (start lattice Q=" + span_text(SimDuration{phaseStepNs}) +
+                           ", offset since wait " + span_text(SimDuration{originOffsetNs}) +
+                           "): separate the writes by at least one ECU period or serialize them in one branch";
+            }
+        }
+        else // Verdict::Possible
+        {
+            message = "possible parallel conflict on " + varDesc + ": " + loc1 + " and " + loc2 +
+                      " cannot be proven disjoint after a wait step (ECU period P=" + periodText +
+                      ", start lattice Q=" + span_text(SimDuration{phaseStepNs}) + ", offset since wait " +
+                      span_text(SimDuration{originOffsetNs}) +
+                      "): depending on when the wait finishes, both branches can reflect onto the same ECU step; "
+                      "increase the separation or serialize them in one branch";
+        }
+        add_at(config::Severity::Error, "scenario-parallel-conflict", secondMeta.file, secondMeta.line,
+               std::move(message), participantName, {}, format_call_stack_text(secondMeta.call_stack),
+               secondMeta.call_stack);
+    }
 }
 
 void Reader::check_same_time_order(const ScenarioStep& step, std::optional<std::int64_t> time, std::int64_t length)
@@ -2192,8 +3103,10 @@ std::vector<bool> participants_read(const Scenario& scenario)
     std::vector<bool> out(scenario.participants.size(), false);
     std::vector<bool> put(scenario.variables.size(), false);
     const auto reads = [&](std::size_t variable) { out[scenario.variables[variable].participant] = true; };
-    for (const ScenarioStep& step : scenario.steps)
+    const std::vector<std::size_t> order = scenario.execution_step_order();
+    for (const std::size_t idx : order)
     {
+        const ScenarioStep& step = scenario.steps[idx];
         for (const ScenarioCondition& condition : step.conditions)
         {
             reads(condition.variable);
