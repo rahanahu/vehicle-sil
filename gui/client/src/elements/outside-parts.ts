@@ -579,6 +579,8 @@ export class VsilConnectElement extends DraftPart {
       ) {
         closedKeyListed = false;
         fallbackPopupOpen = false;
+      } else if (event.key === 'Alt') {
+        fallbackPopupOpen = false;
       }
     });
     select.addEventListener('change', () => {

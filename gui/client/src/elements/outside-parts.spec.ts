@@ -948,8 +948,9 @@ describe('<vsil-connect>', () => {
     };
     const tapSelect = async () => {
       const rect = select.getBoundingClientRect();
-      const x = rect.left + rect.width / 2;
-      const y = rect.top + rect.height / 2;
+      const frame = window.frameElement?.getBoundingClientRect();
+      const x = (frame?.left ?? 0) + rect.left + rect.width / 2;
+      const y = (frame?.top ?? 0) + rect.top + rect.height / 2;
       await session.send('Input.dispatchTouchEvent', {
         type: 'touchStart',
         touchPoints: [{ x, y }],
@@ -995,6 +996,10 @@ describe('<vsil-connect>', () => {
   it('handles open/close/reopen cleanly when CSS :open is unsupported', async () => {
     const originalMatches = HTMLSelectElement.prototype.matches;
     const isActuallyOpen = (el: HTMLSelectElement) => originalMatches.call(el, ':open');
+    const waitPopupFrame = () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
     const matchesSpy = vi
       .spyOn(HTMLSelectElement.prototype, 'matches')
       .mockImplementation(function (this: HTMLSelectElement, selector: string) {
@@ -1035,6 +1040,7 @@ describe('<vsil-connect>', () => {
         expect(select.hasAttribute('aria-busy')).toBe(false);
         expect(isActuallyOpen(select)).toBe(true);
       });
+      await waitPopupFrame();
       await userEvent.keyboard('{Alt>}{ArrowDown}{/Alt}');
       await vi.waitFor(() => expect(isActuallyOpen(select)).toBe(false));
       expect(front.spies.connections).toHaveBeenCalledTimes(3);
@@ -1042,6 +1048,38 @@ describe('<vsil-connect>', () => {
       await userEvent.click(select);
       await vi.waitFor(() => {
         expect(front.spies.connections).toHaveBeenCalledTimes(4);
+        expect(select.hasAttribute('aria-busy')).toBe(false);
+        expect(isActuallyOpen(select)).toBe(true);
+      });
+      // Release Alt before ArrowDown when closing via Alt+ArrowDown -> click reopen must still fetch.
+      await waitPopupFrame();
+      await userEvent.keyboard('{Alt>}{ArrowDown>}{/Alt}{/ArrowDown}');
+      await vi.waitFor(() => expect(isActuallyOpen(select)).toBe(false));
+      expect(front.spies.connections).toHaveBeenCalledTimes(4);
+
+      await userEvent.click(select);
+      await vi.waitFor(() => {
+        expect(front.spies.connections).toHaveBeenCalledTimes(5);
+        expect(select.hasAttribute('aria-busy')).toBe(false);
+        expect(isActuallyOpen(select)).toBe(true);
+      });
+      await userEvent.keyboard('{Escape}');
+      await vi.waitFor(() => expect(isActuallyOpen(select)).toBe(false));
+
+      // Adjacent path: Alt+ArrowDown open -> click close (no duplicate) -> click reopen (fetches).
+      await userEvent.keyboard('{Alt>}{ArrowDown}{/Alt}');
+      await vi.waitFor(() => {
+        expect(front.spies.connections).toHaveBeenCalledTimes(6);
+        expect(select.hasAttribute('aria-busy')).toBe(false);
+        expect(isActuallyOpen(select)).toBe(true);
+      });
+      await userEvent.click(select);
+      await vi.waitFor(() => expect(isActuallyOpen(select)).toBe(false));
+      expect(front.spies.connections).toHaveBeenCalledTimes(6);
+
+      await userEvent.click(select);
+      await vi.waitFor(() => {
+        expect(front.spies.connections).toHaveBeenCalledTimes(7);
         expect(select.hasAttribute('aria-busy')).toBe(false);
         expect(isActuallyOpen(select)).toBe(true);
       });
