@@ -984,7 +984,11 @@ class LaunchedTest(unittest.TestCase):
         hold_marker.unlink(missing_ok=True)
         hold_script = scratch / "a6_live_end_hold.py"
         hold_script.write_text(
-            "import pathlib, sys, time\n"
+            "import pathlib, signal, sys, time\n"
+            "for _sig_name in ('SIGTERM', 'SIGBREAK'):\n"
+            "    _sig = getattr(signal, _sig_name, None)\n"
+            "    if _sig is not None:\n"
+            "        signal.signal(_sig, signal.SIG_IGN)\n"
             "marker = pathlib.Path(sys.argv[1])\n"
             "deadline = time.monotonic() + float(sys.argv[2])\n"
             "while not marker.exists() and time.monotonic() < deadline:\n"
@@ -1012,41 +1016,41 @@ class LaunchedTest(unittest.TestCase):
                 participant_stop_timeout_ms=int(scaled(15000)),
             ) as run:
                 with run.control() as c:
-                    c.sim.run_until(ms(0), timeout=scaled(30.0))
-                    bound_dash = c.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
-                    self.assertGreater(bound_dash.connection_id, 0)
+                    with Control(run.address, run=c.run, timeout=scaled(15.0)) as c_bound:
+                        c.sim.run_until(ms(0), timeout=scaled(30.0))
+                        bound_dash = c.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
+                        self.assertGreater(bound_dash.connection_id, 0)
+                        bound_dash2 = c_bound.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
+                        self.assertEqual(bound_dash2.connection_id, bound_dash.connection_id)
 
-                    dash_pid = run.participant_pids["Dashboard"]
-                    os.kill(dash_pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+                        dash_pid = run.participant_pids["Dashboard"]
+                        os.kill(dash_pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
 
-                    disconnected_before_stop = False
-                    disc_deadline = time.monotonic() + scaled(15.0)
-                    while True:
-                        snap_disc = c.snapshot(["Dashboard"], timeout=scaled(15.0))
-                        if not snap_disc.peers["Dashboard"].connected or snap_disc.time.ended:
-                            if not snap_disc.time.ended:
-                                disconnected_before_stop = True
-                                try:
-                                    c.sim.stop()
-                                except ControlError:
-                                    pass
-                            break
-                        if time.monotonic() >= disc_deadline:
-                            self.fail("Dashboard did not report disconnected after SIGKILL")
-                        time.sleep(0.01)
+                        disc_deadline = time.monotonic() + scaled(15.0)
+                        while True:
+                            snap_disc = c.snapshot(["Dashboard"], timeout=scaled(15.0))
+                            if not snap_disc.peers["Dashboard"].connected or snap_disc.time.ended:
+                                if not snap_disc.time.ended:
+                                    try:
+                                        c.sim.stop()
+                                    except ControlError:
+                                        pass
+                                break
+                            if time.monotonic() >= disc_deadline:
+                                self.fail("Dashboard did not report disconnected after SIGKILL")
+                            time.sleep(0.01)
 
-                    end_deadline = time.monotonic() + scaled(15.0)
-                    while True:
-                        ended_diag = c.snapshot(["Dashboard"], timeout=scaled(15.0))
-                        if ended_diag.time.ended:
-                            break
-                        if time.monotonic() >= end_deadline:
-                            self.fail("Run did not reach time.ended == True after stop")
-                        time.sleep(0.01)
+                        end_deadline = time.monotonic() + scaled(15.0)
+                        while True:
+                            ended_diag = c.snapshot(["Dashboard"], timeout=scaled(15.0))
+                            if ended_diag.time.ended:
+                                break
+                            if time.monotonic() >= end_deadline:
+                                self.fail("Run did not reach time.ended == True after stop")
+                            time.sleep(0.01)
 
-                    self.assertTrue(ended_diag.time.ended)
-                    self.assertFalse(ended_diag.peers["Dashboard"].connected)
-                    if disconnected_before_stop:
+                        self.assertTrue(ended_diag.time.ended)
+                        self.assertFalse(ended_diag.peers["Dashboard"].connected)
                         from vehicle_sil_control._stubs import pb
 
                         raw_ended = c._invoke(
@@ -1059,23 +1063,24 @@ class LaunchedTest(unittest.TestCase):
                         self.assertFalse(raw_ended.values[0].connected)
                         self.assertEqual(raw_ended.values[0].connection_id, 0)
 
-                    for api in ("sample", "step_until", "wait_until"):
-                        with self.subTest(ended_disconnect_api=api):
-                            with self.assertRaises(ControlError) as end_ctx:
-                                if api == "sample":
-                                    c.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
-                                elif api == "step_until":
-                                    c.step_until(
-                                        lambda snap: True,
-                                        peers=["Dashboard"],
-                                        step=ms(10),
-                                        max_duration=ms(10),
-                                        timeout=scaled(15.0),
-                                    )
-                                else:
-                                    c.wait_until("Dashboard", lambda v: True, timeout=scaled(15.0))
-                            self.assertEqual(end_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-                            self.assertEqual(end_ctx.exception.reason, "not-running")
+                        for client_label, ctrl in (("pre_bound_fresh", c_bound), ("polled", c)):
+                            for api in ("sample", "step_until", "wait_until"):
+                                with self.subTest(client=client_label, ended_disconnect_api=api):
+                                    with self.assertRaises(ControlError) as end_ctx:
+                                        if api == "sample":
+                                            ctrl.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
+                                        elif api == "step_until":
+                                            ctrl.step_until(
+                                                lambda snap: True,
+                                                peers=["Dashboard"],
+                                                step=ms(10),
+                                                max_duration=ms(10),
+                                                timeout=scaled(15.0),
+                                            )
+                                        else:
+                                            ctrl.wait_until("Dashboard", lambda v: True, timeout=scaled(15.0))
+                                    self.assertEqual(end_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                                    self.assertEqual(end_ctx.exception.reason, "not-running")
                 # Release EndHold atomically so the run finishes promptly.
                 tmp_marker = hold_marker.with_suffix(".tmp")
                 with open(tmp_marker, "w", encoding="utf-8") as fh:
