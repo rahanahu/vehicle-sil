@@ -3421,6 +3421,8 @@ class Control:
         Each evaluation point verifies exact stop/sample alignment and advancing `sequence` for every
         selected peer, passing read-only `Mapping` views to `predicate` and `StepUntilResult`.
         """
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
         if not callable(predicate):
             raise TypeError(f"predicate must be callable, got {type(predicate).__name__}")
         if isinstance(peers, (str, bytes, bytearray, memoryview)):
@@ -3447,8 +3449,6 @@ class Control:
             raise ValueError(f"max_duration must be non-negative, got {max_t}")
         if not isinstance(collect, bool):
             raise TypeError(f"collect must be a bool, got {type(collect).__name__}")
-        budget = _validate_wait_timeout(timeout)
-        deadline = _time_mod.monotonic() + budget
 
         snap = self._observe_snapshot(
             expected_peers,

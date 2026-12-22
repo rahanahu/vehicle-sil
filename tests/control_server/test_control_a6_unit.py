@@ -3449,6 +3449,95 @@ class Group7RpcCountsExportsAndValidationTest(_A6BaseTestCase):
         self.assertEqual(srv.rpc_names(), ["GetSnapshot", "Step", "WaitPaused"])
         self.assertEqual(srv.wait_paused_requests[0][0], 400)
 
+    def test_step_until_single_deadline_starts_before_peers_enumeration(self) -> None:
+        from collections.abc import Sequence as AbcSequence
+
+        class _ClockAdvancingPeers(AbcSequence):
+            def __init__(self, items: Sequence[str], clock: _FakeClock, delay_s: float) -> None:
+                self._items = tuple(items)
+                self._clock = clock
+                self._delay_s = delay_s
+                self.getitem_calls = 0
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __getitem__(self, index: int) -> str:  # type: ignore[override]
+                self.getitem_calls += 1
+                if self.getitem_calls == 1:
+                    self._clock.advance(self._delay_s)
+                return self._items[index]
+
+        # 1 & 2: Both prepared and unprepared Control fail with DEADLINE_EXCEEDED, 0 RPCs,
+        # 0 predicate calls, 0 steps, and unchanged virtual time/epoch when peers enumeration
+        # consumes the timeout budget (150 ms > 80 ms).
+        for mode in ("prepared", "unprepared"):
+            with self.subTest(mode=mode):
+                srv = self._start(
+                    peers=[_PeerState("Engine", connection_id=10, sample_time_ns=100 * _NS_PER_MS, sequence=2)],
+                    initial_time={"now_ns": 100 * _NS_PER_MS, "time_step_ns": 10 * _NS_PER_MS, "time_epoch": 5},
+                )
+                if mode == "prepared":
+                    c = self._prepare_control(srv)
+                else:
+                    c = Control(srv.address, timeout=5.0)
+                    self.addCleanup(c.close)
+                srv.clear_calls()
+                clock = _FakeClock(start=1000.0)
+                slow_peers = _ClockAdvancingPeers(["Engine"], clock, delay_s=0.150)
+                pred_calls: List[SimTime] = []
+
+                def _pred(snap: Snapshot) -> bool:
+                    pred_calls.append(snap.time.now)
+                    return snap.time.now == ms(110)
+
+                with mock.patch.object(client_mod, "_time_mod", clock):
+                    with self.assertRaises(ControlError) as err:
+                        c.step_until(
+                            _pred,
+                            peers=slow_peers,
+                            step=ms(10),
+                            max_duration=ms(10),
+                            timeout=0.080,
+                        )
+                self.assertEqual(err.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                self.assertEqual(srv.rpc_names(), [])
+                self.assertEqual(srv.step_requests, [])
+                self.assertEqual(pred_calls, [])
+                self.assertEqual(srv.time_box["now_ns"], 100 * _NS_PER_MS)
+                self.assertEqual(srv.time_box["time_epoch"], 5)
+
+        # 3: Within-deadline custom Sequence succeeds in a single pass with remaining budget propagated.
+        srv_ok = self._start(
+            peers=[
+                _PeerState("Engine", connection_id=10, sample_time_ns=100 * _NS_PER_MS, sequence=2),
+                _PeerState("Dash", connection_id=11, sample_time_ns=100 * _NS_PER_MS, sequence=2),
+            ],
+            initial_time={"now_ns": 100 * _NS_PER_MS, "time_step_ns": 10 * _NS_PER_MS, "time_epoch": 5},
+        )
+        c_ok = self._prepare_control(srv_ok)
+        srv_ok.clear_calls()
+        clock_ok = _FakeClock(start=1000.0)
+        in_budget_peers = _ClockAdvancingPeers(["Engine", "Dash", "Engine"], clock_ok, delay_s=0.125)
+
+        with mock.patch.object(client_mod, "_time_mod", clock_ok):
+            res = c_ok.step_until(
+                lambda snap: snap.time.now == ms(120),
+                peers=in_budget_peers,
+                step=ms(10),
+                max_duration=ms(20),
+                timeout=0.500,
+            )
+        self.assertTrue(res.matched)
+        self.assertEqual(res.steps, 2)
+        self.assertEqual(res.time, ms(120))
+        self.assertEqual(srv_ok.rpc_names(), ["GetSnapshot", "Step", "WaitPaused", "GetSnapshot", "Step", "WaitPaused", "GetSnapshot"])
+        # Sequence.__iter__ stops on IndexError at index == len(items), so 3 items -> 4 __getitem__ calls once.
+        self.assertEqual(in_budget_peers.getitem_calls, 4)
+        self.assertEqual(srv_ok.wait_paused_requests[0][0], 375)
+        for req_peers, _, _, _ in srv_ok.snapshot_requests:
+            self.assertEqual(req_peers, ["Engine", "Dash"])
+
     def test_explicit_non_empty_peers_validation_dedup_and_single_pass_iterator(self) -> None:
         srv = self._start(
             peers=[
