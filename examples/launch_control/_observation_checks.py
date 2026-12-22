@@ -20,6 +20,10 @@ from vehicle_sil_control import Timeline
 # Keep leading whitespace on variable names (R04 space-padded names) while trimming space before op.
 _EXPECT_RE = re.compile(r"^([^<>=!~]+?)\s*(~=|>=|<=|==|!=|>|<|=)\s*(.+?)\s*$")
 _NEAR_RE = re.compile(r"^(.+?)\s*(?:\+-|±)\s*(.+)$")
+_DECIMAL_INT_RE = re.compile(r"^[+-]?\d(?:_?\d)*$")
+_RADIX_INT_RE = re.compile(
+    r"^[+-]?0(?:[xX](?:_?[0-9a-fA-F])+|[oO](?:_?[0-7])+|[bB](?:_?[01])+)$"
+)
 _REUSABLE_LAUNCHER_STATES = frozenset(("ready", "unprepared"))
 
 
@@ -37,13 +41,26 @@ def add_observation_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--check-at-ms", action="append", type=float, default=[], help="check timestamp in ms (repeatable)")
     parser.add_argument("--from-ms", type=float, default=None, help="required observation window start (ms)")
     parser.add_argument("--to-ms", type=float, default=None, help="required observation window end (ms)")
-    parser.add_argument("--min-samples", action="append", default=[], help="minimum whole-run sample count as VAR=N")
+    parser.add_argument(
+        "--min-samples",
+        action="append",
+        default=[],
+        help="minimum whole-run sample count as VAR=N (repeatable for distinct variables; duplicate VAR is rejected)",
+    )
     parser.add_argument("--expect", action="append", default=[], help="expectation VAR<op>VALUE (e.g. Hydraulic.pressure>=150)")
 
 
 def parse_observation_args(args: argparse.Namespace) -> dict[str, Any]:
     """Parse shared observation CLI arguments into a normalized dictionary."""
-    min_samples = dict(parse_min_samples(spec) for spec in args.min_samples)
+    min_samples: dict[str, int] = {}
+    for spec in args.min_samples:
+        var, count = parse_min_samples(spec)
+        if var in min_samples:
+            raise ValueError(
+                f"duplicate --min-samples for variable {var!r} "
+                f"(already {min_samples[var]}, got {count})"
+            )
+        min_samples[var] = count
     expectations = [parse_expectation(spec) for spec in args.expect]
     required = derive_required_variables(
         args.require_var,
@@ -138,10 +155,16 @@ def parse_scalar(raw: str) -> bool | int | float | str:
         raise ValueError("scalar value must not be empty")
     if text.lower() in ("true", "false"):
         return text.lower() == "true"
-    try:
-        return int(text, 0)
-    except ValueError:
-        pass
+    if _DECIMAL_INT_RE.fullmatch(text):
+        try:
+            return int(text, 10)
+        except ValueError:
+            raise ValueError(f"integer value exceeds conversion limit: {raw!r}") from None
+    if _RADIX_INT_RE.fullmatch(text):
+        try:
+            return int(text, 0)
+        except ValueError:
+            raise ValueError(f"invalid integer literal: {raw!r}") from None
     try:
         val = float(text)
     except ValueError:

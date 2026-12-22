@@ -22,24 +22,44 @@ from fractions import Fraction
 import json
 import math
 import pathlib
+import re
 import sys
 from typing import Any, Sequence
 
 from vehicle_sil_control import Timeline, TimelineError
 
+_DECIMAL_INT_RE = re.compile(r"^[+-]?\d(?:_?\d)*$")
+_RADIX_INT_RE = re.compile(
+    r"^[+-]?0(?:[xX](?:_?[0-9a-fA-F])+|[oO](?:_?[0-7])+|[bB](?:_?[01])+)$"
+)
+
+
+def _parse_int_literal(text: str, raw: str) -> int | None:
+    if _DECIMAL_INT_RE.fullmatch(text):
+        try:
+            return int(text, 10)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"integer value exceeds conversion limit: {raw!r}") from None
+    if _RADIX_INT_RE.fullmatch(text):
+        try:
+            return int(text, 0)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid integer literal: {raw!r}") from None
+    return None
+
 
 def _parse_scalar(raw: str) -> bool | int | float:
-    low = raw.lower()
+    text = raw.strip()
+    low = text.lower()
     if low == "true":
         return True
     if low == "false":
         return False
+    int_val = _parse_int_literal(text, raw)
+    if int_val is not None:
+        return int_val
     try:
-        return int(raw, 0)
-    except ValueError:
-        pass
-    try:
-        val = float(raw)
+        val = float(text)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"expected bool, int, or finite float, got {raw!r}") from exc
     if not math.isfinite(val):
@@ -48,12 +68,12 @@ def _parse_scalar(raw: str) -> bool | int | float:
 
 
 def _parse_tolerance(raw: str) -> int | float:
+    text = raw.strip()
+    int_val = _parse_int_literal(text, raw)
+    if int_val is not None:
+        return int_val
     try:
-        return int(raw, 0)
-    except ValueError:
-        pass
-    try:
-        val = float(raw)
+        val = float(text)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
             f"expected non-negative integer or finite float, got {raw!r}"

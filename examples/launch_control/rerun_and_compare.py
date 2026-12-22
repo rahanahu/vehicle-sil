@@ -13,6 +13,8 @@
 
 Note: matching signatures shows the same observed symptom, not a proof of identical root cause.
 Product `timeline diff` CLI exit code (0 on completed comparison) is independent of this script's verdict exit code.
+`--check-at-ms` evaluates Timeline zero-order-hold (held) values up to `last_ms`; when you need to prove
+that a physical sample was produced at an exact timestamp, use `Control.sample(peer, at=...)` (see `docs/control-api.md`).
 """
 from __future__ import annotations
 

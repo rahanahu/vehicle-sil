@@ -234,6 +234,31 @@ class FirstCycleRecoveryVerifierTest(unittest.TestCase):
             self.assertEqual(code_pass, 0)
             self.assertTrue(json.loads(out_pass.getvalue())["ok"])
 
+            # Leading-zero decimal integers preserve exact precision (no silent float fallback).
+            out_lz_pass = io.StringIO()
+            with redirect_stdout(out_lz_pass):
+                code_lz_pass = cli_main([
+                    str(tl_path),
+                    "--var", "Receiver.receiver.oil_temp",
+                    "--expected", "09007199254740993",
+                    "--tolerance", "00",
+                    "--json",
+                ])
+            self.assertEqual(code_lz_pass, 0)
+            self.assertTrue(json.loads(out_lz_pass.getvalue())["ok"])
+
+            out_lz_fail = io.StringIO()
+            with redirect_stdout(out_lz_fail):
+                code_lz_fail = cli_main([
+                    str(tl_path),
+                    "--var", "Receiver.receiver.oil_temp",
+                    "--expected", "09007199254740992",
+                    "--tolerance", "00",
+                    "--json",
+                ])
+            self.assertEqual(code_lz_fail, 1)
+            self.assertEqual(json.loads(out_lz_fail.getvalue())["reason"], "value_mismatch")
+
     def test_can_log_missing_sidecar_does_not_break_verifier(self) -> None:
         can_log_meta = {
             "format": 1,

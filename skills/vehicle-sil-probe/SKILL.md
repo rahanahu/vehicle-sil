@@ -143,7 +143,9 @@ Rules for these three APIs:
 - **Built-in `bool` only**: Both `step_until()` and `wait_until()` require `type(answer) is bool` (`True` or `False`). Never return a list such as `[False]` (truthy in Python—raises `TypeError` immediately); aggregate multiple conditions with `all(...)` / `any(...)`.
 - **Sole time control during `step_until()`**: Never issue another time command while `step_until()` runs (a competing command can cause an extra step before reporting `stop-unverified` / `stop-changed` / `foreign-stop`).
 - **Stateless, read-only predicates**: Keep predicates free of side effects, state, and time commands; check `r.matched`, then read `r.time` and `r.snapshot` instead of stashing timestamps inside predicates.
-- **No timestamp inference**: Never infer sample time from `applied_at` (A5 input apply time). Use `ms()` for virtual durations and numbers (`float`) for wall-clock seconds.
+- **No timestamp inference or held-value substitution**: Never infer sample time from `applied_at` (A5 input apply time), never hardcode ECU periods (`t % period == 0`) to assume a sample exists, and distinguish **stop time**, **physical sample time**, and **Timeline held value (ZOH)**. When a test requires a physical sample at an exact timestamp `at`, use `c.sample(peer, at=...)` first and treat time mismatch (`wrong-sample-time` / `wrong-stop`) as inconclusive / non-zero exit (a Timeline's `value_at()` or C2 `--check-at-ms` returns held values up to `last_ms` rather than proving an interior physical sample). Use `ms()` for virtual durations and numbers (`float`) for wall-clock seconds.
+- **Check optional timestamps with `is not None` (`0 ms` is falsy)**: `bool(ms(0))` is `False` (and numeric `0` / `0.0` is falsy). Always write `op.target("Engine").applied_at is not None` or `start_ms is not None` instead of `if applied_at:`.
+- **`c.sim.resume()` takes no arguments**: Call `c.sim.resume()` directly (do not pass `timeout=`, unlike `step()`, `run_until()`, `pause()`, `sample()`, `step_until()`, and `wait_until()`).
 - **Distinguish unmatched vs exceptions**: `matched=False` is a normal outcome; `ControlError` (`DEADLINE_EXCEEDED`, `stop-unverified`, etc.) and predicate exceptions are errors—never auto-resend time commands. For passive pause waiting alone, use `c.low.wait_paused()`.
 
 ### `snapshot()` vs `snapshot(..., settle=True)` at a stop time
@@ -161,9 +163,12 @@ assert snap.consistent and snap.settled and eng is not None and eng.time == snap
 
 **Do not assume `settle=True` creates a sample when none is scheduled**: For off-grid stop times, unsampled steps (`sample_period > step`), the pre-start `--start-paused` hold (`running == False`), disconnected peers (`snap.peers[name].connected == False`), peers without an Agent, or real-time peers, `settle=True` returns immediately with `settled=True` and **zero wait**—the sample timestamp `snap.values[peer].time` stays at the peer's previous sampled step (or the peer is absent from `snap.values`). Always verify `snap.peers[peer].connected` and `snap.values[peer].time` when judging a stop-time sample.
 
-Multi-run sweep skeleton with `Serve`:
+Multi-run sweep skeleton with `Serve` (confirm cleanup/readiness after every run and abort the batch on unconfirmed cleanup or `ServeError` instead of starting the next case — see `examples/launch_control/continuous_cases.py` for the full CI-safe batch pattern):
 
 ```python
+from vehicle_sil_control import Serve, ServeError, ms
+
+reusable_states = {"ready", "unprepared"}
 with Serve(LAUNCHER, CONFIG, control=True) as runner:
     for throttle in (20.0, 50.0, 80.0):
         with runner.start(
@@ -175,12 +180,28 @@ with Serve(LAUNCHER, CONFIG, control=True) as runner:
             with run.control() as c:
                 c.write(updates={"Engine": {"engine.throttle": throttle}}, step=ms(10))
                 c.sim.run_until(ms(500))
-                print(throttle, c.snapshot(["Engine"], settle=True).values["Engine"].values["engine.speed"])
-            run.stop()
-            run.wait()
+                eng = c.sample("Engine", at=ms(500), timeout=5.0)
+                print(throttle, eng.values["engine.speed"])
+            result = run.stop()  # raises ServeError on reap-unconfirmed; do NOT catch and continue!
+            status = run.status or {}
+            reusable = (
+                run.launcher_ends is False
+                and not result.get("reap_unconfirmed")
+                and not any(p.get("reap_unconfirmed") for p in result.get("participants", ()))
+                and status.get("launcher_state") in reusable_states
+                and status.get("active_run_id") is None
+                and (status.get("launcher_allowed") or {}).get("run", {}).get("ok") is True
+            )
             with run.timeline() as tl:
                 print(tl.stats(variables=["Engine.engine.speed"]))
+            if not reusable:
+                raise RuntimeError(f"cleanup/readiness unconfirmed after run {run.id}: {status}")
+
+if runner.returncode != 0:
+    raise RuntimeError(f"resident launcher exited with {runner.returncode}")
 ```
+
+**Batch-loop safety rule**: Never catch `ServeError` (for example `reason="reap-unconfirmed"`) or an unconfirmed cleanup/readiness state as an ordinary case failure and proceed to the next case. Normal scenario/observation `FAIL` with confirmed cleanup (`reusable == True`) may continue; unconfirmed cleanup or non-reusable state must abort the loop immediately and exit non-zero. Always check `runner.returncode == 0` after `with Serve(...)` (and `launch.returncode == 0` after `with Launch(...)`) before recording overall PASS.
 
 ### Run scenarios on an existing Run (`allow_scenarios=True`)
 

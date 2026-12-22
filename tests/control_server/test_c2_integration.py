@@ -1693,6 +1693,310 @@ class C2RealProcessIntegrationTest(unittest.TestCase):
         self.assertEqual(p_co.returncode, 0, p_co.stdout + p_co.stderr)
         self.assertEqual(json.loads((out_cont_ok / "results.json").read_text(encoding="utf-8"))["counts"]["PASS"], 1)
 
+    def test_09_release_v014_real_f1_f2_f3_f4_q1(self) -> None:
+        """Real-process regression tests for v0.14.0 pre-release fixes F1, F2, F3, F4, and Q1."""
+        import stat
+        import time
+
+        work = _fresh_dir("c2_release_v014_fixes")
+        script_cont = EXAMPLES_DIR / "continuous_cases.py"
+        script_rnc = EXAMPLES_DIR / "rerun_and_compare.py"
+
+        def _make_proxy(directory: pathlib.Path, name: str, py_body: str) -> pathlib.Path:
+            py_file = directory / f"{name}.py"
+            py_file.write_text(f"#!{sys.executable}\n{py_body}", encoding="utf-8")
+            if os.name == "nt":
+                cmd_file = directory / f"{name}.cmd"
+                cmd_file.write_text(f'@echo off\r\n"{sys.executable}" -S "{py_file}" %*\r\n', encoding="utf-8")
+                return cmd_file
+            py_file.chmod(py_file.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            return py_file
+
+        # --- F1 & Q1: Real Launcher + real test ECU (range-variables u-init 2^53 vs 2^53+1) ---
+        timelines_by_u: dict[int, pathlib.Path] = {}
+        for u_val in (9007199254740992, 9007199254740993):
+            u_dir = work / f"f1_{u_val}"
+            u_dir.mkdir()
+            cfg = _write_test_ecu_sim(u_dir, participants={"E": (f"range-variables u-init {u_val}", 10)})
+            scn = u_dir / "scn.yaml"
+            scn.write_text(
+                "vehicle_sil_scenario: 2\nname: f1_real\ncases:\n  A: {}\nsteps:\n"
+                "  - at_ms: 0\n    set: { E.cap: 10 }\n"
+                "  - after_ms: 10\n    expect: { E.cap: 10 }\n",
+                encoding="utf-8",
+            )
+            for opt in (False, True):
+                for label, expect_expr in (
+                    ("no_zero", "E.u==9007199254740993"),
+                    ("lead_zero", "E.u==09007199254740993"),
+                ):
+                    should_pass = u_val == 9007199254740993
+                    out_dir = u_dir / f"out_{label}_{'O' if opt else 'S'}"
+                    cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                        str(script_cont),
+                        "--launch", LAUNCH, str(cfg), "--scenario", str(scn),
+                        "--case", "A", "--speed", "max",
+                        "--record", "E.u", "--check-at-ms", "10",
+                        "--expect", expect_expr,
+                        "--cwd", str(u_dir),
+                        "--run-timeout", f"{scaled(60.0):.1f}",
+                        "--out", str(out_dir),
+                    ]
+                    p_cont = subprocess.run(
+                        cmd, env=_offline_python_env(), capture_output=True, text=True,
+                        timeout=scaled(120.0), check=False,
+                    )
+                    self.assertEqual(p_cont.returncode, 0 if should_pass else 1, p_cont.stdout + p_cont.stderr)
+                    summary = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+                    self.assertEqual(summary["overall"], should_pass)
+                    self.assertEqual(summary["cases"][0]["status"], "PASS" if should_pass else "FAIL")
+                    timelines_by_u[u_val] = out_dir / "A.timeline.json"
+
+            # rerun_and_compare on real saved timeline (both normal and -O).
+            tl_real = timelines_by_u[u_val]
+            for opt in (False, True):
+                for expect_expr in ("E.u==9007199254740993", "E.u==09007199254740993"):
+                    should_pass = u_val == 9007199254740993
+                    cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                        str(script_rnc),
+                        "--compare-original", str(tl_real), "--compare-rerun", str(tl_real),
+                        "--check-at-ms", "10", "--expect", expect_expr, "--json",
+                    ]
+                    p_cmp = subprocess.run(
+                        cmd, env=_offline_python_env(), capture_output=True, text=True,
+                        timeout=scaled(60.0), check=False,
+                    )
+                    self.assertEqual(p_cmp.returncode, 0 if should_pass else 1, p_cmp.stdout + p_cmp.stderr)
+                    self.assertEqual(
+                        json.loads(p_cmp.stdout)["verdict"],
+                        "PASS" if should_pass else "REPRODUCED_SIGNATURE_FAIL",
+                    )
+
+        # Q1 real: duplicate --min-samples rejected before execution; distinct vars accepted.
+        tl_ok = timelines_by_u[9007199254740993]
+        for opt in (False, True):
+            for dup_flags in (
+                ["--min-samples", "E.u=999", "--min-samples", "E.u=1"],
+                ["--min-samples", "E.u=1", "--min-samples", "E.u=999"],
+                ["--min-samples", "E.u=2", "--min-samples", "E.u=2"],
+            ):
+                cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                    str(script_rnc),
+                    "--compare-original", str(tl_ok), "--compare-rerun", str(tl_ok),
+                    "--check-at-ms", "10", *dup_flags, "--json",
+                ]
+                p_dup = subprocess.run(
+                    cmd, env=_offline_python_env(), capture_output=True, text=True,
+                    timeout=scaled(60.0), check=False,
+                )
+                self.assertEqual(p_dup.returncode, 1)
+                self.assertIn("duplicate --min-samples", p_dup.stderr)
+
+            cmd_dist = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                str(script_rnc),
+                "--compare-original", str(tl_ok), "--compare-rerun", str(tl_ok),
+                "--check-at-ms", "10", "--min-samples", "E.u=2", "--min-samples", "E.cap=2", "--json",
+            ]
+            p_dist = subprocess.run(
+                cmd_dist, env=_offline_python_env(), capture_output=True, text=True,
+                timeout=scaled(60.0), check=False,
+            )
+            self.assertEqual(p_dist.returncode, 0, p_dist.stdout + p_dist.stderr)
+            self.assertEqual(json.loads(p_dist.stdout)["verdict"], "PASS")
+
+        # --- F2 real: relative --out + different --cwd protects existing child timeline ---
+        f2_parent = work / "f2_parent"
+        f2_child = f2_parent / "child"
+        f2_child.mkdir(parents=True)
+        cfg_f2 = _write_test_ecu_sim(
+            f2_child, filename="-sim f2.yaml", participants={"E": ("scenario-variables", 10)},
+        )
+        scn_f2 = f2_child / "q.yaml"
+        scn_f2.write_text(
+            "vehicle_sil_scenario: 2\nname: f2_real\ncases:\n  A: {}\nsteps:\n"
+            "  - at_ms: 0\n    set: { E.level: 10 }\n"
+            "  - after_ms: 10\n    expect: { E.level: 10 }\n",
+            encoding="utf-8",
+        )
+        sentinel_bytes = b"REAL_F2_SENTINEL_KEEP_INTACT"
+        (f2_child / "out dir").mkdir()
+        sentinel_path = f2_child / "out dir" / "A.timeline.json"
+        sentinel_path.write_bytes(sentinel_bytes)
+
+        for opt in (False, True):
+            run_p = f2_parent / f"run_{'O' if opt else 'S'}"
+            run_p.mkdir()
+            cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                str(script_cont),
+                "--launch", LAUNCH, str(cfg_f2), "--scenario", str(scn_f2),
+                "--case", "A", "--speed", "max", "--record", "E.level",
+                "--expect", "E.level==10", "--out", "out dir", "--cwd", str(f2_child),
+                "--run-timeout", f"{scaled(60.0):.1f}",
+            ]
+            p_f2 = subprocess.run(
+                cmd, cwd=str(run_p), env=_offline_python_env(), capture_output=True, text=True,
+                timeout=scaled(120.0), check=False,
+            )
+            self.assertEqual(p_f2.returncode, 0, p_f2.stdout + p_f2.stderr)
+            self.assertTrue((run_p / "out dir" / "results.json").is_file())
+            self.assertTrue((run_p / "out dir" / "A.timeline.json").is_file())
+            self.assertEqual(sentinel_path.read_bytes(), sentinel_bytes)
+
+        # --- F3 real: real vehicle_sil_launch wrapped by exit-code proxy snapshots results.json before exit ---
+        f3_dir = work / "f3_real"
+        f3_dir.mkdir()
+        for opt in (False, True):
+            for inj_rc in (0, 23):
+                tag = f"rc{inj_rc}_{'O' if opt else 'S'}"
+                out_f3 = f3_dir / f"out_{tag}"
+                mid_f3 = f3_dir / f"mid_{tag}.json"
+                proxy = _make_proxy(
+                    f3_dir,
+                    f"proxy_f3_{tag}",
+                    f"""
+import os, pathlib, subprocess, sys
+rc = subprocess.call([{LAUNCH!r}, *sys.argv[1:]])
+src = pathlib.Path({str(out_f3 / 'results.json')!r})
+dst = pathlib.Path({str(mid_f3)!r})
+if src.is_file():
+    tmp = dst.with_name(dst.name + ".tmp")
+    tmp.write_bytes(src.read_bytes())
+    os.replace(tmp, dst)
+sys.exit({inj_rc} if rc == 0 else rc)
+""",
+                )
+                cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                    str(script_cont),
+                    "--launch", str(proxy), str(cfg_f2), "--scenario", str(scn_f2),
+                    "--case", "A", "--speed", "max", "--record", "E.level",
+                    "--expect", "E.level==10", "--cwd", str(f2_child),
+                    "--run-timeout", f"{scaled(60.0):.1f}", "--out", str(out_f3),
+                ]
+                p_f3 = subprocess.run(
+                    cmd, env=_offline_python_env(), capture_output=True, text=True,
+                    timeout=scaled(120.0), check=False,
+                )
+                self.assertTrue(mid_f3.is_file(), f"proxy did not capture pre-exit results.json ({tag})")
+                mid_doc = json.loads(mid_f3.read_text(encoding="utf-8"))
+                self.assertFalse(mid_doc["overall"], f"pre-exit overall must be False ({tag}): {mid_doc}")
+                self.assertIsNone(mid_doc["launcher_returncode"])
+                self.assertEqual(mid_doc["cases"][0]["status"], "PASS")
+
+                fin_doc = json.loads((out_f3 / "results.json").read_text(encoding="utf-8"))
+                if inj_rc == 0:
+                    self.assertEqual(p_f3.returncode, 0, p_f3.stdout + p_f3.stderr)
+                    self.assertTrue(fin_doc["overall"])
+                    self.assertEqual(fin_doc["launcher_returncode"], 0)
+                else:
+                    self.assertEqual(p_f3.returncode, 1)
+                    self.assertFalse(fin_doc["overall"])
+                    self.assertEqual(fin_doc["launcher_returncode"], 23)
+
+        # F3 real forced-kill: after real launcher exits, while proxy waits to exit 23, kill continuous_cases.py.
+        out_f3_kill = f3_dir / "out_kill"
+        ready_f3 = f3_dir / "ready_kill.marker"
+        release_f3 = f3_dir / "release_kill.marker"
+        proxy_kill = _make_proxy(
+            f3_dir,
+            "proxy_f3_kill",
+            f"""
+import os, pathlib, subprocess, sys, time
+rc = subprocess.call([{LAUNCH!r}, *sys.argv[1:]])
+m = pathlib.Path({str(ready_f3)!r})
+tmp = m.with_name(m.name + ".tmp")
+tmp.write_text("ready\\n", encoding="utf-8")
+os.replace(tmp, m)
+rel = pathlib.Path({str(release_f3)!r})
+deadline = time.monotonic() + 30.0
+while not rel.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+sys.exit(23 if rc == 0 else rc)
+""",
+        )
+        proc_kill = subprocess.Popen(
+            [
+                sys.executable, "-S", "-O", str(script_cont),
+                "--launch", str(proxy_kill), str(cfg_f2), "--scenario", str(scn_f2),
+                "--case", "A", "--speed", "max", "--record", "E.level",
+                "--expect", "E.level==10", "--cwd", str(f2_child),
+                "--run-timeout", f"{scaled(60.0):.1f}", "--out", str(out_f3_kill),
+            ],
+            env=_offline_python_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + scaled(30.0)
+            while not ready_f3.exists() and time.monotonic() < deadline:
+                if proc_kill.poll() is not None:
+                    break
+                time.sleep(0.01)
+            self.assertTrue(ready_f3.exists(), "real F3 kill proxy did not reach post-launcher wait gate")
+            proc_kill.kill()
+            proc_kill.wait(timeout=scaled(10.0))
+        finally:
+            release_f3.write_text("go\n", encoding="utf-8")
+            if proc_kill.poll() is None:
+                proc_kill.kill()
+                proc_kill.wait(timeout=scaled(10.0))
+            if proc_kill.stdout:
+                proc_kill.stdout.close()
+            if proc_kill.stderr:
+                proc_kill.stderr.close()
+        disk_kill = json.loads((out_f3_kill / "results.json").read_text(encoding="utf-8"))
+        self.assertFalse(disk_kill["overall"], disk_kill)
+        self.assertIsNone(disk_kill["launcher_returncode"])
+        self.assertEqual(disk_kill["cases"][0]["status"], "PASS")
+
+        # --- F4 real: official examples fail when one-shot (or resident) Launch exits non-zero ---
+        f4_dir = work / "f4_real"
+        f4_dir.mkdir()
+        ecu_sim = _write_ecu_main_sim(f4_dir)
+        f4_cases = [
+            ("parallel_and_control.py", 2),
+            ("parallel_and_control.py", 1),
+            ("write_before_start.py", 1),
+            ("pause_and_step.py", 1),
+            ("serve_runs.py", 1),
+        ]
+        for script_name, inject_call in f4_cases:
+            for opt in (False, True):
+                tag = f"{script_name.replace('.py', '')}_call{inject_call}_{'O' if opt else 'S'}"
+                counter_file = f4_dir / f"{tag}.count"
+                proxy = _make_proxy(
+                    f4_dir,
+                    f"proxy_{tag}",
+                    f"""
+import pathlib, subprocess, sys
+c = pathlib.Path({str(counter_file)!r})
+n = int(c.read_text(encoding="utf-8")) + 1 if c.is_file() else 1
+c.write_text(str(n), encoding="utf-8")
+rc = subprocess.call([{LAUNCH!r}, *sys.argv[1:]])
+sys.exit(2 if (rc == 0 and n == {inject_call}) else rc)
+""",
+                )
+                cmd = [sys.executable] + (["-O"] if opt else []) + [
+                    str(EXAMPLES_DIR / script_name), "--launch", str(proxy), str(ecu_sim),
+                ]
+                p_f4 = subprocess.run(
+                    cmd, env=_control_python_env(), capture_output=True, text=True,
+                    timeout=scaled(120.0), check=False,
+                )
+                self.assertEqual(
+                    p_f4.returncode, 1,
+                    f"{script_name} call #{inject_call} (opt={opt}) must fail on exit 2:\n{p_f4.stdout}\n{p_f4.stderr}",
+                )
+                last_line = p_f4.stdout.strip().splitlines()[-1] if p_f4.stdout.strip() else ""
+                self.assertIn("not as expected", last_line, p_f4.stdout)
+
+        # Uninjected clean pass under -O for all three F4 examples.
+        for script_name in ("write_before_start.py", "pause_and_step.py"):
+            p_clean = subprocess.run(
+                [sys.executable, "-O", str(EXAMPLES_DIR / script_name), "--launch", LAUNCH, str(ecu_sim)],
+                env=_control_python_env(), capture_output=True, text=True,
+                timeout=scaled(120.0), check=False,
+            )
+            self.assertEqual(p_clean.returncode, 0, f"{script_name} -O failed:\n{p_clean.stdout}\n{p_clean.stderr}")
+            self.assertEqual(p_clean.stdout.strip().splitlines()[-1], "all as expected")
+
 
 if __name__ == "__main__":
     unittest.main()
