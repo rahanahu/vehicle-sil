@@ -557,6 +557,39 @@ describe('<vsil-time-controls>', () => {
     expect(speed.value).toBe('3');
   });
 
+  it('keeps distinct aria-describedby reasons for Step and Run until when code matches but message differs, while still sharing identical reasons (U05)', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({ run: 'running', run_id: TARGET_A.run_id, target: TARGET_A });
+    front.cells.controls.patch({
+      step: { ...refused('not-paused', 'Pause before Step.'), min_ms: 1, max_ms: 1000 },
+      run_until: refused(
+        'not-paused',
+        'run_until requires the simulation to be paused at a confirmed stop point',
+      ),
+    });
+    const part = await mount('vsil-time-controls', front);
+    const until = button(part, 'Run until');
+    const step = button(part, 'Step');
+    expect(described(until).textContent).toBe(
+      'run_until requires the simulation to be paused at a confirmed stop point',
+    );
+    expect(described(step).textContent).toBe('Pause before Step.');
+    expect(until.getAttribute('aria-describedby')).not.toBe(step.getAttribute('aria-describedby'));
+    until.click();
+    expect(front.spies.runUntil).not.toHaveBeenCalled();
+
+    // Identical code AND message (e.g. outside-real-time) still share the single sharedWhy element.
+    const lock = refused('outside-real-time', 'Time controls locked in real-time mode.');
+    front.cells.controls.patch({
+      pause: lock,
+      step: { ...lock, min_ms: 1, max_ms: 1000 },
+      run_until: lock,
+    });
+    await settle();
+    expect(until.getAttribute('aria-describedby')).toBe(step.getAttribute('aria-describedby'));
+    expect(described(until).textContent).toBe('Time controls locked in real-time mode.');
+  });
+
   it('rejects empty, whitespace, badInput, negative, fractional, and out-of-range Run until inputs without sending at_ms=0, and allows 0 and in-range integers after recovery (U03)', async () => {
     const front = fakeFront();
     front.cells.status.patch({ run: 'paused', run_id: TARGET_A.run_id, target: TARGET_A });
@@ -2099,6 +2132,62 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     expect(front.spies.stop).toHaveBeenLastCalledWith({ target: TARGET_B });
 
     host.remove();
+    await settle();
+  });
+
+  it('enforces strict JS startPaused boolean, recovers from start-paused="false" attribute to JS true, and avoids coercing invalid intent on Reset (U09)', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A.run_id,
+      target: TARGET_A,
+    });
+    front.cells.controls.patch({ start: ok(), stop: ok() });
+
+    const run = document.createElement('vsil-run-controls');
+    run.setAttribute('start-paused', 'false');
+    run.client = front;
+    const draft = scope(front).draft;
+    run.draft = draft;
+    document.body.append(run);
+    await settle();
+
+    // HTML attribute "false" starts disabled, and JS startPaused = true cleanly activates it.
+    expect(run.startPaused).toBe(false);
+    expect(draft.get().selection.start_paused).toBe(false);
+    run.startPaused = true;
+    await settle();
+    expect(run.startPaused).toBe(true);
+    expect(run.getAttribute('start-paused')).toBe('');
+    expect(draft.get().selection.start_paused).toBe(true);
+
+    // JS property rejects non-boolean values without mutating attribute or draft.
+    for (const bad of ['false', 'true', null, 0, 1, [], {}]) {
+      expect(() => {
+        run.startPaused = bad as unknown as boolean;
+      }).toThrowError(expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }));
+    }
+    expect(run.startPaused).toBe(true);
+    expect(draft.get().selection.start_paused).toBe(true);
+
+    // Invalid intent.start_paused blocks Start preview AND is passed raw to draft.resetRun without coercing to false.
+    run.intent = { start_paused: 'false' as unknown as boolean };
+    await settle();
+    const startBtn = run.querySelector<HTMLButtonElement>('button[data-action="start"]')!;
+    expect(startBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(startBtn.dataset['reason']).toBe('invalid-argument');
+
+    const resetBtn = run.querySelector<HTMLButtonElement>('button[data-action="reset"]')!;
+    expect(resetBtn.hidden).toBe(false);
+    resetBtn.click();
+    await settle();
+    expect(described(resetBtn).textContent).toContain('start_paused must be a boolean');
+    expect(front.spies.check).not.toHaveBeenCalled();
+    expect(front.spies.stop).not.toHaveBeenCalled();
+    expect(front.spies.start).not.toHaveBeenCalled();
+
+    run.remove();
     await settle();
   });
 });

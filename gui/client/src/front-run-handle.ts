@@ -21,16 +21,12 @@ import {
 } from './front-run-ops';
 import type { HttpTransport } from './http';
 import { launchStartGuard, type LaunchStartGuard } from './launch-owner';
-import {
-  CheckMetadataCache,
-  assertParameterMeta,
-  isActiveRunState,
-  parseStagedParameters,
-  validateStagedBatchForRun,
-} from './front-staged';
+import { isActiveRunState, parseStagedParameters, validateStagedBatchForRun } from './front-staged';
 import {
   type AbortSignalLike,
   ActionError,
+  copyLaunchIntent,
+  readStartPaused,
   type BindRangeOptions,
   type CanFramesWindowFilter,
   type CanJ1939WindowFilter,
@@ -494,10 +490,8 @@ export interface RunHandleRegistryDeps {
   readonly timelineUrl: Readable<string | null>;
   readonly snapshot: () => Snapshot;
   readonly connectionEpoch: Readable<number>;
-  readonly initialFile: () => string | null;
   readonly answerTimeoutMs: number;
   readonly onError: ErrorSink;
-  readonly checkMetadata: CheckMetadataCache;
   readonly isClosed: () => boolean;
   readonly makeCloseHook: (message: string, outcome: 'refused' | 'unknown') => CloseWaitHook;
   readonly refuseWriteForLink: () => ActionError | null;
@@ -2186,7 +2180,7 @@ export class RunHandleRegistry {
       const deadline = options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
       const guard = Object.getOwnPropertyDescriptor(options, launchStartGuard)?.value as
         LaunchStartGuard | undefined;
-      const pinned: Intent = { ...intent };
+      const pinned = copyLaunchIntent(intent);
       if (pinned.disable) pinned.disable = [...pinned.disable];
       if (pinned.enable) pinned.enable = [...pinned.enable];
       if (pinned.manual) pinned.manual = [...pinned.manual];
@@ -2820,12 +2814,13 @@ export class RunHandleRegistry {
     try {
       parsedParams =
         options.parameters !== undefined ? parseStagedParameters(options.parameters) : [];
+      readStartPaused(intent.start_paused, false);
     } catch (err) {
       return Promise.reject(this.deps.actions.record(actionError(err)));
     }
     const hasParams = parsedParams.length > 0;
 
-    // 1. Validate parameters & file before any sync or HTTP (0-HTTP refused).
+    // Reject malformed parameters and incompatible scenarios before sync.
     const scenarioRequested =
       typeof intent.scenario === 'string' && intent.scenario.trim().length > 0;
     if (hasParams && scenarioRequested) {
@@ -2849,16 +2844,6 @@ export class RunHandleRegistry {
           ),
         ),
       );
-    }
-    const targetFile = options.file ?? this.deps.initialFile();
-    if (hasParams && targetFile !== null) {
-      for (const entry of parsedParams) {
-        const meta = this.deps.checkMetadata.lookup(targetFile, intent.variant, entry.ref);
-        if (meta) {
-          const problem = assertParameterMeta(entry.key, meta, 'refused');
-          if (problem) return Promise.reject(this.deps.actions.record(problem));
-        }
-      }
     }
 
     // Never queue a new start behind an active or finishing run during sync.
@@ -2927,17 +2912,16 @@ export class RunHandleRegistry {
       run_id: syncedRunId,
     };
 
-    const keepPaused = intent.start_paused === true;
-    const effectiveIntent: Intent = hasParams ? { ...intent, start_paused: true } : intent;
-    const baseRequest = this.deps.actions.buildRunRequest(effectiveIntent, options.file);
+    const baseRequest = this.deps.actions.buildRunRequest(intent, options.file);
     if (baseRequest instanceof ActionError) {
       throw this.deps.actions.record(baseRequest);
     }
+    const keepPaused = baseRequest.start_paused === true;
     const requestWithCondition = {
       ...baseRequest,
       if_current: ifCurrent,
       ...(cfg.launchGuard?.reset ? { reset_from_current: true } : {}),
-      ...(hasParams ? { requires_step0: true } : {}),
+      ...(hasParams ? { start_paused: true, requires_step0: true } : {}),
     };
 
     // 5. Register pendingStart observation BEFORE physical POST api/run so pre-Ack WS sessions (including

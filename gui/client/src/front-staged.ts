@@ -8,7 +8,6 @@ import {
   type VariableWrite,
 } from './front-types';
 import { refOf } from './front-variable';
-import type { CheckResult } from './protocol';
 import type { SessionView } from './session-state';
 import { validateVariableNumber, type WriteValue } from './variable-state';
 import type { VariableInfo, VariablePeer, VariableRef } from './variables';
@@ -250,13 +249,30 @@ export function validateStagedParameterValue(
     }
     case 'enum': {
       const items = info.enum ?? [];
+      const checkRange = (numeric: number, label: string) => {
+        const checked = validateVariableNumber(info, numeric);
+        if ('problem' in checked) {
+          return invalid(
+            checked.problem === 'below' ||
+              checked.problem === 'above' ||
+              checked.problem === 'invalid-range'
+              ? 'out-of-range'
+              : 'invalid-argument',
+            `staged parameter '${key}' value ${label} is out of range`,
+          );
+        }
+        return checked;
+      };
       if (typeof value === 'string') {
-        if (!items.some((item) => item.name === value)) {
+        const item = items.find((entry) => entry.name === value);
+        if (!item) {
           return invalid(
             'invalid-argument',
             `staged parameter '${key}' value '${value}' is not a declared enum item`,
           );
         }
+        const checked = checkRange(item.value, `'${value}'`);
+        if ('error' in checked) return checked;
         return { value };
       }
       if (typeof value === 'number') {
@@ -266,17 +282,8 @@ export function validateStagedParameterValue(
             `staged parameter '${key}' value ${value} is not a declared enum item`,
           );
         }
-        const checked = validateVariableNumber(info, value);
-        if ('problem' in checked) {
-          return invalid(
-            checked.problem === 'below' ||
-              checked.problem === 'above' ||
-              checked.problem === 'invalid-range'
-              ? 'out-of-range'
-              : 'invalid-argument',
-            `staged parameter '${key}' value ${value} is out of range`,
-          );
-        }
+        const checked = checkRange(value, String(value));
+        if ('error' in checked) return checked;
         return { value: checked.value };
       }
       return invalid(
@@ -382,48 +389,6 @@ export function validateStagedBatchForRun(
     peerWrites[entry.ref.name] = valChecked.value;
   }
   return { grouped };
-}
-
-/** Bounded file/variant cache of variable role metadata observed from `front.check()`. */
-export class CheckMetadataCache {
-  private readonly maxFiles = 16;
-  private readonly byFile = new Map<string, Map<string, ParameterMeta>>();
-
-  record(result: CheckResult, fallbackFile?: string | null): void {
-    const file = result.file ?? fallbackFile;
-    if (!file) return;
-    const fileKey = JSON.stringify([file, result.variant ?? null]);
-    const map = new Map<string, ParameterMeta>();
-    let hasAny = false;
-    for (const participant of result.participants) {
-      if (!participant.name || !participant.variables) continue;
-      for (const v of participant.variables) {
-        hasAny = true;
-        map.set(`${participant.name}\u0000${v.name}`, parameterMetaFromCheck(v.causality));
-      }
-    }
-    if (!hasAny) return;
-    this.byFile.delete(fileKey);
-    this.byFile.set(fileKey, map);
-    while (this.byFile.size > this.maxFiles) {
-      const oldest = this.byFile.keys().next().value;
-      if (oldest === undefined) break;
-      this.byFile.delete(oldest);
-    }
-  }
-
-  lookup(file: string | null, variant: string | undefined, ref: VariableRef): ParameterMeta | null {
-    if (!file) return null;
-    return (
-      this.byFile
-        .get(JSON.stringify([file, variant ?? null]))
-        ?.get(`${ref.peer}\u0000${ref.name}`) ?? null
-    );
-  }
-
-  clear(): void {
-    this.byFile.clear();
-  }
 }
 
 export function isActiveRunState(run: RunState): boolean {

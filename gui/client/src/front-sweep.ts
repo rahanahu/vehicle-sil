@@ -6,6 +6,7 @@ import { mergeStagedParameters } from './front-staged';
 import {
   type AbortSignalLike,
   ActionError,
+  copyLaunchIntent,
   type Front,
   type FrontResult,
   type FrontStatus,
@@ -439,6 +440,7 @@ export async function runFrontSweep<T = unknown>(
       preWatchUnsubs.length = 0;
     };
 
+    let caseResult: SweepCaseResult<T>;
     try {
       const mergedParams = mergeStagedParameters(sweepOptions?.parameters, item.parameters);
       if (item.collect && item.collect.length > 0) {
@@ -451,8 +453,8 @@ export async function runFrontSweep<T = unknown>(
         }
       }
       const mergedIntent: Intent = {
-        ...(sweepOptions?.intent ?? {}),
-        ...(item.intent ?? {}),
+        ...copyLaunchIntent(sweepOptions?.intent ?? {}),
+        ...copyLaunchIntent(item.intent ?? {}),
       };
       const waitOpts = {
         ...(signal !== undefined ? { signal } : {}),
@@ -556,7 +558,7 @@ export async function runFrontSweep<T = unknown>(
         }
       }
 
-      const caseResult: SweepCaseResult<T> = {
+      caseResult = {
         index,
         name,
         run_id: run.run_id,
@@ -567,8 +569,6 @@ export async function runFrontSweep<T = unknown>(
         output,
         error: null,
       };
-      results.push(caseResult);
-      sweepOptions?.onCaseDone?.(caseResult);
     } catch (error: unknown) {
       const err = signal?.aborted
         ? new ActionError('aborted', 'the sweep was aborted', 'unknown')
@@ -599,7 +599,7 @@ export async function runFrontSweep<T = unknown>(
       if (signal?.aborted || !sweepOptions?.continueOnError) {
         throw err;
       }
-      const failedResult: SweepCaseResult<T> = {
+      caseResult = {
         index,
         name,
         run_id: run?.run_id ?? detailRunIdOf(err),
@@ -610,14 +610,14 @@ export async function runFrontSweep<T = unknown>(
         output: undefined,
         error: err,
       };
-      results.push(failedResult);
-      sweepOptions.onCaseDone?.(failedResult);
     } finally {
       for (const off of preWatchUnsubs) off();
       preWatchUnsubs.length = 0;
       for (const off of caseUnsubs) off();
       caseUnsubs.length = 0;
     }
+    results.push(caseResult);
+    sweepOptions?.onCaseDone?.(caseResult);
   }
   return results;
 }

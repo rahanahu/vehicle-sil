@@ -23,7 +23,7 @@ import type {
   StepWindow,
   TimeActionOptions,
 } from './front-types';
-import { ActionError } from './front-types';
+import { ActionError, readStartPaused } from './front-types';
 import type { Snapshot } from './front-compose';
 import type { StopCapture } from './run';
 import {
@@ -33,7 +33,7 @@ import {
   type RunTarget,
 } from './session';
 import { isRunActive } from './session-state';
-import { linkOf, linkProblem, runOf } from './front-compose';
+import { linkOf, linkProblem, runOf, stopPoint } from './front-compose';
 import {
   readCheckResponse,
   readStepWindowWire,
@@ -96,8 +96,6 @@ export interface ActionSources {
   onError: ErrorSink;
   /** The next stamp (shared with the other sources of problems). */
   stamp(): number;
-  /** Optional observer called when a non-text `check()` resolves. */
-  onCheck?(result: CheckResult, file: string | null): void;
 }
 
 /** Discriminated target-pin result returned by `FrontActions.waitForSync`. */
@@ -817,12 +815,7 @@ export class FrontActions {
       return going.addCaller(signal);
     }
     return this.enqueue(key, signal, (httpSignal, dispatchHooks) =>
-      this.sendCheckRequest('api/check', request, httpSignal, dispatchHooks).then((result) => {
-        if (!this.disposed && options.text === undefined) {
-          this.src.onCheck?.(result, options.file ?? this.src.initialFile());
-        }
-        return result;
-      }),
+      this.sendCheckRequest('api/check', request, httpSignal, dispatchHooks),
     );
   }
 
@@ -1143,6 +1136,12 @@ export class FrontActions {
     if (file === null) return noFileError();
     const fieldError = this.validateIntentFields(intent);
     if (fieldError) return fieldError;
+    let paused: boolean;
+    try {
+      paused = readStartPaused(intent.start_paused, false);
+    } catch (e) {
+      return actionError(e);
+    }
     // The server takes the intent as the request file has it: a choice that is not made is not sent (no null)
     return {
       file,
@@ -1165,7 +1164,7 @@ export class FrontActions {
       ...(intent.variant !== undefined ? { variant: intent.variant } : {}),
       ...(intent.params ? { params: intent.params } : {}),
       ...(intent.speed !== undefined ? { speed: intent.speed } : {}),
-      ...(intent.start_paused ? { start_paused: true } : {}),
+      ...(paused ? { start_paused: true } : {}),
       ...(intent.stop_at_ms !== undefined ? { stop_at_ms: intent.stop_at_ms } : {}),
       ...(intent.late_tolerance_ms !== undefined
         ? { late_tolerance_ms: intent.late_tolerance_ms }
@@ -2186,36 +2185,13 @@ export class FrontActions {
     let startEpoch: number | undefined;
     let initialHold = false;
     if (op === 'step' || op === 'run_until') {
-      if (!state || state.paused !== true) {
-        return this.fail(
-          new ActionError(
-            'not-paused',
-            `${op} requires the simulation to be paused at a confirmed stop point`,
-            'refused',
-          ),
-        );
+      const point = stopPoint(state, op);
+      if (point.reason) {
+        return this.fail(new ActionError(point.reason.code, point.reason.message, 'refused'));
       }
-      if (typeof state.paused_at_ns !== 'bigint') {
-        return this.fail(
-          new ActionError(
-            'not-paused',
-            `cannot ${op}: the paused stop point (paused_at_ns) is undetermined`,
-            'refused',
-          ),
-        );
-      }
-      if (typeof state.time_epoch !== 'number' || !Number.isSafeInteger(state.time_epoch)) {
-        return this.fail(
-          new ActionError(
-            'unsupported',
-            `cannot ${op}: launcher state does not report a valid time_epoch`,
-            'refused',
-          ),
-        );
-      }
-      fromNs = state.paused_at_ns;
-      startEpoch = state.time_epoch;
-      initialHold = state.holding === true;
+      fromNs = point.fromNs;
+      startEpoch = point.epoch;
+      initialHold = point.initial;
     }
 
     const remainingBeforeSend =

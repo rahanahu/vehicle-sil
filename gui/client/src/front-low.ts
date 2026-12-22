@@ -1,6 +1,8 @@
 import type { GuiClient } from './client';
 import { ActionError, type Front } from './front-types';
 
+export { readStartPaused } from './front-types';
+
 interface FrontLowBinding {
   readonly low: GuiClient;
   readonly isClosed: () => boolean;

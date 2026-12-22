@@ -2900,4 +2900,784 @@ describe('PR2 Protocol v7 strict decoding, unified fresh-start readiness, and St
       }
     });
   });
+
+  describe('X5: U08 real-run validation, enum range, interruptions, and U09 start_paused', () => {
+    const expectActionError = (value: unknown): ActionError => {
+      expect(value).toBeInstanceOf(ActionError);
+      return value as ActionError;
+    };
+
+    const checkResp = (
+      file: string,
+      variant: string | undefined,
+      vars: { name: string; causality: string; type?: string }[],
+    ) => ({
+      check: {
+        vehicle_sil_check: 2,
+        file,
+        ...(variant !== undefined ? { variant } : {}),
+        result: 'passed',
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        participants: [
+          {
+            name: 'Engine',
+            required: true,
+            enabled: true,
+            step_ms: 10,
+            status: 'ok',
+            variables: vars.map((v) => ({
+              name: v.name,
+              type: v.type ?? 'real',
+              causality: v.causality,
+              builtin: false,
+            })),
+          },
+        ],
+        networks: [],
+        findings: [],
+      },
+    });
+
+    const enumPeers = (min: number | null = 0, max: number | null = 1) => [
+      makePeer('E', [
+        makeVar('gain', { type: 'integer', min: 0, max: 100 }),
+        makeVar('mode', {
+          type: 'enum',
+          min,
+          max,
+          enum: [
+            { name: 'Off', value: 0 },
+            { name: 'Auto', value: 1 },
+            { name: 'Boost', value: 2 },
+          ],
+        }),
+      ]),
+    ];
+
+    it('U08: delivers valid parameters when same file+variant changed input -> parameter across stale, late, absent, and fresh check (Record & Array)', async () => {
+      type Mode = 'stale-check' | 'late-check' | 'no-check' | 'fresh-check';
+      const modes: readonly Mode[] = ['stale-check', 'late-check', 'no-check', 'fresh-check'];
+      for (const mode of modes) {
+        for (const asArray of [false, true]) {
+          for (const keepPaused of [true, false]) {
+            const rig = await open();
+            await syncIdle(rig);
+            let lateCheckReq: ReturnType<typeof rig.http.expectOne> | null = null;
+            let lateCheckP: Promise<unknown> | null = null;
+
+            if (mode === 'stale-check') {
+              const p = rig.front.check({ variant: 'winter' }, { file: 'sim.yaml' });
+              rig.http.expectOne('api/check').flush(
+                checkResp('sim.yaml', 'winter', [
+                  { name: 'gain', causality: 'parameter' },
+                  { name: 'throttle', causality: 'input' },
+                ]),
+              );
+              await p;
+            } else if (mode === 'late-check') {
+              lateCheckP = rig.front.check({ variant: 'winter' }, { file: 'sim.yaml' });
+              lateCheckReq = rig.http.expectOne('api/check');
+            } else if (mode === 'fresh-check') {
+              const p = rig.front.check({ variant: 'winter' }, { file: 'sim.yaml', fresh: true });
+              rig.http.expectOne('api/check').flush(
+                checkResp('sim.yaml', 'winter', [
+                  { name: 'gain', causality: 'parameter' },
+                  { name: 'throttle', causality: 'parameter' },
+                ]),
+              );
+              await p;
+            }
+
+            const checksBeforeStart = rig.http.requests.filter(
+              (r) => r.request.path === 'api/check',
+            ).length;
+            const parameters = asArray
+              ? [
+                  { peer: 'Engine', name: 'gain', value: 7 },
+                  { variable: 'Engine.throttle', value: 42 },
+                ]
+              : { 'Engine.gain': 7, 'Engine.throttle': 42 };
+            const startP = rig.front.run.start(
+              { variant: 'winter', start_paused: keepPaused },
+              { file: 'sim.yaml', parameters },
+            );
+
+            // Direct start issues 0 implicit api/check and 1 POST api/run.
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/check').length).toBe(
+              checksBeforeStart,
+            );
+            const runReq = rig.http.expectOne('api/run');
+            expect(runReq.request.body).toMatchObject({
+              file: 'sim.yaml',
+              variant: 'winter',
+              start_paused: true,
+              requires_step0: true,
+            });
+            runReq.flush({ instance: 'inst-1', run_id: 'r-1' });
+
+            if (lateCheckReq) {
+              // Late stale check response saying throttle is 'input' arrives mid-start.
+              lateCheckReq.flush(
+                checkResp('sim.yaml', 'winter', [
+                  { name: 'gain', causality: 'parameter' },
+                  { name: 'throttle', causality: 'input' },
+                ]),
+              );
+              await lateCheckP;
+            }
+
+            await rig.deliver(
+              { type: 'session', session: summary({ phase: 'waiting' }, 'r-1') },
+              event(holdingState(2, 1), 'r-1'),
+              makeVarsMsg('r-1', {
+                peers: [
+                  makePeer('Engine', [
+                    makeVar('gain', { type: 'integer', role: 'parameter', writable: true }),
+                    makeVar('throttle', { type: 'real', role: 'parameter', writable: true }),
+                  ]),
+                ],
+              }),
+            );
+            await rig.turn();
+
+            const writeReq = rig.http.expectOne('api/write');
+            expect(writeReq.request.body).toMatchObject({
+              run_id: 'r-1',
+              writes: { Engine: { gain: 7, throttle: 42 } },
+            });
+            writeReq.flush({ run_id: 'r-1', operation: 1, all_queued: true });
+            await rig.turn();
+
+            if (keepPaused) {
+              rig.http.expectNone('api/time');
+              const handle = await startP;
+              expect(handle.run_id).toBe('r-1');
+              expect(handle.status.get().state).toBe('paused');
+            } else {
+              const resumeReq = rig.http.expectOne('api/time');
+              expect(resumeReq.request.body).toMatchObject({ command: 'resume', run_id: 'r-1' });
+              resumeReq.flush(timeDecisionAck('r-1', 'resume', 2));
+              await rig.deliver(
+                event(
+                  stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+                  'r-1',
+                ),
+                {
+                  type: 'operation',
+                  run_id: 'r-1',
+                  seq: 1,
+                  state: 'applied',
+                  done: true,
+                  peers: {
+                    Engine: {
+                      state: 'applied',
+                      applied_at_ms: 0,
+                      late: false,
+                      reason: null,
+                      applied_writes: 2,
+                      failed_write: null,
+                    },
+                  },
+                },
+              );
+              const handle = await startP;
+              expect(handle.run_id).toBe('r-1');
+              expect(await handle.staged_operation?.applied()).toMatchObject({
+                seq: 1,
+                state: 'applied',
+              });
+            }
+            rig.http.verify();
+          }
+        }
+      }
+    });
+
+    it('U08: rejects invalid 2nd parameter across all 7 categories with 1 start, 0 writes, 0 resume, preserving held run until manual stop -> restart', async () => {
+      const cases: {
+        label: string;
+        params: Record<string, number | boolean | string>;
+        peers: Record<string, unknown>[];
+        code: string;
+      }[] = [
+        {
+          label: 'ineligible peer',
+          params: { 'Engine.gain': 7, 'Aux.bias': 1 },
+          peers: [
+            makePeer('Engine', [makeVar('gain', { type: 'integer' })]),
+            makePeer('Aux', [makeVar('bias', { type: 'integer' })], { step0_eligible: false }),
+          ],
+          code: 'not-step0-target',
+        },
+        {
+          label: 'missing variable',
+          params: { 'Engine.gain': 7, 'Engine.ghost': 1 },
+          peers: [makePeer('Engine', [makeVar('gain', { type: 'integer' })])],
+          code: 'unknown-variable',
+        },
+        {
+          label: 'role input',
+          params: { 'Engine.gain': 7, 'Engine.throttle': 42 },
+          peers: [
+            makePeer('Engine', [
+              makeVar('gain', { type: 'integer' }),
+              makeVar('throttle', { role: 'input', writable: true }),
+            ]),
+          ],
+          code: 'not-parameter',
+        },
+        {
+          label: 'writable false',
+          params: { 'Engine.gain': 7, 'Engine.locked': 1 },
+          peers: [
+            makePeer('Engine', [
+              makeVar('gain', { type: 'integer' }),
+              makeVar('locked', { role: 'parameter', writable: false }),
+            ]),
+          ],
+          code: 'not-parameter',
+        },
+        {
+          label: 'wrong type',
+          params: { 'Engine.gain': 7, 'Engine.flag': 1 },
+          peers: [
+            makePeer('Engine', [
+              makeVar('gain', { type: 'integer' }),
+              makeVar('flag', { type: 'bool' }),
+            ]),
+          ],
+          code: 'invalid-argument',
+        },
+        {
+          label: 'undeclared enum',
+          params: { 'Engine.gain': 7, 'Engine.mode': 'Unknown' },
+          peers: [
+            makePeer('Engine', [
+              makeVar('gain', { type: 'integer' }),
+              makeVar('mode', {
+                type: 'enum',
+                min: 0,
+                max: 1,
+                enum: [
+                  { name: 'Off', value: 0 },
+                  { name: 'Auto', value: 1 },
+                ],
+              }),
+            ]),
+          ],
+          code: 'invalid-argument',
+        },
+        {
+          label: 'range violation',
+          params: { 'Engine.gain': 7, 'Engine.limit': 99 },
+          peers: [
+            makePeer('Engine', [
+              makeVar('gain', { type: 'integer' }),
+              makeVar('limit', { type: 'integer', min: 0, max: 10 }),
+            ]),
+          ],
+          code: 'out-of-range',
+        },
+      ];
+
+      for (const tc of cases) {
+        const rig = await open();
+        await syncIdle(rig);
+        // Stale check falsely advertised all variables as parameters.
+        const chk = rig.front.check({}, { file: 'sim.yaml' });
+        rig.http.expectOne('api/check').flush(
+          checkResp('sim.yaml', undefined, [
+            { name: 'gain', causality: 'parameter' },
+            { name: 'throttle', causality: 'parameter' },
+          ]),
+        );
+        await chk;
+
+        const startP = rig.front.run
+          .start({ start_paused: false }, { file: 'sim.yaml', parameters: tc.params })
+          .catch((e: unknown) => e);
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-bad' });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'waiting' }, 'r-bad') },
+          event(holdingState(2, 1), 'r-bad'),
+          makeVarsMsg('r-bad', { peers: tc.peers }),
+        );
+        const err = expectActionError(await startP);
+        expect(err.code, tc.label).toBe(tc.code);
+        expect(err.outcome, tc.label).toBe('unknown');
+        expect(err.detail, tc.label).toMatchObject({
+          target: { instance: 'inst-1', run_id: 'r-bad' },
+          stage: 'stage',
+        });
+        rig.http.expectNone('api/write');
+        rig.http.expectNone('api/time');
+
+        // Held run stays paused; caller can manually stop it and start a fresh valid run.
+        const held = rig.front.run.current();
+        expect(held?.run_id).toBe('r-bad');
+        expect(held?.status.get().state).toBe('paused');
+        const stopP = held!.stop();
+        rig.http.expectOne('api/stop-session').flush({ instance: 'inst-1', run_id: 'r-bad' });
+        await stopP;
+        await rig.deliver({
+          type: 'session',
+          session: summary(
+            {
+              state: 'ended',
+              phase: 'ended',
+              result: { ok: true, code: 0, message: 'stopped' },
+              allowed: serverAllowed(3, startOk, notRunning),
+            },
+            'r-bad',
+          ),
+        });
+
+        const freshP = rig.front.run.start(
+          { start_paused: true },
+          { file: 'sim.yaml', parameters: { 'Engine.gain': 7 } },
+        );
+        rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-good' });
+        await rig.deliver(
+          { type: 'session', session: summary({ phase: 'waiting' }, 'r-good') },
+          event(holdingState(4, 1), 'r-good'),
+          makeVarsMsg('r-good', {
+            peers: [makePeer('Engine', [makeVar('gain', { type: 'integer' })])],
+          }),
+        );
+        await rig.turn();
+        rig.http.expectOne('api/write').flush({ run_id: 'r-good', operation: 2, all_queued: true });
+        expect((await freshP).run_id).toBe('r-good');
+        rig.http.verify();
+      }
+    });
+
+    it('U08 enum regression: rejects Boost/2 and below/invalid-range as out-of-range and undeclared/non-safe-int as invalid-argument with 0 writes and 0 resume (Record & Array)', async () => {
+      const badCases: {
+        label: string;
+        value: string | number;
+        min: number | null;
+        max: number | null;
+        code: 'out-of-range' | 'invalid-argument';
+      }[] = [
+        { label: 'name above max (Boost)', value: 'Boost', min: 0, max: 1, code: 'out-of-range' },
+        { label: 'number above max (2)', value: 2, min: 0, max: 1, code: 'out-of-range' },
+        { label: 'name below min (Off)', value: 'Off', min: 1, max: 2, code: 'out-of-range' },
+        { label: 'number below min (0)', value: 0, min: 1, max: 2, code: 'out-of-range' },
+        { label: 'name invalid range', value: 'Auto', min: 2, max: 1, code: 'out-of-range' },
+        { label: 'number invalid range', value: 1, min: 2, max: 1, code: 'out-of-range' },
+        { label: 'undeclared name', value: 'Turbo', min: 0, max: 1, code: 'invalid-argument' },
+        { label: 'undeclared number', value: 99, min: 0, max: 1, code: 'invalid-argument' },
+        { label: 'non-integer number', value: 1.5, min: 0, max: 1, code: 'invalid-argument' },
+        {
+          label: 'unsafe integer',
+          value: Number.MAX_SAFE_INTEGER + 1,
+          min: 0,
+          max: 1,
+          code: 'invalid-argument',
+        },
+      ];
+
+      for (const tc of badCases) {
+        for (const asArray of [false, true]) {
+          const rig = await open();
+          await syncIdle(rig);
+          const parameters = asArray
+            ? [
+                { peer: 'E', name: 'gain', value: 7 },
+                { peer: 'E', name: 'mode', value: tc.value },
+              ]
+            : { 'E.gain': 7, 'E.mode': tc.value };
+
+          // Even with start_paused: false (proceed intent), rejection leaves 0 writes and 0 Resume.
+          const startP = rig.front.run
+            .start({ start_paused: false }, { file: 'sim.yaml', parameters })
+            .catch((e: unknown) => e);
+          rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-enum-bad' });
+          await rig.deliver(
+            { type: 'session', session: summary({ phase: 'waiting' }, 'r-enum-bad') },
+            event(holdingState(2, 1), 'r-enum-bad'),
+            makeVarsMsg('r-enum-bad', { peers: enumPeers(tc.min, tc.max) }),
+          );
+
+          const err = expectActionError(await startP);
+          expect(err.code, `${tc.label} array=${asArray}`).toBe(tc.code);
+          expect(err.outcome).toBe('unknown');
+          expect(err.detail).toMatchObject({
+            run_id: 'r-enum-bad',
+            target: { instance: 'inst-1', run_id: 'r-enum-bad' },
+            stage: 'stage',
+          });
+          rig.http.expectNone('api/write');
+          rig.http.expectNone('api/time');
+
+          const held = rig.front.run.current();
+          expect(held?.run_id).toBe('r-enum-bad');
+          expect(held?.status.get().state).toBe('paused');
+          expect(getLowClient(rig.front).session.session.get()?.launcherState?.holding).toBe(true);
+
+          // Manual stop and recovery with a valid in-range enum start.
+          const stopP = held!.stop();
+          rig.http
+            .expectOne('api/stop-session')
+            .flush({ instance: 'inst-1', run_id: 'r-enum-bad' });
+          await stopP;
+          await rig.deliver({
+            type: 'session',
+            session: summary(
+              {
+                state: 'ended',
+                phase: 'ended',
+                result: { ok: true, code: 0, message: 'stopped' },
+                allowed: serverAllowed(3, startOk, notRunning),
+              },
+              'r-enum-bad',
+            ),
+          });
+          const recoverP = rig.front.run.start(
+            { start_paused: true },
+            { file: 'sim.yaml', parameters: { 'E.gain': 7, 'E.mode': 'Auto' } },
+          );
+          rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-enum-ok' });
+          await rig.deliver(
+            { type: 'session', session: summary({ phase: 'waiting' }, 'r-enum-ok') },
+            event(holdingState(4, 1), 'r-enum-ok'),
+            makeVarsMsg('r-enum-ok', { peers: enumPeers(0, 1) }),
+          );
+          await rig.turn();
+          const w = rig.http.expectOne('api/write');
+          expect(w.request.body).toMatchObject({ writes: { E: { gain: 7, mode: 'Auto' } } });
+          w.flush({ run_id: 'r-enum-ok', operation: 5, all_queued: true });
+          expect((await recoverP).run_id).toBe('r-enum-ok');
+          rig.http.verify();
+        }
+      }
+    });
+
+    it('U08 enum positive control: accepts Off/0 and Auto/1 in 1 batch, preserves original string name, and honors pause vs proceed', async () => {
+      for (const modeVal of ['Off', 0, 'Auto', 1] as const) {
+        for (const asArray of [false, true]) {
+          for (const keepPaused of [true, false]) {
+            const rig = await open();
+            await syncIdle(rig);
+            const parameters = asArray
+              ? [
+                  { peer: 'E', name: 'gain', value: 7 },
+                  { variable: 'E.mode', value: modeVal },
+                ]
+              : { 'E.gain': 7, 'E.mode': modeVal };
+            const startP = rig.front.run.start(
+              { start_paused: keepPaused },
+              { file: 'sim.yaml', parameters },
+            );
+            rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-enum' });
+            await rig.deliver(
+              { type: 'session', session: summary({ phase: 'waiting' }, 'r-enum') },
+              event(holdingState(2, 1), 'r-enum'),
+              makeVarsMsg('r-enum', { peers: enumPeers(0, 1) }),
+            );
+            await rig.turn();
+
+            const writeReq = rig.http.expectOne('api/write');
+            expect(writeReq.request.body).toMatchObject({
+              run_id: 'r-enum',
+              writes: { E: { gain: 7, mode: modeVal } },
+            });
+            writeReq.flush({ run_id: 'r-enum', operation: 9, all_queued: true });
+            await rig.turn();
+
+            if (keepPaused) {
+              rig.http.expectNone('api/time');
+              const handle = await startP;
+              expect(handle.status.get().state).toBe('paused');
+            } else {
+              const resumeReq = rig.http.expectOne('api/time');
+              expect(resumeReq.request.body).toMatchObject({ command: 'resume', run_id: 'r-enum' });
+              resumeReq.flush(timeDecisionAck('r-enum', 'resume', 2));
+              await rig.deliver(
+                event(
+                  stateEvent(3, { phase: 'running', paused: false, holding: false, time_epoch: 2 }),
+                  'r-enum',
+                ),
+                {
+                  type: 'operation',
+                  run_id: 'r-enum',
+                  seq: 9,
+                  state: 'applied',
+                  done: true,
+                  peers: {
+                    E: {
+                      state: 'applied',
+                      applied_at_ms: 0,
+                      late: false,
+                      reason: null,
+                      applied_writes: 2,
+                      failed_write: null,
+                    },
+                  },
+                },
+              );
+              const handle = await startP;
+              expect(await handle.staged_operation?.applied()).toMatchObject({
+                seq: 9,
+                state: 'applied',
+              });
+            }
+            rig.http.verify();
+          }
+        }
+      }
+    });
+
+    it('U08 state-machine interruptions across resync, catalog wait, and write-response wait leave 0 post-invalidation sends and clean up for next start', async () => {
+      type Phase = 'resync' | 'catalog' | 'write';
+      type Fault = 'abort' | 'instance' | 'replace' | 'stop';
+      const phases: readonly Phase[] = ['resync', 'catalog', 'write'];
+      const faults: readonly Fault[] = ['abort', 'instance', 'replace', 'stop'];
+
+      for (const phase of phases) {
+        for (const fault of faults) {
+          const rig = await open();
+          const ac = new AbortController();
+          let addedAbortListeners = 0;
+          let removedAbortListeners = 0;
+          const origAdd = ac.signal.addEventListener.bind(ac.signal);
+          const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+          ac.signal.addEventListener = ((...args: Parameters<typeof origAdd>) => {
+            addedAbortListeners += 1;
+            return origAdd(...args);
+          }) as typeof ac.signal.addEventListener;
+          ac.signal.removeEventListener = ((...args: Parameters<typeof origRemove>) => {
+            removedAbortListeners += 1;
+            return origRemove(...args);
+          }) as typeof ac.signal.removeEventListener;
+
+          if (phase === 'resync') {
+            if (fault === 'instance') {
+              await syncIdle(rig, 'inst-1');
+              rig.socket.fail();
+              await rig.turn();
+            }
+          } else {
+            await syncIdle(rig, 'inst-1');
+          }
+          const baselineTimers = vi.getTimerCount();
+
+          const startP = rig.front.run
+            .start(
+              { start_paused: false },
+              { file: 'sim.yaml', parameters: { 'E.gain': 7 }, signal: ac.signal },
+            )
+            .catch((e: unknown) => e);
+
+          if (phase === 'resync') {
+            // Re-syncing before hello/synced: 0 POST api/run sent.
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
+            if (fault === 'abort') {
+              ac.abort();
+            } else if (fault === 'instance') {
+              // Disconnected before sync -> refused with 0 POST api/run.
+            } else if (fault === 'replace') {
+              await rig.deliver(
+                helloMsg({
+                  instance: 'inst-1',
+                  session: summary({ phase: 'running' }, 'r-other'),
+                  allowed: serverAllowed(1, alreadyRunning, ok),
+                }),
+                { type: 'synced', run_id: 'r-other', last_seq: 1 },
+              );
+            } else {
+              // Stop with no target before registration is refused (not-running); abort cancels pending start.
+              const stopP = rig.front.run.stop().catch((e: unknown) => e);
+              ac.abort();
+              await syncIdle(rig, 'inst-1');
+              expect(expectActionError(await stopP)).toMatchObject({
+                code: 'not-running',
+                outcome: 'refused',
+              });
+            }
+            const err = expectActionError(await startP);
+            expect(err.outcome, `${phase}/${fault}`).toBe('refused');
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/run')).toHaveLength(0);
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/write')).toHaveLength(0);
+            expect(rig.http.requests.filter((r) => r.request.path === 'api/time')).toHaveLength(0);
+          } else if (phase === 'catalog') {
+            rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-cat' });
+            await rig.deliver(
+              { type: 'session', session: summary({ phase: 'waiting' }, 'r-cat') },
+              event(holdingState(2, 1), 'r-cat'),
+            );
+            if (fault === 'abort') {
+              ac.abort();
+            } else if (fault === 'instance') {
+              rig.socket.fail();
+              await rig.turn();
+            } else if (fault === 'replace') {
+              await rig.deliver({
+                type: 'session',
+                session: summary({ phase: 'running' }, 'r-other'),
+              });
+            } else {
+              await rig.deliver({
+                type: 'session',
+                session: summary({ phase: 'stopping', stop: 'requested' }, 'r-cat'),
+              });
+            }
+            const err = expectActionError(await startP);
+            expect(err.outcome, `${phase}/${fault}`).toBe('unknown');
+            // 1 api/run already matched via expectOne above; 0 additional run/write/time requests.
+            rig.http.expectNone('api/run');
+            rig.http.expectNone('api/write');
+            rig.http.expectNone('api/time');
+          } else {
+            rig.http.expectOne('api/run').flush({ instance: 'inst-1', run_id: 'r-wr' });
+            await rig.deliver(
+              { type: 'session', session: summary({ phase: 'waiting' }, 'r-wr') },
+              event(holdingState(2, 1), 'r-wr'),
+              makeVarsMsg('r-wr', { peers: enumPeers(0, 1) }),
+            );
+            await rig.turn();
+            const writeReq = rig.http.expectOne('api/write');
+            if (fault === 'abort') {
+              ac.abort();
+              writeReq.flush({ run_id: 'r-wr', operation: 8, all_queued: true });
+            } else if (fault === 'instance') {
+              rig.socket.fail();
+              await rig.turn();
+              writeReq.flush({ run_id: 'r-wr', operation: 8, all_queued: true });
+            } else if (fault === 'replace') {
+              await rig.deliver({
+                type: 'session',
+                session: summary({ phase: 'running' }, 'r-other'),
+              });
+              writeReq.flush({ run_id: 'r-wr', operation: 8, all_queued: true });
+            } else {
+              await rig.deliver({
+                type: 'session',
+                session: summary({ phase: 'stopping', stop: 'requested' }, 'r-wr'),
+              });
+              writeReq.flush({ run_id: 'r-wr', operation: 8, all_queued: true });
+            }
+            const err = expectActionError(await startP);
+            expect(err.outcome, `${phase}/${fault}`).toBe('unknown');
+            // 1 api/run and 1 already-sent api/write matched via expectOne above; 0 post-invalidation sends.
+            rig.http.expectNone('api/run');
+            rig.http.expectNone('api/write');
+            rig.http.expectNone('api/time');
+          }
+
+          expect(removedAbortListeners, `${phase}/${fault}`).toBe(addedAbortListeners);
+          if (fault !== 'instance') {
+            // Re-sync idle and verify lifecycle lock is released for next valid start.
+            await syncIdle(rig, 'inst-next');
+            const nextP = rig.front.run.start(
+              { start_paused: true },
+              { file: 'sim.yaml', parameters: { 'E.gain': 7 } },
+            );
+            rig.http.expectOne('api/run').flush({ instance: 'inst-next', run_id: 'r-next' });
+            await rig.deliver(
+              { type: 'session', session: summary({ phase: 'waiting' }, 'r-next') },
+              event(holdingState(10, 1), 'r-next'),
+              makeVarsMsg('r-next', { peers: enumPeers(0, 1) }),
+            );
+            await rig.turn();
+            rig.http
+              .expectOne('api/write')
+              .flush({ run_id: 'r-next', operation: 12, all_queued: true });
+            expect((await nextP).run_id).toBe('r-next');
+            if (phase === 'resync') {
+              expect(vi.getTimerCount(), `${phase}/${fault}`).toBeLessThanOrEqual(baselineTimers);
+            } else {
+              expect(vi.getTimerCount(), `${phase}/${fault}`).toBe(baselineTimers);
+            }
+          }
+          rig.http.verify();
+          rig.front.close();
+        }
+      }
+    });
+
+    it('U09: strictly validates start_paused before coercion/overwrite across direct start, check, text check, and accessor-backed intents', async () => {
+      const rig = await open();
+      await syncIdle(rig);
+
+      const badValues: unknown[] = ['false', 'true', null, 0, 1, [], {}];
+      for (const bad of badValues) {
+        await expect(
+          rig.front.run.start({ start_paused: bad as boolean }, { file: 'sim.yaml' }),
+        ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+        await expect(
+          rig.front.run.start(
+            { start_paused: bad as boolean },
+            { file: 'sim.yaml', parameters: { 'E.gain': 7 } },
+          ),
+        ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+        await expect(
+          rig.front.check({ start_paused: bad as boolean }, { file: 'sim.yaml' }),
+        ).rejects.toMatchObject({ code: 'invalid-argument', outcome: 'refused' });
+      }
+      // Text check preserves existing unknown-field rule.
+      await expect(
+        rig.front.check({ start_paused: 'false' } as unknown as Record<string, never>, {
+          file: 'sim.yaml',
+          text: 'participants: []',
+        }),
+      ).rejects.toMatchObject({ code: 'unknown-field', outcome: 'refused' });
+
+      // Inherited, non-enumerable, and self-deleting getter (read once) are all preserved and rejected.
+      const inheritedBad = Object.create({ start_paused: 'false' }) as Record<string, unknown>;
+      await expect(rig.front.run.start(inheritedBad, { file: 'sim.yaml' })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      await expect(rig.front.check(inheritedBad, { file: 'sim.yaml' })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+
+      const nonEnumBad: Record<string, unknown> = {};
+      Object.defineProperty(nonEnumBad, 'start_paused', { value: null, enumerable: false });
+      await expect(rig.front.run.start(nonEnumBad, { file: 'sim.yaml' })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+
+      let getterReads = 0;
+      const selfDeleting: Record<string, unknown> = {};
+      Object.defineProperty(selfDeleting, 'start_paused', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          getterReads += 1;
+          delete selfDeleting['start_paused'];
+          return 'false';
+        },
+      });
+      await expect(rig.front.run.start(selfDeleting, { file: 'sim.yaml' })).rejects.toMatchObject({
+        code: 'invalid-argument',
+        outcome: 'refused',
+      });
+      expect(getterReads).toBe(1);
+
+      rig.http.expectNone('api/run');
+      rig.http.expectNone('api/check');
+
+      // Omission, undefined, and false omit start_paused from normal body; true sends start_paused: true.
+      for (const intent of [{}, { start_paused: undefined }, { start_paused: false }]) {
+        const p = rig.front.check(intent, { file: 'sim.yaml', fresh: true });
+        const req = rig.http.expectOne('api/check');
+        expect(Object.hasOwn(req.request.body as object, 'start_paused')).toBe(false);
+        req.flush(checkResp('sim.yaml', undefined, []));
+        await p;
+      }
+      const inheritedTrue = Object.create({ start_paused: true }) as Record<string, unknown>;
+      const pTrue = rig.front.check(inheritedTrue, { file: 'sim.yaml', fresh: true });
+      const reqTrue = rig.http.expectOne('api/check');
+      expect((reqTrue.request.body as Record<string, unknown>)['start_paused']).toBe(true);
+      reqTrue.flush(checkResp('sim.yaml', undefined, []));
+      await pTrue;
+      rig.http.verify();
+    });
+  });
 });

@@ -3,6 +3,7 @@ import { ActionError, type StepWindow } from './front-types';
 import {
   ANSWER_MS,
   alreadyRunning,
+  commandEvent,
   notRunning,
   ok,
   serverAllowed,
@@ -482,7 +483,10 @@ describe('the front door: time operations (Candidate 1)', () => {
       expect(rig.front.controls.get().run_until).toMatchObject(notYet);
       await rig.deliver(event(stateEvent(1)));
       expect(rig.front.controls.get().pause).toMatchObject({ ok: true, reason: null });
-      expect(rig.front.controls.get().run_until).toMatchObject({ ok: true, reason: null });
+      expect(rig.front.controls.get().run_until).toMatchObject({
+        ok: false,
+        reason: { code: 'not-paused' },
+      });
     });
 
     it('refuses a second start while the first is on its way, and a start with unknown fields', async () => {
@@ -967,6 +971,105 @@ describe('the front door: time operations (Candidate 1)', () => {
       await step;
       expect(stepDone).toBe(true);
       stopStepVar();
+    });
+
+    it('aligns controls.run_until with stopPoint execution rules, precedence, initial holding 0n, and stale-after-display recheck (U05)', async () => {
+      // 1. Running state: controls.run_until is not-paused even when launcher allowed.run_until is ok; 0 api/time sent.
+      const moving = await running(stateEvent(1, { paused: false, time_epoch: 1 }));
+      expect(moving.front.controls.get().run_until).toMatchObject({
+        ok: false,
+        reason: {
+          code: 'not-paused',
+          message: 'run_until requires the simulation to be paused at a confirmed stop point',
+        },
+      });
+      await expect(moving.front.time.runUntil(100)).rejects.toMatchObject({
+        code: 'not-paused',
+        outcome: 'refused',
+      });
+      moving.http.expectNone('api/time');
+
+      // 2. Paused without paused_at_ns -> not-paused; invalid time_epoch -> unsupported.
+      await moving.deliver(
+        event(stateEvent(2, { paused: true, paused_at_ns: null, time_epoch: 2 })),
+      );
+      expect(moving.front.controls.get().run_until).toMatchObject({
+        ok: false,
+        reason: { code: 'not-paused' },
+      });
+      await expect(moving.front.time.runUntil(100)).rejects.toMatchObject({
+        code: 'not-paused',
+        outcome: 'refused',
+      });
+
+      await moving.deliver(
+        event(stateEvent(3, { paused: true, paused_at_ns: 100_000_000, time_epoch: null })),
+      );
+      expect(moving.front.controls.get().run_until).toMatchObject({
+        ok: false,
+        reason: { code: 'unsupported' },
+      });
+      await expect(moving.front.time.runUntil(200)).rejects.toMatchObject({
+        code: 'unsupported',
+        outcome: 'refused',
+      });
+      moving.http.expectNone('api/time');
+
+      // 3. Launcher refusal (e.g. outside-real-time) takes precedence over stopPoint not-paused.
+      const locked = await running(
+        stateEvent(
+          1,
+          { paused: false, time_epoch: 1 },
+          {
+            run_until: {
+              ok: false,
+              reason: 'outside-real-time',
+              message: 'real-time lock active',
+              caution: null,
+            },
+          },
+        ),
+      );
+      expect(locked.front.controls.get().run_until).toMatchObject({
+        ok: false,
+        reason: { code: 'outside-real-time', message: 'real-time lock active' },
+      });
+
+      // 4. Initial holding at 0n allows run_until(0), and stale-after-display transition to running refuses before send.
+      const held = await running(
+        stateEvent(1, {
+          phase: 'waiting',
+          paused: true,
+          holding: true,
+          paused_at_ms: 0,
+          paused_at_ns: 0,
+          time_epoch: 1,
+        }),
+      );
+      expect(held.front.controls.get().run_until).toMatchObject({ ok: true, reason: null });
+      const u0 = held.front.time.runUntil(0);
+      const req0 = held.http.expectOne('api/time');
+      expect(req0.request.body).toMatchObject({ command: 'run_until', at_ms: 0 });
+      req0.flush(decisionAck('run_until', { at_ms: 0, time_epoch: 2 }));
+      await held.deliver(
+        event(commandEvent(2, 'run_until', 1, { at_ms: 0, time_epoch: 2 })),
+        event(pausedAt(3, 0, 2, { holding: false })),
+      );
+      await u0;
+
+      // Transition to running after display -> pre-send refusal with 0 api/time.
+      await held.deliver(
+        event(stateEvent(4, { paused: false, paused_at_ns: null, time_epoch: 3 })),
+      );
+      expect(held.front.controls.get().run_until).toMatchObject({
+        ok: false,
+        reason: { code: 'not-paused' },
+      });
+      await expect(held.front.time.runUntil(50)).rejects.toMatchObject({
+        code: 'not-paused',
+        outcome: 'refused',
+      });
+      held.http.expectNone('api/time');
     });
   });
 });
