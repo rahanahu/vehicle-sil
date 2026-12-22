@@ -2,6 +2,7 @@
 """A client of the vehicle-sil Control API v1 (gRPC)."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
 import sys
@@ -20,14 +21,17 @@ from ._time_plan import (
     TimePlan,
     TimePlanError,
     is_initial_hold as _is_initial_hold,
+    is_settled_paused as _is_settled_paused,
     plan_pause as _plan_pause,
     plan_pause_at as _plan_pause_at,
     plan_run_until as _plan_run_until,
     plan_running_write as _plan_running_write,
     plan_step as _plan_step,
+    plan_step_until_step as _plan_step_until_step,
     validate_step_duration as _validate_step_duration,
     validate_until_target as _validate_until_target,
     verify_passive_paused as _verify_passive_paused,
+    verify_post_step_snapshot_time as _verify_post_step_snapshot_time,
     verify_stop as _verify_stop,
 )
 from ._write_verify import (
@@ -415,7 +419,7 @@ class Values:
     incarnation: str
     time: SimTime  # the start of the ECU step at whose end the values were read
     sequence: int
-    values: Dict[str, Number]
+    values: Mapping[str, Number]
     _enums: Mapping[str, Mapping[int, str]] = dataclasses.field(default_factory=dict, repr=False, compare=False)
 
     def text(self, name: str) -> Optional[str]:
@@ -469,11 +473,53 @@ class Snapshot:
     is omitted from `values` so stale cached values are not returned as live values (inspect
     `peers` on this snapshot or call `Control.peers()` for connection state)."""
     time: TimeState
-    values: Dict[str, Values]  # peer -> its latest live sample; disconnected peers and peers without a sample (or agent) are omitted
+    values: Mapping[str, Values]  # peer -> its latest live sample; disconnected peers and peers without a sample (or agent) are omitted
     consistent: bool
     settled: bool = False
-    peers: Dict[str, PeerSnapshot] = dataclasses.field(default_factory=dict)
+    peers: Mapping[str, PeerSnapshot] = dataclasses.field(default_factory=dict)
     run: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Sample:
+    """One verified peer observation returned by `Control.sample()` or `Control.wait_until()`.
+
+    `time_epoch` is an `int` for strict-stop observations (`sample()`) and `None` for latest-value
+    waits (`wait_until()`). `values` is a read-only `Mapping[str, Number]` reusing the peer's
+    decoded `Values` map.
+    """
+    run: str
+    peer: str
+    incarnation: str
+    connection_id: int
+    sequence: int
+    time: SimTime
+    values: Mapping[str, Number]
+    time_epoch: Optional[int]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run, str) or not self.run:
+            raise ValueError(f"Sample.run must be a non-empty str, got {self.run!r}")
+        if not isinstance(self.peer, str) or not self.peer:
+            raise ValueError(f"Sample.peer must be a non-empty str, got {self.peer!r}")
+        if not isinstance(self.incarnation, str) or not self.incarnation:
+            raise ValueError(f"Sample.incarnation must be a non-empty str, got {self.incarnation!r}")
+        if isinstance(self.connection_id, bool) or not isinstance(self.connection_id, int) or self.connection_id <= 0:
+            raise ValueError(f"Sample.connection_id must be a positive int, got {self.connection_id!r}")
+        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int) or self.sequence <= 0:
+            raise ValueError(f"Sample.sequence must be a positive int, got {self.sequence!r}")
+        if not isinstance(self.time, SimTime):
+            raise TypeError(f"Sample.time must be a SimTime, got {type(self.time).__name__}")
+        if self.time.ns < 0:
+            raise ValueError(f"Sample.time must be non-negative, got {self.time}")
+        if not isinstance(self.values, Mapping):
+            raise TypeError(f"Sample.values must be a Mapping, got {type(self.values).__name__}")
+        if not isinstance(self.values, MappingProxyType):
+            object.__setattr__(self, "values", MappingProxyType(dict(self.values)))
+        if self.time_epoch is not None and (
+            isinstance(self.time_epoch, bool) or not isinstance(self.time_epoch, int) or self.time_epoch < 0
+        ):
+            raise ValueError(f"Sample.time_epoch must be a non-negative int or None, got {self.time_epoch!r}")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -519,6 +565,9 @@ class StepUntilResult:
     steps: int
     snapshot: Snapshot
     samples: List[Snapshot] = dataclasses.field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return self.matched
 
 
 def _enum_lookup(schema: Sequence[Variable]) -> Dict[str, Dict[int, str]]:
@@ -697,6 +746,7 @@ def _decode_bound_values(
     raw_values: Sequence[Any],
     *,
     builtin: bool = True,
+    readonly: bool = False,
 ) -> Values:
     """Validate EVERY wire Value against the full bound schema before applying `builtin` filtering."""
     if len(raw_values) != len(bound.schema):
@@ -739,7 +789,7 @@ def _decode_bound_values(
         bound.incarnation,
         SimTime(time_ns),
         sequence,
-        named,
+        MappingProxyType(named) if readonly else named,
         _enums=bound.enum_maps,
     )
 
@@ -749,7 +799,8 @@ def _decode_bound_availability(
     raw_availability: Sequence[int],
     *,
     builtin: bool = True,
-) -> Dict[str, _AvailabilityName]:
+    readonly: bool = False,
+) -> Mapping[str, _AvailabilityName]:
     """Validate EVERY availability state against the full bound schema before applying `builtin` filtering."""
     count = len(raw_availability)
     schema_len = len(bound.schema)
@@ -794,9 +845,8 @@ def _decode_bound_availability(
                     reason="invalid-snapshot",
                 )
             full[var.name] = state
-    if builtin:
-        return full
-    return {var.name: full[var.name] for var in bound.schema if not var.builtin}
+    result = full if builtin else {var.name: full[var.name] for var in bound.schema if not var.builtin}
+    return MappingProxyType(result) if readonly else result
 
 
 def _parse_start_catalog(raw_catalog: Any) -> Dict[str, int]:
@@ -1223,19 +1273,123 @@ class _LowLevel:
         return state
 
 
-def _is_eligible_step_until_snapshot(
+def _eval_bool_predicate(predicate: Callable[[Any], bool], arg: Any) -> bool:
+    """Invoke `predicate(arg)` once and require an exact built-in `bool` return (`type(answer) is bool`)."""
+    answer = predicate(arg)
+    if type(answer) is not bool:
+        raise TypeError("predicate must return a built-in bool")
+    return answer
+
+
+def _validate_step_until_snapshot(
     snap: Snapshot,
+    expected_peers: Sequence[str],
     *,
-    start_time: SimTime,
-    deadline_sim: SimTime,
+    allow_initial_hold: bool,
 ) -> bool:
-    """Whether `snap` is a verified paused, settled, in-budget observation for `step_until()`."""
-    return (
-        snap.time.available
-        and snap.consistent
-        and snap.settled
-        and start_time <= snap.time.now <= deadline_sim
-    )
+    """Validate a strict-stop `Snapshot` for `step_until()`.
+
+    Returns `True` only when `snap.time` is an authoritative initial hold with ALL target peers
+    unsampled (meaning initial predicate evaluation is skipped). Returns `False` for a valid real
+    stop where EVERY target peer has a live sample aligned to `snap.time.now` with `sequence > 0`.
+    """
+    t = snap.time
+    if not t.available:
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"step_until() requires time control, which this server does not provide (run={snap.run!r})",
+            reason="not-available",
+        )
+    if t.ended:
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"step_until() cannot proceed because the simulation has ended (run={snap.run!r})",
+            reason="not-running",
+        )
+    in_hold = _is_initial_hold(t)
+    if t.holding and not in_hold:
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"step_until() observed contradictory initial-hold TimeState "
+            f"(run={snap.run!r}, holding={t.holding}, paused={t.paused}, running={t.running}, now={t.now})",
+            reason="invalid-time-state",
+        )
+    if in_hold and not allow_initial_hold:
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"step_until() unexpectedly returned to initial hold (run={snap.run!r}, epoch={t.time_epoch})",
+            reason="foreign-stop",
+        )
+    if not in_hold and not _is_settled_paused(t):
+        reason = "not-paused" if t.running else "not-running"
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"step_until() requires a paused simulation or initial hold "
+            f"(run={snap.run!r}, running={t.running}, paused={t.paused}, holding={t.holding}, now={t.now})",
+            reason=reason,
+        )
+    if not snap.consistent or not snap.settled:
+        raise ControlError(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"step_until() requires a consistent and settled stop observation "
+            f"(run={snap.run!r}, now={t.now}, epoch={t.time_epoch}, consistent={snap.consistent}, settled={snap.settled})",
+            reason="wrong-stop",
+        )
+    for name in expected_peers:
+        ps = snap.peers.get(name)
+        if ps is None or not ps.connected:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"step_until() target peer {name!r} is not connected (run={snap.run!r}, now={t.now})",
+                reason="peer-disconnected",
+            )
+        if not ps.virtual_time:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"step_until() target peer {name!r} does not run on virtual time (run={snap.run!r})",
+                reason="not-virtual",
+            )
+        if ps.connection_id <= 0:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"step_until() target peer {name!r} is missing positive connection_id (run={snap.run!r})",
+                reason="missing-id",
+            )
+    if in_hold:
+        for name in expected_peers:
+            if snap.peers[name].values is not None:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"step_until() observed contradictory sample for peer {name!r} during initial hold "
+                    f"(run={snap.run!r}, epoch={t.time_epoch})",
+                    reason="wrong-stop",
+                )
+        return True
+
+    for name in expected_peers:
+        vals = snap.peers[name].values
+        if vals is None:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"step_until() target peer {name!r} has no sample at stop {t.now} "
+                f"(run={snap.run!r}, epoch={t.time_epoch})",
+                reason="missing-sample",
+            )
+        if vals.time != t.now:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"step_until() target peer {name!r} sample time {vals.time} does not match stop {t.now} "
+                f"(run={snap.run!r}, epoch={t.time_epoch}, sequence={vals.sequence})",
+                reason="wrong-sample-time",
+            )
+        if vals.sequence <= 0:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"step_until() target peer {name!r} has non-positive sequence={vals.sequence} at stop {t.now} "
+                f"(run={snap.run!r}, epoch={t.time_epoch})",
+                reason="invalid-sequence",
+            )
+    return False
 
 
 class Control:
@@ -1333,6 +1487,27 @@ class Control:
                 reason="closed",
             )
 
+    @contextlib.contextmanager
+    def _acquire_defs_lock(self, deadline: Optional[float], *, label: str) -> Iterator[None]:
+        """Acquire `_defs_lock` non-blocking first, waiting at most remaining `deadline` on contention."""
+        self._ensure_open()
+        if not self._defs_lock.acquire(blocking=False):
+            if deadline is None or math.isinf(deadline):
+                self._defs_lock.acquire()
+            else:
+                rem = deadline - _time_mod.monotonic()
+                if rem <= 0:
+                    self._ensure_open()
+                    raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, f"{label} timed out")
+                if not self._defs_lock.acquire(timeout=min(rem, threading.TIMEOUT_MAX)):
+                    self._ensure_open()
+                    raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, f"{label} timed out")
+        try:
+            self._ensure_open()
+            yield
+        finally:
+            self._defs_lock.release()
+
     def _invoke(self, method, request, *, timeout: Optional[float]):
         self._ensure_open()
         try:
@@ -1364,8 +1539,7 @@ class Control:
     ) -> Optional[float]:
         self._ensure_open()
         if check_peers is not None:
-            with self._defs_lock:
-                self._ensure_open()
+            with self._acquire_defs_lock(deadline, label=label):
                 self._check_not_invalidated_locked(check_peers)
                 if check_connected:
                     self._check_write_targets_connected_locked(check_peers)
@@ -1433,6 +1607,7 @@ class Control:
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
             lock_deadline = _time_mod.monotonic() + timeout
             if not self._check_lock.acquire(timeout=min(timeout, threading.TIMEOUT_MAX)):
+                self._ensure_open()
                 raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "release check timed out")
         try:
             self._ensure_open()
@@ -1496,8 +1671,7 @@ class Control:
                     )
                 # Diagnostic ping/current_run on an empty-run server never mark _checked=True.
                 return
-            with self._defs_lock:
-                self._ensure_open()
+            with self._acquire_defs_lock(lock_deadline, label="release check"):
                 if self.run is None:
                     self.run = server_run
                 self._checked = True
@@ -1927,10 +2101,11 @@ class Control:
         no_agent_rows: Sequence[str] = (),
         no_agent_names: Sequence[str] = (),
         mark_all_discovered: bool = False,
+        deadline: Optional[float] = None,
+        label: str = "bind",
     ) -> None:
         """Atomically validate and publish immutable peer definitions under minimal in-memory lock."""
-        with self._defs_lock:
-            self._ensure_open()
+        with self._acquire_defs_lock(deadline, label=label):
             first_error: Optional[ControlError] = None
             for name, cand in candidates.items():
                 existing = self._bound_peers.get(name)
@@ -2026,15 +2201,18 @@ class Control:
         *,
         deadline: Optional[float],
         label: str,
+        scope_to_targets: bool = False,
     ) -> set[str]:
         """Resolve and bind full `PeerInfo` via one `ListPeers` RPC (outside `_defs_lock`).
 
-        Returns the set of participant names present in `ListPeersReply`.
+        Returns the set of participant names present in `ListPeersReply`. When `scope_to_targets`
+        is True (used by explicit A6 calls), publication and invalidation checks are scoped strictly
+        to `target_peers` so unrelated peer faults never poison explicit target resolution.
         """
         rem = _remaining_from_deadline(deadline, label=label)
         reply = self._invoke(self._stub.ListPeers, pb.ListPeersRequest(), timeout=rem)
         self._ensure_open()
-        with self._defs_lock:
+        with self._acquire_defs_lock(deadline, label=label):
             existing_names = frozenset(self._bound_peers.keys())
             invalidated_names = frozenset(
                 k for k, v in self._bound_peers.items() if isinstance(v, _InvalidatedPeer)
@@ -2061,6 +2239,8 @@ class Control:
                     reason="invalid-peer",
                 )
             seen_names.add(name)
+            if scope_to_targets and target_set is not None and name not in target_set:
+                continue
             has_agent_evidence = bool(raw_p.has_agent) or int(getattr(raw_p, "connection_id", 0)) != 0
             if name in invalidated_names:
                 no_agent_rows.append(name)
@@ -2086,6 +2266,8 @@ class Control:
             no_agent_rows=no_agent_rows,
             no_agent_names=no_agent_found,
             mark_all_discovered=(target_peers is None),
+            deadline=deadline,
+            label=label,
         )
         return seen_names
 
@@ -2203,49 +2385,31 @@ class Control:
         _remaining_from_deadline(deadline, label="values")
         return decoded
 
-    def snapshot(
+    def _observe_snapshot(
         self,
-        peers: Sequence[str] = (),
-        builtin: bool = True,
+        expected_peers: List[str],
         *,
-        settle: bool = False,
-        timeout: Optional[float] = None,
+        builtin: bool,
+        settle: bool,
+        stable_stop: bool,
+        deadline: Optional[float],
+        label: str,
+        scope_to_targets: bool,
+        require_connection_id: bool,
+        readonly: bool,
+        check_release: bool = True,
+        expected_stop: Optional[TimeState] = None,
     ) -> Snapshot:
-        """The time state and the latest values of `peers` (empty: every peer with an agent), read
-        by the server in one go: see Snapshot for what holds between the time and the values.
-        After `sim.step(...)`, `sim.run_until(...)`, or `sim.pause()`, `consistent` says that the values are those of the time the
-        simulation stands still at, and `settled` says that every connected virtual-time peer with
-        a sample scheduled at `time.now` has already delivered it. Pass `settle=True` to wait
-        deterministically on the server (bounded by `timeout`, default 30 s) for scheduled samples
-        at `time.now` before replying. With `builtin=False`, each peer's `Values` and
-        `PeerSnapshot.availability` include only application-declared variables (`not v.builtin`),
-        after validating all raw wire values and availability entries against the full bound schema."""
-        if isinstance(peers, (str, bytes)):
-            raise TypeError("peers is a sequence of names, not one name: pass [name]")
-        if not isinstance(builtin, bool):
-            raise TypeError(f"builtin must be a bool, got {type(builtin).__name__}")
-        if not isinstance(settle, bool):
-            raise TypeError(f"settle must be a bool, got {type(settle).__name__}")
-        raw_peers = list(peers)
-        for p_name in raw_peers:
-            if not isinstance(p_name, str):
-                raise TypeError(f"peer names must be str, got {type(p_name).__name__}")
-            if not p_name:
-                raise ValueError("peer name must not be empty")
-        expected_peers = list(dict.fromkeys(raw_peers))
+        """Shared absolute-deadline observation path backing `snapshot()`, `sample()`, `step_until()`, and `wait_until()`."""
         expected_peer_set = set(expected_peers)
         explicit = len(expected_peers) > 0
 
-        budget = _validate_optional_timeout(timeout)
-        effective_budget: Optional[float] = budget if budget is not None else (30.0 if settle else self._timeout)
-        deadline = (_time_mod.monotonic() + effective_budget) if effective_budget is not None else None
-
         self._ensure_open()
-        self._check_release(timeout=_remaining_from_deadline(deadline, label="snapshot"), check_run=True)
+        if check_release:
+            self._check_release(timeout=_remaining_from_deadline(deadline, label=label), check_run=True)
 
         # Bind missing definitions strictly BEFORE GetSnapshot so steady-state reads issue 0 ListPeers.
-        with self._defs_lock:
-            self._ensure_open()
+        with self._acquire_defs_lock(deadline, label=label):
             self._check_not_invalidated_locked(expected_peers if explicit else None)
             if explicit:
                 missing_pre = [
@@ -2259,16 +2423,20 @@ class Control:
                 need_all_pre = not self._all_peers_discovered
 
         if explicit and missing_pre:
-            self._resolve_and_bind_peers(missing_pre, deadline=deadline, label="snapshot")
+            self._resolve_and_bind_peers(
+                missing_pre,
+                deadline=deadline,
+                label=label,
+                scope_to_targets=scope_to_targets,
+            )
         elif need_all_pre:
-            self._resolve_and_bind_peers(None, deadline=deadline, label="snapshot")
+            self._resolve_and_bind_peers(None, deadline=deadline, label=label, scope_to_targets=False)
 
         reply = None
         bound_snapshot: Dict[str, _BoundPeerDefinition] = {}
         seen_peers: set[str] = set()
         for attempt in range(2):
-            with self._defs_lock:
-                self._ensure_open()
+            with self._acquire_defs_lock(deadline, label=label):
                 self._check_not_invalidated_locked(expected_peers if explicit else None)
                 bound_snapshot = {
                     k: v
@@ -2276,15 +2444,25 @@ class Control:
                     if isinstance(v, _BoundPeerDefinition)
                 }
 
-            rem = _remaining_from_deadline(deadline, label="snapshot")
+            rem = _remaining_from_deadline(deadline, label=label)
             if settle:
-                settle_s = 30.0 if rem is None else rem
-                settle_timeout_ms = min(0xFFFFFFFF, max(1, int(math.ceil(settle_s * 1000.0))))
+                if rem is None:
+                    settle_timeout_ms = _deadline_wait_ms(_DEFAULT_WAIT_TIMEOUT_S, label=label)
+                elif require_connection_id:
+                    settle_timeout_ms = _deadline_wait_ms(rem, label=label)
+                else:
+                    settle_timeout_ms = min(_UINT32_MAX, max(1, int(math.ceil(rem * 1000.0))))
             else:
                 settle_timeout_ms = 0
+            req_kwargs: Dict[str, Any] = {
+                "peers": expected_peers,
+                "settle_timeout_ms": settle_timeout_ms,
+            }
+            if stable_stop:
+                req_kwargs["stable_stop"] = True
             reply = self._invoke(
                 self._stub.GetSnapshot,
-                pb.GetSnapshotRequest(peers=expected_peers, settle_timeout_ms=settle_timeout_ms),
+                pb.GetSnapshotRequest(**req_kwargs),
                 timeout=rem,
             )
             self._ensure_open()
@@ -2306,9 +2484,11 @@ class Control:
                         reason="invalid-snapshot",
                     )
                 seen_peers.add(v.peer)
+                obs_conn_id = int(getattr(v, "connection_id", 0))
                 has_agent_evidence = (
                     bool(v.connected)
                     or bool(v.incarnation)
+                    or obs_conn_id > 0
                     or v.HasField("snapshot")
                     or len(v.availability) > 0
                 )
@@ -2328,7 +2508,7 @@ class Control:
                 break
             if attempt == 1:
                 self._ensure_open()
-                _remaining_from_deadline(deadline, label="snapshot")
+                _remaining_from_deadline(deadline, label=label)
                 raise ControlError(
                     grpc.StatusCode.FAILED_PRECONDITION,
                     f"GetSnapshot returned unbound agent peer(s): {', '.join(repr(p) for p in unbound_agents)}",
@@ -2337,20 +2517,23 @@ class Control:
             # Never decode pre-fetched values using post-hoc definitions: discard this reply.
             # If another thread already bound all `unbound_agents`, reuse those definitions directly
             # on attempt 1 (0 extra ListPeers); otherwise resolve via ListPeers first.
-            with self._defs_lock:
-                self._ensure_open()
+            with self._acquire_defs_lock(deadline, label=label):
                 self._check_not_invalidated_locked(expected_peers if explicit else None)
                 still_missing = [p for p in unbound_agents if p not in self._bound_peers]
             if still_missing:
                 resolve_targets = [p for p in expected_peers if p not in bound_snapshot] if explicit else None
-                self._resolve_and_bind_peers(resolve_targets, deadline=deadline, label="snapshot")
-                with self._defs_lock:
-                    self._ensure_open()
+                self._resolve_and_bind_peers(
+                    resolve_targets,
+                    deadline=deadline,
+                    label=label,
+                    scope_to_targets=scope_to_targets,
+                )
+                with self._acquire_defs_lock(deadline, label=label):
                     self._check_not_invalidated_locked(expected_peers if explicit else None)
                     still_unbound = [p for p in unbound_agents if p not in self._bound_peers]
                 if still_unbound:
                     self._ensure_open()
-                    _remaining_from_deadline(deadline, label="snapshot")
+                    _remaining_from_deadline(deadline, label=label)
                     raise ControlError(
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"GetSnapshot returned unbound peer(s) missing valid PeerInfo in ListPeers: "
@@ -2359,6 +2542,16 @@ class Control:
                     )
 
         assert reply is not None
+        obs_time = _time(reply.time)
+        if expected_stop is not None:
+            foreign_err = _verify_post_step_snapshot_time(expected_stop, obs_time)
+            if foreign_err is not None:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"{label}() post-step snapshot does not match verified stop "
+                    f"(run={self.run!r}, expected now={expected_stop.now} epoch={expected_stop.time_epoch}): {foreign_err}",
+                    reason="foreign-stop",
+                )
         if reply.settled and not reply.consistent:
             raise ControlError(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -2376,7 +2569,8 @@ class Control:
         values: Dict[str, Values] = {}
         peer_snapshots: Dict[str, PeerSnapshot] = {}
         newly_disconnected: List[Tuple[str, _BoundPeerDefinition]] = []
-        incarnation_mismatches: List[Tuple[str, _BoundPeerDefinition, str]] = []
+        gen_invalidations: List[Tuple[str, _BoundPeerDefinition, str, str]] = []
+        call_only_errors: List[ControlError] = []
 
         for v in reply.values:
             if reply.settled and not v.settled:
@@ -2411,10 +2605,50 @@ class Control:
                     reason="invalid-snapshot",
                 )
 
+            obs_conn_id = int(getattr(v, "connection_id", 0))
             bound = bound_snapshot.get(v.peer)
-            if bound is not None and (v.connected or v.incarnation):
+            if bound is not None and (v.connected or v.incarnation or obs_conn_id > 0):
+                if obs_conn_id > bound.connection_id:
+                    gen_invalidations.append((
+                        v.peer,
+                        bound,
+                        "connection-changed",
+                        (
+                            f"peer {v.peer!r} connection_id changed from {bound.connection_id} to "
+                            f"{obs_conn_id} within the same run; start a new run instead of reusing this Control"
+                        ),
+                    ))
+                    continue
+                if 0 < obs_conn_id < bound.connection_id:
+                    call_only_errors.append(
+                        ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"stale GetSnapshot row for peer {v.peer!r}: observed connection_id={obs_conn_id} "
+                            f"< bound connection_id={bound.connection_id}",
+                            reason="stale-connection",
+                        )
+                    )
+                    continue
                 if v.incarnation != bound.incarnation:
-                    incarnation_mismatches.append((v.peer, bound, v.incarnation))
+                    gen_invalidations.append((
+                        v.peer,
+                        bound,
+                        "incarnation-changed",
+                        (
+                            f"peer {v.peer!r} incarnation changed from {bound.incarnation!r} to "
+                            f"{v.incarnation!r} within the same run; start a new run instead of reusing this Control"
+                        ),
+                    ))
+                    continue
+                if require_connection_id and obs_conn_id <= 0:
+                    call_only_errors.append(
+                        ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"peer {v.peer!r} GetSnapshot row is missing positive PeerValues.connection_id "
+                            f"(got {obs_conn_id})",
+                            reason="missing-id",
+                        )
+                    )
                     continue
 
             if not v.connected:
@@ -2428,14 +2662,14 @@ class Control:
                     virtual_time=bool(v.virtual_time),
                     values=None,
                     settled=bool(v.settled),
-                    availability={},
+                    availability=MappingProxyType({}) if readonly else {},
                     connection_id=bound.connection_id if matched_bound else 0,
                     _schema_names=bound.schema_names if matched_bound else frozenset(),
                 )
                 continue
 
             assert bound is not None
-            peer_avail = _decode_bound_availability(bound, v.availability, builtin=builtin)
+            peer_avail = _decode_bound_availability(bound, v.availability, builtin=builtin, readonly=readonly)
             peer_vals: Optional[Values] = None
             if v.HasField("snapshot"):
                 peer_vals = _decode_bound_values(
@@ -2444,6 +2678,7 @@ class Control:
                     v.snapshot.sequence,
                     v.snapshot.values,
                     builtin=builtin,
+                    readonly=readonly,
                 )
                 values[v.peer] = peer_vals
 
@@ -2460,17 +2695,13 @@ class Control:
             )
 
         first_gen_error: Optional[ControlError] = None
-        with self._defs_lock:
-            self._ensure_open()
-            for peer_name, expected_bound, seen_incarnation in incarnation_mismatches:
+        with self._acquire_defs_lock(deadline, label=label):
+            for peer_name, expected_bound, inv_reason, inv_message in gen_invalidations:
                 err = self._invalidate_peer_if_bound_locked(
                     peer_name,
                     expected_bound,
-                    reason="incarnation-changed",
-                    message=(
-                        f"peer {peer_name!r} incarnation changed from {expected_bound.incarnation!r} to "
-                        f"{seen_incarnation!r} within the same run; start a new run instead of reusing this Control"
-                    ),
+                    reason=inv_reason,
+                    message=inv_message,
                 )
                 if first_gen_error is None:
                     first_gen_error = err
@@ -2483,15 +2714,201 @@ class Control:
 
         if first_gen_error is not None:
             raise first_gen_error
-        _remaining_from_deadline(deadline, label="snapshot")
+        if call_only_errors:
+            raise call_only_errors[0]
+        _remaining_from_deadline(deadline, label=label)
 
         return Snapshot(
-            _time(reply.time),
-            values,
+            obs_time,
+            MappingProxyType(values) if readonly else values,
             bool(reply.consistent),
             bool(reply.settled),
-            peer_snapshots,
+            MappingProxyType(peer_snapshots) if readonly else peer_snapshots,
             run=self.run,
+        )
+
+    def snapshot(
+        self,
+        peers: Sequence[str] = (),
+        builtin: bool = True,
+        *,
+        settle: bool = False,
+        timeout: Optional[float] = None,
+    ) -> Snapshot:
+        """The time state and the latest values of `peers` (empty: every peer with an agent), read
+        by the server in one go: see Snapshot for what holds between the time and the values.
+        After `sim.step(...)`, `sim.run_until(...)`, or `sim.pause()`, `consistent` says that the values are those of the time the
+        simulation stands still at, and `settled` says that every connected virtual-time peer with
+        a sample scheduled at `time.now` has already delivered it. Pass `settle=True` to wait
+        deterministically on the server (bounded by `timeout`, default 30 s) for scheduled samples
+        at `time.now` before replying. With `builtin=False`, each peer's `Values` and
+        `PeerSnapshot.availability` include only application-declared variables (`not v.builtin`),
+        after validating all raw wire values and availability entries against the full bound schema."""
+        if isinstance(peers, (str, bytes)):
+            raise TypeError("peers is a sequence of names, not one name: pass [name]")
+        if not isinstance(builtin, bool):
+            raise TypeError(f"builtin must be a bool, got {type(builtin).__name__}")
+        if not isinstance(settle, bool):
+            raise TypeError(f"settle must be a bool, got {type(settle).__name__}")
+        raw_peers = list(peers)
+        for p_name in raw_peers:
+            if not isinstance(p_name, str):
+                raise TypeError(f"peer names must be str, got {type(p_name).__name__}")
+            if not p_name:
+                raise ValueError("peer name must not be empty")
+        expected_peers = list(dict.fromkeys(raw_peers))
+
+        budget = _validate_optional_timeout(timeout)
+        effective_budget: Optional[float] = budget if budget is not None else (30.0 if settle else self._timeout)
+        deadline = (_time_mod.monotonic() + effective_budget) if effective_budget is not None else None
+        return self._observe_snapshot(
+            expected_peers,
+            builtin=builtin,
+            settle=settle,
+            stable_stop=False,
+            deadline=deadline,
+            label="snapshot",
+            scope_to_targets=False,
+            require_connection_id=False,
+            readonly=False,
+        )
+
+    def sample(
+        self,
+        peer: str,
+        *,
+        at: SimTime,
+        timeout: Optional[float] = None,
+    ) -> Sample:
+        """Read one verified sample of `peer` at the current real pause `at` (no stepping or rounding).
+
+        Issues one strict `GetSnapshot(peers=[peer], settle=True, stable_stop=True)` on a prepared
+        `Control` under a single wall-clock deadline (default 30 s). Requires a live settled pause
+        (not initial hold), `stop.now == at == values.time`, positive `sequence`, and positive
+        `connection_id`. Returns a frozen, read-only `Sample` with `time_epoch: int`.
+        """
+        if not isinstance(peer, str):
+            raise TypeError(f"peer must be a str, got {type(peer).__name__}")
+        if not peer:
+            raise ValueError("peer name must not be empty")
+        at_t = require_sim_time(at, name="at")
+        assert at_t is not None
+        if at_t.ns < 0:
+            raise ValueError(f"at must be non-negative, got {at_t}")
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+
+        snap = self._observe_snapshot(
+            [peer],
+            builtin=True,
+            settle=True,
+            stable_stop=True,
+            deadline=deadline,
+            label="sample",
+            scope_to_targets=True,
+            require_connection_id=True,
+            readonly=True,
+        )
+        t = snap.time
+        if not t.available:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) requires time control, which this server does not provide "
+                f"(run={snap.run!r})",
+                reason="not-available",
+            )
+        if t.ended:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) cannot read because the simulation has ended (run={snap.run!r})",
+                reason="not-running",
+            )
+        if t.holding:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) refused during initial hold (no step 0 executed yet; "
+                f"run={snap.run!r}, epoch={t.time_epoch})",
+                reason="wrong-stop",
+            )
+        if not _is_settled_paused(t):
+            reason = "not-paused" if t.running else "not-running"
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) requires a paused simulation "
+                f"(run={snap.run!r}, running={t.running}, paused={t.paused}, now={t.now})",
+                reason=reason,
+            )
+        if not snap.consistent or not snap.settled:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) requires a consistent and settled stop observation "
+                f"(run={snap.run!r}, now={t.now}, epoch={t.time_epoch}, consistent={snap.consistent}, settled={snap.settled})",
+                reason="wrong-stop",
+            )
+        if t.now != at_t:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) stop time mismatch: stopped at {t.now} "
+                f"(run={snap.run!r}, epoch={t.time_epoch})",
+                reason="wrong-stop",
+            )
+        ps = snap.peers.get(peer)
+        if ps is None or not ps.connected:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) target peer is not connected (run={snap.run!r}, now={t.now})",
+                reason="peer-disconnected",
+            )
+        if not ps.virtual_time:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) target peer does not run on virtual time (run={snap.run!r})",
+                reason="not-virtual",
+            )
+        if ps.connection_id <= 0:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) target peer is missing positive connection_id (run={snap.run!r})",
+                reason="missing-id",
+            )
+        vals = ps.values
+        if vals is None:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) target peer has no sample at stop {t.now} "
+                f"(run={snap.run!r}, epoch={t.time_epoch})",
+                reason="missing-sample",
+            )
+        if vals.time != at_t:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) sample time mismatch: observed sample at {vals.time} "
+                f"while stopped at {t.now} (run={snap.run!r}, epoch={t.time_epoch}, sequence={vals.sequence})",
+                reason="wrong-sample-time",
+            )
+        if vals.sequence <= 0:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) observed non-positive sequence={vals.sequence} "
+                f"(run={snap.run!r}, epoch={t.time_epoch})",
+                reason="invalid-sequence",
+            )
+        if not snap.run:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"sample({peer!r}, at={at_t}) missing bound run ID",
+                reason="run-missing",
+            )
+        self._prepare_rpc(deadline=deadline, label="sample", check_peers=(peer,))
+        return Sample(
+            run=snap.run,
+            peer=peer,
+            incarnation=ps.incarnation,
+            connection_id=ps.connection_id,
+            sequence=vals.sequence,
+            time=vals.time,
+            values=vals.values,
+            time_epoch=t.time_epoch,
         )
 
     def _execute_time_command(
@@ -2964,128 +3381,333 @@ class Control:
 
     def step_until(
         self,
-        predicate: Callable[[Snapshot], object],
+        predicate: Callable[[Snapshot], bool],
         *,
+        peers: Sequence[str],
         step: SimTime,
         max_duration: SimTime,
-        peers: Sequence[str] = (),
-        builtin: bool = True,
         collect: bool = False,
         timeout: Optional[float] = None,
     ) -> StepUntilResult:
-        """Step a paused simulation until `predicate(snapshot)` becomes truthy or `max_duration` elapses.
+        """Step a paused simulation until `predicate(snapshot)` returns `True` or `max_duration` elapses.
 
-        Evaluates `predicate(snap)` only on verified snapshots (`snap.time.available`, `snap.consistent`,
-        `snap.settled`, and `start_time <= snap.time.now <= start_time + max_duration`), starting with
-        an initial `snapshot(peers=peers, builtin=builtin, settle=True)` (`steps == 0`), then repeating
-        verified real-stop stepping (`sim.step(delta)`) followed by `snapshot(..., settle=True)`. When
-        `collect=True`, `samples` records those same verified snapshots in order; inconsistent,
-        unsettled, or out-of-budget snapshots are never passed to `predicate`, never appended to
-        `samples`, and never produce `matched=True`.
+        Requires explicit non-empty `peers`, sole control of simulated time during execution, and a
+        synchronous `predicate` returning built-in `bool` (`True` or `False`; any other return type
+        raises `TypeError` immediately with no further RPCs).
 
-        Each step `delta` is aligned to the server's controller grid (`TimeState.time_step`) so the
-        server's upward grid rounding never advances the simulation past `start_time + max_duration`:
-        if the remaining budget is smaller than one `time_step`, `step_until` stops without issuing
-        another `Step` RPC and returns `matched=False`. If a future `pause_target` is active or
-        `TimeState.time_step` is unavailable when stepping is needed, `step_until` fails closed with
-        `ControlError` (`FAILED_PRECONDITION`) before sending `Step`.
+        Steady-state prepared execution issues `S + n * (Step, WaitPaused, S)` where `S` is strict
+        `GetSnapshot(peers=peers, settle=True, stable_stop=True)` under a single wall-clock deadline
+        (default 30 s). Initial hold skips initial predicate evaluation when all targets are unsampled.
+        Each evaluation point verifies exact stop/sample alignment and advancing `sequence` for every
+        selected peer, passing read-only `Mapping` views to `predicate` and `StepUntilResult`.
         """
         if not callable(predicate):
             raise TypeError(f"predicate must be callable, got {type(predicate).__name__}")
-        step_t = require_sim_time(step, name="step")
-        assert step_t is not None
-        if step_t <= SimTime(0):
-            raise ValueError(f"step must be positive, got {step_t}")
-        max_t = require_sim_time(max_duration, name="max_duration")
-        assert max_t is not None
-        if max_t < SimTime(0):
-            raise ValueError(f"max_duration must be non-negative, got {max_t}")
         if isinstance(peers, (str, bytes)):
             raise TypeError("peers is a sequence of names, not one name: pass [name]")
+        try:
+            raw_peers = list(peers)
+        except TypeError:
+            raise TypeError(f"peers must be a sequence of peer names, got {type(peers).__name__}") from None
+        if not raw_peers:
+            raise ValueError("peers must not be empty")
+        for p_name in raw_peers:
+            if not isinstance(p_name, str):
+                raise TypeError(f"peer names must be str, got {type(p_name).__name__}")
+            if not p_name:
+                raise ValueError("peer name must not be empty")
+        expected_peers = list(dict.fromkeys(raw_peers))
+
+        step_t = require_sim_time(step, name="step")
+        assert step_t is not None
+        _validate_step_duration(step_t)
+        max_t = require_sim_time(max_duration, name="max_duration")
+        assert max_t is not None
+        if max_t.ns < 0:
+            raise ValueError(f"max_duration must be non-negative, got {max_t}")
         if not isinstance(collect, bool):
             raise TypeError(f"collect must be a bool, got {type(collect).__name__}")
-        budget = _validate_optional_timeout(timeout)
-        if budget is not None:
-            _validate_wait_timeout(budget)
-        deadline = (_time_mod.monotonic() + budget) if budget is not None else None
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
 
-        snap = self.snapshot(
-            peers=peers,
-            builtin=builtin,
+        snap = self._observe_snapshot(
+            expected_peers,
+            builtin=True,
             settle=True,
-            timeout=_remaining_timeout(deadline, default=_DEFAULT_WAIT_TIMEOUT_S, label="step_until"),
+            stable_stop=True,
+            deadline=deadline,
+            label="step_until",
+            scope_to_targets=True,
+            require_connection_id=True,
+            readonly=True,
         )
-        start_time = snap.time.now
-        deadline_sim = start_time + max_t
+        in_hold = _validate_step_until_snapshot(snap, expected_peers, allow_initial_hold=True)
+        end_ns = snap.time.now.ns + max_t.ns
         samples: List[Snapshot] = []
-        if _is_eligible_step_until_snapshot(snap, start_time=start_time, deadline_sim=deadline_sim):
+        prev_seqs: Dict[str, int] = {}
+        steps = 0
+
+        if not in_hold:
+            prev_seqs = {p: snap.values[p].sequence for p in expected_peers}
+            self._prepare_rpc(deadline=deadline, label="step_until", check_peers=expected_peers)
+            matched = _eval_bool_predicate(predicate, snap)
             if collect:
                 samples.append(snap)
-            if predicate(snap):
+            self._prepare_rpc(deadline=deadline, label="step_until", check_peers=expected_peers)
+            if matched:
                 return StepUntilResult(matched=True, time=snap.time.now, steps=0, snapshot=snap, samples=samples)
 
-        steps = 0
-        stepped_budget = SimTime(0)
         while True:
-            elapsed = (snap.time.now - start_time) if snap.time.available else stepped_budget
-            if elapsed < stepped_budget:
-                elapsed = stepped_budget
-            if elapsed >= max_t:
-                break
-            if not snap.time.available:
-                raise ControlError(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "step_until() requires time control, which this server does not provide",
-                    reason="not-available",
-                )
-            grid = snap.time.time_step
-            if grid is None or grid <= SimTime(0):
-                if snap.time.ended:
-                    raise ControlError(
-                        grpc.StatusCode.FAILED_PRECONDITION,
-                        "step_until() cannot advance because the simulation has ended",
-                        reason="not-running",
-                    )
-                if not snap.time.paused:
-                    raise ControlError(
-                        grpc.StatusCode.FAILED_PRECONDITION,
-                        "step_until() requires a paused simulation",
-                        reason="not-paused",
-                    )
-                raise ControlError(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "step_until() requires TimeState.time_step from the server to advance "
-                    "within max_duration without overshooting the controller grid",
-                    reason="no-time-step",
-                )
-            remaining = max_t - elapsed
-            if remaining <= SimTime(0):
-                break
-            unit_ns = grid.ns
-            max_in_budget_ns = (remaining.ns // unit_ns) * unit_ns
-            if max_in_budget_ns <= 0:
-                break
-            rounded_step_ns = ((step_t.ns + unit_ns - 1) // unit_ns) * unit_ns
-            delta = SimTime(min(rounded_step_ns, max_in_budget_ns))
-            step_deadline = (
-                deadline if deadline is not None else (_time_mod.monotonic() + _DEFAULT_WAIT_TIMEOUT_S)
-            )
-            self._execute_time_command(kind="step", amount=delta, deadline=step_deadline, label="step_until")
-            steps += 1
-            stepped_budget = stepped_budget + delta
-            snap = self.snapshot(
-                peers=peers,
-                builtin=builtin,
-                settle=True,
-                timeout=_remaining_timeout(deadline, default=_DEFAULT_WAIT_TIMEOUT_S, label="step_until"),
-            )
-            if _is_eligible_step_until_snapshot(snap, start_time=start_time, deadline_sim=deadline_sim):
-                if collect:
-                    samples.append(snap)
-                if predicate(snap):
-                    return StepUntilResult(matched=True, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
+            try:
+                planned = _plan_step_until_step(snap.time, step_t, end_ns=end_ns)
+            except TimePlanError as err:
+                raise ControlError(_time_plan_error_code(err.reason), err.message, reason=err.reason) from None
+            if planned is None:
+                self._prepare_rpc(deadline=deadline, label="step_until", check_peers=expected_peers)
+                return StepUntilResult(matched=False, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
+            duration_ns, plan = planned
 
-        return StepUntilResult(matched=False, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
+            rem = self._prepare_rpc(deadline=deadline, label="step_until", check_peers=expected_peers)
+            raw_acc = self._invoke(self._stub.Step, pb.StepRequest(duration_ns=duration_ns), timeout=rem)
+            accepted = _time(raw_acc)
+
+            rem = self._prepare_rpc(deadline=deadline, label="step_until", check_peers=expected_peers)
+            assert rem is not None
+            wait_ms = _deadline_wait_ms(rem, label="step_until")
+            raw_stop = self._invoke(
+                self._stub.WaitPaused,
+                pb.WaitPausedRequest(timeout_ms=wait_ms),
+                timeout=rem,
+            )
+            stopped = _time(raw_stop)
+            stop_err = _verify_stop(plan, accepted, stopped)
+            if stop_err is not None:
+                raise ControlError(grpc.StatusCode.FAILED_PRECONDITION, stop_err, reason="stop-unverified")
+            steps += 1
+
+            self._prepare_rpc(deadline=deadline, label="step_until", check_peers=expected_peers)
+            snap = self._observe_snapshot(
+                expected_peers,
+                builtin=True,
+                settle=True,
+                stable_stop=True,
+                deadline=deadline,
+                label="step_until",
+                scope_to_targets=True,
+                require_connection_id=True,
+                readonly=True,
+                check_release=False,
+                expected_stop=stopped,
+            )
+            _validate_step_until_snapshot(snap, expected_peers, allow_initial_hold=False)
+            for p in expected_peers:
+                cur_seq = snap.values[p].sequence
+                old_seq = prev_seqs.get(p)
+                if old_seq is not None and cur_seq <= old_seq:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"step_until() observed non-advancing sequence for peer {p!r} at {snap.time.now}: "
+                        f"previous sequence={old_seq}, got sequence={cur_seq} "
+                        f"(run={snap.run!r}, epoch={snap.time.time_epoch})",
+                        reason="regression",
+                    )
+            prev_seqs = {p: snap.values[p].sequence for p in expected_peers}
+
+            self._prepare_rpc(deadline=deadline, label="step_until", check_peers=expected_peers)
+            matched = _eval_bool_predicate(predicate, snap)
+            if collect:
+                samples.append(snap)
+            self._prepare_rpc(deadline=deadline, label="step_until", check_peers=expected_peers)
+            if matched:
+                return StepUntilResult(matched=True, time=snap.time.now, steps=steps, snapshot=snap, samples=samples)
+
+    def wait_until(
+        self,
+        peer: str,
+        predicate: Callable[[Mapping[str, Number]], bool],
+        *,
+        after: Optional[Sample] = None,
+        timeout: Optional[float] = None,
+    ) -> Sample:
+        """Poll `peer`'s latest sample until `predicate(values)` returns `True` within wall-clock `timeout`.
+
+        Never issues time commands or requires time control / virtual time. When `after` is given,
+        waits strictly for a newer sample (`sequence > after.sequence` and `time >= after.time`) of
+        the same run, peer, `connection_id`, and `incarnation`. `predicate` must return built-in
+        `bool` (`True` or `False`). Returns a frozen, read-only `Sample` with `time_epoch=None`.
+        """
+        if not isinstance(peer, str):
+            raise TypeError(f"peer must be a str, got {type(peer).__name__}")
+        if not peer:
+            raise ValueError("peer name must not be empty")
+        if not callable(predicate):
+            raise TypeError(f"predicate must be callable, got {type(predicate).__name__}")
+        if after is not None:
+            if not isinstance(after, Sample):
+                raise TypeError(f"after must be a Sample or None, got {type(after).__name__}")
+            if after.peer != peer:
+                raise ValueError(f"after sample is for peer {after.peer!r}, expected {peer!r}")
+            if not isinstance(after.run, str) or not after.run:
+                raise ValueError(f"after.run must be a non-empty str, got {after.run!r}")
+            if not isinstance(after.incarnation, str) or not after.incarnation:
+                raise ValueError(f"after.incarnation must be a non-empty str, got {after.incarnation!r}")
+            if isinstance(after.connection_id, bool) or not isinstance(after.connection_id, int) or after.connection_id <= 0:
+                raise ValueError(f"after.connection_id must be a positive int, got {after.connection_id!r}")
+            if isinstance(after.sequence, bool) or not isinstance(after.sequence, int) or after.sequence <= 0:
+                raise ValueError(f"after.sequence must be a positive int, got {after.sequence!r}")
+            if not isinstance(after.time, SimTime) or after.time.ns < 0:
+                raise ValueError(f"after.time must be a non-negative SimTime, got {after.time!r}")
+        budget = _validate_wait_timeout(timeout)
+        deadline = _time_mod.monotonic() + budget
+
+        self._ensure_open()
+        if after is not None and self.run is not None and after.run != self.run:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"wait_until({peer!r}) after sample belongs to run {after.run!r}, "
+                f"but this Control is bound to run {self.run!r}",
+                reason="run-changed",
+            )
+        self._check_release(timeout=_remaining_from_deadline(deadline, label="wait_until"), check_run=True)
+        if after is not None and self.run != after.run:
+            raise ControlError(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"wait_until({peer!r}) after sample belongs to run {after.run!r}, "
+                f"but this Control is bound to run {self.run!r}",
+                reason="run-changed",
+            )
+
+        last: Optional[Sample] = after
+        while True:
+            snap = self._observe_snapshot(
+                [peer],
+                builtin=True,
+                settle=False,
+                stable_stop=False,
+                deadline=deadline,
+                label="wait_until",
+                scope_to_targets=True,
+                require_connection_id=True,
+                readonly=True,
+                check_release=False,
+            )
+            if snap.time.ended:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"wait_until({peer!r}) failed: simulation has ended (run={snap.run!r})",
+                    reason="not-running",
+                )
+            ps = snap.peers.get(peer)
+            if ps is None or not ps.connected:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"wait_until({peer!r}) failed: peer {peer!r} is not connected (run={snap.run!r})",
+                    reason="peer-disconnected",
+                )
+            if ps.connection_id <= 0 or not ps.incarnation:
+                raise ControlError(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"wait_until({peer!r}) failed: missing connection_id or incarnation "
+                    f"(connection_id={ps.connection_id}, incarnation={ps.incarnation!r}, run={snap.run!r})",
+                    reason="missing-id",
+                )
+            if last is not None:
+                if ps.connection_id != last.connection_id:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"wait_until({peer!r}) connection_id mismatch: expected {last.connection_id}, "
+                        f"got {ps.connection_id} (run={snap.run!r})",
+                        reason="connection-changed",
+                    )
+                if ps.incarnation != last.incarnation:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"wait_until({peer!r}) incarnation mismatch: expected {last.incarnation!r}, "
+                        f"got {ps.incarnation!r} (run={snap.run!r})",
+                        reason="incarnation-changed",
+                    )
+
+            vals = ps.values
+            if vals is None:
+                if last is not None:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"wait_until({peer!r}) sample disappeared after sequence={last.sequence} "
+                        f"at {last.time} in same generation (connection_id={ps.connection_id}, run={snap.run!r})",
+                        reason="missing-sample",
+                    )
+            else:
+                if vals.sequence <= 0:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"wait_until({peer!r}) observed non-positive sequence={vals.sequence} "
+                        f"(time={vals.time}, run={snap.run!r})",
+                        reason="invalid-sequence",
+                    )
+                if vals.time.ns < 0:
+                    raise ControlError(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"wait_until({peer!r}) observed negative sample time {vals.time} "
+                        f"(sequence={vals.sequence}, run={snap.run!r})",
+                        reason="invalid-snapshot",
+                    )
+                should_eval = True
+                if last is not None:
+                    if vals.sequence == last.sequence and vals.time == last.time:
+                        should_eval = False
+                    elif vals.sequence < last.sequence:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"wait_until({peer!r}) sequence regressed from {last.sequence} to {vals.sequence} "
+                            f"(last_time={last.time}, time={vals.time}, run={snap.run!r})",
+                            reason="regression",
+                        )
+                    elif vals.sequence == last.sequence and vals.time != last.time:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"wait_until({peer!r}) sample time changed from {last.time} to {vals.time} "
+                            f"without sequence advancing (sequence={vals.sequence}, run={snap.run!r})",
+                            reason="regression",
+                        )
+                    elif vals.time < last.time:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"wait_until({peer!r}) sample time regressed from {last.time} to {vals.time} "
+                            f"(last_sequence={last.sequence}, sequence={vals.sequence}, run={snap.run!r})",
+                            reason="regression",
+                        )
+
+                if should_eval:
+                    if not snap.run:
+                        raise ControlError(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"wait_until({peer!r}) missing bound run ID",
+                            reason="run-missing",
+                        )
+                    cand = Sample(
+                        run=snap.run,
+                        peer=peer,
+                        incarnation=ps.incarnation,
+                        connection_id=ps.connection_id,
+                        sequence=vals.sequence,
+                        time=vals.time,
+                        values=vals.values,
+                        time_epoch=None,
+                    )
+                    self._prepare_rpc(deadline=deadline, label="wait_until", check_peers=(peer,))
+                    matched = _eval_bool_predicate(predicate, cand.values)
+                    self._prepare_rpc(deadline=deadline, label="wait_until", check_peers=(peer,))
+                    if matched:
+                        return cand
+                    last = cand
+
+            rem = self._prepare_rpc(deadline=deadline, label="wait_until", check_peers=(peer,))
+            assert rem is not None
+            sleep_s = rem if rem <= 0.010 + 1e-9 else 0.010
+            _time_mod.sleep(sleep_s)
+            rem_after = self._prepare_rpc(deadline=deadline, label="wait_until", check_peers=(peer,))
+            if sleep_s == rem and rem_after is not None and rem_after <= 1e-9:
+                raise ControlError(grpc.StatusCode.DEADLINE_EXCEEDED, "wait_until timed out")
 
     def forget_peer(self, peer: str) -> None:
         """Removes a disconnected peer from the server (its open operations become "unknown")."""

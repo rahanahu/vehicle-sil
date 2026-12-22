@@ -259,7 +259,7 @@ class ServeUnitTest(unittest.TestCase):
             "Timeline", "TimelineError", "decode_j1939_id", "diff_timelines",
             "SimTime", "ms", "ns", "s",
             "check_config", "CheckResult",
-            "StepUntilResult", "WriteError",
+            "Sample", "StepUntilResult", "WriteError",
         } <= set(pkg.__all__))
         self.assertTrue(issubclass(ServeError, LaunchError))
 

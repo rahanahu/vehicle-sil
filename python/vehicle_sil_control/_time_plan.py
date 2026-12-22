@@ -676,3 +676,92 @@ def verify_passive_paused(state: TimeStateLike) -> Optional[str]:
     if state.now.ns < 0:
         return f"WaitPaused returned negative simulation time {state.now}"
     return None
+
+
+def plan_step_until_step(
+    start: TimeStateLike,
+    step: SimTime,
+    *,
+    end_ns: int,
+) -> Optional[tuple[int, TimePlan]]:
+    """Plan the next `Step(duration_ns)` for `Control.step_until()` within `[start.now, end_ns]`.
+
+    Returns `None` when remaining budget is `< 1` controller grid unit (0-step or final non-match),
+    or `(duration_ns, plan)` where `duration_ns` is unrounded `min(step.ns, cap)` and `plan` is
+    verified against non-ms grid mismatch and signed int64 overflow/saturation before sending `Step`.
+    """
+    remaining = end_ns - start.now.ns
+    if remaining <= 0:
+        return None
+    grid_ns = _require_grid_ns(start, op_label="step_until()")
+    cap = (remaining // grid_ns) * grid_ns
+    if cap <= 0:
+        return None
+    if has_future_pause_target(start):
+        raise TimePlanError(
+            "future-pause",
+            f"step_until() refused: a future pause target is already scheduled at {start.pause_target}; "
+            "clear it explicitly before stepping",
+        )
+    duration_ns = min(step.ns, cap)
+    plan = plan_step(start, SimTime(duration_ns), composite=False)
+    pure_delta_ns = ceil_to_grid(duration_ns, grid_ns)
+    a5_delta_ns = ceil_to_grid(ceil_ms(duration_ns) * NS_PER_MS, grid_ns)
+    if a5_delta_ns != pure_delta_ns:
+        raise TimePlanError(
+            "unsupported-grid",
+            f"step_until() cannot step {SimTime(duration_ns)} on non-millisecond controller grid "
+            f"{SimTime(grid_ns)} (whole-ms step rounds to {SimTime(a5_delta_ns)}, pure grid is {SimTime(pure_delta_ns)})",
+        )
+    from_ns = 0 if is_initial_hold(start) else start.now.ns
+    raw_target_ns = from_ns + a5_delta_ns
+    if a5_delta_ns > INT64_MAX or raw_target_ns > INT64_MAX or plan.target_ns != raw_target_ns:
+        raise TimePlanError(
+            "out-of-range",
+            f"step_until() target time overflows signed 64-bit nanoseconds "
+            f"(from={SimTime(from_ns)}, delta={SimTime(a5_delta_ns)})",
+        )
+    if not (from_ns < raw_target_ns <= end_ns):
+        raise TimePlanError(
+            "out-of-range",
+            f"step_until() planned target {SimTime(raw_target_ns)} is outside valid budget "
+            f"({SimTime(from_ns)}, {SimTime(end_ns)}]",
+        )
+    return duration_ns, plan
+
+
+def verify_post_step_snapshot_time(
+    stopped: TimeStateLike,
+    observed: TimeStateLike,
+) -> Optional[str]:
+    """Verify that post-step `GetSnapshot.time` matches the `WaitPaused`-verified `stopped` state.
+
+    Permits speed-only changes; rejects any change to `available`, `ended`, `holding`, `running`,
+    `paused`, `now`, `time_epoch`, `time_step`, or residual `pause_target`.
+    """
+    if not observed.available:
+        return "GetSnapshot returned unavailable TimeState after verified stop"
+    if observed.ended:
+        return "simulation ended between WaitPaused and GetSnapshot"
+    if observed.holding:
+        return "simulation returned to initial hold between WaitPaused and GetSnapshot"
+    if not is_settled_paused(observed):
+        return (
+            f"simulation is no longer in a settled paused state at GetSnapshot "
+            f"(running={observed.running}, paused={observed.paused}, holding={observed.holding})"
+        )
+    if observed.now.ns != stopped.now.ns:
+        return f"stop time changed from {stopped.now} to {observed.now} between WaitPaused and GetSnapshot"
+    if observed.time_epoch != stopped.time_epoch:
+        return (
+            f"time_epoch changed from {stopped.time_epoch} to {observed.time_epoch} "
+            "between WaitPaused and GetSnapshot"
+        )
+    if observed.time_step != stopped.time_step:
+        return (
+            f"controller time_step changed from {stopped.time_step} to {observed.time_step} "
+            "between WaitPaused and GetSnapshot"
+        )
+    if observed.pause_target is not None:
+        return f"unexpected pause_target {observed.pause_target} appeared between WaitPaused and GetSnapshot"
+    return None

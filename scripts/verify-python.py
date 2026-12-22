@@ -322,7 +322,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             s.run([python, "-c",
                    "import test_python_client, test_launcher, test_guide_operate_signals, test_serve_unit, "
                    "test_serve_client, test_startup_preparation_unit, test_control_observation_unit, "
-                   "test_control_a5_unit, test_cli_a5_unit, "
+                   "test_control_a5_unit, test_control_a6_unit, test_cli_a5_unit, "
                    "test_timeline_unit, test_timeline_diff_evidence_unit, "
                    "test_sim_time_unit, test_cli_live_can_unit"],
                   cwd=ROOT / "tests" / "control_server"),
@@ -331,6 +331,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             s.run([python, "-m", "unittest", "-v", "test_startup_preparation_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_control_observation_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_control_a5_unit"], cwd=ROOT / "tests" / "control_server"),
+            s.run([python, "-m", "unittest", "-v", "test_control_a6_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_cli_a5_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-m", "unittest", "-v", "test_timeline_unit"], cwd=ROOT / "tests" / "control_server"),
             s.run([python, "-S", "-m", "unittest", "-v", "test_timeline_diff_evidence_unit"],
