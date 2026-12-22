@@ -2853,3 +2853,253 @@ TEST_CASE(event_stream_open_run_emits_start_paused_boolean)
     CHECK(lines[2] == R"({"event":"run_start","seq":2,"t_ms":7,"run":"inst-2","id":null,"start_paused":false})");
     CHECK(lines[4] == R"({"event":"run_start","seq":4,"t_ms":7,"run":"inst-3","id":3,"start_paused":false})");
 }
+
+TEST_CASE(command_parser_rejects_duplicate_keys_and_preserves_siblings)
+{
+    // 1. Duplicate "command" (both orders, identical value, JSON escape collision, mixed scalar type):
+    //    always rejected with invalid-command and empty command name so no ambiguous command executes.
+    for (const char* line : {
+             R"({"command":"stop","command":"pause","id":11})",
+             R"({"command":"pause","command":"stop","id":11})",
+             R"({"command":"stop","command":"stop","id":11})",
+             R"({"com\u006dand":"stop","command":"pause","id":11})",
+             R"({"command":"stop","com\u006dand":"pause","id":11})",
+             R"({"command":"stop","command":123,"id":11})",
+             R"({"command":123,"command":"stop","id":11})",
+         })
+    {
+        const auto single = parse_command(line);
+        CHECK(single.has_value());
+        CHECK(!single->accepted);
+        CHECK(!single->is_stop());
+        CHECK(!single->is_time());
+        CHECK(!single->name.has_value());
+        CHECK(single->id == std::optional<std::int64_t>(11));
+        CHECK(single->reason == runner::reason::kInvalidCommand);
+        CHECK(single->message.find("duplicate key \"command\"") != std::string::npos);
+
+        const auto srv = parse_serve_command(line);
+        CHECK(srv.has_value());
+        CHECK(!srv->command.accepted);
+        CHECK(!srv->command.name.has_value());
+        CHECK(srv->command.id == std::optional<std::int64_t>(11));
+        CHECK(srv->command.reason == runner::reason::kInvalidCommand);
+    }
+
+    // Correlation when "command" is duplicated alongside unique vs duplicated "run" / "id".
+    {
+        const auto unique_meta =
+            parse_serve_command(R"({"command":"stop","command":"pause","run":"r-1","id":12})");
+        CHECK(unique_meta.has_value() && !unique_meta->command.accepted);
+        CHECK(!unique_meta->command.name.has_value());
+        CHECK(unique_meta->run == std::optional<std::string>("r-1"));
+        CHECK(unique_meta->command.id == std::optional<std::int64_t>(12));
+        CHECK(unique_meta->command.reason == runner::reason::kInvalidCommand);
+
+        const auto dup_run =
+            parse_serve_command(R"({"command":"stop","command":"pause","run":"r-1","run":"r-2","id":13})");
+        CHECK(dup_run.has_value() && !dup_run->command.accepted);
+        CHECK(!dup_run->command.name.has_value());
+        CHECK(!dup_run->run.has_value());
+        CHECK(dup_run->command.id == std::optional<std::int64_t>(13));
+
+        const auto dup_id =
+            parse_serve_command(R"({"command":"stop","command":"pause","run":"r-1","id":14,"id":15})");
+        CHECK(dup_id.has_value() && !dup_id->command.accepted);
+        CHECK(!dup_id->command.name.has_value());
+        CHECK(dup_id->run == std::optional<std::string>("r-1"));
+        CHECK(!dup_id->command.id.has_value());
+    }
+
+    // 2. Duplicate force, run, ms, id (both orders, identical values, JSON escape collisions).
+    for (const char* line : {
+             R"({"command":"stop","run":"r-1","force":true,"force":false,"id":20})",
+             R"({"command":"stop","run":"r-1","force":false,"force":true,"id":20})",
+             R"({"command":"stop","run":"r-1","force":false,"force":false,"id":20})",
+             R"({"command":"stop","run":"r-1","\u0066orce":true,"force":false,"id":20})",
+             R"({"command":"stop","run":"r-1","force":false,"\u0066orce":true,"id":20})",
+         })
+    {
+        const auto srv = parse_serve_command(line);
+        CHECK(srv.has_value() && !srv->command.accepted && !srv->command.is_stop());
+        CHECK(srv->command.name == std::optional<std::string>("stop"));
+        CHECK(srv->run == std::optional<std::string>("r-1"));
+        CHECK(srv->command.id == std::optional<std::int64_t>(20));
+        CHECK(srv->command.reason == runner::reason::kInvalidArgument);
+        CHECK(srv->command.message.find("duplicate key \"force\"") != std::string::npos);
+    }
+
+    for (const char* line : {
+             R"({"command":"stop","run":"r-1","run":"r-2","force":false,"id":21})",
+             R"({"command":"stop","run":"r-2","run":"r-1","force":false,"id":21})",
+             R"({"command":"stop","run":"r-1","run":"r-1","force":false,"id":21})",
+             R"({"command":"stop","r\u0075n":"r-1","run":"r-2","force":false,"id":21})",
+         })
+    {
+        const auto srv = parse_serve_command(line);
+        CHECK(srv.has_value() && !srv->command.accepted && !srv->command.is_stop());
+        CHECK(srv->command.name == std::optional<std::string>("stop"));
+        CHECK(!srv->run.has_value()); // ambiguous run must not be echoed
+        CHECK(srv->command.id == std::optional<std::int64_t>(21));
+        CHECK(srv->command.reason == runner::reason::kInvalidArgument);
+        CHECK(srv->command.message.find("duplicate key \"run\"") != std::string::npos);
+    }
+
+    for (const char* line : {
+             R"({"command":"step","ms":10,"ms":50,"id":22})",
+             R"({"command":"step","ms":50,"ms":10,"id":22})",
+             R"({"command":"step","ms":10,"ms":10,"id":22})",
+             R"({"command":"step","m\u0073":10,"ms":50,"id":22})",
+         })
+    {
+        const auto single = parse_command(line);
+        CHECK(single.has_value() && !single->accepted && !single->is_time());
+        CHECK(single->name == std::optional<std::string>("step"));
+        CHECK(single->id == std::optional<std::int64_t>(22));
+        CHECK(single->reason == runner::reason::kInvalidArgument);
+        CHECK(single->message.find("duplicate key \"ms\"") != std::string::npos);
+
+        const auto srv = parse_serve_command(line);
+        CHECK(srv.has_value() && !srv->command.accepted && !srv->command.is_time());
+        CHECK(srv->command.reason == runner::reason::kInvalidArgument);
+    }
+
+    for (const char* line : {
+             R"({"command":"pause","run":"r-1","id":1,"id":2})",
+             R"({"command":"pause","run":"r-1","id":2,"id":1})",
+             R"({"command":"pause","run":"r-1","id":1,"id":1})",
+             R"({"command":"pause","run":"r-1","\u0069d":1,"id":2})",
+         })
+    {
+        const auto srv = parse_serve_command(line);
+        CHECK(srv.has_value() && !srv->command.accepted);
+        CHECK(srv->command.name == std::optional<std::string>("pause"));
+        CHECK(srv->run == std::optional<std::string>("r-1"));
+        CHECK(!srv->command.id.has_value()); // ambiguous id must not be echoed
+        CHECK(srv->command.reason == runner::reason::kInvalidArgument);
+        CHECK(srv->command.message.find("duplicate key \"id\"") != std::string::npos);
+    }
+
+    // 3. Duplicate keys in nested objects (intent, intent.params, intent.faults[0], run_scenario.params/cli_params,
+    //    and empty-string keys).
+    for (const char* line : {
+             R"({"command":"run","id":30,"intent":{"start_paused":true,"start_paused":false}})",
+             R"({"command":"run","id":30,"intent":{"start_paused":false,"start_paused":true}})",
+             R"({"command":"run","id":30,"intent":{"start_paused":true,"start_paused":true}})",
+             R"({"command":"run","id":30,"intent":{"\u0073tart_paused":true,"start_paused":false}})",
+             R"({"command":"run","id":30,"intent":{"params":{"rpm":1000,"rpm":2000}}})",
+             R"({"command":"run","id":30,"intent":{"cli_params":{"\u0072pm":"1000","rpm":"2000"}}})",
+             R"({"command":"run","id":30,"intent":{"faults":[{"network":"CAN1","network":"CAN2"}]}})",
+             R"({"command":"run_scenario","id":30,"scenario":"a.yaml","params":{"rpm":1000,"rpm":2000}})",
+             R"({"command":"run_scenario","id":30,"scenario":"a.yaml","cli_params":{"rpm":"1000","rpm":"1000"}})",
+             R"({"command":"stop","id":30,"":1,"":2})",
+         })
+    {
+        const auto srv = parse_serve_command(line);
+        CHECK(srv.has_value() && !srv->command.accepted);
+        CHECK(srv->command.id == std::optional<std::int64_t>(30));
+        CHECK(srv->command.reason == runner::reason::kInvalidArgument);
+        CHECK(srv->command.message.find("duplicate key") != std::string::npos);
+    }
+
+    // 3b. UTF-16 surrogate-pair key collisions (U+1F600, U+10000, U+10FFFF) in both orders, top-level,
+    //     nested intent, and nested arrays; lone surrogates stay safe; long multi-byte UTF-8 keys and long
+    //     unknown command names are bounded cleanly on UTF-8 boundaries.
+    for (const std::string& line : {
+             std::string(R"({"command":"stop","id":31,"\ud83d\ude00":1,")") + "\xF0\x9F\x98\x80" + R"(":2})",
+             std::string(R"({"command":"stop","id":31,")") + "\xF0\x9F\x98\x80" + R"(":1,"\uD83D\uDE00":2})",
+             std::string(R"({"command":"run","id":31,"intent":{"\ud83d\ude00":1,")") + "\xF0\x9F\x98\x80" + R"(":2}})",
+             std::string(R"({"command":"run","id":31,"intent":{"a":[{"\ud800\udc00":1,")") + "\xF0\x90\x80\x80" + R"(":2}]}})",
+             std::string(R"({"command":"run","id":31,"intent":{"\udbff\udfff":1,")") + "\xF4\x8F\xBF\xBF" + R"(":2}})",
+             std::string(R"({"command":"stop","id":31,"\ud83d\ude00":1,"\uD83D\uDE00":2})"),
+             std::string(R"({"command":"stop","id":31,"\ud83d":1,"\ud83d":2})"),
+         })
+    {
+        const auto srv = parse_serve_command(line);
+        CHECK(srv.has_value() && !srv->command.accepted);
+        CHECK(srv->command.id == std::optional<std::int64_t>(31));
+        CHECK(srv->command.reason == runner::reason::kInvalidArgument);
+        CHECK(srv->command.message.find("duplicate key") != std::string::npos);
+        // Normalized diagnostic for U+1F600 must carry valid UTF-8, not raw CESU-8.
+        if (line.find("d83d") != std::string::npos && line.find("de00") != std::string::npos)
+        {
+            CHECK(srv->command.message.find("\xF0\x9F\x98\x80") != std::string::npos);
+        }
+    }
+    {
+        // Multi-byte UTF-8 key truncation must not split a 3-byte UTF-8 character, and long unknown command
+        // names are bounded in duplicate-key messages.
+        std::string multibyte;
+        for (int i = 0; i < 25; ++i)
+        {
+            multibyte += "\xE3\x81\x82"; // "あ" (3 bytes x 25 = 75 bytes)
+        }
+        const std::string long_cmd(200, 'c');
+        const std::string line =
+            R"({"command":")" + long_cmd + R"(","id":32,")" + multibyte + R"(":1,")" + multibyte + R"(":2})";
+        const auto srv = parse_serve_command(line);
+        CHECK(srv.has_value() && !srv->command.accepted);
+        CHECK(srv->command.reason == runner::reason::kInvalidArgument);
+        CHECK(srv->command.message.size() < 200);
+        CHECK(vehicle_sil::detail::is_utf8(srv->command.message));
+    }
+
+    // 4. Sibling objects with identical key names remain valid.
+    {
+        const auto run_sib = parse_serve_command(
+            R"({"command":"run","id":40,"intent":{"params":{"rpm":1000,"mode":"a"},"cli_params":{"rpm":"2000","mode":"b"},"faults":[{"network":"CAN1","participant":"Engine","direction":"tx","from_ms":0,"until_ms":10},{"network":"CAN1","participant":"Engine","direction":"rx","from_ms":20,"until_ms":30}]}})");
+        CHECK(run_sib.has_value() && run_sib->command.accepted && run_sib->intent_json.has_value());
+        CHECK(run_sib->command.id == std::optional<std::int64_t>(40));
+
+        const auto dyn_sib = parse_command(
+            R"({"command":"run_scenario","id":41,"scenario":"a.yaml","params":{"rpm":1000},"cli_params":{"rpm":"2000"}})");
+        CHECK(dyn_sib.has_value() && dyn_sib->accepted && dyn_sib->id == std::optional<std::int64_t>(41));
+    }
+
+    // 5. Side effects through TimeCommands (single-run): rejected duplicate commands cause 0 stops / 0 advances,
+    //    and the immediately following valid command executes once.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = TimeControlOptions{.step = std::chrono::milliseconds(10)};
+        SimulationController controller(options);
+
+        TimeCommands commands(true);
+        commands.set_time_lock({});
+        vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
+        int stop_calls = 0;
+
+        for (const char* bad : {
+                 R"({"command":"stop","command":"pause","id":50})",
+                 R"({"command":"stop","command":"stop","id":51})",
+                 R"({"command":"run_until","at_ms":20,"at_ms":40,"id":52})",
+                 R"({"command":"run_until","at_ms":40,"at_ms":20,"id":53})",
+                 R"({"command":"run_until","at_ms":20,"at_ms":20,"id":54})",
+                 R"({"command":"step","ms":10,"ms":50,"id":55})",
+             })
+        {
+            const Command parsed = *parse_command(bad);
+            CHECK(!parsed.accepted);
+            const Command applied = commands.apply(parsed, "stdin", [&] { ++stop_calls; });
+            CHECK(!applied.accepted);
+        }
+        CHECK_EQ(stop_calls, 0);
+        CHECK_EQ(commands.time_epoch(), std::uint64_t{0});
+        CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{}));
+
+        // Immediately following valid run_until executes once.
+        const Command ok_until = commands.apply(*parse_command(R"({"command":"run_until","at_ms":20,"id":56})"), "stdin");
+        CHECK(ok_until.accepted);
+        CHECK_EQ(commands.time_epoch(), std::uint64_t{1});
+        CHECK(controller.time_state().pause_target == std::optional<SimTime>(SimTime{} + std::chrono::milliseconds(20)));
+
+        // Immediately following valid stop executes once.
+        const Command ok_stop =
+            commands.apply(*parse_command(R"({"command":"stop","id":57})"), "stdin", [&] { ++stop_calls; });
+        CHECK(ok_stop.accepted);
+        CHECK_EQ(stop_calls, 1);
+        commands.detach();
+    }
+}

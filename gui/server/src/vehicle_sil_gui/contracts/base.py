@@ -95,10 +95,33 @@ def parse_strict_json(raw: str | bytes) -> Any:
 
 
 def parse_json_object(raw: str | bytes, *, allow_non_finite: bool = False) -> dict[str, Any]:
-    """Parses a JSON object, raising ValueError on malformed JSON, deep nesting, or non-object root."""
+    """Parses a JSON object, raising ValueError on malformed JSON, duplicate keys, deep nesting, or non-object root."""
+    duplicate_key: str | None = None
+
+    def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate_key
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                duplicate_key = key
+                raise ValueError("duplicate key")
+            out[key] = value
+        return out
+
     try:
-        data = json.loads(raw) if allow_non_finite else parse_strict_json(raw)
+        if allow_non_finite:
+            data = json.loads(raw, object_pairs_hook=_unique_object)
+        else:
+            data = json.loads(
+                raw,
+                parse_constant=no_json_constant,
+                parse_float=finite_json_float,
+                object_pairs_hook=_unique_object,
+            )
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        if duplicate_key is not None:
+            shown = duplicate_key if len(duplicate_key) <= 64 else f"{duplicate_key[:64]}..."
+            raise ValueError(f"the body has duplicate JSON key {shown!r}") from exc
         raise ValueError("the body is not JSON") from exc
     if not isinstance(data, dict):
         raise ValueError("the body must be a JSON object")

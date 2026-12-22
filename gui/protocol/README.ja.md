@@ -73,7 +73,7 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 
 - `--no-auth` で起動したときを除き、`Authorization: Bearer <token>` が必要です（token は、サーバーが表示した URL の `#token=` の後ろ）。
 - `Host` は `127.0.0.1:<port>`（開発のときは `--dev-origin` のホストも）だけを受け付けます。
-- `POST` は `Origin` がサーバー自身（開発のときは `--dev-origin`）のものだけを受け付けます。本文があれば `Content-Type: application/json` が必要です。
+- `POST` は `Origin` がサーバー自身（開発のときは `--dev-origin`）のものだけを受け付けます。本文があれば `Content-Type: application/json` が必要で、同一 JSON オブジェクト内の重複キー（JSON エスケープの復号後や `writes` など入れ子オブジェクト内を含む）は操作前に 400 `invalid-json` で拒否します（別の兄弟オブジェクト間の同名キーは許可されます）。
 - レスポンスは JSON で、失敗は `{"error": {"code", "message", "detail"}}` です。`code` はプログラムが読む名前で、下の「エラーの `code`」の表にあります。`message` は人向けの英語の 1 文で、直し方を含みます。
 
 ### エンドポイント
@@ -256,7 +256,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 | HTTP | `code` | いつ |
 |---|---|---|
-| 400 | `invalid-json` | 本文が JSON のオブジェクトでない |
+| 400 | `invalid-json` | 本文が有効な JSON のオブジェクトでない、または同一 JSON オブジェクト内に重複キーがある |
 | 400 | `invalid-field` | フィールドの型か範囲が違う、または `api/check` か `api/run` の本文に、そのリクエストが受けないフィールドがある（対象は表の下） |
 | 400 | `invalid-path` | `file` が root からの相対パスの文字列でない（空、長すぎる、`\`、NUL、`:`、対のないサロゲート） |
 | 400 | `outside-root` | 絶対パス、`..`、root の外へのシンボリックリンク |

@@ -347,9 +347,9 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `future-pause` | 一時停止中に未来の一時停止予約（`pause_target > now`）がある状態で `step`（`if_time_epoch` の有無、標準入力・Control Server を問わず）を送りました。仮想時刻・既存の予約・`time_epoch` は変更されません（`if_time_epoch` が古い場合は `epoch-mismatch`、実際に一時停止していない場合は `not-paused` が優先されます） |
 | `missing-argument` | クライアントの `run_until` に時刻がありません（標準入力では `invalid-argument`） |
 | `not-a-time-command` | 時間のコマンドの名前ではありません |
-| `invalid-command` | コマンドでない標準入力の行: JSON のオブジェクトでない、`command` がない、64 KiB を超える |
+| `invalid-command` | コマンドでない標準入力の行: JSON のオブジェクトでない、`command` がない、`command` キーが重複している、64 KiB を超える |
 | `unknown-command` | 標準入力が受け付けない名前のコマンド |
-| `invalid-argument` | 標準入力の行の引数か `id` がない、形が違う、範囲の外 |
+| `invalid-argument` | 標準入力の行の引数か `id` がない、形が違う、範囲の外、または JSON オブジェクト内に重複キーがある |
 | `unknown-source` | ランチャーは書きません: ランチャーのライブラリが、知らない入口からのコマンドを断るときのコードです |
 
 ### 注意のコード
@@ -668,10 +668,10 @@ participant の `log` の終わりの側には、保証がありません。part
 | `run_scenario` | `"scenario"` と `"yaml"` は排他（どちらか非空文字列が必須）です。`"files_beside"` は `template:` / `points:` の相対パス基準ディレクトリを上書きします（相対パスなら設定ファイルのディレクトリ基準）。`"cli_params"`（`{ "<name>": "<string>" }`）は `--param` の規則で解釈され、`"params"` を上書きし、さらに実行単位の `intent.params` / `--param` と設定既定値を上書きします。 |
 | `run_scenario` | 完了時（成功・失敗・タイムアウト）に `scenario_result`（`scenario.start_ms` を含む）を出し、`state.scenario` を `false` に戻して `allowed.write` を解放し、シミュレーションは自由実行を続けます。実行中の動的シナリオをキャンセルするコマンドはありません（`stop` は実行全体を止めます）。 |
 | EOF | すでに止める要求（`stop`、シグナル、閉じた標準出力）を受けていれば、何もしません（2 回目に数えません。`command` のイベントも書きません）。 |
-| それ以外 | JSON のオブジェクトでない、`command` がない、知らないコマンド、そのコマンドにないキー、`id` が 0 以上 2^53 以下の整数でない、64 KiB を超える行がこれに当たります。 |
+| それ以外 | JSON のオブジェクトでない、`command` がない、知らないコマンド、そのコマンドにないキー、同一 JSON オブジェクト内に重複キーがある（JSON エスケープの復号後や入れ子オブジェクト内を含む）、`id` が 0 以上 2^53 以下の整数でない、64 KiB を超える行がこれに当たります。 |
 | それ以外 | `serve [--once]` なら `command` のイベント（`accepted: false`、`message`、`reason`）を、`run --stdin-commands` なら標準エラーに 1 行を書きます。 |
 
-オブジェクトの知らないキーは `invalid-argument` で拒否します（`step`・`run_until` 以外に付けた `if_time_epoch`、`pause` に付けた `at_ms`（時刻で止めるには `run_until` を使います）や、`run --stdin-commands` に書いた `serve` 専用の `"run"`・`"force"` を含みます）。`run --stdin-commands` ではイベントストリームなしでコマンドを受け付けて実行します。
+オブジェクトの知らないキーは `invalid-argument` で拒否します（`step`・`run_until` 以外に付けた `if_time_epoch`、`pause` に付けた `at_ms`（時刻で止めるには `run_until` を使います）や、`run --stdin-commands` に書いた `serve` 専用の `"run"`・`"force"` を含みます）。同一 JSON オブジェクト内の重複キー（JSON エスケープの復号後や `intent`・`params`・`cli_params` など入れ子オブジェクト内を含む）も操作前に拒否します（`command` キーの重複は `invalid-command`、それ以外は `invalid-argument`。別の兄弟オブジェクト間での同名キーは引き続き許可されます）。`run --stdin-commands` ではイベントストリームなしでコマンドを受け付けて実行します。
 
 ### 時間のコマンドを受け付ける条件
 
@@ -973,7 +973,7 @@ participant の `log` の終わりの側には、保証がありません。part
 - `prepare`: 束縛中の `<file>` を `--file-only` 相当で検証し（任意の `"variant"` 文字列と `"disable"`、`"enable"`、`"manual"` 配列を指定可能）、`status`、`metadata`（`file_sha256` を含む）、`findings` を含む `prepare` イベントを返します。実行中や終了処理中は `"busy"`、`"launcher-ending"`、`"contaminated"` で拒否（`accepted: false`）します。
 - `status`: 現在のランチャーおよび実行中 Run の状態（待機中の `run_state` は `null`）を `status` イベントで返します。
 - `run`: 待機中なら実行を開始します。`"request"`（要求 JSON ファイルのパス）と `"intent"`（64 KiB の行上限以内のインライン実行要求 JSON オブジェクト。`"vehicle_sil_run_request"` は任意で、`"case"` や `"after_scenario"`、`"allow_scenarios"`、さらに `--param` 相当の解釈・優先順位で読まれるインライン専用の `"cli_params": { "<name>": "<value>" }` など各フィールドを指定可能）は排他です。`"timeline"`（タイムライン JSON の出力先パス）と `"id"` は任意です。`"record_can": true` は `"timeline"` なしでもライブ CAN イベント（`can_status`、`can_batch`、`can_dropped`）を出力し（C++ CAN リングバッファの容量を指定する省略可能な `"can_max_bytes"`（`65536..4294967296`、既定 `67108864`）も指定可能）、タイムライン専用の記録設定（`"record"`、`"record_after_fail_ms"`、`"record_events"`）を `"timeline"` なしで指定した場合は即座にエラーにはせず注記 `request-record-unused` を出します。実行中または検証中は `"busy"`、終了処理中は `"launcher-ending"`、汚染後は `"contaminated"`、設定ファイル未指定時は `"not-prepared"`、`cold_only` 時は適格性チェックの理由コードで拒否します。
-- `stop`、`pause`、`resume`、`step`、`run_until`、`speed`、`run_scenario`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。どのコマンドでも知らないキー（`run`・`prepare`・`status` の `"run"` や `prepare` の `"config"` を含む）は `"invalid-argument"` で拒否します。
+- `stop`、`pause`、`resume`、`step`、`run_until`、`speed`、`run_scenario`: 複数回実行の `serve` では `"run": "<Run ID>"` が必須です（欄がなければ `"run-required"`、現在の実行と異なれば `"run-changed"` と `"asked_run"` で拒否）。`serve --once` では `"run"` を省略できます。`stop` では任意の真偽値 `"force"` で冪等な通常停止（`false`、停止要求 1 回）か即時強制停止（`true`、2 回へ引き上げ）を指定します。どのコマンドでも知らないキー（`run`・`prepare`・`status` の `"run"` や `prepare` の `"config"` を含む）は `"invalid-argument"` で拒否します。同一 JSON オブジェクト内の重複キー（JSON エスケープの復号後や `"intent"` など入れ子オブジェクト内を含む）も操作前に拒否します（`"command"` の重複は `"invalid-command"`、それ以外は `"invalid-argument"`。曖昧な重複 `"run"`・`"id"` はそのまま返さず、別の兄弟オブジェクト間の同名キーは許可されます）。
 - 標準入力の閉鎖（EOF）はランチャー終了を意味します（待機中なら終了コード 0、実行中ならその実行を止めて終了コード 130）。中断されないまま実行が汚染状態になったときは `"launcher_ends": true` を出して終了コード 6 でランチャーを終わります（その後に EOF が続いても 0 で上書きされません）。
 
 ## スタンドアロン CAN モニター（`monitor --json`）
