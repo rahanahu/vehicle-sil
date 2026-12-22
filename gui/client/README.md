@@ -173,8 +173,10 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
 Check the run result and each required observation separately. `row.ok` reports whether the run succeeded, not whether every expected variable value was observed. `0` and `false` are valid observed values, whereas `null`, `undefined`, and missing keys indicate missing observations. Checking whether an observed value meets pass/fail criteria is also separate.
 
 ```ts
+import type { SweepCaseResult } from '@vehicle-sil/gui-client';
+
 // Check the run result and each required observation separately.
-function readObserved(row: SweepCaseResult, required: readonly string[]) {
+export function readObserved(row: SweepCaseResult, required: readonly string[]) {
   if (!row.ok) throw row.error ?? new Error('Run failed');
   for (const key of required) {
     if (!Object.hasOwn(row.values, key) || row.values[key] == null) {

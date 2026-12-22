@@ -173,8 +173,10 @@ try {
 Run 成功と必要な観測の取得を別々に確認する。`row.ok` が示すのは実行そのものの成否であり、期待した各変数の観測が揃ったことではありません。`0` と `false` は有効な観測値である一方、`null`・`undefined`・キー欠落は欠測です。観測値が合否基準を満たすかどうかの確認も別に行ってください。
 
 ```ts
+import type { SweepCaseResult } from '@vehicle-sil/gui-client';
+
 // Run 成功と必要な観測の取得を別々に確認する。
-function readObserved(row: SweepCaseResult, required: readonly string[]) {
+export function readObserved(row: SweepCaseResult, required: readonly string[]) {
   if (!row.ok) throw row.error ?? new Error('Run 失敗');
   for (const key of required) {
     if (!Object.hasOwn(row.values, key) || row.values[key] == null) {
