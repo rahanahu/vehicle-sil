@@ -1,3 +1,16 @@
+# Stdlib-only unit tests for the C2 launch_control examples (python -S safe, zero gRPC needed;
+# runs even when VEHICLE_SIL_BUILD_CONTROL_SERVER is OFF).
+vehicle_sil_find_python(_c2_examples_python)
+if(_c2_examples_python)
+  _vehicle_sil_scaled_ctest_timeout(_c2_examples_unit_timeout 60)
+  add_test(NAME control_server.c2_examples_unit
+           COMMAND "${_c2_examples_python}" -S -m unittest -v test_c2_examples
+           WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(control_server.c2_examples_unit PROPERTIES
+    LABELS "unit;control;control_server;python;examples" TIMEOUT ${_c2_examples_unit_timeout}
+    ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/python")
+endif()
+
 # The control server of vehicle_sil_launch run --control (libs/control_grpc, gRPC). Added only with
 # VEHICLE_SIL_BUILD_CONTROL_SERVER.
 if(NOT VEHICLE_SIL_BUILD_CONTROL_SERVER)
@@ -172,6 +185,25 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
     set_tests_properties(control_server.serve_client PROPERTIES
       LABELS "control;control_server;python;launch;integration" TIMEOUT ${_control_launcher_timeout} ${_vehicle_sil_tsan_processors} COST 12
       ENVIRONMENT "${_serve_client_env}")
+    _vehicle_sil_scaled_ctest_timeout(_control_c2_integration_timeout 420)
+    set(_c2_integration_env
+        "PYTHONPATH=${PROJECT_SOURCE_DIR}/python"
+        "VEHICLE_SIL_CONTROL_STUBS=${_stubs}"
+        "VEHICLE_SIL_LAUNCH_EXE=$<TARGET_FILE:vehicle_sil_launch>"
+        "VEHICLE_SIL_EXAMPLE_DIR=${_example_dir}"
+        "VEHICLE_SIL_RUN_TEST_ECU=$<TARGET_FILE:vehicle_sil_launch_test_ecu>"
+        "VEHICLE_SIL_REPOSITORY=${PROJECT_SOURCE_DIR}"
+        "VEHICLE_SIL_LAUNCH_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/c2_integration_scratch"
+        "VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT=${VEHICLE_SIL_TEST_TIMEOUT_SCALE_DEFAULT}")
+    if("${VEHICLE_SIL_SANITIZERS}" STREQUAL "")
+      list(APPEND _c2_integration_env "VEHICLE_SIL_CAN_LOG_LIB=$<TARGET_FILE:vehicle_sil_can_log_c>")
+    endif()
+    add_test(NAME control_server.c2_integration
+             COMMAND "${_control_python}" -m unittest -v test_c2_integration
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(control_server.c2_integration PROPERTIES
+      LABELS "control;control_server;python;launch;integration;examples" TIMEOUT ${_control_c2_integration_timeout} ${_vehicle_sil_tsan_processors} COST 12
+      ENVIRONMENT "${_c2_integration_env}")
     add_test(NAME control_server.example_write_before_start
              COMMAND "${_control_python}" "${PROJECT_SOURCE_DIR}/examples/launch_control/write_before_start.py"
                      --launch $<TARGET_FILE:vehicle_sil_launch> $<TARGET_FILE_DIR:vehicle_sil_engine_ecu>/../simulation.yaml)
