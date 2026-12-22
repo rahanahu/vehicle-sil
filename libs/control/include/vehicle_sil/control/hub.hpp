@@ -271,6 +271,11 @@ struct LatestValues
     bool connected_at_run_end = false;
     /// True if mark_run_ending() had already run when latest_of() read the hub.
     bool run_ending = false;
+    /// Hub's ConnectionId for the state this entry reflects: PeerInfo::connection_id on a live
+    /// read (retained across disconnect while `connected == false`), RunEndState::connection
+    /// when serving latched run-end state (`include_ended && run_ending`), or 0 for an unknown
+    /// peer / peer disconnected before run end.
+    ConnectionId connection_id = 0;
 };
 
 /// Whether no sample or live availability report in `values` of a peer on the simulation's

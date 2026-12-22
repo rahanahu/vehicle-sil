@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -156,7 +157,8 @@ struct Client
     }
 
     grpc::Status snapshot(const std::vector<std::string>& peers, v1::GetSnapshotReply& reply,
-                          std::uint32_t settle_timeout_ms = 0) const
+                          std::uint32_t settle_timeout_ms = 0, bool stable_stop = false,
+                          std::string* refusal_reason = nullptr) const
     {
         grpc::ClientContext context;
         context.set_deadline(std::chrono::system_clock::now() + 20s);
@@ -166,8 +168,19 @@ struct Client
             request.add_peers(peer);
         }
         request.set_settle_timeout_ms(settle_timeout_ms);
+        request.set_stable_stop(stable_stop);
         reply.Clear();
-        return stub->GetSnapshot(&context, request, &reply);
+        const auto status = stub->GetSnapshot(&context, request, &reply);
+        if (refusal_reason != nullptr)
+        {
+            refusal_reason->clear();
+            const auto& trailing = context.GetServerTrailingMetadata();
+            if (const auto it = trailing.find(control_grpc::kRefusalReasonKey); it != trailing.end())
+            {
+                refusal_reason->assign(it->second.data(), it->second.size());
+            }
+        }
+        return status;
     }
     grpc::Status peers(v1::ListPeersReply& reply) const
     {
@@ -1900,4 +1913,432 @@ TEST_CASE(control_server_snapshot_real_silkit_blocks_same_name_body_restart_afte
         }
     }
     hub_runtime.stop("done");
+}
+
+TEST_CASE(control_server_snapshot_connection_id_and_watch_leaves_zero)
+{
+    SetTime time;
+    time.set(at(100ms), /*paused=*/true, /*ended=*/false, /*running=*/true, 10ms);
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time, .monitor_period = 0ms});
+
+    FedPeer engine(server.hub(), "Engine", "e1");
+    FedPeer body(server.hub(), "Body", "b1");
+    FedPeer faulted(server.hub(), "Faulted", "f1");
+    FedPeer mid_drop(server.hub(), "MidDrop", "m1");
+    const auto engine_c1 = engine.connection;
+    const auto body_c1 = body.connection;
+    const auto faulted_c1 = faulted.connection;
+    const auto mid_drop_c1 = mid_drop.connection;
+    engine.sample(at(90ms), 1.0);
+    body.sample(at(90ms), 2.0);
+    faulted.sample(at(90ms), 3.0);
+    mid_drop.sample(at(90ms), 4.0);
+
+    const Client client(server);
+    v1::GetSnapshotReply reply;
+
+    // 1. Live connected peers: all-peers and explicit (including unknown peer -> 0).
+    CHECK(client.snapshot({}, reply).ok());
+    CHECK_EQ(reply.values_size(), 4);
+    CHECK(reply.values(0).peer() == "Body" && reply.values(0).connection_id() == body_c1);
+    CHECK(reply.values(1).peer() == "Engine" && reply.values(1).connection_id() == engine_c1);
+    CHECK(reply.values(2).peer() == "Faulted" && reply.values(2).connection_id() == faulted_c1);
+    CHECK(reply.values(3).peer() == "MidDrop" && reply.values(3).connection_id() == mid_drop_c1);
+
+    CHECK(client.snapshot({"Engine", "Nobody", "Body"}, reply).ok());
+    CHECK_EQ(reply.values_size(), 3);
+    CHECK(reply.values(0).peer() == "Engine" && reply.values(0).connection_id() == engine_c1);
+    CHECK(reply.values(1).peer() == "Nobody" && reply.values(1).connection_id() == std::uint64_t{0});
+    CHECK(reply.values(2).peer() == "Body" && reply.values(2).connection_id() == body_c1);
+
+    // 2. Watch Update.values must leave PeerValues.connection_id == 0 (while PeerInfo has connection_id).
+    {
+        grpc::ClientContext watch_ctx;
+        watch_ctx.set_deadline(std::chrono::system_clock::now() + 20s);
+        v1::WatchRequest wreq;
+        wreq.add_peers("Engine");
+        wreq.set_values(true);
+        auto reader = client.stub->Watch(&watch_ctx, wreq);
+
+        bool saw_peer_info = false;
+        bool saw_initial_values = false;
+        v1::Update upd;
+        while (reader->Read(&upd))
+        {
+            if (upd.has_peer() && upd.peer().participant() == "Engine")
+            {
+                CHECK_EQ(upd.peer().connection_id(), engine_c1);
+                saw_peer_info = true;
+            }
+            else if (upd.has_values() && upd.values().peer() == "Engine")
+            {
+                CHECK_EQ(upd.values().connection_id(), std::uint64_t{0});
+                saw_initial_values = true;
+            }
+            else if (upd.has_initial_done())
+            {
+                break;
+            }
+        }
+        CHECK(saw_peer_info && saw_initial_values);
+
+        // Live subsequent sample on Watch also leaves PeerValues.connection_id == 0.
+        engine.sample(at(100ms), 1.5);
+        bool saw_live_values = false;
+        while (reader->Read(&upd))
+        {
+            if (upd.has_values() && upd.values().peer() == "Engine")
+            {
+                CHECK_EQ(upd.values().snapshot().time_ns(), ns(100ms));
+                CHECK_EQ(upd.values().connection_id(), std::uint64_t{0});
+                saw_live_values = true;
+                break;
+            }
+        }
+        CHECK(saw_live_values);
+        watch_ctx.TryCancel();
+        static_cast<void>(reader->Finish());
+    }
+
+    // 3. Disconnected peer retains its last connection_id on live GetSnapshot (all and explicit).
+    server.hub().agent_disconnected(engine_c1);
+    CHECK(client.snapshot({}, reply).ok());
+    CHECK(reply.values(1).peer() == "Engine" && !reply.values(1).connected() && !reply.values(1).has_snapshot()
+          && reply.values(1).connection_id() == engine_c1);
+    CHECK(client.snapshot({"Engine"}, reply).ok());
+    CHECK(!reply.values(0).connected() && !reply.values(0).has_snapshot()
+          && reply.values(0).connection_id() == engine_c1);
+
+    // 4. Same-incarnation reconnect updates connection_id; new-incarnation reconnect updates it again.
+    double v = 0.0;
+    control::Agent agent;
+    agent.output("value", &v);
+    agent.complete_schema();
+    engine.connection = server.hub().agent_connected(control::PeerHello{"Engine", "e1", agent.schema(), 4},
+                                                     std::make_shared<SilentLink>());
+    const auto engine_c2 = engine.connection;
+    CHECK(engine_c2 != 0 && engine_c2 != engine_c1);
+    CHECK(client.snapshot({"Engine"}, reply).ok());
+    CHECK(reply.values(0).connected() && reply.values(0).incarnation() == "e1" && !reply.values(0).has_snapshot()
+          && reply.values(0).connection_id() == engine_c2);
+    engine.sample(at(100ms), 2.5);
+    CHECK(client.snapshot({"Engine"}, reply).ok());
+    CHECK(reply.values(0).has_snapshot() && reply.values(0).connection_id() == engine_c2);
+
+    FedPeer engine_v2(server.hub(), "Engine", "e2");
+    const auto engine_c3 = engine_v2.connection;
+    CHECK(engine_c3 != 0 && engine_c3 != engine_c2);
+    engine_v2.sample(at(100ms), 3.5);
+    CHECK(client.snapshot({"Engine"}, reply).ok());
+    CHECK(reply.values(0).incarnation() == "e2" && reply.values(0).connection_id() == engine_c3);
+
+    // 5. Ended simulation: GetSnapshot uses latched run-end connection_id.
+    server.hub().agent_disconnected(mid_drop_c1);
+    server.hub().mark_run_ending();
+    server.hub().agent_ended(engine_c3, "normal exit");
+    server.hub().agent_ended(body_c1, "normal exit");
+    server.hub().agent_ended(faulted_c1, "lifecycle state Error", /*clean=*/false);
+    time.set(at(100ms), /*paused=*/false, /*ended=*/true, /*running=*/false, 10ms);
+
+    // Post-ending reconnect and late peer must not alter ended GetSnapshot connection_id.
+    FedPeer engine_late_reconn(server.hub(), "Engine", "e3");
+    CHECK(engine_late_reconn.connection != engine_c3);
+    FedPeer late_peer(server.hub(), "LatePeer", "l1");
+    CHECK(late_peer.connection != 0);
+
+    CHECK(client.snapshot({}, reply).ok());
+    CHECK(reply.time().ended());
+    CHECK_EQ(reply.values_size(), 4); // LatePeer excluded
+    CHECK(reply.values(0).peer() == "Body" && reply.values(0).connected() && reply.values(0).connection_id() == body_c1);
+    CHECK(reply.values(1).peer() == "Engine" && reply.values(1).connected() && reply.values(1).connection_id() == engine_c3);
+    CHECK(reply.values(2).peer() == "Faulted" && !reply.values(2).connected() && !reply.values(2).has_snapshot()
+          && reply.values(2).connection_id() == faulted_c1);
+    CHECK(reply.values(3).peer() == "MidDrop" && !reply.values(3).connected() && !reply.values(3).has_snapshot()
+          && reply.values(3).connection_id() == std::uint64_t{0});
+
+    CHECK(client.snapshot({"Engine", "Faulted", "MidDrop", "LatePeer", "Nobody"}, reply).ok());
+    CHECK_EQ(reply.values_size(), 5);
+    CHECK(reply.values(0).connection_id() == engine_c3);
+    CHECK(reply.values(1).connection_id() == faulted_c1);
+    CHECK(reply.values(2).connection_id() == std::uint64_t{0});
+    CHECK(reply.values(3).connection_id() == std::uint64_t{0});
+    CHECK(reply.values(4).connection_id() == std::uint64_t{0});
+}
+
+TEST_CASE(control_server_snapshot_stable_stop_verification_and_error_translation)
+{
+    class ScriptedTime final : public control_grpc::TimeControl
+    {
+    public:
+        mutable std::mutex mutex;
+        mutable std::size_t calls = 0;
+        std::function<control_grpc::TimeView(std::size_t)> handler;
+
+        [[nodiscard]] control_grpc::TimeView state() const override
+        {
+            std::function<control_grpc::TimeView(std::size_t)> fn;
+            std::size_t call_no = 0;
+            {
+                const std::lock_guard lock(mutex);
+                call_no = ++calls;
+                fn = handler;
+            }
+            return fn(call_no);
+        }
+        void reset(std::function<control_grpc::TimeView(std::size_t)> fn)
+        {
+            const std::lock_guard lock(mutex);
+            calls = 0;
+            handler = std::move(fn);
+        }
+        [[nodiscard]] std::size_t call_count() const
+        {
+            const std::lock_guard lock(mutex);
+            return calls;
+        }
+        void pause(std::optional<SimTime>) override {}
+        void resume() override {}
+        void run_until(SimTime) override {}
+        void step(SimDuration) override {}
+        void set_speed(std::optional<double>) override {}
+        std::optional<SimTime> wait_paused(std::chrono::milliseconds) override { return std::nullopt; }
+        void stop(const std::string&) override {}
+        [[nodiscard]] std::vector<std::pair<std::string, std::string>> participants() const override { return {}; }
+        [[nodiscard]] std::optional<LeftParticipant> left_participant() const override { return std::nullopt; }
+    };
+
+    auto make_base = [] {
+        control_grpc::TimeView t;
+        t.available = true;
+        t.now = at(100ms);
+        t.paused = true;
+        t.pause_target = std::nullopt;
+        t.speed = 1.0;
+        t.running = true;
+        t.ended = false;
+        t.time_step = 10ms;
+        t.holding = false;
+        t.time_epoch = 7;
+        return t;
+    };
+
+    ScriptedTime time;
+    time.reset([&](std::size_t) { return make_base(); });
+    control_grpc::ControlServer server({.listen = "127.0.0.1:0", .time = &time, .monitor_period = 0ms});
+    FedPeer engine(server.hub(), "Engine", "e1", true, {}, 10ms, 10ms);
+    engine.sample(at(100ms), 12.5);
+    const Client client(server);
+
+    v1::GetSnapshotReply reply;
+    std::string reason;
+
+    // 1. stable_stop=false reads state() once; stable_stop=true reads state() twice and passes when unchanged.
+    time.reset([&](std::size_t) { return make_base(); });
+    CHECK(client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/false, &reason).ok());
+    CHECK_EQ(time.call_count(), std::size_t{1});
+    CHECK(reason.empty());
+
+    time.reset([&](std::size_t) { return make_base(); });
+    CHECK(client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/true, &reason).ok());
+    CHECK_EQ(time.call_count(), std::size_t{2});
+    CHECK(reason.empty());
+    CHECK(reply.consistent() && reply.settled());
+    CHECK_EQ(reply.values(0).connection_id(), engine.connection);
+
+    // 2. Speed-only change between 1st and 2nd state() is explicitly allowed.
+    time.reset([&](std::size_t n) {
+        auto t = make_base();
+        t.speed = (n == 1) ? std::optional<double>(1.0) : std::optional<double>(4.0);
+        return t;
+    });
+    CHECK(client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/true, &reason).ok());
+    CHECK_EQ(time.call_count(), std::size_t{2});
+    CHECK(reason.empty());
+
+    time.reset([&](std::size_t n) {
+        auto t = make_base();
+        t.speed = (n == 1) ? std::nullopt : std::optional<double>(0.5);
+        return t;
+    });
+    CHECK(client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/true, &reason).ok());
+    CHECK_EQ(time.call_count(), std::size_t{2});
+    CHECK(reason.empty());
+
+    // 3. Change in EVERY one of the 9 stop-state fields returns ABORTED + vehicle-sil-reason: stop-changed.
+    const auto check_stop_changed = [&](const std::function<void(control_grpc::TimeView&)>& mutate_second,
+                                        const std::function<void(control_grpc::TimeView&)>& init_both = {}) {
+        time.reset([&](std::size_t n) {
+            auto t = make_base();
+            if (init_both)
+            {
+                init_both(t);
+            }
+            if (n >= 2)
+            {
+                mutate_second(t);
+            }
+            return t;
+        });
+        const auto status = client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/true, &reason);
+        CHECK_EQ(status.error_code(), grpc::StatusCode::ABORTED);
+        CHECK(reason == "stop-changed");
+        CHECK_EQ(time.call_count(), std::size_t{2});
+    };
+
+    check_stop_changed([](auto& t) { t.available = false; });
+    check_stop_changed([](auto& t) { t.paused = false; });
+    check_stop_changed([](auto& t) { t.holding = true; });
+    check_stop_changed([](auto& t) { t.running = false; });
+    check_stop_changed([](auto& t) { t.ended = true; });
+    check_stop_changed([](auto& t) { t.now = at(110ms); });
+    check_stop_changed([](auto& t) { t.time_epoch = 8; });
+    check_stop_changed([](auto& t) { t.time_step = 5ms; });
+    check_stop_changed([](auto& t) { t.pause_target = at(200ms); });
+    check_stop_changed([](auto& t) { t.pause_target = at(250ms); }, [](auto& t) { t.pause_target = at(200ms); });
+    check_stop_changed([](auto& t) { t.pause_target = std::nullopt; }, [](auto& t) { t.pause_target = at(200ms); });
+
+    // Following a stop-changed ABORTED, a subsequent stable read succeeds cleanly.
+    time.reset([&](std::size_t) { return make_base(); });
+    CHECK(client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/true, &reason).ok());
+    CHECK(reason.empty());
+
+    // 4. Exceptions on 1st and 2nd state() translate identically (Refused, invalid_argument, runtime_error).
+    for (const std::size_t fail_on : {std::size_t{1}, std::size_t{2}})
+    {
+        time.reset([&, fail_on](std::size_t n) {
+            if (n == fail_on)
+            {
+                throw control_grpc::Refused("not-running", "simulation is not running");
+            }
+            return make_base();
+        });
+        auto status = client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/true, &reason);
+        CHECK_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+        CHECK(status.error_message() == "simulation is not running");
+        CHECK(reason == "not-running");
+        CHECK_EQ(time.call_count(), fail_on);
+
+        time.reset([&, fail_on](std::size_t n) {
+            if (n == fail_on)
+            {
+                throw std::invalid_argument("invalid time state");
+            }
+            return make_base();
+        });
+        status = client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/true, &reason);
+        CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+        CHECK(status.error_message() == "invalid time state");
+        CHECK(reason.empty());
+        CHECK_EQ(time.call_count(), fail_on);
+
+        time.reset([&, fail_on](std::size_t n) {
+            if (n == fail_on)
+            {
+                throw std::runtime_error("time backend failed");
+            }
+            return make_base();
+        });
+        status = client.snapshot({"Engine"}, reply, 0, /*stable_stop=*/true, &reason);
+        CHECK_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+        CHECK(status.error_message() == "time backend failed");
+        CHECK(reason.empty());
+        CHECK_EQ(time.call_count(), fail_on);
+    }
+
+    // 5. stable_stop=true with settle_timeout_ms > 0 validates every read including the final adopted read.
+    //    5a. Final adopted read stays stable -> succeeds once Engine publishes at 110ms.
+    {
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool first_read_done = false;
+        time.reset([&](std::size_t n) {
+            auto t = make_base();
+            t.now = at(110ms);
+            t.time_epoch = 8;
+            if (n == 2)
+            {
+                {
+                    const std::lock_guard lock(sync_mu);
+                    first_read_done = true;
+                }
+                sync_cv.notify_all();
+            }
+            return t;
+        });
+        std::thread feeder([&] {
+            std::unique_lock lock(sync_mu);
+            sync_cv.wait(lock, [&] { return first_read_done; });
+            engine.sample(at(110ms), 25.0);
+        });
+        const auto status = client.snapshot({"Engine"}, reply, 5000, /*stable_stop=*/true, &reason);
+        feeder.join();
+        CHECK(status.ok());
+        CHECK(reason.empty());
+        CHECK(reply.consistent() && reply.settled());
+        CHECK_EQ(reply.values(0).snapshot().time_ns(), ns(110ms));
+        CHECK_EQ(reply.values(0).snapshot().values(0).d(), 25.0);
+        CHECK(time.call_count() >= 4 && (time.call_count() % 2 == 0));
+    }
+
+    //    5b. Stop changes DURING the final adopted read after settle wakes -> ABORTED + stop-changed.
+    {
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool first_read_done = false;
+        std::atomic<bool> saw_settled_read{false};
+        time.reset([&](std::size_t n) {
+            auto t = make_base();
+            t.now = at(120ms);
+            t.time_epoch = 9;
+            if (n == 2)
+            {
+                {
+                    const std::lock_guard lock(sync_mu);
+                    first_read_done = true;
+                }
+                sync_cv.notify_all();
+            }
+            else if (n >= 3 && (n % 2 == 1))
+            {
+                if (const auto latest = server.hub().latest("Engine"); latest && latest->time >= at(120ms))
+                {
+                    saw_settled_read.store(true, std::memory_order_release);
+                }
+            }
+            else if (n >= 4 && (n % 2 == 0) && saw_settled_read.load(std::memory_order_acquire))
+            {
+                // Final adopted read: stop state changes between 1st and 2nd state() of the settled read.
+                t.time_epoch = 10;
+            }
+            return t;
+        });
+        std::thread feeder([&] {
+            std::unique_lock lock(sync_mu);
+            sync_cv.wait(lock, [&] { return first_read_done; });
+            engine.sample(at(120ms), 35.0);
+        });
+        const auto status = client.snapshot({"Engine"}, reply, 5000, /*stable_stop=*/true, &reason);
+        feeder.join();
+        CHECK(saw_settled_read.load());
+        CHECK_EQ(status.error_code(), grpc::StatusCode::ABORTED);
+        CHECK(reason == "stop-changed");
+    }
+
+    // 6. stable_stop=true without TimeControl (options_.time == nullptr) returns OK with time.available=false.
+    {
+        control_grpc::ControlServer no_time_server({.listen = "127.0.0.1:0"});
+        FedPeer solo(no_time_server.hub(), "Solo", "s1");
+        solo.sample(at(10ms), 9.0);
+        const Client no_time_client(no_time_server);
+        v1::GetSnapshotReply no_time_reply;
+        std::string no_time_reason;
+        const auto status = no_time_client.snapshot({}, no_time_reply, 0, /*stable_stop=*/true, &no_time_reason);
+        CHECK(status.ok());
+        CHECK(no_time_reason.empty());
+        CHECK(!no_time_reply.time().available());
+        CHECK(!no_time_reply.consistent());
+        CHECK(!no_time_reply.settled());
+        CHECK_EQ(no_time_reply.values_size(), 1);
+        CHECK_EQ(no_time_reply.values(0).connection_id(), solo.connection);
+    }
 }

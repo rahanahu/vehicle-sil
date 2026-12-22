@@ -19,7 +19,7 @@ Control API は、実行中のシミュレーションを外から操作・監�
 | Python のクライアント | [Python](#python) |
 | 1 つのランチャーで順に実行する（`Serve`、`RunHandle`） | [1 つのランチャーで順に実行する（`Serve`、`RunHandle`）](#1-つのランチャーで順に実行するserverunhandle) |
 | 時刻と値を同じ瞬間のものとして読む | [時刻と値をまとめて読む（`snapshot()`）](#時刻と値をまとめて読むsnapshot) |
-| 値が条件を満たしたところで、毎回同じ仮想時刻に止める | [仮想時間で条件を待つ](#仮想時間で条件を待つ) |
+| 現在の実停止での採取、仮想時間での条件待ち、外部進行での最新標本待ち | [指定時刻の採取と条件待ち（`sample()`、`step_until()`、`wait_until()`）](#指定時刻の採取と条件待ちsamplestep_untilwait_until) |
 | 記録したタイムラインをオフラインで解析する（`Timeline`、`diff_timelines`） | [タイムラインをオフラインで解析する（`Timeline`）](#タイムラインをオフラインで解析するtimeline) |
 | `.canlog` を Vector ASC や独自形式へ書き出す（`can_export`） | [CAN ログを書き出す（`can_export`）](#can-ログを書き出すcan_export) |
 | コマンドラインから使う | [CLI](#cli) |
@@ -571,7 +571,7 @@ python -m vehicle_sil_control.generate          # スタブを python/vehicle_si
 |---|---|
 | Python のバージョン | 3.11 以上です。 |
 | バージョンと依存の指定 | `python/pyproject.toml`（`dependencies = []`、`python -S` でも動作し、`gui/server` と純粋な Events v4 プロトコル定数・NDJSON コマンド構築の `protocol.py` と遅延 gRPC ヘルパー `grpc_helpers.py` を共有します）、リポジトリのルートの `pyproject.toml`（`uv sync`、または Control API のみなら `uv sync --only-group control`）と `uv.lock` です（[build.md](build.md) の「Python（uv）」）。ビルド済みのツールでは、`Control` に要るパッケージの版を `<tools>/python/requirements-control.txt` が固定しています。 |
-| 標準ライブラリのみ vs ネイティブ `.canlog` vs gRPC | `SimTime`、`ms`、`ns`、`s`、`check_config`、`CheckResult`、`Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address`、`decode_j1939_id`、`can_log_path_for`、`assess_can_log_scope_loss`、`dbc_to_codec_json`、JSON のみ／旧インラインの `Timeline` と `diff_timelines`、`vehicle_sil_control.can_export` の import、および `--help` は Python 標準ライブラリだけを使い（`python -S` 対応）、gRPC もネイティブ共有ライブラリも不要です。バイナリ `.canlog` およびランタイムコーデック操作（`CanLogReader`、`diff_can_logs()`、`export_can_log()`、`iter_can_frames()`、`CanCodecRegistry`、`can_log` を宣言するタイムラインへの `Timeline` 照会、`.canlog` への `timeline can` / `timeline j1939` / `timeline export`、および `.dbc`/`.json` の `--codec`）も gRPC 不要（`python -S` 対応）で、実行時に `vehicle_sil_can_log_c` を `ctypes` で遅延読込します（探索順: `VEHICLE_SIL_CAN_LOG_LIB`、同梱 `_native/`、`build/can-log-c/`、`build/*/libs/can_log/`。ソースチェックアウトでは `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` で単体ビルドできます）。`.yaml`/`.yml` コーデック（`yaml_to_codec_json` / `--codec *.yaml`）は実行時に PyYAML を遅延読込します（`requirements-control.txt` には含まれません）。`Control`、`Control.for_current_run()`、`launch.control()`、`run.control()`、`WriteError`、`StepUntilResult` とライブ gRPC CLI コマンド（`can`、`j1939`、`peers`、`snapshot` 等）は実行時に `grpcio`、`protobuf`、生成されたスタブを遅延読込します（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
+| 標準ライブラリのみ vs ネイティブ `.canlog` vs gRPC | `SimTime`、`ms`、`ns`、`s`、`check_config`、`CheckResult`、`Launch`、`Serve`、`RunHandle`、`LaunchError`、`ServeError`、`control_address`、`decode_j1939_id`、`can_log_path_for`、`assess_can_log_scope_loss`、`dbc_to_codec_json`、JSON のみ／旧インラインの `Timeline` と `diff_timelines`、`vehicle_sil_control.can_export` の import、および `--help` は Python 標準ライブラリだけを使い（`python -S` 対応）、gRPC もネイティブ共有ライブラリも不要です。バイナリ `.canlog` およびランタイムコーデック操作（`CanLogReader`、`diff_can_logs()`、`export_can_log()`、`iter_can_frames()`、`CanCodecRegistry`、`can_log` を宣言するタイムラインへの `Timeline` 照会、`.canlog` への `timeline can` / `timeline j1939` / `timeline export`、および `.dbc`/`.json` の `--codec`）も gRPC 不要（`python -S` 対応）で、実行時に `vehicle_sil_can_log_c` を `ctypes` で遅延読込します（探索順: `VEHICLE_SIL_CAN_LOG_LIB`、同梱 `_native/`、`build/can-log-c/`、`build/*/libs/can_log/`。ソースチェックアウトでは `cmake -S libs/can_log -B build/can-log-c && cmake --build build/can-log-c` で単体ビルドできます）。`.yaml`/`.yml` コーデック（`yaml_to_codec_json` / `--codec *.yaml`）は実行時に PyYAML を遅延読込します（`requirements-control.txt` には含まれません）。`Control`、`Control.for_current_run()`、`launch.control()`、`run.control()`、`WriteError`、`Sample`、`StepUntilResult` とライブ gRPC CLI コマンド（`can`、`j1939`、`peers`、`snapshot` 等）は実行時に `grpcio`、`protobuf`、生成されたスタブを遅延読込します（別の場所に出すときは `generate --out DIR` と `VEHICLE_SIL_CONTROL_STUBS=DIR` を使います）。 |
 | `.venv` の外・`uv sync` なしの場合 | `python -m vehicle_sil_control.generate` やスクリプトを実行する前に `export PYTHONPATH=$PWD/python` を設定し、`pip install grpcio grpcio-tools protobuf` でインストールします。 |
 | uv を使わない場合（MSYS2 UCRT64） | `export PYTHONPATH=$PWD/python` を設定し、`pacman -S mingw-w64-ucrt-x86_64-python-grpcio mingw-w64-ucrt-x86_64-python-grpcio-tools` でインストールします。 |
 
@@ -691,7 +691,7 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
         break
 ```
 
-仮想シミュレーション時刻と時間は不変な型 `SimTime`（`int` のサブクラスではない、内部整数ナノ秒 `.ns` と `.ms` / `.s` プロパティ）で表します。`ms()`、`s()`、`ns()` または `SimTime.from_ms()` / `from_s()` / `from_ns()` で作ります。`Control`、`Control.sim`、`Control.low` の全仮想時刻引数（`c.write(updates=..., step=..., until=...)`、`c.sim.step`、`c.sim.run_until`、`c.low.submit_write(..., at=...)`、`c.low.pause(at=...)`、`c.step_until`）は `SimTime` のみを受け付け、裸の `int`/`float` を渡すと `TypeError` になります（`SimTime` と裸の数値の加減算・比較も `TypeError`）。`Launch` と `Serve.start` の実行ごと時間引数（`stop_at`、`stop_at_ms`、`late_tolerance_ms`、`record_after_fail_ms`）は整数ミリ秒（`int`）または整数ミリ秒の `SimTime` を受け付け（1 ms 未満の端数は `ValueError`、`stop_at` と `stop_at_ms` の同時指定は `ValueError`）、ホスト側の壁時計タイムアウト引数（`timeout_ms`、`describe_timeout_ms`、`participant_start_timeout_ms`、`participant_stop_timeout_ms`、`events_stall_ms`）は整数ミリ秒（`int`）を取り、`SimTime`（および `bool`/`float`）を渡すと `TypeError` になります。返却される時刻フィールド（`TimeState.now`、`TimeState.pause_target`、`Values.time`、`Target.applied_at`、`EventInfo.time`）も `SimTime`（未設定時は `None`）です。`TimeState` は `self.now` へ委譲する読み取り専用プロパティ `.ns`・`.ms`・`.s` も備えるため、`snap.time.ms` と `snap.time.now.ms` は同じ値を返します。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.low.submit_write(data, at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
+仮想シミュレーション時刻と時間は不変な型 `SimTime`（`int` のサブクラスではない、内部整数ナノ秒 `.ns` と `.ms` / `.s` プロパティ）で表します。`ms()`、`s()`、`ns()` または `SimTime.from_ms()` / `from_s()` / `from_ns()` で作ります。`Control`、`Control.sim`、`Control.low` の全仮想時刻引数（`c.write(updates=..., step=..., until=...)`、`c.sim.step`、`c.sim.run_until`、`c.low.submit_write(..., at=...)`、`c.low.pause(at=...)`、`c.sample(..., at=...)`、`c.step_until`）は `SimTime` のみを受け付け、裸の `int`/`float` を渡すと `TypeError` になります（`SimTime` と裸の数値の加減算・比較も `TypeError`）。`Launch` と `Serve.start` の実行ごと時間引数（`stop_at`、`stop_at_ms`、`late_tolerance_ms`、`record_after_fail_ms`）は整数ミリ秒（`int`）または整数ミリ秒の `SimTime` を受け付け（1 ms 未満の端数は `ValueError`、`stop_at` と `stop_at_ms` の同時指定は `ValueError`）、ホスト側の壁時計タイムアウト引数（`timeout_ms`、`describe_timeout_ms`、`participant_start_timeout_ms`、`participant_stop_timeout_ms`、`events_stall_ms`）は整数ミリ秒（`int`）を取り、`SimTime`（および `bool`/`float`）を渡すと `TypeError` になります。返却される時刻フィールド（`TimeState.now`、`TimeState.pause_target`、`Values.time`、`Target.applied_at`、`EventInfo.time`）も `SimTime`（未設定時は `None`）です。`TimeState` は `self.now` へ委譲する読み取り専用プロパティ `.ns`・`.ms`・`.s` も備えるため、`snap.time.ms` と `snap.time.now.ms` は同じ値を返します。指定時刻がすでに過ぎていた場合に次のステップで反映するには `c.low.submit_write(data, at=..., late="apply_next")` を渡します（既定は `"reject"`）。`c.watch(..., timeout=5.0)` のように `timeout`（実時間の秒数）を渡すとストリームに期限を付けられます（`None` は無期限、期限切れは `ControlError` の `DEADLINE_EXCEEDED`）。
 
 `record_can=True`（`--record-can`）で開始した実行では、`Control` はライブの C++ `CanRingLog` に対してオフラインの `CanLogReader` / `Timeline` と同じ dict 形式を返す 6 つの Viewer ロール読み取り専用メソッドを提供します。
 - `c.can_summary(*, timeout=None)`: `retention`（`available`、`recording`、`closed`、`clean_close`、`max_bytes`、`retained_bytes`、`chunk_count`、`total_frames`、`retained_frames`、`dropped_frames`、`untimed_dropped`、`oldest_seq`、`latest_seq`、`oldest_at_ns`、`latest_at_ns`、`oldest_ms`、`latest_ms`）とネットワーク別の `networks` 破棄統計を返します（`record_can` がオフのときは `retention.available` が `False`）。
@@ -706,6 +706,9 @@ with Control("ctrl-pc:8510", token=token, root_certificates=open("server.crt", "
 | メソッド | 戻り値 | 保証・契約 |
 |---|---|---|
 | `c.write(*, updates, step=None, until=None, timeout=None)` | `Operation` | 通常の検証済み書き込み。全宛先の `applied` を検証し、一時停止／初期保持からの進行時は要求した実停止まで検証します。失敗時は `WriteError` を送出します。 |
+| `c.sample(peer, *, at, timeout=None)` | `Sample` | 現在の確定した実停止 `at` における 1 台の厳密採取です（`GetSnapshot` に `settle=True`・`stable_stop=True`。進行や丸めなし、`time_epoch: int`）。 |
+| `c.step_until(predicate, *, peers, step, max_duration, collect=False, timeout=None)` | `StepUntilResult` | 単独進行を前提に一時停止状態から進め、`predicate(snapshot)` が組み込みの `True` を返すか `max_duration` 内に収まる格子歩が残らなくなるまで繰り返します（`settle=True`・`stable_stop=True`、明示的な非空 `peers` が必須）。 |
+| `c.wait_until(peer, predicate, *, after=None, timeout=None)` | `Sample` | 時間命令を送らず `peer` の最新標本をポーリングし（`settle=False`・`stable_stop=False`）、`predicate(values)` が組み込みの `True` を返した `Sample` を返します（`time_epoch=None`）。直前の `Sample` を `after` に渡すと、より新しい標本のみを評価します。 |
 | `c.sim.step(duration, *, timeout=None)` | `TimeState` | 一時停止／初期保持から正の `duration` だけ進め（未来の `pause_target > now` 予約がある場合は拒否）、自分の実停止（`time_epoch == start_epoch + 1`、目標一致、残存予約なし）を検証します。 |
 | `c.sim.run_until(at, *, timeout=None)` | `TimeState` | 絶対時刻 `at` まで進めて（または `at` に留まって）自分の実停止を検証します。 |
 | `c.sim.pause(*, timeout=None)` | `TimeState` | 即時停止を依頼し、実際に一時停止するまで待ちます（停止時刻は推測せず、未開始の初期保持中なら `0 ms` 保持のまま返ります）。 |
@@ -897,7 +900,8 @@ if snap.consistent:                       # 値は一時停止時刻 snap.time.n
 
 定義束縛・検証・期限の契約:
 
-- **定義束縛（定常読取りでは `ListPeers` 0 回）:** `Control` は Run 内で各 Peer の不変定義 `(peer, incarnation, connection_id, schema)` を一度だけ束縛し、`run.control()` で準備済みの `prepared_peers` を引き継いで初回・定常とも `ListPeers` 0 回で読み取ります。未解決の任意（optional）ECU の初回観測時は `GetSnapshot` より先に `ListPeers` で完全な `PeerInfo` を検証・束縛し、2 回目以降は `ListPeers` 0 回です。`GetSnapshot` の各試行は送信前に束縛済みの定義を基準に検証し、後から参加した未束縛の Agent 付き Peer を検出した場合は先読み結果を破棄して、他スレッドが解決済みの定義を再利用（未解決分のみ `ListPeers` で束縛）した後に同一期限内で `GetSnapshot` を取り直します。前進方向の世代変化（`incarnation` 不一致、`connection_id` 増加、`schema` 不一致）を検出した Peer はその `Control` 上で持続的に無効化され、以降の読取りや並行読取りも古いメタデータを返さず `ControlError` でフェイルクローズします（無効化済み Peer への再読取りは追加 RPC 0 回、無関係な束縛済み正常 Peer は継続利用可能。同一 Run 内での同名 ECU 差し替えは非対応のため新規 Run を起動してください）。
+- **定義束縛（定常読取りでは `ListPeers` 0 回）:** `Control` は Run 内で各 Peer の不変定義 `(peer, incarnation, connection_id, schema)` を一度だけ束縛し、`run.control()` で準備済みの `prepared_peers` を引き継いで初回・定常とも `ListPeers` 0 回で読み取ります。未解決の任意（optional）ECU の初回観測時は `GetSnapshot` より先に `ListPeers` で完全な `PeerInfo` を検証・束縛し、2 回目以降は `ListPeers` 0 回です。`GetSnapshot` の各試行は送信前に束縛済みの定義を基準に検証し、後から参加した未束縛の Agent 付き Peer を検出した場合は先読み結果を破棄して、他スレッドが解決済みの定義を再利用（未解決分のみ `ListPeers` で束縛）した後に同一期限内で `GetSnapshot` を取り直します。前進方向の世代変化（`incarnation` 不一致、`connection_id` 増加、`schema` 不一致）を検出した Peer はその `Control` 上で持続的に無効化され、以降の読取りや並行読取りも古いメタデータを返さず `ControlError` でフェイルクローズします（無効化済み Peer への再読取りは追加 RPC 0 回、無関係な束縛済み正常 Peer は継続利用可能。同一 Run 内での同名 ECU 差し替えは非対応のため新規 Run を起動してください）。`GetSnapshot` では `PeerValues.connection_id` に Hub の非ゼロ `ConnectionId` が入ります（`Watch` の `Update.values` と未知 Peer は `0`、切断中も `connected == false` のまま保持、終了後は `time.ended == true` で終了開始時点の接続 ID を保持し、終了前切断や未知は `0`）。古い `connection_id` の応答は今回だけ `stale-connection` で失敗させ、健全な束縛を汚しません。`sample()`・`step_until()`・`wait_until()` では、生存中または接続中の行で欠落・`0` の `connection_id` も `missing-id` で拒否します（終了済み Run は `not-running` で失敗します）。
+- **停止不変確認（`GetSnapshotRequest.stable_stop`）:** `stable_stop=true`（`sample()` と `step_until()` のみ指定し、`snapshot()` や `wait_until()` は `false`）のとき、サーバーは `Hub::latest_of()` の前後で `TimeControl::state()` を読み直します（ロックはネストしません）。`available`・`paused`・`holding`・`running`・`ended`・`now_ns`・`time_epoch`・`time_step_ns`・`pause_target_ns` のいずれかが変化していれば、`ABORTED` と trailing metadata `vehicle-sil-reason: stop-changed` を返します（速度のみの変更は許可）。`settle_timeout_ms > 0` で待機ループをまたぐ場合も、最終的に採用する観測を含め毎回この検証を行います。時間制御がないサーバーでは両端とも `available == false` となり、`time.available == false` で正常応答します。
 - **絞り込み前の全件検証:** 値を返す前、かつ `builtin=False` や CLI `--var` で絞り込む前に、対象 Peer 集合、`incarnation`、時刻整合性不変条件（`settled=True` には `consistent=True` と全 Peer 行の `settled=True` が必須、`consistent=True` には `time.available`・`time.paused`・`not time.ended` および接続中の仮想時間 Peer の全サンプル時刻 `<= time.now` が必須）、配列長（`len(values) == len(schema)`）、Protobuf `Value` の oneof 種別（`bool`/`integer`/`enum`/`real`、有限な `real`）、および `availability` をスキーマ全体と照合します。ワイヤー不整合や `builtin=False`・`--var` で隠れる変数の破損も必ず `ControlError` でフェイルクローズします。
 - **利用状態と未採取・切断 Peer:** 接続中 Peer で全変数が利用状態未申告かつ配列が空のとき、`PeerSnapshot.availability` は全変数を `"active"` とします。明示の `"inactive"` / `"unknown"` は観測情報としてそのまま保持し、書き込みを禁止しません。利用状態未申告の Peer に対する非空配列、未申告変数への `"active"` 以外の状態、申告あり Peer での空・長さ違い・不正値などのワイヤー異常はすべて `ControlError` でフェイルクローズします。切断中 Peer は `values=None`・`availability={}`（`Snapshot.values` から除外）、接続中の未採取 Peer は架空の `0` を作らず `values=None`（`Snapshot.values` から除外、接続中 `availability` 辞書は保持）とし、変数宣言ゼロ（`schema == ()`）と定義未束縛を区別します。
 - **単一期限とスレッド安全な `close()`:** 公開入口で単調時計の期限を 1 回だけ計算し、初回リリース確認・`ListPeers`・`GetSnapshot` / `GetValues`（サーバー `settle_timeout_ms` と gRPC 期限の双方）・デコード後の成功確定直前まで引き継ぎます（期限ちょうどまたは超過時は `DEADLINE_EXCEEDED`）。RPC・待機・デコード中に定義ロックは保持せず、並行 `close()` は進行中の読取りおよび結果確定を `ControlError`（`reason="closed"`）で中断します。
@@ -943,31 +947,75 @@ if snap.consistent:                       # 値は一時停止時刻 snap.time.n
 | 1 回に挙げられる名前 | 1024 個までです（超えると `INVALID_ARGUMENT`）。 |
 | レスポンスが 1 つのメッセージの上限（4 MiB）を超える | `RESOURCE_EXHAUSTED` です。メッセージのとおり、Peer を分けて呼びます（分けた呼び出しどうしの間に保証はありません）。 |
 
-### 仮想時間で条件を待つ
+### 指定時刻の採取と条件待ち（`sample()`、`step_until()`、`wait_until()`）
 
-値が条件を満たしたところで、毎回同じ仮想時刻に止めるには、`c.step_until(predicate, *, step, max_duration, peers=(), builtin=True, collect=False, timeout=None)` を使います（またはステップで進め、止まった時刻ごとに `snapshot()` で読みます）。速度を決めて `watch()` で見張り、`pause()` で止めるやり方では、止まる時刻は一時停止が届いたときにシミュレーションがどこにいるかで決まり、コンピューターによって変わります。
+時間を誰が進めるかで API を選びます。
+
+| メソッド | 時間を進める主体 | `GetSnapshot` の指定 | 戻り値 |
+|---|---|---|---|
+| `c.sample(peer, *, at, timeout=None)` | 停止済みの一点（進行・丸めなし） | `settle=True`、`stable_stop=True` | 不変・`slots` 付きの `Sample`（`time_epoch: int`） |
+| `c.step_until(predicate, *, peers, step, max_duration, collect=False, timeout=None)` | この試験だけ（単独進行） | `settle=True`、`stable_stop=True` | `StepUntilResult(matched, time, steps, snapshot, samples)` |
+| `c.wait_until(peer, predicate, *, after=None, timeout=None)` | 外部システム・実時間実行（時間命令なし） | `settle=False`、`stable_stop=False` | 不変・`slots` 付きの `Sample`（`time_epoch=None`） |
+
+指定時刻の断定には `sample()` を使います。`snapshot()` の `settled` は採取予定の充足を表すため、より古い標本が返りえます（たとえば 30 ms 停止・20 ms 周期 ECU の標本は `settled == True` でも時刻が `20 ms` なので、`sample()` は `at=ms(30)` を `wrong-sample-time`、`at=ms(20)` を `wrong-stop` で拒否します）。`step_until()` は明示した非空の `peers` 全台で判定し（`peers=()` や `builtin` 絞込みは受け付けません）、初回成立なら進めません。`r.matched` を確認した後、成立時刻は `r.time`、根拠は `r.snapshot` を使います（述語内で時刻を保存しません）。上限の端では最後の 1 歩が短くなりえます。指定した全台が各判定点で採取できる設定を選んでください。実時間の外部連携には `wait_until()` を使い、前の `Sample` を `after` に渡します。仮想時間は一切進めず、より新しい観測を得たこと自体は原因を証明しません。
 
 ```python
 from vehicle_sil_control import ms, s
 
-# start_paused=True の launch.control() / run.control() から取得した c（0 ms で初期停止済み）
-res = c.step_until(
-    lambda snap: "Engine" in snap.values and snap.values["Engine"].values["engine.speed"] >= 1000,
+# 1. sample(): assert an output at the current real settled pause (no stepping or rounding)
+c.sim.run_until(ms(30))
+eng = c.sample("Engine", at=ms(30), timeout=5.0)
+assert eng.values["engine.speed"] >= 100, (eng.run, eng.peer, eng.time, eng.sequence)
+
+# 2. step_until(): sole time progression, explicit non-empty peers, built-in bool predicate
+# (from initial hold at 0 ms with Engine default throttle 20%, reaches 1000 rpm at 190 ms)
+r = c.step_until(
+    lambda snap: snap.values["Engine"].values["engine.speed"] >= 1000,
+    peers=["Engine"],
     step=ms(10),
     max_duration=s(2),
-    peers=["Engine"],
     collect=True,
+    timeout=5.0,
 )
-if res.matched:
-    print(f"engine.speed {res.snapshot.values['Engine'].values['engine.speed']} rpm at {res.time}")
+assert r.matched, (r.steps, r.time, r.snapshot.time.time_epoch)
+reached_at = r.time
+speed = r.snapshot.values["Engine"].values["engine.speed"]
+
+# 3. wait_until(): poll latest sample in a running / external-time simulation
+c.sim.resume()
+before = c.wait_until("Engine", lambda v: v["engine.speed"] >= 0, timeout=5.0)
+after = c.wait_until("Engine", lambda v: v["engine.speed"] >= 1100, after=before, timeout=5.0)
+assert after.sequence > before.sequence
 ```
+
+`Sample` は frozen・`slots` 付きの dataclass で、`run: str`、`peer: str`、`incarnation: str`、`connection_id: int`（正整数）、`sequence: int`（正整数）、`time: SimTime`、`values: Mapping[str, Number]`（読取り専用 `MappingProxyType`）、`time_epoch: int | None`（`sample()` は `int`、`wait_until()` は `None`）を持ちます。`StepUntilResult` はフィールド順 `(matched, time, steps, snapshot, samples)` を維持し、`__bool__` は `self.matched` を返します。`snapshot` と `samples` 内の辞書は読取り専用ビューなので、述語が書き換えて証拠を壊せません。
+
+次の 2 点は確定済みの契約です。
+
+- **進行競合は事後検出（`step_until()`）:** `step_until()` は通常の `Step(duration_ns)` → `WaitPaused` → `verify_stop` → 厳密な `GetSnapshot(settle=True, stable_stop=True)` を使用します（準備済み `Control` の定常経路は `S + n * (Step, WaitPaused, S)` で、毎歩の `GetTime`・`ListPeers` は 0 回）。`step_until()` 中は他から時間を動かさないでください。競合するとエラー（`stop-unverified`、`stop-changed`、`foreign-stop`）になるまでに余分に進むことがありますが、競合を `matched=True` や通常の `matched=False` に変換することはなく、自動再送・再計画・巻戻しもしません。
+- **判定関数は組み込みの `bool` のみ（`step_until()` と `wait_until()`）:** 両 API の判定関数は同期・引数 1 つ・読取り専用で、各評価点で 1 回だけ呼ばれます。返すのは組み込みの `True` または `False`（`type(answer) is bool`）に限ります。`0`、`1`、`None`、文字列、`[]`、`[False]`、`(False,)`、ジェネレータ、awaitable、`numpy.bool_` などは暗黙の真偽変換・await をせず即座に `TypeError` とし、次の `Step`・再読取り・sleep・再評価を行いません。複数条件は `all(...)` / `any(...)` で集約します。述語内で投げられた例外は同じインスタンスのまま伝播します（呼出し側の `bool(result) == result.matched` は別の契約です）。
 
 | ルール | 内容 |
 |---|---|
-| 戻り値 | `StepUntilResult(matched, time, steps, snapshot, samples)`。初回のスナップショット（`steps == 0`）と各検証済み `sim.step()` 後のうち、検証済みのスナップショット（`time.available`、`consistent`、`settled` がすべて真で、時刻が `[start_time, start_time + max_duration]` の範囲内）でのみ `predicate` を評価し、真になるか `max_duration` 内に収まるコントローラーグリッドのステップが残らなくなるまで進めます。`collect=True` の `samples` にはその検証済みスナップショットだけを記録します。非一貫・未確定・予算超過のスナップショットは `predicate` に渡さず、`samples` にも含めず、`matched=True` も返しません（原因確認のため最終スナップショット自体は `res.snapshot` に残ります）。 |
-| グリッド整列と `max_duration` | サーバーの `TimeState.time_step` を使って各ステップをコントローラーグリッドに整列します（`step` を `time_step` の整数倍に切り上げ、残り予算に収まる最大の整数倍へ切り詰めます）。残り予算が 1 `time_step` 未満になったときは追加の `Step` を送らず停止するため、サーバー側の切り上げによってシミュレーション時刻が `max_duration` を超えることはありません。前進が必要な状態で未来の `pause_target > now` 予約があるか `TimeState.time_step` が得られない場合は、`Step` を送る前に `ControlError`（`FAILED_PRECONDITION`、reason は `"future-pause"`、`"no-time-step"`、`"not-available"`、`"not-paused"`、`"not-running"` のいずれか）で安全側に失敗します。 |
-| サンプルの鮮度 | `snapshot(..., settle=True)` を呼ぶため、`now` より前に始まったステップの値は必ず含まれ（`consistent == True`）、`step` と `sample_period` から `now` でサンプルを発行する接続済みの仮想時間 Peer はクライアント側のポーリングなしでサーバー側で決定的に待機・確定されます。非整列なステップ、サンプルを打たないステップ（`sample_period > step`）、切断済み Peer、Agent のない Peer、実時間の Peer では待機せず即座に返ります。 |
-| 実行の終わり | シミュレーションが終わると、`step()` は `ControlError` を出します。`max_duration` が達しうる時刻より後の `stop_at_ms` を実行に渡してください。 |
+| 明示的な `peers`（`step_until`） | 非空の `str` 列が必須です（`str`・`bytes`・空名・空列は送信前に拒否）。順序を維持して重複を除き、イテラブルは 1 度だけ消費します。`builtin` 引数はなく全信号を対象とします。対象外 Peer B の欠測・切断・再接続は明示対象 A の正常動作を妨げません。 |
+| 初期保持と実行済み `0 ms` | `--start-paused` の初期保持（`holding=True`、全台未採取）では初回評価を省略します（`max_duration` が 1 格子未満なら 0 歩・`matched=False`・`samples=[]`）。初期保持中の部分採取や実停止中（実行済み `0 ms` を含む）の欠測は `wrong-stop` / `missing-sample` で失敗します。`sample()` は初期保持を常に `wrong-stop` で拒否します。 |
+| 格子整列・`max_duration`・`future-pause` | `remaining = end_ns - now_ns`、`cap = (remaining // grid_ns) * grid_ns` と計算し、未丸めの `duration = min(step.ns, cap)` を `plan_step` へ渡します（非 ms 格子の食い違いは `unsupported-grid`、符号付き `int64` 溢れは `out-of-range`）。`pause_target > now`（`future-pause`）は**進行が必要なときだけ**検査するため、初回成立や `cap == 0` では予約を保ったまま 0 歩で終了します。 |
+| `wait_until()` の単調性と `after` | `after` と同じ `run`・`peer`・`incarnation`・`connection_id` を要求します（時間制御や仮想時間は不要）。不正な `after`（型違い、`peer` 不一致、空 ID、非正の `connection_id`/`sequence`、非 `SimTime` や負時刻）は RPC 送信前に `TypeError`/`ValueError` になります。`after=None` では未採取の間は述語を呼ばず待機し、採取済みまたは `after` 指定後の欠測は `missing-sample`、`(sequence, time)` 同一は再評価を省略、`sequence`・`time` 後退や同 `sequence` での `time` 変化は `regression` になります。 |
+| 単一の実時間期限 | 既定 `30.0` 秒の単調期限を初回 `Ping`・定義解決・ロック待ち・RPC・復号・述語実行・`wait_until()` の sleep（`min(0.010, remaining)`）で共有し、期限切れは `ControlError`（`DEADLINE_EXCEEDED`）になります。`collect=True` では評価したスナップショットだけを 1 度ずつ格納し（`samples[-1] is snapshot`）、`collect=False` では `samples == []` です。 |
+| 実行の終わり | 終了済みの実行は `not-running` で拒否されます。`step_until()` では `max_duration` が達しうる時刻より後の `stop_at_ms` を設定してください。 |
+
+| 結果・`ControlError.reason` | 意味と対応 |
+|---|---|
+| `matched=False` | `max_duration` 内で未到達（正常結果）。`r.steps`・`r.time`・`r.snapshot` を確認します。 |
+| `wrong-stop` / `wrong-sample-time` / `missing-sample` | 停止点・採取周期・`samples` の整合不一致。値の補間や代用はしません。 |
+| `not-paused` / `not-available` / `not-running` / `no-time-step` / `not-virtual` | 進行主体・ライフサイクル状態・対象の時計種別を確認します。 |
+| `future-pause` | 未来の `pause_target > now` 予約が残っています。進行前に明示的に解除します。 |
+| `unsupported-grid` | 非 ms 格子が整数 ms の `Step` 丸めと食い違っています。 |
+| `stop-unverified` / `stop-changed` / `foreign-stop` | 競合操作または停止状態の変化（進行済みの可能性あり）。再送せず実状態を確認するか新 Run でやり直します。 |
+| `TypeError`（判定の戻り値） | 述語が組み込みの `bool`（`True`/`False`）以外を返しました。複数条件は `all(...)` を使います。述語内の例外はそのまま伝播します。 |
+| `connection-changed` / `incarnation-changed` / `run-changed` / `stale-connection` | 前 3 者は旧束縛を再利用しません。`stale-connection` は今回だけ失敗させ健全な束縛を汚しません。 |
+| `regression` / `invalid-sequence` / `missing-id` / `run-missing` | 連番・標本時刻の後退、欠落／`0` の `connection_id`（旧サーバー）、または Run ID 欠落です。 |
+| `CANCELLED` / `DEADLINE_EXCEEDED` / `UNAVAILABLE` | 通信・期限の失敗（`matched=False` と区別）。送信済みの時間命令を自動再送しません。 |
 
 ### タイムラインをオフラインで解析する（`Timeline`）
 
@@ -1131,7 +1179,7 @@ python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeli
 | `ControlError` のメンバー | 内容 |
 |---|---|
 | `code` | gRPC の状態コードです。 |
-| `reason` | Server が理由を付けて拒否したときの、その語です（trailing metadata の `vehicle-sil-reason`）。`run-changed`、`run-required`、`scenario-running`、`outside-real-time` と、今はできない時刻のコマンドのほかの理由です（なければ空）。 |
+| `reason` | Server が理由を付けて拒否したときの語（trailing metadata の `vehicle-sil-reason`: `run-changed`、`run-required`、`scenario-running`、`outside-real-time`、`stop-changed` と、今はできない時刻のコマンドのほかの理由）、またはクライアント側の検証失敗理由（`stop-unverified`、`foreign-stop`、`stale-connection`、`missing-id`、`wrong-stop`、`wrong-sample-time`、`missing-sample`、`regression`、`invalid-sequence`、`future-pause`、`unsupported-grid` 等。[指定時刻の採取と条件待ち](#指定時刻の採取と条件待ちsamplestep_untilwait_until) を参照）です（なければ空）。 |
 
 | 状態コード | 返るとき |
 |---|---|

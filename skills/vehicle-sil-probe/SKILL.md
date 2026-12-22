@@ -37,6 +37,9 @@ Discover writable variables first with `check_config`, then choose the right API
 | Intent | API | Behavior / guarantee |
 |---|---|---|
 | Normal write while paused or in initial hold | `op = c.write(updates=data, step=ms(10))` or `until=ms(100)` | Verifies every target applied and the real stop (`time_epoch + 1`, exact target). Initial hold applies at `0 ms` (`until=ms(0)` allowed); post-start paused `P` sends `at = P + ns(1)`, `late="reject"`. Raises `WriteError` (`stage`, `outcome`, `seq`, `operation`, `failed`). |
+| Strict sample at current real stop | `s = c.sample("Hyd", at=ms(30), timeout=5)` | Single `GetSnapshot(settle=True, stable_stop=True)` with no stepping or rounding. Rejects initial hold and older samples even when `settled=True`. Returns frozen, slotted `Sample` (`time_epoch: int`). |
+| Step until predicate (test advances time) | `r = c.step_until(pred, peers=["Hyd"], step=ms(10), max_duration=ms(25), timeout=5)` | Sole time control only. Uses normal `Step` + `WaitPaused` + `verify_stop` + strict `GetSnapshot(settle=True, stable_stop=True)`. Predicate must return built-in `bool`; read `r.time` and `r.snapshot` after checking `r.matched`. |
+| Wait until predicate (external system moves time) | `after = c.wait_until("Engine", pred, after=before, timeout=5)` | Zero time commands (`settle=False`, `stable_stop=False`). Predicate receives read-only `Mapping` and must return built-in `bool`. Returns frozen, slotted `Sample` (`time_epoch=None`). |
 | Normal write while free-running | `op = c.write(updates=data)` | Checks `GetTime` is actively running, then writes (`apply_next`) and waits `done` without changing time (refuses with `preflight/not-sent` and 0 Writes if paused/holding). |
 | Own advance or immediate pause | `c.sim.step(dur)`, `c.sim.run_until(at)`, `c.sim.pause()` | Advances/pauses and waits for its own verified real stop (`TimeState`). **Never** stack `c.low.wait_paused()` after these. |
 | Passive wait for external pause (stdin/GUI/handover) | `c.low.wait_paused(timeout=...)` | Sends 1 `WaitPaused` and **0 mutating RPCs**. Returns immediately if already paused or in initial hold (confirm external command acceptance first so you do not pick up initial hold 0). Never replace with `c.sim.pause()`. |
@@ -78,21 +81,24 @@ with Launch(
         op = c.write(updates={"Engine": {"engine.throttle": 50.0}}, step=ms(10))
         assert op.target("Engine").applied_at == ms(0)  # per-target apply time (distinct from stop time)
 
-        # Step deterministically until a predicate holds (collect=True stores each snapshot in res.samples)
-        res = c.step_until(
+        # Step deterministically until a predicate holds (explicit non-empty peers, built-in bool)
+        r = c.step_until(
             lambda snap: snap.values["Engine"].values["engine.speed"] >= 1700,
+            peers=["Engine", "Dashboard"],
             step=ms(10),
             max_duration=ms(600),
-            peers=("Engine", "Dashboard"),
             collect=True,
+            timeout=5.0,
         )
-        assert res.matched, f"not reached after {res.steps} steps (t={res.time.ms} ms, {len(res.samples)} samples)"
+        assert r.matched, f"not reached after {r.steps} steps (t={r.time.ms} ms, {len(r.samples)} samples)"
+        reached_at = r.time
+        speed = r.snapshot.values["Engine"].values["engine.speed"]
 
-        # Advance to an absolute virtual time (1000 ms) and read a settled snapshot at t.now
+        # Advance to an absolute virtual time (1000 ms) and sample Engine at that exact stop
         t = c.sim.run_until(s(1))
-        snap = c.snapshot(["Engine", "Dashboard"], builtin=False, settle=True, timeout=5.0)
-        assert snap.consistent and snap.settled
-        print(snap.time.ms, snap.values["Dashboard"].values["dashboard.engine_speed"])  # TimeState exposes .ns/.ms/.s -> .now
+        eng = c.sample("Engine", at=t.now, timeout=5.0)
+        assert eng.time == s(1)
+        print(reached_at.ms, speed, eng.values["engine.speed"])
 
         # Post-start paused write automatically schedules at P + ns(1) with late="reject"
         op2 = c.write(updates={"Engine": {"engine.throttle": 0.0}}, step=ms(10))
@@ -104,6 +110,41 @@ with Launch(
     with launch.timeline() as tl:  # loads probe.timeline.json (and closes any .canlog reader cleanly)
         print(run_result["result"], tl.summary()["variables"])
 ```
+
+### Choosing `sample()`, `step_until()`, vs `wait_until()`
+
+First identify who advances time: **stopped point** -> `sample()`, **test advances time** -> `step_until()`, **external system moves time** -> `wait_until()`. Timeouts are wall-clock seconds (`float`); `ms()` is a virtual time or duration.
+
+```python
+# Hyd samples every cycle and 30 ms lies on a real stop/sample grid
+c.sim.run_until(ms(30))
+oil = c.sample("Hyd", at=ms(30))
+assert oil.values["pressure"] >= 12, (oil.run, oil.peer, oil.time, oil.sequence)
+```
+
+```python
+# Only this test advances time. 10 ms control grid: from 100 -> 100, 110, 120 (never 130)
+r = c.step_until(lambda s: s.values["Hyd"].values["pressure"] >= 12,
+                 peers=["Hyd"], step=ms(10), max_duration=ms(25), timeout=5)
+assert r.matched, (r.steps, r.time, r.snapshot.time.time_epoch)
+reached_at = r.time
+pressure = r.snapshot.values["Hyd"].values["pressure"]
+```
+
+```python
+# Coordinate in real time with another simulator. Independent wall-clock budget per phase
+before = c.wait_until("Engine", lambda v: v["rpm"] == 0, timeout=5)
+monitor.start()
+after = c.wait_until("Engine", lambda v: v["rpm"] >= 900, after=before, timeout=5)
+assert after.sequence > before.sequence
+```
+
+Rules for these three APIs:
+- **Built-in `bool` only**: Both `step_until()` and `wait_until()` require `type(answer) is bool` (`True` or `False`). Never return a list such as `[False]` (truthy in Python—raises `TypeError` immediately); aggregate multiple conditions with `all(...)` / `any(...)`.
+- **Sole time control during `step_until()`**: Never issue another time command while `step_until()` runs (a competing command can cause an extra step before reporting `stop-unverified` / `stop-changed` / `foreign-stop`).
+- **Stateless, read-only predicates**: Keep predicates free of side effects, state, and time commands; check `r.matched`, then read `r.time` and `r.snapshot` instead of stashing timestamps inside predicates.
+- **No timestamp inference**: Never infer sample time from `applied_at` (A5 input apply time). Use `ms()` for virtual durations and numbers (`float`) for wall-clock seconds.
+- **Distinguish unmatched vs exceptions**: `matched=False` is a normal outcome; `ControlError` (`DEADLINE_EXCEEDED`, `stop-unverified`, etc.) and predicate exceptions are errors—never auto-resend time commands. For passive pause waiting alone, use `c.low.wait_paused()`.
 
 ### `snapshot()` vs `snapshot(..., settle=True)` at a stop time
 

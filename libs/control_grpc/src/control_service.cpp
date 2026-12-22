@@ -38,6 +38,13 @@ grpc::Status error_status(const std::exception& e)
     return grpc::Status(argument ? grpc::StatusCode::INVALID_ARGUMENT : grpc::StatusCode::FAILED_PRECONDITION, e.what());
 }
 
+bool same_stop_state(const TimeView& a, const TimeView& b) noexcept
+{
+    return a.available == b.available && a.paused == b.paused && a.holding == b.holding && a.running == b.running
+           && a.ended == b.ended && a.now == b.now && a.time_epoch == b.time_epoch && a.time_step == b.time_step
+           && a.pause_target == b.pause_target;
+}
+
 std::string peer_of(const grpc::ServerContext& context)
 {
     return context.peer();
@@ -760,21 +767,47 @@ public:
             bool consistent = false;
             bool settled = false;
             bool include_ended = false;
-            const auto read_once = [&]() -> grpc::Status {
-                time = TimeView{};
-                if (options_.time != nullptr)
+            const auto read_time = [&](TimeView& out) -> grpc::Status {
+                out = TimeView{};
+                if (options_.time == nullptr)
                 {
-                    try
-                    {
-                        time = options_.time->state();
-                    }
-                    catch (const std::exception& e)
-                    {
-                        return error_status(e);
-                    }
+                    return grpc::Status::OK;
+                }
+                try
+                {
+                    out = options_.time->state();
+                }
+                catch (const Refused& e)
+                {
+                    return refused_status(context, e);
+                }
+                catch (const std::exception& e)
+                {
+                    return error_status(e);
+                }
+                return grpc::Status::OK;
+            };
+            const auto read_once = [&]() -> grpc::Status {
+                if (const auto status = read_time(time); !status.ok())
+                {
+                    return status;
                 }
                 include_ended = time.available && time.ended;
                 values = hub_.latest_of(requested_peers, include_ended);
+                if (request->stable_stop())
+                {
+                    TimeView time_after;
+                    if (const auto status = read_time(time_after); !status.ok())
+                    {
+                        return status;
+                    }
+                    if (!same_stop_state(time, time_after))
+                    {
+                        context->AddTrailingMetadata(kRefusalReasonKey, "stop-changed");
+                        return grpc::Status(grpc::StatusCode::ABORTED,
+                                            "simulation stop state changed while reading snapshot");
+                    }
+                }
                 consistent = time.available && time.paused && !time.ended && none_after(values, time.now);
                 settled = consistent && (!time.running || all_settled_at(values, time.now));
                 return grpc::Status::OK;
@@ -824,6 +857,7 @@ public:
                 out->set_connected(peer_present);
                 out->set_virtual_time(v.virtual_time);
                 out->set_settled(consistent && (!time.running || peer_settled_at(v, time.now)));
+                out->set_connection_id(v.connection_id);
                 for (const auto av : v.availability)
                 {
                     out->add_availability(detail::to_proto(av));

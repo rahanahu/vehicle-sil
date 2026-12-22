@@ -18,6 +18,7 @@ import io
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import threading
@@ -35,6 +36,7 @@ from vehicle_sil_control import (
     Operation,
     Peer,
     PeerSnapshot,
+    Sample,
     SimTime,
     SimulationState,
     StepUntilResult,
@@ -463,13 +465,13 @@ class LaunchedTest(unittest.TestCase):
             self.assertEqual(len(res.samples), res.steps + 1)
             self.assertGreaterEqual(res.snapshot.values["Engine"].values["engine.speed"], 2400)
 
-            # step_until stops at max_duration without matching when predicate stays False.
+            # step_until stops at max_duration without matching when predicate stays False (Dashboard samples every 5 ms).
             before = bound.sim.time().now
             unmatched = bound.step_until(
                 lambda snap: False,
                 step=ms(15),
                 max_duration=ms(35),
-                peers=["Engine"],
+                peers=["Dashboard"],
                 collect=True,
             )
             self.assertFalse(unmatched.matched)
@@ -556,11 +558,30 @@ class LaunchedTest(unittest.TestCase):
                 t_stress_start = time.monotonic()
                 cycles = 3
                 for _ in range(cycles):
+                    # Both Engine (10 ms) and Dashboard (5 ms) align at 10 ms steps.
+                    res_both = c.step_until(
+                        lambda s_obj: False,
+                        step=ms(10),
+                        max_duration=ms(30),
+                        peers=["Engine", "Dashboard"],
+                        collect=True,
+                        timeout=scaled(30.0),
+                    )
+                    self.assertFalse(res_both.matched)
+                    self.assertEqual(res_both.steps, 3)
+                    self.assertEqual(len(res_both.samples), 4)
+                    for s_obj in res_both.samples:
+                        self.assertTrue(s_obj.consistent, f"inconsistent at {s_obj.time.now}")
+                        self.assertTrue(s_obj.settled, f"unsettled at {s_obj.time.now}")
+                        self.assertEqual(s_obj.values["Engine"].time, s_obj.time.now)
+                        self.assertEqual(s_obj.values["Dashboard"].time, s_obj.time.now)
+
+                    # Dashboard alone aligns at 5 ms steps; diagnostic snapshot() still handles off-grid Engine + Unknown.
                     res = c.step_until(
                         lambda s_obj: False,
                         step=ms(5),
                         max_duration=ms(30),
-                        peers=["Engine", "Dashboard", "Unknown"],
+                        peers=["Dashboard"],
                         collect=True,
                         timeout=scaled(30.0),
                     )
@@ -570,13 +591,18 @@ class LaunchedTest(unittest.TestCase):
                     for s_obj in res.samples:
                         self.assertTrue(s_obj.consistent, f"inconsistent at {s_obj.time.now}")
                         self.assertTrue(s_obj.settled, f"unsettled at {s_obj.time.now}")
-                        now_ns = s_obj.time.now.ns
-                        expected_engine_ns = (now_ns // ms(10).ns) * ms(10).ns
-                        self.assertEqual(s_obj.values["Engine"].time.ns, expected_engine_ns)
-                        self.assertEqual(s_obj.values["Dashboard"].time.ns, now_ns)
+                        self.assertEqual(s_obj.values["Dashboard"].time, s_obj.time.now)
+
+                # Verify off-grid diagnostic snapshot() settle with Engine (10 ms) at a 5 ms stop + Unknown peer.
+                c.sim.step(ms(5))
+                off_snap = c.snapshot(["Engine", "Dashboard", "Unknown"], settle=True, timeout=scaled(30.0))
+                self.assertTrue(off_snap.consistent and off_snap.settled)
+                expected_engine_ns = (off_snap.time.now.ns // ms(10).ns) * ms(10).ns
+                self.assertEqual(off_snap.values["Engine"].time.ns, expected_engine_ns)
+                self.assertEqual(off_snap.values["Dashboard"].time, off_snap.time.now)
+                self.assertNotIn("Unknown", off_snap.values)
                 stress_elapsed = time.monotonic() - t_stress_start
-                # 60 steps (30 off-grid/unsampled + 30 on-grid) with old 50ms stall on Unknown/off-grid would take > 3.0s
-                # just in sleep overhead; server-side deterministic settle finishes cleanly without stalls.
+                # Server-side deterministic settle finishes cleanly without client-side sleep stalls.
                 self.assertLess(stress_elapsed, scaled(15.0))
             finally:
                 stop_burn.set()
@@ -672,7 +698,8 @@ class LaunchedTest(unittest.TestCase):
                 self.assertFalse(res.matched)
                 self.assertEqual(res.steps, 1)
                 self.assertEqual(res.time, ms(10))
-                self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(0), ms(10)])
+                # Initial hold skips 0 ms evaluation (unsampled); only the verified 10 ms stop is evaluated/collected.
+                self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(10)])
                 self.assertEqual(step_requests, [ms(10).ns])
                 live_time = c.sim.time()
                 self.assertEqual(live_time.now, ms(10))
@@ -692,7 +719,7 @@ class LaunchedTest(unittest.TestCase):
                 self.assertEqual(exact.time, ms(20))
                 self.assertEqual(c.sim.time().now, ms(20))
 
-        # Case B (live server): concurrent resume() before observation yields consistent=False, settled=False.
+        # Case B (live server): concurrent resume() before observation is detected and fails closed (never matched or silent non-match).
         with Launch(
             os.environ["VEHICLE_SIL_LAUNCH_EXE"],
             cfg,
@@ -721,45 +748,37 @@ class LaunchedTest(unittest.TestCase):
                     return has_engine
 
                 try:
-                    res_b = c.step_until(
-                        _pred,
+                    with self.assertRaises(ControlError) as b_ctx:
+                        c.step_until(
+                            _pred,
+                            step=ms(10),
+                            max_duration=ms(10),
+                            peers=["Engine"],
+                            collect=True,
+                            timeout=scaled(30.0),
+                        )
+                finally:
+                    c._stub.GetSnapshot = orig_get_snapshot
+
+                self.assertIn(b_ctx.exception.reason, ("stop-changed", "foreign-stop"))
+                # Initial hold skipped eval; resumed post-step stop rejected before predicate.
+                self.assertEqual(seen, [])
+
+                # Initial snapshot already running: fails closed immediately (even with max_duration=0), 0 predicate calls.
+                seen_init = []
+                with self.assertRaises(ControlError) as init_ctx:
+                    c.step_until(
+                        lambda snap: (seen_init.append(snap), True)[1],
                         step=ms(10),
-                        max_duration=ms(10),
+                        max_duration=ms(0),
                         peers=["Engine"],
                         collect=True,
                         timeout=scaled(30.0),
                     )
-                finally:
-                    c._stub.GetSnapshot = orig_get_snapshot
-
-                self.assertFalse(res_b.matched)
-                self.assertEqual(res_b.steps, 1)
-                self.assertFalse(res_b.snapshot.consistent)
-                self.assertFalse(res_b.snapshot.settled)
-                self.assertFalse(res_b.snapshot.time.paused)
-                # Predicate and collect must only see the initial verified 0 ms snapshot, never the running snapshot.
-                self.assertEqual(seen, [(ms(0), True, True, False)])
-                self.assertEqual(len(res_b.samples), 1)
-                self.assertEqual(res_b.samples[0].time.now, ms(0))
-
-                # Initial snapshot already running (inconsistent/unsettled): never matches at steps == 0.
-                seen_init = []
-                res_init = c.step_until(
-                    lambda snap: (seen_init.append(snap), True)[1],
-                    step=ms(10),
-                    max_duration=ms(0),
-                    peers=["Engine"],
-                    collect=True,
-                    timeout=scaled(30.0),
-                )
-                self.assertFalse(res_init.matched)
-                self.assertEqual(res_init.steps, 0)
-                self.assertFalse(res_init.snapshot.consistent)
-                self.assertFalse(res_init.snapshot.settled)
+                self.assertIn(init_ctx.exception.reason, ("not-paused", "stop-changed"))
                 self.assertEqual(seen_init, [])
-                self.assertEqual(res_init.samples, [])
 
-                # Trying to step further while running fails with server's not-paused precondition.
+                # Trying to step further while running also fails closed with 0 predicate calls.
                 seen_run_step = []
                 with self.assertRaises(ControlError) as ctx:
                     c.step_until(
@@ -769,9 +788,313 @@ class LaunchedTest(unittest.TestCase):
                         peers=["Engine"],
                         timeout=scaled(30.0),
                     )
-                self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
-                self.assertEqual(ctx.exception.reason, "not-paused")
+                self.assertIn(ctx.exception.reason, ("not-paused", "stop-changed"))
                 self.assertEqual(seen_run_step, [])
+
+    def test_h_a6_live_sample_wait_until_and_ended_disconnect(self):
+        """Real C++ vehicle_sil_launch: live sample(), prepared write+sample RPC counts (6+1),
+        free-running wait_until(after=...), and SIGKILL disconnect + stop() -> not-running."""
+        import grpc
+
+        launch_exe = os.environ["VEHICLE_SIL_LAUNCH_EXE"]
+        example = pathlib.Path(os.environ["VEHICLE_SIL_EXAMPLE_DIR"])
+        scratch = pathlib.Path(os.environ["VEHICLE_SIL_LAUNCH_SCRATCH"])
+        engine = (example / "engine" / f"vehicle_sil_engine_ecu{EXE}").as_posix()
+        dashboard = (example / "dashboard" / f"vehicle_sil_dashboard_ecu{EXE}").as_posix()
+
+        # 1. Live sample(): initial-hold vs executed-0, off-period settled stop (Engine 10 ms vs Dashboard 5 ms),
+        #    and exact prepared RPC counts for write() (6) + sample() (1).
+        cfg_pair = scratch / "a6_live_pair.yaml"
+        cfg_pair.write_text(
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - name: J1939_CAN\n    kind: can\n"
+            "participants:\n"
+            f"  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
+            f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n"
+        )
+        with Launch(launch_exe, cfg_pair, start_paused=True, stop_at_ms=600000, speed="max") as run:
+            with run.control() as c:
+                t0 = c.low.wait_paused(timeout=scaled(30.0))
+                self.assertTrue(t0.holding)
+
+                # Initial hold: sample() refused with wrong-stop.
+                with self.assertRaises(ControlError) as hold_err:
+                    c.sample("Engine", at=ms(0), timeout=scaled(15.0))
+                self.assertEqual(hold_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(hold_err.exception.reason, "wrong-stop")
+
+                # Executed 0: sample("Engine", at=ms(0)) succeeds with authoritative metadata.
+                c.sim.run_until(ms(0), timeout=scaled(30.0))
+                s0 = c.sample("Engine", at=ms(0), timeout=scaled(15.0))
+                self.assertIsInstance(s0, Sample)
+                self.assertEqual(s0.peer, "Engine")
+                self.assertEqual(s0.time, ms(0))
+                self.assertGreater(s0.connection_id, 0)
+                self.assertGreaterEqual(s0.sequence, 1)
+                self.assertIsInstance(s0.time_epoch, int)
+                self.assertGreaterEqual(s0.time_epoch, 1)
+
+                # 20 ms stop: Engine (10 ms) succeeds at at=ms(20).
+                c.sim.run_until(ms(20), timeout=scaled(30.0))
+                s20 = c.sample("Engine", at=ms(20), timeout=scaled(15.0))
+                self.assertEqual(s20.time, ms(20))
+
+                # 25 ms stop: Engine settled at 20 ms sample -> both at=25ms (wrong-sample-time) and
+                # at=20ms (wrong-stop) rejected, while Dashboard (5 ms) succeeds at at=25ms.
+                c.sim.run_until(ms(25), timeout=scaled(30.0))
+                diag25 = c.snapshot(["Engine"], settle=True, timeout=scaled(15.0))
+                self.assertTrue(diag25.consistent and diag25.settled)
+                self.assertEqual(diag25.time.now, ms(25))
+                self.assertEqual(diag25.values["Engine"].time, ms(20))
+
+                with self.assertRaises(ControlError) as e_at25:
+                    c.sample("Engine", at=ms(25), timeout=scaled(15.0))
+                self.assertEqual(e_at25.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(e_at25.exception.reason, "wrong-sample-time")
+
+                with self.assertRaises(ControlError) as e_at20:
+                    c.sample("Engine", at=ms(20), timeout=scaled(15.0))
+                self.assertEqual(e_at20.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(e_at20.exception.reason, "wrong-stop")
+
+                d25 = c.sample("Dashboard", at=ms(25), timeout=scaled(15.0))
+                self.assertEqual(d25.time, ms(25))
+
+                # Prepared write + sample exact RPC counts: 6 + 1 (0 Ping / 0 ListPeers).
+                c.sim.run_until(ms(30), timeout=scaled(30.0))
+                self.assertEqual(c.sample("Engine", at=ms(30), timeout=scaled(15.0)).time, ms(30))
+
+                traced_rpcs = []
+                rpc_names = [
+                    name
+                    for name in dir(c._stub)
+                    if not name.startswith("_") and callable(getattr(c._stub, name))
+                ]
+                orig_rpcs = {name: getattr(c._stub, name) for name in rpc_names}
+                try:
+                    for name, fn in orig_rpcs.items():
+                        def _make_wrap(rpc_name, orig_fn):
+                            def _wrapped(req, **kw):
+                                traced_rpcs.append(rpc_name)
+                                return orig_fn(req, **kw)
+                            return _wrapped
+                        setattr(c._stub, name, _make_wrap(name, fn))
+
+                    w_res = c.write(
+                        updates={"Engine": {"engine.throttle": 55.0}},
+                        step=ms(10),
+                        timeout=scaled(30.0),
+                    )
+                    self.assertTrue(w_res.ok)
+                    self.assertEqual(w_res.target("Engine").applied_at, ms(40))
+                    write_rpcs = list(traced_rpcs)
+                    traced_rpcs.clear()
+
+                    s40 = c.sample("Engine", at=ms(40), timeout=scaled(15.0))
+                    sample_rpcs = list(traced_rpcs)
+                finally:
+                    for name, fn in orig_rpcs.items():
+                        setattr(c._stub, name, fn)
+
+                self.assertEqual(
+                    write_rpcs,
+                    ["GetTime", "Write", "WaitOperation", "Step", "WaitPaused", "WaitOperation"],
+                )
+                self.assertEqual(sample_rpcs, ["GetSnapshot"])
+                self.assertEqual(s40.time, ms(40))
+                self.assertEqual(s40.values["engine.throttle"], 55.0)
+
+        # 1b. Literal 30 ms stop / 20 ms sample (settled=True) using real bench_ecu (step_ms=10, sample_ms=20)
+        #     vs Dashboard (step_ms=5) when vehicle_sil_bench_ecu is built alongside vehicle_sil_launch.
+        bench_ecu = pathlib.Path(launch_exe).resolve().parent.parent / "bench_ecu" / f"vehicle_sil_bench_ecu{EXE}"
+        if bench_ecu.is_file():
+            cfg_30_20 = scratch / "a6_live_30ms_20ms.yaml"
+            cfg_30_20.write_text(
+                "vehicle_sil_simulation: 3\n"
+                "networks:\n"
+                "  - name: BENCH_CAN\n    kind: can\n"
+                "  - name: J1939_CAN\n    kind: can\n"
+                "participants:\n"
+                f"  - name: Engine20\n    command: ['{bench_ecu.as_posix()}', '--bench-step-ms', '10', '--bench-sample-ms', '20', '--bench-vars', '4']\n    step_ms: 10\n"
+                f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n"
+            )
+            with Launch(launch_exe, cfg_30_20, start_paused=True, stop_at_ms=600000, speed="max") as run:
+                with run.control() as c:
+                    c.sim.run_until(ms(20), timeout=scaled(30.0))
+                    self.assertEqual(c.sample("Engine20", at=ms(20), timeout=scaled(15.0)).time, ms(20))
+
+                    c.sim.run_until(ms(30), timeout=scaled(30.0))
+                    snap30 = c.snapshot(["Engine20"], settle=True, timeout=scaled(15.0))
+                    self.assertTrue(snap30.consistent and snap30.settled)
+                    self.assertEqual(snap30.time.now, ms(30))
+                    self.assertEqual(snap30.values["Engine20"].time, ms(20))
+
+                    with self.assertRaises(ControlError) as e30:
+                        c.sample("Engine20", at=ms(30), timeout=scaled(15.0))
+                    self.assertEqual(e30.exception.reason, "wrong-sample-time")
+
+                    with self.assertRaises(ControlError) as e20:
+                        c.sample("Engine20", at=ms(20), timeout=scaled(15.0))
+                    self.assertEqual(e20.exception.reason, "wrong-stop")
+
+                    self.assertEqual(c.sample("Dashboard", at=ms(30), timeout=scaled(15.0)).time, ms(30))
+
+        # 2. Live free-running wait_until(..., after=...): freshness, zero time commands, strict bool rejection.
+        with Launch(launch_exe, cfg_pair, start_paused=False, stop_at_ms=600000, speed=1.0) as run:
+            with run.control() as c:
+                time_cmds = []
+                time_rpc_names = ("Step", "Pause", "Resume", "SetSpeed", "WaitPaused", "Stop")
+                orig_time_rpcs = {name: getattr(c._stub, name) for name in time_rpc_names}
+                try:
+                    for name, fn in orig_time_rpcs.items():
+                        def _make_time_wrap(rpc_name, orig_fn):
+                            def _wrapped(req, **kw):
+                                time_cmds.append(rpc_name)
+                                return orig_fn(req, **kw)
+                            return _wrapped
+                        setattr(c._stub, name, _make_time_wrap(name, fn))
+
+                    first_s = c.wait_until("Engine", lambda v: True, timeout=scaled(15.0))
+                    self.assertIsInstance(first_s, Sample)
+                    self.assertIsNone(first_s.time_epoch)
+                    self.assertGreater(first_s.connection_id, 0)
+                    self.assertGreaterEqual(first_s.sequence, 1)
+
+                    next_s = c.wait_until("Engine", lambda v: True, after=first_s, timeout=scaled(15.0))
+                    self.assertGreater(next_s.sequence, first_s.sequence)
+                    self.assertGreaterEqual(next_s.time, first_s.time)
+                    self.assertEqual(next_s.connection_id, first_s.connection_id)
+                    self.assertEqual(next_s.incarnation, first_s.incarnation)
+                    self.assertIsNone(next_s.time_epoch)
+
+                    with self.assertRaises(TypeError):
+                        c.wait_until("Engine", lambda v: [False], after=next_s, timeout=scaled(15.0))  # type: ignore[arg-type,return-value]
+                finally:
+                    for name, fn in orig_time_rpcs.items():
+                        setattr(c._stub, name, fn)
+                self.assertEqual(time_cmds, [])
+
+        # 3. Live Blocker #1 E2E regression: SIGKILL Dashboard before run end ->
+        #    Hub latches (connected=False, incarnation=<prev>, connection_id=0) on ended run;
+        #    sample(), step_until(), and wait_until() MUST all raise reason="not-running".
+        #    A tiny `describe: false, required: false` child waits on a marker file during
+        #    end_children()'s grace period so the real C++ gRPC Control Server deterministically
+        #    stays open while time.ended == True on both Linux and Windows.
+        hold_marker = scratch / "a6_live_end_hold.release"
+        hold_marker.unlink(missing_ok=True)
+        hold_script = scratch / "a6_live_end_hold.py"
+        hold_script.write_text(
+            "import pathlib, signal, sys, time\n"
+            "for _sig_name in ('SIGTERM', 'SIGBREAK'):\n"
+            "    _sig = getattr(signal, _sig_name, None)\n"
+            "    if _sig is not None:\n"
+            "        signal.signal(_sig, signal.SIG_IGN)\n"
+            "marker = pathlib.Path(sys.argv[1])\n"
+            "deadline = time.monotonic() + float(sys.argv[2])\n"
+            "while not marker.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+        )
+        cfg_end_hold = scratch / "a6_live_end_hold.yaml"
+        cfg_end_hold.write_text(
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - name: J1939_CAN\n    kind: can\n"
+            "participants:\n"
+            f"  - name: Engine\n    command: ['{engine}']\n    step_ms: 10\n"
+            f"  - name: Dashboard\n    command: ['{dashboard}']\n    step_ms: 5\n"
+            f"  - name: EndHold\n    command: ['{pathlib.Path(sys.executable).as_posix()}', "
+            f"'{hold_script.as_posix()}', '{hold_marker.as_posix()}', '{scaled(30.0):.1f}']\n"
+            "    describe: false\n"
+            "    required: false\n"
+        )
+        try:
+            with Launch(
+                launch_exe,
+                cfg_end_hold,
+                start_paused=True,
+                stop_at_ms=600000,
+                speed="max",
+                participant_stop_timeout_ms=int(scaled(15000)),
+            ) as run:
+                with run.control() as c:
+                    with Control(run.address, run=c.run, timeout=scaled(15.0)) as c_bound:
+                        c.sim.run_until(ms(0), timeout=scaled(30.0))
+                        bound_dash = c.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
+                        self.assertGreater(bound_dash.connection_id, 0)
+                        bound_dash2 = c_bound.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
+                        self.assertEqual(bound_dash2.connection_id, bound_dash.connection_id)
+
+                        dash_pid = run.participant_pids["Dashboard"]
+                        os.kill(dash_pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+
+                        disc_deadline = time.monotonic() + scaled(15.0)
+                        while True:
+                            snap_disc = c.snapshot(["Dashboard"], timeout=scaled(15.0))
+                            if not snap_disc.peers["Dashboard"].connected or snap_disc.time.ended:
+                                if not snap_disc.time.ended:
+                                    try:
+                                        c.sim.stop()
+                                    except ControlError:
+                                        pass
+                                break
+                            if time.monotonic() >= disc_deadline:
+                                self.fail("Dashboard did not report disconnected after SIGKILL")
+                            time.sleep(0.01)
+
+                        end_deadline = time.monotonic() + scaled(15.0)
+                        while True:
+                            ended_diag = c.snapshot(["Dashboard"], timeout=scaled(15.0))
+                            if ended_diag.time.ended:
+                                break
+                            if time.monotonic() >= end_deadline:
+                                self.fail("Run did not reach time.ended == True after stop")
+                            time.sleep(0.01)
+
+                        self.assertTrue(ended_diag.time.ended)
+                        self.assertFalse(ended_diag.peers["Dashboard"].connected)
+                        from vehicle_sil_control._stubs import pb
+
+                        raw_ended = c._invoke(
+                            c._stub.GetSnapshot,
+                            pb.GetSnapshotRequest(peers=["Dashboard"], settle_timeout_ms=0),
+                            timeout=scaled(15.0),
+                        )
+                        self.assertTrue(raw_ended.time.ended)
+                        self.assertEqual(len(raw_ended.values), 1)
+                        self.assertFalse(raw_ended.values[0].connected)
+                        self.assertEqual(raw_ended.values[0].connection_id, 0)
+
+                        for client_label, ctrl in (("pre_bound_fresh", c_bound), ("polled", c)):
+                            for api in ("sample", "step_until", "wait_until"):
+                                with self.subTest(client=client_label, ended_disconnect_api=api):
+                                    with self.assertRaises(ControlError) as end_ctx:
+                                        if api == "sample":
+                                            ctrl.sample("Dashboard", at=ms(0), timeout=scaled(15.0))
+                                        elif api == "step_until":
+                                            ctrl.step_until(
+                                                lambda snap: True,
+                                                peers=["Dashboard"],
+                                                step=ms(10),
+                                                max_duration=ms(10),
+                                                timeout=scaled(15.0),
+                                            )
+                                        else:
+                                            ctrl.wait_until("Dashboard", lambda v: True, timeout=scaled(15.0))
+                                    self.assertEqual(end_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                                    self.assertEqual(end_ctx.exception.reason, "not-running")
+                # Release EndHold atomically so the run finishes promptly.
+                tmp_marker = hold_marker.with_suffix(".tmp")
+                with open(tmp_marker, "w", encoding="utf-8") as fh:
+                    fh.write("ok\n")
+                    fh.flush()
+                os.replace(tmp_marker, hold_marker)
+                run.wait(timeout=scaled(60.0))
+        finally:
+            if not hold_marker.exists():
+                tmp_marker = hold_marker.with_suffix(".tmp")
+                with open(tmp_marker, "w", encoding="utf-8") as fh:
+                    fh.write("ok\n")
+                    fh.flush()
+                os.replace(tmp_marker, hold_marker)
 
     def test_live_can_query_and_canlog_cross_language_interop(self):
         """Real C++ vehicle_sil_launch live CAN gRPC RPCs + C++ .canlog -> Python CanLogReader/Timeline interop."""
@@ -1598,6 +1921,7 @@ def mock_values_server(
                         virtual_time=True,
                         settled=True,
                         snapshot=snap_pb,
+                        connection_id=1,
                     )
                 ],
                 consistent=True,
@@ -1827,8 +2151,8 @@ class ClientSdkUnitTest(unittest.TestCase):
                 lambda: c.low.submit_write({"Engine": {"engine.throttle": 1.0}}, at=100),  # type: ignore[arg-type]
                 lambda: c.write(updates={"Engine": {"engine.throttle": 1.0}}, step=100),  # type: ignore[arg-type]
                 lambda: c.write(updates={"Engine": {"engine.throttle": 1.0}}, until=100),  # type: ignore[arg-type]
-                lambda: c.step_until(lambda snap: True, step=10, max_duration=ms(100)),  # type: ignore[arg-type]
-                lambda: c.step_until(lambda snap: True, step=ms(10), max_duration=100),  # type: ignore[arg-type]
+                lambda: c.step_until(lambda snap: True, peers=["Engine"], step=10, max_duration=ms(100)),  # type: ignore[arg-type]
+                lambda: c.step_until(lambda snap: True, peers=["Engine"], step=ms(10), max_duration=100),  # type: ignore[arg-type]
             ):
                 with self.assertRaises(TypeError) as ctx:
                     call()
@@ -1851,16 +2175,16 @@ class ClientSdkUnitTest(unittest.TestCase):
                     bad_legacy_call()
 
             with self.assertRaises(ValueError):
-                c.step_until(lambda snap: True, step=ms(0), max_duration=ms(10))
+                c.step_until(lambda snap: True, peers=["Engine"], step=ms(0), max_duration=ms(10))
             with self.assertRaises(ValueError):
-                c.step_until(lambda snap: True, step=ms(10), max_duration=ms(-1))
+                c.step_until(lambda snap: True, peers=["Engine"], step=ms(10), max_duration=ms(-1))
             with self.assertRaises(TypeError):
-                c.step_until("not-callable", step=ms(10), max_duration=ms(10))  # type: ignore[arg-type]
+                c.step_until("not-callable", peers=["Engine"], step=ms(10), max_duration=ms(10))  # type: ignore[arg-type]
             with self.assertRaises(TypeError):
                 c.step_until(lambda snap: True, step=ms(10), max_duration=ms(10), peers="Engine")
 
             # step_until with immediate match does 0 steps.
-            immediate = c.step_until(lambda snap: snap.consistent, step=ms(10), max_duration=ms(0), collect=True)
+            immediate = c.step_until(lambda snap: snap.consistent, peers=["Engine"], step=ms(10), max_duration=ms(0), collect=True)
             self.assertTrue(immediate.matched)
             self.assertEqual(immediate.steps, 0)
             self.assertEqual(immediate.time, ms(100))
@@ -2458,6 +2782,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                         connected=p["connected"],
                         virtual_time=p["virtual_time"],
                         settled=settled,
+                        connection_id=p["connection_id"],
                     )
                     if p["connected"] and p["sample_time_ns"] is not None:
                         pv.snapshot.CopyFrom(
@@ -2469,7 +2794,14 @@ class ClientSdkUnitTest(unittest.TestCase):
                         )
                     values.append(pv)
                 return pb.GetSnapshotReply(
-                    time=pb.TimeState(available=True, now_ns=world.now_ns, paused=True, running=True, time_step_ns=ms(5).ns),
+                    time=pb.TimeState(
+                        available=True,
+                        now_ns=world.now_ns,
+                        paused=True,
+                        running=True,
+                        time_step_ns=ms(5).ns,
+                        time_epoch=world.time_epoch,
+                    ),
                     values=values,
                     consistent=True,
                     settled=settled,
@@ -2516,21 +2848,21 @@ class ClientSdkUnitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.snapshot(settle=True, timeout=0)
 
-            # step_until delegates settling strictly to server-side GetSnapshot(settle_timeout_ms>0)
+            # step_until delegates settling strictly to server-side GetSnapshot(settle_timeout_ms>0, stable_stop=True)
             # with exactly 1 GetSnapshot per step (0 client-side retry loops, 0 extra ListPeers polls).
             world.snapshot_requests.clear()
             before_list_peers = world.list_peers_calls
             res = c.step_until(
-                lambda s_obj: "Offline" in s_obj.values and s_obj.values["Offline"].time == ms(20),
-                step=ms(5),
+                lambda s_obj: s_obj.values["Engine"].time == ms(20) and s_obj.values["Dash"].time == ms(20),
+                step=ms(10),
                 max_duration=ms(30),
-                peers=["Engine", "Dash", "RealTime", "Offline", "NoAgent", "Unknown"],
+                peers=["Engine", "Dash"],
             )
             self.assertTrue(res.matched)
-            self.assertEqual(res.steps, 4)  # 5, 10, 15, 20 ms
-            self.assertEqual(len(world.snapshot_requests), 5)  # 1 initial + 4 steps, 0 retries!
+            self.assertEqual(res.steps, 2)  # 10, 20 ms
+            self.assertEqual(len(world.snapshot_requests), 3)  # 1 initial + 2 steps, 0 retries!
             self.assertTrue(all(t_ms > 0 for _, t_ms in world.snapshot_requests))
-            # Only 1 schema fetch (for initial unseen incarnations) — zero polling ListPeers!
+            # Only 1 schema fetch (for initial unseen Dash) — zero polling ListPeers!
             self.assertLessEqual(world.list_peers_calls - before_list_peers, 1)
 
     def test_step_until_grid_budget_and_finality_unit(self):
@@ -2622,6 +2954,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                         running=world["running"],
                         ended=override.get("ended", world["ended"]),
                         time_step_ns=override.get("time_step_ns", world["time_step_ns"]),
+                        time_epoch=override.get("time_epoch", world["time_epoch"]),
                     )
                     if world.get("pause_target_ns") is not None:
                         t.pause_target_ns = world["pause_target_ns"]
@@ -2635,6 +2968,7 @@ class ClientSdkUnitTest(unittest.TestCase):
                                 virtual_time=True,
                                 settled=settled,
                                 snapshot=pb.Snapshot(time_ns=now_ns, sequence=idx + 1, values=[pb.Value(i=val)]),
+                                connection_id=1,
                             )
                         ],
                         consistent=consistent,
@@ -2672,7 +3006,7 @@ class ClientSdkUnitTest(unittest.TestCase):
         # 1. Case A: 10 ms grid, step=10 ms, max_duration=15 ms -> only 1 Step(10 ms), ends at 10 ms, matched=False.
         w_a = _base_world()
         with Control(_start_server(w_a)) as c:
-            res = c.step_until(lambda s_obj: s_obj.time.now >= ms(20), step=ms(10), max_duration=ms(15), collect=True)
+            res = c.step_until(lambda s_obj: s_obj.time.now >= ms(20), peers=["Engine"], step=ms(10), max_duration=ms(15), collect=True)
             self.assertFalse(res.matched)
             self.assertEqual(res.steps, 1)
             self.assertEqual(res.time, ms(10))
@@ -2680,28 +3014,28 @@ class ClientSdkUnitTest(unittest.TestCase):
             self.assertEqual(w_a["step_requests"], [ms(10).ns])
             self.assertEqual(c.sim.time().now, ms(10))
 
-        # 2. Non-grid step clamped to largest whole grid multiple in budget: grid=10 ms, step=15 ms, max_duration=35 ms -> 20 ms + 10 ms = 30 ms.
+        # 2. Non-grid step clamped to largest whole grid multiple in budget: grid=10 ms, step=15 ms, max_duration=35 ms -> unrounded Step(15 ms)->20 ms, then Step(10 ms)->30 ms.
         w_clamp = _base_world()
         with Control(_start_server(w_clamp)) as c:
-            res = c.step_until(lambda s_obj: False, step=ms(15), max_duration=ms(35), collect=True)
+            res = c.step_until(lambda s_obj: False, peers=["Engine"], step=ms(15), max_duration=ms(35), collect=True)
             self.assertFalse(res.matched)
             self.assertEqual(res.steps, 2)
             self.assertEqual(res.time, ms(30))
-            self.assertEqual(w_clamp["step_requests"], [ms(20).ns, ms(10).ns])
+            self.assertEqual(w_clamp["step_requests"], [ms(15).ns, ms(10).ns])
             self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(0), ms(20), ms(30)])
 
         # 3. Sub-grid step and max_duration < grid:
         w_sub = _base_world()
         with Control(_start_server(w_sub)) as c:
-            res = c.step_until(lambda s_obj: False, step=ms(5), max_duration=ms(15), collect=True)
+            res = c.step_until(lambda s_obj: False, peers=["Engine"], step=ms(5), max_duration=ms(15), collect=True)
             self.assertFalse(res.matched)
             self.assertEqual(res.steps, 1)
             self.assertEqual(res.time, ms(10))
-            self.assertEqual(w_sub["step_requests"], [ms(10).ns])
+            self.assertEqual(w_sub["step_requests"], [ms(5).ns])
 
         w_tiny = _base_world()
         with Control(_start_server(w_tiny)) as c:
-            res = c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(5), collect=True)
+            res = c.step_until(lambda s_obj: False, peers=["Engine"], step=ms(10), max_duration=ms(5), collect=True)
             self.assertFalse(res.matched)
             self.assertEqual(res.steps, 0)
             self.assertEqual(res.time, ms(0))
@@ -2710,7 +3044,7 @@ class ClientSdkUnitTest(unittest.TestCase):
         # 4. Exact-deadline match (elapsed == max_duration) and initial 0 ms match (steps == 0).
         w_exact = _base_world()
         with Control(_start_server(w_exact)) as c:
-            res = c.step_until(lambda s_obj: s_obj.time.now >= ms(20), step=ms(10), max_duration=ms(20), collect=True)
+            res = c.step_until(lambda s_obj: s_obj.time.now >= ms(20), peers=["Engine"], step=ms(10), max_duration=ms(20), collect=True)
             self.assertTrue(res.matched)
             self.assertEqual(res.steps, 2)
             self.assertEqual(res.time, ms(20))
@@ -2718,7 +3052,7 @@ class ClientSdkUnitTest(unittest.TestCase):
 
         w_zero = _base_world()
         with Control(_start_server(w_zero)) as c:
-            res = c.step_until(lambda s_obj: s_obj.time.now == ms(0), step=ms(10), max_duration=ms(15), collect=True)
+            res = c.step_until(lambda s_obj: s_obj.time.now == ms(0), peers=["Engine"], step=ms(10), max_duration=ms(15), collect=True)
             self.assertTrue(res.matched)
             self.assertEqual(res.steps, 0)
             self.assertEqual(res.time, ms(0))
@@ -2728,7 +3062,7 @@ class ClientSdkUnitTest(unittest.TestCase):
         w_pt = _base_world(pause_target_ns=ms(10).ns)
         with Control(_start_server(w_pt)) as c:
             with self.assertRaises(ControlError) as pt_ctx:
-                c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(15), collect=True)
+                c.step_until(lambda s_obj: False, peers=["Engine"], step=ms(10), max_duration=ms(15), collect=True)
             self.assertEqual(pt_ctx.exception.reason, "future-pause")
             self.assertEqual(w_pt["step_requests"], [])
 
@@ -2739,39 +3073,40 @@ class ClientSdkUnitTest(unittest.TestCase):
             with self.assertRaises(ControlError) as jump_ctx:
                 c.step_until(
                     lambda s_obj: s_obj.time.now >= ms(20),
+                    peers=["Engine"],
                     step=ms(10),
                     max_duration=ms(15),
                     collect=True,
                 )
             self.assertEqual(jump_ctx.exception.reason, "stop-unverified")
 
-        # (b) Concurrent actor jumping GetSnapshot past max_duration after a valid Step stop is never matched or collected.
+        # (b) Concurrent actor jumping GetSnapshot past max_duration after a valid Step stop raises foreign-stop (0 evals at 20 ms).
         w_jump_snap = _base_world(snap_overrides={1: {"now_ns": ms(20).ns, "val": 20}})
         with Control(_start_server(w_jump_snap)) as c:
             seen_times = []
-            res = c.step_until(
-                lambda s_obj: (seen_times.append(s_obj.time.now), s_obj.time.now >= ms(20))[1],
-                step=ms(10),
-                max_duration=ms(15),
-                collect=True,
-            )
-            self.assertFalse(res.matched)
-            self.assertEqual(res.steps, 1)
-            self.assertEqual(res.time, ms(20))
+            with self.assertRaises(ControlError) as foreign_ctx:
+                c.step_until(
+                    lambda s_obj: (seen_times.append(s_obj.time.now), s_obj.time.now >= ms(20))[1],
+                    peers=["Engine"],
+                    step=ms(10),
+                    max_duration=ms(15),
+                    collect=True,
+                )
+            self.assertEqual(foreign_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(foreign_ctx.exception.reason, "foreign-stop")
             self.assertEqual(seen_times, [ms(0)])
-            self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(0)])
 
         # 7. Grid unavailable (time_step is None): 0-step match & max_duration=0 work; stepping fails closed with 0 Step RPCs.
         w_nogrid_match = _base_world(time_step_ns=0)
         with Control(_start_server(w_nogrid_match)) as c:
-            res = c.step_until(lambda s_obj: True, step=ms(10), max_duration=ms(15), collect=True)
+            res = c.step_until(lambda s_obj: True, peers=["Engine"], step=ms(10), max_duration=ms(15), collect=True)
             self.assertTrue(res.matched)
             self.assertEqual(res.steps, 0)
             self.assertEqual(w_nogrid_match["step_requests"], [])
 
         w_nogrid_zero = _base_world(time_step_ns=0)
         with Control(_start_server(w_nogrid_zero)) as c:
-            res = c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(0), collect=True)
+            res = c.step_until(lambda s_obj: False, peers=["Engine"], step=ms(10), max_duration=ms(0), collect=True)
             self.assertFalse(res.matched)
             self.assertEqual(res.steps, 0)
             self.assertEqual(w_nogrid_zero["step_requests"], [])
@@ -2785,68 +3120,68 @@ class ClientSdkUnitTest(unittest.TestCase):
             w_fc = _base_world(**extra)
             with Control(_start_server(w_fc)) as c:
                 with self.assertRaises(ControlError, msg=label) as ctx:
-                    c.step_until(lambda s_obj: False, step=ms(10), max_duration=ms(15))
+                    c.step_until(lambda s_obj: False, peers=["Engine"], step=ms(10), max_duration=ms(15))
                 self.assertEqual(ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION, msg=label)
                 self.assertEqual(ctx.exception.reason, expected_reason, msg=label)
                 self.assertEqual(w_fc["step_requests"], [], msg=label)
 
-        # 8. Case B1 & B2: step 1 observation is inconsistent or unsettled with matching value -> never passed to predicate, never collected, matched=False.
-        for label, step1_override in (
-            ("B1 inconsistent+unsettled", {"consistent": False, "settled": False, "paused": False, "val": 99}),
-            ("B2 consistent+unsettled", {"consistent": True, "settled": False, "paused": True, "val": 99}),
+        # 8. Case B1 & B2: step 1 observation is inconsistent or unsettled with matching value -> fails closed, never passed to predicate.
+        for label, step1_override, expected_reasons in (
+            ("B1 inconsistent+unsettled", {"consistent": False, "settled": False, "paused": False, "val": 99}, ("foreign-stop", "wrong-stop")),
+            ("B2 consistent+unsettled", {"consistent": True, "settled": False, "paused": True, "val": 99}, ("wrong-stop",)),
         ):
             w_b = _base_world(snap_overrides={0: {"val": 0}, 1: step1_override})
             with Control(_start_server(w_b)) as c:
                 seen = []
-                res = c.step_until(
-                    lambda s_obj: (seen.append((s_obj.time.now, s_obj.consistent, s_obj.settled, s_obj.values["Engine"].values["val"])),
-                                   s_obj.values["Engine"].values["val"] >= 1)[1],
-                    step=ms(10),
-                    max_duration=ms(10),
-                    collect=True,
-                )
-                self.assertFalse(res.matched, msg=label)
-                self.assertEqual(res.steps, 1, msg=label)
+                with self.assertRaises(ControlError, msg=label) as b_err:
+                    c.step_until(
+                        lambda s_obj: (seen.append((s_obj.time.now, s_obj.consistent, s_obj.settled, s_obj.values["Engine"].values["val"])),
+                                       s_obj.values["Engine"].values["val"] >= 1)[1],
+                        peers=["Engine"],
+                        step=ms(10),
+                        max_duration=ms(10),
+                        collect=True,
+                    )
+                self.assertEqual(b_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION, msg=label)
+                self.assertIn(b_err.exception.reason, expected_reasons, msg=label)
                 self.assertEqual(seen, [(ms(0), True, True, 0)], msg=label)
-                self.assertEqual(len(res.samples), 1, msg=label)
-                self.assertEqual(res.samples[0].time.now, ms(0), msg=label)
-                self.assertEqual(res.snapshot.consistent, step1_override["consistent"], msg=label)
-                self.assertEqual(res.snapshot.settled, step1_override["settled"], msg=label)
 
-        # 9. Case B3a & B3b: initial snapshot (steps == 0) is inconsistent or unsettled -> never passed to predicate, never collected, matched=False.
-        for label, init_override in (
-            ("B3a init inconsistent+unsettled", {"consistent": False, "settled": False, "paused": False, "val": 99}),
-            ("B3b init consistent+unsettled", {"consistent": True, "settled": False, "paused": True, "val": 99}),
+        # 9. Case B3a & B3b: initial snapshot (steps == 0) is inconsistent or unsettled -> fails closed, never passed to predicate.
+        for label, init_override, expected_reasons in (
+            ("B3a init inconsistent+unsettled", {"consistent": False, "settled": False, "paused": False, "val": 99}, ("not-paused",)),
+            ("B3b init consistent+unsettled", {"consistent": True, "settled": False, "paused": True, "val": 99}, ("wrong-stop",)),
         ):
             w_init = _base_world(snap_overrides={0: init_override})
             with Control(_start_server(w_init)) as c:
                 seen = []
-                res = c.step_until(
-                    lambda s_obj: (seen.append(s_obj), True)[1],
-                    step=ms(10),
-                    max_duration=ms(0),
-                    collect=True,
-                )
-                self.assertFalse(res.matched, msg=label)
-                self.assertEqual(res.steps, 0, msg=label)
+                with self.assertRaises(ControlError, msg=label) as init_err:
+                    c.step_until(
+                        lambda s_obj: (seen.append(s_obj), True)[1],
+                        peers=["Engine"],
+                        step=ms(10),
+                        max_duration=ms(0),
+                        collect=True,
+                    )
+                self.assertEqual(init_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION, msg=label)
+                self.assertIn(init_err.exception.reason, expected_reasons, msg=label)
                 self.assertEqual(seen, [], msg=label)
-                self.assertEqual(res.samples, [], msg=label)
 
-        # 10. Initial snapshot unsettled, step 1 settled & consistent -> skips snap0, evaluates & matches snap1.
+        # 10. Initial snapshot unsettled -> A6 fails closed before any Step or predicate evaluation.
         w_recover = _base_world(snap_overrides={0: {"consistent": True, "settled": False, "val": 99}, 1: {"consistent": True, "settled": True, "val": 42}})
         with Control(_start_server(w_recover)) as c:
             seen = []
-            res = c.step_until(
-                lambda s_obj: (seen.append((s_obj.time.now, s_obj.values["Engine"].values["val"])), s_obj.values["Engine"].values["val"] == 42)[1],
-                step=ms(10),
-                max_duration=ms(10),
-                collect=True,
-            )
-            self.assertTrue(res.matched)
-            self.assertEqual(res.steps, 1)
-            self.assertEqual(res.time, ms(10))
-            self.assertEqual(seen, [(ms(10), 42)])
-            self.assertEqual([s_obj.time.now for s_obj in res.samples], [ms(10)])
+            with self.assertRaises(ControlError) as rec_err:
+                c.step_until(
+                    lambda s_obj: (seen.append((s_obj.time.now, s_obj.values["Engine"].values["val"])), s_obj.values["Engine"].values["val"] == 42)[1],
+                    peers=["Engine"],
+                    step=ms(10),
+                    max_duration=ms(10),
+                    collect=True,
+                )
+            self.assertEqual(rec_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(rec_err.exception.reason, "wrong-stop")
+            self.assertEqual(seen, [])
+            self.assertEqual(w_recover["step_requests"], [])
 
     def test_time_state_unit_properties_and_can_pgn_prefix_proto(self) -> None:
         from vehicle_sil_control._stubs import pb

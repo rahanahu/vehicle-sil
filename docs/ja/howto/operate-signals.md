@@ -362,7 +362,7 @@ expect(snap.consistent and snap.time.now == stands.now,
 - 一時停止するのを待ってから `snapshot()` を呼び、`consistent` が真なら、値は一時停止している時刻のものです。
 - dict には、自分で宣言した変数のほかに、vehicle-sil が自動で追加する変数（`ecu.connected`、`peer.`、`j1939.` で始まる名前）も入っています。
 
-`snapshot()` が保証することと制限は、[control-api.md](../control-api.md) の「時刻と値をまとめて読む（`snapshot()`）」にあります。
+`snapshot()` が保証することと制限は、[control-api.md](../control-api.md) の「時刻と値をまとめて読む（`snapshot()`）」にあります。現在の実停止時刻ちょうどの標本を断定したい場合（`settled` が真でも古い標本を拒否したい場合）は `c.sample(peer, at=...)` を使ってください（[指定時刻の採取と条件待ち](../control-api.md#指定時刻の採取と条件待ちsamplestep_untilwait_until)）。
 
 ## 値を書き込む
 
@@ -472,7 +472,7 @@ paused_at = stands.now
 - 受信するのは最新の値で、すべての値の記録ではありません。
 - シミュレーションが終わると、`for` も終わります。
 - 最速（既定）で動かすと、一時停止する前にシミュレーションが終わることがあります。途中で一時停止するときは、速度を下げる（例は `Launch(..., speed=0.25)`）か、時刻 0 で一時停止した状態で起動して `c.sim.run_until()` で進めます。
-- `watch()` の後の一時停止がどこで止まるかは、コンピューターの速さで変わります。毎回同じ仮想時刻で止めるには、一時停止した状態で起動してステップで進め、止まった時刻ごとに `snapshot()` で読みます（[control-api.md](../control-api.md#仮想時間で条件を待つ) の「仮想時間で条件を待つ」）。
+- `watch()` の後の一時停止がどこで止まるかは、コンピューターの速さで変わります。毎回同じ仮想時刻で止めるには、一時停止した状態で起動して単独進行前提の `c.step_until(..., peers=[...], step=..., max_duration=...)`（判定関数は組み込みの `bool` を返し、成立後は `r.time` と `r.snapshot` を読む）を使い、外部が時間を動かす系では `c.wait_until(peer, ..., after=...)` を使います（[control-api.md](../control-api.md#指定時刻の採取と条件待ちsamplestep_untilwait_until) の「指定時刻の採取と条件待ち」）。
 
 `watch()` の引数と、返すものの一覧は、[control-api.md](../control-api.md) の「Python」にあります。
 
