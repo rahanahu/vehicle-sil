@@ -1074,13 +1074,32 @@ def _check_windows_current_fallback(tmp: Path) -> None:
         check(not module._is_managed_shim_dir(sym_stat_dir),
               "_is_managed_shim_dir rejects marker whose lstat mode is S_IFLNK")
 
-    # POSIX consistency: genuine .vehicle-sil-shim marker dir is auto-updated, and broken symlink is auto-repaired.
+    # POSIX consistency: managed shim failure rollback (mkdtemp / symlink / replace), auto-update, and broken symlink repair.
     posix_managed = tools_dir / "posix-managed-current"
     module._write_windows_shim(target, posix_managed)
     check(module._is_managed_shim_dir(posix_managed), "_is_managed_shim_dir accepts regular-file _SHIM_MARKER")
+    for fail_label, patches in (
+        ("mkdtemp", (mock.patch.object(module.tempfile, "mkdtemp", side_effect=OSError(28, "No space left on device")),)),
+        ("os.symlink", (mock.patch.object(module.os, "symlink", side_effect=PermissionError(1, "Operation not permitted")),)),
+        ("os.replace", (
+            mock.patch.object(module.os, "symlink", lambda src, dst: Path(dst).write_text(str(src), encoding="utf-8")),
+            mock.patch.object(module.os, "replace", side_effect=OSError(18, "Invalid cross-device link")),
+        )),
+    ):
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            try:
+                module._update_posix_current(tools_dir, target, posix_managed)
+                check(False, f"POSIX update with {fail_label} failure must raise OSError")
+            except OSError:
+                check(posix_managed.is_dir() and (posix_managed / module._SHIM_MARKER).is_file()
+                      and not any(x.name.startswith(".get-tools-") for x in tools_dir.iterdir()),
+                      f"POSIX {fail_label} failure preserves managed shim dir with no stray temp dirs")
     if sys.platform != "win32":
         check(module._update_posix_current(tools_dir, target, posix_managed) is True
-              and posix_managed.is_symlink() and os.readlink(posix_managed) == target.name,
+              and posix_managed.is_symlink() and os.readlink(posix_managed) == target.name
+              and not any(x.name.startswith(".get-tools-") for x in tools_dir.iterdir()),
               "POSIX update replaces genuine managed shim dir with symlink")
         posix_broken = tools_dir / "posix-broken-current"
         posix_broken.symlink_to("nonexistent-tools-dir")
@@ -1092,7 +1111,8 @@ def _check_windows_current_fallback(tmp: Path) -> None:
             module.os, "symlink", lambda src, dst: Path(dst).write_text(str(src), encoding="utf-8")
         ):
             check(module._update_posix_current(tools_dir, target, posix_managed) is True
-                  and posix_managed.is_file() and posix_managed.read_text(encoding="utf-8") == target.name,
+                  and posix_managed.is_file() and posix_managed.read_text(encoding="utf-8") == target.name
+                  and not any(x.name.startswith(".get-tools-") for x in tools_dir.iterdir()),
                   "POSIX update removes genuine managed shim dir and replaces it")
 
     # 4d. Windows .cmd shim preserves arguments with spaces and non-zero exit code on real Windows.

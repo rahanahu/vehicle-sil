@@ -459,18 +459,31 @@ def _write_windows_shim(target: Path, current: Path) -> None:
 
 
 def _update_posix_current(tools_dir: Path, target: Path, current: Path) -> bool:
-    if current.is_dir() and not current.is_symlink():
-        if not _is_managed_shim_dir(current):
-            raise Failure(
-                f"{current} is a regular directory not managed by get_tools.py: "
-                "inspect and move or remove it before running get_tools.py again"
-            )
-        shutil.rmtree(current)
+    is_managed_dir = current.is_dir() and not current.is_symlink()
+    if is_managed_dir and not _is_managed_shim_dir(current):
+        raise Failure(
+            f"{current} is a regular directory not managed by get_tools.py: "
+            "inspect and move or remove it before running get_tools.py again"
+        )
     work = Path(tempfile.mkdtemp(prefix=".get-tools-current-", dir=tools_dir))
+    backup: Path | None = None
     try:
         tmp_link = work / "current"
         os.symlink(target.name, tmp_link)
-        os.replace(tmp_link, current)
+        if is_managed_dir:
+            backup = _unique_sibling_path(tools_dir, ".get-tools-current-old-")
+            os.rename(current, backup)
+        try:
+            os.replace(tmp_link, current)
+        except OSError:
+            if backup is not None and backup.exists():
+                try:
+                    os.rename(backup, current)
+                except OSError:
+                    pass
+            raise
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return True
