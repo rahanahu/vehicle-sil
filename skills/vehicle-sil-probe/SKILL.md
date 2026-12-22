@@ -166,7 +166,7 @@ assert snap.consistent and snap.settled and eng is not None and eng.time == snap
 Multi-run sweep skeleton with `Serve` (confirm cleanup/readiness after every run and abort the batch on unconfirmed cleanup or `ServeError` instead of starting the next case — see `examples/launch_control/continuous_cases.py` for the full CI-safe batch pattern):
 
 ```python
-from vehicle_sil_control import Serve, ServeError, ms
+from vehicle_sil_control import Serve, ms
 
 reusable_states = {"ready", "unprepared"}
 with Serve(LAUNCHER, CONFIG, control=True) as runner:

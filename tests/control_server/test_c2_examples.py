@@ -229,6 +229,7 @@ def main():
     snapshot_results_to = cfg.get("snapshot_results_to")
     eof_ready_marker = cfg.get("eof_ready_marker")
     eof_release_marker = cfg.get("eof_release_marker")
+    eof_done_marker = cfg.get("eof_done_marker")
 
     seq = 0
     _emit({
@@ -438,8 +439,14 @@ def main():
         import time
         rel = pathlib.Path(eof_release_marker)
         deadline = time.monotonic() + 30.0
-        while not rel.exists() and time.monotonic() < deadline:
+        while not rel.exists() and rel.parent.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
+    if eof_done_marker:
+        done_m = pathlib.Path(eof_done_marker)
+        if done_m.parent.exists():
+            tmp_d = done_m.with_name(done_m.name + ".tmp")
+            tmp_d.write_text("done\\n", encoding="utf-8")
+            os.replace(tmp_d, done_m)
     if exit_code_on_shutdown:
         sys.exit(exit_code_on_shutdown)
 
@@ -3693,12 +3700,14 @@ class ReleaseV014PreReleaseFixesTest(unittest.TestCase):
             out_term = tmp_dir / "out_term"
             ready_marker = tmp_dir / "eof_ready.marker"
             release_marker = tmp_dir / "eof_release.marker"
+            done_marker = tmp_dir / "eof_done.marker"
             cfg_term = tmp_dir / "cfg_term.json"
             log_term = tmp_dir / "log_term.jsonl"
             cfg_term.write_text(json.dumps({
                 "exit_code_on_shutdown": 23,
                 "eof_ready_marker": str(ready_marker),
                 "eof_release_marker": str(release_marker),
+                "eof_done_marker": str(done_marker),
             }), encoding="utf-8")
             env_t = _subproc_env()
             env_t["MOCK_SERVE_CONFIG"] = str(cfg_term)
@@ -3722,7 +3731,9 @@ class ReleaseV014PreReleaseFixesTest(unittest.TestCase):
                 proc_t.kill()
                 proc_t.wait(timeout=10.0)
             finally:
-                release_marker.write_text("go\n", encoding="utf-8")
+                tmp_rel = release_marker.with_name(release_marker.name + ".tmp")
+                tmp_rel.write_text("go\n", encoding="utf-8")
+                os.replace(tmp_rel, release_marker)
                 if proc_t.poll() is None:
                     proc_t.kill()
                     proc_t.wait(timeout=10.0)
@@ -3730,6 +3741,11 @@ class ReleaseV014PreReleaseFixesTest(unittest.TestCase):
                     proc_t.stdout.close()
                 if proc_t.stderr:
                     proc_t.stderr.close()
+                if ready_marker.exists():
+                    import time
+                    done_deadline = time.monotonic() + 10.0
+                    while not done_marker.exists() and time.monotonic() < done_deadline:
+                        time.sleep(0.01)
 
             disk_after_kill = json.loads((out_term / "results.json").read_text(encoding="utf-8"))
             self.assertFalse(disk_after_kill["overall"], disk_after_kill)
@@ -3782,6 +3798,16 @@ class ReleaseV014PreReleaseFixesTest(unittest.TestCase):
                 ("diff_1_999", ["--min-samples", "E.u=1", "--min-samples", "E.u=999"]),
                 ("same_2_2", ["--min-samples", "E.u=2", "--min-samples", "E.u=2"]),
             )
+            report_path = tmp_dir / "report.json"
+            report_path.write_text(
+                json.dumps({
+                    "runs": [{
+                        "case": "A", "result": "failed",
+                        "rerun_args": ["run", "simulation.yaml", "--scenario", "cases.yaml", "--case", "A"],
+                    }],
+                }),
+                encoding="utf-8",
+            )
             for opt in (False, True):
                 for label, extra in dup_variants:
                     # rerun_and_compare comparison mode
@@ -3792,6 +3818,22 @@ class ReleaseV014PreReleaseFixesTest(unittest.TestCase):
                     )
                     self.assertEqual(p_cmp.returncode, 1, (label, opt, p_cmp.stdout, p_cmp.stderr))
                     self.assertIn("duplicate --min-samples", p_cmp.stderr)
+
+                    # rerun_and_compare --report mode must fail BEFORE creating --out or launching.
+                    out_rnc_rej = tmp_dir / f"rnc_rej_{label}_{'O' if opt else 'S'}"
+                    rnc_log = tmp_dir / f"rnc_log_{label}_{'O' if opt else 'S'}.jsonl"
+                    env_rnc = dict(env)
+                    env_rnc["MOCK_SERVE_LOG"] = str(rnc_log)
+                    cmd_rnc = [sys.executable, "-S"] + (["-O"] if opt else []) + [
+                        str(_RERUN_SCRIPT),
+                        "--report", str(report_path), "--launch", str(launcher),
+                        "--case", "A", "--out", str(out_rnc_rej), *extra,
+                    ]
+                    p_rnc_rep = subprocess.run(cmd_rnc, env=env_rnc, capture_output=True, text=True, check=False)
+                    self.assertEqual(p_rnc_rep.returncode, 1, (label, opt, p_rnc_rep.stdout, p_rnc_rep.stderr))
+                    self.assertIn("duplicate --min-samples", p_rnc_rep.stderr)
+                    self.assertFalse(out_rnc_rej.exists(), "duplicate --min-samples must fail before creating --out")
+                    self.assertFalse(rnc_log.exists(), "duplicate --min-samples must fail before launching")
 
                     # continuous_cases must fail BEFORE creating --out or launching Serve.
                     out_rej = tmp_dir / f"cont_rej_{label}_{'O' if opt else 'S'}"

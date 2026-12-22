@@ -1828,7 +1828,7 @@ class C2RealProcessIntegrationTest(unittest.TestCase):
             run_p.mkdir()
             cmd = [sys.executable, "-S"] + (["-O"] if opt else []) + [
                 str(script_cont),
-                "--launch", LAUNCH, str(cfg_f2), "--scenario", str(scn_f2),
+                "--launch", LAUNCH, "./-sim f2.yaml", "--scenario", "q.yaml",
                 "--case", "A", "--speed", "max", "--record", "E.level",
                 "--expect", "E.level==10", "--out", "out dir", "--cwd", str(f2_child),
                 "--run-timeout", f"{scaled(60.0):.1f}",
@@ -1896,6 +1896,8 @@ sys.exit({inj_rc} if rc == 0 else rc)
         out_f3_kill = f3_dir / "out_kill"
         ready_f3 = f3_dir / "ready_kill.marker"
         release_f3 = f3_dir / "release_kill.marker"
+        done_f3 = f3_dir / "done_kill.marker"
+        proxy_wait_s = scaled(30.0)
         proxy_kill = _make_proxy(
             f3_dir,
             "proxy_f3_kill",
@@ -1907,9 +1909,14 @@ tmp = m.with_name(m.name + ".tmp")
 tmp.write_text("ready\\n", encoding="utf-8")
 os.replace(tmp, m)
 rel = pathlib.Path({str(release_f3)!r})
-deadline = time.monotonic() + 30.0
-while not rel.exists() and time.monotonic() < deadline:
+deadline = time.monotonic() + {proxy_wait_s!r}
+while not rel.exists() and rel.parent.exists() and time.monotonic() < deadline:
     time.sleep(0.01)
+d = pathlib.Path({str(done_f3)!r})
+if d.parent.exists():
+    tmp_d = d.with_name(d.name + ".tmp")
+    tmp_d.write_text("done\\n", encoding="utf-8")
+    os.replace(tmp_d, d)
 sys.exit(23 if rc == 0 else rc)
 """,
         )
@@ -1933,7 +1940,9 @@ sys.exit(23 if rc == 0 else rc)
             proc_kill.kill()
             proc_kill.wait(timeout=scaled(10.0))
         finally:
-            release_f3.write_text("go\n", encoding="utf-8")
+            tmp_rel = release_f3.with_name(release_f3.name + ".tmp")
+            tmp_rel.write_text("go\n", encoding="utf-8")
+            os.replace(tmp_rel, release_f3)
             if proc_kill.poll() is None:
                 proc_kill.kill()
                 proc_kill.wait(timeout=scaled(10.0))
@@ -1941,6 +1950,10 @@ sys.exit(23 if rc == 0 else rc)
                 proc_kill.stdout.close()
             if proc_kill.stderr:
                 proc_kill.stderr.close()
+            if ready_f3.exists():
+                done_deadline = time.monotonic() + scaled(10.0)
+                while not done_f3.exists() and time.monotonic() < done_deadline:
+                    time.sleep(0.01)
         disk_kill = json.loads((out_f3_kill / "results.json").read_text(encoding="utf-8"))
         self.assertFalse(disk_kill["overall"], disk_kill)
         self.assertIsNone(disk_kill["launcher_returncode"])
@@ -1988,7 +2001,7 @@ sys.exit(2 if (rc == 0 and n == {inject_call}) else rc)
                 self.assertIn("not as expected", last_line, p_f4.stdout)
 
         # Uninjected clean pass under -O for all three F4 examples.
-        for script_name in ("write_before_start.py", "pause_and_step.py"):
+        for script_name in ("parallel_and_control.py", "write_before_start.py", "pause_and_step.py"):
             p_clean = subprocess.run(
                 [sys.executable, "-O", str(EXAMPLES_DIR / script_name), "--launch", LAUNCH, str(ecu_sim)],
                 env=_control_python_env(), capture_output=True, text=True,

@@ -259,6 +259,31 @@ class FirstCycleRecoveryVerifierTest(unittest.TestCase):
             self.assertEqual(code_lz_fail, 1)
             self.assertEqual(json.loads(out_lz_fail.getvalue())["reason"], "value_mismatch")
 
+            neg_path = pathlib.Path(tmp) / "neg_large_int.timeline.json"
+            neg_path.write_text(
+                json.dumps(_recovery_timeline(points=[[0.0, 0], [810.0, -9007199254740993]])),
+                encoding="utf-8",
+            )
+            out_neg = io.StringIO()
+            with redirect_stdout(out_neg):
+                code_neg = cli_main([
+                    str(neg_path),
+                    "--var", "Receiver.receiver.oil_temp",
+                    "--expected", "-09007199254740993",
+                    "--tolerance", "00",
+                    "--json",
+                ])
+            self.assertEqual(code_neg, 0)
+            self.assertTrue(json.loads(out_neg.getvalue())["ok"])
+
+            with self.assertRaises(SystemExit) as over_ctx, redirect_stderr(io.StringIO()):
+                cli_main([
+                    str(tl_path),
+                    "--var", "Receiver.receiver.oil_temp",
+                    "--expected", "0" + "9" * 5000,
+                ])
+            self.assertEqual(over_ctx.exception.code, 2)
+
     def test_can_log_missing_sidecar_does_not_break_verifier(self) -> None:
         can_log_meta = {
             "format": 1,
