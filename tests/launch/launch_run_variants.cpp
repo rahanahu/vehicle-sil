@@ -1015,7 +1015,7 @@ void test_command(const Options& o)
         const std::size_t kpos = json_text.find(key);
         require(kpos != std::string::npos, "missing rerun_args in test JSON:\n" + json_text);
         std::size_t i = kpos + key.size();
-        std::vector<std::string> out;
+        std::vector<std::string> parsed_args;
         auto skip_ws = [&] {
             while (i < json_text.size() && (json_text[i] == ' ' || json_text[i] == '\t' || json_text[i] == '\r' || json_text[i] == '\n'))
             {
@@ -1085,7 +1085,7 @@ void test_command(const Options& o)
             }
             require(i < json_text.size() && json_text[i] == '"', "unterminated string in rerun_args");
             ++i;
-            out.push_back(std::move(s));
+            parsed_args.push_back(std::move(s));
             skip_ws();
             if (i < json_text.size() && json_text[i] == ',')
             {
@@ -1094,7 +1094,7 @@ void test_command(const Options& o)
             }
         }
         require(i < json_text.size() && json_text[i] == ']', "unterminated rerun_args array");
-        return out;
+        return parsed_args;
     };
 
     const std::string uni_dash_cfg = "-試験 'sim'.yaml";
