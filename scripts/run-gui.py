@@ -36,6 +36,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import verify_common  # noqa: E402
 
 
 def _load_launcher_compat() -> tuple[str, Any]:
@@ -433,7 +437,7 @@ def main(argv: list[str], root: Path = ROOT, probe: Probe = probe_launcher, uv: 
         return 0
     print(f"{NAME}: starting the GUI server; it prints the URL to open (the first start installs its Python "
           "packages). Ctrl+C stops it", file=sys.stderr, flush=True)
-    env = dict(os.environ)
+    env = verify_common.sanitized_python_env(isolate_uv=True)
     if path:
         env["PATH"] = os.pathsep.join([*(str(p) for p in path), env.get("PATH", "")])
     if os.name != "nt":

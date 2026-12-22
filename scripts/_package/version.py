@@ -12,6 +12,8 @@ import tomllib
 from datetime import date
 from pathlib import Path
 
+import verify_common
+
 from . import common
 from .common import Step, StepFailed, Usage
 
@@ -334,7 +336,13 @@ def sync_versions(version: str, dry_run: bool = False) -> int:
                 lock_path.write_bytes(new_lock_bytes)
             if need_uv_check:
                 assert uv is not None
-                p = subprocess.run([uv, "lock", "--check", "--offline"], cwd=common.ROOT, capture_output=True, text=True)
+                p = subprocess.run(
+                    [uv, "lock", "--check", "--offline"],
+                    cwd=common.ROOT,
+                    env=verify_common.sanitized_python_env(isolate_uv=True),
+                    capture_output=True,
+                    text=True,
+                )
                 if p.returncode != 0:
                     rollback()
                     msg = (p.stderr or p.stdout or f"exit code {p.returncode}").strip()

@@ -8,6 +8,7 @@ archives made here stand in for the release's.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import importlib.util
@@ -15,6 +16,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -117,6 +119,25 @@ def _run_package_cmd(fn, ns: argparse.Namespace) -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess(["package.py"], int(rc), out.getvalue(), err.getvalue())
 
 
+def _is_current_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _points_to(link: Path, target: Path) -> bool:
+    if not _is_current_link(link) or not target.exists():
+        return False
+    try:
+        return os.path.samefile(link, target)
+    except OSError:
+        return False
+
+
 def _check_fetch(tmp: Path) -> None:
     archive = tar_archive(tmp / f"{LINUX}.tar.gz", LINUX)
     tools = tmp / "tools"
@@ -142,23 +163,25 @@ def _check_fetch(tmp: Path) -> None:
     check(launcher.is_file() and (sys.platform == "win32" or launcher.stat().st_mode & 0o100 != 0),
           "the launcher unpacked, executable")
     check(f"{tools / 'current' / 'bin'}" in p.stdout and "PATH" in p.stdout, f"says how to put bin on PATH: {p.stdout}")
-    check((tools / "current").is_symlink() and (tools / "current" / "VERSION").read_text(encoding="utf-8").strip() == VERSION,
+    check(_points_to(tools / "current", tools / LINUX) and (tools / "current" / "VERSION").read_text(encoding="utf-8").strip() == VERSION,
           "tools/current points to unpacked tools")
     check(not any(x.name.startswith(".get-tools-") for x in tools.iterdir()), "no work directory left behind")
 
     p = get_tools(GET_TOOLS, "--platform", "linux-x86_64", "--dir", tools)
     check(p.returncode == 0 and "already there" in p.stdout,
           f"a second time: already there, no download ({p.returncode}: {p.stdout} {p.stderr})")
-    check((tools / "current").is_symlink() and os.readlink(tools / "current") == LINUX,
+    check(_points_to(tools / "current", tools / LINUX) and (sys.platform == "win32" or os.readlink(tools / "current") == LINUX),
           "tools/current still points to linux-x86_64 after already-there run")
 
     win_archive = zip_archive(tmp / f"{WINDOWS}.zip", WINDOWS)
     p = get_tools(GET_TOOLS, "--platform", "windows-x86_64", "--dir", tools,
                   "--archive", win_archive, "--sha256", sha256(win_archive))
-    check(p.returncode == 0 and (tools / "current").is_symlink() and os.readlink(tools / "current") == WINDOWS,
+    check(p.returncode == 0 and _points_to(tools / "current", tools / WINDOWS)
+          and (sys.platform == "win32" or os.readlink(tools / "current") == WINDOWS),
           f"tools/current atomically updates to new platform target ({p.returncode}: {p.stderr})")
     p = get_tools(GET_TOOLS, "--platform", "linux-x86_64", "--dir", tools)
-    check(p.returncode == 0 and "already there" in p.stdout and os.readlink(tools / "current") == LINUX,
+    check(p.returncode == 0 and "already there" in p.stdout and _points_to(tools / "current", tools / LINUX)
+          and (sys.platform == "win32" or os.readlink(tools / "current") == LINUX),
           "tools/current atomically switches back even on already-there run")
 
     (tmp / "wrong").mkdir()
@@ -689,56 +712,450 @@ def _check_windows_current_fallback(tmp: Path) -> None:
     check(is_link is True and symlink_calls == [(WINDOWS, current, True)],
           f"Windows relative directory symlink tried first ({symlink_calls})")
 
-    # 2. Symlink denied -> mklink /J junction succeeds.
-    junction_cmds: list[list[str]] = []
+    # 2. Symlink denied -> mklink /J junction succeeds with Windows backslash absolute paths & MSYS2_ARG_CONV_EXCL=*.
+    junction_calls: list[tuple[list[str], dict[str, str] | None, str | None]] = []
     def fake_symlink_fail(src, dst, target_is_directory=False):
         raise PermissionError("privilege not held")
     def fake_run_junction(cmd, **kwargs):
-        junction_cmds.append(list(cmd))
+        junction_calls.append((list(cmd), kwargs.get("env"), kwargs.get("encoding")))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    with (
-        mock.patch.object(module.os, "symlink", fake_symlink_fail),
-        mock.patch.object(module.subprocess, "run", fake_run_junction),
-    ):
-        is_link = module._update_windows_current(target, current)
-    check(is_link is True and len(junction_cmds) == 1
-          and junction_cmds[0][:4] == ["cmd", "/c", "mklink", "/J"],
-          f"Windows falls back to mklink /J on symlink PermissionError ({junction_cmds})")
+    space_tools = tmp / "proj with space" / "tools"
+    space_target = space_tools / WINDOWS
+    (space_target / "bin").mkdir(parents=True)
+    (space_target / "VERSION").write_text(f"{VERSION}\n", encoding="utf-8")
+    space_current = space_tools / "current"
 
-    # 3. Both symlink and mklink /J fail -> .cmd shim + VERSION fallback.
+    saved_msys_excl = os.environ.get("MSYS2_ARG_CONV_EXCL")
+    os.environ.pop("MSYS2_ARG_CONV_EXCL", None)
+    try:
+        with (
+            mock.patch.object(module.os, "symlink", fake_symlink_fail),
+            mock.patch.object(module.subprocess, "run", fake_run_junction),
+        ):
+            is_link = module._update_windows_current(space_target, space_current)
+        check("MSYS2_ARG_CONV_EXCL" not in os.environ, "MSYS2_ARG_CONV_EXCL is not leaked to parent os.environ")
+    finally:
+        if saved_msys_excl is not None:
+            os.environ["MSYS2_ARG_CONV_EXCL"] = saved_msys_excl
+    check(is_link is True and len(junction_calls) == 1
+          and junction_calls[0][0][:4] == ["cmd", "/c", "mklink", "/J"],
+          f"Windows falls back to mklink /J on symlink PermissionError ({junction_calls})")
+    mk_cmd, mk_env, mk_enc = junction_calls[0]
+    check("/" not in mk_cmd[4] and "/" not in mk_cmd[5] and "proj with space" in mk_cmd[4] and "proj with space" in mk_cmd[5],
+          f"mklink /J uses backslash paths even with spaces ({mk_cmd})")
+    check(mk_env is not None and mk_env.get("MSYS2_ARG_CONV_EXCL") == "*",
+          f"mklink /J child env sets MSYS2_ARG_CONV_EXCL=* ({mk_env and mk_env.get('MSYS2_ARG_CONV_EXCL')!r})")
+    check(mk_enc == module._windows_cmd_encoding() and (sys.platform != "win32" or mk_enc == "oem"),
+          f"mklink /J decodes cmd.exe output with console/OEM encoding ({mk_enc!r})")
+
+    # Simulate MSYS2 MinGW Python where os.path.abspath returns forward slashes: _win_abs_path must still emit backslashes.
+    with mock.patch.object(module.os.path, "abspath", return_value="C:/msys path/tools/current"):
+        check(module._win_abs_path(space_current) == r"C:\msys path\tools\current",
+              f"_win_abs_path converts MSYS2 forward slashes to backslashes ({module._win_abs_path(space_current)!r})")
+
+    # Volume-root fallback handles drive, extended drive, UNC, and extended UNC paths.
+    for raw_path, want_root in (
+        (r"C:\Users\dev\tools", "C:\\"),
+        (r"\\?\D:\very\long\tools", "D:\\"),
+        (r"\\fileserver\share\proj\tools", "\\\\fileserver\\share\\"),
+        (r"\\?\UNC\fileserver\share\proj\tools", "\\\\fileserver\\share\\"),
+    ):
+        got_root = module._fallback_windows_volume_root(raw_path)
+        check(got_root == want_root, f"_fallback_windows_volume_root({raw_path!r}) == {want_root!r} (got {got_root!r})")
+
+    if sys.platform == "win32":
+        check(module._windows_volume_supports_junctions(tools_dir) is True,
+              "real Windows NTFS temp directory reports junction support")
+        import ctypes as _ctypes
+
+        for case_label, drive_type, fs_flags, vol_info_ok, want_supported in (
+            ("NTFS reparse flag set", 3, 0x00000080, 1, True),
+            ("FAT32/exFAT reparse flag unset", 3, 0x00000000, 1, False),
+            ("remote UNC drive", 4, 0x00000080, 1, False),
+            ("GetVolumeInformationW failure fails closed", 3, 0x00000000, 0, True),
+        ):
+            fake_k32 = mock.MagicMock()
+            def _fake_vol_path(path_in, buf, buf_len):
+                buf.value = "C:\\"
+                return 1
+            def _fake_vol_info(root, _vn, _vns, _sn, _mcl, flags_ptr, _fsn, _fsns, _ok=vol_info_ok, _fl=fs_flags):
+                if _ok:
+                    flags_ptr._obj.value = _fl
+                return _ok
+            fake_k32.GetVolumePathNameW.side_effect = _fake_vol_path
+            fake_k32.GetDriveTypeW.return_value = drive_type
+            fake_k32.GetVolumeInformationW.side_effect = _fake_vol_info
+            with mock.patch.object(_ctypes, "WinDLL", return_value=fake_k32):
+                got_sup = module._windows_volume_supports_junctions(tools_dir)
+            check(got_sup is want_supported, f"_windows_volume_supports_junctions ({case_label}): got {got_sup!r}")
+
+    # 3. Non-reparse volume (FILE_SUPPORTS_REPARSE_POINTS unset) -> .cmd + MSYS2 POSIX shim fallback
+    #    works regardless of mklink locale (English or Japanese) and remains Python 3.9 compatible.
     def fake_run_fail(cmd, **kwargs):
-        raise subprocess.CalledProcessError(1, cmd)
+        raise subprocess.CalledProcessError(1, cmd, stderr="操作を完了するにはローカル NTFS ボリュームが必要です。")
+
+    orig_write_text = Path.write_text
+    def py39_write_text(self_path, data, encoding=None, errors=None):
+        return orig_write_text(self_path, data, encoding=encoding, errors=errors)
 
     with (
         mock.patch.object(module.os, "symlink", fake_symlink_fail),
         mock.patch.object(module.subprocess, "run", fake_run_fail),
+        mock.patch.object(module, "_windows_volume_supports_junctions", return_value=False),
+        mock.patch.object(Path, "write_text", py39_write_text),
     ):
         is_link = module._update_windows_current(target, current)
-    check(is_link is False, "Windows shim fallback returns is_link=False")
+    check(is_link is False, "Windows shim fallback on non-reparse volume returns is_link=False")
     check((current / "VERSION").is_file() and (current / "VERSION").read_text(encoding="utf-8").strip() == VERSION,
           "Windows shim fallback writes tools/current/VERSION")
+    check((current / module._SHIM_MARKER).is_file(), "Windows shim fallback writes managed shim marker")
     exe_shim = current / "bin" / "vehicle_sil_launch.cmd"
+    exe_posix_shim = current / "bin" / "vehicle_sil_launch"
     cmd_shim = current / "bin" / "vehicle-sil-control.cmd"
-    check(exe_shim.is_file() and f"..\\..\\{WINDOWS}\\bin\\vehicle_sil_launch.exe" in exe_shim.read_text(encoding="ascii"),
-          "Windows shim fallback writes .cmd shim for .exe binaries")
-    check(cmd_shim.is_file() and f'call "%~dp0..\\..\\{WINDOWS}\\bin\\vehicle-sil-control.cmd"' in cmd_shim.read_text(encoding="ascii"),
-          "Windows shim fallback writes call .cmd shim for .cmd wrappers")
+    posix_shim = current / "bin" / "vehicle-sil-control"
+    exe_cmd_text = exe_shim.read_text(encoding="ascii") if exe_shim.is_file() else ""
+    check(exe_shim.is_file() and f"..\\..\\{WINDOWS}\\bin\\vehicle_sil_launch.exe" in exe_cmd_text
+          and "exit /b %ERRORLEVEL%" in exe_cmd_text,
+          f"Windows shim fallback writes .cmd shim preserving exit code for .exe ({exe_cmd_text!r})")
+    exe_posix_text = exe_posix_shim.read_text(encoding="utf-8") if exe_posix_shim.is_file() else ""
+    check(exe_posix_shim.is_file() and exe_posix_text.startswith("#!/bin/sh\n")
+          and f'exec "$(dirname -- "$0")/../../{WINDOWS}/bin/vehicle_sil_launch.exe" "$@"' in exe_posix_text,
+          f"Windows shim fallback writes extensionless MSYS2 POSIX wrapper for .exe ({exe_posix_text!r})")
+    cmd_shim_text = cmd_shim.read_text(encoding="ascii") if cmd_shim.is_file() else ""
+    check(cmd_shim.is_file() and f'call "%~dp0..\\..\\{WINDOWS}\\bin\\vehicle-sil-control.cmd"' in cmd_shim_text
+          and "exit /b %ERRORLEVEL%" in cmd_shim_text,
+          f"Windows shim fallback writes call .cmd shim preserving exit code ({cmd_shim_text!r})")
+    check(posix_shim.is_file() and f'exec "$(dirname -- "$0")/../../{WINDOWS}/bin/vehicle-sil-control" "$@"' in posix_shim.read_text(encoding="utf-8"),
+          "Windows shim fallback writes POSIX wrapper for extensionless scripts")
 
-    # 4. Subsequent symlink/junction update cleanly replaces an existing shim directory.
-    with mock.patch.object(module.os, "symlink", fake_symlink_ok):
+    # Updating an existing managed shim dir on a non-reparse volume refreshes the shim cleanly.
+    with (
+        mock.patch.object(module.os, "symlink", fake_symlink_fail),
+        mock.patch.object(module.subprocess, "run", fake_run_fail),
+        mock.patch.object(module, "_windows_volume_supports_junctions", return_value=False),
+    ):
+        is_link_shim_upd = module._update_windows_current(target, current)
+    check(is_link_shim_upd is False and (current / module._SHIM_MARKER).is_file(),
+          "existing managed shim on non-reparse volume updates cleanly")
+
+    # Even on a non-reparse volume, OSError spawning cmd must raise Failure (no silent fallback).
+    oserr_non_reparse_cur = tools_dir / "oserr-non-reparse-current"
+    def fake_run_oserror(cmd, **kwargs):
+        raise FileNotFoundError("cmd not found")
+    try:
+        with (
+            mock.patch.object(module.os, "symlink", fake_symlink_fail),
+            mock.patch.object(module.subprocess, "run", fake_run_oserror),
+            mock.patch.object(module, "_windows_volume_supports_junctions", return_value=False),
+        ):
+            module._update_windows_current(target, oserr_non_reparse_cur)
+        check(False, "OSError spawning cmd must raise Failure even on non-reparse volume")
+    except module.Failure as exc:
+        check("cmd not found" in str(exc) and not oserr_non_reparse_cur.exists(),
+              f"OSError spawning cmd raises Failure cleanly ({exc})")
+
+    # 3b. On a reparse-capable NTFS volume, ANY mklink /J failure (English/localized/Access denied/bad syntax/OSError)
+    #     MUST raise Failure and NEVER silently fall back to a shim.
+    ntfs_error_cases = (
+        ("English invalid switch", lambda cmd, **kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(1, cmd, stderr='Invalid switch - "Users".'))),
+        ("Japanese invalid switch", lambda cmd, **kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(1, cmd, stderr="無効なスイッチです - \"Users\"。"))),
+        ("Japanese syntax error", lambda cmd, **kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(1, cmd, stderr="コマンドの構文が誤っています。"))),
+        ("Access is denied", lambda cmd, **kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(1, cmd, stderr="Access is denied."))),
+        ("Bad filename syntax (%TMP%)", lambda cmd, **kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(1, cmd, stderr="The filename, directory name, or volume label syntax is incorrect."))),
+        ("cmd spawn OSError", fake_run_oserror),
+    )
+    for idx, (label, runner) in enumerate(ntfs_error_cases):
+        err_cur = tools_dir / f"ntfs-err-current-{idx}"
+        try:
+            with (
+                mock.patch.object(module.os, "symlink", fake_symlink_fail),
+                mock.patch.object(module.subprocess, "run", runner),
+                mock.patch.object(module, "_windows_volume_supports_junctions", return_value=True),
+            ):
+                module._update_windows_current(target, err_cur)
+            check(False, f"NTFS {label} must raise Failure instead of silently creating shim")
+        except module.Failure as exc:
+            check(not err_cur.exists() and not (err_cur / module._SHIM_MARKER).exists(),
+                  f"NTFS {label} raises Failure without creating shim ({exc})")
+
+    # Existing managed shim on a reparse-capable NTFS volume must also raise Failure on mklink error (not silently rewrite shim).
+    try:
+        with (
+            mock.patch.object(module.os, "symlink", fake_symlink_fail),
+            mock.patch.object(module.subprocess, "run", lambda cmd, **kw: (_ for _ in ()).throw(
+                subprocess.CalledProcessError(1, cmd, stderr="Access is denied."))),
+            mock.patch.object(module, "_windows_volume_supports_junctions", return_value=True),
+        ):
+            module._update_windows_current(target, current)
+        check(False, "NTFS Access is denied over existing managed shim must raise Failure")
+    except module.Failure as exc:
+        check("Access is denied" in str(exc) and (current / module._SHIM_MARKER).is_file(),
+              f"NTFS Access is denied over existing managed shim raises Failure and preserves existing shim ({exc})")
+
+    # Python 3.9 compatibility AST guard: template/get_tools.py must never call Path.write_text(..., newline=...).
+    get_tools_ast = ast.parse(GET_TOOLS.read_text(encoding="utf-8"), filename=str(GET_TOOLS))
+    write_text_newline_lines = [
+        node.lineno
+        for node in ast.walk(get_tools_ast)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "write_text"
+        and any(kw.arg == "newline" for kw in node.keywords)
+    ]
+    check(not write_text_newline_lines,
+          f"template/get_tools.py must not use Python 3.10+ Path.write_text(..., newline=...) (found lines {write_text_newline_lines})")
+
+    # 4. Subsequent symlink/junction update cleanly replaces an existing managed shim directory.
+    def fake_symlink_create_dir(src, dst, target_is_directory=False):
+        Path(dst).mkdir()
+        (Path(dst) / "NEW_LINK_MARKER").write_text(str(src), encoding="utf-8")
+
+    with mock.patch.object(module.os, "symlink", fake_symlink_create_dir):
         is_link = module._update_windows_current(target, current)
-    check(is_link is True and not current.exists(), "existing shim dir cleared before recreating link")
+    check(is_link is True and (current / "NEW_LINK_MARKER").is_file() and not (current / module._SHIM_MARKER).exists(),
+          "existing managed shim dir atomically replaced by new link")
+    shutil.rmtree(current)
+
+    # 4b. Safe re-run on already-valid link, version switch, switch failure recovery, and swap rollback.
+    v1 = tools_dir / "vehicle-sil-tools-0.12.0-windows-x86_64"
+    v2 = tools_dir / "vehicle-sil-tools-0.13.0-windows-x86_64-v2"
+    (v1 / "bin").mkdir(parents=True)
+    (v1 / "keep.txt").write_text("v1-intact", encoding="utf-8")
+    (v2 / "bin").mkdir(parents=True)
+    (v2 / "keep.txt").write_text("v2-intact", encoding="utf-8")
+    sw_current = tools_dir / "sw-current"
+
+    # Create a real link (symlink on POSIX/devmode, junction on non-admin Windows) to v1.
+    is_link_v1 = module._update_windows_current(v1, sw_current)
+    check(is_link_v1 is True and _points_to(sw_current, v1),
+          f"section 4b requires a real symlink/junction to v1 (is_link_v1={is_link_v1!r})")
+    assert is_link_v1 is True, f"section 4b cannot run without a real symlink/junction (got {is_link_v1!r})"
+
+    # Re-run to same target v1 must be a safe no-op (no symlink or mklink subprocess call).
+    with (
+        mock.patch.object(module.os, "symlink", side_effect=AssertionError("should not recreate valid link")),
+        mock.patch.object(module.subprocess, "run", side_effect=AssertionError("should not invoke mklink on valid link")),
+    ):
+        check(module._update_windows_current(v1, sw_current) is True, "re-run on already-valid link is a no-op")
+    check((sw_current / "keep.txt").read_text(encoding="utf-8") == "v1-intact", "v1 still readable after no-op re-run")
+
+    # Switch failure (v1 -> v2) must preserve existing v1 link AND v1 files, and raise Failure (no shim fallback!).
+    try:
+        with (
+            mock.patch.object(module.os, "symlink", fake_symlink_fail),
+            mock.patch.object(module.subprocess, "run", fake_run_fail),
+        ):
+            module._update_windows_current(v2, sw_current)
+        check(False, "switch failure on existing link must raise Failure")
+    except module.Failure:
+        check(_points_to(sw_current, v1) and (v1 / "keep.txt").read_text(encoding="utf-8") == "v1-intact",
+              "switch failure preserves old link pointing to v1 and v1 contents")
+        check(not (sw_current / module._SHIM_MARKER).exists(), "switch failure does not downgrade link to shim")
+
+    # Swap rename failure must roll back old link to v1.
+    real_rename = os.rename
+    rename_calls = 0
+    def fail_second_rename(src, dst):
+        nonlocal rename_calls
+        rename_calls += 1
+        if rename_calls == 2:
+            raise PermissionError("simulated swap failure")
+        return real_rename(src, dst)
+    try:
+        with mock.patch.object(module.os, "rename", side_effect=fail_second_rename):
+            module._update_windows_current(v2, sw_current)
+        check(False, "swap rename failure must raise Failure")
+    except module.Failure:
+        check(_points_to(sw_current, v1) and (v1 / "keep.txt").read_text(encoding="utf-8") == "v1-intact",
+              "swap rename failure rolls back old link to v1 cleanly")
+
+    # Successful version switch v1 -> v2 leaves v1 target contents untouched.
+    check(module._update_windows_current(v2, sw_current) is True and _points_to(sw_current, v2),
+          "version switch v1 -> v2 succeeds")
+    check((v1 / "keep.txt").read_text(encoding="utf-8") == "v1-intact"
+          and (v2 / "keep.txt").read_text(encoding="utf-8") == "v2-intact",
+          "version switch never deletes old or new target contents")
+    module._remove_existing_current(sw_current)
+    check((v2 / "keep.txt").read_text(encoding="utf-8") == "v2-intact",
+          "removing link never deletes link target contents")
+
+    # 4c. Markerless normal directory protection (Windows & POSIX): never recursively delete user directories,
+    #     even if their layout resembles a legacy shim or references vehicle-sil-tools-..., or if the marker
+    #     is a directory or symlink/reparse point rather than a regular file.
+    user_dir = tools_dir / "user-normal-current"
+    user_dir.mkdir()
+    user_file = user_dir / "precious.txt"
+    user_file.write_text("do not delete", encoding="utf-8")
+
+    legacy_dir = tools_dir / "legacy-shim-current"
+    (legacy_dir / "bin").mkdir(parents=True)
+    (legacy_dir / "VERSION").write_text("0.12.0\n", encoding="utf-8")
+    legacy_cmd = legacy_dir / "bin" / "vehicle_sil_launch.cmd"
+    legacy_cmd_text = (
+        "@echo off\r\n"
+        '"%~dp0..\\..\\vehicle-sil-tools-0.12.0-windows-x86_64\\bin\\vehicle_sil_launch.exe" %*\r\n'
+    )
+    legacy_cmd.write_bytes(legacy_cmd_text.encode("ascii"))
+
+    bench_dir = tools_dir / "user-bench-current"
+    (bench_dir / "bin").mkdir(parents=True)
+    bench_cmd = bench_dir / "bin" / "my-bench.cmd"
+    bench_cmd_text = (
+        "@echo off\r\n"
+        "set BENCH=left\r\n"
+        '"%~dp0..\\..\\vehicle-sil-tools-0.12.0-windows-x86_64\\bin\\vehicle_sil_launch.exe" check left.yaml\r\n'
+    )
+    bench_cmd.write_bytes(bench_cmd_text.encode("ascii"))
+
+    marker_dir_case = tools_dir / "marker-is-dir-current"
+    (marker_dir_case / module._SHIM_MARKER).mkdir(parents=True)
+    marker_dir_keep = marker_dir_case / "keep.txt"
+    marker_dir_keep.write_text("dir marker kept", encoding="utf-8")
+
+    protected_cases: list[tuple[str, Path, Path, bytes]] = [
+        ("unknown normal dir", user_dir, user_file, b"do not delete"),
+        ("markerless legacy-shim dir", legacy_dir, legacy_cmd, legacy_cmd_text.encode("ascii")),
+        ("markerless user my-bench.cmd dir", bench_dir, bench_cmd, bench_cmd_text.encode("ascii")),
+        ("directory _SHIM_MARKER", marker_dir_case, marker_dir_keep, b"dir marker kept"),
+    ]
+
+    # Marker as symlink (or NTFS junction when unprivileged on Windows) must NOT be treated as a regular file.
+    marker_link_case = tools_dir / "marker-is-link-current"
+    marker_link_case.mkdir()
+    marker_link_keep = marker_link_case / "keep.txt"
+    marker_link_keep.write_text("link marker kept", encoding="utf-8")
+    marker_target_file = tmp / "outside-marker.txt"
+    marker_target_file.write_text("target\n", encoding="utf-8")
+    marker_link_path = marker_link_case / module._SHIM_MARKER
+    try:
+        marker_link_path.symlink_to(marker_target_file)
+        protected_cases.append(("symlink _SHIM_MARKER", marker_link_case, marker_link_keep, b"link marker kept"))
+    except OSError:
+        if sys.platform == "win32":
+            marker_target_dir = tmp / "outside-marker-dir"
+            marker_target_dir.mkdir()
+            ok_ml, _ = module._create_windows_link(marker_target_dir, marker_link_path)
+            check(ok_ml, "created NTFS junction at _SHIM_MARKER for non-regular marker test")
+            protected_cases.append(("junction _SHIM_MARKER", marker_link_case, marker_link_keep, b"link marker kept"))
+
+    for case_name, pdir, keep_file, want_bytes in protected_cases:
+        check(not module._is_managed_shim_dir(pdir), f"_is_managed_shim_dir returns False for {case_name}")
+        for label, fn in (
+            ("windows", lambda d=pdir: module._update_windows_current(target, d)),
+            ("posix", lambda d=pdir: module._update_posix_current(tools_dir, target, d)),
+        ):
+            try:
+                fn()
+                check(False, f"{label} update must refuse {case_name}")
+            except module.Failure as exc:
+                check("regular directory not managed" in str(exc)
+                      and keep_file.is_file() and keep_file.read_bytes() == want_bytes,
+                      f"{label} update refuses {case_name} and preserves files ({exc})")
+
+    # Even when real file symlinks require elevation on Windows, verify symlink-mode lstat on marker is rejected.
+    if _is_current_link(marker_link_path):
+        module._remove_link_only(marker_link_path)
+    sym_stat_dir = tools_dir / "marker-lstat-symlink"
+    sym_stat_dir.mkdir()
+    (sym_stat_dir / module._SHIM_MARKER).write_text("x\n", encoding="utf-8")
+    fake_lstat = argparse.Namespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0)
+    orig_lstat = Path.lstat
+    def _lstat_marker_as_symlink(self_p: Path):
+        if self_p == sym_stat_dir / module._SHIM_MARKER:
+            return fake_lstat
+        return orig_lstat(self_p)
+    with mock.patch.object(Path, "lstat", _lstat_marker_as_symlink):
+        check(not module._is_managed_shim_dir(sym_stat_dir),
+              "_is_managed_shim_dir rejects marker whose lstat mode is S_IFLNK")
+
+    # POSIX consistency: managed shim failure rollback (mkdtemp / symlink / replace), auto-update, and broken symlink repair.
+    posix_managed = tools_dir / "posix-managed-current"
+    module._write_windows_shim(target, posix_managed)
+    check(module._is_managed_shim_dir(posix_managed), "_is_managed_shim_dir accepts regular-file _SHIM_MARKER")
+    for fail_label, patches in (
+        ("mkdtemp", (mock.patch.object(module.tempfile, "mkdtemp", side_effect=OSError(28, "No space left on device")),)),
+        ("os.symlink", (mock.patch.object(module.os, "symlink", side_effect=PermissionError(1, "Operation not permitted")),)),
+        ("os.replace", (
+            mock.patch.object(module.os, "symlink", lambda src, dst: Path(dst).write_text(str(src), encoding="utf-8")),
+            mock.patch.object(module.os, "replace", side_effect=OSError(18, "Invalid cross-device link")),
+        )),
+    ):
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            try:
+                module._update_posix_current(tools_dir, target, posix_managed)
+                check(False, f"POSIX update with {fail_label} failure must raise OSError")
+            except OSError:
+                check(posix_managed.is_dir() and (posix_managed / module._SHIM_MARKER).is_file()
+                      and not any(x.name.startswith(".get-tools-") for x in tools_dir.iterdir()),
+                      f"POSIX {fail_label} failure preserves managed shim dir with no stray temp dirs")
+    if sys.platform != "win32":
+        check(module._update_posix_current(tools_dir, target, posix_managed) is True
+              and posix_managed.is_symlink() and os.readlink(posix_managed) == target.name
+              and not any(x.name.startswith(".get-tools-") for x in tools_dir.iterdir()),
+              "POSIX update replaces genuine managed shim dir with symlink")
+        posix_broken = tools_dir / "posix-broken-current"
+        posix_broken.symlink_to("nonexistent-tools-dir")
+        check(module._update_posix_current(tools_dir, target, posix_broken) is True
+              and posix_broken.is_symlink() and os.readlink(posix_broken) == target.name,
+              "POSIX update auto-repairs broken symlink")
+    else:
+        with mock.patch.object(
+            module.os, "symlink", lambda src, dst: Path(dst).write_text(str(src), encoding="utf-8")
+        ):
+            check(module._update_posix_current(tools_dir, target, posix_managed) is True
+                  and posix_managed.is_file() and posix_managed.read_text(encoding="utf-8") == target.name
+                  and not any(x.name.startswith(".get-tools-") for x in tools_dir.iterdir()),
+                  "POSIX update removes genuine managed shim dir and replaces it")
+
+    # 4d. Windows .cmd shim preserves arguments with spaces and non-zero exit code on real Windows.
+    if sys.platform == "win32":
+        shim_root = tmp / "shim exec test"
+        shim_target = shim_root / WINDOWS
+        (shim_target / "bin").mkdir(parents=True)
+        (shim_target / "VERSION").write_text(f"{VERSION}\n", encoding="utf-8")
+        # Use a tiny .cmd target to verify argument forwarding + exit code preservation through shim wrapper.
+        (shim_target / "bin" / "echo_exit.cmd").write_text(
+            "@echo off\r\necho ARG1=%~1 ARG2=%~2\r\nexit /b 42\r\n", encoding="ascii", newline="",
+        )
+        shim_cur = shim_root / "current"
+        module._write_windows_shim(shim_target, shim_cur)
+        p_shim = subprocess.run(
+            ["cmd", "/c", "call", str(shim_cur / "bin" / "echo_exit.cmd"), "hello world", "two words"],
+            capture_output=True, text=True,
+        )
+        check(p_shim.returncode == 42 and "ARG1=hello world ARG2=two words" in p_shim.stdout,
+              f"Windows .cmd shim preserves spaced args and exit code ({p_shim.returncode}: {p_shim.stdout!r} {p_shim.stderr!r})")
 
     # 5. Broken directory symlink / NTFS junction removes via os.rmdir() first, not unlink().
     broken = tmp / "broken-current"
-    broken.symlink_to(tmp / "nonexistent-target")
+    try:
+        broken.symlink_to(tmp / "nonexistent-target")
+        broken_created_as_symlink = True
+    except OSError:
+        broken_created_as_symlink = False
+        dead_target = tmp / "dead-junction-target"
+        dead_target.mkdir()
+        ok_brk, _ = module._create_windows_link(dead_target, broken)
+        dead_target.rmdir()
+        check(ok_brk and module._is_windows_reparse(broken), "created broken NTFS junction for removal test")
     rmdir_calls: list[Path] = []
+    orig_rmdir = os.rmdir
     orig_unlink = Path.unlink
     unlink_calls: list[Path] = []
     def fake_rmdir_win(p):
         rmdir_calls.append(Path(p))
-        orig_unlink(Path(p))
+        if broken_created_as_symlink:
+            orig_unlink(Path(p))
+        else:
+            orig_rmdir(Path(p))
     def fake_unlink_fail(self_p):
         unlink_calls.append(self_p)
         raise PermissionError("WinError 5: unlink on directory reparse point")
@@ -747,7 +1164,7 @@ def _check_windows_current_fallback(tmp: Path) -> None:
         mock.patch.object(Path, "unlink", fake_unlink_fail),
     ):
         module._remove_existing_current(broken)
-    check(rmdir_calls == [broken] and not unlink_calls and not broken.is_symlink(),
+    check(rmdir_calls == [broken] and not unlink_calls and not _is_current_link(broken),
           f"_remove_existing_current tries os.rmdir before unlink on broken symlink/junction ({rmdir_calls}, {unlink_calls})")
 
 
@@ -781,25 +1198,48 @@ def _check_setup_venv(tmp: Path) -> None:
     # Real venv + .pth verification (skip network pip/uv install by recording the install cmd).
     real_venv = tmp / "real-venv"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(real_venv)], check=True)
-    recorded_uv: list[list[str]] = []
+    recorded_uv: list[tuple[list[str], dict[str, str] | None]] = []
 
-    def fake_run_checked_uv(cmd, what):
-        recorded_uv.append(list(cmd))
+    def fake_run_checked_uv(cmd, what, *, env=None):
+        recorded_uv.append((list(cmd), dict(env) if env is not None else None))
         if cmd[0] == "/fake/uv":
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8")
+        return subprocess.run(cmd, env=env, check=True, capture_output=True, text=True, encoding="utf-8")
 
+    polluted_env = {
+        "PYTHONHOME": "/polluted/3.13",
+        "__PYVENV_LAUNCHER__": "/polluted/shim",
+        "VIRTUAL_ENV": "/polluted/other-venv",
+        "UV_PYTHON": "3.12",
+        "UV_PYTHON_PREFERENCE": "only-system",
+        "UV_NO_MANAGED_PYTHON": "1",
+        "PYTHONPATH": "/keep/python",
+        "PYTHONUTF8": "1",
+    }
     with (
+        mock.patch.dict(os.environ, polluted_env, clear=False),
         mock.patch.object(module.shutil, "which", return_value="/fake/uv"),
         mock.patch.object(module, "_run_checked", fake_run_checked_uv),
     ):
+        before_env = dict(os.environ)
         module.setup_venv(real_venv, current / "python")
+        check(dict(os.environ) == before_env, "setup_venv must not mutate parent os.environ")
 
-    check(any(c[:2] == ["/fake/uv", "venv"] and "--allow-existing" in c for c in recorded_uv),
+    check(any(c[:2] == ["/fake/uv", "venv"] and "--allow-existing" in c for c, _ in recorded_uv),
           f"uv path invokes uv venv --allow-existing ({recorded_uv})")
     check(any(c[:3] == ["/fake/uv", "pip", "install"] and "--require-hashes" in c
-              and str(current / "python" / "requirements-control.txt") in c for c in recorded_uv),
+              and str(current / "python" / "requirements-control.txt") in c for c, _ in recorded_uv),
           f"uv path invokes uv pip install --require-hashes ({recorded_uv})")
+    uv_envs = [e for c, e in recorded_uv if c[0] == "/fake/uv"]
+    check(all(e is not None and all(k not in e for k in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV",
+                                                         "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"))
+              and e.get("PYTHONPATH") == "/keep/python" and e.get("PYTHONUTF8") == "1"
+              for e in uv_envs),
+          f"uv setup_venv commands sanitize Python/uv env without removing PYTHONPATH/PYTHONUTF8 ({uv_envs})")
+    py_envs = [e for c, e in recorded_uv if c[0] != "/fake/uv"]
+    check(all(e is not None and "PYTHONHOME" not in e and "__PYVENV_LAUNCHER__" not in e
+              and e.get("PYTHONPATH") == "/keep/python" for e in py_envs),
+          f"venv python query sanitizes PYTHONHOME/__PYVENV_LAUNCHER__ ({py_envs})")
 
     venv_py = module._find_venv_python(real_venv)
     check(venv_py is not None, f"venv python found in {real_venv}")
@@ -820,22 +1260,46 @@ def _check_setup_venv(tmp: Path) -> None:
         check(module._find_venv_python(layout_venv) == py_stub,
               f"_find_venv_python detects {layout_rel}")
 
-    # Fallback path without uv (python -m venv + pip --require-hashes).
-    recorded_pip: list[list[str]] = []
+    # Fallback path without uv (fresh python -m venv + pip --require-hashes + sanitized env + Python 3.9 write_text).
+    fresh_venv = tmp / "fresh-no-uv-venv"
+    recorded_pip: list[tuple[list[str], dict[str, str] | None]] = []
 
-    def fake_run_checked_pip(cmd, what):
-        recorded_pip.append(list(cmd))
+    def fake_run_checked_pip(cmd, what, *, env=None):
+        recorded_pip.append((list(cmd), dict(env) if env is not None else None))
+        if "-m" in cmd and "venv" in cmd:
+            return subprocess.run(
+                [sys.executable, "-m", "venv", "--without-pip", str(fresh_venv)],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
         if "-m" in cmd and "pip" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8")
+        return subprocess.run(cmd, env=env, check=True, capture_output=True, text=True, encoding="utf-8")
+
+    orig_write_text_venv = Path.write_text
+    def py39_write_text_venv(self_path, data, encoding=None, errors=None):
+        return orig_write_text_venv(self_path, data, encoding=encoding, errors=errors)
 
     with (
+        mock.patch.dict(os.environ, polluted_env, clear=False),
         mock.patch.object(module.shutil, "which", return_value=None),
         mock.patch.object(module, "_run_checked", fake_run_checked_pip),
+        mock.patch.object(Path, "write_text", py39_write_text_venv),
     ):
-        module.setup_venv(real_venv, current / "python")
-    check(any("-m" in c and "pip" in c and "--require-hashes" in c for c in recorded_pip),
+        before_pip_env = dict(os.environ)
+        module.setup_venv(fresh_venv, current / "python")
+        check(dict(os.environ) == before_pip_env, "no-uv setup_venv must not mutate parent os.environ")
+    venv_create_calls = [(c, e) for c, e in recorded_pip if "-m" in c and "venv" in c]
+    check(len(venv_create_calls) == 1, f"no-uv fallback invokes python -m venv for fresh venv ({recorded_pip})")
+    check(any("-m" in c and "pip" in c and "--require-hashes" in c for c, _ in recorded_pip),
           f"no-uv fallback invokes pip install --require-hashes ({recorded_pip})")
+    check(all(e is not None and "PYTHONHOME" not in e and "__PYVENV_LAUNCHER__" not in e
+              and e.get("PYTHONPATH") == "/keep/python" and e.get("PYTHONUTF8") == "1"
+              for _, e in recorded_pip),
+          f"no-uv fallback sanitizes PYTHONHOME/__PYVENV_LAUNCHER__ on python -m venv, pip, and sysconfig ({recorded_pip})")
 
     # Empty/whitespace --setup-venv is rejected with Usage exit code 2.
     for empty_arg in ("", "   "):
@@ -856,7 +1320,7 @@ def _check_setup_venv(tmp: Path) -> None:
          "--sha256", sha256(archive_b)],
         cwd=other_cwd, capture_output=True, text=True, encoding="utf-8",
     )
-    check(p_unpack_b.returncode == 0 and (proj_b / "tools" / "current").is_symlink() and not (other_cwd / "tools").exists(),
+    check(p_unpack_b.returncode == 0 and _is_current_link(proj_b / "tools" / "current") and not (other_cwd / "tools").exists(),
           f"default --dir places tools under script dir when cwd != script dir ({p_unpack_b.stderr})")
     spec_b = importlib.util.spec_from_file_location("get_tools_b", script_b)
     mod_b = importlib.util.module_from_spec(spec_b)
