@@ -869,6 +869,21 @@ export class MockGuiServer {
     if (path === '/api/time' && req.method === 'POST') {
       const body = await this.readJsonBody(req);
       this.recordedTimes.push(body);
+      // The request body can arrive after switchTarget(); never apply it to another run.
+      if (
+        this.runId === null ||
+        body['instance'] !== this.instance ||
+        body['run_id'] !== this.runId
+      ) {
+        this.sendJson(res, 409, {
+          error: {
+            code: 'session-changed',
+            message: 'run target mismatch',
+            detail: { mutated: false },
+          },
+        });
+        return;
+      }
       const command = String(body['command'] ?? '');
       const id = typeof body['id'] === 'number' ? body['id'] : 1;
       if (command === 'pause') {
