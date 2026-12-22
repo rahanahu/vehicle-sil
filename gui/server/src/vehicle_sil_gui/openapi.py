@@ -134,7 +134,7 @@ SUCCESS_DESCRIPTIONS: dict[str, str] = {
 }
 
 ERROR_DESCRIPTIONS: dict[int, str] = {
-    400: "Malformed JSON (`invalid-json`) or invalid request/path/field (`invalid-field`, `invalid-path`, `outside-root`, `not-a-configuration`, `unknown-participant`, `unknown-network`, `target-not-listed`, `scenario-not-listed`, `unsupported`, `unknown-variable`, `not-writable`, `write-refused`).",
+    400: "Malformed JSON or duplicate JSON keys (`invalid-json`) or invalid request/path/field (`invalid-field`, `invalid-path`, `outside-root`, `not-a-configuration`, `unknown-participant`, `unknown-network`, `target-not-listed`, `scenario-not-listed`, `unsupported`, `unknown-variable`, `not-writable`, `write-refused`).",
     401: "Missing or wrong bearer token (`unauthorized`). Skipped when the server is started with `--no-auth`.",
     403: "Forbidden `Host` or `Origin` header, CORS preflight, disabled save, or disallowed command change (`forbidden-host`, `forbidden-origin`, `cors-not-allowed`, `save-disabled`, `commands-changed`).",
     404: "Requested resource, file, or timeline was not found (`file-not-found`, `not-found`, `no-timeline`).",

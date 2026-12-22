@@ -73,7 +73,7 @@ Every `api/` request has these conditions:
 
 - It needs `Authorization: Bearer <token>` unless the server was started with `--no-auth` (the token is the part after `#token=` in the URL the server printed).
 - `Host` must be `127.0.0.1:<port>` (during development, also the host of `--dev-origin`).
-- A `POST` is accepted only with the server's own `Origin` (during development, `--dev-origin`). A body needs `Content-Type: application/json`.
+- A `POST` is accepted only with the server's own `Origin` (during development, `--dev-origin`). A body needs `Content-Type: application/json`, and duplicate keys within the same JSON object (including after JSON escape decoding and inside nested objects such as `writes`) are rejected with 400 `invalid-json` before executing any operation (identical key names in separate sibling objects are allowed).
 - Responses are JSON. A failure is `{"error": {"code", "message", "detail"}}`. `code` is the name programs read; see the table in "Error codes (`code`)" below. `message` is a human-readable sentence, not localized, that includes how to fix the problem.
 
 ### Endpoints
@@ -256,7 +256,7 @@ The codes that screens look at. The names do not change (new ones may be added).
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `invalid-json` | The body is not a JSON object |
+| 400 | `invalid-json` | The body is not a valid JSON object, or contains duplicate keys within the same JSON object |
 | 400 | `invalid-field` | A field has the wrong type or is out of range, or the body of `api/check` or `api/run` has a field that the request does not take (which fields: below the table) |
 | 400 | `invalid-path` | `file` is not a path string relative to the root (empty, too long, `\`, NUL, `:`, unpaired surrogate) |
 | 400 | `outside-root` | Absolute path, `..`, symbolic link out of the root |

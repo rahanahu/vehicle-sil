@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <system_error>
@@ -135,6 +137,107 @@ public:
     }
 };
 
+std::string normalize_json_key(ryml::csubstr raw)
+{
+    if (raw.str == nullptr || raw.len == 0)
+    {
+        return {};
+    }
+    const std::string_view s(raw.str, raw.len);
+    // rapidyaml decodes each \uXXXX half of a UTF-16 surrogate pair separately into 3-byte CESU-8
+    // (0xED 0xA0..0xAF 0x80..0xBF followed by 0xED 0xB0..0xBF 0x80..0xBF). Combine valid pairs into
+    // canonical 4-byte UTF-8 so escaped and literal supplementary-plane keys compare equal.
+    if (s.find('\xED') == std::string_view::npos)
+    {
+        return std::string(s);
+    }
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();)
+    {
+        if (i + 6 <= s.size())
+        {
+            const auto b0 = static_cast<unsigned char>(s[i]);
+            const auto b1 = static_cast<unsigned char>(s[i + 1]);
+            const auto b2 = static_cast<unsigned char>(s[i + 2]);
+            const auto b3 = static_cast<unsigned char>(s[i + 3]);
+            const auto b4 = static_cast<unsigned char>(s[i + 4]);
+            const auto b5 = static_cast<unsigned char>(s[i + 5]);
+            if (b0 == 0xEDu && b1 >= 0xA0u && b1 <= 0xAFu && (b2 & 0xC0u) == 0x80u &&
+                b3 == 0xEDu && b4 >= 0xB0u && b4 <= 0xBFu && (b5 & 0xC0u) == 0x80u)
+            {
+                const std::uint32_t high = 0xD800u | (static_cast<std::uint32_t>(b1 & 0x0Fu) << 6) |
+                                           static_cast<std::uint32_t>(b2 & 0x3Fu);
+                const std::uint32_t low = 0xDC00u | (static_cast<std::uint32_t>(b4 & 0x0Fu) << 6) |
+                                          static_cast<std::uint32_t>(b5 & 0x3Fu);
+                const std::uint32_t cp = 0x10000u + ((high - 0xD800u) << 10) + (low - 0xDC00u);
+                out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                i += 6;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+        ++i;
+    }
+    return out;
+}
+
+std::string shown_key(std::string_view key)
+{
+    if (key.size() <= 64)
+    {
+        return std::string(key);
+    }
+    std::size_t cut = 64;
+    while (cut > 0 && (static_cast<unsigned char>(key[cut]) & 0xC0U) == 0x80U)
+    {
+        --cut;
+    }
+    return std::string(key.substr(0, cut)) + "...";
+}
+
+std::optional<std::string> find_nested_duplicate_key(const ryml::Tree& tree, ryml::id_type root)
+{
+    std::vector<ryml::id_type> worklist;
+    const auto push_container_children = [&](ryml::id_type parent) {
+        std::vector<ryml::id_type> children;
+        for (auto child = tree.first_child(parent); child != ryml::NONE; child = tree.next_sibling(child))
+        {
+            if (tree.is_container(child))
+            {
+                children.push_back(child);
+            }
+        }
+        for (auto it = children.rbegin(); it != children.rend(); ++it)
+        {
+            worklist.push_back(*it);
+        }
+    };
+    push_container_children(root);
+    while (!worklist.empty())
+    {
+        const ryml::id_type cur = worklist.back();
+        worklist.pop_back();
+        if (tree.is_map(cur))
+        {
+            std::set<std::string> seen;
+            for (auto child = tree.first_child(cur); child != ryml::NONE; child = tree.next_sibling(child))
+            {
+                const std::string key = normalize_json_key(tree.key(child));
+                if (!seen.insert(key).second)
+                {
+                    return key;
+                }
+            }
+        }
+        push_container_children(cur);
+    }
+    return std::nullopt;
+}
+
 std::string quoted_key_list(std::span<const std::string_view> keys)
 {
     std::string out;
@@ -182,15 +285,21 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
             out.reason = runner::reason::kInvalidCommand;
             return serve;
         }
-        const auto node = tree.find_child(root, ryml::csubstr("command", 7));
-        if (node == ryml::NONE || !tree.has_val(node) || tree.is_container(node) || !tree.is_val_quoted(node))
+        std::set<std::string> top_seen;
+        std::set<std::string> top_duplicates;
+        std::optional<std::string> first_top_duplicate;
+        for (auto child = tree.first_child(root); child != ryml::NONE; child = tree.next_sibling(child))
         {
-            out.message = std::string(node == ryml::NONE ? "the object has no \"command\"" : "\"command\" is not a string") +
-                          ": " + kExpected;
-            out.reason = runner::reason::kInvalidCommand;
-            return serve;
+            const std::string key = normalize_json_key(tree.key(child));
+            if (!top_seen.insert(key).second)
+            {
+                if (!first_top_duplicate)
+                {
+                    first_top_duplicate = key;
+                }
+                top_duplicates.insert(key);
+            }
         }
-        out.name = config::detail::to_string(tree.val(node));
         const auto scalar = [&](const char* key) -> std::optional<std::pair<std::string, bool>> {
             const auto n = tree.find_child(root, ryml::to_csubstr(key));
             if (n == ryml::NONE || !tree.has_val(n) || tree.is_container(n))
@@ -213,48 +322,106 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
             value = got->first;
             return true;
         };
+        const auto read_valid_id = [&]() -> std::optional<std::int64_t> {
+            const auto id = scalar("id");
+            std::int64_t value = 0;
+            if (!id || id->second || id->first.empty() || !whole_number(id->first, value) ||
+                value < 0 || value > runner::kMaxCommandId)
+            {
+                return std::nullopt;
+            }
+            return value;
+        };
+        if (top_duplicates.contains("command"))
+        {
+            if (!single_run && !top_duplicates.contains("run"))
+            {
+                std::string run;
+                bool given = false;
+                if (text("run", run, given) && given)
+                {
+                    serve.run = std::move(run);
+                }
+            }
+            if (!top_duplicates.contains("id"))
+            {
+                out.id = read_valid_id();
+            }
+            out.message = "duplicate key \"command\": each key may appear only once: " + kExpected;
+            out.reason = runner::reason::kInvalidCommand;
+            return serve;
+        }
+        const auto node = tree.find_child(root, ryml::csubstr("command", 7));
+        if (node == ryml::NONE || !tree.has_val(node) || tree.is_container(node) || !tree.is_val_quoted(node))
+        {
+            out.message = std::string(node == ryml::NONE ? "the object has no \"command\"" : "\"command\" is not a string") +
+                          ": " + kExpected;
+            out.reason = runner::reason::kInvalidCommand;
+            return serve;
+        }
+        out.name = config::detail::to_string(tree.val(node));
         const std::span<const std::string_view> allowed = allowed_keys(*out.name, single_run);
         const bool allows_run =
             !single_run &&
             (allowed.empty() || std::find(allowed.begin(), allowed.end(), "run") != allowed.end());
-        if (allows_run)
+        if (allows_run && !top_duplicates.contains("run"))
         {
             // The run it is for, before anything else: a refusal of it says the run too.
             std::string run;
             bool given = false;
             if (!text("run", run, given))
             {
-                out.message = "\"run\" must be the ID of the run the command is for, as a string, as the event run_start "
-                              "gave it, such as {\"command\":\"stop\",\"run\":\"<run ID>\"}";
-                out.reason = runner::reason::kInvalidArgument;
-                return serve;
+                if (!first_top_duplicate)
+                {
+                    out.message = "\"run\" must be the ID of the run the command is for, as a string, as the event run_start "
+                                  "gave it, such as {\"command\":\"stop\",\"run\":\"<run ID>\"}";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
             }
-            if (given)
+            else if (given)
             {
                 serve.run = std::move(run);
             }
         }
         // The sender's number, before the arguments: a refusal for them says it too.
-        if (tree.find_child(root, ryml::csubstr("id", 2)) != ryml::NONE)
+        if (!top_duplicates.contains("id") && tree.find_child(root, ryml::csubstr("id", 2)) != ryml::NONE)
         {
-            const auto id = scalar("id");
-            std::int64_t value = 0;
-            if (!id || id->second || id->first.empty() || !whole_number(id->first, value) ||
-                value < 0 || value > runner::kMaxCommandId)
+            const std::optional<std::int64_t> id = read_valid_id();
+            if (!id)
             {
-                out.message = "\"id\" must be a whole number from 0 to " + std::to_string(runner::kMaxCommandId) +
-                              " (the sender's number for the command, written back in its command event), such as "
-                              "{\"command\":\"pause\",\"id\":1}; leave it out if no answer is looked for";
-                out.reason = runner::reason::kInvalidArgument;
-                return serve;
+                if (!first_top_duplicate)
+                {
+                    out.message = "\"id\" must be a whole number from 0 to " + std::to_string(runner::kMaxCommandId) +
+                                  " (the sender's number for the command, written back in its command event), such as "
+                                  "{\"command\":\"pause\",\"id\":1}; leave it out if no answer is looked for";
+                    out.reason = runner::reason::kInvalidArgument;
+                    return serve;
+                }
             }
-            out.id = value;
+            else
+            {
+                out.id = *id;
+            }
+        }
+        if (first_top_duplicate)
+        {
+            out.message = shown_key(*out.name) + ": duplicate key \"" + shown_key(*first_top_duplicate) +
+                          "\": each key may appear only once";
+            out.reason = runner::reason::kInvalidArgument;
+            return serve;
+        }
+        if (const auto nested_dup = find_nested_duplicate_key(tree, root))
+        {
+            out.message = shown_key(*out.name) + ": duplicate key \"" + shown_key(*nested_dup) +
+                          "\": each key may appear only once";
+            out.reason = runner::reason::kInvalidArgument;
+            return serve;
         }
         if (allowed.empty())
         {
             // The name as far as it is worth showing.
-            const std::string shown = out.name->size() > 64 ? out.name->substr(0, 64) + "..." : *out.name;
-            out.message = "unknown command '" + shown + "': the commands are " +
+            out.message = "unknown command '" + shown_key(*out.name) + "': the commands are " +
                           (!single_run ? "run, prepare, status, " : "") +
                           "stop, pause, resume, step, run_until, speed and run_scenario";
             out.reason = runner::reason::kUnknownCommand;
@@ -262,11 +429,10 @@ std::optional<ServeCommand> parse(std::string_view line, bool single_run)
         }
         for (auto child = tree.first_child(root); child != ryml::NONE; child = tree.next_sibling(child))
         {
-            const std::string key = config::detail::to_string(tree.key(child));
+            const std::string key = normalize_json_key(tree.key(child));
             if (std::find(allowed.begin(), allowed.end(), key) == allowed.end())
             {
-                const std::string shown = key.size() > 64 ? key.substr(0, 64) + "..." : key;
-                out.message = *out.name + ": unknown key \"" + shown + "\": allowed keys are " + quoted_key_list(allowed);
+                out.message = *out.name + ": unknown key \"" + shown_key(key) + "\": allowed keys are " + quoted_key_list(allowed);
                 out.reason = runner::reason::kInvalidArgument;
                 return serve;
             }

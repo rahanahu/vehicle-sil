@@ -1583,3 +1583,196 @@ TEST_CASE(serve_run_start_emits_authoritative_start_paused)
     const std::vector<bool> expected_observed{true, false, false, true, true, true};
     CHECK(observed_controls_paused == expected_observed);
 }
+
+TEST_CASE(serve_rejects_duplicate_keys_with_zero_side_effects_and_runs_next_valid_command)
+{
+    const std::filesystem::path dir = scratch_dir("serve_dup_keys");
+    const std::filesystem::path cfg = dir / "sim.yaml";
+    write_text(cfg,
+               "vehicle_sil_simulation: 3\n"
+               "networks:\n  - name: CAN1\n    kind: can\n"
+               "participants:\n  - name: Engine\n    command: [\"./engine\"]\n");
+
+    CaptureStream cap;
+    LauncherEnd end;
+    const std::string instance = "1234567890abcdef";
+    cap.stream().hello(100, cfg.string(), {"serve", cfg.string()}, instance);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_run = false;
+    bool release_run = false;
+    int run_starts = 0;
+    int stops_seen_before_valid_stop = -1;
+    int stops_seen_at_end = -1;
+    std::uint64_t epoch_before_valid_cmd = 999;
+    std::uint64_t epoch_after_valid_cmd = 999;
+    bool check_mid_state = false;
+    bool mid_state_checked = false;
+
+    ServeOptions options;
+    options.instance = instance;
+    options.base.host.config = cfg.string();
+    options.base.host.stdin_commands = true;
+    options.run = [&](const RunRequest&, const RunObservers&, const RunLent& lent) {
+        lent.controls->set_time_lock({});
+        lent.controls->set_phase(Phase::Running);
+        {
+            const std::lock_guard lock(mu);
+            ++run_starts;
+            in_run = true;
+        }
+        cv.notify_all();
+        {
+            std::unique_lock lock(mu);
+            cv.wait(lock, [&] { return check_mid_state; });
+            stops_seen_before_valid_stop = lent.controls->stops().count();
+            epoch_before_valid_cmd = lent.controls->state().time_epoch;
+            mid_state_checked = true;
+        }
+        cv.notify_all();
+        {
+            std::unique_lock lock(mu);
+            cv.wait(lock, [&] { return release_run; });
+            stops_seen_at_end = lent.controls->stops().count();
+            epoch_after_valid_cmd = lent.controls->state().time_epoch;
+        }
+        lent.controls->set_phase(Phase::Ended);
+        return passed_report();
+    };
+
+    Serve serve(cap.stream(), end, std::move(options));
+    auto done = std::async(std::launch::async, [&] { return serve.run(); });
+    struct RunGuard
+    {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& check_mid;
+        bool& release;
+        Serve& serve;
+        ~RunGuard()
+        {
+            {
+                const std::lock_guard lock(mu);
+                check_mid = true;
+                release = true;
+            }
+            cv.notify_all();
+            serve.end_of_input();
+        }
+    } guard{mu, cv, check_mid_state, release_run, serve};
+    cap.wait_for([](const JsonLine& l) { return l.event == "status" && l.launcher_state == "unprepared"; });
+
+    // 1. Duplicate keys in run / run.intent before any run starts -> 0 runs started.
+    for (const auto& [cid, raw, expected_reason] : std::vector<std::tuple<std::int64_t, std::string, std::string>>{
+             {1, R"({"command":"run","command":"status","id":1})", runner::reason::kInvalidCommand},
+             {2, R"({"command":"run","id":2,"intent":{"start_paused":true,"start_paused":false}})",
+              runner::reason::kInvalidArgument},
+             {3, R"({"command":"run","id":3,"intent":{"start_paused":false,"start_paused":true}})",
+              runner::reason::kInvalidArgument},
+             {4, R"({"command":"run","id":4,"intent":{"\u0073tart_paused":true,"start_paused":true}})",
+              runner::reason::kInvalidArgument},
+             {5, std::string(R"({"command":"run","id":5,"intent":{"\ud83d\ude00":1,")") + "\xF0\x9F\x98\x80" + R"(":2}})",
+              runner::reason::kInvalidArgument},
+             {6, std::string(R"({"command":"run","id":6,"intent":{")") + "\xF0\x9F\x98\x80" + R"(":1,"\uD83D\uDE00":2}})",
+              runner::reason::kInvalidArgument},
+             {7, std::string(R"({"command":"run","id":7,"intent":{"a":[{"\ud800\udc00":1,")") + "\xF0\x90\x80\x80" + R"(":2}]}})",
+              runner::reason::kInvalidArgument},
+             {8, std::string(R"({"command":"run","id":8,"intent":{"\udbff\udfff":1,")") + "\xF4\x8F\xBF\xBF" + R"(":2}})",
+              runner::reason::kInvalidArgument},
+         })
+    {
+        serve.command(cmd(raw));
+        const JsonLine ev = cap.wait_for([cid](const JsonLine& l) { return l.event == "command" && l.id == cid; });
+        CHECK(ev.accepted == false);
+        CHECK(ev.reason == expected_reason);
+        CHECK(!ev.run.has_value());
+    }
+    {
+        const std::lock_guard lock(mu);
+        CHECK_EQ(run_starts, 0);
+    }
+
+    // 2. Immediately following valid run (with sibling identical keys across faults objects) starts exactly 1 run.
+    serve.command(cmd(
+        R"({"command":"run","id":10,"intent":{"start_paused":true,"faults":[{"network":"CAN1","participant":"Engine","direction":"tx","from_ms":0,"until_ms":10},{"network":"CAN1","participant":"Engine","direction":"rx","from_ms":20,"until_ms":30}]}})"));
+    const JsonLine rs = cap.wait_for([](const JsonLine& l) { return l.event == "run_start" && l.id == 10; });
+    const std::string run_id = *rs.run;
+    CHECK(run_id == instance + "-1");
+    {
+        std::unique_lock lock(mu);
+        CHECK(cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return in_run; }));
+        CHECK_EQ(run_starts, 1);
+    }
+
+    // 3. Send duplicate-key stop / time commands (both orders, same value, escaped keys) while running.
+    const std::vector<std::tuple<std::int64_t, std::string, std::string, std::optional<std::string>>> bad_cmds{
+        {20, R"({"command":"stop","run":")" + run_id + R"(","force":true,"force":false,"id":20})",
+         runner::reason::kInvalidArgument, run_id},
+        {21, R"({"command":"stop","run":")" + run_id + R"(","force":false,"force":true,"id":21})",
+         runner::reason::kInvalidArgument, run_id},
+        {22, R"({"command":"stop","run":")" + run_id + R"(","force":false,"force":false,"id":22})",
+         runner::reason::kInvalidArgument, run_id},
+        {23, R"({"command":"stop","run":")" + run_id + R"(","\u0066orce":true,"force":false,"id":23})",
+         runner::reason::kInvalidArgument, run_id},
+        {24, R"({"command":"stop","run":")" + run_id + R"(","run":"other-1","force":false,"id":24})",
+         runner::reason::kInvalidArgument, std::nullopt},
+        {25, R"({"command":"stop","run":"other-1","run":")" + run_id + R"(","force":false,"id":25})",
+         runner::reason::kInvalidArgument, std::nullopt},
+        {26, R"({"command":"stop","run":")" + run_id + R"(","run":")" + run_id + R"(","id":26})",
+         runner::reason::kInvalidArgument, std::nullopt},
+        {27, R"({"command":"stop","command":"pause","run":")" + run_id + R"(","id":27})",
+         runner::reason::kInvalidCommand, run_id},
+        {28, R"({"com\u006dand":"pause","command":"resume","run":")" + run_id + R"(","id":28})",
+         runner::reason::kInvalidCommand, run_id},
+        {29, R"({"command":"step","run":")" + run_id + R"(","ms":10,"ms":50,"id":29})",
+         runner::reason::kInvalidArgument, run_id},
+        {30, R"({"command":"step","run":")" + run_id + R"(","ms":50,"ms":10,"id":30})",
+         runner::reason::kInvalidArgument, run_id},
+        {31, R"({"command":"step","run":")" + run_id + R"(","m\u0073":10,"ms":10,"id":31})",
+         runner::reason::kInvalidArgument, run_id},
+    };
+    for (const auto& [cid, raw, expected_reason, expected_asked] : bad_cmds)
+    {
+        serve.command(cmd(raw));
+        const JsonLine ev = cap.wait_for([cid](const JsonLine& l) { return l.event == "command" && l.id == cid; });
+        CHECK(ev.accepted == false);
+        CHECK(ev.reason == expected_reason);
+        CHECK(ev.asked_run == expected_asked);
+    }
+
+    // Verify 0 stops and 0 time_epoch advances inside the live run!
+    {
+        const std::lock_guard lock(mu);
+        check_mid_state = true;
+    }
+    cv.notify_all();
+    {
+        std::unique_lock lock(mu);
+        CHECK(cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return mid_state_checked; }));
+        CHECK_EQ(stops_seen_before_valid_stop, 0);
+        CHECK_EQ(epoch_before_valid_cmd, std::uint64_t{0});
+    }
+
+    // 4. Immediately following valid pause + valid stop execute once each (time_epoch: 0 -> 1 on pause, 1 -> 2 on stop).
+    serve.command(cmd(R"({"command":"pause","run":")" + run_id + R"(","id":40})"));
+    const JsonLine ok_pause = cap.wait_for([](const JsonLine& l) { return l.event == "command" && l.id == 40; });
+    CHECK(ok_pause.accepted == true);
+    CHECK(ok_pause.raw.find(R"("time_epoch":1)") != std::string::npos);
+
+    serve.command(cmd(R"({"command":"stop","run":")" + run_id + R"(","force":false,"id":41})"));
+    const JsonLine ok_stop = cap.wait_for([](const JsonLine& l) { return l.event == "command" && l.id == 41; });
+    CHECK(ok_stop.accepted == true);
+
+    {
+        const std::lock_guard lock(mu);
+        release_run = true;
+    }
+    cv.notify_all();
+    cap.wait_for([&](const JsonLine& l) { return l.event == "result" && l.run == run_id; });
+    CHECK_EQ(stops_seen_at_end, 1);
+    CHECK_EQ(epoch_after_valid_cmd, std::uint64_t{2});
+
+    serve.end_of_input();
+    CHECK_EQ(done.get().code, 0);
+}

@@ -180,8 +180,11 @@ TEST_CASE(monitor_stop_stdin_commands_formatting_and_error_json)
         });
         input.append("not-json\n");
         input.append("{\"command\":\"pause\"}\n");
+        input.append("{\"command\":\"stop\",\"command\":\"pause\"}\n");
+        input.append("{\"com\\u006dand\":\"stop\",\"command\":\"stop\"}\n");
+        input.append("{\"command\":\"stop\",\"id\":1,\"id\":2}\n");
         CHECK(!stop->stop_requested());
-        CHECK_EQ(warnings.size(), std::size_t{2});
+        CHECK_EQ(warnings.size(), std::size_t{5});
 
         std::thread stopper([stop] {
             std::this_thread::sleep_for(5ms);
