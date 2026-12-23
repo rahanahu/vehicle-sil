@@ -415,7 +415,12 @@ class ControlBarAlerts {
             type="button"
             class="transport-btn"
             data-testid="reset-run"
-            [disabled]="target === null || runCommands.starting() || runCommands.resetting()"
+            [disabled]="
+              target === null ||
+              runCommands.status().link !== 'online' ||
+              runCommands.starting() ||
+              runCommands.resetting()
+            "
             appRunAction
             (click)="runCommands.resetRun(target)"
             i18n="@@resetRun"
@@ -503,7 +508,12 @@ class ControlBarAlerts {
           }
 
           <form class="step-form" appRunAction (submit)="sendStep($event, target)">
-            <span class="step-field" [attr.data-invalid]="stepMs() === null">
+            @let stepDisabled = rejected();
+            <span
+              class="step-field"
+              [attr.data-invalid]="stepMs() === null"
+              [style.opacity]="stepDisabled ? 0.45 : null"
+            >
               <input
                 #stepInput
                 type="text"
@@ -511,6 +521,7 @@ class ControlBarAlerts {
                 autocomplete="off"
                 class="step-input pw-mono"
                 data-testid="header-step-ms"
+                [disabled]="stepDisabled"
                 [value]="time.stepText()"
                 [attr.aria-label]="stepMsLabel"
                 [attr.aria-invalid]="stepMs() === null"
@@ -1245,6 +1256,7 @@ export class ControlBar {
 
   private readonly draftSnapshot = this.runCommands.draftSnapshot;
   private readonly speedView = this.runCommands.speedView;
+  protected readonly rejected = computed(() => this.runCommands.status().link === 'rejected');
 
   protected readonly hasSelectedScenario = computed(
     () => this.draftSnapshot().selection.scenario !== null,
@@ -1464,11 +1476,13 @@ export class ControlBar {
   });
 
   protected readonly simSeconds = computed(() => {
+    if (this.rejected()) return null;
     const ms = this.time.simMs();
     return ms === null ? null : ms / 1000;
   });
 
   protected readonly timeOmitted = computed(() => {
+    if (this.rejected()) return null;
     const fields = this.server.session()?.time?.omittedFields ?? [];
     return fields.length === 0 ? null : $localize`時刻の補足欄の一部を省いています`;
   });
@@ -1479,9 +1493,11 @@ export class ControlBar {
   });
 
   protected readonly lagMs = computed(() =>
-    this.time.paced() || this.time.behind() ? (this.time.lateness()?.lateMs ?? null) : null,
+    !this.rejected() && (this.time.paced() || this.time.behind())
+      ? (this.time.lateness()?.lateMs ?? null)
+      : null,
   );
-  protected readonly isBehind = this.time.behind;
+  protected readonly isBehind = computed(() => !this.rejected() && this.time.behind());
 
   protected readonly outcome = computed(() =>
     computeRunOutcome({
@@ -1508,7 +1524,7 @@ export class ControlBar {
   });
 
   private readonly rawCrashAlert = computed(() => {
-    if (this.runCommands.starting()) return null;
+    if (this.rejected() || this.runCommands.starting()) return null;
     return extractCrashAlert(this.server.session(), this.runCommands.status());
   });
   private readonly dismissedCrashKey = signal<string | null>(null);

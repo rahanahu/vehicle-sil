@@ -728,6 +728,41 @@ describe('VariablesPage', () => {
       expect(row.getAttribute('data-staged')).toBeNull();
       expect(row.getAttribute('data-changed')).toBeNull();
     });
+
+    it('prioritizes token rejection over closed connection with one recovery notice and keeps local filters operable', async () => {
+      await mountPeers([
+        peerOf('Engine', input('engine.enabled')),
+        peerOf('Body', output('body.voltage')),
+      ]);
+
+      send({
+        type: 'error',
+        run_id: null,
+        code: 'unauthorized',
+        message: 'bad token',
+        detail: null,
+      });
+      await flush();
+
+      expect(q(tid('no-token'))).toBeNull();
+      expect(qAll(tid('variables-notice'))).toHaveLength(1);
+      expect(notice()).toBe(
+        '⚠ サーバーがこの画面の鍵（トークン）を受け付けませんでした。このタブでは操作できません。サーバーが新しく表示した URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。',
+      );
+      expect(q(tid('variables-notice'))?.getAttribute('data-tone')).toBe('warn');
+      expect(q<HTMLButtonElement>(tid('dashboard-reload'))?.disabled).toBe(true);
+
+      // Search, ECU filter, and view mode switch stay enabled while rejected.
+      const filterInput = q<HTMLInputElement>(tid('variables-filter'))!;
+      expect(filterInput.disabled).toBe(false);
+      typeInto(filterInput, 'voltage');
+      TestBed.tick();
+      expect(text('variables-count')).toContain('1');
+
+      click(tid('view-mode-workbench'));
+      expect(q(tid('dense-workbench-view'))).not.toBeNull();
+      http.expectNone((r) => r.url.startsWith('api/dashboard'));
+    });
   });
 
   describe('ECU selector and High-Density Workbench', () => {

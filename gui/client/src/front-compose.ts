@@ -401,7 +401,8 @@ function composeControls(s: Snapshot, run: RunState): { controls: FrontControls;
     (s.busy.has('start') || s.allowed?.start.reason === 'starting') && !live;
   const stoppable = live || serverStop?.ok === true || serverForce?.ok === true;
   let stop: Control;
-  if (startingWithoutSession)
+  if (link === 'rejected') stop = control(false, down);
+  else if (startingWithoutSession)
     stop = control(false, reason('starting', 'wait until the new run can be identified'));
   else if (s.busy.has('stop')) stop = control(false, busyReason('stop'));
   else if (serverStop && !serverStop.ok && serverStop.reason !== 'not-running')
@@ -417,7 +418,8 @@ function composeControls(s: Snapshot, run: RunState): { controls: FrontControls;
 
   // force_stop: also the server's, and only after a first stop (it is the second step)
   let force: Control;
-  if (startingWithoutSession)
+  if (link === 'rejected') force = control(false, down);
+  else if (startingWithoutSession)
     force = control(false, reason('starting', 'wait until the new run can be identified'));
   else if (s.busy.has('force_stop')) force = control(false, busyReason('force stop'));
   else if (serverForce && !serverForce.ok && serverForce.reason !== 'not-running')

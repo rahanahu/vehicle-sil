@@ -34,6 +34,7 @@ import {
   filterDashboard,
 } from '../widgets/dashboard-spec';
 import { DashboardView } from '../widgets/dashboard-view';
+import { TOKEN_REJECTED_TEXT } from '../widgets/control-labels';
 import { launcherWriteText, monitoringTitle } from '../widgets/labels';
 import { DenseObservation } from './dense-variable-row';
 import { DenseWorkbenchView } from './dense-workbench-view';
@@ -158,7 +159,7 @@ interface Notice {
             mat-stroked-button
             type="button"
             data-testid="dashboard-reload"
-            [disabled]="dashboardFile.isLoading()"
+            [disabled]="auth.rejected() || dashboardFile.isLoading()"
             (click)="reload()"
             i18n
           >
@@ -918,6 +919,7 @@ export class VariablesPage {
   }
 
   protected reload(): void {
+    if (this.auth.rejected()) return;
     this.reloads.update((n) => n + 1);
   }
 
@@ -997,6 +999,13 @@ export class VariablesPage {
   }
 
   protected readonly notice = computed<Notice | null>(() => {
+    if (this.auth.rejected()) {
+      return {
+        text: TOKEN_REJECTED_TEXT,
+        english: null,
+        tone: 'warn',
+      };
+    }
     if (this.server.connectionState() === 'closed') {
       return {
         text: $localize`サーバーとの接続が切れています。値は古いかもしれず、書けません。`,

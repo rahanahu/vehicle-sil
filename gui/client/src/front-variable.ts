@@ -316,10 +316,25 @@ export function validateFrontSubscribeOptions(options: unknown): VariableSubscri
   };
 }
 
+/** Standalone English note shown for non-live variable values when the connection was rejected. */
+export const REJECTED_VARIABLE_NOTE =
+  'Connection rejected. Values are from the previous session. Open the new server URL in a new tab.';
+
+const REJECTED_VARIABLE_REASON: Reason = {
+  code: 'rejected',
+  message: REJECTED_VARIABLE_NOTE,
+};
+
+function connectionRejectedReason(launcher: Control): Reason | null {
+  return !launcher.ok && launcher.reason?.code === 'rejected' ? REJECTED_VARIABLE_REASON : null;
+}
+
 function whyOf(bound: BoundVariable, launcher: Control): Reason | null {
-  if (bound.block === null) return launcher.reason;
+  const rejected = connectionRejectedReason(launcher);
+  if (bound.block === null) return rejected ?? launcher.reason;
   // bind sets launcherReason whenever block is `launcher`
-  if (bound.block === 'launcher') return bound.launcherReason ?? launcher.reason;
+  if (bound.block === 'launcher') return rejected ?? bound.launcherReason ?? launcher.reason;
+  if (bound.block === 'disconnected' && rejected !== null) return rejected;
   return { code: bound.block, message: WHY_BLOCKED[bound.block] };
 }
 
@@ -407,6 +422,7 @@ export function viewOf(
       : bound.info !== undefined
         ? bound.block !== 'peer-disconnected'
         : null;
+  const rejected = connectionRejectedReason(launcher);
   return {
     info: bound.info ?? null,
     value: bound.reading?.value ?? null,
@@ -422,7 +438,10 @@ export function viewOf(
     sample_seq: bound.reading?.sampleSeq ?? null,
     peer_connected: peerConnected,
     stale: bound.condition.kind === 'stale',
-    note: noteOf(bound.condition),
+    note:
+      rejected !== null && bound.condition.kind !== 'live'
+        ? rejected.message
+        : noteOf(bound.condition),
     availability: bound.availability,
     can_write: bound.block === null && launcher.ok,
     why: whyOf(bound, launcher),

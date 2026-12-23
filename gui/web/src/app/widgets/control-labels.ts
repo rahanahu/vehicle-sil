@@ -7,6 +7,12 @@ export const WAITING_TEXT = $localize`送った命令へのランチャーの答
 /** サーバーと揃うまで操作できないときの文。 */
 export const CONNECTING_TEXT = $localize`サーバーと揃うまで、操作できません。`;
 
+/** トークンが拒否されたときの復帰案内（実行・変数の両画面で共有）。 */
+export const TOKEN_REJECTED_TEXT = $localize`:@@controlTokenRejected:サーバーがこの画面の鍵（トークン）を受け付けませんでした。このタブでは操作できません。サーバーが新しく表示した URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。`;
+
+/** 接続拒否で操作できないときの短い理由。 */
+export const REJECTED_TEXT = $localize`:@@controlRejected:接続が拒否されたため、このタブでは操作できません。`;
+
 const STOP_REQUESTED_TEXT = $localize`:@@controlStopRequested:停止を要求しました。`;
 
 /**
@@ -69,6 +75,8 @@ function screenText(op: OperationName, reason: { code: string; message: string }
       return op === 'start' ? $localize`サーバーと揃うまで、開始できません。` : CONNECTING_TEXT;
     case 'offline':
       return $localize`サーバーとの接続が切れています。つなぎ直したら、もう一度押してください。`;
+    case 'rejected':
+      return REJECTED_TEXT;
     case 'busy':
       if (op === 'start') return $localize`開始の応答を待っています。`;
       if (time) return WAITING_TEXT;

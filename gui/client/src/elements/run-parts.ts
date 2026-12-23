@@ -54,6 +54,11 @@ export class VsilStatusElement extends Part {
       problem.textContent = s.problem ? reasonText(s.problem) : '';
     };
     const renderClock = () => {
+      if (client.status.get().link === 'rejected') {
+        time.textContent = '';
+        setData(this, 'pacing', null);
+        return;
+      }
       const c = client.clock.get();
       time.textContent =
         c.sim_ms === null
@@ -64,6 +69,7 @@ export class VsilStatusElement extends Part {
     this.own(
       watch(client.status, (s) => {
         renderStatus(s);
+        renderClock();
         setData(this, 'link', s.link);
         setData(this, 'run', s.run);
         setData(this, 'result', s.result ? (s.result.ok ? 'ok' : 'failed') : null);
@@ -287,12 +293,40 @@ export class VsilRunControlsElement extends DraftPart {
     startBtn.setAttribute('aria-describedby', startWhy.id);
     setData(startBtn, 'action', 'start');
 
+    const stopBtn = h('button', { type: 'button' }, stopLabel());
+    const stopWhy = h('small', { id: `vsil-run-why-${++runIds}`, class: 'vsil-why' });
+    stopBtn.setAttribute('aria-describedby', stopWhy.id);
+    setData(stopBtn, 'action', 'stop');
+
+    const sameReason = (a: Reason | null, b: Reason | null) =>
+      a !== null && b !== null && a.code === b.code && a.message === b.message;
+
+    const syncStop = (startReason: Reason | null) => {
+      const { ok, reason, caution } = client.controls.get().stop;
+      stopBtn.setAttribute('aria-disabled', String(!ok));
+      setData(stopBtn, 'reason', reason?.code ?? null);
+      setData(stopBtn, 'caution', caution?.code ?? null);
+      if (reason && sameReason(startReason, reason)) {
+        stopWhy.textContent = '';
+        stopWhy.hidden = true;
+        stopBtn.setAttribute('aria-describedby', startWhy.id);
+        return;
+      }
+      const shown = reason ?? caution;
+      const text = shown ? reasonText(shown) : '';
+      stopWhy.textContent = text;
+      stopWhy.hidden = text === '' || (shown !== null && isQuietReason(shown.code));
+      stopBtn.setAttribute('aria-describedby', stopWhy.id);
+    };
+
     const syncStart = () => {
       if (!alive()) return;
       if (frontMismatch) {
         startBtn.setAttribute('aria-disabled', 'true');
         setData(startBtn, 'reason', mismatchReason.code);
         startWhy.textContent = reasonText(mismatchReason);
+        startWhy.hidden = false;
+        syncStop(mismatchReason);
         return;
       }
       // Updating the server-default file can synchronously replace the
@@ -330,6 +364,7 @@ export class VsilRunControlsElement extends DraftPart {
       const text = shown ? reasonText(shown) : '';
       startWhy.textContent = text;
       startWhy.hidden = text === '' || (shown !== null && isQuietReason(shown.code));
+      syncStop(effectiveReason);
     };
     this.#syncStartControl = syncStart;
     // Refresh aria-disabled/data-reason before bindPinnedStartButton runs so synchronous Start clicks
@@ -357,9 +392,6 @@ export class VsilRunControlsElement extends DraftPart {
       }),
     );
 
-    const stopBtn = h('button', { type: 'button' }, stopLabel());
-    const stopWhy = this.describe(client, 'stop', stopBtn);
-    setData(stopBtn, 'action', 'stop');
     this.own(
       bindPinnedRunButton({
         button: stopBtn,
@@ -966,6 +998,9 @@ export class VsilTimeControlsElement extends Part {
     const runSyncControls = () => {
       if (!alive()) return;
       untilMs.max = String(untilMaxMs());
+      const rejected = client.status.get().link === 'rejected';
+      stepMs.disabled = rejected;
+      untilMs.disabled = rejected;
       const controls = client.controls.get();
       const speedView = speedFrontMismatch ? null : speedPref.get();
       const isIdle = idle();
@@ -975,7 +1010,7 @@ export class VsilTimeControlsElement extends Part {
       }
       customSpeed.disabled = speedFrontMismatch || (!isIdle && !controls.speed.ok);
 
-      // Deduplicate identical blocking reasons across Pause, Step, and Run until into one shared `.vsil-why`.
+      // Deduplicate identical blocking reasons across time controls into one shared `.vsil-why`.
       const grouped = [
         { key: 'pause' as const, item: pause, ctrl: controls.pause },
         { key: 'step' as const, item: step, ctrl: controls.step },
@@ -983,9 +1018,17 @@ export class VsilTimeControlsElement extends Part {
       ];
       const sameReason = (a: Reason | null, b: Reason | null) =>
         a !== null && b !== null && a.code === b.code && a.message === b.message;
-      const sharedReason = grouped.find(({ ctrl }, i) =>
-        grouped.some((other, j) => j > i && sameReason(ctrl.reason, other.ctrl.reason)),
-      )?.ctrl.reason;
+      const reasonCandidates: (Reason | null)[] = [
+        controls.pause.reason,
+        controls.resume.reason,
+        controls.step.reason,
+        controls.run_until.reason,
+        ...(!speedFrontMismatch && !isIdle ? [controls.speed.reason] : []),
+      ];
+      const sharedReason =
+        reasonCandidates.find((r, i) =>
+          reasonCandidates.some((other, j) => j > i && sameReason(r, other)),
+        ) ?? null;
 
       if (sharedReason) {
         const text = reasonText(sharedReason);
@@ -1092,7 +1135,7 @@ export class VsilTimeControlsElement extends Part {
           }
         }
       }
-      applyControl(resume.btn, resume.why, controls.resume, false);
+      applyControl(resume.btn, resume.why, controls.resume, true);
       if (borrowed.manual.busy) {
         step.btn.setAttribute('aria-disabled', 'true');
         resume.btn.setAttribute('aria-disabled', 'true');
@@ -1127,7 +1170,7 @@ export class VsilTimeControlsElement extends Part {
         speed.setAttribute('aria-describedby', speedWhy.id);
       } else {
         speed.disabled = false;
-        applyControl(speed, speedWhy, controls.speed, false);
+        applyControl(speed, speedWhy, controls.speed, true);
       }
     };
     syncControls = runSyncControls;

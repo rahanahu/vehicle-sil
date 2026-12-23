@@ -686,7 +686,13 @@ describe('the front door: status, clock, controls, and problem', () => {
     });
 
     it('turns every operation off with the token refused, with a problem that does not go away', async () => {
-      const rig = await open();
+      const rig = await running();
+      const shuttingDown = refusal('shutting-down', 'the server is shutting down');
+      await rig.deliver({
+        type: 'allowed',
+        run_id: '1',
+        allowed: serverAllowed(4, shuttingDown, shuttingDown, shuttingDown),
+      });
       await rig.deliver({
         type: 'error',
         run_id: null,
@@ -698,6 +704,12 @@ describe('the front door: status, clock, controls, and problem', () => {
         link: 'rejected',
         problem: { code: 'rejected' },
       });
+      const c = rig.front.controls.get();
+      expect(c.start.reason?.code).toBe('rejected');
+      expect(c.stop).toMatchObject({ ok: false, reason: { code: 'rejected' } });
+      expect(c.force_stop).toMatchObject({ ok: false, reason: { code: 'rejected' } });
+      expect(c.pause.reason?.code).toBe('rejected');
+      expect(c.write.reason?.code).toBe('rejected');
       await expect(rig.front.time.pause()).rejects.toMatchObject({
         code: 'rejected',
         outcome: 'refused',

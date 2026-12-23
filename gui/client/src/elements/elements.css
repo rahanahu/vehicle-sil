@@ -211,7 +211,7 @@ vsil-status[data-problem] .vsil-problem,
   opacity: 0.78;
 }
 
-[data-write-status='applied'] {
+[data-write-status='applied']:not([data-reason='rejected']) {
   outline: 1px solid light-dark(#1a7f37, #3fb950);
   outline-offset: 2px;
 }
@@ -316,7 +316,7 @@ vsil-outside li[data-role='bridge'] .vsil-role {
     color: CanvasText;
   }
 
-  [data-write-status='applied'],
+  [data-write-status='applied']:not([data-reason='rejected']),
   [data-write-status='not-applied'] {
     outline: 2px solid Highlight;
     outline-offset: 2px;

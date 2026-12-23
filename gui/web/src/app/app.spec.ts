@@ -1231,4 +1231,95 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     expect(forceBtn!.getAttribute('data-armed')).toBe('true');
     expect(forceBtn!.getAttribute('aria-disabled')).toBeNull();
   });
+
+  it('disables reset and step input and suppresses stale time, lag warning, and crash strip while rejected', async () => {
+    const runTarget = { run_id: 'r11', instance: 'inst-11' };
+    const crashedSession = {
+      id: 'r11',
+      state: 'ended',
+      file: 'sim.yaml',
+      participants: [],
+      findings: [],
+      problems: [{ code: 'launcher-stderr', message: 'the launcher wrote: killed' }],
+      logs: [],
+      result: null,
+      stopRequests: 0,
+      launcher: {
+        running: false,
+        mode: 'cold',
+        processAlive: false,
+        exitCode: null,
+        signal: 9,
+        silentSeconds: null,
+      },
+    } as unknown as SessionView;
+    const { m, fixture, el } = await mountControlBar({
+      status: {
+        link: 'online',
+        run: 'crashed',
+        run_id: 'r11',
+        target: runTarget,
+        file: 'sim.yaml',
+        result: { end: 'crashed', scenario: null, ok: false, message: 'crashed' },
+      },
+      target: runTarget,
+      session: crashedSession,
+      controls: {
+        start: { ok: true, reason: null },
+        stop: { ok: false, reason: { code: 'not-running', message: 'no run' } },
+      },
+    });
+    m.simMs.set(805);
+    m.paced.set(true);
+    m.behind.set(true);
+    m.lateness.set({ lateSteps: 1, maxLateMs: 5, slippedMs: 5, lateMs: 0 });
+    m.stepText.set('250');
+    await fixture.whenStable();
+
+    const resetBtn = el.querySelector<HTMLButtonElement>('[data-testid="reset-run"]')!;
+    const stepInput = el.querySelector<HTMLInputElement>('[data-testid="header-step-ms"]')!;
+    const stepField = stepInput.closest('.step-field') as HTMLElement;
+    const lag = el.querySelector<HTMLElement>('[data-testid="header-lag"]')!;
+    const simTime = el.querySelector<HTMLElement>('[data-testid="header-sim-time"]')!;
+
+    // Online: reset and step input enabled, time/lag/crash alert visible.
+    expect(resetBtn.disabled).toBe(false);
+    expect(stepInput.disabled).toBe(false);
+    expect(simTime.textContent).toContain('0.805 s');
+    expect(lag.textContent).toContain('0 ms');
+    expect(lag.getAttribute('data-behind')).toBe('true');
+    expect(el.querySelector('[data-testid="global-crash-alert"]')).not.toBeNull();
+
+    // Offline: reset disabled (requires online), step input stays editable, crash alert preserved.
+    m.status.update((s) => ({ ...s, link: 'offline' }));
+    await fixture.whenStable();
+    expect(resetBtn.disabled).toBe(true);
+    expect(stepInput.disabled).toBe(false);
+    expect(el.querySelector('[data-testid="global-crash-alert"]')).not.toBeNull();
+
+    // Rejected: reset and step input disabled (value preserved), stale time/lag/warning/crash suppressed.
+    const rejectedReason = { code: 'rejected', message: 'the server refused the token' };
+    m.status.update((s) => ({ ...s, link: 'rejected', problem: rejectedReason }));
+    m.setControl('start', { ok: false, reason: rejectedReason });
+    m.setControl('stop', { ok: false, reason: rejectedReason });
+    await fixture.whenStable();
+
+    expect(resetBtn.disabled).toBe(true);
+    expect(stepInput.disabled).toBe(true);
+    expect(stepInput.value).toBe('250');
+    expect(getComputedStyle(stepField).opacity).toBe('0.45');
+    expect(simTime.textContent).toContain('—');
+    expect(el.querySelector('[data-testid="sim-time"]')).toBeNull();
+    expect(lag.textContent).toContain('—');
+    expect(lag.getAttribute('data-behind')).toBe('false');
+    expect(lag.querySelector('.warn-mark')).toBeNull();
+    expect(el.querySelector('[data-testid="global-crash-alert"]')).toBeNull();
+    expect(el.querySelector('[data-testid="stop"]')?.getAttribute('title')).toBe(
+      '接続が拒否されたため、このタブでは操作できません。',
+    );
+    // Stored signals remain unchanged.
+    expect(m.simMs()).toBe(805);
+    expect(m.stepText()).toBe('250');
+    expect(m.session()).toBe(crashedSession);
+  });
 });
