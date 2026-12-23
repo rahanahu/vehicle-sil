@@ -159,11 +159,11 @@ struct SavedDescription
     /// Its command as the configuration wrote it (ParticipantConfig::command: placeholders not expanded).
     std::vector<std::string> command{};
     ExecutableStamp executable{};
+    /// What --describe wrote on standard output.
+    std::string output{};
     /// Effective working directory (canonical UTF-8) in which --describe ran (peer dir for peer
     /// references, vehicle config dir for direct entries).
     std::string working_directory{};
-    /// What --describe wrote on standard output.
-    std::string output{};
 };
 
 /// A file of saved descriptions, as read.

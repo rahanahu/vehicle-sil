@@ -230,7 +230,8 @@ void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& c
         }
 
         const std::optional<std::string> effectiveName =
-            explicitName ? explicitName : (resolvedPeer ? std::optional<std::string>(resolvedPeer->name) : std::nullopt);
+            nameNode != nullptr ? explicitName
+                                : (resolvedPeer ? std::optional<std::string>(resolvedPeer->name) : std::nullopt);
         const std::string who = effectiveName.value_or("");
         const std::string prefix = effectiveName ? "participant '" + *effectiveName + "': " : at + ": ";
         // Whether the entry can be described and compared: a name, a command (unless manual
@@ -238,7 +239,6 @@ void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& c
         // stop that.
         bool usable = effectiveName.has_value() && (!hasPeerKey || resolvedPeer.has_value());
         bool hasCommand = false;
-        std::size_t commandKeyLine = participant.line;
         bool describeRead = true;
         bool manualRead = true;
         std::size_t requiredLine = 0;
@@ -258,7 +258,6 @@ void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& c
             if (key == "command")
             {
                 hasCommand = true;
-                commandKeyLine = entry.key_location.line;
                 if (hasPeerKey)
                 {
                     error_at("peer-command-conflict", entry,
@@ -336,7 +335,6 @@ void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& c
         {
             participant.command = resolvedPeer->command;
             participant.command_line = participant.peer_line;
-            static_cast<void>(commandKeyLine);
         }
         if (nameNode == nullptr && !hasPeerKey)
         {

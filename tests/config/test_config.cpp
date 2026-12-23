@@ -2800,4 +2800,25 @@ TEST_CASE(peer_reference_rejects_command_conflict_duplicates_and_bad_peers)
         {}, ConfigInputFormat::Yaml, reader);
     CHECK(lines(badPeer.findings).find("format-version") != std::string::npos);
     CHECK(!badPeer.config->participants[1].valid);
+
+    // peer + invalid explicit name ("", integer) must NOT fall back to peer default name,
+    // must stay valid == false (skipping --describe), and must NOT emit spurious duplicate-name.
+    for (const std::string& badNameLine : {std::string("    name: \"\"\n"), std::string("    name: 123\n")})
+    {
+        const ConfigRead invalidExplicit = read_config(
+            "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+            "  - peer: engine/peer.yaml\n"
+            "  - peer: engine/peer.yaml\n" +
+                badNameLine,
+            {}, ConfigInputFormat::Yaml, reader);
+        CHECK(invalidExplicit.config.has_value());
+        CHECK(invalidExplicit.config->participants.size() == 2);
+        CHECK(invalidExplicit.config->participants[0].name == "Engine");
+        CHECK(invalidExplicit.config->participants[0].valid);
+        CHECK(invalidExplicit.config->participants[1].name.empty());
+        CHECK(!invalidExplicit.config->participants[1].valid);
+        const std::string diag = lines(invalidExplicit.findings);
+        CHECK(diag.find("value:") != std::string::npos);
+        CHECK(diag.find("duplicate-name") == std::string::npos);
+    }
 }

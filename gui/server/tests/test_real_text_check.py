@@ -546,12 +546,14 @@ def test_peer_reference_save_variants_external_peer_edit_and_root_boundary_again
         os.utime(peer_a_file, ns=(st_peer.st_atime_ns, st_peer.st_mtime_ns))
         assert (peer_a_file.stat().st_mtime_ns, peer_a_file.stat().st_size) == (st_peer.st_mtime_ns, st_peer.st_size)
 
-        # Save with pre-edit stamp MUST be refused with 409 config-changed (NOT silently saved!).
+        # Save with pre-edit stamp MUST be refused with 409 config-changed (NOT silently saved!),
+        # even when submitted text has a syntax error (409 takes precedence over 422).
         next_edit = non_cmd_edit + "# after peer changed\n"
-        st, err = await c.post("api/config", {
-            "file": "vehicles/sim.yaml", "text": next_edit, "stamp": stamp_after_save,
-        })
-        assert st == 409 and err["error"]["code"] == "config-changed", err
+        for candidate_text in (next_edit, non_cmd_edit + "  broken: [unterminated\n"):
+            st, err = await c.post("api/config", {
+                "file": "vehicles/sim.yaml", "text": candidate_text, "stamp": stamp_after_save,
+            })
+            assert st == 409 and err["error"]["code"] == "config-changed", err
         assert sim_file.read_text(encoding="utf-8") == non_cmd_edit
         assert peer_a_file.read_text(encoding="utf-8") == peer_a_v2
 
@@ -596,3 +598,116 @@ def test_peer_reference_save_variants_external_peer_edit_and_root_boundary_again
     run_stub_gui(by_default, tmp_path, root=root, launcher=Path(LAUNCHER))
     run_stub_gui(allow_changes_root_guard, tmp_path, root=root, launcher=Path(LAUNCHER),
                  command_changes_allowed=True)
+
+
+def test_peer_reference_pre_describe_root_boundary_recovery_and_symlink_against_real_launcher(
+    tmp_path: Path,
+) -> None:
+    """Real-launcher E2E regressions for B1 (zero executable execution & all endpoints refuse outside-root),
+    B3 (describe refusal recovery after fixing peer.yaml), and B4-rev (symlinked vehicle YAML save)."""
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    (root / "peers" / "engine").mkdir(parents=True)
+    (root / "sub").mkdir(parents=True)
+    outside.mkdir()
+
+    ecu = tmp_path / "ecu.py"
+    ecu.write_text(ECU, encoding="utf-8")
+    outside_mark = tmp_path / "outside_ran.txt"
+    inside_mark = tmp_path / "inside_ran.txt"
+    py_exe = sys.executable.replace("\\", "/")
+
+    # Outside-root peer whose executable writes a marker file if EVER executed.
+    outside_peer = outside / "peer.yaml"
+    outside_peer.write_text(
+        "vehicle_sil_peer: 1\n"
+        "name: OutsideEng\n"
+        f"command: [{py_exe!r}, {ecu.as_posix()!r}, {outside_mark.as_posix()!r}, OutsideEng]\n",
+        encoding="utf-8",
+    )
+    escape_sim = (
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n  - peer: ../outside/peer.yaml\n"
+    )
+    (root / "escape.yaml").write_text(escape_sim, encoding="utf-8")
+
+    # Inside-root peer for symlink save and B3 recovery tests.
+    inside_peer = root / "peers" / "engine" / "peer.yaml"
+    inside_peer.write_text(
+        "vehicle_sil_peer: 1\n"
+        "name: Engine\n"
+        f"command: [{py_exe!r}, {ecu.as_posix()!r}, {inside_mark.as_posix()!r}, Engine]\n",
+        encoding="utf-8",
+    )
+    valid_sim = (
+        "vehicle_sil_simulation: 3\n"
+        "networks:\n  - { name: CAN1, kind: can }\n"
+        "participants:\n  - peer: peers/engine/peer.yaml\n"
+    )
+
+    # B3 recovery config: starts as a symlink pointing outside root, then fixed in place to point inside root.
+    if sys.platform != "win32":
+        recover_peer_link = root / "peers" / "recover_peer.yaml"
+        recover_peer_link.symlink_to(outside_peer)
+        recover_sim = (
+            "vehicle_sil_simulation: 3\n"
+            "networks:\n  - { name: CAN1, kind: can }\n"
+            "participants:\n  - peer: peers/recover_peer.yaml\n"
+        )
+        (root / "recover.yaml").write_text(recover_sim, encoding="utf-8")
+
+        # B4-rev symlinked vehicle config: link.yaml -> sub/real.yaml
+        real_veh = root / "sub" / "real.yaml"
+        real_veh.write_text(valid_sim, encoding="utf-8")
+        (root / "link.yaml").symlink_to(real_veh)
+
+    async def talk(c: Client) -> None:
+        # 1) B1: Every endpoint refuses outside-root peer with 400 outside-root AND ZERO execution of outside exe!
+        st, err = await c.get("api/config?file=escape.yaml")
+        assert st == 400 and err["error"]["code"] == "outside-root", err
+        assert not outside_mark.exists()
+
+        st, err = await c.post("api/check", {"file": "escape.yaml"})
+        assert st == 400 and err["error"]["code"] == "outside-root", err
+        assert not outside_mark.exists()
+
+        st, err = await c.post("api/describe", {"file": "escape.yaml"})
+        assert st == 400 and err["error"]["code"] == "outside-root", err
+        assert not outside_mark.exists()
+
+        st, err = await c.post("api/connections", {"file": "escape.yaml", "network": "CAN1"})
+        assert st == 400 and err["error"]["code"] == "outside-root", err
+        assert not outside_mark.exists()
+
+        st, err = await c.post("api/prepare", {"file": "escape.yaml"})
+        assert st == 400 and err["error"]["code"] == "outside-root", err
+        assert not outside_mark.exists()
+
+        st, err = await c.post("api/run", {"file": "escape.yaml"})
+        assert st == 400 and err["error"]["code"] == "outside-root", err
+        assert not outside_mark.exists()
+
+        if sys.platform != "win32":
+            # 2) B3: Text check fails while peer escapes root, then recovers immediately once peer is fixed!
+            st, err = await c.post("api/check", {"file": "recover.yaml", "text": recover_sim})
+            assert st == 400 and err["error"]["code"] == "outside-root", err
+            assert not outside_mark.exists()
+
+            # Replace escaping symlink with valid inside-root peer (recover.yaml is UNTOUCHED!).
+            recover_peer_link.unlink()
+            recover_peer_link.write_text(inside_peer.read_text(encoding="utf-8"), encoding="utf-8")
+            st, ok = await c.post("api/check", {"file": "recover.yaml", "text": recover_sim})
+            assert st == 200 and ok["check"]["result"] == "passed", ok
+            assert ok["check"]["participants"][0]["status"] == "described"
+            assert not outside_mark.exists()
+
+            # 3) B4-rev: Saving unchanged text of symlinked vehicle YAML (link.yaml -> sub/real.yaml) succeeds!
+            st, got_link = await c.get("api/config?file=link.yaml")
+            assert st == 200, got_link
+            st, saved_link = await c.post("api/config", {
+                "file": "link.yaml", "text": got_link["text"], "stamp": got_link["stamp"],
+            })
+            assert st == 200 and saved_link["file"] == "link.yaml", saved_link
+
+    run_stub_gui(talk, tmp_path, root=root, launcher=Path(LAUNCHER))

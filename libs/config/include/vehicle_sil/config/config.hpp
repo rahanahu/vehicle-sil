@@ -325,9 +325,6 @@ struct PeerConfig
 {
     std::string name{};
     std::vector<std::string> command{};
-    std::size_t line = 0;
-    std::size_t name_line = 0;
-    std::size_t command_line = 0;
 
     friend bool operator==(const PeerConfig&, const PeerConfig&) = default;
 };

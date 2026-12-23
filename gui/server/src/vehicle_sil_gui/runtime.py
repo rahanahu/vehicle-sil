@@ -404,6 +404,7 @@ class ServeRuntime:
                 networks=checked.networks,
                 file_sha256=checked.file_sha256,
                 result=checked.result,
+                peer_files=checked.peer_files,
             ), None
 
         resident = self._resident

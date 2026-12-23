@@ -31,6 +31,7 @@
 #include <chrono>
 #include <exception>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -529,13 +530,34 @@ std::string compute_inputs_sha256(std::string_view file_sha256, const std::vecto
     return detail::sha256_hex(payload);
 }
 
-config::PeerFileReader make_recording_peer_reader(const std::filesystem::path& directory,
-                                                  std::vector<PeerFileRecord>& out)
+struct CachedPeerResult
+{
+    std::optional<config::PeerDocument> doc{};
+    std::string problem{};
+};
+
+config::PeerFileReader make_cached_peer_reader(const std::filesystem::path& directory,
+                                               std::map<std::string, CachedPeerResult>& cache)
 {
     config::PeerFileReader raw = peer_files_in_directory(directory);
-    return [raw = std::move(raw), &out](const std::string& peer_path,
-                                        std::string& problem) -> std::optional<config::PeerDocument> {
+    return [raw = std::move(raw), &cache](const std::string& peer_path,
+                                          std::string& problem) -> std::optional<config::PeerDocument> {
+        if (const auto it = cache.find(peer_path); it != cache.end())
+        {
+            problem = it->second.problem;
+            return it->second.doc;
+        }
         std::optional<config::PeerDocument> doc = raw(peer_path, problem);
+        cache.emplace(peer_path, CachedPeerResult{doc, problem});
+        return doc;
+    };
+}
+
+config::PeerFileReader make_recording_peer_reader(config::PeerFileReader base, std::vector<PeerFileRecord>& out)
+{
+    return [base = std::move(base), &out](const std::string& peer_path,
+                                          std::string& problem) -> std::optional<config::PeerDocument> {
+        std::optional<config::PeerDocument> doc = base(peer_path, problem);
         PeerFileRecord rec;
         rec.peer = peer_path;
         if (doc)
@@ -571,7 +593,7 @@ void sort_peer_records(std::vector<PeerFileRecord>& records)
 /// `other` (read as the configuration file is, from the working directory): CheckReport::commands
 /// and its note.
 void compare_commands_with(Checked& report, std::string_view text, config::ConfigInputFormat format,
-                           const std::filesystem::path& config_dir, const std::string& other)
+                           const config::PeerFileReader& text_peer_reader, const std::string& other)
 {
     const std::filesystem::path otherPath = process::path_from_utf8(other);
     std::string other_text;
@@ -583,14 +605,14 @@ void compare_commands_with(Checked& report, std::string_view text, config::Confi
     }
     const config::ConfigInputFormat otherFormat = config::config_input_format_for_path(otherPath);
     std::vector<PeerFileRecord> other_peers;
+    std::map<std::string, CachedPeerResult> other_cache;
+    const config::PeerFileReader other_reader =
+        make_recording_peer_reader(make_cached_peer_reader(otherPath.parent_path(), other_cache), other_peers);
     config::CommandsComparison compared =
-        config::compare_commands(text, other_text, other, format, otherFormat,
-                                 peer_files_in_directory(config_dir),
-                                 make_recording_peer_reader(otherPath.parent_path(), other_peers));
+        config::compare_commands(text, other_text, other, format, otherFormat, text_peer_reader, other_reader);
     if (compared.result == config::CommandsCompared::NotCompared && other_peers.empty())
     {
-        static_cast<void>(config::read_config(other_text, {}, otherFormat,
-                                              make_recording_peer_reader(otherPath.parent_path(), other_peers)));
+        static_cast<void>(config::read_config(other_text, {}, otherFormat, other_reader));
     }
     sort_peer_records(other_peers);
     report.compared_peer_files = std::move(other_peers);
@@ -822,8 +844,9 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     report.file_sha256 = detail::sha256_hex(text);
     const config::ConfigInputFormat inputFormat = config::config_input_format_for_path(path);
     std::vector<PeerFileRecord> peer_records;
-    const config::PeerFileReader recording_peer_reader =
-        make_recording_peer_reader(path.parent_path(), peer_records);
+    std::map<std::string, CachedPeerResult> peer_cache;
+    const config::PeerFileReader cached_peer_reader = make_cached_peer_reader(path.parent_path(), peer_cache);
+    const config::PeerFileReader recording_peer_reader = make_recording_peer_reader(cached_peer_reader, peer_records);
     config::ConfigRead read = config::read_config(text, overrides, inputFormat, recording_peer_reader);
     sort_peer_records(peer_records);
     report.peer_files = std::move(peer_records);
@@ -847,7 +870,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     // It only reads: also for file_only, and whatever the rest of the check finds.
     if (!host.compare_commands.empty())
     {
-        compare_commands_with(report, text, inputFormat, path.parent_path(), host.compare_commands);
+        compare_commands_with(report, text, inputFormat, cached_peer_reader, host.compare_commands);
     }
     if (report.config)
     {

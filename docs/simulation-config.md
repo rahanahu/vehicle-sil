@@ -200,8 +200,8 @@ The first element of `command` is the executable.
 |---|---|
 | Relative path | Relative to the directory of the configuration file (or, for a participant defined by `peer`, relative to the directory of the peer definition file), not to the directory where you ran the command. |
 | Path that contains `..` | Not normalized (a `..` across a symbolic link is resolved as the OS resolves it). |
-| A name without a separator (`/`, `\`) that is not in the directory of the configuration file (such as `python3`) | Searched for on `PATH` (relative directories in `PATH` are not used). |
-| A file in the directory of the configuration file that cannot be executed (no execute permission) | Not used; `PATH` is searched instead. |
+| A name without a separator (`/`, `\`) that is not in the base directory (the configuration file's directory, or the peer file's directory for a `peer` entry) (such as `python3`) | Searched for on `PATH` (relative directories in `PATH` are not used). |
+| A file in that base directory that cannot be executed (no execute permission) | Not used; `PATH` is searched instead. |
 | Separators | `/` works on Windows too. |
 | Paths with `\` | Write them in YAML single quotes (`'C:\ecu\engine.exe'`). |
 | Paths with spaces or non-ASCII characters | Allowed. |

@@ -1083,6 +1083,7 @@ class RunManager:
                 "can-monitor-active",
                 "an external CAN monitor is active: disconnect it before starting a simulation",
             )
+        await self._configs.ensure_peer_boundary(config.relative)
         disable = tuple(req.disable or ())
         enable = tuple(req.enable or ())
         manual = tuple(req.manual or ())

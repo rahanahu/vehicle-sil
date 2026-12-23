@@ -80,7 +80,6 @@ class ConfigVersion:
     resolved_path: Path
     file_stat: tuple[int, int, int, int]
     sha256: str
-    inputs_sha256: str | None = None
     peer_files: tuple[PeerFileVersion, ...] = ()
 
     @property
@@ -500,48 +499,61 @@ class ConfigService:
                               "it with the new stamp")
         descriptions = await asyncio.to_thread(self.descriptions.path_of, (config.relative, None))
         request = make_request_file({})
-        real = config.absolute.relative_to(self.root.root).as_posix()  # what --compare-commands reads: no link
+        compare_with = config.relative if stamp is not None else None
         try:
-            argv = save_check_command(self.launcher, config.relative, request, descriptions,
-                                      real if stamp is not None else None)
+            argv = save_check_command(self.launcher, config.relative, request, descriptions, compare_with)
             _, result = await self._run_launcher_check(argv, request, descriptions, data)
         finally:
             control.remove(request)
-        await asyncio.to_thread(self._ensure_peer_files_in_root, config.relative, result)
+        verified_peer_entries: dict[tuple[object, object, object], tuple[dict, Path]] = {}
+
+        def _collect_verified_peers(doc: dict) -> None:
+            for entry, resolved in self._ensure_peer_files_in_root(
+                config.relative, doc, fields=("compared_peer_files", "peer_files"),
+            ):
+                key = (entry.get("peer"), entry.get("file"), entry.get("sha256"))
+                prev = verified_peer_entries.get(key)
+                if prev is not None and prev[1] != resolved:
+                    raise Refused(
+                        409,
+                        "config-changed",
+                        f"a peer definition file referenced by {config.relative} has changed while the save was "
+                        "checked: read it again (GET api/config), make the edit on that text and save it with the "
+                        "new stamp",
+                    )
+                verified_peer_entries[key] = (entry, resolved)
+
+        await asyncio.to_thread(_collect_verified_peers, result)
         sync_result = result
-        checked_results: list[dict] = []
         variants = variants_to_check(result)
         if variants is not None:
             for idx, variant in enumerate(variants):
                 v_descriptions = await asyncio.to_thread(self.descriptions.path_of, (config.relative, variant))
                 v_request = make_request_file({"variant": variant})
                 try:
-                    v_argv = save_check_command(self.launcher, config.relative, v_request, v_descriptions,
-                                                real if stamp is not None else None)
+                    v_argv = save_check_command(self.launcher, config.relative, v_request, v_descriptions, compare_with)
                     _, v_result = await self._run_launcher_check(v_argv, v_request, v_descriptions, data)
                 finally:
                     control.remove(v_request)
-                await asyncio.to_thread(self._ensure_peer_files_in_root, config.relative, v_result)
+                await asyncio.to_thread(_collect_verified_peers, v_result)
                 self._check_saved_baseline_stamp(config, stamp, current_raw_sha, v_result)
                 decide(config.relative, v_result, self._command_changes_allowed)
-                checked_results.append(v_result)
                 if idx == 0:
                     sync_result = v_result
         else:
             self._check_saved_baseline_stamp(config, stamp, current_raw_sha, result)
             decide(config.relative, result, self._command_changes_allowed)
-            checked_results.append(result)
         if stamp is None:
             await self._unchanged(config, None)
         else:
+            again_after = await self._save_target(config.relative, stamp)
+            if again_after.absolute != config.absolute:
+                raise Refused(409, "config-changed", f"{config.relative} leads to another file than when the save was "
+                                                     "sent (a symbolic link changed): read it again and save again")
             await self._unchanged(config, current_raw_sha)
-        peer_entries_to_verify: list[dict] = []
-        for res in checked_results:
-            peer_entries_to_verify.extend(_extract_peer_entries(res, "compared_peer_files"))
-            peer_entries_to_verify.extend(_extract_peer_entries(res, "peer_files"))
-        if peer_entries_to_verify:
+        if verified_peer_entries:
             peers_ok = await asyncio.to_thread(
-                self._verify_peer_entries_unchanged_sync, config.relative, peer_entries_to_verify,
+                self._verify_peer_entries_unchanged_sync, config.relative, list(verified_peer_entries.values()),
             )
             if not peers_ok:
                 raise Refused(
@@ -661,6 +673,10 @@ class ConfigService:
         except (OSError, TimeoutError, ValueError, RecursionError):
             return
         if isinstance(doc, dict):
+            try:
+                await asyncio.to_thread(self._ensure_peer_files_in_root, relative, doc)
+            except Refused:
+                return
             await self.notify_check_completed(relative, doc)
 
     async def save_scenario(self, body: dict) -> dict:
@@ -839,7 +855,7 @@ class ConfigService:
         if not stored.matches_base(current):
             return False
         if not stored.peer_files:
-            return True
+            return not current.peer_files
         return await asyncio.to_thread(self._matches_peer_files_sync, stored.peer_files)
 
     async def _snapshot_version_or_404(self, relative: str) -> tuple[tuple[int, int], ConfigVersion | None]:
@@ -923,7 +939,7 @@ class ConfigService:
         """Returns version-verified declared network names for `(relative, variant)`."""
         return await self._lookup_verified_list(self._networks, relative, variant, current_version=current_version)
 
-    async def cached_inspection(
+    async def _lookup_cached_inspection(
         self,
         relative: str,
         current_stamp: tuple | None = None,
@@ -933,8 +949,8 @@ class ConfigService:
         disable: Sequence[str] = (),
         enable: Sequence[str] = (),
         manual: Sequence[str] = (),
-    ) -> ConfigInspection | None:
-        """Returns a verified cached ConfigInspection matching file identity, hash, overrides, env, and launcher."""
+    ) -> tuple[ConfigInspection, ConfigVersion] | None:
+        """Returns `(ConfigInspection, enriched ConfigVersion)` for a verified cache hit, or `None`."""
         key = _inspection_key(relative, variant=variant, disable=disable, enable=enable, manual=manual)
         entry = self._inspections.get(key)
         if (
@@ -973,15 +989,40 @@ class ConfigService:
                 return None
         guard = pre_launch_hot_guard(manual=tuple(manual))
         inspection = entry.inspection
-        return ConfigInspection(
-            hot=guard if guard is not None else inspection.hot,
-            participants=list(inspection.participants) if inspection.participants is not None else None,
-            networks=list(inspection.networks) if inspection.networks is not None else None,
-            file_sha256=inspection.file_sha256,
-            result=inspection.result,
-            inputs_sha256=inspection.inputs_sha256,
-            peer_files=inspection.peer_files,
+        return (
+            ConfigInspection(
+                hot=guard if guard is not None else inspection.hot,
+                participants=list(inspection.participants) if inspection.participants is not None else None,
+                networks=list(inspection.networks) if inspection.networks is not None else None,
+                file_sha256=inspection.file_sha256,
+                result=inspection.result,
+                peer_files=inspection.peer_files,
+            ),
+            entry.version,
         )
+
+    async def cached_inspection(
+        self,
+        relative: str,
+        current_stamp: tuple | None = None,
+        *,
+        current_version: ConfigVersion | None = None,
+        variant: str | None = None,
+        disable: Sequence[str] = (),
+        enable: Sequence[str] = (),
+        manual: Sequence[str] = (),
+    ) -> ConfigInspection | None:
+        """Returns a verified cached ConfigInspection matching file identity, hash, overrides, env, and launcher."""
+        hit = await self._lookup_cached_inspection(
+            relative,
+            current_stamp,
+            current_version=current_version,
+            variant=variant,
+            disable=disable,
+            enable=enable,
+            manual=manual,
+        )
+        return hit[0] if hit is not None else None
 
     async def cached_hot_decision(
         self,
@@ -1014,13 +1055,25 @@ class ConfigService:
             return
         after_version = await self.read_version(relative)
         if (
-            after_version != checked_version
+            after_version is None
+            or not await self._version_matches_current(checked_version, after_version)
             or self.launcher.path != launcher_path
             or self.launcher.stamp != launcher_stamp
         ):
             return
         result_sha = self._result_sha256(passed_check)
         if result_sha is not None and result_sha != checked_version.sha256:
+            return
+        staged_peers = _extract_peer_entries(passed_check, "peer_files")
+        if staged_peers:
+            effective_version = await self._enrich_version_with_peers(after_version, staged_peers)
+            if effective_version is None or await self.read_version(relative) != after_version:
+                return
+        elif checked_version.peer_files:
+            effective_version = checked_version
+        else:
+            effective_version = after_version
+        if self.launcher.path != launcher_path or self.launcher.stamp != launcher_stamp:
             return
         participants = passed_check.get("participants")
         res_status = passed_check.get("result")
@@ -1034,7 +1087,7 @@ class ConfigService:
                     self._names,
                     (relative, variant),
                     _CachedList(
-                        version=checked_version,
+                        version=effective_version,
                         launcher_path=launcher_path,
                         launcher_stamp=launcher_stamp,
                         items=tuple(names),
@@ -1045,12 +1098,29 @@ class ConfigService:
                 self._networks,
                 (relative, variant),
                 _CachedList(
-                    version=checked_version,
+                    version=effective_version,
                     launcher_path=launcher_path,
                     launcher_stamp=launcher_stamp,
                     items=tuple(network_names(passed_check)),
                 ),
             )
+
+    @staticmethod
+    def _with_peer_files(
+        inspection: ConfigInspection,
+        preflight_sha: str | None,
+        preflight_peers: tuple[dict[str, object], ...],
+    ) -> ConfigInspection:
+        if inspection.peer_files or not preflight_peers or inspection.file_sha256 != preflight_sha:
+            return inspection
+        return ConfigInspection(
+            hot=inspection.hot,
+            participants=inspection.participants,
+            networks=inspection.networks,
+            file_sha256=inspection.file_sha256,
+            result=inspection.result,
+            peer_files=preflight_peers,
+        )
 
     async def resolve_run(
         self,
@@ -1072,8 +1142,9 @@ class ConfigService:
         launcher_stamp = self.launcher.stamp
 
         inspection: ConfigInspection | None = None
+        checked_version: ConfigVersion | None = None
         if not force_live_inspect and before_version is not None:
-            inspection = await self.cached_inspection(
+            hit = await self._lookup_cached_inspection(
                 config.relative,
                 current_version=before_version,
                 variant=req.variant,
@@ -1081,9 +1152,11 @@ class ConfigService:
                 enable=raw_enable,
                 manual=raw_manual,
             )
+            if hit is not None:
+                inspection, checked_version = hit
 
-        checked_version: ConfigVersion | None = before_version
         if inspection is None:
+            preflight_sha, preflight_peers = await self._preflight_peer_boundary(config.relative)
             inspection = await inspect_fn(
                 config.relative,
                 variant=req.variant,
@@ -1092,6 +1165,11 @@ class ConfigService:
                 manual=raw_manual,
                 need_metadata=need_metadata,
             )
+            if inspection.peer_files:
+                await asyncio.to_thread(
+                    self._ensure_peer_files_in_root, config.relative, {"peer_files": list(inspection.peer_files)},
+                )
+            inspection = self._with_peer_files(inspection, preflight_sha, preflight_peers)
             verified_after = await self._store_verified_inspection(
                 _inspection_key(
                     config.relative,
@@ -1127,12 +1205,18 @@ class ConfigService:
                 base_trace = os.environ.get("VEHICLE_SIL_TRACE")
                 base_lp = self.launcher.path
                 base_ls = self.launcher.stamp
+                base_preflight_sha, base_preflight_peers = await self._preflight_peer_boundary(config.relative)
                 base = await inspect_fn(
                     config.relative,
                     variant=req.variant,
                     need_metadata=True,
                     allow_prepare_on_resident=False,
                 )
+                if base.peer_files:
+                    await asyncio.to_thread(
+                        self._ensure_peer_files_in_root, config.relative, {"peer_files": list(base.peer_files)},
+                    )
+                base = self._with_peer_files(base, base_preflight_sha, base_preflight_peers)
                 base_verified = await self._store_verified_inspection(
                     _inspection_key(config.relative, variant=req.variant),
                     config.relative,
@@ -1385,12 +1469,10 @@ class ConfigService:
                         relative, intent, request, before_version, descriptions=desc_path, write_descriptions=True,
                     )
                 except Refused as e:
-                    if e.code != "shutting-down" and before_version is not None:
-                        after_version = await self.read_version(relative)
-                        if plain_intent and after_version == before_version:
-                            self.descriptions.made(key, before_version, False)
-                        else:
-                            self.descriptions.forget_key_if(key, before_version)
+                    if e.code != "shutting-down":
+                        await self._record_describe_refused(
+                            key, relative, before_version, allow_mark_unusable=plain_intent,
+                        )
                     raise
                 self._record_descriptions(
                     key, result, before_version=before_version, verified_version=verified, plain_intent=plain_intent,
@@ -1422,6 +1504,26 @@ class ConfigService:
         else:
             self.descriptions.forget_key_if(key, verified_version)
 
+    async def _record_describe_refused(
+        self,
+        key: tuple[str, str | None],
+        relative: str,
+        before_version: ConfigVersion | None,
+        *,
+        allow_mark_unusable: bool,
+    ) -> None:
+        """Handles Refused during describe/check without poisoning Descriptions on peer-referencing configs."""
+        if before_version is None:
+            return
+        if await asyncio.to_thread(self._file_may_reference_peers_sync, relative):
+            self.descriptions.forget_key(key)
+            return
+        after_version = await self.read_version(relative)
+        if allow_mark_unusable and after_version == before_version:
+            self.descriptions.made(key, before_version, False)
+        else:
+            self.descriptions.forget_key_if(key, before_version)
+
     async def _describe_locked(self, relative: str, variant: str | None) -> tuple[int, dict]:
         key = (relative, variant)
         _, before_version = await self._snapshot_version_or_404(relative)
@@ -1434,12 +1536,8 @@ class ConfigService:
                 relative, intent, request, before_version, descriptions=path, write_descriptions=True,
             )
         except Refused as e:
-            if e.code != "shutting-down" and before_version is not None:
-                after_version = await self.read_version(relative)
-                if after_version == before_version:
-                    self.descriptions.made(key, before_version, False)
-                else:
-                    self.descriptions.forget_key_if(key, before_version)
+            if e.code != "shutting-down":
+                await self._record_describe_refused(key, relative, before_version, allow_mark_unusable=True)
             raise
         finally:
             control.remove(request)
@@ -1483,65 +1581,195 @@ class ConfigService:
             err = unreadable(config.relative, e)
             raise refusal_of(err) if isinstance(err, PathRejected) else err from None
 
-    async def _file_only_inputs_stamp(self, relative: str, raw_sha: str) -> str | None:
-        """Asks the launcher (`check --file-only --json`) for `inputs_sha256` when a file may reference peers."""
+    def _file_may_reference_peers_sync(self, relative: str) -> bool:
+        """Conservative byte scan of an on-disk config (no YAML parsing) for whether it may contain `peer`."""
+        try:
+            resolved = self.root.resolve(relative).absolute
+            with resolved.open("rb") as f:
+                tail = b""
+                total = 0
+                while chunk := f.read(65536):
+                    total += len(chunk)
+                    if total > _MAX_CONFIG_HASH_BYTES:
+                        return True
+                    if _may_reference_peers(tail + chunk):
+                        return True
+                    tail = chunk[-4:]
+            return False
+        except (PathRejected, OSError):
+            return False
+
+    async def _run_file_only_check_raw(self, relative: str, *, strict: bool) -> dict | None:
+        """Runs `check --file-only --json -- <relative>` (starts zero participant executables)."""
         argv = file_only_check_command(self.launcher, relative)
         doc: object = None
         if self._check_runner is not None:
             try:
                 _, doc = await self._check_runner(argv, Path(relative), None, None)
             except Refused:
+                if strict:
+                    raise
                 return None
         else:
             if not self.launcher.usable:
                 await self.launcher.probe()
                 if not self.launcher.usable:
+                    if strict:
+                        raise Refused(
+                            503,
+                            "launcher-unusable",
+                            "; ".join(p["message"] for p in self.launcher.problems) or "the launcher is not usable",
+                        )
                     return None
             try:
-                _, out, _ = await process.run_to_end(
+                code, out, err = await process.run_to_end(
                     argv, cwd=self.root.root, timeout_s=self._check_timeout_s, track=self._checks,
                 )
-                doc = json.loads(out)
-            except (OSError, TimeoutError, ValueError, RecursionError):
+            except TimeoutError:
+                if strict:
+                    raise Refused(
+                        504,
+                        "check-timeout",
+                        f"the file-only check did not end in {self._check_timeout_s:g} s (it was stopped)",
+                    ) from None
                 return None
-        if not isinstance(doc, dict) or self._result_sha256(doc) != raw_sha:
+            except OSError as e:
+                if strict:
+                    raise Refused(502, "launcher-start", f"cannot start {self.launcher.path}: {e}") from None
+                return None
+            self._not_closing()
+            try:
+                doc = json.loads(out)
+            except (ValueError, RecursionError):
+                doc = None
+            if not isinstance(doc, dict):
+                if strict:
+                    tail = err.decode("utf-8", "replace").strip().splitlines()[-10:]
+                    raise Refused(
+                        502,
+                        "launcher-output",
+                        f"check --file-only --json exited with code {code} and did not write the check object",
+                        tail,
+                    )
+                return None
+        return doc if isinstance(doc, dict) else None
+
+    async def _preflight_peer_boundary(self, relative: str) -> tuple[str | None, tuple[dict[str, object], ...]]:
+        """Pre-execution `--file-only` gate enforcing `--root` on peer files before any executable runs."""
+        if not await asyncio.to_thread(self._file_may_reference_peers_sync, relative):
+            return None, ()
+        doc = await self._run_file_only_check_raw(relative, strict=True)
+        assert doc is not None
+        await asyncio.to_thread(self._ensure_peer_files_in_root, relative, doc)
+        peers = tuple(dict(p) for p in _extract_peer_entries(doc, "peer_files"))
+        return self._result_sha256(doc), peers
+
+    async def ensure_peer_boundary(self, relative: str) -> None:
+        """Enforces the `--root` trust boundary on peer files before preparing or starting a run."""
+        await self._preflight_peer_boundary(relative)
+
+    async def _file_only_inputs_stamp(self, relative: str, raw_sha: str) -> str | None:
+        """Asks the launcher (`check --file-only --json`) for `inputs_sha256` after enforcing `--root`."""
+        doc = await self._run_file_only_check_raw(relative, strict=False)
+        if doc is None:
+            return None
+        await asyncio.to_thread(self._ensure_peer_files_in_root, relative, doc)
+        if self._result_sha256(doc) != raw_sha:
             return None
         peers = _extract_peer_entries(doc, "peer_files")
         inputs_sha = self._hex64(doc.get("inputs_sha256"))
         return inputs_sha if (peers and inputs_sha is not None) else None
 
+    def _peer_candidate_path(
+        self,
+        relative: str | None,
+        file_str: object,
+        peer_str: object,
+    ) -> tuple[Path | None, bool]:
+        """Builds the filesystem candidate path for a peer entry, flagging absolute/UNC/drive escapes."""
+        if isinstance(file_str, str) and file_str:
+            if file_str.startswith("\\") or (os.name != "nt" and re.match(r"^[A-Za-z]:", file_str)):
+                return None, True
+            raw_path = Path(file_str)
+            return (raw_path if raw_path.is_absolute() else (self.root.root / raw_path)), False
+        if isinstance(peer_str, str) and peer_str:
+            if peer_str.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", peer_str):
+                return None, True
+            if relative is None:
+                return None, True
+            config_dir = (self.root.root / Path(*relative.split("/"))).parent
+            return config_dir / Path(peer_str), False
+        return None, True
+
+    def _read_peer_identity_sync(
+        self,
+        candidate: Path,
+        *,
+        expected_resolved: Path | None = None,
+        expected_stat: tuple[int, int, int, int] | None = None,
+        expected_sha: str | None = None,
+    ) -> tuple[Path, tuple[int, int, int, int], str] | None:
+        """Resolves, verifies `--root` containment and optional expectations, and hashes a peer file race-safely."""
+        try:
+            resolved = candidate.resolve(strict=True)
+            st = resolved.stat()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not resolved.is_relative_to(self.root.root) or not resolved.is_file():
+            return None
+        if expected_resolved is not None and resolved != expected_resolved:
+            return None
+        file_stat = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
+        if expected_stat is not None and file_stat != expected_stat:
+            return None
+        digest = file_sha256(resolved)
+        if digest is None or (expected_sha is not None and digest != expected_sha):
+            return None
+        try:
+            after_resolved = candidate.resolve(strict=True)
+            after_st = after_resolved.stat()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        after_stat = (after_st.st_mtime_ns, after_st.st_size, after_st.st_ino, after_st.st_dev)
+        if after_resolved != resolved or after_stat != file_stat:
+            return None
+        return resolved, file_stat, digest
+
     def _resolve_peer_candidate(self, relative: str, entry: dict) -> tuple[Path, bool]:
         """Resolves a launcher-reported `peer_files` entry relative to `self.root.root` and flags root escapes."""
-        file_str = entry.get("file")
-        peer_str = entry.get("peer")
-        config_dir = (self.root.root / Path(*relative.split("/"))).parent
-        if isinstance(file_str, str) and file_str:
-            raw_path = Path(file_str)
-            candidate = raw_path if raw_path.is_absolute() else (self.root.root / raw_path)
-        elif isinstance(peer_str, str) and peer_str:
-            if peer_str.startswith("/") or re.match(r"^[A-Za-z]:", peer_str):
-                return Path(peer_str), True
-            candidate = config_dir / Path(peer_str)
-        else:
-            return self.root.root, True
+        candidate, rejected = self._peer_candidate_path(relative, entry.get("file"), entry.get("peer"))
+        if rejected or candidate is None:
+            raw = entry.get("peer") if isinstance(entry.get("peer"), str) else str(entry.get("file") or "")
+            return Path(raw) if raw else self.root.root, True
         try:
             resolved = candidate.resolve(strict=False)
         except (OSError, RuntimeError, ValueError):
             return candidate, True
         return resolved, not resolved.is_relative_to(self.root.root)
 
-    def _ensure_peer_files_in_root(self, relative: str, doc: dict, *, field: str = "peer_files") -> None:
+    def _ensure_peer_files_in_root(
+        self,
+        relative: str,
+        doc: dict,
+        *,
+        field: str = "peer_files",
+        fields: Sequence[str] | None = None,
+    ) -> list[tuple[dict, Path]]:
         """Enforces the `--root` trust boundary on launcher-reported `peer_files` without parsing YAML in Python."""
-        for entry in _extract_peer_entries(doc, field):
-            _, outside = self._resolve_peer_candidate(relative, entry)
-            if outside:
-                peer_name = entry.get("peer") if isinstance(entry.get("peer"), str) else str(entry.get("file") or "")
-                raise Refused(
-                    400,
-                    "outside-root",
-                    f"{relative} references peer {peer_name!r}, which leads outside the root ({self.root.root}): "
-                    "only peer definition files under the root can be used",
-                )
+        verified: list[tuple[dict, Path]] = []
+        for name in (fields if fields is not None else (field,)):
+            for entry in _extract_peer_entries(doc, name):
+                resolved, outside = self._resolve_peer_candidate(relative, entry)
+                if outside:
+                    peer_name = entry.get("peer") if isinstance(entry.get("peer"), str) else str(entry.get("file") or "")
+                    raise Refused(
+                        400,
+                        "outside-root",
+                        f"{relative} references peer {peer_name!r}, which leads outside the root ({self.root.root}): "
+                        "only peer definition files under the root can be used",
+                    )
+                verified.append((entry, resolved))
+        return verified
 
     def _check_saved_baseline_stamp(
         self,
@@ -1551,7 +1779,7 @@ class ConfigService:
         result: dict,
     ) -> None:
         """Verifies the save request `stamp` against the launcher's on-disk baseline (`compared_inputs_sha256` or raw SHA)."""
-        if stamp is None or result.get("result") in ("unreadable", "usage"):
+        if stamp is None:
             return
         compared_peers = _extract_peer_entries(result, "compared_peer_files")
         if compared_peers:
@@ -1564,6 +1792,8 @@ class ConfigService:
                     "(its content no longer has the stamp that was sent): read it again (GET api/config), make the "
                     "edit on that text and save it with the new stamp",
                 )
+            return
+        if result.get("result") == "usage" and result.get("commands") is None:
             return
         if current_raw_sha != stamp:
             raise Refused(
@@ -1585,26 +1815,13 @@ class ConfigService:
             expected_sha = self._hex64(entry.get("sha256"))
             if not isinstance(peer_str, str) or not isinstance(file_str, str) or not file_str or expected_sha is None:
                 return None
-            raw_path = Path(file_str)
-            candidate = raw_path if raw_path.is_absolute() else (self.root.root / raw_path)
-            try:
-                resolved = candidate.resolve(strict=True)
-                st = resolved.stat()
-            except (OSError, RuntimeError, ValueError):
+            candidate, rejected = self._peer_candidate_path(None, file_str, None)
+            if rejected or candidate is None:
                 return None
-            if not resolved.is_relative_to(self.root.root):
+            ident = self._read_peer_identity_sync(candidate, expected_sha=expected_sha)
+            if ident is None:
                 return None
-            file_stat = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
-            digest = file_sha256(resolved)
-            if digest != expected_sha:
-                return None
-            try:
-                after_resolved = candidate.resolve(strict=True)
-                after_st = after_resolved.stat()
-            except (OSError, RuntimeError, ValueError):
-                return None
-            if after_resolved != resolved or (after_st.st_mtime_ns, after_st.st_size, after_st.st_ino, after_st.st_dev) != file_stat:
-                return None
+            resolved, file_stat, digest = ident
             out.append(
                 PeerFileVersion(
                     peer=peer_str,
@@ -1618,48 +1835,39 @@ class ConfigService:
 
     def _matches_peer_files_sync(self, peers: tuple[PeerFileVersion, ...]) -> bool:
         for pf in peers:
-            raw_path = Path(pf.file)
-            candidate = raw_path if raw_path.is_absolute() else (self.root.root / raw_path)
-            try:
-                resolved = candidate.resolve(strict=True)
-                st = resolved.stat()
-            except (OSError, RuntimeError, ValueError):
+            candidate, rejected = self._peer_candidate_path(None, pf.file, None)
+            if rejected or candidate is None:
                 return False
-            file_stat = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
-            if resolved != pf.resolved_path or file_stat != pf.file_stat:
-                return False
-            if file_sha256(resolved) != pf.sha256:
-                return False
-            try:
-                after_resolved = candidate.resolve(strict=True)
-                after_st = after_resolved.stat()
-            except (OSError, RuntimeError, ValueError):
-                return False
-            if after_resolved != resolved or (after_st.st_mtime_ns, after_st.st_size, after_st.st_ino, after_st.st_dev) != file_stat:
+            if self._read_peer_identity_sync(
+                candidate,
+                expected_resolved=pf.resolved_path,
+                expected_stat=pf.file_stat,
+                expected_sha=pf.sha256,
+            ) is None:
                 return False
         return True
 
-    def _verify_peer_entries_unchanged_sync(self, relative: str, entries: Sequence[dict]) -> bool:
-        """Confirms each launcher-reported peer file still has the same bytes (or stays absent) right before save."""
-        config_dir = (self.root.root / Path(*relative.split("/"))).parent
-        for entry in entries:
+    def _verify_peer_entries_unchanged_sync(
+        self,
+        relative: str,
+        verified_entries: Sequence[tuple[dict, Path]],
+    ) -> bool:
+        """Confirms each launcher-reported peer file keeps its canonical root path and bytes right before save."""
+        for entry, expected_resolved in verified_entries:
             expected_sha = self._hex64(entry.get("sha256"))
-            file_str = entry.get("file")
-            peer_str = entry.get("peer")
+            candidate, rejected = self._peer_candidate_path(relative, entry.get("file"), entry.get("peer"))
+            if rejected or candidate is None:
+                return False
             if expected_sha is not None:
-                if not isinstance(file_str, str) or not file_str:
+                if self._read_peer_identity_sync(
+                    candidate, expected_resolved=expected_resolved, expected_sha=expected_sha,
+                ) is None:
                     return False
-                raw_path = Path(file_str)
-                candidate = raw_path if raw_path.is_absolute() else (self.root.root / raw_path)
-                try:
-                    resolved = candidate.resolve(strict=True)
-                except (OSError, RuntimeError, ValueError):
+            else:
+                resolved, outside = self._resolve_peer_candidate(relative, entry)
+                if outside or resolved != expected_resolved:
                     return False
-                if file_sha256(resolved) != expected_sha:
-                    return False
-            elif isinstance(peer_str, str) and peer_str:
-                candidate = config_dir / Path(peer_str)
-                if os.path.lexists(candidate):
+                if self._read_peer_identity_sync(candidate) is not None:
                     return False
         return True
 
@@ -1667,7 +1875,6 @@ class ConfigService:
         self,
         base_version: ConfigVersion,
         raw_peers: Sequence[dict],
-        inputs_sha256: str | None,
     ) -> ConfigVersion | None:
         if not raw_peers:
             return base_version
@@ -1679,7 +1886,6 @@ class ConfigService:
             resolved_path=base_version.resolved_path,
             file_stat=base_version.file_stat,
             sha256=base_version.sha256,
-            inputs_sha256=inputs_sha256,
             peer_files=peer_versions,
         )
 
@@ -1771,7 +1977,7 @@ class ConfigService:
             self._invalidate_inspection_if_version(insp_key, before_version)
             return None
         effective_version = await self._enrich_version_with_peers(
-            before_version, inspection.peer_files, inspection.inputs_sha256,
+            before_version, inspection.peer_files,
         )
         if effective_version is None:
             self._invalidate_inspection_if_version(insp_key, before_version)
@@ -1855,7 +2061,6 @@ class ConfigService:
             effective_version = await self._enrich_version_with_peers(
                 before_version,
                 _extract_peer_entries(result, "peer_files"),
-                self._hex64(result.get("inputs_sha256")),
             )
 
         if effective_version is not None and launcher_ok and sha_matches:
@@ -1931,15 +2136,20 @@ class ConfigService:
     ) -> tuple[int, dict, ConfigVersion | None]:
         if descriptions is None:
             argv = check_command(self.launcher, relative, request)
+            may_exec = True
         elif write_descriptions:
             argv = describe_command(self.launcher, relative, request, descriptions)
+            may_exec = True
         else:
             argv = cached_check_command(self.launcher, relative, request, descriptions)
+            may_exec = False
         insp_key = _intent_inspection_key(relative, intent)
         trace_env = os.environ.get("VEHICLE_SIL_TRACE")
         launcher_path = self.launcher.path
         launcher_stamp = self.launcher.stamp
         try:
+            if may_exec:
+                await self._preflight_peer_boundary(relative)
             code, result = await self._run_launcher_check(argv, request, descriptions)
             await asyncio.to_thread(self._ensure_peer_files_in_root, relative, result)
         except BaseException:
@@ -2009,6 +2219,7 @@ class ConfigService:
         stamp = self.stamp(relative)
         self._targets.pop((relative, network), None)
         sha256 = await asyncio.to_thread(file_sha256, self.resolve(relative).absolute)
+        await self._preflight_peer_boundary(relative)
         try:
             code, out, err = await process.run_to_end(
                 connections_command(self.launcher, relative, network),

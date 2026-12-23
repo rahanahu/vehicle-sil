@@ -442,7 +442,8 @@ std::optional<PeerConfig> Reader::read_peer()
     emit_contract_errors();
 
     PeerConfig peer;
-    peer.line = root_.location.line;
+    const std::size_t peerLine = root_.location.line;
+    std::size_t commandLine = peerLine;
     bool hasVersion = false;
     bool hasName = false;
     bool hasCommand = false;
@@ -471,13 +472,12 @@ std::optional<PeerConfig> Reader::read_peer()
         else if (key == "name")
         {
             hasName = true;
-            peer.name_line = entry.key_location.line;
             nameNode = &child;
         }
         else if (key == "command")
         {
             hasCommand = true;
-            peer.command_line = entry.key_location.line;
+            commandLine = entry.key_location.line;
             commandNode = &child;
         }
         else
@@ -494,7 +494,7 @@ std::optional<PeerConfig> Reader::read_peer()
     }
     if (!hasName)
     {
-        error("missing-key", peer.line,
+        error("missing-key", peerLine,
               "the peer definition has no name: add name: <the participant's default name>");
     }
     else if (nameNode != nullptr)
@@ -509,14 +509,14 @@ std::optional<PeerConfig> Reader::read_peer()
     }
     if (!hasCommand)
     {
-        error("missing-key", peer.line,
+        error("missing-key", peerLine,
               "the peer definition has no command: add command: [<path of the executable>]");
     }
     else if (commandNode != nullptr)
     {
         ParticipantConfig tmp;
         tmp.name = peer.name;
-        tmp.command_line = peer.command_line;
+        tmp.command_line = commandLine;
         read_command(*commandNode, "", peer.name, tmp);
         peer.command = std::move(tmp.command);
     }

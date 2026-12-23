@@ -282,6 +282,26 @@ TEST_CASE(peer_reference_resolves_executable_and_describe_working_directory_from
     const Checked broken = check_file(brokenReq);
     CHECK(!broken.passed());
     CHECK(lines(broken.findings).find("peer-file") != std::string::npos);
+
+    // peer + invalid explicit name ("") MUST be Skipped (never runs --describe) and emit no spurious duplicate-name.
+    {
+        std::ofstream(vehicleDir / "bad_explicit_name.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - { name: CAN1, kind: can }\n"
+               "participants:\n"
+               "  - peer: ../peers/engine/peer.yaml\n"
+               "  - peer: ../peers/engine/peer.yaml\n"
+               "    name: \"\"\n";
+    }
+    RunRequest badNameReq;
+    badNameReq.host.config = process::utf8_from_path(vehicleDir / "bad_explicit_name.yaml");
+    const Checked badName = check_file(badNameReq);
+    CHECK(!badName.passed());
+    CHECK(badName.participants.size() == 2);
+    CHECK(badName.participants[0].status == ParticipantStatus::Described);
+    CHECK(badName.participants[1].status == ParticipantStatus::Skipped);
+    CHECK(lines(badName.findings).find("duplicate-name") == std::string::npos);
 }
 
 TEST_CASE(peer_reference_saved_descriptions_and_compare_commands_distinguish_base_dir)
