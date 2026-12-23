@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -75,16 +76,43 @@ Options parse(int argc, char** argv)
     return o;
 }
 
-std::size_t count_occurrences(const std::string& haystack, const std::string& needle)
+std::size_t count_exact_lines(const std::string& text, std::string_view expectedLine)
 {
     std::size_t count = 0;
-    std::size_t pos = 0;
-    while ((pos = haystack.find(needle, pos)) != std::string::npos)
+    std::size_t lineStart = 0;
+    while (lineStart < text.size())
     {
-        ++count;
-        pos += needle.size();
+        const std::size_t newline = text.find('\n', lineStart);
+        if (newline == std::string::npos)
+        {
+            break;
+        }
+        std::string_view line(text.data() + lineStart, newline - lineStart);
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.remove_suffix(1);
+        }
+        if (line == expectedLine)
+        {
+            ++count;
+        }
+        lineStart = newline + 1;
     }
     return count;
+}
+
+bool wait_for_log_line(const fs::path& logPath, std::string_view expectedLine,
+                       std::chrono::steady_clock::time_point deadline)
+{
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (count_exact_lines(read_file(logPath), expectedLine) > 0)
+        {
+            return true;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    return count_exact_lines(read_file(logPath), expectedLine) > 0;
 }
 
 bool wait_for_log_text(const fs::path& logPath, const std::string& needle,
@@ -144,7 +172,7 @@ int run_ready_and_stop(const Options& o)
     ChildProcess child(o.diagnosticXl,
                        {"--xl-target", "virtual", "--xl-channel", "1", "--expect-xl", "100,0,0,0"}, logPath);
 
-    bool ok = expect(wait_for_log_text(logPath, "vector-xl-ready\n", deadline), "vector-xl-ready printed");
+    bool ok = expect(wait_for_log_line(logPath, "vector-xl-ready", deadline), "vector-xl-ready printed");
     ok = expect(wait_for_log_text(logPath, "[diagnostic] result=timed_out", deadline),
                 "diagnostic timeout recorded while running") &&
          ok;
@@ -153,7 +181,7 @@ int run_ready_and_stop(const Options& o)
     child.kill();
     const auto code = child.poll();
     const std::string text = read_file(logPath);
-    ok = expect(count_occurrences(text, "vector-xl-ready\n") == 1u, "vector-xl-ready emitted exactly once") && ok;
+    ok = expect(count_exact_lines(text, "vector-xl-ready") == 1u, "vector-xl-ready emitted exactly once") && ok;
 #ifndef _WIN32
     ok = expect(code == cli::kExitOk, "exit code " + exit_code_text(code) + ", expected 0 after SIGTERM") && ok;
 #else
@@ -177,11 +205,11 @@ int run_device_lost(const Options& o)
     ChildProcess child(o.diagnosticXl,
                        {"--xl-target", "physical", "--xl-channel", "1", "--expect-xl", "200,0,12345,0"}, logPath);
 
-    bool ok = expect(wait_for_log_text(logPath, "vector-xl-ready\n", deadline), "vector-xl-ready printed");
+    bool ok = expect(wait_for_log_line(logPath, "vector-xl-ready", deadline), "vector-xl-ready printed");
     const auto code = wait_or_kill(child, deadline);
     const std::string text = read_file(logPath);
     ok = expect(code == cli::kExitFailed, "exit code " + exit_code_text(code) + ", expected 1 on device lost") && ok;
-    ok = expect(count_occurrences(text, "vector-xl-ready\n") == 1u, "vector-xl-ready emitted exactly once") && ok;
+    ok = expect(count_exact_lines(text, "vector-xl-ready") == 1u, "vector-xl-ready emitted exactly once") && ok;
     ok = expect(text.find("[diagnostic] result=timed_out") != std::string::npos,
                 "timed_out diagnostic result preserved before Fault exit") &&
          ok;
