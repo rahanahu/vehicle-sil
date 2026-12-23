@@ -203,7 +203,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `time_epoch` | 実行内で判定したコマンドにあります: コマンドの適用または拒否後の 0 以上の単調増加する時間エポック（`uint64`）。実行の外で拒否したコマンドでは省略されます |
 | `findings` | 拒否されたコマンドに指摘がある場合のみ存在（`--strict` 警告を含む `run_scenario` の `scenario-check-failed` 等）: `check --json` と同じ `severity`・`code`・`file`・`line`・`message` を持つ C++ 指摘配列 |
 
-`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の `int64`、`0` から `2^63 - 1`、すなわち `9223372036854775807`）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。相対 `step` は（`if_time_epoch` の有無、標準入力・Control Server を問わず）実際に一時停止中または開始前の初期保持（`holding`）のときだけ受け付け、未来の一時停止予約（`pause_target > now`）がある場合は副作用なしで `future-pause` で拒否します。停止要求の受理後は、最新の `if_time_epoch` を指定しても時間のコマンドと `run_scenario` は `not-running` で拒否されます（追加の `stop` は引き続き受け付けます）。
+`command` を書くのは、`serve [--once]` で標準入力からコマンドを受けたときと、Control Server のクライアントが時間の操作か停止を呼んだとき（`--control`）です。時刻つきの `pause` は、クライアントからだけ来ます。標準入力の `step` と `run_until` は、任意の `if_time_epoch`（0 以上の `int64`、`0` から `2^63 - 1`、すなわち `9223372036854775807`）も受け付け、`state.time_epoch` が変わっていた場合は `epoch-mismatch` で原子的に拒否します。動的シナリオの終了だけでは `time_epoch` は進まないため、動的シナリオ終了前に取得した `if_time_epoch` は動的終了しか挟んでいなければ引き続き有効です（他の受理規則はそのまま適用され、次の `run_scenario` 開始、別の時間操作、または静的 `after_scenario: "pause"` の引き継ぎでは失効します）。`time_epoch` はシナリオの存続を保証しないため、シナリオの結果は `scenario_id` で対応する `scenario_result` を別途確認してください。相対 `step` は（`if_time_epoch` の有無、標準入力・Control Server を問わず）実際に一時停止中または開始前の初期保持（`holding`）のときだけ受け付け、未来の一時停止予約（`pause_target > now`）がある場合は副作用なしで `future-pause` で拒否します。停止要求の受理後は、最新の `if_time_epoch` を指定しても時間のコマンドと `run_scenario` は `not-running` で拒否されます（追加の `stop` は引き続き受け付けます）。
 
 コマンドを送って答えを待つプログラムは、自分の番号を `id` に入れ、同じ `id` の `command` のイベントを待ちます。`id` がないと、同じ名前の `command` のイベントが、ほかのプログラムが送った行への答えかもしれません。
 
@@ -220,7 +220,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `paused` | シミュレーションが一時停止しているか。始まる前は、時刻 0 で止まることになっているか（`--start-paused`、`pause`）。シミュレーションが終わった後は `false` |
 | `paused_at_ms` | 一時停止している仮想時刻（ミリ秒）。`paused` が `false` の間と、`paused` が `true` でもまだ止まっていない間（下の説明）は `null` |
 | `paused_at_ns` | 一時停止している仮想時刻（ナノ秒、`int64`）。`paused_at_ms` と同時に `null` になります |
-| `time_epoch` | 受理された時間制御または制御権のコマンドが状態遷移を開始するたびに増える 0 以上の整数（`speed`、自然停止、拒否したコマンドでは増えません） |
+| `time_epoch` | 受理された時間制御または制御権のコマンドが状態遷移を開始するたびに増える 0 以上の整数（動的 `run_scenario` 開始、静的 `after_scenario: "pause"` 引き継ぎ、実行終了 `detach` を含む。`speed`、自然停止、拒否したコマンド、および書き込み解禁と `scenario: false` 通知のみで時間操作を置き換えない動的シナリオ終了では増えません） |
 | `holding` | 時刻 0 のステップの前で待っているか（`--control` と `--start-paused`。[control-api.md](control-api.md) の「始まる前に書く」） |
 | `speed` | 指定の速度: 数か `"max"`。まだ分からない間は `null`（ランチャーがシミュレーションを準備する前。`speed` のコマンドが来ていれば、その値） |
 | `pacing` | 指定の速度を保てているか: `"not-paced"`、`"on-time"`、`"late"`（下の表） |
@@ -666,7 +666,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `speed` | 一時停止はそのままです。 |
 | `run_scenario` | `allow_scenarios: true` かつ `phase` が `running` である必要があります（`--start-paused` でステップ 0 の前に保留中の間は `not-set-up` で拒否）。別の動的シナリオが実行中なら `scenario-busy`（キューには入りません）、検証失敗や時刻オーバーフロー時は `scenario-check-failed` を返します。 |
 | `run_scenario` | `"scenario"` と `"yaml"` は排他（どちらか非空文字列が必須）です。`"files_beside"` は `template:` / `points:` の相対パス基準ディレクトリを上書きします（相対パスなら設定ファイルのディレクトリ基準）。`"cli_params"`（`{ "<name>": "<string>" }`）は `--param` の規則で解釈され、`"params"` を上書きし、さらに実行単位の `intent.params` / `--param` と設定既定値を上書きします。 |
-| `run_scenario` | 完了時（成功・失敗・タイムアウト）に `scenario_result`（`scenario.start_ms` を含む）を出し、`state.scenario` を `false` に戻して `allowed.write` を解放し、シミュレーションは自由実行を続けます。実行中の動的シナリオをキャンセルするコマンドはありません（`stop` は実行全体を止めます）。 |
+| `run_scenario` | 完了時（成功・失敗・タイムアウト）に `scenario_result`（`scenario_id`・`scenario.start_ms` を含む）を出し、`time_epoch` を進めずに `state.scenario` を `false` に戻して `allowed.write` を解放し、シミュレーションは自由実行を続けます。シナリオの結果は `scenario_id` で `scenario_result` を別途確認してください（`time_epoch` はシナリオの存続を保証しません）。実行中の動的シナリオをキャンセルするコマンドはありません（`stop` は実行全体を止めます）。 |
 | EOF | すでに止める要求（`stop`、シグナル、閉じた標準出力）を受けていれば、何もしません（2 回目に数えません。`command` のイベントも書きません）。 |
 | それ以外 | JSON のオブジェクトでない、`command` がない、知らないコマンド、そのコマンドにないキー、同一 JSON オブジェクト内に重複キーがある（JSON エスケープの復号後や入れ子オブジェクト内を含む）、`id` が 0 以上 2^53 以下の整数でない、64 KiB を超える行がこれに当たります。 |
 | それ以外 | `serve [--once]` なら `command` のイベント（`accepted: false`、`message`、`reason`）を、`run --stdin-commands` なら標準エラーに 1 行を書きます。 |

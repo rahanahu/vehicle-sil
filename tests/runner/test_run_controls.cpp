@@ -860,8 +860,8 @@ TEST_CASE(time_epoch_increments_strictly_on_state_changing_transitions_only)
     using vehicle_sil::unit::start_together;
 
     // 1. Pre-lock waiting queue (pending), speed, refused, set_time_lock, set_phase, set_outside,
-    //    publish, attach, hold_before_start enter/exit do NOT increment time_epoch;
-    //    pause, resume, step, run_until, stop, dynamic scenario begin/end, and first detach DO (+1 each).
+    //    publish, attach, hold_before_start enter/exit, and dynamic scenario end do NOT increment time_epoch;
+    //    pause, resume, step, run_until, stop, dynamic scenario begin, and first detach DO (+1 each).
     {
         StopRequests stops;
         std::vector<Command> recorded_cmds;
@@ -975,7 +975,7 @@ TEST_CASE(time_epoch_increments_strictly_on_state_changing_transitions_only)
         CHECK(d_refused.time_epoch == std::optional<std::uint64_t>(3));
         CHECK_EQ(controls.time().time_epoch(), std::uint64_t{3});
 
-        // Dynamic scenario begin (+1: 3 -> 4) and end (+1: 4 -> 5).
+        // Dynamic scenario begin (+1: 3 -> 4) and end (+0: stays 4, emits scenario=false).
         RunControls::DynamicScenarioHandler handler;
         handler.prepare = [](const DynamicScenarioRequest&, std::int64_t, std::optional<std::int64_t>) {
             PreparedDynamicScenario p;
@@ -990,28 +990,30 @@ TEST_CASE(time_epoch_increments_strictly_on_state_changing_transitions_only)
         CHECK(d_ok.accepted);
         CHECK(d_ok.time_epoch == std::optional<std::uint64_t>(4));
         CHECK_EQ(controls.state().time_epoch, std::uint64_t{4});
+        CHECK(controls.state().scenario);
         controls.complete_dynamic_scenario({});
-        CHECK_EQ(controls.state().time_epoch, std::uint64_t{5});
-        // Completing again when not running: +0.
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{4});
+        CHECK(!controls.state().scenario);
+        // Completing again when not running: +0 (stays 4).
         controls.complete_dynamic_scenario({});
-        CHECK_EQ(controls.state().time_epoch, std::uint64_t{5});
+        CHECK_EQ(controls.state().time_epoch, std::uint64_t{4});
 
-        // resume (+1: 5 -> 6), stop (+1: 6 -> 7).
+        // resume (+1: 4 -> 5), stop (+1: 5 -> 6).
         const Command c_resume = controls.time().apply(named("resume"), "stdin");
         CHECK(c_resume.accepted);
-        CHECK(c_resume.time_epoch == std::optional<std::uint64_t>(6));
+        CHECK(c_resume.time_epoch == std::optional<std::uint64_t>(5));
         const Command c_stop = controls.time().apply(named("stop"), "stdin");
         CHECK(c_stop.accepted);
-        CHECK(c_stop.time_epoch == std::optional<std::uint64_t>(7));
+        CHECK(c_stop.time_epoch == std::optional<std::uint64_t>(6));
 
-        // First detach(): +1 (7 -> 8) and passes epoch 8 to on_detach; second detach(): +0 (stays 8).
+        // First detach(): +1 (6 -> 7) and passes epoch 7 to on_detach; second detach(): +0 (stays 7).
         std::optional<std::uint64_t> detach_epoch;
         controls.time().set_on_detach([&](const ControllerSnapshot& snap) { detach_epoch = snap.time.time_epoch; });
         controls.time().detach("done");
-        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{8});
-        CHECK(detach_epoch == std::optional<std::uint64_t>(8));
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{7});
+        CHECK(detach_epoch == std::optional<std::uint64_t>(7));
         controls.time().detach("again");
-        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{8});
+        CHECK_EQ(controls.time().time_epoch(), std::uint64_t{7});
 
         controller.stop("done");
         peer->stop("done");
@@ -1047,6 +1049,115 @@ TEST_CASE(time_epoch_increments_strictly_on_state_changing_transitions_only)
         CHECK_EQ(controls.state().time_epoch, before + 1);
 
         controls.time().detach();
+        controller.stop("done");
+        peer->stop("done");
+    }
+
+    // 3. Delayed conditional step across dynamic scenario end on a paused real controller:
+    //    pre-start epoch E is rejected, post-start epoch E+1 remains valid after dynamic end
+    //    (scenario=false emitted, no target reservation), advances epoch to E+2, and reusing E+1
+    //    is rejected without side effects.
+    {
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        auto peer = std::make_unique<ParticipantRuntime>(
+            coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](SimTime, SimDuration) {});
+
+        StopRequests stops;
+        std::vector<RunState> states;
+        RunControls::Observers obs;
+        obs.on_state = [&](const RunState& st) { states.push_back(st); };
+        RunControls controls(stops, /*start_paused=*/true, std::move(obs), /*scenario=*/false,
+                             /*allow_scenarios=*/true);
+        controls.set_control_server(true);
+        controls.set_time_lock({});
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+        start_together(controller, {peer.get()}, scaled_timeout(30s));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{});
+        CHECK(!controller.time_state().pause_target.has_value());
+
+        const std::uint64_t pre_start_epoch = controls.time().time_epoch();
+        RunControls::DynamicScenarioHandler handler;
+        handler.prepare = [](const DynamicScenarioRequest&, std::int64_t, std::optional<std::int64_t>) {
+            PreparedDynamicScenario p;
+            ScenarioCheck check;
+            check.file = "<inline>";
+            check.scenario = Scenario{};
+            p.check = std::move(check);
+            return p;
+        };
+        controls.set_dynamic_scenario_handler(std::move(handler));
+
+        DynamicScenarioRequest dreq;
+        dreq.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
+        const Command d_ok = controls.submit_dynamic_scenario(dreq, "stdin");
+        CHECK(d_ok.accepted);
+        const std::uint64_t post_start_epoch = pre_start_epoch + 1;
+        CHECK(d_ok.time_epoch == std::optional<std::uint64_t>(post_start_epoch));
+        CHECK_EQ(controls.time().time_epoch(), post_start_epoch);
+        CHECK(controls.state().scenario);
+        CHECK(!controls.state().allowed.write.ok);
+
+        // Request conditioned on pre-start epoch E is rejected with epoch-mismatch.
+        Command stale_pre = named("step");
+        stale_pre.ms = 10;
+        stale_pre.if_time_epoch = pre_start_epoch;
+        const Command c_stale_during = controls.time().apply(stale_pre, "stdin");
+        CHECK(!c_stale_during.accepted);
+        CHECK(c_stale_during.reason == reason::kEpochMismatch);
+        CHECK(c_stale_during.time_epoch == std::optional<std::uint64_t>(post_start_epoch));
+        CHECK_EQ(controls.time().time_epoch(), post_start_epoch);
+
+        // Ending the dynamic scenario emits scenario=false and unlocks writes without changing epoch.
+        states.clear();
+        controls.complete_dynamic_scenario({});
+        CHECK_EQ(controls.time().time_epoch(), post_start_epoch);
+        CHECK(!controls.state().scenario);
+        CHECK(controls.state().allowed.write.ok);
+        CHECK(!states.empty());
+        CHECK(!states.back().scenario);
+        CHECK(states.back().allowed.write.ok);
+        CHECK_EQ(states.back().time_epoch, post_start_epoch);
+        CHECK(controller.time_state().paused);
+        CHECK(!controller.time_state().pause_target.has_value());
+        CHECK(controller.time_state().now == SimTime{});
+
+        // Pre-start epoch E remains rejected after dynamic end.
+        const Command c_stale_after = controls.time().apply(stale_pre, "stdin");
+        CHECK(!c_stale_after.accepted);
+        CHECK(c_stale_after.reason == reason::kEpochMismatch);
+        CHECK(c_stale_after.time_epoch == std::optional<std::uint64_t>(post_start_epoch));
+        CHECK_EQ(controls.time().time_epoch(), post_start_epoch);
+
+        // Relative step conditioned on post-start epoch E+1 succeeds while paused with no reservation.
+        Command delayed = named("step");
+        delayed.ms = 10;
+        delayed.if_time_epoch = post_start_epoch;
+        const Command c_delayed = controls.time().apply(delayed, "stdin");
+        CHECK(c_delayed.accepted);
+        CHECK(c_delayed.at_ms == std::optional<std::int64_t>(10));
+        CHECK(c_delayed.time_epoch == std::optional<std::uint64_t>(post_start_epoch + 1));
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == SimTime{} + 10ms);
+        CHECK_EQ(controls.time().time_epoch(), post_start_epoch + 1);
+        CHECK(controls.state().paused_at_ns == std::optional<std::int64_t>(10'000'000));
+        CHECK(!controller.time_state().pause_target.has_value());
+
+        // Reusing E+1 is rejected with epoch-mismatch and no side effects.
+        const Command c_reuse = controls.time().apply(delayed, "stdin");
+        CHECK(!c_reuse.accepted);
+        CHECK(c_reuse.reason == reason::kEpochMismatch);
+        CHECK(c_reuse.time_epoch == std::optional<std::uint64_t>(post_start_epoch + 1));
+        CHECK_EQ(controls.time().time_epoch(), post_start_epoch + 1);
+        CHECK(controller.time_state().paused);
+        CHECK(controller.time_state().now == SimTime{} + 10ms);
+        CHECK(!controller.time_state().pause_target.has_value());
+
+        controls.time().detach("done");
         controller.stop("done");
         peer->stop("done");
     }

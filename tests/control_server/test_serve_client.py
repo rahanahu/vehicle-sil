@@ -14,6 +14,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 from types import MappingProxyType
 import unittest
 import weakref
@@ -477,6 +478,274 @@ class ServeClientTest(unittest.TestCase):
                 self.assertEqual(len(final["scenarios"]), 1)
         after_tmp = set(glob.glob(os.path.join(tempfile.gettempdir(), "vehicle-sil-serve-scenario-*.yaml")))
         self.assertEqual(after_tmp - before_tmp, set())
+
+    def test_dynamic_scenario_end_stop_verification_and_competing_same_target(self) -> None:
+        """Crossing dynamic scenario end verifies stop normally, and rejects same-target competition."""
+        cfg = _config("serve_dynamic_stop_verify")
+        short_yaml = (
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 50 }\n"
+            "  - after_ms: 500\n"
+            "    expect: { Engine.engine.throttle: { near: 50.0, tolerance: 0.1 } }\n"
+        )
+
+        # 1. Normal crossing (run_until and standalone step) with speed="max" on fresh Runs.
+        for mode in ("run_until", "step"):
+            with self.subTest(mode=mode):
+                with Launch(
+                    LAUNCH,
+                    cfg,
+                    allow_scenarios=True,
+                    start_paused=True,
+                    speed="max",
+                ) as launch:
+                    run_id = launch.id
+                    self.assertTrue(run_id)
+                    with launch.control(timeout=scaled(10.0)) as c:
+                        self.assertEqual(c.run, run_id)
+                        t0 = c.sim.run_until(ms(0), timeout=scaled(30.0))
+                        launch.wait_for_event("phase", run=run_id, phase="running", timeout=scaled(30.0))
+                        pre_start_epoch = t0.time_epoch
+
+                        ev = launch.run_scenario(yaml=short_yaml, wait=False, timeout=scaled(30.0))
+                        self.assertEqual(ev["run"], run_id)
+                        cmd_scn = launch.wait_for_event(
+                            "command",
+                            run=run_id,
+                            source="stdin",
+                            command="run_scenario",
+                            accepted=True,
+                            timeout=scaled(30.0),
+                        )
+                        post_start_epoch = pre_start_epoch + 1
+                        self.assertEqual(cmd_scn["time_epoch"], post_start_epoch, cmd_scn)
+
+                        t_start = c.sim.time()
+                        self.assertEqual(t_start.time_epoch, post_start_epoch)
+
+                        if mode == "run_until":
+                            # Verify write refusal once during dynamic scenario without changing time_epoch.
+                            with self.assertRaises(ControlError) as write_err:
+                                c.low.submit_write({"Engine": {"engine.throttle": 10.0}})
+                            self.assertEqual(write_err.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+                            self.assertEqual(write_err.exception.reason, "scenario-running")
+                            self.assertEqual(c.sim.time().time_epoch, post_start_epoch)
+
+                            t_stop = c.sim.run_until(ms(600), timeout=scaled(30.0))
+                        else:
+                            t_stop = c.sim.step(ms(600), timeout=scaled(30.0))
+
+                        expected_stop_epoch = post_start_epoch + 1
+                        self.assertEqual(t_stop.time_epoch, expected_stop_epoch)
+                        self.assertEqual(t_stop.now, ms(600))
+                        self.assertTrue(t_stop.paused)
+                        self.assertFalse(t_stop.holding)
+                        self.assertFalse(t_stop.ended)
+                        self.assertIsNone(t_stop.pause_target)
+
+                        cmd_advance = launch.wait_for_event(
+                            "command",
+                            after=cmd_scn,
+                            run=run_id,
+                            source="control_server",
+                            command=mode,
+                            accepted=True,
+                            at_ms=600,
+                            timeout=scaled(30.0),
+                        )
+                        self.assertEqual(cmd_advance["time_epoch"], expected_stop_epoch, cmd_advance)
+                        self.assertEqual(t_stop.time_epoch, cmd_advance["time_epoch"])
+
+                        res = launch.wait_scenario(ev["scenario_id"], timeout=scaled(30.0))
+                        self.assertEqual(res["run"], run_id)
+                        self.assertEqual(res["scenario_id"], ev["scenario_id"])
+                        self.assertEqual(res["scenario"]["status"], "passed", res)
+                        self.assertEqual(res["scenario"]["start_ms"], 10)
+                        self.assertEqual(res["scenario"]["over_at_ms"], 515)
+
+                        st_after = launch.wait_for_event(
+                            "state",
+                            after=res,
+                            run=run_id,
+                            scenario=False,
+                            timeout=scaled(30.0),
+                        )
+                        self.assertTrue(st_after["allowed"]["write"]["ok"], st_after)
+                        self.assertEqual(st_after["time_epoch"], expected_stop_epoch, st_after)
+
+                        if mode == "run_until":
+                            op = c.write(
+                                updates={"Engine": {"engine.throttle": 25.0}},
+                                step=ms(10),
+                                timeout=scaled(30.0),
+                            )
+                            self.assertTrue(op.ok)
+
+                        c.sim.stop()
+                    final = launch.wait(timeout=scaled(120.0))
+                    self.assertEqual(final["result"], "stopped", final)
+                    self.assertTrue(final["ok"], final)
+                    self.assertTrue(
+                        any(e.get("event") == "result" and e.get("run") == run_id for e in launch.events),
+                        f"missing result event for run {run_id}",
+                    )
+
+        # 2. Same-target competing operation (speed=0.0001) on a fresh Run.
+        with Launch(
+            LAUNCH,
+            cfg,
+            allow_scenarios=True,
+            start_paused=True,
+            speed=0.0001,
+        ) as launch:
+            run_id = launch.id
+            self.assertTrue(run_id)
+            with launch.control(timeout=scaled(10.0)) as c_a, launch.control(timeout=scaled(10.0)) as c_obs:
+                self.assertEqual(c_a.run, run_id)
+                self.assertEqual(c_obs.run, run_id)
+                t0 = c_a.sim.run_until(ms(0), timeout=scaled(30.0))
+                launch.wait_for_event("phase", run=run_id, phase="running", timeout=scaled(30.0))
+                pre_start_epoch = t0.time_epoch
+
+                ev = launch.run_scenario(yaml=short_yaml, wait=False, timeout=scaled(30.0))
+                self.assertEqual(ev["run"], run_id)
+                cmd_scn = launch.wait_for_event(
+                    "command",
+                    run=run_id,
+                    source="stdin",
+                    command="run_scenario",
+                    accepted=True,
+                    timeout=scaled(30.0),
+                )
+                post_start_epoch = pre_start_epoch + 1
+                self.assertEqual(cmd_scn["time_epoch"], post_start_epoch, cmd_scn)
+                self.assertEqual(c_obs.sim.time().time_epoch, post_start_epoch)
+
+                worker_started = threading.Event()
+                worker_done = threading.Event()
+                worker_outcome: dict[str, object] = {}
+
+                def _run_sdk_a() -> None:
+                    worker_started.set()
+                    try:
+                        worker_outcome["time"] = c_a.sim.run_until(ms(600), timeout=scaled(30.0))
+                    except BaseException as exc:
+                        worker_outcome["exc"] = exc
+                    finally:
+                        worker_done.set()
+
+                worker = threading.Thread(target=_run_sdk_a, name="sdk-a-run-until-600", daemon=True)
+                released = False
+                worker.start()
+                try:
+                    self.assertTrue(worker_started.wait(timeout=scaled(10.0)), "worker A did not start")
+                    cmd_a = launch.wait_for_event(
+                        "command",
+                        after=cmd_scn,
+                        run=run_id,
+                        source="control_server",
+                        command="run_until",
+                        accepted=True,
+                        at_ms=600,
+                        timeout=scaled(30.0),
+                    )
+                    self.assertEqual(cmd_a["time_epoch"], post_start_epoch + 1, cmd_a)
+                    self.assertFalse(worker_done.is_set(), "worker A finished before competing command B was sent")
+
+                    t_mid = c_obs.sim.time()
+                    self.assertFalse(t_mid.paused, f"expected running before B, got {t_mid}")
+                    self.assertEqual(t_mid.pause_target, ms(600))
+                    self.assertEqual(t_mid.time_epoch, post_start_epoch + 1)
+
+                    competing_id = 90001
+                    self.assertFalse(
+                        any(e.get("event") == "command" and e.get("id") == competing_id for e in launch.events),
+                        f"id {competing_id} must be unused before sending competing command B",
+                    )
+                    launch.send(
+                        dict(command="run_until", at_ms=600, if_time_epoch=post_start_epoch + 1, id=competing_id),
+                        timeout=scaled(10.0),
+                    )
+                    cmd_b = launch.wait_for_event(
+                        "command",
+                        after=cmd_a,
+                        run=run_id,
+                        id=competing_id,
+                        timeout=scaled(30.0),
+                    )
+                    self.assertEqual(cmd_b["source"], "stdin", cmd_b)
+                    self.assertEqual(cmd_b["command"], "run_until", cmd_b)
+                    self.assertTrue(cmd_b["accepted"], f"competing command B was not accepted: {cmd_b}")
+                    self.assertEqual(cmd_b["at_ms"], 600, cmd_b)
+                    self.assertEqual(cmd_b["time_epoch"], post_start_epoch + 2, cmd_b)
+                    self.assertFalse(worker_done.is_set(), "worker A finished before speed release")
+
+                    c_obs.sim.set_speed(None)
+                    released = True
+
+                    self.assertTrue(
+                        worker_done.wait(timeout=scaled(30.0)),
+                        "worker A did not finish after releasing speed",
+                    )
+                    worker.join(timeout=scaled(10.0))
+                    self.assertFalse(worker.is_alive(), "worker A thread still alive after join")
+
+                    self.assertNotIn("time", worker_outcome, f"worker A unexpectedly succeeded: {worker_outcome}")
+                    exc = worker_outcome.get("exc")
+                    self.assertIsInstance(exc, ControlError, f"unexpected worker A exception: {exc!r}")
+                    assert isinstance(exc, ControlError)
+                    self.assertEqual(exc.code, grpc.StatusCode.FAILED_PRECONDITION, repr(exc))
+                    self.assertEqual(exc.reason, "stop-unverified", repr(exc))
+
+                    t_final = c_obs.sim.time()
+                    self.assertEqual(t_final.now, ms(600))
+                    self.assertTrue(t_final.paused)
+                    self.assertFalse(t_final.holding)
+                    self.assertFalse(t_final.ended)
+                    self.assertIsNone(t_final.pause_target)
+                    self.assertEqual(t_final.time_epoch, post_start_epoch + 2)
+
+                    res = launch.wait_scenario(ev["scenario_id"], timeout=scaled(30.0))
+                    self.assertEqual(res["run"], run_id)
+                    self.assertEqual(res["scenario_id"], ev["scenario_id"])
+                    self.assertEqual(res["scenario"]["status"], "passed", res)
+                    self.assertEqual(res["scenario"]["start_ms"], 10)
+                    self.assertEqual(res["scenario"]["over_at_ms"], 515)
+
+                    st_after = launch.wait_for_event(
+                        "state",
+                        after=res,
+                        run=run_id,
+                        scenario=False,
+                        timeout=scaled(30.0),
+                    )
+                    self.assertTrue(st_after["allowed"]["write"]["ok"], st_after)
+                    self.assertEqual(st_after["time_epoch"], post_start_epoch + 2, st_after)
+                finally:
+                    if not released:
+                        try:
+                            c_obs.sim.set_speed(None)
+                        except Exception:
+                            pass
+                    if worker.is_alive():
+                        try:
+                            c_obs.sim.stop()
+                        except Exception:
+                            pass
+                        worker.join(timeout=scaled(10.0))
+                    try:
+                        c_obs.sim.stop()
+                    except Exception:
+                        pass
+            final = launch.wait(timeout=scaled(120.0))
+            self.assertEqual(final["result"], "stopped", final)
+            self.assertTrue(final["ok"], final)
+            self.assertTrue(
+                any(e.get("event") == "result" and e.get("run") == run_id for e in launch.events),
+                f"missing result event for run {run_id}",
+            )
 
     def test_run_handle_and_launch_timeline_and_control_symmetry(self) -> None:
         cfg = _config("serve_timeline_symmetry")
