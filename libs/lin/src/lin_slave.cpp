@@ -204,8 +204,13 @@ void LinSlave::set_state(SimTime time, LinNodeState state)
 
 void LinSlave::step(SimTime now)
 {
+    if (!last_activity_)
+    {
+        last_activity_ = now;
+    }
+
     events_.drain_before(now, [&](SimTime t, BusEvent& event) {
-        last_activity_ = std::max(last_activity_, t);
+        last_activity_ = std::max(*last_activity_, t);
         switch (event.kind)
         {
         case BusEvent::Kind::GoToSleep:
@@ -230,7 +235,7 @@ void LinSlave::step(SimTime now)
         }
     });
 
-    if (state_ == LinNodeState::Operational && bus_idle_timeout_ && now - last_activity_ >= *bus_idle_timeout_)
+    if (state_ == LinNodeState::Operational && bus_idle_timeout_ && now - *last_activity_ >= *bus_idle_timeout_)
     {
         set_state(now, LinNodeState::Sleep);
     }

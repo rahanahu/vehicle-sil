@@ -277,3 +277,75 @@ TEST_CASE(periodic_rejects_a_bad_period_or_function)
     CHECK(throws_invalid_argument([] { static_cast<void>(periodic(-1ms, [](SimTime) {})); }));
     CHECK(throws_invalid_argument([] { static_cast<void>(periodic(10ms, {})); }));
 }
+
+TEST_CASE(first_step_periodic_counts_from_the_first_received_step)
+{
+    const auto runs_of = [](SimDuration period, SimDuration first, SimDuration step, SimDuration end) {
+        std::vector<long long> runs;
+        auto fn = detail::periodic_from_first_step(period, [&](SimTime now) { runs.push_back(now.time_since_epoch() / 1ms); });
+        for (SimDuration t = first; t < end; t += step)
+        {
+            fn(at(t));
+        }
+        return runs;
+    };
+
+    // Starting at 0 matches 0-origin periodic().
+    CHECK((runs_of(25ms, 0ms, 10ms, 140ms) == std::vector<long long>{0, 30, 50, 80, 100, 130}));
+    // Late start at 590 ms with 10 ms steps: 100 ms period never fires at 600 ms.
+    CHECK((runs_of(100ms, 590ms, 10ms, 800ms) == std::vector<long long>{590, 690, 790}));
+    // Off-grid 25 ms period from 590 ms preserves sub-period remainder: 590, 620, 640, 670.
+    CHECK((runs_of(25ms, 590ms, 10ms, 680ms) == std::vector<long long>{590, 620, 640, 670}));
+    // Period shorter than the step fires once per step.
+    CHECK((runs_of(5ms, 590ms, 10ms, 630ms) == std::vector<long long>{590, 600, 610, 620}));
+
+    // Multi-period skip coalesces into one call per step and preserves original phase and remainder.
+    {
+        std::vector<long long> runs;
+        auto fn = detail::periodic_from_first_step(25ms, [&](SimTime now) { runs.push_back(now.time_since_epoch() / 1ms); });
+        // Anchor 590 -> boundaries 590, 615, 640, 665, 690, 715.
+        // At 667 ms: d=77 ms -> last advances to 665 ms, coalesced into 1 call.
+        for (const auto t : {590ms, 667ms, 670ms, 689ms, 690ms, 714ms, 715ms})
+        {
+            fn(at(t));
+        }
+        CHECK((runs == std::vector<long long>{590, 667, 690, 715}));
+    }
+    {
+        std::vector<long long> runs;
+        auto fn = detail::periodic_from_first_step(100ms, [&](SimTime now) { runs.push_back(now.time_since_epoch() / 1ms); });
+        // Anchor 590 -> boundaries 590, 690, 790, 890, 990.
+        // At 830 ms: d=240 ms -> last advances to 790 ms (not 830 ms), so next boundary is 890 ms.
+        for (const auto t : {590ms, 830ms, 880ms, 890ms, 990ms})
+        {
+            fn(at(t));
+        }
+        CHECK((runs == std::vector<long long>{590, 830, 890, 990}));
+    }
+
+    // Maximum positive period: fires at 590 ms, does not re-fire at 600 ms, no signed overflow.
+    {
+        std::vector<long long> runs;
+        auto fn = detail::periodic_from_first_step(
+            SimDuration::max(), [&](SimTime now) { runs.push_back(now.time_since_epoch() / 1ms); });
+        fn(at(590ms));
+        fn(at(600ms));
+        fn(at(10000ms));
+        CHECK((runs == std::vector<long long>{590}));
+    }
+    {
+        std::vector<SimTime> runs;
+        auto fn = detail::periodic_from_first_step(SimDuration::max(), [&](SimTime now) { runs.push_back(now); });
+        fn(SimTime{});
+        fn(at(10ms));
+        fn(SimTime{SimDuration::max()});
+        CHECK((runs == std::vector<SimTime>{SimTime{}, SimTime{SimDuration::max()}}));
+    }
+}
+
+TEST_CASE(first_step_periodic_rejects_a_bad_period_or_function)
+{
+    CHECK(throws_invalid_argument([] { static_cast<void>(detail::periodic_from_first_step(0ms, [](SimTime) {})); }));
+    CHECK(throws_invalid_argument([] { static_cast<void>(detail::periodic_from_first_step(-1ms, [](SimTime) {})); }));
+    CHECK(throws_invalid_argument([] { static_cast<void>(detail::periodic_from_first_step(10ms, {})); }));
+}

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <functional>
@@ -895,6 +896,296 @@ TEST_CASE(lin_slave_sleeps_exactly_at_the_default_bus_idle_timeout)
     const auto t = run(c);
     require(starting_with(t.slaves[0], "state") == std::vector<std::string>{"state t=4090 sleep"},
             "slave did not sleep exactly 4 s after the last frame");
+}
+
+TEST_CASE(lin_slave_bus_idle_timeout_counts_from_first_step_on_late_join)
+{
+    // Real SIL Kit late join: a 0 ms slave sleeps at 4000 ms, a slave joining at 5010 ms sleeps
+    // at 9010 ms (not immediately at 5010 ms), and a slave without bus_idle_timeout stays awake.
+    InProcessRegistry registry;
+    SimulationControllerOptions controllerOptions;
+    controllerOptions.registry_uri = registry.uri;
+    controllerOptions.required_participants = {"ZeroSlave"};
+    controllerOptions.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(controllerOptions);
+
+    std::vector<std::string> zeroStates;
+    std::atomic<long long> zeroLastStep{-1};
+    ParticipantRuntime zeroRuntime(coordinated_options("ZeroSlave", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
+    SilKitLinPort zeroPort(*zeroRuntime.participant().CreateLinController("LIN1", "LIN_IDLE"), LinRole::Slave);
+    LinSlave zeroSlave(zeroPort); // default 4 s bus_idle_timeout
+    zeroSlave.on_state([&](SimTime t, LinNodeState s) {
+        zeroStates.push_back("state t=" + std::to_string(ms_of(t)) + " " + to_string(s));
+    });
+    zeroRuntime.set_communication_ready_handler([&] { zeroSlave.init(); });
+    zeroRuntime.set_step_handler([&](SimTime now, SimDuration) {
+        zeroSlave.step(now);
+        zeroLastStep.store(ms_of(now), std::memory_order_release);
+    });
+
+    struct StopZero
+    {
+        SimulationController& controller;
+        ParticipantRuntime& zeroRuntime;
+        ~StopZero()
+        {
+            controller.stop("test cleanup");
+            zeroRuntime.stop("test cleanup");
+        }
+    } cleanup{controller, zeroRuntime};
+
+    start_together(controller, {&zeroRuntime}, scaled_timeout(30s));
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional<SimTime>{at(0ms)});
+    CHECK(vehicle_sil::unit::eventually([&] { return zeroLastStep.load(std::memory_order_acquire) >= 0; }, 20s));
+
+    // Advance to 5010 ms and pause; ZeroSlave has already slept at 4000 ms.
+    controller.run_until(at(5010ms));
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional<SimTime>{at(5010ms)});
+    CHECK(vehicle_sil::unit::eventually([&] { return zeroLastStep.load(std::memory_order_acquire) >= 5010; }, 20s));
+
+    std::vector<std::string> lateStates;
+    std::vector<std::string> noTimeoutStates;
+    std::atomic<long long> lateFirstStep{-1};
+    std::atomic<long long> lateLastStep{-1};
+    std::atomic<long long> noTimeoutLastStep{-1};
+
+    {
+        ParticipantRuntimeOptions lateOpts;
+        lateOpts.participant_name = "LateIdleSlave";
+        lateOpts.registry_uri = registry.uri;
+        lateOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        lateOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        ParticipantRuntime lateRuntime(lateOpts);
+        SilKitLinPort latePort(*lateRuntime.participant().CreateLinController("LIN1", "LIN_IDLE"), LinRole::Slave);
+        LinSlave lateSlave(latePort); // default 4 s bus_idle_timeout
+        lateSlave.on_state([&](SimTime t, LinNodeState s) {
+            lateStates.push_back("state t=" + std::to_string(ms_of(t)) + " " + to_string(s));
+        });
+        lateRuntime.set_communication_ready_handler([&] { lateSlave.init(); });
+        lateRuntime.set_step_handler([&](SimTime now, SimDuration) {
+            long long expected = -1;
+            lateFirstStep.compare_exchange_strong(expected, ms_of(now), std::memory_order_acq_rel);
+            lateSlave.step(now);
+            lateLastStep.store(ms_of(now), std::memory_order_release);
+        });
+
+        ParticipantRuntimeOptions noTimeoutOpts;
+        noTimeoutOpts.participant_name = "LateNoTimeoutSlave";
+        noTimeoutOpts.registry_uri = registry.uri;
+        noTimeoutOpts.lifecycle_mode = LifecycleMode::Autonomous;
+        noTimeoutOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        ParticipantRuntime noTimeoutRuntime(noTimeoutOpts);
+        SilKitLinPort noTimeoutPort(
+            *noTimeoutRuntime.participant().CreateLinController("LIN1", "LIN_IDLE"), LinRole::Slave);
+        LinSlave noTimeoutSlave(noTimeoutPort, LinSlaveOptions{{}, std::nullopt});
+        noTimeoutSlave.on_state([&](SimTime t, LinNodeState s) {
+            noTimeoutStates.push_back("state t=" + std::to_string(ms_of(t)) + " " + to_string(s));
+        });
+        noTimeoutRuntime.set_communication_ready_handler([&] { noTimeoutSlave.init(); });
+        noTimeoutRuntime.set_step_handler([&](SimTime now, SimDuration) {
+            noTimeoutSlave.step(now);
+            noTimeoutLastStep.store(ms_of(now), std::memory_order_release);
+        });
+
+        struct StopLate
+        {
+            ParticipantRuntime& a;
+            ParticipantRuntime& b;
+            ~StopLate()
+            {
+                a.stop("late cleanup");
+                b.stop("late cleanup");
+            }
+        } stopLate{lateRuntime, noTimeoutRuntime};
+
+        lateRuntime.start(scaled_timeout(30s));
+        noTimeoutRuntime.start(scaled_timeout(30s));
+        CHECK(vehicle_sil::unit::eventually([&] { return lateLastStep.load(std::memory_order_acquire) >= 5010; }, 20s));
+        CHECK(vehicle_sil::unit::eventually([&] { return noTimeoutLastStep.load(std::memory_order_acquire) >= 5010; }, 20s));
+
+        controller.run_until(at(9200ms));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional<SimTime>{at(9200ms)});
+        CHECK(vehicle_sil::unit::eventually([&] { return lateLastStep.load(std::memory_order_acquire) >= 9200; }, 20s));
+        CHECK(vehicle_sil::unit::eventually([&] { return noTimeoutLastStep.load(std::memory_order_acquire) >= 9200; }, 20s));
+
+        lateRuntime.stop("done");
+        noTimeoutRuntime.stop("done");
+        require(lateRuntime.step_error().empty(), "late slave error: " + lateRuntime.step_error());
+        require(noTimeoutRuntime.step_error().empty(), "no-timeout slave error: " + noTimeoutRuntime.step_error());
+        CHECK(lateSlave.state() == LinNodeState::Sleep);
+        CHECK(noTimeoutSlave.state() == LinNodeState::Operational);
+    }
+
+    controller.stop("test finished");
+    CHECK(zeroRuntime.wait_until_finished(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
+    require(zeroRuntime.step_error().empty(), "zero slave error: " + zeroRuntime.step_error());
+
+    CHECK_EQ(lateFirstStep.load(std::memory_order_acquire), 5010LL);
+    require(zeroStates == std::vector<std::string>{"state t=4000 sleep"}, "0 ms start did not sleep at 4000 ms");
+    require(lateStates == std::vector<std::string>{"state t=9010 sleep"}, "5010 ms start did not sleep at 9010 ms");
+    require(noTimeoutStates.empty(), "slave with unset bus_idle_timeout auto-slept");
+}
+
+TEST_CASE(lin_slave_first_step_activity_explicit_sleep_and_drain_before_order)
+{
+    class DirectSlavePort final : public LinPort
+    {
+    public:
+        void set_listener(LinPortListener* listener) override { listener_ = listener; }
+        void open() override {}
+        void send_header(SimTime, LinId, std::uint8_t, LinChecksumModel) override {}
+        void send_frame(SimTime, const LinFrame&) override {}
+        void send_go_to_sleep(SimTime) override {}
+        void respond(SimTime, const LinFrame&) override {}
+        void send_wakeup(SimTime now) override { wakeups_sent.push_back(ms_of(now)); }
+        void resume() override {}
+
+        LinPortListener* listener_ = nullptr;
+        std::vector<long long> wakeups_sent;
+    };
+
+    // 1. 0 ms start sleeps at 4000 ms; 5010 ms start sleeps at 9010 ms; wakeup resets baseline.
+    {
+        DirectSlavePort port;
+        std::vector<std::string> states;
+        LinSlave slave(port);
+        slave.on_state([&](SimTime t, LinNodeState s) {
+            states.push_back(std::to_string(ms_of(t)) + ":" + to_string(s));
+        });
+        slave.step(at(0ms));
+        slave.step(at(3990ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        slave.step(at(4000ms));
+        CHECK(slave.state() == LinNodeState::Sleep);
+        CHECK((states == std::vector<std::string>{"4000:sleep"}));
+    }
+    {
+        DirectSlavePort port;
+        std::vector<std::string> states;
+        LinSlave slave(port);
+        slave.on_state([&](SimTime t, LinNodeState s) {
+            states.push_back(std::to_string(ms_of(t)) + ":" + to_string(s));
+        });
+        slave.step(at(5010ms));
+        slave.step(at(9000ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        slave.step(at(9010ms));
+        CHECK(slave.state() == LinNodeState::Sleep);
+        // Request wakeup at 9500 ms -> baseline becomes 9500 ms -> sleeps again at 13500 ms.
+        slave.request_wakeup();
+        slave.step(at(9500ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        CHECK((port.wakeups_sent == std::vector<long long>{9500}));
+        slave.step(at(13490ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        slave.step(at(13500ms));
+        CHECK(slave.state() == LinNodeState::Sleep);
+        CHECK((states == std::vector<std::string>{"9010:sleep", "9500:operational", "13500:sleep"}));
+    }
+
+    // 2. Intermediate activity advances the idle baseline from 5010 ms to 6000 ms -> sleeps at 10000 ms.
+    {
+        DirectSlavePort port;
+        std::vector<std::string> states;
+        LinSlave slave(port);
+        slave.on_state([&](SimTime t, LinNodeState s) {
+            states.push_back(std::to_string(ms_of(t)) + ":" + to_string(s));
+        });
+        slave.step(at(5010ms));
+        port.listener_->on_header(at(6000ms), 0x10);
+        slave.step(at(6010ms));
+        slave.step(at(9010ms));
+        slave.step(at(9990ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        slave.step(at(10000ms));
+        CHECK(slave.state() == LinNodeState::Sleep);
+        CHECK((states == std::vector<std::string>{"10000:sleep"}));
+    }
+
+    // 3. Unset bus_idle_timeout never auto-sleeps, but explicit GoToSleep still works.
+    {
+        DirectSlavePort port;
+        std::vector<std::string> states;
+        LinSlave slave(port, LinSlaveOptions{{}, std::nullopt});
+        slave.on_state([&](SimTime t, LinNodeState s) {
+            states.push_back(std::to_string(ms_of(t)) + ":" + to_string(s));
+        });
+        slave.step(at(5010ms));
+        slave.step(at(15000ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        CHECK(states.empty());
+        port.listener_->on_go_to_sleep(at(15010ms));
+        slave.step(at(15020ms));
+        CHECK(slave.state() == LinNodeState::Sleep);
+        CHECK((states == std::vector<std::string>{"15010:sleep"}));
+    }
+
+    // 4. Events before and at first-step now (5010 ms) preserve drain_before (< now) and
+    //    BusEventOrder priority (GoToSleep wins over WakeupPulse at the same timestamp).
+    {
+        DirectSlavePort port;
+        std::vector<std::string> states;
+        std::vector<std::string> frames;
+        LinSlave slave(port, LinSlaveOptions{{0x10}});
+        slave.on_state([&](SimTime t, LinNodeState s) {
+            states.push_back(std::to_string(ms_of(t)) + ":" + to_string(s));
+        });
+        slave.on_frame([&](const LinReceivedFrame& f) {
+            frames.push_back(std::to_string(ms_of(f.header_time)) + ":" + hex(f.data.data(), f.data_length));
+        });
+
+        LinFrame beforeFirst{0x10, LinChecksumModel::Enhanced, 1, {0xAA}};
+        LinFrame atFirst{0x10, LinChecksumModel::Enhanced, 1, {0xBB}};
+
+        // Queue events before the first step at 5010 ms:
+        // - 4990 ms: GoToSleep -> Sleep
+        // - 5000 ms: GoToSleep pushed before WakeupPulse -> WakeupPulse runs first, GoToSleep wins
+        // - 5005 ms: subscribed frame -> delivered at step(5010 ms)
+        // - 5010 ms: header + subscribed frame at exact `now` -> deferred until step(5020 ms)
+        port.listener_->on_go_to_sleep(at(4990ms));
+        port.listener_->on_go_to_sleep(at(5000ms));
+        port.listener_->on_wakeup(at(5000ms));
+        port.listener_->on_response(at(5005ms), beforeFirst, LinResultStatus::Ok);
+        port.listener_->on_header(at(5010ms), 0x10);
+        port.listener_->on_response(at(5010ms), atFirst, LinResultStatus::Ok);
+
+        slave.step(at(5010ms));
+        CHECK(slave.state() == LinNodeState::Sleep);
+        CHECK((states == std::vector<std::string>{"4990:sleep", "5000:operational", "5000:sleep"}));
+        CHECK((frames == std::vector<std::string>{"5005:AA"}));
+
+        // Next step drains the 5010 ms header (waking the slave) and 5010 ms frame; idle counts from 5010 ms.
+        slave.step(at(5020ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        CHECK((states == std::vector<std::string>{"4990:sleep", "5000:operational", "5000:sleep", "5010:operational"}));
+        CHECK((frames == std::vector<std::string>{"5005:AA", "5010:BB"}));
+
+        slave.step(at(9000ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        slave.step(at(9010ms));
+        CHECK(slave.state() == LinNodeState::Sleep);
+        CHECK((states == std::vector<std::string>{"4990:sleep", "5000:operational", "5000:sleep", "5010:operational",
+                                                  "9010:sleep"}));
+    }
+
+    // 5. Pre-first-step activity (t < first_step_now) without GoToSleep must not pull last_activity_
+    //    backwards before first_step_now (std::max keeps 5010 ms -> sleeps at 9010 ms).
+    {
+        DirectSlavePort port;
+        std::vector<std::string> states;
+        LinSlave slave(port);
+        slave.on_state([&](SimTime t, LinNodeState s) {
+            states.push_back(std::to_string(ms_of(t)) + ":" + to_string(s));
+        });
+        port.listener_->on_header(at(100ms), 0x10);
+        slave.step(at(5010ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        slave.step(at(9000ms));
+        CHECK(slave.state() == LinNodeState::Operational);
+        slave.step(at(9010ms));
+        CHECK(slave.state() == LinNodeState::Sleep);
+        CHECK((states == std::vector<std::string>{"9010:sleep"}));
+    }
 }
 
 TEST_CASE(lin_simultaneous_wakeup_pulses_wake_the_master_once)
