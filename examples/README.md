@@ -18,6 +18,7 @@ The further down the list, the lower the layer an example uses.
 | Inject faults, observe the communication and test it | [fault_injection](fault_injection) | `vehicle_sil_fault_injection` |
 | Combine several ECUs, several networks and LIN into one simulation | [vehicle](vehicle) | `vehicle_sil_vehicle` |
 | Build one executable per ECU and combine them into one simulation with a configuration file | [ecu_main](ecu_main) | `vehicle_sil_engine_ecu`, `vehicle_sil_dashboard_ecu` |
+| Run one shared diagnostic client on SIL Kit (`ecu_main`) or directly on a Vector XL CAN channel | [diagnostic](diagnostic) | `vehicle_sil_diagnostic`, `vehicle_sil_diagnostic_xl` (Windows + Vector XL SDK) |
 | Connect a standalone standard Vector SIL Kit C++ participant (no vehicle-sil headers or libs) | [standard_silkit_participant](standard_silkit_participant) | `standard_silkit_participant`, `simulation.yaml` |
 | Find and fix mismatches between ECUs built separately | [integrate_ecus](integrate_ecus) | `vehicle_sil_dashboard_v1_ecu` |
 | Add an ECU to the ECU project template | [first_ecu](first_ecu) | `cooler_ecu`, `read_cooler.py` |
@@ -175,6 +176,10 @@ Read this to build a new backend or a test harness. Normally, use `Simulation`.
 ### standard_silkit_participant
 
 Read this to connect a standalone C++ participant built only with the standard Vector SIL Kit C++ API (zero vehicle-sil headers or libraries) to a `vehicle_sil_launch` simulation. Its `CMakeLists.txt` supports standalone `find_package(SilKit REQUIRED)` builds against the official Vector SIL Kit SDK as well as repository builds. For configuration, explicit `time_step_ms`, deterministic simultaneous-timestamp handling, and cross-run restart rules, see [Connect a standard SIL Kit participant](../docs/howto/standard-silkit-participant.md).
+
+### diagnostic
+
+Read this to run the same test-only CAN diagnostic client (`diagnostic_core.hpp`) either in a SIL simulation (`vehicle_sil_diagnostic`, built everywhere with zero Vector XL dependency) or directly on a Vector XL CAN channel (`vehicle_sil_diagnostic_xl`, built on Windows when the Vector XL SDK is available). See [examples/diagnostic/README.md](diagnostic/README.md) for the test parameters and CLI usage.
 
 ## Executables started by integration tests
 
