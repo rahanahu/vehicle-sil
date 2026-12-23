@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -794,16 +795,11 @@ TEST_CASE(autonomous_batch_start_async_communication_ready_give_up_before_open_s
     // immediately (without invoking the caller async handler on a cancelled start or stalling
     // 500 ms stuck in CommunicationInitialized) and reach Shutdown with 0 steps executed.
     const InProcessRegistry registry;
-    int cancelled_before_open = 0;
     for (int round = 0; round < 5; ++round)
     {
         ParticipantRuntime r(autonomous_batch_options("AsyncCancel_" + std::to_string(round), registry.uri, 10ms));
-        std::atomic<bool> opened{false};
         std::atomic<int> steps{0};
-        r.set_communication_ready_handler_async([&] {
-            opened.store(true);
-            static_cast<void>(r.complete_communication_ready());
-        });
+        r.set_communication_ready_handler_async([&] { static_cast<void>(r.complete_communication_ready()); });
         r.set_step_handler([&](SimTime, SimDuration) { ++steps; });
 
         CHECK(throws<std::runtime_error>([&] {
@@ -814,10 +810,71 @@ TEST_CASE(autonomous_batch_start_async_communication_ready_give_up_before_open_s
         CHECK_EQ(steps.load(), 0);
         CHECK(r.state() == orch::ParticipantState::Shutdown);
         CHECK(r.wait_until_finished(scaled_timeout(5s)) == std::optional(orch::ParticipantState::Shutdown));
-        if (!opened.load())
-        {
-            ++cancelled_before_open;
-        }
     }
-    CHECK(cancelled_before_open >= 1);
+
+    // Deterministic pre-open abort check: pause inside add_communication_ready_handler (before
+    // CommunicationReady opens and before the caller async handler can run), trigger give_up()
+    // so cancel_controller_hold() sets pre_start_aborted_, then release the barrier and stop().
+    // SetCommunicationReadyHandlerAsync must re-check pre_start_aborted_, complete early, skip
+    // the caller async handler (opened == false), and reach Shutdown with 0 steps even under TSan.
+    {
+        std::mutex barrier_mutex;
+        std::condition_variable barrier_cv;
+        bool entered_added = false;
+        bool allow_proceed = false;
+        std::atomic<bool> opened{false};
+        std::atomic<int> steps{0};
+
+        ParticipantRuntime r(autonomous_batch_options("AsyncCancelDeterministic", registry.uri, 10ms));
+        struct ReleaseBarrier
+        {
+            std::mutex& mutex;
+            std::condition_variable& cv;
+            bool& allow;
+            ~ReleaseBarrier()
+            {
+                {
+                    const std::lock_guard lock(mutex);
+                    allow = true;
+                }
+                cv.notify_all();
+            }
+        } release_barrier{barrier_mutex, barrier_cv, allow_proceed};
+
+        r.add_communication_ready_handler([&] {
+            std::unique_lock lock(barrier_mutex);
+            entered_added = true;
+            barrier_cv.notify_all();
+            barrier_cv.wait_for(lock, scaled_timeout(30s), [&] { return allow_proceed; });
+        });
+        r.set_communication_ready_handler_async([&] {
+            opened.store(true);
+            static_cast<void>(r.complete_communication_ready());
+        });
+        r.set_step_handler([&](SimTime, SimDuration) { ++steps; });
+
+        CHECK(throws<std::runtime_error>([&] {
+            r.start(scaled_timeout(30s), [&] {
+                const std::lock_guard lock(barrier_mutex);
+                return entered_added ? std::string("give up before async open") : std::string{};
+            });
+        }));
+        {
+            const std::lock_guard lock(barrier_mutex);
+            allow_proceed = true;
+        }
+        barrier_cv.notify_all();
+        r.stop("after give up");
+
+        bool saw_added = false;
+        {
+            const std::lock_guard lock(barrier_mutex);
+            saw_added = entered_added;
+        }
+        CHECK(saw_added);
+        CHECK(!opened.load());
+        CHECK_EQ(steps.load(), 0);
+        CHECK(r.state() == orch::ParticipantState::Shutdown);
+        CHECK(r.wait_until_finished(scaled_timeout(5s)) == std::optional(orch::ParticipantState::Shutdown));
+    }
 }

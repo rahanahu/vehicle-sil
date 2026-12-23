@@ -1578,7 +1578,9 @@ TEST_CASE(ecu_main_autonomous_batch_start_cli_validation_and_silkit_run)
         CHECK_EQ(exit_code.load(), 0);
     }
 
-    // 2. Voluntary peer->request_stop() while Controller is Running fails the ECU (exit 1, never 0).
+    // 2. Voluntary peer.request_stop() while Controller is Running fails the ECU (exit 1, never 0).
+    // Trigger request_stop() inside on_step() on the ECU's own execution context instead of leaking
+    // a raw Peer* across threads (which would race with ~Simulation() once watch returns).
     {
         const vehicle_sil::unit::InProcessRegistry registry;
         vehicle_sil::SimulationControllerOptions c;
@@ -1588,32 +1590,29 @@ TEST_CASE(ecu_main_autonomous_batch_start_cli_validation_and_silkit_run)
         c.autonomous_participants = true;
         vehicle_sil::SimulationController controller(c);
 
-        std::atomic<vehicle_sil::Peer*> ecu_peer{nullptr};
+        std::atomic<bool> self_stopped{false};
         std::atomic<int> exit_code{-1};
         std::thread ecu_thread([&] {
             const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
             const auto argv = argv_of(args);
             exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
-                ecu_peer.store(dynamic_cast<vehicle_sil::Peer*>(&ecu), std::memory_order_release);
-                ecu.on_step([](SimTime) {});
+                auto& peer = dynamic_cast<vehicle_sil::Peer&>(ecu);
+                ecu.on_step([&self_stopped, &peer](SimTime now) {
+                    if (now >= SimTime{} + 10ms && !self_stopped.exchange(true))
+                    {
+                        peer.request_stop("voluntary self-stop");
+                    }
+                });
             }));
         });
 
         controller.start(scaled_timeout(60s));
         const auto p0 = controller.wait_until_paused(scaled_timeout(30s));
-        vehicle_sil::Peer* peer = ecu_peer.load(std::memory_order_acquire);
-        if (peer != nullptr)
-        {
-            peer->request_stop("voluntary self-stop");
-        }
-        else
-        {
-            controller.stop("missing peer");
-        }
+        controller.run_until(SimTime{} + 20ms);
         ecu_thread.join();
         controller.stop("cleanup");
         CHECK(p0 == std::optional(SimTime{}));
-        CHECK(peer != nullptr);
+        CHECK(self_stopped.load());
         CHECK_EQ(exit_code.load(), 1);
     }
 
