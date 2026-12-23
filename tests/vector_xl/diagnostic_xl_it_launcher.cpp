@@ -6,8 +6,8 @@
 //   no-driver          VEHICLE_SIL_FAKE_XL_FAIL_OPEN=1 -> exit 3, no vector-xl-ready
 //   ready-and-stop     starts on virtual:1, emits vector-xl-ready once, prints diagnostic timeout result,
 //                      stops cleanly on SIGTERM (POSIX) with exit 0
-//   device-lost        starts on physical:1 with VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS=250, emits
-//                      vector-xl-ready once, records timed_out, then exits 1 on its own with Fault reason
+//   device-lost        starts on physical:1 with scaled VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS (500 ms base),
+//                      emits vector-xl-ready once, records timed_out, then exits 1 on its own with Fault reason
 #include "launcher_support.hpp"
 #include "test_timeout_scale.hpp"
 
@@ -168,8 +168,10 @@ int run_ready_and_stop(const Options& o)
 
 int run_device_lost(const Options& o)
 {
-    // Wait long enough for the first chip-state query and the 130 ms diagnostic timeout before losing the device.
-    const ScopedEnv lose("VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS", "300");
+    // Scaled delay so startup, first chip-state query, and the 130 ms diagnostic timeout complete
+    // before the device disappears even under loaded 4-vCPU CI or TSan.
+    const auto loseAfterMs = scaled_timeout(500ms).count();
+    const ScopedEnv lose("VEHICLE_SIL_FAKE_XL_LOSE_DEVICE_AFTER_MS", std::to_string(loseAfterMs));
     const fs::path logPath = o.workDir / "device_lost.log";
     const auto deadline = std::chrono::steady_clock::now() + o.timeout;
     ChildProcess child(o.diagnosticXl,

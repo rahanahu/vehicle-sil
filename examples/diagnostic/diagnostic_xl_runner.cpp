@@ -39,6 +39,12 @@ namespace {
 constexpr unsigned kMaxChannelNumber = 64;
 constexpr auto kSignalPollInterval = std::chrono::milliseconds(20);
 
+class DirectXlSetupError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
 std::atomic<int> g_stop_requested{0};
 static_assert(std::atomic<int>::is_always_lock_free);
 
@@ -144,10 +150,88 @@ std::uint32_t parse_decimal_u32(std::string_view text, std::string_view context)
     return static_cast<std::uint32_t>(value);
 }
 
+ExpectedXlChannel parse_expected_xl(std::string_view text)
+{
+    std::vector<std::string_view> parts;
+    std::size_t start = 0;
+    while (true)
+    {
+        const std::size_t comma = text.find(',', start);
+        if (comma == std::string_view::npos)
+        {
+            parts.push_back(text.substr(start));
+            break;
+        }
+        parts.push_back(text.substr(start, comma - start));
+        start = comma + 1;
+    }
+    if (parts.size() != 4)
+    {
+        throw DirectXlUsageError("--expect-xl requires 4 comma-separated non-negative decimal integers "
+                                 "<hw_type,hw_index,serial,hw_channel>, got '" +
+                                 std::string(text) + "'");
+    }
+    ExpectedXlChannel out;
+    out.hw_type = parse_decimal_u32(parts[0], "--expect-xl hw_type");
+    out.hw_index = parse_decimal_u32(parts[1], "--expect-xl hw_index");
+    out.serial = parse_decimal_u32(parts[2], "--expect-xl serial");
+    out.hw_channel = parse_decimal_u32(parts[3], "--expect-xl hw_channel");
+    return out;
+}
+
 std::string format_tuple(std::uint32_t hw_type, std::uint32_t hw_index, std::uint32_t serial, std::uint32_t hw_channel)
 {
     return std::to_string(hw_type) + "," + std::to_string(hw_index) + "," + std::to_string(serial) + "," +
            std::to_string(hw_channel);
+}
+
+vector_xl::XlChannelInfo select_verified_channel(const std::vector<vector_xl::XlChannelInfo>& channels,
+                                                 vector_xl::XlTarget target, unsigned channel,
+                                                 const ExpectedXlChannel& expected)
+{
+    vector_xl::XlChannelInfo selected;
+    try
+    {
+        selected = vector_xl::select_channel(channels, target, channel);
+    }
+    catch (const vector_xl::ChannelSelectionError& e)
+    {
+        throw DirectXlSetupError(std::string(e.what()) + "; re-select the target channel before starting");
+    }
+
+    const bool matched = selected.hw_type == expected.hw_type && selected.hw_index == expected.hw_index &&
+                         selected.serial_number == expected.serial && selected.hw_channel == expected.hw_channel;
+    if (!matched)
+    {
+        throw DirectXlSetupError(
+            "selected " + std::string(vector_xl::to_string(target)) + " channel " + std::to_string(channel) + " (\"" +
+            selected.name + "\") has hw_type,hw_index,serial,hw_channel=" +
+            format_tuple(selected.hw_type, selected.hw_index, selected.serial_number, selected.hw_channel) +
+            ", expected " + format_tuple(expected.hw_type, expected.hw_index, expected.serial, expected.hw_channel) +
+            "; channel order changed — re-select the target channel");
+    }
+
+    // Reject indistinguishable channels in the same enumeration that share the exact same 4-tuple.
+    std::size_t matchingCount = 0;
+    for (const auto& candidate : vector_xl::selectable_channels(channels, target))
+    {
+        const auto& info = candidate.info;
+        if (info.hw_type == expected.hw_type && info.hw_index == expected.hw_index &&
+            info.serial_number == expected.serial && info.hw_channel == expected.hw_channel)
+        {
+            ++matchingCount;
+        }
+    }
+    if (matchingCount != 1)
+    {
+        throw DirectXlSetupError(
+            "selected " + std::string(vector_xl::to_string(target)) + " channel " + std::to_string(channel) +
+            " is indistinguishable (" + std::to_string(matchingCount) +
+            " channels share hw_type,hw_index,serial,hw_channel=" +
+            format_tuple(expected.hw_type, expected.hw_index, expected.serial, expected.hw_channel) +
+            "); re-select a uniquely identifiable channel");
+    }
+    return selected;
 }
 
 std::string format_result_line(const DiagnosticResult& r)
@@ -273,35 +357,6 @@ void DirectXlStopHandle::detach_waiter() noexcept
     target_cv_ = nullptr;
 }
 
-ExpectedXlChannel parse_expected_xl(std::string_view text)
-{
-    std::vector<std::string_view> parts;
-    std::size_t start = 0;
-    while (true)
-    {
-        const std::size_t comma = text.find(',', start);
-        if (comma == std::string_view::npos)
-        {
-            parts.push_back(text.substr(start));
-            break;
-        }
-        parts.push_back(text.substr(start, comma - start));
-        start = comma + 1;
-    }
-    if (parts.size() != 4)
-    {
-        throw DirectXlUsageError("--expect-xl requires 4 comma-separated non-negative decimal integers "
-                                 "<hw_type,hw_index,serial,hw_channel>, got '" +
-                                 std::string(text) + "'");
-    }
-    ExpectedXlChannel out;
-    out.hw_type = parse_decimal_u32(parts[0], "--expect-xl hw_type");
-    out.hw_index = parse_decimal_u32(parts[1], "--expect-xl hw_index");
-    out.serial = parse_decimal_u32(parts[2], "--expect-xl serial");
-    out.hw_channel = parse_decimal_u32(parts[3], "--expect-xl hw_channel");
-    return out;
-}
-
 std::string direct_xl_usage()
 {
     return "usage:\n"
@@ -415,55 +470,6 @@ DirectXlOptions parse_direct_xl_options(const std::vector<std::string_view>& arg
     return options;
 }
 
-vector_xl::XlChannelInfo select_verified_channel(const std::vector<vector_xl::XlChannelInfo>& channels,
-                                                 vector_xl::XlTarget target, unsigned channel,
-                                                 const ExpectedXlChannel& expected)
-{
-    vector_xl::XlChannelInfo selected;
-    try
-    {
-        selected = vector_xl::select_channel(channels, target, channel);
-    }
-    catch (const vector_xl::ChannelSelectionError& e)
-    {
-        throw DirectXlSetupError(std::string(e.what()) + "; re-select the target channel before starting");
-    }
-
-    const bool matched = selected.hw_type == expected.hw_type && selected.hw_index == expected.hw_index &&
-                         selected.serial_number == expected.serial && selected.hw_channel == expected.hw_channel;
-    if (!matched)
-    {
-        throw DirectXlSetupError(
-            "selected " + std::string(vector_xl::to_string(target)) + " channel " + std::to_string(channel) + " (\"" +
-            selected.name + "\") has hw_type,hw_index,serial,hw_channel=" +
-            format_tuple(selected.hw_type, selected.hw_index, selected.serial_number, selected.hw_channel) +
-            ", expected " + format_tuple(expected.hw_type, expected.hw_index, expected.serial, expected.hw_channel) +
-            "; channel order changed — re-select the target channel");
-    }
-
-    // Reject indistinguishable channels in the same enumeration that share the exact same 4-tuple.
-    std::size_t matchingCount = 0;
-    for (const auto& candidate : vector_xl::selectable_channels(channels, target))
-    {
-        const auto& info = candidate.info;
-        if (info.hw_type == expected.hw_type && info.hw_index == expected.hw_index &&
-            info.serial_number == expected.serial && info.hw_channel == expected.hw_channel)
-        {
-            ++matchingCount;
-        }
-    }
-    if (matchingCount != 1)
-    {
-        throw DirectXlSetupError(
-            "selected " + std::string(vector_xl::to_string(target)) + " channel " + std::to_string(channel) +
-            " is indistinguishable (" + std::to_string(matchingCount) +
-            " channels share hw_type,hw_index,serial,hw_channel=" +
-            format_tuple(expected.hw_type, expected.hw_index, expected.serial, expected.hw_channel) +
-            "); re-select a uniquely identifiable channel");
-    }
-    return selected;
-}
-
 DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRuntimeConfig& config,
                                 DirectXlStopHandle* stop_handle)
 {
@@ -485,16 +491,18 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
 
     DirectXlRunResult result;
 
-    // 1. Notification state and signal guard declared FIRST so they outlive all threads and joins.
+    // 1. Notification state, signal guard, and clock declared FIRST so they outlive all threads
+    //    and joins on both normal exit and exception unwind.
     DirectRunState state;
     ScopedStopSignals signals(config.handle_stop_signals);
     ScopedStopHandleBinding handleBinding(stop_handle, &state.mutex, &state.cv);
+    step::SteadyRealTimeClock clock;
 
     const auto stopRequested = [&]() noexcept {
         return signals.signal_received() || (stop_handle != nullptr && stop_handle->stop_requested());
     };
 
-    // 2. Resource ownership order (reverse destruction order guarantees ordered cleanup on throw too):
+    // 2. Resource ownership order (reverse destruction order guarantees ordered cleanup on any unwind):
     //    xl_driver -> xl_port -> adapter -> channel -> diagnostic -> host -> rt_driver.
     std::unique_ptr<vector_xl::XlDriver> xl_driver;
     std::unique_ptr<vector_xl::XlCanPort> xl_port;
@@ -503,7 +511,30 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
     std::unique_ptr<DiagnosticClient> diagnostic;
     std::unique_ptr<can::Host> host;
     std::unique_ptr<step::RealTimeDriver> rt_driver;
-    std::optional<step::SteadyRealTimeClock> owned_clock;
+
+    // Ordered owner teardown: driver.stop -> adapter.close -> snapshot -> port destroy -> driver release.
+    const auto teardown = [&](bool captureDiagnostic) noexcept {
+        if (rt_driver)
+        {
+            rt_driver->stop();
+        }
+        if (adapter)
+        {
+            adapter->close();
+        }
+        if (captureDiagnostic && diagnostic)
+        {
+            result.diagnostic_result = diagnostic->last_result();
+            result.diagnostic_stats = diagnostic->statistics();
+        }
+        rt_driver.reset();
+        host.reset();
+        diagnostic.reset();
+        channel.reset();
+        adapter.reset();
+        xl_port.reset();
+        xl_driver.reset();
+    };
 
     const auto onFailure = [&state](const std::string& reason) { state.notify_failure(reason); };
 
@@ -517,17 +548,10 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
 
         xl_port = std::make_unique<vector_xl::XlCanPort>(*xl_driver, selected, config.port_options);
 
-        step::RealTimeClock* clock = config.clock;
-        if (clock == nullptr)
-        {
-            owned_clock.emplace();
-            clock = &*owned_clock;
-        }
-
         // Prepare notification target BEFORE ExternalPortAdapter calls xl_port->start().
         can_bridge::ExternalPortAdapterOptions adapterOptions;
         adapterOptions.on_fault = onFailure;
-        adapter = std::make_unique<can_bridge::ExternalPortAdapter>(*xl_port, *clock, std::move(adapterOptions));
+        adapter = std::make_unique<can_bridge::ExternalPortAdapter>(*xl_port, clock, std::move(adapterOptions));
 
         channel = std::make_unique<can::RawChannel>();
         DiagnosticOptions diagOptions = config.diagnostic_options;
@@ -543,39 +567,24 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
 
         host = std::make_unique<can::Host>();
         host->add(*channel, *adapter);
-        bool firstStepSignalled = false;
-        host->set_application([&](SimTime now) {
-            diagnostic->step(now);
-            if (!firstStepSignalled)
+        host->set_application([diag = diagnostic.get(), &state, signalled = false](SimTime now) mutable {
+            diag->step(now);
+            if (!signalled)
             {
-                firstStepSignalled = true;
+                signalled = true;
                 state.notify_first_step();
             }
         });
 
         step::RealTimeDriverOptions driverOptions = config.driver_options;
         driverOptions.on_failure = onFailure;
-        rt_driver = std::make_unique<step::RealTimeDriver>(*host, *clock, std::move(driverOptions));
+        rt_driver = std::make_unique<step::RealTimeDriver>(*host, clock, std::move(driverOptions));
         rt_driver->start();
     }
     catch (const std::exception& e)
     {
+        teardown(false);
         writeErr("error: " + std::string(e.what()) + "\n");
-        if (rt_driver)
-        {
-            rt_driver->stop();
-        }
-        if (adapter)
-        {
-            adapter->close();
-        }
-        rt_driver.reset();
-        host.reset();
-        diagnostic.reset();
-        channel.reset();
-        adapter.reset();
-        xl_port.reset();
-        xl_driver.reset();
         result.exit_code = cli::kExitSetupFailed;
         return result;
     }
@@ -589,7 +598,7 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
         {
             state.cv.wait_for(lock, kSignalPollInterval);
         }
-        shouldEmitReady = state.first_app_step_reached && !state.failure_reason && !stopRequested() && adapter->is_open();
+        shouldEmitReady = state.first_app_step_reached && !state.failure_reason && !stopRequested();
     }
 
     bool readyWriteFailed = false;
@@ -606,9 +615,17 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
         }
     }
 
+    bool resultPrinted = false;
+    const auto emitResultOnce = [&](const DiagnosticResult& r) {
+        if (!resultPrinted)
+        {
+            resultPrinted = true;
+            static_cast<void>(writeOut(format_result_line(r)));
+        }
+    };
+
     // 4. Running wait: stay active (keeping the port open & monitored even after timeout/send_failed)
     //    until a stop request or a runtime fault/driver failure arrives.
-    bool resultPrinted = false;
     if (result.ready_emitted)
     {
         std::unique_lock lock(state.mutex);
@@ -617,9 +634,8 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
             if (state.recorded_result && !resultPrinted)
             {
                 const DiagnosticResult snap = *state.recorded_result;
-                resultPrinted = true;
                 lock.unlock();
-                static_cast<void>(writeOut(format_result_line(snap)));
+                emitResultOnce(snap);
                 lock.lock();
             }
             if (state.failure_reason || stopRequested())
@@ -630,31 +646,17 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
         }
     }
 
-    // 5. Ordered owner teardown: driver.stop -> adapter.close -> port destroy -> driver release.
-    //    `state` stays alive throughout all joins.
-    rt_driver->stop();
-    adapter->close();
-
-    // Snapshot diagnostic outcome after driver.stop() joined the driver thread (never overwritten by Fault).
-    result.diagnostic_result = diagnostic->last_result();
-    result.diagnostic_stats = diagnostic->statistics();
+    // 5. Ordered owner teardown; `clock` and `state` stay alive throughout all joins.
+    teardown(true);
     {
         const std::lock_guard lock(state.mutex);
         result.fault_reason = state.failure_reason;
     }
 
-    if (result.ready_emitted && !resultPrinted && result.diagnostic_result)
+    if (result.ready_emitted && result.diagnostic_result)
     {
-        static_cast<void>(writeOut(format_result_line(*result.diagnostic_result)));
+        emitResultOnce(*result.diagnostic_result);
     }
-
-    rt_driver.reset();
-    host.reset();
-    diagnostic.reset();
-    channel.reset();
-    adapter.reset();
-    xl_port.reset();
-    xl_driver.reset();
 
     if (readyWriteFailed)
     {
@@ -667,7 +669,6 @@ DirectXlRunResult run_direct_xl(const DirectXlOptions& options, const DirectXlRu
     }
     else
     {
-        result.stopped = true;
         result.exit_code = cli::kExitOk;
     }
     return result;

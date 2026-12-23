@@ -10,6 +10,9 @@
 #include "test_timeout_scale.hpp"
 
 #include "vehicle_sil/cli/args.hpp"
+#include "vehicle_sil/control/hub.hpp"
+#include "vehicle_sil/control_silkit/hub_transport.hpp"
+#include "vehicle_sil/core/simulation_controller.hpp"
 #include "vehicle_sil/json/json_reader.hpp"
 #include "vehicle_sil/process/process.hpp"
 #include "vehicle_sil/simulation/simulation.hpp"
@@ -32,7 +35,6 @@ namespace {
 struct Options
 {
     fs::path registry;
-    fs::path controller;
     fs::path diagnostic;
     fs::path workDir;
     std::string scenario;
@@ -44,7 +46,6 @@ Options parse(int argc, char** argv)
     const cli::Args args(argc, argv);
     Options o;
     o.registry = args.required("registry");
-    o.controller = args.required("controller");
     o.diagnostic = args.required("diagnostic");
     o.workDir = args.required("work-dir");
     o.scenario = args.required("scenario");
@@ -140,19 +141,22 @@ private:
 int run_silkit_roundtrip(const Options& o)
 {
     RegistryProcess registry(o.registry, o.workDir);
-    const fs::path controllerLog = o.workDir / "controller.log";
     const fs::path diagLog = o.workDir / "diagnostic.log";
     const auto deadline = std::chrono::steady_clock::now() + o.timeout;
+    const auto startLimit = std::max<std::chrono::milliseconds>(o.timeout - 10s, 5s);
 
-    ChildProcess controller(o.controller,
-                            {"--registry-uri", registry.uri(), "--required", "Diagnostic,SilResponder",
-                             "--stop-at-ms", "250", "--timeout-ms",
-                             std::to_string(std::max<std::chrono::milliseconds>(o.timeout - 10s, 5s).count())},
-                            controllerLog);
+    vehicle_sil::SimulationControllerOptions ctrlOpts;
+    ctrlOpts.registry_uri = registry.uri();
+    ctrlOpts.required_participants = {"Diagnostic", "SilResponder"};
+    ctrlOpts.stop_at = 250ms;
+    ctrlOpts.time_control = vehicle_sil::TimeControlOptions{};
+    vehicle_sil::SimulationController controller(std::move(ctrlOpts));
+    vehicle_sil::control::Hub hub;
+    vehicle_sil::control_silkit::HubTransport transport(hub, controller.runtime());
 
     ChildProcess diagProc(o.diagnostic,
-                          {"--registry-uri", registry.uri(), "--start-timeout-ms",
-                           std::to_string(std::max<std::chrono::milliseconds>(o.timeout - 10s, 5s).count())},
+                          {"--registry-uri", registry.uri(), "--sample-every-step", "--start-timeout-ms",
+                           std::to_string(startLimit.count())},
                           diagLog);
 
     std::size_t requestsSeen = 0;
@@ -163,7 +167,7 @@ int run_silkit_roundtrip(const Options& o)
             vehicle_sil::SilKitOptions opts;
             opts.registry_uri = registry.uri();
             opts.controller = false;
-            opts.start_timeout = std::max<std::chrono::milliseconds>(o.timeout - 10s, 5s);
+            opts.start_timeout = startLimit;
             vehicle_sil::Simulation sim(opts);
             sim.add<SilResponder>("SilResponder", kDefaultStep, &requestsSeen);
             sim.run();
@@ -174,17 +178,51 @@ int run_silkit_roundtrip(const Options& o)
         }
     });
 
+    controller.start(startLimit);
+    const auto endState = controller.wait_until_finished(startLimit);
+    const bool ctrlOk = endState == SilKit::Services::Orchestration::ParticipantState::Shutdown;
     const auto diagCode = wait_or_kill(diagProc, deadline);
-    const auto ctrlCode = wait_or_kill(controller, deadline);
     responderThread.join();
 
+    auto readOutput = [&](const std::string& varName) -> std::optional<std::int64_t> {
+        const auto snapshot = hub.latest("Diagnostic");
+        if (snapshot == nullptr)
+        {
+            return std::nullopt;
+        }
+        for (const auto& peer : hub.peers())
+        {
+            if (peer.participant != "Diagnostic")
+            {
+                continue;
+            }
+            for (std::size_t i = 0; i < peer.schema.size() && i < snapshot->values.size(); ++i)
+            {
+                if (peer.schema[i].name == varName)
+                {
+                    if (const auto* val = std::get_if<std::int64_t>(&snapshot->values[i]))
+                    {
+                        return *val;
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    const auto diagResult = readOutput("diagnostic.result");
+    const auto diagSucceeded = readOutput("diagnostic.succeeded");
+
     bool ok = expect(responderError.empty(), "responder error: " + responderError);
+    ok = expect(ctrlOk, "in-process SimulationController shut down cleanly") && ok;
     ok = expect(diagCode == 0, "diagnostic exit code " + exit_code_text(diagCode) + ", expected 0") && ok;
-    ok = expect(ctrlCode == 0, "controller exit code " + exit_code_text(ctrlCode) + ", expected 0") && ok;
     ok = expect(requestsSeen == 1u, "responder saw " + std::to_string(requestsSeen) + " request(s), expected 1") && ok;
+    ok = expect(diagResult == static_cast<std::int64_t>(RequestOutcome::Succeeded),
+                "vehicle_sil_diagnostic reported diagnostic.result == succeeded") &&
+         ok;
+    ok = expect(diagSucceeded == 1, "vehicle_sil_diagnostic reported diagnostic.succeeded == 1") && ok;
     if (!ok)
     {
-        dump_log(controllerLog);
         dump_log(diagLog);
     }
     return ok ? 0 : 1;

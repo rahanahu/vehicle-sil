@@ -9,7 +9,6 @@
 #include "diagnostic_core.hpp"
 
 #include "vehicle_sil/cli/args.hpp"
-#include "vehicle_sil/step/real_time_clock.hpp"
 #include "vehicle_sil/step/real_time_driver.hpp"
 #include "vehicle_sil/vector_xl/channel_selection.hpp"
 #include "vehicle_sil/vector_xl/xl_driver.hpp"
@@ -54,29 +53,11 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-class DirectXlSetupError : public std::runtime_error
-{
-public:
-    using std::runtime_error::runtime_error;
-};
-
-/// Parses `<hw_type>,<hw_index>,<serial>,<hw_channel>` (4 non-negative decimal uint32 values).
-/// Throws DirectXlUsageError on invalid syntax or range.
-[[nodiscard]] ExpectedXlChannel parse_expected_xl(std::string_view text);
-
 /// Parses CLI arguments (without argv[0]). Accepts only --xl-target, --xl-channel, --expect-xl,
 /// and --help/-h. Throws DirectXlUsageError on invalid arguments.
 [[nodiscard]] DirectXlOptions parse_direct_xl_options(const std::vector<std::string_view>& args);
 
 [[nodiscard]] std::string direct_xl_usage();
-
-/// Selects `channel` of `target` from a single driver enumeration `channels`, verifies all four
-/// expected fields, and ensures the tuple uniquely identifies one channel among the selectable
-/// channels of `target`. Throws DirectXlSetupError (without opening any port) if missing,
-/// mismatched, or indistinguishable.
-[[nodiscard]] vector_xl::XlChannelInfo select_verified_channel(const std::vector<vector_xl::XlChannelInfo>& channels,
-                                                               vector_xl::XlTarget target, unsigned channel,
-                                                               const ExpectedXlChannel& expected);
 
 /// Thread-safe external stop handle for programmatic callers/tests.
 class DirectXlStopHandle
@@ -101,8 +82,6 @@ struct DirectXlRuntimeConfig
     vector_xl::XlCanPortOptions port_options{};
     DiagnosticOptions diagnostic_options{};
     step::RealTimeDriverOptions driver_options{};
-    /// Optional clock override for tests; null uses SteadyRealTimeClock.
-    step::RealTimeClock* clock = nullptr;
     /// Install SIGINT/SIGTERM (and Windows Ctrl+Break/console close) handlers.
     bool handle_stop_signals = true;
     /// Optional output sinks (defaults write and flush to stdout / stderr).
@@ -117,12 +96,11 @@ struct DirectXlRunResult
     std::optional<DiagnosticResult> diagnostic_result;
     DiagnosticStatistics diagnostic_stats{};
     std::optional<std::string> fault_reason;
-    bool stopped = false;
 };
 
 /// Runs the direct Vector XL diagnostic session until stop or runtime fault.
 /// Guarantees ordered owner teardown: driver.stop -> adapter.close -> port destroy -> driver release,
-/// keeping the notification state alive until all thread joins complete.
+/// keeping the clock and notification state alive until all thread joins complete.
 [[nodiscard]] DirectXlRunResult run_direct_xl(const DirectXlOptions& options,
                                               const DirectXlRuntimeConfig& config = {},
                                               DirectXlStopHandle* stop_handle = nullptr);

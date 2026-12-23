@@ -13,8 +13,6 @@
 #include "test_harness.hpp"
 #include "test_timeout_scale.hpp"
 
-#include "vehicle_sil/step/real_time_clock.hpp"
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -564,8 +562,8 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 
-    // 6. Setup failure after adapter started (invalid driver max_idle) and stdout write failure on ready:
-    //    never emit ready, exit 3, 0 handles left.
+    // 6. Setup failure after adapter started (invalid driver max_idle), stdout write returning
+    //    false, and stdout callback throwing during ready: unwinds cleanly in order, 0 handles left.
     {
         fake_xl::reset();
         CapturedIo io;
@@ -584,6 +582,14 @@ TEST_CASE(diagnostic_xl_fault_after_timeout_stop_race_and_recovery)
         const auto res = run_direct_xl(virtual1_options(), cfg);
         CHECK_EQ(res.exit_code, kExitSetupFailed);
         CHECK(!res.ready_emitted);
+        CHECK(!fake_xl::port_state(kVirtual1Idx).open);
+    }
+    {
+        fake_xl::reset();
+        CapturedIo io;
+        auto cfg = io.make_config();
+        cfg.write_stdout = [](std::string_view) -> bool { throw std::runtime_error("stdout sink threw"); };
+        CHECK(throws<std::runtime_error>([&] { static_cast<void>(run_direct_xl(virtual1_options(), cfg)); }));
         CHECK(!fake_xl::port_state(kVirtual1Idx).open);
     }
 }

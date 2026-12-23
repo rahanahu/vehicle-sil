@@ -40,10 +40,13 @@ if(TARGET vehicle_sil_diagnostic)
   target_link_libraries(vehicle_sil_diagnostic_sil_launcher PRIVATE
     vehicle_sil_test_process
     vehicle_sil::simulation
+    vehicle_sil::control
+    vehicle_sil::control_silkit
+    vehicle_sil::core
     vehicle_sil::json)
   vehicle_sil_target_defaults(vehicle_sil_diagnostic_sil_launcher)
   add_dependencies(vehicle_sil_diagnostic_sil_launcher
-    sil-kit-registry vehicle_sil_sim_controller vehicle_sil_diagnostic)
+    sil-kit-registry vehicle_sil_diagnostic)
 
   vehicle_sil_add_scenario_tests(vehicle_sil_diagnostic_sil_launcher
     PREFIX diagnostic.sil LABELS diagnostic integration TIMEOUT 120
@@ -53,7 +56,6 @@ if(TARGET vehicle_sil_diagnostic)
       local
       silkit-roundtrip
     ARGS --registry $<TARGET_FILE:sil-kit-registry>
-         --controller $<TARGET_FILE:vehicle_sil_sim_controller>
          --diagnostic $<TARGET_FILE:vehicle_sil_diagnostic>
          --timeout-ms 60000)
 endif()
