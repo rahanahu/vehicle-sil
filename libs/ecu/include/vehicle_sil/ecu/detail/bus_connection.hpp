@@ -121,7 +121,7 @@ public:
     /// Registers ecu.bus.<net>.{connected,tx,rx} as pre-step bool inputs on `agent` for every
     /// registered bus, in registration order.
     void declare_buses(control::Agent& agent);
-    /// The write of the input in the current step.
+    /// The write of the input (initial state before the first begin_step(), or in the current step).
     void set(bool connected);
 
 private:
@@ -132,7 +132,7 @@ private:
     bool previous_ = true; ///< before the step changed_at_
     std::optional<SimTime> changed_at_;
     std::optional<SimTime> reconnected_at_; ///< the step on_reconnect_ last ran in
-    SimTime now_{};
+    std::optional<SimTime> now_;            ///< unset until the first begin_step()
     std::function<void()> on_reconnect_;
     std::vector<std::unique_ptr<BusGate>> buses_;
 };

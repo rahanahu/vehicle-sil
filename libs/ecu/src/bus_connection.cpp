@@ -241,18 +241,26 @@ void BusConnection::set(bool connected)
         {
             return;
         }
-        if (changed_at_ != now_)
+        if (!now_)
+        {
+            // Before the first step: set the starting state without recording a change time or reconnect.
+            current_ = connected;
+            previous_ = connected;
+            return;
+        }
+        const SimTime now = *now_;
+        if (changed_at_ != now)
         {
             // The first change in this step: what was before it stays for the events up to now.
             previous_ = current_;
-            changed_at_ = now_;
+            changed_at_ = now;
         }
         current_ = connected;
         // Back from off (not off and on again within this step), once per step.
-        came_back = connected && !previous_ && reconnected_at_ != now_;
+        came_back = connected && !previous_ && reconnected_at_ != now;
         if (came_back)
         {
-            reconnected_at_ = now_;
+            reconnected_at_ = now;
         }
     }
     if (came_back && on_reconnect_)

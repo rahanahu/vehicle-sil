@@ -1919,3 +1919,295 @@ TEST_CASE(control_integer_and_enum_range_helpers_and_agent_boundaries)
     CHECK(gear_bad.status == SubmitStatus::Invalid);
     CHECK(gear_bad.reason == "gear: 2 is out of range (allowed: <= 1)");
 }
+
+TEST_CASE(agent_initial_inputs_applies_inputs_pre_step_and_parameters_in_order)
+{
+    constexpr std::int64_t kBeyond53 = (std::int64_t{1} << 53) + 1;
+
+    Agent agent;
+    bool flag = false;
+    bool driver_pre = false;
+    std::int64_t count = 0;
+    double gain = 0.0;
+    int mode = 1;
+    int out_val = 9;
+    int complete_calls = 0;
+    std::vector<std::string> order;
+
+    agent.bind_driver({}, [&] {
+        ++complete_calls;
+        agent.pre_step_input(
+            "driver.pre", [&] { return driver_pre; },
+            [&](bool v) {
+                driver_pre = v;
+                order.emplace_back("driver.pre");
+            });
+    });
+    agent.input(
+        "app.flag", [&] { return flag; },
+        [&](bool v) {
+            flag = v;
+            order.emplace_back("app.flag");
+        });
+    agent.input(
+        "app.count", [&] { return count; },
+        [&](std::int64_t v) {
+            count = v;
+            order.emplace_back("app.count");
+        });
+    agent.input(
+        "app.gain", [&] { return gain; },
+        [&](double v) {
+            gain = v;
+            order.emplace_back("app.gain");
+        });
+    agent.input_enum("app.mode", &mode, {{"Off", 1}, {"On", 2}}, {.parameter = true});
+    agent.output("app.out", &out_val);
+
+    const std::vector<Write> writes = {
+        {"app.flag", true},
+        {"driver.pre", true},
+        {"app.count", kBeyond53},
+        {"app.gain", std::int64_t{7}},
+        {"app.mode", std::int64_t{2}},
+    };
+    control::detail::apply_initial_inputs(agent, writes);
+
+    CHECK_EQ(complete_calls, 1);
+    CHECK(flag);
+    CHECK(driver_pre);
+    CHECK_EQ(count, kBeyond53);
+    CHECK_EQ(gain, 7.0);
+    CHECK_EQ(mode, 2);
+    CHECK((order == std::vector<std::string>{"app.flag", "driver.pre", "app.count", "app.gain"}));
+
+    // Schema is complete: further declarations are refused.
+    bool extra = false;
+    CHECK(throws<std::logic_error>([&] { agent.input("app.extra", &extra); }));
+
+    // Not delivered through the normal command queue: stats and results remain empty.
+    const AgentStats st = agent.stats();
+    CHECK_EQ(st.submitted, 0u);
+    CHECK_EQ(st.applied, 0u);
+    CHECK_EQ(st.invalid, 0u);
+    CHECK_EQ(st.rejected, 0u);
+    std::vector<CommandResult> results;
+    CHECK_EQ(agent.drain_results(results), 0u);
+
+    // Adjacent startup/step-0 operations still work: set_step_sink(), step-0 Parameter write,
+    // first sample reflects initial inputs, and normal submit allows duplicate same-name writes.
+    int sink_calls = 0;
+    agent.set_step_sink([&](SimTime, const Snapshot*) { ++sink_calls; });
+    CHECK(agent.submit(Command{1, {{"app.mode", std::int64_t{1}}}, at(0ms)}).status == SubmitStatus::Queued);
+    agent.on_pre_step(at(0ms));
+    agent.on_step_begin(at(0ms));
+    CHECK_EQ(mode, 1);
+    agent.on_step_end(at(0ms));
+    CHECK_EQ(sink_calls, 1);
+
+    const Snapshot snap = agent.latest();
+    CHECK_EQ(snap.sequence, 1u);
+    CHECK(std::get<bool>(snap.values[0]));
+    CHECK_EQ(std::get<std::int64_t>(snap.values[1]), kBeyond53);
+    CHECK_EQ(std::get<double>(snap.values[2]), 7.0);
+    CHECK_EQ(std::get<std::int64_t>(snap.values[3]), 1);
+    CHECK(std::get<bool>(snap.values[5])); // driver.pre registered during complete_schema()
+
+    // Parameter writes are still rejected after step 0; normal repeated writes stay allowed.
+    CHECK(agent.submit(Command{2, {{"app.mode", std::int64_t{2}}}, at(10ms)}).status == SubmitStatus::Invalid);
+    CHECK(agent.submit(Command{3, {{"app.flag", false}, {"app.flag", true}}, at(10ms)}).status == SubmitStatus::Queued);
+    agent.on_step_begin(at(10ms));
+    CHECK(flag);
+}
+
+TEST_CASE(agent_initial_inputs_rejects_invalid_and_duplicate_before_calling_any_setter)
+{
+    constexpr std::int64_t kTwo53 = std::int64_t{1} << 53;
+
+    auto expect_invalid = [](const std::function<void()>& fn, const std::string& expect_pos,
+                             const std::string& expect_name) {
+        bool caught = false;
+        try
+        {
+            fn();
+        }
+        catch (const std::invalid_argument& e)
+        {
+            caught = true;
+            const std::string msg = e.what();
+            CHECK(msg.find(expect_pos) != std::string::npos);
+            CHECK(msg.find(expect_name) != std::string::npos);
+        }
+        CHECK(caught);
+    };
+
+    Agent agent;
+    bool first = false;
+    std::int64_t bounded = 0;
+    int mode = 1;
+    int out_val = 0;
+    int setter_calls = 0;
+
+    agent.input(
+        "app.first", [&] { return first; },
+        [&](bool v) {
+            first = v;
+            ++setter_calls;
+        });
+    agent.input(
+        "app.bounded", [&] { return bounded; },
+        [&](std::int64_t v) {
+            bounded = v;
+            ++setter_calls;
+        },
+        {.max = static_cast<double>(kTwo53)});
+    agent.input_enum("app.mode", &mode, {{"Off", 1}, {"On", 2}});
+    agent.output("app.out", &out_val);
+
+    // Empty write list is rejected.
+    CHECK(throws<std::invalid_argument>([&] { control::detail::apply_initial_inputs(agent, {}); }));
+    CHECK_EQ(setter_calls, 0);
+
+    // 2nd entry wrong type -> 0 setters called.
+    const std::vector<Write> wrong_type = {{"app.first", true}, {"app.bounded", true}};
+    expect_invalid([&] { control::detail::apply_initial_inputs(agent, wrong_type); }, "#1", "app.bounded");
+    CHECK_EQ(setter_calls, 0);
+
+    // 2nd entry out of range above 2^53 -> 0 setters called (precision preserved).
+    const std::vector<Write> out_of_range = {{"app.first", true}, {"app.bounded", kTwo53 + 1}};
+    expect_invalid([&] { control::detail::apply_initial_inputs(agent, out_of_range); }, "#1", "app.bounded");
+    CHECK_EQ(setter_calls, 0);
+
+    // 2nd entry invalid enum item -> 0 setters called.
+    const std::vector<Write> bad_enum = {{"app.first", true}, {"app.mode", std::int64_t{99}}};
+    expect_invalid([&] { control::detail::apply_initial_inputs(agent, bad_enum); }, "#1", "app.mode");
+    CHECK_EQ(setter_calls, 0);
+
+    // 2nd entry unknown variable -> 0 setters called.
+    const std::vector<Write> unknown = {{"app.first", true}, {"app.missing", true}};
+    expect_invalid([&] { control::detail::apply_initial_inputs(agent, unknown); }, "#1", "app.missing");
+    CHECK_EQ(setter_calls, 0);
+
+    // 2nd entry output variable -> 0 setters called.
+    const std::vector<Write> output_write = {{"app.first", true}, {"app.out", std::int64_t{1}}};
+    expect_invalid([&] { control::detail::apply_initial_inputs(agent, output_write); }, "#1", "app.out");
+    CHECK_EQ(setter_calls, 0);
+
+    // 2nd entry duplicate actual name (same target index) -> 0 setters called.
+    const std::vector<Write> duplicate = {{"app.first", true}, {"app.first", false}};
+    expect_invalid([&] { control::detail::apply_initial_inputs(agent, duplicate); }, "#1", "app.first");
+    CHECK_EQ(setter_calls, 0);
+    CHECK(!first);
+
+    // Active transport lease rejects initial inputs without calling any setter.
+    {
+        const TransportLease lease(agent);
+        const std::vector<Write> valid = {{"app.first", true}};
+        CHECK(throws<std::logic_error>([&] { control::detail::apply_initial_inputs(agent, valid); }));
+        CHECK_EQ(setter_calls, 0);
+    }
+
+    // After on_pre_step() / on_step_begin() / finish(), initial inputs are rejected.
+    {
+        Agent pre_stepped;
+        bool v = false;
+        int calls = 0;
+        pre_stepped.input("x", [&] { return v; }, [&](bool b) { v = b; ++calls; });
+        pre_stepped.on_pre_step(at(0ms));
+        const std::vector<Write> valid = {{"x", true}};
+        CHECK(throws<std::logic_error>([&] { control::detail::apply_initial_inputs(pre_stepped, valid); }));
+        CHECK_EQ(calls, 0);
+    }
+    {
+        Agent stepped;
+        bool v = false;
+        int calls = 0;
+        stepped.input("x", [&] { return v; }, [&](bool b) { v = b; ++calls; });
+        stepped.on_step_begin(at(0ms));
+        const std::vector<Write> valid = {{"x", true}};
+        CHECK(throws<std::logic_error>([&] { control::detail::apply_initial_inputs(stepped, valid); }));
+        CHECK_EQ(calls, 0);
+    }
+    {
+        Agent finished;
+        bool v = false;
+        int calls = 0;
+        finished.input("x", [&] { return v; }, [&](bool b) { v = b; ++calls; });
+        finished.finish();
+        const std::vector<Write> valid = {{"x", true}};
+        CHECK(throws<std::logic_error>([&] { control::detail::apply_initial_inputs(finished, valid); }));
+        CHECK_EQ(calls, 0);
+    }
+}
+
+TEST_CASE(agent_initial_inputs_reports_position_and_name_on_std_and_non_std_setter_throw)
+{
+    // std::exception thrown by 2nd setter: 1st ran, 3rd never runs, error includes #1, variable name, and what().
+    {
+        Agent agent;
+        bool first = false;
+        bool third = false;
+        int calls_0 = 0, calls_1 = 0, calls_2 = 0;
+        agent.input("a.first", [&] { return first; }, [&](bool v) { first = v; ++calls_0; });
+        agent.input("a.second", [] { return false; }, [&](bool) {
+            ++calls_1;
+            throw std::runtime_error("sensor fault");
+        });
+        agent.input("a.third", [&] { return third; }, [&](bool v) { third = v; ++calls_2; });
+
+        const std::vector<Write> writes = {{"a.first", true}, {"a.second", true}, {"a.third", true}};
+        bool caught = false;
+        try
+        {
+            control::detail::apply_initial_inputs(agent, writes);
+        }
+        catch (const std::runtime_error& e)
+        {
+            caught = true;
+            const std::string msg = e.what();
+            CHECK(msg.find("#1") != std::string::npos);
+            CHECK(msg.find("a.second") != std::string::npos);
+            CHECK(msg.find("sensor fault") != std::string::npos);
+        }
+        CHECK(caught);
+        CHECK(first);
+        CHECK(!third);
+        CHECK_EQ(calls_0, 1);
+        CHECK_EQ(calls_1, 1);
+        CHECK_EQ(calls_2, 0);
+    }
+
+    // Non-std::exception thrown by 2nd setter: wrapped with #1 and variable name; 3rd never runs.
+    {
+        Agent agent;
+        bool first = false;
+        bool third = false;
+        int calls_0 = 0, calls_1 = 0, calls_2 = 0;
+        agent.input("b.first", [&] { return first; }, [&](bool v) { first = v; ++calls_0; });
+        agent.input("b.second", [] { return false; }, [&](bool) {
+            ++calls_1;
+            throw 42;
+        });
+        agent.input("b.third", [&] { return third; }, [&](bool v) { third = v; ++calls_2; });
+
+        const std::vector<Write> writes = {{"b.first", true}, {"b.second", true}, {"b.third", true}};
+        bool caught = false;
+        try
+        {
+            control::detail::apply_initial_inputs(agent, writes);
+        }
+        catch (const std::runtime_error& e)
+        {
+            caught = true;
+            const std::string msg = e.what();
+            CHECK(msg.find("#1") != std::string::npos);
+            CHECK(msg.find("b.second") != std::string::npos);
+        }
+        CHECK(caught);
+        CHECK(first);
+        CHECK(!third);
+        CHECK_EQ(calls_0, 1);
+        CHECK_EQ(calls_1, 1);
+        CHECK_EQ(calls_2, 0);
+    }
+}
