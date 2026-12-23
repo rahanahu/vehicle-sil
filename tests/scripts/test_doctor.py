@@ -210,11 +210,21 @@ class DoctorTest(unittest.TestCase):
             "python3": str(ucrt_prefix / "bin" / "python3.exe"),
         }
 
+        ucrt_gxx = str(ucrt_prefix / "bin" / "g++.exe")
+        choco_gxx = r"C:\ProgramData\mingw64\mingw64\bin\g++.EXE"
         cases = [
             (
                 "choco_mingw_leaking_on_path",
                 {"MSYSTEM": "UCRT64"},
-                {**base_which, "g++": r"C:\ProgramData\mingw64\mingw64\bin\g++.EXE"},
+                {**base_which, "g++": choco_gxx},
+                "g++.EXE (x86_64-posix-seh-rev0, Built by MinGW-Builds project) 15.2.0",
+                "#define __GNUC__ 15\n#define __MINGW64__ 1\n#define _UCRT 1\n",
+                "not MSYS2 UCRT64 GCC",
+            ),
+            (
+                "case_a_cxx_ucrt64_but_path_gxx_is_other_gcc",
+                {"MSYSTEM": "UCRT64", "CXX": ucrt_gxx},
+                {**base_which, "g++": choco_gxx, ucrt_gxx: ucrt_gxx},
                 "g++.EXE (x86_64-posix-seh-rev0, Built by MinGW-Builds project) 15.2.0",
                 "#define __GNUC__ 15\n#define __MINGW64__ 1\n#define _UCRT 1\n",
                 "not MSYS2 UCRT64 GCC",
@@ -236,33 +246,9 @@ class DoctorTest(unittest.TestCase):
                 "_UCRT",
             ),
             (
-                "msys2_ucrt64_clang",
-                {"MSYSTEM": "UCRT64", "CXX": "clang++"},
-                {**base_which, "clang++": str(ucrt_prefix / "bin" / "clang++.exe")},
-                "clang version 19.1.0 (MSYS2)",
-                "#define __clang__ 1\n#define __GNUC__ 4\n#define __MINGW64__ 1\n#define _UCRT 1\n",
-                "Clang",
-            ),
-            (
-                "msys2_clang64_clang",
-                {"MSYSTEM": "CLANG64", "CXX": "clang++"},
-                {**base_which, "clang++": r"C:\msys64\clang64\bin\clang++.exe"},
-                "clang version 19.1.0 (MSYS2)",
-                "#define __clang__ 1\n#define __GNUC__ 4\n#define __MINGW64__ 1\n#define _UCRT 1\n",
-                "Clang",
-            ),
-            (
-                "c_driver_gcc",
-                {"MSYSTEM": "UCRT64", "CXX": "gcc"},
-                {**base_which, "gcc": str(ucrt_prefix / "bin" / "gcc.exe")},
-                "gcc.exe (Rev4, Built by MSYS2 project) 16.2.0",
-                "#define __GNUC__ 16\n#define __MINGW64__ 1\n#define _UCRT 1\n",
-                "C compiler driver",
-            ),
-            (
                 "ucrt64_gcc_outside_shell",
                 {},
-                {**base_which, "g++": str(ucrt_prefix / "bin" / "g++.exe")},
+                {**base_which, "g++": ucrt_gxx},
                 "g++.exe (Rev4, Built by MSYS2 project) 16.2.0",
                 "#define __GNUC__ 16\n#define __MINGW64__ 1\n#define _UCRT 1\n",
                 "MSYSTEM=(not set)",
@@ -270,12 +256,23 @@ class DoctorTest(unittest.TestCase):
         ]
         for label, env, which_map, banner, macros, expected_detail in cases:
             with self.subTest(label=label):
-                run_fn = self._base_run_handler(gxx_banner=banner, macros_text=macros, yaml_ok=True)
+                base_handler = self._base_run_handler(gxx_banner=banner, macros_text=macros, yaml_ok=True)
+
+                def case_handler(*command: str, input_text: str | None = None) -> tuple[int, str]:
+                    # If CXX were mistakenly queried instead of PATH g++, return a valid MSYS2 UCRT64 banner
+                    # so Case A genuinely fails unless doctor inspects PATH g++.
+                    if label == "case_a_cxx_ucrt64_but_path_gxx_is_other_gcc" and command[0] == ucrt_gxx:
+                        if command[1:] == ("--version",):
+                            return 0, "g++.exe (Rev4, Built by MSYS2 project) 16.2.0"
+                        if "-E" in command[1:] and "-dM" in command[1:]:
+                            return 0, "#define __GNUC__ 16\n#define __MINGW64__ 1\n#define _UCRT 1\n"
+                    return base_handler(*command, input_text=input_text)
+
                 rc, _raw, payload = self._run_doctor(
                     windows=True,
                     env=env,
                     which_map=which_map,
-                    run_handler=run_fn,
+                    run_handler=case_handler,
                 )
                 self.assertEqual(rc, 1)
                 assert payload is not None
@@ -341,24 +338,34 @@ class DoctorTest(unittest.TestCase):
         self.assertFalse(by_name_m["PyYAML"]["ok"])
         self.assertIn("mingw-w64-ucrt-x86_64-python-yaml", str(by_name_m["PyYAML"]["fix"]))
 
-    def test_windows_msys2_ucrt64_valid_env_whitespace_cxx_and_grpc_cmake_check(self) -> None:
-        # 1. With real temp gRPCConfig.cmake under ucrt64 prefix + whitespace-only CXX -> all ok, gRPC (MSYS2) ok.
+    def test_windows_msys2_ucrt64_valid_env_ignores_cxx_and_checks_grpc_cmake(self) -> None:
+        # 1. Case B: CXX points to another GCC, while PATH g++ is valid MSYS2 UCRT64 GCC -> doctor passes,
+        # matching the windows-mingw-* CMake presets (which set CMAKE_CXX_COMPILER=g++).
         ucrt_prefix = self._make_msys2_ucrt64_prefix(with_grpc_cmake=True)
+        other_gxx = r"C:\ProgramData\mingw64\mingw64\bin\g++.EXE"
         which_map = {
             "git": str(self.tmp_dir / "msys64" / "usr" / "bin" / "git.exe"),
             "cmake": str(ucrt_prefix / "bin" / "cmake.exe"),
             "ninja": str(ucrt_prefix / "bin" / "ninja.exe"),
             "g++": str(ucrt_prefix / "bin" / "g++.exe"),
+            other_gxx: other_gxx,
             "python3": str(ucrt_prefix / "bin" / "python3.exe"),
         }
-        run_fn = self._base_run_handler(
+        base_run_fn = self._base_run_handler(
             gxx_banner="g++.exe (Rev4, Built by MSYS2 project) 16.2.0",
             cmake_version="cmake version 3.25.0",
             yaml_ok=True,
         )
+
+        def run_fn(*command: str, input_text: str | None = None) -> tuple[int, str]:
+            # If CXX were mistakenly queried instead of PATH g++, return a non-MSYS2 banner so Case B fails.
+            if command[0] == other_gxx and command[1:] == ("--version",):
+                return 0, "g++.EXE (x86_64-posix-seh-rev0, Built by MinGW-Builds project) 15.2.0"
+            return base_run_fn(*command, input_text=input_text)
+
         rc, raw, payload = self._run_doctor(
             windows=True,
-            env={"MSYSTEM": "UCRT64", "MINGW_PREFIX": "/ucrt64", "CXX": "   "},
+            env={"MSYSTEM": "UCRT64", "MINGW_PREFIX": "/ucrt64", "CXX": other_gxx},
             which_map=which_map,
             run_handler=run_fn,
         )

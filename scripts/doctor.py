@@ -90,13 +90,14 @@ class Report:
 
 
 def compiler(report: Report) -> str | None:
-    """The C++ compiler CMake would take: $CXX, else g++ (and clang++ on non-Windows)."""
-    env_cxx = os.environ.get("CXX", "").strip()
+    """The C++ compiler CMake would take: g++ for Windows presets; on Linux, $CXX, else g++, else clang++."""
     if WINDOWS:
-        names = [env_cxx] if env_cxx else ["g++"]
+        # Windows presets (windows-mingw-*) set CMAKE_CXX_COMPILER=g++ and ignore $CXX.
+        names = ["g++"]
         fix = ("open the 'MSYS2 UCRT64' shell and run: pacman -S --needed mingw-w64-ucrt-x86_64-gcc "
                "(MSVC and non-MSYS2 MinGW toolchains are unsupported)")
     else:
+        env_cxx = os.environ.get("CXX", "").strip()
         names = [env_cxx] if env_cxx else ["g++", "clang++"]
         fix = ("install GCC or Clang (Fedora: dnf install gcc-c++; Ubuntu: apt install g++; "
                "MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-gcc; MSVC is unsupported)")
@@ -104,16 +105,6 @@ def compiler(report: Report) -> str | None:
         path = shutil.which(name)
         if path is None:
             continue
-        stem = Path(path).stem.lower()
-        if WINDOWS and stem == "cl":
-            report.add("C++ compiler", False, f"MSVC ({path}) is officially unsupported; use MSYS2 UCRT64 GCC",
-                       needed=True, purpose="every build", fix=fix)
-            return None
-        if WINDOWS and (stem == "gcc" or stem.endswith("-gcc")):
-            report.add("C++ compiler", False,
-                       f"{path} is the C compiler driver (gcc); use MSYS2 UCRT64 g++",
-                       needed=True, purpose="every build", fix=fix)
-            return None
         code, text = run(path, "--version")
         first = text.splitlines()[0] if text else ""
         if code != 0:
