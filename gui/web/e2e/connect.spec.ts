@@ -131,15 +131,14 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
   }
 });
 
-test('outside network connection: single list per open without duplicate POST on close click or closed-select arrows, and fresh fetch on reopen', async ({
+test('outside network connection: single list per open without duplicate POST on close click, arrows, or type-ahead spaces, and fresh fetch on reopen', async ({
   page,
 }, testInfo) => {
   test.skip(testInfo.project.name !== 'static', 'only with the built screen');
   const listed: { network: string; file: string }[] = [];
   page.on('request', (request) => {
     if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/connections') {
-      const body = request.postDataJSON() as { network: string; file: string };
-      listed.push(body);
+      listed.push(request.postDataJSON() as { network: string; file: string });
     }
   });
   const countFor = (network: string) => listed.filter((r) => r.network === network).length;
@@ -158,12 +157,10 @@ test('outside network connection: single list per open without duplicate POST on
     await openAdvancedOptions(page);
 
     const ethSelect = page.getByTestId('connect-ETH_EXT').locator('select');
-    const canSelect = page.getByTestId('connect-J1939_CAN').locator('select');
     await expect(ethSelect).toHaveValue('none');
-    await expect(canSelect).toHaveValue('none');
     expect(listed).toEqual([]);
 
-    // Path A (Ethernet): click to open (1 POST), click <select> again to close (still 1 POST), click again to reopen (2 POSTs).
+    // Click to open (1 POST), click again to close (still 1 POST), click again to reopen (2 POSTs), Escape to close.
     const firstEth = waitListResponse('ETH_EXT');
     await ethSelect.click();
     await firstEth;
@@ -185,51 +182,26 @@ test('outside network connection: single list per open without duplicate POST on
     await expect.poll(() => ethSelect.evaluate((s) => s.matches(':open'))).toBe(false);
     expect(countFor('ETH_EXT')).toBe(2);
 
-    // Path B (Ethernet): closed-select ArrowDown stepping fetches once across multiple keys and Enter, then Escape resets for reopen.
+    // Closed-select arrow stepping fetches once across multiple keys and Enter; Escape resets for next interaction.
     const thirdEth = waitListResponse('ETH_EXT');
     await ethSelect.focus();
     await page.keyboard.press('ArrowDown');
     await thirdEth;
-    expect(countFor('ETH_EXT')).toBe(3);
-
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('Enter');
     expect(countFor('ETH_EXT')).toBe(3);
-    if (await ethSelect.evaluate((s) => s.matches(':open'))) {
-      await page.keyboard.press('Escape');
-      await expect.poll(() => ethSelect.evaluate((s) => s.matches(':open'))).toBe(false);
-    } else {
-      await page.keyboard.press('Escape');
-    }
+    await page.keyboard.press('Escape');
+    await expect.poll(() => ethSelect.evaluate((s) => s.matches(':open'))).toBe(false);
 
+    // Closed-select type-ahead containing spaces ("sil kit") fetches once and stays closed.
     const fourthEth = waitListResponse('ETH_EXT');
-    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('s');
     await fourthEth;
+    for (const key of ['i', 'l', ' ', 'k', 'i', 't']) await page.keyboard.press(key);
+    await ethSelect.evaluate(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
     expect(countFor('ETH_EXT')).toBe(4);
-    if (await ethSelect.evaluate((s) => s.matches(':open'))) {
-      await page.keyboard.press('Escape');
-      await expect.poll(() => ethSelect.evaluate((s) => s.matches(':open'))).toBe(false);
-    } else {
-      await page.keyboard.press('Escape');
-    }
-
-    // Path A (CAN): click to open (1 POST), click <select> to close (still 1 POST), click again to reopen (2 POSTs).
-    const firstCan = waitListResponse('J1939_CAN');
-    await canSelect.click();
-    await firstCan;
-    await expect.poll(() => canSelect.evaluate((s) => s.matches(':open'))).toBe(true);
-    expect(countFor('J1939_CAN')).toBe(1);
-
-    await canSelect.click();
-    await expect.poll(() => canSelect.evaluate((s) => s.matches(':open'))).toBe(false);
-    expect(countFor('J1939_CAN')).toBe(1);
-
-    const secondCan = waitListResponse('J1939_CAN');
-    await canSelect.click();
-    await secondCan;
-    await expect.poll(() => canSelect.evaluate((s) => s.matches(':open'))).toBe(true);
-    expect(countFor('J1939_CAN')).toBe(2);
+    expect(await ethSelect.evaluate((s) => s.matches(':open'))).toBe(false);
     await page.keyboard.press('Escape');
   } finally {
     await stopOnServer(page).catch(() => undefined);

@@ -33,9 +33,6 @@ const prefixed = (finding: Finding, prefixes: readonly string[]) =>
 /** How long the part lets the draft settle before it checks it (ms): a run of changes is checked once. */
 const CHECK_DELAY_MS = 200;
 
-/** Keys that pass the select by, or close it: they do not open the choice. */
-const PASSING_KEYS = new Set(['Tab', 'Shift', 'Escape', 'Control', 'Alt', 'Meta']);
-
 /** Keys that step through options on a focused closed `<select>` (or open it on macOS). */
 const NAVIGATION_KEYS = new Set([
   'ArrowDown',
@@ -48,32 +45,12 @@ const NAVIGATION_KEYS = new Set([
   'PageUp',
 ]);
 
-const isExplicitOpenKey = (event: KeyboardEvent): boolean =>
-  !event.ctrlKey &&
-  !event.metaKey &&
-  ((event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) ||
-    (!event.altKey && (event.key === ' ' || event.key === 'F4')));
-
-const isNavigationKey = (event: KeyboardEvent): boolean =>
-  !event.ctrlKey &&
-  !event.metaKey &&
-  !event.altKey &&
-  (NAVIGATION_KEYS.has(event.key) || (event.key.length === 1 && event.key !== ' '));
-
-const supportsOpenPseudo = (select: HTMLSelectElement): boolean => {
-  try {
-    select.matches(':open');
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const isPickerOpen = (select: HTMLSelectElement): boolean => {
+/** Whether the native `<select>` picker is open, or `null` when CSS `:open` is unsupported. */
+const pickerOpen = (select: HTMLSelectElement): boolean | null => {
   try {
     return select.matches(':open');
   } catch {
-    return false;
+    return null;
   }
 };
 
@@ -365,34 +342,17 @@ export class VsilConnectElement extends DraftPart {
 
     let observedFile: string | null = activeFile();
 
-    const hasOpenPseudo = supportsOpenPseudo(select);
-    let pointerPending = false;
-    let pointerTimer: ReturnType<typeof setTimeout> | undefined;
-    let keyOpenTimer: ReturnType<typeof setTimeout> | undefined;
-    /** Tracks an active closed-`<select>` keyboard navigation session (Windows/Linux in-place stepping). */
+    let openCheckTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Tracks an active closed-`<select>` keyboard session (arrow stepping / type-ahead). */
     let closedKeyListed = false;
-    /** Fallback open-picker tracker for browsers that do not support CSS `:open` on `<select>`. */
-    let fallbackPopupOpen = false;
 
-    const onWindowPointerUp = (event: PointerEvent) => {
-      window.removeEventListener('pointerup', onWindowPointerUp);
-      if (!event.composedPath().includes(select)) clearPointerOpen();
-    };
-    const clearPointerOpen = () => {
-      pointerPending = false;
-      clearTimeout(pointerTimer);
-      pointerTimer = undefined;
-      window.removeEventListener('pointerup', onWindowPointerUp);
-    };
-    const clearKeyOpenCheck = () => {
-      clearTimeout(keyOpenTimer);
-      keyOpenTimer = undefined;
+    const clearOpenCheck = () => {
+      clearTimeout(openCheckTimer);
+      openCheckTimer = undefined;
     };
     const resetOpenSession = () => {
-      clearPointerOpen();
-      clearKeyOpenCheck();
+      clearOpenCheck();
       closedKeyListed = false;
-      fallbackPopupOpen = false;
     };
 
     /** Resets local DOM options/notes/findings and aborts in-flight requests when the draft's file changes. */
@@ -469,123 +429,74 @@ export class VsilConnectElement extends DraftPart {
       opened = true;
       void list();
     };
-    const finishPointerOpen = () => {
-      if (!pointerPending) return;
-      if (!alive()) {
-        clearPointerOpen();
-        return;
-      }
-      if (isPickerOpen(select)) {
-        clearPointerOpen();
+    const scheduleOpenCheck = (fetchIfOpen: boolean) => {
+      clearOpenCheck();
+      openCheckTimer = setTimeout(() => {
+        openCheckTimer = undefined;
+        if (!alive() || pickerOpen(select) !== true) return;
         closedKeyListed = false;
-        open();
-      }
-    };
-    const scheduleKeyOpenCheck = () => {
-      if (!hasOpenPseudo) return;
-      clearKeyOpenCheck();
-      keyOpenTimer = setTimeout(() => {
-        keyOpenTimer = undefined;
-        if (alive() && isPickerOpen(select)) closedKeyListed = false;
+        if (fetchIfOpen) open();
       }, 0);
     };
 
     select.addEventListener('pointerdown', (event) => {
-      if (!alive()) return;
-      if (event instanceof PointerEvent && event.button !== 0) return;
-      clearKeyOpenCheck();
-      if (!event.isTrusted) {
-        closedKeyListed = false;
+      if (!alive() || (event instanceof PointerEvent && event.button !== 0)) return;
+      if (pickerOpen(select) === null) {
+        resetOpenSession();
         open();
         return;
       }
-      if (hasOpenPseudo) {
-        clearPointerOpen();
-        // On touch input, `pointerdown` fires while `:open` is still true; that tap is closing, not opening.
-        if (isPickerOpen(select)) {
-          closedKeyListed = false;
-          return;
-        }
-        pointerPending = true;
-        window.addEventListener('pointerup', onWindowPointerUp);
-        // Wait one macrotask so the browser's native mousedown default action updates `:open`;
-        // clicking an already-open `<select>` closes it (`:open` stays false) and must not re-fetch.
-        pointerTimer = setTimeout(() => {
-          pointerTimer = undefined;
-          finishPointerOpen();
-        }, 0);
-        return;
-      }
-      if (fallbackPopupOpen) {
-        closedKeyListed = false;
-        fallbackPopupOpen = false;
-        return;
-      }
-      closedKeyListed = false;
-      fallbackPopupOpen = true;
-      open();
+      scheduleOpenCheck(true);
     });
-    select.addEventListener('click', () => {
-      if (!pointerPending) return;
-      finishPointerOpen();
-      clearPointerOpen();
-    });
-    select.addEventListener('pointercancel', clearPointerOpen);
     select.addEventListener('blur', resetOpenSession);
     select.addEventListener('keydown', (event) => {
       if (!alive()) return;
-      clearPointerOpen();
       if (event.key === 'Escape') {
-        clearKeyOpenCheck();
-        closedKeyListed = false;
-        fallbackPopupOpen = false;
+        resetOpenSession();
         return;
       }
-      if (hasOpenPseudo && isPickerOpen(select)) return;
-      if (PASSING_KEYS.has(event.key) || event.repeat) return;
-      if (isExplicitOpenKey(event)) {
-        clearKeyOpenCheck();
-        closedKeyListed = false;
-        if (!hasOpenPseudo) fallbackPopupOpen = true;
-        open();
-        return;
-      }
-      if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-        if (closedKeyListed) {
-          if (hasOpenPseudo) {
-            scheduleKeyOpenCheck();
-          } else {
-            closedKeyListed = false;
-            fallbackPopupOpen = true;
-          }
-          return;
+      if (pickerOpen(select) === true || event.repeat || event.ctrlKey || event.metaKey) return;
+      if (event.altKey) {
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          resetOpenSession();
+          open();
         }
-        if (!hasOpenPseudo) fallbackPopupOpen = true;
+        return;
+      }
+      if (event.key === 'F4') {
+        resetOpenSession();
         open();
         return;
       }
-      if (isNavigationKey(event)) {
+      if (event.key === ' ') {
+        if (closedKeyListed) scheduleOpenCheck(true);
+        else {
+          resetOpenSession();
+          open();
+        }
+        return;
+      }
+      if (event.key === 'Enter') {
+        if (closedKeyListed) scheduleOpenCheck(false);
+        else {
+          resetOpenSession();
+          open();
+        }
+        return;
+      }
+      if (NAVIGATION_KEYS.has(event.key) || event.key.length === 1) {
         if (closedKeyListed) return;
         closedKeyListed = true;
         open();
-        scheduleKeyOpenCheck();
+        scheduleOpenCheck(false);
       }
     });
+    // Native <select> popups in Chromium swallow `keydown` for Escape, delivering only `keyup`.
     select.addEventListener('keyup', (event) => {
-      if (
-        event.key === 'Escape' ||
-        event.key === 'Enter' ||
-        (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))
-      ) {
-        closedKeyListed = false;
-        fallbackPopupOpen = false;
-      } else if (event.key === 'Alt') {
-        fallbackPopupOpen = false;
-      }
+      if (event.key === 'Escape' || event.key === 'Enter') resetOpenSession();
     });
     select.addEventListener('change', () => {
       if (!alive()) return;
-      fallbackPopupOpen = false;
       reverted = null;
       setData(this, 'reverted', null);
       relisted = false;

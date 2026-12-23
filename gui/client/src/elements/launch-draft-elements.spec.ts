@@ -595,7 +595,7 @@ describe('D5: re-entry, A->B->A, and slow errors', () => {
     await settle();
 
     // Open connections on A#1 (stays pending), then rapidly switch A -> B -> A.
-    conn.querySelector('select')!.dispatchEvent(new Event('pointerdown'));
+    conn.querySelector('select')!.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     const cfgSel = cfg.querySelector('select')!;
     cfgSel.value = 'b.yaml';
     cfgSel.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1157,7 +1157,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
 
     // Open and choose ethB on connB: check MUST use B.yaml's isolated draft (0 A.yaml fields) and NOT touch scope(front).draft.
     const selB = connB.querySelector('select')!;
-    selB.dispatchEvent(new Event('pointerdown'));
+    selB.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     await vi.waitFor(() => expect(selB.querySelector('option[value="ethB"]')).not.toBeNull());
     selB.value = 'ethB';
     selB.dispatchEvent(new Event('change'));
@@ -1191,7 +1191,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     await settle();
 
     const selCleared = connCleared.querySelector('select')!;
-    selCleared.dispatchEvent(new Event('pointerdown'));
+    selCleared.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     await vi.waitFor(() => expect(selCleared.querySelector('option[value="ethB"]')).not.toBeNull());
     selCleared.value = 'ethB';
     selCleared.dispatchEvent(new Event('change'));
@@ -1788,7 +1788,7 @@ describe('Review & Challenger regressions (CE-1 through CE-5)', () => {
     expect(frontY.spies.configs).toHaveBeenCalledTimes(1);
     expect(frontY.spies.scenarios).toHaveBeenCalledTimes(1);
     expect(frontY.spies.check).toHaveBeenCalledTimes(1);
-    conn.querySelector('select')!.dispatchEvent(new Event('pointerdown'));
+    conn.querySelector('select')!.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     await settle();
     expect(frontY.spies.connections).toHaveBeenCalledTimes(1);
 
