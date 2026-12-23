@@ -232,6 +232,10 @@ class _PreSendControlError(Exception):
         self.error = error
 
 
+def _control_error_message(err: ControlError) -> str:
+    return str(err).removeprefix(f"{err.code.name}: ")
+
+
 def _error(e: grpc.RpcError, *, run: Optional[str] = None) -> ControlError:
     reason = trailing_reason(e) or ""
     details = e.details() or ""
@@ -3014,7 +3018,7 @@ class Control:
             self._check_release(timeout=_remaining_from_deadline(deadline, label="write"), check_run=True)
         except ControlError as err:
             raise WriteError(
-                str(err),
+                _control_error_message(err),
                 stage="preflight",
                 outcome="not-sent",
                 code=err.code,
@@ -3032,7 +3036,7 @@ class Control:
             )
         except _PreSendControlError as pre:
             raise WriteError(
-                str(pre.error),
+                _control_error_message(pre.error),
                 stage="preflight",
                 outcome="not-sent",
                 code=pre.error.code,
@@ -3041,7 +3045,7 @@ class Control:
         except ControlError as err:
             outcome: WriteOutcome = "refused" if err.code in _REFUSAL_CODES else "unknown"
             raise WriteError(
-                str(err),
+                _control_error_message(err),
                 stage="submit",
                 outcome=outcome,
                 code=err.code,
@@ -3062,7 +3066,7 @@ class Control:
             self._prepare_rpc(deadline=deadline, label="write", check_peers=check_peers)
         except ControlError as err:
             raise WriteError(
-                str(err),
+                _control_error_message(err),
                 stage="submit",
                 outcome="unknown",
                 seq=seq,
@@ -3098,7 +3102,7 @@ class Control:
             )
         except ControlError as err:
             raise WriteError(
-                str(err),
+                _control_error_message(err),
                 stage=stage,
                 outcome="unknown",
                 seq=seq,
@@ -3142,7 +3146,7 @@ class Control:
             self._prepare_rpc(deadline=deadline, label=label, check_peers=check_peers)
         except ControlError as err:
             raise WriteError(
-                str(err),
+                _control_error_message(err),
                 stage=stage,
                 outcome="unknown",
                 seq=seq,
@@ -3252,7 +3256,7 @@ class Control:
             ) from None
         except ControlError as err:
             raise WriteError(
-                str(err),
+                _control_error_message(err),
                 stage="preflight",
                 outcome="not-sent",
                 code=err.code,
@@ -3309,7 +3313,7 @@ class Control:
                     )
             except _PreSendControlError as pre:
                 raise WriteError(
-                    str(pre.error),
+                    _control_error_message(pre.error),
                     stage="advance",
                     outcome="not-sent",
                     seq=seq,
@@ -3320,7 +3324,7 @@ class Control:
             except ControlError as err:
                 adv_outcome: WriteOutcome = "refused" if err.code in _REFUSAL_CODES else "unknown"
                 raise WriteError(
-                    str(err),
+                    _control_error_message(err),
                     stage="advance",
                     outcome=adv_outcome,
                     seq=seq,
@@ -3333,7 +3337,7 @@ class Control:
                 self._prepare_rpc(deadline=deadline, label="write(advance)", check_peers=target_peers)
             except ControlError as err:
                 raise WriteError(
-                    str(err),
+                    _control_error_message(err),
                     stage="advance",
                     outcome="unknown",
                     seq=seq,
@@ -3354,7 +3358,7 @@ class Control:
                 )
             except ControlError as err:
                 raise WriteError(
-                    str(err),
+                    _control_error_message(err),
                     stage="stop",
                     outcome="unknown",
                     seq=seq,
@@ -3377,7 +3381,7 @@ class Control:
                 self._prepare_rpc(deadline=deadline, label="write(stop)", check_peers=target_peers)
             except ControlError as err:
                 raise WriteError(
-                    str(err),
+                    _control_error_message(err),
                     stage="stop",
                     outcome="unknown",
                     seq=seq,

@@ -921,6 +921,8 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             with self.assertRaises(WriteError) as ref_ctx:
                 c.write(updates={"Engine": {"v0": 1}}, step=ms(10))
             self.assertEqual((ref_ctx.exception.stage, ref_ctx.exception.outcome, ref_ctx.exception.seq, ref_ctx.exception.reason), ("submit", "refused", None, "scenario-running"))
+            self.assertEqual(str(ref_ctx.exception), "FAILED_PRECONDITION: scenario playing")
+            self.assertNotIn("FAILED_PRECONDITION: FAILED_PRECONDITION: ", str(ref_ctx.exception))
 
             srv.on_write = lambda req, ctx, s: pb.WriteReply(seq=0)
             with self.assertRaises(WriteError) as zero_seq:
@@ -974,6 +976,7 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
             with self.assertRaises(WriteError) as adv_ref:
                 c.write(updates={"Engine": {"v0": 1}}, step=ms(10))
             self.assertEqual((adv_ref.exception.stage, adv_ref.exception.outcome, adv_ref.exception.reason), ("advance", "refused", "future-pause"))
+            self.assertEqual(str(adv_ref.exception), "FAILED_PRECONDITION: reservation intervened")
             self.assertIsNotNone(adv_ref.exception.seq)
             self.assertIsNotNone(adv_ref.exception.operation)
             srv.on_step = None
@@ -1068,6 +1071,8 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 self.assertEqual(seen_done_timeout_ms, [500])  # exact remaining ms, zero +5 s padding!
                 self.assertEqual((late_ok.exception.stage, late_ok.exception.outcome), ("done", "unknown"))
                 self.assertEqual(late_ok.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                self.assertTrue(str(late_ok.exception).startswith("DEADLINE_EXCEEDED: "))
+                self.assertNotIn("DEADLINE_EXCEEDED: DEADLINE_EXCEEDED: ", str(late_ok.exception))
                 self.assertIsNotNone(late_ok.exception.operation)
                 self.assertTrue(late_ok.exception.operation.ok)  # type: ignore[union-attr]
 
@@ -1097,6 +1102,8 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                     c.write(updates={"Engine": {"v0": 1}}, step=ms(10), timeout=1.0)
                 self.assertEqual((pre_exp.exception.stage, pre_exp.exception.outcome), ("preflight", "not-sent"))
                 self.assertEqual(pre_exp.exception.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                self.assertTrue(str(pre_exp.exception).startswith("DEADLINE_EXCEEDED: "))
+                self.assertNotIn("DEADLINE_EXCEEDED: DEADLINE_EXCEEDED: ", str(pre_exp.exception))
                 self.assertEqual(srv.rpc_names(), ["GetTime"])
                 srv.on_get_time = None
 
@@ -2336,6 +2343,98 @@ class OwnerDecisionsUnitTest(unittest.TestCase):
                 seq_no_to = c_no_to.low.submit_write(slow_no_to)
                 self.assertGreater(seq_no_to, 0)
                 self.assertEqual(srv.rpc_names(), ["Ping", "Write"])
+
+    def test_write_error_wraps_control_error_without_duplicate_status_prefix(self) -> None:
+        srv = self._start(peers=[("Engine", True, ms(10).ns)])
+        with Control.for_current_run(srv.address) as c:
+            c._resolve_and_bind_peers(["Engine"], deadline=None, label="prep")
+
+            # 1. FAILED_PRECONDITION with colons and status-code text inside body (not over-stripped).
+            body_with_colons = "peer Engine: FAILED_PRECONDITION: state=paused: step=0"
+
+            def _refuse_with_colons(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+                ctx.set_trailing_metadata((("vehicle-sil-reason", "scenario-running"),))
+                ctx.abort(grpc.StatusCode.FAILED_PRECONDITION, body_with_colons)
+
+            srv.on_write = _refuse_with_colons
+            with self.assertRaises(WriteError) as fp_ctx:
+                c.write(updates={"Engine": {"v0": 1}}, step=ms(10))
+            fp_err = fp_ctx.exception
+            self.assertEqual(str(fp_err), f"FAILED_PRECONDITION: {body_with_colons}")
+            self.assertFalse(str(fp_err).startswith("FAILED_PRECONDITION: FAILED_PRECONDITION: "))
+            self.assertEqual(fp_err.code, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(fp_err.reason, "scenario-running")
+            self.assertEqual((fp_err.stage, fp_err.outcome, fp_err.seq, fp_err.operation, fp_err.failed), ("submit", "refused", None, None, []))
+            self.assertIsInstance(fp_err.__cause__, ControlError)
+            self.assertEqual(str(fp_err.__cause__), f"FAILED_PRECONDITION: {body_with_colons}")
+
+            # 2. INVALID_ARGUMENT whose body itself begins with "INVALID_ARGUMENT: " strips only one leading prefix.
+            nested_body = "INVALID_ARGUMENT: field: v0: out of range"
+
+            def _invalid_arg(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+                ctx.abort(grpc.StatusCode.INVALID_ARGUMENT, nested_body)
+
+            srv.on_write = _invalid_arg
+            with self.assertRaises(WriteError) as ia_ctx:
+                c.write(updates={"Engine": {"v0": 1}}, step=ms(10))
+            ia_err = ia_ctx.exception
+            self.assertEqual(str(ia_err), f"INVALID_ARGUMENT: {nested_body}")
+            self.assertEqual(ia_err.code, grpc.StatusCode.INVALID_ARGUMENT)
+            self.assertEqual(ia_err.reason, "")
+            self.assertEqual((ia_err.stage, ia_err.outcome, ia_err.seq, ia_err.operation, ia_err.failed), ("submit", "refused", None, None, []))
+            self.assertIsInstance(ia_err.__cause__, ControlError)
+            srv.on_write = None
+
+            # 3. UNAVAILABLE during WaitOperation(queued): single prefix, seq & cause preserved.
+            def _unavail_wait(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+                ctx.abort(grpc.StatusCode.UNAVAILABLE, "link dropped: peer=Engine")
+
+            srv.on_wait_operation = _unavail_wait
+            with self.assertRaises(WriteError) as unavail_ctx:
+                c.write(updates={"Engine": {"v0": 1}}, step=ms(10))
+            unavail_err = unavail_ctx.exception
+            self.assertTrue(str(unavail_err).startswith("UNAVAILABLE: link dropped: peer=Engine"))
+            self.assertFalse(str(unavail_err).startswith("UNAVAILABLE: UNAVAILABLE: "))
+            self.assertEqual(unavail_err.code, grpc.StatusCode.UNAVAILABLE)
+            self.assertEqual(unavail_err.reason, "")
+            self.assertEqual((unavail_err.stage, unavail_err.outcome, unavail_err.operation, unavail_err.failed), ("queued", "unknown", None, []))
+            self.assertIsNotNone(unavail_err.seq)
+            self.assertIsInstance(unavail_err.__cause__, ControlError)
+            srv.on_wait_operation = None
+
+            # 4. DEADLINE_EXCEEDED during WaitPaused(stop): single prefix, seq & queued operation preserved.
+            def _deadline_stop(req: Any, ctx: Any, s: _A5MockServer) -> Any:
+                ctx.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "wait_paused timed out: target=110ms")
+
+            srv.on_wait_paused = _deadline_stop
+            with self.assertRaises(WriteError) as stop_ctx:
+                c.write(updates={"Engine": {"v0": 1}}, step=ms(10))
+            stop_err = stop_ctx.exception
+            self.assertEqual(str(stop_err), "DEADLINE_EXCEEDED: wait_paused timed out: target=110ms")
+            self.assertFalse(str(stop_err).startswith("DEADLINE_EXCEEDED: DEADLINE_EXCEEDED: "))
+            self.assertEqual(stop_err.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+            self.assertEqual(stop_err.reason, "")
+            self.assertEqual((stop_err.stage, stop_err.outcome, stop_err.failed), ("stop", "unknown", []))
+            self.assertIsNotNone(stop_err.seq)
+            self.assertIsNotNone(stop_err.operation)
+            self.assertIsInstance(stop_err.__cause__, ControlError)
+            srv.on_wait_paused = None
+
+        # 5. Pre-send _PreSendControlError path (deadline expires during Ping before Write is sent).
+        clock = _FakeClock(start=700.0)
+        srv_pre = self._start(peers=[("Engine", True, ms(10).ns)])
+        srv_pre.on_ping = lambda req, ctx, s: (clock.advance(2.0), None)[1]
+        with mock.patch.object(client_mod, "_time_mod", clock):
+            with Control(srv_pre.address, timeout=1.0) as c_pre:
+                with self.assertRaises(WriteError) as pre_ctx:
+                    c_pre.low.submit_write({"Engine": {"v0": 1}})
+                pre_err = pre_ctx.exception
+                self.assertTrue(str(pre_err).startswith("DEADLINE_EXCEEDED: "))
+                self.assertNotIn("DEADLINE_EXCEEDED: DEADLINE_EXCEEDED: ", str(pre_err))
+                self.assertEqual(pre_err.code, grpc.StatusCode.DEADLINE_EXCEEDED)
+                self.assertEqual((pre_err.stage, pre_err.outcome, pre_err.seq, pre_err.operation, pre_err.failed), ("preflight", "not-sent", None, None, []))
+                self.assertIsInstance(pre_err.__cause__, ControlError)
+                self.assertEqual(srv_pre.rpc_names(), ["Ping"])
 
 
 class StaticTypingAndPublicExportTest(unittest.TestCase):
