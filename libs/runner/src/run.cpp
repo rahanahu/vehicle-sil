@@ -690,11 +690,30 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
                 continue;
             }
             PeerStatus status = connection->controller->runtime().peer_status(run.name);
-            if (status.state != orch::ParticipantState::Shutdown)
+            if (status.state != orch::ParticipantState::Shutdown && ctx_.interrupts() <= interrupts_at_end_)
             {
-                static_cast<void>(
-                    connection->controller->runtime().wait_for_peer(run.name, reached_terminal, confirm_limit));
+                const auto deadline = std::chrono::steady_clock::now() + confirm_limit;
+                constexpr auto kSlice = std::chrono::milliseconds(50);
+                while (ctx_.interrupts() <= interrupts_at_end_)
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline)
+                    {
+                        break;
+                    }
+                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+                    if (connection->controller->runtime().wait_for_peer(
+                            run.name, reached_terminal,
+                            std::min(std::max(remaining, std::chrono::milliseconds(1)), kSlice)))
+                    {
+                        break;
+                    }
+                }
                 status = connection->controller->runtime().peer_status(run.name);
+            }
+            if (ctx_.interrupts() > interrupts_at_end_)
+            {
+                break;
             }
             if (status.state != orch::ParticipantState::Shutdown)
             {

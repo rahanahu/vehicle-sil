@@ -509,9 +509,17 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
         }
         if (ctx_.scenario == nullptr)
         {
-            return controller.wait_until_finished(timeout, [this, &seenGateWake] {
-                return ctx_.interrupts() > 0 ||
-                       TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake;
+            return controller.wait_until_finished(timeout, [this, &controller, &seenGateWake] {
+                if (ctx_.interrupts() > 0 ||
+                    TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
+                {
+                    return true;
+                }
+                if (const auto left = FailureCheck::left_participant(controller))
+                {
+                    return left->error || ctx_.plan.autonomous_batch_start;
+                }
+                return false;
             });
         }
         if (ctx_.interrupts() > 0 || TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)

@@ -368,6 +368,10 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
         return s == orch::ParticipantState::Stopping || s == orch::ParticipantState::Stopped
                || s == orch::ParticipantState::ShuttingDown || s == orch::ParticipantState::Shutdown;
     };
+    const auto any_peer_stop_requested = [this] {
+        return std::any_of(peers.begin(), peers.end(),
+                           [](const auto& p) { return p->runtime().stop_requested(); });
+    };
 
     for (;;)
     {
@@ -383,13 +387,13 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
         }
         const auto i = static_cast<std::size_t>(next - ended.begin());
         ParticipantRuntime& rt = peers[i]->runtime();
-        states[i] = rt.wait_until_finished(kPoll, [this, &rt] {
-            if (any_peer_failed() || rt.stop_requested())
+        states[i] = rt.wait_until_finished(kPoll, [this, &rt, &any_peer_stop_requested] {
+            if (any_peer_failed() || any_peer_stop_requested())
             {
                 return true;
             }
             const auto cs = rt.peer_status(kControllerName).state;
-            return cs.has_value() && has_finished(PeerStatus{cs});
+            return cs.has_value() && *cs != orch::ParticipantState::Aborting && has_finished(PeerStatus{cs});
         });
 
         if (any_peer_failed())
@@ -437,11 +441,12 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
                 ParticipantRuntime& peerRt = peers[j]->runtime();
                 // Preserve step 0 when Stop arrives right after pre-start hold release, without
                 // repeating step 0 if it already ran or blocking indefinitely if initial sync stalled.
-                if (!peerRt.step_entered())
+                if (peerRt.uses_virtual_time() && peerRt.steps_completed() == 0)
                 {
-                    static_cast<void>(peerRt.wait_until_finished(kPoll, [this, &peerRt] {
-                        return peerRt.step_entered() || any_peer_failed() || peerRt.stop_requested()
-                               || peerRt.was_aborted();
+                    static_cast<void>(peerRt.wait_until_finished(kEndWait, [this, &peerRt, &any_peer_stop_requested] {
+                        return peerRt.steps_completed() > 0 || any_peer_failed() || any_peer_stop_requested()
+                               || peerRt.was_aborted()
+                               || peerRt.peer_status(kControllerName).state == orch::ParticipantState::Error;
                     }));
                 }
                 if (any_peer_failed())
@@ -470,17 +475,21 @@ std::vector<std::string> Simulation::SilKitRun::watch_without_controller(
             }
             return others;
         }
-        // Voluntary stop request while Controller is still Running (e.g. external SIGTERM via
-        // StopOnSignal or app-initiated request_stop): wait for peer to finish and classify as failure.
-        if (rt.stop_requested())
+        // Voluntary stop request on any managed peer while Controller is still Running (e.g.
+        // external SIGTERM via StopOnSignal or app-initiated request_stop): wait for it to finish
+        // and classify as failure.
+        for (std::size_t j = 0; j < peers.size(); ++j)
         {
-            states[i] = peers[i]->wait(kEndWait);
-            failure = true;
-            if (!peers[i]->failed())
+            if (!ended[j] && peers[j]->runtime().stop_requested())
             {
-                others.push_back(names[i] + ": stopped itself before the simulation ended");
+                states[j] = peers[j]->wait(kEndWait);
+                failure = true;
+                if (!peers[j]->failed())
+                {
+                    others.push_back(names[j] + ": stopped itself before the simulation ended");
+                }
+                return others;
             }
-            return others;
         }
     }
 }

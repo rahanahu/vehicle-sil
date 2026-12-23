@@ -250,33 +250,36 @@ ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
         {
             lifecycle_->SetCommunicationReadyHandlerAsync([this] {
                 open_error_reporting();
-                const std::lock_guard gate(communication_ready_gate_);
-                const bool disabled = communication_ready_disabled_;
-                if (!disabled)
                 {
-                    run_added_communication_ready();
-                    if (communication_ready_sync_)
+                    const std::lock_guard gate(communication_ready_gate_);
+                    const bool skip =
+                        communication_ready_disabled_ || pre_start_aborted_.load(std::memory_order_acquire);
+                    if (!skip)
                     {
-                        communication_ready_sync_();
+                        run_added_communication_ready();
+                        if (communication_ready_sync_)
+                        {
+                            communication_ready_sync_();
+                        }
+                    }
+                    bool completed_early = false;
+                    {
+                        const std::lock_guard lock(communication_ready_mutex_);
+                        communication_ready_state_ = CommunicationReady::Open;
+                        if (skip || pre_start_aborted_.load(std::memory_order_acquire))
+                        {
+                            controller_hold_released_ = true;
+                            caller_async_completed_ = true;
+                            static_cast<void>(complete_communication_ready_locked());
+                            completed_early = true;
+                        }
+                    }
+                    if (!completed_early && communication_ready_)
+                    {
+                        communication_ready_();
                     }
                 }
-                {
-                    const std::lock_guard lock(communication_ready_mutex_);
-                    communication_ready_state_ = CommunicationReady::Open;
-                    if (disabled)
-                    {
-                        controller_hold_released_ = true;
-                        caller_async_completed_ = true;
-                        static_cast<void>(complete_communication_ready_locked());
-                        return;
-                    }
-                }
-                if (communication_ready_)
-                {
-                    communication_ready_();
-                }
-                // Notify owner thread in start() so completion happens on the owner thread once
-                // both CommunicationReady and controller ReadyToRun/Running are observed.
+                // Notify owner thread in start() (or stop()) so completion or shutdown proceeds promptly.
                 wake_waiters();
             });
         }
@@ -515,6 +518,7 @@ bool ParticipantRuntime::complete_communication_ready() noexcept
     {
         if (caller_async_completed_)
         {
+            static_cast<void>(complete_communication_ready_locked());
             return false;
         }
         caller_async_completed_ = true;
@@ -529,6 +533,18 @@ bool ParticipantRuntime::release_controller_hold() noexcept
     const std::lock_guard lock(communication_ready_mutex_);
     controller_hold_released_ = true;
     return complete_communication_ready_locked();
+}
+
+bool ParticipantRuntime::force_release_controller_hold() noexcept
+{
+    const std::lock_guard lock(communication_ready_mutex_);
+    if (!is_terminal_or_stopping(lifecycle_->State()))
+    {
+        controller_hold_released_ = true;
+        caller_async_completed_ = true;
+        static_cast<void>(complete_communication_ready_locked());
+    }
+    return communication_ready_state_ == CommunicationReady::Completed;
 }
 
 bool ParticipantRuntime::controller_hold_released() const
@@ -560,13 +576,9 @@ void ParticipantRuntime::cancel_controller_hold() noexcept
     }
     stop_cv_.notify_all();
     notify_stop_observer();
-    if (!has_failed() && !failed_before_start_.load(std::memory_order_acquire)
-        && !is_terminal_or_stopping(lifecycle_->State()))
+    if (!has_failed() && !failed_before_start_.load(std::memory_order_acquire))
     {
-        const std::lock_guard lock(communication_ready_mutex_);
-        controller_hold_released_ = true;
-        caller_async_completed_ = true;
-        static_cast<void>(complete_communication_ready_locked());
+        static_cast<void>(force_release_controller_hold());
     }
 }
 
@@ -609,6 +621,8 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
         resync_peers();
     }
 
+    constexpr auto kResyncInterval = std::chrono::milliseconds(200);
+    auto lastResync = std::chrono::steady_clock::now();
     const auto deadline = timeout == kNoStartLimit ? std::chrono::steady_clock::time_point::max()
                                                    : std::chrono::steady_clock::now() + timeout;
     while (true)
@@ -722,7 +736,7 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
         const auto waitUntil = (give_up || (startingEntered && current == orch::ParticipantState::ReadyToRun))
                                    ? std::min(deadline, now + std::chrono::milliseconds(5))
                                : waiting_for_controller
-                                   ? std::min(deadline, now + std::chrono::milliseconds(200))
+                                   ? std::min(deadline, now + kResyncInterval)
                                    : std::min(deadline, now + std::chrono::seconds(1));
         bool woken = false;
         {
@@ -733,7 +747,12 @@ void ParticipantRuntime::start(std::chrono::milliseconds timeout, const std::fun
         }
         if (!woken && waiting_for_controller && !controller_hold_released())
         {
-            resync_peers();
+            const auto afterWait = std::chrono::steady_clock::now();
+            if (afterWait - lastResync >= kResyncInterval)
+            {
+                resync_peers();
+                lastResync = std::chrono::steady_clock::now();
+            }
         }
     }
 }
@@ -818,14 +837,7 @@ void ParticipantRuntime::stop(std::string_view reason) noexcept
     if (options_.wait_for_controller_ready && pre_running_without_stop())
     {
         pre_start_aborted_.store(true, std::memory_order_release);
-        const std::lock_guard lock(communication_ready_mutex_);
-        if (!is_terminal_or_stopping(lifecycle_->State()))
-        {
-            controller_hold_released_ = true;
-            caller_async_completed_ = true;
-            static_cast<void>(complete_communication_ready_locked());
-        }
-        controller_hold_completing = communication_ready_state_ == CommunicationReady::Completed;
+        controller_hold_completing = force_release_controller_hold();
     }
     if (pre_running_without_stop() && !communication_ready_ && !controller_hold_completing)
     {
@@ -1264,6 +1276,8 @@ bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nano
     {
         deliver_stop(false); // a stop requested before Running: this step is the first chance
     }
+    bool step_ok = true;
+    bool wake_after_step = false;
     {
         const std::lock_guard gate(step_gate_);
         // Only this thread writes step_error_, so reading it here needs no lock.
@@ -1302,10 +1316,22 @@ bool ParticipantRuntime::on_step(std::chrono::nanoseconds now, std::chrono::nano
             }
             if (!ok)
             {
-                return true;
+                step_ok = false;
+                wake_after_step = true;
             }
-            steps_completed_.fetch_add(1, std::memory_order_acq_rel);
+            else
+            {
+                wake_after_step = (steps_completed_.fetch_add(1, std::memory_order_acq_rel) == 0);
+            }
         }
+    }
+    if (wake_after_step)
+    {
+        wake_waiters();
+    }
+    if (!step_ok)
+    {
+        return true;
     }
     if (pacer_)
     {

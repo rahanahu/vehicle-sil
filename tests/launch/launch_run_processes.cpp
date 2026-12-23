@@ -40,6 +40,15 @@ const std::string kStop =
     "SIGTERM";
 #endif
 
+std::int64_t json_int(const std::string& json, const std::string& key)
+{
+    const std::string head = "\"" + key + "\": ";
+    const auto at = json.find(head);
+    require(at != std::string::npos, "no " + key + " in:\n" + json);
+    const auto from = at + head.size();
+    return std::stoll(json.substr(from, json.find_first_of(",\n", from) - from));
+}
+
 /// The copies in docs/howto/*.md: the block after each line "<!-- vehicle_sil_launch {command} ... -->"
 /// there is the block after the same line in a document directly in `docs` (which this test compares
 /// with the output).
@@ -697,7 +706,8 @@ void ended_early(const Options& o)
                     contains(jsonOut, "\"code\": \"participant-failed\"") &&
                     contains(jsonOut, "\"participant\": \"Engine\"") &&
                     contains(jsonOut, "\"exit_code\": 130") &&
-                    !contains(jsonOut, "ended-before-stop-at"),
+                    !contains(jsonOut, "ended-before-stop-at") &&
+                    json_int(jsonOut, "sim_ms") < 1000000000000LL,
                 "FreeRun --json ended_early:\n" + jsonOut);
     }
 
@@ -1627,7 +1637,9 @@ void autonomous_batch_failures(const Options& o)
         const long bPid = read_pid((dir / "B.pid").string(), 30s);
         write_file(dir / "B.trigger", "go\n");
         require(wait_gone(bPid, 30s), "B process exited before Stop (" + mode + ")");
-        live.write("{\"command\":\"stop\",\"id\":1}\n");
+        // RunWatch wakes immediately on required-ECU departure, so serve --once may already have
+        // aborted and closed stdin before Stop is written; either way the run must fail naming B.
+        static_cast<void>(live.try_write("{\"command\":\"stop\",\"id\":1}\n"));
         const auto [status, lines] = live.finish();
         require(status && status->code == 1, "departure before Stop cannot pass (" + mode + ")");
         const std::string& result = lines.back();
@@ -1692,11 +1704,12 @@ void autonomous_batch_failures(const Options& o)
 
     // 6. Unresponsive B (hang-after-end) gets did-not-end only after waiting full stop_timeout_ms.
     {
+        const std::string stop_ms = std::to_string(scaled_timeout(400ms).count());
         const fs::path dir = scenario_dir(
             o,
             "vehicle_sil_simulation: 3\n"
             "# run-option --stop-at-ms 50\n"
-            "# run-option --participant-stop-timeout-ms 400\n"
+            "# run-option --participant-stop-timeout-ms " + stop_ms + "\n"
             "networks: []\n"
             "participants:\n"
             "  - name: A\n"
@@ -1712,5 +1725,37 @@ void autonomous_batch_failures(const Options& o)
                     !contains(res.standard_output, "\"participant\": \"A\",\n      \"network\": null,\n      \"message\": \"participant 'A': it was still running"),
                 "only unresponsive B gets did-not-end:\n" + res.standard_output);
         require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "unresponsive B reaped");
+    }
+
+    // 7. Early required-ECU departure before stop_at_ms at --speed max must freeze virtual time
+    //    near departure and never race past stop_at_ms (preserving the timing.sim_ms < stop_at_ms contract).
+    for (const std::string mode : {"abrupt0_early", "voluntary_early"})
+    {
+        const std::string bBeh =
+            mode == "abrupt0_early" ? "step-ms 10 pid exit-at-ms 50 0" : "step-ms 10 pid clean-stop-at-ms 50";
+        const fs::path dir = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 3\n"
+            "# run-option --stop-at-ms 1000\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: A\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: B\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"A", "step-ms 5 pid"}, {"B", bBeh}});
+        fs::remove(dir / "A.pid");
+        fs::remove(dir / "B.pid");
+        const Captured res = launch(o, {"run", "--json", "sim.yaml"}, dir);
+        expect_code(res, 1, "early departure before stop_at_ms=1000 fails (" + mode + ")");
+        const std::int64_t reached = json_int(res.standard_output, "sim_ms");
+        require(contains(res.standard_output, "\"result\": \"failed\"") &&
+                    contains(res.standard_output, "\"simulation\": \"aborted\"") &&
+                    contains(res.standard_output, "\"code\": \"participant-failed\"") &&
+                    contains(res.standard_output, "\"participant\": \"B\"") &&
+                    reached < 1000,
+                "early departure must abort with timing.sim_ms < 1000 (" + mode + ", got " +
+                    std::to_string(reached) + " ms):\n" + res.standard_output);
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped (" + mode + ")");
     }
 }

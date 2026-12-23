@@ -464,7 +464,7 @@ public:
         require(seen && count >= n, std::to_string(n) + " events with " + parts.front() + " did not come:\n" + text_locked());
     }
 
-    void write(const std::string& text)
+    bool try_write(const std::string& text)
     {
         std::string to_send = text;
         if (serve_once_ && contains(to_send, "\"command\":\"stop\"") && !contains(to_send, "\"force\""))
@@ -475,7 +475,12 @@ public:
                 to_send.replace(pos, 16, "\"command\":\"stop\",\"force\":true");
             }
         }
-        require(process_->write_input(to_send), "cannot write to the launcher");
+        return process_->write_input(to_send);
+    }
+
+    void write(const std::string& text)
+    {
+        require(try_write(text), "cannot write to the launcher");
     }
 
     /// Waits until its standard error makes `done` true, or it has ended (up to 120 s, scaled); returns

@@ -68,6 +68,7 @@ struct SimulationController::Gate
     std::condition_variable cv;    ///< wait_until_paused()
     detail::DeadlineWaiter waiter; ///< the thread (run_gate())
     detail::TimeGate model;
+    bool failed_hold = false; ///< holds virtual time after an autonomous required peer failed until abort/stop
     bool quit = false;
     std::thread thread; ///< completes held steps (run_gate())
     std::mutex observer_mutex;
@@ -238,15 +239,23 @@ SimulationController::Gate& SimulationController::gate() const
 
 bool SimulationController::hold_step(SimTime now, SimDuration step)
 {
+    const bool failed_hold = options_.autonomous_participants && failed_participant().has_value();
     auto& g = *gate_;
     bool hold = false;
     bool notify_observer = false;
     {
         const std::lock_guard lock(g.mutex);
         hold = g.model.begin_step(now, step, Gate::Wall::now());
+        if (failed_hold && !g.model.ended())
+        {
+            // In autonomous-participants mode, a departed required peer no longer stalls SIL Kit
+            // virtual time: freeze the gate at the failure point until abort()/stop() ends it.
+            g.failed_hold = true;
+            hold = true;
+        }
         // Defer observer wakeup on a scenario-guarded step (now > 0) until the guard owner
         // finishes ticking/flushing the step and advances guard_from().
-        notify_observer = g.model.settled_paused();
+        notify_observer = !g.failed_hold && g.model.settled_paused();
     }
     if (hold)
     {
@@ -262,7 +271,7 @@ void SimulationController::run_gate()
     std::unique_lock lock(g.mutex);
     while (!g.quit)
     {
-        const auto at = g.model.release_at();
+        const auto at = g.failed_hold ? std::nullopt : g.model.release_at();
         if (!at)
         {
             g.waiter.wait(lock);

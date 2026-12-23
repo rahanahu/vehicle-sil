@@ -362,9 +362,6 @@ public:
     /// VirtualTimeOptions::end are not counted).
     [[nodiscard]] std::uint64_t steps_completed() const noexcept { return steps_completed_.load(std::memory_order_acquire); }
 
-    /// true once the first virtual-time step has entered on_step(). Thread safe.
-    [[nodiscard]] bool step_entered() const noexcept { return step_entered_.load(std::memory_order_acquire); }
-
     /// true if SIL Kit delivered ParticipantState::Aborting to this participant. Thread safe.
     [[nodiscard]] bool was_aborted() const noexcept { return aborted_.load(std::memory_order_acquire); }
 
@@ -479,6 +476,9 @@ private:
     /// Completes an open initial-batch CommunicationReady hold once (or marks it released so it
     /// completes once CommunicationReady opens). Returns true if transitioned Open -> Completed.
     bool release_controller_hold() noexcept;
+    /// Forces release of both the controller hold and any caller async CommunicationReady gate
+    /// when aborting/stopping before Running. Returns true if CommunicationReady is Completed.
+    bool force_release_controller_hold() noexcept;
     /// Disables steps, requests immediate stop upon Running, and releases any pending initial-batch
     /// CommunicationReady hold after a pre-start cancellation or timeout.
     void cancel_controller_hold() noexcept;

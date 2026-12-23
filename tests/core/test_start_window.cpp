@@ -786,3 +786,38 @@ TEST_CASE(autonomous_batch_start_does_not_release_survivor_when_peer_leaves_duri
     controller.stop("cleanup");
     CHECK_EQ(steps_a.load(), 0);
 }
+
+TEST_CASE(autonomous_batch_start_async_communication_ready_give_up_before_open_shuts_down_cleanly)
+{
+    // Regression for pre-registered async CommunicationReady + wait_for_controller_ready when
+    // start() gives up before CommunicationReady opens: stop() must complete CommunicationReady
+    // immediately (without invoking the caller async handler on a cancelled start or stalling
+    // 500 ms stuck in CommunicationInitialized) and reach Shutdown with 0 steps executed.
+    const InProcessRegistry registry;
+    int cancelled_before_open = 0;
+    for (int round = 0; round < 5; ++round)
+    {
+        ParticipantRuntime r(autonomous_batch_options("AsyncCancel_" + std::to_string(round), registry.uri, 10ms));
+        std::atomic<bool> opened{false};
+        std::atomic<int> steps{0};
+        r.set_communication_ready_handler_async([&] {
+            opened.store(true);
+            static_cast<void>(r.complete_communication_ready());
+        });
+        r.set_step_handler([&](SimTime, SimDuration) { ++steps; });
+
+        CHECK(throws<std::runtime_error>([&] {
+            r.start(scaled_timeout(5s), [] { return std::string("immediate give up"); });
+        }));
+        r.stop("after give up");
+
+        CHECK_EQ(steps.load(), 0);
+        CHECK(r.state() == orch::ParticipantState::Shutdown);
+        CHECK(r.wait_until_finished(scaled_timeout(5s)) == std::optional(orch::ParticipantState::Shutdown));
+        if (!opened.load())
+        {
+            ++cancelled_before_open;
+        }
+    }
+    CHECK(cancelled_before_open >= 1);
+}

@@ -66,11 +66,6 @@
 //   step-variables          declares outputs "first_step_ms", "last_step_ms", and "step_count",
 //                           updated on every ECU step (independent of 10 ms periodic ticks)
 //   wait-file-before-connect <file>  before connecting to SIL Kit (not for --describe), waits until <file> exists
-//   exit-before-connect <code>       before connecting to SIL Kit (not for --describe), exits at once with <code>
-//   signal-file-before-start <file>  after connecting to SIL Kit and before StartLifecycle (not for --describe),
-//                                    atomically writes "ready\n" to <file>
-//   wait-file-before-start <file>    after connecting to SIL Kit and before StartLifecycle (not for --describe),
-//                                    waits until <file> exists
 //   exit-before-start <code>         after connecting to SIL Kit and before StartLifecycle (not for --describe),
 //                                    exits at once with <code>
 //   exit-on-file <file> <code>       after step 0, watches for <file> and calls std::_Exit(<code>) once it exists
@@ -465,19 +460,6 @@ public:
                 std::string ignored;
                 in >> ignored;
             }
-            else if (word == "exit-before-connect")
-            {
-                int ignored = 0;
-                in >> ignored;
-            }
-            else if (word == "signal-file-before-start")
-            {
-                in >> signal_before_start_;
-            }
-            else if (word == "wait-file-before-start")
-            {
-                in >> wait_before_start_;
-            }
             else if (word == "exit-before-start")
             {
                 int code = 0;
@@ -513,20 +495,9 @@ public:
                 ++step_count_;
             });
         }
-        if (for_run)
+        if (for_run && exit_before_start_)
         {
-            if (!signal_before_start_.empty())
-            {
-                vehicle_sil::test::write_text_atomic(signal_before_start_, "ready\n");
-            }
-            if (!wait_before_start_.empty())
-            {
-                static_cast<void>(wait_for_file(wait_before_start_));
-            }
-            if (exit_before_start_)
-            {
-                std::_Exit(*exit_before_start_);
-            }
+            std::_Exit(*exit_before_start_);
         }
         if (parallel_vars_ && log_writes_)
         {
@@ -762,8 +733,6 @@ private:
     std::int64_t first_step_ms_ = -1;
     std::int64_t last_step_ms_ = -1;
     std::int64_t step_count_ = 0;
-    std::string signal_before_start_;
-    std::string wait_before_start_;
     std::optional<int> exit_before_start_;
     std::string exit_on_file_;
     int exit_on_file_code_ = 0;
@@ -865,7 +834,6 @@ int main(int argc, char** argv)
         }
     }
     std::string wait_before_connect;
-    std::optional<int> exit_before_connect;
     if (std::ifstream behaviour(name + ".behaviour"); behaviour)
     {
         for (std::string word; behaviour >> word;)
@@ -878,24 +846,11 @@ int main(int argc, char** argv)
             {
                 behaviour >> wait_before_connect;
             }
-            else if (word == "exit-before-connect")
-            {
-                int code = 0;
-                behaviour >> code;
-                exit_before_connect = code;
-            }
         }
     }
-    if (!describe)
+    if (!describe && !wait_before_connect.empty())
     {
-        if (!wait_before_connect.empty())
-        {
-            static_cast<void>(wait_for_file(wait_before_connect));
-        }
-        if (exit_before_connect)
-        {
-            std::_Exit(*exit_before_connect);
-        }
+        static_cast<void>(wait_for_file(wait_before_connect));
     }
     if (std::ifstream old("test-ecu-old"); old)
     {
