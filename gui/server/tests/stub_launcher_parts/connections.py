@@ -22,9 +22,15 @@ def handle_connections(argv: list[str]) -> int:
                 {"name": "ETH_EXT", "kind": "ethernet", "backend": "packet",
                  "list": {"targets": [{
                      "value": v, "label": v,
-                     "detail": "up, connected; Fake Ethernet adapter",
+                     "detail": (
+                         "up, connected; Fake Ethernet adapter; in use by a vehicle-sil bridge (process 4321)"
+                         if v == "fake1"
+                         else "up, connected; Fake Ethernet adapter"
+                     ),
                      "usable": True, "reason": None,
-                     "in_use": False, "in_use_by": [], "in_use_count": 0,
+                     "in_use": v == "fake1",
+                     "in_use_by": [4321] if v == "fake1" else [],
+                     "in_use_count": 1 if v == "fake1" else 0,
                  } for v in usable]}},
                 {"name": "ETH_EXT", "kind": "ethernet", "backend": "tap",
                  "list": {"targets": [{

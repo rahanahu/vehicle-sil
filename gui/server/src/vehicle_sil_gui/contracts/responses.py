@@ -227,7 +227,7 @@ class ConnectionTarget(OpenContractModel):
     usable: StrictBool
     reason: StrictStr | None = None
     in_use: StrictBool | None = None
-    in_use_by: list[StrictStr] | None = None
+    in_use_by: list[StrictInt] | None = None
     in_use_count: NonNegInt | None = None
 
 

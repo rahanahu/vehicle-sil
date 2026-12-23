@@ -15,6 +15,9 @@ if(VEHICLE_SIL_J1939_CODEGEN_PYTHON)
   add_test(NAME scripts.run_gui
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_run_gui.py)
   set_tests_properties(scripts.run_gui PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
+  add_test(NAME scripts.doctor
+           COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_doctor.py)
+  set_tests_properties(scripts.doctor PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})
   add_test(NAME scripts.job_summary
            COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_job_summary.py)
   set_tests_properties(scripts.job_summary PROPERTIES LABELS unit TIMEOUT ${_scripts_timeout})

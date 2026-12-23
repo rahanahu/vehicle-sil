@@ -606,6 +606,66 @@ class VerifyGuiFilteringTest(unittest.TestCase):
             os.utime(mc_lib, (1_700_000_100, 1_700_000_100))
             self.assertEqual(verify_gui_mod.can_log_c_build_commands("/fake/cmake"), [])
 
+    def test_can_log_c_build_commands_windows_ninja_mingw_and_linux_default(self) -> None:
+        fake_root = self.dir / "repo-can-log"
+        can_log_src = fake_root / "libs" / "can_log" / "CMakeLists.txt"
+        can_log_src.parent.mkdir(parents=True)
+        can_log_src.write_text("# cmake\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(verify_gui_mod, "ROOT", fake_root),
+            mock.patch.object(verify_gui_mod.os, "name", "nt"),
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            cmds_default = verify_gui_mod.can_log_c_build_commands("/fake/cmake")
+            self.assertEqual(len(cmds_default), 2)
+            self.assertEqual(
+                cmds_default[0],
+                [
+                    "/fake/cmake",
+                    "-S", str(fake_root / "libs" / "can_log"),
+                    "-B", str(fake_root / "build" / "can-log-c"),
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-G", "Ninja",
+                    "-DCMAKE_CXX_COMPILER=g++",
+                    "-DVEHICLE_SIL_STATIC=ON",
+                ],
+            )
+            self.assertEqual(
+                cmds_default[1],
+                ["/fake/cmake", "--build", str(fake_root / "build" / "can-log-c"), "--config", "Release", "--parallel"],
+            )
+
+        with (
+            mock.patch.object(verify_gui_mod, "ROOT", fake_root),
+            mock.patch.object(verify_gui_mod.os, "name", "nt"),
+            mock.patch.dict(os.environ, {"CXX": "x86_64-w64-mingw32-g++"}, clear=True),
+        ):
+            cmds_cxx = verify_gui_mod.can_log_c_build_commands("/fake/cmake")
+            self.assertIn("-DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++", cmds_cxx[0])
+            self.assertIn("-G", cmds_cxx[0])
+            self.assertIn("Ninja", cmds_cxx[0])
+            self.assertIn("-DVEHICLE_SIL_STATIC=ON", cmds_cxx[0])
+
+        with (
+            mock.patch.object(verify_gui_mod, "ROOT", fake_root),
+            mock.patch.object(verify_gui_mod.os, "name", "posix"),
+            mock.patch.object(verify_gui_mod.sys, "platform", "linux"),
+            mock.patch.dict(os.environ, {"CXX": "g++"}, clear=True),
+        ):
+            cmds_linux = verify_gui_mod.can_log_c_build_commands("/fake/cmake")
+            self.assertEqual(
+                cmds_linux[0],
+                [
+                    "/fake/cmake",
+                    "-S", str(fake_root / "libs" / "can_log"),
+                    "-B", str(fake_root / "build" / "can-log-c"),
+                    "-DCMAKE_BUILD_TYPE=Release",
+                ],
+            )
+            self.assertNotIn("-G", cmds_linux[0])
+            self.assertNotIn("-DVEHICLE_SIL_STATIC=ON", cmds_linux[0])
+
     def test_launcher_control_probing_rejects_non_control_and_broken_launchers(self) -> None:
         # Accepts a launcher that advertises control-server and initial-control-v1.
         ok_proc = subprocess.CompletedProcess(

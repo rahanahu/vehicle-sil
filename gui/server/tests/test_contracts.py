@@ -514,6 +514,35 @@ def test_write_response_operation_record_contract_and_openapi_schema() -> None:
     assert op_prop == {"$ref": "#/components/schemas/OperationRecord"}
 
 
+def test_connection_target_in_use_by_integer_pids_and_openapi_schema() -> None:
+    """ConnectionTarget.in_use_by accepts integer PID lists matching bridge responses and rejects strings/bools."""
+    target = C.ConnectionTarget.model_validate({
+        "value": "eth0",
+        "label": "eth0",
+        "detail": "up, connected; in use by a vehicle-sil bridge (process 4321)",
+        "usable": True,
+        "reason": None,
+        "in_use": True,
+        "in_use_by": [4321, 9001],
+        "in_use_count": 2,
+    })
+    assert target.in_use_by == [4321, 9001]
+    assert C.ConnectionTarget.model_validate({"value": "eth0", "usable": True, "in_use_by": []}).in_use_by == []
+    assert C.ConnectionTarget.model_validate({"value": "eth0", "usable": True, "in_use_by": None}).in_use_by is None
+    assert C.ConnectionTarget.model_validate({"value": "eth0", "usable": True}).in_use_by is None
+
+    for bad_in_use_by in (["4321"], [True], [False], [4321.5], 4321, "4321"):
+        with pytest.raises(ValidationError):
+            C.ConnectionTarget.model_validate({"value": "eth0", "usable": True, "in_use_by": bad_in_use_by})
+
+    from vehicle_sil_gui.openapi import build_openapi_document
+    doc = build_openapi_document()
+    prop = doc["components"]["schemas"]["ConnectionTarget"]["properties"]["in_use_by"]
+    array_branches = [b for b in prop.get("anyOf", [prop]) if b.get("type") == "array"]
+    assert len(array_branches) == 1, prop
+    assert array_branches[0]["items"] == {"type": "integer"}, prop
+
+
 # ------------------------------------------------------------ In-memory contract round-trip & ErrorCode catalog
 
 
@@ -610,8 +639,19 @@ def test_in_memory_protocol_fixtures_round_trip_typed_models() -> None:
         ("POST", "/api/describe"): {"file": "simulation.yaml", "variant": None, "exit_code": 0, "check": check_payload},
         ("POST", "/api/connections"): {
             "file": "connect.yaml", "network": "ETH_EXT", "exit_code": 0,
-            "connections": {"vehicle_sil_connections": 1, "vehicle_sil": "0.1.0", "file": "connect.yaml",
-                            "result": "listed", "networks": []},
+            "connections": {
+                "vehicle_sil_connections": 1, "vehicle_sil": "0.1.0", "file": "connect.yaml",
+                "result": "listed",
+                "networks": [{
+                    "name": "ETH_EXT", "kind": "ethernet", "backend": "packet",
+                    "list": {"targets": [{
+                        "value": "fake1", "label": "fake1",
+                        "detail": "up, connected; in use by a vehicle-sil bridge (process 4321)",
+                        "usable": True, "reason": None,
+                        "in_use": True, "in_use_by": [4321], "in_use_count": 1,
+                    }]},
+                }],
+            },
         },
         ("POST", "/api/prepare"): {"instance": "0123456789abcdef"},
         ("POST", "/api/run"): {"instance": "0123456789abcdef", "run_id": "1"},

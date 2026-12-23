@@ -14,6 +14,7 @@ needs no C++ build:
   schema   tests/schema/test_schemas.py: the JSON Schemas of schema/ against the examples and the documents (the
            part that needs no launcher; CTest runs all of it, as schema.files_and_launcher)
   scripts  scripts/*.py --help, tests/scripts/test_run_gui.py (scripts/run-gui.py),
+           tests/scripts/test_doctor.py (scripts/doctor.py),
            tests/scripts/test_job_summary.py (scripts/job_summary.py), tests/scripts/test_check_docs.py
            (scripts/check-docs.py), tests/scripts/test_check_commits.py (scripts/check-commits.py),
            tests/scripts/test_ci_workflow.py (.github/workflows/ci.yml), tests/scripts/test_verify.py
@@ -267,6 +268,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
     def scripts(s: Step) -> bool:
         return all([s.run([python, p, "--help"]) for p in files if is_cli_script(p)] +
                    [s.run([python, "tests/scripts/test_run_gui.py"]),
+                    s.run([python, "tests/scripts/test_doctor.py"]),
                     s.run([python, "tests/scripts/test_job_summary.py"]),
                     s.run([python, "tests/scripts/test_check_docs.py"]),
                     s.run([python, "tests/scripts/test_check_commits.py"]),

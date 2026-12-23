@@ -139,6 +139,37 @@ def _external_registry_uri_error(uri: str) -> str | None:
     return None
 
 
+def _windows_ntstatus(returncode: int) -> int | None:
+    """Return the unsigned 32-bit NTSTATUS value when `returncode` is in 0x80000000..0xFFFFFFFF (signed or unsigned)."""
+    if 0x80000000 <= returncode <= 0xFFFFFFFF:
+        return returncode
+    if -0x80000000 <= returncode < 0:
+        return returncode & 0xFFFFFFFF
+    return None
+
+
+def _format_probe_exit(returncode: int, *, windows: bool | None = None) -> str:
+    """Format a non-zero `<launcher> version --json` exit code with actionable Windows DLL diagnostics."""
+    is_windows = WINDOWS if windows is None else windows
+    if is_windows:
+        u32 = _windows_ntstatus(returncode)
+        if u32 == 0xC0000135:
+            return (
+                f"'version --json' failed (exit 0x{u32:08X} / {returncode}: STATUS_DLL_NOT_FOUND - "
+                "a required DLL could not be loaded; check DLLs next to the executable, your PATH, "
+                "inspect dependencies with `ldd` in MSYS2 UCRT64, or rebuild)"
+            )
+        if u32 == 0xC0000139:
+            return (
+                f"'version --json' failed (exit 0x{u32:08X} / {returncode}: STATUS_ENTRYPOINT_NOT_FOUND - "
+                "an incompatible or stale DLL was loaded; check DLLs next to the executable, your PATH, "
+                "inspect dependencies with `ldd` in MSYS2 UCRT64, or rebuild)"
+            )
+        if u32 is not None:
+            return f"'version --json' failed (exit 0x{u32:08X} / {returncode})"
+    return f"'version --json' failed (exit {returncode})"
+
+
 def probe_launcher(launcher: Path) -> ProbeResult:
     """Run `<launcher> version --json` and check full GUI compatibility.
 
@@ -152,7 +183,7 @@ def probe_launcher(launcher: Path) -> ProbeResult:
     except subprocess.TimeoutExpired:
         return None, "'version --json' timed out"
     if proc.returncode != 0:
-        return None, f"'version --json' failed (exit {proc.returncode})"
+        return None, _format_probe_exit(proc.returncode)
     try:
         payload = json.loads(proc.stdout)
     except (ValueError, RecursionError):
