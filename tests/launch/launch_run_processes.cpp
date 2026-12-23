@@ -1448,23 +1448,33 @@ void autonomous_batch_start(const Options& o)
         }
     }
 
-    // 2. Sequential 3-run `serve` series on one `serve` process with `--control 127.0.0.1:0`:
+    // 2. Sequential multi-run `serve` series on one `serve` process (with `--control 127.0.0.1:0`
+    //    when built with the control server):
     //    Run 1: A in CommunicationReady, B unconnected -> Stop cancels mid-prep (0 steps, cleanly reaped).
-    //    Run 2: Pre-start hold (--control --start-paused) -> Stop executes step 0 exactly once for A & B
-    //           (contrasted with paused-after-0ms Stop doing 0 extra steps).
+    //    Run 2 (control-server builds): Pre-start hold (--control --start-paused) -> Stop executes
+    //           step 0 exactly once for A & B (contrasted with paused-after-0ms Stop below).
     //    Run 3: Normal bounded Run succeeds (passed, both exited 0).
     {
         const fs::path dir = scenario_dir(
             o, twoSimYaml,
             {{"A", "step-ms 5 sample-ms 5 step-variables pid"},
              {"B", "step-ms 10 sample-ms 10 step-variables pid wait-file-before-connect B.series_go"}});
+        const bool hasControlServer =
+            contains(launch(o, {"version", "--json"}, dir).standard_output, "\"control-server\"");
         write_file(dir / "r_prep.json", R"({"vehicle_sil_run_request": 1})");
         write_file(dir / "r_hold.json",
                    R"({"vehicle_sil_run_request": 1, "start_paused": true, "samples": "every_step", )"
                    R"("record": ["A.step_count", "B.step_count"]})");
         write_file(dir / "r_norm.json", R"({"vehicle_sil_run_request": 1, "stop_at_ms": 50})");
 
-        Live live(Live::Raw{}, o, dir, {"serve", "--control", "127.0.0.1:0", "sim.yaml"});
+        std::vector<std::string> serveArgs = {"serve"};
+        if (hasControlServer)
+        {
+            serveArgs.emplace_back("--control");
+            serveArgs.emplace_back("127.0.0.1:0");
+        }
+        serveArgs.emplace_back("sim.yaml");
+        Live live(Live::Raw{}, o, dir, serveArgs);
         live.wait_for({"\"event\":\"hello\""});
 
         // Run 1: Mid-prep cancel (A joined, B still blocked before connect).
@@ -1483,28 +1493,31 @@ void autonomous_batch_start(const Options& o)
                 "Run 1 cancelled before start:\n" + res1);
         require(!fs::exists(dir / "A.pid") && !fs::exists(dir / "B.pid"), "Run 1 executed 0 steps");
 
-        // Run 2: Pre-start hold (--control --start-paused) -> Stop runs step 0 once for both A and B.
         write_file(dir / "B.series_go", "go\n");
-        live.write("{\"command\":\"run\",\"id\":3,\"request\":\"r_hold.json\",\"timeline\":\"tl_hold.json\"}\n");
-        const std::string run2Start = live.wait_for({"\"event\":\"run_start\"", "\"id\":3"});
-        const std::string run2Id = value_of(run2Start, "run");
-        require(!run2Id.empty(), "Run 2 id present:\n" + run2Start);
-        live.wait_for({"\"run\":\"" + run2Id + "\"", "standing still before the first step"});
-        require(!fs::exists(dir / "A.pid") && !fs::exists(dir / "B.pid"), "0 steps while held before start");
-        live.write("{\"command\":\"stop\",\"id\":4,\"run\":\"" + run2Id + "\"}\n");
-        const std::string res2 = live.wait_for({"\"event\":\"result\"", "\"run\":\"" + run2Id + "\""});
-        require(contains(res2, "\"result\":\"stopped\"") && contains(res2, "\"simulation\":\"interrupted\""),
-                "Run 2 stopped cleanly from pre-start hold:\n" + res2);
-        require(fs::exists(dir / "A.pid") && fs::exists(dir / "B.pid"), "Run 2 executed step 0 once for A and B");
-        const std::string tlHold = read_file_text(dir / "tl_hold.json");
-        const std::string holdA = timeline_series(tlHold, "A.step_count");
-        const std::string holdB = timeline_series(tlHold, "B.step_count");
-        require(contains(holdA, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
-                    contains(holdA, "[0, 1]") &&
-                    contains(holdB, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
-                    contains(holdB, "[0, 1]"),
-                "Pre-start hold Stop executes exactly one 0 ms step per ECU:\n" + tlHold);
-        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "Run 2 children reaped");
+        if (hasControlServer)
+        {
+            // Run 2: Pre-start hold (--control --start-paused) -> Stop runs step 0 once for both A and B.
+            live.write("{\"command\":\"run\",\"id\":3,\"request\":\"r_hold.json\",\"timeline\":\"tl_hold.json\"}\n");
+            const std::string run2Start = live.wait_for({"\"event\":\"run_start\"", "\"id\":3"});
+            const std::string run2Id = value_of(run2Start, "run");
+            require(!run2Id.empty(), "Run 2 id present:\n" + run2Start);
+            live.wait_for({"\"run\":\"" + run2Id + "\"", "standing still before the first step"});
+            require(!fs::exists(dir / "A.pid") && !fs::exists(dir / "B.pid"), "0 steps while held before start");
+            live.write("{\"command\":\"stop\",\"id\":4,\"run\":\"" + run2Id + "\"}\n");
+            const std::string res2 = live.wait_for({"\"event\":\"result\"", "\"run\":\"" + run2Id + "\""});
+            require(contains(res2, "\"result\":\"stopped\"") && contains(res2, "\"simulation\":\"interrupted\""),
+                    "Run 2 stopped cleanly from pre-start hold:\n" + res2);
+            require(fs::exists(dir / "A.pid") && fs::exists(dir / "B.pid"), "Run 2 executed step 0 once for A and B");
+            const std::string tlHold = read_file_text(dir / "tl_hold.json");
+            const std::string holdA = timeline_series(tlHold, "A.step_count");
+            const std::string holdB = timeline_series(tlHold, "B.step_count");
+            require(contains(holdA, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
+                        contains(holdA, "[0, 1]") &&
+                        contains(holdB, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
+                        contains(holdB, "[0, 1]"),
+                    "Pre-start hold Stop executes exactly one 0 ms step per ECU:\n" + tlHold);
+            require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "Run 2 children reaped");
+        }
 
         // Run 3: Normal Run passes on the same serve process.
         live.write("{\"command\":\"run\",\"id\":5,\"request\":\"r_norm.json\"}\n");
@@ -1688,18 +1701,23 @@ void autonomous_batch_failures(const Options& o)
         require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped (" + mode + ")");
     }
 
-    // 5. Pre-start hold --timeout-ms expires -> timeout error.
+    // 5. Pre-start hold --timeout-ms expires -> timeout error (requires control-server build).
     {
         const fs::path dir = scenario_dir(o, twoSimYaml, {{"A", "step-ms 5 pid"}, {"B", "step-ms 10 pid"}});
-        fs::remove(dir / "A.pid");
-        fs::remove(dir / "B.pid");
-        Live live(o, dir,
-                  {"serve", "--once", "--control", "127.0.0.1:0", "--start-paused", "--timeout-ms", "800", "sim.yaml"});
-        const auto [status, lines] = live.finish();
-        require(status && status->code == 1, "pre-start hold timeout exits 1");
-        require(contains(lines.back(), "\"result\":\"failed\"") && contains(lines.back(), "\"code\":\"timeout\""),
-                "pre-start hold timeout finding:\n" + lines.back());
-        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped after hold timeout");
+        if (contains(launch(o, {"version", "--json"}, dir).standard_output, "\"control-server\""))
+        {
+            fs::remove(dir / "A.pid");
+            fs::remove(dir / "B.pid");
+            const std::string timeout_ms = std::to_string(scaled_timeout(800ms).count());
+            Live live(o, dir,
+                      {"serve", "--once", "--control", "127.0.0.1:0", "--start-paused", "--timeout-ms", timeout_ms,
+                       "sim.yaml"});
+            const auto [status, lines] = live.finish();
+            require(status && status->code == 1, "pre-start hold timeout exits 1");
+            require(contains(lines.back(), "\"result\":\"failed\"") && contains(lines.back(), "\"code\":\"timeout\""),
+                    "pre-start hold timeout finding:\n" + lines.back());
+            require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped after hold timeout");
+        }
     }
 
     // 6. Unresponsive B (hang-after-end) gets did-not-end only after waiting full stop_timeout_ms.
