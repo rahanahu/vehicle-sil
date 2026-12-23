@@ -503,6 +503,12 @@ public:
     /// `value` and `item` or sets neither. The calling thread may also send commands of earlier
     /// operations to the same peers (one sender per peer), so it may wait for AgentLink::send().
     std::uint64_t write(OperationRequest request);
+    /// Same as write(), except each target peer must appear in `expected` with a non-zero
+    /// ConnectionId matching its current live connection under the hub's lock. A missing peer, 0,
+    /// or a mismatched ConnectionId settles that peer's entire target as Invalid (applied_writes 0,
+    /// failed_write empty) without sending to its link, while other target peers proceed normally.
+    /// `expected` is borrowed only for the duration of this call and is never stored.
+    std::uint64_t write_bound(OperationRequest request, const std::map<std::string, ConnectionId>& expected);
     [[nodiscard]] std::optional<OperationResult> operation(std::uint64_t seq) const;
     /// Waits until no target of `seq` is Sent any more, e.g. before resuming a paused simulation.
     /// @returns the operation then (check that every target is Queued or final as wanted), or
@@ -669,6 +675,8 @@ private:
     void disconnect_locked(ConnectionId id, std::shared_ptr<AgentLink>& old_link);
     /// Commands still in the outbox (never handed to the link) become Invalid.
     void drop_outbox(PeerEntry& entry, const std::string& reason);
+    /// Shared implementation of write() (expected == nullptr) and write_bound() (expected != nullptr).
+    std::uint64_t write_impl(OperationRequest request, const std::map<std::string, ConnectionId>* expected);
     /// Sends what the peer's outbox holds, one command at a time, releasing `lock` around send().
     void flush(const std::string& participant, std::unique_lock<std::mutex>& lock);
 
