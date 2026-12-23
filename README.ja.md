@@ -191,7 +191,7 @@ cmake --preset linux             # Windows（MSYS2 UCRT64）: cmake --preset win
 cmake --build --preset linux     # Windows: cmake --build --preset windows
 vehicle_sil_launch check simulation.yaml
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
-vehicle-sil-gui simulation.live.yaml
+vehicle-sil-gui simulation.yaml
 ```
 
 必要なもののバージョンと各ステップの説明は、テンプレートの [README](template/README.ja.md) にあります。バージョンごとの変更は [CHANGELOG.md](CHANGELOG.md) にあります。

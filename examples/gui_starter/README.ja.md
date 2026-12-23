@@ -20,7 +20,7 @@ GUI サーバー（`vehicle-sil-gui`）に配信させる自分の画面です�
 
 | 使うもの | コマンド |
 |---|---|
-| ビルド済みのツール（`tools/current`） | プロジェクトのディレクトリ（`simulation.live.yaml` のある場所）で `export PATH="$PWD/tools/current/bin:$PATH"` を実行し、`cp -r tools/current/gui_starter my-screen` のあと `vehicle-sil-gui --web my-screen simulation.live.yaml` を実行します（コピーせず試すときは `--web tools/current/gui_starter`）。 |
+| ビルド済みのツール（`tools/current`） | プロジェクトのディレクトリ（`simulation.yaml` のある場所）で `export PATH="$PWD/tools/current/bin:$PATH"` を実行し、`cp -r tools/current/gui_starter my-screen` のあと `vehicle-sil-gui --web my-screen simulation.yaml` を実行します（コピーせず試すときは `--web tools/current/gui_starter`）。 |
 | リポジトリ | `/vsil/` 用のライブラリを 1 回ビルドしてから、サーバーを起動します（下のコマンド）。 |
 
 リポジトリでは、ルートで次を実行します。

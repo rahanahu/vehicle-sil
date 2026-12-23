@@ -122,7 +122,7 @@ Every `api/` request has these conditions:
 - Each file in `api/configs` has `path` (relative to the root, separated by `/`), `modified`, `size` and `simulation` (whether it starts with `vehicle_sil_simulation`). The list as a whole has `truncated`.
 - `check` in the `api/check` response is the result of `check --json` as is. The response is 200 even if the check fails.
 - For `api/write`, see "ECU variables" below; for `api/runs/<run_id>/can/exports`, "Saved CAN log ASC export (`api/runs/<run_id>/can/exports`)"; for `api/can-monitor`, "Standalone external CAN monitor (`api/can-monitor`)"; for `api/can-codecs*`, "Runtime CAN/J1939 signal codecs (`api/can-codecs*`)"; for `api/scenarios` and `scenario`, "Scenarios"; for `api/recording`, "Recording actions (`api/recording`)"; for `api/timeline`, "Timeline of a scenario run (`api/timeline`)"; for `api/dashboard`, "Dashboard files". The `file` of `api/dashboard` goes through the same checks as for `api/check` (`invalid-path`, `outside-root`, `not-a-configuration`, `file-not-found`).
-- Once the server has begun to shut down, `api/prepare`, `api/run`, `api/check`, `api/describe`, `POST api/config`, `POST api/scenario`, `api/connections`, `api/time`, `api/write`, and `POST api/can-monitor` return 503 `shutting-down`.
+- Once the server has begun to shut down, `api/prepare`, `api/run`, `api/check`, `api/describe`, `POST api/config`, `POST api/scenario`, `api/connections`, `api/time`, `api/write`, `POST api/runs/<run_id>/step-and-read`, `POST api/runs/<run_id>/can/exports`, `POST api/can-monitor`, and `POST api/can-codecs/*` return 503 `shutting-down`.
 
 ### `disable` and `manual`
 
@@ -1111,6 +1111,7 @@ The canonical HTTP and WebSocket JSON examples referenced in the tables above (i
 | Use the API from TypeScript (connection, reconnection, applying events to the summary, time commands, watching ECU variables, writes and their results) | The client library [gui/client](../client/README.md) |
 | See a minimal client without a screen | [examples/gui_client/run.mjs](../../examples/gui_client/run.mjs) in the repository (plain JavaScript, no dependencies, Node 22 or later) |
 | See targeted time commands (`id` correlation), reconnect (`after_stream_seq`), and `stop-session` without a library | [examples/gui_client/time-and-stop.mjs](../../examples/gui_client/time-and-stop.mjs) in the repository (plain JavaScript, no dependencies, Node 22 or later) |
+| See a minimal client using the library's front door (`connect()`, `status`, `controls`, `run.start()`) | [examples/gui_client/front.mjs](../../examples/gui_client/front.mjs) in the repository (uses the library) |
 | See an example that reads and writes ECU variables | [examples/gui_client/variables.mjs](../../examples/gui_client/variables.mjs) in the repository (uses the library) |
 
 `run.mjs` and `time-and-stop.mjs` are run by `scripts/verify-gui.py` against `stub_launcher.py`. `examples/gui_client/` is not included in the prebuilt tools archive.

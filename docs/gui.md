@@ -60,10 +60,10 @@ Run the commands in the template project's directory (the one that contains `sim
 | | Template project | Repository (after "[Quick start](../README.md#quick-start)" in the README) |
 |---|---|---|
 | Directory to run in | The one that contains `simulation.yaml` | The root of the repository |
-| Command to start | `vehicle-sil-gui simulation.live.yaml` | `scripts/run-gui.py` |
-| Configuration file used | `simulation.live.yaml` | `build/<preset>/examples/ecu_main/simulation.live.yaml` |
+| Command to start | `vehicle-sil-gui simulation.yaml` | `scripts/run-gui.py` |
+| Configuration file used | `simulation.yaml` | `build/<preset>/examples/ecu_main/simulation.live.yaml` |
 
-`simulation.live.yaml` uses the same two ECUs as `simulation.yaml`. The stop time is chosen for each run.
+`examples/ecu_main/simulation.live.yaml` uses the same two ECUs as `simulation.yaml`. The stop time is chosen for each run.
 
 ### Overview
 
@@ -81,7 +81,7 @@ Run the commands in the template project's directory (the one that contains `sim
 ### Step 1: Start the GUI server
 
 ```sh
-vehicle-sil-gui simulation.live.yaml
+vehicle-sil-gui simulation.yaml
 ```
 
 #### Verify the GUI server
@@ -93,7 +93,7 @@ http://127.0.0.1:34457/#token=<token that changes on every start>
 vehicle-sil-gui: open the URL above (it has the token); Ctrl+C stops the server
 ```
 
-The browser shows the Run screen, with `simulation.live.yaml` selected under **Configuration file**. The GUI checks the selected configuration file at once, so the **Check** card shows **✓ Check: Passed (errors: 0, warnings: 0, notes: 0)** and the participants `Engine` and `Dashboard`.
+The browser shows the Run screen, with `simulation.yaml` selected under **Configuration file**. The GUI checks the selected configuration file at once, so the **Check** card shows **✓ Check: Passed (errors: 0, warnings: 0, notes: 0)** and the participants `Engine` and `Dashboard`.
 
 #### Troubleshoot the GUI server
 
@@ -370,7 +370,7 @@ Pass `--external-registry silkit://<loopback-host>:<port>` to `vehicle-sil-gui` 
 
 ```sh
 sil-kit-registry --listen-uri silkit://127.0.0.1:8500 --dashboard-uri http://localhost:8082
-vehicle-sil-gui --external-registry silkit://127.0.0.1:8500 simulation.live.yaml
+vehicle-sil-gui --external-registry silkit://127.0.0.1:8500 simulation.yaml
 # or, from a repository build:
 scripts/run-gui.py --external-registry silkit://127.0.0.1:8500
 ```

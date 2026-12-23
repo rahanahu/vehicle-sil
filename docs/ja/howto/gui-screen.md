@@ -31,7 +31,7 @@ export PATH="$PWD/$TOOLS/bin:$PATH"    # vehicle-sil-gui と vehicle_sil_launch
 |---|---|---|
 | 画面のテンプレート | `$TOOLS/gui_starter/` | `examples/gui_starter/` |
 | ライブラリと部品 | GUI サーバーが画面に配信します（`/vsil/`）。 | `(cd gui/web && npm ci && npm run build:client)` で 1 回ビルドします。GUI サーバーが `build/gui-client/` から配信します。 |
-| 起動するコマンド | `vehicle-sil-gui --web my-screen simulation.live.yaml` | `uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch --web my-screen build/<preset>/examples/ecu_main/simulation.live.yaml` |
+| 起動するコマンド | `vehicle-sil-gui --web my-screen simulation.yaml` | `uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch --web my-screen build/<preset>/examples/ecu_main/simulation.live.yaml` |
 | ランチャーと ECU | `vehicle_sil_launch`、`bin/engine_ecu` | `build/<preset>/tools/launch/vehicle_sil_launch`、`build/<preset>/examples/ecu_main/` の実行ファイル |
 
 ## 全体の流れ
@@ -49,7 +49,7 @@ export PATH="$PWD/$TOOLS/bin:$PATH"    # vehicle-sil-gui と vehicle_sil_launch
 
 ```sh
 cp -r "$TOOLS/gui_starter" my-screen
-vehicle-sil-gui --web my-screen simulation.live.yaml   # ブラウザを開く（開かないときは --no-browser で URL だけ表示）。Ctrl+C で止まる
+vehicle-sil-gui --web my-screen simulation.yaml   # ブラウザを開く（開かないときは --no-browser で URL だけ表示）。Ctrl+C で止まる
 ```
 
 `my-screen/` には、次のファイルができます。
@@ -114,7 +114,7 @@ curl -s "$BASE/" | grep '<title>'
 ここでは、1 つ目の方法で、ECU が宣言した変数（`builtin` が偽のもの）を一覧にします。
 
 ```sh
-vehicle_sil_launch check --json simulation.live.yaml | python3 -c "
+vehicle_sil_launch check --json simulation.yaml | python3 -c "
 import json, sys
 for p in json.load(sys.stdin)['participants']:
     for v in p['variables']:
@@ -203,7 +203,7 @@ Dashboard | dashboard.engine_lost | bool | output |  | no engine speed for more 
 手順 1 のサーバーが動いたままなら、起動し直さず、ブラウザでページを読み込み直します（サーバーはリクエストのたびにファイルを読み直します）。サーバーを起動するには、次を実行します。
 
 ```sh
-vehicle-sil-gui --web my-screen simulation.live.yaml   # ブラウザを開く（開かないときは --no-browser で URL だけ表示）。Ctrl+C で止まる
+vehicle-sil-gui --web my-screen simulation.yaml   # ブラウザを開く（開かないときは --no-browser で URL だけ表示）。Ctrl+C で止まる
 ```
 
 ### 画面で確かめる
@@ -240,7 +240,7 @@ curl -s -o /dev/null -w '%{http_code} %{content_type}\n' "$BASE/vsil/vehicle-sil
 
 # 実行を開始する（あとで stop-session に渡す {instance, run_id} を保存）
 RUN_JSON=$(curl -s -X POST -H @token.header -H "Origin: $BASE" -H 'Content-Type: application/json' \
-  -d '{"file": "simulation.live.yaml", "disable": [], "start_paused": false}' \
+  -d '{"file": "simulation.yaml", "disable": [], "start_paused": false}' \
   "$BASE/api/run")
 echo "$RUN_JSON"
 ```
@@ -419,7 +419,7 @@ watch(client.variable('Engine.engine.speed'), (view) => {
 設定ファイルと一緒に `web/` を配信します。
 
 ```sh
-vehicle-sil-gui --web web simulation.live.yaml
+vehicle-sil-gui --web web simulation.yaml
 ```
 
 モーメンタリ操作（`true -> false`）や `paused` と `running` の状態の扱いは、[gui/client/README.ja.md のレシピ 6](../../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) を参照してください。

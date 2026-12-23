@@ -20,7 +20,7 @@ Pass a copy of this directory (or the starter directory itself) to `vehicle-sil-
 
 | Use | Commands |
 |---|---|
-| Prebuilt tools (`tools/current`) | Run from your project directory (the one with `simulation.live.yaml`): `export PATH="$PWD/tools/current/bin:$PATH"`, then `cp -r tools/current/gui_starter my-screen`, then `vehicle-sil-gui --web my-screen simulation.live.yaml` (or pass `--web tools/current/gui_starter` directly to try it as is). |
+| Prebuilt tools (`tools/current`) | Run from your project directory (the one with `simulation.yaml`): `export PATH="$PWD/tools/current/bin:$PATH"`, then `cp -r tools/current/gui_starter my-screen`, then `vehicle-sil-gui --web my-screen simulation.yaml` (or pass `--web tools/current/gui_starter` directly to try it as is). |
 | Repository | Build the `/vsil/` client bundle once, then start the server (commands below). |
 
 In the repository, run this from the root:
