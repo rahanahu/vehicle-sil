@@ -193,7 +193,7 @@ describe('OutsideChoice', () => {
       target('tap:lo', 'loopback', false),
     ]);
     const select = part('ETH_EXT')!.querySelector('select')!;
-    select.dispatchEvent(new Event('pointerdown'));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     await vi.waitFor(() => expect(select.querySelector('option[value="fake0"]')).not.toBeNull());
     expect(fake.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
@@ -230,7 +230,7 @@ describe('OutsideChoice', () => {
       },
     ]);
     const select = part('ETH_EXT')!.querySelector('select')!;
-    select.dispatchEvent(new Event('pointerdown'));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     await vi.waitFor(() => {
       fixture.detectChanges();
       expect(element().querySelector('[data-testid="outside-remediation-cmd"]')).not.toBeNull();
