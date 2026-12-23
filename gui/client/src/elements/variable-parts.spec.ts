@@ -909,6 +909,43 @@ describe('<vsil-slider>', () => {
     http.expectNone('api/write');
   });
 
+  it('restores unit-qualified aria-valuetext after applied write aligns on stepped real sliders', async () => {
+    vi.useFakeTimers();
+    const { front, http, deliver, pushValues } = await openRealFront([
+      {
+        name: 'Engine',
+        variables: [
+          makeVarDef('e.throttle', { type: 'real', min: 0, max: 100, step: 5, unit: '%' }),
+        ],
+      },
+    ]);
+    const part = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
+    await pushValues({ Engine: { 'e.throttle': 23.5 } }, 100);
+    const input = part.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect(input.value).toBe('25');
+    expect(input.getAttribute('aria-valuetext')).toBe('23.5 %');
+
+    input.value = '80';
+    input.dispatchEvent(new Event('change'));
+    http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+    await settle();
+    await deliver(
+      opMsg('1', 1, 'applied', { Engine: { state: 'applied', applied_at_ms: 200, late: false } }),
+    );
+    expect(input.value).toBe('80');
+    expect(input.hasAttribute('aria-valuetext')).toBe(false);
+
+    // Once sample_ms >= applied_at_ms, step snapping (37.5 -> 40) must still restore aria-valuetext.
+    await pushValues({ Engine: { 'e.throttle': 37.5 } }, 200);
+    expect(input.value).toBe('40');
+    expect(input.getAttribute('aria-valuetext')).toBe('37.5 %');
+
+    await pushValues({ Engine: { 'e.throttle': 42.5 } }, 500);
+    expect(input.value).toBe('45');
+    expect(input.getAttribute('aria-valuetext')).toBe('42.5 %');
+    http.expectNone('api/write');
+  });
+
   it('invalidates old slider binding immediately on re-entrant or same-tick rebind so no stale events or old-variable sends occur', async () => {
     vi.useFakeTimers();
     const { front, http, deliver, pushValues } = await openRealFront([

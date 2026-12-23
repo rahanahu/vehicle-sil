@@ -3,6 +3,7 @@ import { tryGetLowClient } from '../front-low';
 import { ActionError, watch } from '../index';
 import { WATCH_PERIODS_MS } from '../low';
 import {
+  appliedRangeValue,
   bindMomentary,
   createMomentary,
   hasRange,
@@ -853,7 +854,7 @@ export class VsilSliderElement extends VsilWritingVariablePartElement {
         v.value === null ||
         locked ||
         v.writing ||
-        (v.write_status.kind === 'applied' && input.valueAsNumber !== v.value)
+        (appliedRangeValue(v.condition, v.write_status) !== null && input.valueAsNumber !== v.value)
       )
         input.removeAttribute('aria-valuetext');
       else input.setAttribute('aria-valuetext', output.textContent ?? '');

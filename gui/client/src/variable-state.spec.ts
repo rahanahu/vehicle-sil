@@ -579,6 +579,9 @@ describe('the condition of a value and whether it can be written', () => {
       ['sampleMs === at_ms returns null', liveAt(140), applied(140, 80), null],
       ['sampleMs > at_ms returns null', liveAt(150), applied(140, 80), null],
       ['at_ms === null returns null', liveAt(100), applied(null, 80), null],
+      ['at_ms Infinity returns null', liveAt(100), applied(Number.POSITIVE_INFINITY, 80), null],
+      ['sampleMs -Infinity returns null', liveAt(Number.NEGATIVE_INFINITY), applied(140, 80), null],
+      ['sampleMs NaN returns null', liveAt(Number.NaN), applied(140, 80), null],
       [
         'stale (connection) returns null',
         { kind: 'stale', reading: sampleAt(100), why: 'connection' },

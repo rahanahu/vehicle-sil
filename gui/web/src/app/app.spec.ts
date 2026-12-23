@@ -344,6 +344,13 @@ describe('App', () => {
     expect(getComputedStyle(active).opacity).toBe('0.45');
     expect(getComputedStyle(active).cursor).toBe('not-allowed');
 
+    // Ended + online (draft mode) does not enter speedWaiting even if speed control still reports busy
+    m.status.set(onlineStatus({ link: 'online', run: 'ended', run_id: 'a', file: 'sim.yaml' }));
+    await fixture.whenStable();
+    expect(reason.classList.contains('sr-only')).toBe(false);
+    expect(active.disabled).toBe(false);
+    expect(getComputedStyle(active).cursor).not.toBe('progress');
+
     // Running + online + busy with fastest allowed keeps Max brightened too
     m.status.set(onlineStatus({ run: 'running', run_id: 'a', file: 'sim.yaml' }));
     await fixture.whenStable();

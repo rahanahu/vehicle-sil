@@ -239,31 +239,34 @@ test.describe('run screen', () => {
       if (r.url().endsWith('/api/time')) busyTimeRequests += 1;
     };
     page.on('request', countBusyTime);
-    const { sent, release } = await holdNextTime(page);
     try {
-      await speed5.click();
-      await sent;
-      for (const btn of [speed1, speed2, speed5]) {
-        await expect(btn).toBeDisabled();
-        await expect(btn).toHaveCSS('opacity', '1');
-        await expect(btn).toHaveCSS('cursor', 'progress');
-      }
-      await expect(speedReason).toHaveClass(/\bsr-only\b/);
-      await expect(speed2).toHaveAttribute('aria-pressed', 'true');
-      await expect(speed5).toHaveAttribute('aria-pressed', 'false');
+      const { sent, release } = await holdNextTime(page);
+      try {
+        await speed5.click();
+        await sent;
+        for (const btn of [speed1, speed2, speed5]) {
+          await expect(btn).toBeDisabled();
+          await expect(btn).toHaveCSS('opacity', '1');
+          await expect(btn).toHaveCSS('cursor', 'progress');
+        }
+        await expect(speedReason).toHaveClass(/\bsr-only\b/);
+        await expect(speed2).toHaveAttribute('aria-pressed', 'true');
+        await expect(speed5).toHaveAttribute('aria-pressed', 'false');
 
-      const otherPos = await centre(speed1);
-      await page.mouse.click(otherPos.x, otherPos.y);
+        const otherPos = await centre(speed1);
+        await page.mouse.click(otherPos.x, otherPos.y);
+        expect(busyTimeRequests).toBe(1);
+      } finally {
+        release();
+      }
+      await expect(page.getByTestId('time-speed')).toHaveText('5 倍');
+      await expect(speed5).toHaveAttribute('aria-pressed', 'true');
+      await expect(speed5).toBeEnabled();
+      await expect(speedReason).not.toHaveClass(/\bsr-only\b/);
       expect(busyTimeRequests).toBe(1);
     } finally {
-      release();
       page.off('request', countBusyTime);
     }
-    await expect(page.getByTestId('time-speed')).toHaveText('5 倍');
-    await expect(speed5).toHaveAttribute('aria-pressed', 'true');
-    await expect(speed5).toBeEnabled();
-    await expect(speedReason).not.toHaveClass(/\bsr-only\b/);
-    expect(busyTimeRequests).toBe(1);
 
     const stopReq = page.waitForRequest((r) => r.url().endsWith('/api/stop-session'));
     await press(stopButton(page));
