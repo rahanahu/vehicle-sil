@@ -12,10 +12,7 @@
 } @else if (auth.rejected()) {
   <mat-card appearance="outlined" data-testid="token-rejected" role="alert">
     <mat-card-content>
-      <p i18n>
-        サーバーがこの画面の鍵（トークン）を受け付けませんでした。サーバーを起動し直したときは、新しく表示された
-        URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。
-      </p>
+      <p>{{ tokenRejectedText }}</p>
     </mat-card-content>
   </mat-card>
 } @else {

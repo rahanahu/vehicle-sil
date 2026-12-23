@@ -982,7 +982,9 @@ describe('variable widgets', () => {
     });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     fixture.detectChanges();
-    expect(text(fixture, 'bus-gate-block')).toContain('refused the token');
+    expect(text(fixture, 'bus-gate-block')).toContain(
+      '接続が拒否されたため、このタブでは操作できません。',
+    );
     expect(text(fixture, 'bus-gate-block')).not.toContain('サーバーとの接続が切れている');
     expect(secondWatch.id).toBeGreaterThan(firstWatch!.id);
   });

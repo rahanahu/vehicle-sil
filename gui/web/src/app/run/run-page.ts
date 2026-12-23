@@ -47,7 +47,7 @@ import { RunAction } from '../core/session/run-action';
 import { CHECK_DELAY_MS, RunCommands, formatDraftRefusal } from '../core/session/run-commands';
 import { ServerInfo } from '../core/session/server-info';
 import { SimulationTime } from '../core/session/simulation-time';
-import { isCanMonitorStartBlock } from '../widgets/control-labels';
+import { TOKEN_REJECTED_TEXT, isCanMonitorStartBlock } from '../widgets/control-labels';
 import { CheckPanel } from './check-panel';
 import { FindingsList } from '../widgets/findings-list';
 import { cutShort, failureLine, resultTone } from './labels';
@@ -511,6 +511,7 @@ export class RunPage {
   protected readonly logSource = signal(this.carried?.logSource ?? '');
   protected readonly copyLabel = $localize`選べる範囲のパスをコピー`;
   protected readonly subtabsLabel = $localize`実行画面のセクション`;
+  protected readonly tokenRejectedText = TOKEN_REJECTED_TEXT;
 
   /** 起動したランチャーの詳細オプションに非既定値がある件数。1 件以上なら詳細オプションを自動で開く。 */
   protected readonly activeAdvancedCount = computed(() => {

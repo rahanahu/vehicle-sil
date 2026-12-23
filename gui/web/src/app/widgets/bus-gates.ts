@@ -42,7 +42,7 @@ import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-client';
 import { RunAction } from '../core/session/run-action';
 import { ServerConnection } from '../core/session/server-connection';
-import { CONNECTING_TEXT } from './control-labels';
+import { CONNECTING_TEXT, REJECTED_TEXT } from './control-labels';
 import { ReasonLine, blockText, writeText } from './labels';
 import { Visibility } from './visibility';
 
@@ -943,7 +943,10 @@ export class BusGates {
     session: SessionView | null,
     launcherReason: Reason | null,
   ): ReasonLine | null {
-    if (status.link === 'rejected' || status.link === 'incompatible') {
+    if (status.link === 'rejected') {
+      return { text: REJECTED_TEXT, english: false };
+    }
+    if (status.link === 'incompatible') {
       return status.problem
         ? { text: status.problem.message, english: true }
         : blockText('disconnected', null);

@@ -2918,10 +2918,6 @@
       "source": "実行中",
       "target": "Running"
     },
-    "8504129915867759803": {
-      "source": " サーバーがこの画面の鍵（トークン）を受け付けませんでした。サーバーを起動し直したときは、新しく表示された URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。 ",
-      "target": " The server rejected the token in this URL. If you restarted the server, open the new URL printed by the GUI server in a new tab, or paste it into the address bar and reload. "
-    },
     "2886405734274820456": {
       "source": "サーバーにつなげません:",
       "target": "Cannot connect to the server:"
@@ -4197,6 +4193,14 @@
     "8999701534865922195": {
       "source": "サーバーとの接続が切れています。つなぎ直したら、もう一度押してください。",
       "target": "The connection to the server is down. Press again once it has reconnected."
+    },
+    "controlTokenRejected": {
+      "source": "サーバーがこの画面の鍵（トークン）を受け付けませんでした。このタブでは操作できません。サーバーが新しく表示した URL を新しいタブで開くか、アドレスバーに貼り付けて再読み込みしてください。",
+      "target": "The server rejected the token for this screen. This tab cannot operate. Open the new URL printed by the server in a new tab, or paste it into the address bar and reload."
+    },
+    "controlRejected": {
+      "source": "接続が拒否されたため、このタブでは操作できません。",
+      "target": "The connection was rejected, so this tab cannot operate."
     },
     "controlBusyForceStop": {
       "source": "強制停止を要求しました。",

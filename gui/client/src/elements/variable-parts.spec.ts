@@ -2607,4 +2607,109 @@ describe('<vsil-meter>', () => {
       vi.useRealTimers();
     }
   });
+
+  it('surfaces connection rejection on slider and value parts without confusing individual write failures or clearing applied status', async () => {
+    vi.useFakeTimers();
+    const sheet = document.createElement('link');
+    sheet.rel = 'stylesheet';
+    sheet.href = new URL('./elements.css', import.meta.url).href;
+    await new Promise<void>((resolve, reject) => {
+      sheet.onload = () => resolve();
+      sheet.onerror = () => reject(new Error('failed to load elements.css'));
+      document.head.append(sheet);
+    });
+    try {
+      const { front, http, deliver, pushValues } = await openRealFront([
+        {
+          name: 'Engine',
+          variables: [
+            makeVarDef('e.throttle', {
+              type: 'real',
+              role: 'input',
+              writable: true,
+              min: 0,
+              max: 100,
+              step: 1,
+            }),
+            makeVarDef('e.rpm', {
+              type: 'real',
+              role: 'output',
+              writable: false,
+              unit: 'rpm',
+            }),
+          ],
+        },
+      ]);
+      const slider = await mount('vsil-slider', front, { variable: 'Engine.e.throttle' });
+      const value = await mount('vsil-value', front, { variable: 'Engine.e.rpm' });
+      await pushValues({ Engine: { 'e.throttle': 20, 'e.rpm': 2100 } });
+
+      // Individual write failure with code 'rejected' while online is NOT connection rejection.
+      const rangeInput = slider.querySelector('input')!;
+      rangeInput.value = '50';
+      rangeInput.dispatchEvent(new Event('change'));
+      http.expectOne('api/write').flush({ run_id: '1', operation: 1 });
+      await settle();
+      await deliver(
+        opMsg('1', 1, 'rejected', {
+          Engine: { state: 'rejected', applied_writes: 0, message: 'ecu refused write' },
+        }),
+      );
+      expect(slider.dataset['reason']).toBeUndefined();
+      expect(note(value)).toBe('');
+
+      // Subsequent applied write sets data-write-status="applied" with visible green outline.
+      rangeInput.value = '65';
+      rangeInput.dispatchEvent(new Event('change'));
+      http.expectOne('api/write').flush({ run_id: '1', operation: 2 });
+      await settle();
+      await deliver(
+        opMsg('1', 2, 'applied', {
+          Engine: { state: 'applied', applied_at_ms: 120, late: false, applied_writes: 1 },
+        }),
+      );
+      expect(slider.dataset['writeStatus']).toBe('applied');
+      expect(getComputedStyle(slider).outlineStyle).toBe('solid');
+
+      // Connection rejected: slider & value show rejected guidance, preserve applied/block/condition/value, suppress green outline.
+      await deliver({
+        type: 'error',
+        run_id: null,
+        code: 'unauthorized',
+        message: 'bad token',
+        detail: null,
+      });
+      const expectedText =
+        'Connection rejected. Values are from the previous session. Open the new server URL in a new tab.';
+      const throttleView = front.variable('Engine.e.throttle').get();
+      const rpmView = front.variable('Engine.e.rpm').get();
+
+      expect(throttleView.block).toBe('disconnected');
+      expect(throttleView.condition.kind).toBe('stale');
+      expect(throttleView.value).toBe(20);
+      expect(throttleView.write_status.kind).toBe('applied');
+      expect(throttleView.problem).toBeNull();
+      expect(throttleView.why).toEqual({ code: 'rejected', message: expectedText });
+      expect(rpmView.block).toBe('read-only');
+      expect(rpmView.note).toBe(expectedText);
+
+      expect(slider.dataset['reason']).toBe('rejected');
+      expect(slider.dataset['writeStatus']).toBe('applied');
+      expect(getComputedStyle(slider).outlineStyle).toBe('none');
+      expect(note(slider)).toBe(expectedText);
+      expect(note(value)).toBe(expectedText);
+
+      // setReasonText and quiet="rejected" work on both parts.
+      setReasonText((r) => (r.code === 'rejected' ? '接続が拒否されました。' : null));
+      expect(note(slider)).toBe('接続が拒否されました。');
+      expect(note(value)).toBe('接続が拒否されました。');
+
+      value.setAttribute('quiet', 'rejected');
+      await settle();
+      expect(noteEl(value).hidden).toBe(true);
+    } finally {
+      sheet.remove();
+      vi.useRealTimers();
+    }
+  });
 });

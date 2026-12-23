@@ -10,7 +10,7 @@ import {
   normalizeNumberText,
   parseVariableNumber,
 } from '../ui';
-import { noteReasonOf } from '../front-variable';
+import { REJECTED_VARIABLE_NOTE, noteReasonOf } from '../front-variable';
 import { onUiTextChange, uiText } from './ui-text';
 import {
   BIND_RANGE_INTERNAL_SYMBOL,
@@ -89,6 +89,14 @@ const writeNote = (v: VariableView): string => {
 
 /** Resolves the `Reason` for `<vsil-value>`'s non-live note, preserving synthetic `v.note` overrides. */
 const valueNoteReason = (v: VariableView): Reason | null => {
+  if (v.condition.kind !== 'live') {
+    if (v.why?.code === 'rejected') {
+      return { code: 'rejected', message: v.note ?? v.why.message };
+    }
+    if (v.note === REJECTED_VARIABLE_NOTE) {
+      return { code: 'rejected', message: v.note };
+    }
+  }
   const canonical = noteReasonOf(v.condition);
   if (canonical) {
     return v.note !== null && v.note !== canonical.message

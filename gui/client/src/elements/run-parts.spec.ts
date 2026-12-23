@@ -2217,4 +2217,72 @@ describe('can-monitor-active visibility and U1 RunTarget pinning', () => {
     run.remove();
     await settle();
   });
+
+  it('hides stale status time without a clock update, disables Step/Until inputs only while rejected, and deduplicates identical reasons', async () => {
+    const front = fakeFront();
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      run_id: TARGET_A.run_id,
+      target: TARGET_A,
+    });
+    front.cells.clock.patch({ sim_ms: 1785, pacing: 'late' });
+    const statusEl = await mount('vsil-status', front);
+    const runEl = await mount('vsil-run-controls', front);
+    const timeEl = await mount('vsil-time-controls', front);
+
+    const [stepInput, untilInput] = [...timeEl.querySelectorAll('input')];
+    expect(statusEl.querySelector('.vsil-time')?.textContent).toContain('1785 ms');
+    expect(stepInput!.disabled).toBe(false);
+    expect(untilInput!.disabled).toBe(false);
+
+    // Offline keeps Step/Until editable and status time visible.
+    front.cells.status.patch({ link: 'offline' });
+    expect(statusEl.querySelector('.vsil-time')?.textContent).toContain('1785 ms');
+    expect(stepInput!.disabled).toBe(false);
+    expect(untilInput!.disabled).toBe(false);
+
+    // Rejected: status hides time even with no clock update; Step/Until inputs disable; duplicate reasons collapse.
+    const rejected = refused('rejected', 'the server refused the token');
+    front.cells.status.patch({
+      link: 'rejected',
+      problem: rejected.reason,
+    });
+    front.cells.controls.patch({
+      start: rejected,
+      stop: rejected,
+      force_stop: rejected,
+      pause: rejected,
+      resume: rejected,
+      step: { ...rejected, min_ms: 1, max_ms: 1000 },
+      run_until: rejected,
+      speed: { ...rejected, min: 0.1, max: 100, fastest: true },
+    });
+
+    expect(statusEl.querySelector('.vsil-time')?.textContent).toBe('');
+    expect(statusEl.dataset['pacing']).toBeUndefined();
+    expect(stepInput!.disabled).toBe(true);
+    expect(untilInput!.disabled).toBe(true);
+    expect(stepInput!.value).toBe('10');
+    expect(untilInput!.value).toBe('1000');
+
+    const visibleRunReasons = [...runEl.querySelectorAll<HTMLElement>('.vsil-why')].filter(
+      (el) => el.closest('[hidden]') === null && el.textContent !== '',
+    );
+    expect(visibleRunReasons).toHaveLength(1);
+    expect(described(button(runEl, 'Start'))).toBe(described(button(runEl, 'Stop')));
+    expect(described(button(runEl, 'Stop')).textContent).toBe('the server refused the token');
+    expect(button(runEl, 'Reset').disabled).toBe(true);
+
+    const visibleTimeReasons = [...timeEl.querySelectorAll<HTMLElement>('.vsil-why')].filter(
+      (el) => !el.hidden && el.textContent !== '',
+    );
+    expect(visibleTimeReasons).toHaveLength(1);
+    const shared = described(button(timeEl, 'Pause'));
+    expect(described(button(timeEl, 'Resume'))).toBe(shared);
+    expect(described(button(timeEl, 'Step'))).toBe(shared);
+    expect(described(button(timeEl, 'Run until'))).toBe(shared);
+    expect(described(timeEl.querySelector('select')!)).toBe(shared);
+    expect(shared.textContent).toBe('the server refused the token');
+  });
 });
