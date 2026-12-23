@@ -408,7 +408,7 @@ Limits to know before you use it instead of the bridge:
 - vehicle-sil does not include the XL Driver Library. When `VEHICLE_SIL_VECTOR_XL_DIR` is not set, CMake checks `CMAKE_PREFIX_PATH` and `%PUBLIC%\Documents\Vector\XL Driver Library*` (newest version first, requiring both `vxlapi.h` and `vxlapi64.lib`/`vxlapi.lib` from the same SDK). Set `-DVEHICLE_SIL_VECTOR_XL_DIR` or the `VEHICLE_SIL_VECTOR_XL_DIR` environment variable to choose a specific SDK root or `bin` folder; an invalid explicit path fails configure even when `VEHICLE_SIL_REQUIRE_VECTOR_XL=OFF`.
 - If auto-discovery finds nothing, the build continues without the bridge. With `VEHICLE_SIL_REQUIRE_VECTOR_XL=ON`, the configure step fails instead.
 - The Linux build does not need the XL Driver Library.
-- The prebuilt tools archive does not include this bridge, because it cannot be built without the XL Driver Library (the archive has the Ethernet bridge only). Put the bridge you built, with `vxlapi64.dll`, next to `vehicle_sil_launch` or in a directory on `PATH`: `vehicle_sil_launch check --connect` and `run --connect` look there (see "[Connecting a network outside (`external`, `--connect`)](simulation-config.md#connecting-a-network-outside-external---connect)" in simulation-config.md).
+- **Official prebuilt ZIP**: Does **not** include `vehicle_sil_vector_xl_bridge.exe` or `vxlapi64.dll`, because building the bridge requires the Vector XL Driver Library. Users who need Vector XL build the bridge separately from source and place `vehicle_sil_vector_xl_bridge.exe` (together with `vxlapi64.dll` from their Vector SDK/driver if not already in `System32`) next to `vehicle_sil_launch` or in a directory on `PATH`: `vehicle_sil_launch check --connect` and `run --connect` look there (see "[Connecting a network outside (`external`, `--connect`)](simulation-config.md#connecting-a-network-outside-external---connect)" in simulation-config.md).
 
 The [XL Driver Library](https://www.vector.com/) (`vxlapi.h` and `vxlapi64.lib`) is software of Vector Informatik GmbH and is not included in vehicle-sil. Get it from Vector and use it under Vector's license terms. If it is installed under `%PUBLIC%\Documents\Vector\XL Driver Library*`, CMake finds it automatically; to select a specific location, pass `VEHICLE_SIL_VECTOR_XL_DIR`:
 
@@ -417,7 +417,7 @@ cmake --preset windows-mingw-release -DVEHICLE_SIL_VECTOR_XL_DIR="C:/path/to/XL 
 cmake --build --preset windows-mingw-release
 ```
 
-If the matched XL Driver Library contains `vxlapi64.dll`, the build copies it next to the executable.
+In a **local source build**, if the matched XL Driver Library contains `vxlapi64.dll`, CMake copies it next to `vehicle_sil_vector_xl_bridge.exe` automatically. If the SDK does not include `vxlapi64.dll` (or when you move the bridge to another machine where `vxlapi64.dll` is not in `System32`), place `vxlapi64.dll` from your Vector SDK/driver next to the executable or on `PATH`.
 
 ## Class structure
 

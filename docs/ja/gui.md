@@ -134,7 +134,7 @@ vehicle-sil-gui: open the URL above (it has the token); Ctrl+C stops the server
 
 ### 手順 3: 変数を見て、書き込む
 
-ナビゲーションの「変数」を開きます。テンプレートにはダッシュボードのファイル（`simulation.live.dashboard.yaml`）があるので、`Engine` のスロットル（`Engine.engine.throttle`）がスライダー、回転数（`Engine.engine.speed`）がグラフで並びます。「Throttle」のスライダーを 20 % から 40 % に動かします（自分の ECU を使う場合は、`Engine.engine.throttle` を `<Participant>.<variable>` に読み替えてください）。
+ナビゲーションの「変数」を開きます。テンプレートにはダッシュボードのファイル（`simulation.dashboard.yaml`。リポジトリのビルドで `scripts/run-gui.py` を使う場合は、`examples/ecu_main/simulation.live.yaml` と `rpm-bar` パネル付きの `simulation.live.dashboard.yaml` が使われます）があるので、`Engine` のスロットル（`Engine.engine.throttle`）がスライダー、回転数（`Engine.engine.speed`）がグラフで並びます。「Throttle」のスライダーを 20 % から 40 % に動かします（自分の ECU を使う場合は、`Engine.engine.throttle` を `<Participant>.<variable>` に読み替えてください）。
 
 #### 確認
 
@@ -323,9 +323,9 @@ GUI サーバーは、対応する構成では `POST api/prepare` で常駐の `
 
 - パッケージをソースからビルドはしません。
 - uv がないときは、Python 3.11 以上の仮想環境に `python -m pip install --require-hashes -r <tools>/python/requirements.txt` でインストールし、その Python を環境変数 `VEHICLE_SIL_PYTHON` で指定します。足りなければ、そのことを表示して終了コード 2 で終わります。
-- `bin/vehicle-sil-gui` は `uv run` を介してサーバーを起動するため、自動化スクリプトから停止するときは `uv` の PID だけへ `SIGKILL` を送らず、プロセスグループへの終了シグナル（POSIX は `killpg`、Windows は `taskkill /T`）を使ってください。また `--json` を標準出力パイプで受けるラッパーからは、無関係な孫プロセスへパイプの書込み側ハンドルを引き継いだまま EOF を待ち続けないよう、最初の 1 行を読んだ時点で扱うようにしてください（`--port` 競合時は即座に終了コード `2` で終了します）。
 - GUI サーバーの Python は、カレントディレクトリのモジュールを読み込みません（`python -P`）。
 - `bin/vehicle-sil-gui` は `uv run` 経由でサーバーを起動するため、自動化から停止するときは `uv` の PID だけに `SIGKILL` を送る（子プロセスの Python が残ります）のではなく、`SIGTERM` を送るかプロセスグループにシグナルを送ってください（POSIX は `killpg`、Windows は `taskkill /T`）。
+- ラッパースクリプトから `vehicle-sil-gui` を起動して標準出力から `--json` を読むときは、寿命の長い孫プロセスへ読み取りパイプのハンドルが引き継がれたまま EOF を待ち続けないようにしてください（無関係な子プロセスへ stdout/stderr パイプを開いたまま渡さず、プロセス終了ではなく最初の JSON 行だけを読み取ります）。`--port` 競合時は即座に終了コード `2` で終了します。
 
 ### リポジトリから起動する
 

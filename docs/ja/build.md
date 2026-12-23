@@ -126,7 +126,14 @@ ThreadSanitizer のプリセットのテストは、誤検出とわかってい�
 
 ### Windows（MSYS2 UCRT64）
 
-MSYS2 の GCC（MinGW-w64、UCRT 版）でビルドします。作業は MSYS2 の「UCRT64」シェルで行います。UCRT64 シェルは、この GCC や CMake が `PATH` に入った bash です。
+Windows では、利用目的に応じて次の 2 つの手順から選びます。
+
+| 手順 | C++ ビルドを行うシェル | ツール・Python・GUI を実行するシェル |
+|---|---|---|
+| **ビルド済み ZIP＋テンプレート**（`vehicle-sil-tools-*-windows-x86_64.zip`＋`vehicle-sil-template-*.zip`） | MSYS2 UCRT64（または `PATH` 上の単体 UCRT64 MinGW-w64）で `cmake --preset windows` / `cmake --build --preset windows` | 通常の PowerShell（`uv run --no-project python get_tools.py`、`tools/current/bin` の `PATH` 追加、`vehicle_sil_launch`、`vehicle-sil-control`、`vehicle-sil-gui`） |
+| **リポジトリからの自前ビルド** | MSYS2 UCRT64 シェル（`cmake`、Ninja、`ctest`） | 通常の PowerShell（`uv sync`、`npm --prefix gui/web ci`、`npm --prefix gui/web run build`、`vehicle_sil_launch`、`scripts/run-gui.py`） |
+
+**自前ビルド**では、MSYS2 の GCC（MinGW-w64、UCRT 版）でビルドします。C++ の configure、ビルド、CTest は MSYS2 の「UCRT64」シェル（この GCC、CMake、Ninja が `PATH` に入った bash）で実行します。
 
 まず、PowerShell かコマンドプロンプトで、MSYS2 をインストールして UCRT64 シェルに入ります。
 
@@ -135,17 +142,28 @@ winget install MSYS2.MSYS2
 C:\msys64\msys2_shell.cmd -ucrt64 -defterm -here -no-start
 ```
 
-2 行目は、今のターミナルのまま、今のディレクトリで UCRT64 シェルに入ります（スタートメニューの「MSYS2 UCRT64」でも同じシェルが開きます）。`echo $MSYSTEM` が `UCRT64` を表示すれば、正しいシェルです。これ以降のコマンドは、このシェルで実行します。
+2 行目は、今のターミナルのまま、今のディレクトリで UCRT64 シェルに入ります（スタートメニューの「MSYS2 UCRT64」でも同じシェルが開きます）。`echo $MSYSTEM` が `UCRT64` を表示すれば、正しいシェルです。以下の `pacman`、`cmake`、`ctest` は、この **MSYS2 UCRT64** シェルで実行します（Control Server とブラウザー GUI 向けの `windows-mingw-control` をビルドする場合は `mingw-w64-ucrt-x86_64-grpc` も入れます）。
 
 ```sh
 pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
-  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-yaml
+  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-yaml mingw-w64-ucrt-x86_64-grpc
 git clone --recursive https://github.com/rahanahu/vehicle-sil.git
 cd vehicle-sil
-cmake --preset windows-mingw-release
-cmake --build --preset windows-mingw-release
-ctest --preset windows-mingw-release
+cmake --preset windows-mingw-control
+cmake --build --preset windows-mingw-control
+ctest --preset windows-mingw-control
 ```
+
+`uv sync`、Web フロントエンドのビルド、`vehicle_sil_launch` や GUI の起動は **通常の PowerShell**（リポジトリのルート）に戻って実行します（ビルドした実行ファイルはランタイム DLL を隣に持つため、MSYS2 の外からそのまま起動できます）。
+
+```powershell
+uv sync
+npm --prefix gui/web ci
+npm --prefix gui/web run build
+uv run --no-project python scripts/run-gui.py
+```
+
+（Control Server やブラウザー GUI が不要な場合は、UCRT64 シェルで `windows-mingw-control` の代わりに `windows-mingw-release` または `windows-mingw-debug` を使い、`mingw-w64-ucrt-x86_64-grpc` を省けます。）
 
 Windows のプリセットは次の 4 つです（いずれも MinGW-w64 GCC と Ninja を使います）。
 
@@ -171,7 +189,7 @@ MSYS2 を入れずにスタンドアロン UCRT64 MinGW-w64 GCC・CMake・Ninja�
 
 | 終了コード | 原因 | 切り分けと直し方 |
 |---|---|---|
-| `0xC0000135` | 必要な DLL が見つかりません。 | ターゲットに `vehicle_sil_copy_runtime_dlls(<target>)` があるか確認します（または `VEHICLE_SIL_STATIC=ON` でビルドします）。`vxlapi64.dll`（Vector XL）など外部ドライバーの DLL は自動コピーされないため、`PATH` 上かブリッジの隣に置きます。 |
+| `0xC0000135` | 必要な DLL が見つかりません。 | ターゲットに `vehicle_sil_copy_runtime_dlls(<target>)` があるか確認します（または `VEHICLE_SIL_STATIC=ON` でビルドします）。`vehicle_sil_vector_xl_bridge.exe` は、ローカルのソースビルドでは一致した XL Driver Library SDK に `vxlapi64.dll` が含まれていると実行ファイルの隣へ自動コピーされます（[bridges.md](bridges.md#ビルド) の「ビルド」）。SDK に `vxlapi64.dll` がない場合や、ビルド済みツールの隣へブリッジを移した先の PC で `System32` に `vxlapi64.dll` がない場合は、Vector SDK／ドライバーの `vxlapi64.dll` をブリッジの隣か `PATH` 上に置きます。 |
 | `0xC0000139` | 互換性のない別バージョンの GCC/MinGW の DLL が読み込まれた（実行ファイルの隣に残った古い DLL や `PATH` 上の不一致 DLL などにより、エントリーポイントが不足している）。 | Windows は通常、`PATH` を検索する**前に**実行ファイルの隣にある DLL を読み込みます。まず実行ファイルの隣にある DLL を確認し、ビルドに使ったツールチェーンと一致しているか確かめてください。古い DLL や別ツールチェーンの DLL が残っている場合は、同じツールチェーンでクリーンリビルドし、`vehicle_sil_copy_runtime_dlls()` に一致する DLL をコピーし直させます。MSYS2 UCRT64 シェルの `ldd <exe>` はインポートされる DLL の一覧を表示し、PowerShell/cmd の `where.exe <dll>` は `PATH` 上の候補 DLL を調べるだけのコマンドです（Windows が実際にどの DLL を読み込んだかを示すものではありません）。解決が `PATH` にフォールバックする場合は、`C:\msys64\ucrt64\bin` をほかの MinGW ツールチェーンより前に置いてください。 |
 
 ## ビルド済みのツール
@@ -200,7 +218,9 @@ MSYS2 を入れずにスタンドアロン UCRT64 MinGW-w64 GCC・CMake・Ninja�
 | 利用者向け公式エージェントスキル（`skills/`） | AI コーディングエージェント向けの `vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`、`vehicle-sil-ecu`、`vehicle-sil-gui`（[ai-workflow.md](ai-workflow.md)）。 |
 | ライセンスの表示 | `LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/`。 |
 
-Vector XL の CAN のブリッジはアーカイブに入っていません。Vector の XL Driver Library がないとビルドできないためです（[bridges.md](bridges.md) の「ビルド」）。
+公式のビルド済みアーカイブには、Vector XL の CAN ブリッジ（`vehicle_sil_vector_xl_bridge.exe` および `vxlapi64.dll`）は**含まれていません**（Vector の XL Driver Library がないとビルドできないためです）。Vector XL が必要な場合は、ソースからブリッジを別途ビルドし（一致した SDK 内に `vxlapi64.dll` があれば CMake が `vehicle_sil_vector_xl_bridge.exe` の隣へコピーします）、`vehicle_sil_vector_xl_bridge.exe`（`System32` にない場合は Vector SDK／ドライバーの `vxlapi64.dll` もあわせて）を `vehicle_sil_launch` の隣か `PATH` 上に置きます（[bridges.md](bridges.md#ビルド) の「ビルド」）。
+
+Windows でビルド済み ZIP とテンプレート（`vehicle-sil-template-*.zip`）を使う場合は、**通常の PowerShell** で `uv run --no-project python get_tools.py`（または `python get_tools.py`）の実行、`tools/current/bin` の `PATH` 追加、および `vehicle_sil_launch`・`vehicle-sil-control`・`vehicle-sil-gui` の実行を行い、テンプレート ECU のビルド（`cmake --preset windows` / `cmake --build --preset windows`）は **MSYS2 UCRT64**（または単体 UCRT64 MinGW）で行います（[template/README.ja.md](../../template/README.ja.md)）。
 
 ブラウザの GUI に自分の画面を作るときは、同じ版のクライアントのライブラリを `npm install @vehicle-sil/gui-client@<version>`（npm のレジストリから）でインストールするか、リリースのページの `vehicle-sil-gui-client-<version>.tgz` を `npm install <その URL かファイル>` でインストールします。クライアントのライブラリを `@vehicle-sil/gui-client` として使えます（[gui-custom-screen.md](gui-custom-screen.md#自分の画面を作る) の「自分の画面を作る」）。同じファイルが、ツールのアーカイブの `client/` にも入っています。
 

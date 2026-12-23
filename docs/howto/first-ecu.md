@@ -10,7 +10,7 @@ In this guide you add an ECU of your own to the template project and run it in a
 
 | Requirement | Details |
 |---|---|
-| OS | Work on Linux, or in the MSYS2 UCRT64 shell on Windows. |
+| OS | Work on Linux, or on Windows (build ECUs in MSYS2 UCRT64 or standalone UCRT64 MinGW; run `get_tools.py`, `vehicle_sil_launch`, `vehicle-sil-gui`, and Step 7's Python client in normal PowerShell). |
 | Compiler, CMake, Ninja, Git | For the versions, see the table in "Prerequisites" in the template's [README](../../template/README.md#prerequisites). |
 | Python | 3.9 or later, to run `get_tools.py`. |
 | [uv](https://docs.astral.sh/uv/) | Runs the Python client in step 7. |
@@ -48,13 +48,13 @@ vehicle_sil_launch check simulation.yaml
 vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 ```
 
-On Windows, 4 things differ:
+On Windows, 4 things differ (run `get_tools.py` and `vehicle_sil_launch` in **normal PowerShell**; run `cmake` in **MSYS2 UCRT64** or standalone UCRT64 MinGW):
 
-| What | Linux | Windows (MSYS2 UCRT64 shell) |
+| What | Linux | Windows |
 |---|---|---|
-| Download the tools | `python3 get_tools.py` | `python get_tools.py` |
-| Configure | `cmake --preset linux` | `cmake --preset windows` |
-| Build | `cmake --build --preset linux` | `cmake --build --preset windows` |
+| Download the tools | `python3 get_tools.py` | `uv run --no-project python get_tools.py` (or `python get_tools.py`, in normal PowerShell) |
+| Configure | `cmake --preset linux` | `cmake --preset windows` (in MSYS2 UCRT64 / standalone UCRT64 MinGW) |
+| Build | `cmake --build --preset linux` | `cmake --build --preset windows` (in MSYS2 UCRT64 / standalone UCRT64 MinGW) |
 | Tools directory | `tools/vehicle-sil-tools-<version>-linux-x86_64` | `tools/vehicle-sil-tools-<version>-windows-x86_64` |
 
 ### Verify the template run
@@ -452,6 +452,17 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
 | `--python '>=3.11,<3.15'` | Uses a Python in this range. If the computer has none, uv downloads one. |
 | `--no-project` | Ignores a `pyproject.toml` in a parent directory. |
 | `--no-build` | Uses prebuilt packages (wheels) only. |
+
+On Windows, run this in **normal PowerShell** and add `--managed-python` after `--no-build` so `uv` uses its managed Windows CPython (MSYS2 Python cannot install prebuilt PyPI wheels such as `grpcio`), setting `$env:PATH` and `$env:PYTHONPATH`:
+
+```powershell
+$env:PATH = "$PWD\tools\current\bin;$env:PATH"
+$env:PYTHONPATH = "$PWD\tools\current\python"
+uv run --no-project --no-build --managed-python --python '>=3.11,<3.15' `
+    --with-requirements tools\current\python\requirements-control.txt python read_cooler.py
+```
+
+(If you ran `uv run --no-project python get_tools.py --setup-venv` in normal PowerShell, you can run `.venv\Scripts\python read_cooler.py` directly without setting `$env:PYTHONPATH`.)
 
 ### Verify the Python output
 

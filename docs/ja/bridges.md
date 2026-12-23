@@ -408,7 +408,7 @@ VN5620 の XL ドライバは、チャネルを有効にしたままでは、バ
 - XL Driver Library は vehicle-sil に含めません。`VEHICLE_SIL_VECTOR_XL_DIR` を指定しない場合、CMake は `CMAKE_PREFIX_PATH` と `%PUBLIC%\Documents\Vector\XL Driver Library*` を新しい版から順に探し、同じ SDK 内に `vxlapi.h` と `vxlapi64.lib`/`vxlapi.lib` の両方がそろった候補を選びます。特定の場所を使うときは `-DVEHICLE_SIL_VECTOR_XL_DIR` または環境変数 `VEHICLE_SIL_VECTOR_XL_DIR` に SDK のルートか `bin` フォルダーを指定します（明示したパスが無効な場合は、`VEHICLE_SIL_REQUIRE_VECTOR_XL=OFF` でも configure を失敗させます）。
 - 自動検出で見つからない場合は、ブリッジをビルドせずに続けます。`VEHICLE_SIL_REQUIRE_VECTOR_XL=ON` を指定すると、その場合に configure を失敗させます。
 - Linux のビルドに XL Driver Library は不要です。
-- ビルド済みのツールのアーカイブには、このブリッジは入っていません。XL Driver Library がないとビルドできないためです（アーカイブにあるのは Ethernet のブリッジだけです）。ビルドしたブリッジを `vxlapi64.dll` といっしょに、`vehicle_sil_launch` の隣か `PATH` の通ったディレクトリに置きます。`vehicle_sil_launch check --connect` と `run --connect` は、そこを探します（[simulation-config.md](simulation-config.md) の「ネットワークを外につなぐ（`external`、`--connect`）」）。
+- **公式のビルド済み ZIP**: `vehicle_sil_vector_xl_bridge.exe` も `vxlapi64.dll` も**含まれていません**（XL Driver Library がないとビルドできないためです）。Vector XL が必要な場合は、ソースからブリッジを別途ビルドし、`vehicle_sil_vector_xl_bridge.exe`（`System32` にない場合は Vector SDK／ドライバーの `vxlapi64.dll` もあわせて）を `vehicle_sil_launch` の隣か `PATH` の通ったディレクトリに置きます。`vehicle_sil_launch check --connect` と `run --connect` はそこを探します（[simulation-config.md](simulation-config.md) の「ネットワークを外につなぐ（`external`、`--connect`）」）。
 
 [XL Driver Library](https://www.vector.com/)（`vxlapi.h` と `vxlapi64.lib`）は Vector Informatik GmbH のソフトウェアで、vehicle-sil には含まれていません。利用者が Vector から入手し、Vector のライセンス条件に従って使います。`%PUBLIC%\Documents\Vector\XL Driver Library*` に入っていれば CMake が自動で見つけます。場所を明示するときは `VEHICLE_SIL_VECTOR_XL_DIR` を渡します。
 
@@ -417,7 +417,7 @@ cmake --preset windows-mingw-release -DVEHICLE_SIL_VECTOR_XL_DIR="C:/path/to/XL 
 cmake --build --preset windows-mingw-release
 ```
 
-見つかった XL Driver Library 内に `vxlapi64.dll` があれば、実行ファイルの隣にコピーします。
+**ローカルのソースビルド**では、一致した XL Driver Library 内に `vxlapi64.dll` が含まれていると、CMake が自動で `vehicle_sil_vector_xl_bridge.exe` の隣へコピーします。SDK に `vxlapi64.dll` が入っていない場合や、`System32` に `vxlapi64.dll` がない別の PC へブリッジを移す場合は、Vector SDK／ドライバーの `vxlapi64.dll` を実行ファイルの隣か `PATH` 上に置きます。
 
 ## クラスの構成
 

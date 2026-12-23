@@ -37,6 +37,8 @@ WSL では、`/mnt/<drive>` ではなく WSL の Linux ファイルシステム�
 
 コマンドは、すべてテンプレートを展開したディレクトリ（`simulation.yaml` のある所）で実行します。`vehicle_sil_launch` と `vehicle-sil-gui` は、手順 2 で `PATH` に追加したものを使います。
 
+Windows では、`get_tools.py` の実行、`tools/current/bin` の `PATH` 追加、および `vehicle_sil_launch`・`vehicle-sil-control`・`vehicle-sil-gui`・Python スクリプトの実行を **通常の PowerShell** で行います。`cmake --preset windows` と `cmake --build --preset windows` は **MSYS2 UCRT64**（または `PATH` 上の単体 UCRT64 MinGW）で実行します（ビルドされた ECU は必要なランタイム DLL を `bin/` 内の隣に持つため、通常の PowerShell からそのまま動きます）。
+
 ## 全体の流れ
 
 | 手順 | すること | できるもの |
@@ -55,8 +57,7 @@ vehicle-sil の[リリースのページ](https://github.com/rahanahu/vehicle-si
 ## 手順 2: ビルド済みのツールをダウンロードする
 
 ```sh
-python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
-# MSYS2 Python なしで uv を使う場合: uv run --no-project python get_tools.py
+python3 get_tools.py     # Windows（通常の PowerShell）: uv run --no-project python get_tools.py（または python get_tools.py）
 # 任意: 固定済みの gRPC/PyYAML パッケージと tools/current/python への .pth を含む .venv も作成:
 #   python3 get_tools.py --setup-venv
 # Windows の Git Bash の場合（get_tools.py が表示したパスに合わせる）:
@@ -97,9 +98,9 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 ## 手順 3: ビルドして実行する
 
 ```sh
-cmake --preset linux             # Release: linux-release | Windows: windows / windows-release
-cmake --build --preset linux     # Release: linux-release | Windows: windows / windows-release
-vehicle_sil_launch check simulation.yaml
+cmake --preset linux             # Release: linux-release | Windows（MSYS2 UCRT64 / 単体 UCRT64 MinGW）: windows / windows-release
+cmake --build --preset linux     # Release: linux-release | Windows（MSYS2 UCRT64 / 単体 UCRT64 MinGW）: windows / windows-release
+vehicle_sil_launch check simulation.yaml          # Windows: vehicle_sil_launch は通常の PowerShell で実行
 vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 ```

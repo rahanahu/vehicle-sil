@@ -37,6 +37,8 @@ On WSL, place the project on the WSL Linux filesystem (such as under `~/`) rathe
 
 Run every command in the directory where you extracted the template (the one that contains `simulation.yaml`). Use the `vehicle_sil_launch` and `vehicle-sil-gui` that you add to `PATH` in step 2.
 
+On Windows, run `get_tools.py`, add `tools/current/bin` to `PATH`, and run `vehicle_sil_launch`, `vehicle-sil-control`, `vehicle-sil-gui`, and Python scripts in **normal PowerShell**. Run `cmake --preset windows` and `cmake --build --preset windows` in **MSYS2 UCRT64** (or standalone UCRT64 MinGW on `PATH`); built ECU executables carry their runtime DLLs next to them in `bin/` and run from normal PowerShell.
+
 ## Overview
 
 | Step | What you do | What you get |
@@ -55,8 +57,7 @@ The template and the tools exist only for released versions. To copy `template/`
 ## Step 2: Download the prebuilt tools
 
 ```sh
-python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
-# Or with uv without MSYS2 Python: uv run --no-project python get_tools.py
+python3 get_tools.py     # Windows (normal PowerShell): uv run --no-project python get_tools.py (or: python get_tools.py)
 # Optional: also create .venv with pinned gRPC/PyYAML packages and a .pth link to tools/current/python:
 #   python3 get_tools.py --setup-venv
 # Git Bash on Windows (adjust path printed by get_tools.py):
@@ -97,9 +98,9 @@ To extract the tools by hand instead of with `get_tools.py`, check the archive a
 ## Step 3: Build and run
 
 ```sh
-cmake --preset linux             # Release: linux-release | Windows: windows / windows-release
-cmake --build --preset linux     # Release: linux-release | Windows: windows / windows-release
-vehicle_sil_launch check simulation.yaml
+cmake --preset linux             # Release: linux-release | Windows (MSYS2 UCRT64 / standalone UCRT64 MinGW): windows / windows-release
+cmake --build --preset linux     # Release: linux-release | Windows (MSYS2 UCRT64 / standalone UCRT64 MinGW): windows / windows-release
+vehicle_sil_launch check simulation.yaml          # Windows: run vehicle_sil_launch in normal PowerShell
 vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 ```

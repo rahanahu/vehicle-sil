@@ -10,7 +10,7 @@
 
 | 必要なもの | 条件 |
 |---|---|
-| OS | Linux か、Windows の MSYS2 UCRT64 シェルで作業します。 |
+| OS | Linux、または Windows（ECU のビルドは MSYS2 UCRT64 または単体 UCRT64 MinGW、`get_tools.py`・`vehicle_sil_launch`・`vehicle-sil-gui`・手順 7 の Python クライアントは通常の PowerShell で実行）。 |
 | コンパイラ、CMake、Ninja、Git | バージョンは、テンプレートの [README](../../../template/README.ja.md) の「前提」の表にあります。 |
 | Python | `get_tools.py` の実行に、3.9 以上を使います。 |
 | [uv](https://docs.astral.sh/uv/) | 手順 7 で、Python のクライアントを実行するのに使います。 |
@@ -48,13 +48,13 @@ vehicle_sil_launch check simulation.yaml
 vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 ```
 
-Windows では、次の 4 つが変わります。
+Windows では、次の 4 つが変わります（`get_tools.py` と `vehicle_sil_launch` は **通常の PowerShell**、`cmake` は **MSYS2 UCRT64** または単体 UCRT64 MinGW で実行します）。
 
-| すること | Linux | Windows（MSYS2 UCRT64 シェル） |
+| すること | Linux | Windows |
 |---|---|---|
-| ツールのダウンロード | `python3 get_tools.py` | `python get_tools.py` |
-| configure | `cmake --preset linux` | `cmake --preset windows` |
-| ビルド | `cmake --build --preset linux` | `cmake --build --preset windows` |
+| ツールのダウンロード | `python3 get_tools.py` | `uv run --no-project python get_tools.py`（または `python get_tools.py`。通常の PowerShell） |
+| configure | `cmake --preset linux` | `cmake --preset windows`（MSYS2 UCRT64／単体 UCRT64 MinGW） |
+| ビルド | `cmake --build --preset linux` | `cmake --build --preset windows`（MSYS2 UCRT64／単体 UCRT64 MinGW） |
 | ツールのディレクトリ | `tools/vehicle-sil-tools-<version>-linux-x86_64` | `tools/vehicle-sil-tools-<version>-windows-x86_64` |
 
 ### 確認
@@ -452,6 +452,17 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
 | `--python '>=3.11,<3.15'` | この範囲の Python を使い、PC になければ uv がダウンロードします。 |
 | `--no-project` | 上のディレクトリに `pyproject.toml` があっても読みません。 |
 | `--no-build` | ビルド済みのパッケージ（wheel）だけを使います。 |
+
+Windows では **通常の PowerShell** で実行し、`--no-build` の後に `--managed-python` を付けて `uv` 管理の標準 Windows 版 CPython を使わせてください（MSYS2 の Python には `grpcio` などのビルド済み PyPI wheel をインストールできません）。`$env:PATH` と `$env:PYTHONPATH` は次のように設定します。
+
+```powershell
+$env:PATH = "$PWD\tools\current\bin;$env:PATH"
+$env:PYTHONPATH = "$PWD\tools\current\python"
+uv run --no-project --no-build --managed-python --python '>=3.11,<3.15' `
+    --with-requirements tools\current\python\requirements-control.txt python read_cooler.py
+```
+
+（通常の PowerShell で `uv run --no-project python get_tools.py --setup-venv` を実行済みなら、`$env:PYTHONPATH` を設定せずに `.venv\Scripts\python read_cooler.py` で直接実行できます。）
 
 ### 確認
 

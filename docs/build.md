@@ -126,7 +126,14 @@ Before you commit, you can check with `scripts/verify.py --linux` (see "Verifica
 
 ### Windows (MSYS2 UCRT64)
 
-Build with the GCC of MSYS2 (MinGW-w64, UCRT variant). Work in the MSYS2 "UCRT64" shell: a bash with this GCC, CMake and the other tools in `PATH`.
+On Windows, choose one of two workflows:
+
+| Workflow | Where C++ builds run | Where tools, Python, and GUI run |
+|---|---|---|
+| **Prebuilt ZIP + template** (`vehicle-sil-tools-*-windows-x86_64.zip` + `vehicle-sil-template-*.zip`) | MSYS2 UCRT64 (or standalone UCRT64 MinGW-w64 on `PATH`) for `cmake --preset windows` / `cmake --build --preset windows` | Normal PowerShell (`uv run --no-project python get_tools.py`, adding `tools/current/bin` to `PATH`, `vehicle_sil_launch`, `vehicle-sil-control`, `vehicle-sil-gui`) |
+| **Self-build from this repository** | MSYS2 UCRT64 shell (`cmake`, Ninja, `ctest`) | Normal PowerShell (`uv sync`, `npm --prefix gui/web ci`, `npm --prefix gui/web run build`, `vehicle_sil_launch`, `scripts/run-gui.py`) |
+
+For the **self-build** workflow, build with the GCC of MSYS2 (MinGW-w64, UCRT variant). Run the C++ configure, build, and CTest steps in the MSYS2 "UCRT64" shell: a bash with this GCC, CMake, and Ninja in `PATH`.
 
 First, in PowerShell or the Command Prompt, install MSYS2 and open the UCRT64 shell:
 
@@ -135,17 +142,28 @@ winget install MSYS2.MSYS2
 C:\msys64\msys2_shell.cmd -ucrt64 -defterm -here -no-start
 ```
 
-The second line opens the UCRT64 shell in the current terminal and the current directory. The "MSYS2 UCRT64" entry in the Start menu opens the same shell. If `echo $MSYSTEM` prints `UCRT64`, you are in the right shell. Run all later commands in this shell.
+The second line opens the UCRT64 shell in the current terminal and the current directory. The "MSYS2 UCRT64" entry in the Start menu opens the same shell. If `echo $MSYSTEM` prints `UCRT64`, you are in the right shell. Run the `pacman`, `cmake`, and `ctest` steps below in this **MSYS2 UCRT64** shell (include `mingw-w64-ucrt-x86_64-grpc` when building `windows-mingw-control` for the Control Server and browser GUI):
 
 ```sh
 pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
-  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-yaml
+  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-yaml mingw-w64-ucrt-x86_64-grpc
 git clone --recursive https://github.com/rahanahu/vehicle-sil.git
 cd vehicle-sil
-cmake --preset windows-mingw-release
-cmake --build --preset windows-mingw-release
-ctest --preset windows-mingw-release
+cmake --preset windows-mingw-control
+cmake --build --preset windows-mingw-control
+ctest --preset windows-mingw-control
 ```
+
+Switch back to **normal PowerShell** (at the repository root) for `uv sync`, building the web front end, and running `vehicle_sil_launch` or the GUI (built executables carry their runtime DLLs next to them and start outside MSYS2):
+
+```powershell
+uv sync
+npm --prefix gui/web ci
+npm --prefix gui/web run build
+uv run --no-project python scripts/run-gui.py
+```
+
+(If you do not need the Control Server or browser GUI, you can use `windows-mingw-release` or `windows-mingw-debug` in the UCRT64 shell instead of `windows-mingw-control` and omit `mingw-w64-ucrt-x86_64-grpc`.)
 
 There are 4 Windows presets (all use MinGW-w64 GCC and Ninja):
 
@@ -171,7 +189,7 @@ If an executable still fails to start on Windows without printing anything:
 
 | Exit code | Cause | How to diagnose & fix |
 |---|---|---|
-| `0xC0000135` | A required DLL was not found. | Confirm `vehicle_sil_copy_runtime_dlls(<target>)` is called for the target (or build with `VEHICLE_SIL_STATIC=ON`). External driver DLLs such as `vxlapi64.dll` (Vector XL) are not copied automatically and must be on `PATH` or next to the bridge. |
+| `0xC0000135` | A required DLL was not found. | Confirm `vehicle_sil_copy_runtime_dlls(<target>)` is called for the target (or build with `VEHICLE_SIL_STATIC=ON`). For `vehicle_sil_vector_xl_bridge.exe`, a local source build copies `vxlapi64.dll` next to the executable automatically when present in the matched XL Driver Library SDK (see "[Build](bridges.md#build)" in bridges.md); if the SDK does not include `vxlapi64.dll` or you move the bridge next to prebuilt tools on a machine where `vxlapi64.dll` is not in `System32`, place `vxlapi64.dll` from your Vector SDK/driver next to the bridge or on `PATH`. |
 | `0xC0000139` | An incompatible MinGW/GCC runtime DLL was loaded (for example, stale DLLs next to the executable or mismatched DLLs on `PATH`), leaving an expected entry point missing. | Windows normally loads DLLs next to the executable **before** searching `PATH`. First inspect the DLLs next to the executable and confirm they match the toolchain used to build it; if stale or mismatched DLLs are present, perform a clean rebuild with that same toolchain so `vehicle_sil_copy_runtime_dlls()` copies matching DLLs. In the MSYS2 UCRT64 shell, `ldd <exe>` lists imported DLLs; `where.exe <dll>` in PowerShell/cmd only lists candidate DLLs on `PATH` (it does not tell you which DLL Windows actually loaded). If resolution still falls back to `PATH`, put `C:\msys64\ucrt64\bin` ahead of other MinGW toolchains. |
 
 ## Prebuilt tools
@@ -200,7 +218,9 @@ The archive contains the items below. The `README.md` in the archive describes t
 | Official user-facing agent skills (`skills/`) | `vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`, and `vehicle-sil-gui` for AI coding agents ([ai-workflow.md](ai-workflow.md)). |
 | License notices | `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `licenses/`. |
 
-The Vector XL CAN Bridge is not in the archive, because it cannot be built without the Vector XL Driver Library (see "[Build](bridges.md#build)" in bridges.md).
+The official prebuilt archive does **not** include the Vector XL CAN Bridge (`vehicle_sil_vector_xl_bridge.exe` or `vxlapi64.dll`), because it cannot be built without the Vector XL Driver Library. If you need Vector XL, build the bridge separately from source (CMake copies `vxlapi64.dll` next to `vehicle_sil_vector_xl_bridge.exe` when present in the matched SDK) and place `vehicle_sil_vector_xl_bridge.exe` (with `vxlapi64.dll` from your Vector SDK/driver if not in `System32`) next to `vehicle_sil_launch` or on `PATH` (see "[Build](bridges.md#build)" in bridges.md).
+
+On Windows with the prebuilt ZIP and template (`vehicle-sil-template-*.zip`), run `uv run --no-project python get_tools.py` (or `python get_tools.py`), add `tools/current/bin` to `PATH`, and run `vehicle_sil_launch`, `vehicle-sil-control`, and `vehicle-sil-gui` in **normal PowerShell**; build template ECUs (`cmake --preset windows` / `cmake --build --preset windows`) in **MSYS2 UCRT64** (or standalone UCRT64 MinGW; see [template/README.md](../template/README.md)).
 
 To build your own screen for the browser GUI, install the client library of the same version with `npm install @vehicle-sil/gui-client@<version>` (from the npm registry), or `vehicle-sil-gui-client-<version>.tgz` from the releases page with `npm install <its URL or the file>`. You can then use the client library as `@vehicle-sil/gui-client` (see "Build your own screen" in [gui-custom-screen.md](gui-custom-screen.md#build-your-own-screen)). The same file is also in `client/` of the tools archive.
 
