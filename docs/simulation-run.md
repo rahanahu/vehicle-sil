@@ -109,14 +109,14 @@ In a free-run (no static `scenario`), `samples` in a `--request` file or `serve`
 |---|---|---|
 | The process of a required participant ends with a nonzero exit code or by a signal | Aborts the simulation at once. | `participant-failed` |
 | A required participant leaves the simulation in the Error state | Aborts at once. | `participant-failed` |
-| A required participant leaves the simulation in another state | Aborts if the simulation has not ended within 5 seconds. | `participant-failed` |
+| A required participant leaves the simulation in another state | Coordinated runs: aborts if the simulation has not ended within 5 seconds. Pure-SIL managed standard virtual ECU runs without a static scenario (`stop_at_ms` set or unset): aborts at once (and if the participant exited with code `0` right as the run ended without confirmed SIL Kit `Shutdown`, fails after reaping while keeping the actual `end`/`simulation`). | `participant-failed` |
 | A participant with `required: false` ends | Does not stop the simulation. | A warning for a nonzero exit code |
 | The bridge of `--connect` ends, whatever its exit code | Aborts at once. | `connect-lost` |
 | The run has not ended within the real time of `--timeout-ms` | Aborts. | `timeout` (error) |
 | Virtual time does not advance for 10 seconds although the simulation is not paused | Writes one line to stderr and keeps waiting. | None |
-| A participant stops the simulation before `stop_at_ms` | The run ends as it is. | `ended-before-stop-at` (note; not a failure, even with `--strict`) |
+| A coordinated participant stops the simulation before `stop_at_ms` | The run ends as it is (coordinated runs: runs with a static `--scenario`, external/network registry, `manual`, bridges/`--connect`, faults, real-time or non-standard participants). | `ended-before-stop-at` (note; not a failure, even with `--strict`) |
 
-Whether a participant has left the simulation is decided from the controller's view. The abort rules are the same as in `vehicle_sil_sim_controller` and `vehicle_sil::Simulation`. When the simulation is aborted, the other ECUs still end on their own (exit code 0). The start does not wait for participants with `required: false` either.
+Whether a participant has left the simulation is decided from the controller's view. In pure-SIL runs without a static scenario where every enabled participant is a launcher-managed standard virtual-time ECU (`ecu_main` advertising `"autonomous-batch-start"`), the launcher starts them in autonomous batch mode regardless of whether `stop_at_ms` is set: they align their first step at `0 ms`, stop cleanly on controller shutdown, and an unexpected departure of a required ECU (such as external `SIGTERM` or unexpected exit `0`) aborts the run with `participant-failed` instead of ending the simulation with `ended-before-stop-at` (or, if it races with `stop_at_ms` or `Stop`, fails the run with `participant-failed` / `exit-code` while keeping the observed `end` and `simulation`). For failure extraction, inspect `result` (`"failed"`) and `findings[]` (`participant` and `code`); to detect runs that ended before `stop_at_ms`, compare `stop_at_ms` against reached virtual time (`timing.sim_ms`) rather than relying on `ended-before-stop-at` alone. When the simulation is aborted, the other ECUs still end on their own (exit code 0). The start does not wait for participants with `required: false` either.
 
 While the simulation is paused, participant failures, stop requests and `--timeout-ms` are handled the same way.
 
@@ -807,7 +807,7 @@ Because the `traffic:` table counts J1939 counters only, raw CAN networks show `
 | `ended-before-start` | Error | A required participant ended before the simulation started |
 | `not-joined` | Error | The process of a required participant is running, but it did not join within `start_timeout_ms` |
 | `simulation-start` | Error | All required participants joined, but the simulation could not be started |
-| `participant-failed` | Error | A required participant failed during the run, and the simulation was aborted |
+| `participant-failed` | Error | A required participant failed during the run and the simulation was aborted, or (in pure-SIL autonomous batch mode) exited with code `0` without confirmed SIL Kit `Shutdown` after the run ended |
 | `connect-failed` | Error | The bridge of `--connect` did not get to run before the simulation started, so the simulation was not started; if it failed before the participants of the file were started, they were not (see [Connecting a bus outside](simulation-connect.md)) |
 | `connect-lost` | Error | The bridge of `--connect` ended while the simulation was running, and the simulation was aborted; or it had ended when the simulation ended; or its link or bus was down for 30 s (see [The state of the link and the bus](simulation-connect.md#the-state-of-the-link-and-the-bus)) |
 | `outside-time-changed` | Note | In a run that is connected outside with `--time-policy free`, a command paused or stepped the simulation, or set a speed other than 1, while what is connected went on (one for the run, about the first such command; see [Time of a run that is connected outside](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)) |
@@ -823,7 +823,7 @@ Because the `traffic:` table counts J1939 counters only, raw CAN networks show `
 | `connection-not-closed` | Warning | The SIL Kit connections of `run` itself did not close within the deadline (see [Stopping a run](#stopping-a-run)) after the participants were ended |
 | `timeout` | Error | The simulation did not end within the real time of `--timeout-ms`, so it was aborted |
 | `simulation` | Error | The simulation did not end normally (and the participant responsible is unknown) |
-| `ended-before-stop-at` | Note | A participant stopped the simulation before `stop_at_ms` |
+| `ended-before-stop-at` | Note | In a coordinated run, a participant stopped the simulation before `stop_at_ms` (not emitted when a required ECU's departure aborts a pure-SIL autonomous batch run with `participant-failed`) |
 | `control-link-no-hello` | Warning | The hello of an ECU that should expose variables, or its reply that it can take commands, did not arrive before the start |
 | `control-link-dropped` | Warning | `vehicle_sil_launch` dropped messages of the connection to ECU variables |
 | `control-link-version` | Warning | The version of the message format in a received hello differs from that of `vehicle_sil_launch` |

@@ -109,14 +109,14 @@
 |---|---|---|
 | 必須の participant のプロセスが、0 でない終了コードかシグナルで終わった | すぐにシミュレーションを中断します。 | `participant-failed` |
 | 必須の participant が Error の状態でシミュレーションから抜けた | すぐに中断します。 | `participant-failed` |
-| 必須の participant が、ほかの状態でシミュレーションから抜けた | 5 秒たってもシミュレーションが終わらなければ、中断します。 | `participant-failed` |
+| 必須の participant が、ほかの状態でシミュレーションから抜けた | 協調経路では、5 秒たってもシミュレーションが終わらなければ中断します。静的シナリオなしの管理下標準仮想 ECU だけの純 SIL（`stop_at_ms` の有無を問わない）では、すぐに中断します（終了時刻到達や Stop と競合し回収時に SIL Kit の `Shutdown` を確認できない終了 0 も、観測した `end` / `simulation` を保ったまま失敗にします）。 | `participant-failed` |
 | `required: false` の participant が終わった | シミュレーションを止めません。 | 0 でない終了コードは警告 |
 | `--connect` のブリッジが終わった（終了コードによらない） | すぐに中断します。 | `connect-lost` |
 | `--timeout-ms` の実時間で終わらなかった | 中断します。 | `timeout`（エラー） |
 | 一時停止していないのに、仮想時間が 10 秒進まない | 標準エラーに 1 行書いて、待ち続けます。 | なし |
-| `stop_at_ms` より前に、participant がシミュレーションを止めた | そのまま終わります。 | `ended-before-stop-at`（注記。`--strict` でも失敗にしません） |
+| 協調参加の participant が `stop_at_ms` より前にシミュレーションを止めた | そのまま終わります（静的 `--scenario`、外部・ネットワーク Registry、`manual`、ブリッジ / `--connect`、故障注入、実時間または標準外 participant を含む協調経路）。 | `ended-before-stop-at`（注記。`--strict` でも失敗にしません） |
 
-participant がシミュレーションから抜けたかどうかは、controller から見て判断します。中断の規則は `vehicle_sil_sim_controller` と `vehicle_sil::Simulation` と同じです。中断されても、ほかの ECU は自分で終わります（終了コード 0）。`required: false` の participant は、始まるときも待ちません。
+participant がシミュレーションから抜けたかどうかは、controller から見て判断します。静的シナリオがなく有効な participant がすべてランチャー管理下の標準仮想 ECU（`"autonomous-batch-start"` 対応の `ecu_main`）である純 SIL 実行では、`stop_at_ms` の有無にかかわらず自律一括起動方式で起動します。全 ECU の初回ステップを `0 ms` で揃え、controller の通常終了に合わせて自然終了します。一方、必須 ECU が予定外に離脱した場合（外部からの直接 `SIGTERM` や予定外の終了 0 など）は `ended-before-stop-at` ではなく `participant-failed` でシミュレーションを中断します（`stop_at_ms` や `Stop` と競合して回収時に判明した場合は、観測した `end` / `simulation` を保ったまま `result: "failed"` と `participant-failed` または `exit-code` を出します）。失敗抽出は `result` と `findings[]`（対象と `code`）を確認し、`stop_at_ms` 未達の抽出には `ended-before-stop-at` だけに頼らず `stop_at_ms` と到達仮想時刻（`timing.sim_ms`）も確認してください。中断されても、ほかの ECU は自分で終わります（終了コード 0）。`required: false` の participant は、始まるときも待ちません。
 
 一時停止している間も、participant の失敗、止める要求、`--timeout-ms` は同じように扱います。
 
@@ -807,7 +807,7 @@ passed: 0 errors, 1 warning, 1 note
 | `ended-before-start` | エラー | 必須の participant が、シミュレーションが始まる前に終わった |
 | `not-joined` | エラー | 必須の participant が、プロセスは動いているのに `start_timeout_ms` の間に参加しなかった |
 | `simulation-start` | エラー | 必須の participant がそろったのに、シミュレーションを始められなかった |
-| `participant-failed` | エラー | 実行中に必須の participant が失敗し、シミュレーションを中断した |
+| `participant-failed` | エラー | 実行中に必須の participant が失敗してシミュレーションを中断した、または純 SIL の自律一括起動経路で終了コード `0` の回収後に SIL Kit の `Shutdown` を確認できなかった |
 | `connect-failed` | エラー | シミュレーションが始まる前に、`--connect` のブリッジが動き出せなかったので、シミュレーションを始めなかった。ファイルの participant を起動する前の失敗なら、それらも起動しなかった（[バスを外につなぐ](simulation-connect.md)） |
 | `connect-lost` | エラー | 実行中に `--connect` のブリッジが終わったので、シミュレーションを中断した。または、シミュレーションが終わったときに、もう終わっていた。または、リンクやバスが 30 秒落ちていた（[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)） |
 | `outside-time-changed` | 注記 | 外につながる実行を `--time-policy free` で動かし、コマンドがシミュレーションを止めたかステップで進めたか、1 以外の速さにした。その間も、つながっている相手は動いていた（実行に 1 つ。最初のそういうコマンドについて。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)） |
@@ -823,7 +823,7 @@ passed: 0 errors, 1 warning, 1 note
 | `connection-not-closed` | 警告 | `run` 自身の SIL Kit の接続が、participant を終了させた後、期限（[止め方](#止め方)）のうちに閉じなかった |
 | `timeout` | エラー | シミュレーションが `--timeout-ms` の実時間で終わらなかったので、中断した |
 | `simulation` | エラー | シミュレーションが正常に終わらなかった（理由の participant がわからない） |
-| `ended-before-stop-at` | 注記 | `stop_at_ms` より前に、participant がシミュレーションを止めた |
+| `ended-before-stop-at` | 注記 | 協調経路で、`stop_at_ms` より前に participant がシミュレーションを止めた（純 SIL の自律一括起動経路で必須 ECU の離脱により `participant-failed` で中断した場合は出ない） |
 | `control-link-no-hello` | 警告 | 変数を公開するはずの ECU の hello か、コマンドを受け取れるという返事が、始まる前に来なかった |
 | `control-link-dropped` | 警告 | `vehicle_sil_launch` が、ECU の変数との接続のメッセージを捨てた |
 | `control-link-version` | 警告 | 受信した hello の、メッセージの形式のバージョンが `vehicle_sil_launch` と違う |

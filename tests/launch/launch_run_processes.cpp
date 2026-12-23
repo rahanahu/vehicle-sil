@@ -633,34 +633,128 @@ void ended_early(const Options& o)
     {
         throw Skip("no console to send Ctrl+Break through");
     }
-    // stop_at_ms is far away; Engine stops the simulation (a stop request makes ecu_main stop it).
-    const fs::path dir = scenario_dir(o,
-                                      "vehicle_sil_simulation: 3\n"
-                                      "# run-option --stop-at-ms 1000000000000\n"
-                                      "networks: []\n"
-                                      "participants:\n"
-                                      "  - name: Engine\n"
-                                      "    command: [" + ecu(o) + "]\n",
-                                      {{"Engine", "pid"}});
-    const auto [status, out] = run_until_running(o, dir, [&dir](vehicle_sil::process::Process&) {
+    // Part 1 (§3.5 / 2-A): Pure-SIL single-Engine FreeRun with stop_at_ms far away.
+    // Sending SIGTERM directly to Engine is an unexpected departure of a required ECU:
+    // Launcher exit 1, Engine exit 130, result "failed", end "failed", simulation "aborted",
+    // finding participant-failed targeting Engine, and NO ended-before-stop-at note.
+    {
+        const fs::path dir = scenario_dir(o,
+                                          "vehicle_sil_simulation: 3\n"
+                                          "# run-option --stop-at-ms 1000000000000\n"
+                                          "networks: []\n"
+                                          "participants:\n"
+                                          "  - name: Engine\n"
+                                          "    command: [" + ecu(o) + "]\n",
+                                          {{"Engine", "pid"}});
+        const auto [status, out] = run_until_running(o, dir, [&dir](vehicle_sil::process::Process&) {
+            ask_to_stop(read_pid((dir / "Engine.pid").string(), 60s));
+        });
+        require(status.has_value() && status->code == 1, "FreeRun: launcher ends with 1");
+        expect_text(run_part(out),
+                    "run: the simulation was aborted: participant 'Engine' failed\n"
+                    "\n"
+                    "participant  required  ended\n"
+                    "Engine       yes       exit code 130\n"
+                    "\n"
+                    "traffic: no network in use\n"
+                    "\n"
+                    "error: sim.yaml:5: participant 'Engine': it failed while the simulation was running, and the "
+                    "launcher aborted the simulation: its process exited with code 130; the lines [Engine] above "
+                    "show what it wrote [participant-failed]\n"
+                    "\n"
+                    "failed: 1 error, 0 warnings, 0 notes\n",
+                    "FreeRun ended early by direct SIGTERM to Engine");
+        require(!contains(out, "ended-before-stop-at"), "FreeRun does not emit ended-before-stop-at:\n" + out);
+
+        // Also check JSON contract fields (result/end/simulation/participant-failed).
+        fs::remove(dir / "Engine.pid");
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::string jsonOut;
+        std::string err;
+        vehicle_sil::process::ProcessOptions options;
+        options.working_directory = dir;
+        options.on_line = [&](vehicle_sil::process::Stream stream, std::string_view line) {
+            const std::lock_guard lock(mutex);
+            (stream == vehicle_sil::process::Stream::Output ? jsonOut : err) += std::string(line) + "\n";
+            changed.notify_all();
+        };
+        vehicle_sil::process::Process launcher(o.launch, fixture_run_arguments(dir, {"run", "--json", "sim.yaml"}),
+                                               std::move(options));
+        {
+            std::unique_lock lock(mutex);
+            require(changed.wait_for(lock, scaled_timeout(120s),
+                                     [&] { return contains(err, "[vehicle_sil_launch] simulation running\n"); }),
+                    "simulation did not start:\n" + err);
+        }
         ask_to_stop(read_pid((dir / "Engine.pid").string(), 60s));
-    });
-    require(status.has_value() && status->code == 1, "the launcher ends with 1 (Engine's exit code)");
-    expect_text(run_part(out),
-                "run: the simulation ran until a participant ended it\n"
-                "\n"
-                "participant  required  ended\n"
-                "Engine       yes       exit code 130\n"
-                "\n"
-                "traffic: no network in use\n"
-                "\n"
-                "error: sim.yaml:5: participant 'Engine': its process exited with code 130; the lines [Engine] above show "
-                "what it wrote [exit-code]\n"
-                "note: sim.yaml: the simulation ended before stop_at_ms (1000000000000 ms): a participant stopped it; if "
-                "that is not expected, the lines above show which one [ended-before-stop-at]\n"
-                "\n"
-                "failed: 1 error, 0 warnings, 1 note\n",
-                "run that a participant ended early");
+        const auto jsonStatus = launcher.wait_for(scaled_timeout(120s));
+        launcher.finish_output(10s);
+        require(jsonStatus.has_value() && jsonStatus->code == 1, "FreeRun --json exit 1");
+        const std::lock_guard lock(mutex);
+        require(contains(jsonOut, "\"result\": \"failed\"") && contains(jsonOut, "\"end\": \"failed\"") &&
+                    contains(jsonOut, "\"simulation\": \"aborted\"") &&
+                    contains(jsonOut, "\"code\": \"participant-failed\"") &&
+                    contains(jsonOut, "\"participant\": \"Engine\"") &&
+                    contains(jsonOut, "\"exit_code\": 130") &&
+                    !contains(jsonOut, "ended-before-stop-at"),
+                "FreeRun --json ended_early:\n" + jsonOut);
+    }
+
+    // Part 2 (§10.1 Coordinated contrast): Static scenario with an unrun step + stop_at_ms far away.
+    // Sending SIGTERM directly to Engine runs on the Coordinated path:
+    // Launcher exit 1, Engine exit 130, result "failed", end "completed", simulation "ended",
+    // findings exit-code + ended-before-stop-at + scenario-incomplete.
+    {
+        const fs::path dir = scenario_dir(o,
+                                          "vehicle_sil_simulation: 3\n"
+                                          "# run-option --stop-at-ms 1000000000000\n"
+                                          "networks: []\n"
+                                          "participants:\n"
+                                          "  - name: Engine\n"
+                                          "    command: [" + ecu(o) + "]\n",
+                                          {{"Engine", "pid scenario-variables"}});
+        fs::remove(dir / "Engine.pid");
+        write_file(dir / "s.yaml",
+                   "vehicle_sil_scenario: 2\n"
+                   "steps:\n"
+                   "  - at_ms: 500000\n"
+                   "    expect: { Engine.level: 0 }\n");
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::string jsonOut;
+        std::string err;
+        vehicle_sil::process::ProcessOptions options;
+        options.working_directory = dir;
+        options.on_line = [&](vehicle_sil::process::Stream stream, std::string_view line) {
+            const std::lock_guard lock(mutex);
+            (stream == vehicle_sil::process::Stream::Output ? jsonOut : err) += std::string(line) + "\n";
+            changed.notify_all();
+        };
+        vehicle_sil::process::Process launcher(
+            o.launch,
+            fixture_run_arguments(dir, {"run", "--scenario", "s.yaml", "--speed", "1", "--json", "sim.yaml"}),
+            std::move(options));
+        {
+            std::unique_lock lock(mutex);
+            require(changed.wait_for(lock, scaled_timeout(120s),
+                                     [&] { return contains(err, "[vehicle_sil_launch] simulation running\n"); }),
+                    "Coordinated scenario did not start:\n" + err);
+        }
+        ask_to_stop(read_pid((dir / "Engine.pid").string(), 60s));
+        const auto status = launcher.wait_for(scaled_timeout(120s));
+        launcher.finish_output(10s);
+        require(status.has_value() && status->code == 1, "Coordinated scenario exit 1");
+        const std::lock_guard lock(mutex);
+        require(contains(jsonOut, "\"result\": \"failed\"") && contains(jsonOut, "\"end\": \"completed\"") &&
+                    contains(jsonOut, "\"simulation\": \"ended\"") &&
+                    contains(jsonOut, "\"code\": \"exit-code\"") &&
+                    contains(jsonOut, "\"exit_code\": 130") &&
+                    contains(jsonOut, "\"code\": \"ended-before-stop-at\"") &&
+                    contains(jsonOut, "\"code\": \"scenario-incomplete\"") &&
+                    !contains(jsonOut, "\"code\": \"participant-failed\""),
+                "Coordinated static scenario ended_early contrast:\n" + jsonOut);
+    }
 }
 
 void interrupt_ending(const Options& o)
@@ -1175,4 +1269,448 @@ void disabled(const Options& o)
     require(contains(strict.standard_output, "\nnothing was started: the check found warnings, and --strict fails on them") &&
                 !contains(strict.standard_error, "[vehicle_sil_launch] registry"),
             "run --strict simulation.yaml --disable Dashboard wrote:\n" + strict.standard_output);
+}
+
+namespace {
+
+/// Reads `path` as text (requires it to exist and be readable).
+std::string read_file_text(const fs::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    require(in.good(), "could not open " + path.string());
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+/// Returns the timeline series block for `variable` (from `"variable": "<variable>"` to the next
+/// `"variable":` or end of file).
+std::string timeline_series(const std::string& tl, const std::string& variable)
+{
+    const std::string key = "\"variable\": \"" + variable + "\"";
+    const std::size_t start = tl.find(key);
+    require(start != std::string::npos, "missing timeline series " + variable + " in:\n" + tl);
+    const std::size_t next = tl.find("\"variable\": \"", start + key.size());
+    return next == std::string::npos ? tl.substr(start) : tl.substr(start, next - start);
+}
+
+std::string expected_step_points(int step_ms, int count, bool one_based_count)
+{
+    std::string out = "\"points\": [\n";
+    for (int i = 0; i < count; ++i)
+    {
+        const int t = i * step_ms;
+        const int v = one_based_count ? (i + 1) : t;
+        out += "        [" + std::to_string(t) + ", " + std::to_string(v) + "]";
+        if (i + 1 < count)
+        {
+            out += ",";
+        }
+        out += "\n";
+    }
+    out += "      ]";
+    return out;
+}
+
+} // namespace
+
+void autonomous_batch_start(const Options& o)
+{
+    const std::string twoSimYaml =
+        "vehicle_sil_simulation: 3\n"
+        "networks: []\n"
+        "participants:\n"
+        "  - name: A\n"
+        "    command: [" + ecu(o) + "]\n"
+        "  - name: B\n"
+        "    command: [" + ecu(o) + "]\n";
+
+    // 1. A (5 ms) and B (10 ms) with deterministic delayed & reversed readiness order (no sleep):
+    //    - Both bounded stop_at_ms=100 AND unbounded run_until 100 -> Pause -> Stop (including
+    //      slow final step on B at 100 ms and full timeline inspection).
+    //    - Both start at 0 ms, zero jump-ahead, 21 & 11 steps/samples across 0..100 ms inclusive,
+    //      healthy children all exited with code 0 and zero OS stop requests.
+    for (const bool reverse_order : {false, true})
+    {
+        const std::string first = reverse_order ? "B" : "A";
+        const std::string second = reverse_order ? "A" : "B";
+        const std::string gate = second + ".go";
+
+        const fs::path dir = scenario_dir(
+            o, twoSimYaml,
+            {{"A", std::string("step-ms 5 sample-ms 5 step-variables pid") +
+                       (first == "A" ? "" : " wait-file-before-connect " + gate)},
+             {"B", std::string("step-ms 10 sample-ms 10 step-variables slow-at-ms 100 80 pid") +
+                       (first == "B" ? "" : " wait-file-before-connect " + gate)}});
+        write_file(dir / "req_unbounded.json",
+                   R"({"vehicle_sil_run_request": 1, "start_paused": true, "samples": "every_step", )"
+                   R"("record": ["A.first_step_ms", "A.last_step_ms", "A.step_count", )"
+                   R"("B.first_step_ms", "B.last_step_ms", "B.step_count"]})");
+        write_file(dir / "req_bounded.json",
+                   R"({"vehicle_sil_run_request": 1, "stop_at_ms": 100, "samples": "every_step", )"
+                   R"("record": ["A.first_step_ms", "A.last_step_ms", "A.step_count", )"
+                   R"("B.first_step_ms", "B.last_step_ms", "B.step_count"]})");
+
+        // (a) Unbounded serve + run_until 100 -> Pause -> Stop: 0..100 ms inclusive (21 & 11 points).
+        {
+            fs::remove(dir / gate);
+            fs::remove(dir / "tl_unbounded.json");
+            Live live(o, dir,
+                      {"serve", "--once", "--stdin-commands", "--request", "req_unbounded.json", "--timeline",
+                       "tl_unbounded.json", "sim.yaml"});
+            // Wait until `first` has joined SIL Kit before allowing `second` to connect (deterministic order).
+            live.wait_for({"\"event\":\"participant\"", "\"name\":\"" + first + "\"", "\"state\":\"joined\""});
+            write_file(dir / gate, "go\n");
+
+            live.wait_standing(0);
+            live.write("{\"command\":\"run_until\",\"at_ms\":100,\"id\":1}\n");
+            live.wait_standing(100);
+            live.write("{\"command\":\"stop\",\"id\":2}\n");
+            const auto [status, lines] = live.finish();
+            require(status && status->code == 0, "unbounded run_until 100 exit 0 (" + first + " first)");
+            const std::string& result = lines.back();
+            require(contains(result, "\"result\":\"stopped\"") && contains(result, "\"end\":\"stopped\"") &&
+                        contains(result, "\"name\":\"A\"") && contains(result, "\"name\":\"B\"") &&
+                        !contains(result, "\"state\":\"stop_requested\""),
+                    "unbounded result:\n" + result);
+            for (const std::string& l : lines)
+            {
+                require(!contains(l, "asking A to stop") && !contains(l, "asking B to stop"),
+                        "no OS stop request on healthy autonomous child:\n" + l);
+                if (contains(l, "\"event\":\"participant\"") && contains(l, "\"state\":\"started\""))
+                {
+                    require(contains(l, "\"--autonomous-batch-start\""),
+                            "autonomous flag passed to child:\n" + l);
+                }
+            }
+            const std::string tl = read_file_text(dir / "tl_unbounded.json");
+            const std::string aFirst = timeline_series(tl, "A.first_step_ms");
+            const std::string aLast = timeline_series(tl, "A.last_step_ms");
+            const std::string aCount = timeline_series(tl, "A.step_count");
+            const std::string bFirst = timeline_series(tl, "B.first_step_ms");
+            const std::string bLast = timeline_series(tl, "B.last_step_ms");
+            const std::string bCount = timeline_series(tl, "B.step_count");
+            // Verify 21 points for A (0..100 ms every 5 ms) and 11 points for B (0..100 ms every 10 ms),
+            // including B's slow 100 ms final step, and first_step_ms == 0 for both.
+            require(contains(aFirst, "\"samples\": 21,\n      \"first_ms\": 0,\n      \"last_ms\": 100,") &&
+                        contains(aFirst, "\"points\": [\n        [0, 0]\n      ]"),
+                    "A.first_step_ms series:\n" + aFirst);
+            require(contains(bFirst, "\"samples\": 11,\n      \"first_ms\": 0,\n      \"last_ms\": 100,") &&
+                        contains(bFirst, "\"points\": [\n        [0, 0]\n      ]"),
+                    "B.first_step_ms series:\n" + bFirst);
+            require(contains(aLast, expected_step_points(5, 21, false)) &&
+                        contains(aCount, expected_step_points(5, 21, true)),
+                    "A 0..100 ms full 21-point series:\n" + aLast + "\n" + aCount);
+            require(contains(bLast, expected_step_points(10, 11, false)) &&
+                        contains(bCount, expected_step_points(10, 11, true)),
+                    "B 0..100 ms full 11-point series:\n" + bLast + "\n" + bCount);
+            require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped cleanly");
+        }
+
+        // (b) Bounded stop_at_ms=100 (2-A): same autonomous mode, passed, children exited 0 without OS stop,
+        //     first step 0 ms for both, no jump-ahead (covers all steps < 100 ms: >= 20 for A, >= 10 for B).
+        {
+            fs::remove(dir / gate);
+            fs::remove(dir / "tl_bounded.json");
+            Live live(o, dir,
+                      {"serve", "--once", "--request", "req_bounded.json", "--timeline", "tl_bounded.json", "sim.yaml"});
+            live.wait_for({"\"event\":\"participant\"", "\"name\":\"" + first + "\"", "\"state\":\"joined\""});
+            write_file(dir / gate, "go\n");
+            const auto [status, lines] = live.finish();
+            require(status && status->code == 0, "bounded stop_at_ms=100 exit 0 (" + first + " first)");
+            const std::string& result = lines.back();
+            require(contains(result, "\"result\":\"passed\"") && contains(result, "\"end\":\"completed\"") &&
+                        contains(result, "\"simulation\":\"reached_stop_at\""),
+                    "bounded result:\n" + result);
+            for (const std::string& l : lines)
+            {
+                require(!contains(l, "asking A to stop") && !contains(l, "asking B to stop"),
+                        "no OS stop on normal stop_at_ms:\n" + l);
+            }
+            const std::string tl = read_file_text(dir / "tl_bounded.json");
+            const std::string aFirst = timeline_series(tl, "A.first_step_ms");
+            const std::string bFirst = timeline_series(tl, "B.first_step_ms");
+            const std::string aCount = timeline_series(tl, "A.step_count");
+            const std::string bCount = timeline_series(tl, "B.step_count");
+            require(contains(aFirst, "\"first_ms\": 0,") && contains(aFirst, "[0, 0]") &&
+                        contains(bFirst, "\"first_ms\": 0,") && contains(bFirst, "[0, 0]") &&
+                        contains(aCount, "[95, 20]") && contains(bCount, "[90, 10]"),
+                    "bounded stop_at_ms=100 starts at 0 ms with no jump-ahead:\n" + tl);
+            require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped cleanly");
+        }
+    }
+
+    // 2. Sequential 3-run `serve` series on one `serve` process with `--control 127.0.0.1:0`:
+    //    Run 1: A in CommunicationReady, B unconnected -> Stop cancels mid-prep (0 steps, cleanly reaped).
+    //    Run 2: Pre-start hold (--control --start-paused) -> Stop executes step 0 exactly once for A & B
+    //           (contrasted with paused-after-0ms Stop doing 0 extra steps).
+    //    Run 3: Normal bounded Run succeeds (passed, both exited 0).
+    {
+        const fs::path dir = scenario_dir(
+            o, twoSimYaml,
+            {{"A", "step-ms 5 sample-ms 5 step-variables pid"},
+             {"B", "step-ms 10 sample-ms 10 step-variables pid wait-file-before-connect B.series_go"}});
+        write_file(dir / "r_prep.json", R"({"vehicle_sil_run_request": 1})");
+        write_file(dir / "r_hold.json",
+                   R"({"vehicle_sil_run_request": 1, "start_paused": true, "samples": "every_step", )"
+                   R"("record": ["A.step_count", "B.step_count"]})");
+        write_file(dir / "r_norm.json", R"({"vehicle_sil_run_request": 1, "stop_at_ms": 50})");
+
+        Live live(Live::Raw{}, o, dir, {"serve", "--control", "127.0.0.1:0", "sim.yaml"});
+        live.wait_for({"\"event\":\"hello\""});
+
+        // Run 1: Mid-prep cancel (A joined, B still blocked before connect).
+        fs::remove(dir / "B.series_go");
+        fs::remove(dir / "A.pid");
+        fs::remove(dir / "B.pid");
+        live.write("{\"command\":\"run\",\"id\":1,\"request\":\"r_prep.json\"}\n");
+        const std::string run1Start = live.wait_for({"\"event\":\"run_start\"", "\"id\":1"});
+        const std::string run1Id = value_of(run1Start, "run");
+        require(!run1Id.empty(), "Run 1 id present:\n" + run1Start);
+        live.wait_for({"\"event\":\"participant\"", "\"run\":\"" + run1Id + "\"", "\"name\":\"A\"",
+                       "\"state\":\"joined\""});
+        live.write("{\"command\":\"stop\",\"id\":2,\"run\":\"" + run1Id + "\"}\n");
+        const std::string res1 = live.wait_for({"\"event\":\"result\"", "\"run\":\"" + run1Id + "\""});
+        require(contains(res1, "\"result\":\"stopped\"") && contains(res1, "\"simulation\":\"not_started\""),
+                "Run 1 cancelled before start:\n" + res1);
+        require(!fs::exists(dir / "A.pid") && !fs::exists(dir / "B.pid"), "Run 1 executed 0 steps");
+
+        // Run 2: Pre-start hold (--control --start-paused) -> Stop runs step 0 once for both A and B.
+        write_file(dir / "B.series_go", "go\n");
+        live.write("{\"command\":\"run\",\"id\":3,\"request\":\"r_hold.json\",\"timeline\":\"tl_hold.json\"}\n");
+        const std::string run2Start = live.wait_for({"\"event\":\"run_start\"", "\"id\":3"});
+        const std::string run2Id = value_of(run2Start, "run");
+        require(!run2Id.empty(), "Run 2 id present:\n" + run2Start);
+        live.wait_for({"\"run\":\"" + run2Id + "\"", "standing still before the first step"});
+        require(!fs::exists(dir / "A.pid") && !fs::exists(dir / "B.pid"), "0 steps while held before start");
+        live.write("{\"command\":\"stop\",\"id\":4,\"run\":\"" + run2Id + "\"}\n");
+        const std::string res2 = live.wait_for({"\"event\":\"result\"", "\"run\":\"" + run2Id + "\""});
+        require(contains(res2, "\"result\":\"stopped\"") && contains(res2, "\"simulation\":\"interrupted\""),
+                "Run 2 stopped cleanly from pre-start hold:\n" + res2);
+        require(fs::exists(dir / "A.pid") && fs::exists(dir / "B.pid"), "Run 2 executed step 0 once for A and B");
+        const std::string tlHold = read_file_text(dir / "tl_hold.json");
+        const std::string holdA = timeline_series(tlHold, "A.step_count");
+        const std::string holdB = timeline_series(tlHold, "B.step_count");
+        require(contains(holdA, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
+                    contains(holdA, "[0, 1]") &&
+                    contains(holdB, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
+                    contains(holdB, "[0, 1]"),
+                "Pre-start hold Stop executes exactly one 0 ms step per ECU:\n" + tlHold);
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "Run 2 children reaped");
+
+        // Run 3: Normal Run passes on the same serve process.
+        live.write("{\"command\":\"run\",\"id\":5,\"request\":\"r_norm.json\"}\n");
+        const std::string run3Start = live.wait_for({"\"event\":\"run_start\"", "\"id\":5"});
+        const std::string run3Id = value_of(run3Start, "run");
+        require(!run3Id.empty(), "Run 3 id present:\n" + run3Start);
+        const std::string res3 = live.wait_for({"\"event\":\"result\"", "\"run\":\"" + run3Id + "\""});
+        require(contains(res3, "\"result\":\"passed\"") && contains(res3, "\"simulation\":\"reached_stop_at\""),
+                "Run 3 passed after mid-prep cancel and pre-start hold Stop:\n" + res3);
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "Run 3 children reaped");
+
+        live.process().close_input();
+        const auto [status, allLines] = live.finish_unchecked();
+        require(status && status->code == 0, "multi-run serve exited 0");
+        static_cast<void>(allLines);
+    }
+
+    // Contrast: Paused AFTER step 0 (run_until 0) -> Stop executes 0 extra steps (still step_count == 1).
+    {
+        const fs::path dir = scenario_dir(
+            o, twoSimYaml,
+            {{"A", "step-ms 5 sample-ms 5 step-variables pid"},
+             {"B", "step-ms 10 sample-ms 10 step-variables pid"}});
+        write_file(dir / "req.json",
+                   R"({"vehicle_sil_run_request": 1, "start_paused": true, "samples": "every_step", )"
+                   R"("record": ["A.step_count", "B.step_count"]})");
+        Live live(o, dir,
+                  {"serve", "--once", "--stdin-commands", "--request", "req.json", "--timeline", "tl_p0.json",
+                   "sim.yaml"});
+        live.wait_standing(0);
+        live.write("{\"command\":\"stop\",\"id\":1}\n");
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 0, "paused-at-0 Stop exited 0");
+        const std::string tl = read_file_text(dir / "tl_p0.json");
+        const std::string p0A = timeline_series(tl, "A.step_count");
+        const std::string p0B = timeline_series(tl, "B.step_count");
+        require(contains(p0A, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
+                    contains(p0A, "[0, 1]") &&
+                    contains(p0B, "\"samples\": 1,\n      \"first_ms\": 0,\n      \"last_ms\": 0,") &&
+                    contains(p0B, "[0, 1]"),
+                "paused-at-0 Stop executes 0 extra steps:\n" + tl);
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped");
+    }
+}
+
+void autonomous_batch_failures(const Options& o)
+{
+    const std::string twoSimYaml =
+        "vehicle_sil_simulation: 3\n"
+        "networks: []\n"
+        "participants:\n"
+        "  - name: A\n"
+        "    command: [" + ecu(o) + "]\n"
+        "  - name: B\n"
+        "    command: [" + ecu(o) + "]\n";
+
+    // 1. Pre-start required B exit 0 (after connecting to registry, before StartLifecycle): fails with ended-before-start.
+    {
+        const fs::path dir = scenario_dir(
+            o, twoSimYaml,
+            {{"A", "step-ms 5 pid"},
+             {"B", "step-ms 10 exit-before-start 0"}});
+        const Captured res = launch(o, {"run", "--json", "sim.yaml"}, dir);
+        expect_code(res, 1, "pre-start exit 0 fails");
+        require(contains(res.standard_output, "\"result\": \"failed\"") &&
+                    contains(res.standard_output, "\"code\": \"ended-before-start\"") &&
+                    contains(res.standard_output, "\"participant\": \"B\""),
+                "pre-start exit 0 finding:\n" + res.standard_output);
+    }
+
+    // 2. Paused after start: unexpected B _exit(0), exit(42), and voluntary clean Shutdown (clean-stop-on-file).
+    //    Also paired against clean normal Stop (passing as stopped).
+    for (const std::string mode : {"abrupt0", "abrupt42", "voluntary_shutdown", "clean_stop"})
+    {
+        const std::string bBeh =
+            mode == "abrupt0"              ? "step-ms 10 pid exit-on-file B.trigger 0"
+            : mode == "abrupt42"           ? "step-ms 10 pid exit-on-file B.trigger 42"
+            : mode == "voluntary_shutdown" ? "step-ms 10 pid clean-stop-on-file B.trigger"
+                                           : "step-ms 10 pid";
+        const fs::path dir = scenario_dir(o, twoSimYaml, {{"A", "step-ms 5 pid"}, {"B", bBeh}});
+        fs::remove(dir / "A.pid");
+        fs::remove(dir / "B.pid");
+        fs::remove(dir / "B.trigger");
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "--start-paused", "sim.yaml"});
+        live.wait_standing(0);
+        if (mode == "clean_stop")
+        {
+            live.write("{\"command\":\"stop\",\"id\":1}\n");
+            const auto [status, lines] = live.finish();
+            require(status && status->code == 0, "clean Stop control case exits 0");
+            require(contains(lines.back(), "\"result\":\"stopped\"") &&
+                        !contains(lines.back(), "participant-failed") &&
+                        !contains(lines.back(), "exit-code"),
+                    "clean Stop control result:\n" + lines.back());
+        }
+        else
+        {
+            write_file(dir / "B.trigger", "go\n");
+            const auto [status, lines] = live.finish();
+            require(status && status->code == 1, "paused unexpected departure fails (" + mode + ")");
+            const std::string& result = lines.back();
+            require(contains(result, "\"result\":\"failed\"") && contains(result, "\"participant\":\"B\"") &&
+                        contains(result, "\"code\":\"participant-failed\""),
+                    "paused unexpected departure result (" + mode + "):\n" + result);
+            if (mode == "abrupt0")
+            {
+                require(contains(result, "\"exit_code\":0"), "abrupt0 preserves exit code 0:\n" + result);
+            }
+            else if (mode == "abrupt42")
+            {
+                require(contains(result, "\"exit_code\":42"), "abrupt42 preserves exit code 42:\n" + result);
+            }
+        }
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped (" + mode + ")");
+    }
+
+    // 3. Stop-boundary races: BOTH sudden _exit(0) AND voluntary clean Shutdown injected right before explicit Stop.
+    //    Wait for B's process to exit BEFORE sending Stop (deterministic proof departure preceded Stop!).
+    for (const std::string mode : {"sudden_zero_before_stop", "voluntary_before_stop"})
+    {
+        const std::string bBeh = mode == "sudden_zero_before_stop"
+                                     ? "step-ms 10 pid exit-on-file B.trigger 0"
+                                     : "step-ms 10 pid clean-stop-on-file B.trigger";
+        const fs::path dir = scenario_dir(o, twoSimYaml, {{"A", "step-ms 5 pid"}, {"B", bBeh}});
+        fs::remove(dir / "A.pid");
+        fs::remove(dir / "B.pid");
+        fs::remove(dir / "B.trigger");
+        Live live(o, dir, {"serve", "--once", "--stdin-commands", "--start-paused", "sim.yaml"});
+        live.wait_standing(0);
+        const long bPid = read_pid((dir / "B.pid").string(), 30s);
+        write_file(dir / "B.trigger", "go\n");
+        require(wait_gone(bPid, 30s), "B process exited before Stop (" + mode + ")");
+        live.write("{\"command\":\"stop\",\"id\":1}\n");
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 1, "departure before Stop cannot pass (" + mode + ")");
+        const std::string& result = lines.back();
+        require(contains(result, "\"result\":\"failed\"") && contains(result, "\"participant\":\"B\"") &&
+                    (contains(result, "\"code\":\"participant-failed\"") || contains(result, "\"code\":\"exit-code\"")),
+                "departure before Stop names B and fails (" + mode + "):\n" + result);
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped (" + mode + ")");
+    }
+
+    // 4. Stop-at-ms boundary: BOTH sudden _exit(0) AND voluntary clean Shutdown injected right at/before stop_at_ms=50 ms.
+    for (const std::string mode : {"sudden_zero_at_stop_at", "voluntary_at_stop_at"})
+    {
+        const std::string bBeh = mode == "sudden_zero_at_stop_at" ? "step-ms 10 pid exit-at-ms 50 0"
+                                                                  : "step-ms 10 pid clean-stop-at-ms 40";
+        const fs::path dir = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 3\n"
+            "# run-option --stop-at-ms 50\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: A\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: B\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"A", "step-ms 5 pid"}, {"B", bBeh}});
+        fs::remove(dir / "A.pid");
+        fs::remove(dir / "B.pid");
+        const Captured res = launch(o, {"run", "--json", "sim.yaml"}, dir);
+        expect_code(res, 1, "unexpected departure at stop_at_ms=50 fails (" + mode + ")");
+        require(contains(res.standard_output, "\"result\": \"failed\"") &&
+                    contains(res.standard_output, "\"participant\": \"B\"") &&
+                    (contains(res.standard_output, "\"code\": \"participant-failed\"") ||
+                     contains(res.standard_output, "\"code\": \"exit-code\"")),
+                "unexpected departure at stop_at_ms=50 (" + mode + "):\n" + res.standard_output);
+        if (mode == "sudden_zero_at_stop_at")
+        {
+            require(contains(res.standard_output, "\"code\": \"participant-failed\"") &&
+                        contains(res.standard_output, "\"exit_code\": 0"),
+                    "sudden_zero_at_stop_at preserves exit code 0 + participant-failed:\n" + res.standard_output);
+        }
+        if (contains(res.standard_output, "\"simulation\": \"reached_stop_at\""))
+        {
+            require(!contains(res.standard_output, "the launcher aborted the simulation"),
+                    "post-reap discovery must not falsely claim launcher aborted:\n" + res.standard_output);
+        }
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped (" + mode + ")");
+    }
+
+    // 5. Pre-start hold --timeout-ms expires -> timeout error.
+    {
+        const fs::path dir = scenario_dir(o, twoSimYaml, {{"A", "step-ms 5 pid"}, {"B", "step-ms 10 pid"}});
+        fs::remove(dir / "A.pid");
+        fs::remove(dir / "B.pid");
+        Live live(o, dir,
+                  {"serve", "--once", "--control", "127.0.0.1:0", "--start-paused", "--timeout-ms", "800", "sim.yaml"});
+        const auto [status, lines] = live.finish();
+        require(status && status->code == 1, "pre-start hold timeout exits 1");
+        require(contains(lines.back(), "\"result\":\"failed\"") && contains(lines.back(), "\"code\":\"timeout\""),
+                "pre-start hold timeout finding:\n" + lines.back());
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "children reaped after hold timeout");
+    }
+
+    // 6. Unresponsive B (hang-after-end) gets did-not-end only after waiting full stop_timeout_ms.
+    {
+        const fs::path dir = scenario_dir(
+            o,
+            "vehicle_sil_simulation: 3\n"
+            "# run-option --stop-at-ms 50\n"
+            "# run-option --participant-stop-timeout-ms 400\n"
+            "networks: []\n"
+            "participants:\n"
+            "  - name: A\n"
+            "    command: [" + ecu(o) + "]\n"
+            "  - name: B\n"
+            "    command: [" + ecu(o) + "]\n",
+            {{"A", "step-ms 5 pid"}, {"B", "step-ms 10 pid hang-after-end ignore-stop"}});
+        const Captured res = launch(o, {"run", "--json", "sim.yaml"}, dir);
+        expect_code(res, 1, "unresponsive B fails with did-not-end");
+        require(contains(res.standard_output, "\"result\": \"failed\"") &&
+                    contains(res.standard_output, "\"code\": \"did-not-end\"") &&
+                    contains(res.standard_output, "\"participant\": \"B\"") &&
+                    !contains(res.standard_output, "\"participant\": \"A\",\n      \"network\": null,\n      \"message\": \"participant 'A': it was still running"),
+                "only unresponsive B gets did-not-end:\n" + res.standard_output);
+        require(all_gone(dir, {"A.pid", "B.pid"}, 30s), "unresponsive B reaped");
+    }
 }

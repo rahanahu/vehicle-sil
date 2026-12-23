@@ -626,3 +626,87 @@ TEST_CASE(plan_run_samples_selection_union_and_validation)
         CHECK(refused(check, c));
     }
 }
+
+TEST_CASE(plan_run_selects_autonomous_batch_start_once_for_pure_sil_standard_ecus)
+{
+    auto make_standard = []() {
+        Given g = checked({5, 10});
+        for (auto& rep : g.report.participants)
+        {
+            if (rep.ecu)
+            {
+                rep.ecu->description.features.push_back(
+                    std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart));
+            }
+        }
+        return g;
+    };
+
+    // Pure SIL standard virtual ECUs without static scenario: enabled regardless of stop_at_ms,
+    // allow_scenarios, timeout, start_paused, or control_server (2-A).
+    {
+        const Given g = make_standard();
+        RunChoices unbounded;
+        CHECK(plan_run(g.report, nullptr, "dir", unbounded, {}, false).autonomous_batch_start);
+        CHECK(plan_run(g.report, nullptr, "dir", unbounded, {}, true).autonomous_batch_start);
+
+        RunChoices bounded;
+        bounded.stop_at_ms = 600000;
+        bounded.timeout = std::chrono::milliseconds(5000);
+        bounded.start_paused = true;
+        bounded.allow_scenarios = true;
+        CHECK(plan_run(g.report, nullptr, "dir", bounded, {}, true).autonomous_batch_start);
+    }
+
+    // Static scenario stays coordinated.
+    {
+        const Given g = with_scenario(make_standard());
+        CHECK(!plan_run(g.report, g.scenario_check(), "dir", RunChoices{}).autonomous_batch_start);
+    }
+
+    // Older ECU without "autonomous-batch-start" feature stays coordinated.
+    {
+        const Given g = checked({5, 10});
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+
+    // External registry, manual participant, bridge/outside, faults, real-time ECU, describe=false,
+    // and non-ECU role all stay coordinated.
+    {
+        const Given g = make_standard();
+        RunChoices ext;
+        ext.external_registry_uri = "silkit://127.0.0.1:8500";
+        CHECK(!plan_run(g.report, nullptr, "dir", ext).autonomous_batch_start);
+    }
+    {
+        Given g = make_standard();
+        g.report.config->participants[0].manual = true;
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        Given g = make_standard();
+        g.report.outside.push_back({"CAN", "vcan0", "bridge.CAN", "can", {}});
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        Given g = make_standard();
+        g.report.config->participants[0].role = vehicle_sil::config::ParticipantRole::Test;
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        Given g = make_standard();
+        g.report.config->participants[0].describe = false;
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        Given g = make_standard();
+        g.report.participants[0].ecu->description.step.reset();
+        CHECK(!plan_run(g.report, nullptr, "dir", RunChoices{}).autonomous_batch_start);
+    }
+    {
+        Given g = make_standard();
+        RunChoices withFaults;
+        withFaults.faults.push_back(vehicle_sil::config::CanFaultConfig{});
+        CHECK(!plan_run(g.report, nullptr, "dir", withFaults).autonomous_batch_start);
+    }
+}

@@ -164,6 +164,7 @@
 #include "vehicle_sil/core/simulation_controller.hpp"
 
 #include <silkit/config/IParticipantConfiguration.hpp>
+#include <silkit/services/orchestration/string_utils.hpp>
 #include <silkit/vendor/CreateSilKitRegistry.hpp>
 
 #include <algorithm>
@@ -526,6 +527,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         time.step = std::chrono::milliseconds(ctx_.plan.timing.time_step_ms);
         time.late_tolerance = std::chrono::milliseconds(ctx_.plan.timing.late_tolerance_ms);
         c.time_control = time;
+        c.autonomous_participants = ctx_.plan.autonomous_batch_start;
         // The controller's stop may wait that long by itself for a participant that does not
         // answer; beyond it, stop_timeout_ms as for every other wait of the end, but never
         // less than kCloseMargin: a small stop_timeout_ms must not cut a close that is going on.
@@ -666,6 +668,46 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
     ctx_.controls.set_phase(Phase::Stopping);
     participants_.end_children(ran || start_.before_start_failed(), interrupts_at_end_, &fault_sim_);
     participants_.end_manual(*connection->controller, ran || start_.before_start_failed(), interrupts_at_end_);
+    // In autonomous batch-start mode, verify that every required managed ECU that naturally exited
+    // with code 0 after a started run also reached SIL Kit Shutdown (catches sudden _exit(0) racing
+    // with stop_at_ms or Stop). Preserve any already-known failure, timeout, or abort cause.
+    if (ran && ctx_.plan.autonomous_batch_start && outcome_.end.failed_participant.empty() && !outcome_.end.timed_out &&
+        outcome_.start.before_start_error.empty() && outcome_.end.simulation != SimulationEnd::Aborted)
+    {
+        namespace orch = SilKit::Services::Orchestration;
+        const auto reached_terminal = [](const PeerStatus& s) noexcept {
+            return s.state == orch::ParticipantState::Shutdown || s.state == orch::ParticipantState::Error;
+        };
+        const std::chrono::milliseconds confirm_limit(ctx_.plan.stop_timeout_ms);
+        for (const ParticipantRun& run : outcome_.participants)
+        {
+            if (!run.enabled || !run.required || run.manual || stops_run(run))
+            {
+                continue;
+            }
+            if (run.ending != Ending::Exited || !run.exit || run.exit->code != 0 || run.exit->signal)
+            {
+                continue;
+            }
+            PeerStatus status = connection->controller->runtime().peer_status(run.name);
+            if (status.state != orch::ParticipantState::Shutdown)
+            {
+                static_cast<void>(
+                    connection->controller->runtime().wait_for_peer(run.name, reached_terminal, confirm_limit));
+                status = connection->controller->runtime().peer_status(run.name);
+            }
+            if (status.state != orch::ParticipantState::Shutdown)
+            {
+                outcome_.end.failed_participant = run.name;
+                outcome_.end.failure_reason =
+                    "exited with code 0 without confirmed SIL Kit Shutdown (last observed state: " +
+                    (status.state ? std::string(orch::to_string(*status.state)) : std::string("unknown")) + ")";
+                notes_.note_failed(outcome_, run.name, "process_ended");
+                out_.say("participant '" + run.name + "' " + outcome_.end.failure_reason);
+                break;
+            }
+        }
+    }
     // Their output is read to the end: the line connect-failed and connect-lost quote.
     participants_.note_last_lines();
     // Read --fault-report JSON (or build fallback telemetry), emit Events v4 "fault" events while

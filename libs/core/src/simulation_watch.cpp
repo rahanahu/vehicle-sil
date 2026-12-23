@@ -56,11 +56,25 @@ WatchResult watch_simulation(SimulationController& controller, const WatchOption
     bool stopping = false;
     WatchTarget target;
     target.wait_until_finished = [&controller, &options, &stopping](std::chrono::milliseconds timeout) {
-        if (!stopping && options.interrupted)
-        {
-            return controller.wait_until_finished(timeout, options.interrupted);
-        }
-        return controller.wait_until_finished(timeout);
+        const auto wake = [&controller, &options, &stopping] {
+            if (stopping)
+            {
+                return false;
+            }
+            if (options.interrupted && options.interrupted())
+            {
+                return true;
+            }
+            if (const auto left = FailureCheck::left_participant(controller))
+            {
+                if (left->error || options.leave_grace == std::chrono::steady_clock::duration::zero())
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        return controller.wait_until_finished(timeout, wake);
     };
     target.left_participant = [&controller] { return FailureCheck::left_participant(controller); };
     target.stop = [&controller, &stopping](std::string_view reason) {

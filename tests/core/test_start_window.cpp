@@ -415,11 +415,84 @@ TEST_CASE(autonomous_batch_start_validates_options_and_handler_exclusivity)
         CHECK(throws<std::invalid_argument>([&] { ParticipantRuntime r(o); }));
     }
     {
-        ParticipantRuntime r(autonomous_batch_options("Exclusive", registry.uri, 5ms));
-        CHECK(throws<std::logic_error>([&] { r.set_communication_ready_handler([] {}); }));
-        CHECK(throws<std::logic_error>([&] { r.set_communication_ready_handler_async([] {}); }));
-        // add_communication_ready_handler() stays allowed for controller initialization.
-        r.add_communication_ready_handler([] {});
+        // Preserves caller sync and async CommunicationReady handlers without overwriting the
+        // initial-batch controller hold (chained in both arrival orders).
+        for (const bool caller_completes_first : {true, false})
+        {
+            SimulationControllerOptions c;
+            c.registry_uri = registry.uri;
+            c.required_participants = {"Chained"};
+            c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+            c.autonomous_participants = true;
+            SimulationController controller(c);
+
+            ParticipantRuntime r(autonomous_batch_options("Chained", registry.uri, 5ms));
+            std::atomic<int> added_calls{0};
+            std::atomic<int> async_calls{0};
+            std::atomic<int> steps{0};
+            r.add_communication_ready_handler([&] { ++added_calls; });
+            r.set_communication_ready_handler_async([&] { ++async_calls; });
+            r.set_step_handler([&](SimTime, SimDuration) { ++steps; });
+
+            std::thread tr([&] { r.start(scaled_timeout(60s)); });
+            CHECK(eventually([&] { return async_calls.load() == 1; }, 30s));
+            CHECK_EQ(added_calls.load(), 1);
+            CHECK_EQ(steps.load(), 0);
+
+            if (caller_completes_first)
+            {
+                // Caller completes first: still held until Controller reaches ReadyToRun/Running.
+                CHECK(r.complete_communication_ready());
+                CHECK(!r.complete_communication_ready());
+                CHECK(r.state() == orch::ParticipantState::CommunicationInitialized);
+                CHECK_EQ(steps.load(), 0);
+                controller.start(scaled_timeout(60s));
+            }
+            else
+            {
+                // Controller reaches ReadyToRun/Running first: still held until caller completes.
+                std::thread tc([&] { controller.start(scaled_timeout(60s)); });
+                CHECK(eventually([&] { return controller.runtime().state() == orch::ParticipantState::Running; }, 30s));
+                CHECK(r.state() == orch::ParticipantState::CommunicationInitialized);
+                CHECK_EQ(steps.load(), 0);
+                CHECK(r.complete_communication_ready());
+                CHECK(!r.complete_communication_ready());
+                tc.join();
+            }
+
+            tr.join();
+            CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+            CHECK_EQ(steps.load(), 1);
+            r.stop("done");
+            controller.stop("done");
+        }
+    }
+    {
+        // Preserves caller synchronous set_communication_ready_handler() alongside wait_for_controller_ready.
+        SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"SyncChained"};
+        c.time_control = TimeControlOptions{.step = 5ms, .start_paused = true};
+        c.autonomous_participants = true;
+        SimulationController controller(c);
+
+        ParticipantRuntime r(autonomous_batch_options("SyncChained", registry.uri, 5ms));
+        std::atomic<int> sync_calls{0};
+        std::atomic<int> steps{0};
+        r.set_communication_ready_handler([&] { ++sync_calls; });
+        r.set_step_handler([&](SimTime, SimDuration) { ++steps; });
+
+        std::thread tr([&] { r.start(scaled_timeout(60s)); });
+        CHECK(eventually([&] { return sync_calls.load() == 1; }, 30s));
+        CHECK(r.state() == orch::ParticipantState::CommunicationInitialized);
+        CHECK_EQ(steps.load(), 0);
+
+        controller.start(scaled_timeout(60s));
+        tr.join();
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        CHECK_EQ(steps.load(), 1);
+        r.stop("done");
+        controller.stop("done");
     }
 }
 
@@ -533,17 +606,25 @@ TEST_CASE(autonomous_batch_start_aligns_first_step_at_zero_in_normal_and_reverse
         CHECK(added_a.load());
         CHECK(added_b.load());
 
-        // Paused at 0 ms: step 0 ran for both A and B.
+        // Paused at 0 ms: step 0 runs for both A and B concurrently with the controller's paused 0 ms step.
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+        CHECK(eventually([&] {
+            const std::lock_guard lock(steps_mutex);
+            return !times_a.empty() && !times_b.empty();
+        }, 30s));
         {
             const std::lock_guard lock(steps_mutex);
-            CHECK(!times_a.empty() && times_a.front() == 0);
-            CHECK(!times_b.empty() && times_b.front() == 0);
+            CHECK_EQ(times_a.front(), 0);
+            CHECK_EQ(times_b.front(), 0);
         }
 
         // Advance to 100 ms inclusive and pause there: 0..100 ms gives 21 steps (5 ms) and 11 steps (10 ms).
         controller.run_until(SimTime{} + 100ms);
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{} + 100ms));
+        CHECK(eventually([&] {
+            const std::lock_guard lock(steps_mutex);
+            return times_a.size() >= 21u && times_b.size() >= 11u;
+        }, 30s));
         {
             const std::lock_guard lock(steps_mutex);
             CHECK_EQ(times_a.size(), 21u);

@@ -50,7 +50,9 @@ inline constexpr std::string_view kFeatureSampleEveryStep = "sample-every-step";
 /// The argument that makes a managed standard virtual-time ECU executable join as an Autonomous
 /// participant holding its initial CommunicationReady until SimulationController reaches
 /// ReadyToRun or Running (with --registry-uri; no value). Default without it: Coordinated.
+/// An executable that takes it says so in its --describe: kFeatureAutonomousBatchStart in "features".
 inline constexpr std::string_view kAutonomousBatchStartArgument = "--autonomous-batch-start";
+inline constexpr std::string_view kFeatureAutonomousBatchStart = "autonomous-batch-start";
 
 /// An executable whose --describe writes "reports_availability": true on variables that report
 /// their availability (VariableOptions::availability) says so in "features":

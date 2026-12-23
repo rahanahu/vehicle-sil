@@ -336,7 +336,8 @@ void RunSocketDir::cleanup() noexcept
 std::vector<std::string> participant_arguments(const config::SimulationConfig& config, const config::ParticipantConfig& participant,
                                                const std::string& registry_uri, bool stands_still_before_start,
                                                bool sample_every_step, std::int64_t start_timeout_ms,
-                                               std::int64_t stop_timeout_ms, std::int64_t ecu_start_margin_ms)
+                                               std::int64_t stop_timeout_ms, std::int64_t ecu_start_margin_ms,
+                                               bool autonomous_batch_start)
 {
     const std::vector<std::string> rest(participant.command.begin() + (participant.command.empty() ? 0 : 1),
                                         participant.command.end());
@@ -361,6 +362,11 @@ std::vector<std::string> participant_arguments(const config::SimulationConfig& c
         std::find(arguments.begin(), arguments.end(), ecu_executable::kSampleEveryStepArgument) == arguments.end())
     {
         arguments.emplace_back(ecu_executable::kSampleEveryStepArgument);
+    }
+    if (autonomous_batch_start && participant.describe &&
+        std::find(arguments.begin(), arguments.end(), ecu_executable::kAutonomousBatchStartArgument) == arguments.end())
+    {
+        arguments.emplace_back(ecu_executable::kAutonomousBatchStartArgument);
     }
     return arguments;
 }
@@ -715,7 +721,7 @@ bool RunParticipants::start_children_with(
         {
             arguments = participant_arguments(ctx_.config, p, uri, ctx_.holds(), ctx_.plan.members[i].sample_every_step,
                                               ctx_.plan.start_timeout_ms, ctx_.plan.stop_timeout_ms,
-                                              ctx_.plan.ecu_start_margin.count());
+                                              ctx_.plan.ecu_start_margin.count(), ctx_.plan.autonomous_batch_start);
         }
         const std::filesystem::path& checked_executable = ctx_.check.participants[i].executable;
         if (p.manual)

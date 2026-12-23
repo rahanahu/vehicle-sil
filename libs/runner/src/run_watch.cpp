@@ -269,6 +269,12 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
 {
     WatchOptions watch;
     watch.poll = ctx_.plan.poll;
+    if (ctx_.plan.autonomous_batch_start)
+    {
+        // In autonomous batch-start mode, a required participant leaving SIL Kit never stops the
+        // controller; treat any departure while Running as immediate failure (no 5 s coordinated grace).
+        watch.leave_grace = std::chrono::milliseconds(0);
+    }
     // A scenario that is over stops the simulation in order, as an interrupt does (which
     // comes first if both are there).
     // A required participant that has failed comes before the scenario, whichever is seen
@@ -280,6 +286,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
     watch.interrupted = [this, &forScenario, &watch, &controller] {
         if (ctx_.interrupts() > 0)
         {
+            if (ctx_.plan.autonomous_batch_start && (watch.failed() || FailureCheck::left_participant(controller)))
+            {
+                return false; // do not erase a required participant failure observed just before Stop
+            }
             return true;
         }
         if (!scenario_.over() || watch.failed() || FailureCheck::left_participant(controller))
@@ -379,7 +389,11 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller)
             const ParticipantRun& run = outcome_.participants[i];
             // A bridge of --connect whatever its exit code: one that was asked to stop from outside
             // ends with 0, and the network is not connected any more all the same.
-            if (!known[i] && ((run.required && failed_exit(run)) || (stops_run(run) && run.exit)))
+            // In autonomous batch-start mode, a required participant exiting (even with code 0) while
+            // the controller is still Running cannot stop the simulation and is an unexpected departure.
+            if (!known[i] &&
+                ((run.required && (failed_exit(run) || (ctx_.plan.autonomous_batch_start && run.exit))) ||
+                 (stops_run(run) && run.exit)))
             {
                 outcome_.end.failed_participant = run.name;
                 processFailed = true;

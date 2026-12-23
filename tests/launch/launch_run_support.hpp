@@ -691,6 +691,8 @@ void sigkill_socket_cleanup(const Options& o);
 void usage(const Options& o);
 void control(const Options& o);
 void disabled(const Options& o);
+void autonomous_batch_start(const Options& o);
+void autonomous_batch_failures(const Options& o);
 
 // launch_run_events.cpp
 void events(const Options& o);

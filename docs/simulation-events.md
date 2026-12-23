@@ -614,8 +614,8 @@ All lines of a short run. `--disable Dashboard` leaves only Engine, so the outpu
 {"event":"phase","seq":7,"t_ms":<t_ms>,"run":"<launcher>-1","phase":"starting"}
 {"event":"registry","seq":8,"t_ms":<t_ms>,"run":"<launcher>-1","uri":"silkit://127.0.0.1:<port>"}
 {"event":"log","seq":9,"t_ms":<t_ms>,"run":"<launcher>-1","source":"vehicle_sil_launch","line":"registry at silkit://127.0.0.1:<port>"}
-{"event":"log","seq":10,"t_ms":<t_ms>,"run":"<launcher>-1","source":"vehicle_sil_launch","line":"starting Engine: <dir>/engine/vehicle_sil_engine_ecu --name Engine --registry-uri silkit://127.0.0.1:<port> --start-timeout-ms 50000"}
-{"event":"participant","seq":11,"t_ms":<t_ms>,"run":"<launcher>-1","name":"Engine","state":"started","pid":<pid>,"command":["<dir>/engine/vehicle_sil_engine_ecu","--name","Engine","--registry-uri","silkit://127.0.0.1:<port>","--start-timeout-ms","50000"],"log":null}
+{"event":"log","seq":10,"t_ms":<t_ms>,"run":"<launcher>-1","source":"vehicle_sil_launch","line":"starting Engine: <dir>/engine/vehicle_sil_engine_ecu --name Engine --registry-uri silkit://127.0.0.1:<port> --start-timeout-ms 50000 --autonomous-batch-start"}
+{"event":"participant","seq":11,"t_ms":<t_ms>,"run":"<launcher>-1","name":"Engine","state":"started","pid":<pid>,"command":["<dir>/engine/vehicle_sil_engine_ecu","--name","Engine","--registry-uri","silkit://127.0.0.1:<port>","--start-timeout-ms","50000","--autonomous-batch-start"],"log":null}
 {"event":"log","seq":12,"t_ms":<t_ms>,"run":"<launcher>-1","source":"vehicle_sil_launch","line":"not starting Dashboard: disabled"}
 {"event":"phase","seq":13,"t_ms":<t_ms>,"run":"<launcher>-1","phase":"waiting"}
 {"event":"participant","seq":14,"t_ms":<t_ms>,"run":"<launcher>-1","name":"Engine","state":"joined"}

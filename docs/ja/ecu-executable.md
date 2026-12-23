@@ -525,7 +525,7 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
 | `control.wire_version` | メッセージの形式のバージョン（整数） |
 | `control.wire_revision` | 実行ファイルが書く、その形式の改訂番号（整数）。同じバージョンで改訂の違うランチャーも、変数をふつうに読み書きします。古い実行ファイルからは後の改訂で足したもの（改訂 1: 変数の利用状態）が届かないので、check が注記します（`control-link-revision`） |
 | `control.sample_period_ns` | 制御エージェントが変数をサンプリングする周期（整数ナノ秒、`AgentOptions::sample_period`、`0` は毎ステップ、未報告なら `null`）。正の周期よりステップ幅が短い ECU には check が注記します（`coarse-sample-period`） |
-| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書きます。`ecu_main` の実行ファイルは、どの引数で呼んでも同じ一覧を出します |
+| `features` | この実行ファイルが、起動する側から受け取れる引数や知らせる動きの名前の配列（文字列）。`"map-network"` は `--map-network` を、`"j1939-node"` は `--j1939-node` を、`"sample-every-step"` は `--sample-every-step` を受け取り、`"describe-availability"` は利用状態を報告する変数に `--describe` が `"reports_availability": true` を書き、`"autonomous-batch-start"` は `--autonomous-batch-start` を受け取ります。`ecu_main` の実行ファイルは、どの引数で呼んでも同じ一覧を出します |
 
 キーのない JSON の読み方は次のとおりです。
 
@@ -656,7 +656,8 @@ engine_ecu --registry-uri silkit://localhost:8500 --name Engine2 --j1939-node J1
     "map-network",
     "j1939-node",
     "sample-every-step",
-    "describe-availability"
+    "describe-availability",
+    "autonomous-batch-start"
   ]
 }
 ```

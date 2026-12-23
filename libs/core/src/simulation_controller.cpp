@@ -180,6 +180,13 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
             if (options_.stop_at && now.time_since_epoch() >= *options_.stop_at
                 && wall_stop_ns_.load(std::memory_order_acquire) < 0)
             {
+                // In autonomous-participants mode, a crashed required peer no longer stalls
+                // SIL Kit virtual time. Do not mask an already-observed required-peer failure
+                // by stopping cleanly as stop_at reached; let watch_simulation() abort it.
+                if (options_.autonomous_participants && failed_participant().has_value())
+                {
+                    return;
+                }
                 wall_stop_ns_.store(wall_ns(), std::memory_order_release);
                 if (gate_)
                 {
@@ -810,8 +817,26 @@ void SimulationController::start(std::chrono::milliseconds timeout, const std::f
         while (!stopWaiting && !has_finished(PeerStatus{runtime_->state()}) &&
                !runtime_->wait_for_peer(name, reached_running_or_ended, std::min(remaining(), kSlice)))
         {
-            if ((give_up && !give_up().empty()) || remaining() <= std::chrono::milliseconds(0))
+            if (give_up)
             {
+                if (std::string why = give_up(); !why.empty())
+                {
+                    if (options_.autonomous_participants)
+                    {
+                        throw std::runtime_error("SimulationController: the start was given up: " + why);
+                    }
+                    stopWaiting = true;
+                    break;
+                }
+            }
+            if (remaining() <= std::chrono::milliseconds(0))
+            {
+                if (options_.autonomous_participants)
+                {
+                    throw std::runtime_error("SimulationController: required participant '" + name +
+                                             "' did not reach Running within " + std::to_string(timeout.count()) +
+                                             " ms");
+                }
                 stopWaiting = true;
             }
         }

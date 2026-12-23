@@ -75,6 +75,7 @@
 //                                    exits at once with <code>
 //   exit-on-file <file> <code>       after step 0, watches for <file> and calls std::_Exit(<code>) once it exists
 //   clean-stop-on-file <file>        after step 0, watches for <file> and calls Peer::request_stop() once it exists
+//   clean-stop-at-ms <t>             in its step at <t> ms, calls Peer::request_stop() (voluntary clean Shutdown)
 //   glitch <t>              declares the output "healthy": true, but false in the one step of the ECU
 //                           that begins at <t> ms (with a step of 1 ms, shorter than the 10 ms between
 //                           two samples of an ECU that sends them as its code says)
@@ -491,6 +492,10 @@ public:
             {
                 in >> clean_stop_on_file_;
             }
+            else if (word == "clean-stop-at-ms")
+            {
+                in >> clean_stop_at_;
+            }
         }
         if (step_variables_)
         {
@@ -623,6 +628,10 @@ public:
             if (ms == exit_at_)
             {
                 std::_Exit(exit_code_);
+            }
+            if (ms == clean_stop_at_ && peer_ != nullptr)
+            {
+                peer_->request_stop("test voluntary clean stop at " + std::to_string(ms) + " ms");
             }
             while (ms == hang_at_)
             {
@@ -765,6 +774,7 @@ private:
     std::string grandchild_;
     long long exit_at_ = -1;
     int exit_code_ = 0;
+    long long clean_stop_at_ = -1;
     long long throw_at_ = -1;
     long long hang_at_ = -1;
     long long slow_ = 0;

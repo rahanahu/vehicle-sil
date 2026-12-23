@@ -168,7 +168,8 @@ vehicle_sil::EcuDescription offered(vehicle_sil::EcuDescription description)
     description.control = vehicle_sil::ControlOffer{"silkit", vehicle_sil::control::wire::kVersion,
                                                      vehicle_sil::control::wire::kRevision,
                                                      vehicle_sil::control::AgentOptions{}.sample_period};
-    description.features = {"map-network", "j1939-node", "sample-every-step", "describe-availability"};
+    description.features = {"map-network", "j1939-node", "sample-every-step", "describe-availability",
+                            "autonomous-batch-start"};
     return description;
 }
 
@@ -501,9 +502,10 @@ TEST_CASE(ecu_main_describe_writes_the_json_of_the_ecu)
     // The executable says that it takes --map-network, --j1939-node, --sample-every-step and
     // reports availability capability in --describe, last and whatever else is given.
     CHECK(vehicle_sil::ecu_executable::kFeatureDescribeAvailability == "describe-availability");
+    CHECK(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart == "autonomous-batch-start");
     const std::string features =
         "  \"features\": [\n    \"map-network\",\n    \"j1939-node\",\n    \"sample-every-step\",\n"
-        "    \"describe-availability\"\n  ]\n}\n";
+        "    \"describe-availability\",\n    \"autonomous-batch-start\"\n  ]\n}\n";
     require(r.out.size() > features.size() && r.out.compare(r.out.size() - features.size(), features.size(), features) == 0,
             "the features", r);
     const Result quiet = call({"--describe", "--no-control", "--name", "Other"});
@@ -1522,44 +1524,154 @@ TEST_CASE(ecu_main_autonomous_batch_start_cli_validation_and_silkit_run)
         vehicle_sil::Simulation sim(vehicle_sil::SilKitOptions{.controller = true, .autonomous_batch_start = true});
     }));
 
+    const auto wait_for_cond = [](const auto& pred) {
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+        while (!pred() && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(5ms);
+        }
+        return pred();
+    };
+
     // End-to-end ecu_main --registry-uri --autonomous-batch-start with SimulationController::autonomous_participants:
-    // starts at 0 ms, runs synced steps, and exits cleanly when explicitly stopped.
-    const vehicle_sil::unit::InProcessRegistry registry;
-    vehicle_sil::SimulationControllerOptions c;
-    c.registry_uri = registry.uri;
-    c.required_participants = {"Engine"};
-    c.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
-    c.autonomous_participants = true;
-    vehicle_sil::SimulationController controller(c);
+    // 1. Normal controller.stop() stops ECU via owner thread with exit code 0 (zero OS signals).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Engine"};
+        c.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        vehicle_sil::SimulationController controller(c);
 
-    std::atomic<std::int64_t> first_ms{-1};
-    std::atomic<int> steps{0};
-    std::atomic<vehicle_sil::Peer*> ecu_peer{nullptr};
-    std::thread ecu_thread([&] {
-        const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
-        const auto argv = argv_of(args);
-        const int code = vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
-            ecu_peer.store(dynamic_cast<vehicle_sil::Peer*>(&ecu), std::memory_order_release);
-            ecu.on_step([&](SimTime now) {
-                std::int64_t expected = -1;
-                first_ms.compare_exchange_strong(
-                    expected, std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
-                ++steps;
-            });
+        std::atomic<std::int64_t> first_ms{-1};
+        std::atomic<int> steps{0};
+        std::atomic<int> exit_code{-1};
+        std::thread ecu_thread([&] {
+            const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
+            const auto argv = argv_of(args);
+            exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                ecu.on_step([&](SimTime now) {
+                    std::int64_t expected = -1;
+                    first_ms.compare_exchange_strong(
+                        expected, std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+                    ++steps;
+                });
+            }));
         });
-        CHECK_EQ(code, 0);
-    });
 
-    controller.start(scaled_timeout(60s));
-    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
-    CHECK_EQ(first_ms.load(), 0);
-    controller.run_until(SimTime{} + 50ms);
-    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{} + 50ms));
-    CHECK_EQ(steps.load(), 6); // 0, 10, 20, 30, 40, 50 ms
+        controller.start(scaled_timeout(60s));
+        const auto p0 = controller.wait_until_paused(scaled_timeout(30s));
+        const bool sawStep0 = wait_for_cond([&] { return steps.load() >= 1; });
+        controller.run_until(SimTime{} + 50ms);
+        const auto p50 = controller.wait_until_paused(scaled_timeout(30s));
+        const bool sawStep50 = wait_for_cond([&] { return steps.load() >= 6; });
 
-    vehicle_sil::Peer* peer = ecu_peer.load(std::memory_order_acquire);
-    CHECK(peer != nullptr);
-    peer->request_stop("test done");
-    ecu_thread.join();
-    controller.stop("test done");
+        controller.stop("test done");
+        ecu_thread.join();
+        CHECK(p0 == std::optional(SimTime{}));
+        CHECK(sawStep0);
+        CHECK_EQ(first_ms.load(), 0);
+        CHECK(p50 == std::optional(SimTime{} + 50ms));
+        CHECK(sawStep50);
+        CHECK_EQ(steps.load(), 6); // 0, 10, 20, 30, 40, 50 ms
+        CHECK_EQ(exit_code.load(), 0);
+    }
+
+    // 2. Voluntary peer->request_stop() while Controller is Running fails the ECU (exit 1, never 0).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Engine"};
+        c.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        vehicle_sil::SimulationController controller(c);
+
+        std::atomic<vehicle_sil::Peer*> ecu_peer{nullptr};
+        std::atomic<int> exit_code{-1};
+        std::thread ecu_thread([&] {
+            const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
+            const auto argv = argv_of(args);
+            exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                ecu_peer.store(dynamic_cast<vehicle_sil::Peer*>(&ecu), std::memory_order_release);
+                ecu.on_step([](SimTime) {});
+            }));
+        });
+
+        controller.start(scaled_timeout(60s));
+        const auto p0 = controller.wait_until_paused(scaled_timeout(30s));
+        vehicle_sil::Peer* peer = ecu_peer.load(std::memory_order_acquire);
+        if (peer != nullptr)
+        {
+            peer->request_stop("voluntary self-stop");
+        }
+        else
+        {
+            controller.stop("missing peer");
+        }
+        ecu_thread.join();
+        controller.stop("cleanup");
+        CHECK(p0 == std::optional(SimTime{}));
+        CHECK(peer != nullptr);
+        CHECK_EQ(exit_code.load(), 1);
+    }
+
+    // 3. controller.abort() while Running ends a healthy ECU via SIL Kit's native AbortSimulation path
+    //    (exits 0 like Coordinated so the launcher does not falsely blame a healthy peer, and does not hang).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions c;
+        c.registry_uri = registry.uri;
+        c.required_participants = {"Engine"};
+        c.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        c.autonomous_participants = true;
+        vehicle_sil::SimulationController controller(c);
+
+        std::atomic<int> exit_code{-1};
+        std::thread ecu_thread([&] {
+            const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
+            const auto argv = argv_of(args);
+            exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                ecu.on_step([](SimTime) {});
+            }));
+        });
+
+        controller.start(scaled_timeout(60s));
+        const auto p0 = controller.wait_until_paused(scaled_timeout(30s));
+        controller.abort();
+        ecu_thread.join();
+        CHECK(p0 == std::optional(SimTime{}));
+        CHECK_EQ(exit_code.load(), 0);
+    }
+
+    // 4. SimulationController entering Error while Running fails the ECU (exit 1, does not hang).
+    {
+        const vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::ParticipantRuntimeOptions c;
+        c.participant_name = "SimulationController";
+        c.registry_uri = registry.uri;
+        c.lifecycle_mode = vehicle_sil::LifecycleMode::Autonomous;
+        c.virtual_time = vehicle_sil::VirtualTimeOptions{.step = 10ms};
+        vehicle_sil::ParticipantRuntime fake_controller(c);
+        fake_controller.set_step_handler([](SimTime, vehicle_sil::SimDuration) {});
+
+        std::atomic<int> exit_code{-1};
+        std::atomic<bool> stepped{false};
+        std::thread ecu_thread([&] {
+            const std::vector<std::string> args{"--registry-uri", registry.uri, "--autonomous-batch-start", "--no-control"};
+            const auto argv = argv_of(args);
+            exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                ecu.on_step([&](SimTime) { stepped.store(true, std::memory_order_release); });
+            }));
+        });
+
+        fake_controller.start(scaled_timeout(60s));
+        const bool didStep = wait_for_cond([&] { return stepped.load(std::memory_order_acquire); });
+        fake_controller.report_failure("simulated controller crash");
+        ecu_thread.join();
+        fake_controller.stop("cleanup");
+        CHECK(didStep);
+        CHECK_EQ(exit_code.load(), 1);
+    }
 }
