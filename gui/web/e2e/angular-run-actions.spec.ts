@@ -182,6 +182,36 @@ test.describe('Angular desktop run actions', () => {
     });
   }
 
+  for (const boundary of ['run', 'instance'] as const) {
+    test(`the mock rejects a time command targeting a replaced ${boundary}`, async ({
+      request,
+    }) => {
+      server = new MockGuiServer({ initialRun: { runId: '1' } });
+      await server.start();
+      const target =
+        boundary === 'run'
+          ? { runId: '2', instance: 'inst-a' }
+          : { runId: '1', instance: 'inst-b' };
+      server.switchTarget(target);
+      const rev = server.rev;
+      const response = await request.post(`${server.baseUrl}/api/time`, {
+        data: { command: 'pause', instance: 'inst-a', run_id: '1', wait: true },
+      });
+      expect(response.status()).toBe(409);
+      expect(await response.json()).toMatchObject({
+        error: { code: 'session-changed', detail: { mutated: false } },
+      });
+      expect(server.runState).toBe('running');
+      expect(server.rev).toBe(rev);
+
+      const current = await request.post(`${server.baseUrl}/api/time`, {
+        data: { command: 'pause', instance: target.instance, run_id: target.runId, wait: true },
+      });
+      expect(current.status()).toBe(200);
+      expect(server.runState).toBe('paused');
+    });
+  }
+
   test('an Enter repeat cannot act on a replacement run', async ({ page }) => {
     server = new MockGuiServer({ initialRun: { runId: '1' } });
     await server.start();
@@ -193,6 +223,8 @@ test.describe('Angular desktop run actions', () => {
     await page.keyboard.down('Enter');
     const first = expect.objectContaining({ command: 'pause', instance: 'inst-a', run_id: '1' });
     await expect.poll(() => bodies).toEqual([first]);
+    // The request event is not a server-side completion: wait for Run 1's confirmed Pause.
+    await expect(page.getByTestId('control-bar').getByTestId('resume')).toBeEnabled();
 
     server.switchTarget({ runId: '2', simMs: 321 });
     await expect(page.getByTestId('control-bar')).toContainText('0.321');
