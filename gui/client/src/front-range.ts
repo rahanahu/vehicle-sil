@@ -14,7 +14,7 @@ import type { VariableRef } from './variables-types';
 import type { RunTarget } from './session';
 import { rethrowLater, type ErrorSink } from './values';
 import { BIND_RANGE_INTERNAL_SYMBOL, WRITE_INITIATOR_SYMBOL } from './variable-binding-types';
-import { hasRange } from './variable-state';
+import { appliedRangeValue, hasRange } from './variable-state';
 import { WATCH_PERIOD_MS_MAX, WATCH_PERIOD_MS_MIN, isAbortSignalLike } from './variables';
 
 interface BindRangeInternalOptions {
@@ -232,7 +232,12 @@ export function bindRangeControl(
         input.max = view.max !== null ? String(view.max) : '';
         input.step = view.step !== null ? String(view.step) : '';
       }
-      const displayed = manual?.pending(ref) ?? view.display_value;
+      const displayed =
+        manual?.pending(ref) ??
+        (view.pending_value === null
+          ? appliedRangeValue(view.condition, view.write_status)
+          : null) ??
+        view.display_value;
       if (typeof displayed === 'number' && Number.isFinite(displayed)) {
         input.value = String(displayed);
       }

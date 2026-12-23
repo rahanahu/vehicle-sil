@@ -894,8 +894,19 @@ describe('<vsil-slider>', () => {
 
     await deliver(opMsg('1', 1, 'late', { Engine: { state: 'late', reason: 'too late' } }));
     expect(part.dataset['writeStatus']).toBe('applied');
-    // Once all queued writes settle, knob resyncs to observed value (10 until sample updates).
-    expect(input.value).toBe('10');
+    // The latest success at 140 ms outruns the old sample (100 ms).
+    expect(input.value).toBe('80');
+    expect(input.hasAttribute('aria-valuetext')).toBe(false);
+    await pushValues({ Engine: { 'e.throttle': 25 } }, 130);
+    expect(input.value).toBe('80');
+    expect(input.hasAttribute('aria-valuetext')).toBe(false);
+    await pushValues({ Engine: { 'e.throttle': 35 } }, 140);
+    expect(input.value).toBe('35');
+    expect(input.getAttribute('aria-valuetext')).toBe('35');
+    await pushValues({ Engine: { 'e.throttle': 42 } }, 150);
+    expect(input.value).toBe('42');
+    expect(input.getAttribute('aria-valuetext')).toBe('42');
+    http.expectNone('api/write');
   });
 
   it('invalidates old slider binding immediately on re-entrant or same-tick rebind so no stale events or old-variable sends occur', async () => {

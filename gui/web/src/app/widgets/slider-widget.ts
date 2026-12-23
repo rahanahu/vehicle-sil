@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, Component, computed, input, linkedSignal } fro
 import { MatButtonModule } from '@angular/material/button';
 import { MatSliderModule } from '@angular/material/slider';
 import { VariableRef } from '@vehicle-sil/gui-client';
+import { appliedRangeValue } from '@vehicle-sil/gui-client/ui';
 import { RunAction } from '../core/session/run-action';
 import { numberProblemText } from './labels';
 import { bindVariable } from './variable-binding';
@@ -228,10 +229,15 @@ export class SliderWidget {
     source: () => [this.sliderDisabled(), this.sliderInput.scope()],
     computation: (): number | null => null,
   });
-  /** 出す値: 動かしている途中の位置（スライダーを動かせるときだけ）、送っていて結果がまだの値、読んだ値の順。 */
+  /** 出す値: 動かしている途中の位置（スライダーを動かせるときだけ）、送っていて結果がまだの値、新しい標本が届く前の反映済みの値、読んだ値の順。 */
   private readonly shown = computed(() => {
     const dragging = !this.sliderDisabled() ? this.dragging() : null;
-    return dragging ?? this.variable.pending() ?? this.variable.reading()?.value;
+    return (
+      dragging ??
+      this.variable.pending() ??
+      appliedRangeValue(this.variable.condition(), this.variable.writeStatus()) ??
+      this.variable.reading()?.value
+    );
   });
   protected readonly position = computed(() => {
     const value = this.shown();

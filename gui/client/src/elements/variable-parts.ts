@@ -849,7 +849,13 @@ export class VsilSliderElement extends VsilWritingVariablePartElement {
         setData(this, 'reason', 'no-range');
       }
       output.textContent = v.value === null ? '-' : `${v.text}${v.unit ? ` ${v.unit}` : ''}`;
-      if (v.value === null || locked || v.writing) input.removeAttribute('aria-valuetext');
+      if (
+        v.value === null ||
+        locked ||
+        v.writing ||
+        (v.write_status.kind === 'applied' && input.valueAsNumber !== v.value)
+      )
+        input.removeAttribute('aria-valuetext');
       else input.setAttribute('aria-valuetext', output.textContent ?? '');
     };
 
