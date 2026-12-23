@@ -952,21 +952,56 @@ try {
     throw new Error(`expected not-recorded CAN window, got ${JSON.stringify(canRes)}`);
   }
 
-  // 5. Stop run: stub control server may freeze ended snapshot OR explicitly refuse 'snapshot-unavailable' (never stale Watch values).
+  // 5. Stop run: stub control server may freeze ended snapshot (observed or ecu-disconnected without stale values)
+  //    OR explicitly refuse 'snapshot-unavailable' (never stale Watch values).
   await run.stop();
   await run.done({ timeoutMs: 20_000 });
+  let snapEnded;
   let endedOutcome = null;
   try {
-    const snapEnded = await run.readSnapshot({ demand: 'Engine.engine.demand' });
-    if (snapEnded.run_state !== 'ended' || snapEnded.readings.demand.status !== 'observed') {
-      throw new Error(`unexpected snapEnded: ${JSON.stringify(snapEnded, (_k, v) => typeof v === 'bigint' ? v.toString() : v)}`);
-    }
-    endedOutcome = 'ended';
+    snapEnded = await run.readSnapshot({ demand: 'Engine.engine.demand' });
   } catch (err) {
     if (!(err instanceof ActionError) || err.code !== 'snapshot-unavailable' || err.outcome !== 'refused') {
       throw new Error(`expected ended snapshot or snapshot-unavailable refused, got ${err}`);
     }
     endedOutcome = err.code;
+  }
+  if (endedOutcome === null) {
+    const ser = (v) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : x));
+    if (
+      !snapEnded ||
+      snapEnded.target?.instance !== run.instance ||
+      snapEnded.target?.run_id !== run.run_id ||
+      snapEnded.run_state !== 'ended' ||
+      snapEnded.holding !== false ||
+      typeof snapEnded.sim_ms !== 'number' ||
+      typeof snapEnded.sim_ns !== 'bigint'
+    ) {
+      throw new Error(`unexpected snapEnded: ${ser(snapEnded)}`);
+    }
+    const demand = snapEnded.readings?.demand;
+    if (demand?.peer !== 'Engine' || demand?.name !== 'engine.demand') {
+      throw new Error(`unexpected snapEnded demand identity: ${ser(snapEnded)}`);
+    }
+    if (demand.status === 'observed') {
+      if (demand.value !== 42 || typeof demand.sample_ms !== 'number' || typeof demand.sample_ns !== 'bigint') {
+        throw new Error(`unexpected observed snapEnded: ${ser(snapEnded)}`);
+      }
+      endedOutcome = 'ended-observed';
+    } else if (demand.status === 'ecu-disconnected') {
+      if (
+        demand.last_value !== null ||
+        demand.last_sample_ms !== null ||
+        demand.last_sample_ns !== null ||
+        demand.last_sample_seq !== null ||
+        'value' in demand
+      ) {
+        throw new Error(`stale value leaked into ecu-disconnected snapEnded: ${ser(snapEnded)}`);
+      }
+      endedOutcome = 'ended-ecu-disconnected';
+    } else {
+      throw new Error(`unexpected snapEnded demand status: ${ser(snapEnded)}`);
+    }
   }
 
   // 6. Start a second run -> replaced handle refuses readSnapshot with 0-HTTP session-changed.
@@ -1003,7 +1038,7 @@ try {
     payload = json.loads(out.stdout.strip().splitlines()[-1])
     assert payload["step1ToMs"] == 20, payload
     assert payload["canStatus"] == "not-recorded", payload
-    assert payload["endedOutcome"] in {"ended", "snapshot-unavailable"}, payload
+    assert payload["endedOutcome"] in {"ended-observed", "ended-ecu-disconnected", "snapshot-unavailable"}, payload
     assert payload["replacedCode"] == "session-changed", payload
     assert gui.stderr_text() == ""
 
