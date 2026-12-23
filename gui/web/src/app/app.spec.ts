@@ -284,10 +284,75 @@ describe('App', () => {
     await fixture.whenStable();
     const element = fixture.nativeElement as HTMLElement;
     const group = query(element, 'header-speed-group')!;
+    const reason = query(element, 'header-speed-reason')!;
     expect(group.getAttribute('aria-describedby')).toContain('header-speed-reason');
     expect(query(element, 'header-speed-limits')?.textContent).toContain('1 から 1');
-    expect(query(element, 'header-speed-reason')?.textContent).toContain('答えを待っています');
-    expect((query(element, 'header-speed-2') as HTMLButtonElement).disabled).toBe(true);
+    expect(reason.textContent).toContain('答えを待っています');
+    expect(reason.classList.contains('sr-only')).toBe(true);
+
+    const active = query(element, 'header-speed-1') as HTMLButtonElement;
+    const outOfRange = query(element, 'header-speed-2') as HTMLButtonElement;
+    const maxBtn = query(element, 'header-speed-max') as HTMLButtonElement;
+    expect(active.disabled).toBe(true);
+    expect(getComputedStyle(active).opacity).toBe('1');
+    expect(getComputedStyle(active).cursor).toBe('progress');
+    expect(outOfRange.disabled).toBe(true);
+    expect(getComputedStyle(outOfRange).opacity).toBe('0.45');
+    expect(getComputedStyle(outOfRange).cursor).toBe('not-allowed');
+    expect(maxBtn.disabled).toBe(true);
+    expect(getComputedStyle(maxBtn).opacity).toBe('0.45');
+    expect(getComputedStyle(maxBtn).cursor).toBe('not-allowed');
+    active.click();
+    expect(m.calls.setSpeed).toEqual([]);
+
+    // Non-busy disabled reasons (unsupported / offline / ended) stay dimmed (0.45) and show reason visibly
+    m.setControl('speed', {
+      ok: false,
+      reason: { code: 'unsupported', message: 'fixed speed' },
+      caution: null,
+      min: 1,
+      max: 1,
+      fastest: false,
+    });
+    await fixture.whenStable();
+    expect(reason.classList.contains('sr-only')).toBe(false);
+    expect(active.disabled).toBe(true);
+    expect(getComputedStyle(active).opacity).toBe('0.45');
+    expect(getComputedStyle(active).cursor).toBe('not-allowed');
+
+    // Offline even with busy reason must stay dimmed (0.45) and not hide reason
+    m.status.set(onlineStatus({ link: 'offline', run: 'running', run_id: 'a', file: 'sim.yaml' }));
+    m.setControl('speed', {
+      ok: false,
+      reason: { code: 'busy', message: 'wait' },
+      caution: null,
+      min: 0.5,
+      max: 10,
+      fastest: true,
+    });
+    await fixture.whenStable();
+    expect(reason.classList.contains('sr-only')).toBe(false);
+    expect(active.disabled).toBe(true);
+    expect(getComputedStyle(active).opacity).toBe('0.45');
+    expect(getComputedStyle(active).cursor).toBe('not-allowed');
+
+    // Ended + offline stays dimmed (0.45) and does not hide reason
+    m.status.set(onlineStatus({ link: 'offline', run: 'ended', run_id: 'a', file: 'sim.yaml' }));
+    await fixture.whenStable();
+    expect(reason.classList.contains('sr-only')).toBe(false);
+    expect(active.disabled).toBe(true);
+    expect(getComputedStyle(active).opacity).toBe('0.45');
+    expect(getComputedStyle(active).cursor).toBe('not-allowed');
+
+    // Running + online + busy with fastest allowed keeps Max brightened too
+    m.status.set(onlineStatus({ run: 'running', run_id: 'a', file: 'sim.yaml' }));
+    await fixture.whenStable();
+    expect(reason.classList.contains('sr-only')).toBe(true);
+    expect(maxBtn.disabled).toBe(true);
+    expect(getComputedStyle(maxBtn).opacity).toBe('1');
+    expect(getComputedStyle(maxBtn).cursor).toBe('progress');
+
+    // Busy cleared -> normal reason/caution restored visibly
     m.setControl('speed', {
       ok: true,
       reason: null,
@@ -297,7 +362,8 @@ describe('App', () => {
       fastest: true,
     });
     await fixture.whenStable();
-    expect(query(element, 'header-speed-reason')?.textContent).toContain('external clock may lag');
+    expect(reason.classList.contains('sr-only')).toBe(false);
+    expect(reason.textContent).toContain('external clock may lag');
     expect(query(element, 'header-speed-limits')?.textContent).toContain('0.5 から 10');
   });
 
