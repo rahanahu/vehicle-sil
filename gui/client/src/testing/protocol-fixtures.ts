@@ -1442,7 +1442,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
     ),
 
   connections: () => {
-    const net = (backend: string, source: string, target: JsonObject) => ({
+    const net = (backend: string, source: string, targets: JsonObject[]) => ({
       name: 'ETH_EXT',
       kind: 'ethernet',
       tool: 'vehicle_sil_ethernet_bridge',
@@ -1453,7 +1453,12 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
         tool: 'vehicle_sil_ethernet_bridge',
         backend,
         source,
-        targets: [{ in_use: false, in_use_by: [], in_use_count: 0, ...target }],
+        targets: targets.map((target) => ({
+          in_use: false,
+          in_use_by: [],
+          in_use_count: 0,
+          ...target,
+        })),
       },
     });
     return httpEx(
@@ -1471,20 +1476,35 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
           file: 'connect.yaml',
           result: 'listed',
           networks: [
-            net('packet', 'fake pcap version 1.0 (TEST ONLY)', {
-              value: 'fake0',
-              label: 'fake0',
-              detail: 'up, connected; Fake Ethernet adapter with a device that answers',
-              usable: true,
-              reason: null,
-            }),
-            net('tap', 'linux tap', {
-              value: 'tap:lo',
-              label: 'lo',
-              detail: 'not Ethernet (link type 772), down',
-              usable: false,
-              reason: 'not Ethernet (link type 772)',
-            }),
+            net('packet', 'fake pcap version 1.0 (TEST ONLY)', [
+              {
+                value: 'fake0',
+                label: 'fake0',
+                detail: 'up, connected; Fake Ethernet adapter with a device that answers',
+                usable: true,
+                reason: null,
+              },
+              {
+                value: 'fake1',
+                label: 'fake1',
+                detail:
+                  'up, connected; Fake Ethernet adapter; in use by a vehicle-sil bridge (process 4321)',
+                usable: true,
+                reason: null,
+                in_use: true,
+                in_use_by: [4321],
+                in_use_count: 1,
+              },
+            ]),
+            net('tap', 'linux tap', [
+              {
+                value: 'tap:lo',
+                label: 'lo',
+                detail: 'not Ethernet (link type 772), down',
+                usable: false,
+                reason: 'not Ethernet (link type 772)',
+              },
+            ]),
           ],
         },
       },

@@ -206,8 +206,9 @@ def can_log_c_build_commands(cmake: str | None) -> list[list[str]]:
     """Return standalone CMake configure/build commands when `build/can-log-c` is missing or stale."""
     if cmake is None or os.environ.get("VEHICLE_SIL_CAN_LOG_LIB", "").strip():
         return []
+    windows = os.name == "nt" or sys.platform in ("msys", "cygwin")
     lib_name = (
-        "vehicle_sil_can_log_c.dll" if os.name == "nt"
+        "vehicle_sil_can_log_c.dll" if windows
         else ("libvehicle_sil_can_log_c.dylib" if sys.platform == "darwin" else "libvehicle_sil_can_log_c.so")
     )
     build_dir = ROOT / "build" / "can-log-c"
@@ -246,8 +247,12 @@ def can_log_c_build_commands(cmake: str | None) -> list[list[str]]:
                     continue
     if not needs_build:
         return []
+    configure = [cmake, "-S", str(ROOT / "libs" / "can_log"), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
+    if windows:
+        cxx = os.environ.get("CXX", "").strip() or "g++"
+        configure += ["-G", "Ninja", f"-DCMAKE_CXX_COMPILER={cxx}", "-DVEHICLE_SIL_STATIC=ON"]
     return [
-        [cmake, "-S", str(ROOT / "libs" / "can_log"), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"],
+        configure,
         [cmake, "--build", str(build_dir), "--config", "Release", "--parallel"],
     ]
 

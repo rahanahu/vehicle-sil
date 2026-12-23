@@ -171,10 +171,17 @@ function(_vehicle_sil_patched_source dependency out_var)
   endif()
   list(APPEND git_env "GIT_CEILING_DIRECTORIES=${ceiling}")
 
+  set(git_apply_args "")
+  if(WIN32)
+    # Windows build trees can exceed Git for Windows' 260-character path limit;
+    # scope core.longpaths=true to this git apply invocation only.
+    set(git_apply_args -c core.longpaths=true)
+  endif()
+
   foreach(patch IN LISTS patches)
     # --ignore-whitespace tolerates CRLF checkouts (core.autocrlf on Windows).
     execute_process(
-      COMMAND ${git_env} "${GIT_EXECUTABLE}" apply --ignore-whitespace --verbose "${patch}"
+      COMMAND ${git_env} "${GIT_EXECUTABLE}" ${git_apply_args} apply --ignore-whitespace --verbose "${patch}"
       WORKING_DIRECTORY "${patched}"
       RESULT_VARIABLE result
       OUTPUT_VARIABLE output

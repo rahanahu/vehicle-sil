@@ -645,6 +645,54 @@ def test_child_env_sanitized_without_mutating_parent(root: Path) -> None:
         check(seen_env.get(kept) == polluted[kept], f"run-gui.py child env keeps {kept} ({seen_env.get(kept)!r})")
 
 
+def test_windows_dll_exit_code_formatting(root: Path) -> None:
+    """run-gui.py formats Windows NTSTATUS DLL-loading exit codes readably without guessing a DLL name."""
+    from unittest import mock
+
+    # STATUS_DLL_NOT_FOUND (0xC0000135): both unsigned and signed forms.
+    for code in (3221225781, -1073741515):
+        msg = run_gui._format_probe_exit(code, windows=True)
+        check("0xC0000135" in msg and str(code) in msg and "STATUS_DLL_NOT_FOUND" in msg,
+              f"0xC0000135 formats hex, decimal, and status ({code} -> {msg})")
+        check("next to the executable" in msg and "PATH" in msg and "ldd" in msg and "MSYS2 UCRT64" in msg and "rebuild" in msg,
+              f"0xC0000135 gives actionable checks ({msg})")
+        for specific_dll in ("libstdc++", "libgcc", "libwinpthread", "SilKit", "grpc"):
+            check(specific_dll.lower() not in msg.lower(),
+                  f"0xC0000135 must not guess specific DLL name {specific_dll!r} ({msg})")
+        fake_proc = subprocess.CompletedProcess([], code, stdout="", stderr="")
+        with mock.patch.object(run_gui, "WINDOWS", True), mock.patch.object(run_gui.subprocess, "run", return_value=fake_proc):
+            ver_out, reason = run_gui.probe_launcher(root / "vehicle_sil_launch.exe")
+        check(ver_out is None and reason == msg, f"probe_launcher uses _format_probe_exit for {code} ({reason})")
+
+    # STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139): both unsigned and signed forms.
+    for code in (3221225785, -1073741511):
+        msg = run_gui._format_probe_exit(code, windows=True)
+        check("0xC0000139" in msg and str(code) in msg and "STATUS_ENTRYPOINT_NOT_FOUND" in msg
+              and "incompatible or stale DLL" in msg and "ldd" in msg,
+              f"0xC0000139 formats incompatible/stale DLL guidance ({code} -> {msg})")
+
+    # Generic NTSTATUS (e.g. STATUS_ACCESS_VIOLATION 0xC0000005): hex + decimal.
+    for code in (3221225477, -1073741819):
+        msg = run_gui._format_probe_exit(code, windows=True)
+        check(msg == f"'version --json' failed (exit 0xC0000005 / {code})",
+              f"generic NTSTATUS includes hex and decimal ({code} -> {msg})")
+
+    # Normal non-zero exit on Windows stays plain.
+    check(run_gui._format_probe_exit(1, windows=True) == "'version --json' failed (exit 1)",
+          "normal non-zero exit on Windows has no NTSTATUS formatting")
+
+    # Non-Windows stays plain even for large / negative exit codes.
+    for code in (1, 3221225781, -1073741515):
+        msg = run_gui._format_probe_exit(code, windows=False)
+        check(msg == f"'version --json' failed (exit {code})",
+              f"Linux formatting stays plain for {code} ({msg})")
+        fake_proc = subprocess.CompletedProcess([], code, stdout="", stderr="")
+        with mock.patch.object(run_gui, "WINDOWS", False), mock.patch.object(run_gui.subprocess, "run", return_value=fake_proc):
+            ver_out, reason = run_gui.probe_launcher(root / "vehicle_sil_launch")
+        check(ver_out is None and reason == f"'version --json' failed (exit {code})",
+              f"Linux probe_launcher stays plain for {code} ({reason})")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         for test in (test_takes_the_newest_launcher_with_the_control_server,
@@ -652,7 +700,7 @@ def main() -> int:
                      test_nothing_built, test_no_control_server,
                      test_example_not_built, test_everything_missing_is_said_at_once, test_windows_launcher_without_exe,
                      test_command_line, test_bridges_of_the_build_go_on_path, test_features_of,
-                     test_child_env_sanitized_without_mutating_parent):
+                     test_child_env_sanitized_without_mutating_parent, test_windows_dll_exit_code_formatting):
             d = Path(tmp).resolve() / test.__name__
             d.mkdir()
             test(d)
