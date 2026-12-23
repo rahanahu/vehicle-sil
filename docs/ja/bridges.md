@@ -408,16 +408,21 @@ VN5620 の XL ドライバは、チャネルを有効にしたままでは、バ
 - XL Driver Library は vehicle-sil に含めません。`VEHICLE_SIL_VECTOR_XL_DIR` を指定しない場合、CMake は `CMAKE_PREFIX_PATH` と `%PUBLIC%\Documents\Vector\XL Driver Library*` を新しい版から順に探し、同じ SDK 内に `vxlapi.h` と `vxlapi64.lib`/`vxlapi.lib` の両方がそろった候補を選びます。特定の場所を使うときは `-DVEHICLE_SIL_VECTOR_XL_DIR` または環境変数 `VEHICLE_SIL_VECTOR_XL_DIR` に SDK のルートか `bin` フォルダーを指定します（明示したパスが無効な場合は、`VEHICLE_SIL_REQUIRE_VECTOR_XL=OFF` でも configure を失敗させます）。
 - 自動検出で見つからない場合は、ブリッジをビルドせずに続けます。`VEHICLE_SIL_REQUIRE_VECTOR_XL=ON` を指定すると、その場合に configure を失敗させます。
 - Linux のビルドに XL Driver Library は不要です。
-- **公式のビルド済み ZIP**: `vehicle_sil_vector_xl_bridge.exe` も `vxlapi64.dll` も**含まれていません**（XL Driver Library がないとビルドできないためです）。Vector XL が必要な場合は、ソースからブリッジを別途ビルドし、`vehicle_sil_vector_xl_bridge.exe`（`System32` にない場合は Vector SDK／ドライバーの `vxlapi64.dll` もあわせて）を `vehicle_sil_launch` の隣か `PATH` の通ったディレクトリに置きます。`vehicle_sil_launch check --connect` と `run --connect` はそこを探します（[simulation-config.md](simulation-config.md) の「ネットワークを外につなぐ（`external`、`--connect`）」）。
+- **公式のビルド済み ZIP**: `vehicle_sil_vector_xl_bridge.exe` も `vxlapi64.dll` も**含まれていません**（XL Driver Library がないとビルドできないためです）。ビルド済みの `vehicle_sil_launch.exe` の隣に置く（または別の PC へコピーする）場合は、`windows-mingw-static` プリセットでビルドしてください（`cmake --preset windows-mingw-static` と `cmake --build --preset windows-mingw-static --target vehicle_sil_vector_xl_bridge`）。これにより必要な外部 DLL は `vxlapi64.dll`（Vector ドライバーにより `System32` にあるか、Vector SDK／ドライバーからブリッジの隣に配置）だけになります。非静的ビルド（`windows-mingw-release` や `windows-mingw-control`）は自身のビルドディレクトリにある `SilKit.dll` と MinGW ランタイム DLL も必要とするため、それらをビルド済みの `tools/current/bin/` に混ぜないでください。`vehicle_sil_launch check --connect` と `run --connect` は `vehicle_sil_launch` の隣または `PATH` 上を探します（[simulation-config.md](simulation-config.md) の「ネットワークを外につなぐ（`external`、`--connect`）」）。
 
 [XL Driver Library](https://www.vector.com/)（`vxlapi.h` と `vxlapi64.lib`）は Vector Informatik GmbH のソフトウェアで、vehicle-sil には含まれていません。利用者が Vector から入手し、Vector のライセンス条件に従って使います。`%PUBLIC%\Documents\Vector\XL Driver Library*` に入っていれば CMake が自動で見つけます。場所を明示するときは `VEHICLE_SIL_VECTOR_XL_DIR` を渡します。
 
 ```sh
+# ビルド済みツールの隣に置く・別 PC へコピーする場合（静的ビルド: vxlapi64.dll のみ必要）:
+cmake --preset windows-mingw-static -DVEHICLE_SIL_VECTOR_XL_DIR="C:/path/to/XL Driver Library/bin"
+cmake --build --preset windows-mingw-static --target vehicle_sil_vector_xl_bridge
+
+# または非静的リポジトリビルド内で使う場合（ビルドディレクトリ内の SilKit.dll と MinGW ランタイム DLL と組で保持）:
 cmake --preset windows-mingw-release -DVEHICLE_SIL_VECTOR_XL_DIR="C:/path/to/XL Driver Library/bin"
 cmake --build --preset windows-mingw-release
 ```
 
-**ローカルのソースビルド**では、一致した XL Driver Library 内に `vxlapi64.dll` が含まれていると、CMake が自動で `vehicle_sil_vector_xl_bridge.exe` の隣へコピーします。SDK に `vxlapi64.dll` が入っていない場合や、`System32` に `vxlapi64.dll` がない別の PC へブリッジを移す場合は、Vector SDK／ドライバーの `vxlapi64.dll` を実行ファイルの隣か `PATH` 上に置きます。
+**ローカルのソースビルド**では、一致した XL Driver Library 内に `vxlapi64.dll` が含まれていると、CMake が自動で `vehicle_sil_vector_xl_bridge.exe` の隣へコピーします。SDK に `vxlapi64.dll` が入っていない場合や、`System32` に `vxlapi64.dll` がない別の PC へ `windows-mingw-static` のブリッジを移す場合は、Vector SDK／ドライバーの `vxlapi64.dll` を実行ファイルの隣か `PATH` 上に置きます。非静的ビルド（`windows-mingw-release`、`windows-mingw-control`）は単体でビルド済みの `tools/current/bin/` にコピーせず、自身のビルドディレクトリ内の `SilKit.dll` および MinGW ランタイム DLL と一緒に保ってください。
 
 ## クラスの構成
 

@@ -408,16 +408,21 @@ Limits to know before you use it instead of the bridge:
 - vehicle-sil does not include the XL Driver Library. When `VEHICLE_SIL_VECTOR_XL_DIR` is not set, CMake checks `CMAKE_PREFIX_PATH` and `%PUBLIC%\Documents\Vector\XL Driver Library*` (newest version first, requiring both `vxlapi.h` and `vxlapi64.lib`/`vxlapi.lib` from the same SDK). Set `-DVEHICLE_SIL_VECTOR_XL_DIR` or the `VEHICLE_SIL_VECTOR_XL_DIR` environment variable to choose a specific SDK root or `bin` folder; an invalid explicit path fails configure even when `VEHICLE_SIL_REQUIRE_VECTOR_XL=OFF`.
 - If auto-discovery finds nothing, the build continues without the bridge. With `VEHICLE_SIL_REQUIRE_VECTOR_XL=ON`, the configure step fails instead.
 - The Linux build does not need the XL Driver Library.
-- **Official prebuilt ZIP**: Does **not** include `vehicle_sil_vector_xl_bridge.exe` or `vxlapi64.dll`, because building the bridge requires the Vector XL Driver Library. Users who need Vector XL build the bridge separately from source and place `vehicle_sil_vector_xl_bridge.exe` (together with `vxlapi64.dll` from their Vector SDK/driver if not already in `System32`) next to `vehicle_sil_launch` or in a directory on `PATH`: `vehicle_sil_launch check --connect` and `run --connect` look there (see "[Connecting a network outside (`external`, `--connect`)](simulation-config.md#connecting-a-network-outside-external---connect)" in simulation-config.md).
+- **Official prebuilt ZIP**: Does **not** include `vehicle_sil_vector_xl_bridge.exe` or `vxlapi64.dll`, because building the bridge requires the Vector XL Driver Library. To place `vehicle_sil_vector_xl_bridge.exe` next to prebuilt `vehicle_sil_launch.exe` (or copy it to another PC), build it with `windows-mingw-static` (`cmake --preset windows-mingw-static` and `cmake --build --preset windows-mingw-static --target vehicle_sil_vector_xl_bridge`) so only `vxlapi64.dll` (from the Vector driver in `System32`, or placed next to the bridge from your Vector SDK/driver) is needed. A non-static build (`windows-mingw-release` or `windows-mingw-control`) also needs its sibling `SilKit.dll` and MinGW runtime DLLs in its own build directory — do **not** mix them into prebuilt `tools/current/bin/`. `vehicle_sil_launch check --connect` and `run --connect` look next to `vehicle_sil_launch` or in a directory on `PATH` (see "[Connecting a network outside (`external`, `--connect`)](simulation-config.md#connecting-a-network-outside-external---connect)" in simulation-config.md).
 
 The [XL Driver Library](https://www.vector.com/) (`vxlapi.h` and `vxlapi64.lib`) is software of Vector Informatik GmbH and is not included in vehicle-sil. Get it from Vector and use it under Vector's license terms. If it is installed under `%PUBLIC%\Documents\Vector\XL Driver Library*`, CMake finds it automatically; to select a specific location, pass `VEHICLE_SIL_VECTOR_XL_DIR`:
 
 ```sh
+# For placing next to prebuilt tools or copying to another PC (static: needs only vxlapi64.dll):
+cmake --preset windows-mingw-static -DVEHICLE_SIL_VECTOR_XL_DIR="C:/path/to/XL Driver Library/bin"
+cmake --build --preset windows-mingw-static --target vehicle_sil_vector_xl_bridge
+
+# Or, inside a non-static repository build (keeps sibling SilKit.dll and MinGW runtime DLLs in its build directory):
 cmake --preset windows-mingw-release -DVEHICLE_SIL_VECTOR_XL_DIR="C:/path/to/XL Driver Library/bin"
 cmake --build --preset windows-mingw-release
 ```
 
-In a **local source build**, if the matched XL Driver Library contains `vxlapi64.dll`, CMake copies it next to `vehicle_sil_vector_xl_bridge.exe` automatically. If the SDK does not include `vxlapi64.dll` (or when you move the bridge to another machine where `vxlapi64.dll` is not in `System32`), place `vxlapi64.dll` from your Vector SDK/driver next to the executable or on `PATH`.
+In a **local source build**, if the matched XL Driver Library contains `vxlapi64.dll`, CMake copies it next to `vehicle_sil_vector_xl_bridge.exe` automatically. If the SDK does not include `vxlapi64.dll` (or when you move a `windows-mingw-static` bridge to another machine where `vxlapi64.dll` is not in `System32`), place `vxlapi64.dll` from your Vector SDK/driver next to the executable or on `PATH`. Non-static builds (`windows-mingw-release`, `windows-mingw-control`) must stay with their sibling `SilKit.dll` and MinGW runtime DLLs in their own build directory rather than being copied alone into prebuilt `tools/current/bin/`.
 
 ## Class structure
 

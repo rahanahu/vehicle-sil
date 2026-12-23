@@ -11,7 +11,7 @@
 | コンパイラ | GCC 12 以上か Clang（C++20 に対応したもの） | MinGW-w64 GCC（MSYS2 UCRT64、または `PATH` 上のスタンドアロン UCRT64 MinGW-w64） |
 | CMake 3.21 以上、Ninja、Git | ディストリビューションのパッケージ | MSYS2 パッケージまたは `PATH` 上の各種インストーラー |
 | Python 3.9 以上（`get_tools.py` の実行） | ディストリビューションのパッケージまたは `uv` | MSYS2 の Python、単体 Python、または `uv run --no-project` |
-| Python 3.11 以上（GUI） | [uv](https://docs.astral.sh/uv/) があれば、足りない Python とパッケージを uv がインストールします。 | uv（`mingw-w64-ucrt-x86_64-uv` または Windows 版 `uv`）が必要です。 |
+| Python 3.11 以上（GUI） | [uv](https://docs.astral.sh/uv/) があれば、足りない Python とパッケージを uv がインストールします。 | 通常の PowerShell 向けに Windows 版 [uv](https://docs.astral.sh/uv/) が必要です（`winget install astral-sh.uv`。`mingw-w64-ucrt-x86_64-uv` は MSYS2 内で `uv` を実行する場合だけ必要）。 |
 
 Linux では、ディストリビューションのパッケージで必要なものを入れます。
 
@@ -22,11 +22,10 @@ sudo apt install g++ cmake ninja-build git python3        # Debian, Ubuntu
 
 Ubuntu 22.04 の `g++` は GCC 11 です。その場合は `g++-12` を入れ、`CXX=g++-12` を付けて configure します。
 
-Windows では MSYS2 の「UCRT64」シェルが CI 検証済み環境ですが、`PATH` にスタンドアロン MinGW-w64（UCRT64）GCC と CMake、Ninja、Git が通っていれば MSYS2 なしでもビルドできます（別系統の MinGW/GCC DLL が `PATH` の手前に混ざらないようにしてください）。MSVC（Visual Studio）はテンプレート ECU のビルドに対して公式に非対応です。MSYS2 UCRT64 で必要なものを入れるには次を実行します。
+Windows では、通常の PowerShell 向けに Windows 版 [uv](https://docs.astral.sh/uv/) をインストールします（`winget install astral-sh.uv`）。C++ の ECU ビルドには MSYS2 の「UCRT64」シェルが CI 検証済み環境ですが、`PATH` にスタンドアロン MinGW-w64（UCRT64）GCC と CMake、Ninja、Git が通っていれば MSYS2 なしでもビルドできます（別系統の MinGW/GCC DLL が `PATH` の手前に混ざらないようにしてください）。MSVC（Visual Studio）はテンプレート ECU のビルドに対して公式に非対応です。MSYS2 UCRT64 で C++ ビルドツールを入れるには次を実行します（通常の PowerShell ではなく MSYS2 内で `get_tools.py` や `uv` を動かしたい場合だけ `mingw-w64-ucrt-x86_64-python` や `mingw-w64-ucrt-x86_64-uv` を追加してください）。
 
 ```sh
-pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
-  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-uv
+pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 ```
 
 `PATH` の先頭にある GCC を確かめるには、`gcc -dumpmachine` を実行します。64 ビットの MinGW-w64 GCC なら `x86_64-w64-mingw32` と表示します。UCRT 版と古い MSVCRT 版の表示は同じです。`echo '#include <stdio.h>' | gcc -E -dM -x c - | grep -w _UCRT` が `#define _UCRT` を表示するのは、UCRT 版のツールチェーンだけです。
