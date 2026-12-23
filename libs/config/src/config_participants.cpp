@@ -20,7 +20,7 @@ namespace reader {
 
 namespace {
 
-const std::vector<std::string> kParticipantKeys = {"name",    "command", "step_ms", "describe", "required",
+const std::vector<std::string> kParticipantKeys = {"name",    "command", "peer",    "step_ms", "describe", "required",
                                                    "enabled", "manual",  "role",    "variables",
                                                    "network_names", "j1939_nodes"};
 /// The form of network_names, in messages.
@@ -65,6 +65,71 @@ std::optional<ParticipantRole> Reader::read_role(const detail::YamlNode& node, c
     return std::nullopt;
 }
 
+std::optional<std::string> Reader::read_peer_path(const detail::YamlNode& node, const std::string& prefix,
+                                                  const std::string& participant)
+{
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
+    if (!node.is_string() || node.string_value.empty())
+    {
+        error_at("value", node,
+                 prefix + "peer must be a path to a peer definition file (e.g. engine/peer.yaml), not " +
+                     shown_value(node),
+                 participant);
+        return std::nullopt;
+    }
+    const std::string& text = node.string_value;
+    const auto control = std::find_if(text.begin(), text.end(), [](char c) {
+        return static_cast<unsigned char>(c) < 0x20 || c == 0x7F;
+    });
+    if (control != text.end() || !vehicle_sil::detail::is_utf8(text))
+    {
+        error_at("value", node,
+                 prefix + "peer must be UTF-8 text on one line without control characters",
+                 participant);
+        return std::nullopt;
+    }
+    if (text == "." || text == ".." || text.back() == '/' || text.back() == '\\')
+    {
+        error_at("value", node,
+                 prefix + "peer must name a peer definition file, not a directory (e.g. engine/peer.yaml)",
+                 participant);
+        return std::nullopt;
+    }
+    return text;
+}
+
+bool Reader::check_participant_name(const detail::YamlNode& nameNode, const std::string& nameValue,
+                                    const std::string& prefix, const std::string& who)
+{
+    if (nameValue.front() == '-')
+    {
+        error_at("value", nameNode,
+                 prefix + "a participant's name must not start with '-' (the executable would read it as an option)",
+                 who);
+        return false;
+    }
+    if (nameValue.find('.') != std::string::npos)
+    {
+        error_at("value", nameNode,
+                 prefix + "a participant's name must not contain '.' (scenarios and tools split '<participant>.<variable>' "
+                          "at the first '.'; replace '.' with '_' or '-')",
+                 who);
+        return false;
+    }
+    if (nameValue == kControllerName)
+    {
+        error_at("reserved-name", nameNode,
+                 prefix + "the name " + std::string(kControllerName) +
+                     " is the controller's, which vehicle_sil_launch runs: choose another name",
+                 who);
+        return false;
+    }
+    return true;
+}
+
 void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& config)
 {
     if (!node.is_sequence())
@@ -95,14 +160,85 @@ void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& c
         participant.command_line = participant.line;
         participant.step_line = participant.line;
         const detail::YamlNode* nameNode = item.find("name");
-        const auto name = nameNode == nullptr ? std::nullopt : this->name(*nameNode, at + ": ", "participant");
-        const std::string who = name.value_or("");
-        const std::string prefix = name ? "participant '" + *name + "': " : at + ": ";
+        const auto explicitName = nameNode == nullptr ? std::nullopt : this->name(*nameNode, at + ": ", "participant");
+        const detail::YamlNode* peerNode = item.find("peer");
+        const bool hasPeerKey = peerNode != nullptr;
+        std::optional<std::string> peerPath;
+        std::optional<PeerConfig> resolvedPeer;
+        if (hasPeerKey)
+        {
+            for (const detail::YamlMapEntry& entry : item.mapping_entries)
+            {
+                if (entry.key == "peer")
+                {
+                    participant.peer_line = entry.key_location.line;
+                    break;
+                }
+            }
+            const std::string peerPrefix = explicitName ? "participant '" + *explicitName + "': " : at + ": ";
+            peerPath = read_peer_path(*peerNode, peerPrefix, explicitName.value_or(""));
+            if (peerPath)
+            {
+                participant.peer = *peerPath;
+                if (!read_peer_)
+                {
+                    error("peer-file", participant.peer_line,
+                          peerPrefix + "peer '" + *peerPath +
+                              "' cannot be read: no peer file reader was provided",
+                          explicitName.value_or(""));
+                }
+                else
+                {
+                    std::string problem;
+                    if (std::optional<PeerDocument> doc = read_peer_(*peerPath, problem))
+                    {
+                        participant.peer_file = doc->file.empty() ? *peerPath : doc->file;
+                        participant.peer_resolved_path = doc->resolved_path;
+                        participant.base_dir = doc->base_dir;
+                        PeerRead parsed = read_peer_config(doc->text);
+                        const std::string dedupeKey =
+                            !doc->resolved_path.empty() ? doc->resolved_path.generic_string() : participant.peer_file;
+                        if (!parsed.findings.empty() && reported_peer_files_.insert(dedupeKey).second)
+                        {
+                            for (Finding& f : parsed.findings)
+                            {
+                                if (f.file.empty())
+                                {
+                                    f.file = participant.peer_file;
+                                }
+                                if (f.participant.empty() && explicitName)
+                                {
+                                    f.participant = *explicitName;
+                                }
+                                findings_.push_back(std::move(f));
+                            }
+                        }
+                        if (parsed.peer)
+                        {
+                            resolvedPeer = std::move(parsed.peer);
+                        }
+                    }
+                    else
+                    {
+                        error("peer-file", participant.peer_line,
+                              peerPrefix + "peer '" + *peerPath + "': " +
+                                  (problem.empty() ? std::string("cannot read the peer definition file") : problem),
+                              explicitName.value_or(""));
+                    }
+                }
+            }
+        }
+
+        const std::optional<std::string> effectiveName =
+            explicitName ? explicitName : (resolvedPeer ? std::optional<std::string>(resolvedPeer->name) : std::nullopt);
+        const std::string who = effectiveName.value_or("");
+        const std::string prefix = effectiveName ? "participant '" + *effectiveName + "': " : at + ": ";
         // Whether the entry can be described and compared: a name, a command (unless manual
         // with describe: false), a known describe; an unknown key or a bad step_ms does not
         // stop that.
-        bool usable = name.has_value();
+        bool usable = effectiveName.has_value() && (!hasPeerKey || resolvedPeer.has_value());
         bool hasCommand = false;
+        std::size_t commandKeyLine = participant.line;
         bool describeRead = true;
         bool manualRead = true;
         std::size_t requiredLine = 0;
@@ -112,15 +248,37 @@ void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& c
             const std::string& key = entry.key;
             if (!seen.insert(key).second)
             {
+                if (key == "peer" || key == "command" || key == "name")
+                {
+                    usable = false;
+                }
                 continue; // yaml-duplicate-key already emitted
             }
             const detail::YamlNode& child = *entry.value;
             if (key == "command")
             {
                 hasCommand = true;
-                participant.command_line = entry.key_location.line;
-                read_command(child, prefix, who, participant);
-                usable = usable && !participant.command.empty();
+                commandKeyLine = entry.key_location.line;
+                if (hasPeerKey)
+                {
+                    error_at("peer-command-conflict", entry,
+                             prefix + "command cannot be written together with peer" +
+                                 (participant.peer.empty() ? std::string{} : " '" + participant.peer + "'") +
+                                 ": the peer definition file owns the command (remove command, or remove peer to "
+                                 "define this participant directly)",
+                             who);
+                    usable = false;
+                }
+                else
+                {
+                    participant.command_line = entry.key_location.line;
+                    read_command(child, prefix, who, participant);
+                    usable = usable && !participant.command.empty();
+                }
+            }
+            else if (key == "peer")
+            {
+                // Already resolved before reading the other keys so the default name is known.
             }
             else if (key == "step_ms")
             {
@@ -174,36 +332,23 @@ void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& c
                 unknown_key(entry, prefix, kParticipantKeys, who);
             }
         }
-        if (nameNode == nullptr)
+        if (hasPeerKey && !hasCommand && resolvedPeer)
+        {
+            participant.command = resolvedPeer->command;
+            participant.command_line = participant.peer_line;
+            static_cast<void>(commandKeyLine);
+        }
+        if (nameNode == nullptr && !hasPeerKey)
         {
             error("missing-key", participant.line,
                   at + " has no name: add name: <the participant's name> (an ecu_main executable gets it with --name)");
         }
-        else if (name && name->front() == '-')
+        else if (explicitName && nameNode != nullptr)
         {
-            error_at("value", *nameNode,
-                     prefix + "a participant's name must not start with '-' (the executable would read it as an option)",
-                     who);
-            usable = false;
-        }
-        else if (name && name->find('.') != std::string::npos)
-        {
-            error_at("value", *nameNode,
-                     prefix + "a participant's name must not contain '.' (scenarios and tools split '<participant>.<variable>' "
-                              "at the first '.'; replace '.' with '_' or '-')",
-                     who);
-            usable = false;
-        }
-        else if (name && *name == kControllerName)
-        {
-            error_at("reserved-name", *nameNode,
-                     prefix + "the name " + std::string(kControllerName) +
-                         " is the controller's, which vehicle_sil_launch runs: choose another name",
-                     who);
-            usable = false;
+            usable = check_participant_name(*nameNode, *explicitName, prefix, who) && usable;
         }
         const bool commandOptional = manualRead && describeRead && participant.manual && !participant.describe;
-        if (!hasCommand && !commandOptional)
+        if (!hasPeerKey && !hasCommand && !commandOptional)
         {
             error("missing-key", participant.line, prefix + "no command: add command: [<path of the executable>]", who);
             usable = false;
@@ -241,15 +386,15 @@ void Reader::read_participants(const detail::YamlNode& node, SimulationConfig& c
                           "and vehicle_sil_launch run reports those that do not fit",
                  who);
         }
-        if (name)
+        if (effectiveName)
         {
-            const auto [it, inserted] = names.emplace(*name, participant.line);
+            const auto [it, inserted] = names.emplace(*effectiveName, participant.line);
             if (!inserted)
             {
                 error("duplicate-name", participant.line,
-                      "participant '" + *name + "' is listed twice (first at line " + std::to_string(it->second) +
-                          "); give each participant its own name (for a second copy of an ECU, e.g. " + *name + "_2)",
-                      *name);
+                      "participant '" + *effectiveName + "' is listed twice (first at line " + std::to_string(it->second) +
+                          "); give each participant its own name (for a second copy of an ECU, e.g. " + *effectiveName + "_2)",
+                      *effectiveName);
                 usable = false;
             }
         }

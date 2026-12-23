@@ -30,6 +30,7 @@ namespace {
 const std::vector<std::string> kTopKeys = {"vehicle_sil_simulation",
                                            "registry_uri", "time_step_ms", "networks",
                                            "participants", "variants", "params", "faults"};
+const std::vector<std::string> kPeerKeys = {"vehicle_sil_peer", "name", "command"};
 
 bool path_belongs_to_part(std::string_view path, std::string_view part) noexcept
 {
@@ -84,8 +85,8 @@ std::string join_words(const std::vector<std::string>& words)
 }
 
 Reader::Reader(const detail::YamlNode& root, const std::vector<detail::YamlContractError>& contract_errors,
-               bool json_mode, std::vector<Finding>& findings) :
-  root_(root), contract_errors_(contract_errors), json_mode_(json_mode), findings_(findings)
+               bool json_mode, std::vector<Finding>& findings, const PeerFileReader& read_peer) :
+  root_(root), contract_errors_(contract_errors), json_mode_(json_mode), findings_(findings), read_peer_(read_peer)
 {
     for (const detail::YamlContractError& err : contract_errors_)
     {
@@ -414,6 +415,119 @@ std::optional<SimulationConfig> Reader::read()
     return config;
 }
 
+std::optional<PeerConfig> Reader::read_peer()
+{
+    if (!root_.is_mapping())
+    {
+        unreadable("not-a-peer-definition", root_.location, root_.path,
+                   "the file is not a peer definition: it must be a mapping with vehicle_sil_peer: " +
+                       std::to_string(kPeerFormat) + ", name and command (docs/simulation-config.md)");
+        return std::nullopt;
+    }
+
+    if (const detail::YamlNode* ver = root_.find("vehicle_sil_peer"); ver != nullptr && ver->is_int())
+    {
+        const std::optional<std::int64_t> version = ver->as_int64();
+        if (!version.has_value() || *version != kPeerFormat)
+        {
+            const std::string written = version ? std::to_string(*version) : ver->int_value.canonical_decimal;
+            unreadable("format-version", ver->location, ver->path,
+                       "vehicle_sil_peer is " + written + ", but this vehicle_sil_launch reads peer format " +
+                           std::to_string(kPeerFormat) + " only: use the vehicle-sil that the file was written for");
+            return std::nullopt;
+        }
+    }
+
+    const std::size_t before = findings_.size();
+    emit_contract_errors();
+
+    PeerConfig peer;
+    peer.line = root_.location.line;
+    bool hasVersion = false;
+    bool hasName = false;
+    bool hasCommand = false;
+    const detail::YamlNode* nameNode = nullptr;
+    const detail::YamlNode* commandNode = nullptr;
+    std::set<std::string> seen;
+
+    for (const detail::YamlMapEntry& entry : root_.mapping_entries)
+    {
+        const std::string& key = entry.key;
+        if (!seen.insert(key).second)
+        {
+            continue; // yaml-duplicate-key already emitted by parse_yaml_contract
+        }
+        const detail::YamlNode& child = *entry.value;
+        if (key == "vehicle_sil_peer")
+        {
+            hasVersion = true;
+            if (!child.is_int() && !has_contract_error_at(child))
+            {
+                error_at("format-version", child,
+                         "vehicle_sil_peer must be the format version " + std::to_string(kPeerFormat) + ", not " +
+                             shown_value(child) + ": write vehicle_sil_peer: " + std::to_string(kPeerFormat));
+            }
+        }
+        else if (key == "name")
+        {
+            hasName = true;
+            peer.name_line = entry.key_location.line;
+            nameNode = &child;
+        }
+        else if (key == "command")
+        {
+            hasCommand = true;
+            peer.command_line = entry.key_location.line;
+            commandNode = &child;
+        }
+        else
+        {
+            unknown_key(entry, "", kPeerKeys);
+        }
+    }
+
+    if (!hasVersion)
+    {
+        error("missing-key", 0,
+              "the peer definition has no vehicle_sil_peer (the format version): add vehicle_sil_peer: " +
+                  std::to_string(kPeerFormat));
+    }
+    if (!hasName)
+    {
+        error("missing-key", peer.line,
+              "the peer definition has no name: add name: <the participant's default name>");
+    }
+    else if (nameNode != nullptr)
+    {
+        if (const auto parsedName = this->name(*nameNode, "", "participant"))
+        {
+            if (check_participant_name(*nameNode, *parsedName, "", *parsedName))
+            {
+                peer.name = *parsedName;
+            }
+        }
+    }
+    if (!hasCommand)
+    {
+        error("missing-key", peer.line,
+              "the peer definition has no command: add command: [<path of the executable>]");
+    }
+    else if (commandNode != nullptr)
+    {
+        ParticipantConfig tmp;
+        tmp.name = peer.name;
+        tmp.command_line = peer.command_line;
+        read_command(*commandNode, "", peer.name, tmp);
+        peer.command = std::move(tmp.command);
+    }
+
+    if (any_error_since(before) || peer.name.empty() || peer.command.empty())
+    {
+        return std::nullopt;
+    }
+    return peer;
+}
+
 } // namespace reader
 
 namespace {
@@ -679,7 +793,52 @@ std::optional<Finding> inherited_listen_variable(const SimulationConfig& config,
                    0, "", ""};
 }
 
-ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides, ConfigInputFormat format)
+PeerRead read_peer_config(std::string_view text)
+{
+    PeerRead out;
+    if (text.substr(0, 2) == "\xFF\xFE" || text.substr(0, 2) == "\xFE\xFF" || text.find('\0') != std::string_view::npos)
+    {
+        out.findings.push_back(Finding{Severity::Error, "encoding",
+                                       "the file is not UTF-8 text (it looks like UTF-16, or has NUL bytes): save it as "
+                                       "UTF-8",
+                                       0, "", ""});
+        return out;
+    }
+    const detail::YamlContractResult contract =
+        detail::parse_yaml_contract(text, detail::YamlContractOptions{detail::YamlContractMode::Yaml});
+    if (!contract.root || std::any_of(contract.errors.begin(), contract.errors.end(), is_fatal_contract_error))
+    {
+        for (const detail::YamlContractError& err : contract.errors)
+        {
+            std::string message = err.message;
+            if (!contract.root && err.code == "yaml-syntax" && message.rfind("syntax error: ", 0) != 0)
+            {
+                message = "syntax error: " + message;
+            }
+            else if (!err.path.empty() && message.rfind(err.path, 0) != 0)
+            {
+                message = err.path + ": " + message;
+            }
+            out.findings.push_back(Finding{Severity::Error, err.code, std::move(message), err.location.line, "", "",
+                                           err.detail, "", {}, err.location.column, err.path});
+        }
+        return out;
+    }
+    if (contract.empty)
+    {
+        out.findings.push_back(Finding{Severity::Error, "not-a-peer-definition",
+                                       "the peer definition file is empty: write vehicle_sil_peer: " +
+                                           std::to_string(kPeerFormat) + ", name and command (docs/simulation-config.md)",
+                                       0, "", ""});
+        return out;
+    }
+    reader::Reader reader(*contract.root, contract.errors, /*json_mode=*/false, out.findings);
+    out.peer = reader.read_peer();
+    return out;
+}
+
+ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides, ConfigInputFormat format,
+                       const PeerFileReader& read_peer)
 {
     ConfigRead out;
     if (text.substr(0, 2) == "\xFF\xFE" || text.substr(0, 2) == "\xFE\xFF" || text.find('\0') != std::string_view::npos)
@@ -720,7 +879,8 @@ ConfigRead read_config(std::string_view text, const EnabledOverrides& overrides,
                                        0, "", ""});
         return out;
     }
-    reader::Reader reader(*contract.root, contract.errors, mode == detail::YamlContractMode::Json, out.findings);
+    reader::Reader reader(*contract.root, contract.errors, mode == detail::YamlContractMode::Json, out.findings,
+                          read_peer);
     out.config = reader.read();
     out.command_parts_with_errors = reader.command_parts_with_errors();
     if (out.config)
@@ -763,8 +923,12 @@ std::optional<Finding> executable_finding(const ParticipantConfig& participant, 
         {
             hint = "; it is not on PATH either";
         }
+        const std::string baseDesc =
+            participant.peer.empty()
+                ? "the directory of the configuration file"
+                : "the directory of the peer definition file '" + participant.peer + "'";
         problem = prefix + " does not exist (looked for " + shown +
-                  "): build it, or correct the path (a relative path is from the directory of the configuration file)" + hint;
+                  "): build it, or correct the path (a relative path is from " + baseDesc + ")" + hint;
     }
     else if (extension == ".bat" || extension == ".cmd")
     {

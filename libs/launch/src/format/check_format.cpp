@@ -798,6 +798,14 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
                 w.begin_object();
                 optional_text("name", p.name);
                 w.integer("line", static_cast<std::int64_t>(p.line));
+                if (!p.peer.empty())
+                {
+                    w.string("peer", p.peer);
+                    if (!p.peer_file.empty())
+                    {
+                        w.string("peer_file", p.peer_file);
+                    }
+                }
                 w.begin_array("command");
                 for (const auto& word : p.command)
                 {
@@ -1067,6 +1075,20 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
     }
     detail::write_findings_json(w, report.file, report.findings);
     optional_text("file_sha256", checked.file_sha256);
+    if (!checked.peer_files.empty())
+    {
+        optional_text("inputs_sha256", checked.inputs_sha256);
+        w.begin_array("peer_files");
+        for (const PeerFileRecord& pf : checked.peer_files)
+        {
+            w.begin_object();
+            w.string("peer", pf.peer);
+            optional_text("file", pf.file);
+            optional_text("sha256", pf.sha256);
+            w.end_object();
+        }
+        w.end_array();
+    }
     const HotEligibility hot =
         (checked.hot_eligibility.eligible || !checked.hot_eligibility.reason.empty())
             ? checked.hot_eligibility

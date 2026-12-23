@@ -65,10 +65,11 @@ struct Wording
     std::string see_errors; ///< how to see and correct its errors
 };
 
-Side read_side(std::string_view text, const Wording& wording, ConfigInputFormat format)
+Side read_side(std::string_view text, const Wording& wording, ConfigInputFormat format,
+               const PeerFileReader& read_peer)
 {
     Side side;
-    ConfigRead read = read_config(text, {}, format);
+    ConfigRead read = read_config(text, {}, format, read_peer);
     if (!read.config)
     {
         side.problem = wording.unreadable;
@@ -162,6 +163,17 @@ std::vector<std::string> keys_that_differ(const ParticipantConfig& ours, const P
     {
         keys.emplace_back("command");
     }
+    const bool peerModeDiffers = ours.peer.empty() != theirs.peer.empty();
+    const bool baseDirDiffers = ours.base_dir != theirs.base_dir;
+    const bool peerTargetDiffers =
+        !ours.peer.empty() && !theirs.peer.empty() &&
+        ((!ours.peer_resolved_path.empty() || !theirs.peer_resolved_path.empty())
+             ? (ours.peer_resolved_path != theirs.peer_resolved_path)
+             : (ours.peer != theirs.peer));
+    if (peerModeDiffers || baseDirDiffers || peerTargetDiffers)
+    {
+        keys.emplace_back("peer");
+    }
     if (ours.describe != theirs.describe)
     {
         keys.emplace_back("describe");
@@ -218,21 +230,23 @@ Finding commands_not_compared(std::string_view other_file, std::string_view why)
 }
 
 CommandsComparison compare_commands(std::string_view text, std::string_view other_text, std::string_view other_file,
-                                    ConfigInputFormat format, ConfigInputFormat other_format)
+                                    ConfigInputFormat format, ConfigInputFormat other_format,
+                                    const PeerFileReader& read_peer, const PeerFileReader& other_read_peer)
 {
     CommandsComparison out;
     const Side ours = read_side(text, Wording{"the configuration being checked", std::string(kCheckedTextUnreadable),
                                               "see the errors, and correct them"},
-                                format);
+                                format, read_peer);
     if (!ours.problem.empty())
     {
         set_note(out.note, "commands-not-compared", not_compared_message(other_file, ours.problem));
         return out;
     }
+    const PeerFileReader& theirsReader = other_read_peer ? other_read_peer : read_peer;
     const Side theirs =
         read_side(other_text, Wording{"it", "it cannot be read as a configuration: check it with vehicle_sil_launch check to see why",
                                       "check it with vehicle_sil_launch check to see them, and correct them"},
-                  other_format);
+                  other_format, theirsReader);
     if (!theirs.problem.empty())
     {
         set_note(out.note, "commands-not-compared", not_compared_message(other_file, theirs.problem));

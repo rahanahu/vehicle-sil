@@ -143,6 +143,15 @@ struct ExecutableStamp
 /// The stamp of `executable`; empty if the file system cannot tell its size or time.
 [[nodiscard]] std::optional<ExecutableStamp> executable_stamp(const std::filesystem::path& executable);
 
+/// PeerFileReader resolving `participants[].peer` paths relative to `directory` (the vehicle
+/// configuration file's directory). Reads regular UTF-8 files up to 16 MiB and populates
+/// PeerDocument with shown path, canonical resolved path, and effective base directory.
+[[nodiscard]] config::PeerFileReader peer_files_in_directory(const std::filesystem::path& directory);
+
+/// Returns a canonicalized UTF-8 directory string for comparing effective working directories
+/// across saved descriptions and checks (empty when `directory` is empty).
+[[nodiscard]] std::string canonical_directory_utf8(const std::filesystem::path& directory);
+
 /// One participant's --describe output as check --write-descriptions saved it.
 struct SavedDescription
 {
@@ -150,6 +159,9 @@ struct SavedDescription
     /// Its command as the configuration wrote it (ParticipantConfig::command: placeholders not expanded).
     std::vector<std::string> command{};
     ExecutableStamp executable{};
+    /// Effective working directory (canonical UTF-8) in which --describe ran (peer dir for peer
+    /// references, vehicle config dir for direct entries).
+    std::string working_directory{};
     /// What --describe wrote on standard output.
     std::string output{};
 };
@@ -185,8 +197,9 @@ struct SavedDescriptions
 [[nodiscard]] bool same_file_path(const std::filesystem::path& a, const std::filesystem::path& b);
 
 /// The DescribeSource that starts no process: the output of the entry of `saved` with the
-/// participant's name and command whose executable has the same stamp now (executable_stamp());
-/// nothing if there is none.
-[[nodiscard]] DescribeSource describe_from_saved(std::vector<SavedDescription> saved);
+/// participant's name, command, and effective working directory whose executable has the same
+/// stamp now (executable_stamp()); nothing if there is none.
+[[nodiscard]] DescribeSource describe_from_saved(std::vector<SavedDescription> saved,
+                                                 std::string default_working_directory = {});
 
 } // namespace vehicle_sil::launch

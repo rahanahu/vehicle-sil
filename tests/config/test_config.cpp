@@ -140,9 +140,9 @@ TEST_CASE(unknown_keys_are_errors_with_a_suggestion)
                "vehicle_sil_simulation, registry_uri, time_step_ms, networks, participants, variants, params, faults)\n");
     check_text(read(with_participants("  - name: A\n    command: a\n    requird: false\n    Step_ms: 5\n")),
                "E 6 unknown-key: participant 'A': unknown key 'requird': did you mean 'required'? (the keys here: name, "
-               "command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n"
+               "command, peer, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n"
                "E 7 unknown-key: participant 'A': unknown key 'Step_ms': did you mean 'step_ms'? (the keys here: name, "
-               "command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n");
+               "command, peer, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n");
     check_text(read("vehicle_sil_simulation: 3\nnetworks:\n  - name: N\n    kind: can\n    bitrate: 250000\n"
                     "participants:\n  - name: A\n    command: a\n"),
                "E 5 unknown-key: network 'N': unknown key 'bitrate': move it into external (external: { bitrate: ... }), "
@@ -571,7 +571,7 @@ TEST_CASE(many_errors_are_reported_at_once_in_the_order_of_the_file)
                "ecu_main executable --local itself: remove it (or set describe: false for an executable not made with "
                "ecu_main)\n"
                "E 11 unknown-key: participant 'A': unknown key 'commands': did you mean 'command'? (the keys here: name, "
-               "command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n"
+               "command, peer, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n"
                "E 10 missing-key: participant 'A': no command: add command: [<path of the executable>]\n"
                "E 10 duplicate-name: participant 'A' is listed twice (first at line 7); give each participant its own name "
                "(for a second copy of an ECU, e.g. A_2)\n");
@@ -803,7 +803,7 @@ TEST_CASE(a_disabled_participant_is_checked_like_any_other)
                                       "    bitrate: 1\n"
                                       "  - name: A\n    command: a\n    enabled: false\n")),
                "E 10 unknown-key: participant 'B': unknown key 'bitrate': remove it, or use one of the keys here (name, "
-               "command, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n"
+               "command, peer, step_ms, describe, required, enabled, manual, role, variables, network_names, j1939_nodes)\n"
                "E 7 launcher-argument: participant 'B': the command has '--local', but vehicle_sil_launch gives an ecu_main "
                "executable --local itself: remove it (or set describe: false for an executable not made with ecu_main)\n"
                "E 9 not-required-ecu: participant 'B': required: false is only for executables with describe: false and "
@@ -2615,4 +2615,189 @@ participants:
     const ConfigRead dotSlashRead = read_config(dotSlashOk);
     check_text(lines(dotSlashRead.findings), "");
     CHECK(dotSlashRead.config.has_value());
+}
+
+TEST_CASE(peer_reference_peer_format_version_and_keys)
+{
+    // Valid standalone peer definition (vehicle_sil_peer: 1).
+    const PeerRead valid = read_peer_config("vehicle_sil_peer: 1\nname: Engine\ncommand: [./engine, --mode, fast]\n");
+    check_text(lines(valid.findings), "");
+    CHECK(valid.peer.has_value());
+    CHECK(valid.peer->name == "Engine");
+    CHECK((valid.peer->command == std::vector<std::string>{"./engine", "--mode", "fast"}));
+
+    // Scalar command string is also accepted.
+    const PeerRead scalarCmd = read_peer_config("vehicle_sil_peer: 1\nname: Engine\ncommand: ./engine\n");
+    check_text(lines(scalarCmd.findings), "");
+    CHECK(scalarCmd.peer.has_value());
+    CHECK((scalarCmd.peer->command == std::vector<std::string>{"./engine"}));
+
+    // Missing version, string version, wrong integer version, float version, unknown keys, duplicate keys.
+    for (const std::string& bad : {
+             std::string("name: Engine\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: \"1\"\nname: Engine\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: 2\nname: Engine\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: 0\nname: Engine\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: 1.0\nname: Engine\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: 1\nname: Engine\ncommand: ./engine\npeer: other/peer.yaml\n"),
+             std::string("vehicle_sil_peer: 1\nname: Engine\ncommand: ./engine\nvariants: {}\n"),
+             std::string("vehicle_sil_peer: 1\nname: Engine\ncommand: ./engine\nnetworks: []\n"),
+             std::string("vehicle_sil_peer: 1\nname: Engine\nname: Engine2\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: 1\nname: Engine\ncommand: ./a\ncommand: ./b\n"),
+             std::string("vehicle_sil_peer: 1\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: 1\nname: Engine\n"),
+             std::string("vehicle_sil_peer: 1\nname: SimulationController\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: 1\nname: -bad\ncommand: ./engine\n"),
+             std::string("vehicle_sil_peer: 1\nname: Bad.Name\ncommand: ./engine\n"),
+             std::string(""),
+             std::string("- just a list\n"),
+         })
+    {
+        const PeerRead r = read_peer_config(bad);
+        CHECK(!r.peer.has_value());
+        CHECK(!r.findings.empty());
+    }
+
+    // Unknown key message lists exact peer keys (vehicle_sil_peer, name, command).
+    const PeerRead unk = read_peer_config("vehicle_sil_peer: 1\nname: Engine\ncommand: ./engine\nextra: 1\n");
+    CHECK(!unk.peer.has_value());
+    CHECK(lines(unk.findings).find("(vehicle_sil_peer, name, command)") != std::string::npos);
+}
+
+TEST_CASE(peer_reference_mixed_vehicle_v3_and_placement_override)
+{
+    const auto reader = [](const std::string& path, std::string& problem) -> std::optional<PeerDocument> {
+        if (path == "engine/peer.yaml")
+        {
+            return PeerDocument{"engine/peer.yaml", "/work/engine", "/work/engine/peer.yaml",
+                                "vehicle_sil_peer: 1\nname: Engine\ncommand: [./engine, --cfg, data/a.bin]\n"};
+        }
+        if (path == "diag/peer.yaml")
+        {
+            return PeerDocument{"diag/peer.yaml", "/work/diag", "/work/diag/peer.yaml",
+                                "vehicle_sil_peer: 1\nname: Diag\ncommand: ./diag\n"};
+        }
+        problem = "not found";
+        return std::nullopt;
+    };
+
+    const std::string vehicle = R"(vehicle_sil_simulation: 3
+networks:
+  - { name: J1939_CAN, kind: can }
+participants:
+  - peer: engine/peer.yaml
+  - peer: engine/peer.yaml
+    name: Engine2
+    j1939_nodes:
+      - { network: J1939_CAN, address: 0x01, identity_number: 2 }
+  - { name: Dashboard, command: ./dashboard }
+  - peer: diag/peer.yaml
+    enabled: false
+    network_names: { J1939_CAN: CAN0 }
+variants:
+  base: {}
+  with_diag:
+    participants:
+      Dashboard:
+        command: ./dashboard_v2
+      Diag:
+        enabled: true
+)";
+    const ConfigRead base = read_config(vehicle, EnabledOverrides{{}, {}, {}, "base"}, ConfigInputFormat::Yaml, reader);
+    check_text(lines(base.findings), "");
+    CHECK(base.config.has_value());
+    CHECK(base.config->participants.size() == 4);
+    CHECK(base.config->participants[0].name == "Engine");
+    CHECK(base.config->participants[0].peer == "engine/peer.yaml");
+    CHECK(base.config->participants[0].base_dir == std::filesystem::path("/work/engine"));
+    CHECK((base.config->participants[0].command == std::vector<std::string>{"./engine", "--cfg", "data/a.bin"}));
+    CHECK(base.config->participants[1].name == "Engine2");
+    CHECK(base.config->participants[1].peer == "engine/peer.yaml");
+    CHECK(base.config->participants[1].base_dir == std::filesystem::path("/work/engine"));
+    CHECK(base.config->participants[2].name == "Dashboard");
+    CHECK(base.config->participants[2].peer.empty());
+    CHECK(base.config->participants[2].base_dir.empty());
+    CHECK(base.config->participants[3].name == "Diag");
+    CHECK(!base.config->participants[3].enabled);
+
+    const ConfigRead withDiag =
+        read_config(vehicle, EnabledOverrides{{}, {}, {}, "with_diag"}, ConfigInputFormat::Yaml, reader);
+    check_text(lines(withDiag.findings), "");
+    CHECK(withDiag.config.has_value());
+    CHECK((withDiag.config->participants[2].command == std::vector<std::string>{"./dashboard_v2"}));
+    CHECK(withDiag.config->participants[3].enabled);
+}
+
+TEST_CASE(peer_reference_rejects_command_conflict_duplicates_and_bad_peers)
+{
+    const auto reader = [](const std::string& path, std::string& problem) -> std::optional<PeerDocument> {
+        if (path == "engine/peer.yaml")
+        {
+            return PeerDocument{"engine/peer.yaml", "/work/engine", "/work/engine/peer.yaml",
+                                "vehicle_sil_peer: 1\nname: Engine\ncommand: ./engine\n"};
+        }
+        if (path == "bad/peer.yaml")
+        {
+            return PeerDocument{"bad/peer.yaml", "/work/bad", "/work/bad/peer.yaml",
+                                "vehicle_sil_peer: \"1\"\nname: Bad\ncommand: ./bad\n"};
+        }
+        problem = "the peer definition file does not exist";
+        return std::nullopt;
+    };
+
+    // peer + command simultaneously on same row (including disabled row).
+    const ConfigRead sameRow = read_config(
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+        "  - name: Direct\n    command: ./d\n"
+        "  - peer: engine/peer.yaml\n    command: ./override\n    enabled: false\n",
+        {}, ConfigInputFormat::Yaml, reader);
+    CHECK(lines(sameRow.findings).find("peer-command-conflict") != std::string::npos);
+    CHECK(sameRow.config.has_value());
+    CHECK(!sameRow.config->participants[1].valid);
+
+    // variants.<V>.participants.<P>.command on a peer-referenced row is rejected.
+    const ConfigRead variantOverride = read_config(
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+        "  - peer: engine/peer.yaml\n"
+        "variants:\n"
+        "  v1:\n"
+        "    participants:\n"
+        "      Engine:\n"
+        "        command: ./other\n",
+        EnabledOverrides{{}, {}, {}, "v1"}, ConfigInputFormat::Yaml, reader);
+    CHECK(lines(variantOverride.findings).find("peer-command-conflict") != std::string::npos);
+    CHECK(variantOverride.config.has_value());
+    CHECK(!variantOverride.config->participants[0].valid);
+
+    // Duplicate names across peer and disabled rows are caught before start.
+    const ConfigRead dupPeer = read_config(
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+        "  - peer: engine/peer.yaml\n"
+        "  - peer: engine/peer.yaml\n"
+        "    enabled: false\n",
+        {}, ConfigInputFormat::Yaml, reader);
+    CHECK(lines(dupPeer.findings).find("duplicate-name") != std::string::npos);
+
+    const ConfigRead dupMixed = read_config(
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+        "  - name: Engine\n    command: ./direct\n"
+        "  - peer: engine/peer.yaml\n    enabled: false\n",
+        {}, ConfigInputFormat::Yaml, reader);
+    CHECK(lines(dupMixed.findings).find("duplicate-name") != std::string::npos);
+
+    // Missing peer YAML and invalid peer YAML are errors even on enabled: false rows.
+    const ConfigRead missingPeer = read_config(
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+        "  - name: A\n    command: ./a\n"
+        "  - peer: missing/peer.yaml\n    enabled: false\n",
+        {}, ConfigInputFormat::Yaml, reader);
+    CHECK(lines(missingPeer.findings).find("peer-file") != std::string::npos);
+
+    const ConfigRead badPeer = read_config(
+        "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+        "  - name: A\n    command: ./a\n"
+        "  - peer: bad/peer.yaml\n    enabled: false\n",
+        {}, ConfigInputFormat::Yaml, reader);
+    CHECK(lines(badPeer.findings).find("format-version") != std::string::npos);
+    CHECK(!badPeer.config->participants[1].valid);
 }

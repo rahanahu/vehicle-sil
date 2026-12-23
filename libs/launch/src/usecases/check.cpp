@@ -247,7 +247,8 @@ Executables executables_for(const RunHost& host, const std::filesystem::path& di
                            bridge_tools(host.tool_directory, host.describe_timeout), {}};
     }
     SavedDescriptions saved = read_saved_descriptions(process::path_from_utf8(host.descriptions));
-    return Executables{describe_from_saved(std::move(saved.entries)), std::nullopt, std::move(saved.problem)};
+    return Executables{describe_from_saved(std::move(saved.entries), canonical_directory_utf8(directory)),
+                       std::nullopt, std::move(saved.problem)};
 }
 
 } // namespace
@@ -511,7 +512,7 @@ namespace {
 /// `other` (read as the configuration file is, from the working directory): CheckReport::commands
 /// and its note.
 void compare_commands_with(Checked& report, std::string_view text, config::ConfigInputFormat format,
-                           const std::string& other)
+                           const std::filesystem::path& config_dir, const std::string& other)
 {
     const std::filesystem::path otherPath = process::path_from_utf8(other);
     std::string other_text;
@@ -522,12 +523,35 @@ void compare_commands_with(Checked& report, std::string_view text, config::Confi
         return;
     }
     config::CommandsComparison compared =
-        config::compare_commands(text, other_text, other, format, config::config_input_format_for_path(otherPath));
+        config::compare_commands(text, other_text, other, format, config::config_input_format_for_path(otherPath),
+                                 peer_files_in_directory(config_dir),
+                                 peer_files_in_directory(otherPath.parent_path()));
     report.commands = compared.result;
     if (compared.note)
     {
         report.findings.push_back(std::move(*compared.note));
     }
+}
+
+/// Computes the combined SHA-256 over the main configuration digest and all referenced peer files.
+std::string compute_inputs_sha256(std::string_view file_sha256, const std::vector<PeerFileRecord>& peers)
+{
+    if (file_sha256.empty() || peers.empty())
+    {
+        return {};
+    }
+    std::string payload = "vehicle_sil_inputs_v1";
+    payload.push_back('\0');
+    payload.append(file_sha256);
+    payload.push_back('\0');
+    for (const PeerFileRecord& pf : peers)
+    {
+        payload.append(!pf.resolved_path.empty() ? pf.resolved_path : pf.peer);
+        payload.push_back('\0');
+        payload.append(!pf.sha256.empty() ? pf.sha256 : "unreadable");
+        payload.push_back('\0');
+    }
+    return detail::sha256_hex(payload);
 }
 
 } // namespace
@@ -749,7 +773,39 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     }
     report.file_sha256 = detail::sha256_hex(text);
     const config::ConfigInputFormat inputFormat = config::config_input_format_for_path(path);
-    config::ConfigRead read = config::read_config(text, overrides, inputFormat);
+    const config::PeerFileReader raw_peer_reader = peer_files_in_directory(path.parent_path());
+    std::vector<PeerFileRecord> peer_records;
+    const config::PeerFileReader recording_peer_reader =
+        [&](const std::string& peer_path, std::string& problem) -> std::optional<config::PeerDocument> {
+        std::optional<config::PeerDocument> doc = raw_peer_reader(peer_path, problem);
+        PeerFileRecord rec;
+        rec.peer = peer_path;
+        if (doc)
+        {
+            rec.file = doc->file;
+            rec.resolved_path = process::utf8_from_path(doc->resolved_path);
+            rec.sha256 = detail::sha256_hex(doc->text);
+        }
+        const auto exists = std::find_if(peer_records.begin(), peer_records.end(), [&](const PeerFileRecord& r) {
+            return (!rec.resolved_path.empty() && r.resolved_path == rec.resolved_path) ||
+                   (rec.resolved_path.empty() && r.resolved_path.empty() && r.peer == rec.peer);
+        });
+        if (exists == peer_records.end())
+        {
+            peer_records.push_back(std::move(rec));
+        }
+        return doc;
+    };
+    config::ConfigRead read = config::read_config(text, overrides, inputFormat, recording_peer_reader);
+    std::sort(peer_records.begin(), peer_records.end(), [](const PeerFileRecord& a, const PeerFileRecord& b) {
+        if (a.resolved_path != b.resolved_path)
+        {
+            return a.resolved_path < b.resolved_path;
+        }
+        return a.peer < b.peer;
+    });
+    report.peer_files = std::move(peer_records);
+    report.inputs_sha256 = compute_inputs_sha256(report.file_sha256, report.peer_files);
     if (read.config)
     {
         for (const config::VariantConfig& variant : read.config->variants)
@@ -769,7 +825,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
     // It only reads: also for file_only, and whatever the rest of the check finds.
     if (!host.compare_commands.empty())
     {
-        compare_commands_with(report, text, inputFormat, host.compare_commands);
+        compare_commands_with(report, text, inputFormat, path.parent_path(), host.compare_commands);
     }
     if (report.config)
     {
@@ -789,6 +845,8 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             usage.strict = report.strict;
             usage.variants = std::move(report.variants);
             usage.file_sha256 = std::move(report.file_sha256);
+            usage.peer_files = std::move(report.peer_files);
+            usage.inputs_sha256 = std::move(report.inputs_sha256);
             usage.usage = true;
             usage.findings = {std::move(finding)};
             finalize(usage);
@@ -828,6 +886,8 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             usage.strict = report.strict;
             usage.variants = std::move(report.variants);
             usage.file_sha256 = std::move(report.file_sha256);
+            usage.peer_files = std::move(report.peer_files);
+            usage.inputs_sha256 = std::move(report.inputs_sha256);
             usage.hot_eligibility = hot;
             usage.usage = true;
             usage.findings = {std::move(finding)};
@@ -872,8 +932,10 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         report.findings.push_back(std::move(*ignored));
     }
     const std::filesystem::path base = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
-    // As vehicle_sil_launch run starts them: in the directory of the configuration file.
-    const Executables executables = executables_for(host, std::filesystem::absolute(base));
+    const std::filesystem::path absBase = std::filesystem::absolute(base);
+    // As vehicle_sil_launch run starts them: in the directory of the configuration file (or the
+    // peer definition file's directory for peer-referenced participants).
+    const Executables executables = executables_for(host, absBase);
     if (!executables.unusable.empty())
     {
         report.findings.push_back(config::Finding{config::Severity::Note, "descriptions-not-used",
@@ -908,13 +970,17 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             continue;
         }
+        const std::filesystem::path& participantBase = p.base_dir.empty() ? base : p.base_dir;
+        const std::string baseDesc =
+            p.peer.empty() ? "the directory of the configuration file"
+                           : "the directory of the peer definition file '" + p.peer + "'";
         if (p.manual && !p.describe)
         {
             if (!p.command.empty())
             {
                 // "{{word}}" in the path is the literal "{word}" (a valid entry has no other "{word}").
                 const std::string written = config::expand_placeholders({p.command.front()}, "", "").front();
-                const FoundExecutable found = find_executable(written, base);
+                const FoundExecutable found = find_executable(written, participantBase);
                 if (!config::executable_finding(p, found.path, executable_status(found.path)))
                 {
                     entry.result.executable = found.path;
@@ -922,7 +988,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
                     {
                         entry.finding = config::Finding{config::Severity::Note, "found-on-path",
                                                         "participant '" + p.name + "': " + written +
-                                                            " is not in the directory of the configuration file; it runs " +
+                                                            " is not in " + baseDesc + "; it runs " +
                                                             process::shown_path(found.path) + " (found on PATH)",
                                                         p.command_line, p.name, ""};
                     }
@@ -933,7 +999,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         }
         // "{{word}}" in the path is the literal "{word}" (a valid entry has no other "{word}").
         const std::string written = config::expand_placeholders({p.command.front()}, "", "").front();
-        const FoundExecutable found = find_executable(written, base);
+        const FoundExecutable found = find_executable(written, participantBase);
         const std::filesystem::path& executable = found.path;
         if (auto bad = config::executable_finding(p, executable, executable_status(executable)))
         {
@@ -946,7 +1012,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
         {
             entry.finding = config::Finding{config::Severity::Note, "found-on-path",
                                             "participant '" + p.name + "': " + written +
-                                                " is not in the directory of the configuration file; it runs " +
+                                                " is not in " + baseDesc + "; it runs " +
                                                 process::shown_path(executable) + " (found on PATH)",
                                             p.command_line, p.name, ""};
         }
@@ -1004,6 +1070,7 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
                         saved.name = p.name;
                         saved.command = p.command;
                         saved.executable = *slot.before;
+                        saved.working_directory = canonical_directory_utf8(p.base_dir.empty() ? absBase : p.base_dir);
                         saved.output = slot.run->standard_output;
                     }
                 }
@@ -1099,6 +1166,8 @@ Checked check_file(const RunRequest& request, const CheckOptions& options,
             usage.strict = report.strict;
             usage.variants = std::move(report.variants);
             usage.file_sha256 = std::move(report.file_sha256);
+            usage.peer_files = std::move(report.peer_files);
+            usage.inputs_sha256 = std::move(report.inputs_sha256);
             usage.usage = true;
             usage.findings = std::move(wrong);
             finalize(usage);

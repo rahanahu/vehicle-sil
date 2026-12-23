@@ -6,7 +6,9 @@
 #include "launch_test_util.hpp"
 
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/launch/checked.hpp"
 #include "vehicle_sil/launch/probe.hpp"
+#include "vehicle_sil/launch/request.hpp"
 #include "vehicle_sil/process/child_process.hpp"
 
 #include <algorithm>
@@ -192,4 +194,145 @@ TEST_CASE(a_file_next_to_the_configuration_that_is_not_executable_does_not_hide_
     // Windows has no execute permission: a file next to the configuration is the program.
     throw vehicle_sil::unit::Skipped("every file is executable on Windows");
 #endif
+}
+
+TEST_CASE(peer_reference_resolves_executable_and_describe_working_directory_from_peer_dir)
+{
+    const fs::path root = scratch("peer_ref_cwd");
+    const fs::path vehicleDir = root / "vehicle";
+    const fs::path peerDir = root / "peers" / "engine";
+    const fs::path diagDir = root / "peers" / "diag";
+    fs::create_directories(vehicleDir);
+    fs::create_directories(peerDir);
+    fs::create_directories(diagDir);
+
+    const fs::path helperSrc(VEHICLE_SIL_PROCESS_HELPER);
+    const std::string exeName = std::string("ecu") + helperSrc.extension().string();
+    fs::copy_file(helperSrc, vehicleDir / exeName, fs::copy_options::overwrite_existing);
+    fs::copy_file(helperSrc, peerDir / exeName, fs::copy_options::overwrite_existing);
+#ifndef _WIN32
+    fs::permissions(vehicleDir / exeName, fs::perms::owner_all);
+    fs::permissions(peerDir / exeName, fs::perms::owner_all);
+#endif
+
+    // Same-named data file in BOTH directories with distinct steps so working directory is proven,
+    // and command[1..] ("--out-file", "desc.json") is kept verbatim without path rewriting.
+    {
+        std::ofstream(vehicleDir / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"DirectEcu","step_ns":10000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        std::ofstream(peerDir / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":5000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        std::ofstream(peerDir / "peer.yaml")
+            << "vehicle_sil_peer: 1\nname: Engine\ncommand: [./" << exeName << ", --out-file, desc.json]\n";
+        // Disabled peer whose executable is NOT built must not block batch check.
+        std::ofstream(diagDir / "peer.yaml")
+            << "vehicle_sil_peer: 1\nname: Diag\ncommand: [./not_built_diag_exe]\n";
+        std::ofstream(vehicleDir / "simulation.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - { name: CAN1, kind: can }\n"
+               "participants:\n"
+               "  - peer: ../peers/engine/peer.yaml\n"
+               "    step_ms: 5\n"
+               "  - name: DirectEcu\n"
+               "    command: [./" << exeName << ", --out-file, desc.json]\n"
+               "    step_ms: 10\n"
+               "  - peer: ../peers/diag/peer.yaml\n"
+               "    enabled: false\n";
+    }
+
+    RunRequest req;
+    req.host.config = process::utf8_from_path(vehicleDir / "simulation.yaml");
+    const Checked checked = check_file(req);
+    if (!checked.passed())
+    {
+        std::fprintf(stderr, "unexpected findings:\n%s\n", lines(checked.findings).c_str());
+    }
+    CHECK(checked.passed());
+    CHECK(checked.participants.size() == 3);
+    CHECK(checked.participants[0].status == ParticipantStatus::Described);
+    CHECK(fs::equivalent(checked.participants[0].executable, peerDir / exeName));
+    CHECK(checked.participants[0].ecu->description.step == std::chrono::milliseconds(5));
+    CHECK(checked.participants[1].status == ParticipantStatus::Described);
+    CHECK(fs::equivalent(checked.participants[1].executable, vehicleDir / exeName));
+    CHECK(checked.participants[1].ecu->description.step == std::chrono::milliseconds(10));
+    CHECK(checked.participants[2].status == ParticipantStatus::Disabled);
+    CHECK(checked.peer_files.size() == 2);
+    CHECK(checked.inputs_sha256.size() == 64);
+
+    // JSON includes peer provenance, peer_files, and inputs_sha256.
+    const std::string json = format_json(checked);
+    CHECK(json.find("\"peer\": \"../peers/engine/peer.yaml\"") != std::string::npos);
+    CHECK(json.find("\"inputs_sha256\": \"") != std::string::npos);
+    CHECK(json.find("\"peer_files\": [") != std::string::npos);
+
+    // Missing peer YAML on an enabled: false row MUST fail before start.
+    {
+        std::ofstream(vehicleDir / "broken_disabled.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks:\n"
+               "  - { name: CAN1, kind: can }\n"
+               "participants:\n"
+               "  - peer: ../peers/engine/peer.yaml\n"
+               "  - peer: ../peers/missing/peer.yaml\n"
+               "    enabled: false\n";
+    }
+    RunRequest brokenReq;
+    brokenReq.host.config = process::utf8_from_path(vehicleDir / "broken_disabled.yaml");
+    const Checked broken = check_file(brokenReq);
+    CHECK(!broken.passed());
+    CHECK(lines(broken.findings).find("peer-file") != std::string::npos);
+}
+
+TEST_CASE(peer_reference_saved_descriptions_and_compare_commands_distinguish_base_dir)
+{
+    const fs::path root = scratch("peer_ref_saved_desc");
+    const fs::path dirA = root / "a";
+    const fs::path dirB = root / "b";
+    fs::create_directories(dirA);
+    fs::create_directories(dirB);
+
+    const fs::path helperSrc(VEHICLE_SIL_PROCESS_HELPER);
+    const std::string absExe = process::utf8_from_path(fs::absolute(helperSrc));
+    {
+        std::ofstream(dirA / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":5000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        std::ofstream(dirB / "desc.json")
+            << R"({"vehicle_sil_ecu":1,"name":"Engine","step_ns":20000000,"networks":[{"name":"CAN1","kind":"can","use":"raw","nodes":[]}]})";
+        // Identical absolute executable and identical command array, differing ONLY in peer directory!
+        std::ofstream(dirA / "peer.yaml")
+            << "vehicle_sil_peer: 1\nname: Engine\ncommand: [\"" << absExe << "\", --out-file, desc.json]\n";
+        std::ofstream(dirB / "peer.yaml")
+            << "vehicle_sil_peer: 1\nname: Engine\ncommand: [\"" << absExe << "\", --out-file, desc.json]\n";
+        std::ofstream(root / "sim_a.yaml")
+            << "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\nparticipants:\n  - peer: a/peer.yaml\n";
+        std::ofstream(root / "sim_b.yaml")
+            << "vehicle_sil_simulation: 3\nnetworks:\n  - { name: CAN1, kind: can }\nparticipants:\n  - peer: b/peer.yaml\n";
+    }
+
+    const fs::path descFile = root / "descriptions.json";
+    RunRequest writeReq;
+    writeReq.host.config = process::utf8_from_path(root / "sim_a.yaml");
+    writeReq.host.write_descriptions = process::utf8_from_path(descFile);
+    const Checked savedA = check_file(writeReq);
+    CHECK(savedA.passed());
+    CHECK(savedA.participants[0].ecu->description.step == std::chrono::milliseconds(5));
+
+    // Reusing descriptions.json for sim_a.yaml hits cache (Described).
+    RunRequest reuseA;
+    reuseA.host.config = process::utf8_from_path(root / "sim_a.yaml");
+    reuseA.host.descriptions = process::utf8_from_path(descFile);
+    const Checked hitA = check_file(reuseA);
+    CHECK(hitA.passed());
+    CHECK(hitA.participants[0].status == ParticipantStatus::Described);
+
+    // Switching to sim_b.yaml (same command + same executable, different peer working_directory)
+    // MUST NOT reuse dirA's saved description (NotDescribed) and --compare-commands MUST report Changed!
+    RunRequest switchB;
+    switchB.host.config = process::utf8_from_path(root / "sim_b.yaml");
+    switchB.host.descriptions = process::utf8_from_path(descFile);
+    switchB.host.compare_commands = process::utf8_from_path(root / "sim_a.yaml");
+    const Checked missB = check_file(switchB);
+    CHECK(missB.participants[0].status == ParticipantStatus::NotDescribed);
+    CHECK(missB.commands == CommandsCompared::Changed);
 }

@@ -90,6 +90,10 @@ public:
             }
             entry.executable.size = static_cast<std::uintmax_t>(size);
             entry.executable.modified = integer(child(item, "modified"), "modified");
+            if (find(item, "working_directory") != ryml::NONE)
+            {
+                entry.working_directory = text(child(item, "working_directory"), "working_directory");
+            }
             entry.output = text(child(item, "output"), "output");
         }
         return out;
@@ -170,6 +174,7 @@ std::string file_text(const std::vector<SavedDescription>& entries)
         w.string("executable", entry.executable.path);
         w.integer("size", static_cast<std::int64_t>(entry.executable.size));
         w.integer("modified", entry.executable.modified);
+        w.string("working_directory", entry.working_directory);
         w.string("output", entry.output);
         w.end_object();
     }
@@ -318,18 +323,25 @@ std::string write_saved_descriptions(const std::filesystem::path& file, const st
     return {};
 }
 
-DescribeSource describe_from_saved(std::vector<SavedDescription> saved)
+DescribeSource describe_from_saved(std::vector<SavedDescription> saved, std::string default_working_directory)
 {
-    return [saved = std::move(saved)](const config::ParticipantConfig& participant, const std::filesystem::path& executable,
-                                      const std::vector<std::string>& arguments) -> std::optional<config::DescribeRun> {
+    return [saved = std::move(saved), default_dir = std::move(default_working_directory)](
+               const config::ParticipantConfig& participant, const std::filesystem::path& executable,
+               const std::vector<std::string>& arguments) -> std::optional<config::DescribeRun> {
         const std::optional<ExecutableStamp> now = executable_stamp(executable);
         if (!now)
         {
             return std::nullopt;
         }
+        const std::string effective_dir =
+            participant.base_dir.empty() ? default_dir : canonical_directory_utf8(participant.base_dir);
         for (const SavedDescription& entry : saved)
         {
-            if (entry.name == participant.name && entry.command == participant.command && entry.executable == *now)
+            const bool dir_matches =
+                entry.working_directory == effective_dir ||
+                (entry.working_directory.empty() && participant.base_dir.empty());
+            if (entry.name == participant.name && entry.command == participant.command && entry.executable == *now &&
+                dir_matches)
             {
                 std::vector<std::string> words{participant.command.front()};
                 words.insert(words.end(), arguments.begin(), arguments.end());
