@@ -144,7 +144,7 @@ failed: 2 errors, 1 warning, 0 notes
 | [uv](https://docs.astral.sh/uv/) | 指定なし | ビルドと GUI が使う Python（3.11 以上）とパッケージをインストールします。 |
 | Node.js、npm | 24.15 以上の 24 か 26、11.12 以上 | GUI の画面のビルドに使います。 |
 
-リポジトリをビルドして、上の例を実行し、GUI を起動します。最初の構成とビルドは、SIL Kit と（PC になければ）gRPC をダウンロードしてコンパイルするので、ネットワークへの接続と、数分から十数分の時間が必要です。コマンドは Linux のものです。Windows の手順、ほかのプリセット、テストの実行方法は [docs/build.md](docs/ja/build.md) にあります。
+リポジトリをビルドして、上の例を実行し、GUI を起動します。最初の構成とビルドは、SIL Kit と（PC になければ）gRPC をダウンロードしてコンパイルするので、ネットワークへの接続と、数分から十数分の時間が必要です。コマンドは Linux のものです。Windows では、`cmake` と `ctest`（たとえば `windows-mingw-control` プリセット）を **MSYS2 UCRT64** シェルで実行し、`uv sync`、`npm --prefix gui/web ci`、`npm --prefix gui/web run build`、`vehicle_sil_launch`、`scripts/run-gui.py` は **通常の PowerShell** で実行します（ビルドした実行ファイルは必要なランタイム DLL を隣に持つため、MSYS2 の外から起動できます）。Windows の詳しい手順、ほかのプリセット、テストの実行方法は [docs/build.md](docs/ja/build.md#windowsmsys2-ucrt64) にあります。
 
 ```sh
 git clone --recursive https://github.com/rahanahu/vehicle-sil.git
@@ -183,16 +183,18 @@ scripts/run-gui.py                   # ブラウザを開く（開かないと�
 
 同じリリースの配布物を組み合わせて使います。ランチャーが ECU の実行ファイルを断るのは、`--describe` の出力の形式（`vehicle_sil_ecu`）が違うときだけです。変数を読み書きするメッセージの形式が違えば、シミュレーションは動きますが、ランチャーは警告 `control-link-version` を出し、その ECU の変数を読み書きできません（その変数を使うシナリオは、照合の誤り `scenario-variable` になります）。vehicle-sil の版だけが違うときは、注記 `version-mismatch` を出します。GUI のクライアントは、別の版の GUI のプロトコルを話す GUI サーバーを断り、Python の Control API のクライアントは、別のリリースの vehicle-sil の launcher を断ります。
 
-テンプレートを展開したディレクトリで、次の順に実行します。
+テンプレート（`vehicle-sil-template-<version>.zip`）を展開したディレクトリで、次の順に実行します（Linux の例）。
 
 ```sh
 python3 get_tools.py             # ビルド済みのツールをダウンロードし、PATH に追加するコマンドを表示する
-cmake --preset linux             # Windows（MSYS2 UCRT64）: cmake --preset windows
+cmake --preset linux             # Windows（MSYS2 UCRT64 または単体 UCRT64 MinGW）: cmake --preset windows
 cmake --build --preset linux     # Windows: cmake --build --preset windows
 vehicle_sil_launch check simulation.yaml
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 vehicle-sil-gui simulation.yaml
 ```
+
+Windows でビルド済み ZIP（`vehicle-sil-tools-<version>-windows-x86_64.zip`）を使う場合は、**通常の PowerShell** で `uv run --no-project python get_tools.py`（または `python get_tools.py`）を実行して `tools/current/bin` を `PATH` に追加し、**MSYS2 UCRT64**（または単体 UCRT64 MinGW）でテンプレート ECU をビルド（`cmake --preset windows` / `cmake --build --preset windows`）したうえで、**通常の PowerShell** から `vehicle_sil_launch`、`vehicle-sil-control`、`vehicle-sil-gui` を実行します。公式のビルド済み ZIP に Vector XL CAN Bridge（`vehicle_sil_vector_xl_bridge.exe` / `vxlapi64.dll`）は含まれないため、Vector XL が必要な場合はソースから別途ビルドしてください（[docs/bridges.md](docs/ja/bridges.md#ビルド)）。
 
 必要なもののバージョンと各ステップの説明は、テンプレートの [README](template/README.ja.md) にあります。バージョンごとの変更は [CHANGELOG.md](CHANGELOG.md) にあります。
 

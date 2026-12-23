@@ -11,7 +11,7 @@
 | コンパイラ | GCC 12 以上か Clang（C++20 に対応したもの） | MinGW-w64 GCC（MSYS2 UCRT64、または `PATH` 上のスタンドアロン UCRT64 MinGW-w64） |
 | CMake 3.21 以上、Ninja、Git | ディストリビューションのパッケージ | MSYS2 パッケージまたは `PATH` 上の各種インストーラー |
 | Python 3.9 以上（`get_tools.py` の実行） | ディストリビューションのパッケージまたは `uv` | MSYS2 の Python、単体 Python、または `uv run --no-project` |
-| Python 3.11 以上（GUI） | [uv](https://docs.astral.sh/uv/) があれば、足りない Python とパッケージを uv がインストールします。 | uv（`mingw-w64-ucrt-x86_64-uv` または Windows 版 `uv`）が必要です。 |
+| Python 3.11 以上（GUI） | [uv](https://docs.astral.sh/uv/) があれば、足りない Python とパッケージを uv がインストールします。 | 通常の PowerShell 向けに Windows 版 [uv](https://docs.astral.sh/uv/) が必要です（`winget install astral-sh.uv`。`mingw-w64-ucrt-x86_64-uv` は MSYS2 内で `uv` を実行する場合だけ必要）。 |
 
 Linux では、ディストリビューションのパッケージで必要なものを入れます。
 
@@ -22,11 +22,10 @@ sudo apt install g++ cmake ninja-build git python3        # Debian, Ubuntu
 
 Ubuntu 22.04 の `g++` は GCC 11 です。その場合は `g++-12` を入れ、`CXX=g++-12` を付けて configure します。
 
-Windows では MSYS2 の「UCRT64」シェルが CI 検証済み環境ですが、`PATH` にスタンドアロン MinGW-w64（UCRT64）GCC と CMake、Ninja、Git が通っていれば MSYS2 なしでもビルドできます（別系統の MinGW/GCC DLL が `PATH` の手前に混ざらないようにしてください）。MSVC（Visual Studio）はテンプレート ECU のビルドに対して公式に非対応です。MSYS2 UCRT64 で必要なものを入れるには次を実行します。
+Windows では、通常の PowerShell 向けに Windows 版 [uv](https://docs.astral.sh/uv/) をインストールします（`winget install astral-sh.uv`）。C++ の ECU ビルドには MSYS2 の「UCRT64」シェルが CI 検証済み環境ですが、`PATH` にスタンドアロン MinGW-w64（UCRT64）GCC と CMake、Ninja、Git が通っていれば MSYS2 なしでもビルドできます（別系統の MinGW/GCC DLL が `PATH` の手前に混ざらないようにしてください）。MSVC（Visual Studio）はテンプレート ECU のビルドに対して公式に非対応です。MSYS2 UCRT64 で C++ ビルドツールを入れるには次を実行します（通常の PowerShell ではなく MSYS2 内で `get_tools.py` や `uv` を動かしたい場合だけ `mingw-w64-ucrt-x86_64-python` や `mingw-w64-ucrt-x86_64-uv` を追加してください）。
 
 ```sh
-pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
-  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-uv
+pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 ```
 
 `PATH` の先頭にある GCC を確かめるには、`gcc -dumpmachine` を実行します。64 ビットの MinGW-w64 GCC なら `x86_64-w64-mingw32` と表示します。UCRT 版と古い MSVCRT 版の表示は同じです。`echo '#include <stdio.h>' | gcc -E -dM -x c - | grep -w _UCRT` が `#define _UCRT` を表示するのは、UCRT 版のツールチェーンだけです。
@@ -36,6 +35,8 @@ pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake min
 WSL では、`/mnt/<drive>` ではなく WSL の Linux ファイルシステム（`~/` 配下など）に置いてください（9p 上のビルドは遅くなります）。また、Windows と WSL で同じ作業ツリーや `node_modules` を共有しないでください。
 
 コマンドは、すべてテンプレートを展開したディレクトリ（`simulation.yaml` のある所）で実行します。`vehicle_sil_launch` と `vehicle-sil-gui` は、手順 2 で `PATH` に追加したものを使います。
+
+Windows では、`get_tools.py` の実行、`tools/current/bin` の `PATH` 追加、および `vehicle_sil_launch`・`vehicle-sil-control`・`vehicle-sil-gui`・Python スクリプトの実行を **通常の PowerShell** で行います。`cmake --preset windows` と `cmake --build --preset windows` は **MSYS2 UCRT64**（または `PATH` 上の単体 UCRT64 MinGW）で実行します（ビルドされた ECU は必要なランタイム DLL を `bin/` 内の隣に持つため、通常の PowerShell からそのまま動きます）。
 
 ## 全体の流れ
 
@@ -55,8 +56,7 @@ vehicle-sil の[リリースのページ](https://github.com/rahanahu/vehicle-si
 ## 手順 2: ビルド済みのツールをダウンロードする
 
 ```sh
-python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
-# MSYS2 Python なしで uv を使う場合: uv run --no-project python get_tools.py
+python3 get_tools.py     # Windows（通常の PowerShell）: uv run --no-project python get_tools.py（または python get_tools.py）
 # 任意: 固定済みの gRPC/PyYAML パッケージと tools/current/python への .pth を含む .venv も作成:
 #   python3 get_tools.py --setup-venv
 # Windows の Git Bash の場合（get_tools.py が表示したパスに合わせる）:
@@ -97,9 +97,9 @@ python3 get_tools.py     # Windows（UCRT64 シェル）: python get_tools.py
 ## 手順 3: ビルドして実行する
 
 ```sh
-cmake --preset linux             # Release: linux-release | Windows: windows / windows-release
-cmake --build --preset linux     # Release: linux-release | Windows: windows / windows-release
-vehicle_sil_launch check simulation.yaml
+cmake --preset linux             # Release: linux-release | Windows（MSYS2 UCRT64 / 単体 UCRT64 MinGW）: windows / windows-release
+cmake --build --preset linux     # Release: linux-release | Windows（MSYS2 UCRT64 / 単体 UCRT64 MinGW）: windows / windows-release
+vehicle_sil_launch check simulation.yaml          # Windows: vehicle_sil_launch は通常の PowerShell で実行
 vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 ```

@@ -144,7 +144,7 @@ In the browser GUI, moving the throttle slider changes the engine speed.
 | [uv](https://docs.astral.sh/uv/) | Any | Installing the Python (3.11 or later) and the packages that the build and the GUI use |
 | Node.js, npm | 24.x (24.15 or later) or 26.x; 11.12 or later | Building the web front end of the GUI |
 
-The commands below build the repository, run the example above and start the GUI. The first configure and build download and compile SIL Kit (and gRPC, if your computer does not have it). This needs a network connection and takes from a few minutes to more than 10 minutes. The commands are for Linux. For Windows, other presets and running the tests, see [docs/build.md](docs/build.md).
+The commands below build the repository, run the example above and start the GUI. The first configure and build download and compile SIL Kit (and gRPC, if your computer does not have it). This needs a network connection and takes from a few minutes to more than 10 minutes. The commands are for Linux. On Windows, run `cmake` and `ctest` (for example with the `windows-mingw-control` preset) in the **MSYS2 UCRT64** shell, and run `uv sync`, `npm --prefix gui/web ci`, `npm --prefix gui/web run build`, `vehicle_sil_launch`, and `scripts/run-gui.py` in **normal PowerShell** (built executables carry their runtime DLLs next to them and run outside MSYS2). For full Windows steps, other presets, and running the tests, see [docs/build.md](docs/build.md#windows-msys2-ucrt64).
 
 ```sh
 git clone --recursive https://github.com/rahanahu/vehicle-sil.git
@@ -183,16 +183,18 @@ With this approach you do not build the repository. The [releases page](https://
 
 Use the assets of one release together. The launcher refuses an ECU executable only when its `--describe` output has another format (`vehicle_sil_ecu`). If the message format of the variables differs, the simulation runs but the launcher warns (`control-link-version`) and cannot read or write that ECU's variables (a scenario that uses one gets the check error `scenario-variable`). If only the vehicle-sil version differs, it notes `version-mismatch`. The GUI client refuses a GUI server that speaks another version of the GUI protocol, and the Python Control API client refuses a launcher of another vehicle-sil release.
 
-In the directory where you extracted the template, run these commands in order:
+In the directory where you extracted the template (`vehicle-sil-template-<version>.zip`), run these commands in order (Linux):
 
 ```sh
 python3 get_tools.py             # downloads the prebuilt tools and prints the command that adds them to PATH
-cmake --preset linux             # Windows (MSYS2 UCRT64): cmake --preset windows
+cmake --preset linux             # Windows (MSYS2 UCRT64 or standalone UCRT64 MinGW): cmake --preset windows
 cmake --build --preset linux     # Windows: cmake --build --preset windows
 vehicle_sil_launch check simulation.yaml
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 vehicle-sil-gui simulation.yaml
 ```
+
+On Windows with the prebuilt ZIP (`vehicle-sil-tools-<version>-windows-x86_64.zip`), run `uv run --no-project python get_tools.py` (or `python get_tools.py`) and add `tools/current/bin` to `PATH` in **normal PowerShell**, build the template ECUs (`cmake --preset windows` / `cmake --build --preset windows`) in **MSYS2 UCRT64** (or standalone UCRT64 MinGW), and then run `vehicle_sil_launch`, `vehicle-sil-control`, and `vehicle-sil-gui` from **normal PowerShell**. The official prebuilt ZIP does not include the Vector XL CAN Bridge (`vehicle_sil_vector_xl_bridge.exe` / `vxlapi64.dll`); if you need Vector XL, build it separately from source (see [docs/bridges.md](docs/bridges.md#build)).
 
 The template's [README](template/README.md) lists the required versions and explains each step. [CHANGELOG.md](CHANGELOG.md) lists the changes in each version.
 

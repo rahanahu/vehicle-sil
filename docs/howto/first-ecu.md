@@ -10,7 +10,7 @@ In this guide you add an ECU of your own to the template project and run it in a
 
 | Requirement | Details |
 |---|---|
-| OS | Work on Linux, or in the MSYS2 UCRT64 shell on Windows. |
+| OS | Work on Linux, or on Windows (build ECUs in MSYS2 UCRT64 or standalone UCRT64 MinGW; run `get_tools.py`, `vehicle_sil_launch`, `vehicle-sil-gui`, and Step 7's Python client in normal PowerShell). |
 | Compiler, CMake, Ninja, Git | For the versions, see the table in "Prerequisites" in the template's [README](../../template/README.md#prerequisites). |
 | Python | 3.9 or later, to run `get_tools.py`. |
 | [uv](https://docs.astral.sh/uv/) | Runs the Python client in step 7. |
@@ -40,21 +40,22 @@ Download the template archive (`vehicle-sil-template-<version>.zip`) from the [r
 If `get_tools.py` stops without the tools (it prints `may not be published yet`, or the download fails), go to "[Troubleshoot the template run](#troubleshoot-the-template-run)": you can pass a tools archive that you already have with `--archive`, or use a build of the repository.
 
 ```sh
-python3 get_tools.py             # downloads the prebuilt tools to tools/, then prints an export PATH=... line
-export PATH="$PWD/tools/current/bin:$PATH"   # the printed line; run it in every new shell
+python3 get_tools.py             # downloads the prebuilt tools to tools/, then prints the PATH command for your shell
+export PATH="$PWD/tools/current/bin:$PATH"   # the printed line for your shell; run it in every new shell
 cmake --preset linux             # downloads vehicle-sil and SIL Kit
 cmake --build --preset linux     # the first time only, compiling SIL Kit takes a few minutes
 vehicle_sil_launch check simulation.yaml
 vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 ```
 
-On Windows, 4 things differ:
+On Windows, 5 things differ (run `get_tools.py` and `vehicle_sil_launch` in **normal PowerShell**; run `cmake` in **MSYS2 UCRT64** or standalone UCRT64 MinGW):
 
-| What | Linux | Windows (MSYS2 UCRT64 shell) |
+| What | Linux | Windows |
 |---|---|---|
-| Download the tools | `python3 get_tools.py` | `python get_tools.py` |
-| Configure | `cmake --preset linux` | `cmake --preset windows` |
-| Build | `cmake --build --preset linux` | `cmake --build --preset windows` |
+| Download the tools | `python3 get_tools.py` | `uv run --no-project python get_tools.py` (or `python get_tools.py`, in normal PowerShell) |
+| Add tools to `PATH` | `export PATH="$PWD/tools/current/bin:$PATH"` | The `PowerShell:` line printed by `get_tools.py` (e.g., `$env:PATH = "$PWD\tools\current\bin;$env:PATH"`) |
+| Configure | `cmake --preset linux` | `cmake --preset windows` (in MSYS2 UCRT64 / standalone UCRT64 MinGW) |
+| Build | `cmake --build --preset linux` | `cmake --build --preset windows` (in MSYS2 UCRT64 / standalone UCRT64 MinGW) |
 | Tools directory | `tools/vehicle-sil-tools-<version>-linux-x86_64` | `tools/vehicle-sil-tools-<version>-windows-x86_64` |
 
 ### Verify the template run
@@ -146,7 +147,7 @@ participants:
 |---|---|---|
 | `get_tools.py` prints `may not be published yet` and stops | That version is not released yet. | If you have the tools archive of that version as a file (for example from a colleague), run `python3 get_tools.py --archive <file>`. Otherwise use a `vehicle_sil_launch` that you built as described in "[Build from the repository](../../README.md#build-from-the-repository)" in the README. |
 | The download fails | Your computer cannot reach the releases page. | Download `vehicle-sil-tools-<version>-linux-x86_64.tar.gz` (on Windows, `-windows-x86_64.zip`) in a browser, then run `python3 get_tools.py --archive <downloaded file>`. The SHA-256 check is the same as for a download. |
-| `vehicle_sil_launch` is not found | You are in a new shell and have not added the tools to `PATH`. | Run `python3 get_tools.py` again, then run the `export` line it prints. |
+| `vehicle_sil_launch` is not found | You are in a new shell and have not added the tools to `PATH`. | Run `python3 get_tools.py` (on Windows PowerShell, `uv run --no-project python get_tools.py`) again, then run the `PATH` line it prints for your shell. |
 | `check` prints an error that ends in `[executable]` | The ECU executables are not in `bin/`. | Run `cmake --build --preset linux`. |
 
 For other ways to use `get_tools.py`, see the template's [README](../../template/README.md).
@@ -262,6 +263,14 @@ Before you add the ECU to the simulation, run the executable by itself. This sho
 ```sh
 bin/cooler_ecu --describe
 bin/cooler_ecu --local --run-for-ms 1000; echo "exit code $?"
+```
+
+In Windows PowerShell (`$?` is a boolean in PowerShell; use `$LASTEXITCODE` for the numeric exit code):
+
+```powershell
+.\bin\cooler_ecu.exe --describe
+.\bin\cooler_ecu.exe --local --run-for-ms 1000
+echo "exit code $LASTEXITCODE"
 ```
 
 ### Verify the standalone ECU
@@ -453,6 +462,17 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
 | `--no-project` | Ignores a `pyproject.toml` in a parent directory. |
 | `--no-build` | Uses prebuilt packages (wheels) only. |
 
+On Windows, run this in **normal PowerShell** and add `--managed-python` after `--no-build` so `uv` uses its managed Windows CPython (MSYS2 Python cannot install prebuilt PyPI wheels such as `grpcio`), setting `$env:PATH` and `$env:PYTHONPATH`:
+
+```powershell
+$env:PATH = "$PWD\tools\current\bin;$env:PATH"
+$env:PYTHONPATH = "$PWD\tools\current\python"
+uv run --no-project --no-build --managed-python --python '>=3.11,<3.15' `
+    --with-requirements tools\current\python\requirements-control.txt python read_cooler.py
+```
+
+(If you ran `uv run --no-project python get_tools.py --setup-venv` in normal PowerShell, you can run `.venv\Scripts\python read_cooler.py` directly without setting `$env:PYTHONPATH`.)
+
 ### Verify the Python output
 
 The script prints one line:
@@ -480,8 +500,8 @@ Leaving the `with` block stops the simulation, and the script ends.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `ModuleNotFoundError: No module named 'vehicle_sil_control'` | `PYTHONPATH` is not set. | Put `PYTHONPATH=$T/python` at the start of the command. |
-| `FileNotFoundError: ... 'vehicle_sil_launch'` | `vehicle_sil_launch` is not in `PATH`. | Run the `export` line from step 1. |
+| `ModuleNotFoundError: No module named 'vehicle_sil_control'` | `PYTHONPATH` is not set. | Set `PYTHONPATH` (`PYTHONPATH=$T/python` on Linux, or `$env:PYTHONPATH = "$PWD\tools\current\python"` in PowerShell). |
+| `FileNotFoundError: ... 'vehicle_sil_launch'` | `vehicle_sil_launch` is not in `PATH`. | Run the `PATH` line for your shell from step 1. |
 | `KeyError: 'Cooler'` or `AttributeError: 'NoneType' object has no attribute 'values'` | Until the simulation has advanced at least one simulation step, there are no values, so `Cooler` is absent from `snap.values` (and `c.values()` returns `None`). | Advance with `c.write(..., step=...)` or `c.sim.step()` before you read. |
 | `WriteError` when writing a value | Writing a value out of range (`cooler.target` takes 0–120) or writing to an `output()` variable fails `c.write()` with `WriteError`. | Inspect `err.stage`, `err.outcome`, and `err.failed` (for low-level writes, inspect `c.low.wait(seq).target("Cooler").status`). |
 | The dict has names you did not declare, such as `peer.steps` | These are monitoring variables that vehicle-sil adds automatically. | Your own variables are the ones with `builtin` set to `false` in the `--describe` output. |

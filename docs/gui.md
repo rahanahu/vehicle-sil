@@ -126,7 +126,7 @@ Click **Start** at the top of the Run screen.
 
 ### Step 3: Watch and write variables
 
-Open **Variables** in the navigation. The template has a dashboard file (`simulation.live.dashboard.yaml`), so the screen shows the throttle of `Engine` (`Engine.engine.throttle`) as a slider and the engine speed (`Engine.engine.speed`) as a chart. Move the **Throttle** slider from 20 % to 40 % (when using your own ECUs, replace `Engine.engine.throttle` with your `<Participant>.<variable>` name).
+Open **Variables** in the navigation. The template has a dashboard file (`simulation.dashboard.yaml`; in a repository build, `scripts/run-gui.py` uses `examples/ecu_main/simulation.live.yaml` together with `simulation.live.dashboard.yaml`, which also includes the `rpm-bar` panel), so the screen shows the throttle of `Engine` (`Engine.engine.throttle`) as a slider and the engine speed (`Engine.engine.speed`) as a chart. Move the **Throttle** slider from 20 % to 40 % (when using your own ECUs, replace `Engine.engine.throttle` with your `<Participant>.<variable>` name).
 
 #### Verify the variables
 

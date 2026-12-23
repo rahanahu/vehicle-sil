@@ -11,7 +11,7 @@ This is a project template for building ECUs with [vehicle-sil](https://github.c
 | Compiler | GCC 12 or later, or Clang (with C++20 support) | MinGW-w64 GCC (MSYS2 UCRT64, or standalone UCRT64 MinGW-w64 on `PATH`) |
 | CMake 3.21 or later, Ninja, Git | Distribution packages | MSYS2 packages or standalone installers on `PATH` |
 | Python 3.9 or later (to run `get_tools.py`) | Distribution package or `uv` | MSYS2 Python, standalone Python, or `uv run --no-project` |
-| Python 3.11 or later (for the GUI) | If you have [uv](https://docs.astral.sh/uv/), uv installs any missing Python and packages. | uv is required (`mingw-w64-ucrt-x86_64-uv` or Windows `uv`). |
+| Python 3.11 or later (for the GUI) | If you have [uv](https://docs.astral.sh/uv/), uv installs any missing Python and packages. | Windows [uv](https://docs.astral.sh/uv/) is required for normal PowerShell (`winget install astral-sh.uv`; `mingw-w64-ucrt-x86_64-uv` is only needed if running `uv` inside MSYS2). |
 
 On Linux, install the requirements from the distribution's packages:
 
@@ -22,11 +22,10 @@ sudo apt install g++ cmake ninja-build git python3        # Debian, Ubuntu
 
 The `g++` of Ubuntu 22.04 is GCC 11: there, install `g++-12` and configure with `CXX=g++-12`.
 
-On Windows, the CI-verified environment is the MSYS2 "UCRT64" shell, though standalone MinGW-w64 (UCRT64) GCC with CMake, Ninja, and Git on `PATH` also works without MSYS2 (avoid placing another toolchain's MinGW/GCC DLLs ahead of it on `PATH`). MSVC (Visual Studio) is officially unsupported for building template ECUs. In MSYS2 UCRT64, install the requirements with:
+On Windows, install Windows [uv](https://docs.astral.sh/uv/) for normal PowerShell (`winget install astral-sh.uv`). For building the C++ ECUs, the CI-verified environment is the MSYS2 "UCRT64" shell, though standalone MinGW-w64 (UCRT64) GCC with CMake, Ninja, and Git on `PATH` also works without MSYS2 (avoid placing another toolchain's MinGW/GCC DLLs ahead of it on `PATH`). MSVC (Visual Studio) is officially unsupported for building template ECUs. In MSYS2 UCRT64, install the C++ build tools with (add `mingw-w64-ucrt-x86_64-python` / `mingw-w64-ucrt-x86_64-uv` only if you prefer running `get_tools.py` or `uv` inside MSYS2 instead of normal PowerShell):
 
 ```sh
-pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
-  mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-uv
+pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 ```
 
 To see which GCC comes first on `PATH`, run `gcc -dumpmachine`: a 64-bit MinGW-w64 GCC prints `x86_64-w64-mingw32`. It prints the same for the UCRT and the older MSVCRT runtime; `echo '#include <stdio.h>' | gcc -E -dM -x c - | grep -w _UCRT` prints `#define _UCRT` only with a UCRT toolchain.
@@ -36,6 +35,8 @@ Keep the prebuilt tools version (`VERSION` in `get_tools.py`, `0.14.0-rc.1`) and
 On WSL, place the project on the WSL Linux filesystem (such as under `~/`) rather than `/mnt/<drive>` (9p builds are much slower), and do not share one working tree or `node_modules` between Windows and WSL.
 
 Run every command in the directory where you extracted the template (the one that contains `simulation.yaml`). Use the `vehicle_sil_launch` and `vehicle-sil-gui` that you add to `PATH` in step 2.
+
+On Windows, run `get_tools.py`, add `tools/current/bin` to `PATH`, and run `vehicle_sil_launch`, `vehicle-sil-control`, `vehicle-sil-gui`, and Python scripts in **normal PowerShell**. Run `cmake --preset windows` and `cmake --build --preset windows` in **MSYS2 UCRT64** (or standalone UCRT64 MinGW on `PATH`); built ECU executables carry their runtime DLLs next to them in `bin/` and run from normal PowerShell.
 
 ## Overview
 
@@ -55,8 +56,7 @@ The template and the tools exist only for released versions. To copy `template/`
 ## Step 2: Download the prebuilt tools
 
 ```sh
-python3 get_tools.py     # Windows (UCRT64 shell): python get_tools.py
-# Or with uv without MSYS2 Python: uv run --no-project python get_tools.py
+python3 get_tools.py     # Windows (normal PowerShell): uv run --no-project python get_tools.py (or: python get_tools.py)
 # Optional: also create .venv with pinned gRPC/PyYAML packages and a .pth link to tools/current/python:
 #   python3 get_tools.py --setup-venv
 # Git Bash on Windows (adjust path printed by get_tools.py):
@@ -97,9 +97,9 @@ To extract the tools by hand instead of with `get_tools.py`, check the archive a
 ## Step 3: Build and run
 
 ```sh
-cmake --preset linux             # Release: linux-release | Windows: windows / windows-release
-cmake --build --preset linux     # Release: linux-release | Windows: windows / windows-release
-vehicle_sil_launch check simulation.yaml
+cmake --preset linux             # Release: linux-release | Windows (MSYS2 UCRT64 / standalone UCRT64 MinGW): windows / windows-release
+cmake --build --preset linux     # Release: linux-release | Windows (MSYS2 UCRT64 / standalone UCRT64 MinGW): windows / windows-release
+vehicle_sil_launch check simulation.yaml          # Windows: run vehicle_sil_launch in normal PowerShell
 vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 ```

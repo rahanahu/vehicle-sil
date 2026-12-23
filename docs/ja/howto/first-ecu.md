@@ -10,7 +10,7 @@
 
 | 必要なもの | 条件 |
 |---|---|
-| OS | Linux か、Windows の MSYS2 UCRT64 シェルで作業します。 |
+| OS | Linux、または Windows（ECU のビルドは MSYS2 UCRT64 または単体 UCRT64 MinGW、`get_tools.py`・`vehicle_sil_launch`・`vehicle-sil-gui`・手順 7 の Python クライアントは通常の PowerShell で実行）。 |
 | コンパイラ、CMake、Ninja、Git | バージョンは、テンプレートの [README](../../../template/README.ja.md) の「前提」の表にあります。 |
 | Python | `get_tools.py` の実行に、3.9 以上を使います。 |
 | [uv](https://docs.astral.sh/uv/) | 手順 7 で、Python のクライアントを実行するのに使います。 |
@@ -40,21 +40,22 @@
 `get_tools.py` がツールを置けずに止まったとき（`may not be published yet` と表示する、ダウンロードが失敗する）は、「[うまくいかないとき](#うまくいかないとき)」に進みます。手元にあるツールのアーカイブを `--archive` で渡すか、リポジトリでビルドしたものを使います。
 
 ```sh
-python3 get_tools.py             # ビルド済みのツールを tools/ にダウンロードし、最後に export PATH=... の行を表示する
-export PATH="$PWD/tools/current/bin:$PATH"   # 表示された行。シェルを開くたびに実行する
+python3 get_tools.py             # ビルド済みのツールを tools/ にダウンロードし、最後にシェル向けの PATH 設定行を表示する
+export PATH="$PWD/tools/current/bin:$PATH"   # 表示された自分のシェル向けの行。シェルを開くたびに実行する
 cmake --preset linux             # vehicle-sil と SIL Kit をダウンロードする
 cmake --build --preset linux     # 最初の 1 回だけ、SIL Kit のコンパイルに数分かかる
 vehicle_sil_launch check simulation.yaml
 vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 ```
 
-Windows では、次の 4 つが変わります。
+Windows では、次の 5 つが変わります（`get_tools.py` と `vehicle_sil_launch` は **通常の PowerShell**、`cmake` は **MSYS2 UCRT64** または単体 UCRT64 MinGW で実行します）。
 
-| すること | Linux | Windows（MSYS2 UCRT64 シェル） |
+| すること | Linux | Windows |
 |---|---|---|
-| ツールのダウンロード | `python3 get_tools.py` | `python get_tools.py` |
-| configure | `cmake --preset linux` | `cmake --preset windows` |
-| ビルド | `cmake --build --preset linux` | `cmake --build --preset windows` |
+| ツールのダウンロード | `python3 get_tools.py` | `uv run --no-project python get_tools.py`（または `python get_tools.py`。通常の PowerShell） |
+| `PATH` への追加 | `export PATH="$PWD/tools/current/bin:$PATH"` | `get_tools.py` が表示する `PowerShell:` 行（例: `$env:PATH = "$PWD\tools\current\bin;$env:PATH"`） |
+| configure | `cmake --preset linux` | `cmake --preset windows`（MSYS2 UCRT64／単体 UCRT64 MinGW） |
+| ビルド | `cmake --build --preset linux` | `cmake --build --preset windows`（MSYS2 UCRT64／単体 UCRT64 MinGW） |
 | ツールのディレクトリ | `tools/vehicle-sil-tools-<version>-linux-x86_64` | `tools/vehicle-sil-tools-<version>-windows-x86_64` |
 
 ### 確認
@@ -146,7 +147,7 @@ participants:
 |---|---|---|
 | `get_tools.py` が `may not be published yet` と表示して止まる | そのバージョンが、まだリリースされていません。 | そのバージョンのツールのアーカイブがファイルで手元にあれば（同僚からもらったものなど）、`python3 get_tools.py --archive <ファイル>` を実行します。なければ、README の「[リポジトリからビルドする](../../../README.ja.md#リポジトリからビルドする)」でビルドした `vehicle_sil_launch` を使います。 |
 | ネットワークからダウンロードできない | PC からリリースのページに接続できません。 | ブラウザで `vehicle-sil-tools-<version>-linux-x86_64.tar.gz`（Windows は `-windows-x86_64.zip`）をダウンロードし、`python3 get_tools.py --archive <ダウンロードしたファイル>` を実行します（SHA-256 の確認は同じです）。 |
-| `vehicle_sil_launch` が見つからない | 新しいシェルで、`PATH` への追加を実行していません。 | `python3 get_tools.py` をもう一度実行し、表示された `export` の行を実行します。 |
+| `vehicle_sil_launch` が見つからない | 新しいシェルで、`PATH` への追加を実行していません。 | `python3 get_tools.py`（Windows の PowerShell では `uv run --no-project python get_tools.py`）をもう一度実行し、表示された自分のシェル向けの `PATH` 設定行を実行します。 |
 | `check` が、末尾に `[executable]` の付いたエラーを表示する | ECU の実行ファイルが `bin/` にありません。 | `cmake --build --preset linux` を実行します。 |
 
 `get_tools.py` のほかの使い方は、テンプレートの [README](../../../template/README.ja.md) にあります。
@@ -262,6 +263,14 @@ cooler_ecu  dashboard_ecu  engine_ecu
 ```sh
 bin/cooler_ecu --describe
 bin/cooler_ecu --local --run-for-ms 1000; echo "exit code $?"
+```
+
+Windows の PowerShell では次のとおりです（PowerShell の `$?` は真偽値になるため、数値の終了コードは `$LASTEXITCODE` で確認します）。
+
+```powershell
+.\bin\cooler_ecu.exe --describe
+.\bin\cooler_ecu.exe --local --run-for-ms 1000
+echo "exit code $LASTEXITCODE"
 ```
 
 ### 確認
@@ -453,6 +462,17 @@ PYTHONPATH=$T/python uv run --no-project --no-build --python '>=3.11,<3.15' \
 | `--no-project` | 上のディレクトリに `pyproject.toml` があっても読みません。 |
 | `--no-build` | ビルド済みのパッケージ（wheel）だけを使います。 |
 
+Windows では **通常の PowerShell** で実行し、`--no-build` の後に `--managed-python` を付けて `uv` 管理の標準 Windows 版 CPython を使わせてください（MSYS2 の Python には `grpcio` などのビルド済み PyPI wheel をインストールできません）。`$env:PATH` と `$env:PYTHONPATH` は次のように設定します。
+
+```powershell
+$env:PATH = "$PWD\tools\current\bin;$env:PATH"
+$env:PYTHONPATH = "$PWD\tools\current\python"
+uv run --no-project --no-build --managed-python --python '>=3.11,<3.15' `
+    --with-requirements tools\current\python\requirements-control.txt python read_cooler.py
+```
+
+（通常の PowerShell で `uv run --no-project python get_tools.py --setup-venv` を実行済みなら、`$env:PYTHONPATH` を設定せずに `.venv\Scripts\python read_cooler.py` で直接実行できます。）
+
 ### 確認
 
 <!-- examples/first_ecu/read_cooler.py: the output -->
@@ -478,8 +498,8 @@ at 500 ms: cooler.target = 22.0, cooler.temperature = 22.0
 
 | 症状 | 原因 | 直し方 |
 |---|---|---|
-| `ModuleNotFoundError: No module named 'vehicle_sil_control'` | `PYTHONPATH` を指定していません。 | コマンドの先頭に `PYTHONPATH=$T/python` を付けます。 |
-| `FileNotFoundError: ... 'vehicle_sil_launch'` | `vehicle_sil_launch` が `PATH` にありません。 | 手順 1 の `export` の行を実行します。 |
+| `ModuleNotFoundError: No module named 'vehicle_sil_control'` | `PYTHONPATH` を指定していません。 | `PYTHONPATH` を設定します（Linux は `PYTHONPATH=$T/python`、PowerShell は `$env:PYTHONPATH = "$PWD\tools\current\python"`）。 |
+| `FileNotFoundError: ... 'vehicle_sil_launch'` | `vehicle_sil_launch` が `PATH` にありません。 | 手順 1 の自分のシェル向けの `PATH` 設定行を実行します。 |
 | `KeyError: 'Cooler'` または `AttributeError: 'NoneType' object has no attribute 'values'` | ステップを 1 回も進めていない間は値がなく、`snap.values` に `Cooler` が入らない（`c.values()` は `None` を返す）ためです。 | `c.write(..., step=...)` や `c.sim.step()` で進めてから読み出します。 |
 | 書き込みで `WriteError` が発生する | 範囲の外の値（`cooler.target` は 0〜120）や `output()` の変数への書き込みは、`c.write()` が `WriteError` を送出します。 | `err.stage`、`err.outcome`、`err.failed` を確認します（低水準 API では `c.low.wait(seq).target("Cooler").status` を確認します）。 |
 | dict に `peer.steps` などの知らない名前がある | vehicle-sil が自動で追加する監視用の変数です。 | 自分の変数は、`--describe` で `builtin` が `false` のものです。 |
