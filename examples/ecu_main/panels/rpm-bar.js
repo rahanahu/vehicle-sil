@@ -60,8 +60,7 @@ definePanel('rpm-bar', {
       text.textContent = `${snap.value} / ${max}`;
     };
 
-    render(handle.get());
     // Subscriptions on `PanelVariableHandle` are cleaned up automatically on unmount and hot-reload.
-    handle.subscribe(render, { periodMs: 100 });
+    handle.subscribe(render, { periodMs: 100, immediate: true });
   },
 });

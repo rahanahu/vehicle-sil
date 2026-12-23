@@ -207,7 +207,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
     env_dir = ENV_DIR / name
     python = str(env_python(env_dir))
     stubs = env_dir / "control-stubs"
-    env = dict(os.environ)
+    env = verify_common.sanitized_python_env(isolate_uv=True)
     env.update({
         "UV_PROJECT_ENVIRONMENT": str(env_dir),
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -216,7 +216,6 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
     })
     can_log_lib = resolve_can_log_lib()
     env.pop("VEHICLE_SIL_CAN_LOG_LIB", None)  # only pass to C ABI control tests; scripts tests assert clean env
-    env.pop("VIRTUAL_ENV", None)  # uv would warn that it does not match UV_PROJECT_ENVIRONMENT
     resolved: list[str] = []
 
     def sync(s: Step) -> bool:

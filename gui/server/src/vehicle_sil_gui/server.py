@@ -1074,7 +1074,13 @@ class GuiServer:
                 )
                 self._warn_client_files(message)
                 return error(404, "not-found", message)
-            return error(404, "not-found", f"GET {request.path}: chunk is not available")
+            return error(
+                404,
+                "not-found",
+                f"GET {request.path}: chunk is not available (a client/panel bundle may be out of date): "
+                f"in the repository, run `npm --prefix gui/web run build` (or `{client_files.BUILD_COMMAND}` in gui/web); "
+                "in the tools archive, unpack it again",
+            )
         body, content_type = loaded
         return web.Response(body=body, headers={"Content-Type": content_type})
 

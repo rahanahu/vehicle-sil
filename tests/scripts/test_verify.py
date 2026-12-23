@@ -270,6 +270,39 @@ def test_parse_ctest_durations_and_slowest_summary() -> None:
     check(rc_f == 1 and 0 <= out_f.find("  failed: launch_run.long") < out_f.find("  slowest tests") < out_f.find("  log: "), out_f)
 
 
+def test_run_step_sanitizes_python_env_only() -> None:
+    seen_env: dict[str, str] = {}
+
+    def fake_run(cmd, cwd=None, env=None, stdout=None, stderr=None, stdin=None):
+        seen_env.clear()
+        if env is not None:
+            seen_env.update(env)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    polluted = {
+        "PYTHONHOME": "/polluted/py313",
+        "__PYVENV_LAUNCHER__": "/polluted/shim",
+        "VIRTUAL_ENV": "/keep/venv",
+        "UV_PYTHON": "3.14",
+        "PYTHONPATH": "/keep/python",
+        "PYTHONUTF8": "1",
+    }
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "step.log"
+        with (
+            mock.patch.dict(os.environ, polluted, clear=False),
+            mock.patch.object(verify.subprocess, "run", side_effect=fake_run),
+        ):
+            before = dict(os.environ)
+            code, _ = verify.run_step(["cmake", "--version"], log)
+            check(dict(os.environ) == before, "verify.run_step must not mutate parent os.environ")
+    check(code == 0, f"verify.run_step returned {code}")
+    check("PYTHONHOME" not in seen_env and "__PYVENV_LAUNCHER__" not in seen_env,
+          f"verify.run_step strips PYTHONHOME/__PYVENV_LAUNCHER__ ({seen_env.get('PYTHONHOME')!r})")
+    for kept in ("VIRTUAL_ENV", "UV_PYTHON", "PYTHONPATH", "PYTHONUTF8"):
+        check(seen_env.get(kept) == polluted[kept], f"verify.run_step keeps {kept} ({seen_env.get(kept)!r})")
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):

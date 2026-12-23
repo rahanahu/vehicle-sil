@@ -391,6 +391,16 @@ class VerifyWebFilteringTest(unittest.TestCase):
         self.assertEqual(stop_calls, ["stop"])
         self.assertEqual([(s["step"], s["ok"]) for s in json.loads(out2.getvalue())["steps"]], [("format", False)])
 
+        # build and bundle must share one lane (never race on build/gui-client), while --only bundle stays standalone.
+        build_lanes = [idx for idx, lane in enumerate(verify_web_mod.PRE_E2E_LANES) if "build" in lane]
+        bundle_lanes = [idx for idx, lane in enumerate(verify_web_mod.PRE_E2E_LANES) if "bundle" in lane]
+        self.assertEqual(build_lanes, bundle_lanes)
+        self.assertEqual(len(build_lanes), 1)
+        code_bb, _out_bb, err_bb, ran_bb, _ = self._run_main(["--only", "build,bundle", "--no-wait"])
+        self.assertEqual((code_bb, [n for n, _ in ran_bb]), (0, ["build", "bundle"]), err_bb)
+        code_b, _out_b, err_b, ran_b, _ = self._run_main(["--only", "bundle", "--no-wait"])
+        self.assertEqual((code_b, ran_b), (0, [("bundle", ["/fake/npm", "run", "build:client"])]), err_b)
+
     def test_workbench_e2e_spec_forwarding_and_ci_env_propagation(self) -> None:
         code, _out, err, ran, _ = self._run_main(["--skip-install", "--workbench", "--no-wait", "--e2e-grep", "handover"])
         self.assertEqual(code, 0, err)
@@ -668,6 +678,90 @@ class VerifyGuiFilteringTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertEqual(ran, [])
         self.assertIn("missing required feature 'control-server'", err.getvalue())
+
+
+    def test_verify_web_and_gui_child_env_sanitization(self) -> None:
+        # verify-web.py: non-e2e keeps VIRTUAL_ENV/UV_PYTHON; e2e strips them too; PYTHONHOME always stripped.
+        captured: dict[str, dict[str, str]] = {}
+
+        class FakeProc:
+            def __init__(self, cmd, cwd=None, env=None, stdout=None, stderr=None, stdin=None, **kwargs):
+                self._env = dict(env or {})
+                self.pid = 1234
+
+            def wait(self):
+                return 0
+
+        polluted = {
+            "PYTHONHOME": "/polluted/3.13",
+            "__PYVENV_LAUNCHER__": "/polluted/shim",
+            "VIRTUAL_ENV": "/polluted/venv",
+            "UV_PYTHON": "3.12",
+            "UV_PYTHON_PREFERENCE": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+            "PYTHONPATH": "/keep/python",
+            "PYTHONUTF8": "1",
+        }
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with mock.patch.dict(os.environ, polluted, clear=False):
+                before = dict(os.environ)
+                base_env = verify_web_mod.verify_common.sanitized_python_env()
+
+                def fake_popen(cmd, **kwargs):
+                    step_name = cmd[-1]
+                    captured[step_name] = dict(kwargs.get("env") or {})
+                    return FakeProc(cmd, **kwargs)
+
+                with mock.patch.object(verify_web_mod.subprocess, "Popen", side_effect=fake_popen):
+                    verify_web_mod.run_step(verify_web_mod.Step("lint", ["npm", "run", "lint"]), base_env, tmp / "lint.log")
+                    verify_web_mod.run_step(verify_web_mod.Step("e2e", ["npm", "run", "e2e"]), base_env, tmp / "e2e.log")
+                self.assertEqual(dict(os.environ), before)
+
+        self.assertNotIn("PYTHONHOME", captured["lint"])
+        self.assertNotIn("__PYVENV_LAUNCHER__", captured["lint"])
+        self.assertEqual(captured["lint"].get("VIRTUAL_ENV"), "/polluted/venv")
+        self.assertEqual(captured["lint"].get("UV_PYTHON"), "3.12")
+        self.assertEqual(captured["lint"].get("PYTHONPATH"), "/keep/python")
+        self.assertEqual(captured["lint"].get("PYTHONUTF8"), "1")
+
+        for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON",
+                         "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+            self.assertNotIn(stripped, captured["e2e"])
+        self.assertEqual(captured["e2e"].get("PYTHONPATH"), "/keep/python")
+        self.assertEqual(captured["e2e"].get("PYTHONUTF8"), "1")
+
+        # verify-gui.py builds an isolated uv env without mutating parent os.environ.
+        seen_gui_env: dict[str, str] = {}
+
+        def fake_run_step(step, env, log, junit=None):
+            seen_gui_env.clear()
+            seen_gui_env.update(env)
+            step.ok = True
+
+        with tempfile.TemporaryDirectory() as d:
+            venv_dir = Path(d) / "venv"
+            venv_dir.mkdir()
+            with (
+                mock.patch.dict(os.environ, {**polluted, "UV_PROJECT_ENVIRONMENT": str(venv_dir)}, clear=False),
+                mock.patch.object(sys, "argv", ["scripts/verify-gui.py", "--skip-web", "--no-wait", "--no-sync"]),
+                mock.patch.object(verify_gui_mod.verify_common, "reconfigure_stdio"),
+                mock.patch.object(verify_gui_mod.verify_common, "install_sigterm_handler"),
+                mock.patch.object(verify_gui_mod.shutil, "which", return_value="/fake/uv"),
+                mock.patch.object(verify_gui_mod, "can_log_c_build_commands", return_value=[]),
+                mock.patch.object(verify_gui_mod, "run_step", side_effect=fake_run_step),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                before = dict(os.environ)
+                rc = verify_gui_mod.main()
+                self.assertEqual(dict(os.environ), before)
+        self.assertEqual(rc, 0)
+        for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON",
+                         "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+            self.assertNotIn(stripped, seen_gui_env)
+        self.assertEqual(seen_gui_env.get("PYTHONPATH"), "/keep/python")
+        self.assertEqual(seen_gui_env.get("PYTHONUTF8"), "1")
 
 
 if __name__ == "__main__":

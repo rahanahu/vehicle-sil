@@ -531,20 +531,19 @@ def main() -> int:
 
     # The tests of the ECUs' variables need grpcio-tools (uv sync installs it): here they fail without it, not skip.
     # Sync runs first (or --no-sync checked .venv), so Playwright's uv run calls can skip redundant syncs.
-    env = {
-        **os.environ,
+    env = verify_common.sanitized_python_env(isolate_uv=True)
+    env.update({
         "NO_COLOR": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "VEHICLE_SIL_GUI_REQUIRE_CONTROL": "1",
         "VEHICLE_SIL_GUI_UV_NO_SYNC": "1",
-    }
+    })
     env.pop("VEHICLE_SIL_GUI_LAUNCHER", None)
     env.pop("VEHICLE_SIL_PLAYWRIGHT_JUNIT", None)
     env.pop("VEHICLE_SIL_PROTOCOL_DIR", None)
     env.pop("VEHICLE_SIL_EXPORT_PROTOCOL_EXAMPLES", None)
     if launcher is not None:
         env["VEHICLE_SIL_GUI_LAUNCHER"] = str(Path(launcher).resolve())
-    env.pop("VIRTUAL_ENV", None)
     real_junit = LOG_DIR / f"{args.tag}-real.junit.xml"
     logs = {s.name: LOG_DIR / f"{args.tag}-{s.name}.log" for s in steps}
     for stale in [*logs.values(), junit, real_junit]:

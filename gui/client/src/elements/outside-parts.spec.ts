@@ -1,3 +1,4 @@
+import { userEvent } from 'vitest/browser';
 import { createFrontWithTransport } from '../front';
 import { scope } from './test-scope';
 import { ActionError } from '../index';
@@ -92,7 +93,7 @@ function deferred<T>() {
 }
 
 const open = async (select: HTMLSelectElement) => {
-  select.dispatchEvent(new Event('pointerdown'));
+  select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
   await settle();
 };
 const choose = (select: HTMLSelectElement, value: string) => {
@@ -127,7 +128,7 @@ describe('<vsil-connect>', () => {
     expect(front.spies.connections).not.toHaveBeenCalled();
     expect(front.spies.check).not.toHaveBeenCalled();
 
-    select.dispatchEvent(new Event('pointerdown'));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' })); // the same opening: one request
     expect(select.getAttribute('aria-busy')).toBe('true');
     await settle();
@@ -150,7 +151,8 @@ describe('<vsil-connect>', () => {
     ]);
     expect(select.getAttribute('aria-describedby')).toContain(part.querySelector('.vsil-why')!.id);
 
-    // A key that opens it asks again
+    // Closing then pressing a key that opens it asks again
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     await settle();
     expect(front.spies.connections).toHaveBeenCalledTimes(2);
@@ -480,7 +482,7 @@ describe('<vsil-connect>', () => {
     front.spies.connections.mockResolvedValue(LIST);
     const part = await mount('vsil-connect', front, { network: 'ETH_EXT', file: 'connect.yaml' });
     const select = part.querySelector('select')!;
-    select.dispatchEvent(new Event('pointerdown'));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     await settle();
     expect(front.spies.connections).toHaveBeenCalledWith(
       { network: 'ETH_EXT' },
@@ -623,7 +625,7 @@ describe('<vsil-connect>', () => {
         return lateB.promise;
       },
     );
-    ethSel.dispatchEvent(new Event('pointerdown'));
+    ethSel.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     expect(ethSel.getAttribute('aria-busy')).toBe('true');
 
     // Switch B -> A -> B while lateB is still pending -> lateSignal is aborted immediately.
@@ -634,7 +636,7 @@ describe('<vsil-connect>', () => {
 
     const freshB = deferred<ConnectEntry[]>();
     front1.spies.connections.mockReturnValueOnce(freshB.promise);
-    ethSel.dispatchEvent(new Event('pointerdown'));
+    ethSel.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
     expect(ethSel.getAttribute('aria-busy')).toBe('true');
 
     // Late resolution from the earlier B request must be ignored and must NOT clear freshB's aria-busy.
@@ -747,7 +749,7 @@ describe('<vsil-connect>', () => {
 
           // Select ETH_EXT=fake0 on file A, OTHER_NET=can1 on file A, and sibling session ETH_EXT=sib0.
           const ethSel = bridge.querySelector('select')!;
-          ethSel.dispatchEvent(new Event('pointerdown'));
+          ethSel.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
           await settle();
           http.expectOne('api/connections').flush(example('connections'));
           await settle();
@@ -796,6 +798,245 @@ describe('<vsil-connect>', () => {
       },
     );
   }
+
+  it('does not re-fetch when clicking an open select to close it, and re-fetches fresh candidates on reopen (PR-8 Path A)', async () => {
+    const front = fakeFront();
+    front.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValueOnce([
+      {
+        backend: 'packet',
+        value: 'eth_fresh',
+        label: 'eth_fresh',
+        detail: 'up, refreshed',
+        usable: true,
+        reason: null,
+      },
+    ]);
+    const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
+    vi.useRealTimers();
+    const select = part.querySelector('select')!;
+
+    // 1. Open with a real click -> 1 request; wait until options arrive and aria-busy clears.
+    await userEvent.click(select);
+    await vi.waitFor(() => {
+      expect(front.spies.connections).toHaveBeenCalledTimes(1);
+      expect(select.hasAttribute('aria-busy')).toBe(false);
+      expect(select.querySelector('option[value="eth0"]')).not.toBeNull();
+    });
+    expect(select.matches(':open')).toBe(true);
+
+    // 2. Click <select> again to close the already-open picker -> must stay at 1 request.
+    await userEvent.click(select);
+    await vi.waitFor(() => expect(select.matches(':open')).toBe(false));
+    expect(front.spies.connections).toHaveBeenCalledTimes(1);
+
+    // 3. Click <select> a 3rd time to reopen -> must issue 1 new request and display fresh candidates.
+    await userEvent.click(select);
+    await vi.waitFor(() => {
+      expect(front.spies.connections).toHaveBeenCalledTimes(2);
+      expect(select.hasAttribute('aria-busy')).toBe(false);
+      expect(select.querySelector('option[value="eth_fresh"]')).not.toBeNull();
+    });
+    expect(select.querySelector('option[value="eth0"]')).toBeNull();
+
+    // 4. Close with Escape -> reopen with Space -> close by clicking <select> -> only 1 request for the Space open.
+    front.spies.connections.mockResolvedValue(LIST);
+    await userEvent.keyboard('{Escape}');
+    await vi.waitFor(() => expect(select.matches(':open')).toBe(false));
+    await userEvent.keyboard(' ');
+    await vi.waitFor(() => {
+      expect(front.spies.connections).toHaveBeenCalledTimes(3);
+      expect(select.hasAttribute('aria-busy')).toBe(false);
+    });
+    expect(select.matches(':open')).toBe(true);
+
+    await userEvent.click(select);
+    await vi.waitFor(() => expect(select.matches(':open')).toBe(false));
+    expect(front.spies.connections).toHaveBeenCalledTimes(3);
+
+    // 5. Reopen with Alt+ArrowDown and navigate while open -> 1 new request total; keydown while :open does not re-fetch.
+    await userEvent.keyboard('{Alt>}{ArrowDown}{/Alt}');
+    await vi.waitFor(() => {
+      expect(front.spies.connections).toHaveBeenCalledTimes(4);
+      expect(select.hasAttribute('aria-busy')).toBe(false);
+    });
+    expect(select.matches(':open')).toBe(true);
+    for (const init of [
+      { key: 'ArrowDown' },
+      { key: 'Enter' },
+      { key: ' ' },
+      { key: 'F4' },
+      { key: 'ArrowDown', altKey: true },
+    ]) {
+      select.dispatchEvent(new KeyboardEvent('keydown', init));
+    }
+    expect(front.spies.connections).toHaveBeenCalledTimes(4);
+    await userEvent.keyboard('{ArrowDown}{Enter}');
+    await vi.waitFor(() => expect(select.matches(':open')).toBe(false));
+    expect(front.spies.connections).toHaveBeenCalledTimes(4);
+    expect(select.value).toBe('eth0');
+  });
+
+  it('fetches once for closed-select keyboard navigation, ignores shortcuts/right-click, and re-fetches after close or blur (PR-8 Path B)', async () => {
+    const front = fakeFront();
+    front.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValueOnce([
+      {
+        backend: 'packet',
+        value: 'eth_reopen',
+        label: 'eth_reopen',
+        detail: 'up',
+        usable: true,
+        reason: null,
+      },
+    ]);
+    const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
+    const select = part.querySelector('select')!;
+    select.focus();
+
+    // Modifier shortcuts and non-primary pointer button must not fetch.
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true }));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', metaKey: true }));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true }));
+    select.dispatchEvent(new PointerEvent('pointerdown', { button: 2 }));
+    await settle();
+    expect(front.spies.connections).not.toHaveBeenCalled();
+
+    // First ArrowDown on closed <select> fetches once; subsequent navigation keys & Enter in the same session do not re-fetch.
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    await settle();
+    expect(front.spies.connections).toHaveBeenCalledTimes(1);
+
+    for (const key of ['ArrowDown', 'ArrowUp', 'PageDown', 'Home', 'End', 'e', 'Enter']) {
+      select.dispatchEvent(new KeyboardEvent('keydown', { key }));
+      await settle();
+    }
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', repeat: true }));
+    await settle();
+    expect(front.spies.connections).toHaveBeenCalledTimes(1);
+
+    // Leaving or pressing Escape ends the session so the next navigation re-fetches fresh targets.
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    await settle();
+    expect(front.spies.connections).toHaveBeenCalledTimes(2);
+    expect(select.querySelector('option[value="eth_reopen"]')).not.toBeNull();
+
+    // Blur also resets the closed-select session.
+    front.spies.connections.mockResolvedValueOnce(LIST);
+    select.dispatchEvent(new Event('blur'));
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    await settle();
+    expect(front.spies.connections).toHaveBeenCalledTimes(3);
+  });
+
+  it('treats Space inside closed-select type-ahead as search without re-fetching, while Space opening the picker fetches fresh', async () => {
+    const usbList: ConnectEntry[] = [
+      {
+        backend: 'npcap',
+        value: 'usb1',
+        label: 'USB Ethernet',
+        detail: 'up',
+        usable: true,
+        reason: null,
+      },
+      {
+        backend: 'npcap',
+        value: 'usb2',
+        label: 'USB Ethernet 2',
+        detail: 'up',
+        usable: true,
+        reason: null,
+      },
+    ];
+    const mountReady = async () => {
+      document.body.replaceChildren();
+      vi.useFakeTimers();
+      const freshFront = fakeFront();
+      freshFront.spies.connections.mockResolvedValue(usbList);
+      const freshPart = await mount('vsil-connect', freshFront, { network: 'ETH_EXT' });
+      vi.useRealTimers();
+      const freshSelect = freshPart.querySelector('select')!;
+
+      // Populate options once, close with Escape (keeping focus on <select>), then reset count.
+      await userEvent.click(freshSelect);
+      await vi.waitFor(() => {
+        expect(freshFront.spies.connections).toHaveBeenCalledTimes(1);
+        expect(freshSelect.hasAttribute('aria-busy')).toBe(false);
+        expect(freshSelect.matches(':open')).toBe(true);
+      });
+      await userEvent.keyboard('{Escape}');
+      await vi.waitFor(() => expect(freshSelect.matches(':open')).toBe(false));
+      freshFront.spies.connections.mockClear();
+      return { freshFront, freshSelect };
+    };
+
+    const typeClosed = async (text: string, expectedValue: string) => {
+      const { freshFront, freshSelect } = await mountReady();
+      for (const ch of text) {
+        await userEvent.keyboard(ch);
+        await vi.waitFor(() => expect(freshSelect.hasAttribute('aria-busy')).toBe(false));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(freshSelect.matches(':open')).toBe(false);
+      expect(freshFront.spies.connections).toHaveBeenCalledTimes(1);
+      expect(freshSelect.value).toBe(expectedValue);
+    };
+
+    await typeClosed('usb', 'usb1');
+    await typeClosed('usb e', 'usb1');
+    await typeClosed('usb ethernet 2', 'usb2');
+
+    // ArrowDown on a fresh closed <select> fetches once; pressing Space afterward opens the picker and fetches fresh.
+    const { freshFront, freshSelect } = await mountReady();
+    await userEvent.keyboard('{ArrowDown}');
+    await vi.waitFor(() => {
+      expect(freshFront.spies.connections).toHaveBeenCalledTimes(1);
+      expect(freshSelect.hasAttribute('aria-busy')).toBe(false);
+    });
+    expect(freshSelect.matches(':open')).toBe(false);
+
+    await userEvent.keyboard(' ');
+    await vi.waitFor(() => {
+      expect(freshSelect.matches(':open')).toBe(true);
+      expect(freshFront.spies.connections).toHaveBeenCalledTimes(2);
+      expect(freshSelect.hasAttribute('aria-busy')).toBe(false);
+    });
+    await userEvent.keyboard('{Escape}');
+    await vi.waitFor(() => expect(freshSelect.matches(':open')).toBe(false));
+  });
+
+  it('clears pending open-session timers on file switch so a prior pointer press never lists the new file', async () => {
+    const front = fakeFront();
+    front.spies.connections.mockResolvedValue(LIST);
+    const part = await mount('vsil-connect', front, { network: 'ETH_EXT' });
+    vi.useRealTimers();
+    const select = part.querySelector('select')!;
+
+    // Switch file right after pointerdown schedules its macrotask check: the new file must not be listed automatically.
+    select.addEventListener(
+      'pointerdown',
+      () => {
+        scope(front).draft.setFile('other.yaml');
+      },
+      { once: true },
+    );
+    await userEvent.click(select);
+    // Flush macrotask queue so any uncancelled pointerdown timer would have run.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(scope(front).draft.get().file).toBe('other.yaml');
+    expect(front.spies.connections).not.toHaveBeenCalled();
+
+    // Subsequent explicit open on the new file still lists once.
+    if (select.matches(':open')) {
+      await userEvent.keyboard('{Escape}');
+      await vi.waitFor(() => expect(select.matches(':open')).toBe(false));
+    }
+    await userEvent.click(select);
+    await vi.waitFor(() => expect(front.spies.connections).toHaveBeenCalledTimes(1));
+    expect(front.spies.connections).toHaveBeenCalledWith(
+      { network: 'ETH_EXT' },
+      { file: 'other.yaml', signal: expect.any(AbortSignal) },
+    );
+  });
 });
 
 const outside = (fields: Partial<Outside> = {}): Outside => ({

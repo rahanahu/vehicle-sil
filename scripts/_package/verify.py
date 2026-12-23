@@ -24,6 +24,73 @@ from pathlib import Path
 from . import common, tools as pkg_tools, version as pkg_version
 from .common import Step, StepFailed, Usage
 
+_PYTHON_CHILD_STRIP_VARS = frozenset({"PYTHONHOME", "__PYVENV_LAUNCHER__"})
+_UV_CHILD_STRIP_VARS = _PYTHON_CHILD_STRIP_VARS | frozenset({
+    "VIRTUAL_ENV",
+    "UV_PYTHON",
+    "UV_PYTHON_PREFERENCE",
+    "UV_NO_MANAGED_PYTHON",
+})
+
+
+def sanitized_child_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    isolate_uv: bool = False,
+    overrides: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a copy of *base_env* (default: os.environ) with conflicting Python/uv vars removed.
+
+    Strips PYTHONHOME and __PYVENV_LAUNCHER__ (plus VIRTUAL_ENV, UV_PYTHON, UV_PYTHON_PREFERENCE,
+    and UV_NO_MANAGED_PYTHON when isolate_uv=True) case-insensitively on Windows and exact-case on
+    POSIX, without mutating os.environ or stripping PYTHONPATH / PYTHONUTF8.
+    """
+    src = os.environ if base_env is None else base_env
+    strip = _UV_CHILD_STRIP_VARS if isolate_uv else _PYTHON_CHILD_STRIP_VARS
+    if os.name == "nt":
+        out = {k: v for k, v in src.items() if k.upper() not in strip}
+    else:
+        out = {k: v for k, v in src.items() if k not in strip}
+    if overrides:
+        if os.name == "nt":
+            override_upper = {k.upper() for k in overrides}
+            out = {k: v for k, v in out.items() if k.upper() not in override_upper}
+        out.update(overrides)
+    return out
+
+
+def isolated_windows_uv_path(
+    uv_path: str | Path,
+    shim_dir: Path,
+    *,
+    base_path: str | None = None,
+) -> str:
+    """Create a directory containing ONLY `uv.cmd` forwarding to *uv_path* and return a minimal Windows PATH.
+
+    Unlike adding `Path(uv_path).parent` to PATH, this prevents co-located `python.exe`/`python3.exe`
+    (e.g. in `~/.local/bin` or MSYS2 `ucrt64\\bin`) from leaking into uv-only checks while still
+    launching `uv` from its real directory so sibling runtime DLLs resolve normally.
+    """
+    import ntpath
+
+    def _win_norm(p: str | Path) -> str:
+        # MSYS2 Python patches ntpath.sep to "/" when MSYSTEM is set; force Windows backslashes for cmd.exe/PATH.
+        return ntpath.normpath(str(p)).replace("/", "\\")
+
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    real_uv = _win_norm(uv_path)
+    escaped_uv = real_uv.replace("%", "%%")
+    encoding = "ascii" if escaped_uv.isascii() else ("mbcs" if os.name == "nt" else "utf-8")
+    (shim_dir / "uv.cmd").write_text(
+        f'@echo off\r\nsetlocal\r\nset "ERRORLEVEL="\r\n"{escaped_uv}" %*\r\nexit /b %ERRORLEVEL%\r\n',
+        encoding=encoding,
+        newline="",
+    )
+    raw_base = common.minimal_path() if base_path is None else base_path
+    entries = [_win_norm(entry) for entry in raw_base.split(";") if entry]
+    entries.append(_win_norm(shim_dir))
+    return ";".join(entries)
+
 
 def check_bridge_alone(s: Step, bridge: Path, version: str) -> str:
     """Runs the Ethernet bridge as a user's computer does, with a PATH of the system's directories only and maybe
@@ -201,16 +268,22 @@ def stop(p: subprocess.Popen) -> None:
         p.wait()
 
 
-def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: str, web: Path | None = None) -> None:
+def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: str, web: Path | None = None,
+               extra_env: dict[str, str] | None = None) -> None:
     """Starts the archive's vehicle-sil-gui (entry: how to start it) on the project and asks it what a screen would
     ask first. With web: started with --web web (a screen of one's own); asks for its page, its client library and
     api/app."""
     command = entry + ["--json", "--no-browser", *(["--web", str(web)] if web else []), "simulation.yaml"]
     s.write(f"$ {' '.join(command)}   (in {project})")
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    popen_kwargs: dict[str, object] = {}
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
+        popen_kwargs["env"] = env
     p = subprocess.Popen(command, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                         start_new_session=not common.WINDOWS, creationflags=flags)
+                         start_new_session=not common.WINDOWS, creationflags=flags, **popen_kwargs)
     lines: queue.Queue = queue.Queue()
 
     def read() -> None:
@@ -800,12 +873,30 @@ def verify_command(args: argparse.Namespace) -> int:
               cwd=project, env=env, timeout=60)
         wrapper_env = dict(os.environ)
         wrapper_env.pop("PYTHONPATH", None)
+        wrapper_env.pop("VEHICLE_SIL_PYTHON", None)
         wrapper_cmd = (
             [str(project / "tools" / "current" / "bin" / "vehicle-sil-control.cmd")]
             if common.WINDOWS
             else ["/bin/sh", str(project / "tools" / "current" / "bin" / "vehicle-sil-control")]
         )
+        s.run(wrapper_cmd + ["--help"], cwd=project, env=wrapper_env, timeout=60)
         s.run(wrapper_cmd + ["timeline", "--help"], cwd=project, env=wrapper_env, timeout=60)
+        # Polluted env (and on Windows: no global python on PATH, only system dirs + uv) must still work cleanly.
+        polluted_control_env = dict(wrapper_env)
+        polluted_control_env.update({
+            "PYTHONHOME": str(work / "bogus-pythonhome"),
+            "__PYVENV_LAUNCHER__": str(work / "bogus-launcher"),
+            "VIRTUAL_ENV": str(work / "bogus-venv"),
+            "UV_PYTHON": "3.99",
+            "UV_PYTHON_PREFERENCE": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+        })
+        if common.WINDOWS:
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                polluted_control_env["PATH"] = isolated_windows_uv_path(uv_bin, work / "uv-only-bin")
+        s.run(wrapper_cmd + ["--help"], cwd=project, env=polluted_control_env, timeout=600)
+        s.run(wrapper_cmd + ["timeline", "--help"], cwd=project, env=polluted_control_env, timeout=60)
         # Native C ABI CanLogReader + Timeline end-to-end smoke test under minimal PATH and python -S -P.
         native_dir = project / "scenarios_native_canlog"
         native_dir.mkdir(parents=True, exist_ok=True)
@@ -816,6 +907,20 @@ def verify_command(args: argparse.Namespace) -> int:
                  "--timeline", str(native_tl), "--record-can"],
                 cwd=project, timeout=300,
             )
+            p_wrap_sum = s.run(
+                wrapper_cmd + ["timeline", "summary", str(native_tl), "--json"],
+                cwd=project, env=polluted_control_env, capture=True, timeout=60,
+            )
+            try:
+                wrap_summary = json.loads(p_wrap_sum.stdout)
+            except json.JSONDecodeError:
+                raise StepFailed(
+                    f"vehicle-sil-control timeline summary --json wrote invalid JSON: {p_wrap_sum.stdout[:300]!r}"
+                ) from None
+            if not isinstance(wrap_summary, dict) or (wrap_summary.get("can") or {}).get("total", 0) < 1:
+                raise StepFailed(
+                    f"vehicle-sil-control timeline summary --json missing expected CAN summary: {wrap_summary!r}"
+                )
             minimal_env = dict(os.environ, PATH=common.minimal_path(), PYTHONPATH=str(tools / "python"))
             minimal_env.pop("VEHICLE_SIL_CAN_LOG_LIB", None)
             expected_native = tools / "python" / "vehicle_sil_control" / "_native" / common.can_log_c_lib()
@@ -935,21 +1040,31 @@ def verify_command(args: argparse.Namespace) -> int:
         # The launcher's control server through gRPC, with the archive's Python client and control-only requirements:
         # its release check, one write before the start, a step, a read
         # (examples/launch_control/write_before_start.py on the template's ECUs).
+        uv_control_env = sanitized_child_env(isolate_uv=True, overrides={"PYTHONPATH": str(tools / "python")})
         s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *common.UV_MANAGED, "--python", common.python_versions(),
                "--with-requirements", tools / "python" / "requirements-control.txt", "python", "-P",
                common.ROOT / "examples" / "launch_control" / "write_before_start.py", "--launch", launch, "simulation.yaml"],
-              cwd=project, env=env, timeout=600)
+              cwd=project, env=uv_control_env, timeout=600)
         s.notes.append("stdlib-only python -S ok; run --control (requirements-control.txt): written before the start, stepped, read back")
 
     def gui(s: Step) -> None:
+        polluted_gui_env = {
+            "PYTHONHOME": str(work / "bogus-pythonhome"),
+            "__PYVENV_LAUNCHER__": str(work / "bogus-launcher"),
+            "VIRTUAL_ENV": str(work / "bogus-venv"),
+            "UV_PYTHON": "3.99",
+            "UV_PYTHON_PREFERENCE": "only-system",
+            "UV_NO_MANAGED_PYTHON": "1",
+        }
         verify_gui(s, tools, project, [str(tools / "bin" / "vehicle-sil-gui.cmd")] if common.WINDOWS else
                    ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version)
-        # A screen of one's own: the archive's starter, served with --web.
+        # A screen of one's own: the archive's starter, served with --web under polluted Python/uv env vars.
         verify_gui(s, tools, project, [str(tools / "bin" / "vehicle-sil-gui.cmd")] if common.WINDOWS else
-                   ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version, web=tools / "gui_starter")
+                   ["/bin/sh", str(tools / "bin" / "vehicle-sil-gui")], version, web=tools / "gui_starter",
+                   extra_env=polluted_gui_env)
         if common.WINDOWS:  # the sh entry, as the MSYS2 UCRT64 shell starts it
             verify_gui(s, tools, project, [common.need("bash", "the sh entry in MSYS2"), str(tools / "bin" / "vehicle-sil-gui")],
-                       version)
+                       version, extra_env=polluted_gui_env)
 
     ok = common.run_steps(args.tag, [("unpack", unpack), ("alone", alone), ("build", build), ("simulate", simulate),
                                      ("connect", connect), ("control", control), ("gui", gui)])
@@ -966,6 +1081,8 @@ __all__ = [
     "check_can_bus_simulator_alone",
     "check_client_package_manifest",
     "check_socketcan_bridge_alone",
+    "isolated_windows_uv_path",
+    "sanitized_child_env",
     "stop",
     "verify_client_archive_layout",
     "verify_command",

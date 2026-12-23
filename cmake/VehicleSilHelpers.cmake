@@ -232,15 +232,191 @@ function(_vehicle_sil_resolve_mingw_runtime_dlls out_var)
   set(${out_var} "${_dlls}" PARENT_SCOPE)
 endfunction()
 
-# On Windows, copies the DLLs a target depends on (SilKit.dll and, for non-static MinGW builds,
-# the toolchain's C++/GCC/Clang/winpthread runtime DLLs) next to it after each build so that it
-# can be started outside an MSYS2 shell without changing PATH. No-op elsewhere; when
-# VEHICLE_SIL_STATIC=ON, adds no compiler runtime DLLs.
+# Returns a minimal Windows system PATH (System32;SystemRoot;System32\Wbem) with no MSYS2,
+# MinGW, Git, or other user directories so child probes never pick up ambient PATH DLLs.
+function(_vehicle_sil_minimal_windows_path out_var)
+  set(_sysroot "$ENV{SystemRoot}")
+  if("${_sysroot}" STREQUAL "")
+    set(_sysroot "C:\\Windows")
+  endif()
+  cmake_path(SET _sysroot_cmake NORMALIZE "${_sysroot}")
+  file(TO_NATIVE_PATH "${_sysroot_cmake}/System32" _sys32_nat)
+  file(TO_NATIVE_PATH "${_sysroot_cmake}" _sysroot_nat)
+  file(TO_NATIVE_PATH "${_sysroot_cmake}/System32/Wbem" _wbem_nat)
+  set(${out_var} "${_sys32_nat};${_sysroot_nat};${_wbem_nat}" PARENT_SCOPE)
+endfunction()
+
+# Pure testable resolver for the target toolchain's objdump executable. Prefers objdump_hint when
+# it lives inside the active compiler/sysroot bin directories, then probes those directories for
+# objdump / llvm-objdump (including a target-prefixed driver), and finally falls back to an
+# existing objdump_hint. Never searches ambient PATH.
+function(_vehicle_sil_find_objdump_in_dirs compiler objdump_hint sysroot out_var)
+  set(${out_var} "" PARENT_SCOPE)
+  set(_tc_dirs "")
+  if(NOT "${compiler}" STREQUAL "" AND EXISTS "${compiler}")
+    file(REAL_PATH "${compiler}" _compiler_real)
+    cmake_path(GET _compiler_real PARENT_PATH _compiler_real_dir)
+    _vehicle_sil_append_existing_dir(_tc_dirs "${_compiler_real_dir}")
+    _vehicle_sil_append_existing_dir(_tc_dirs "${_compiler_real_dir}/../bin")
+    cmake_path(SET _compiler_norm NORMALIZE "${compiler}")
+    cmake_path(GET _compiler_norm PARENT_PATH _compiler_dir)
+    _vehicle_sil_append_existing_dir(_tc_dirs "${_compiler_dir}")
+  endif()
+  if(NOT "${sysroot}" STREQUAL "")
+    _vehicle_sil_append_existing_dir(_tc_dirs "${sysroot}/bin")
+    _vehicle_sil_append_existing_dir(_tc_dirs "${sysroot}/mingw/bin")
+  endif()
+
+  set(_tc_dir_keys "")
+  foreach(_d IN LISTS _tc_dirs)
+    string(REGEX REPLACE "/+$" "" _dk "${_d}")
+    string(TOLOWER "${_dk}" _dk)
+    list(APPEND _tc_dir_keys "${_dk}")
+  endforeach()
+
+  set(_hint_valid FALSE)
+  set(_hint_norm "")
+  if(NOT "${objdump_hint}" STREQUAL ""
+     AND NOT "${objdump_hint}" MATCHES "-NOTFOUND$"
+     AND EXISTS "${objdump_hint}"
+     AND NOT IS_DIRECTORY "${objdump_hint}")
+    cmake_path(SET _hint_norm NORMALIZE "${objdump_hint}")
+    set(_hint_valid TRUE)
+    cmake_path(GET _hint_norm PARENT_PATH _hint_parent)
+    string(REGEX REPLACE "/+$" "" _hint_parent "${_hint_parent}")
+    string(TOLOWER "${_hint_parent}" _hint_parent_key)
+    if("${_hint_parent_key}" IN_LIST _tc_dir_keys)
+      set(${out_var} "${_hint_norm}" PARENT_SCOPE)
+      return()
+    endif()
+  endif()
+
+  set(_names "")
+  if(NOT "${compiler}" STREQUAL "")
+    cmake_path(GET compiler FILENAME _compiler_name)
+    if(_compiler_name MATCHES "^(.+-)(g\\+\\+|gcc|clang\\+\\+|clang)(\\.exe)?$")
+      set(_prefix "${CMAKE_MATCH_1}")
+      list(APPEND _names "${_prefix}objdump.exe" "${_prefix}objdump")
+    endif()
+  endif()
+  list(APPEND _names objdump.exe objdump llvm-objdump.exe llvm-objdump)
+
+  foreach(_d IN LISTS _tc_dirs)
+    foreach(_n IN LISTS _names)
+      if(EXISTS "${_d}/${_n}" AND NOT IS_DIRECTORY "${_d}/${_n}")
+        cmake_path(SET _found NORMALIZE "${_d}/${_n}")
+        set(${out_var} "${_found}" PARENT_SCOPE)
+        return()
+      endif()
+    endforeach()
+  endforeach()
+
+  if(_hint_valid)
+    set(${out_var} "${_hint_norm}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+# Wrapper locating the active toolchain's objdump executable for PE runtime dependency scanning.
+function(_vehicle_sil_find_toolchain_objdump out_var)
+  _vehicle_sil_find_objdump_in_dirs(
+    "${CMAKE_CXX_COMPILER}"
+    "${CMAKE_OBJDUMP}"
+    "${CMAKE_SYSROOT}"
+    _found)
+  set(${out_var} "${_found}" PARENT_SCOPE)
+endfunction()
+
+# Sets <out_var> to TRUE if <root_target> transitively links <needle_target> via LINK_LIBRARIES or
+# INTERFACE_LINK_LIBRARIES (handling ALIASED_TARGET and common generator-expression wrappers).
+function(_vehicle_sil_target_links_target root_target needle_target out_var)
+  set(${out_var} FALSE PARENT_SCOPE)
+  if(NOT TARGET "${root_target}" OR NOT TARGET "${needle_target}")
+    return()
+  endif()
+  get_target_property(_needle_alias "${needle_target}" ALIASED_TARGET)
+  if(_needle_alias)
+    set(needle_target "${_needle_alias}")
+  endif()
+  set(_queue "${root_target}")
+  set(_visited "")
+  while(_queue)
+    list(POP_FRONT _queue _cur)
+    if(NOT TARGET "${_cur}")
+      continue()
+    endif()
+    get_target_property(_alias "${_cur}" ALIASED_TARGET)
+    if(_alias)
+      set(_cur "${_alias}")
+    endif()
+    if(_cur STREQUAL needle_target)
+      set(${out_var} TRUE PARENT_SCOPE)
+      return()
+    endif()
+    if(_cur IN_LIST _visited)
+      continue()
+    endif()
+    list(APPEND _visited "${_cur}")
+    foreach(_prop IN ITEMS LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+      get_target_property(_libs "${_cur}" ${_prop})
+      if(_libs)
+        foreach(_item IN LISTS _libs)
+          set(_cand "${_item}")
+          set(_prev "")
+          while(NOT _cand STREQUAL _prev)
+            set(_prev "${_cand}")
+            string(REGEX REPLACE "^\\$<LINK_ONLY:(.+)>$" "\\1" _cand "${_cand}")
+            string(REGEX REPLACE "^\\$<BUILD_INTERFACE:(.+)>$" "\\1" _cand "${_cand}")
+            string(REGEX REPLACE "^\\$<TARGET_NAME_IF_EXISTS:(.+)>$" "\\1" _cand "${_cand}")
+          endwhile()
+          if(TARGET "${_cand}" AND NOT "${_cand}" IN_LIST _visited)
+            list(APPEND _queue "${_cand}")
+          endif()
+        endforeach()
+      endif()
+    endforeach()
+  endwhile()
+endfunction()
+
+# Collects extra Windows runtime DLLs beyond $<TARGET_RUNTIME_DLLS:${target}>: MinGW compiler
+# runtime DLLs (non-static MinGW) and configure-time resolved transitive DLLs of shared gRPC
+# (only for targets that transitively link vehicle_sil_grpcpp).
+function(_vehicle_sil_target_extra_runtime_dlls target out_var)
+  set(${out_var} "" PARENT_SCOPE)
+  if(NOT WIN32 OR VEHICLE_SIL_STATIC)
+    return()
+  endif()
+  set(_extra "")
+  if(MINGW)
+    _vehicle_sil_resolve_mingw_runtime_dlls(_mingw_dlls)
+    if(_mingw_dlls)
+      list(APPEND _extra ${_mingw_dlls})
+    endif()
+  endif()
+  if(TARGET vehicle_sil_grpcpp)
+    get_property(_grpc_dlls GLOBAL PROPERTY _VEHICLE_SIL_GRPC_TRANSITIVE_DLLS)
+    if(_grpc_dlls)
+      _vehicle_sil_target_links_target("${target}" vehicle_sil_grpcpp _links_grpc)
+      if(_links_grpc)
+        list(APPEND _extra ${_grpc_dlls})
+      endif()
+    endif()
+  endif()
+  if(_extra)
+    list(REMOVE_DUPLICATES _extra)
+  endif()
+  set(${out_var} "${_extra}" PARENT_SCOPE)
+endfunction()
+
+# On Windows, copies the DLLs a target depends on (SilKit.dll, transitive DLLs of shared gRPC for
+# targets that link it, and, for non-static MinGW builds, the toolchain's C++/GCC/Clang/winpthread
+# runtime DLLs) next to it after each build so that it can be started outside an MSYS2 shell
+# without changing PATH. No-op elsewhere; when VEHICLE_SIL_STATIC=ON, adds no extra runtime DLLs.
 function(vehicle_sil_copy_runtime_dlls target)
   if(WIN32)
-    set(_mingw_dlls "")
-    if(MINGW AND NOT VEHICLE_SIL_STATIC)
-      _vehicle_sil_resolve_mingw_runtime_dlls(_mingw_dlls)
+    _vehicle_sil_target_extra_runtime_dlls("${target}" _extra_dlls)
+    if(_extra_dlls)
+      set_property(TARGET ${target}
+                   APPEND PROPERTY LINK_DEPENDS ${_extra_dlls})
     endif()
     add_custom_command(
       TARGET ${target}
@@ -249,7 +425,7 @@ function(vehicle_sil_copy_runtime_dlls target)
               "-DDEST_DIR=$<TARGET_FILE_DIR:${target}>"
               "-DLOCK_DIR=${CMAKE_BINARY_DIR}/CMakeFiles"
               -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/VehicleSilCopyDlls.cmake"
-              -- $<TARGET_RUNTIME_DLLS:${target}> ${_mingw_dlls}
+              -- $<TARGET_RUNTIME_DLLS:${target}> ${_extra_dlls}
       COMMAND_EXPAND_LISTS
       VERBATIM)
   endif()

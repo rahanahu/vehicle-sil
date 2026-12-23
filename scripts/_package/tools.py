@@ -16,6 +16,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import verify_common
+
 from . import common, deps, templates, verify, version as pkg_version
 from .common import Step, StepFailed, Usage
 
@@ -236,17 +238,17 @@ def tools_command(args: argparse.Namespace) -> int:
         # launcher then needs libgcc_s.so.1 in spite of -static-libgcc (CMake issue 27796). CMake's own way to
         # leave a library out of what it detected (4.1 and newer; older ones do not read it, and a compiler that
         # has no such library is not touched). Not needed once every CMake in use has the fix.
-        env = None
+        env = verify_common.sanitized_python_env()
         if not common.WINDOWS and not args.shared_runtime:
-            excluded = [e for e in os.environ.get(common.IMPLICIT_EXCLUDE, "").split(";") if e]
-            env = dict(os.environ, **{common.IMPLICIT_EXCLUDE: ";".join(dict.fromkeys(excluded + ["gcc_s_asneeded"]))})
+            excluded = [e for e in env.get(common.IMPLICIT_EXCLUDE, "").split(";") if e]
+            env[common.IMPLICIT_EXCLUDE] = ";".join(dict.fromkeys(excluded + ["gcc_s_asneeded"]))
         s.run(command, env=env)
 
     def build_step(s: Step) -> None:
         s.run(["cmake", "--build", build, "--target", "vehicle_sil_launch", "vehicle_sil_can_bus_simulator",
                "vehicle_sil_ethernet_bridge", "vehicle_sil_can_log_c",
                *([] if common.WINDOWS else [common.SOCKETCAN_BRIDGE]),
-               "--parallel", str(args.jobs)])
+               "--parallel", str(args.jobs)], env=verify_common.sanitized_python_env())
 
     python_dir = build / "python"
     protocol_dir = build / "protocol"
@@ -256,9 +258,10 @@ def tools_command(args: argparse.Namespace) -> int:
         shutil.rmtree(protocol_dir, ignore_errors=True)
         python_dir.mkdir(parents=True)
         # What the GUI server and the client need (gRPC/protobuf are mandatory GUI dependencies); then stub generation.
+        uv_env = verify_common.sanitized_python_env(isolate_uv=True)
         export = ["uv", "export", "--frozen", "--no-dev", "--no-emit-workspace", "--no-header", "--quiet"]
         requirements = s.run(export + ["--package", "vehicle-sil-gui"],
-                             cwd=common.ROOT, capture=True).stdout
+                             cwd=common.ROOT, env=uv_env, capture=True).stdout
         for required_pkg in ("aiohttp", "grpcio", "protobuf", "pydantic", "pyyaml"):
             if not re.search(rf"(?mi)^{re.escape(required_pkg)}==", requirements):
                 raise StepFailed(f"exported GUI requirements.txt is missing required package {required_pkg}")
@@ -270,7 +273,7 @@ def tools_command(args: argparse.Namespace) -> int:
             "# or python -m pip install --require-hashes -r requirements.txt\n" + requirements, encoding="utf-8")
         control_requirements = s.run(
             export + ["--package", "vehicle-sil-control", "--extra", "grpc", "--extra", "yaml"],
-            cwd=common.ROOT, capture=True,
+            cwd=common.ROOT, env=uv_env, capture=True,
         ).stdout
         (python_dir / "requirements-control.txt").write_text(
             "# The Python packages of the Control API client (vehicle_sil_control.Control, gRPC + PyYAML for\n"
@@ -279,9 +282,9 @@ def tools_command(args: argparse.Namespace) -> int:
             "# or python -m pip install --require-hashes -r requirements-control.txt\n"
             "# Launch, Serve, and offline stdlib/native CLI need no packages (`python -S`).\n"
             + control_requirements, encoding="utf-8")
-        generator = s.run(export + ["--only-group", "control"], cwd=common.ROOT, capture=True).stdout
+        generator = s.run(export + ["--only-group", "control"], cwd=common.ROOT, env=uv_env, capture=True).stdout
         (build / "generator-requirements.txt").write_text(generator, encoding="utf-8")
-        env = dict(os.environ, PYTHONPATH=str(common.ROOT / "python"))
+        env = {**uv_env, "PYTHONPATH": str(common.ROOT / "python")}
         s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *common.UV_MANAGED, "--python", common.python_versions(),
                "--with-requirements", build / "generator-requirements.txt", "python", "-P", "-m", "vehicle_sil_control.generate",
                "--out", python_dir / "_generated"], cwd=build, env=env)
@@ -289,11 +292,11 @@ def tools_command(args: argparse.Namespace) -> int:
             stub_path = python_dir / "_generated" / "vehicle_sil" / "control" / "v1" / stub_name
             if not stub_path.is_file():
                 raise StepFailed(f"generated Control API stubs missing {stub_name} under {python_dir / '_generated'}")
-        gui_env = dict(
-            os.environ,
-            PYTHONPATH=os.pathsep.join([str(common.ROOT / "gui" / "server" / "src"), str(common.ROOT / "python")]),
-            VEHICLE_SIL_CONTROL_STUBS=str(python_dir / "_generated"),
-        )
+        gui_env = {
+            **uv_env,
+            "PYTHONPATH": os.pathsep.join([str(common.ROOT / "gui" / "server" / "src"), str(common.ROOT / "python")]),
+            "VEHICLE_SIL_CONTROL_STUBS": str(python_dir / "_generated"),
+        }
         s.run(["uv", "run", "--quiet", "--no-project", "--no-build", *common.UV_MANAGED, "--python", common.python_versions(),
                "--with-requirements", python_dir / "requirements.txt", "python", "-P", "-m", "vehicle_sil_gui.openapi",
                "--write", "--out", protocol_dir], cwd=build, env=gui_env)

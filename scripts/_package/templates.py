@@ -21,22 +21,40 @@ stubs_dir="$python_dir/vehicle_sil_control/_generated"
 reqs="$python_dir/requirements.txt"
 launch="$tools/bin/vehicle_sil_launch"
 uv_python=""
+is_msys=0
 if [ -f "$launch.exe" ]; then launch="$launch.exe"; fi
 if command -v cygpath >/dev/null 2>&1; then
   # MSYS2: the launcher and the Python are Windows programs. uv's own CPython, not MSYS2's MinGW Python, for
   # which PyPI has no wheels of these packages.
+  is_msys=1
   python_dir=$(cygpath -w "$python_dir")
   stubs_dir=$(cygpath -w "$stubs_dir")
   reqs=$(cygpath -w "$reqs")
   launch=$(cygpath -w "$launch")
   uv_python="--managed-python"
 fi
+unset_ci() {
+  for _v in "$@"; do
+    unset "$_v"
+  done
+  if [ "$is_msys" -eq 1 ]; then
+    for _k in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+      _u=$(printf '%s' "$_k" | tr '[:lower:]' '[:upper:]')
+      for _v in "$@"; do
+        if [ "$_u" = "$_v" ]; then
+          unset "$_k" 2>/dev/null || true
+        fi
+      done
+    done
+  fi
+}
 export VEHICLE_SIL_LAUNCH="$launch"
 if [ -z "${VEHICLE_SIL_CONTROL_STUBS:-}" ]; then
   export VEHICLE_SIL_CONTROL_STUBS="$stubs_dir"
 fi
 export PYTHONPATH="$python_dir"
 if command -v uv >/dev/null 2>&1; then
+  unset_ci PYTHONHOME __PYVENV_LAUNCHER__ VIRTUAL_ENV UV_PYTHON UV_PYTHON_PREFERENCE UV_NO_MANAGED_PYTHON
   rc=0
   uv run --quiet --no-project --no-build $uv_python --python '@PYTHON@' \
     --with-requirements "$reqs" python -X utf8 -P -c "" || rc=$?
@@ -56,7 +74,12 @@ if [ -n "$uv_python" ]; then
   echo "vehicle-sil-gui: uv is not installed in this MSYS2 shell (tools=$tools, requirements=$reqs, stubs=$VEHICLE_SIL_CONTROL_STUBS, launcher=$VEHICLE_SIL_LAUNCH). Install it with  pacman -S mingw-w64-ucrt-x86_64-uv  (MSYS2's Python cannot install the GUI server's packages: PyPI has no MinGW wheels of them); use this matching unpacked tools directory and wrapper, and re-unpack matching tools if stubs or launcher do not match." >&2
   exit 2
 fi
-python=${VEHICLE_SIL_PYTHON:-python3}
+if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
+  python="$VEHICLE_SIL_PYTHON"
+else
+  unset_ci PYTHONHOME __PYVENV_LAUNCHER__
+  python="python3"
+fi
 if ! "$python" -X utf8 -P -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
   echo "vehicle-sil-gui: uv is not installed, and $python (VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (tools=$tools, requirements=$reqs, stubs=$VEHICLE_SIL_CONTROL_STUBS, launcher=$VEHICLE_SIL_LAUNCH). Use this matching unpacked tools directory and wrapper with uv (https://docs.astral.sh/uv/) and the bundled requirements, or create a Python 3.11+ venv with  python3 -m venv venv && venv/bin/python -m pip install --require-hashes -r \"$reqs\"  and set VEHICLE_SIL_PYTHON=venv/bin/python. If bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive." >&2
   exit 2
@@ -76,7 +99,13 @@ set "VEHICLE_SIL_LAUNCH=%VSIL_TOOLS%\bin\vehicle_sil_launch.exe"
 if not defined VEHICLE_SIL_CONTROL_STUBS set "VEHICLE_SIL_CONTROL_STUBS=%VSIL_TOOLS%\python\vehicle_sil_control\_generated"
 set "PYTHONPATH=%VSIL_TOOLS%\python"
 where uv >nul 2>nul || goto no_uv
-uv run --quiet --no-project --no-build --managed-python --python "@PYTHON@" --with-requirements "%VSIL_TOOLS%\python\requirements.txt" python -X utf8 -P -c ""
+set "PYTHONHOME="
+set "__PYVENV_LAUNCHER__="
+set "VIRTUAL_ENV="
+set "UV_PYTHON="
+set "UV_PYTHON_PREFERENCE="
+set "UV_NO_MANAGED_PYTHON="
+call uv run --quiet --no-project --no-build --managed-python --python "@PYTHON@" --with-requirements "%VSIL_TOOLS%\python\requirements.txt" python -X utf8 -P -c ""
 if errorlevel 1 goto uv_failed
 uv run --quiet --no-project --no-build --managed-python --python "@PYTHON@" --with-requirements "%VSIL_TOOLS%\python\requirements.txt" python -X utf8 -P -m vehicle_sil_gui %*
 exit /b %ERRORLEVEL%
@@ -85,19 +114,37 @@ echo vehicle-sil-gui: uv failed before starting Python (tools=%VSIL_TOOLS%, requ
 echo vehicle-sil-gui: use this matching unpacked tools directory and wrapper with uv and the bundled requirements, or without uv use a Windows Python 3.11+ (python.org, not MSYS2's) venv:  python -m venv venv  then  venv\Scripts\python.exe -m pip install --require-hashes -r "%VSIL_TOOLS%\python\requirements.txt"  and set VEHICLE_SIL_PYTHON=venv\Scripts\python.exe (if bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive). 1>&2
 exit /b 2
 :no_uv
-if not defined VEHICLE_SIL_PYTHON set "VEHICLE_SIL_PYTHON=python"
-"%VEHICLE_SIL_PYTHON%" -X utf8 -P -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul || goto no_python
-"%VEHICLE_SIL_PYTHON%" -X utf8 -P -m vehicle_sil_gui %*
+if defined VEHICLE_SIL_PYTHON (
+  set "VSIL_PY=%VEHICLE_SIL_PYTHON:"=%"
+  call :check_gui_python || goto no_python
+  goto run_gui_python
+)
+set "PYTHONHOME="
+set "__PYVENV_LAUNCHER__="
+for %%C in (python python3) do (
+  for /f "delims=" %%P in ('where %%C 2^>nul') do (
+    set "VSIL_PY=%%~fP"
+    call :check_gui_python && goto run_gui_python
+  )
+)
+set "VSIL_PY=python"
+goto no_python
+:check_gui_python
+call "%VSIL_PY%" -X utf8 -P -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
+exit /b %ERRORLEVEL%
+:run_gui_python
+"%VSIL_PY%" -X utf8 -P -m vehicle_sil_gui %*
 exit /b %ERRORLEVEL%
 :no_python
-echo vehicle-sil-gui: uv is not installed, and %VEHICLE_SIL_PYTHON% (VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (tools=%VSIL_TOOLS%, requirements=%VSIL_TOOLS%\python\requirements.txt, stubs=%VEHICLE_SIL_CONTROL_STUBS%, launcher=%VEHICLE_SIL_LAUNCH%). Use this matching unpacked tools directory and wrapper with uv (https://docs.astral.sh/uv/) and the bundled requirements, or with a Windows Python 3.11+ (python.org, not MSYS2's) create a venv with  python -m venv venv  then  venv\Scripts\python.exe -m pip install --require-hashes -r "%VSIL_TOOLS%\python\requirements.txt"  and set VEHICLE_SIL_PYTHON=venv\Scripts\python.exe (if bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive). 1>&2
+echo vehicle-sil-gui: uv is not installed, and %VSIL_PY% (VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (tools=%VSIL_TOOLS%, requirements=%VSIL_TOOLS%\python\requirements.txt, stubs=%VEHICLE_SIL_CONTROL_STUBS%, launcher=%VEHICLE_SIL_LAUNCH%). Use this matching unpacked tools directory and wrapper with uv (https://docs.astral.sh/uv/) and the bundled requirements, or with a Windows Python 3.11+ (python.org, not MSYS2's) create a venv with  python -m venv venv  then  venv\Scripts\python.exe -m pip install --require-hashes -r "%VSIL_TOOLS%\python\requirements.txt"  and set VEHICLE_SIL_PYTHON=venv\Scripts\python.exe (if bundled stubs or vehicle_sil_launch do not match, re-unpack a matching tools archive). 1>&2
 exit /b 2
 """
 
 CONTROL_SH_WRAPPER = r"""#!/bin/sh
 # vehicle-sil-control: unified wrapper for the vehicle_sil_control CLI.
-# Uses `python3 -S -P` for offline stdlib/native subcommands without YAML files, and `.venv` or
-# site-packages `python3 -P` for commands requiring PyYAML or gRPC.
+# Uses `python -S -P` (via explicit VEHICLE_SIL_PYTHON, .venv, working python3/python, or uv managed Python)
+# for offline stdlib/native subcommands without YAML files, and `.venv` or site-packages `python -P` for
+# commands requiring PyYAML or gRPC.
 set -e
 invoked="$0"
 case "$invoked" in
@@ -108,12 +155,31 @@ caller_bin=$(CDPATH= cd -- "$(dirname -- "$invoked")" && pwd)
 self=$(readlink -f -- "$invoked" 2>/dev/null || printf '%s' "$invoked")
 tools=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
 python_dir="$tools/python"
+is_msys=0
+uv_managed=""
 if command -v cygpath >/dev/null 2>&1; then
+  is_msys=1
+  uv_managed="--managed-python"
   python_dir=$(cygpath -w "$python_dir")
   sep=";"
 else
   sep=":"
 fi
+unset_ci() {
+  for _v in "$@"; do
+    unset "$_v"
+  done
+  if [ "$is_msys" -eq 1 ]; then
+    for _k in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+      _u=$(printf '%s' "$_k" | tr '[:lower:]' '[:upper:]')
+      for _v in "$@"; do
+        if [ "$_u" = "$_v" ]; then
+          unset "$_k" 2>/dev/null || true
+        fi
+      done
+    done
+  fi
+}
 if [ -n "${PYTHONPATH:-}" ]; then
   export PYTHONPATH="$python_dir$sep$PYTHONPATH"
 else
@@ -171,28 +237,90 @@ if [ "$has_yaml" -eq 0 ]; then
   fi
 fi
 
-pick_python3() {
-  if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
-    printf '%s' "$VEHICLE_SIL_PYTHON"
-    return 0
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "python3"
-    return 0
-  fi
-  if command -v python >/dev/null 2>&1; then
-    printf '%s' "python"
-    return 0
-  fi
+check_stdlib_python() {
+  cand="$1"
+  [ -n "$cand" ] || return 1
+  "$cand" -S -P -c 'import re, sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
+}
+
+find_path_python() {
+  probe_fn="$1"
+  for name in python3 python; do
+    old_ifs=$IFS
+    IFS=':'
+    for dir in $PATH; do
+      IFS=$old_ifs
+      [ -n "$dir" ] || dir="."
+      cand="$dir/$name"
+      if [ -f "$cand" ] && [ -x "$cand" ] && "$probe_fn" "$cand"; then
+        printf '%s' "$cand"
+        return 0
+      fi
+      if [ "$is_msys" -eq 1 ]; then
+        cand_exe="$dir/$name.exe"
+        if [ -f "$cand_exe" ] && [ -x "$cand_exe" ] && "$probe_fn" "$cand_exe"; then
+          printf '%s' "$cand_exe"
+          return 0
+        fi
+      fi
+    done
+    IFS=$old_ifs
+  done
   return 1
 }
 
-if [ "$use_stdlib" -eq 1 ]; then
-  if ! py=$(pick_python3); then
-    echo "vehicle-sil-control: python3 not found on PATH" >&2
-    exit 2
+run_uv_stdlib() {
+  if ! command -v uv >/dev/null 2>&1; then
+    return 1
   fi
-  exec "$py" -S -P -m vehicle_sil_control "$@"
+  unset_ci PYTHONHOME __PYVENV_LAUNCHER__ VIRTUAL_ENV UV_PYTHON UV_PYTHON_PREFERENCE UV_NO_MANAGED_PYTHON
+  if ! uv run --quiet --no-project --no-build $uv_managed --python ">=3.11" python -S -P -c \
+    'import re, sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+    return 1
+  fi
+  exec uv run --quiet --no-project --no-build $uv_managed --python ">=3.11" python -S -P -m vehicle_sil_control "$@"
+}
+
+if [ "$use_stdlib" -eq 1 ]; then
+  if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
+    if ! check_stdlib_python "$VEHICLE_SIL_PYTHON"; then
+      echo "vehicle-sil-control: VEHICLE_SIL_PYTHON ($VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (check the executable path and PYTHONHOME)." >&2
+      exit 2
+    fi
+    exec "$VEHICLE_SIL_PYTHON" -S -P -m vehicle_sil_control "$@"
+  fi
+  unset_ci PYTHONHOME __PYVENV_LAUNCHER__
+  for candidate in \
+    "$PWD/.venv/bin/python" \
+    "$PWD/.venv/bin/python.exe" \
+    "$PWD/.venv/Scripts/python.exe" \
+    "$tools/.venv/bin/python" \
+    "$tools/.venv/bin/python.exe" \
+    "$tools/.venv/Scripts/python.exe" \
+    "$caller_bin/../../.venv/bin/python" \
+    "$caller_bin/../../.venv/bin/python.exe" \
+    "$caller_bin/../../.venv/Scripts/python.exe" \
+    "$caller_bin/../../../.venv/bin/python" \
+    "$caller_bin/../../../.venv/bin/python.exe" \
+    "$caller_bin/../../../.venv/Scripts/python.exe" \
+    "$tools/../.venv/bin/python" \
+    "$tools/../.venv/bin/python.exe" \
+    "$tools/../.venv/Scripts/python.exe" \
+    "$tools/../../.venv/bin/python" \
+    "$tools/../../.venv/bin/python.exe" \
+    "$tools/../../.venv/Scripts/python.exe"; do
+    if [ -x "$candidate" ] && check_stdlib_python "$candidate"; then
+      exec "$candidate" -S -P -m vehicle_sil_control "$@"
+    fi
+  done
+  sys_py=$(find_path_python check_stdlib_python || true)
+  if [ -n "$sys_py" ]; then
+    exec "$sys_py" -S -P -m vehicle_sil_control "$@"
+  fi
+  run_uv_stdlib "$@" || true
+  echo "vehicle-sil-control: no usable Python 3.11+ or uv managed Python found (checked VEHICLE_SIL_PYTHON, .venv, PATH python3/python, and uv)." >&2
+  echo "vehicle-sil-control: install uv (https://docs.astral.sh/uv/) or Python 3.11+, or set VEHICLE_SIL_PYTHON to a Python 3.11+ executable." >&2
+  exit 2
 fi
 
 need_yaml=0
@@ -219,21 +347,29 @@ check_python() {
   cand="$1"
   [ -n "$cand" ] || return 1
   if [ -z "$import_stmt" ]; then
-    return 0
+    "$cand" -P -c 'import re, sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
+    return $?
   fi
-  "$cand" -P -c "$import_stmt" >/dev/null 2>&1
+  "$cand" -P -c "import sys; sys.version_info >= (3, 11) or sys.exit(1); $import_stmt" >/dev/null 2>&1
 }
 
 py=""
 if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
   if check_python "$VEHICLE_SIL_PYTHON"; then
     py="$VEHICLE_SIL_PYTHON"
+  elif ! check_stdlib_python "$VEHICLE_SIL_PYTHON"; then
+    echo "vehicle-sil-control: VEHICLE_SIL_PYTHON ($VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (check the executable path and PYTHONHOME)." >&2
+    exit 2
   fi
 else
+  unset_ci PYTHONHOME __PYVENV_LAUNCHER__
   for candidate in \
     "$PWD/.venv/bin/python" \
     "$PWD/.venv/bin/python.exe" \
     "$PWD/.venv/Scripts/python.exe" \
+    "$tools/.venv/bin/python" \
+    "$tools/.venv/bin/python.exe" \
+    "$tools/.venv/Scripts/python.exe" \
     "$caller_bin/../../.venv/bin/python" \
     "$caller_bin/../../.venv/bin/python.exe" \
     "$caller_bin/../../.venv/Scripts/python.exe" \
@@ -252,10 +388,13 @@ else
     fi
   done
   if [ -z "$py" ]; then
-    sys_py=$(pick_python3 || true)
-    if [ -n "$sys_py" ] && check_python "$sys_py"; then
-      py="$sys_py"
-    fi
+    py=$(find_path_python check_python || true)
+  fi
+  if [ -z "$py" ] && [ -z "$import_stmt" ]; then
+    run_uv_stdlib "$@" || true
+    echo "vehicle-sil-control: no usable Python 3.11+ or uv managed Python found (checked VEHICLE_SIL_PYTHON, .venv, PATH python3/python, and uv)." >&2
+    echo "vehicle-sil-control: install uv (https://docs.astral.sh/uv/) or Python 3.11+, or set VEHICLE_SIL_PYTHON to a Python 3.11+ executable." >&2
+    exit 2
   fi
 fi
 
@@ -329,14 +468,7 @@ if "%VSIL_HAS_YAML%"=="0" (
   if "%VSIL_SUBCMD%"=="--version" set "VSIL_STDLIB=1"
 )
 
-if "%VSIL_STDLIB%"=="1" (
-  if defined VEHICLE_SIL_PYTHON (
-    set "VSIL_PY=%VEHICLE_SIL_PYTHON%"
-  ) else (
-    where python >nul 2>nul && (set "VSIL_PY=python") || (set "VSIL_PY=python3")
-  )
-  goto run_stdlib
-)
+if "%VSIL_STDLIB%"=="1" goto resolve_stdlib
 
 set "VSIL_NEED_YAML=0"
 set "VSIL_NEED_GRPC=0"
@@ -351,13 +483,18 @@ if "%VSIL_NEED_YAML%"=="1" if "%VSIL_NEED_GRPC%"=="0" set "VSIL_IMPORT=import ya
 if "%VSIL_NEED_YAML%"=="0" if "%VSIL_NEED_GRPC%"=="1" set "VSIL_IMPORT=import grpc"
 
 if defined VEHICLE_SIL_PYTHON (
-  set "VSIL_PY=%VEHICLE_SIL_PYTHON%"
-  call :try_python || goto missing_deps
-  goto run_full
+  set "VSIL_PY=%VEHICLE_SIL_PYTHON:"=%"
+  call :try_python && goto run_full
+  call :try_stdlib_python || goto bad_explicit_python
+  goto missing_deps
 )
+set "PYTHONHOME="
+set "__PYVENV_LAUNCHER__="
 for %%P in (
   ".venv\Scripts\python.exe"
   ".venv\bin\python.exe"
+  "%VSIL_TOOLS%\.venv\Scripts\python.exe"
+  "%VSIL_TOOLS%\.venv\bin\python.exe"
   "%~dp0..\..\.venv\Scripts\python.exe"
   "%~dp0..\..\.venv\bin\python.exe"
   "%~dp0..\..\..\.venv\Scripts\python.exe"
@@ -372,13 +509,71 @@ for %%P in (
     call :try_python && goto run_full
   )
 )
-where python >nul 2>nul && (set "VSIL_PY=python") || (set "VSIL_PY=python3")
-call :try_python || goto missing_deps
-goto run_full
+for %%C in (python python3) do (
+  for /f "delims=" %%P in ('where %%C 2^>nul') do (
+    set "VSIL_PY=%%~fP"
+    call :try_python && goto run_full
+  )
+)
+if not defined VSIL_IMPORT goto try_uv_stdlib
+goto missing_deps
+
+:resolve_stdlib
+if defined VEHICLE_SIL_PYTHON (
+  set "VSIL_PY=%VEHICLE_SIL_PYTHON:"=%"
+  call :try_stdlib_python || goto bad_explicit_python
+  goto run_stdlib
+)
+set "PYTHONHOME="
+set "__PYVENV_LAUNCHER__="
+for %%P in (
+  ".venv\Scripts\python.exe"
+  ".venv\bin\python.exe"
+  "%VSIL_TOOLS%\.venv\Scripts\python.exe"
+  "%VSIL_TOOLS%\.venv\bin\python.exe"
+  "%~dp0..\..\.venv\Scripts\python.exe"
+  "%~dp0..\..\.venv\bin\python.exe"
+  "%~dp0..\..\..\.venv\Scripts\python.exe"
+  "%~dp0..\..\..\.venv\bin\python.exe"
+  "%VSIL_TOOLS%\..\.venv\Scripts\python.exe"
+  "%VSIL_TOOLS%\..\.venv\bin\python.exe"
+  "%VSIL_TOOLS%\..\..\.venv\Scripts\python.exe"
+  "%VSIL_TOOLS%\..\..\.venv\bin\python.exe"
+) do (
+  if exist "%%~fP" (
+    set "VSIL_PY=%%~fP"
+    call :try_stdlib_python && goto run_stdlib
+  )
+)
+for %%C in (python python3) do (
+  for /f "delims=" %%P in ('where %%C 2^>nul') do (
+    set "VSIL_PY=%%~fP"
+    call :try_stdlib_python && goto run_stdlib
+  )
+)
+goto try_uv_stdlib
+
+:try_uv_stdlib
+where uv >nul 2>nul || goto missing_stdlib_runtime
+set "VIRTUAL_ENV="
+set "UV_PYTHON="
+set "UV_PYTHON_PREFERENCE="
+set "UV_NO_MANAGED_PYTHON="
+call uv run --quiet --no-project --no-build --managed-python --python ">=3.11" python -S -P -c "import re, sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
+if errorlevel 1 goto missing_stdlib_runtime
+uv run --quiet --no-project --no-build --managed-python --python ">=3.11" python -S -P -m vehicle_sil_control %*
+exit /b %ERRORLEVEL%
+
+:try_stdlib_python
+call "%VSIL_PY%" -S -P -c "import re, sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
+exit /b %ERRORLEVEL%
 
 :try_python
-if not defined VSIL_IMPORT exit /b 0
-"%VSIL_PY%" -P -c "%VSIL_IMPORT%" >nul 2>nul
+if not defined VSIL_IMPORT (
+  call "%VSIL_PY%" -P -c "import re, sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
+  exit /b %ERRORLEVEL%
+)
+call "%VSIL_PY%" -P -c "import sys; sys.version_info >= (3, 11) or sys.exit(1); %VSIL_IMPORT%" >nul 2>nul
 exit /b %ERRORLEVEL%
 
 :run_stdlib
@@ -388,6 +583,15 @@ exit /b %ERRORLEVEL%
 :run_full
 "%VSIL_PY%" -P -m vehicle_sil_control %*
 exit /b %ERRORLEVEL%
+
+:bad_explicit_python
+echo vehicle-sil-control: VEHICLE_SIL_PYTHON (%VSIL_PY%) is not a usable Python 3.11+ (check the executable path and PYTHONHOME). 1>&2
+exit /b 2
+
+:missing_stdlib_runtime
+echo vehicle-sil-control: no usable Python 3.11+ or uv managed Python found (checked VEHICLE_SIL_PYTHON, .venv, PATH python/python3, and uv). 1>&2
+echo vehicle-sil-control: install uv (https://docs.astral.sh/uv/) or Python 3.11+, or set VEHICLE_SIL_PYTHON to a Python 3.11+ executable. 1>&2
+exit /b 2
 
 :missing_deps
 echo Run: python3 get_tools.py --setup-venv 1>&2

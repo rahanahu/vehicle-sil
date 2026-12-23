@@ -33,8 +33,26 @@ const prefixed = (finding: Finding, prefixes: readonly string[]) =>
 /** How long the part lets the draft settle before it checks it (ms): a run of changes is checked once. */
 const CHECK_DELAY_MS = 200;
 
-/** Keys that pass the select by, or close it: they do not open the choice. */
-const PASSING_KEYS = new Set(['Tab', 'Shift', 'Escape', 'Control', 'Alt', 'Meta']);
+/** Keys that step through options on a focused closed `<select>` (or open it on macOS). */
+const NAVIGATION_KEYS = new Set([
+  'ArrowDown',
+  'ArrowUp',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageDown',
+  'PageUp',
+]);
+
+/** Whether the native `<select>` picker is open, or `null` when CSS `:open` is unsupported. */
+const pickerOpen = (select: HTMLSelectElement): boolean | null => {
+  try {
+    return select.matches(':open');
+  } catch {
+    return null;
+  }
+};
 
 const keyOf = (intent: Intent, file: string | null) => JSON.stringify([file, intent]);
 
@@ -83,10 +101,11 @@ function targetText(target: ConnectTarget): string {
 
 /**
  * `<vsil-connect network="N">`: where network N of the next run is connected outside the simulation. The first choice
- * is SIL Kit only (`none`). The list of the GUI server's computer is asked for only when the user opens the select (a
- * press, or a key other than Tab, Escape and the modifiers). Writes through `LaunchDraft.setConnect(network, value)`
- * and NEVER clears `connect` on DOM disconnect (preserving draft state across DOM detach/reattach and moves; file
- * switches invalidate `connect` atomically inside `LaunchDraft`).
+ * is SIL Kit only (`none`). The list of the GUI server's computer is asked for once per open interaction (opening the
+ * picker by pointer or key, or starting closed-select keyboard navigation; closing never re-fetches, and reopening
+ * fetches fresh candidates). Writes through `LaunchDraft.setConnect(network, value)` and NEVER clears `connect` on
+ * DOM disconnect (preserving draft state across DOM detach/reattach and moves; file switches invalidate `connect`
+ * atomically inside `LaunchDraft`).
  */
 export class VsilConnectElement extends DraftPart {
   static override observedAttributes = ['network', 'file'];
@@ -323,6 +342,19 @@ export class VsilConnectElement extends DraftPart {
 
     let observedFile: string | null = activeFile();
 
+    let openCheckTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Tracks an active closed-`<select>` keyboard session (arrow stepping / type-ahead). */
+    let closedKeyListed = false;
+
+    const clearOpenCheck = () => {
+      clearTimeout(openCheckTimer);
+      openCheckTimer = undefined;
+    };
+    const resetOpenSession = () => {
+      clearOpenCheck();
+      closedKeyListed = false;
+    };
+
     /** Resets local DOM options/notes/findings and aborts in-flight requests when the draft's file changes. */
     const resetUiForFileChange = (nextFile: string | null) => {
       observedFile = nextFile;
@@ -331,6 +363,7 @@ export class VsilConnectElement extends DraftPart {
       select.removeAttribute('aria-busy');
       opened = false;
       relisted = false;
+      resetOpenSession();
       clearTimeout(timer);
       checks++;
       checked = null;
@@ -396,9 +429,71 @@ export class VsilConnectElement extends DraftPart {
       opened = true;
       void list();
     };
-    select.addEventListener('pointerdown', open);
+    const scheduleOpenCheck = (fetchIfOpen: boolean) => {
+      clearOpenCheck();
+      openCheckTimer = setTimeout(() => {
+        openCheckTimer = undefined;
+        if (!alive() || pickerOpen(select) !== true) return;
+        closedKeyListed = false;
+        if (fetchIfOpen) open();
+      }, 0);
+    };
+
+    select.addEventListener('pointerdown', (event) => {
+      if (!alive() || (event instanceof PointerEvent && event.button !== 0)) return;
+      if (pickerOpen(select) === null) {
+        resetOpenSession();
+        open();
+        return;
+      }
+      scheduleOpenCheck(true);
+    });
+    select.addEventListener('blur', resetOpenSession);
     select.addEventListener('keydown', (event) => {
-      if (!PASSING_KEYS.has(event.key)) open();
+      if (!alive()) return;
+      if (event.key === 'Escape') {
+        resetOpenSession();
+        return;
+      }
+      if (pickerOpen(select) === true || event.repeat || event.ctrlKey || event.metaKey) return;
+      if (event.altKey) {
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          resetOpenSession();
+          open();
+        }
+        return;
+      }
+      if (event.key === 'F4') {
+        resetOpenSession();
+        open();
+        return;
+      }
+      if (event.key === ' ') {
+        if (closedKeyListed) scheduleOpenCheck(true);
+        else {
+          resetOpenSession();
+          open();
+        }
+        return;
+      }
+      if (event.key === 'Enter') {
+        if (closedKeyListed) scheduleOpenCheck(false);
+        else {
+          resetOpenSession();
+          open();
+        }
+        return;
+      }
+      if (NAVIGATION_KEYS.has(event.key) || event.key.length === 1) {
+        if (closedKeyListed) return;
+        closedKeyListed = true;
+        open();
+        scheduleOpenCheck(false);
+      }
+    });
+    // Native <select> popups in Chromium swallow `keydown` for Escape, delivering only `keyup`.
+    select.addEventListener('keyup', (event) => {
+      if (event.key === 'Escape' || event.key === 'Enter') resetOpenSession();
     });
     select.addEventListener('change', () => {
       if (!alive()) return;
@@ -418,6 +513,7 @@ export class VsilConnectElement extends DraftPart {
     );
     // Disconnect cleans up only local DOM/timers/requests; NEVER clears `connect` from the draft.
     this.own(() => {
+      resetOpenSession();
       clearTimeout(timer);
       abortList();
       stopAsking();

@@ -67,6 +67,12 @@ def build(root: Path, preset: str, example: bool = True, age_s: int = 0) -> Path
 def web(root: Path) -> None:
     touch(root / "gui" / "web" / "dist" / "browser" / "index.html")
     touch(root / "build" / "gui-timeline" / "vehicle-sil-timeline.js")
+    client_dir = root / "build" / "gui-client"
+    for name in ("vehicle-sil-gui-client.mjs", "vehicle-sil-gui-elements.mjs", "vehicle-sil-gui-panel.mjs"):
+        touch(client_dir / name)
+    chunk_rel = "chunks/chunk-AbCdEf12.mjs"
+    touch(client_dir / chunk_rel)
+    (client_dir / "vsil-manifest.json").write_text(f'{{"chunks": ["{chunk_rel}"]}}\n', encoding="utf-8")
 
 
 def probe(versions: dict[str, dict | tuple[dict | None, str | None] | None]):
@@ -305,6 +311,60 @@ def test_everything_missing_is_said_at_once(root: Path) -> None:
     said = planned(root, {"linux-gcc-control": GOOD_VERSION}, uv=no_uv, cwd=root / "build", kind=run_gui.Missing)
     check(said == "run-gui: uv is not on the PATH", f"only uv is missing, from another directory ({said})")
 
+    # Missing panel entrypoint, internal manifest, invalid manifest, or missing registered chunk fail Missing (exit 1)
+    # with the standard build recovery command, in both normal plan() and --dry-run, while --workbench is exempt.
+    client_dir = root / "build" / "gui-client"
+    manifest_path = client_dir / "vsil-manifest.json"
+    chunk_path = client_dir / "chunks" / "chunk-AbCdEf12.mjs"
+    saved_manifest = manifest_path.read_text(encoding="utf-8")
+
+    # 1) Missing panel entrypoint
+    (client_dir / "vehicle-sil-gui-panel.mjs").unlink()
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "build/gui-client/vehicle-sil-gui-panel.mjs" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"missing panel entrypoint reports standard build recovery ({said})")
+    err_dry = io.StringIO()
+    with contextlib.redirect_stderr(err_dry):
+        code_dry = run_gui.main(["--dry-run"], root, probe=lambda _l: GOOD_VERSION, uv=lambda: "/bin/uv")
+    check(code_dry == 1 and "vehicle-sil-gui-panel.mjs" in err_dry.getvalue()
+          and "npm --prefix gui/web run build" in err_dry.getvalue(),
+          f"--dry-run exits 1 when panel entrypoint is missing ({code_dry}: {err_dry.getvalue()})")
+    # --workbench remains exempt from build/gui-client checks
+    touch(root / "build" / "gui-workbench" / "browser" / "index.html")
+    wb_plan = planned(root, {"linux-gcc-control": GOOD_VERSION}, "--workbench")
+    check(isinstance(wb_plan, tuple), f"--workbench stays exempt when panel entrypoint is missing ({wb_plan})")
+    touch(client_dir / "vehicle-sil-gui-panel.mjs")
+
+    # 2) Missing internal manifest
+    manifest_path.unlink()
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "build/gui-client/vsil-manifest.json" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"missing manifest reports standard build recovery ({said})")
+
+    # 3) Malformed manifest
+    manifest_path.write_text("{not-json", encoding="utf-8")
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "build/gui-client/vsil-manifest.json" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"malformed manifest reports standard build recovery ({said})")
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 4) Missing registered chunk
+    chunk_path.unlink()
+    said = planned(root, {"linux-gcc-control": GOOD_VERSION}, kind=run_gui.Missing)
+    check(isinstance(said, str)
+          and "build/gui-client/chunks/chunk-AbCdEf12.mjs" in said
+          and "  npm --prefix gui/web ci\n  npm --prefix gui/web run build\n" in said,
+          f"missing registered chunk reports standard build recovery ({said})")
+    touch(chunk_path)
+    ok_after = planned(root, {"linux-gcc-control": GOOD_VERSION})
+    check(isinstance(ok_after, tuple), f"restoring client/panel artifacts passes plan ({ok_after})")
+
 
 def test_windows_launcher_without_exe(root: Path) -> None:
     """--launcher as the docs of Linux write it: on Windows the .exe next to that name is taken."""
@@ -527,13 +587,72 @@ def test_features_of(root: Path) -> None:
     check(rc_nt == 0 and popen_called == [True], f"os.name=='nt' spawns via Popen ({rc_nt}, {popen_called})")
 
 
+def test_child_env_sanitized_without_mutating_parent(root: Path) -> None:
+    """run-gui.py strips conflicting Python/uv vars in child env only, preserving PYTHONPATH/PYTHONUTF8."""
+    web(root)
+    build(root, "windows-mingw-control")
+    seen_env: dict[str, str] = {}
+
+    class Server:
+        def __init__(self, command, env):
+            seen_env.clear()
+            seen_env.update(env)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def wait(self):
+            return 0
+
+    def execve(path, argv, env):
+        seen_env.clear()
+        seen_env.update(env)
+
+    polluted = {
+        "PYTHONHOME": "/polluted/py313",
+        "__PYVENV_LAUNCHER__": "/polluted/shim",
+        "VIRTUAL_ENV": "/polluted/other-venv",
+        "UV_PYTHON": "3.12",
+        "UV_PYTHON_PREFERENCE": "only-system",
+        "UV_NO_MANAGED_PYTHON": "1",
+        "PYTHONPATH": "/keep/pythonpath",
+        "PYTHONUTF8": "1",
+        "UV_CACHE_DIR": "/keep/uv-cache",
+    }
+    saved = {k: os.environ.get(k) for k in polluted}
+    os.environ.update(polluted)
+    before = dict(os.environ)
+    popen, run_gui.subprocess.Popen = run_gui.subprocess.Popen, Server
+    real_execve, run_gui.os.execve = run_gui.os.execve, execve
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            run_gui.main([], root, probe=lambda launcher: GOOD_VERSION, uv=lambda: "/bin/uv")
+        check(dict(os.environ) == before, "run-gui.py must not mutate parent os.environ")
+    finally:
+        run_gui.subprocess.Popen, run_gui.os.execve = popen, real_execve
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    for stripped in ("PYTHONHOME", "__PYVENV_LAUNCHER__", "VIRTUAL_ENV", "UV_PYTHON",
+                     "UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+        check(stripped not in seen_env, f"run-gui.py child env strips {stripped}")
+    for kept in ("PYTHONPATH", "PYTHONUTF8", "UV_CACHE_DIR"):
+        check(seen_env.get(kept) == polluted[kept], f"run-gui.py child env keeps {kept} ({seen_env.get(kept)!r})")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         for test in (test_takes_the_newest_launcher_with_the_control_server,
                      test_skips_newer_incompatible_version_and_missing_features_and_dangling_symlinks,
                      test_nothing_built, test_no_control_server,
                      test_example_not_built, test_everything_missing_is_said_at_once, test_windows_launcher_without_exe,
-                     test_command_line, test_bridges_of_the_build_go_on_path, test_features_of):
+                     test_command_line, test_bridges_of_the_build_go_on_path, test_features_of,
+                     test_child_env_sanitized_without_mutating_parent):
             d = Path(tmp).resolve() / test.__name__
             d.mkdir()
             test(d)

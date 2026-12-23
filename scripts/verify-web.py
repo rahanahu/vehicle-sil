@@ -133,11 +133,12 @@ BROWSER_HINT = ("The browser of the unit tests is not installed. Install it with
 # Independent pre-E2E execution lanes (steps within a lane run serially; lanes run concurrently).
 # Output and --json always preserve ALL_STEPS canonical order.
 PRE_E2E_LANES: tuple[tuple[str, ...], ...] = (
-    # Lane A: Angular CLI steps run serially to avoid .angular/cache races;
-    # run lint/i18n/build before test so Angular browser unit tests run with Lanes B & C finished.
-    ("lint", "i18n", "build", "test"),
-    # Lane B: client bundle -> package -> consumers (consumers uses package's .tgz), then client unit tests.
-    ("bundle", "package", "consumers", "client"),
+    # Lane A: Angular CLI and build/gui-client producers run serially to avoid .angular/cache and
+    # build/gui-client races (npm run build invokes build:client); run lint/i18n/build/bundle before
+    # test so Angular browser unit tests run with Lanes B & C finished.
+    ("lint", "i18n", "build", "bundle", "test"),
+    # Lane B: client npm package -> consumers (consumers uses package's .tgz), then client unit tests.
+    ("package", "consumers", "client"),
     # Lane C: Prettier format check + timeline build/tsc/unit tests.
     ("format", "timeline"),
 )
@@ -269,7 +270,9 @@ def run_step(step: Step, env: dict[str, str], log: Path, junit: Path | None = No
     # Vitest ignores FORCE_COLOR=0; Playwright warns about NO_COLOR next to its own FORCE_COLOR.
     # Keep CI=1 on non-e2e steps (non-interactive npm/Angular/Vitest), while preserving the caller's
     # CI env for e2e steps so local runs use the local worker cap in playwright.config.ts and CI keeps workers: 3.
-    if not step.name.startswith("e2e"):
+    if step.name.startswith("e2e"):
+        env = verify_common.sanitized_python_env(env, isolate_uv=True)
+    else:
         env = {**env, "CI": "1", "NO_COLOR": "1"}
     if junit is not None:
         env = {**env, "VEHICLE_SIL_PLAYWRIGHT_JUNIT": str(junit)}
@@ -716,7 +719,8 @@ def main() -> int:
                 if args.e2e_dev:
                     steps += [Step("e2e-dev", [npm, "run", "e2e:dev", *extra])]
 
-    env = {**os.environ, "NG_CLI_ANALYTICS": "false", "FORCE_COLOR": "0"}
+    env = verify_common.sanitized_python_env()
+    env.update({"NG_CLI_ANALYTICS": "false", "FORCE_COLOR": "0"})
     if args.workbench:
         env["VEHICLE_SIL_VERIFY_WORKBENCH"] = "1"
     env.pop("NO_COLOR", None)  # Playwright warns when NO_COLOR and FORCE_COLOR are both set

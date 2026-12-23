@@ -77,6 +77,22 @@ class FakeModules extends PanelModules {
         },
       );
     }
+    if (parsed.pathname.endsWith('/paused-rpm.js')) {
+      definePanel('test-paused-rpm-panel', (ctx) => {
+        const handle = ctx.variable(0);
+        const out = document.createElement('output');
+        out.dataset['testid'] = 'paused-rpm-value';
+        out.textContent = '—';
+        ctx.host.append(out);
+        if (!handle) return;
+        handle.subscribe(
+          (snap) => {
+            out.textContent = typeof snap.value === 'number' ? `${snap.value} / 4000` : '—';
+          },
+          { periodMs: 100, immediate: true },
+        );
+      });
+    }
     return Promise.resolve({});
   }
 }
@@ -577,6 +593,130 @@ describe('PanelHost', () => {
       expect(warningAfterPump).not.toBeNull();
       expect(warningAfterPump!.textContent).toContain('Pump.spee');
       expect(warningAfterPump!.textContent).not.toContain('Pump.speed');
+    } finally {
+      sessionStorage.clear();
+    }
+  });
+
+  it('restores paused value on PanelHost reload and adjacent definePanel remount without Step/Resume, then tracks next sample', async () => {
+    sessionStorage.setItem('vehicle-sil-gui-token', 'token');
+    try {
+      const speedSchema = [
+        variable('engine.speed', { role: 'output', writable: false, unit: 'rpm' }),
+      ];
+      const { hello } = engineProtocol(speedSchema);
+      const client = TestBed.inject(GUI_CLIENT);
+      client.connect();
+      const ws = sockets.last();
+      ws.open();
+      let streamSeq = 1;
+      const send = async (msg: Record<string, unknown>) => {
+        ws.send({ ...msg, stream_seq: streamSeq++ });
+        await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 10));
+      };
+
+      // Sibling widget watch keeps WatchRegistry.readings populated during Pause while panel unsubscribes/resubscribes.
+      const siblingWatch = client.variables.watch([{ peer: 'Engine', name: 'engine.speed' }], {
+        periodMs: 100,
+      });
+      try {
+        const { fixture, host } = await render(
+          {
+            panel: 'test-paused-rpm-panel',
+            label: 'Paused RPM',
+            variables: [{ peer: 'Engine', name: 'engine.speed' }],
+          },
+          ['panels/paused-rpm.js'],
+        );
+        // Unsampled state shows '—'
+        expect(host.querySelector('[data-testid="paused-rpm-value"]')?.textContent).toBe('—');
+
+        const baseHello = hello('ready', 'run-pause');
+        await send({
+          ...baseHello,
+          session: {
+            ...baseHello.session,
+            launcher_state: {
+              paused: true,
+              holding: false,
+              paused_at_ms: 500,
+              paused_at_ns: 500_000_000,
+            },
+          },
+        });
+        const watchMsg = [...ws.sent]
+          .map(
+            (raw) =>
+              (typeof raw === 'string' ? JSON.parse(raw) : raw) as { type?: string; id?: number },
+          )
+          .reverse()
+          .find((m) => m.type === 'watch' && typeof m.id === 'number');
+        expect(watchMsg?.id).toBeTypeOf('number');
+        ws.send({
+          type: 'values',
+          watch_id: watchMsg!.id,
+          run_id: 'run-pause',
+          sim_ms: 500,
+          paused: true,
+          holding: false,
+          peers: { Engine: { sample_ms: 500, values: { 'engine.speed': 2000 } } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 10));
+        fixture.detectChanges();
+        expect(host.querySelector('[data-testid="paused-rpm-value"]')?.textContent).toBe(
+          '2000 / 4000',
+        );
+
+        // 1. PanelHost ↻ reload while Paused (no new WS values frame, no Step/Resume): recreated element restores 2000 / 4000.
+        const oldEl = host.querySelector('test-paused-rpm-panel')!;
+        host.querySelector<HTMLButtonElement>('[data-testid="panel-reload"]')!.click();
+        fixture.detectChanges();
+        await fixture.whenStable();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        fixture.detectChanges();
+        const newEl = host.querySelector('test-paused-rpm-panel')!;
+        expect(newEl).not.toBe(oldEl);
+        expect(oldEl.isConnected).toBe(false);
+        expect(newEl.querySelector('[data-testid="paused-rpm-value"]')?.textContent).toBe(
+          '2000 / 4000',
+        );
+
+        // 2. Adjacent path: in-place definePanel remountFromRegistry() while Paused restores 2000 / 4000 immediately.
+        definePanel('test-paused-rpm-panel', (ctx) => {
+          const handle = ctx.variable(0);
+          const out = document.createElement('output');
+          out.dataset['testid'] = 'paused-rpm-value';
+          out.textContent = '—';
+          ctx.host.append(out);
+          if (!handle) return;
+          handle.subscribe(
+            (snap) => {
+              out.textContent = typeof snap.value === 'number' ? `${snap.value} / 4000` : '—';
+            },
+            { periodMs: 100, immediate: true },
+          );
+        });
+        expect(newEl.querySelector('[data-testid="paused-rpm-value"]')?.textContent).toBe(
+          '2000 / 4000',
+        );
+
+        // 3. Next valid operation: subsequent sample update continues to track cleanly.
+        ws.send({
+          type: 'values',
+          watch_id: watchMsg!.id,
+          run_id: 'run-pause',
+          sim_ms: 600,
+          paused: false,
+          holding: false,
+          peers: { Engine: { sample_ms: 600, values: { 'engine.speed': 2400 } } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, BATCH_MS + 10));
+        expect(newEl.querySelector('[data-testid="paused-rpm-value"]')?.textContent).toBe(
+          '2400 / 4000',
+        );
+      } finally {
+        siblingWatch.close();
+      }
     } finally {
       sessionStorage.clear();
     }

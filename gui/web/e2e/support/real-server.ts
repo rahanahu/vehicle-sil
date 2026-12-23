@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { REPOSITORY, startGuiServer, uvNoSyncArgs } from './gui-server';
+import { REPOSITORY, sanitizedUvEnv, startGuiServer, uvNoSyncArgs } from './gui-server';
 import { scaled } from './timeouts';
 
 export default async function startRealGuiServer(): Promise<() => Promise<void>> {
@@ -30,7 +30,7 @@ export default async function startRealGuiServer(): Promise<() => Promise<void>>
         resolve(REPOSITORY, 'gui/server/tests/real_configs.py'),
         root,
       ],
-      { stdio: ['ignore', 'ignore', 'inherit'] },
+      { stdio: ['ignore', 'ignore', 'inherit'], env: sanitizedUvEnv() },
     );
   } catch (error) {
     rmSync(root, { recursive: true, force: true });
