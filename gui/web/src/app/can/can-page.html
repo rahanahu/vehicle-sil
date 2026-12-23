@@ -198,9 +198,9 @@
           </span>
         }
       }
-    } @else if (summary(); as s) {
+    } @else if (summary()) {
       <span class="sub tabnum meta-item" data-testid="can-total-frames" i18n
-        >総フレーム: <strong>{{ s.total_frames }}</strong></span
+        >総フレーム: <strong>{{ liveTotalFrames() }}</strong></span
       >
       <span class="sub tabnum meta-item" data-testid="can-buffered-frames" i18n
         >保持中: <strong>{{ liveBufferedFrames() }}</strong></span

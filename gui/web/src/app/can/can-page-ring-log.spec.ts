@@ -1766,4 +1766,283 @@ describe('CanPage WS SSOT ring_log_backed, server .canlog replay (>20k Latest), 
       .flush(canBucketsPage(retention, 1.0, 1200.0));
     await settle();
   });
+
+  it('keeps live total frames >= buffered frames when same-run ring retention leads WS summary, without regressing on WS lead or eviction', async () => {
+    fake.last().open();
+    sendLiveHello('run-live-count', true, {
+      total_frames: 242,
+      kept_frames: 242,
+      oldest_seq: 1,
+      latest_seq: 242,
+    });
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-live-count',
+      networks: ['CAN0'],
+      frames: [[242, 24.2, 0, 0x100, 0, 2, 'AABB']],
+      dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+      client_dropped: 0,
+      kept_frames: 242,
+      oldest_seq: 1,
+      latest_seq: 242,
+      has_more: false,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    // 1. Same-run HTTP /can/summary reports 244 total & 244 retained while WS summary is still at 242.
+    const leadingRetention = canRetention({
+      recording: true,
+      retained_bytes: 16_384,
+      chunk_count: 1,
+      total_frames: 244,
+      retained_frames: 244,
+      dropped_frames: 0,
+      oldest_seq: 1,
+      latest_seq: 244,
+      oldest_ms: 0.1,
+      latest_ms: 24.4,
+    });
+    httpMock
+      .expectOne('api/runs/run-live-count/can/summary')
+      .flush(canSummaryResponse(leadingRetention));
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-live-count/can/buckets'))
+      .flush(canBucketsPage(leadingRetention, 0.1, 24.4));
+    await settle();
+
+    expect(text('can-total-frames')).toBe('総フレーム: 244');
+    expect(text('can-buffered-frames')).toBe('保持中: 244');
+
+    // 2. Live WS summary advances to 260 ahead of retention (244) -> total advances and never regresses backward.
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-live-count',
+      networks: ['CAN0'],
+      frames: [[260, 26.0, 0, 0x100, 0, 2, 'CCDD']],
+      dropped: { total: 0, queue: 0, stream: 0, untimed: 0, buffer: 0, by_network: {} },
+      client_dropped: 0,
+      kept_frames: 260,
+      oldest_seq: 1,
+      latest_seq: 260,
+      has_more: false,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    expect(text('can-total-frames')).toBe('総フレーム: 260');
+    expect(text('can-buffered-frames')).toBe('保持中: 244');
+
+    // Even if a slower HTTP /can/summary arrives at 255 while WS is already at 260, total stays 260.
+    await vi.advanceTimersByTimeAsync(250);
+    await settle();
+    const laggingRetention = canRetention({
+      recording: true,
+      retained_bytes: 17_000,
+      chunk_count: 1,
+      total_frames: 255,
+      retained_frames: 255,
+      dropped_frames: 0,
+      oldest_seq: 1,
+      latest_seq: 255,
+      oldest_ms: 0.1,
+      latest_ms: 25.5,
+    });
+    httpMock
+      .expectOne('api/runs/run-live-count/can/summary')
+      .flush(canSummaryResponse(laggingRetention));
+    await settle();
+
+    expect(text('can-total-frames')).toBe('総フレーム: 260');
+    expect(text('can-buffered-frames')).toBe('保持中: 255');
+
+    // 3. Ring eviction: total=6000, retained=1500, dropped=4500 renders distinct accurate values 6000 / 1500
+    //    even when WS summary briefly lags at 5990.
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-live-count',
+      networks: ['CAN0'],
+      frames: [[5_990, 599.0, 0, 0x100, 0, 2, 'EEFF']],
+      dropped: { total: 1_990, queue: 0, stream: 0, untimed: 0, buffer: 1_990, by_network: {} },
+      client_dropped: 0,
+      kept_frames: 4_000,
+      oldest_seq: 1_991,
+      latest_seq: 5_990,
+      has_more: false,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS + 250);
+    await settle();
+
+    const evictedRetention = canRetention({
+      recording: true,
+      max_bytes: 65_536,
+      retained_bytes: 60_000,
+      chunk_count: 2,
+      total_frames: 6_000,
+      retained_frames: 1_500,
+      dropped_frames: 4_500,
+      oldest_seq: 4_501,
+      latest_seq: 6_000,
+      oldest_ms: 450.1,
+      latest_ms: 600.0,
+    });
+    httpMock
+      .expectOne('api/runs/run-live-count/can/summary')
+      .flush(canSummaryResponse(evictedRetention));
+    await settle();
+
+    expect(text('can-total-frames')).toBe('総フレーム: 6000');
+    expect(text('can-buffered-frames')).toBe('保持中: 1500');
+    expect(byId('can-retention-evicted')).not.toBeNull();
+    expect(text('can-retention-evicted')).toContain('4500');
+  });
+
+  it('isolates live total frames from a different run or server replay retention', async () => {
+    const comp = fixture.componentInstance as unknown as {
+      liveTotalFrames: () => number;
+      queryState: () => { readonly runId: string | null };
+    };
+    fake.last().open();
+    sendLiveHello('run-live-a', true, {
+      total_frames: 5_000,
+      kept_frames: 4_000,
+      oldest_seq: 1_001,
+      latest_seq: 5_000,
+    });
+    fake.last().send({
+      type: 'can_frames',
+      run_id: 'run-live-a',
+      networks: ['CAN0'],
+      frames: [[5_000, 500.0, 0, 0x100, 0, 2, 'AABB']],
+      dropped: { total: 1_000, queue: 0, stream: 0, untimed: 0, buffer: 1_000, by_network: {} },
+      client_dropped: 0,
+      kept_frames: 4_000,
+      oldest_seq: 1_001,
+      latest_seq: 5_000,
+      has_more: false,
+    });
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await settle();
+
+    const retentionA = canRetention({
+      recording: true,
+      retained_bytes: 200_000,
+      chunk_count: 4,
+      total_frames: 5_000,
+      retained_frames: 5_000,
+      dropped_frames: 0,
+      oldest_seq: 1,
+      latest_seq: 5_000,
+      oldest_ms: 0.1,
+      latest_ms: 500.0,
+    });
+    httpMock.expectOne('api/runs/run-live-a/can/summary').flush(canSummaryResponse(retentionA));
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-live-a/can/buckets'))
+      .flush(canBucketsPage(retentionA, 0.1, 500.0));
+    await settle();
+    expect(text('can-total-frames')).toBe('総フレーム: 5000');
+
+    // 1. Switch to a brand-new live run with 3 frames -> must NOT inherit run-live-a's 5000 total
+    //    even synchronously before queryController.setRun() flushes in effects.
+    const sessionB = harness.makeCanSession('run-live-b', true);
+    harness.sendSession(
+      {
+        ...sessionB,
+        can: {
+          ...sessionB.can,
+          networks: ['CAN0'],
+          total_frames: 3,
+          kept_frames: 3,
+          oldest_seq: 1,
+          latest_seq: 3,
+        },
+      },
+      3,
+    );
+    vi.advanceTimersByTime(BATCH_MS);
+    expect(comp.queryState().runId).toBe('run-live-a');
+    expect(comp.liveTotalFrames()).toBe(3);
+
+    await settle();
+    expect(text('can-total-frames')).toBe('総フレーム: 3');
+    expect(text('can-buffered-frames')).toBe('保持中: 0');
+
+    // Drain run-live-b overview requests before opening a server replay.
+    const retentionB = canRetention({
+      recording: true,
+      retained_bytes: 1_024,
+      chunk_count: 1,
+      total_frames: 3,
+      retained_frames: 3,
+      dropped_frames: 0,
+      oldest_seq: 1,
+      latest_seq: 3,
+      oldest_ms: 1.0,
+      latest_ms: 3.0,
+    });
+    httpMock.expectOne('api/runs/run-live-b/can/summary').flush(canSummaryResponse(retentionB));
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-live-b/can/buckets'))
+      .flush(canBucketsPage(retentionB, 1.0, 3.0));
+    await settle();
+    expect(text('can-total-frames')).toBe('総フレーム: 3');
+    expect(text('can-buffered-frames')).toBe('保持中: 3');
+
+    // 2. Open a large server replay (25,000 frames), then return to live run-live-b (3 frames)
+    //    -> live total must remain 3 even before run-live-b's fresh /can/summary returns.
+    const replayDoc = canTimelineDoc({
+      recorded_to_ms: 2500,
+      can_log: {
+        format: 1,
+        max_bytes: 67_108_864,
+        total_frames: 25_000,
+        retained_frames: 25_000,
+        dropped_frames: 0,
+        untimed_dropped: 0,
+        oldest_seq: 1,
+        latest_seq: 25_000,
+        oldest_ms: 0.1,
+        latest_ms: 2500.0,
+      },
+      can_frames: [],
+    });
+    const replayRetention = canRetention({
+      retained_bytes: 1_000_000,
+      chunk_count: 10,
+      total_frames: 25_000,
+      retained_frames: 25_000,
+      dropped_frames: 0,
+      oldest_seq: 1,
+      latest_seq: 25_000,
+      oldest_ms: 0.1,
+      latest_ms: 2500.0,
+    });
+    queryParams$.next(convertToParamMap({ timeline: 'api/timeline/run-replay-big' }));
+    TestBed.tick();
+    httpMock.expectOne('api/timeline/run-replay-big').flush(JSON.stringify(replayDoc));
+    await settle();
+    httpMock
+      .expectOne('api/runs/run-replay-big/can/summary')
+      .flush(canSummaryResponse(replayRetention, [canNetSummary('CAN0', 25_000)]));
+    await settle();
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-replay-big/can/buckets'))
+      .flush(canBucketsPage(replayRetention, 0.1, 2500.0));
+    httpMock
+      .expectOne((r) => r.url.startsWith('api/runs/run-replay-big/can/frames'))
+      .flush(canFramesPage(replayRetention, { networks: ['CAN0'] }));
+    await settle();
+    expect(text('can-total-frames')).toBe('総フレーム: 25000');
+    // Even while replay retention (25,000) is loaded in queryState, liveTotalFrames stays isolated at 3.
+    expect(comp.queryState().runId).toBe('run-replay-big');
+    expect(comp.liveTotalFrames()).toBe(3);
+
+    // Return to live without flushing run-live-b's new /can/summary yet.
+    queryParams$.next(convertToParamMap({}));
+    expect(comp.liveTotalFrames()).toBe(3);
+
+    await settle();
+    expect(text('can-total-frames')).toBe('総フレーム: 3');
+  });
 });
