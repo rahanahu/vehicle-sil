@@ -8,6 +8,7 @@
 #include "silkit_test_util.hpp"
 #include "test_harness.hpp"
 
+#include "vehicle_sil/j1939/toolbox.hpp"
 #include "vehicle_sil/local/local_bench.hpp"
 #include "vehicle_sil/peer/peer.hpp"
 #include "vehicle_sil/step/real_time_clock.hpp"
@@ -432,6 +433,8 @@ TEST_CASE(peer_setup_errors)
     CHECK(throws<std::invalid_argument>([&] { peer.j1939(""); }));
     CHECK(throws<std::out_of_range>([&] { static_cast<void>(peer.network("CAN2")); }));
     CHECK(throws<std::invalid_argument>([&] { peer.every(0ms, [](SimTime) {}); }));
+    CHECK(throws<std::invalid_argument>([&] { peer.every(-1ms, [](SimTime) {}); }));
+    CHECK(throws<std::invalid_argument>([&] { peer.every(10ms, {}); }));
     CHECK(throws<std::invalid_argument>([&] { peer.on_step({}); }));
     CHECK(throws<std::invalid_argument>([&] { peer.at(at(10ms), {}); }));
     // A real-time port on a peer with virtual time: the host refuses it, nothing is kept.
@@ -477,6 +480,7 @@ TEST_CASE(peer_setup_errors)
     CHECK_EQ(linMaster.statistics().no_responses + 1, linMaster.statistics().headers_sent);
     CHECK(linMaster2.statistics().headers_sent >= 4u);
     CHECK(throws<std::logic_error>([&] { peer.on_step([](SimTime) {}); }));
+    CHECK(throws<std::logic_error>([&] { peer.every(10ms, [](SimTime) {}); }));
     CHECK(throws<std::logic_error>([&] { peer.at(at(100ms), [](SimTime) {}); }));
     CHECK(throws<std::logic_error>([&] { peer.start(); }));
 
@@ -1822,4 +1826,256 @@ TEST_CASE(peer_monitors_raw_can_lin_and_ethernet_counters_deterministically)
     CHECK_EQ(run1.lin_a_recv, std::int64_t{2});
     CHECK_EQ(run1.lin_b_sent, std::int64_t{3});
     CHECK_EQ(run1.lin_b_recv, std::int64_t{3});
+}
+
+TEST_CASE(peer_virtual_time_every_counts_from_first_step_for_late_join_and_restart)
+{
+    InProcessRegistry registry;
+    SimulationControllerOptions control;
+    control.registry_uri = registry.uri;
+    control.required_participants = {"PeerA"};
+    control.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(control);
+
+    std::vector<std::int64_t> aEvery100;
+    std::atomic<std::int64_t> aLastStep{-1};
+    Peer peerA(coordinated("PeerA", registry.uri, 10ms));
+    peerA.every(100ms, [&](SimTime now) { aEvery100.push_back(ms(now)); });
+    peerA.on_step([&](SimTime now) { aLastStep.store(ms(now), std::memory_order_release); });
+
+    struct StopController
+    {
+        SimulationController& controller;
+        Peer& peerA;
+        ~StopController()
+        {
+            controller.stop("test cleanup");
+            peerA.stop("test cleanup");
+        }
+    } cleanup{controller, peerA};
+
+    start_together(controller, {&peerA}, scaled_timeout(30s));
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional<SimTime>{at(0ms)});
+    CHECK(vehicle_sil::unit::eventually([&] { return aLastStep.load(std::memory_order_acquire) >= 0; }, 20s));
+
+    // Advance Peer A to 590 ms and pause; Peer B joins while paused so its first step is 590 ms.
+    controller.run_until(at(590ms));
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional<SimTime>{at(590ms)});
+    CHECK(vehicle_sil::unit::eventually([&] { return aLastStep.load(std::memory_order_acquire) >= 590; }, 20s));
+
+    std::vector<std::int64_t> bSteps;
+    std::vector<std::int64_t> bEvery100;
+    std::vector<std::int64_t> bEvery25;
+    std::vector<std::int64_t> bEvery5;
+    std::vector<std::int64_t> bEveryMax;
+    std::vector<std::int64_t> bAt625;
+    std::vector<std::int64_t> bPastAt;
+    std::vector<std::int64_t> bAgentSamples;
+    std::vector<std::string> bOrder590;
+    std::vector<std::string> bOrder690;
+    std::vector<std::int64_t> bPreStartTimer;
+    std::vector<std::int64_t> bFromFirstStepTimer;
+    std::atomic<std::int64_t> bLastStep{-1};
+    double bOutput = 1.0;
+
+    {
+        PeerOptions bOpts;
+        bOpts.participant = "PeerB";
+        bOpts.registry_uri = registry.uri;
+        bOpts.lifecycle = LifecycleMode::Autonomous;
+        bOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt, std::nullopt};
+        Peer peerB(bOpts);
+        peerB.set_agent_options({.sample_period = 25ms});
+        peerB.output("b.value", &bOutput);
+        peerB.agent().set_step_sink([&](SimTime now, const vehicle_sil::control::Snapshot* snap) {
+            if (snap != nullptr)
+            {
+                bAgentSamples.push_back(ms(now));
+            }
+        });
+
+        auto& bNode = peerB.j1939("J1939_CAN").add_node({0x42});
+        std::optional<j1939::Timer> preStartTimer;
+        std::optional<j1939::Timer> fromFirstStepTimer;
+        preStartTimer.emplace(bNode, j1939::TimerKind::Scheduled,
+                              [&] { bPreStartTimer.push_back(ms(bNode.network().now().value())); });
+        fromFirstStepTimer.emplace(bNode, j1939::TimerKind::Scheduled,
+                                   [&] { bFromFirstStepTimer.push_back(ms(bNode.network().now().value())); });
+        // Pre-start start_after(100 ms) keeps 0-origin (due at 100 ms -> fires at first step 590 ms).
+        preStartTimer->start_after(100ms);
+        // Stop peerB before preStartTimer/fromFirstStepTimer destruct if a CHECK throws below.
+        struct StopPeer
+        {
+            Peer& peer;
+            ~StopPeer() { peer.stop("peerB cleanup"); }
+        } stopPeerB{peerB};
+
+        // Register callbacks in a specific order to verify same-step ordering between at() and every().
+        peerB.on_step([&](SimTime now) {
+            bSteps.push_back(ms(now));
+            bLastStep.store(ms(now), std::memory_order_release);
+        });
+        peerB.at(at(100ms), [&](SimTime now) {
+            bPastAt.push_back(ms(now));
+            if (now == at(590ms))
+            {
+                bOrder590.push_back("past_at");
+            }
+        });
+        peerB.at(SimTime{}, [&](SimTime) { fromFirstStepTimer->start_after(100ms); });
+        peerB.every(100ms, [&](SimTime now) {
+            bEvery100.push_back(ms(now));
+            if (now == at(590ms))
+            {
+                bOrder590.push_back("every100");
+            }
+            if (now == at(690ms))
+            {
+                bOrder690.push_back("every100");
+            }
+        });
+        peerB.at(at(590ms), [&](SimTime now) {
+            if (now == at(590ms))
+            {
+                bOrder590.push_back("at590");
+            }
+        });
+        peerB.at(at(690ms), [&](SimTime now) {
+            if (now == at(690ms))
+            {
+                bOrder690.push_back("at690");
+            }
+        });
+        peerB.every(25ms, [&](SimTime now) { bEvery25.push_back(ms(now)); });
+        peerB.at(at(625ms), [&](SimTime now) { bAt625.push_back(ms(now)); });
+        peerB.every(5ms, [&](SimTime now) {
+            bEvery5.push_back(ms(now));
+            if (now == at(590ms))
+            {
+                bOrder590.push_back("every5");
+            }
+            if (now == at(690ms))
+            {
+                bOrder690.push_back("every5");
+            }
+        });
+        peerB.every(SimDuration::max(), [&](SimTime now) { bEveryMax.push_back(ms(now)); });
+
+        peerB.start(scaled_timeout(30s));
+        // Wait for Peer B's first step at 590 ms while the controller holds 590 ms so advancing
+        // cannot race ahead of Peer B's time-sync join under load.
+        CHECK(vehicle_sil::unit::eventually([&] { return bLastStep.load(std::memory_order_acquire) >= 590; }, 20s));
+        controller.run_until(at(800ms));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional<SimTime>{at(800ms)});
+        CHECK(vehicle_sil::unit::eventually([&] { return bLastStep.load(std::memory_order_acquire) >= 800; }, 20s));
+        peerB.stop("first run done");
+        CHECK(!peerB.failed());
+    }
+
+    CHECK(!bSteps.empty());
+    CHECK_EQ(bSteps.front(), std::int64_t{590});
+    CHECK((bEvery100 == std::vector<std::int64_t>{590, 690, 790}));
+    CHECK(bEvery25.size() >= 4u);
+    CHECK((std::vector<std::int64_t>(bEvery25.begin(), bEvery25.begin() + 4) ==
+           std::vector<std::int64_t>{590, 620, 640, 670}));
+    CHECK(bAgentSamples.size() >= 4u);
+    CHECK((std::vector<std::int64_t>(bAgentSamples.begin(), bAgentSamples.begin() + 4) ==
+           std::vector<std::int64_t>{590, 600, 630, 650}));
+    CHECK((bAt625 == std::vector<std::int64_t>{630}));
+    CHECK((bPastAt == std::vector<std::int64_t>{590}));
+    CHECK((bOrder590 == std::vector<std::string>{"past_at", "every100", "at590", "every5"}));
+    CHECK((bOrder690 == std::vector<std::string>{"every100", "at690", "every5"}));
+    CHECK(bEvery5 == bSteps); // 5 ms period fires once per 10 ms step
+    CHECK((bEveryMax == std::vector<std::int64_t>{590}));
+    CHECK((bPreStartTimer == std::vector<std::int64_t>{590}));
+    CHECK((bFromFirstStepTimer == std::vector<std::int64_t>{690}));
+
+    // Advance Peer A while Peer B is absent, then restart Peer B under the same name "PeerB" at 850 ms.
+    controller.run_until(at(850ms));
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional<SimTime>{at(850ms)});
+    CHECK(vehicle_sil::unit::eventually([&] { return aLastStep.load(std::memory_order_acquire) >= 850; }, 20s));
+
+    std::vector<std::int64_t> bRestartSteps;
+    std::vector<std::int64_t> bRestartEvery100;
+    std::atomic<std::int64_t> bRestartLastStep{-1};
+    {
+        PeerOptions bOpts;
+        bOpts.participant = "PeerB"; // same name
+        bOpts.registry_uri = registry.uri;
+        bOpts.lifecycle = LifecycleMode::Autonomous;
+        bOpts.virtual_time = VirtualTimeOptions{10ms, std::nullopt, std::nullopt};
+        Peer peerB(bOpts);
+        peerB.on_step([&](SimTime now) {
+            bRestartSteps.push_back(ms(now));
+            bRestartLastStep.store(ms(now), std::memory_order_release);
+        });
+        peerB.every(100ms, [&](SimTime now) { bRestartEvery100.push_back(ms(now)); });
+        peerB.start(scaled_timeout(30s));
+        CHECK(vehicle_sil::unit::eventually([&] { return bRestartLastStep.load(std::memory_order_acquire) >= 850; }, 20s));
+
+        controller.run_until(at(1050ms));
+        CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional<SimTime>{at(1050ms)});
+        CHECK(vehicle_sil::unit::eventually([&] { return bRestartLastStep.load(std::memory_order_acquire) >= 1050; }, 20s));
+        CHECK(vehicle_sil::unit::eventually([&] { return aLastStep.load(std::memory_order_acquire) >= 1050; }, 20s));
+        peerB.stop("restarted run done");
+        CHECK(!peerB.failed());
+    }
+
+    controller.stop("test finished");
+    CHECK(peerA.wait(scaled_timeout(30s)) == orch::ParticipantState::Shutdown);
+    CHECK(!peerA.failed());
+
+    CHECK(!bRestartSteps.empty());
+    CHECK_EQ(bRestartSteps.front(), std::int64_t{850});
+    CHECK((bRestartEvery100 == std::vector<std::int64_t>{850, 950, 1050}));
+    // Peer A kept its 0-origin 100 ms schedule throughout Peer B's join, stop, and restart.
+    const std::vector<std::int64_t> expectedA{0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000};
+    CHECK(aEvery100.size() >= expectedA.size());
+    CHECK((std::vector<std::int64_t>(aEvery100.begin(), aEvery100.begin() + static_cast<std::ptrdiff_t>(expectedA.size())) ==
+           expectedA));
+}
+
+TEST_CASE(peer_real_time_every_keeps_zero_origin)
+{
+    InProcessRegistry registry;
+    vehicle_sil::step::ManualRealTimeClock clock(at(590ms));
+    PeerOptions o;
+    o.participant = "RealTimeEvery";
+    o.registry_uri = registry.uri;
+    o.virtual_time = std::nullopt;
+    o.real_time_clock = &clock;
+    o.max_idle = 10ms;
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::int64_t lastStep = -1;
+    std::vector<std::int64_t> every100;
+
+    Peer peer(o);
+    peer.every(100ms, [&](SimTime now) {
+        std::lock_guard lock(mutex);
+        every100.push_back(ms(now));
+    });
+    peer.on_step([&](SimTime now) {
+        {
+            std::lock_guard lock(mutex);
+            lastStep = ms(now);
+        }
+        cv.notify_all();
+    });
+
+    peer.start(scaled_timeout(30s));
+    const auto wait_step = [&](std::int64_t targetMs) {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, scaled_timeout(20s), [&] { return lastStep >= targetMs; });
+    };
+    CHECK(wait_step(590));
+    for (std::int64_t t = 600; t <= 700; t += 10)
+    {
+        clock.advance_to(at(std::chrono::milliseconds(t)));
+        CHECK(wait_step(t));
+    }
+    peer.stop("test finished");
+    CHECK(!peer.failed());
+    CHECK((every100 == std::vector<std::int64_t>{590, 600, 700}));
 }

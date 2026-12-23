@@ -295,9 +295,11 @@ public:
     [[nodiscard]] EcuDescription describe() const override;
     /// Runs `fn` in every step (see the class comment for the order).
     void on_step(std::function<void(SimTime now)> fn) override;
-    /// Runs `fn` in the first step at or after 0, period, 2 * period, ... (once per step at
-    /// most; a step that passes several of them runs it once; vehicle_sil::periodic()).
-    /// std::invalid_argument for period <= 0 or an empty function.
+    /// With virtual time: runs `fn` in the peer's first received step `t0`, then in the first step
+    /// at or after `t0 + period`, `t0 + 2 * period`, ... (once per step at most; a step that passes
+    /// several boundaries runs it once and preserves the phase; `fn` receives the absolute step
+    /// time `now`). In real time: runs `fn` in the first step at or after 0, period, 2 * period,
+    /// ... (vehicle_sil::periodic()). std::invalid_argument for period <= 0 or an empty function.
     void every(SimDuration period, std::function<void(SimTime now)> fn) override;
     /// Runs `fn` once, in the first step at or after `time` (vehicle_sil::once_at()).
     /// std::invalid_argument for an empty function.

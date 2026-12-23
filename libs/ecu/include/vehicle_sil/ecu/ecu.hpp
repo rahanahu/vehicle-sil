@@ -311,9 +311,12 @@ public:
     /// they send (in the order added, together with every() and at()). std::invalid_argument for an
     /// empty function; std::logic_error once the run has started.
     virtual void on_step(std::function<void(SimTime now)> fn) = 0;
-    /// Runs `fn` in the first step at or after 0, period, 2 * period, ... (once per step at
-    /// most; vehicle_sil::periodic() in core/periodic.hpp). std::invalid_argument for period <= 0
-    /// or an empty function; std::logic_error once the run has started.
+    /// Runs `fn` periodically (once per step at most; a step that passes several boundaries runs
+    /// it once and preserves the phase; `fn` receives the absolute step time `now`). On a
+    /// virtual-time Peer, periods count from the peer's first received step `t0` (`t0`,
+    /// `t0 + period`, `t0 + 2 * period`, ...); on a real-time Peer and LocalBench, they count
+    /// from 0 (vehicle_sil::periodic() in core/periodic.hpp). std::invalid_argument for
+    /// period <= 0 or an empty function; std::logic_error once the run has started.
     virtual void every(SimDuration period, std::function<void(SimTime now)> fn) = 0;
     /// Runs `fn` once, in the first step that starts at or after `time` (the step need not land on
     /// it; the first step if `time` is before it), at the same place as on_step() and every() (in

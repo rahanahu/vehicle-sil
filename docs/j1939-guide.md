@@ -526,7 +526,7 @@ When the peer sends Address Claimed with the new address, the result is `Moved`.
 | Use | Suited to | Timing |
 |---|---|---|
 | `PeriodicSender` | Sending a PG periodically | Deadlines stay on the virtual-time grid without drift; each message is sent in the first step after its deadline (one timer per PG) |
-| `Ecu::every(period, fn)` | Model computation (`tick()`), periodic application processing | The first step at or after 0, period, 2 * period, … (at most once per step) |
+| `Ecu::every(period, fn)` | Model computation (`tick()`), periodic application processing | On a virtual-time `Peer`, the first step at or after `t0`, `t0 + period`, `t0 + 2 * period`, … from its first received step `t0`; on a real-time `Peer` and `LocalBench`, from 0 (at most once per step; `fn` receives absolute `now`) |
 | `Ecu::on_step(fn)` | Processing in every step | The time of the step (after reception processing, before transmission) |
 | `Ecu::at(time, fn)` | The ECU's scripted one-time actions (send a request, start a subscription, stop it) | Once, in the first step whose start time is at or after `time` (`time` need not be a multiple of the step size) |
 | `TickScheduler` | Existing fixed-period models (a DLL's `tick()`). Used outside `Ecu`, in the step handler of `ParticipantRuntime` | Only periods that are multiples of the step size (any other period throws) |

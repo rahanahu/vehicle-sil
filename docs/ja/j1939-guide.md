@@ -526,7 +526,7 @@ tool.command(kCabName, 0x81, [](const j1939::CommandResult& r) { /* r.outcome ==
 | 使うもの | 向いているもの | 時刻 |
 |---|---|---|
 | `PeriodicSender` | PG を周期的に送信する | 期限は仮想時間の格子でずれず、送信はその後の最初のステップ（PG ごとにタイマーを 1 つ使う） |
-| `Ecu::every(period, fn)` | モデルの計算（`tick()`）、アプリの周期的な処理 | 0、period、2 * period、… の時刻以後の最初のステップ（1 ステップに 1 回まで） |
+| `Ecu::every(period, fn)` | モデルの計算（`tick()`）、アプリの周期的な処理 | 仮想時間の `Peer` では最初に受け取ったステップ `t0` を基準に `t0`、`t0 + period`、`t0 + 2 * period`、… 以後の最初のステップ、実時間の `Peer` と `LocalBench` では 0 基準（1 ステップに 1 回まで、`fn` には絶対時刻 `now` を渡す） |
 | `Ecu::on_step(fn)` | 毎ステップの処理 | ステップの時刻（受信の処理の後、送信の前） |
 | `Ecu::at(time, fn)` | ECU が決まった時刻に 1 回だけ行う操作（要求を送信する、購読を始める、止める） | 開始時刻が `time` 以後の最初のステップで 1 回（`time` がステップ幅で割り切れなくてもよい） |
 | `TickScheduler` | 固定周期の既存モデル（DLL の `tick()`）。`Ecu` の外、`ParticipantRuntime` のステップハンドラで使う | ステップ幅の倍数の周期だけ（違えば例外） |
