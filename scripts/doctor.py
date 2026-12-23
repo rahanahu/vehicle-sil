@@ -13,7 +13,6 @@ Linux and in MSYS2 on Windows.
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import re
@@ -92,20 +91,27 @@ class Report:
 
 def compiler(report: Report) -> str | None:
     """The C++ compiler CMake would take: $CXX, else g++ (and clang++ on non-Windows)."""
+    env_cxx = os.environ.get("CXX", "").strip()
     if WINDOWS:
-        names = [os.environ["CXX"]] if os.environ.get("CXX") else ["g++"]
+        names = [env_cxx] if env_cxx else ["g++"]
         fix = ("open the 'MSYS2 UCRT64' shell and run: pacman -S --needed mingw-w64-ucrt-x86_64-gcc "
                "(MSVC and non-MSYS2 MinGW toolchains are unsupported)")
     else:
-        names = [os.environ["CXX"]] if os.environ.get("CXX") else ["g++", "clang++"]
+        names = [env_cxx] if env_cxx else ["g++", "clang++"]
         fix = ("install GCC or Clang (Fedora: dnf install gcc-c++; Ubuntu: apt install g++; "
                "MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-gcc; MSVC is unsupported)")
     for name in names:
         path = shutil.which(name)
         if path is None:
             continue
-        if WINDOWS and Path(path).stem.lower() == "cl":
+        stem = Path(path).stem.lower()
+        if WINDOWS and stem == "cl":
             report.add("C++ compiler", False, f"MSVC ({path}) is officially unsupported; use MSYS2 UCRT64 GCC",
+                       needed=True, purpose="every build", fix=fix)
+            return None
+        if WINDOWS and (stem == "gcc" or stem.endswith("-gcc")):
+            report.add("C++ compiler", False,
+                       f"{path} is the C compiler driver (gcc); use MSYS2 UCRT64 g++",
                        needed=True, purpose="every build", fix=fix)
             return None
         code, text = run(path, "--version")
@@ -120,14 +126,29 @@ def compiler(report: Report) -> str | None:
             return None
         if WINDOWS:
             macro_code, macros = run(path, "-E", "-dM", "-x", "c++", "-", input_text="#include <stdio.h>\n")
-            defines_ucrt = macro_code == 0 and bool(re.search(r"^#define\s+_UCRT\b", macros, re.MULTILINE))
-            if not defines_ucrt:
+
+            def has_macro(macro: str) -> bool:
+                return macro_code == 0 and bool(re.search(rf"^#define\s+{macro}\b", macros, re.MULTILINE))
+
+            if has_macro("__clang__"):
+                report.add("C++ compiler", False,
+                           f"{first} at {path} is Clang (unsupported on Windows presets; use MSYS2 UCRT64 GCC g++)",
+                           needed=True, purpose="every build", fix=fix)
+                return None
+            if not (has_macro("__GNUC__") and has_macro("__MINGW64__")):
+                report.add("C++ compiler", False,
+                           f"{first} at {path} is not MinGW-w64 GCC (__GNUC__/__MINGW64__ not defined); "
+                           "MSYS2 UCRT64 GCC is required",
+                           needed=True, purpose="every build", fix=fix)
+                return None
+            if not has_macro("_UCRT"):
                 report.add("C++ compiler", False,
                            f"{first} at {path} does not target UCRT (_UCRT is not defined); MSYS2 UCRT64 GCC is required",
                            needed=True, purpose="every build", fix=fix)
                 return None
             norm_path = path.replace("\\", "/").lower()
-            is_msys2_ucrt = ("msys2" in first.lower()) or ("/ucrt64/bin/" in norm_path)
+            wrong_msys_env = any(seg in norm_path for seg in ("/mingw64/", "/clang64/", "/mingw32/"))
+            is_msys2_ucrt = ("msys2" in first.lower()) and ("/ucrt64/" in norm_path) and not wrong_msys_env
             if not is_msys2_ucrt:
                 report.add("C++ compiler", False,
                            f"{first} at {path} is not MSYS2 UCRT64 GCC",
@@ -160,19 +181,44 @@ def links(report: Report, cxx: str | None, name: str, flags: list[str], *, purpo
 
 
 def pyyaml(report: Report) -> None:
-    """Whether PyYAML is importable in the active Python on Windows (needed for codegen and tests/examples)."""
+    """Whether PyYAML is installed in MSYS2 UCRT64 Python (what CMake uses on Windows, skipping .venv).
+
+    Probes out-of-process without `-S` so running `python -S scripts/doctor.py` produces the same result.
+    """
     name = "PyYAML"
     purpose = "building tests/examples and typed message generation"
     fix = "MSYS2 UCRT64: pacman -S --needed mingw-w64-ucrt-x86_64-python-yaml"
-    try:
-        mod = importlib.import_module("yaml")
-    except Exception as exc:
-        report.add(name, False, f"cannot import yaml in {sys.executable} ({exc})",
+    msystem = os.environ.get("MSYSTEM", "")
+    if msystem != "UCRT64":
+        report.add(name, False,
+                   f"outside the MSYS2 UCRT64 shell (MSYSTEM={msystem or '(not set)'}); "
+                   "CMake uses MSYS2 UCRT64 Python, not .venv",
                    needed=True, purpose=purpose, fix=fix)
         return
-    ver = getattr(mod, "__version__", "")
-    where = getattr(mod, "__file__", "") or "installed"
-    detail = f"{ver} at {where}" if ver else str(where)
+    py = shutil.which("python3") or shutil.which("python")
+    if py is None:
+        report.add(name, False, "python3 / python is not on the PATH", needed=True, purpose=purpose, fix=fix)
+        return
+    norm_py = py.replace("\\", "/").lower()
+    parts = [p.lower() for p in Path(py).parts]
+    wrong_msys_env = any(seg in norm_py for seg in ("/mingw64/", "/clang64/", "/mingw32/"))
+    if ".venv" in parts or "venv" in parts or "/ucrt64/" not in norm_py or wrong_msys_env:
+        report.add(name, False,
+                   f"{py} is not MSYS2 UCRT64 Python (CMake skips .venv and non-UCRT64 Pythons)",
+                   needed=True, purpose=purpose, fix=fix)
+        return
+    code, text = run(
+        py, "-c",
+        "import yaml; print(getattr(yaml, '__version__', '')); print(getattr(yaml, '__file__', '') or '')",
+    )
+    if code != 0:
+        last = text.splitlines()[-1] if text else "import yaml failed"
+        report.add(name, False, f"cannot import yaml in {py} ({last})", needed=True, purpose=purpose, fix=fix)
+        return
+    lines = text.splitlines()
+    ver = lines[0].strip() if len(lines) >= 1 else ""
+    where = lines[1].strip() if len(lines) >= 2 else ""
+    detail = f"{ver} at {where}" if (ver and where) else (where or ver or f"installed in {py}")
     report.add(name, True, detail, needed=True, purpose=purpose)
 
 
@@ -181,23 +227,19 @@ def msys2_grpc(report: Report, cxx: str | None) -> None:
     name = "gRPC (MSYS2)"
     purpose = "the windows-mingw-control preset (avoids slow FetchContent gRPC build)"
     fix = "MSYS2 UCRT64: pacman -S --needed mingw-w64-ucrt-x86_64-grpc"
-    plugin = shutil.which("grpc_cpp_plugin")
     candidates: list[Path] = []
-    if plugin is not None:
-        candidates.append(Path(plugin).parent.parent / "lib" / "cmake" / "grpc" / "gRPCConfig.cmake")
     if cxx is not None:
         candidates.append(Path(cxx).parent.parent / "lib" / "cmake" / "grpc" / "gRPCConfig.cmake")
-    mingw_prefix = os.environ.get("MINGW_PREFIX", "").strip()
-    if mingw_prefix:
-        candidates.append(Path(mingw_prefix) / "lib" / "cmake" / "grpc" / "gRPCConfig.cmake")
+    plugin = shutil.which("grpc_cpp_plugin")
+    if plugin is not None:
+        norm_plugin = plugin.replace("\\", "/").lower()
+        if "/ucrt64/" in norm_plugin:
+            candidates.append(Path(plugin).parent.parent / "lib" / "cmake" / "grpc" / "gRPCConfig.cmake")
     for cfg in candidates:
         if cfg.is_file():
             report.add(name, True, f"gRPCConfig.cmake at {cfg}", needed=False, purpose=purpose)
             return
-    if plugin is not None:
-        report.add(name, True, f"grpc_cpp_plugin at {plugin}", needed=False, purpose=purpose)
-        return
-    report.add(name, False, "grpc_cpp_plugin / gRPCConfig.cmake not found", needed=False, purpose=purpose, fix=fix)
+    report.add(name, False, "MSYS2 UCRT64 gRPCConfig.cmake not found", needed=False, purpose=purpose, fix=fix)
 
 
 def chromium(report: Report) -> None:
