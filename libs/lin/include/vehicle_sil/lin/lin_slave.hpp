@@ -35,7 +35,8 @@ struct LinSlaveOptions
 {
     /// Identifiers of frames published by the master that step() hands to the frame handler.
     std::vector<LinId> subscriptions;
-    /// The slave goes to sleep when the bus has been idle this long (LIN 2.x: 4 s). std::nullopt
+    /// The slave goes to sleep when the bus has been idle this long (LIN 2.x: 4 s), counted from
+    /// the slave's first step(now) before any bus activity updates the baseline. std::nullopt
     /// disables it.
     std::optional<SimDuration> bus_idle_timeout{std::chrono::seconds(4)};
 };
@@ -218,7 +219,7 @@ private:
 
     // Step-handler state.
     LinNodeState state_ = LinNodeState::Operational;
-    SimTime last_activity_{};
+    std::optional<SimTime> last_activity_;
     bool wakeup_requested_ = false;
 
     StepInbox<BusEvent, BusEventOrder> events_{4096};
